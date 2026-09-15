@@ -715,7 +715,6 @@ async fn run_tui(
                 .as_ref()
                 .map(|s| shadow_rollout::HistoryLog::new(s.root().to_path_buf())),
             session_id: &mut session_id,
-            mode: &mode,
             runtime_mode: &mut runtime_mode,
             runtime_effort: &mut runtime_effort,
             branch: &branch,
@@ -2520,7 +2519,6 @@ struct TuiLoop<'a> {
     /// funnel must close the session the loop actually ended on — never
     /// the startup id.
     session_id: &'a mut Option<String>,
-    mode: &'a str,
     /// Contract 182 runtime state, owned by `run_tui`: the mode is muted in
     /// place by the shift+tab cycle, the effort is replaced by the `/effort`
     /// arm.
@@ -2569,7 +2567,6 @@ async fn event_loop(
         store,
         history,
         session_id,
-        mode,
         runtime_mode,
         runtime_effort,
         branch,
@@ -2770,7 +2767,7 @@ async fn event_loop(
     let mut exec_counter: u64 = 0;
 
     loop {
-        refresh_stats(agent, model, mode, branch);
+        refresh_stats(agent, model, branch);
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
             menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
@@ -3592,7 +3589,6 @@ async fn event_loop(
                             &renderer,
                             store.as_ref(),
                             session_id.as_deref(),
-                            mode,
                             branch,
                             approval_gate,
                             &mut notify_rx,
@@ -4350,7 +4346,6 @@ async fn drive_turn(
     renderer: &Renderer,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
-    mode: &str,
     branch: &str,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
@@ -4606,7 +4601,7 @@ async fn drive_turn(
                     model.apply(event);
                 }
                 model.flush_text();
-                refresh_stats(agent, model, mode, branch);
+                refresh_stats(agent, model, branch);
                 // Draw the post-turn state BEFORE breaking: the
                 // completion arm is the last guaranteed frame of
                 // the turn — the idle loop only draws on keys, so
@@ -6295,8 +6290,10 @@ fn current_branch() -> String {
 /// the steady cache hit rate, and the token flow. The ctx pair reads the
 /// core-published snapshot (contract 176) — the same
 /// `estimate_tokens_messages` value the loop publishes after every store
-/// change, so this path and the mid-turn path share one source.
-fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str) {
+/// change, so this path and the mid-turn path share one source. The
+/// permission mode is not injected here: the contract-182 runtime segment
+/// (`PermissionMode.label()`) is its only footer surface.
+fn refresh_stats(agent: &AgentLoop, model: &mut Model, branch: &str) {
     let (used, window) = agent.ctx_snapshot().get();
     // The hit rate rides the core-published snapshot handle (2026-09-10
     // revision of contract 176): the mid-turn run future pins `&mut agent`,
@@ -6319,7 +6316,6 @@ fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str)
         cache_hit,
         tokens_in,
         tokens_out,
-        mode: mode.to_owned(),
         branch: branch.to_owned(),
     };
 }

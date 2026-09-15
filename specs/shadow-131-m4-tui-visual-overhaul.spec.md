@@ -50,7 +50,10 @@ TUI（pi、claude-code、codex）观感差距大。
   （零值段不省略：`1h 0m 3s` 显三段）。
 - **footer**：左侧情境提示——空闲 `? for shortcuts`、运行 `⌃C to interrupt`、待退出 `press ^C again to exit`；
   右侧 stats（按宽降级）：`model·provider`(恒显) + `ctx {n}%`(必显, >70 黄 >90 红) + `cache {n}%` +
-  `↑{in} ↓{out}` + `turn{N}` + `{mode}` + `{branch}`。
+  `↑{in} ↓{out}` + `turn{N}` + `{branch}`。
+  （2026-09-15 修订，用户 findings）：右段 `{mode}` 退役——与合约 182 左侧常驻 mode 段重复显示；
+  footer 的 permission mode 仅由 `PermissionMode.label()` 左段单源呈现，全行恰出现一次
+  （唯一性守卫 `test_render_footer_stats_model_ctx_always_visible`）。
 - **输入区可见**：`❯ {prompt}`（prompt 由 interactive 每帧同步进 Model），边框/状态不引入自创色。
 - **既有渲染契约保留（不可推翻）**：`TextBuffer`（5000 行上限/行字符 cap/开行语义）、`MAX_TOOL_CARDS=200`
   与 eviction、`wrapped_height` 按(宽,高)缓存与 `invalidate_wrapped_height` 总调用纪律、071/052 结构守卫
@@ -76,13 +79,13 @@ TUI（pi、claude-code、codex）观感差距大。
 - **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, **内容区全宽渲染，不
   限宽不居中**——2026-08-31 修订：原「内容限宽 100 居中」在 200+ 列终端两侧各空 ~55 列（shadow9.png），
   codex/claude-code 亦无内容限宽先例；footer 档位降级不变) / 标准(80-119,
-  全量) / 窄(40-79, 丢 cache→↓→branch, 保 ctx%+model+turn) / 极窄(<40, 仅 model·ctx%)；`CHROME_ROWS` 固定
+  全量) / 窄(40-79, 仅 model·ctx%) / 极窄(<40, 仅 model·ctx%)；`CHROME_ROWS` 固定
   4 改按高度动态（极矮<8 隐藏工具区/输入区）；SIGWINCH 重排**不丢内容**（scroll 在新宽度 wrapped-height
   上重建 clamp、follow 姿态保持，071 缓存按(宽,高)失效已就绪）；0 宽/0 高不 panic。
 - **stats 数据面（全部经 core 查询，不改 protocol/034）**：ctx 已用=`estimate_tokens_messages(messages)`、
   窗口=`budget().effective_window`；cache=`cache_diagnostics().steady_state_hit_rate()`；↑tokens=诊断累计
   hit+miss（prompt=hit+miss 精确）；↓tokens=TextDelta 累计估算；turn=`next_turn_id()`；model/provider=
-  TurnInfo；mode=CLI 变量；branch=本地 git（非 git 回退 cwd 短名）。
+  TurnInfo；branch=本地 git（非 git 回退 cwd 短名）（mode 右段已退役，见 footer 决策条 2026-09-15 修订）。
 - **观感规格（样式契约，自动化验证的唯一真源）**：每个 UI 元素有精确的语义色/修饰规格，测试逐 cell
   断言——用户底块 `bg=user_bg` 且通栏；`✓` 绿；`✗` 红；`●`(进行) dim；`⚠` 黄；`✖` 红；`ⓘ` 青；
   ctx%>70 黄、>90 红；header brand 与 model 恒显色；次要/快捷键提示 dim；markdown code cyan、
@@ -285,16 +288,17 @@ TUI（pi、claude-code、codex）观感差距大。
 ### Rule: footer-stats — 实时 stats 与最低保真
 场景: model 与 ctx% 恒显
   测试: test_render_footer_stats_model_ctx_always_visible
-  假设 注入 (ctx, cache, tokens, turn, mode, branch) stats（ctx 经 `estimate_tokens_messages` /
+  假设 注入 (ctx, cache, tokens, turn, branch) stats（ctx 经 `estimate_tokens_messages` /
       `budget().effective_window`、cache 经 `steady_state_hit_rate`、↑tokens 为诊断 `hit+miss` 和 < W
-      、↓ 为 TextDelta 累计、turn 经 `next_turn_id`、mode 与 branch 由 CLI 注入）
+      、↓ 为 TextDelta 累计、turn 经 `next_turn_id`、branch 由 CLI 注入）
   当 标准宽度渲染
-  那么 footer 显示 model·provider 与 ctx%＋cache/↑↓/turn/mode/branch（右段 stats）
+  那么 footer 显示 model·provider 与 ctx%＋cache/↑↓/turn/branch（右段 stats）；
+      permission mode 全行恰出现一次（合约 182 左段单源，右段 mode 退役）
 
 场景: 窄屏降级顺序
   测试: test_render_stats_drop_order_by_width
   当 宽度 120→80→60→30 逐个渲染
-  那么 依次丢弃 cache→↓→branch（40 界后仅 turn/mode/ctx%/model），**model 与 ctx% 始终可见**；
+  那么 80 标准界以下丢弃 cache→↓→turn→branch（mode 右段已退役，见 footer-stats），**model 与 ctx% 始终可见**；
       每宽不 panic（响应式矩阵）
 
 场景: 极窄只剩必显

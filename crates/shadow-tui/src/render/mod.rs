@@ -959,8 +959,6 @@ pub struct UiStats {
     /// Output tokens (provider completion counts, accumulated from TurnUsage
     /// provider truth — contract 150).
     pub tokens_out: u64,
-    /// Permission mode label (`ask` / `auto`).
-    pub mode: String,
     /// Git branch short name, or the cwd short name outside a repo.
     pub branch: String,
 }
@@ -3675,7 +3673,6 @@ fn preview_scene_stats() -> Model {
         cache_hit: Some(990),
         tokens_in: 12_000,
         tokens_out: 3_400,
-        mode: "ask".to_owned(),
         branch: "main".to_owned(),
     };
     model
@@ -5539,9 +5536,6 @@ impl Renderer {
                 ),
                 None,
             );
-            if !model.stats.mode.is_empty() {
-                push_segment(model.stats.mode.clone(), None);
-            }
             if !model.stats.branch.is_empty() {
                 push_segment(model.stats.branch.clone(), None);
             }
@@ -8770,7 +8764,7 @@ mod tests {
     #[test]
     fn test_render_footer_stats_model_ctx_always_visible() {
         // Contract 131: the footer always shows model and ctx%; standard
-        // width adds cache / tokens / turn / mode / branch.
+        // width adds cache / tokens / turn / branch.
         let mut model = Model::new();
         model.apply(turn_started());
         model.stats = super::UiStats {
@@ -8779,7 +8773,6 @@ mod tests {
             cache_hit: Some(990),
             tokens_in: 12_000,
             tokens_out: 3_400,
-            mode: "ask".to_owned(),
             branch: "main".to_owned(),
         };
         let lines = render_lines(&mut model, 120, 8);
@@ -8788,8 +8781,16 @@ mod tests {
         assert!(footer.contains("ctx 50.0%"), "ctx% always visible");
         assert!(footer.contains("hit 99.0%"), "cache hit rate visible");
         assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
-        assert!(footer.contains("ask"), "mode visible");
         assert!(footer.contains("main"), "branch visible");
+        // The permission mode renders exactly once: the contract-182
+        // leftmost segment is its only surface — the contract-131 stats
+        // `{mode}` segment that duplicated it is retired (user finding,
+        // 2026-09-15).
+        assert_eq!(
+            footer.matches("ask").count(),
+            1,
+            "permission mode appears exactly once in the footer"
+        );
     }
 
     #[test]
@@ -9247,7 +9248,6 @@ mod tests {
             cache_hit: Some(990),
             tokens_in: 12_000,
             tokens_out: 3_400,
-            mode: "ask".to_owned(),
             branch: "main".to_owned(),
         };
         let wide = render_lines(&mut model, 120, 8);
@@ -9572,7 +9572,6 @@ mod tests {
             cache_hit: Some(970),
             tokens_in: 9_000,
             tokens_out: 1_200,
-            mode: "ask".to_owned(),
             branch: "main".to_owned(),
         };
         model.prompt = "继续".to_owned();

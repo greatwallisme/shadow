@@ -229,15 +229,19 @@ pub const POST_CAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 /// deadline fires before an outer wrapper with the same budget drops the
 /// future (contract 127 R8 deadline authority): the drain gets
 /// `run_timeout - reserve`, leaving the reserve for the caller's own
-/// teardown (group kill + reap). Capped at half the budget so a tiny
-/// injected test deadline still leaves the drain a positive window, and at
-/// 100 ms so a default 30 s budget keeps ≥ 29.95 s of drain while a small
-/// tool timeout (200 ms) keeps most of its window — a fixed ≤50 ms reserve
-/// covers typical spawn-to-collect latency (µs–ms) without cutting small
-/// deadlines in half (contract 128 R9 resize).
+/// teardown (group kill + reap + result handoff). Capped at half the
+/// budget so a tiny injected test deadline still leaves the drain a
+/// positive window, and at 500 ms so a default 30 s budget keeps ≥ 29.5 s
+/// of drain while a small tool timeout (200 ms) keeps half of its window.
+/// The teardown the reserve must absorb is load-dependent wall time — the
+/// group kill waits for the kernel to reap a runaway child through a
+/// contended run queue — and the original ≤50 ms cap was measured losing
+/// that race under full-workspace test load (the outer bare-timeout drop
+/// preempts the graceful partial path; contract 128 R9 resize, revised
+/// 2026-09-15 on that evidence).
 #[must_use]
 pub fn reap_reserve(run_timeout: std::time::Duration) -> std::time::Duration {
-    run_timeout.min(std::time::Duration::from_millis(100)) / 2
+    run_timeout.min(std::time::Duration::from_millis(500)) / 2
 }
 
 /// Result of one capped child collection ([`collect_child_output`]).
@@ -298,8 +302,9 @@ pub fn spawn_child_capped(
 /// The drain deadline a caller anchors BEFORE spawning the child (contract
 /// 133): the caller's run deadline minus the reap reserve. Anchoring before
 /// the spawn is what makes the reserve hold — spawn latency (measured
-/// ~78 ms on this host against a 50 ms reserve) must not eat it, or an
-/// outer wrapper with the same budget preempts the graceful path.
+/// ~78 ms on this host) comes out of the drain window, not out of the
+/// reserve, so an outer wrapper with the same budget cannot preempt the
+/// graceful path through spawn cost alone.
 #[must_use]
 pub fn drain_deadline(run_timeout: std::time::Duration) -> tokio::time::Instant {
     tokio::time::Instant::now() + run_timeout.saturating_sub(reap_reserve(run_timeout))
@@ -3930,8 +3935,9 @@ mod tests {
         let _ = child.wait().await;
 
         // (2) A future deadline anchored BEFORE the injected 80 ms delay:
-        // the collection returns at the anchored moment (~150 ms - 80 ms
-        // delay), not at collect-start + 150 ms (the old anchor — the race).
+        // the collection returns at the anchored moment (the 200 ms budget
+        // minus its 100 ms reserve, minus the 80 ms already spent), not at
+        // collect-start + 120 ms (the old anchor — the race).
         let deadline = super::drain_deadline(std::time::Duration::from_millis(200));
         let mut command = tokio::process::Command::new("sh");
         command
@@ -4022,8 +4028,11 @@ mod tests {
     #[test]
     fn test_reap_reserve_bounded() {
         // The reap reserve must stay bounded so a small tool deadline keeps
-        // most of its window (contract 128 R9): never more than 50 ms, and
-        // always strictly less than the deadline.
+        // a working drain window (contract 128 R9), and wide enough that
+        // the post-deadline teardown (group kill + reap) wins the race
+        // against the outer drop under full load — the 2026-09-15 revision
+        // replaced the frozen ≤50 ms cap after workspace-load scheduling
+        // let the outer bare-timeout drop preempt the graceful path.
         for timeout in [
             std::time::Duration::from_secs(30),
             std::time::Duration::from_millis(500),
@@ -4031,15 +4040,22 @@ mod tests {
             std::time::Duration::from_millis(100),
         ] {
             let reserve = super::reap_reserve(timeout);
-            assert!(
-                reserve <= std::time::Duration::from_millis(50),
-                "reserve must stay ≤ 50 ms for {timeout:?}: {reserve:?}"
+            assert_eq!(
+                reserve,
+                timeout.min(std::time::Duration::from_millis(500)) / 2,
+                "reserve is exactly half the budget, capped at 250 ms, for {timeout:?}"
             );
             assert!(
                 reserve < timeout,
                 "reserve must be strictly smaller than the deadline"
             );
         }
+        // The race regression guard: a 500 ms injected deadline carries a
+        // 250 ms teardown margin for the graceful path to land in.
+        assert_eq!(
+            super::reap_reserve(std::time::Duration::from_millis(500)),
+            std::time::Duration::from_millis(250),
+        );
     }
 
     #[cfg(unix)]

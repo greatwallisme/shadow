@@ -80,10 +80,12 @@ estimate: 1d
   丢弃字节才 true），lua `run` 基于标志标 marker——与 core/hooks 严格 `>` 语义一致；恰好 64KiB
   输出不标截断。marker 语义（非仅常量文本）纳入家族一致性。
   （覆盖：`test_shadow_process_output_exact_cap_no_marker`）
-- **储备有界缩放（R9，处置 F5+F10）**：`reap_reserve(run_timeout) = min(100ms, run_timeout) / 2`
-  （≤50ms）——小期限不再被砍半（R8 的 `min(500ms,·)/2` 使 200ms 期限砍到 100ms），默认 30s 的
-  收割储备从 250ms 降至 50ms（损失 0.17%）；储备余量覆盖典型 spawn 延迟（µs–ms），病态负载
-  （δ>50ms）残余风险文档化、不设无界储备。
+- **储备有界缩放（R9，处置 F5+F10；2026-09-15 再修订）**：`reap_reserve(run_timeout) = min(500ms, run_timeout) / 2`
+  ——R9 曾以「小期限不被砍半」收至 `min(100ms,·)/2`（≤50ms），并把 δ>50ms 残余风险文档化接受；
+  workspace 满载实测该风险常态化兑现（组杀+收割的 teardown 墙钟时间在争抢调度下远超 50ms，
+  外层裸超时 drop 反超抢先、graceful partial 路径不可达，违反 127 R8 期限权威）。再修订回归 R8 的
+  cap 500ms：储备优先保障 teardown 完整性（100ms 预算仍留 50ms 正排水窗；200ms 预算 100/100 分半；
+  默认 30s 收割储备 250ms，损失 0.83%），无界储备仍然不设。
   （覆盖：`test_reap_reserve_bounded`）
 - **期限消息精度（R9，处置 F6）**：`run_with_timeout` 超时错误消息报告实际生效期限
   （`run_timeout - reserve`）而非名义 `run_timeout`——消息与实际截止一致，不夸大已给时长。
@@ -222,11 +224,11 @@ estimate: 1d
   那么 含截断 marker 且输出有界（≤ cap + marker）
 
 ### Rule: reserve-bounded-scale — 收割储备有界且随期限缩放
-场景: 储备 ≤50ms 且小于期限
+场景: 储备为封顶减半且小于期限
   测试: test_reap_reserve_bounded
-  假设 run_timeout 取 {30s, 500ms, 100ms}
+  假设 run_timeout 取 {30s, 500ms, 200ms, 100ms}
   当 计算 reap_reserve(run_timeout)
-  那么 储备 ≤ 50ms 且 < run_timeout（小期限不被砍半）
+  那么 储备 = min(500ms, run_timeout)/2 且 < run_timeout（2026-09-15 再修订：teardown 完整性优先）
 
 ### Rule: deadline-message-accurate — 期限错误消息与实际截止一致
 场景: 沙箱超时消息报实际生效期限

@@ -87,11 +87,40 @@ fn spawn_shadow() -> (Child, OutputReader) {
     spawn_shadow_in(std::path::Path::new("."), false)
 }
 
+/// A per-spawn hermetic root for the child's `HOME` and, where the caller
+/// only had an ambient cwd, its working directory. Both surfaces otherwise
+/// leak the invoking machine into the tests: a user `~/.shadow/shadow.toml`
+/// changes the boot footer (effort tier, MCP inventory) and a project
+/// `shadow.toml` above the invocation cwd does the same — the 2026-09-15
+/// loaded-run findings had boot needles (`"default"`) and the `/mcp`
+/// empty-state premise break under a nonstandard invocation cwd. Sessions
+/// land under the root too, so parallel spawns never share a session dir.
+fn hermetic_root(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "shadow-pty-hermetic-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&root).expect("hermetic root creates");
+    root
+}
+
 /// [`spawn_shadow`] with an explicit working directory and project-trust
 /// switch: fixture-based tests run in a temp project tree and need
 /// `SHADOW_TRUST_PROJECT=1` for `.shadow/skills` discovery (the same gate
 /// every project-content loader uses).
 fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, OutputReader) {
+    // Hermetic environment: `HOME` always moves to the per-spawn root; the
+    // ambient `.` cwd moves with it, while an explicit fixture dir keeps
+    // its own cwd (the fixture's configs ARE the test's data).
+    let root = hermetic_root("plain");
+    let ambient = dir == std::path::Path::new(".");
+    let cwd = if ambient {
+        root.clone()
+    } else {
+        dir.to_path_buf()
+    };
     // The pty needs an explicit window size: `script` creates the pty with
     // no winsize in headless environments, and a 0x0 terminal renders an
     // empty frame (contract 131 responsive floor).
@@ -111,7 +140,8 @@ fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, Output
             std::fs::File::create("/tmp/shadow-pty-stderr-plain.log")
                 .expect("stderr log file creates")
         })
-        .current_dir(dir);
+        .env("HOME", &root)
+        .current_dir(&cwd);
     if trust_project {
         command.env("SHADOW_TRUST_PROJECT", "1");
     }
@@ -132,6 +162,28 @@ fn wait_for(reader: &OutputReader, needle: &str, timeout: Duration) -> String {
             return output;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The async twin of [`wait_for`] for `#[tokio::test]` bodies: the poll
+/// parks with `tokio::time::sleep`, so no runtime worker is BLOCKED while
+/// the in-test mock gateway has to keep serving SSE through the same
+/// runtime. The sync variant's thread sleep pinned one of the two workers
+/// for the whole wait, and under load that stretched every HTTP hop of the
+/// dialog/streaming chains past their budgets (the 2026-09-15 ask-dialog
+/// finding: the deny verdict rendered locally while the post-tool event,
+/// which needs the gateway round trip, never landed inside 15 s).
+async fn wait_for_async(reader: &OutputReader, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = reader.snapshot();
+        if output.contains(needle) {
+            return output;
+        }
+        if Instant::now() >= deadline {
+            return output;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -725,15 +777,21 @@ fn test_pty_resize_redraws_idle_tui() {
     // re-layout when the winsize changes with ZERO keystrokes. The resizer
     // runs inside the pty (`stty` on its controlling terminal), so the
     // kernel delivers a real SIGWINCH plus a real size change.
+    // Hermetic environment (2026-09-15 findings, see [`hermetic_root`]):
+    // the boot needle below depends on the no-config baseline.
+    let root = hermetic_root("resize");
+    let spawned = Instant::now();
     let mut child = Command::new("script")
         .args([
             "-qec",
             &format!(
-                "stty rows 24 cols 80; (sleep 10 && stty rows 40 cols 120) & {}",
+                "stty rows 24 cols 80; (sleep 20 && stty rows 40 cols 120) & {}",
                 env!("CARGO_BIN_EXE_shadow")
             ),
             "/dev/null",
         ])
+        .env("HOME", &root)
+        .current_dir(&root)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -744,17 +802,22 @@ fn test_pty_resize_redraws_idle_tui() {
     let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
     let _guard = ChildGuard(Some(child));
 
-    // Boot settles well inside the resizer's 10s delay, so the snapshot
-    // below predates the winsize change: ANY later byte growth is the
-    // idle redraw (no keystrokes are ever sent).
+    // The snapshot must predate the winsize change: ANY later byte growth
+    // is the idle redraw (no keystrokes are ever sent). The resizer fires
+    // 20s after SPAWN and boot under full machine load has been observed
+    // past 10s — the old 10s delay let the resize land BEFORE the snapshot
+    // whenever boot was slow, after which no growth could ever arrive and
+    // the window was structurally unwinnable (2026-09-15 loaded-run
+    // finding). 20s keeps ~19s of headroom over the boot needle's 8s cap.
     wait_for(&reader, "default", Duration::from_secs(8));
     assert!(tree_has_shadow_binary(pgid), "the TUI booted");
     std::thread::sleep(Duration::from_millis(500));
     let before = reader.snapshot().len();
 
-    // The resizer fires 10s after SPAWN; the growth window must reach past
-    // it regardless of how long the boot itself took.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Anchored on SPAWN (not on this line): the window must cover the
+    // resizer's absolute t=20s firing plus a 25s redraw budget, however
+    // long the boot itself took.
+    let deadline = spawned + Duration::from_secs(45);
     let grew = loop {
         if reader.snapshot().len() > before {
             break true;
@@ -1289,6 +1352,14 @@ struct SpawnPty<'a> {
 /// tests share the test cwd and would hijack a newest-file scan over one
 /// shared session dir).
 fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
+    // Hermetic environment (2026-09-15 findings, see [`hermetic_root`]):
+    // `HOME` always moves to the per-spawn root; an absent `cwd` means the
+    // AMBIENT invocation directory, which moves there too — an explicit
+    // fixture cwd keeps its own dir.
+    let root = hermetic_root(&format!("gw-{}", cfg.log_tag));
+    let cwd = cfg
+        .cwd
+        .map_or_else(|| root.clone(), std::path::Path::to_path_buf);
     let mut command = Command::new("script");
     command
         .args([
@@ -1301,6 +1372,7 @@ fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
             "/dev/null",
         ])
         .env("DEEPSEEK_API_KEY", "test-key")
+        .env("HOME", &root)
         .env(
             "SHADOW_PROVIDER__DEEPSEEK__BASE_URL",
             format!("http://127.0.0.1:{}", cfg.port),
@@ -1312,10 +1384,8 @@ fn spawn_shadow_pty(cfg: &SpawnPty<'_>) -> (Child, OutputReader) {
         .stderr({
             std::fs::File::create(format!("/tmp/shadow-pty-stderr-{}.log", cfg.log_tag))
                 .expect("stderr log file creates")
-        });
-    if let Some(cwd) = cfg.cwd {
-        command.current_dir(cwd);
-    }
+        })
+        .current_dir(&cwd);
     let mut child = command.spawn().expect("script spawns shadow in a pty");
     let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
     (child, reader)
@@ -1358,7 +1428,7 @@ async fn test_pty_screen_shows_delta_during_suspended_turn() {
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
 
     // Inside the suspension window the delta is already on screen.
-    let screen = wait_for(&reader, "LIVE-DELTA-0", Duration::from_secs(10));
+    let screen = wait_for_async(&reader, "LIVE-DELTA-0", Duration::from_secs(10)).await;
     assert!(
         screen.contains("LIVE-DELTA-0"),
         "delta renders while the turn is suspended (gateway hits={}): {screen:?}",
@@ -1372,7 +1442,7 @@ async fn test_pty_screen_shows_delta_during_suspended_turn() {
         .await
         .expect("release posted");
     assert!(released.status().is_success());
-    std::thread::sleep(Duration::from_millis(500));
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let _ = reader.snapshot();
 }
 
@@ -1405,7 +1475,7 @@ async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
 
     // The turn really ran: the provider got the request and its streamed
     // delta rendered while the finish frame is still parked.
-    let screen = wait_for(&reader, "LIVE-DELTA-0", Duration::from_secs(10));
+    let screen = wait_for_async(&reader, "LIVE-DELTA-0", Duration::from_secs(10)).await;
     assert!(
         gateway.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "the turn actually ran against the gateway"
@@ -1422,7 +1492,7 @@ async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
         .await
         .expect("release posted");
     assert!(released.status().is_success());
-    std::thread::sleep(Duration::from_millis(500));
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let _ = reader.snapshot();
 }
 
@@ -1491,7 +1561,7 @@ async fn test_burst_renders_at_most_tick_rate() {
     // so under a fast burst the earliest frames legitimately scroll out of
     // the visible window before any tick paints them — the model and the
     // session log still carry them, which 175/149 guarantee.)
-    let screen = wait_for(&reader, "BURST-TAIL-MARKER", Duration::from_secs(40));
+    let screen = wait_for_async(&reader, "BURST-TAIL-MARKER", Duration::from_secs(40)).await;
     assert!(
         screen.contains("BURST-TAIL-MARKER"),
         "the burst tail is rendered (no lost tail): {:?}",
@@ -1512,9 +1582,9 @@ async fn test_first_delta_visible_within_one_tick() {
     // first event feeds the dirty flag and the next tick paints it, never
     // a later batch boundary. The observable: the head marker of the same
     // burst stream appears on screen while the stream is still running
-    // (the gateway paces deltas at ~2ms, so the tail needs seconds; the
-    // head visible long before proves the first frame was not delayed).
-    let gateway = burst_gateway::start().await;
+    // (the gateway paces deltas at 20ms, so the tail needs 12s; the head
+    // visible long before proves the first frame was not delayed).
+    let gateway = burst_gateway::start_paced(Duration::from_millis(20)).await;
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
@@ -1530,9 +1600,14 @@ async fn test_first_delta_visible_within_one_tick() {
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
 
     // The head marker rides the FIRST delta: it must appear on screen
-    // while the paced stream is still delivering (well under a second of
-    // stream time; a per-batch-only render would push it seconds late).
-    let screen = wait_for(&reader, "BURST-HEAD-MARKER", Duration::from_secs(10));
+    // while the paced stream is still delivering (a per-batch-only render
+    // would push it seconds late). The 20 ms pace keeps the head INSIDE
+    // the viewport until the first paint tick even under scheduling
+    // jitter: at 2 ms the head scrolls out after ~80 deltas (~160 ms),
+    // and once the first tick lands past that the render discipline
+    // legitimately never paints it — the contract became UNOBSERVABLE
+    // instead of violated (2026-09-15 loaded-run finding).
+    let screen = wait_for_async(&reader, "BURST-HEAD-MARKER", Duration::from_secs(10)).await;
     assert!(
         screen.contains("BURST-HEAD-MARKER"),
         "the first delta painted within the tick boundary: {:?}",
@@ -1668,7 +1743,7 @@ async fn test_long_session_streaming_cpu_bounded() {
                 count_completions(),
                 target
             );
-            std::thread::sleep(Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -1699,7 +1774,7 @@ async fn test_long_session_streaming_cpu_bounded() {
                 count_completions(),
                 target
             );
-            std::thread::sleep(Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
     let after = proc_cpu_ticks(shadow_pid).expect("cpu snapshot after");
@@ -1764,8 +1839,15 @@ mod burst_gateway {
     /// 600 paced content deltas carrying the two markers, then usage +
     /// finish. Pacing reproduces the streaming-burst shape the render
     /// discipline quantifies (600 deltas >> the 64-event drain bound).
-    fn burst_stream()
-    -> std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>> {
+    /// The per-delta pace is the caller's choice: the tick-rate test needs
+    /// the head marker to stay INSIDE the viewport past the first paint
+    /// tick under scheduling jitter (head scrolls out after ~80 deltas, so
+    /// a 2 ms pace leaves a ~160 ms window — measured losing that race
+    /// under load, where the head legitimately never painted); a 20 ms
+    /// pace widens it 10x without changing the contract shape.
+    fn burst_stream_paced(
+        pace: Duration,
+    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>> {
         // Drain FRONT-first in the AUTHORED order: head marker, 600 paced
         // deltas, tail marker, usage, finish. The original `Vec::pop`
         // reversed the frame order, so the finish frame arrived before the
@@ -1777,18 +1859,26 @@ mod burst_gateway {
         let mut payloads = burst_payloads();
         payloads.reverse();
         Box::pin(futures::stream::unfold(
-            payloads,
-            |mut payloads| async move {
+            (payloads, pace),
+            |(mut payloads, pace)| async move {
                 let payload = payloads.pop();
                 match payload {
                     Some(payload) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        Some((Ok(Event::default().data(payload)), payloads))
+                        tokio::time::sleep(pace).await;
+                        Some((Ok(Event::default().data(payload)), (payloads, pace)))
                     }
                     None => None,
                 }
             },
         ))
+    }
+
+    /// The default 2 ms pace: the tail test's subject is the 600-delta
+    /// burst itself (drain bound, batching quantification), delivered as
+    /// fast as the pacing allows.
+    fn burst_stream()
+    -> std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>> {
+        burst_stream_paced(Duration::from_millis(2))
     }
 
     /// The gateway delivers frames in the authored order with the finish
@@ -1831,19 +1921,26 @@ mod burst_gateway {
     }
 
     async fn chat(
-        axum::extract::State(hits): axum::extract::State<Arc<AtomicUsize>>,
+        axum::extract::State((hits, pace)): axum::extract::State<(Arc<AtomicUsize>, Duration)>,
     ) -> axum::response::sse::Sse<
         std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>,
     > {
         hits.fetch_add(1, Ordering::SeqCst);
-        axum::response::sse::Sse::new(burst_stream())
+        axum::response::sse::Sse::new(burst_stream_paced(pace))
     }
 
     pub async fn start() -> Gateway {
+        start_paced(Duration::from_millis(2)).await
+    }
+
+    /// [`start`] with a caller-chosen per-delta pace (the tick-rate test
+    /// paces 20 ms so the head marker's paint window survives scheduling
+    /// jitter — see [`burst_stream_paced`]).
+    pub async fn start_paced(pace: Duration) -> Gateway {
         let hits = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new()
             .route("/chat/completions", post(chat))
-            .with_state(Arc::clone(&hits));
+            .with_state((Arc::clone(&hits), pace));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1894,7 +1991,7 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
     // The approval view renders (contract 169 revision): the option list is
     // its unambiguous signature (the title lost the "allow" prefix when the
     // view moved to the codex/CC bottom-pane shape).
-    let dialog = wait_for(&reader, "Yes, proceed", Duration::from_secs(15));
+    let dialog = wait_for_async(&reader, "Yes, proceed", Duration::from_secs(15)).await;
     assert!(
         dialog.contains("bash (command)"),
         "dialog visible: {dialog:?}"
@@ -1909,7 +2006,7 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
         .write_all(b"y")
         .expect("y written");
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
-    let idle_again = wait_for(&reader, "done-text", Duration::from_secs(15));
+    let idle_again = wait_for_async(&reader, "done-text", Duration::from_secs(15)).await;
     assert!(
         idle_again.contains("approved: bash"),
         "the allow landed and the turn completed: {idle_again:?}"
@@ -1920,7 +2017,7 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
             Instant::now() < deadline,
             "the post-tool continuation request never happened"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1945,7 +2042,7 @@ async fn test_pty_ask_dialog_n_denies() {
         .post(format!("http://127.0.0.1:{}/release", gateway.port))
         .send()
         .await;
-    let dialog = wait_for(&reader, "Yes, proceed", Duration::from_secs(15));
+    let dialog = wait_for_async(&reader, "Yes, proceed", Duration::from_secs(15)).await;
     assert!(dialog.contains("bash (command)"));
     child
         .stdin
@@ -1954,7 +2051,13 @@ async fn test_pty_ask_dialog_n_denies() {
         .write_all(b"n")
         .expect("n written");
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
-    let idle_again = wait_for(&reader, "denied: bash", Duration::from_secs(15));
+    // The wait needle IS the asserted content: `denied by approval` rides
+    // the post-tool permission_denied wire event, which lands AFTER the
+    // immediate local verdict row (`✘ denied: bash`) — gating on the
+    // verdict row and asserting the event notice in the same snapshot
+    // raced the two-event ordering and lost whenever the event was still
+    // in flight (the 2026-09-15 finding).
+    let idle_again = wait_for_async(&reader, "denied by approval", Duration::from_secs(15)).await;
     assert!(
         idle_again.contains("denied by approval"),
         "the deny landed and the turn ended: {idle_again:?}"
@@ -2000,7 +2103,7 @@ async fn test_pty_caret_edit_lands_mid_word() {
         if let Some(found) = bodies.iter().find(|b| b.contains("你好")) {
             break found.clone();
         }
-        std::thread::sleep(Duration::from_millis(100));
+        tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(
         submitted.contains("你好X世界"),

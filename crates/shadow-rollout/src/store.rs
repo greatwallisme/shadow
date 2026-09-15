@@ -4056,13 +4056,14 @@ mod tests {
             loaded.header.version.0,
             shadow_protocol::CURRENT_SESSION_VERSION
         );
-        // Contract 193: the identity tail now runs [14, 15] — the resume
-        // migration applies every registered step up to the current
-        // version, and the v15 checkpointing step is header-identity.
+        // Contract 193 + the v16 round (199): the identity tail now runs
+        // [14, 15, 16] — the resume migration applies every registered step
+        // up to the current version; the v15 checkpointing step and the v16
+        // partial-compaction step are both header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15],
-            "exactly the v14 + v15 identity steps apply"
+            vec![14, 15, 16],
+            "exactly the v14 + v15 + v16 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -4099,8 +4100,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15],
-            "exactly the v14 -> v15 identity step applies"
+            vec![15, 16],
+            "exactly the v15 + v16 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

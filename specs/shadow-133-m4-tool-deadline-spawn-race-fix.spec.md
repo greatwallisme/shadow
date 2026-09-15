@@ -25,6 +25,9 @@ estimate: 0.5d
 修复方向（对齐 127 注释自述的契约「the collector reserves `REAP_RESERVE` off the caller's deadline」）：
 **inner deadline 锚定提前到 spawn 之前**——reserve 覆盖整个 pre-collection 阶段（权限评估+spawn），
 inner 恒先于同预算 outer，与 spawn 延迟无关。reserve 公式（`min(100ms)/2`）语义不变。
+（2026-09-15 再修订）spawn 竞速修复后，同族竞速在**另一相位**复现：post-deadline teardown
+（组杀+收割）墙钟在满载调度下超过 50ms reserve，outer 裸超时 drop 反超——reserve 公式经 128 R9
+再修订为 `min(500ms)/2`（详见 shadow-128 储备有界缩放决策条），锚定结构不变。
 
 ## 已定决策
 
@@ -35,7 +38,8 @@ inner 恒先于同预算 outer，与 spawn 延迟无关。reserve 公式（`min(
 - **`local_shell` 在 spawn 前计算 deadline** 并传入——spawn 延迟不再侵蚀 reserve；若 spawn 本身已
   超 deadline（`sleep_until(过去时刻)` 立即触发），collect 立即 `timed_out` 返回，由调用方组杀——
   语义正确（deadline 确实已过），无 panic。
-- **reserve 公式不变**：`reap_reserve(run_timeout) = run_timeout.min(100ms) / 2`（127 契约冻结）。
+- **reserve 公式**：`reap_reserve(run_timeout) = run_timeout.min(500ms) / 2`（2026-09-15 经 128 R9
+  再修订；原 127 冻结的 `min(100ms)/2` 在满载下 teardown 完整性失守，证据与推导见 128 决策条）。
 - **既有测试语义保持**：128 三处直接调用点以相同公式在 spawn 前计算 deadline 传入，断言不变——
   由场景「既有 128 期限语义不回归」「既有 128 grace 语义不回归」「既有 cap 排空语义不回归」
   逐一绑定验证。
@@ -57,7 +61,7 @@ inner 恒先于同预算 outer，与 spawn 延迟无关。reserve 公式（`min(
 - specs/shadow-133-*.spec.md（本合约自身）
 
 ### 禁止做
-- 不允许改 `reap_reserve` 公式（127 冻结：`min(100ms)/2`）
+- 不允许改 `reap_reserve` 公式（2026-09-15 起冻结为 128 R9 再修订版：`min(500ms)/2`）
 - 不允许用放宽测试断言/删除测试来「通过」（两例竞速测试断言原样保留）
 - 不允许改 sandbox 路径的 exec 期限接线（127 R8 已接线，沙箱有自身 deadline 语义；本合约只修
   local_shell 直连路径——两失败测试均走该路径）
@@ -73,11 +77,11 @@ inner 恒先于同预算 outer，与 spawn 延迟无关。reserve 公式（`min(
     过滤: test_collect_child_output_deadline_anchored_before_spawn
     层级: 单元
     替身: 真实 sh 子进程 + 注入式 80ms 延迟
-  假设 `collect_child_output` 的 `deadline: tokio::time::Instant` 锚定为 now + 150ms
-      （200ms run_timeout 减 50ms reserve）
+  假设 `collect_child_output` 的 `deadline: tokio::time::Instant` 锚定为 now + 100ms
+      （200ms run_timeout 减 100ms reserve，2026-09-15 再修订公式）
   当 以真实 `sh -c "sleep 3719"` 子进程 spawn，随后 sleep 80ms（本机实测 spawn 延迟量级）再收集
   假设 子进程命令为 `sh -c "sleep 3719"`（长时间存活、无输出）
-  那么 collect 在 ≈150ms（锚定时刻）返回 timed_out=true——deadline 不被 spawn 延迟后移，
+  那么 collect 在 ≈100ms（锚定时刻）返回 timed_out=true——deadline 不被 spawn 延迟后移，
       返回时刻不受注入延迟影响（断言窗口宽松：< 600ms 且不早于锚定前）
 
 场景: 慢 spawn 下 graceful 路径仍胜（原失败回归）
