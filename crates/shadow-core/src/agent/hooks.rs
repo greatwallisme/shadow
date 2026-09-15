@@ -424,6 +424,14 @@ impl AgentLoop {
         let Some(face) = hook_face_for(kind) else {
             return HookVerdict::None;
         };
+        // The reactive recovery exhaustion's finalization suppresses its
+        // Stop faces (contract 198): running stop hooks on a context
+        // overflow re-injects tokens into an already-full context — the
+        // error → hook → retry → error death spiral claude-code guards at
+        // query.ts:1143-1147.
+        if self.suppress_stop_hooks && matches!(face, HookFace::Stop | HookFace::StopFailure) {
+            return HookVerdict::None;
+        }
         // SessionStart is session-scoped (163 review fix F7): the
         // TurnStarted emission recurs every turn, but the face fires only
         // on the first turn of the session.

@@ -28,6 +28,21 @@ pub fn reduce_upstream_error(status: u16, message: &str) -> ProviderError {
         let (used, limit) = parse_ptl_numbers(message);
         return ProviderError::PromptTooLong { used, limit };
     }
+    // The payload-oversize family (contract 198): a 413 transport rejection
+    // or a 400 media-size refusal types as RequestTooLarge so the main
+    // loop's recovery arm can strip image parts and retry — a different
+    // recovery than the token-gap compaction the PTL variant above feeds.
+    // Only anchored bodies type (same discipline as the PTL anchors:
+    // ordinary 400 bodies never classify); a 413 with an unrecognized body
+    // stays a plain Upstream error.
+    if matches!(status, 400 | 413)
+        && (is_request_too_large(message) || is_media_size_error(message))
+    {
+        return ProviderError::RequestTooLarge {
+            status,
+            message: message.to_owned(),
+        };
+    }
     ProviderError::Upstream {
         status,
         message: message.to_owned(),
@@ -42,6 +57,31 @@ fn is_prompt_too_long(message: &str) -> bool {
     lower.contains("prompt is too long")
         || lower.contains("context_length_exceeded")
         || lower.contains("maximum context length")
+}
+
+/// True when the error body matches a transport-oversize shape. The anchors
+/// cover Anthropic's typed `request_too_large` (the official 413 error
+/// type) and the generic gateway wordings a 413 body carries. Specific
+/// enough that an unrelated 4xx body never classifies.
+fn is_request_too_large(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("request_too_large")
+        || lower.contains("request too large")
+        || lower.contains("request entity too large")
+        || lower.contains("payload too large")
+}
+
+/// True when a body is a media-size rejection: an image or PDF that exceeds
+/// a per-item limit. Strip-retry territory — removing the image parts can
+/// fix the request, token compaction cannot. The anchors are the
+/// claude-code `isMediaSizeError` set (provider/src/errors.ts), kept
+/// conjunction-guarded so ordinary bodies mentioning an image never
+/// classify.
+fn is_media_size_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    (lower.contains("image exceeds") && lower.contains("maximum"))
+        || (lower.contains("image dimensions exceed") && lower.contains("many-image"))
+        || (lower.contains("maximum of") && lower.contains("pdf pages"))
 }
 
 /// Parses `(used, limit)` from the recognizable shapes. The OpenAI family
@@ -258,6 +298,88 @@ mod tests {
                 }
                 other => panic!("{vendor}: unexpected reduction {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn test_request_too_large_typed_reduction() {
+        // Family table (contract 198): the payload-oversize family types as
+        // RequestTooLarge on 400/413 bodies carrying an oversize or
+        // media-size anchor, across the three vendor families; anything
+        // else keeps its plain Upstream shape.
+        type Row<'a> = (&'a str, u16, &'a str);
+        let typed: [Row; 4] = [
+            // Anthropic 413: the official typed error body.
+            (
+                "anthropic-413",
+                413,
+                r#"{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes"}}"#,
+            ),
+            // OpenAI gateway oversize: the generic 413 wording.
+            (
+                "openai-413",
+                413,
+                "Request too large: your payload exceeds the maximum request size",
+            ),
+            // Anthropic media-size on 400: the image cap the strip-retry
+            // recovery fixes (claude-code errors.ts same anchor).
+            (
+                "anthropic-image-400",
+                400,
+                "image exceeds 5 MB maximum: 5316852 bytes > 5242880 bytes",
+            ),
+            // Third vendor, same-shape 400 media wording (many-image
+            // dimension cap).
+            (
+                "many-image-400",
+                400,
+                "image dimensions exceed 2000 pixels for many-image requests",
+            ),
+        ];
+        for (vendor, status, body) in typed {
+            match reduce_upstream_error(status, body) {
+                ProviderError::RequestTooLarge {
+                    status: got_status, ..
+                } => assert_eq!(got_status, status, "{vendor} status mismatch"),
+                other => panic!("{vendor}: expected RequestTooLarge, got {other:?}"),
+            }
+        }
+        // Non-conforming inputs stay exactly as they were.
+        let plain: [Row; 4] = [
+            ("unanchored-413", 413, r#"{"error":"gateway exploded"}"#),
+            (
+                "non-4xx-anchored",
+                500,
+                "upstream says: request too large today",
+            ),
+            (
+                "plain-400",
+                400,
+                r#"{"error":{"message":"field `model` is required"}}"#,
+            ),
+            ("image-mention-400", 400, "invalid image media_type field"),
+        ];
+        for (vendor, status, body) in plain {
+            match reduce_upstream_error(status, body) {
+                ProviderError::Upstream {
+                    status: got_status, ..
+                } => assert_eq!(got_status, status, "{vendor} status mismatch"),
+                other => panic!("{vendor}: expected plain Upstream, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_ptl_takes_precedence_over_oversize_anchors() {
+        // A PTL body that happens to mention a size cap still reduces to the
+        // typed PromptTooLong (the compaction layer owns the token gap): the
+        // oversize family only catches bodies the PTL anchors reject.
+        match reduce_upstream_error(
+            400,
+            "prompt is too long: 5 tokens > 4 maximum (payload too large)",
+        ) {
+            ProviderError::PromptTooLong { .. } => {}
+            other => panic!("expected PromptTooLong, got {other:?}"),
         }
     }
 }

@@ -1769,13 +1769,20 @@ pub fn wire_runtime_capabilities_tuned(
     // through `with_context_window` resizes THIS driver along with the
     // manager, so the two consumers cannot drift.
     let capability_window = provider.capability().context_window;
-    let agent = AgentLoop::new(provider, registry, Arc::clone(&wired)).with_compactor(
-        Arc::new(crate::compaction::Compactor::truncating_with_window(
-            capability_window,
-        )),
-        crate::compaction::FileState::default(),
-        None,
-    );
+    let agent = AgentLoop::new(provider, registry, Arc::clone(&wired))
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                capability_window,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        )
+        // The MAIN loop's assembly installs the reactive overflow-recovery
+        // arm (contract 198) and the context-collapse face (contract 200);
+        // the child spawn site builds bare loops without either — the scope
+        // rule is assembly-expressed, not a runtime check.
+        .with_reactive_recovery()
+        .with_collapse_enabled();
     // Cancel propagation (contract 188): the loop's flag now exists in the
     // wired context; hand the SAME flag to the runtime so an interrupt
     // flips it for both the tool layer (contract 153) and the in-flight /

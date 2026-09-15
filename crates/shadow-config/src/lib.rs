@@ -1990,6 +1990,68 @@ pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>,
 /// printed — the same discipline `flags_from_config` applies to `[flags]`.
 const FEATURE_KEYS: [&str; 1] = ["checkpointing"];
 
+/// The built-in `[compaction]` catalogue (contract 200): the only keys the
+/// section accepts — a typo fails loudly at load, the same discipline the
+/// `[features]` catalogue applies.
+const COMPACTION_KEYS: [&str; 2] = ["collapse_model", "collapse_stage_tokens"];
+
+/// The context-collapse settings (contract 200): the staging summary's
+/// model override and the staging token threshold. `None` keeps the in-core
+/// defaults (the main model through its single source; 70% of the
+/// auto-compaction threshold through [`shadow_core`]'s budget derivation —
+/// resolved there, since the threshold is a `ContextBudget` property).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollapseSettings {
+    /// `compaction.collapse_model` — the model the span summary request
+    /// uses. `None` = the main model.
+    pub collapse_model: Option<String>,
+    /// `compaction.collapse_stage_tokens` — the staging threshold.
+    /// `None` = the derived default.
+    pub collapse_stage_tokens: Option<u64>,
+}
+
+/// Resolves the `[compaction]` collapse keys (contract 200). Absent section
+/// means the defaults; an unknown key or a wrong-shaped value fails the
+/// session build loudly (the 042 lesson: a new key must be registered into
+/// the six-layer merge's accepted set, never silently ignored).
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key when a `[compaction]`
+/// entry is unknown or wrongly shaped.
+pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<CollapseSettings, String> {
+    let Some(config) = config else {
+        return Ok(CollapseSettings::default());
+    };
+    let Some(compaction) = config.get_table("compaction") else {
+        return Ok(CollapseSettings::default());
+    };
+    let mut settings = CollapseSettings::default();
+    for name in compaction.keys() {
+        if !COMPACTION_KEYS.contains(&name.as_str()) {
+            return Err(format!(
+                "compaction.{name}: unknown key (the supported set is: {})",
+                COMPACTION_KEYS.join(", ")
+            ));
+        }
+    }
+    if let Some(value) = compaction.get("collapse_model") {
+        let model = value
+            .as_str()
+            .ok_or_else(|| "compaction.collapse_model must be a string".to_owned())?;
+        settings.collapse_model = Some(model.to_owned());
+    }
+    if let Some(value) = compaction.get("collapse_stage_tokens") {
+        let tokens = value
+            .as_integer()
+            .ok_or_else(|| "compaction.collapse_stage_tokens must be an integer".to_owned())?;
+        let tokens = u64::try_from(tokens)
+            .map_err(|_sign| "compaction.collapse_stage_tokens must be non-negative".to_owned())?;
+        settings.collapse_stage_tokens = Some(tokens);
+    }
+    Ok(settings)
+}
+
 /// Resolves the single `[features] checkpointing` switch (contract 193).
 /// Absent section or key means enabled (the default). Boolean-STRING
 /// values are accepted through the crate-wide `parse_bool` convention.
@@ -4465,5 +4527,39 @@ mod tests {
             .expect("loads");
         let error = super::lua_enabled_from_config(Some(&config)).expect_err("non-boolean fails");
         assert!(error.contains("lua.enabled"), "{error}");
+    }
+
+    // --- contract 200: collapse settings ---------------------------------
+
+    #[test]
+    fn test_collapse_settings_config_single_source() {
+        use super::collapse_settings_from_config;
+        // Absent section → the in-core defaults (the main model; the
+        // derived 70% threshold).
+        assert_eq!(
+            collapse_settings_from_config(None).expect("defaults"),
+            super::CollapseSettings::default()
+        );
+        // Both keys resolve through the six-layer merged config.
+        let config = loader_with(BTreeMap::new())
+            .with_global(
+                toml::from_str(
+                    "[compaction]\ncollapse_model = 'mini-x'\ncollapse_stage_tokens = 4000\n",
+                )
+                .expect("parses"),
+            )
+            .load()
+            .expect("config loads");
+        let settings = collapse_settings_from_config(Some(&config)).expect("resolves");
+        assert_eq!(settings.collapse_model.as_deref(), Some("mini-x"));
+        assert_eq!(settings.collapse_stage_tokens, Some(4_000));
+        // An unknown key fails loudly (the 042 lesson: registered keys only).
+        let bad = loader_with(BTreeMap::new())
+            .with_global(toml::from_str("[compaction]\ncollapse_modle = 'typo'\n").expect("parses"))
+            .load()
+            .expect("config loads");
+        let error = collapse_settings_from_config(Some(&bad)).expect_err("typo rejected");
+        assert!(error.contains("unknown key"), "{error}");
+        assert!(error.contains("collapse_modle"), "{error}");
     }
 }

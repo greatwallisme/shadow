@@ -463,6 +463,10 @@ async fn build_agent(
     // SAME resolution.
     let (memory_store, memory_settings, prompt_layers) =
         crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly).
+    let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
+    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
     // Contract 186: the wiring arm's prompt rebuild composes over THIS
     // snapshot (the exact strings the freeze just used) — only the tool
     // listing moves when the background MCP lands.
@@ -1069,6 +1073,185 @@ pub(crate) async fn run_compact_command(
     Ok(CompactOutcome {
         events,
         session_id: child_session,
+    })
+}
+
+/// The outcome of a successful partial compaction (contract 199): the child
+/// session the continuation writes into and the pieces the caller needs to
+/// present the completion — the pivot's preview line anchors the notice
+/// insertion, the notice text is host-owned words.
+pub(crate) struct PartialCompactOutcome {
+    pub session_id: Option<String>,
+    pub pivot_preview: String,
+    pub notice: String,
+}
+
+/// Opens the `/compact select` pivot picker (contract 199): the active
+/// session's stamped reconstruction becomes chronological rows
+/// (seq · role · first line). Fewer than two live messages is an error —
+/// one side of any pivot would be empty.
+pub(crate) fn open_compact_pivot_picker(
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    model: &mut shadow_tui::render::Model,
+) {
+    let (Some(store), Some(sid)) = (store, session_id) else {
+        model.error_notice("partial compact needs an active session".to_owned());
+        return;
+    };
+    let loaded = match store.load(sid) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            model.error_notice(format!("Error compacting conversation: {e}"));
+            return;
+        }
+    };
+    let (messages, seqs) = crate::run::reconstruct_messages_stamped(&loaded.events);
+    if messages.len() < 2 {
+        model.error_notice("partial compact needs at least two messages".to_owned());
+        return;
+    }
+    let rows = messages
+        .iter()
+        .zip(&seqs)
+        .map(|(message, seq)| shadow_tui::render::RewindPickerRow {
+            seq: *seq,
+            title_line: pivot_preview(message),
+            meta_line: format!("#{} · {}", seq, message.role),
+        })
+        .collect();
+    model.compact_pivot = Some(shadow_tui::render::RewindPickerPanel {
+        rows,
+        filter: String::new(),
+        selected: 0,
+    });
+}
+
+/// The pivot row's preview: the message's first line, truncated to 60
+/// columns (contract 199 row shape).
+fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
+    let first_line = message
+        .content_text()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    shadow_tui::render::truncate(&first_line, 60)
+}
+
+/// Runs the `/compact select` round (contract 199): one direction-bounded
+/// compaction around `pivot_seq`, persisted as a fork-at-zero child whose
+/// copied kept-domain events renumber from 1 and whose Compaction event
+/// carries the CHILD-space pivot (so the child's own reconstruction
+/// transform is consistent). The engine fails atomically — no child events,
+/// no pointer change.
+pub(crate) async fn run_partial_compact_command(
+    agent: &mut AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    direction: shadow_core::compaction::PartialDirection,
+    pivot_seq: u64,
+) -> Result<PartialCompactOutcome, String> {
+    let (Some(store), Some(sid)) = (store, session_id) else {
+        return Err("partial compact needs an active session".to_owned());
+    };
+    let loaded = store.load(sid).map_err(|e| e.to_string())?;
+    let (messages, seqs) = crate::run::reconstruct_messages_stamped(&loaded.events);
+    let pivot_index = seqs
+        .iter()
+        .position(|seq| *seq == pivot_seq)
+        .ok_or_else(|| format!("pivot #{pivot_seq} is not a live message"))?;
+    let pivot_preview = pivot_preview(&messages[pivot_index]);
+    let file_state = shadow_core::compaction::file_state_from_events(&loaded.events);
+    // Fork at ZERO (contract 027 revision, /compact same shape): the child's
+    // first events ARE the kept-domain replay.
+    let fork = store.fork(sid, agent.model(), Some(0));
+    let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
+    // The round: engine + hook dispatch through the emit anchor (the
+    // manual-compaction face fires post_compact exactly like /compact).
+    let window = agent.context_window();
+    let compactor = shadow_core::compaction::Compactor::truncating_with_window(window);
+    let engine_events = agent
+        .compact_partial_session(
+            &compactor,
+            &file_state,
+            messages,
+            &seqs,
+            direction,
+            pivot_seq,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut wired = Vec::with_capacity(engine_events.len());
+    agent
+        .emit_events_through_anchor(&mut wired, engine_events)
+        .await;
+    // The child replay: kept-domain parent events, renumbered 1..n. A
+    // `from` child keeps everything ≤ pivot (the engine round's Compaction
+    // event lands at the END, so a same-file second partial replays kept →
+    // boundary); an `up_to` child keeps the tail MINUS old Compaction
+    // boundaries — the new summary replaces them.
+    let copied: Vec<shadow_protocol::Event> = loaded
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| match direction {
+            shadow_core::compaction::PartialDirection::From => event.seq <= pivot_seq,
+            shadow_core::compaction::PartialDirection::UpTo => {
+                event.seq > pivot_seq
+                    && !matches!(event.kind, shadow_protocol::EventKind::Compaction { .. })
+            }
+        })
+        .map(|(index, event)| {
+            let mut copy = event.clone();
+            copy.seq = u64::try_from(index + 1).unwrap_or(u64::MAX);
+            copy
+        })
+        .collect();
+    let child_pivot = match direction {
+        shadow_core::compaction::PartialDirection::From => copied.len() as u64,
+        // The kept tail is everything AFTER the marker: the transform's
+        // `> pivot` rule with pivot 0 keeps it all.
+        shadow_core::compaction::PartialDirection::UpTo => 0,
+    };
+    let mut child_events = copied;
+    let mut compaction_event = wired
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the engine produced no compaction event".to_owned())?;
+    compaction_event.seq = u64::try_from(child_events.len() + 1).unwrap_or(u64::MAX);
+    compaction_event.kind = match compaction_event.kind {
+        shadow_protocol::EventKind::Compaction {
+            reason,
+            strategy,
+            tokens_before,
+            tokens_after,
+            summary,
+            ..
+        } => shadow_protocol::EventKind::Compaction {
+            reason,
+            strategy,
+            tokens_before,
+            tokens_after,
+            summary,
+            mode: Some(direction.as_str().to_owned()),
+            pivot_seq: Some(child_pivot),
+        },
+        other => other,
+    };
+    child_events.push(compaction_event);
+    store
+        .append_batch(&child, &child_events)
+        .map_err(|e| format!("failed to persist partial compaction to session {child}: {e}"))?;
+    let notice = format!(
+        "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation",
+        direction.as_str(),
+        pivot_seq
+    );
+    Ok(PartialCompactOutcome {
+        session_id: Some(child),
+        pivot_preview,
+        notice,
     })
 }
 
@@ -2802,6 +2985,122 @@ async fn event_loop(
                 }
             },
         };
+        // The partial-compact direction overlay owns the keyboard FIRST
+        // (contract 199): it stacks on top of the pivot picker. `1`/`2`
+        // pick the direction and run the round under the same spinner the
+        // full /compact uses; Esc pops back to the list.
+        if model.compact_direction.is_some() {
+            match shadow_tui::render::compact_direction_key(&event) {
+                Some(shadow_tui::render::CompactDirectionKey::Back) => {
+                    model.compact_direction = None;
+                }
+                Some(
+                    key @ (shadow_tui::render::CompactDirectionKey::From
+                    | shadow_tui::render::CompactDirectionKey::UpTo),
+                ) => {
+                    let Some(pivot) = model.compact_direction.take().map(|panel| panel.seq) else {
+                        continue;
+                    };
+                    let direction = match key {
+                        shadow_tui::render::CompactDirectionKey::From => {
+                            shadow_core::compaction::PartialDirection::From
+                        }
+                        _ => shadow_core::compaction::PartialDirection::UpTo,
+                    };
+                    model.compact_pivot = None;
+                    model.activity = Activity {
+                        running: true,
+                        compacting: true,
+                        streaming: false,
+                        ..model.activity
+                    };
+                    let started = std::time::Instant::now();
+                    let sid = session_id.clone();
+                    let partial_fut = run_partial_compact_command(
+                        agent,
+                        store.as_ref(),
+                        sid.as_deref(),
+                        direction,
+                        pivot,
+                    );
+                    tokio::pin!(partial_fut);
+                    let result = loop {
+                        let elapsed = started.elapsed().as_secs();
+                        tokio::select! {
+                            biased;
+                            result_candidate = &mut partial_fut => {
+                                break result_candidate;
+                            }
+                            _ = shutdown_rx.changed() => {
+                                let _ = shutdown_rx.borrow();
+                                break Err("partial compaction canceled.".to_owned());
+                            }
+                            () = tokio::time::sleep(std::time::Duration::from_millis(
+                                COMPACT_SPINNER_TICK_MS,
+                            )) => {
+                                model.activity = model.activity.advance(elapsed);
+                                let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                            }
+                        }
+                    };
+                    model.activity = Activity {
+                        running: false,
+                        compacting: false,
+                        ..model.activity
+                    };
+                    match result {
+                        Ok(outcome) => {
+                            if let Some(child) = outcome.session_id {
+                                *session_id = Some(child);
+                            }
+                            shadow_tui::render::insert_pivot_notice(
+                                &mut model.blocks,
+                                &outcome.pivot_preview,
+                                outcome.notice,
+                            );
+                            model.flush_text();
+                        }
+                        Err(e) => {
+                            model.error_notice(format!("Error compacting conversation: {e}"));
+                        }
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
+        // The partial-compact pivot picker owns the keyboard exclusively
+        // (contract 199): up/down or j/k move, Enter opens the direction
+        // overlay, Esc/Ctrl-C cancels, every unlisted key is swallowed.
+        if model.compact_pivot.is_some() {
+            match shadow_tui::render::compact_pivot_key(&event) {
+                Some(shadow_tui::render::CompactPivotKey::Up) => {
+                    if let Some(picker) = model.compact_pivot.as_mut() {
+                        picker.move_up();
+                    }
+                }
+                Some(shadow_tui::render::CompactPivotKey::Down) => {
+                    if let Some(picker) = model.compact_pivot.as_mut() {
+                        picker.move_down();
+                    }
+                }
+                Some(shadow_tui::render::CompactPivotKey::Close) => {
+                    model.compact_pivot = None;
+                }
+                Some(shadow_tui::render::CompactPivotKey::Confirm) => {
+                    let selected = model
+                        .compact_pivot
+                        .as_ref()
+                        .and_then(shadow_tui::render::RewindPickerPanel::selected_seq);
+                    if let Some(seq) = selected {
+                        model.compact_direction =
+                            Some(shadow_tui::render::CompactDirectionPanel { seq });
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         // The `/rewind` three-choice view owns the keyboard FIRST
         // (contract 193): it stacks on top of the picker, so its keys
         // outrank the list's. Up/Down navigate, Enter executes the
@@ -3442,6 +3741,14 @@ async fn submit_route(
         // local spinner (contract 027 revision): the idle loop's
         // select has no ticker, so a bare await would freeze the
         // header for the whole round.
+        SubmitRoute::CompactSelect => {
+            // `/compact select` (contract 199): open the pivot picker over
+            // the live conversation's stamped messages. Fewer than two
+            // messages leaves nothing to keep AND nothing to summarize —
+            // the error notice, never a picker.
+            open_compact_pivot_picker(store, session_id.as_deref(), model);
+            return RouteOutcome::Handled;
+        }
         SubmitRoute::Compact(instructions) => {
             // The window is resolved BEFORE the future pins the
             // agent mutably: one resolution, both consumers
@@ -5458,6 +5765,10 @@ pub enum SubmitRoute {
         /// The text after `/compact` (`None` when absent).
         Option<String>,
     ),
+    /// The partial-compact pivot picker (contract 199): `/compact select` —
+    /// the EXACT word only; `/compact selectable` keeps the full-round
+    /// custom-instruction semantics above.
+    CompactSelect,
     /// The clear command (contract 178): a fresh conversation in a fresh
     /// session file — the claude-code `/clear` (`/reset` / `/new`) parity.
     Clear,
@@ -5595,6 +5906,12 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // the compact command — it falls through to the generic slash arm.
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
             let instructions = rest.trim();
+            // The pivot-picker subcommand is the EXACT word (contract 199):
+            // any other argument keeps the full-round custom-instruction
+            // semantics — "/compact selectable" compacts with that focus.
+            if instructions == "select" {
+                return SubmitRoute::CompactSelect;
+            }
             return SubmitRoute::Compact(
                 (!instructions.is_empty()).then(|| instructions.to_owned()),
             );
@@ -6098,8 +6415,9 @@ mod tests {
         apply_question_key, approval_confirmed, approval_step, approval_view_key,
         bang_busy_rejection, bash_exec_event, classify_submit, cli_effort_to_display,
         cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c, key_router,
-        mcp_panel_from, question_gate_with, question_view_key, render_policy, route_submit,
-        run_bang_command, skill_line_override, start_bang_guard,
+        mcp_panel_from, open_compact_pivot_picker, question_gate_with, question_view_key,
+        render_policy, route_submit, run_bang_command, run_partial_compact_command,
+        skill_line_override, start_bang_guard,
     };
 
     /// The question payload the interactive tests park with (one
@@ -11059,6 +11377,8 @@ mod tests {
                     tokens_before: 100,
                     tokens_after: 20,
                     summary: None,
+                    mode: None,
+                    pivot_seq: None,
                 },
             ),
             (
@@ -11846,6 +12166,8 @@ mod tests {
                 tokens_before: 10,
                 tokens_after: 5,
                 summary: None,
+                mode: None,
+                pivot_seq: None,
             },
             origin: None,
         };
@@ -12928,6 +13250,18 @@ mod tests {
             SubmitRoute::Compact(Some("only the migration parts".to_owned()))
         );
         assert_eq!(route_submit("/compact "), SubmitRoute::Compact(None));
+        // Contract 199: the EXACT word `select` opens the pivot picker; any
+        // other argument keeps the full-round custom-instruction semantics.
+        assert_eq!(route_submit("/compact select"), SubmitRoute::CompactSelect);
+        assert_eq!(route_submit("/compact select "), SubmitRoute::CompactSelect);
+        assert_eq!(
+            route_submit("/compact selectable"),
+            SubmitRoute::Compact(Some("selectable".to_owned()))
+        );
+        assert!(
+            matches!(route_submit("/compactfoo"), SubmitRoute::Command(_)),
+            "the word-boundary rule keeps /compactfoo off the compact paths"
+        );
         assert_eq!(
             route_submit("/compactfoo"),
             SubmitRoute::Command("/compactfoo".to_owned())
@@ -15269,5 +15603,255 @@ mod tests {
             None,
             "no selection never refuses"
         );
+    }
+
+    // --- contract 199: /compact select host surface -----------------------
+
+    fn picker_store() -> (tempfile::TempDir, shadow_rollout::SessionStore, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+        let id = store.create("m").expect("creates");
+        for seq in 1..=3 {
+            store
+                .append(
+                    &id,
+                    &shadow_protocol::Event {
+                        seq,
+                        ts: chrono::Utc::now(),
+                        turn_id: format!("turn-{seq}"),
+                        kind: shadow_protocol::EventKind::UserPrompt {
+                            text: format!("user message {seq} first line"),
+                            images: Vec::new(),
+                        },
+                        origin: None,
+                    },
+                )
+                .expect("appends");
+        }
+        (dir, store, id)
+    }
+
+    #[test]
+    fn test_compact_select_opens_pivot_picker() {
+        let (_dir, store, id) = picker_store();
+        let mut model = test_model();
+        open_compact_pivot_picker(Some(&store), Some(&id), &mut model);
+        let picker = model.compact_pivot.as_ref().expect("picker opens");
+        assert_eq!(picker.rows.len(), 3, "one row per live message");
+    }
+
+    #[test]
+    fn test_picker_rows_carry_seq_and_preview() {
+        let (_dir, store, id) = picker_store();
+        let mut model = test_model();
+        open_compact_pivot_picker(Some(&store), Some(&id), &mut model);
+        let picker = model.compact_pivot.as_ref().expect("picker opens");
+        // Chronological order, seq + role marker + truncated first line.
+        assert_eq!(picker.rows[0].seq, 1);
+        assert_eq!(picker.rows[2].seq, 3);
+        assert_eq!(picker.rows[0].title_line, "user message 1 first line");
+        assert_eq!(picker.rows[0].meta_line, "#1 · user");
+        for row in &picker.rows {
+            assert!(row.title_line.chars().count() <= 61, "60-col preview cap");
+        }
+    }
+
+    #[test]
+    fn test_picker_needs_two_messages() {
+        let (dir, _store, _id) = picker_store();
+        let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+        let id = store.create("m").expect("creates");
+        let mut model = test_model();
+        open_compact_pivot_picker(Some(&store), Some(&id), &mut model);
+        assert!(
+            model.compact_pivot.is_none(),
+            "no picker under two messages"
+        );
+        assert!(
+            model
+                .blocks
+                .iter()
+                .any(|block| matches!(block, shadow_tui::render::TimelineBlock::Notice { .. })),
+            "the rejection is an error notice"
+        );
+    }
+
+    #[test]
+    fn test_picker_esc_cancels_without_state_change() {
+        // Esc maps to Close and closing touches nothing: the store file is
+        // byte-identical before and after (contract 199).
+        let (_dir, store, id) = picker_store();
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let before = std::fs::read(&path).expect("reads");
+        let event = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::empty(),
+        ));
+        assert_eq!(
+            shadow_tui::render::compact_pivot_key(&event),
+            Some(shadow_tui::render::CompactPivotKey::Close),
+            "Esc closes the pivot picker"
+        );
+        let mut model = test_model();
+        open_compact_pivot_picker(Some(&store), Some(&id), &mut model);
+        model.compact_pivot = None;
+        let after = std::fs::read(&path).expect("reads");
+        assert_eq!(before, after, "the session file is untouched");
+    }
+
+    #[tokio::test]
+    async fn test_partial_completion_closes_picker_with_notice() {
+        // The round runs, the child session carries the replay + boundary,
+        // and the completion inserts the notice at the pivot position
+        // without truncating the timeline (contract 199).
+        let (dir, store, id) = picker_store();
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let mut agent = test_agent(cwd.path().to_path_buf());
+        let outcome = run_partial_compact_command(
+            &mut agent,
+            Some(&store),
+            Some(&id),
+            shadow_core::compaction::PartialDirection::From,
+            2,
+        )
+        .await
+        .expect("partial round runs");
+        let child = outcome.session_id.expect("child session");
+        let loaded = store.load(&child).expect("child loads");
+        // The child replay = kept domain (seq ≤ 2) + the boundary event.
+        assert_eq!(loaded.events.len(), 3, "two kept + one compaction");
+        assert_eq!(
+            loaded.events[2].kind.compaction_mode(),
+            "from",
+            "the child-space boundary is complete"
+        );
+        assert_eq!(loaded.events[2].kind.compaction_pivot_seq(), Some(2));
+        // The timeline: the notice lands after the pivot's user block and
+        // nothing is truncated.
+        let mut model = test_model();
+        for seq in 1..=3 {
+            model.apply(shadow_protocol::Event {
+                seq,
+                ts: chrono::Utc::now(),
+                turn_id: format!("turn-{seq}"),
+                kind: shadow_protocol::EventKind::UserPrompt {
+                    text: format!("user message {seq} first line"),
+                    images: Vec::new(),
+                },
+                origin: None,
+            });
+        }
+        let blocks_before = model.blocks.len();
+        shadow_tui::render::insert_pivot_notice(
+            &mut model.blocks,
+            &outcome.pivot_preview,
+            outcome.notice,
+        );
+        assert_eq!(model.blocks.len(), blocks_before + 1, "nothing truncated");
+        // The notice sits right after the pivot block (#2 of 3 user blocks).
+        let notice_index = model
+            .blocks
+            .iter()
+            .position(|block| matches!(block, shadow_tui::render::TimelineBlock::Notice { .. }))
+            .expect("notice present");
+        assert_eq!(notice_index, 2, "the pivot position, not the tail");
+        let _ = dir;
+    }
+
+    #[test]
+    fn test_boundary_consumers_enumerated_mode_aware() {
+        // The five boundary consumers (contract 199), each pinned to its
+        // mode-aware face: resume reconstruction (run.rs transforms), TUI
+        // presentation (the pivot notice insertion), the 066 fork
+        // projection (the shared reconstruction the child resume runs), the
+        // 194 facts sidecar (stamp/count domain — compaction-content
+        // agnostic by construction), and the audit projection (mode@pivot
+        // in the summary line).
+        let events = [
+            user_event_for_consumer(1, "first"),
+            user_event_for_consumer(2, "second"),
+            shadow_protocol::Event {
+                seq: 3,
+                ts: chrono::Utc::now(),
+                turn_id: "compact-1".to_owned(),
+                kind: shadow_protocol::EventKind::Compaction {
+                    reason: "manual".to_owned(),
+                    strategy: "full".to_owned(),
+                    tokens_before: 100,
+                    tokens_after: 20,
+                    summary: Some("body".to_owned()),
+                    mode: Some("up_to".to_owned()),
+                    pivot_seq: Some(1),
+                },
+                origin: None,
+            },
+        ];
+        // 1 + 3. Resume reconstruction and the 066 fork projection share the
+        // mode-aware transforms: a child session's replay produces
+        // [marker, kept tail].
+        let rebuilt = crate::run::reconstruct_messages(&events);
+        assert_eq!(rebuilt.len(), 2, "marker + kept tail");
+        assert!(
+            rebuilt[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("[compacted session summary]"))
+        );
+        // 2. TUI presentation: the notice insertion never truncates.
+        let mut blocks = std::collections::VecDeque::new();
+        blocks.push_back(shadow_tui::render::TimelineBlock::User {
+            text: "second".to_owned(),
+            height: shadow_tui::render::BlockHeight::default(),
+        });
+        shadow_tui::render::insert_pivot_notice(&mut blocks, "second", "notice".to_owned());
+        assert_eq!(blocks.len(), 2);
+        // 4. The facts sidecar stamps file mtime + size and event counts —
+        // it never reads Compaction content, so a partial boundary cannot
+        // skew it (structural guard over the sidecar face).
+        let history = include_str!("../../shadow-rollout/src/history.rs");
+        assert!(
+            !history.contains("Compaction"),
+            "the sidecar never interprets compaction events"
+        );
+        // 5. The audit projection surfaces mode@pivot for partial rounds.
+        let audit_line = shadow_audit::project(&shadow_protocol::Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            turn_id: "compact-1".to_owned(),
+            kind: events[2].kind.clone(),
+            origin: None,
+        })
+        .expect("audited")
+        .summary;
+        assert!(
+            audit_line.contains("up_to@1"),
+            "mode@pivot in the line: {audit_line}"
+        );
+    }
+
+    fn test_model() -> Model {
+        Model::new()
+    }
+
+    fn test_agent(cwd: std::path::PathBuf) -> AgentLoop {
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![]));
+        AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
+        )
+    }
+
+    fn user_event_for_consumer(seq: u64, text: &str) -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::UserPrompt {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        }
     }
 }

@@ -48,6 +48,11 @@ pub fn is_permanent_client_error(error: &ProviderError) -> bool {
     // it, and recording it would open the circuit on an oversized context
     // and hide the real condition behind a misleading `CircuitOpen`.
     || matches!(error, ProviderError::PromptTooLong { .. })
+    // The typed payload-oversize reduction (contract 198) carries the same
+    // 4xx verdict its `Upstream { 4xx }` ancestor always had, for the same
+    // reason: the main loop's strip/compact recovery — not a transport
+    // retry — is what can fix it.
+    || matches!(error, ProviderError::RequestTooLarge { .. })
 }
 
 /// Exponential backoff with bounded jitter for rate-limit retries.
@@ -169,7 +174,12 @@ fn retry_error_class(error: &crate::ProviderError) -> &'static str {
     match error {
         crate::ProviderError::RateLimited { .. } => "rate_limited",
         crate::ProviderError::Upstream { status, .. } if *status >= 500 => "upstream_server",
-        crate::ProviderError::Upstream { .. } => "upstream_client",
+        // The typed payload-oversize reduction keeps its ancestor's 4xx
+        // class (contract 198: new variants enumerate into every existing
+        // match face — the 027 review C1 discipline).
+        crate::ProviderError::RequestTooLarge { .. } | crate::ProviderError::Upstream { .. } => {
+            "upstream_client"
+        }
         crate::ProviderError::Network(_) => "network",
         _ => "other",
     }
@@ -292,6 +302,18 @@ mod tests {
             ProviderError::PromptTooLong {
                 used: None,
                 limit: None,
+            },
+            // The typed payload-oversize reduction keeps the 4xx verdict of
+            // its Upstream ancestor (contract 198, same C1 discipline):
+            // RequestTooLarge never trips the breaker — the main loop's
+            // strip/compact recovery owns it.
+            ProviderError::RequestTooLarge {
+                status: 413,
+                message: "request_too_large".to_owned(),
+            },
+            ProviderError::RequestTooLarge {
+                status: 400,
+                message: "image exceeds 5 MB maximum".to_owned(),
             },
         ];
         for error in &permanent {
@@ -428,4 +450,44 @@ mod tests {
         let mut d = ExponentialBackoff::new().with_seed(42);
         assert_eq!(c.next_interval(), d.next_interval());
     }
+}
+
+#[test]
+fn test_new_error_variants_in_permanent_predicate() {
+    // Contract 198 scenario binding: the two typed overflow variants and
+    // their PERMANENT predicate verdicts agree — both keep the 4xx verdict
+    // of their Upstream ancestors, so neither can ever trip the circuit
+    // breaker behind the recovery arm's back.
+    let prompt_too_long = ProviderError::PromptTooLong {
+        used: Some(90_000),
+        limit: Some(80_000),
+    };
+    let request_too_large = ProviderError::RequestTooLarge {
+        status: 413,
+        message: "request too large".to_owned(),
+    };
+    let upstream_400 = ProviderError::Upstream {
+        status: 400,
+        message: "bad request".to_owned(),
+    };
+    let upstream_413 = ProviderError::Upstream {
+        status: 413,
+        message: "request too large".to_owned(),
+    };
+    assert!(is_permanent_client_error(&prompt_too_long));
+    assert!(is_permanent_client_error(&request_too_large));
+    assert_eq!(
+        is_permanent_client_error(&prompt_too_long),
+        is_permanent_client_error(&upstream_400),
+        "the typed variant matches its ancestor's verdict"
+    );
+    assert_eq!(
+        is_permanent_client_error(&request_too_large),
+        is_permanent_client_error(&upstream_413),
+        "the typed variant matches its ancestor's verdict"
+    );
+    // Neither is retryable: a bounded transport retry cannot fix an
+    // oversized payload.
+    assert!(!super::is_retryable(&prompt_too_long));
+    assert!(!super::is_retryable(&request_too_large));
 }

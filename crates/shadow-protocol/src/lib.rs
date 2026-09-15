@@ -120,7 +120,7 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// same downgrade discipline as every post-v1 vocabulary addition:
 /// `min_session_version` gates the append, so writing a checkpoint into a
 /// pre-v15 header file omits the line.
-pub const CURRENT_SESSION_VERSION: u32 = 15;
+pub const CURRENT_SESSION_VERSION: u32 = 16;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

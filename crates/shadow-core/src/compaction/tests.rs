@@ -69,6 +69,7 @@ async fn test_auto_compaction_trigger() {
         tokens_before,
         tokens_after,
         summary,
+        ..
     } = &events[0].kind
     {
         assert_eq!(reason, "threshold");
@@ -983,7 +984,9 @@ fn test_compaction_seq_not_fixed() {
         "the event body uses the caller-supplied seq"
     );
     assert!(
-        !body.contains("seq:"),
+        !body
+            .lines()
+            .any(|line| line.trim_start().starts_with("seq:")),
         "no fixed seq literal in the event body"
     );
 }
@@ -2174,4 +2177,222 @@ async fn test_compact_with_instructions_reaches_generator() {
             .is_some_and(|c| c.contains("keep the migration details")),
         "focus text reaches the generator instruction"
     );
+}
+
+// --- contract 199: partial compact engine --------------------------------
+
+/// A summary generator that records every request's input array, so a test
+/// can assert the exact request face each direction sent (contract 199).
+#[derive(Debug, Default)]
+struct RecordingHeadGenerator {
+    inputs: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl RecordingHeadGenerator {
+    fn recorded(&self) -> Vec<Vec<ChatMessage>> {
+        self.inputs.lock().expect("input log lock").clone()
+    }
+}
+
+impl SummaryGenerator for RecordingHeadGenerator {
+    fn generate_with_instructions(
+        &self,
+        messages: &[ChatMessage],
+        cap_tokens: u64,
+        _instructions: Option<&str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
+    {
+        self.inputs
+            .lock()
+            .expect("input log lock")
+            .push(messages.to_vec());
+        let joined = messages
+            .iter()
+            .map(|message| format!("{}: {}", message.role, message.content_text()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = truncate_tokens(&joined, cap_tokens);
+        Box::pin(async move { Ok(capped) })
+    }
+}
+
+#[tokio::test]
+async fn test_partial_from_compacts_after_pivot() {
+    let generator = Arc::new(RecordingHeadGenerator::default());
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000),
+        Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
+    );
+    let messages = long_conversation(4);
+    // Keep the leading system message and one round; summarize the rest.
+    let pivot_index = 2;
+    let outcome = compactor
+        .compact_partial(&messages, super::PartialDirection::From, pivot_index)
+        .await
+        .expect("from round runs");
+    // seq ≤ pivot stays verbatim; the tail is the summary marker.
+    assert_eq!(
+        outcome.messages.len(),
+        pivot_index + 1 + 1,
+        "kept prefix + one summary marker: {:?}",
+        outcome.messages.len()
+    );
+    for (index, message) in messages[..=pivot_index].iter().enumerate() {
+        assert_eq!(
+            &outcome.messages[index], message,
+            "kept message {index} verbatim"
+        );
+    }
+    assert!(is_summary_message(
+        &outcome.messages[outcome.messages.len() - 1]
+    ));
+}
+
+#[tokio::test]
+async fn test_partial_up_to_compacts_before_pivot() {
+    let compactor = compactor();
+    let messages = long_conversation(4);
+    let pivot_index = 3;
+    let outcome = compactor
+        .compact_partial(&messages, super::PartialDirection::UpTo, pivot_index)
+        .await
+        .expect("up_to round runs");
+    // The marker leads; the kept tail (after the pivot) stays verbatim.
+    assert!(is_summary_message(&outcome.messages[0]), "marker first");
+    let kept = &messages[pivot_index + 1..];
+    assert_eq!(outcome.messages.len(), 1 + kept.len());
+    for (index, message) in kept.iter().enumerate() {
+        assert_eq!(&outcome.messages[1 + index], message, "kept tail verbatim");
+    }
+}
+
+#[tokio::test]
+async fn test_up_to_strips_stale_boundaries_from_kept() {
+    let compactor = compactor();
+    let mut messages = long_conversation(2);
+    // A stale boundary marker sits inside what becomes the KEPT tail.
+    messages.push(ChatMessage::text(
+        "user",
+        "[compacted session summary]\nan old boundary\n\nold body",
+    ));
+    messages.push(ChatMessage::text("user", "after the old boundary"));
+    let pivot_index = 2; // up_to summarizes the first three; keeps marker + last
+    let outcome = compactor
+        .compact_partial(&messages, super::PartialDirection::UpTo, pivot_index)
+        .await
+        .expect("up_to round runs");
+    // Exactly ONE marker survives (the new one); the stale boundary is gone.
+    let markers = outcome
+        .messages
+        .iter()
+        .filter(|message| is_summary_message(message))
+        .count();
+    assert_eq!(markers, 1, "the stale boundary is stripped: {messages:?}");
+    assert!(
+        is_summary_message(&outcome.messages[0]),
+        "the new marker leads the rebuild"
+    );
+    assert!(
+        outcome
+            .messages
+            .last()
+            .is_some_and(|message| message.content.as_deref() == Some("after the old boundary")),
+        "the kept tail ends with the post-boundary message verbatim"
+    );
+}
+
+#[tokio::test]
+async fn test_from_request_prefix_bytes_unchanged() {
+    let generator = Arc::new(RecordingHeadGenerator::default());
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000),
+        Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
+    );
+    let messages = long_conversation(4);
+    let pivot_index = 2;
+    let _ = compactor
+        .compact_partial(&messages, super::PartialDirection::From, pivot_index)
+        .await
+        .expect("from round runs");
+    let inputs = generator.recorded();
+    assert_eq!(inputs.len(), 1, "one summary request");
+    // The `from` summary request carries the FULL array: the kept prefix
+    // bytes are the conversation's own bytes, verbatim (contract 199 —
+    // the prefix request bytes never change).
+    assert_eq!(inputs[0], messages, "full array out, prefix byte-identical");
+}
+
+#[tokio::test]
+async fn test_up_to_request_sends_only_compacted_segment() {
+    let generator = Arc::new(RecordingHeadGenerator::default());
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000),
+        Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
+    );
+    let messages = long_conversation(4);
+    let pivot_index = 3;
+    let _ = compactor
+        .compact_partial(&messages, super::PartialDirection::UpTo, pivot_index)
+        .await
+        .expect("up_to round runs");
+    let inputs = generator.recorded();
+    assert_eq!(inputs.len(), 1);
+    // Only the to-compact segment goes out; the kept tail spends no budget.
+    assert_eq!(inputs[0], &messages[..=pivot_index]);
+}
+
+#[tokio::test]
+async fn test_pivot_at_end_rejected() {
+    let compactor = compactor();
+    let messages = long_conversation(2);
+    // `from` with the pivot at the last index has nothing after it.
+    let error = compactor
+        .compact_partial(&messages, super::PartialDirection::From, messages.len() - 1)
+        .await
+        .expect_err("endpoint rejected");
+    assert!(error.to_string().contains("no messages after the pivot"));
+    // An out-of-range pivot is rejected for both directions.
+    for direction in [super::PartialDirection::From, super::PartialDirection::UpTo] {
+        assert!(
+            compactor
+                .compact_partial(&messages, direction, messages.len())
+                .await
+                .is_err(),
+            "out-of-range pivot rejected"
+        );
+    }
+}
+
+#[test]
+fn test_partial_prompt_assets_single_source() {
+    // The two direction assets are the in-binary single source
+    // (include_str!), structurally complete with the no-tools sentinel —
+    // the model-visible literals never live next to the engine.
+    let from = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/prompt/assets/partial-compact-from.md"
+    ))
+    .expect("from asset");
+    let up_to = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/prompt/assets/partial-compact-up-to.md"
+    ))
+    .expect("up_to asset");
+    assert_eq!(from, crate::prompt::texts::PARTIAL_COMPACT_FROM_PROMPT);
+    assert_eq!(up_to, crate::prompt::texts::PARTIAL_COMPACT_UP_TO_PROMPT);
+    for head in [
+        super::PartialDirection::From.prompt_head(),
+        super::PartialDirection::UpTo.prompt_head(),
+    ] {
+        assert!(
+            head.contains("Do NOT call any tools"),
+            "no-tools sentinel present"
+        );
+        assert!(
+            head.contains("PARTIAL compaction"),
+            "direction task body present"
+        );
+    }
+    assert_eq!(super::PartialDirection::From.as_str(), "from");
+    assert_eq!(super::PartialDirection::UpTo.as_str(), "up_to");
 }

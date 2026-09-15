@@ -508,6 +508,12 @@ fn resolved_call_ids(events: &[Event]) -> std::collections::HashSet<String> {
 /// keeps that contract visible at each call site.
 struct ReconState {
     messages: Vec<shadow_provider::ChatMessage>,
+    /// Parallel rollout-seq stamps (contract 199): `seqs[i]` is the seq of
+    /// the event that produced `messages[i]` — the pivot identity a partial
+    /// compaction survives resume with.
+    seqs: Vec<u64>,
+    /// The seq of the event currently being folded; every push stamps it.
+    current_seq: u64,
     assistant_text: String,
     tool_calls: Vec<shadow_provider::ToolCall>,
     has_assistant: bool,
@@ -517,6 +523,87 @@ struct ReconState {
 }
 
 impl ReconState {
+    /// Appends one message with its producing event's seq stamp (contract
+    /// 199): the single push point for the whole reconstruction, so the
+    /// parallel stamp vec can never drift from the message vec.
+    fn push_stamped(&mut self, message: shadow_provider::ChatMessage) {
+        self.messages.push(message);
+        self.seqs.push(self.current_seq);
+    }
+
+    /// The `from`-mode compaction transform (contract 199): the pending
+    /// segment flushes first, messages stamped ≤ pivot survive verbatim,
+    /// the summary marker is appended after them. `pivot_seq: None` (a
+    /// malformed partial line) keeps everything — the marker still lands,
+    /// so the summary is never silently lost.
+    fn compaction_from(&mut self, summary: Option<&str>, pivot_seq: Option<u64>) {
+        self.flush_pending_assistant();
+        let mut kept_messages = Vec::new();
+        let mut kept_seqs = Vec::new();
+        for (message, seq) in std::mem::take(&mut self.messages)
+            .into_iter()
+            .zip(std::mem::take(&mut self.seqs))
+        {
+            if pivot_seq.is_none_or(|pivot| seq <= pivot) {
+                kept_messages.push(message);
+                kept_seqs.push(seq);
+            }
+        }
+        self.messages = kept_messages;
+        self.seqs = kept_seqs;
+        self.clear_pending();
+        if let Some(summary) = summary {
+            let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
+            self.push_stamped(shadow_provider::ChatMessage::text(
+                "user",
+                format!("[compacted session summary]\n{lead}\n\n{summary}"),
+            ));
+        }
+    }
+
+    /// The `up_to`-mode compaction transform (contract 199): the summary
+    /// marker comes FIRST, then the messages stamped > pivot with stale
+    /// summary markers stripped (an old marker in the kept tail would
+    /// shadow the new summary in a reverse scan). `pivot_seq: None` keeps
+    /// nothing — the malformed line degrades to the summary alone.
+    fn compaction_up_to(&mut self, summary: Option<&str>, pivot_seq: Option<u64>) {
+        self.flush_pending_assistant();
+        let mut rebuilt_messages = Vec::new();
+        let mut rebuilt_seqs = Vec::new();
+        if let Some(summary) = summary {
+            let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
+            rebuilt_messages.push(shadow_provider::ChatMessage::text(
+                "user",
+                format!("[compacted session summary]\n{lead}\n\n{summary}"),
+            ));
+            rebuilt_seqs.push(self.current_seq);
+        }
+        for (message, seq) in std::mem::take(&mut self.messages)
+            .into_iter()
+            .zip(std::mem::take(&mut self.seqs))
+        {
+            if pivot_seq.is_some_and(|pivot| seq > pivot)
+                && !is_summary_marker_text(message.content.as_deref())
+            {
+                rebuilt_messages.push(message);
+                rebuilt_seqs.push(seq);
+            }
+        }
+        self.messages = rebuilt_messages;
+        self.seqs = rebuilt_seqs;
+        self.clear_pending();
+    }
+
+    /// Drops the pending assistant segment state without emitting it (the
+    /// mode transforms already flushed).
+    fn clear_pending(&mut self) {
+        self.assistant_text.clear();
+        self.tool_calls.clear();
+        self.has_assistant = false;
+        self.has_tools = false;
+        self.reasoning.clear();
+    }
+
     /// Emits the pending assistant segment: either an `assistant_tool_calls`
     /// message (announcement text plus the RESOLVED invocations) or a plain
     /// assistant text message, matching how the loop pushed them. Calls the
@@ -542,10 +629,9 @@ impl ReconState {
             if !reasoning.is_empty() {
                 message.reasoning_content = Some(reasoning);
             }
-            self.messages.push(message);
+            self.push_stamped(message);
         } else if let Some(text) = text {
-            self.messages
-                .push(shadow_provider::ChatMessage::text("assistant", text));
+            self.push_stamped(shadow_provider::ChatMessage::text("assistant", text));
         }
         self.has_assistant = false;
         self.has_tools = false;
@@ -566,7 +652,7 @@ impl ReconState {
     ) {
         self.flush_pending_assistant();
         if !excluded {
-            self.messages.push(shadow_provider::ChatMessage::text(
+            self.push_stamped(shadow_provider::ChatMessage::text(
                 "user",
                 bash_exec_replay_text(command, output, exit_code, timed_out),
             ));
@@ -574,13 +660,21 @@ impl ReconState {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the reconstruction is one match over every event kind's arm; splitting it would scatter the ReconState flow the 036 contract keeps visible"
-)]
 pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
+    reconstruct_messages_stamped(events).0
+}
+
+/// [`reconstruct_messages`] with the parallel rollout-seq stamps (contract
+/// 199): the pivot identity a partial compaction carries survives resume
+/// because every rebuilt message knows the seq of the event that produced
+/// it.
+pub(crate) fn reconstruct_messages_stamped(
+    events: &[Event],
+) -> (Vec<shadow_provider::ChatMessage>, Vec<u64>) {
     let mut state = ReconState {
         messages: Vec::new(),
+        seqs: Vec::new(),
+        current_seq: 0,
         assistant_text: String::new(),
         tool_calls: Vec::new(),
         has_assistant: false,
@@ -589,6 +683,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         resolved: resolved_call_ids(events),
     };
     for event in events {
+        state.current_seq = event.seq;
         // Dual-form streamed payloads (contract 155) extract through the
         // protocol's single accessors: chain-of-thought in either form
         // accumulates into the pending assistant segment (contract 137) so
@@ -608,9 +703,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
             EventKind::UserPrompt { text, images } => {
                 state.flush_pending_assistant();
                 if images.is_empty() {
-                    state
-                        .messages
-                        .push(shadow_provider::ChatMessage::text("user", text));
+                    state.push_stamped(shadow_provider::ChatMessage::text("user", text));
                 } else {
                     // Contract 181 revision: an uploaded-image prompt replays
                     // its parts face byte-for-byte — dropping the payloads
@@ -627,14 +720,12 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                                 height: None,
                             }),
                     );
-                    state
-                        .messages
-                        .push(shadow_provider::ChatMessage::user_parts(parts));
+                    state.push_stamped(shadow_provider::ChatMessage::user_parts(parts));
                 }
             }
             EventKind::Steer { instruction } => {
                 state.flush_pending_assistant();
-                state.messages.push(shadow_provider::ChatMessage::text(
+                state.push_stamped(shadow_provider::ChatMessage::text(
                     "user",
                     format!("[system instruction] {instruction}"),
                 ));
@@ -644,9 +735,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 // F3): the event carries the exact body the live loop
                 // pushed, so the resumed prefix stays byte-identical.
                 state.flush_pending_assistant();
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::text("user", content));
+                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
             }
             EventKind::TodoReminderInjected { content } => {
                 // The task-list reminder replays verbatim (contract 174):
@@ -654,9 +743,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 // — a resume that drops it changes bytes the provider
                 // already saw.
                 state.flush_pending_assistant();
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::text("user", content));
+                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
             }
             EventKind::HookContextInjected { content, .. } => {
                 // The hook additional-context body replays verbatim
@@ -665,9 +752,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 // resume that drops it changes bytes the provider already
                 // saw, and the live turn DID receive the context.
                 state.flush_pending_assistant();
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::text("user", content));
+                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
             }
             EventKind::MemoryRecallInjected { content, .. } => {
                 // The recalled-memory reminder replays verbatim (contract
@@ -675,9 +760,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 // resume that drops it changes bytes the provider already
                 // saw.
                 state.flush_pending_assistant();
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::text("user", content));
+                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
             }
             EventKind::BashExec {
                 command,
@@ -698,10 +781,17 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 call_id, reference, ..
             } => reconstruct_tool_result(&mut state, call_id, reference),
             EventKind::Compaction { .. } => {
+                let summary = event.kind.compaction_summary();
                 // The compaction boundary (contract 027 revision): every
                 // pre-boundary event is already folded into the summary — see
-                // the helper for the full rationale.
-                reconstruct_compaction(&mut state, event.kind.compaction_summary());
+                // the helper for the full rationale. Contract 199: a partial
+                // round transforms the current array by its mode instead of
+                // clearing it.
+                match event.kind.compaction_mode() {
+                    "from" => state.compaction_from(summary, event.kind.compaction_pivot_seq()),
+                    "up_to" => state.compaction_up_to(summary, event.kind.compaction_pivot_seq()),
+                    _ => reconstruct_compaction(&mut state, summary),
+                }
             }
             _ => {}
         }
@@ -716,7 +806,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         well_formed_tool_pairs(&state.messages),
         "reconstructed messages must pair every assistant tool call with its results"
     );
-    state.messages
+    (state.messages, state.seqs)
 }
 
 /// Lands one tool result into the reconstruction state: flushes the pending
@@ -731,26 +821,30 @@ fn reconstruct_tool_result(
 ) {
     state.flush_pending_assistant();
     if let Some((media_type, data)) = reference.as_image() {
-        state
-            .messages
-            .push(shadow_provider::ChatMessage::tool_result_parts(
-                call_id.to_owned(),
-                vec![shadow_provider::ContentPart::Image {
-                    media_type: media_type.to_owned(),
-                    data: data.to_owned(),
-                    width: None,
-                    height: None,
-                }],
-            ));
+        state.push_stamped(shadow_provider::ChatMessage::tool_result_parts(
+            call_id.to_owned(),
+            vec![shadow_provider::ContentPart::Image {
+                media_type: media_type.to_owned(),
+                data: data.to_owned(),
+                width: None,
+                height: None,
+            }],
+        ));
         return;
     }
     let text = reference.display_text();
-    state
-        .messages
-        .push(shadow_provider::ChatMessage::tool_result(
-            call_id.to_owned(),
-            text,
-        ));
+    state.push_stamped(shadow_provider::ChatMessage::tool_result(
+        call_id.to_owned(),
+        text,
+    ));
+}
+
+/// True for a full summary-marker message (`[compacted session summary]`
+/// head): the predicate the `up_to` kept-tail strip runs on (contract 199)
+/// and the same shape [`reconstruct_compaction`] and the core's
+/// `is_compacted_marker` write and test.
+fn is_summary_marker_text(content: Option<&str>) -> bool {
+    content.is_some_and(|text| text.starts_with("[compacted session summary]"))
 }
 
 /// Applies one compaction boundary to the reconstruction state (contract 027
@@ -772,7 +866,7 @@ fn reconstruct_compaction(state: &mut ReconState, summary: Option<&str>) {
     state.reasoning.clear();
     if let Some(summary) = summary {
         let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
-        state.messages.push(shadow_provider::ChatMessage::text(
+        state.push_stamped(shadow_provider::ChatMessage::text(
             "user",
             format!("[compacted session summary]\n{lead}\n\n{summary}"),
         ));
@@ -2660,6 +2754,13 @@ pub async fn run(
             Ok(triple) => triple,
             Err(e) => return fail(json, &e, 2),
         };
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly).
+    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => return fail(json, &e, 2),
+    };
+    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
     // The recaller forks the assembled session (provider, registry, prompt
     // prefix); `None` when memory is disabled — no store, no observer. The
     // settings ride the SAME resolution the assembly made (one pass, no
@@ -3193,7 +3294,7 @@ mod tests {
 
     use super::{
         apply_session_limits, build_provider, discover_agent_specs, flag_state_from,
-        reconstruct_messages, resolve_effort, wire_lua_into_registry,
+        reconstruct_messages, reconstruct_messages_stamped, resolve_effort, wire_lua_into_registry,
         wire_lua_into_registry_with_global_dir,
     };
 
@@ -3518,6 +3619,8 @@ mod tests {
                     tokens_before: 100,
                     tokens_after: 20,
                     summary: Some("the folded summary body".to_owned()),
+                    mode: None,
+                    pivot_seq: None,
                 },
             ),
             event(
@@ -8659,5 +8762,100 @@ mod tests {
             asset_kinds_check(&asset_kinds),
             "asset keeps one reasoning line and a turn-tail usage row"
         );
+    }
+
+    // --- contract 199: resume reconstruction mode transforms -----------------
+
+    fn partial_event(seq: u64, mode: Option<&str>, pivot: Option<u64>) -> Event {
+        event(
+            seq,
+            "compact-1",
+            EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 100,
+                tokens_after: 20,
+                summary: Some("the summary body".to_owned()),
+                mode: mode.map(str::to_owned),
+                pivot_seq: pivot,
+            },
+        )
+    }
+
+    fn user_event(seq: u64, text: &str) -> Event {
+        event(
+            seq,
+            "turn-1",
+            EventKind::UserPrompt {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn test_resume_reconstruct_from_mode() {
+        // `from` (contract 199): messages stamped ≤ pivot survive verbatim,
+        // the summary marker is appended — and the first message keeps the
+        // user role.
+        let events = [
+            user_event(1, "first"),
+            user_event(2, "second"),
+            user_event(3, "third"),
+            partial_event(4, Some("from"), Some(1)),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert_eq!(messages.len(), 2, "kept first + marker: {messages:?}");
+        assert_eq!(messages[0].role, "user", "first message role is user");
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some("first"),
+            "kept verbatim"
+        );
+        assert!(
+            messages[1]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("[compacted session summary]"))
+        );
+    }
+
+    #[test]
+    fn test_resume_reconstruct_up_to_mode_user_first() {
+        // `up_to` (contract 199): the summary marker leads, the kept tail
+        // (stamps > pivot) follows — the first message is the user-role
+        // marker either way.
+        let events = [
+            user_event(1, "first"),
+            user_event(2, "second"),
+            user_event(3, "third"),
+            partial_event(4, Some("up_to"), Some(1)),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert_eq!(messages.len(), 3, "marker + two kept: {messages:?}");
+        assert_eq!(messages[0].role, "user");
+        assert!(
+            messages[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("[compacted session summary]"))
+        );
+        assert_eq!(messages[1].content.as_deref(), Some("second"));
+        assert_eq!(messages[2].content.as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn test_resume_stamped_reconstruction_carries_seqs() {
+        // The stamped variant (contract 199) pairs every message with the
+        // seq of the event that produced it — the pivot identity a partial
+        // round survives resume with.
+        let events = [
+            user_event(7, "first"),
+            user_event(9, "second"),
+            partial_event(11, Some("from"), Some(7)),
+        ];
+        let (messages, seqs) = reconstruct_messages_stamped(&events);
+        assert_eq!(messages.len(), seqs.len());
+        assert_eq!(seqs, vec![7, 11], "kept message stamp + marker stamp");
     }
 }

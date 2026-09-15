@@ -27,6 +27,14 @@ pub enum ProviderError {
         used: Option<u64>,
         limit: Option<u64>,
     },
+    /// The upstream rejected the request PAYLOAD itself (HTTP 413 transport
+    /// oversize, or a 400 media-size rejection — contract 198): `status`
+    /// carries the HTTP verdict, `message` the provider's redacted body.
+    /// Typed so the main loop's recovery arm can strip oversized media parts
+    /// and retry, distinct from [`ProviderError::PromptTooLong`], whose
+    /// recovery is a token compaction.
+    #[error("request too large (HTTP {status}): {message}")]
+    RequestTooLarge { status: u16, message: String },
     /// A transport / connection error; retried for idempotent requests.
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),

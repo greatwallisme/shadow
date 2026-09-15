@@ -27,6 +27,13 @@ mod title;
 mod turn;
 
 pub use self::events::DebugTraceTx;
+// The isolation-audit surface (contract 201): the inventory constants and
+// the guard helpers are the crate's public audit face — consumed by the
+// guard tests and by future assembly-side checks.
+pub use self::compaction::{
+    AUDITED_SHARED_SURFACES, MAIN_COMPACT_RESET_SURFACES, audit_compactor_independence,
+    crosscheck_audit_report, detect_shared_state_touch,
+};
 use self::hooks::{HookEngine, HookVerdict};
 pub use self::title::{clean_title, conversation_tail_text, generate_session_title};
 
@@ -71,6 +78,12 @@ pub enum ControlCommand {
 pub enum LoopError {
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),
+    /// The main request overflowed the model's context and the reactive
+    /// recovery chain (contract 198) exhausted every arm: the turn ends
+    /// classified `context_overflow` instead of `provider`, and the Stop /
+    /// StopFailure hook faces are suppressed for this finalization.
+    #[error("context overflow: recovery exhausted")]
+    ContextOverflow,
     #[error("invalid inject payload: {0}")]
     InvalidInject(String),
     #[error("session cancelled")]
@@ -273,6 +286,10 @@ impl CancelHandle {
 
 /// The agent main loop.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the loop is a state machine whose feature faces (recovery budgets, projection flags, hook suppression, collapse gates) are genuinely independent booleans; packing them into bitflags would hide the per-contract fields the specs name"
+)]
 pub struct AgentLoop {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -413,6 +430,60 @@ pub struct AgentLoop {
     /// every over-threshold turn would spam the timeline. Cleared by the same
     /// success that resets the counter, so a re-trip re-notices.
     auto_compact_breaker_notice_sent: bool,
+    /// Whether the reactive overflow-recovery arm is installed (contract
+    /// 198): only the main loop's assembly turns it on. A subagent child
+    /// loop keeps it off — its truncating compactor has no recovery budget,
+    /// and a nested recovery arm could recurse through the summary
+    /// generator's own requests (those bypass the arm by construction, but
+    /// the scope rule stays explicit).
+    reactive_recovery_enabled: bool,
+    /// One-shot budget for the full-session-compaction recovery action
+    /// (contract 198): set when the arm runs one, so a retry that still
+    /// overflows cannot recurse into a second. Shared by the PTL entry and
+    /// the media escalation; reset at every turn start.
+    reactive_recovery_attempted: bool,
+    /// One-shot budget for the media-strip recovery action (contract 198):
+    /// `RequestTooLarge` sheds the request's image parts at most once per
+    /// turn before the compaction escalation is allowed. Reset at every
+    /// turn start.
+    media_strip_attempted: bool,
+    /// The request-view projection for the media-strip recovery (contract
+    /// 198): while set, `build_request` replaces every image content part
+    /// with a text placeholder. The message STORE is never rewritten — a
+    /// later turn re-applies the strip on demand if the overflow recurs.
+    /// Cleared at every turn start.
+    strip_images_in_request: bool,
+    /// Set when the recovery chain exhausts (contract 198): the
+    /// finalization's Error and TurnCompleted events must NOT dispatch the
+    /// Stop/StopFailure hook faces (the death-spiral guard — CC
+    /// query.ts:1143-1147; hooks inject more tokens each cycle). Cleared
+    /// right after the TurnCompleted emission consumes it.
+    suppress_stop_hooks: bool,
+    /// The context-collapse store (contract 200): staged spans over the
+    /// live store's message ranges, MEMORY-ONLY — a restart loses every
+    /// span and the 027 auto-compaction remains the fallback. Empty unless
+    /// the collapse face is enabled on this loop.
+    collapse_store: crate::compaction::collapse::CollapseStore,
+    /// Whether the collapse face is installed (contract 200 scope rule):
+    /// only the main loop's assembly enables it; subagent child loops never
+    /// stage and never drain.
+    collapse_enabled: bool,
+    /// `compaction.collapse_model` (contract 200): the span summary
+    /// request's model override. `None` keeps the main model through its
+    /// single source.
+    collapse_model: Option<String>,
+    /// `compaction.collapse_stage_tokens` (contract 200): the staging
+    /// threshold override. `None` derives 70% of the auto-compaction
+    /// threshold from the ContextBudget.
+    collapse_stage_tokens: Option<u64>,
+    /// The LOCAL staging breaker (contract 200): consecutive span-summary
+    /// failures; at [`crate::compaction::collapse::COLLAPSE_STAGE_FAILURE_LIMIT`]
+    /// staging stops. Never counted into the 027 global breaker; one
+    /// success clears it.
+    collapse_summary_failures: u32,
+    /// The one-shot drain transfer flag (contract 200): a real overflow
+    /// drains the staged spans at most once per turn.
+    collapse_drained_this_turn: bool,
     /// Lifecycle-hook runtime (contract 163): `None` keeps the loop on the
     /// zero-overhead bypass — no hook check ever runs. When present, the
     /// emit_event anchor dispatches every mapped event fire-and-forget and
@@ -575,6 +646,17 @@ impl AgentLoop {
             turns_since_todo_touch: 0,
             auto_compact_failures: 0,
             auto_compact_breaker_notice_sent: false,
+            reactive_recovery_enabled: false,
+            reactive_recovery_attempted: false,
+            media_strip_attempted: false,
+            strip_images_in_request: false,
+            suppress_stop_hooks: false,
+            collapse_store: crate::compaction::collapse::CollapseStore::new(),
+            collapse_enabled: false,
+            collapse_model: None,
+            collapse_stage_tokens: None,
+            collapse_summary_failures: 0,
+            collapse_drained_this_turn: false,
             hooks: None,
             hook_engine: HookEngine::default(),
             pending_prompt_hook_text: None,
@@ -587,6 +669,40 @@ impl AgentLoop {
         // turn already reports the effective window (used stays 0).
         loop_.publish_ctx_snapshot();
         loop_
+    }
+
+    /// Installs the reactive overflow-recovery arm (contract 198): a typed
+    /// `PromptTooLong` / `RequestTooLarge` on the MAIN request triggers the
+    /// strip-then-compact recovery chain instead of failing the turn. Only
+    /// the main loop's assembly calls this — subagent child loops keep the
+    /// arm off (their truncating compactor has no recovery budget; the
+    /// scope rule is contract-pinned, not incidental).
+    #[must_use]
+    pub fn with_reactive_recovery(mut self) -> Self {
+        self.reactive_recovery_enabled = true;
+        self
+    }
+
+    /// Installs the context-collapse face (contract 200): turn-boundary
+    /// staging, the request-view projection and the overflow drain. Only
+    /// the main loop's assembly calls this — a subagent child loop never
+    /// stages (the scope rule is contract-pinned).
+    #[must_use]
+    pub fn with_collapse_enabled(mut self) -> Self {
+        self.collapse_enabled = true;
+        self
+    }
+
+    /// Applies the resolved `[compaction]` settings (contract 200): the
+    /// CLI assembly calls this once with the config-resolved values; `None`
+    /// fields keep the in-core defaults.
+    pub fn set_collapse_config(
+        &mut self,
+        collapse_model: Option<String>,
+        collapse_stage_tokens: Option<u64>,
+    ) {
+        self.collapse_model = collapse_model;
+        self.collapse_stage_tokens = collapse_stage_tokens;
     }
 
     /// Installs a clock (deterministic tests).
@@ -1231,7 +1347,7 @@ mod tests {
         ChatMessage, ChatRequest, Provider, ProviderChunk, ProviderError, Streaming,
     };
 
-    use super::{AgentLoop, FixedClock, SystemClock};
+    use super::{AgentLoop, FixedClock, LoopError, SystemClock};
     use crate::tooling::builtin_registry;
     use crate::tools::{
         InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
@@ -6718,6 +6834,8 @@ mod tests {
                 tokens_before: 10,
                 tokens_after: 5,
                 summary: None,
+                mode: None,
+                pivot_seq: None,
             },
             origin: None,
         }];
@@ -8335,7 +8453,7 @@ mod tests {
         // contract 190, the resume-surface metadata kinds at v14 /
         // contract 192, and the file_checkpoint kind at v15 /
         // contract 193).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 15);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 16);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8505,7 +8623,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 15);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 16);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -10846,6 +10964,8 @@ mod tests {
                         summary: None,
                         tokens_before: 0,
                         tokens_after: 0,
+                        mode: None,
+                        pivot_seq: None,
                     },
                     shadow_hooks::HookEvent::SubagentStart => EventKind::SubagentStart {
                         agent_name: "a".to_owned(),
@@ -11046,6 +11166,1453 @@ mod tests {
             clone_pos > guard_pos,
             "the EventKind clone follows the runner-present guard"
         );
+    }
+
+    // --- contract 198: reactive overflow recovery ----------------------------
+
+    /// The typed overflow error a recovery test's provider raises.
+    #[derive(Debug, Clone, Copy)]
+    enum OverflowKind {
+        PromptTooLong,
+        RequestTooLarge,
+    }
+
+    /// A provider whose first dispatches fail with a typed overflow error
+    /// (contract 198), then succeed with a text answer. Records every
+    /// request's messages so a test can assert the exact request face each
+    /// recovery retry sent.
+    #[derive(Debug)]
+    struct OverflowProvider {
+        model: String,
+        kind: OverflowKind,
+        overflow_calls: usize,
+        calls: std::sync::atomic::AtomicUsize,
+        requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl OverflowProvider {
+        fn new(kind: OverflowKind, overflow_calls: usize) -> Self {
+            Self {
+                model: "deepseek-v4-flash".to_owned(),
+                kind,
+                overflow_calls,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn recorded_requests(&self) -> Vec<Vec<ChatMessage>> {
+            self.requests.lock().expect("request log lock").clone()
+        }
+    }
+
+    impl Provider for OverflowProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &str {
+            &self.model
+        }
+
+        fn name(&self) -> &'static str {
+            "overflow"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut log) = self.requests.lock() {
+                log.push(request.messages.clone());
+            }
+            let error = (call < self.overflow_calls).then(|| match self.kind {
+                OverflowKind::PromptTooLong => ProviderError::PromptTooLong {
+                    used: Some(90_000),
+                    limit: Some(80_000),
+                },
+                OverflowKind::RequestTooLarge => ProviderError::RequestTooLarge {
+                    status: 413,
+                    message: "request too large".to_owned(),
+                },
+            });
+            Box::pin(async move {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                let chunks = vec![Ok(ProviderChunk::Text {
+                    text: "recovered".to_owned(),
+                })];
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+
+    /// A summary generator that records every summary request's input
+    /// message array (contract 198 role-structure assertion) and echoes it
+    /// back, succeeding unless the fail flag is set.
+    #[derive(Debug, Default)]
+    struct RecordingGenerator {
+        fail: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        inputs: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl RecordingGenerator {
+        fn recorded(&self) -> Vec<Vec<ChatMessage>> {
+            self.inputs.lock().expect("input log lock").clone()
+        }
+    }
+
+    impl crate::compaction::SummaryGenerator for RecordingGenerator {
+        fn generate_with_instructions(
+            &self,
+            messages: &[ChatMessage],
+            cap_tokens: u64,
+            _instructions: Option<&str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, crate::compaction::CompactionError>>
+                    + Send,
+            >,
+        > {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut inputs) = self.inputs.lock() {
+                inputs.push(messages.to_vec());
+            }
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                return Box::pin(async {
+                    Err(crate::compaction::CompactionError::SummaryFailed(
+                        "generator down".to_owned(),
+                    ))
+                });
+            }
+            let joined = messages
+                .iter()
+                .map(|message| {
+                    format!(
+                        "{}: {}",
+                        message.role,
+                        message.content.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let capped = crate::compaction::truncate_tokens(&joined, cap_tokens);
+            Box::pin(async move { Ok(capped) })
+        }
+    }
+
+    /// A recovery-armed loop over an [`OverflowProvider`] with a WORKING
+    /// compactor over a large window (the auto trigger never fires; only
+    /// the recovery arm drives rounds), plus the toggle generator so a
+    /// test can fail the summary on demand.
+    fn recovery_loop(
+        cwd: std::path::PathBuf,
+        kind: OverflowKind,
+        overflow_calls: usize,
+        clock: Arc<dyn super::Clock>,
+    ) -> (AgentLoop, Arc<ToggledGenerator>, Arc<OverflowProvider>) {
+        let generator = Arc::new(ToggledGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(200_000),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(OverflowProvider::new(kind, overflow_calls));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        )
+        .with_clock(clock)
+        .with_compactor(compactor, crate::compaction::FileState::default(), None)
+        .with_reactive_recovery();
+        (loop_, generator, provider)
+    }
+
+    #[tokio::test]
+    async fn test_reactive_recovery_runs_on_real_ptl() {
+        // A typed PromptTooLong on the main request triggers ONE
+        // full-session compaction and the retry re-dispatches (contract
+        // 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 1, Arc::new(SystemClock));
+        loop_.inject("recover me").expect("injects");
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("the recovery retry completes the turn");
+        assert_eq!(provider.calls(), 2, "PTL dispatch then the retry");
+        assert_eq!(generator.calls(), 1, "one recovery compaction round");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { reason, .. } if reason == "manual"
+            )),
+            "the recovery round emits its Compaction event: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reactive_recovery_retry_succeeds_completes_turn() {
+        // After a successful recovery the turn completes through the
+        // existing path with no failure marker (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 1, Arc::new(SystemClock));
+        loop_.inject("recover me").expect("injects");
+        let events = loop_.run_turn().await.expect("turn completes");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::TurnCompleted { failure: None, .. })),
+            "no failure marker on the completed turn: {events:?}"
+        );
+        assert!(
+            loop_.last_events().is_empty(),
+            "a successful turn does not grow the retained error view"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reactive_recovery_attempt_once_per_turn() {
+        // The provider NEVER stops overflowing: the one-shot budget ends
+        // the turn after exactly one compaction (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_.inject("still too big").expect("injects");
+        let error = loop_.run_turn().await.expect_err("exhausted");
+        assert!(
+            matches!(error, LoopError::ContextOverflow),
+            "the exhaustion is ContextOverflow, not the raw provider error"
+        );
+        assert_eq!(provider.calls(), 2, "PTL, retry-PTL — no third dispatch");
+        assert_eq!(generator.calls(), 1, "one compaction, no second round");
+        let events = loop_.last_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+                .count(),
+            1,
+            "exactly one Compaction event: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_failure_skips_stop_hooks() {
+        // The death-spiral guard (contract 198, CC query.ts:1143-1147):
+        // neither the Stop nor the StopFailure hook face runs on the
+        // recovery-exhausted finalization, even though its Error event and
+        // TurnCompleted marker both entered the stream.
+        let (cwd, _guard) = temp_cwd();
+        let stop_marker = cwd.join("stop-hook-marker");
+        let stop_failure_marker = cwd.join("stop-failure-hook-marker");
+        let (mut loop_, generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        generator.set_fail(true);
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::Stop,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "echo fired >> {}",
+                stop_marker.display()
+            ))),
+        )));
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::StopFailure,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "echo fired >> {}",
+                stop_failure_marker.display()
+            ))),
+        )));
+        loop_.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        loop_.inject("overflow with hooks").expect("injects");
+        let _ = loop_.run_turn().await;
+        assert!(
+            !stop_marker.exists(),
+            "the Stop hook must not run on a recovery-exhausted finalization"
+        );
+        assert!(
+            !stop_failure_marker.exists(),
+            "the StopFailure hook must not run either"
+        );
+        let events = loop_.last_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "context_overflow"
+            )),
+            "the finalization error event is present: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::TurnCompleted { .. })),
+            "the TurnCompleted marker is present"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_context_overflow_failure_marker() {
+        // The exhaustion finalizes with the free failure string
+        // `context_overflow` on the turn's TurnCompleted marker (contract
+        // 198 — no wire shape change).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_.inject("mark me").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("exhausted");
+        let events = loop_.last_events();
+        let last = events.last().expect("terminal event");
+        match &last.kind {
+            EventKind::TurnCompleted {
+                failure: Some(failure),
+                ..
+            } => assert_eq!(failure, "context_overflow", "the pinned marker value"),
+            other => panic!("expected TurnCompleted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recovery_arms_emit_reactive_diagnostics() {
+        // Arm: a failing summary round surfaces the compaction_failed shape
+        // with the reactive_ reason prefix (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        generator.set_fail(true);
+        loop_.inject("fail the round").expect("injects");
+        let _ = loop_.run_turn().await;
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, message }
+                if kind == "compaction_failed" && message.starts_with("reactive_")
+            )),
+            "the failed round emits a reactive_ diagnostic: {:?}",
+            loop_.last_events()
+        );
+        // Arm: the retry after a SUCCESSFUL compaction still overflows →
+        // reactive_retry_still_overflow.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_.inject("retry overflows").expect("injects");
+        let _ = loop_.run_turn().await;
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, message }
+                if kind == "compaction_failed"
+                    && message.starts_with("reactive_retry_still_overflow")
+            )),
+            "the spent-budget arm emits its diagnostic: {:?}",
+            loop_.last_events()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_media_overflow_strips_images_then_retries() {
+        // RequestTooLarge sheds the request's image parts first (a
+        // request-view projection): the retry carries none, the store keeps
+        // every image, and no compaction ran (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, provider) =
+            recovery_loop(cwd, OverflowKind::RequestTooLarge, 1, Arc::new(SystemClock));
+        loop_.messages.push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Text {
+                text: "look at this".to_owned(),
+            },
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+                width: Some(8),
+                height: Some(8),
+            },
+        ]));
+        loop_.messages.push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "BBBB".to_owned(),
+                width: None,
+                height: None,
+            },
+        ]));
+        loop_.inject("describe it").expect("injects");
+        let events = loop_.run_turn().await.expect("the strip retry succeeds");
+        assert_eq!(
+            provider.calls(),
+            2,
+            "overflow dispatch then the strip retry"
+        );
+        assert_eq!(generator.calls(), 0, "no compaction round ran");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "the strip alone recovered the turn"
+        );
+        let retry_request = &provider.recorded_requests()[1];
+        assert!(
+            !retry_request
+                .iter()
+                .any(
+                    |message| message.content_parts.as_ref().is_some_and(|parts| parts
+                        .iter()
+                        .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. })))
+                ),
+            "the retry request carries no image parts: {retry_request:?}"
+        );
+        assert!(
+            retry_request
+                .iter()
+                .any(
+                    |message| message
+                        .content_parts
+                        .as_ref()
+                        .is_some_and(|parts| parts.iter().any(|part| part
+                            .as_text()
+                            .is_some_and(|text| text.contains("[image removed"))))
+                ),
+            "the image-only message's stripped slot carries the placeholder text"
+        );
+        assert!(
+            retry_request
+                .iter()
+                .any(
+                    |message| message.content_parts.as_ref().is_some_and(|parts| parts
+                        .iter()
+                        .any(|part| part.as_text() == Some("look at this")))
+                ),
+            "the mixed message keeps its text part verbatim"
+        );
+        assert!(
+            loop_
+                .messages
+                .get()
+                .iter()
+                .any(
+                    |message| message.content_parts.as_ref().is_some_and(|parts| parts
+                        .iter()
+                        .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. })))
+                ),
+            "the store keeps the image: the projection never rewrites storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_media_stripped_retry_still_overflow_compacts() {
+        // The strip retry overflows again: the escalation runs ONE
+        // full-session compaction and no third recovery action exists
+        // (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, provider) =
+            recovery_loop(cwd, OverflowKind::RequestTooLarge, 2, Arc::new(SystemClock));
+        loop_.messages.push(ChatMessage::user_parts(vec![
+            shadow_provider::ContentPart::Text {
+                text: "look".to_owned(),
+            },
+            shadow_provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+                width: None,
+                height: None,
+            },
+        ]));
+        loop_.inject("still failing").expect("injects");
+        loop_
+            .run_turn()
+            .await
+            .expect("the compaction escalation completes the turn");
+        assert_eq!(
+            provider.calls(),
+            3,
+            "overflow, strip retry (overflow), compaction retry"
+        );
+        assert_eq!(generator.calls(), 1, "one escalation round");
+    }
+
+    #[tokio::test]
+    async fn test_breaker_open_skips_recovery_arm() {
+        // With the breaker open the recovery arm finalizes directly — no
+        // compaction attempt, no provider retry (contract 198: otherwise
+        // the breaker is decorative).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES;
+        loop_.inject("behind the breaker").expect("injects");
+        let error = loop_.run_turn().await.expect_err("finalizes");
+        assert!(matches!(error, LoopError::ContextOverflow));
+        assert_eq!(provider.calls(), 1, "no retry behind the breaker");
+        assert_eq!(generator.calls(), 0, "no compaction behind the breaker");
+        assert!(
+            !loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "no Compaction event"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_failure_counts_into_auto_breaker() {
+        // A failed recovery round advances the SAME breaker the auto driver
+        // uses; reaching the cap emits the standing breaker notice
+        // (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        generator.set_fail(true);
+        loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1;
+        loop_.inject("one to trip").expect("injects");
+        let _ = loop_.run_turn().await;
+        assert_eq!(
+            loop_.auto_compact_failures,
+            crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
+            "the failed round advanced the breaker"
+        );
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "compaction_breaker_open"
+            )),
+            "the trip emits the standing notice: {:?}",
+            loop_.last_events()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_success_resets_breaker_counter() {
+        // The retry after a successful recovery resets the breaker count
+        // and re-arms the notice (contract 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 1, Arc::new(SystemClock));
+        loop_.auto_compact_failures = 2;
+        loop_.auto_compact_breaker_notice_sent = true;
+        loop_.inject("then success").expect("injects");
+        loop_.run_turn().await.expect("the retry succeeds");
+        assert_eq!(loop_.auto_compact_failures, 0, "the count resets");
+        assert!(
+            !loop_.auto_compact_breaker_notice_sent,
+            "a future trip re-notices"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_preserves_role_structure() {
+        // The recovery summary request carries the conversation with roles
+        // intact — never a flattened plain-text body (contract 198, the 027
+        // F1 discipline).
+        let (cwd, _guard) = temp_cwd();
+        let generator = Arc::new(RecordingGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(200_000),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(OverflowProvider::new(OverflowKind::PromptTooLong, 1));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        )
+        .with_clock(Arc::new(SystemClock))
+        .with_compactor(compactor, crate::compaction::FileState::default(), None)
+        .with_reactive_recovery();
+        loop_.inject("first user turn").expect("injects");
+        loop_
+            .messages
+            .push(ChatMessage::text("assistant", "an earlier reply"));
+        let _ = loop_.run_turn().await.expect("recovered");
+        let inputs = generator.recorded();
+        assert_eq!(inputs.len(), 1, "one recovery summary request");
+        let summary_input = &inputs[0];
+        assert!(
+            summary_input.len() >= 2,
+            "the request keeps the multi-message role array, not one flat body"
+        );
+        for message in summary_input {
+            assert!(
+                matches!(message.role.as_str(), "user" | "assistant" | "system"),
+                "every message keeps its role: {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recovery_arm_absent_in_subagent() {
+        // A loop built WITHOUT the recovery arm (the child-loop assembly
+        // shape) fails the turn exactly as before — no compaction, no
+        // recovery budget (contract 198 scope rule).
+        let (cwd, _guard) = temp_cwd();
+        let generator = Arc::new(ToggledGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(200_000),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(OverflowProvider::new(OverflowKind::PromptTooLong, 99));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        )
+        .with_clock(Arc::new(SystemClock))
+        .with_compactor(compactor, crate::compaction::FileState::default(), None);
+        loop_.inject("child overflow").expect("injects");
+        let error = loop_.run_turn().await.expect_err("fails as before");
+        assert!(
+            matches!(
+                error,
+                LoopError::Provider(ProviderError::PromptTooLong { .. })
+            ),
+            "the raw provider error surfaces, got {error:?}"
+        );
+        assert_eq!(generator.calls(), 0, "no compaction ran");
+        assert!(
+            !loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "no Compaction event"
+        );
+    }
+
+    // --- contract 199: partial compact loop face -----------------------------
+
+    #[tokio::test]
+    async fn test_partial_runs_post_compact_restore() {
+        // The manual-grade restore applies to partial rounds too (contract
+        // 199): recent files re-enter the rebuilt conversation and the head
+        // boundary counts them.
+        let (cwd, _guard) = temp_cwd();
+        let file = cwd.join("restored.txt");
+        std::fs::write(&file, "restored body").expect("writes");
+        let generator = Arc::new(ToggledGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(200_000),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("answer")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context).with_compactor(
+            Arc::clone(&compactor),
+            crate::compaction::FileState {
+                read: vec![file.display().to_string()],
+                modified: Vec::new(),
+            },
+            None,
+        );
+        loop_.inject("first user turn").expect("injects");
+        loop_.inject("second user turn").expect("injects");
+        let messages = loop_.messages.get().to_vec();
+        let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
+        let file_state = crate::compaction::FileState {
+            read: vec![file.display().to_string()],
+            modified: Vec::new(),
+        };
+        let events = loop_
+            .compact_partial_session(
+                &compactor,
+                &file_state,
+                messages,
+                &seqs,
+                crate::compaction::PartialDirection::From,
+                1,
+            )
+            .await
+            .expect("partial round runs");
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Compaction { mode: Some(mode), pivot_seq: Some(1), .. } if mode == "from"
+        )));
+        assert!(
+            loop_.messages.get().iter().any(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("restored body"))),
+            "the restore segment is present"
+        );
+        assert_eq!(
+            loop_.rebuild_head_len,
+            Some(loop_.messages.get().len()),
+            "head_len counts the restore segment"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pivot_at_end_rejected() {
+        // The loop face rejects a pivot that is not a live message: the
+        // error surfaces and nothing about the store changes (contract 199).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator) =
+            loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
+        loop_.inject("only message").expect("injects");
+        let before = loop_.messages.get().to_vec();
+        let revision_before = loop_.messages.revision();
+        let messages = before.clone();
+        let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
+        let compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+        let error = loop_
+            .compact_partial_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                messages,
+                &seqs,
+                crate::compaction::PartialDirection::From,
+                99,
+            )
+            .await
+            .expect_err("unknown pivot rejected");
+        assert!(
+            error.to_string().contains("not a live message"),
+            "the error names the pivot: {error}"
+        );
+        assert_eq!(loop_.messages.get(), before, "the store is untouched");
+        assert_eq!(loop_.messages.revision(), revision_before);
+    }
+
+    #[tokio::test]
+    async fn test_partial_failure_atomic_no_events() {
+        // A summary that fails its retry budget leaves NO trace: no events,
+        // no store change, no half-applied rebuild (contract 199).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator) =
+            loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
+        generator.set_fail(true);
+        loop_.inject("first user turn").expect("injects");
+        loop_.inject("second user turn").expect("injects");
+        let before = loop_.messages.get().to_vec();
+        let revision_before = loop_.messages.revision();
+        let messages = before.clone();
+        let seqs: Vec<u64> = (1..=messages.len() as u64).collect();
+        let compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+        let error = loop_
+            .compact_partial_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                messages,
+                &seqs,
+                crate::compaction::PartialDirection::From,
+                1,
+            )
+            .await
+            .expect_err("failing generator");
+        assert!(error.to_string().contains("generator down"));
+        assert_eq!(loop_.messages.get(), before, "the store is byte-identical");
+        assert_eq!(loop_.messages.revision(), revision_before);
+    }
+
+    // --- contract 200: context collapse --------------------------------------
+
+    /// A provider that records every request's model + messages and answers
+    /// with one text chunk — the staging face's probe (contract 200).
+    #[derive(Debug)]
+    struct StagingProbeProvider {
+        model: String,
+        calls: std::sync::atomic::AtomicUsize,
+        requests: std::sync::Mutex<Vec<ChatRequest>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl StagingProbeProvider {
+        fn new() -> Self {
+            Self {
+                model: "deepseek-v4-flash".to_owned(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                requests: std::sync::Mutex::new(Vec::new()),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn models(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .expect("request log")
+                .iter()
+                .map(|request| request.model.clone())
+                .collect()
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Provider for StagingProbeProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &str {
+            &self.model
+        }
+
+        fn name(&self) -> &'static str {
+            "staging-probe"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut log) = self.requests.lock() {
+                log.push(request);
+            }
+            let fail = self.fail.load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                if fail {
+                    return Err(ProviderError::BadFrame("staging down".to_owned()));
+                }
+                let chunks = vec![Ok(ProviderChunk::Text {
+                    text: "staged work summary".to_owned(),
+                })];
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+
+    fn tool_round_messages(id: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::assistant_tool_calls(
+                Some(format!("working {id}")),
+                vec![shadow_provider::ToolCall {
+                    id: id.to_owned(),
+                    r#type: "function".to_owned(),
+                    function: shadow_provider::ToolCallFunction {
+                        name: "bash".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }],
+            ),
+            ChatMessage::tool_result(id, "done"),
+        ]
+    }
+
+    fn collapse_probe_loop(
+        cwd: std::path::PathBuf,
+        clock: Arc<dyn super::Clock>,
+    ) -> (AgentLoop, Arc<StagingProbeProvider>) {
+        let provider = Arc::new(StagingProbeProvider::new());
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        )
+        .with_clock(clock)
+        .with_collapse_enabled();
+        loop_.set_collapse_config(None, Some(1));
+        (loop_, provider)
+    }
+
+    fn stage_seed_conversation(loop_: &mut AgentLoop) {
+        // One user opener + FOUR complete tool rounds: the first two are
+        // aged, the last two keep the tail fresh (contract 200 aging).
+        loop_.messages.push(ChatMessage::text("user", "opener"));
+        for id in ["a", "b", "c", "d"] {
+            for message in tool_round_messages(id) {
+                loop_.messages.push(message);
+            }
+        }
+        loop_.messages.mark_sent();
+    }
+
+    #[tokio::test]
+    async fn test_staged_summary_computed_at_turn_boundary() {
+        // The boundary handler stages the oldest aged span synchronously —
+        // one request, one store entry, no background task exists (contract
+        // 200).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(provider.calls(), 1, "one small staging request");
+        assert!(
+            loop_.collapse_store.has_spans(),
+            "the span joined the store"
+        );
+        // The run merges the two AGED groups (a+b); c+d stay verbatim.
+        assert_eq!(loop_.collapse_store.spans()[0].seq_range, (1, 5));
+        assert_eq!(
+            loop_.collapse_summary_failures, 0,
+            "success clears the streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_projection_counts_into_token_budget() {
+        // The projection counts into the estimate (contract 200): staged
+        // spans meter at their marker cost, so the projected estimate sits
+        // below the raw store's.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        let raw = loop_.anchored_used_tokens();
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (1, 3),
+                summary: "summary".to_owned(),
+            });
+        let savings = loop_.collapse_savings();
+        assert!(savings > 0, "the projection saves the span bodies");
+        assert!(
+            loop_.anchored_used_tokens().saturating_sub(savings) < raw,
+            "the projected estimate sits below the raw store's"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_real_ptl_drains_staged_spans_once() {
+        // A real PTL first DRAINS the staged spans into the storage (one
+        // local commit, no model calls); the retry's second PTL skips the
+        // drain (the one-shot flag) and falls through to the recovery
+        // compaction (contract 200 + 198).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 2, Arc::new(SystemClock));
+        loop_
+            .messages
+            .push(ChatMessage::text("assistant", "earlier work"));
+        loop_.messages.mark_sent();
+        loop_
+            .messages
+            .push(ChatMessage::text("user", "staged body"));
+        loop_.messages.mark_prefix_sent(2);
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (2, 3),
+                summary: "staged".to_owned(),
+            });
+        loop_.inject("overflow now").expect("injects");
+        let events = loop_.run_turn().await.expect("drain + compaction recover");
+        let markers = loop_
+            .messages
+            .get()
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.starts_with("[collapsed context]"))
+            })
+            .count();
+        assert_eq!(markers, 1, "exactly one drained marker");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&event.kind, EventKind::Compaction { .. }))
+                .count(),
+            1,
+            "the recovery compaction is the only compaction: the drain emitted nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_span_summary_failure_local_breaker() {
+        // Three consecutive staging failures stop staging; the count is
+        // LOCAL (the 027 breaker untouched) and one success clears it
+        // (contract 200).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        loop_.messages.push(ChatMessage::text("user", "opener"));
+        for id in ["a", "b", "c"] {
+            for message in tool_round_messages(id) {
+                loop_.messages.push(message);
+            }
+        }
+        loop_.messages.mark_sent();
+        provider.set_fail(true);
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(
+            provider.calls(),
+            3,
+            "the span's retry burst dispatches three attempts"
+        );
+        assert_eq!(loop_.collapse_summary_failures, 3);
+        assert!(
+            !loop_.collapse_store.has_spans(),
+            "no span staged behind failures"
+        );
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(
+            provider.calls(),
+            3,
+            "staging is stopped for the rest of the turn"
+        );
+        // The flag is turn-level: the next turn's boundary retries, and one
+        // success clears the streak (contract 200).
+        loop_.collapse_summary_failures = 0;
+        provider.set_fail(false);
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(provider.calls(), 4);
+        assert_eq!(loop_.collapse_summary_failures, 0, "success resets");
+        assert!(loop_.collapse_store.has_spans());
+    }
+
+    #[tokio::test]
+    async fn test_collapse_store_ephemeral_on_restart() {
+        // The store is memory-only: a rebuilt loop starts empty and the 027
+        // auto-compaction remains the pressure fallback (contract 200).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_.collapse_stage_at_boundary().await;
+        assert!(loop_.collapse_store.has_spans());
+        // "Restart": a fresh loop of the same shape.
+        let (cwd, _guard2) = temp_cwd();
+        let (restarted, _provider2) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        assert!(!restarted.collapse_store.has_spans(), "the store died");
+    }
+
+    #[tokio::test]
+    async fn test_collapse_disabled_in_subagent() {
+        // A loop WITHOUT the collapse face (the child-loop assembly shape)
+        // never stages — the boundary handler is a no-op (contract 200
+        // scope).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(StagingProbeProvider::new());
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        )
+        .with_clock(Arc::new(SystemClock));
+        loop_.set_collapse_config(None, Some(1));
+        stage_seed_conversation(&mut loop_);
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(provider.calls(), 0, "no staging behind a disabled face");
+        assert!(!loop_.collapse_store.has_spans());
+    }
+
+    #[tokio::test]
+    async fn test_collapse_model_config_single_source() {
+        // The staging request's model: the config override when set, the
+        // main model through its single source when not (contract 200).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(
+            provider.models(),
+            vec!["deepseek-v4-flash"],
+            "the default is the main model"
+        );
+        loop_.set_collapse_config(Some("collapse-model-x".to_owned()), Some(1));
+        loop_.collapse_stage_at_boundary().await;
+        assert_eq!(
+            provider.models().last(),
+            Some(&"collapse-model-x".to_owned()),
+            "the config override reaches the request"
+        );
+    }
+
+    #[test]
+    fn test_tui_timeline_unchanged_with_staged_collapse() {
+        // Structural binding (contract 200): the staging face produces NO
+        // events and the projection never rewrites the store — the TUI face
+        // has nothing to render differently. The scan pins that the collapse
+        // module contains no event emission.
+        let collapse = include_str!("../compaction/collapse.rs");
+        assert!(
+            !collapse.contains("EventKind::"),
+            "the collapse engine never touches the event vocabulary"
+        );
+        let compaction_face = include_str!("compaction.rs");
+        let staging = compaction_face
+            .split("collapse_stage_at_boundary")
+            .nth(1)
+            .unwrap_or("");
+        let body_end = staging
+            .find("pub(super) fn collapse_drain")
+            .unwrap_or(staging.len());
+        let body = &staging[..body_end];
+        assert!(
+            !body.contains("emit_event"),
+            "staging emits no events: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_projection_break_emits_cache_break_alert() {
+        // The projection's prefix break is observed by the EXISTING 020
+        // machine (contract 200): a projected turn's usage drops the hit
+        // rate and the standing alert fires.
+        let (cwd, _guard) = temp_cwd();
+        let usage = |hit: u64, miss: u64| {
+            vec![
+                ProviderChunk::Text {
+                    text: "ok".to_owned(),
+                },
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: hit,
+                    prompt_cache_miss_tokens: miss,
+                    completion_tokens: 10,
+                },
+            ]
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![usage(5_000, 0), usage(5_000, 0), usage(0, 5_000)],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_clock(Arc::new(SystemClock))
+            .with_collapse_enabled();
+        loop_
+            .messages
+            .push(ChatMessage::text("assistant", "old work ".repeat(400)));
+        loop_.messages.mark_sent();
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (0, 1),
+                summary: "collapsed summary".to_owned(),
+            });
+        loop_.inject("first").expect("injects");
+        loop_.run_turn().await.expect("turn 1");
+        loop_.inject("second").expect("injects");
+        loop_.run_turn().await.expect("turn 2");
+        loop_.inject("third").expect("injects");
+        let events = loop_.run_turn().await.expect("turn 3");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::CacheBreakAlert { .. })),
+            "the projected break raises the standing alert: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drain_adds_no_rollout_events() {
+        // The drain step itself emits ZERO events (contract 200): the
+        // storage marker is the only trace.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_
+            .messages
+            .push(ChatMessage::text("user", "staged body"));
+        loop_.messages.mark_sent();
+        loop_
+            .messages
+            .push(ChatMessage::text("assistant", "unsent live prompt"));
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (0, 1),
+                summary: "staged".to_owned(),
+            });
+        let before = loop_.messages.get().to_vec();
+        loop_.collapse_drain();
+        assert_eq!(loop_.messages.get().len(), before.len());
+        assert!(loop_.messages.get().iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.starts_with("[collapsed context]"))
+        }));
+        assert!(!loop_.collapse_store.has_spans(), "the store drained");
+    }
+
+    #[tokio::test]
+    async fn test_drain_insufficient_falls_through_to_recovery() {
+        // Drain then STILL overflowing falls through to the 198 recovery
+        // arm — without a second drain (contract 200 + 198 junction).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator, _provider) =
+            recovery_loop(cwd, OverflowKind::PromptTooLong, 99, Arc::new(SystemClock));
+        loop_
+            .messages
+            .push(ChatMessage::text("user", "staged body"));
+        loop_.messages.mark_sent();
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (0, 1),
+                summary: "staged".to_owned(),
+            });
+        loop_.inject("still too big").expect("injects");
+        let _ = loop_.run_turn().await;
+        assert_eq!(generator.calls(), 1, "the recovery compaction ran");
+        assert!(
+            loop_.last_events().iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Error { kind, message }
+                if kind == "compaction_failed"
+                    && message.starts_with("reactive_retry_still_overflow")
+            )),
+            "the chain fell through to the compaction arm"
+        );
+    }
+
+    // --- contract 201: post-compact isolation audit ---------------------------
+
+    use crate::agent::compaction::{
+        AUDITED_SHARED_SURFACES, MAIN_COMPACT_RESET_SURFACES, audit_compactor_independence,
+        crosscheck_audit_report, detect_shared_state_touch,
+    };
+
+    fn audit_report() -> String {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../doc/reference/post-compact-isolation-audit.md"
+        );
+        std::fs::read_to_string(path).expect("audit report exists")
+    }
+
+    #[tokio::test]
+    async fn test_subagent_compact_uses_own_compactor() {
+        // The 946-949 assembly shape: the child loop builds its OWN
+        // truncating compactor — a child-side compaction leaves the main
+        // loop's state at zero change (contract 201).
+        let (cwd, _guard) = temp_cwd();
+        let parent_provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("parent")]; 4],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut parent = AgentLoop::new(
+            Arc::clone(&parent_provider) as Arc<dyn Provider>,
+            Arc::clone(&registry),
+            Arc::clone(&context),
+        )
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                200_000,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        );
+        parent.inject("parent conversation").expect("injects");
+        let parent_store_before = parent.messages.get().to_vec();
+        // The child: the EXACT construction the spawn site uses (subagent
+        // mod.rs:946-949) — fresh loop + its own truncating compactor.
+        let mut child = AgentLoop::new(parent_provider, registry, context).with_compactor(
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                100_000,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        );
+        child.inject("child conversation").expect("injects");
+        let child_compactor = Arc::clone(child.compactor.as_ref().expect("own compactor"));
+        child
+            .compact_session(
+                &child_compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("child compaction runs on its own instance");
+        assert_eq!(
+            parent.messages.get(),
+            parent_store_before,
+            "the main loop's store is untouched by the child's compaction"
+        );
+        assert!(
+            audit_compactor_independence(&parent, &child).is_ok(),
+            "the two loops hold distinct compactor instances"
+        );
+    }
+
+    #[test]
+    fn test_guard_fails_on_shared_compactor_wiring() {
+        // The mis-wiring: handing the PARENT's compactor instance to a
+        // child loop — the guard reports the assembly site (contract 201).
+        let (cwd, _guard) = temp_cwd();
+        let shared_compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
+            200_000,
+        ));
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", vec![]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let parent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::clone(&registry),
+            Arc::clone(&context),
+        )
+        .with_compactor(
+            Arc::clone(&shared_compactor),
+            crate::compaction::FileState::default(),
+            None,
+        );
+        let child = AgentLoop::new(provider, registry, context).with_compactor(
+            shared_compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        let error =
+            audit_compactor_independence(&parent, &child).expect_err("the shared wiring is caught");
+        assert!(
+            error.contains("assembly site"),
+            "the report names the site: {error}"
+        );
+    }
+
+    #[test]
+    fn test_audited_surfaces_inventory_complete() {
+        // Inventory ↔ report cross-check (contract 201): non-empty
+        // inventory, every surface exactly one section with a three-state
+        // verdict.
+        assert!(!AUDITED_SHARED_SURFACES.is_empty());
+        crosscheck_audit_report(&audit_report()).expect("every surface maps to a verdict");
+    }
+
+    #[test]
+    fn test_audit_report_lists_verdict_per_surface() {
+        // Each inventory surface's section carries verdict + at least one
+        // file:line evidence line (contract 201).
+        let report = audit_report();
+        for surface in AUDITED_SHARED_SURFACES {
+            let body = report
+                .split(&format!("## {surface}"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("section for {surface}"))
+                .split("\n## ")
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let verdict = body
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix("verdict: "))
+                .unwrap_or_else(|| panic!("{surface}: no verdict"));
+            assert!(
+                matches!(verdict, "immune" | "shared-safe" | "shared-risk"),
+                "{surface}: three-state verdict required, got {verdict}"
+            );
+            assert!(
+                body.contains(".rs:") || body.contains("mod.rs") || body.contains("crate"),
+                "{surface}: at least one file:line evidence line"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inventory_gap_fails_crosscheck() {
+        // A report MISSING a surface's section fails the cross-check and
+        // names the gap — never a silent pass (contract 201).
+        let mut report = audit_report();
+        let marker = "## filehistory(193)";
+        let start = report.find(marker).expect("section exists");
+        let rest_start = start
+            + report[start..]
+                .find("\n## ")
+                .expect("a later section follows");
+        report = format!("{}{}", &report[..start], &report[rest_start + 1..]);
+        let error = crosscheck_audit_report(&report).expect_err("gap detected");
+        assert!(
+            error.contains("filehistory(193)"),
+            "the gap is named: {error}"
+        );
+    }
+
+    #[test]
+    fn test_shared_risk_findings_have_remediation() {
+        // Any shared-risk verdict in the report must carry a remediation
+        // (contract 201). The shipped audit reports NO shared-risk — the
+        // test pins the parser with a synthetic entry so a future risk
+        // cannot land without one.
+        let report = audit_report();
+        crosscheck_audit_report(&report).expect("the shipped report is clean");
+        // Flip one audited surface to shared-risk WITHOUT a remediation line:
+        // the cross-check must reject it (a future risk cannot land without
+        // a `remediation:` line).
+        let section = "## filehistory(193)";
+        let pos = report.find(section).expect("section exists");
+        let tail = &report[pos..];
+        let verdict_rel = tail
+            .find("verdict: immune")
+            .expect("the shipped verdict line");
+        let flipped = format!(
+            "{}verdict: shared-risk{}",
+            &report[..pos + verdict_rel],
+            &report[pos + verdict_rel + "verdict: immune".len()..]
+        );
+        let error = crosscheck_audit_report(&flipped).expect_err("risk without remediation");
+        assert!(error.contains("remediation"), "{error}");
+    }
+
+    #[test]
+    fn test_guard_detects_shared_state_touch() {
+        // The reusable detector (contract 201): a changed observation is
+        // reported, an unchanged one passes — never a vacuous guard.
+        detect_shared_state_touch("probe", &7u64, &7u64).expect("untouched");
+        let error = detect_shared_state_touch("probe", &7u64, &8u64)
+            .expect_err("a touched face is reported");
+        assert!(error.contains("probe"));
+    }
+
+    #[tokio::test]
+    async fn test_main_compact_resets_only_enumerated_state() {
+        // A manual compact's rewrite set ⊆ MAIN_COMPACT_RESET_SURFACES, and
+        // the canary faces OUTSIDE the enumeration stay untouched (contract
+        // 201).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator) =
+            loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
+        loop_.inject("before compact").expect("injects");
+        let turn_counter_before = loop_.turn_counter;
+        let provider_before = loop_.provider.name().to_owned();
+        let compacted_compactor = Arc::clone(loop_.compactor.as_ref().expect("wired"));
+        let _ = loop_
+            .compact_session(
+                &compacted_compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("compact runs");
+        assert!(loop_.rebuild_head_len.is_some(), "head boundary recorded");
+        assert!(loop_.usage_anchor.is_none(), "anchor dropped");
+        assert!(loop_.request_cache.is_none(), "request memo dropped");
+        assert_eq!(
+            loop_.turn_counter, turn_counter_before,
+            "not a compact face"
+        );
+        assert_eq!(loop_.provider.name(), provider_before, "not a compact face");
+        assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 8);
+        assert_eq!(AUDITED_SHARED_SURFACES.len(), 10);
     }
 }
 

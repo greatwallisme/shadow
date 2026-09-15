@@ -1532,6 +1532,127 @@ pub fn rewind_choice_key(event: &crossterm::event::Event) -> Option<RewindChoice
     }
 }
 
+/// The partial-compact pivot picker's keys (contract 199): up/down or
+/// j/k move, Enter opens the direction overlay, Esc/Ctrl-C cancels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactPivotKey {
+    /// Move the cursor up (wrapping).
+    Up,
+    /// Move the cursor down (wrapping).
+    Down,
+    /// Open the direction overlay for the selected message (Enter).
+    Confirm,
+    /// Close the picker (Esc or Ctrl-C).
+    Close,
+}
+
+/// Classifies one terminal event against the pivot-picker keys (contract
+/// 199): presses only.
+#[must_use]
+pub fn compact_pivot_key(event: &crossterm::event::Event) -> Option<CompactPivotKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Some(CompactPivotKey::Up),
+        KeyCode::Down | KeyCode::Char('j') => Some(CompactPivotKey::Down),
+        KeyCode::Enter => Some(CompactPivotKey::Confirm),
+        KeyCode::Esc => Some(CompactPivotKey::Close),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(CompactPivotKey::Close)
+        }
+        _ => None,
+    }
+}
+
+/// The partial-compact direction overlay's keys (contract 199): the digit
+/// picks the direction, Esc pops back to the pivot list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactDirectionKey {
+    /// `1` — summarize AFTER the pivot (`from`: the kept prefix keeps its
+    /// cache).
+    From,
+    /// `2` — summarize UP TO the pivot (`up_to`: the kept tail re-prices
+    /// from cold).
+    UpTo,
+    /// Pop back to the pivot list (Esc).
+    Back,
+}
+
+/// Classifies one terminal event against the direction-overlay keys
+/// (contract 199): presses only.
+#[must_use]
+pub fn compact_direction_key(event: &crossterm::event::Event) -> Option<CompactDirectionKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('1') => Some(CompactDirectionKey::From),
+        KeyCode::Char('2') => Some(CompactDirectionKey::UpTo),
+        KeyCode::Esc => Some(CompactDirectionKey::Back),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(CompactDirectionKey::Back)
+        }
+        _ => None,
+    }
+}
+
+/// Inserts the partial-compaction summary notice at the PIVOT position
+/// (contract 199): after the last user block whose text starts with the
+/// pivot's preview line (the common pivot is a user message; the block
+/// stores its text verbatim), else appended at the timeline tail. The
+/// timeline is never truncated — the kept prefix stays visible, which is
+/// the whole point of `from` mode.
+pub fn insert_pivot_notice(
+    blocks: &mut std::collections::VecDeque<TimelineBlock>,
+    pivot_preview: &str,
+    message: String,
+) {
+    let position = blocks.iter().rposition(|block| {
+        matches!(
+            block,
+            TimelineBlock::User { text, .. } if text.starts_with(pivot_preview)
+        )
+    });
+    let notice = TimelineBlock::Notice {
+        level: NoticeLevel::Info,
+        message,
+        height: BlockHeight::default(),
+    };
+    match position {
+        Some(index) => blocks.insert(index + 1, notice),
+        None => blocks.push_back(notice),
+    }
+}
+
+/// The two direction rows of the overlay (contract 199): renderer-owned
+/// copy keyed by the pivot seq — the host never phrases these.
+#[must_use]
+pub fn compact_direction_options(seq: u64) -> Vec<String> {
+    vec![
+        format!("1 · from — summarize AFTER #{seq} (kept prefix stays cache-stable)"),
+        format!("2 · up_to — summarize UP TO #{seq} (the kept tail re-prices cold)"),
+    ]
+}
+
+/// The partial-compact direction overlay (contract 199): the pivot is
+/// chosen; the operator picks which side to summarize. The two option rows
+/// and the cache-consequence hint are renderer-owned copy — the host only
+/// supplies the pivot seq.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactDirectionPanel {
+    /// The chosen pivot's rollout seq.
+    pub seq: u64,
+}
+
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
 /// at the CLI injection boundary. `Default` is a display-only tier: it means
@@ -1628,6 +1749,12 @@ pub struct Model {
     /// offer the conversation arm). Drawn ON TOP of the picker; Esc pops
     /// back to the list.
     pub rewind_choice: Option<RewindChoicePanel>,
+    /// The `/compact select` pivot picker (contract 199): the live
+    /// conversation's stamped messages, host-computed rows over the
+    /// [`RewindPickerRow`] model, chronological order.
+    pub compact_pivot: Option<RewindPickerPanel>,
+    /// The direction overlay above the pivot picker (contract 199).
+    pub compact_direction: Option<CompactDirectionPanel>,
     /// The open AskUserQuestion dialog (contract 189): a full-screen MODE
     /// REPLACEMENT while a question parks on the question gate — the editor
     /// suspends for its lifetime (one modal, one focus, the 169 discipline)
@@ -2149,6 +2276,8 @@ impl Model {
             resume_picker: None,
             rewind_picker: None,
             rewind_choice: None,
+            compact_pivot: None,
+            compact_direction: None,
             question: None,
             turn_count: 0,
             dreaming: false,
@@ -3702,6 +3831,8 @@ impl Renderer {
             || model.resume_picker.is_some()
             || model.rewind_picker.is_some()
             || model.rewind_choice.is_some()
+            || model.compact_pivot.is_some()
+            || model.compact_direction.is_some()
             || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
@@ -3756,6 +3887,12 @@ impl Renderer {
         // underneath — the draw order is the visual stacking order.
         if let Some(choice) = &model.rewind_choice {
             self.draw_rewind_choice_overlay(frame, choice, area);
+        }
+        if let Some(picker) = &model.compact_pivot {
+            self.draw_compact_pivot_overlay(frame, picker, area);
+        }
+        if let Some(direction) = &model.compact_direction {
+            self.draw_compact_direction_overlay(frame, direction, area);
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
@@ -4142,6 +4279,111 @@ impl Renderer {
         }
         rows.push(Line::from(
             self.span("enter confirm · esc back", Some(self.palette.dim)),
+        ));
+        let paragraph = Paragraph::new(rows);
+        frame.render_widget(paragraph, inner);
+    }
+
+    /// The `/compact select` pivot picker (contract 199): the rewind
+    /// picker's layout pointed at the live conversation — chronological
+    /// stamped rows (seq · role · first line), no filter line, the key
+    /// footer. Every string is host-computed (`RewindPickerRow`).
+    fn draw_compact_pivot_overlay(
+        &self,
+        frame: &mut Frame,
+        picker: &RewindPickerPanel,
+        area: Rect,
+    ) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" Compact: choose pivot ", Some(self.palette.accent)));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+        let mut rows: Vec<Line> = Vec::new();
+        if picker.rows.is_empty() {
+            rows.push(Line::from(self.span(
+                "no messages in this conversation yet".to_owned(),
+                Some(self.palette.dim),
+            )));
+        } else {
+            for (index, row) in picker.rows.iter().enumerate() {
+                let is_selected = index == picker.selected;
+                let marker = if is_selected { "→ " } else { "  " };
+                let mut spans = vec![
+                    self.span(
+                        format!("{marker}{}", row.title_line),
+                        is_selected.then_some(self.palette.accent),
+                    ),
+                    self.span(format!("  {}", row.meta_line), Some(self.palette.dim)),
+                ];
+                if is_selected {
+                    let style = Style::new().bg(self.palette.user_bg);
+                    for span in &mut spans {
+                        span.style = span.style.patch(style);
+                    }
+                }
+                rows.push(Line::from(spans));
+            }
+        }
+        rows.push(Line::from(self.span(
+            "up/down or j/k move · enter choose direction · esc cancel",
+            Some(self.palette.dim),
+        )));
+        let paragraph = Paragraph::new(rows);
+        frame.render_widget(paragraph, inner);
+    }
+
+    /// The partial-compact direction overlay (contract 199): a centered
+    /// pane over the pivot list — the two numbered directions with their
+    /// cache consequences, the key footer.
+    fn draw_compact_direction_overlay(
+        &self,
+        frame: &mut Frame,
+        direction: &CompactDirectionPanel,
+        area: Rect,
+    ) {
+        let options = compact_direction_options(direction.seq);
+        let width = area.width.min(72);
+        let height = area
+            .height
+            .min(u16::try_from(options.len() + 5).unwrap_or(u16::MAX));
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let pane = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, pane);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(
+                format!(" Compact pivot #{} ", direction.seq),
+                Some(self.palette.accent),
+            ));
+        let inner = block.inner(pane);
+        frame.render_widget(block, pane);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+        let mut rows: Vec<Line> = options
+            .iter()
+            .map(|option| Line::from(self.span(option.clone(), None)))
+            .collect();
+        rows.push(Line::from(self.span(String::new(), None)));
+        rows.push(Line::from(self.span(
+            "from keeps the prefix cache-stable; up_to rewrites the head, so the next request rebuilds the provider cache".to_owned(),
+            Some(self.palette.dim),
+        )));
+        rows.push(Line::from(
+            self.span("1 from · 2 up_to · esc back", Some(self.palette.dim)),
         ));
         let paragraph = Paragraph::new(rows);
         frame.render_widget(paragraph, inner);

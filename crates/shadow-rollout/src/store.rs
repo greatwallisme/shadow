@@ -1917,6 +1917,8 @@ fn redact_event(event: &Event) -> Event {
             tokens_before,
             tokens_after,
             summary,
+            mode,
+            pivot_seq,
         } => EventKind::Compaction {
             reason: reason.clone(),
             strategy: strategy.clone(),
@@ -1930,6 +1932,10 @@ fn redact_event(event: &Event) -> Event {
             summary: summary
                 .as_ref()
                 .map(|text| shadow_audit::sanitize_text(text)),
+            // The partial-compact pair (contract 199) is metadata, not
+            // content: it passes through verbatim.
+            mode: mode.clone(),
+            pivot_seq: *pivot_seq,
         },
         EventKind::MemoryRecallInjected { topics, content } => {
             EventKind::MemoryRecallInjected {
@@ -2224,6 +2230,8 @@ mod tests {
             tokens_before: 100,
             tokens_after: 20,
             summary: Some("decided the key is api_key = sk-live-secret-value".to_owned()),
+            mode: None,
+            pivot_seq: None,
         };
         store.append(&id, &summary_event).expect("appends");
         let exported = store
@@ -4566,5 +4574,73 @@ mod tests {
         let title = store.session_title(&id).expect("title").expect("titled");
         assert_eq!(title.title, "forged 99", "the title comes from the cache");
         assert_eq!(title.source, TITLE_SOURCE_USER);
+    }
+
+    #[test]
+    fn test_partial_wire_v16_persists_and_migrates() {
+        // Contract 199: mode/from and mode/up_to events persist and read
+        // back whole; a v15 line without the fields reads through the
+        // serde defaults as the full mode, and the v15→v16 migration step
+        // is header-identity.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let from_event = Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "compact-1".to_owned(),
+            kind: EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 500,
+                tokens_after: 120,
+                summary: Some("kept prefix + tail summary".to_owned()),
+                mode: Some("from".to_owned()),
+                pivot_seq: Some(37),
+            },
+            origin: None,
+        };
+        let up_to_event = Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "compact-1".to_owned(),
+            kind: EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 500,
+                tokens_after: 120,
+                summary: Some("head summary + kept tail".to_owned()),
+                mode: Some("up_to".to_owned()),
+                pivot_seq: Some(41),
+            },
+            origin: None,
+        };
+        store.append(&id, &from_event).expect("appends from");
+        store.append(&id, &up_to_event).expect("appends up_to");
+        let loaded = store.load(&id).expect("loads");
+        assert_eq!(loaded.events.len(), 2);
+        assert_eq!(loaded.events[0].kind.compaction_mode(), "from");
+        assert_eq!(loaded.events[0].kind.compaction_pivot_seq(), Some(37));
+        assert_eq!(loaded.events[1].kind.compaction_mode(), "up_to");
+        assert_eq!(loaded.events[1].kind.compaction_pivot_seq(), Some(41));
+
+        // A v15 file (no mode/pivot keys) migrates and reads as full.
+        let legacy_id = "b2c3d4e5-0000-4000-8000-000000000002";
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":15,\"session_id\":\"{legacy_id}\",\"created_at\":\"2026-09-01T00:00:00Z\",\"parent_id\":null,\"model\":\"m\"}}"
+        );
+        let line = r#"{"seq":1,"ts":"2026-09-01T00:00:01Z","turn_id":"compact-1","kind":{"type":"compaction","reason":"manual","strategy":"full","tokens_before":100,"tokens_after":20,"summary":"old"}}"#;
+        let path = store.sessions_dir().join(format!("{legacy_id}.jsonl"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        std::fs::write(&path, format!("{header}\n{line}\n")).expect("writes v15 fixture");
+        let legacy = store.resume(legacy_id).expect("v15 resumes");
+        assert_eq!(legacy.raw_version, 15);
+        assert!(
+            legacy.migrated.contains(&16),
+            "the v16 identity step applies: {:?}",
+            legacy.migrated
+        );
+        assert_eq!(legacy.events[0].kind.compaction_mode(), "full");
+        assert_eq!(legacy.events[0].kind.compaction_pivot_seq(), None);
     }
 }

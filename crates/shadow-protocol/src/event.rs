@@ -291,6 +291,18 @@ pub enum EventKind {
         tokens_after: u64,
         /// The round's summary body when one was generated (`session v7`).
         summary: Option<String>,
+        /// The partial-compact direction (contract 199, `session v16`):
+        /// `"from"` compacts after the pivot message, `"up_to"` compacts
+        /// before it. `None` on every full round and pre-v16 line — a
+        /// missing field reads as the full mode through
+        /// [`EventKind::compaction_mode`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// The pivot message's rollout seq (contract 199, `session v16`):
+        /// `from` keeps seq ≤ pivot, `up_to` keeps seq > pivot. `None` on
+        /// full rounds and pre-v16 lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot_seq: Option<u64>,
     },
     /// A memory sink operation.
     MemoryUpdated { action: String, memory_path: String },
@@ -719,6 +731,11 @@ impl EventKind {
     pub fn min_session_version(&self) -> u32 {
         match self {
             Self::ReasoningText { .. } | Self::AssistantText { .. } => 6,
+            // A partial round is v16 vocabulary (contract 199): its
+            // mode/pivot fields ride the skip-serializing-if Option pair,
+            // so a full round serializes exactly like the v7 shape. Only
+            // the mode-bearing form gates.
+            Self::Compaction { mode: Some(_), .. } => 16,
             // Only the summary-bearing form is a v7 shape: a summary-less
             // Compaction event serializes identically to the v1..=6 shape.
             Self::Compaction {
@@ -797,6 +814,28 @@ impl EventKind {
                 summary: Some(text),
                 ..
             } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The compaction mode (contract 199): `"from"` / `"up_to"` for a
+    /// partial round, `"full"` for every full round and pre-v16 line. The
+    /// single accessor — resume reconstruction, the TUI face and the audit
+    /// projection never re-derive the default by hand.
+    #[must_use]
+    pub fn compaction_mode(&self) -> &str {
+        match self {
+            Self::Compaction { mode, .. } => mode.as_deref().unwrap_or("full"),
+            _ => "full",
+        }
+    }
+
+    /// The partial round's pivot rollout seq (contract 199): `None` on full
+    /// rounds and pre-v16 lines.
+    #[must_use]
+    pub fn compaction_pivot_seq(&self) -> Option<u64> {
+        match self {
+            Self::Compaction { pivot_seq, .. } => *pivot_seq,
             _ => None,
         }
     }
@@ -1935,6 +1974,8 @@ mod tests {
                 tokens_before: 0,
                 tokens_after: 0,
                 summary: Some(String::new()),
+                mode: None,
+                pivot_seq: None,
             }
             .min_session_version(),
             7
@@ -2006,12 +2047,13 @@ mod tests {
         // usage kind loses its duplicate attribution fields), contract
         // 190 to 13 (cache observability: the cache_break_alert kind and
         // the turn_usage diagnostic fields), contract 192 to 14 (the
-        // resume-surface metadata kinds) and contract 193 to 15 (the
-        // file-checkpoint kind). Whole-block kinds roundtrip
+        // resume-surface metadata kinds), contract 193 to 15 (the
+        // file-checkpoint kind) and contract 199 to 16 (the partial-compact
+        // mode/pivot fields). Whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 15);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 16);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2064,6 +2106,8 @@ mod tests {
             tokens_before: 100,
             tokens_after: 20,
             summary: Some("the conversation".to_owned()),
+            mode: None,
+            pivot_seq: None,
         };
         let without_body = EventKind::Compaction {
             reason: "time".to_owned(),
@@ -2071,6 +2115,8 @@ mod tests {
             tokens_before: 10,
             tokens_after: 8,
             summary: None,
+            mode: None,
+            pivot_seq: None,
         };
         assert_eq!(with_body.min_session_version(), 7);
         assert_eq!(without_body.min_session_version(), 1);
@@ -2094,6 +2140,66 @@ mod tests {
         assert_eq!(old.kind.compaction_summary(), None);
         // Summary-bearing Compaction events enter the audit projection.
         assert!(with_body.is_audit_event());
+    }
+
+    #[test]
+    fn test_partial_mode_field_version_gate_and_backcompat() {
+        // Contract 199: the mode/pivot pair is v16 vocabulary. A
+        // mode-bearing round gates at 16; a full round (both fields `None`)
+        // serializes byte-identically to the pre-v16 shape and a v15 line
+        // without the fields reads through the serde defaults as the full
+        // mode.
+        let partial_from = EventKind::Compaction {
+            reason: "manual".to_owned(),
+            strategy: "full".to_owned(),
+            tokens_before: 500,
+            tokens_after: 120,
+            summary: Some("kept prefix + tail summary".to_owned()),
+            mode: Some("from".to_owned()),
+            pivot_seq: Some(37),
+        };
+        let partial_up_to = EventKind::Compaction {
+            reason: "manual".to_owned(),
+            strategy: "full".to_owned(),
+            tokens_before: 500,
+            tokens_after: 120,
+            summary: Some("head summary + kept tail".to_owned()),
+            mode: Some("up_to".to_owned()),
+            pivot_seq: Some(37),
+        };
+        let full = EventKind::Compaction {
+            reason: "manual".to_owned(),
+            strategy: "full".to_owned(),
+            tokens_before: 500,
+            tokens_after: 120,
+            summary: Some("the conversation".to_owned()),
+            mode: None,
+            pivot_seq: None,
+        };
+        assert_eq!(partial_from.min_session_version(), 16);
+        assert_eq!(partial_up_to.min_session_version(), 16);
+        assert_eq!(full.min_session_version(), 7);
+        // The accessors are the single read path: a missing field reads as
+        // the full mode, never a hand-rolled unwrap_or at the consumer.
+        assert_eq!(partial_from.compaction_mode(), "from");
+        assert_eq!(partial_from.compaction_pivot_seq(), Some(37));
+        assert_eq!(partial_up_to.compaction_mode(), "up_to");
+        assert_eq!(full.compaction_mode(), "full");
+        assert_eq!(full.compaction_pivot_seq(), None);
+        // A full round carries NO mode keys on the wire (v15-identical
+        // bytes); a partial round carries both.
+        let full_json = serde_json::to_string(&event(1, full.clone())).unwrap_or_default();
+        assert!(!full_json.contains("\"mode\""), "{full_json}");
+        assert!(!full_json.contains("\"pivot_seq\""), "{full_json}");
+        let partial_json =
+            serde_json::to_string(&event(2, partial_from.clone())).unwrap_or_default();
+        assert!(partial_json.contains(r#""mode":"from""#), "{partial_json}");
+        assert!(partial_json.contains(r#""pivot_seq":37"#), "{partial_json}");
+        // A v15 line (no mode/pivot keys) reads as the full mode.
+        let v15_line = r#"{"seq":1,"ts":"2026-08-14T00:00:00Z","turn_id":"compact-1","kind":{"type":"compaction","reason":"manual","strategy":"full","tokens_before":100,"tokens_after":20,"summary":"old"}}"#;
+        let old: Event = serde_json::from_str(v15_line).expect("v15 compaction line reads");
+        assert_eq!(old.kind.compaction_mode(), "full");
+        assert_eq!(old.kind.compaction_pivot_seq(), None);
     }
 
     // Contract 180 revision (2026-09-03 audit-in decision): the dream

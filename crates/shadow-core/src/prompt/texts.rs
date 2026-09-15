@@ -56,6 +56,33 @@ pub const COMPACT_SUMMARY_PROMPT: &str = include_str!("assets/compact-summary.md
 /// `getCompactPrompt` mid-prompt insertion shape verbatim.
 pub const COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER: &str = "Additional Instructions:";
 
+/// The text that replaces a stripped image content part in the media-strip
+/// request-view projection (contract 198). Model-visible — the constant
+/// lives here, never inline at the projection site.
+pub const COMPACTION_IMAGE_STRIP_PLACEHOLDER: &str = "[image removed to reduce request size]";
+
+/// The instruction head of the `from`-direction PARTIAL compaction summary
+/// request (contract 199): structurally isomorphic to
+/// [`COMPACT_SUMMARY_PROMPT`] — the no-tools sentinel, a direction-specific
+/// task body, and the Additional Instructions slot the request builder
+/// appends. Byte-pinned to the crate asset copy (same discipline as the 158
+/// baseline).
+pub const PARTIAL_COMPACT_FROM_PROMPT: &str = include_str!("assets/partial-compact-from.md");
+
+/// The instruction head of the `up_to`-direction PARTIAL compaction summary
+/// request (contract 199).
+pub const PARTIAL_COMPACT_UP_TO_PROMPT: &str = include_str!("assets/partial-compact-up-to.md");
+
+/// The marker line heading a collapsed span's projection message (contract
+/// 200). Model-visible — the constant lives here, never inline at the
+/// projection site.
+pub const COLLAPSE_MARKER: &str = "[collapsed context]";
+
+/// The instruction appended to a span's staging summary request (contract
+/// 200): a small synchronous one-shot at the turn boundary. Model-visible —
+/// constant here, never inline at the staging site.
+pub const COLLAPSE_STAGE_PROMPT: &str = "Summarize the preceding tool work for later reference: keep every file path, command, identifier and result value the conversation may still need; drop narration.";
+
 /// Post-processing of a generated summary body before it enters the
 /// rebuilt context (contract 027 revision 2026-09-02): CC's
 /// `formatCompactSummary` same-shape — the `<analysis>` drafting block is

@@ -119,6 +119,7 @@ impl LlmSummaryGenerator {
         &self,
         messages: &[ChatMessage],
         cap_tokens: u64,
+        prompt_head: &str,
         instructions: Option<&str>,
     ) -> Result<String, CompactionError> {
         let budget = self.input_budget();
@@ -144,7 +145,7 @@ impl LlmSummaryGenerator {
             candidate.remove(0);
             tokens -= oldest.min(tokens);
         }
-        let mut current = summarize_instruction(candidate, instructions);
+        let mut current = summarize_instruction_with_head(candidate, prompt_head, instructions);
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -203,7 +204,32 @@ impl SummaryGenerator for LlmSummaryGenerator {
                 context_window: window,
             };
             generator
-                .generate_inner(&owned, cap_tokens, extra.as_deref())
+                .generate_inner(&owned, cap_tokens, COMPACT_SUMMARY_PROMPT, extra.as_deref())
+                .await
+        })
+    }
+
+    fn generate_with_prompt_head(
+        &self,
+        messages: &[ChatMessage],
+        cap_tokens: u64,
+        prompt_head: &str,
+        instructions: Option<&str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send + 'static>,
+    > {
+        let provider = Arc::clone(&self.provider);
+        let window = self.context_window;
+        let owned = messages.to_vec();
+        let head = prompt_head.to_owned();
+        let extra = instructions.map(str::to_owned);
+        Box::pin(async move {
+            let generator = LlmSummaryGenerator {
+                provider,
+                context_window: window,
+            };
+            generator
+                .generate_inner(&owned, cap_tokens, &head, extra.as_deref())
                 .await
         })
     }
@@ -264,13 +290,15 @@ fn drop_ptl_gap(messages: &mut Vec<ChatMessage>, used: Option<u64>, limit: Optio
 /// Appends the summary instruction (and optional operator instructions) as
 /// the trailing user message of a summary request. Both prompt fragments are
 /// prompt/texts.rs constants — no model-visible literal lives next to its
-/// consumer.
+/// consumer. `prompt_head` selects the instruction family (contract 199:
+/// the full-round asset or a partial direction's asset).
 #[must_use]
-pub fn summarize_instruction(
+pub fn summarize_instruction_with_head(
     mut messages: Vec<ChatMessage>,
+    prompt_head: &str,
     instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
-    let mut prompt = COMPACT_SUMMARY_PROMPT.to_owned();
+    let mut prompt = prompt_head.to_owned();
     if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str("\n\n");
         prompt.push_str(COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER);

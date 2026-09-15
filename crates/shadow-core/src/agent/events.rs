@@ -259,7 +259,11 @@ impl AgentLoop {
     /// ~109K tokens against ~2179 actually charged (the reported bug).
     pub(super) fn publish_ctx_snapshot(&self) {
         let window = self.context_manager.budget().effective_window;
-        let used = self.anchored_used_tokens();
+        // The collapse projection counts into the estimate (contract 200):
+        // staged spans meter at their marker cost on the projected view.
+        let used = self
+            .anchored_used_tokens()
+            .saturating_sub(self.collapse_savings());
         self.ctx_snapshot.publish(used, window);
     }
 

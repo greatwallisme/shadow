@@ -108,8 +108,42 @@ pub(super) fn classify_loop_error(error: &LoopError) -> String {
         // convention (contract 095).
         LoopError::Cancelled | LoopError::TimedOut => "interrupted".to_owned(),
         LoopError::EmptyResponse => "empty".to_owned(),
+        // The reactive recovery chain exhausted (contract 198): the free
+        // failure string is the wire vocabulary — no TurnCompleted shape
+        // change.
+        LoopError::ContextOverflow => "context_overflow".to_owned(),
         _ => "provider".to_owned(),
     }
+}
+
+/// The media-strip request-view projection of ONE message (contract 198):
+/// every image content part leaves the request face, replaced by the
+/// placeholder constant when a message carried nothing else. A message
+/// without image parts passes through untouched — the common case pays no
+/// allocation beyond the iteration.
+fn strip_image_parts_view(mut message: ChatMessage) -> ChatMessage {
+    let Some(parts) = message.content_parts.take() else {
+        return message;
+    };
+    if !parts
+        .iter()
+        .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. }))
+    {
+        message.content_parts = Some(parts);
+        return message;
+    }
+    let kept: Vec<shadow_provider::ContentPart> = parts
+        .into_iter()
+        .filter(|part| matches!(part, shadow_provider::ContentPart::Text { .. }))
+        .collect();
+    message.content_parts = Some(if kept.is_empty() {
+        vec![shadow_provider::ContentPart::Text {
+            text: crate::prompt::texts::COMPACTION_IMAGE_STRIP_PLACEHOLDER.to_owned(),
+        }]
+    } else {
+        kept
+    });
+    message
 }
 
 /// The live channel's next record, or a future that never resolves when
@@ -171,6 +205,15 @@ impl AgentLoop {
         // no tail from the previous turn leaks into this request (contract
         // 068).
         self.request_cache = None;
+        // Reactive recovery budgets are per-turn (contract 198): the strip
+        // projection too — a later turn re-applies it on demand if the
+        // overflow recurs.
+        self.reactive_recovery_attempted = false;
+        self.media_strip_attempted = false;
+        self.strip_images_in_request = false;
+        self.suppress_stop_hooks = false;
+        self.collapse_drained_this_turn = false;
+        self.collapse_summary_failures = 0;
         self.turn_counter += 1;
         let turn_id = format!("turn-{}", self.turn_counter);
         let mut events = Vec::new();
@@ -298,7 +341,13 @@ impl AgentLoop {
         // usage report rides along when the provider reported one this turn;
         // the classified failure kind rides along when it failed.
         let (failure_kind, result) = match outcome {
-            Ok(Ok(())) => (None, Ok(())),
+            // Contract 200: the turn-boundary staging runs at the turn's
+            // successful close — synchronous, one small request, no
+            // background task.
+            Ok(Ok(())) => {
+                self.collapse_stage_at_boundary().await;
+                (None, Ok(()))
+            }
             Ok(Err(error)) => (Some(classify_loop_error(&error)), Err(error)),
             Err(_elapsed) => (Some("interrupted".to_owned()), Err(LoopError::TimedOut)),
         };
@@ -320,6 +369,10 @@ impl AgentLoop {
             origin: None,
         };
         self.emit_event(&mut events, turn_completed).await;
+        // The Stop/StopFailure suppression is consumed by exactly this
+        // finalization (contract 198): every later event dispatches hooks
+        // normally again.
+        self.suppress_stop_hooks = false;
         // Contract 184 F1: the stop face ran AWAITED inside that emit (its
         // hooks are the turn tail), so any background hook failures queued
         // mid-turn are drained now — the boundary after the awaited stop —
@@ -511,54 +564,103 @@ impl AgentLoop {
     /// caller's OPT-IN whole-turn timeout (which drops this future — the
     /// `TimedOut` error never flows through the phase error handling below,
     /// contract 095).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the driver reads as one boundary-ordered script; the 198 recovery arm lives beside the error face it reuses, and splitting it would hide the ordering the turn contract pins"
+    )]
     async fn drive_turn(
         &mut self,
         turn_id: &str,
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
         let mut text_index = 0u32;
+        // Set when a reactive recovery arm fired (contract 198): the FIRST
+        // provider phase that succeeds afterwards proves the chain worked
+        // and resets the auto breaker (same reset a successful auto round
+        // applies).
+        let mut recovery_pending_success = false;
         loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
-            let phase = match self
-                .run_provider_phase(turn_id, events, &mut text_index)
-                .await
-            {
-                Ok(phase) => phase,
-                Err(LoopError::Cancelled) => return Err(LoopError::Cancelled),
-                Err(error) => {
-                    // A stream/provider failure surfaces as an error event
-                    // instead of an empty success (contract 037): the partial
-                    // turn records what failed and why. Classification goes
-                    // through the single source (shadow-162 review fix), so
-                    // this event and the turn's `TurnCompleted` marker carry
-                    // the same class by construction.
-                    let kind = classify_loop_error(&error);
-                    self.emit_event(
-                        events,
-                        Event {
-                            seq: next_seq(events),
-                            ts: self.clock.now(),
-                            turn_id: turn_id.to_owned(),
-                            kind: EventKind::Error {
-                                kind,
-                                message: error.to_string(),
+            let phase = loop {
+                match self
+                    .run_provider_phase(turn_id, events, &mut text_index)
+                    .await
+                {
+                    Ok(phase) => break phase,
+                    Err(LoopError::Cancelled) => return Err(LoopError::Cancelled),
+                    Err(error @ LoopError::Provider(_))
+                        if self.reactive_recovery_enabled
+                            && Self::is_typed_context_overflow(&error) =>
+                    {
+                        // Reactive overflow recovery (contract 198): one
+                        // chain step per typed overflow. `true` — an arm
+                        // fired, the provider phase re-dispatches; `false` —
+                        // exhausted: finalize through the SAME error face
+                        // below (Error event + placeholder) with the
+                        // Stop/StopFailure hook faces suppressed (the
+                        // death-spiral guard, CC query.ts:1143-1147).
+                        if self.recover_from_overflow(events, &error).await {
+                            recovery_pending_success = true;
+                            continue;
+                        }
+                        self.suppress_stop_hooks = true;
+                        let kind = classify_loop_error(&LoopError::ContextOverflow);
+                        self.emit_event(
+                            events,
+                            Event {
+                                seq: next_seq(events),
+                                ts: self.clock.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::Error {
+                                    kind,
+                                    message: error.to_string(),
+                                },
+                                origin: None,
                             },
-                            origin: None,
-                        },
-                    )
-                    .await;
-                    // Keep role alternation: inject an assistant error
-                    // placeholder so the next user injection never produces a
-                    // `[user, user]` adjacency (contract 099). Cancelled and
-                    // whole-turn-TimedOut do NOT reach here (the former returns
-                    // above; the latter drops this future), so only genuine
-                    // provider/empty-response failures inject.
-                    self.inject_assistant_failure_placeholder(&error);
-                    return Err(error);
+                        )
+                        .await;
+                        self.inject_assistant_failure_placeholder(&LoopError::ContextOverflow);
+                        return Err(LoopError::ContextOverflow);
+                    }
+                    Err(error) => {
+                        // A stream/provider failure surfaces as an error event
+                        // instead of an empty success (contract 037): the partial
+                        // turn records what failed and why. Classification goes
+                        // through the single source (shadow-162 review fix), so
+                        // this event and the turn's `TurnCompleted` marker carry
+                        // the same class by construction.
+                        let kind = classify_loop_error(&error);
+                        self.emit_event(
+                            events,
+                            Event {
+                                seq: next_seq(events),
+                                ts: self.clock.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::Error {
+                                    kind,
+                                    message: error.to_string(),
+                                },
+                                origin: None,
+                            },
+                        )
+                        .await;
+                        // Keep role alternation: inject an assistant error
+                        // placeholder so the next user injection never produces a
+                        // `[user, user]` adjacency (contract 099). Cancelled and
+                        // whole-turn-TimedOut do NOT reach here (the former returns
+                        // above; the latter drops this future), so only genuine
+                        // provider/empty-response failures inject.
+                        self.inject_assistant_failure_placeholder(&error);
+                        return Err(error);
+                    }
                 }
             };
+            if recovery_pending_success {
+                self.auto_compact_failures = 0;
+                self.auto_compact_breaker_notice_sent = false;
+            }
             if phase.tool_calls.is_empty() {
                 // Pure-text turn: persist the assistant reply for multi-turn
                 // context, then freeze it (contract 005 immutability).
@@ -1692,6 +1794,30 @@ impl AgentLoop {
                 included_count: store.len(),
                 messages: Arc::from(messages.clone()),
             });
+            messages
+        };
+        // Media-strip request-view projection (contract 198): the recovery
+        // arm's strip replaces every image content part with a text
+        // placeholder for THIS request face only. The cache keeps the
+        // unprojected build, the message store keeps the images — a later
+        // turn re-applies the strip on demand if the overflow recurs.
+        let messages = if self.strip_images_in_request {
+            messages.into_iter().map(strip_image_parts_view).collect()
+        } else {
+            messages
+        };
+        // Context-collapse request-view projection (contract 200): staged
+        // spans become single marker messages on THIS request face only —
+        // the store, the timeline and the rollout never change. The offset
+        // accounts for the system prompt the full build inserted at index 0.
+        let messages = if self.collapse_store.has_spans() {
+            let offset = usize::from(self.context_manager.system_prompt().is_some());
+            crate::compaction::collapse::project_collapse_view(
+                messages,
+                self.collapse_store.spans(),
+                offset,
+            )
+        } else {
             messages
         };
         ChatRequest {

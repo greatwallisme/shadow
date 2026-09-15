@@ -199,12 +199,23 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             tokens_after,
             ..
         } => {
-            // The auditable fact is THAT a compaction round ran and its
-            // token delta; the summary body is session state and never
-            // enters the summary line (contract 027 revision audit face —
-            // the body still reaches the audit export through the rollout
-            // redaction arm, sanitized there).
-            format!("compaction {reason}/{strategy}: {tokens_before} -> {tokens_after} tokens")
+            // The auditable fact is THAT a compaction round ran, its token
+            // delta and — for a partial round (contract 199) — WHICH mode
+            // around WHICH pivot; the summary body is session state and
+            // never enters the summary line (contract 027 revision audit
+            // face — the body still reaches the audit export through the
+            // rollout redaction arm, sanitized there). The accessor keeps
+            // the full-mode default in one place.
+            let scope = match event.kind.compaction_mode() {
+                "full" => String::new(),
+                partial => format!(
+                    " {partial}@{}",
+                    event.kind.compaction_pivot_seq().unwrap_or(0)
+                ),
+            };
+            format!(
+                "compaction {reason}/{strategy}{scope}: {tokens_before} -> {tokens_after} tokens"
+            )
         }
         EventKind::HookFailed {
             hook,

@@ -90,6 +90,22 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "check_duplicate_for_test",
         "shadow-186 test face over the production pre-handshake duplicate check; the add action is the production caller",
     ),
+    // --- contract-201: the isolation-audit helper surface is exported as the
+    // crate's public audit face; the 201 guard tests and future assembly-side
+    // checks consume it (the inventory constants are the single source the
+    // report cross-checks against).
+    (
+        "detect_shared_state_touch",
+        "shadow-201 audit helper: reusable shared-state detector consumed by the 201 guard tests and future assembly checks",
+    ),
+    (
+        "audit_compactor_independence",
+        "shadow-201 audit helper: compactor-independence guard consumed by the 201 guard tests and future assembly checks",
+    ),
+    (
+        "crosscheck_audit_report",
+        "shadow-201 audit helper: report/inventory cross-check consumed by the 201 guard tests and future assembly checks",
+    ),
     // --- shadow-158: the baseline accessor is consumed by the guard tests
     // (static-compilation guard parses its text; asset/copy equality guard
     // byte-compares it against specs/assets). Production composes through
@@ -788,7 +804,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        38,
+        41,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

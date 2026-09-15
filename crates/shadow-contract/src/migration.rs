@@ -170,6 +170,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "checkpointing: file_checkpoint kind (contract 193)",
             "header unchanged; event lines gain the additive file_checkpoint kind",
         ),
+        // v15 -> v16 is additive on EVENT lines only (contract 199): the
+        // `compaction` kind gains the optional `mode` / `pivot_seq` fields
+        // (serde defaults; a missing pair reads as the full mode), the
+        // HEADER is untouched, and older files never contain them — the
+        // step is an identity on the header.
+        step(
+            16,
+            "partial compact: compaction mode + pivot_seq fields (contract 199)",
+            "header unchanged; compaction events gain additive mode/pivot_seq fields",
+        ),
     ]
 }
 

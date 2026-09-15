@@ -10,10 +10,155 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt;
 use shadow_protocol::{Event, EventKind};
-use shadow_provider::ChatMessage;
+use shadow_provider::{ChatMessage, ChatRequest, ProviderChunk, ProviderError};
 
 use super::{AgentLoop, LoopError, next_seq};
+use crate::compaction::collapse::{
+    COLLAPSE_MAX_SUMMARY_ATTEMPTS, COLLAPSE_STAGE_FAILURE_LIMIT, COLLAPSE_STAGE_THRESHOLD_RATIO,
+    COLLAPSE_SUMMARY_CAP_TOKENS, CollapseSpan, CollapseStore,
+};
+use crate::prompt::texts::{COLLAPSE_MARKER, COLLAPSE_STAGE_PROMPT};
+
+/// The isolation-audit inventory (contract 201): the shared-state surfaces
+/// a subagent compaction could theoretically reach, one row per report
+/// section in `doc/reference/post-compact-isolation-audit.md`. The constant
+/// is the single source — the guard tests cross-check report ↔ inventory.
+pub const AUDITED_SHARED_SURFACES: [&str; 10] = [
+    "memory(160)",
+    "instructions-lazy(172)",
+    "skills(171)",
+    "agents(159)",
+    "diagnostics(020)",
+    "filehistory(193)",
+    "flags(024)",
+    "config-merge(008)",
+    "mcp-registry(161/186)",
+    "prompt-assembly(158)",
+];
+
+/// The surfaces a MAIN-loop compaction round rewrites (contract 201) — a
+/// DIFFERENT enumeration from [`AUDITED_SHARED_SURFACES`]: these are the
+/// loop's own state faces the compact paths (auto / manual / partial)
+/// replace, never a shared-state inventory.
+pub const MAIN_COMPACT_RESET_SURFACES: [&str; 8] = [
+    "message-store",
+    "request-cache",
+    "usage-anchor",
+    "rebuild-head-len",
+    "file-state",
+    "cache-diagnostics-baseline",
+    "lazy-injected-set",
+    "collapse-store",
+];
+
+/// The audit helper assertion (contract 201): a reusable detector that
+/// reports a shared observation face whose value CHANGED across a
+/// subagent-side compaction. `Ok` means the face stayed untouched.
+///
+/// # Errors
+///
+/// Returns the offending surface's name when the before/after values differ.
+pub fn detect_shared_state_touch<T: PartialEq + std::fmt::Debug>(
+    surface: &str,
+    before: &T,
+    after: &T,
+) -> Result<(), String> {
+    if before == after {
+        Ok(())
+    } else {
+        Err(format!(
+            "shared surface `{surface}` was touched: {before:?} -> {after:?}"
+        ))
+    }
+}
+
+/// The compactor-independence guard (contract 201): the child loop's
+/// compaction driver must be its OWN instance — sharing the parent's
+/// `Arc<Compactor>` is the mis-wiring the 201 guard exists to catch.
+///
+/// # Errors
+///
+/// Returns the assembly-site description when the two loops share one
+/// compactor instance.
+pub fn audit_compactor_independence(parent: &AgentLoop, child: &AgentLoop) -> Result<(), String> {
+    let shared = match (parent.compactor.as_ref(), child.compactor.as_ref()) {
+        (Some(parent_compactor), Some(child_compactor)) => {
+            std::sync::Arc::ptr_eq(parent_compactor, child_compactor)
+        }
+        _ => false,
+    };
+    if shared {
+        Err(
+            "subagent loop shares the parent's compactor instance (mis-wiring at the              child assembly site, subagent/mod.rs spawn path)"
+                .to_owned(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Cross-checks the audit report against the inventory (contract 201): every
+/// listed surface has exactly one report section with a three-state verdict;
+/// a missing surface names itself.
+///
+/// # Errors
+///
+/// Returns the first missing/unverdicted surface.
+pub fn crosscheck_audit_report(report: &str) -> Result<(), String> {
+    for surface in AUDITED_SHARED_SURFACES {
+        let section = format!("## {surface}");
+        let Some(rest) = report.split(&section).nth(1) else {
+            return Err(format!("audit report missing surface section: {surface}"));
+        };
+        let body = rest.split("\n## ").next().unwrap_or("");
+        let verdict_ok = body
+            .lines()
+            .any(|line| line.trim_start().starts_with("verdict:"))
+            && body.lines().any(|line| {
+                matches!(
+                    line.trim_start().trim_start_matches("verdict: ").trim(),
+                    "immune" | "shared-safe" | "shared-risk"
+                )
+            });
+        if !verdict_ok {
+            return Err(format!(
+                "audit report section lacks a three-state verdict: {surface}"
+            ));
+        }
+        let shared_risk = body
+            .lines()
+            .any(|line| line.trim_start() == "verdict: shared-risk");
+        if shared_risk && !body.contains("remediation:") {
+            return Err(format!("shared-risk surface lacks remediation: {surface}"));
+        }
+    }
+    Ok(())
+}
+
+/// Clones a staging request for its retry burst: [`ChatRequest`] is not
+/// `Clone` (the tool table would be duplicated wholesale), so the staging
+/// face rebuilds the one field set it owns.
+fn clone_request(request: &ChatRequest) -> ChatRequest {
+    ChatRequest {
+        model: request.model.clone(),
+        messages: request.messages.clone(),
+        tools: None,
+        max_tokens: request.max_tokens,
+        stream: request.stream,
+        skip_cache_write: request.skip_cache_write,
+    }
+}
+
+/// The outcome of the recovery arm's one full-session compaction (contract
+/// 198): `Retried` rebuilds the conversation and re-dispatches the main
+/// request; `Exhausted` ends the chain, with the bool recording whether the
+/// attempt advanced the breaker (a Busy round does not — 恢复不触发不计).
+enum RecoveryCompaction {
+    Retried,
+    Exhausted(bool),
+}
 
 impl AgentLoop {
     /// The installed auto-compaction driver's window (`None` without a
@@ -159,6 +304,93 @@ impl AgentLoop {
         self.end_session_compact(false);
         self.publish_ctx_snapshot();
         Ok(events)
+    }
+
+    /// The PARTIAL compact entry (contract 199): one direction-bounded
+    /// round around `pivot_seq`. `messages` is the caller's authoritative
+    /// conversation view (the seq-stamped reconstruction the picker
+    /// rendered) with `seqs` as its parallel rollout-seq stamps — the pivot
+    /// identity IS a rollout seq, and core never guesses the mapping.
+    ///
+    /// Application is ATOMIC (contract 199): the engine runs to completion
+    /// before any state mutates; a failed round leaves the store, the
+    /// counters and the rollout untouched. A completed round applies the
+    /// manual-grade bookkeeping (179 file restore included, head_len
+    /// counted after it) and returns the wire event — the caller persists
+    /// it into the forked child session. No session-summary path exists
+    /// here: the on-disk session summary is a WHOLE-conversation artifact,
+    /// never valid for a direction-bounded half-range round.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::CompactionFailed`] when the seq map does not
+    /// match the view, the pivot is unknown or at an endpoint, or the
+    /// summary generation fails.
+    pub async fn compact_partial_session(
+        &mut self,
+        compactor: &crate::compaction::Compactor,
+        file_state: &crate::compaction::FileState,
+        messages: Vec<ChatMessage>,
+        seqs: &[u64],
+        direction: crate::compaction::PartialDirection,
+        pivot_seq: u64,
+    ) -> Result<Vec<Event>, LoopError> {
+        if seqs.len() != messages.len() {
+            return Err(LoopError::CompactionFailed(format!(
+                "stale seq stamps: {} for {} conversation messages",
+                seqs.len(),
+                messages.len()
+            )));
+        }
+        let Some(pivot_index) = seqs.iter().position(|seq| *seq == pivot_seq) else {
+            return Err(LoopError::CompactionFailed(format!(
+                "pivot seq {pivot_seq} is not a live message"
+            )));
+        };
+        let outcome = compactor
+            .compact_partial(&messages, direction, pivot_index)
+            .await
+            .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
+        // Manual-grade application (compact_session same-weight): replace
+        // the store with the rebuild, restore recent files AFTER it, count
+        // the head boundary over the whole output. The rebuild invalidates
+        // every staged span's coordinate (contract 200).
+        self.collapse_store.clear();
+        self.messages = crate::context::MessageStore::new();
+        for message in &outcome.messages {
+            self.messages.push(message.clone());
+        }
+        let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
+            Arc::new(crate::compaction::restore::FsRestoreReader);
+        for message in crate::compaction::restore::restore_messages(file_state, &reader) {
+            self.messages.push(message);
+        }
+        let head_len = self.messages.get().len();
+        self.usage_anchor = None;
+        self.messages.mark_sent();
+        self.rebuild_head_len = Some(head_len);
+        self.request_cache = None;
+        self.file_state = file_state.clone();
+        self.end_session_compact(false);
+        self.publish_ctx_snapshot();
+        let turn_id = self.compaction_turn_id();
+        Ok(vec![Event {
+            seq: next_seq(&[]),
+            ts: self.clock.now(),
+            turn_id,
+            kind: EventKind::Compaction {
+                reason: crate::compaction::CompactionReason::Manual
+                    .as_str()
+                    .to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: outcome.tokens_before,
+                tokens_after: outcome.tokens_after,
+                summary: Some(outcome.summary),
+                mode: Some(direction.as_str().to_owned()),
+                pivot_seq: Some(pivot_seq),
+            },
+            origin: None,
+        }])
     }
 
     /// Drives the production compaction triggers at the start of a turn
@@ -361,6 +593,367 @@ impl AgentLoop {
         .await;
     }
 
+    // ------------------------------------------------------------------
+    // Reactive overflow recovery (contract 198)
+    // ------------------------------------------------------------------
+
+    /// True when the loop's error is a typed context overflow the recovery
+    /// arm owns (contract 198): the token-gap PTL and the payload-oversize
+    /// family. Every other error keeps today's fail-the-turn behavior.
+    pub(super) fn is_typed_context_overflow(error: &LoopError) -> bool {
+        matches!(
+            error,
+            LoopError::Provider(
+                ProviderError::PromptTooLong { .. } | ProviderError::RequestTooLarge { .. }
+            )
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Context collapse (contract 200)
+    // ------------------------------------------------------------------
+
+    /// The turn-boundary staging (contract 200): the OLDEST aged span over
+    /// the staging threshold gets ONE synchronous summary request — the
+    /// configured model or the main model through its single source — and
+    /// joins the in-memory store. No background task exists; the summary
+    /// output caps at [`COLLAPSE_SUMMARY_CAP_TOKENS`]. Failures advance the
+    /// LOCAL breaker only (never the 027 global one); one success clears it.
+    pub(super) async fn collapse_stage_at_boundary(&mut self) {
+        if !self.collapse_enabled || self.collapse_summary_failures >= COLLAPSE_STAGE_FAILURE_LIMIT
+        {
+            return;
+        }
+        let messages = self.messages.get().to_vec();
+        let Some((start, end)) = crate::compaction::collapse::collapse_span_candidates(&messages)
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let threshold = self.collapse_stage_tokens.unwrap_or_else(|| {
+            self.context_manager.budget().autocompact_threshold * COLLAPSE_STAGE_THRESHOLD_RATIO
+                / 100
+        });
+        if crate::compaction::estimate_tokens_messages(&messages[start..end]) < threshold {
+            return;
+        }
+        let model = self
+            .collapse_model
+            .clone()
+            .unwrap_or_else(|| self.provider.model().to_owned());
+        let mut request_messages: Vec<ChatMessage> = messages[start..end].to_vec();
+        request_messages.push(ChatMessage::text("user", COLLAPSE_STAGE_PROMPT));
+        let request = ChatRequest {
+            model,
+            messages: request_messages,
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: true,
+        };
+        // The span's summary gets a bounded retry burst (contract 200):
+        // three consecutive failures stop staging for THIS turn — the flag
+        // is turn-level, reset at the next turn start; one success clears
+        // the streak.
+        for _ in 0..COLLAPSE_MAX_SUMMARY_ATTEMPTS {
+            match self.request_span_summary(clone_request(&request)).await {
+                Some(summary) => {
+                    self.collapse_store.stage(CollapseSpan {
+                        seq_range: (start, end),
+                        summary,
+                    });
+                    self.collapse_summary_failures = 0;
+                    return;
+                }
+                None => self.collapse_summary_failures += 1,
+            }
+        }
+    }
+
+    /// Runs the small staging request and collects the capped summary text;
+    /// `None` on any failure or an empty answer (the local breaker's input).
+    async fn request_span_summary(&self, request: ChatRequest) -> Option<String> {
+        let mut streaming = self.provider.stream_chat(request).await.ok()?;
+        let mut text = String::new();
+        while let Some(chunk) = streaming.as_mut().next().await {
+            match chunk {
+                Ok(ProviderChunk::Text { text: piece }) => text.push_str(&piece),
+                Ok(
+                    ProviderChunk::Usage { .. }
+                    | ProviderChunk::Reasoning { .. }
+                    // A staging request must never announce tool work.
+                    | ProviderChunk::ToolCall { .. },
+                ) => {}
+                Err(_) => return None,
+            }
+        }
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(crate::compaction::truncate_tokens(
+            &trimmed,
+            COLLAPSE_SUMMARY_CAP_TOKENS,
+        ))
+    }
+
+    /// Commits every staged span into the STORE (contract 200): each span's
+    /// range becomes its marker user message, the sent boundary preserved.
+    /// Local — zero model calls and ZERO rollout events (the store is
+    /// memory-only; the drain writes none either).
+    pub(super) fn collapse_drain(&mut self) {
+        if !self.collapse_store.has_spans() {
+            return;
+        }
+        let spans = self.collapse_store.spans().to_vec();
+        let old = self.messages.get();
+        let unsent = old.len() - self.messages.sent_count().min(old.len());
+        let mut messages: Vec<ChatMessage> = Vec::with_capacity(old.len());
+        let mut cursor = 0usize;
+        for span in &spans {
+            let (start, end) = span.seq_range;
+            if start >= cursor && start > cursor {
+                messages.extend_from_slice(&old[cursor..start]);
+            }
+            messages.push(ChatMessage::text(
+                "user",
+                format!("{COLLAPSE_MARKER}\n{}", span.summary),
+            ));
+            cursor = end.max(cursor);
+        }
+        if cursor < old.len() {
+            messages.extend_from_slice(&old[cursor..]);
+        }
+        self.messages = crate::context::MessageStore::new();
+        for message in messages {
+            self.messages.push(message);
+        }
+        let new_sent = self.messages.get().len().saturating_sub(unsent);
+        self.messages.mark_prefix_sent(new_sent);
+        self.collapse_store = CollapseStore::new();
+        self.request_cache = None;
+        self.publish_ctx_snapshot();
+    }
+
+    /// The projection's token savings (contract 200): staged spans count at
+    /// their marker cost, not their original cost — the projected view's
+    /// estimate sits below the raw store's.
+    pub(super) fn collapse_savings(&self) -> u64 {
+        if !self.collapse_enabled {
+            return 0;
+        }
+        crate::compaction::collapse::collapse_estimate_adjustment(
+            self.messages.get(),
+            self.collapse_store.spans(),
+        )
+    }
+
+    /// Runs one step of the reactive overflow-recovery chain (contract 198)
+    /// after a typed overflow on the MAIN request. Returns `true` when an
+    /// arm fired and the provider phase must be retried; `false` when the
+    /// chain is exhausted and the turn finalizes as `context_overflow`
+    /// (with the Stop/StopFailure hook faces suppressed).
+    ///
+    /// Arm order mirrors claude-code query.ts:1040-1160: breaker gate →
+    /// media strip (payload recovery — a token compaction cannot fix an
+    /// oversized image) → one full-session compaction shared by the PTL
+    /// entry and the media escalation. Contract 200 inserts its
+    /// staged-collapse drain at the single reserved trigger point directly
+    /// above the compaction arm.
+    pub(super) async fn recover_from_overflow(
+        &mut self,
+        events: &mut Vec<Event>,
+        error: &LoopError,
+    ) -> bool {
+        // Breaker gate: with the auto breaker open the recovery arm
+        // finalizes without attempting anything (contract 198) — a
+        // compaction behind an open breaker would defeat the breaker.
+        if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+            self.emit_reactive_diagnostic(
+                events,
+                "reactive_breaker_open",
+                "recovery skipped; the auto-compaction breaker is open",
+            )
+            .await;
+            return false;
+        }
+        // Contract 200 drain (the reserved single trigger point): a real
+        // PTL first commits every staged span into the storage — local, zero
+        // model calls, zero rollout events — and retries. Media errors skip
+        // the drain: collapsing text spans cannot shed image bytes.
+        if matches!(
+            error,
+            LoopError::Provider(ProviderError::PromptTooLong { .. })
+        ) && !self.collapse_drained_this_turn
+            && self.collapse_store.has_spans()
+        {
+            self.collapse_drained_this_turn = true;
+            self.collapse_drain();
+            return true;
+        }
+        // Media arm: shed the request's image parts (a request-view
+        // projection — the store keeps every image) at most once per turn.
+        // A body with no image parts has nothing to strip; it escalates
+        // straight to the compaction arm.
+        if matches!(
+            error,
+            LoopError::Provider(ProviderError::RequestTooLarge { .. })
+        ) && !self.media_strip_attempted
+            && self.store_has_image_parts()
+        {
+            self.media_strip_attempted = true;
+            self.strip_images_in_request = true;
+            return true;
+        }
+        // Compaction arm: one full-session compaction per turn, shared by
+        // the PTL entry and the media escalation. A spent budget means the
+        // retry after a recovery STILL overflowed — that failure counts
+        // into the breaker (contract 198: 恢复后重试仍溢出).
+        if self.reactive_recovery_attempted {
+            self.auto_compact_failures += 1;
+            if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+                self.notice_breaker_open(events).await;
+            }
+            self.emit_reactive_diagnostic(
+                events,
+                "reactive_retry_still_overflow",
+                &error.to_string(),
+            )
+            .await;
+            return false;
+        }
+        self.reactive_recovery_attempted = true;
+        match self.run_recovery_compaction(events).await {
+            RecoveryCompaction::Retried => true,
+            RecoveryCompaction::Exhausted(counted) => {
+                if counted
+                    && self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES
+                {
+                    self.notice_breaker_open(events).await;
+                }
+                false
+            }
+        }
+    }
+
+    /// Runs the recovery arm's ONE full-session compaction (contract 198):
+    /// the manual-grade round over the sent prefix with the unsent tail
+    /// preserved and the same rebuild + file-restore shape as the auto
+    /// driver (179 restore included), so the retry re-sends
+    /// 「边界+摘要+恢复段+未发提示」. The wire reason stays the manual
+    /// grade's label (contract 198 forbids wire-vocabulary changes); the
+    /// reactive trace lives in this round's `compact-N` turn id and the
+    /// `reactive_` diagnostics.
+    async fn run_recovery_compaction(&mut self, events: &mut Vec<Event>) -> RecoveryCompaction {
+        let Some(compactor) = self.compactor.clone() else {
+            // Nothing can fire: finalize without advancing the breaker (no
+            // round ran). Only bare test loops reach this — the production
+            // assembly always wires a driver.
+            self.emit_reactive_diagnostic(
+                events,
+                "reactive_compaction_unavailable",
+                "no compaction driver is wired for this loop",
+            )
+            .await;
+            return RecoveryCompaction::Exhausted(false);
+        };
+        let round = {
+            // The WHOLE store goes in (manual-grade, compact_session
+            // semantics): the overflowed request contained the unsent live
+            // prompt too, and the spec's retry face is 「边界+摘要+恢复段」
+            // — the prompt folds into the summary exactly as CC's reactive
+            // compact folds the query.
+            compactor
+                .compact(
+                    self.messages.get(),
+                    &self.file_state,
+                    self.session_summary_path.as_deref(),
+                    None,
+                )
+                .await
+        };
+        match round {
+            Ok(outcome) => {
+                self.apply_compaction_outcome(&outcome);
+                for event in crate::compaction::compaction_events(
+                    next_seq(events),
+                    &self.compaction_turn_id(),
+                    self.clock.now(),
+                    &outcome,
+                    crate::compaction::CompactionReason::Manual,
+                ) {
+                    self.emit_event(events, event).await;
+                }
+                self.end_session_compact(false);
+                self.last_assistant_at = Some(self.clock.now());
+                RecoveryCompaction::Retried
+            }
+            // A concurrent round holds the compaction mutex: the recovery
+            // does not fire and does not count (contract 198: 恢复不触发不
+            // 计 — the Busy skip class the auto driver established).
+            Err(crate::compaction::CompactionError::Busy) => {
+                self.emit_reactive_diagnostic(
+                    events,
+                    "reactive_compaction_skipped_busy",
+                    "another compaction round holds the mutex",
+                )
+                .await;
+                RecoveryCompaction::Exhausted(false)
+            }
+            Err(err) => {
+                self.auto_compact_failures += 1;
+                self.emit_reactive_diagnostic(
+                    events,
+                    "reactive_compaction_failed",
+                    &err.to_string(),
+                )
+                .await;
+                RecoveryCompaction::Exhausted(true)
+            }
+        }
+    }
+
+    /// Emits the shared `compaction_failed`-shaped diagnostic for one
+    /// reactive recovery arm (contract 198): the same Error-event shape the
+    /// auto driver's failure face uses, with the `reactive_` reason prefix
+    /// naming the arm that produced it.
+    async fn emit_reactive_diagnostic(
+        &mut self,
+        events: &mut Vec<Event>,
+        reason: &str,
+        detail: &str,
+    ) {
+        let turn_id = self.compaction_turn_id();
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id,
+                kind: EventKind::Error {
+                    kind: "compaction_failed".to_owned(),
+                    message: format!("{reason}: {detail}"),
+                },
+                origin: None,
+            },
+        )
+        .await;
+    }
+
+    /// True when any stored message carries an image content part
+    /// (contract 198): the media arm only spends its per-turn budget when
+    /// there is something to strip.
+    fn store_has_image_parts(&self) -> bool {
+        self.messages.get().iter().any(|message| {
+            message.content_parts.as_ref().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part, shadow_provider::ContentPart::Image { .. }))
+            })
+        })
+    }
+
     /// Re-appends the messages that were excluded from a compaction round
     /// (the unsent tail) so the round's live user prompt remains the final
     /// message of the store (contract 104). The messages stay unsent — the
@@ -377,6 +970,9 @@ impl AgentLoop {
     /// compacted base (contract 066 / 068). Shared by the auto-compaction and
     /// micro-compaction drivers (contract 102).
     fn apply_compaction_outcome(&mut self, outcome: &crate::compaction::CompactionOutcome) {
+        // The rebuild invalidates every staged span's coordinate (contract
+        // 200): the collapse store is memory-only and starts over.
+        self.collapse_store.clear();
         self.messages = crate::context::MessageStore::new();
         for message in &outcome.messages {
             self.messages.push(message.clone());

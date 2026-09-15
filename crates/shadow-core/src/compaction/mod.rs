@@ -78,6 +78,7 @@ pub const MAX_AUTO_COMPACTION_FAILURES: u32 = 3;
 pub use crate::prompt::texts::COMPACT_SUMMARY_PROMPT;
 pub use crate::prompt::texts::SUMMARY_LEAD_SENTENCE;
 
+pub mod collapse;
 mod llm;
 pub mod restore;
 
@@ -187,6 +188,57 @@ pub struct CompactionOutcome {
     pub file_state: FileState,
 }
 
+/// The direction of one partial compaction round (contract 199): which side
+/// of the pivot message is summarized and which is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialDirection {
+    /// Summarize everything AFTER the pivot; the prefix (seq ≤ pivot) is
+    /// kept verbatim and its request bytes stay cache-stable.
+    From,
+    /// Summarize everything UP TO AND INCLUDING the pivot; the tail
+    /// (seq > pivot) is kept verbatim, stripped of stale summary markers.
+    UpTo,
+}
+
+impl PartialDirection {
+    /// The wire `mode` string (contract 199).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::From => "from",
+            Self::UpTo => "up_to",
+        }
+    }
+
+    /// The direction's prompt-asset head (texts.rs single source — the
+    /// model-visible literal never lives next to its consumer).
+    #[must_use]
+    pub fn prompt_head(self) -> &'static str {
+        match self {
+            Self::From => crate::prompt::texts::PARTIAL_COMPACT_FROM_PROMPT,
+            Self::UpTo => crate::prompt::texts::PARTIAL_COMPACT_UP_TO_PROMPT,
+        }
+    }
+}
+
+/// The outcome of one partial compaction round (contract 199): the rebuilt
+/// message list replaces the conversation; the summary body rides the wire
+/// event.
+#[derive(Debug, Clone)]
+pub struct PartialCompactionOutcome {
+    /// The direction that ran.
+    pub direction: PartialDirection,
+    /// Token count before the round (the input view).
+    pub tokens_before: u64,
+    /// Token count after the round (the rebuilt view).
+    pub tokens_after: u64,
+    /// The rebuilt message list (kept side + summary marker in the
+    /// direction's order).
+    pub messages: Vec<ChatMessage>,
+    /// The generated summary body.
+    pub summary: String,
+}
+
 /// Generates a compaction summary from the conversation.
 pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
     /// Produces a summary of `messages`, capped to `cap_tokens`.
@@ -223,6 +275,29 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
         cap_tokens: u64,
         instructions: Option<&str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>;
+
+    /// Like [`SummaryGenerator::generate_with_instructions`], but with the
+    /// instruction HEAD replaced (contract 199 partial compact): the
+    /// direction asset is the whole prompt, not an appended note. The
+    /// default IGNORES the head and delegates — a non-prompt generator
+    /// (truncation) has no instruction face to swap, so its partial rounds
+    /// behave exactly like its full ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when generation fails; the caller falls back to a
+    /// full compaction.
+    fn generate_with_prompt_head(
+        &self,
+        messages: &[ChatMessage],
+        cap_tokens: u64,
+        prompt_head: &str,
+        instructions: Option<&str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
+    {
+        let _ = prompt_head;
+        self.generate_with_instructions(messages, cap_tokens, instructions)
+    }
 
     /// True when the generator's one-shot request must go out with
     /// `skip_cache_write` so the summary leaves no cache tail. Defaults to
@@ -444,6 +519,102 @@ impl Compactor {
     /// [`CompactionError::BaseOverBudget`] when the rebuilt base exceeds
     /// [`COMPACT_BASE_MAX_TOKENS`] (the stacked-caps regression contract 173
     /// refuses to enter).
+    /// Runs one PARTIAL compaction round around a pivot index (contract
+    /// 199): `From` summarizes the segment after the pivot — the summary
+    /// REQUEST still sees the full array (the tail has no cache worth
+    /// preserving) while the rebuild keeps `..=pivot_index` verbatim —
+    /// `UpTo` summarizes `..=pivot_index` (only that segment is sent) and
+    /// the rebuild keeps the tail verbatim, stripped of stale summary
+    /// markers (an old marker in the kept tail would shadow the new summary
+    /// in the resume-time reverse scan). The direction's prompt asset heads
+    /// the summary request; the PTL self-heal (exact-gap drops, attempt
+    /// cap) rides the generator's shared retry loop.
+    ///
+    /// `pivot_index` is a position into `messages` — the CALLER owns the
+    /// seq↔position mapping, so the pivot's identity stays a rollout seq
+    /// end to end without core ever guessing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactionError::SummaryFailed`] when the pivot sits at
+    /// the `From` endpoint (nothing after it to compact) or when the
+    /// summary generation fails after its retry budget.
+    pub async fn compact_partial(
+        &self,
+        messages: &[ChatMessage],
+        direction: PartialDirection,
+        pivot_index: usize,
+    ) -> Result<PartialCompactionOutcome, CompactionError> {
+        // The same one-round-at-a-time mutex the full round holds: a
+        // partial round is a compaction round to every other driver.
+        let _guard = self
+            .lock
+            .try_lock()
+            .map_err(|_busy| CompactionError::Busy)?;
+        if pivot_index >= messages.len() {
+            return Err(CompactionError::SummaryFailed(format!(
+                "pivot index {pivot_index} is outside the {}-message conversation",
+                messages.len()
+            )));
+        }
+        if direction == PartialDirection::From && pivot_index + 1 >= messages.len() {
+            return Err(CompactionError::SummaryFailed(
+                "no messages after the pivot to compact".to_owned(),
+            ));
+        }
+        let tokens_before = estimate_tokens_messages(messages);
+        let body = match direction {
+            PartialDirection::From => {
+                self.generator
+                    .generate_with_prompt_head(
+                        messages,
+                        SUMMARY_CAP_TOKENS,
+                        direction.prompt_head(),
+                        None,
+                    )
+                    .await?
+            }
+            // Only the to-compact segment goes out (contract 199): the kept
+            // tail never spends summary budget.
+            PartialDirection::UpTo => {
+                self.generator
+                    .generate_with_prompt_head(
+                        &messages[..=pivot_index],
+                        SUMMARY_CAP_TOKENS,
+                        direction.prompt_head(),
+                        None,
+                    )
+                    .await?
+            }
+        };
+        let marker = summary_message(&body);
+        let rebuilt = match direction {
+            PartialDirection::From => {
+                let mut kept = messages[..=pivot_index].to_vec();
+                kept.push(marker);
+                kept
+            }
+            PartialDirection::UpTo => {
+                let mut rebuilt = vec![marker];
+                rebuilt.extend(
+                    messages[pivot_index + 1..]
+                        .iter()
+                        .filter(|message| !is_compacted_marker(message))
+                        .cloned(),
+                );
+                rebuilt
+            }
+        };
+        let tokens_after = estimate_tokens_messages(&rebuilt);
+        Ok(PartialCompactionOutcome {
+            direction,
+            tokens_before,
+            tokens_after,
+            messages: rebuilt,
+            summary: body,
+        })
+    }
+
     pub async fn compact(
         &self,
         messages: &[ChatMessage],
@@ -752,6 +923,8 @@ pub fn compaction_events(
             tokens_before: outcome.tokens_before,
             tokens_after: outcome.tokens_after,
             summary,
+            mode: None,
+            pivot_seq: None,
         },
         origin: None,
     }]

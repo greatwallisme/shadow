@@ -922,6 +922,8 @@ mod tests {
                 tokens_before: 50_000,
                 tokens_after: 5_000,
                 summary: Some("summary".to_owned()),
+                mode: None,
+                pivot_seq: None,
             },
             origin: None,
         }
