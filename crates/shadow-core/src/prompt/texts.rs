@@ -81,7 +81,7 @@ pub const COLLAPSE_MARKER: &str = "[collapsed context]";
 /// The instruction appended to a span's staging summary request (contract
 /// 200): a small synchronous one-shot at the turn boundary. Model-visible —
 /// constant here, never inline at the staging site.
-pub const COLLAPSE_STAGE_PROMPT: &str = "Summarize the preceding tool work for later reference: keep every file path, command, identifier and result value the conversation may still need; drop narration.";
+pub const COLLAPSE_STAGE_PROMPT: &str = "Summarize the tool work in the messages that follow for later reference: keep every file path, command, identifier and result value the conversation may still need; drop narration.";
 
 /// Post-processing of a generated summary body before it enters the
 /// rebuilt context (contract 027 revision 2026-09-02): CC's

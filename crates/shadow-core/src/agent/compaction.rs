@@ -452,11 +452,11 @@ impl AgentLoop {
         }
         // Auto-compaction threshold: at most ONE round per turn. A Busy mutex
         // or a summary failure is best-effort skipped (never aborts the turn).
-        // The threshold judgement reads the SAME usage-anchored total the ctx
-        // snapshot publishes (contract 181 revision): the anchored total IS
-        // the full-store metering when no anchor exists, and a full local
-        // re-estimate here would resurrect the old dual-track drift through
-        // the trigger side. Only the sent prefix is compacted.
+        // The threshold judgement reads the SAME projected usage total the ctx
+        // snapshot publishes (contract 181 + 200 revision): the next request
+        // face is the projected view, and any other metering would resurrect
+        // the old dual-track drift through the trigger side. Only the sent
+        // prefix is compacted.
         //
         // Consecutive-failure circuit breaker (contract 027 revision
         // 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
@@ -465,7 +465,7 @@ impl AgentLoop {
         // without it a sustained provider outage turns every turn into one
         // wasted summary request). A manual `/compact` never consults the
         // breaker; any successful auto round resets the count.
-        let used_tokens = self.anchored_used_tokens();
+        let used_tokens = self.projected_used_tokens();
         if !compactor.should_compact(used_tokens) {
             return;
         }
@@ -624,26 +624,42 @@ impl AgentLoop {
         {
             return;
         }
-        let messages = self.messages.get().to_vec();
-        let Some((start, end)) = crate::compaction::collapse::collapse_span_candidates(&messages)
-            .into_iter()
-            .next()
-        else {
-            return;
+        // The candidate scan, the threshold judgement and the request build
+        // all consume BORROWED slices: the common no-candidate boundary never
+        // deep-copies the store — a per-turn full `ChatMessage` clone would
+        // be the R8-confirmed efficiency class (contract 115), the same
+        // discipline the trigger path already pins.
+        let (start, end, span_tokens) = {
+            let messages = self.messages.get();
+            let Some((start, end)) =
+                crate::compaction::collapse::collapse_span_candidates(messages)
+                    .into_iter()
+                    .next()
+            else {
+                return;
+            };
+            let threshold = self.collapse_stage_tokens.unwrap_or_else(|| {
+                self.context_manager.budget().autocompact_threshold * COLLAPSE_STAGE_THRESHOLD_RATIO
+                    / 100
+            });
+            let span_tokens = crate::compaction::estimate_tokens_messages(&messages[start..end]);
+            if span_tokens < threshold {
+                return;
+            }
+            (start, end, span_tokens)
         };
-        let threshold = self.collapse_stage_tokens.unwrap_or_else(|| {
-            self.context_manager.budget().autocompact_threshold * COLLAPSE_STAGE_THRESHOLD_RATIO
-                / 100
-        });
-        if crate::compaction::estimate_tokens_messages(&messages[start..end]) < threshold {
-            return;
-        }
         let model = self
             .collapse_model
             .clone()
             .unwrap_or_else(|| self.provider.model().to_owned());
-        let mut request_messages: Vec<ChatMessage> = messages[start..end].to_vec();
+        // The instruction LEADS the request: a span starts at the assistant
+        // tool-call announcement, so a trailing instruction would make the
+        // request assistant-first — a hard 400 on the Anthropic Messages API
+        // ("first message must use the \"user\" role"). One leading user
+        // instruction keeps a single request shape legal on every provider.
+        let mut request_messages: Vec<ChatMessage> = Vec::with_capacity(end - start + 1);
         request_messages.push(ChatMessage::text("user", COLLAPSE_STAGE_PROMPT));
+        request_messages.extend_from_slice(&self.messages.get()[start..end]);
         let request = ChatRequest {
             model,
             messages: request_messages,
@@ -655,13 +671,23 @@ impl AgentLoop {
         // The span's summary gets a bounded retry burst (contract 200):
         // three consecutive failures stop staging for THIS turn — the flag
         // is turn-level, reset at the next turn start; one success clears
-        // the streak.
+        // the streak. An interrupt is honored between attempts like any
+        // other provider phase (contract 038 face).
         for _ in 0..COLLAPSE_MAX_SUMMARY_ATTEMPTS {
+            if self.is_cancelled() {
+                return;
+            }
             match self.request_span_summary(clone_request(&request)).await {
                 Some(summary) => {
+                    // The savings are priced ONCE here and cached on the
+                    // span — no metering call ever re-tokenizes the body.
+                    let marker = crate::compaction::estimate_tokens(&format!(
+                        "{COLLAPSE_MARKER}\n{summary}"
+                    ));
                     self.collapse_store.stage(CollapseSpan {
                         seq_range: (start, end),
                         summary,
+                        savings: span_tokens.saturating_sub(marker),
                     });
                     self.collapse_summary_failures = 0;
                     return;
@@ -713,7 +739,7 @@ impl AgentLoop {
         let mut cursor = 0usize;
         for span in &spans {
             let (start, end) = span.seq_range;
-            if start >= cursor && start > cursor {
+            if start > cursor {
                 messages.extend_from_slice(&old[cursor..start]);
             }
             messages.push(ChatMessage::text(
@@ -743,10 +769,7 @@ impl AgentLoop {
         if !self.collapse_enabled {
             return 0;
         }
-        crate::compaction::collapse::collapse_estimate_adjustment(
-            self.messages.get(),
-            self.collapse_store.spans(),
-        )
+        crate::compaction::collapse::collapse_estimate_adjustment(self.collapse_store.spans())
     }
 
     /// Runs one step of the reactive overflow-recovery chain (contract 198)

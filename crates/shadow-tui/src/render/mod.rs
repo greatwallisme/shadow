@@ -728,8 +728,14 @@ pub(crate) fn bash_exec_row_texts(
 /// additionally archived into [`Model::text`] (contract 010/052 semantics).
 #[derive(Debug, Clone)]
 pub enum TimelineBlock {
-    /// A user message (dark background block, `› ` prefix).
-    User { text: String, height: BlockHeight },
+    /// A user message (dark background block, `› ` prefix). `seq` is the
+    /// prompt event's rollout seq — the exact anchor the partial-compaction
+    /// notice positions by (contract 199), immune to text truncation.
+    User {
+        text: String,
+        height: BlockHeight,
+        seq: u64,
+    },
     /// A tool invocation card merged into the chronological flow
     /// (contract 151): the card renders exactly where the ToolCall event
     /// landed, preserving the real thinking/execution order instead of a
@@ -1606,22 +1612,20 @@ pub fn compact_direction_key(event: &crossterm::event::Event) -> Option<CompactD
 }
 
 /// Inserts the partial-compaction summary notice at the PIVOT position
-/// (contract 199): after the last user block whose text starts with the
-/// pivot's preview line (the common pivot is a user message; the block
-/// stores its text verbatim), else appended at the timeline tail. The
-/// timeline is never truncated — the kept prefix stays visible, which is
-/// the whole point of `from` mode.
+/// (contract 199): right after the user block carrying the pivot's rollout
+/// seq — the block records the exact seq, so the position survives long
+/// first lines and image-only prompts a truncated text prefix could never
+/// match — else appended at the timeline tail. The timeline is never
+/// truncated: the kept prefix stays visible, which is the whole point of
+/// `from` mode.
 pub fn insert_pivot_notice(
     blocks: &mut std::collections::VecDeque<TimelineBlock>,
-    pivot_preview: &str,
+    pivot_seq: u64,
     message: String,
 ) {
-    let position = blocks.iter().rposition(|block| {
-        matches!(
-            block,
-            TimelineBlock::User { text, .. } if text.starts_with(pivot_preview)
-        )
-    });
+    let position = blocks
+        .iter()
+        .position(|block| matches!(block, TimelineBlock::User { seq, .. } if *seq == pivot_seq));
     let notice = TimelineBlock::Notice {
         level: NoticeLevel::Info,
         message,
@@ -2405,10 +2409,11 @@ impl Model {
     /// opens no block and emits no row.
     /// A user message is its own timeline block (dark background block,
     /// contract 131) — not a notice.
-    fn push_user_block(&mut self, text: String) {
+    fn push_user_block(&mut self, text: String, seq: u64) {
         self.blocks.push_back(TimelineBlock::User {
             text,
             height: BlockHeight::default(),
+            seq,
         });
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
             self.blocks.pop_front();
@@ -2616,7 +2621,7 @@ impl Model {
             EventKind::UserPrompt { text, images } => {
                 // Contract 181: an upload lands as text plus one summary
                 // notice per image (the timeline never renders pixels).
-                self.push_user_block(text);
+                self.push_user_block(text, event.seq);
                 for image in images {
                     self.push_notice(Notice::info(format!(
                         "[image {} {} bytes]",
@@ -2637,11 +2642,20 @@ impl Model {
             }
             EventKind::Compaction { .. } => {
                 // Contract 027 revision (claude-code parity, user-selected):
-                // a round that produced a summary rebuilt the conversation —
-                // the timeline folds with it, leaving one completion notice
-                // with the token delta. Rounds without a summary body
-                // (micro / session-memory reuse) keep the detailed line.
+                // a FULL round that produced a summary rebuilt the
+                // conversation — the timeline folds with it, leaving one
+                // completion notice with the token delta. A PARTIAL round
+                // (contract 199: mode from/up_to) never folds — `from`
+                // folding would hide the kept prefix that is its whole
+                // point — and its summary notice is the host's pivot-position
+                // insertion, so the generic fold notice stays off too. Rounds
+                // without a summary body (micro / session-memory reuse) keep
+                // the detailed line.
                 let summary = event.kind.compaction_summary().is_some();
+                let partial = summary && event.kind.compaction_mode() != "full";
+                if partial {
+                    return;
+                }
                 if summary {
                     self.clear_timeline();
                 }
@@ -4311,7 +4325,20 @@ impl Renderer {
                 Some(self.palette.dim),
             )));
         } else {
-            for (index, row) in picker.rows.iter().enumerate() {
+            // The domain is ALL live messages (contract 199), so the row
+            // list regularly outgrows the overlay: a sliding window keeps
+            // the selected row on screen — the stateless bottom-edge rule
+            // slides the view so `selected` is the last visible row once the
+            // list overflows, and shows the head untouched before that.
+            let visible = usize::from(inner.height.saturating_sub(1)); // the key footer row
+            let offset = picker.selected.saturating_sub(visible.saturating_sub(1));
+            for (index, row) in picker
+                .rows
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(visible.max(1))
+            {
                 let is_selected = index == picker.selected;
                 let marker = if is_selected { "→ " } else { "  " };
                 let mut spans = vec![
@@ -7040,6 +7067,103 @@ mod tests {
             "detailed notice renders: {joined}"
         );
         assert!(joined.contains("kept"), "content survives");
+    }
+
+    #[test]
+    fn test_partial_compaction_keeps_timeline_and_skips_fold_notice() {
+        // Contract 199: a PARTIAL round (mode from/up_to) never folds the
+        // timeline — `from` folding would hide the kept prefix that is its
+        // whole point — and the summary notice is the host's pivot-position
+        // insertion, so no generic fold notice is emitted either. A full
+        // round folds exactly as before (contract 027 revision).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(1, &"history ".repeat(40)));
+        model.flush_text();
+        let before = model.blocks.len();
+        model.apply(Event {
+            seq: 2,
+            ts: preview_ts(),
+            turn_id: "compact-1".to_owned(),
+            kind: EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 52_300,
+                tokens_after: 18_100,
+                summary: Some("the summary body".to_owned()),
+                mode: Some("from".to_owned()),
+                pivot_seq: Some(2),
+            },
+            origin: None,
+        });
+        assert_eq!(model.blocks.len(), before, "a partial round never folds");
+        let joined = render_lines(&mut model, 60, 20).join("\n");
+        assert!(
+            !joined.contains("Compacted 52300"),
+            "no generic fold notice on a partial round: {joined}"
+        );
+        // The full mode folds with the single completion notice, unchanged.
+        model.apply(event(3, &compaction_event_json(Some("the summary body"))));
+        assert_eq!(model.blocks.len(), 1, "a full round still folds");
+    }
+
+    #[test]
+    fn test_pivot_notice_positions_by_seq_beyond_preview_width() {
+        // Contract 199 revision: the notice anchors on the pivot block's
+        // recorded seq, so a first line longer than the picker's preview
+        // width — a truncated preview can never prefix-match its own block —
+        // still positions exactly at the pivot.
+        let mut blocks = std::collections::VecDeque::new();
+        for (seq, text) in [
+            (1_u64, format!("long first line {}", "x".repeat(120))),
+            (2, "short".to_owned()),
+        ] {
+            blocks.push_back(TimelineBlock::User {
+                text,
+                height: crate::render::BlockHeight::default(),
+                seq,
+            });
+        }
+        crate::render::insert_pivot_notice(&mut blocks, 1, "notice".to_owned());
+        assert_eq!(blocks.len(), 3, "inserted, never truncated");
+        assert!(
+            matches!(blocks.get(1), Some(TimelineBlock::Notice { .. })),
+            "right after pivot seq 1, not the tail"
+        );
+        // A pivot with no live user block (evicted / non-prompt face)
+        // degrades to the tail — never a wrong middle position.
+        crate::render::insert_pivot_notice(&mut blocks, 99, "tail notice".to_owned());
+        assert!(matches!(blocks.back(), Some(TimelineBlock::Notice { .. })));
+    }
+
+    #[test]
+    fn test_compact_pivot_overlay_scrolls_selection_into_view() {
+        // Contract 199: the picker's domain is ALL live messages, so the row
+        // list outgrows the overlay on real sessions — the sliding window
+        // keeps the selected row on screen instead of letting the operator
+        // confirm an invisible row.
+        let rows: Vec<crate::render::RewindPickerRow> = (0..40)
+            .map(|index| crate::render::RewindPickerRow {
+                seq: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                title_line: format!("message row {}", index + 1),
+                meta_line: format!("#{}", index + 1),
+            })
+            .collect();
+        let mut model = Model::new();
+        model.compact_pivot = Some(crate::render::RewindPickerPanel {
+            rows,
+            filter: String::new(),
+            selected: 39,
+        });
+        let joined = render_lines(&mut model, 80, 24).join("\n");
+        assert!(
+            joined.contains("message row 40"),
+            "the selected tail row is on screen: {joined}"
+        );
+        assert!(
+            !joined.contains("message row 1 "),
+            "the head scrolled out of the window: {joined}"
+        );
     }
 
     #[test]

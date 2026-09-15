@@ -378,6 +378,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive checkpoint kind only — header identity, no data migration",
     )
     .expect("shipped session v15 migration registers");
+    // The v15→v16 session extension really shipped (contract 199): the
+    // `compaction` kind gains the optional `mode` / `pivot_seq` fields.
+    // Additive event fields only — the header is untouched, and a missing
+    // pair reads as the full mode through the serde defaults, so the
+    // migration is an identity on the header.
+    log.register(
+        BreakingChange {
+            version: 16,
+            surface: Surface::Session,
+            description: "compaction kind gains mode / pivot_seq (partial rounds)".to_owned(),
+        },
+        "session: additive event fields only — header identity, serde defaults fill the pair",
+    )
+    .expect("shipped session v16 migration registers");
     // Contract 193: the configuration surface — the `[features]` section
     // with the single `checkpointing` key (the file-checkpoint
     // recoverability switch, security-classified). Additive schema on

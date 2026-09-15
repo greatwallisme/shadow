@@ -46,6 +46,11 @@ pub struct CollapseSpan {
     pub seq_range: (usize, usize),
     /// The staged summary body.
     pub summary: String,
+    /// The token estimate this span's marker saves over its body, computed
+    /// ONCE at stage time. Every later metering sums these constants —
+    /// re-tokenizing the span body on each publication would pay an
+    /// O(context) scan per store mutation (contract 200 revision).
+    pub savings: u64,
 }
 
 /// The per-loop collapse store (contract 200): in-memory, never written to
@@ -194,26 +199,18 @@ pub fn project_collapse_view(
     projected
 }
 
-/// The token-savings estimate of the projection (contract 200): what the
-/// spans cost minus what their markers cost — the amount the projected
-/// view's estimate sits BELOW the raw store's.
+/// The token-savings estimate of the projection (contract 200): the sum of
+/// each span's STAGED savings — what its body cost minus what its marker
+/// costs, cached on the span at stage time so no metering call re-reads or
+/// re-tokenizes the store.
 #[must_use]
-pub fn collapse_estimate_adjustment(messages: &[ChatMessage], spans: &[CollapseSpan]) -> u64 {
-    spans
-        .iter()
-        .map(|span| {
-            let original =
-                super::estimate_tokens_messages(&messages[span.seq_range.0..span.seq_range.1]);
-            let marker = super::estimate_tokens(&format!("{}\n{}", COLLAPSE_MARKER, span.summary));
-            original.saturating_sub(marker)
-        })
-        .sum()
+pub fn collapse_estimate_adjustment(spans: &[CollapseSpan]) -> u64 {
+    spans.iter().map(|span| span.savings).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compaction::ContextBudget;
 
     fn tool_round(id: &str, body: &str) -> Vec<ChatMessage> {
         vec![
@@ -299,31 +296,31 @@ mod tests {
             !candidates.iter().any(|(start, _)| *start > keep_start),
             "a run overlapping the keep region is dropped: {candidates:?}"
         );
-        let _ = ContextBudget::new(1);
     }
 
     #[test]
-    fn test_collapse_projection_leaves_storage_untouched() {
+    fn test_collapse_projection_shapes_the_request_view() {
         let conversation = aged_conversation(4);
-        let original = conversation.clone();
         let spans = vec![CollapseSpan {
             seq_range: (1, 3),
             summary: "the work".to_owned(),
+            savings: 12,
         }];
-        let projected = project_collapse_view(conversation, &spans, 0);
+        let projected = project_collapse_view(conversation.clone(), &spans, 0);
         // The request face: the span range becomes ONE marker message.
-        assert_eq!(projected.len(), original.len() - 2 + 1);
+        assert_eq!(projected.len(), conversation.len() - 2 + 1);
         assert!(
             projected[1].content.as_deref().is_some_and(|content| {
                 content.starts_with("[collapsed context]") && content.contains("the work")
             }),
             "the marker leads with the constant"
         );
-        // The storage face: byte-identical to the input.
-        assert_eq!(original[1].content, conversation_vec()[1].content);
-    }
-
-    fn conversation_vec() -> Vec<ChatMessage> {
-        aged_conversation(4)
+        // The messages OUTSIDE the span survive verbatim, in order — the
+        // projection is a request-view transform, so the kept faces are the
+        // input's own bytes. (The storage-untouched face is pinned by the
+        // loop-level `test_collapse_projection_leaves_storage_untouched`.)
+        assert_eq!(projected[0], conversation[0]);
+        assert_eq!(projected[2], conversation[3]);
+        assert_eq!(projected[3], conversation[4]);
     }
 }

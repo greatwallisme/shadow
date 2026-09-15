@@ -343,10 +343,24 @@ impl AgentLoop {
         let (failure_kind, result) = match outcome {
             // Contract 200: the turn-boundary staging runs at the turn's
             // successful close — synchronous, one small request, no
-            // background task.
+            // background task. It sits INSIDE the same whole-turn wall clock
+            // as the provider phases (contract 038): a stalled staging
+            // request ends the turn TimedOut like any other phase, it never
+            // extends the turn past the configured limit.
             Ok(Ok(())) => {
-                self.collapse_stage_at_boundary().await;
-                (None, Ok(()))
+                let staged = if let Some(limit) = self.turn_timeout {
+                    tokio::time::timeout(limit, self.collapse_stage_at_boundary())
+                        .await
+                        .is_ok()
+                } else {
+                    self.collapse_stage_at_boundary().await;
+                    true
+                };
+                if staged {
+                    (None, Ok(()))
+                } else {
+                    (Some("interrupted".to_owned()), Err(LoopError::TimedOut))
+                }
             }
             Ok(Err(error)) => (Some(classify_loop_error(&error)), Err(error)),
             Err(_elapsed) => (Some("interrupted".to_owned()), Err(LoopError::TimedOut)),

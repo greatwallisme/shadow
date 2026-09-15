@@ -954,6 +954,11 @@ impl AgentLoop {
     /// feedback is the CLI's timeline notice.
     pub fn clear_session(&mut self) {
         self.messages = crate::context::MessageStore::new();
+        // The staged-collapse spans are store INDICES of the cleared
+        // conversation (contract 200): stale coordinates would slice past
+        // the empty store on the very next metering, so the memory-only
+        // store resets together with the messages.
+        self.collapse_store.clear();
         self.request_cache = None;
         self.rebuild_head_len = None;
         self.end_session_compact(true);
@@ -11961,6 +11966,10 @@ mod tests {
                 .collect()
         }
 
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.requests.lock().expect("request log").clone()
+        }
+
         fn set_fail(&self, fail: bool) {
             self.fail.store(fail, std::sync::atomic::Ordering::Relaxed);
         }
@@ -12086,12 +12095,97 @@ mod tests {
             .stage(crate::compaction::collapse::CollapseSpan {
                 seq_range: (1, 3),
                 summary: "summary".to_owned(),
+                savings: 10,
             });
         let savings = loop_.collapse_savings();
         assert!(savings > 0, "the projection saves the span bodies");
         assert!(
             loop_.anchored_used_tokens().saturating_sub(savings) < raw,
             "the projected estimate sits below the raw store's"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_collapse_projection_leaves_storage_untouched() {
+        // The projection is a REQUEST-face transform (contract 200): a
+        // staged span changes what the next request sends, never the message
+        // store — verified across a real build_request round-trip.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (1, 3),
+                summary: "summary".to_owned(),
+                savings: 10,
+            });
+        let before = loop_.messages.get().to_vec();
+        let schema = loop_.schema_bytes();
+        let request = loop_.build_request(&schema);
+        assert_eq!(
+            loop_.messages.get(),
+            before.as_slice(),
+            "the store is byte-identical after the request build"
+        );
+        let markers = request
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.starts_with("[collapsed context]"))
+            })
+            .count();
+        assert_eq!(markers, 1, "the request face carries the span marker");
+    }
+
+    #[tokio::test]
+    async fn test_clear_session_resets_collapse_store() {
+        // A staged span is a store index of the CLEARED conversation: /clear
+        // resets the memory-only store together with the messages, or the
+        // very next metering slices past the empty store (contract 200 + 178
+        // junction).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (1, 5),
+                summary: "stale".to_owned(),
+                savings: 10,
+            });
+        loop_.clear_session();
+        assert!(
+            !loop_.collapse_store.has_spans(),
+            "the store reset with the conversation"
+        );
+        // The metering path that used to index the empty store runs clean.
+        loop_.publish_ctx_snapshot();
+    }
+
+    #[tokio::test]
+    async fn test_staging_request_leads_with_the_user_instruction() {
+        // A span starts at the assistant tool-call announcement: the
+        // instruction must LEAD the request so the conversation is
+        // user-first — the Anthropic Messages API hard-400s an
+        // assistant-first request (contract 200 revision).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_.collapse_stage_at_boundary().await;
+        assert!(loop_.collapse_store.has_spans(), "staging succeeded");
+        let requests = provider.requests();
+        let staging = requests.last().expect("the staging request");
+        assert_eq!(
+            staging
+                .messages
+                .first()
+                .map(|message| message.role.as_str()),
+            Some("user"),
+            "user-first on every provider"
         );
     }
 
@@ -12117,6 +12211,7 @@ mod tests {
             .stage(crate::compaction::collapse::CollapseSpan {
                 seq_range: (2, 3),
                 summary: "staged".to_owned(),
+                savings: 1,
             });
         loop_.inject("overflow now").expect("injects");
         let events = loop_.run_turn().await.expect("drain + compaction recover");
@@ -12305,6 +12400,7 @@ mod tests {
             .stage(crate::compaction::collapse::CollapseSpan {
                 seq_range: (0, 1),
                 summary: "collapsed summary".to_owned(),
+                savings: 1,
             });
         loop_.inject("first").expect("injects");
         loop_.run_turn().await.expect("turn 1");
@@ -12339,6 +12435,7 @@ mod tests {
             .stage(crate::compaction::collapse::CollapseSpan {
                 seq_range: (0, 1),
                 summary: "staged".to_owned(),
+                savings: 1,
             });
         let before = loop_.messages.get().to_vec();
         loop_.collapse_drain();
@@ -12368,6 +12465,7 @@ mod tests {
             .stage(crate::compaction::collapse::CollapseSpan {
                 seq_range: (0, 1),
                 summary: "staged".to_owned(),
+                savings: 1,
             });
         loop_.inject("still too big").expect("injects");
         let _ = loop_.run_turn().await;

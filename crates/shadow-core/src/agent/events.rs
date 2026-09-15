@@ -261,9 +261,7 @@ impl AgentLoop {
         let window = self.context_manager.budget().effective_window;
         // The collapse projection counts into the estimate (contract 200):
         // staged spans meter at their marker cost on the projected view.
-        let used = self
-            .anchored_used_tokens()
-            .saturating_sub(self.collapse_savings());
+        let used = self.projected_used_tokens();
         self.ctx_snapshot.publish(used, window);
     }
 
@@ -281,12 +279,28 @@ impl AgentLoop {
         );
     }
 
+    /// The projected-view usage total (contract 200 revision): THE single
+    /// source for both the ctx% display and the auto-compaction trigger —
+    /// two meterings for one number is the old dual-track drift. With a
+    /// usage anchor the provider already priced the PROJECTED request face
+    /// (`build_request` swaps staged spans for markers before sending), so
+    /// the anchored total stands as-is; without one the total is a
+    /// raw-store estimate that still prices span bodies, and the staged
+    /// savings come off exactly once.
+    pub(super) fn projected_used_tokens(&self) -> u64 {
+        if self.usage_anchor.is_some() {
+            self.anchored_used_tokens()
+        } else {
+            self.anchored_used_tokens()
+                .saturating_sub(self.collapse_savings())
+        }
+    }
+
     /// The usage-anchored ctx total: the provider's own report for the
     /// covered prefix plus the local estimate of everything AFTER it, or the
-    /// full local estimate when no anchor exists. THE single source for both
-    /// ctx% display and the auto-compaction threshold (contract 181
-    /// revision): two meterings for one number is the old dual-track drift
-    /// returning through the trigger side.
+    /// full local estimate when no anchor exists. The RAW metering face —
+    /// [`Self::projected_used_tokens`] is what both the display and the
+    /// trigger read (contract 181 + 200 revision).
     pub(super) fn anchored_used_tokens(&self) -> u64 {
         match self.usage_anchor {
             Some((hit, miss, completion, covered_len)) => {

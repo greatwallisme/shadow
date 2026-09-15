@@ -1078,11 +1078,10 @@ pub(crate) async fn run_compact_command(
 
 /// The outcome of a successful partial compaction (contract 199): the child
 /// session the continuation writes into and the pieces the caller needs to
-/// present the completion — the pivot's preview line anchors the notice
-/// insertion, the notice text is host-owned words.
+/// present the completion — the notice positions by the pivot's rollout seq
+/// (the caller already holds it), the notice text is host-owned words.
 pub(crate) struct PartialCompactOutcome {
     pub session_id: Option<String>,
-    pub pivot_preview: String,
     pub notice: String,
 }
 
@@ -1157,11 +1156,9 @@ pub(crate) async fn run_partial_compact_command(
     };
     let loaded = store.load(sid).map_err(|e| e.to_string())?;
     let (messages, seqs) = crate::run::reconstruct_messages_stamped(&loaded.events);
-    let pivot_index = seqs
-        .iter()
-        .position(|seq| *seq == pivot_seq)
-        .ok_or_else(|| format!("pivot #{pivot_seq} is not a live message"))?;
-    let pivot_preview = pivot_preview(&messages[pivot_index]);
+    if !seqs.contains(&pivot_seq) {
+        return Err(format!("pivot #{pivot_seq} is not a live message"));
+    }
     let file_state = shadow_core::compaction::file_state_from_events(&loaded.events);
     // Fork at ZERO (contract 027 revision, /compact same shape): the child's
     // first events ARE the kept-domain replay.
@@ -1250,7 +1247,6 @@ pub(crate) async fn run_partial_compact_command(
     );
     Ok(PartialCompactOutcome {
         session_id: Some(child),
-        pivot_preview,
         notice,
     })
 }
@@ -3055,7 +3051,7 @@ async fn event_loop(
                             }
                             shadow_tui::render::insert_pivot_notice(
                                 &mut model.blocks,
-                                &outcome.pivot_preview,
+                                pivot,
                                 outcome.notice,
                             );
                             model.flush_text();
@@ -15729,24 +15725,23 @@ mod tests {
         // The timeline: the notice lands after the pivot's user block and
         // nothing is truncated.
         let mut model = test_model();
+        // First lines deliberately EXCEED the picker preview width (60
+        // columns): a truncated preview can never text-prefix-match its own
+        // block, so the position must come from the recorded seq.
         for seq in 1..=3 {
             model.apply(shadow_protocol::Event {
                 seq,
                 ts: chrono::Utc::now(),
                 turn_id: format!("turn-{seq}"),
                 kind: shadow_protocol::EventKind::UserPrompt {
-                    text: format!("user message {seq} first line"),
+                    text: format!("user message {seq} {}", "long first line ".repeat(8)),
                     images: Vec::new(),
                 },
                 origin: None,
             });
         }
         let blocks_before = model.blocks.len();
-        shadow_tui::render::insert_pivot_notice(
-            &mut model.blocks,
-            &outcome.pivot_preview,
-            outcome.notice,
-        );
+        shadow_tui::render::insert_pivot_notice(&mut model.blocks, 2, outcome.notice);
         assert_eq!(model.blocks.len(), blocks_before + 1, "nothing truncated");
         // The notice sits right after the pivot block (#2 of 3 user blocks).
         let notice_index = model
@@ -15797,13 +15792,48 @@ mod tests {
                 .as_deref()
                 .is_some_and(|c| c.starts_with("[compacted session summary]"))
         );
-        // 2. TUI presentation: the notice insertion never truncates.
+        // 2. TUI presentation: the Compaction apply arm is mode-aware — a
+        // partial round neither folds the timeline nor emits the generic
+        // fold notice, and the notice insertion never truncates.
+        let mut partial_model = test_model();
+        partial_model.apply(shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::UserPrompt {
+                text: "kept prompt".to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        });
+        let blocks_before_apply = partial_model.blocks.len();
+        partial_model.apply(shadow_protocol::Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            turn_id: "compact-1".to_owned(),
+            kind: events[2].kind.clone(),
+            origin: None,
+        });
+        assert_eq!(
+            partial_model.blocks.len(),
+            blocks_before_apply,
+            "a partial round never folds the timeline"
+        );
+        assert!(
+            !partial_model.blocks.iter().any(|block| matches!(
+                block,
+                shadow_tui::render::TimelineBlock::Notice { message, .. }
+                    if message.starts_with("Compacted")
+            )),
+            "no generic fold notice on a partial round"
+        );
         let mut blocks = std::collections::VecDeque::new();
         blocks.push_back(shadow_tui::render::TimelineBlock::User {
             text: "second".to_owned(),
             height: shadow_tui::render::BlockHeight::default(),
+            seq: 2,
         });
-        shadow_tui::render::insert_pivot_notice(&mut blocks, "second", "notice".to_owned());
+        shadow_tui::render::insert_pivot_notice(&mut blocks, 2, "notice".to_owned());
         assert_eq!(blocks.len(), 2);
         // 4. The facts sidecar stamps file mtime + size and event counts —
         // it never reads Compaction content, so a partial boundary cannot
@@ -15813,20 +15843,44 @@ mod tests {
             !history.contains("Compaction"),
             "the sidecar never interprets compaction events"
         );
-        // 5. The audit projection surfaces mode@pivot for partial rounds.
-        let audit_line = shadow_audit::project(&shadow_protocol::Event {
-            seq: 3,
-            ts: chrono::Utc::now(),
-            turn_id: "compact-1".to_owned(),
-            kind: events[2].kind.clone(),
-            origin: None,
-        })
-        .expect("audited")
-        .summary;
+        // 5. The audit projection surfaces mode@pivot for partial rounds,
+        // and a partial line WITHOUT a pivot records none — never a
+        // fabricated "@0" pivot in the tamper-evident face.
+        let (audit_line, orphan_line) = audit_mode_lines();
         assert!(
             audit_line.contains("up_to@1"),
             "mode@pivot in the line: {audit_line}"
         );
+        assert!(
+            orphan_line.contains(" from:") && !orphan_line.contains('@'),
+            "pivot-less partial records no pivot: {orphan_line}"
+        );
+    }
+
+    /// Builds the two audit faces of the boundary enumeration (contract
+    /// 199): the partial line carrying mode@pivot and the pivot-less
+    /// partial line that must record no pivot at all.
+    fn audit_mode_lines() -> (String, String) {
+        let line = |mode: Option<&str>, pivot: Option<u64>, seq: u64| {
+            shadow_audit::project(&shadow_protocol::Event {
+                seq,
+                ts: chrono::Utc::now(),
+                turn_id: "compact-1".to_owned(),
+                kind: shadow_protocol::EventKind::Compaction {
+                    reason: "manual".to_owned(),
+                    strategy: "full".to_owned(),
+                    tokens_before: 100,
+                    tokens_after: 20,
+                    summary: Some("body".to_owned()),
+                    mode: mode.map(str::to_owned),
+                    pivot_seq: pivot,
+                },
+                origin: None,
+            })
+            .expect("audited")
+            .summary
+        };
+        (line(Some("up_to"), Some(1), 3), line(Some("from"), None, 4))
     }
 
     fn test_model() -> Model {

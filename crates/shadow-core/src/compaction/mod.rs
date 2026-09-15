@@ -804,8 +804,12 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 /// the leading sentence, then the capped summary body — the claude-code /
 /// codex same-shape placement (the model treats the compaction summary as a
 /// historical user turn; codex compact.rs notes the model is trained to see
-/// it as the last history item), contract 173.
-fn summary_message(summary: &str) -> ChatMessage {
+/// it as the last history item), contract 173. The ONE builder for the
+/// marker's wire-visible byte shape: every consumer (core write sites and
+/// the CLI resume reconstruction) goes through it, so the shapes cannot
+/// drift (contract 199 revision).
+#[must_use]
+pub fn summary_message(summary: &str) -> ChatMessage {
     ChatMessage::text(
         "user",
         format!("[compacted session summary]\n{SUMMARY_LEAD_SENTENCE}\n\n{summary}"),
@@ -1011,7 +1015,11 @@ fn rebuild_head_end(messages: &[ChatMessage]) -> usize {
 
 /// True for the `[compacted session summary]` marker message of a rebuild
 /// round (`user` role since contract 173; `system` for pre-173 sessions).
-pub(crate) fn is_compacted_marker(message: &ChatMessage) -> bool {
+/// The ONE predicate for the marker shape: the write site, the reverse
+/// scan and the CLI kept-tail strip all ask it, so a shape change moves
+/// every consumer together (contract 199 revision).
+#[must_use]
+pub fn is_compacted_marker(message: &ChatMessage) -> bool {
     message
         .content
         .as_deref()

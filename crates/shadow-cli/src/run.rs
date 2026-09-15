@@ -553,11 +553,7 @@ impl ReconState {
         self.seqs = kept_seqs;
         self.clear_pending();
         if let Some(summary) = summary {
-            let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
-            self.push_stamped(shadow_provider::ChatMessage::text(
-                "user",
-                format!("[compacted session summary]\n{lead}\n\n{summary}"),
-            ));
+            self.push_stamped(shadow_core::compaction::summary_message(summary));
         }
     }
 
@@ -571,11 +567,7 @@ impl ReconState {
         let mut rebuilt_messages = Vec::new();
         let mut rebuilt_seqs = Vec::new();
         if let Some(summary) = summary {
-            let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
-            rebuilt_messages.push(shadow_provider::ChatMessage::text(
-                "user",
-                format!("[compacted session summary]\n{lead}\n\n{summary}"),
-            ));
+            rebuilt_messages.push(shadow_core::compaction::summary_message(summary));
             rebuilt_seqs.push(self.current_seq);
         }
         for (message, seq) in std::mem::take(&mut self.messages)
@@ -583,7 +575,7 @@ impl ReconState {
             .zip(std::mem::take(&mut self.seqs))
         {
             if pivot_seq.is_some_and(|pivot| seq > pivot)
-                && !is_summary_marker_text(message.content.as_deref())
+                && !shadow_core::compaction::is_compacted_marker(&message)
             {
                 rebuilt_messages.push(message);
                 rebuilt_seqs.push(seq);
@@ -839,14 +831,6 @@ fn reconstruct_tool_result(
     ));
 }
 
-/// True for a full summary-marker message (`[compacted session summary]`
-/// head): the predicate the `up_to` kept-tail strip runs on (contract 199)
-/// and the same shape [`reconstruct_compaction`] and the core's
-/// `is_compacted_marker` write and test.
-fn is_summary_marker_text(content: Option<&str>) -> bool {
-    content.is_some_and(|text| text.starts_with("[compacted session summary]"))
-}
-
 /// Applies one compaction boundary to the reconstruction state (contract 027
 /// revision): every pre-boundary event is already folded into the summary, so
 /// the accumulated history drops and the state restarts from the summary
@@ -865,11 +849,7 @@ fn reconstruct_compaction(state: &mut ReconState, summary: Option<&str>) {
     state.has_tools = false;
     state.reasoning.clear();
     if let Some(summary) = summary {
-        let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
-        state.push_stamped(shadow_provider::ChatMessage::text(
-            "user",
-            format!("[compacted session summary]\n{lead}\n\n{summary}"),
-        ));
+        state.push_stamped(shadow_core::compaction::summary_message(summary));
     }
 }
 

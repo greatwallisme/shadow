@@ -208,10 +208,13 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // the full-mode default in one place.
             let scope = match event.kind.compaction_mode() {
                 "full" => String::new(),
-                partial => format!(
-                    " {partial}@{}",
-                    event.kind.compaction_pivot_seq().unwrap_or(0)
-                ),
+                // A partial line without a pivot records NO pivot: a
+                // fabricated "@0" would assert a pivot that does not exist
+                // in the tamper-evident face (contract 199 revision).
+                partial => match event.kind.compaction_pivot_seq() {
+                    Some(pivot) => format!(" {partial}@{pivot}"),
+                    None => format!(" {partial}"),
+                },
             };
             format!(
                 "compaction {reason}/{strategy}{scope}: {tokens_before} -> {tokens_after} tokens"
