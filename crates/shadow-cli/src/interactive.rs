@@ -749,13 +749,9 @@ async fn run_tui(
     // zombie after every clean quit.
     request_reader_shutdown(&exit_flip_tx);
     let _ = guard.restore();
-    // Contract 204 exit arm: every live LSP server shuts down in the ONE
-    // exit funnel (shutdown -> exit -> kill per server) — the terminal
-    // hangup path funnels here too, so no orphan server survives the
-    // session.
-    if let Some(manager) = &lsp_manager {
-        manager.shutdown_all().await;
-    }
+    // Contract 204 exit arm: the terminal hangup path funnels here too —
+    // reap through the single teardown point.
+    crate::run::reap_lsp(lsp_manager.as_ref()).await;
     // Contract 160 exit arm (interactive): drain in-flight extractions
     // (surfacing the gate-denial diagnostics) and run the opt-in dream
     // consolidation AFTER the terminal is restored — memory bookkeeping must

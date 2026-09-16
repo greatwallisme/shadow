@@ -11,7 +11,11 @@
 //! (a server that stops reading stdin cannot hang the client), frame decoding
 //! is cursor-based with an unframed-flood cap, and frame dispatch runs off
 //! the read loop on its own task so a slow server-request handler can never
-//! stall response routing or EOF detection.
+//! stall response routing or EOF detection. The decoupling is bounded, not
+//! unbounded: the read loop → dispatch queue holds at most
+//! [`FRAME_QUEUE_CAPACITY`] frames and at most
+//! [`MAX_CONCURRENT_SERVER_REQUESTS`] handlers run at once, so a runaway
+//! server meets backpressure instead of walking the process toward OOM.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -23,8 +27,8 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Child;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::error::LspError;
@@ -43,6 +47,24 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// to exit on its own before the kill signal fires, reused as the stdout
 /// harvest window after a natural child exit (contract 202 停止顺序).
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// The decoded-frame queue capacity (review round #2): the read loop and the
+/// dispatch task stay decoupled (a slow server-request handler must never
+/// stall response harvesting or EOF detection), but the queue between them
+/// needs a bound — a runaway server pushing 16MiB frames must hit
+/// backpressure instead of growing the process toward OOM. A well-behaved
+/// server never fills this: its frames arrive at the pace the client's own
+/// requests and pushes produce. The trade-off is deliberate and bounded:
+/// `send` awaits when full, so an extreme flood delays EOF detection on the
+/// read loop — preferable to unbounded memory.
+const FRAME_QUEUE_CAPACITY: usize = 256;
+
+/// The concurrent server-to-client request handler cap (review round #2):
+/// answers run detached from the frame queue, so without a cap a request
+/// flood would run unbounded handler tasks at once. Beyond the cap new
+/// answers wait on the semaphore before doing any work; the frame queue
+/// itself stays the backlog bound.
+const MAX_CONCURRENT_SERVER_REQUESTS: usize = 64;
 
 /// The connection lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +120,9 @@ struct Shared {
     /// Fired by `die`: wakes the reaper's stdout harvest window once the
     /// terminal transition happened.
     death_signal: Notify,
+    /// Bounds the concurrent server-to-client request handlers (review
+    /// round #2): acquired inside each answer task before any work.
+    server_request_permits: Semaphore,
 }
 
 impl std::fmt::Debug for Shared {
@@ -302,8 +327,9 @@ impl Connection {
             exit_status: Mutex::new(None),
             kill_signal: Notify::new(),
             death_signal: Notify::new(),
+            server_request_permits: Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS),
         });
-        let (frames_tx, frames_rx) = unbounded_channel::<Decoded>();
+        let (frames_tx, frames_rx) = channel::<Decoded>(FRAME_QUEUE_CAPACITY);
         let read_shared = Arc::clone(&shared);
         let read_handle = tokio::spawn(async move {
             read_loop(reader, read_shared, frames_tx).await;
@@ -358,6 +384,21 @@ impl Connection {
         *lock(&self.shared.crash_callback) = Some(callback);
     }
 
+    /// The three-arm lifecycle gate shared by `request` and `notify`
+    /// (review round #18 — the same match was copy-pasted at both faces).
+    /// # Errors
+    ///
+    /// Transport while shutting down or dead.
+    fn gate(&self) -> Result<(), LspError> {
+        match self.shared.state() {
+            ConnectionState::Active => Ok(()),
+            ConnectionState::ShuttingDown => {
+                Err(self.transport_error("connection is shutting down"))
+            }
+            ConnectionState::Dead => Err(self.transport_error("connection is dead")),
+        }
+    }
+
     /// Sends one request and awaits the routed response. `timeout` is the
     /// per-request deadline (contract 202 请求级超时决策): a timed-out
     /// request is failed as a transport error and its pending slot removed
@@ -379,13 +420,7 @@ impl Connection {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, LspError> {
-        match self.shared.state() {
-            ConnectionState::Active => {}
-            ConnectionState::ShuttingDown => {
-                return Err(self.transport_error("connection is shutting down"));
-            }
-            ConnectionState::Dead => return Err(self.transport_error("connection is dead")),
-        }
+        self.gate()?;
         self.request_inner(method, params, timeout).await
     }
 
@@ -450,13 +485,7 @@ impl Connection {
     /// Transport when the connection is dead or shutting down, or the write
     /// fails or times out.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
-        match self.shared.state() {
-            ConnectionState::Active => {}
-            ConnectionState::ShuttingDown => {
-                return Err(self.transport_error("connection is shutting down"));
-            }
-            ConnectionState::Dead => return Err(self.transport_error("connection is dead")),
-        }
+        self.gate()?;
         self.notify_inner(method, params).await
     }
 
@@ -558,26 +587,26 @@ async fn write_frame(shared: &Shared, frame: &[u8]) -> Result<(), String> {
     let timed_out = || {
         format!("write timed out after {WRITE_TIMEOUT:?} (server may have stopped reading stdin)")
     };
+    // The deadline-exhaustion disposition shared by the write and flush
+    // arms (review round #18): a timeout kills the connection — the frame
+    // may have landed half-written, and every byte that follows a
+    // half-written frame is stream garbage the connection cannot recover
+    // from.
+    let expired = |message: String| {
+        shared.die(&message);
+        shared.kill_signal.notify_one();
+        message
+    };
     let mut writer = shared.writer.lock().await;
     match tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(frame)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(format!("write failed: {error}")),
-        Err(_elapsed) => {
-            let message = timed_out();
-            shared.die(&message);
-            shared.kill_signal.notify_one();
-            return Err(message);
-        }
+        Err(_elapsed) => return Err(expired(timed_out())),
     }
     match tokio::time::timeout(WRITE_TIMEOUT, writer.flush()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(format!("flush failed: {error}")),
-        Err(_elapsed) => {
-            let message = timed_out();
-            shared.die(&message);
-            shared.kill_signal.notify_one();
-            Err(message)
-        }
+        Err(_elapsed) => Err(expired(timed_out())),
     }
 }
 
@@ -594,12 +623,30 @@ async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
     tokio::select! {
         status = child.wait() => {
             *lock(&shared.child_exited) = true;
+            let crashed = match &status {
+                Ok(exit) => !exit.success(),
+                Err(_) => true,
+            };
             let note = match status {
                 Ok(exit) if exit.success() => "process exited".to_owned(),
                 Ok(exit) => format!("process exited with {exit}"),
                 Err(error) => format!("waiting on the child failed: {error}"),
             };
             *lock(&shared.exit_status) = Some(note.clone());
+            if crashed {
+                // Crash判据 (review round #7): a non-zero exit (or a failed
+                // wait) is death NOW — the harvest window exists for NATURAL
+                // exits, where answered-but-unread frames may still drain.
+                // A crash that sat through it left the state Active for up
+                // to SHUTDOWN_GRACE, so ensure_started handed out a doomed
+                // client and the failure surfaced as a bare broken pipe
+                // instead of the true crash reason. die() only flips the
+                // state and resolves pending requests; frames already queued
+                // still drain through dispatch (notifications land), and the
+                // no-kill path is correct here — the child is already reaped.
+                shared.die(&note);
+                return;
+            }
             if tokio::time::timeout(SHUTDOWN_GRACE, shared.death_signal.notified())
                 .await
                 .is_err()
@@ -623,16 +670,19 @@ async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
 }
 
 /// The background read loop (crash判据 2: stdio EOF): decodes frames and
-/// hands them to the dispatch task over an unbounded channel — never awaits
-/// frame handling itself, so neither a slow server-request handler nor a
-/// contended write lock can stall response harvesting or EOF detection.
-/// Terminal conditions (EOF / frame error / read error) are queued as
+/// hands them to the dispatch task over the bounded frame queue — never
+/// awaits frame handling itself, so neither a slow server-request handler
+/// nor a contended write lock can stall response harvesting or EOF
+/// detection. The queue bound ([`FRAME_QUEUE_CAPACITY`]) is the deliberate
+/// backpressure point: on a frame flood the read loop parks on `send` until
+/// the dispatch task drains (delayed EOF beats unbounded memory). Terminal
+/// conditions (EOF / frame error / read error) are queued as
 /// [`Decoded::Terminal`] so the death transition happens AFTER every
 /// earlier frame has been routed.
 async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: R,
     shared: Arc<Shared>,
-    frames: UnboundedSender<Decoded>,
+    frames: Sender<Decoded>,
 ) {
     let mut decoder = FrameDecoder::new();
     let mut chunk = [0_u8; 8192];
@@ -650,7 +700,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     Some(note) => format!("{eof_reason}; {note}"),
                     None => eof_reason,
                 };
-                let _ = frames.send(Decoded::Terminal(reason));
+                let _ = frames.send(Decoded::Terminal(reason)).await;
                 return;
             }
             Ok(read) => {
@@ -663,7 +713,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                             // closed channel would be a defect — die
                             // directly (no dispatch task remains to consume
                             // a Terminal) and stop reading.
-                            if frames.send(Decoded::Frame(body)).is_err() {
+                            if frames.send(Decoded::Frame(body)).await.is_err() {
                                 shared.die("dispatch channel closed");
                                 shared.kill_signal.notify_one();
                                 return;
@@ -671,14 +721,18 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            let _ = frames.send(Decoded::Terminal(format!("frame error: {error}")));
+                            let _ = frames
+                                .send(Decoded::Terminal(format!("frame error: {error}")))
+                                .await;
                             return;
                         }
                     }
                 }
             }
             Err(error) => {
-                let _ = frames.send(Decoded::Terminal(format!("read failed: {error}")));
+                let _ = frames
+                    .send(Decoded::Terminal(format!("read failed: {error}")))
+                    .await;
                 return;
             }
         }
@@ -691,7 +745,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
 /// frame queue. The notification handler runs inline by contract — the 204
 /// diagnostic callback is a synchronous short critical section; if a handler
 /// ever becomes slow, evaluate a handler pool there (out of scope here).
-async fn dispatch_task(shared: Arc<Shared>, mut frames: UnboundedReceiver<Decoded>) {
+async fn dispatch_task(shared: Arc<Shared>, mut frames: Receiver<Decoded>) {
     while let Some(item) = frames.recv().await {
         match item {
             Decoded::Frame(body) => dispatch(&shared, &body),
@@ -775,6 +829,13 @@ fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
 /// handler (or a `None` from it) the reply is `MethodNotFound` (contract 202
 /// 未知客户端请求场景 — 按协议回错).
 async fn answer_server_request(shared: Arc<Shared>, id: Value, method: String, params: Value) {
+    // Concurrency cap (review round #2): acquired here — inside the spawned
+    // task — so a flood beyond [`MAX_CONCURRENT_SERVER_REQUESTS`] waits on
+    // the semaphore instead of running unbounded handlers at once. The
+    // semaphore is never closed, so the error arm is unreachable.
+    let Ok(_permit) = shared.server_request_permits.acquire().await else {
+        return;
+    };
     let handler = lock(&shared.request_handler).clone();
     let reply = match handler {
         Some(handler) => match handler(method.clone(), params).await {

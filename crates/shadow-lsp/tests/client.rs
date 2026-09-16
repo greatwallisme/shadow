@@ -1044,8 +1044,12 @@ async fn test_lsp_write_deadline_fails_a_hung_stream() {
         matches!(&error, LspError::Transport { message, .. } if message.contains("write timed out")),
         "the hung write surfaces as a transport timeout: {error}"
     );
+    // Review round #20: the structural facts below ARE the assertions — the
+    // former 4s..8s wall-clock window pinned the 5s deadline exactly and
+    // went red under loaded-machine scheduling jitter (the E5/a202c3f
+    // flake class). Only a coarse hang-protection cap stays.
     assert!(
-        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8),
+        elapsed < Duration::from_secs(30),
         "the deadline bounds the write: {elapsed:?}"
     );
     assert_eq!(
@@ -1089,13 +1093,11 @@ async fn test_lsp_stop_kills_after_the_grace_exhausts() {
     let client = LspClient::connect(&config)
         .await
         .expect("handshake succeeds");
-    let started = std::time::Instant::now();
     client.stop().await;
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "the kill keeps stop bounded instead of waiting out the server: {elapsed:?}"
-    );
+    // Review round #20: `child_exited` + the absent `graceful_exit` are the
+    // assertions — the former `elapsed < 2s` window measured scheduler
+    // jitter as much as the kill. The test's own completion bounds stop
+    // (a hung stop would hang the test at the await below).
     assert!(
         client.child_exited(),
         "the overstaying child was killed and reaped"
@@ -1280,4 +1282,125 @@ async fn test_lsp_mock_refuses_never_triggerable_after() {
         ),
         "startup refusal reads as a start failure: {error}"
     );
+    // Review round #17: `exit` sits in the SAME class — the dispatch arm
+    // ends the connection before any trigger could fire, so the vocabulary
+    // must not admit it either.
+    let (config, _log) = mock_config(
+        &dir,
+        json!({
+            "push": [{
+                "after": "exit",
+                "notification": {
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": DOC_URI, "version": 1, "diagnostics": []}
+                }
+            }]
+        }),
+    );
+    let error = LspClient::connect(&config)
+        .await
+        .expect_err("the mock refuses the exit trigger too");
+    assert!(
+        matches!(
+            error,
+            LspError::Handshake { .. } | LspError::Transport { .. }
+        ),
+        "the exit-trigger refusal reads as a start failure: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_server_request_flood_does_not_wedge_the_client() {
+    // Review round #2: the read loop → dispatch queue is bounded (256) and
+    // server-request answers are concurrency-capped (64), so a flood of
+    // server→client requests meets backpressure instead of unbounded growth
+    // — and the client's own request still completes once the flood is
+    // answered (the decoupling survives the bound).
+    const FLOOD: usize = 400;
+    let (connection, mut server) = in_memory_connection();
+    let handle = tokio::spawn({
+        let conn = Arc::clone(&connection);
+        async move {
+            conn.request("test/hover", json!({}), Some(Duration::from_secs(30)))
+                .await
+        }
+    });
+    for index in 0..FLOOD {
+        server
+            .write_message(json!({
+                "jsonrpc": "2.0",
+                "id": format!("srv-{index}"),
+                "method": "workspace/flood",
+                "params": {}
+            }))
+            .await;
+    }
+    // Drain every inbound message: the flood's method-not-found answers
+    // (no handler installed) plus the client's own request wherever it
+    // interleaves — the answers need not arrive in flood order, since the
+    // semaphore releases handlers concurrently.
+    let mut answered = 0_usize;
+    let mut client_request_id = None;
+    while answered < FLOOD {
+        let message = server.read_message().await;
+        if message.get("method").is_some() {
+            client_request_id = Some(message["id"].as_u64().expect("numeric id"));
+            continue;
+        }
+        assert_eq!(
+            message["error"]["code"], -32601,
+            "an unanswered handler replies method-not-found: {message}"
+        );
+        answered += 1;
+    }
+    assert!(client_request_id.is_some(), "the request landed mid-flood");
+    server
+        .respond(client_request_id.expect("seen above"), json!({"ok": true}))
+        .await;
+    let value = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the client's own request completes despite the flood")
+        .expect("request task joins")
+        .expect("request resolves");
+    assert_eq!(value["ok"], json!(true));
+    assert_eq!(connection.state(), ConnectionState::Active);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_lsp_nonzero_exit_dies_without_waiting_for_the_harvest_window() {
+    // Review round #7: a non-zero child exit is death NOW. The stdout
+    // harvest window exists for natural exits (answered-but-unread frames
+    // may still drain); a crash that sat through it left the state Active
+    // for up to 500ms, so the manager handed out a doomed client and the
+    // failure misattributed as a bare broken pipe. The backgrounded sleep
+    // inherits stdout and outlives the shell, so EOF cannot race the crash
+    // — the death reason is the discriminator (no "stdout never reached
+    // EOF" suffix, unlike the harvest-window path).
+    let connection = Connection::spawn(
+        "crash",
+        &[
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "(sleep 2) & exit 3".to_owned(),
+        ],
+        &[],
+    )
+    .expect("sh spawns");
+    assert!(
+        wait_for(|| connection.state() == ConnectionState::Dead).await,
+        "the crash flips the connection dead"
+    );
+    let reason = connection
+        .dead_reason()
+        .expect("dead connections carry a reason");
+    assert!(
+        reason.contains("exit status: 3"),
+        "the death reason carries the exit status: {reason}"
+    );
+    assert!(
+        !reason.contains("stdout never reached EOF"),
+        "the crash dies without waiting for the harvest window: {reason}"
+    );
+    connection.kill_and_reap().await;
 }

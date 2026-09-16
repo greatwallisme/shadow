@@ -420,13 +420,8 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         }
     }
     // Contract 204 exit arm (review round D3): stdin EOF is the session
-    // end, so the lsp manager reaps every live server (shutdown→exit→kill)
-    // the same way the interactive exit funnel and run's fail/happy paths
-    // do — a leaked Arc here would orphan the lazily spawned servers on a
-    // long-running rpc host.
-    if let Some(manager) = &lsp_manager {
-        manager.shutdown_all().await;
-    }
+    // end — reap through the single teardown point.
+    crate::run::reap_lsp(lsp_manager.as_ref()).await;
     ExitCode::SUCCESS
 }
 

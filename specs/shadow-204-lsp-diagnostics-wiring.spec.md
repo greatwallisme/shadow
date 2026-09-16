@@ -36,6 +36,12 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   条目时，块尾追加 `...[N dropped by the caps]` 标注（与 truncated 标注同族）——溢出
   计数必须精确（round-cap 触发时计入全部未注入条目，而非仅当前条）且必须到达消费者，
   注入块是诊断面唯一有读者的位置
+  [2026-09-17 复审修复轮定夺：修订留痕消息钳制与零交付不变量] 单条 message 显示层
+  钳制 500 字符（尾部 `...[N chars total]` 标注原始长度；去重指纹基于原始结构不受
+  钳制影响）——一条超长 message 不得吃掉整块行预算；零交付不变量：回合有 pending
+  时注入块必产出（极端不可整行容纳时交付仅含首尾包装与截断标注的最小块），被跳过
+  条目不记已投递集合（server 原样重推可复活）；溢出精确计数扩展到 round-cap 触发
+  后未访问文件的每文件超限丢弃
 - 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
   跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
 - 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；
@@ -136,6 +142,19 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   当 注入整形
   那么 块在 4000 字符内且带截断标注
 
+场景: 单条超长消息钳制不吞整轮
+  测试: test_lsp_diagnostics_oversized_message_does_not_swallow_the_round
+  假设 一条 5000 字符 message 的诊断与另一文件两条正常诊断同时 pending
+  当 注入整形
+  那么 正常诊断行照常注入且超长行以钳制形式落地并带 `...[5000 chars total]` 长度标注
+
+场景: 零交付时仍交付最小注入块
+  测试: test_lsp_diagnostics_zero_delivery_still_delivers_the_wrapper
+  假设 单条诊断的路径行超整块行预算无法容纳
+  当 注入整形
+  那么 产出仅含首尾包装与 `...[truncated]` 标注的最小块（有 pending 必有输出）且
+    被跳过条目不记入已投递集合
+
 场景: 已投递诊断去重不重复注入
   测试: test_lsp_diagnostics_deduplicated_across_rounds
   假设 同一批诊断已随上一轮注入
@@ -178,6 +197,13 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   当 注入整形触发每轮上限
   那么 溢出计数为全部被丢弃条目数（每文件超限 16 + 每轮截断 10 = 26）且注入块尾
     带 `...[26 dropped by the caps]` 溢出标注
+
+场景: 上限丢弃计数覆盖触发后未访问文件
+  测试: test_lsp_diagnostics_round_cap_counts_drops_in_unvisited_files
+  假设 六个文件各 14 条诊断（每文件限量 10、每轮限量 30）
+  当 注入整形触发每轮上限
+  那么 溢出计数含全部六个文件的每文件超限丢弃（24 + 每轮截断 30 = 54）且注入块尾
+    带 `...[54 dropped by the caps]` 溢出标注
 
 场景: 装配失败降级会话继续
   测试: test_lsp_wiring_failure_degrades_session_build

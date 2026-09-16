@@ -456,3 +456,34 @@ async fn test_lsp_one_server_start_failure_isolated() {
     );
     manager.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn test_lsp_uppercase_extension_config_routes() {
+    // Review round #10: declared extensions normalize to the routing key at
+    // every inlet (the config map and the route table build), so a config
+    // carrying uppercase keys routes exactly the way `extension_of`'s
+    // lowercase queries read — `component.TS` behaves like `component.ts`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_server("upper", dir.path(), &[("TS", "typescript")], json!({}));
+    let manager = LspManager::new(vec![config], 50);
+    assert!(
+        manager.routes_file(std::path::Path::new("component.TS")),
+        "the uppercase declared key routes the uppercase queried path"
+    );
+    assert!(
+        manager.routes_file(std::path::Path::new("component.ts")),
+        "the lowercase query hits the same route"
+    );
+    let source = write_source(dir.path(), "component.TS");
+    let document = manager
+        .open_document(&source)
+        .await
+        .expect("opens on the normalized route");
+    assert_eq!(document.server, "upper");
+    assert!(
+        wait_for(|| read_log(&log).contains(&"textDocument/didOpen".to_owned())).await,
+        "the uppercase path opened end to end: {:?}",
+        read_log(&log)
+    );
+    manager.shutdown_all().await;
+}

@@ -1167,6 +1167,21 @@ pub(crate) fn attach_lsp_faces(
     }
 }
 
+/// Reaps every live LSP server at session end (contract 204 exit arm) —
+/// the SINGLE teardown point paired with [`attach_lsp_faces`]' single
+/// assembly point (review round #14: the D6 drift class lived on the
+/// teardown side too — the entries each re-implemented the same if-let +
+/// `shutdown_all` block with their own comment, and rpc's EOF arm was
+/// itself restored by a review round as exactly that kind of missed arm).
+/// `serve` is the documented exemption: its manager's lifetime is the
+/// PROCESS lifetime (no session exit funnel; kill_on_drop is the
+/// backstop), so it never calls this.
+pub(crate) async fn reap_lsp(lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>) {
+    if let Some(manager) = lsp_manager {
+        manager.shutdown_all().await;
+    }
+}
+
 /// Runs every declared handshake concurrently (contract 186) — the half a
 /// background task owns. Registration never happens here: it lands in the
 /// caller ([`land_mcp_wiring`]) so the interactive entry can keep the
@@ -2588,9 +2603,7 @@ async fn fail_turn(
     lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>,
 ) -> ExitCode {
     persist_terminal_events(store, session_id, agent);
-    if let Some(manager) = lsp_manager {
-        manager.shutdown_all().await;
-    }
+    reap_lsp(lsp_manager).await;
     if json {
         let report = serde_json::json!({
             "ok": false,
@@ -3003,12 +3016,8 @@ pub async fn run(
     // with the process (CC finalizePendingAsyncHooks parity). Exit-path
     // only: the turn flow and 013's fire-and-forget faces are untouched.
     agent.reap_background_hook_failures();
-    // Contract 204 exit arm: every live LSP server shuts down before the
-    // process exits (shutdown → exit → kill per server) — a leaked Arc at
-    // main-return would orphan them, so this is an explicit ordered reap.
-    if let Some(manager) = &lsp_manager {
-        manager.shutdown_all().await;
-    }
+    // Contract 204 exit arm: the single teardown point (reap_lsp).
+    reap_lsp(lsp_manager.as_ref()).await;
     // 187-F14: the reap batch's turn id is parent-attributed from the loop's
     // own counter, not inferred from `events` — a delegation-failing turn's
     // tail can be a child-attributed record whose turn id is a subagent_id,
@@ -5052,7 +5061,6 @@ mod tests {
         // The declarations arrive via the GLOBAL layer: since review round
         // C1 the project layer is stripped for the lsp.servers family, so
         // the global layer is the operator surface for LSP servers.
-        let (_dir, _guard) = temp_dir();
         let global = toml::from_str::<toml::Table>(
             "[lsp.servers.bad]\ncommand = \"x\"\n\n\
              [lsp.servers.good]\ncommand = \"rust-analyzer\"\n\
@@ -9169,7 +9177,16 @@ mod tests {
         let reconstruct_start = run_source
             .find("pub(crate) fn reconstruct_messages_stamped")
             .expect("the reconstruct fn is present");
-        let reconstruct_body = &run_source[reconstruct_start..];
+        // The scan covers ONLY the fn's own body (review round #11): the
+        // pre-fix slice ran to EOF, so a stray `EventKind::*` construction
+        // anywhere below — persist paths, mod tests — satisfied these
+        // contains-checks with no replay arm existing. A top-level item
+        // ends at its first column-0 `"\n}"` (nested closing braces are
+        // indented), which uniquely terminates the fn.
+        let body_end = run_source[reconstruct_start..]
+            .find("\n}")
+            .expect("a top-level fn ends at its column-0 closing brace");
+        let reconstruct_body = &run_source[reconstruct_start..reconstruct_start + body_end + 2];
         for name in &names {
             let arm = format!("EventKind::{name}");
             assert!(
@@ -9238,6 +9255,52 @@ mod tests {
                         .is_some_and(|content| content.contains(marker))),
                 "{marker} replays as a user message: {messages:?}"
             );
+        }
+    }
+    #[test]
+    fn test_lsp_reap_lsp_is_the_single_production_teardown() {
+        // Review round #14: the session-end LSP teardown was four verbatim
+        // if-let blocks with per-site comments — the D6 drift class on the
+        // teardown side (rpc's EOF arm was itself restored by a review
+        // round as exactly that kind of missed arm). The uniqueness is
+        // structural: outside test modules `shutdown_all` appears exactly
+        // once — inside `reap_lsp` — every session entry calls `reap_lsp`,
+        // and `serve` stays the documented process-lifetime exemption.
+        for (file, source, may_reap) in [
+            ("run.rs", include_str!("run.rs"), true),
+            ("interactive.rs", include_str!("interactive.rs"), true),
+            ("rpc.rs", include_str!("rpc.rs"), true),
+            ("serve.rs", include_str!("serve.rs"), false),
+        ] {
+            // The production face ends where the test module begins.
+            let production = source.split("#[cfg(test)]").next().expect("split yields");
+            let teardowns = production.matches(".shutdown_all()").count();
+            let reaps = production.matches("reap_lsp(").count();
+            if file == "run.rs" {
+                assert_eq!(
+                    teardowns, 1,
+                    "run.rs: the one production shutdown_all lives in reap_lsp"
+                );
+                assert!(
+                    production.contains("pub(crate) async fn reap_lsp"),
+                    "run.rs hosts the single teardown point"
+                );
+            } else if may_reap {
+                assert_eq!(
+                    teardowns, 0,
+                    "{file}: no inline teardown blocks (call reap_lsp)"
+                );
+                assert!(reaps >= 1, "{file}: the exit funnel calls reap_lsp");
+            } else {
+                assert_eq!(
+                    teardowns, 0,
+                    "serve.rs: process-lifetime manager, no session teardown"
+                );
+                assert_eq!(
+                    reaps, 0,
+                    "serve.rs: the documented exemption never reaps per session"
+                );
+            }
         }
     }
 }

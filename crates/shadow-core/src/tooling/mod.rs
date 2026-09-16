@@ -1338,10 +1338,13 @@ impl Tool for EditTool {
                 message: e.to_string(),
             })??;
             // Contract 204: the LSP edit-sync hook (didChange full text +
-            // didSave on the routed server) — awaited but bounded: the
-            // connection's write deadline caps the wait, so a hung server
-            // cannot stall the tool result. Best-effort by contract: the
-            // write already landed.
+            // didSave on the routed server) — awaited, with the wait
+            // bounded by the per-write deadline ONLY while the connection
+            // is live; a dead server with `restart_on_crash` on pays a
+            // full restart here (spawn + handshake, bounded by
+            // `startup_timeout`, default 30s) — the tool result stalls no
+            // longer than that. Best-effort by contract: the write already
+            // landed.
             if let Some(hook) = &ctx.lsp_edit {
                 hook.file_edited(&hook_path).await;
             }

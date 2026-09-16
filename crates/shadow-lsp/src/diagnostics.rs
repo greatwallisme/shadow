@@ -10,6 +10,7 @@
 //! the delivered fingerprints for that URI so the post-fix push injects
 //! afresh (the CC dedup-trap fix, `3118.js:351-361`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::json;
@@ -33,6 +34,15 @@ const TRUNCATED_MARKER: &str = "\n...[truncated]";
 /// both markers land (review round C17 — the cap drops must be visible,
 /// not silent).
 const OVERFLOW_MARKER_SLACK: usize = 48;
+
+/// Per-message display clamp (review round #1): one oversized message —
+/// rust-analyzer macro expansions and type dumps reach thousands of chars —
+/// must not eat the whole block budget and zero out the round. Sized so the
+/// actionable head of any message survives (error text is front-loaded)
+/// while ~6 clamped lines still fit the 4000-char block. Display-only: the
+/// dedup fingerprint ([`canonical`]) is built from the raw diagnostic, so
+/// clamping never changes dedup semantics.
+const MAX_MESSAGE_CHARS: usize = 500;
 
 /// The block's fixed wrapper: every drain output is `header + lines +
 /// footer`, with [`TRUNCATED_MARKER`] appended after the footer when the
@@ -241,22 +251,34 @@ impl DiagnosticsBuffer {
             .values()
             .map(|entries| entries.len().min(MAX_PER_FILE))
             .sum();
+        // The per-file cap drops are totalled up front too (review round
+        // #6): when the round cap trips, the files after the break are
+        // never visited, so their per-file drops would be counted nowhere —
+        // the break arm folds in the un-visited remainder instead.
+        let total_file_drops: u64 = by_file
+            .values()
+            .map(|entries| entries.len().saturating_sub(MAX_PER_FILE) as u64)
+            .sum();
         let overflow_at_start = self.overflow;
         let mut lines = String::new();
         let mut written = 0_usize;
         let mut emitted = 0_usize;
         let mut truncated = false;
+        let mut file_drops_counted = 0_u64;
         let mut delivered_now: Vec<(String, String)> = Vec::new();
         'files: for (uri, mut entries) in by_file {
             entries.sort_by_key(|entry| entry.diagnostic.severity.map_or(Severity::Hint, |s| s));
             let kept_count = entries.len().min(MAX_PER_FILE);
+            let file_drops = entries.len().saturating_sub(kept_count) as u64;
             let mut entries_iter = entries.into_iter();
             let kept: Vec<PendingEntry> = entries_iter.by_ref().take(kept_count).collect();
             // The per-file cap drop: never delivered (revivable), counted.
-            self.overflow += entries_iter.count() as u64;
+            self.overflow += file_drops;
+            file_drops_counted += file_drops;
             for entry in kept {
                 if emitted >= MAX_PER_ROUND {
                     self.overflow += (total_kept - emitted) as u64;
+                    self.overflow += total_file_drops - file_drops_counted;
                     break 'files;
                 }
                 let line = format!(
@@ -278,9 +300,14 @@ impl DiagnosticsBuffer {
                 emitted += 1;
             }
         }
-        if emitted == 0 {
-            return None;
-        }
+        // No zero-delivery early return here (review round #1): every
+        // pending entry was already moved out of `self.pending` above, so
+        // returning None on `emitted == 0` would swallow the whole round —
+        // undelivered, uncounted, invisible. The assembly below then
+        // yields the bare wrapper (`header + footer + truncated marker`),
+        // which keeps the "pending implies output" invariant; the skipped
+        // entries stay revivable because they are not recorded as
+        // delivered.
         // Record the delivered fingerprints (LRU-bounded).
         for (uri, fingerprint) in delivered_now {
             let delivered_for_uri = self.delivered_entry(&uri);
@@ -342,6 +369,18 @@ fn format_position(diagnostic: &crate::protocol::Diagnostic) -> String {
     )
 }
 
+/// Clamps one message for display at [`MAX_MESSAGE_CHARS`], appending the
+/// original length when truncated — same marker family as
+/// [`TRUNCATED_MARKER`].
+fn clamp_message(message: &str) -> Cow<'_, str> {
+    let char_count = message.chars().count();
+    if char_count <= MAX_MESSAGE_CHARS {
+        return Cow::Borrowed(message);
+    }
+    let head: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+    Cow::Owned(format!("{head}...[{char_count} chars total]"))
+}
+
 /// `[Severity] message [code] (source)` per the CC template.
 fn format_diagnostic(diagnostic: &crate::protocol::Diagnostic) -> String {
     let mut line = String::new();
@@ -350,7 +389,7 @@ fn format_diagnostic(diagnostic: &crate::protocol::Diagnostic) -> String {
         format_args!(
             "[{}] {}",
             diagnostic.severity.map_or("Diagnostic", Severity::label),
-            diagnostic.message
+            clamp_message(&diagnostic.message)
         ),
     );
     if let Some(code) = &diagnostic.code {
@@ -494,6 +533,110 @@ mod tests {
         assert_eq!(buffer.overflow_count(), 26, "{block}");
         assert!(
             block.contains("...[26 dropped by the caps]"),
+            "the overflow annotation lands: {block}"
+        );
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_oversized_message_does_not_swallow_the_round() {
+        // Review round #1 root fix: one diagnostic whose message exceeds
+        // the whole block budget (rust-analyzer macro expansions and type
+        // dumps reach thousands of chars) must not swallow the round.
+        // Pre-fix, the oversized line tripped the budget on the first
+        // sorted file and the emitted==0 guard returned None AFTER every
+        // pending entry had been moved out — the other file's normal
+        // diagnostics were dropped silently, undelivered and uncounted.
+        let mut buffer = DiagnosticsBuffer::new();
+        let giant = "x".repeat(5000);
+        push(
+            &mut buffer,
+            "file:///a.rs",
+            vec![diagnostic(1, Severity::Error, &giant)],
+            1,
+        );
+        push(
+            &mut buffer,
+            "file:///b.rs",
+            vec![
+                diagnostic(1, Severity::Warning, "normal one"),
+                diagnostic(2, Severity::Warning, "normal two"),
+            ],
+            1,
+        );
+        let (servers, block) = buffer
+            .drain_block()
+            .expect("one oversized message must not zero out the round");
+        assert_eq!(servers, "rust");
+        assert!(
+            block.contains("normal one") && block.contains("normal two"),
+            "the healthy file's lines must land: {block}"
+        );
+        // The oversized message is clamped for display, not dropped: the
+        // line still lands with the clamp marker carrying the full length.
+        assert!(
+            block.contains("...[5000 chars total]"),
+            "the clamp marker states the original length: {block}"
+        );
+        assert!(
+            !block.contains(&giant),
+            "the raw message must not be inlined"
+        );
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_zero_delivery_still_delivers_the_wrapper() {
+        // Review round #1 invariant guard: once pending entries exist,
+        // drain_block must never return None after moving them out — even
+        // when no single line fits the budget (here: a path longer than
+        // the whole block budget) the wrapper block with the truncation
+        // marker is delivered, so "pending implies output" holds for every
+        // consumer. The skipped entries stay revivable (not recorded as
+        // delivered).
+        let mut buffer = DiagnosticsBuffer::new();
+        let long_uri = format!("file:///{}", "d".repeat(MAX_BLOCK_CHARS));
+        push(
+            &mut buffer,
+            &long_uri,
+            vec![diagnostic(1, Severity::Error, "trapped")],
+            1,
+        );
+        let (servers, block) = buffer
+            .drain_block()
+            .expect("pending entries must never be swallowed silently");
+        assert_eq!(servers, "rust");
+        assert!(block.starts_with("<new-diagnostics>"));
+        assert!(
+            block.ends_with("</new-diagnostics>\n...[truncated]"),
+            "the zero-delivery block still announces the truncation: {block}"
+        );
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_round_cap_counts_drops_in_unvisited_files() {
+        // Review round #6: when the round-cap break fires, the files after
+        // the break are never visited, so their per-file cap drops were
+        // counted nowhere. 6 files x 14 entries: per-file drops = 6 x 4 =
+        // 24, kept = 60, emitted = 30, so the break drops the 30 un-emitted
+        // kept entries. Pre-fix only the visited files' drops landed
+        // (overflow == 46); the exact total is 24 + 30 = 54.
+        let mut buffer = DiagnosticsBuffer::new();
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"] {
+            let uri = format!("file:///{name}");
+            let diagnostics = (0..14)
+                .map(|index| {
+                    diagnostic(
+                        index as u32 + 1,
+                        Severity::Warning,
+                        &format!("{name}-{index}"),
+                    )
+                })
+                .collect();
+            push(&mut buffer, &uri, diagnostics, 1);
+        }
+        let (_, block) = buffer.drain_block().expect("drains");
+        assert_eq!(buffer.overflow_count(), 54, "{block}");
+        assert!(
+            block.contains("...[54 dropped by the caps]"),
             "the overflow annotation lands: {block}"
         );
     }

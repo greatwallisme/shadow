@@ -31,8 +31,9 @@ pub const MAX_TOOL_OUTPUT_CHARS: usize = 100_000;
 /// The truncation marker appended when the output hits the budget.
 const TRUNCATED_MARKER: &str = "\n...[truncated]";
 
-/// The whole git-ignore filtering budget (contract 203 已定决策: 整体 5s,
-/// now covering ONE git process instead of one per 50-path batch).
+/// The whole git-ignore filtering budget (contract 203 已定决策: 整体 5s;
+/// review round #24 — the budget covers the WHOLE chain, the common
+/// one-process shape or the fatal-fallback's probe + feed + re-feed).
 const GIT_IGNORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The 9 operations the tool exposes (model-facing names, contract 203).
@@ -173,9 +174,10 @@ impl LspTool {
             })?;
         let operation = Operation::parse(raw_operation).ok_or_else(|| {
             ToolOutput::error(format!(
-                "lsp: unknown operation `{raw_operation}` (expected goToDefinition / findReferences / \
+                "lsp: unknown operation `{}` (expected goToDefinition / findReferences / \
                  hover / documentSymbol / workspaceSymbol / goToImplementation / prepareCallHierarchy / \
-                 incomingCalls / outgoingCalls)"
+                 incomingCalls / outgoingCalls)",
+                bounded_str(raw_operation)
             ))
         })?;
         let file_path = args
@@ -183,8 +185,12 @@ impl LspTool {
             .and_then(Value::as_str)
             .map(str::to_owned);
         if operation.needs_file() && file_path.as_deref().is_none_or(str::is_empty) {
+            // The echo is bounded for symmetry (review round #5): a valid
+            // operation name is short today, but the bound lives at the
+            // channel, not at the caller's current shapes.
             return Err(ToolOutput::error(format!(
-                "lsp: `{raw_operation}` requires `file_path`"
+                "lsp: `{}` requires `file_path`",
+                bounded_str(raw_operation)
             )));
         }
         let position = if operation.needs_position() {
@@ -244,7 +250,7 @@ impl LspTool {
                 };
                 let query = args.query.as_deref().unwrap_or_default();
                 let mut symbols = client.workspace_symbols(query).await?;
-                filter_git_ignored_workspace(ctx, &mut symbols).await;
+                filter_git_ignored(ctx, &mut symbols, |symbol| symbol.location.uri.as_str()).await;
                 Ok(format_workspace_symbols(query, &symbols))
             }
             Operation::DocumentSymbol => {
@@ -277,7 +283,7 @@ impl LspTool {
                             .await?
                     }
                 };
-                filter_git_ignored_locations(ctx, &mut locations).await;
+                filter_git_ignored(ctx, &mut locations, |location| location.uri.as_str()).await;
                 Ok(format_locations(args.operation, &locations))
             }
             Operation::PrepareCallHierarchy => {
@@ -334,25 +340,45 @@ impl Tool for LspTool {
         Box::pin(async move {
             let args = match Self::parse_args(&args) {
                 Ok(args) => args,
-                Err(output) => return Ok(output),
+                // The parse-error early exit rides the SAME output budget
+                // as every other face (review round #5): the echoed
+                // `operation` argument is model input and can be
+                // arbitrarily long — the sibling path C14 left open.
+                Err(output) => {
+                    return Ok(ToolOutput {
+                        is_error: true,
+                        text: truncate_output(output.text),
+                        parts: output.parts,
+                    });
+                }
             };
             Ok(self.execute(ctx, &args).await)
         })
     }
 }
 
-/// Renders an offending JSON argument value bounded: short values echo
+/// Renders an offending model-supplied string bounded: short values echo
 /// verbatim, long ones collapse to a head plus byte total (review round
-/// C14 — the raw `Value` display was an unbounded echo of harness-side
-/// input into the model context, a channel no other tool error face has).
-fn bounded_value(value: &Value) -> String {
+/// #5 — the `&str` sibling of the C14 `Value` face; `raw_operation` is
+/// harness-side input and was an unbounded echo into the model context).
+/// [`truncate_output`] stays the separate OUTPUT-budget face: inline
+/// 120-char argument echo vs the 100k output cap are different budgets
+/// with different markers, so the two stay distinct on purpose.
+fn bounded_str(text: &str) -> String {
     const MAX_INLINE_CHARS: usize = 120;
-    let rendered = value.to_string();
-    if rendered.chars().count() <= MAX_INLINE_CHARS {
-        return rendered;
+    if text.chars().count() <= MAX_INLINE_CHARS {
+        return text.to_owned();
     }
-    let head: String = rendered.chars().take(MAX_INLINE_CHARS).collect();
-    format!("{head}...(total {} bytes)", rendered.len())
+    let head: String = text.chars().take(MAX_INLINE_CHARS).collect();
+    format!("{head}...(total {} bytes)", text.len())
+}
+
+/// Renders an offending JSON argument value bounded (review round C14 —
+/// the raw `Value` display was an unbounded echo of harness-side input
+/// into the model context): the single-source [`bounded_str`] over the
+/// rendered form. See its doc for the [`truncate_output`] split.
+fn bounded_value(value: &Value) -> String {
+    bounded_str(&value.to_string())
 }
 
 /// Reads a 1-based integer argument; every violation is an `is_error`.
@@ -621,40 +647,90 @@ fn symbol_kind_label(kind: u32) -> &'static str {
 
 // ---------- git check-ignore filtering (contract 203) ----------
 
-/// Drops locations whose paths `git check-ignore` reports (batched, bounded;
-/// git unavailable = the list passes through unfiltered).
-async fn filter_git_ignored_locations(ctx: &ToolContext, locations: &mut Vec<Location>) {
-    let paths: Vec<String> = locations.iter().map(|l| path_for_uri(&l.uri)).collect();
-    let Some(ignored) = git_ignored_paths(ctx, paths).await else {
-        return;
-    };
-    locations.retain(|location| !ignored.contains(path_for_uri(&location.uri).as_str()));
-}
-
-/// The workspace-symbol twin of [`filter_git_ignored_locations`].
-async fn filter_git_ignored_workspace(ctx: &ToolContext, symbols: &mut Vec<WorkspaceSymbol>) {
-    let paths: Vec<String> = symbols
+/// Drops entries whose paths `git check-ignore` reports (batched, bounded;
+/// git unavailable = the list passes through unfiltered). One generic face
+/// for every item shape (review round #19 — the location/workspace twins
+/// were verbatim copies that had already needed the same edit twice), and
+/// each path decodes EXACTLY once with index-parity retention (review
+/// round #21 — the per-retain re-decode doubled the cost on
+/// references-sized lists).
+async fn filter_git_ignored<T>(ctx: &ToolContext, items: &mut Vec<T>, uri_of: impl Fn(&T) -> &str) {
+    let paths: Vec<String> = items
         .iter()
-        .map(|symbol| path_for_uri(&symbol.location.uri))
+        .map(|item| path_for_uri(uri_of(item)))
         .collect();
-    let Some(ignored) = git_ignored_paths(ctx, paths).await else {
+    // The query takes the paths by value; the original list drives the
+    // index-parity retention below (a String clone per entry is trivial
+    // next to the double percent-decode it replaces).
+    let Some(ignored) = git_ignored_paths(ctx, paths.clone()).await else {
         return;
     };
-    symbols.retain(|symbol| !ignored.contains(path_for_uri(&symbol.location.uri).as_str()));
+    let kept: Vec<T> = std::mem::take(items)
+        .into_iter()
+        .zip(paths)
+        .filter_map(|(item, path)| (!ignored.contains(path.as_str())).then_some(item))
+        .collect();
+    *items = kept;
 }
 
-/// Runs `git check-ignore` over `paths` through ONE `--stdin -z` process
-/// (the whole operation bounded by [`GIT_IGNORE_TIMEOUT`]). `None` = git
+/// The canonical form of `path` as a slash-normalized string, tolerating a
+/// deleted tail (deleted in-repo files are a normal references shape):
+/// canonicalizes the longest existing ancestor and appends the lexical
+/// remainder. Windows verbatim-prefixed canonical form (`\\?\C:\...`)
+/// loses the prefix before the slash normalization, or it could never
+/// match git's `C:/...`-shaped root. `None` when no ancestor resolves
+/// (the whole chain is gone — out of repo by the caller's rule).
+async fn canonical_tolerant(path: &Path) -> Option<String> {
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let real = loop {
+        if let Ok(found) = tokio::fs::canonicalize(&cursor).await {
+            break found;
+        }
+        remainder.push(cursor.file_name()?.to_owned());
+        cursor = cursor.parent()?.to_path_buf();
+    };
+    let mut canonical = real;
+    for name in remainder.into_iter().rev() {
+        canonical.push(name);
+    }
+    let lossy = canonical.to_string_lossy();
+    Some(
+        lossy
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&lossy)
+            .replace('\\', "/"),
+    )
+}
+
+/// Runs `git check-ignore` over `paths` through a `--stdin -z` process (the
+/// whole operation bounded by [`GIT_IGNORE_TIMEOUT`]). `None` = git
 /// unavailable/failed: the caller keeps every result (contract 203
 /// git 不可用跳过过滤).
 ///
-/// Repository-root pre-partition (review round C12): the batched argv form
-/// fatal-errorred (exit 128, whole filter abandoned) on any path outside
-/// the repository — a normal shape for references results — while paths
-/// outside the repo root can never match an ignore rule (ignore scope is
-/// repository-internal), so they are classified not-ignored by
-/// construction and never reach git. `git` echoes fed paths back verbatim,
-/// so the returned set's members compare equal to the caller's strings.
+/// Check-ignore first (review round #24): the common shape — an in-repo
+/// batch — costs ONE process over all canonical paths. Any fatal exit
+/// (out-of-repo paths in the batch, or a cwd outside any repository) falls
+/// back to the rev-parse partition, the C12 shape: paths outside the repo
+/// root can never match an ignore rule (ignore scope is
+/// repository-internal), so they are classified not-ignored by construction
+/// and never reach git — the worst case costs probe + feed + re-feed = three
+/// processes, and parsing the empty stdout of a fatal as "nothing ignored"
+/// would be fail-open, so only exit codes 0/1 are authoritative answers.
+///
+/// Canonical fed paths (review round #4): the root from rev-parse is
+/// CANONICAL (macOS `/var/...` reads back `/private/var/...`; a symlinked
+/// workspace reads back its real path), so caller-supplied aliases never
+/// textually prefix-match it — and the pre-fix comment claimed that could
+/// only over-exclude, but for this filter the direction is the opposite:
+/// the skipped paths are the ones the filter would have dropped, so the
+/// mismatch was fail-OPEN. Beyond the classification mismatch, an
+/// in-repository alias fed verbatim makes `check-ignore` itself fatal
+/// (`pathspec ... is beyond a symbolic link`, exit 128) — silently empty
+/// output, fail-open again. Every candidate path therefore canonicalizes
+/// before the feed (and the partition's classification), and the echo maps
+/// back to the caller's ORIGINAL strings by index parity — the returned
+/// set's members compare equal to the caller's strings as before.
 async fn git_ignored_paths(
     ctx: &ToolContext,
     paths: Vec<String>,
@@ -664,6 +740,33 @@ async fn git_ignored_paths(
     }
     let cwd = ctx.cwd.clone();
     let work = async move {
+        // (original, canonical) pairs: the feed (and the partition's
+        // classification) run on the canonical form, the caller's strings
+        // come back out of the original slot. Windows verbatim-prefixed
+        // canonical form (`\\?\C:\...`) loses the prefix before the
+        // slash normalization inside [`canonical_tolerant`], or it could
+        // never match git's `C:/...`-shaped root.
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(canonical) = canonical_tolerant(Path::new(&path)).await else {
+                continue;
+            };
+            pairs.push((path, canonical));
+        }
+        if pairs.is_empty() {
+            return Some(std::collections::HashSet::new());
+        }
+        // The common shape first (review round #24): one process over ALL
+        // canonical paths answers the normal in-repo batch.
+        let feed: Vec<String> = pairs
+            .iter()
+            .map(|(_, canonical)| canonical.clone())
+            .collect();
+        if let Some(echoed) = check_ignore(&cwd, &feed).await {
+            return Some(map_back(pairs, &echoed));
+        }
+        // Fallback partition: a fatal above means out-of-repo paths rode
+        // the batch (or the cwd is not a repository at all).
         let probe = tokio::process::Command::new("git")
             .arg("rev-parse")
             .arg("--show-toplevel")
@@ -683,65 +786,91 @@ async fn git_ignored_paths(
         if root.is_empty() {
             return None;
         }
-        // Textual root-prefix match on the slash-normalized form; a
-        // symlinked or `..`-shaped alias can only over-exclude here (its
-        // paths then skip the filter), never corrupt the in-repo answers.
-        let in_repo: Vec<String> = paths
+        let in_repo: Vec<(String, String)> = pairs
             .into_iter()
-            .filter(|path| {
-                let normalized = path.replace('\\', "/");
-                normalized == root || normalized.starts_with(&format!("{root}/"))
+            .filter(|(_, canonical)| {
+                canonical == &root || canonical.starts_with(&format!("{root}/"))
             })
             .collect();
         if in_repo.is_empty() {
             return Some(std::collections::HashSet::new());
         }
-        let mut child = tokio::process::Command::new("git")
-            .arg("check-ignore")
-            .arg("--stdin")
-            .arg("-z")
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut stdin = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
-        // Writer and reader run concurrently: check-ignore answers
-        // streamingly, so a large path list must not fill the stdin pipe
-        // while the stdout pipe stays unread.
-        let writer = async {
-            for path in &in_repo {
-                let _ = stdin.write_all(path.as_bytes()).await;
-                let _ = stdin.write_all(b"\0").await;
-            }
-            // Dropping the handle is the ONLY way to close the child's
-            // stdin: tokio's `ChildStdin::shutdown` is a no-op, and git
-            // reads to EOF before answering — without the drop the
-            // pipeline deadlocks until the timeout kills it.
-            drop(stdin);
-        };
-        let reader = async {
-            let mut out = Vec::new();
-            let _ = stdout.read_to_end(&mut out).await;
-            out
-        };
-        let ((), output) = tokio::join!(writer, reader);
-        let _ = child.wait().await;
-        // The matched subset (NUL-separated, verbatim echoes); exit codes
-        // 0/1 both mean the answers on stdout are authoritative.
-        let mut ignored = std::collections::HashSet::new();
-        for entry in output.split(|byte| *byte == 0) {
-            if !entry.is_empty() {
-                ignored.insert(String::from_utf8_lossy(entry).into_owned());
-            }
-        }
-        Some(ignored)
+        let feed: Vec<String> = in_repo
+            .iter()
+            .map(|(_, canonical)| canonical.clone())
+            .collect();
+        let echoed = check_ignore(&cwd, &feed).await?;
+        Some(map_back(in_repo, &echoed))
     };
     tokio::time::timeout(GIT_IGNORE_TIMEOUT, work)
         .await
         .ok()
         .flatten()
+}
+
+/// Runs one `git check-ignore --stdin -z` process over the canonical
+/// `feed` paths. `Some(set)` on exit 0/1 (0 = matches exist, 1 = none —
+/// both make the stdout echoes authoritative); `None` on any other exit
+/// (a fatal such as out-of-repo paths) or a spawn failure — the caller
+/// owns the fallback semantics.
+async fn check_ignore(cwd: &Path, feed: &[String]) -> Option<std::collections::HashSet<String>> {
+    let mut child = tokio::process::Command::new("git")
+        .arg("check-ignore")
+        .arg("--stdin")
+        .arg("-z")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    // Writer and reader run concurrently: check-ignore answers
+    // streamingly, so a large path list must not fill the stdin pipe
+    // while the stdout pipe stays unread.
+    let writer = async {
+        for path in feed {
+            let _ = stdin.write_all(path.as_bytes()).await;
+            let _ = stdin.write_all(b"\0").await;
+        }
+        // Dropping the handle is the ONLY way to close the child's
+        // stdin: tokio's `ChildStdin::shutdown` is a no-op, and git
+        // reads to EOF before answering — without the drop the
+        // pipeline deadlocks until the timeout kills it.
+        drop(stdin);
+    };
+    let reader = async {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out).await;
+        out
+    };
+    let ((), output) = tokio::join!(writer, reader);
+    let status = child.wait().await.ok()?;
+    if !status.success() && status.code() != Some(1) {
+        // A fatal: the stdout of a dead run is NOT "nothing ignored".
+        return None;
+    }
+    Some(
+        output
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+    )
+}
+
+/// Maps the canonical echoes back to the caller's original strings by
+/// index parity — the returned set's members compare equal to the
+/// caller's strings.
+fn map_back(
+    pairs: Vec<(String, String)>,
+    echoed: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    pairs
+        .into_iter()
+        .filter(|(_, canonical)| echoed.contains(canonical))
+        .map(|(original, _)| original)
+        .collect()
 }

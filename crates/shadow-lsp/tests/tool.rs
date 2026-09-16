@@ -219,6 +219,100 @@ async fn test_lsp_tool_rejects_oversized_file() {
         !read_log(&log).contains(&"textDocument/didOpen".to_owned()),
         "no didOpen was ever sent"
     );
+    assert!(
+        !read_log(&log).contains(&"initialize".to_owned()),
+        "a cold oversized rejection never spawned the server: {:?}",
+        read_log(&log)
+    );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_lsp_size_gate_spares_already_open_documents() {
+    // Review round #3: the 10MB gate is a never-opened rule, not a
+    // permanent ban — a document already open on the server keeps
+    // answering queries after the file grows past the limit externally
+    // (hover/definition/references would otherwise fail forever), while
+    // the cold session still rejects without paying the spawn (pinned by
+    // `test_lsp_tool_rejects_oversized_file`).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, _log) = mock_manager(dir.path(), &[("rs", "rust")], json!({}));
+    let tool = LspTool::new(Arc::clone(&manager));
+    let ctx = tool_ctx(dir.path());
+    let source = write_source(dir.path(), "grow.rs", "fn main() {}\n");
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 1
+        }),
+    )
+    .await;
+    assert!(
+        !output.is_error,
+        "hover succeeds while small: {}",
+        output.text
+    );
+    // The file grows past the limit AFTER the didOpen...
+    std::fs::write(&source, vec![b'x'; 10_000_001]).expect("grow writes");
+    // ...and the query still routes: the warm hit is not re-rejected.
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 1
+        }),
+    )
+    .await;
+    assert!(
+        !output.is_error,
+        "the already-open document is not re-rejected: {}",
+        output.text
+    );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_lsp_tool_workspace_symbol_nonexistent_path_is_usage_error() {
+    // Review round #9: the routing hint stays open-free, but the path must
+    // EXIST — a hallucinated path used to start a server and return global
+    // results with no signal that the path was fake, sending every later
+    // edit down the phantom route.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, log) = mock_manager(dir.path(), &[("rs", "rust")], json!({}));
+    let tool = LspTool::new(Arc::clone(&manager));
+    let ctx = tool_ctx(dir.path());
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "workspaceSymbol",
+            "file_path": dir.path().join("phantom.rs").to_string_lossy(),
+            "query": "main"
+        }),
+    )
+    .await;
+    assert!(
+        output.is_error,
+        "the phantom path is rejected: {}",
+        output.text
+    );
+    assert!(
+        output.text.contains("cannot stat"),
+        "the error names the stat failure: {}",
+        output.text
+    );
+    assert!(
+        read_log(&log).is_empty(),
+        "no server was ever started for a phantom path: {:?}",
+        read_log(&log)
+    );
     manager.shutdown_all().await;
 }
 
@@ -518,6 +612,79 @@ async fn test_lsp_tool_oversized_arg_error_is_bounded() {
     assert!(
         output.text.contains("total") && output.text.contains("bytes"),
         "a long value collapses to a byte summary: {}",
+        output.text
+    );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_lsp_parse_args_error_echo_bounded() {
+    // Review round #5: parse_args echoed the raw `operation` argument on
+    // its error sites and run()'s early exit bypassed the output budget —
+    // the sibling path C14 closed for `Value` echoes. A 200KB operation
+    // string must surface as a bounded error, not an unbounded channel.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, _log) = mock_manager(dir.path(), &[("rs", "rust")], json!({}));
+    let tool = LspTool::new(Arc::clone(&manager));
+    let ctx = tool_ctx(dir.path());
+    let giant = "x".repeat(200_000);
+    let output = run_tool(&tool, &ctx, json!({"operation": giant})).await;
+    assert!(output.is_error, "the unknown operation is rejected");
+    assert!(
+        output.text.chars().count() < 1_000,
+        "the echoed argument is bounded: {} chars",
+        output.text.chars().count()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_lsp_git_ignore_filter_survives_symlinked_aliases() {
+    // Review round #4: rev-parse's root is CANONICAL while caller paths may
+    // be aliases (symlinked workspace, macOS /private/var). The pre-fix
+    // textual prefix match then mismatched on every path and failed OPEN —
+    // the ignored entry leaked into the model context. The canonicalize
+    // fallback re-aligns the two; here the results carry alias-shaped URIs
+    // while the repository root reads back as the real path.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("target")).expect("target dir");
+    std::fs::write(dir.path().join(".gitignore"), "target/\n").expect("gitignore writes");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .output()
+        .expect("git init runs");
+    assert!(init.status.success(), "git init succeeded");
+    std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("source writes");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).expect("symlink creates");
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/references", "result": [
+                {"uri": format!("file://{}/main.rs", alias.display()), "range": range_json(0, 0, 4)},
+                {"uri": format!("file://{}/target/gen.rs", alias.display()), "range": range_json(0, 0, 4)}
+            ]}
+        ]
+    });
+    let (manager, _log) = mock_manager(dir.path(), &[("rs", "rust")], script);
+    let tool = LspTool::new(Arc::clone(&manager));
+    let ctx = ToolContext::new(alias.clone(), dir.path().join(".spill"));
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "findReferences",
+            "file_path": format!("{}/main.rs", alias.display()),
+            "line": 1,
+            "character": 4
+        }),
+    )
+    .await;
+    assert!(!output.is_error, "references resolve: {}", output.text);
+    assert!(output.text.contains("main.rs"), "{}", output.text);
+    assert!(
+        !output.text.contains("gen.rs"),
+        "the ignored entry is filtered even through the alias: {}",
         output.text
     );
     manager.shutdown_all().await;

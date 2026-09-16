@@ -25,7 +25,6 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::client::{ClientState, LspClient, LspClientConfig};
-use crate::connection::Connection;
 use crate::diagnostics::DiagnosticsBuffer;
 use crate::error::LspError;
 
@@ -79,7 +78,14 @@ impl LspServerConfig {
             name: name.into(),
             command,
             env: Vec::new(),
-            extension_to_language: extension_to_language.into_iter().collect(),
+            // Map keys normalize through the same single lowercasing entry
+            // the route table uses (review round #10) — the config-parse
+            // layer's normalization (contract 047) is a backstop for the
+            // parse path only, not for direct constructors.
+            extension_to_language: extension_to_language
+                .into_iter()
+                .map(|(extension, language)| (normalize_extension(&extension), language))
+                .collect(),
             diagnostics: true,
             startup_timeout: crate::client::DEFAULT_STARTUP_TIMEOUT,
             shutdown_timeout: crate::client::DEFAULT_SHUTDOWN_TIMEOUT,
@@ -246,6 +252,13 @@ impl DocumentLru {
         Some(doc)
     }
 
+    /// Read-only presence probe (review round #3): unlike [`DocumentLru::touch`]
+    /// this never refreshes recency — the caller only needs "was this ever
+    /// opened", never routing.
+    fn is_open(&self, uri: &str) -> bool {
+        self.docs.contains_key(uri)
+    }
+
     /// Inserts a freshly opened document; returns the evicted doc when the
     /// insert pushes the map beyond `max`.
     fn insert(&mut self, uri: String, server: String, max: usize) -> Option<OpenDoc> {
@@ -324,14 +337,20 @@ impl LspManager {
         let mut order = Vec::with_capacity(servers.len());
         for server in servers {
             for extension in server.extension_to_language.keys() {
-                if let Some(first) = route.get(extension) {
+                // Every routing key normalizes through the single lowercasing
+                // entry (review round #10): a config built without
+                // `LspServerConfig::new`'s normalization (pub fields, direct
+                // literal) must still route like `extension_of`'s lowercase
+                // queries.
+                let extension = normalize_extension(extension);
+                if let Some(first) = route.get(extension.as_str()) {
                     conflicts.push(format!(
                         "lsp extension conflict: `.{extension}` already routes to server `{first}`; \
                          server `{}`'s declaration for it is ignored (first registration wins)",
                         server.name
                     ));
                 } else {
-                    route.insert(extension.clone(), server.name.clone());
+                    route.insert(extension, server.name.clone());
                 }
             }
             order.push(server.name.clone());
@@ -430,11 +449,21 @@ impl LspManager {
     /// query must not pay the full-file read, the `didOpen`, the LRU
     /// occupancy, or trip the 10MB gate on an unrelated large file.
     ///
+    /// The one precondition restored (review round #9): the path must
+    /// EXIST. Without it a hallucinated path silently started a server and
+    /// returned global results — the model lost the "this path is fake"
+    /// signal and every later edit rode the phantom route. This is a
+    /// metadata check only: no content read, no `didOpen`, no size gate —
+    /// routing-only semantics otherwise stand.
+    ///
     /// # Errors
     ///
-    /// Usage when no server routes the extension; the server-layer error
-    /// when the start fails.
+    /// Usage when the path cannot be stat'ed or no server routes the
+    /// extension; the server-layer error when the start fails.
     pub async fn client_for_path(&self, path: &Path) -> Result<Arc<LspClient>, LspError> {
+        tokio::fs::metadata(path)
+            .await
+            .map_err(|source| usage_error(format!("cannot stat `{}`: {source}", path.display())))?;
         let (_, server) = self.routed_server(path)?;
         self.ensure_started(&server).await
     }
@@ -453,19 +482,21 @@ impl LspManager {
     pub async fn open_document(&self, path: &Path) -> Result<OpenDocument, LspError> {
         let (extension, server) = self.routed_server(path)?;
         let uri = uri_for_path(path);
-        // The size gate fires BEFORE any spawn and before any didOpen
-        // (contract 203 超大文件场景): a cold session must never pay a full
-        // server start only to reject the file afterwards.
+        // The size gate (contract 203 超大文件场景; review round #3): the
+        // stat stays BEFORE any spawn — a cold session must never pay a
+        // full server start only to reject the file — but the reject is a
+        // NEVER-OPENED rule, not a permanent ban: a document already open
+        // on the server is not re-rejected (the file can legitimately grow
+        // past the limit after the didOpen, and the edit path has no gate
+        // by contract — best-effort sync of an already-landed write). The
+        // presence probe is a read-only peek: recency must only refresh on
+        // the routing path below.
         let metadata = tokio::fs::metadata(path)
             .await
             .map_err(|source| usage_error(format!("cannot stat `{}`: {source}", path.display())))?;
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(usage_error(format!(
-                "file `{}` is {} bytes, above the {} byte limit",
-                path.display(),
-                metadata.len(),
-                MAX_FILE_BYTES
-            )));
+        let oversized = metadata.len() > MAX_FILE_BYTES;
+        if oversized && !lock(&self.documents).is_open(&uri) {
+            return Err(oversized_error(path, metadata.len()));
         }
         // ensure_started runs BEFORE the LRU touch: a crash restart purges
         // the server's stale document records (the new instance never saw
@@ -477,7 +508,10 @@ impl LspManager {
         let _open_guard = open_mutex.lock().await;
         let touched = lock(&self.documents).touch(&uri);
         if let Some(doc) = touched {
-            // LRU hit on the live client: refresh recency, no re-open.
+            // LRU hit on the live client: refresh recency, no re-open — and
+            // no size gate (review round #3): the document is already open
+            // on the server, and re-rejecting it would fail every query
+            // permanently the moment the file grows past the limit.
             return Ok(OpenDocument {
                 uri,
                 path: path.to_path_buf(),
@@ -485,33 +519,59 @@ impl LspManager {
                 client,
             });
         }
-        let language_id = self
-            .servers
-            .get(&server)
-            .and_then(|config| config.extension_to_language.get(extension.as_str()))
-            .map_or("plaintext", String::as_str);
+        if oversized {
+            // The probe said open but the touch missed (a restart purge or
+            // an eviction landed in between): the never-opened rule applies.
+            return Err(oversized_error(path, metadata.len()));
+        }
         let text = tokio::fs::read_to_string(path)
             .await
             .map_err(|source| usage_error(format!("cannot read `{}`: {source}", path.display())))?;
-        client.did_open(&uri, language_id, &text).await?;
-        let evicted =
-            lock(&self.documents).insert(uri.clone(), server.clone(), self.max_open_documents);
-        if let Some(evicted) = evicted
-            && let Some(SlotState::Ready(client)) = self
-                .slots
-                .get(&evicted.server)
-                .map(|slot| lock(&slot.state).clone())
-        {
-            // The eviction's compensating didClose is best-effort: a
-            // dead server is already tearing its documents down.
-            let _ = client.did_close(&evicted.uri).await;
-        }
+        self.open_on_client(&client, &server, &extension, &uri, &text)
+            .await?;
         Ok(OpenDocument {
             uri,
             path: path.to_path_buf(),
             server,
             client,
         })
+    }
+
+    /// Resolves the language id and opens the document on the client:
+    /// didOpen → LRU insert → the evicted doc's best-effort compensating
+    /// didClose (a dead server is already tearing its documents down). The
+    /// single open face shared by `open_document` and the restart-purged
+    /// branch of `sync_edited_file` (review round #16 — the two copies had
+    /// already drifted once: `open_document` assembled an OpenDocument from
+    /// the insert while `sync_edited_file` discarded it).
+    async fn open_on_client(
+        &self,
+        client: &Arc<LspClient>,
+        server: &str,
+        extension: &str,
+        uri: &str,
+        text: &str,
+    ) -> Result<(), LspError> {
+        let language_id = self
+            .servers
+            .get(server)
+            .and_then(|config| config.extension_to_language.get(extension))
+            .map_or("plaintext", String::as_str);
+        client.did_open(uri, language_id, text).await?;
+        let evicted = lock(&self.documents).insert(
+            uri.to_owned(),
+            server.to_owned(),
+            self.max_open_documents,
+        );
+        if let Some(evicted) = evicted
+            && let Some(SlotState::Ready(evicted_client)) = self
+                .slots
+                .get(&evicted.server)
+                .map(|slot| lock(&slot.state).clone())
+        {
+            let _ = evicted_client.did_close(&evicted.uri).await;
+        }
+        Ok(())
     }
 
     /// The per-URI open mutex handle (review round C3), shared with
@@ -674,12 +734,32 @@ impl LspManager {
         client_config.settings = config.settings.clone();
         client_config.startup_timeout = config.startup_timeout;
         client_config.shutdown_timeout = config.shutdown_timeout;
-        let conn = match Connection::spawn(
-            &client_config.name,
-            &client_config.command,
-            &client_config.env,
-        ) {
-            Ok(conn) => conn,
+        // The ONE handshake source (review round #13): the install hook runs
+        // pre-first-await (review rounds C8 + B7), and every failure arm —
+        // spawn, handshake — reaps the child inside connect_with.
+        let diagnostics_slot = Arc::clone(&self.diagnostics_buffer);
+        let diagnostics_server = name.to_owned();
+        let install_settings = config.settings.clone();
+        let install_diagnostics = config.diagnostics;
+        let client = match LspClient::connect_with(&client_config, |client| {
+            if install_diagnostics {
+                let buffer_slot = Arc::clone(&diagnostics_slot);
+                let server = diagnostics_server.clone();
+                client.on_diagnostics(Box::new(move |notification| {
+                    // The buffer push ALWAYS lands (the turn-boundary face).
+                    // Stale-version drops are counted one layer down, by the
+                    // client's own gate — the queryable per-server drop
+                    // counter (contract 204 可观测, review round C15 revision).
+                    lock(&buffer_slot).push(&server, &notification);
+                }));
+            }
+            if let Some(settings) = &install_settings {
+                client.install_configuration_handler(settings.clone());
+            }
+        })
+        .await
+        {
+            Ok(client) => Arc::new(client),
             Err(error) => {
                 *lock(&slot.state) = SlotState::Failed {
                     error: error.to_string(),
@@ -687,37 +767,12 @@ impl LspManager {
                 return Err(error);
             }
         };
-        let client = Arc::new(LspClient::over_connection(conn, &client_config));
-        // Every callback face is installed BEFORE the first await (review
-        // rounds C8 + B7): diagnostics pushed right after `initialized` and
-        // configuration pulls during the handshake can no longer fall into
-        // a still-None slot.
-        if config.diagnostics {
-            let buffer_slot = Arc::clone(&self.diagnostics_buffer);
-            let server = name.to_owned();
-            client.on_diagnostics(Box::new(move |notification| {
-                // The buffer push ALWAYS lands (the turn-boundary face).
-                // Stale-version drops are counted one layer down, by the
-                // client's own gate — the queryable per-server drop counter
-                // (contract 204 可观测, review round C15 revision).
-                lock(&buffer_slot).push(&server, &notification);
-            }));
-        }
-        if let Some(settings) = &config.settings {
-            client.install_configuration_handler(settings.clone());
-        }
-        // The handshake (LspClient::connect's decomposed body): on failure
-        // the child is reaped before the slot flips to permanent failure.
-        if let Err(error) = client.initialize(&client_config).await {
-            client.kill_and_reap().await;
-            *lock(&slot.state) = SlotState::Failed {
-                error: error.to_string(),
-            };
-            return Err(error);
-        }
         if let Some(settings) = &config.settings
             && let Err(error) = client.did_change_configuration(settings).await
         {
+            // Same cleanup contract as the handshake arm (review round #13):
+            // a failed slot must not orphan the live child.
+            client.kill_and_reap().await;
             *lock(&slot.state) = SlotState::Failed {
                 error: error.to_string(),
             };
@@ -784,26 +839,12 @@ impl LspManager {
             let Some(extension) = extension_of(path) else {
                 return;
             };
-            let language_id = self
-                .servers
-                .get(&doc.server)
-                .and_then(|config| config.extension_to_language.get(extension.as_str()))
-                .map_or("plaintext", String::as_str);
-            if client.did_open(&uri, language_id, &text).await.is_err() {
-                return;
-            }
-            let evicted = lock(&self.documents).insert(
-                uri.clone(),
-                doc.server.clone(),
-                self.max_open_documents,
-            );
-            if let Some(evicted) = evicted
-                && let Some(SlotState::Ready(client)) = self
-                    .slots
-                    .get(&evicted.server)
-                    .map(|slot| lock(&slot.state).clone())
+            if self
+                .open_on_client(&client, &doc.server, &extension, &uri, &text)
+                .await
+                .is_err()
             {
-                let _ = client.did_close(&evicted.uri).await;
+                return;
             }
         } else if client.did_change(&uri, &text).await.is_err() {
             return;
@@ -874,6 +915,15 @@ fn usage_error(message: impl Into<String>) -> LspError {
     }
 }
 
+/// The 10MB gate's usage error — one message shape for both reject sites in
+/// `open_document` (review round #3).
+fn oversized_error(path: &Path, len: u64) -> LspError {
+    usage_error(format!(
+        "file `{}` is {len} bytes, above the {MAX_FILE_BYTES} byte limit",
+        path.display()
+    ))
+}
+
 /// Builds a transport-classified manager error.
 fn transport_error(message: &str) -> LspError {
     LspError::Transport {
@@ -882,11 +932,22 @@ fn transport_error(message: &str) -> LspError {
     }
 }
 
+/// The single extension lowercasing entry (review round #10): both the
+/// declared-extension inlets (`LspServerConfig::new`'s map, the route
+/// table build) normalize here, so a declared `TS` key routes exactly the
+/// way [`extension_of`] queries `a.TS` — even when the config-parse
+/// layer's normalization (contract 047) was bypassed by a direct
+/// constructor.
+fn normalize_extension(extension: &str) -> String {
+    extension.to_ascii_lowercase()
+}
+
 /// The document's extension without the dot, LOWERCASED (`None` when the
-/// path has no extension). Route-table keys are lowercased at config parse
-/// (contract 047 normalization), so `Main.RS` must route like `main.rs`
-/// (review round C11): the lowercasing lives here, at the single routing
-/// entry, not at the call sites.
+/// path has no extension). Route-table keys normalize through
+/// [`normalize_extension`] (plus the config-parse-layer normalization,
+/// contract 047, as a backstop), so `Main.RS` must route like `main.rs`
+/// (review round C11): the lowercasing lives at single entries, not at
+/// the call sites.
 #[must_use]
 pub fn extension_of(path: &Path) -> Option<String> {
     path.extension()

@@ -39,6 +39,14 @@ pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 /// (contract 202: 最多重试 3 次 → 第 4 次响应后以 Protocol 收束).
 pub const MAX_CONTENT_MODIFIED_RETRIES: u32 = 3;
 
+/// The forgotten-watermark map's LRU cap (review round #23): a long session
+/// adds one entry per DISTINCT opened URI per `/clear` reset, growing
+/// monotonically until a server restart rebuilds the client — that was an
+/// implicit bound, not a designed one. 4096 URIs sit far above any real
+/// workspace's distinct-file count (each entry is one URI string + one
+/// `u64`), so the cap only trims the pathological tail.
+pub const MAX_FORGOTTEN_URIS: usize = 4096;
+
 /// Configuration for one LSP server connection.
 #[derive(Debug, Clone)]
 pub struct LspClientConfig {
@@ -116,8 +124,13 @@ pub struct LspClient {
     /// Documents forgotten client-side by [`LspClient::forget_documents`]:
     /// URI → the last known version. The server still holds those documents
     /// open, so a re-open continues the sequence from here instead of
-    /// replaying an illegal second didOpen at version 1.
-    forgotten: Arc<Mutex<HashMap<String, u64>>>,
+    /// replaying an illegal second didOpen at version 1. LRU-bounded at
+    /// [`MAX_FORGOTTEN_URIS`] (review round #23); the boundary an eviction
+    /// introduces: an evicted URI's later re-open restarts the sequence at
+    /// version 1 — acceptable in that extreme (an unbounded history is not
+    /// what the watermark protects; normal sessions never touch the cap),
+    /// and only reachable in sessions spanning thousands of distinct files.
+    forgotten: Arc<Mutex<ForgottenWatermarks>>,
     /// Set once the `initialize` handshake completes: protocol operations
     /// before it are refused (a server would answer `-32002
     /// ServerNotInitialized`, misattributed to the server).
@@ -143,6 +156,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The bounded forgotten-watermark map (review round #23): insertion-order
+/// eviction past [`MAX_FORGOTTEN_URIS`]; a re-open takes its entry out
+/// whole (the O(n) order cleanup at take time is the same deliberate trade
+/// the delivered-set LRU made — takes land per re-open, not per frame).
+#[derive(Debug, Default)]
+struct ForgottenWatermarks {
+    versions: HashMap<String, u64>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ForgottenWatermarks {
+    fn record(&mut self, uri: String, version: u64) {
+        self.versions.insert(uri.clone(), version);
+        self.order.push_back(uri);
+        if self.order.len() > MAX_FORGOTTEN_URIS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.versions.remove(&oldest);
+        }
+    }
+
+    fn take(&mut self, uri: &str) -> Option<u64> {
+        let version = self.versions.remove(uri)?;
+        self.order.retain(|key| key != uri);
+        Some(version)
+    }
+}
+
 impl LspClient {
     /// Spawns the server and runs the handshake bounded by
     /// `config.startup_timeout` (contract 202 握手超时场景): on exhaustion the
@@ -153,8 +194,29 @@ impl LspClient {
     /// Transport on spawn failure, Handshake on a failed/timed-out
     /// `initialize`.
     pub async fn connect(config: &LspClientConfig) -> Result<Self, LspError> {
+        Self::connect_with(config, |_| {}).await
+    }
+
+    /// [`LspClient::connect`] with a pre-handshake install hook: `install`
+    /// runs after the connection exists but BEFORE the first await, so
+    /// callback faces (diagnostics subscription, server-request answerers)
+    /// can never miss an early push (review rounds B7/E2). This is the ONE
+    /// handshake source: the manager used to re-copy this decomposed body
+    /// and the copies had already diverged on failure cleanup (review round
+    /// #13). ANY failure — spawn or handshake — reaps the child before
+    /// returning, matching this doc's promise at every failure arm.
+    ///
+    /// # Errors
+    ///
+    /// Transport on spawn failure, Handshake on a failed/timed-out
+    /// `initialize`.
+    pub async fn connect_with(
+        config: &LspClientConfig,
+        install: impl FnOnce(&LspClient),
+    ) -> Result<Self, LspError> {
         let conn = Connection::spawn(&config.name, &config.command, &config.env)?;
         let client = Self::over_connection(conn, config);
+        install(&client);
         if let Err(error) = client.initialize(config).await {
             client.conn.kill_and_reap().await;
             return Err(error);
@@ -169,7 +231,7 @@ impl LspClient {
     #[must_use]
     pub fn over_connection(conn: Connection, config: &LspClientConfig) -> Self {
         let documents = Arc::new(Mutex::new(HashMap::new()));
-        let forgotten = Arc::new(Mutex::new(HashMap::new()));
+        let forgotten = Arc::new(Mutex::new(ForgottenWatermarks::default()));
         let stale_dropped = Arc::new(AtomicU64::new(0));
         let diagnostics_callback: DiagnosticsSlot = Arc::new(Mutex::new(None));
         // The connection-level notification face filters the single
@@ -315,10 +377,11 @@ impl LspClient {
     /// Registers the crash callback, fired exactly once on unexpected death.
     ///
     /// Register BEFORE the handshake: a server dying mid-handshake fires
-    /// the callback only if it is already installed (review round E2). The
-    /// [`LspClient::connect`] seam cannot express that ordering, so process
-    /// tests go through [`LspClient::over_connection`] + [`LspClient::initialize`]
-    /// and register in between — the same pre-first-await discipline the
+    /// the callback only if it is already installed (review round E2).
+    /// [`LspClient::connect_with`] expresses that ordering on the connect
+    /// seam; process tests may also go through
+    /// [`LspClient::over_connection`] + [`LspClient::initialize`] and
+    /// register in between — the same pre-first-await discipline the
     /// manager's callback faces follow.
     pub fn on_crash(&self, callback: Box<dyn FnOnce(&str) + Send>) {
         self.conn.set_crash_callback(callback);
@@ -337,14 +400,12 @@ impl LspClient {
     /// Handshake when the client is not initialized; transport on a dead
     /// connection or write failure.
     pub async fn did_change_configuration(&self, settings: &Value) -> Result<(), LspError> {
-        self.ensure_initialized()?;
         let params = serde_json::json!({ "settings": settings });
-        self.conn
-            .notify(
-                crate::protocol::NOTIFICATION_DID_CHANGE_CONFIGURATION,
-                params,
-            )
-            .await
+        self.notify(
+            crate::protocol::NOTIFICATION_DID_CHANGE_CONFIGURATION,
+            params,
+        )
+        .await
     }
 
     /// Answers the server's `workspace/configuration` requests from the
@@ -404,7 +465,7 @@ impl LspClient {
         let mut documents = lock(&self.documents);
         let mut forgotten = lock(&self.forgotten);
         for (uri, version) in documents.drain() {
-            forgotten.insert(uri, version);
+            forgotten.record(uri, version);
         }
     }
 
@@ -439,9 +500,8 @@ impl LspClient {
         language_id: &str,
         text: &str,
     ) -> Result<u64, LspError> {
-        self.ensure_initialized()?;
         let version = {
-            let mut documents = lock(&self.documents);
+            let documents = lock(&self.documents);
             if documents.contains_key(uri) {
                 return Err(LspError::Usage {
                     server: self.name.clone(),
@@ -450,10 +510,7 @@ impl LspClient {
                     ),
                 });
             }
-            let base = lock(&self.forgotten).remove(uri).unwrap_or(0);
-            let version = base + 1;
-            documents.insert(uri.to_owned(), version);
-            version
+            lock(&self.forgotten).take(uri).unwrap_or(0) + 1
         };
         let params = serde_json::json!({
             "textDocument": {
@@ -463,7 +520,13 @@ impl LspClient {
                 "text": text,
             }
         });
-        self.conn.notify(NOTIFICATION_DID_OPEN, params).await?;
+        self.notify(NOTIFICATION_DID_OPEN, params).await?;
+        // The record (and the consumed forgotten watermark) lands only after
+        // the send succeeded (review round #15): the gate now lives in
+        // [`LspClient::notify`], so the old gate-before-mutation ordering
+        // becomes success-ordered bookkeeping — a failed send must not
+        // leave a phantom open document or drop the watermark.
+        lock(&self.documents).insert(uri.to_owned(), version);
         Ok(version)
     }
 
@@ -476,23 +539,22 @@ impl LspClient {
     /// was never opened (a local precondition, not a server verdict);
     /// transport on write failure.
     pub async fn did_change(&self, uri: &str, text: &str) -> Result<u64, LspError> {
-        self.ensure_initialized()?;
         let version = {
-            let mut documents = lock(&self.documents);
-            let Some(current) = documents.get_mut(uri) else {
+            let documents = lock(&self.documents);
+            let Some(current) = documents.get(uri) else {
                 return Err(LspError::Usage {
                     server: self.name.clone(),
                     message: format!("didChange for a document that was never opened: {uri}"),
                 });
             };
-            *current += 1;
-            *current
+            current + 1
         };
         let params = serde_json::json!({
             "textDocument": { "uri": uri, "version": version },
             "contentChanges": [{ "text": text }],
         });
-        self.conn.notify(NOTIFICATION_DID_CHANGE, params).await?;
+        self.notify(NOTIFICATION_DID_CHANGE, params).await?;
+        lock(&self.documents).insert(uri.to_owned(), version);
         Ok(version)
     }
 
@@ -503,9 +565,8 @@ impl LspClient {
     /// Handshake when the client is not initialized; transport on write
     /// failure.
     pub async fn did_save(&self, uri: &str) -> Result<(), LspError> {
-        self.ensure_initialized()?;
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
-        self.conn.notify(NOTIFICATION_DID_SAVE, params).await
+        self.notify(NOTIFICATION_DID_SAVE, params).await
     }
 
     /// `textDocument/didClose`: drops the version record.
@@ -515,10 +576,10 @@ impl LspClient {
     /// Handshake when the client is not initialized; transport on write
     /// failure.
     pub async fn did_close(&self, uri: &str) -> Result<(), LspError> {
-        self.ensure_initialized()?;
-        lock(&self.documents).remove(uri);
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
-        self.conn.notify(NOTIFICATION_DID_CLOSE, params).await
+        self.notify(NOTIFICATION_DID_CLOSE, params).await?;
+        lock(&self.documents).remove(uri);
+        Ok(())
     }
 
     // ---- The 9-operation protocol surface (contract 202 映射决策) ----
@@ -533,7 +594,6 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Option<HoverResult>, LspError> {
-        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_HOVER, params).await?;
         Ok(protocol::parse_hover(&value))
@@ -545,7 +605,6 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
-        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_DEFINITION, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -557,7 +616,6 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
-        self.ensure_initialized()?;
         let params = protocol::references_params(uri, position);
         let value = self.request(METHOD_REFERENCES, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -565,7 +623,6 @@ impl LspClient {
 
     /// `textDocument/documentSymbol` for one document.
     pub async fn document_symbols(&self, uri: &str) -> Result<Vec<DocumentSymbol>, LspError> {
-        self.ensure_initialized()?;
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
         let value = self.request(METHOD_DOCUMENT_SYMBOL, params).await?;
         Ok(protocol::parse_document_symbols(&value))
@@ -573,7 +630,6 @@ impl LspClient {
 
     /// `workspace/symbol` with a query string.
     pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<WorkspaceSymbol>, LspError> {
-        self.ensure_initialized()?;
         let params = serde_json::json!({ "query": query });
         let value = self.request(METHOD_WORKSPACE_SYMBOL, params).await?;
         Ok(protocol::parse_workspace_symbols(&value))
@@ -585,7 +641,6 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
-        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_IMPLEMENTATION, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -597,7 +652,6 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<CallHierarchyItem>, LspError> {
-        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_PREPARE_CALL_HIERARCHY, params).await?;
         Ok(protocol::parse_call_hierarchy_items(&value))
@@ -644,6 +698,14 @@ impl LspClient {
         Ok(protocol::parse_outgoing_calls(&value))
     }
 
+    /// The notification face carrying the protocol gate (review round #15:
+    /// the gate lives at the mechanism, not at hand-stamped call sites — a
+    /// new operation or notification can no longer compile-and-forget it).
+    async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
+        self.ensure_initialized()?;
+        self.conn.notify(method, params).await
+    }
+
     /// The request face with the contract retry discipline: `-32801`
     /// (ContentModified) retries at most [`MAX_CONTENT_MODIFIED_RETRIES`]
     /// times with exponential backoff from `retry_base_delay`; every other
@@ -651,6 +713,7 @@ impl LspClient {
     /// the connection layer (a timed-out request never disturbs the read
     /// loop).
     async fn request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        self.ensure_initialized()?;
         let mut attempt = 0_u32;
         loop {
             attempt += 1;
@@ -680,4 +743,32 @@ impl LspClient {
 fn default_root_uri() -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     shadow_protocol::uri::file_url(&cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ForgottenWatermarks, MAX_FORGOTTEN_URIS};
+
+    #[test]
+    fn test_lsp_forgotten_watermarks_stay_bounded() {
+        // Review round #23: the watermark map grows once per distinct
+        // opened URI per /clear — the explicit LRU cap keeps the
+        // long-session worst case bounded instead of relying on a restart
+        // to rebuild the client.
+        let mut forgotten = ForgottenWatermarks::default();
+        for index in 0..5000 {
+            forgotten.record(format!("file:///u{index}.rs"), 7);
+        }
+        assert_eq!(forgotten.versions.len(), MAX_FORGOTTEN_URIS);
+        assert_eq!(forgotten.order.len(), MAX_FORGOTTEN_URIS);
+        // The oldest watermarks fell out; the newest survive.
+        assert!(
+            forgotten.take("file:///u0.rs").is_none(),
+            "the oldest watermark was evicted"
+        );
+        assert_eq!(forgotten.take("file:///u4999.rs"), Some(7));
+        // A take removes the entry wholesale — no order residue.
+        assert_eq!(forgotten.versions.len(), MAX_FORGOTTEN_URIS - 1);
+        assert_eq!(forgotten.order.len(), MAX_FORGOTTEN_URIS - 1);
+    }
 }

@@ -58,7 +58,11 @@ const TRIGGER_INITIALIZED: &str = "initialized";
 /// Built from the protocol constants (the single method-name source).
 const TRIGGERABLE_METHODS: &[&str] = &[
     shadow_lsp::protocol::NOTIFICATION_INITIALIZED,
-    shadow_lsp::protocol::NOTIFICATION_EXIT,
+    // NOTIFICATION_EXIT is deliberately absent (review round #17): the
+    // `exit` dispatch arm kills the connection before any trigger could
+    // fire, so an `after: "exit"` script can never trigger — it must be
+    // refused at startup (the E7 forbidden silent-failure shape), not
+    // accepted into the vocabulary.
     shadow_lsp::protocol::NOTIFICATION_DID_OPEN,
     shadow_lsp::protocol::NOTIFICATION_DID_CHANGE,
     shadow_lsp::protocol::NOTIFICATION_DID_SAVE,
