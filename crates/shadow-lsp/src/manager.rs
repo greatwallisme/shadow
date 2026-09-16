@@ -25,6 +25,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::client::{ClientState, LspClient, LspClientConfig};
+use crate::diagnostics::DiagnosticsBuffer;
 use crate::error::LspError;
 use crate::protocol::PublishDiagnostics;
 
@@ -186,7 +187,10 @@ struct ServerSlot {
     start_lock: tokio::sync::Mutex<()>,
     crash_restarts: AtomicU32,
     manual_restarts: AtomicU32,
-    diagnostics_failures: AtomicU64,
+    /// The diagnostics-callback failure counter, behind an `Arc` so the
+    /// client callbacks (which must be `'static`) can increment it
+    /// (contract 204 可观测).
+    diagnostics_failures: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for ServerSlot {
@@ -241,11 +245,8 @@ impl DocumentLru {
     /// Drops every document of one server (a restarted server never saw
     /// them; no compensating `didClose` is possible).
     fn purge_server(&mut self, server: &str) {
-        self.order.retain(|uri| {
-            self.docs
-                .get(uri)
-                .is_some_and(|doc| doc.server != server)
-        });
+        self.order
+            .retain(|uri| self.docs.get(uri).is_some_and(|doc| doc.server != server));
         self.docs.retain(|_, doc| doc.server != server);
     }
 }
@@ -263,9 +264,13 @@ pub struct OpenDocument {
     pub client: Arc<LspClient>,
 }
 
-/// The diagnostics listener the 204 layer installs once (server name +
-/// payload); per-server `diagnostics = false` servers never invoke it.
-pub type DiagnosticsListener = Arc<dyn Fn(&str, PublishDiagnostics) + Send + Sync>;
+/// The diagnostics listener the host may install on top of the manager's
+/// own turn-boundary buffer (server name + payload). `Err` records a
+/// diagnostics-callback failure on the server's status face (contract 204
+/// 可观测: the counter is queryable per server); per-server
+/// `diagnostics = false` servers never invoke it.
+pub type DiagnosticsListener =
+    Arc<dyn Fn(&str, &PublishDiagnostics) -> Result<(), String> + Send + Sync>;
 
 /// The multi-server manager.
 pub struct LspManager {
@@ -278,6 +283,12 @@ pub struct LspManager {
     documents: Mutex<DocumentLru>,
     max_open_documents: usize,
     diagnostics_listener: Mutex<Option<DiagnosticsListener>>,
+    /// The turn-boundary diagnostics buffer (contract 204): every
+    /// diagnostics-enabled server's pushes land here; the main loop drains
+    /// it at turn boundaries through the [`shadow_core::tools::LspDiagnosticsSource`]
+    /// face. The `Arc` lets the per-client callbacks (which must be
+    /// `'static`) share the one buffer.
+    diagnostics_buffer: Arc<Mutex<DiagnosticsBuffer>>,
 }
 
 impl std::fmt::Debug for LspManager {
@@ -320,7 +331,7 @@ impl LspManager {
                     start_lock: tokio::sync::Mutex::new(()),
                     crash_restarts: AtomicU32::new(0),
                     manual_restarts: AtomicU32::new(0),
-                    diagnostics_failures: AtomicU64::new(0),
+                    diagnostics_failures: Arc::new(AtomicU64::new(0)),
                 },
             );
             configs.insert(server.name.clone(), server);
@@ -334,6 +345,7 @@ impl LspManager {
             documents: Mutex::new(DocumentLru::default()),
             max_open_documents,
             diagnostics_listener: Mutex::new(None),
+            diagnostics_buffer: Arc::new(Mutex::new(DiagnosticsBuffer::new())),
         }
     }
 
@@ -403,10 +415,12 @@ impl LspManager {
     /// Protocol when no server routes the extension, the file is too large
     /// or unreadable; the server-layer error when the start fails.
     pub async fn open_document(&self, path: &Path) -> Result<OpenDocument, LspError> {
-        let extension = extension_of(path).ok_or_else(|| protocol_error(format!(
-            "path `{}` has no extension any lsp server routes",
-            path.display()
-        )))?;
+        let extension = extension_of(path).ok_or_else(|| {
+            protocol_error(format!(
+                "path `{}` has no extension any lsp server routes",
+                path.display()
+            ))
+        })?;
         let server = self.route.get(extension).cloned().ok_or_else(|| {
             protocol_error(format!(
                 "no lsp server declared for extension `.{extension}` (path `{}`)",
@@ -452,10 +466,13 @@ impl LspManager {
             protocol_error(format!("cannot read `{}`: {source}", path.display()))
         })?;
         client.did_open(&uri, language_id, &text).await?;
-        let evicted = lock(&self.documents).insert(uri.clone(), server.clone(), self.max_open_documents);
+        let evicted =
+            lock(&self.documents).insert(uri.clone(), server.clone(), self.max_open_documents);
         if let Some(evicted) = evicted
-            && let Some(SlotState::Ready(client)) =
-                self.slots.get(&evicted.server).map(|slot| lock(&slot.state).clone())
+            && let Some(SlotState::Ready(client)) = self
+                .slots
+                .get(&evicted.server)
+                .map(|slot| lock(&slot.state).clone())
         {
             // The eviction's compensating didClose is best-effort: a
             // dead server is already tearing its documents down.
@@ -478,7 +495,8 @@ impl LspManager {
     /// When no server is declared or the chosen server fails to start.
     pub async fn any_client(&self) -> Result<Arc<LspClient>, LspError> {
         for name in &self.order {
-            if let Some(SlotState::Ready(client)) = self.slots.get(name).map(|slot| lock(&slot.state).clone())
+            if let Some(SlotState::Ready(client)) =
+                self.slots.get(name).map(|slot| lock(&slot.state).clone())
                 && client.state() == ClientState::Active
             {
                 return Ok(client);
@@ -500,9 +518,10 @@ impl LspManager {
     ///
     /// The start-layer error when the fresh start fails.
     pub async fn restart_server(&self, name: &str) -> Result<Arc<LspClient>, LspError> {
-        let slot = self.slots.get(name).ok_or_else(|| {
-            protocol_error(format!("unknown lsp server `{name}`"))
-        })?;
+        let slot = self
+            .slots
+            .get(name)
+            .ok_or_else(|| protocol_error(format!("unknown lsp server `{name}`")))?;
         let _guard = slot.start_lock.lock().await;
         let previous = std::mem::replace(&mut *lock(&slot.state), SlotState::NotStarted);
         if let SlotState::Ready(client) = previous {
@@ -529,22 +548,23 @@ impl LspManager {
     /// budget; budget exhaustion (or `restart_on_crash = false`) flips the
     /// slot to the permanent failure (contract 203 重启决策).
     async fn ensure_started(&self, name: &str) -> Result<Arc<LspClient>, LspError> {
-        let slot = self.slots.get(name).ok_or_else(|| {
-            protocol_error(format!("unknown lsp server `{name}`"))
-        })?;
+        let slot = self
+            .slots
+            .get(name)
+            .ok_or_else(|| protocol_error(format!("unknown lsp server `{name}`")))?;
         let _guard = slot.start_lock.lock().await;
         let current = lock(&slot.state).clone();
         match current {
             SlotState::Ready(client) if client.state() == ClientState::Active => Ok(client),
             SlotState::Ready(_) => {
                 // The attached client crashed since its start.
-                let config = self.servers.get(name).ok_or_else(|| {
-                    protocol_error(format!("unknown lsp server `{name}`"))
-                })?;
+                let config = self
+                    .servers
+                    .get(name)
+                    .ok_or_else(|| protocol_error(format!("unknown lsp server `{name}`")))?;
                 if !config.restart_on_crash {
-                    let error = format!(
-                        "lsp server `{name}` crashed and `restart_on_crash` is false"
-                    );
+                    let error =
+                        format!("lsp server `{name}` crashed and `restart_on_crash` is false");
                     *lock(&slot.state) = SlotState::Failed {
                         error: error.clone(),
                     };
@@ -574,10 +594,15 @@ impl LspManager {
     /// start lock held: spawn + handshake + settings push + diagnostics
     /// wiring. A start FAILURE flips the slot to the permanent error state
     /// (contract 203 启动失败隔离: subsequent accesses fast-fail).
-    async fn start_locked(&self, name: &str, slot: &ServerSlot) -> Result<Arc<LspClient>, LspError> {
-        let config = self.servers.get(name).ok_or_else(|| {
-            protocol_error(format!("unknown lsp server `{name}`"))
-        })?;
+    async fn start_locked(
+        &self,
+        name: &str,
+        slot: &ServerSlot,
+    ) -> Result<Arc<LspClient>, LspError> {
+        let config = self
+            .servers
+            .get(name)
+            .ok_or_else(|| protocol_error(format!("unknown lsp server `{name}`")))?;
         let mut client_config = LspClientConfig::new(name, config.command.clone());
         client_config.env = config.env.clone();
         client_config.initialization_options = config.initialization_options.clone();
@@ -603,13 +628,22 @@ impl LspManager {
             }
         }
         if config.diagnostics {
+            let buffer_slot = Arc::clone(&self.diagnostics_buffer);
             let listener = lock(&self.diagnostics_listener).clone();
-            if let Some(listener) = listener {
-                let server = name.to_owned();
-                client.on_diagnostics(Box::new(move |notification| {
-                    listener(&server, notification);
-                }));
-            }
+            let failure_counter = Arc::clone(&slot.diagnostics_failures);
+            let server = name.to_owned();
+            client.on_diagnostics(Box::new(move |notification| {
+                // The buffer push ALWAYS lands (the turn-boundary face);
+                // the host listener (when installed) runs after it, and its
+                // failure increments the server's queryable counter
+                // (contract 204 可观测).
+                lock(&buffer_slot).push(&server, &notification);
+                if let Some(listener) = &listener
+                    && listener(&server, &notification).is_err()
+                {
+                    failure_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
         }
         // A restarted server never saw the old instance's documents: purge
         // them so the next access re-opens (no didClose is possible).
@@ -618,6 +652,97 @@ impl LspManager {
         Ok(client)
     }
 
+    /// Whether any pushed diagnostics wait for the next turn boundary.
+    #[must_use]
+    pub fn has_pending_diagnostics(&self) -> bool {
+        lock(&self.diagnostics_buffer).has_pending()
+    }
+
+    /// The cap-overflow counter (diagnostics dropped by the per-file /
+    /// per-round caps since the last reset).
+    #[must_use]
+    pub fn diagnostics_overflow(&self) -> u64 {
+        lock(&self.diagnostics_buffer).overflow_count()
+    }
+
+    /// Synchronizes one edited file to its routed server (contract 204
+    /// Edit/Write 挂钩, the CC 3118.js shape): unrouted or never-opened
+    /// files return without ANY work (the zero-cost skip); an open document
+    /// runs clear-delivered → didChange (full text) → didSave. Best-effort
+    /// by contract: the caller's write already landed.
+    pub async fn sync_edited_file(&self, path: &Path) {
+        let Some(extension) = extension_of(path) else {
+            return;
+        };
+        if !self.route.contains_key(extension) {
+            return;
+        }
+        let uri = uri_for_path(path);
+        let open = lock(&self.documents).touch(&uri);
+        let Some(doc) = open else {
+            return; // never opened on any server: zero-cost skip
+        };
+        let Ok(client) = self.ensure_started(&doc.server).await else {
+            return;
+        };
+        lock(&self.diagnostics_buffer).clear_uri(&uri);
+        let Ok(text) = tokio::fs::read_to_string(path).await else {
+            return;
+        };
+        if client.did_change(&uri, &text).await.is_err() {
+            return;
+        }
+        let _ = client.did_save(&uri).await;
+    }
+
+    /// The `/clear` reset (contract 204): diagnostics pending, the
+    /// delivered set and the document-open state all clear — post-reset
+    /// edits inject afresh. Synchronous by contract (the loop's
+    /// `clear_session` is sync): document clearing is client-side only,
+    /// matching the CC resetAllState discipline (servers are not notified).
+    pub fn reset_session_state(&self) {
+        lock(&self.diagnostics_buffer).clear();
+        let cleared: Vec<OpenDoc> = {
+            let mut documents = lock(&self.documents);
+            let docs: Vec<OpenDoc> = documents.docs.values().cloned().collect();
+            documents.docs.clear();
+            documents.order.clear();
+            docs
+        };
+        let mut servers = cleared
+            .into_iter()
+            .map(|doc| doc.server)
+            .collect::<Vec<_>>();
+        servers.sort_unstable();
+        servers.dedup();
+        for server in servers {
+            if let Some(SlotState::Ready(client)) = self
+                .slots
+                .get(&server)
+                .map(|slot| lock(&slot.state).clone())
+            {
+                client.forget_documents();
+            }
+        }
+    }
+}
+
+impl shadow_core::tools::LspEditHook for LspManager {
+    fn file_edited<'a>(&'a self, path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.sync_edited_file(path).await;
+        })
+    }
+}
+
+impl shadow_core::tools::LspDiagnosticsSource for LspManager {
+    fn drain_diagnostics_block(&self) -> Option<(String, String)> {
+        lock(&self.diagnostics_buffer).drain_block()
+    }
+
+    fn reset_diagnostics(&self) {
+        self.reset_session_state();
+    }
 }
 
 /// Builds a protocol-classified manager error.

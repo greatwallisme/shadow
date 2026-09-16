@@ -961,6 +961,12 @@ impl AgentLoop {
         self.collapse_store.clear();
         self.request_cache = None;
         self.rebuild_head_len = None;
+        // Contract 204: the LSP diagnostics state (pending pushes, the
+        // delivered dedup set and the document-open records) clears with
+        // the conversation, so post-clear edits inject afresh.
+        if let Some(source) = self.context.lsp_diagnostics.as_ref() {
+            source.reset_diagnostics();
+        }
         self.end_session_compact(true);
         self.turn_counter = 0;
         self.compact_counter = 0;
@@ -6137,6 +6143,145 @@ mod tests {
         }
     }
 
+    /// A scripted diagnostics source (contract 204 test double): the block
+    /// arms once, then reports empty; reset clears the armed flag.
+    #[derive(Debug, Default)]
+    struct ScriptedLspSource(std::sync::Mutex<Option<(String, String)>>);
+
+    impl ScriptedLspSource {
+        fn arm(&self, server: &str, block: &str) {
+            *self.0.lock().expect("lock") = Some((server.to_owned(), block.to_owned()));
+        }
+    }
+
+    impl crate::tools::LspDiagnosticsSource for ScriptedLspSource {
+        fn drain_diagnostics_block(&self) -> Option<(String, String)> {
+            self.0.lock().expect("lock").take()
+        }
+
+        fn reset_diagnostics(&self) {
+            *self.0.lock().expect("lock") = None;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lsp_diagnostics_injected_after_edit() {
+        // Contract 204, core face: the block armed by the previous turn's
+        // pushes drains at the NEXT turn boundary as one LspDiagnosticsInjected
+        // event (TodoReminderInjected 同族) whose body lands as the tail user
+        // message — never mid-sequence.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("t1")], vec![text_chunk("t2")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let source = Arc::new(ScriptedLspSource::default());
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
+                Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            ),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("t1").expect("injects");
+        let first = loop_.run_turn().await.expect("turn 1 runs");
+        assert!(
+            !first
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::LspDiagnosticsInjected { .. })),
+            "nothing armed: no injection"
+        );
+        // The previous turn's edits pushed diagnostics: the block arms.
+        source.arm(
+            "rust",
+            "<new-diagnostics>The following new diagnostic issues were detected:\n\n\
+             src/a.rs:L1:1: [Error] boom (rustc)\n</new-diagnostics>",
+        );
+        loop_.inject("t2").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        let injected: Vec<&str> = second
+            .iter()
+            .filter_map(|e| e.kind.injected_reminder_text())
+            .collect();
+        assert_eq!(injected.len(), 1, "one injection at the boundary");
+        assert!(injected[0].contains("boom (rustc)"), "{}", injected[0]);
+        assert!(
+            second
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::LspDiagnosticsInjected { server, .. } if server == "rust")),
+            "the event names the contributing server"
+        );
+        assert_eq!(
+            loop_
+                .messages()
+                .iter()
+                .filter(|m| m.role == "user"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("<new-diagnostics>")))
+                .count(),
+            1,
+            "exactly one diagnostics message appended"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lsp_diagnostics_injection_preserves_prefix() {
+        // Contract 204 cache-prefix guard: the injection APPENDS — every
+        // pre-existing message stays byte-identical and the block rides the
+        // tail only.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("p1")], vec![text_chunk("p2")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let source = Arc::new(ScriptedLspSource::default());
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
+                Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            ),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("p1").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        let before: Vec<(String, Option<String>)> = loop_
+            .messages()
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        assert!(!before.is_empty());
+        source.arm("rust", "<new-diagnostics>block</new-diagnostics>");
+        loop_.inject("p2").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+        let after = loop_.messages();
+        assert!(after.len() > before.len());
+        for (index, snapshot) in before.iter().enumerate() {
+            assert_eq!(&after[index].role, &snapshot.0, "role {index} unchanged");
+            assert_eq!(
+                &after[index].content, &snapshot.1,
+                "content {index} unchanged (the prefix never mutates)"
+            );
+        }
+        // The block appends at the FROZEN PREFIX's edge (position == prefix
+        // length): the injected user message joins THIS turn's request after
+        // the prompt, and the turn's own assistant reply trails it — the
+        // pre-existing messages never moved.
+        let injected = after
+            .iter()
+            .position(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("<new-diagnostics>"))
+            })
+            .expect("the block message appended");
+        assert_eq!(
+            injected,
+            before.len() + 1,
+            "the block sits right after this turn's prompt, appended"
+        );
+    }
+
     #[tokio::test]
     async fn test_auto_compaction_base_over_budget_emits_error_event() {
         // Contract 173 review fix: a terminal BaseOverBudget on the AUTO path
@@ -8458,7 +8603,7 @@ mod tests {
         // contract 190, the resume-surface metadata kinds at v14 /
         // contract 192, and the file_checkpoint kind at v15 /
         // contract 193).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 16);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 17);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8628,7 +8773,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 16);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 17);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

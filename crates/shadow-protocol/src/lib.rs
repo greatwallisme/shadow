@@ -120,7 +120,18 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// same downgrade discipline as every post-v1 vocabulary addition:
 /// `min_session_version` gates the append, so writing a checkpoint into a
 /// pre-v15 header file omits the line.
-pub const CURRENT_SESSION_VERSION: u32 = 16;
+///
+/// v15 -> v16 (contract 199): `compaction` gains the optional `mode` /
+/// `pivot_seq` fields (serde defaults; the summary-less full mode
+/// serializes exactly like the v7 shape).
+///
+/// v16 -> v17 (contract 204) is additive NEW vocabulary on EVENT lines
+/// only: `lsp_diagnostics_injected` appears in files written by hosts with
+/// an LSP manager wired, the HEADER is untouched, and every v1..=16 file
+/// reads unchanged (the kind is absent, not defaulted). The kind rides the
+/// same downgrade discipline (`min_session_version` 17): writing into a
+/// pre-v17 header file omits the line.
+pub const CURRENT_SESSION_VERSION: u32 = 17;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

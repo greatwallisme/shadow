@@ -180,6 +180,15 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "partial compact: compaction mode + pivot_seq fields (contract 199)",
             "header unchanged; compaction events gain additive mode/pivot_seq fields",
         ),
+        // v16 -> v17 is additive on EVENT lines only (contract 204): the
+        // `lsp_diagnostics_injected` kind appears in files written by hosts
+        // with an LSP manager wired, the HEADER is untouched, and older
+        // files never contain it — the step is an identity on the header.
+        step(
+            17,
+            "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind (contract 204)",
+            "header unchanged; event lines gain the additive lsp_diagnostics_injected kind",
+        ),
     ]
 }
 

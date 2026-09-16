@@ -1301,6 +1301,7 @@ impl Tool for EditTool {
             let (added, removed) = line_diff_counts(&old_string, &new_string);
             let display_owned = display.clone();
             let file_history = ctx.file_history.clone();
+            let hook_path = path.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "edit".to_owned(),
@@ -1336,6 +1337,12 @@ impl Tool for EditTool {
                 tool: "edit".to_owned(),
                 message: e.to_string(),
             })??;
+            // Contract 204: the LSP edit-sync hook (didChange full text +
+            // didSave on the routed server) — fire-and-forget, the write
+            // already landed.
+            if let Some(hook) = &ctx.lsp_edit {
+                hook.file_edited(&hook_path).await;
+            }
             // The edit summary carries the line-delta counts (2026-09-01
             // user-selected CC parity): the TUI result row renders
             // "Added N lines, removed M lines" from this text, and the
@@ -1389,6 +1396,7 @@ impl Tool for WriteTool {
             // BEFORE the move into the blocking pool.
             let lines = content.lines().count();
             let file_history = ctx.file_history.clone();
+            let hook_path = path.clone();
             tokio::task::spawn_blocking(move || {
                 // Contract 193: the write-before-edit backup single point.
                 // An ENOENT target tracks as the absent marker (the
@@ -1404,6 +1412,11 @@ impl Tool for WriteTool {
                 tool: "write".to_owned(),
                 message: format!("{display}: {e}"),
             })?;
+            // Contract 204: the LSP edit-sync hook — fire-and-forget, the
+            // write already landed.
+            if let Some(hook) = &ctx.lsp_edit {
+                hook.file_edited(&hook_path).await;
+            }
             Ok(ToolOutput::ok(format!("wrote {display} (+{lines})")))
         })
     }
@@ -1439,6 +1452,7 @@ impl Tool for ApplyPatchTool {
             let label = path.display().to_string();
             let display = label.clone();
             let file_history = ctx.file_history.clone();
+            let hook_path = path.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "apply_patch".to_owned(),
@@ -1458,6 +1472,11 @@ impl Tool for ApplyPatchTool {
                 tool: "apply_patch".to_owned(),
                 message: e.to_string(),
             })??;
+            // Contract 204: the LSP edit-sync hook — fire-and-forget, the
+            // write already landed.
+            if let Some(hook) = &ctx.lsp_edit {
+                hook.file_edited(&hook_path).await;
+            }
             Ok(ToolOutput::ok(format!("patched {display}")))
         })
     }

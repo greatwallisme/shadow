@@ -305,32 +305,31 @@ impl LspClient {
     /// dotted-path lookup (no section = the whole settings object), mirroring
     /// the CC handler shape (contract 203 configuration 应答决策).
     pub fn install_configuration_handler(&self, settings: Value) {
-        self.conn.set_server_request_handler(Arc::new(move |method, params| {
-            let settings = settings.clone();
-            Box::pin(async move {
-                if method != crate::protocol::REQUEST_WORKSPACE_CONFIGURATION {
-                    return None;
-                }
-                let items = params
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let resolved: Vec<Value> = items
-                    .iter()
-                    .map(|item| match item.get("section").and_then(Value::as_str) {
-                        Some(section) => section
-                            .split('.')
-                            .fold(&settings, |node, key| {
-                                node.get(key).unwrap_or(&Value::Null)
-                            })
-                            .clone(),
-                        None => settings.clone(),
-                    })
-                    .collect();
-                Some(Ok(Value::Array(resolved)))
-            })
-        }));
+        self.conn
+            .set_server_request_handler(Arc::new(move |method, params| {
+                let settings = settings.clone();
+                Box::pin(async move {
+                    if method != crate::protocol::REQUEST_WORKSPACE_CONFIGURATION {
+                        return None;
+                    }
+                    let items = params
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let resolved: Vec<Value> = items
+                        .iter()
+                        .map(|item| match item.get("section").and_then(Value::as_str) {
+                            Some(section) => section
+                                .split('.')
+                                .fold(&settings, |node, key| node.get(key).unwrap_or(&Value::Null))
+                                .clone(),
+                            None => settings.clone(),
+                        })
+                        .collect();
+                    Some(Ok(Value::Array(resolved)))
+                })
+            }));
     }
 
     /// The stale-version diagnostics drop counter (contract 202 陈旧场景).
@@ -343,6 +342,14 @@ impl LspClient {
     #[must_use]
     pub fn document_version(&self, uri: &str) -> Option<u64> {
         lock(&self.documents).get(uri).copied()
+    }
+
+    /// Drops every open-document record client-side WITHOUT notifying the
+    /// server (the `/clear` reset path, contract 204 — the CC
+    /// resetAllState discipline: session state resets locally, servers are
+    /// not notified).
+    pub fn forget_documents(&self) {
+        lock(&self.documents).clear();
     }
 
     /// Graceful stop: `shutdown` → `exit` → connection release → child kill

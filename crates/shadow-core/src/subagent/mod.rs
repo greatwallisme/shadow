@@ -466,6 +466,13 @@ impl SubagentRuntime {
         child_context
             .file_history
             .clone_from(&self.context.file_history);
+        // Contract 204: the LSP edit-sync hook is the same session
+        // capability — a child's edits sync to the routed server like the
+        // parent's. `lsp_diagnostics` is deliberately NOT cloned: the
+        // turn-boundary injection is a main-loop-only face (the
+        // 子代理不注入 gate is structural — the field simply does not exist
+        // on a child context).
+        child_context.lsp_edit.clone_from(&self.context.lsp_edit);
         // Contract 181: the image gate is a session capability, not a
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.

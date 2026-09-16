@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod connection;
+pub mod diagnostics;
 pub mod error;
 pub mod frame;
 pub mod manager;
@@ -22,11 +23,15 @@ pub use client::{
     LspClient, LspClientConfig, MAX_CONTENT_MODIFIED_RETRIES,
 };
 pub use connection::{Connection, ConnectionState, NotificationHandler, ServerRequestHandler};
+pub use diagnostics::{
+    DiagnosticsBuffer, MAX_BLOCK_CHARS, MAX_DELIVERED_URIS, MAX_PER_FILE, MAX_PER_ROUND,
+    PushOutcome,
+};
 pub use error::{LspError, LspErrorKind};
 pub use frame::{FrameDecoder, FrameError, MAX_FRAME_BYTES, encode_frame};
 pub use manager::{
-    DiagnosticsListener, LspManager, LspServerConfig, LspServerState, MAX_FILE_BYTES,
-    OpenDocument, ServerStatus, extension_of, path_for_uri, uri_for_path,
+    DiagnosticsListener, LspManager, LspServerConfig, LspServerState, MAX_FILE_BYTES, OpenDocument,
+    ServerStatus, extension_of, path_for_uri, uri_for_path,
 };
 pub use protocol::{
     CallHierarchyItem, Diagnostic, DocumentSymbol, HoverResult, IncomingCall, Location,

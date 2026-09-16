@@ -2753,6 +2753,16 @@ impl Model {
                     topics.join(", ")
                 )));
             }
+            // Contract 204: a turn-boundary LSP diagnostics block folded to
+            // an info notice — the body itself is conversation content the
+            // model received (persisted + replayed as the tail user
+            // message); the timeline only surfaces THAT it was injected and
+            // from which servers.
+            EventKind::LspDiagnosticsInjected { ref server, .. } => {
+                self.push_notice(Notice::info(format!(
+                    "LSP diagnostics injected: {server}"
+                )));
+            }
             // Contract 184 F6 revision: hook-provided additional context
             // folded to an info notice — the body itself is conversation
             // content the model received (persisted + replayed elsewhere);

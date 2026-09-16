@@ -215,6 +215,78 @@ fn test_subagent_context_carries_bash_command_prefix() {
     );
 }
 
+#[test]
+fn test_lsp_diagnostics_absent_in_subagent_turns() {
+    // Contract 204 (D6 定夺): the turn-boundary diagnostics source is a
+    // MAIN-LOOP-ONLY face — the child context builder deliberately skips
+    // the field, so a subagent turn's boundary arm reads `None` and never
+    // injects. The gate is structural, not a runtime check.
+    let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
+    let source: Arc<dyn crate::tools::LspDiagnosticsSource> = Arc::new(EdgeProbeSource);
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-lsp"),
+        std::env::temp_dir(),
+    )
+    .with_lsp_edit_hook(Arc::clone(&hook))
+    .with_lsp_diagnostics(Arc::clone(&source));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runtime.child_context_for(&spec, 1);
+    assert!(
+        child.lsp_diagnostics.is_none(),
+        "the child context never carries the diagnostics source"
+    );
+    assert!(
+        child.lsp_edit.is_some(),
+        "the edit-sync hook still inherits (the same session capability as file_history)"
+    );
+}
+
+#[test]
+fn test_lsp_tool_absent_in_subagent_registry() {
+    // Contract 204 (D6 定夺): the lsp tool declares `main_agent_only` — the
+    // definition-attribute filter (contract 189) keeps it out of every
+    // child registry regardless of the spec's allowlist.
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-lsp-tool"),
+        std::env::temp_dir(),
+    );
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::with_main_agent_only("lsp")));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), Arc::new(parent));
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runtime.child_registry_at_depth(&spec, 1);
+    assert!(
+        !child.contains("lsp"),
+        "the lsp tool never enters a child registry"
+    );
+}
+
+/// Edge-probe hook: records calls; the inheritance test only needs a
+/// distinct value to travel.
+#[derive(Debug)]
+struct EdgeProbeHook;
+
+impl crate::tools::LspEditHook for EdgeProbeHook {
+    fn file_edited<'a>(&'a self, _path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Edge-probe diagnostics source: `None` always; presence is what matters.
+#[derive(Debug, Default)]
+struct EdgeProbeSource;
+
+impl crate::tools::LspDiagnosticsSource for EdgeProbeSource {
+    fn drain_diagnostics_block(&self) -> Option<(String, String)> {
+        None
+    }
+
+    fn reset_diagnostics(&self) {}
+}
+
 #[tokio::test]
 async fn test_task_spawns_by_name() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
@@ -1260,6 +1332,14 @@ impl StaticTool {
             },
             output: output.to_owned(),
         }
+    }
+
+    /// A main-agent-only static tool (contract 189 attribute filter tests,
+    /// contract 204's lsp exclusion among them).
+    fn with_main_agent_only(name: &str) -> Self {
+        let mut tool = Self::new(name);
+        tool.def.main_agent_only = true;
+        tool
     }
 }
 

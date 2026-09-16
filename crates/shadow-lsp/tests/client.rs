@@ -664,7 +664,9 @@ async fn test_lsp_document_sync_versions_increment() {
     let change2 = server.read_message().await;
     assert_eq!(change2["method"], "textDocument/didChange");
     assert_eq!(change2["params"]["textDocument"]["version"], json!(2));
-    let edits = change2["params"]["contentChanges"].as_array().expect("array");
+    let edits = change2["params"]["contentChanges"]
+        .as_array()
+        .expect("array");
     assert_eq!(edits.len(), 1, "full-text single-element contentChanges");
     assert_eq!(edits[0]["text"], "fn a() {}\nfn b() {}\n");
     assert!(edits[0].get("range").is_none(), "no range = full document");

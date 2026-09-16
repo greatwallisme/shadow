@@ -2008,14 +2008,12 @@ pub fn lsp_servers_from_config(config: Option<&Config>) -> Result<LspConfig, Str
     };
     if let Some(value) = config.get("lsp.max_open_documents") {
         match value {
-            Value::Integer(limit) if *limit > 0 => {
-                match usize::try_from(*limit) {
-                    Ok(limit) => resolved.max_open_documents = limit,
-                    Err(source) => resolved
-                        .errors
-                        .push(format!("lsp.max_open_documents out of range: {source}")),
-                }
-            }
+            Value::Integer(limit) if *limit > 0 => match usize::try_from(*limit) {
+                Ok(limit) => resolved.max_open_documents = limit,
+                Err(source) => resolved
+                    .errors
+                    .push(format!("lsp.max_open_documents out of range: {source}")),
+            },
             other => resolved.errors.push(format!(
                 "lsp.max_open_documents must be a positive integer, got `{other}`"
             )),
@@ -2160,7 +2158,9 @@ fn resolve_lsp_extension_map(
             return Err(format!("{key} extension keys must not be blank"));
         }
         let Some(language) = language.as_str() else {
-            return Err(format!("{key}.{extension} must be a string, got `{language}`"));
+            return Err(format!(
+                "{key}.{extension} must be a string, got `{language}`"
+            ));
         };
         if language.trim().is_empty() {
             return Err(format!("{key}.{extension} must not be blank"));
@@ -2171,12 +2171,7 @@ fn resolve_lsp_extension_map(
 }
 
 /// Reads a boolean key with a default; unknown types are classified errors.
-fn resolve_lsp_bool(
-    name: &str,
-    table: &Table,
-    key: &str,
-    default: bool,
-) -> Result<bool, String> {
+fn resolve_lsp_bool(name: &str, table: &Table, key: &str, default: bool) -> Result<bool, String> {
     match table.get(key) {
         None => Ok(default),
         Some(Value::Boolean(value)) => Ok(*value),
@@ -2199,10 +2194,12 @@ fn resolve_lsp_positive_int(
         Some(Value::Integer(value)) if *value > 0 => {
             u64::try_from(*value).map_err(|source| format!("{full_key} out of range: {source}"))
         }
-        Some(Value::Integer(value)) => {
-            Err(format!("{full_key} must be a positive integer, got {value}"))
-        }
-        Some(other) => Err(format!("{full_key} must be a positive integer, got `{other}`")),
+        Some(Value::Integer(value)) => Err(format!(
+            "{full_key} must be a positive integer, got {value}"
+        )),
+        Some(other) => Err(format!(
+            "{full_key} must be a positive integer, got `{other}`"
+        )),
     }
 }
 
@@ -2214,10 +2211,12 @@ fn resolve_lsp_nonnegative_int(name: &str, table: &Table, key: &str) -> Result<u
         Some(Value::Integer(value)) if *value >= 0 => {
             u32::try_from(*value).map_err(|source| format!("{full_key} out of range: {source}"))
         }
-        Some(Value::Integer(value)) => {
-            Err(format!("{full_key} must be a non-negative integer, got {value}"))
-        }
-        Some(other) => Err(format!("{full_key} must be a non-negative integer, got `{other}`")),
+        Some(Value::Integer(value)) => Err(format!(
+            "{full_key} must be a non-negative integer, got {value}"
+        )),
+        Some(other) => Err(format!(
+            "{full_key} must be a non-negative integer, got `{other}`"
+        )),
     }
 }
 
@@ -2233,8 +2232,9 @@ fn resolve_lsp_passthrough(
     match table.get(key) {
         None => Ok(None),
         Some(value @ Value::Table(_)) => {
-            let json = serde_json::to_value(value)
-                .map_err(|source| format!("lsp.servers.{name}.{key} is not JSON-shaped: {source}"))?;
+            let json = serde_json::to_value(value).map_err(|source| {
+                format!("lsp.servers.{name}.{key} is not JSON-shaped: {source}")
+            })?;
             Ok(Some(json))
         }
         Some(other) => Err(format!(
@@ -4501,13 +4501,21 @@ mod tests {
         );
         let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
         assert_eq!(resolved.max_open_documents, 7, "top-level override applies");
-        assert!(resolved.errors.is_empty(), "no errors: {:?}", resolved.errors);
+        assert!(
+            resolved.errors.is_empty(),
+            "no errors: {:?}",
+            resolved.errors
+        );
         assert_eq!(resolved.servers.len(), 2);
         let demo = &resolved.servers[0];
         assert_eq!(demo.name, "demo");
         assert_eq!(
             demo.command,
-            vec!["rust-analyzer".to_owned(), "--log-level".to_owned(), "warn".to_owned()]
+            vec![
+                "rust-analyzer".to_owned(),
+                "--log-level".to_owned(),
+                "warn".to_owned()
+            ]
         );
         assert_eq!(demo.env.get("RA_LOG"), Some(&"info".to_owned()));
         assert_eq!(
@@ -4536,17 +4544,26 @@ mod tests {
         let mini = &resolved.servers[1];
         assert_eq!(mini.command, vec!["gopls".to_owned()]);
         assert!(mini.diagnostics, "diagnostics default true");
-        assert_eq!(mini.startup_timeout_secs, super::LSP_DEFAULT_STARTUP_TIMEOUT_SECS);
+        assert_eq!(
+            mini.startup_timeout_secs,
+            super::LSP_DEFAULT_STARTUP_TIMEOUT_SECS
+        );
         assert!(mini.restart_on_crash, "restart_on_crash default true");
         assert_eq!(mini.max_restarts, super::LSP_DEFAULT_MAX_RESTARTS);
-        assert_eq!(mini.shutdown_timeout_secs, super::LSP_DEFAULT_SHUTDOWN_TIMEOUT_SECS);
+        assert_eq!(
+            mini.shutdown_timeout_secs,
+            super::LSP_DEFAULT_SHUTDOWN_TIMEOUT_SECS
+        );
         assert!(mini.initialization_options.is_none());
         assert!(mini.settings.is_none());
 
         // Defaults for the top level too: no [lsp] at all.
         let config = mcp_config("[other]\nkey = 1\n");
         let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
-        assert_eq!(resolved.max_open_documents, super::LSP_DEFAULT_MAX_OPEN_DOCUMENTS);
+        assert_eq!(
+            resolved.max_open_documents,
+            super::LSP_DEFAULT_MAX_OPEN_DOCUMENTS
+        );
         assert!(resolved.servers.is_empty());
         assert!(resolved.errors.is_empty());
     }
@@ -4579,7 +4596,11 @@ mod tests {
         let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
         assert!(resolved.servers.is_empty());
         assert_eq!(resolved.errors.len(), 1);
-        assert!(resolved.errors[0].contains("lsp.servers.bad"), "{}", resolved.errors[0]);
+        assert!(
+            resolved.errors[0].contains("lsp.servers.bad"),
+            "{}",
+            resolved.errors[0]
+        );
     }
 
     #[test]

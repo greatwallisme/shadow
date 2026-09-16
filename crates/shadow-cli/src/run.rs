@@ -1132,7 +1132,6 @@ pub(crate) fn wire_lsp_into_registry(
     Some(manager)
 }
 
-
 /// Runs every declared handshake concurrently (contract 186) — the half a
 /// background task owns. Registration never happens here: it lands in the
 /// caller ([`land_mcp_wiring`]) so the interactive entry can keep the
@@ -2753,10 +2752,19 @@ pub async fn run(
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
     // that server only.
     wire_mcp_into_registry(&registry, config.as_ref()).await;
-    // Contract 203: the LSP manager registers the `lsp` tool next (route
+    // Contract 203/204: the LSP manager registers the `lsp` tool next (route
     // table only — no server process at startup, lazy spawn on first file
-    // access); zero `[lsp]` config registers nothing.
-    wire_lsp_into_registry(&registry, config.as_ref());
+    // access) and rides the context faces (edit-sync hook + turn-boundary
+    // diagnostics source); zero `[lsp]` config registers nothing.
+    let lsp_manager = wire_lsp_into_registry(&registry, config.as_ref());
+    let context = match lsp_manager.as_ref() {
+        Some(manager) => context
+            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
+            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
+        None => context,
+    };
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
     let flags = match flag_state_from(config.as_ref()) {
@@ -2951,6 +2959,12 @@ pub async fn run(
     // with the process (CC finalizePendingAsyncHooks parity). Exit-path
     // only: the turn flow and 013's fire-and-forget faces are untouched.
     agent.reap_background_hook_failures();
+    // Contract 204 exit arm: every live LSP server shuts down before the
+    // process exits (shutdown → exit → kill per server) — a leaked Arc at
+    // main-return would orphan them, so this is an explicit ordered reap.
+    if let Some(manager) = &lsp_manager {
+        manager.shutdown_all().await;
+    }
     // 187-F14: the reap batch's turn id is parent-attributed from the loop's
     // own counter, not inferred from `events` — a delegation-failing turn's
     // tail can be a child-attributed record whose turn id is a subagent_id,
@@ -5021,7 +5035,62 @@ mod tests {
         // rides stderr; its content is the config layer's).
         let resolved = shadow_config::lsp_servers_from_config(Some(&config)).expect("resolves");
         assert_eq!(resolved.errors.len(), 1);
-        assert!(resolved.errors[0].contains("lsp.servers.bad"), "{}", resolved.errors[0]);
+        assert!(
+            resolved.errors[0].contains("lsp.servers.bad"),
+            "{}",
+            resolved.errors[0]
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_lsp_wiring_failure_degrades_session_build() {
+        // Contract 204: an `[lsp]` declaration whose command does not exist
+        // degrades at the ASSEMBLY face — the manager builds (route table
+        // only), the lsp tool registers, the other tools stay intact, and
+        // the tool's first call surfaces the start failure as is_error
+        // instead of aborting the session build.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[lsp.servers.dead]\ncommand = \"/nonexistent/shadow-lsp-dead-cmd\"\n\
+             [lsp.servers.dead.extension_to_language]\nrs = \"rust\"\n",
+        )
+        .expect("writes toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let registry = builtin_registry();
+        let before = registry.len();
+        let manager = super::wire_lsp_into_registry(&registry, Some(&config));
+        let manager = manager.expect("the declaration wires a manager");
+        assert!(registry.contains("lsp"), "the tool registered despite the dead command");
+        assert_eq!(registry.len(), before + 1, "exactly the lsp tool added");
+        let source = dir.join("a.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("source writes");
+        let tool = registry.get("lsp").expect("tool resolves");
+        let ctx = ToolContext::new(dir.clone(), std::env::temp_dir());
+        let outcome = tool
+            .run(&ctx, serde_json::json!({
+                "operation": "hover",
+                "file_path": source.to_string_lossy(),
+                "line": 1,
+                "character": 1
+            }))
+            .await
+            .expect("the call resolves");
+        assert!(
+            outcome.is_error,
+            "the dead server's start failure rides is_error: {}",
+            outcome.text
+        );
+        assert_eq!(
+            manager.server_status("dead").map(|status| status.state),
+            Some(shadow_lsp::LspServerState::Failed),
+            "the failed server fast-fails afterwards"
+        );
         manager.shutdown_all().await;
     }
 

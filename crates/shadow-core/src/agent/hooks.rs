@@ -205,6 +205,9 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::DreamStarted { .. }
         | EventKind::DreamFinished { .. }
         | EventKind::MemoryRecallInjected { .. }
+        // Turn-boundary LSP diagnostics are harness-internal injection like
+        // the reminder channel: no hook face (contract 204).
+        | EventKind::LspDiagnosticsInjected { .. }
         // A hook-failure record is an OUTCOME of hook dispatch, never a
         // face that dispatches hooks again (contract 184 F4) — re-entrant
         // dispatch would let a failing hook's own failure recurse.

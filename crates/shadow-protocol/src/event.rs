@@ -453,6 +453,24 @@ pub enum EventKind {
         /// The injected reminder body (the full `<system-reminder>` form).
         content: String,
     },
+    /// Freshly pushed LSP diagnostics entered the conversation as a
+    /// turn-boundary `<new-diagnostics>` user message (contract 204, D2 定夺
+    /// 默认开): after a file edit synced through the manager, the language
+    /// server's publishDiagnostics pushed new findings and the drained
+    /// block (per-file 10 / per-round 30 caps, delivered-set dedup) was
+    /// appended to the conversation tail — the cache-prefix law forbids
+    /// mid-sequence insertion, so the block only ever rides the tail.
+    /// Recorded at injection so a resumed session reconstructs the message
+    /// byte-for-byte — the same face [`EventKind::TodoReminderInjected`]
+    /// covers for the reminder channel (audit-visible: harness-injected
+    /// content the model actually received must be traceable).
+    LspDiagnosticsInjected {
+        /// The contributing server names (comma-joined when several servers
+        /// pushed this round).
+        server: String,
+        /// The injected block body (the full `<new-diagnostics>` form).
+        content: String,
+    },
     /// A lifecycle hook failed at runtime (contract 184 F4): spawn failure,
     /// non-zero exit, signal death, timeout, agent-spawn failure, or an
     /// HTTP-transport failure. The hook channel's failures were previously
@@ -666,6 +684,7 @@ impl EventKind {
             Self::DreamStarted { .. } => "dream_started",
             Self::DreamFinished { .. } => "dream_finished",
             Self::MemoryRecallInjected { .. } => "memory_recall_injected",
+            Self::LspDiagnosticsInjected { .. } => "lsp_diagnostics_injected",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
             Self::SubagentUsage { .. } => "subagent_usage",
@@ -768,6 +787,13 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::CacheBreakAlert { .. } => 13,
+            // Turn-boundary LSP diagnostics are v17 vocabulary (contract
+            // 204): the kind appears only when a configured server pushed
+            // new findings. Writing into a pre-v17 header file OMITS the
+            // line (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::LspDiagnosticsInjected { .. } => 17,
             // Session-title and clean-close records are v14 vocabulary
             // (contract 192): host-written metadata lines. Writing into a
             // pre-v14 header file OMITS the line (the established downgrade
@@ -798,6 +824,7 @@ impl EventKind {
             Self::LazyInstructionInjected { content, .. }
             | Self::TodoReminderInjected { content }
             | Self::MemoryRecallInjected { content, .. }
+            | Self::LspDiagnosticsInjected { content, .. }
             | Self::HookContextInjected { content, .. } => Some(content),
             _ => None,
         }
@@ -898,6 +925,11 @@ impl EventKind {
                 // conversation content the model actually receives: the
                 // same audit face (contract 160 revision, 2026-09-02).
                 | Self::MemoryRecallInjected { .. }
+                // Turn-boundary LSP diagnostics blocks are server-produced
+                // conversation content the model actually receives: the same
+                // audit face as the reminder channel (contract 204; the body
+                // is redacted at the export edge, never dropped here).
+                | Self::LspDiagnosticsInjected { .. }
                 // A compaction summary is disk-derived conversation content
                 // the model actually receives on every later turn: its body
                 // enters the audit projection (redacted at the export edge,
@@ -2048,12 +2080,13 @@ mod tests {
         // 190 to 13 (cache observability: the cache_break_alert kind and
         // the turn_usage diagnostic fields), contract 192 to 14 (the
         // resume-surface metadata kinds), contract 193 to 15 (the
-        // file-checkpoint kind) and contract 199 to 16 (the partial-compact
-        // mode/pivot fields). Whole-block kinds roundtrip
+        // file-checkpoint kind), contract 199 to 16 (the partial-compact
+        // mode/pivot fields) and contract 204 to 17 (the turn-boundary
+        // lsp_diagnostics_injected kind). Whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 16);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 17);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2243,6 +2276,50 @@ mod tests {
         };
         assert!(started.is_audit_event(), "DreamStarted is audited");
         assert!(finished.is_audit_event(), "DreamFinished is audited");
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_injected_in_reminder_accessor() {
+        // Contract 204: the new injection kind enters the single
+        // dual-side accessor — outside it the projection/resume rebuild
+        // would silently drop the body.
+        let kind = EventKind::LspDiagnosticsInjected {
+            server: "rust".to_owned(),
+            content: "<new-diagnostics>The following new diagnostic issues were detected:\n\n/x.rs:\n  Error [Line 1:1] boom (rustc)\n</new-diagnostics>".to_owned(),
+        };
+        let text = kind
+            .injected_reminder_text()
+            .expect("the accessor covers the kind");
+        assert!(text.contains("<new-diagnostics>"), "{text}");
+        assert!(text.contains("Error [Line 1:1] boom"), "{text}");
+        assert_eq!(kind.min_session_version(), 17);
+        assert_eq!(kind.type_name(), "lsp_diagnostics_injected");
+        // The kind roundtrips through serde snake_case tagging.
+        let event = Event {
+            seq: 1,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        };
+        let line = serde_json::to_string(&event).expect("serializes");
+        assert!(
+            line.contains(r#""type":"lsp_diagnostics_injected""#),
+            "{line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_injected_is_audit_event() {
+        // Contract 204: harness-generated content the model received is
+        // audit-visible (the same face 172/174/160 pin).
+        let kind = EventKind::LspDiagnosticsInjected {
+            server: "rust".to_owned(),
+            content: "<new-diagnostics>x</new-diagnostics>".to_owned(),
+        };
+        assert!(kind.is_audit_event());
     }
 
     // Contract 187: the origin attribution field and the subagent

@@ -392,6 +392,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event fields only — header identity, serde defaults fill the pair",
     )
     .expect("shipped session v16 migration registers");
+    // Contract 204: the turn-boundary LSP diagnostics injection lands on
+    // the wire — the new `lsp_diagnostics_injected` kind (v17 vocabulary).
+    // Additive event vocabulary only — the header is untouched, older files
+    // never contain the kind, and `min_session_version` 17 gates the append
+    // (the established downgrade discipline).
+    log.register(
+        BreakingChange {
+            version: 17,
+            surface: Surface::Session,
+            description: "lsp_diagnostics_injected kind (turn-boundary LSP diagnostics)".to_owned(),
+        },
+        "session: additive event kind only — header identity, min_session_version gates the append",
+    )
+    .expect("shipped session v17 migration registers");
     // Contract 193: the configuration surface — the `[features]` section
     // with the single `checkpointing` key (the file-checkpoint
     // recoverability switch, security-classified). Additive schema on

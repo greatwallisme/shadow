@@ -186,6 +186,35 @@ pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     fn set_no_approve(&self, _no_approve: bool) {}
 }
 
+/// LSP edit-synchronization hook (contract 204): the edit / write /
+/// apply_patch tools call it AFTER every successful disk write so the routed
+/// language server sees the change (clear-delivered → didChange full text →
+/// didSave). Core defines only the contract — `shadow-lsp`'s manager
+/// implements it; `None` keeps the tools byte-identical to the pre-204
+/// behavior (the zero-config zero-cost face). Failures inside the hook never
+/// fail the edit: the write already landed, so the hook is fire-and-forget
+/// by contract.
+pub trait LspEditHook: Send + Sync + std::fmt::Debug {
+    /// One file was written to disk.
+    fn file_edited<'a>(&'a self, path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()>;
+}
+
+/// LSP turn-boundary diagnostics source (contract 204, D2 定夺): the main
+/// loop's turn-boundary arm drains newly pushed diagnostics into the
+/// injection block. Present ONLY on the main loop's context — a subagent
+/// context is built field-by-field and never carries it (the 子代理不注入
+/// gate is structural, not a runtime check).
+pub trait LspDiagnosticsSource: Send + Sync + std::fmt::Debug {
+    /// Drains newly arrived diagnostics into the `<new-diagnostics>` block:
+    /// `(servers, content)` when anything new was pushed, `None` otherwise
+    /// (delivered-set dedup already applied).
+    fn drain_diagnostics_block(&self) -> Option<(String, String)>;
+
+    /// `/clear` reset (contract 204): pending entries, the delivered set and
+    /// the document-open state all clear; post-reset edits inject afresh.
+    fn reset_diagnostics(&self);
+}
+
 /// [`PermissionGate`] backed by the shared execution-policy model.
 ///
 /// Every CLI / SDK entry point wires the same model here, so the
@@ -480,6 +509,17 @@ pub struct ToolContext {
     /// subagent editors share one backup single point. `None` keeps the
     /// tools byte-identical to the pre-193 behavior.
     pub file_history: Option<std::sync::Arc<crate::filehistory::FileHistory>>,
+    /// The LSP edit-synchronization hook (contract 204): the edit / write /
+    /// apply_patch tools call it after every successful disk write so the
+    /// routed language server sees the change. Subagent contexts inherit it
+    /// (the same single sync point as `file_history`); `None` is the
+    /// zero-config zero-cost face.
+    pub lsp_edit: Option<Arc<dyn LspEditHook>>,
+    /// The LSP turn-boundary diagnostics source (contract 204): present ONLY
+    /// on the main loop's context — the subagent context builder
+    /// (`child_context_for`) deliberately never carries it, so diagnostics
+    /// inject at main-loop turn boundaries only.
+    pub lsp_diagnostics: Option<Arc<dyn LspDiagnosticsSource>>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -534,6 +574,8 @@ impl ToolContext {
             question: None,
             call_id: None,
             file_history: None,
+            lsp_edit: None,
+            lsp_diagnostics: None,
         }
     }
 
@@ -578,6 +620,24 @@ impl ToolContext {
         engine: std::sync::Arc<crate::filehistory::FileHistory>,
     ) -> Self {
         self.file_history = Some(engine);
+        self
+    }
+
+    /// Attaches the LSP edit-synchronization hook (contract 204) — the
+    /// assembly face for the after-write didChange/didSave sync. Same
+    /// injection-point shape as [`Self::with_file_history`].
+    #[must_use]
+    pub fn with_lsp_edit_hook(mut self, hook: Arc<dyn LspEditHook>) -> Self {
+        self.lsp_edit = Some(hook);
+        self
+    }
+
+    /// Attaches the LSP turn-boundary diagnostics source (contract 204) —
+    /// MAIN LOOP ONLY: subagent contexts are built field-by-field and never
+    /// receive this field, so the attachment can never leak into a child.
+    #[must_use]
+    pub fn with_lsp_diagnostics(mut self, source: Arc<dyn LspDiagnosticsSource>) -> Self {
+        self.lsp_diagnostics = Some(source);
         self
     }
 

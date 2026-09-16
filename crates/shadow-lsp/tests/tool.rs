@@ -24,11 +24,17 @@ fn mock_manager(
     let mut script = script;
     script["log"] = json!(log);
     let script_path = dir.join("script.json");
-    std::fs::write(&script_path, serde_json::to_string_pretty(&script).expect("script"))
-        .expect("script writes");
+    std::fs::write(
+        &script_path,
+        serde_json::to_string_pretty(&script).expect("script"),
+    )
+    .expect("script writes");
     let mut config = LspServerConfig::new(
         "mock",
-        vec![mock_bin().to_owned(), script_path.to_string_lossy().into_owned()],
+        vec![
+            mock_bin().to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        ],
         extensions
             .iter()
             .map(|(extension, language)| (extension.to_string(), language.to_string()))
@@ -86,16 +92,22 @@ async fn test_lsp_tool_hover_round_trip() {
     let tool = LspTool::new(Arc::clone(&manager));
     let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 3
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 3
+        }),
+    )
     .await;
     assert!(!output.is_error, "hover succeeds: {}", output.text);
     assert!(
-        output.text.starts_with("Hover info at 1:3:\n\n**main** — the entry point"),
+        output
+            .text
+            .starts_with("Hover info at 1:3:\n\n**main** — the entry point"),
         "the hover header and contents land: {}",
         output.text
     );
@@ -121,14 +133,24 @@ async fn test_lsp_tool_workspace_symbol_without_file_path() {
     let (manager, log) = mock_manager(dir.path(), &[("rs", "rust")], script);
     let tool = LspTool::new(Arc::clone(&manager));
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "workspaceSymbol",
-        "query": "main"
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "workspaceSymbol",
+            "query": "main"
+        }),
+    )
     .await;
-    assert!(!output.is_error, "workspaceSymbol succeeds: {}", output.text);
     assert!(
-        output.text.contains("Workspace symbols matching `main` (1):")
+        !output.is_error,
+        "workspaceSymbol succeeds: {}",
+        output.text
+    );
+    assert!(
+        output
+            .text
+            .contains("Workspace symbols matching `main` (1):")
             && output.text.contains("main (Function) in crate_root at")
             && output.text.contains("Line 1:1"),
         "{}",
@@ -149,12 +171,16 @@ async fn test_lsp_tool_unconfigured_returns_is_error() {
     let manager = Arc::new(LspManager::new(Vec::new(), 50));
     let tool = LspTool::new(manager);
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": "main.rs",
-        "line": 1,
-        "character": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": "main.rs",
+            "line": 1,
+            "character": 1
+        }),
+    )
     .await;
     assert!(output.is_error, "an orphan call rides is_error");
     assert!(
@@ -172,12 +198,16 @@ async fn test_lsp_tool_rejects_oversized_file() {
     let big = dir.path().join("big.rs");
     std::fs::write(&big, vec![b'x'; 10_000_001]).expect("big file writes");
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": big.to_string_lossy(),
-        "line": 1,
-        "character": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": big.to_string_lossy(),
+            "line": 1,
+            "character": 1
+        }),
+    )
     .await;
     assert!(output.is_error, "the oversized file is rejected");
     assert!(
@@ -219,12 +249,16 @@ async fn test_lsp_references_filtered_by_git_ignore() {
     let (manager, _log) = mock_manager(dir.path(), &[("rs", "rust")], script);
     let tool = LspTool::new(Arc::clone(&manager));
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "findReferences",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 4
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "findReferences",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 4
+        }),
+    )
     .await;
     assert!(!output.is_error, "references succeed: {}", output.text);
     assert!(output.text.contains("src/main.rs"), "{}", output.text);
@@ -238,12 +272,16 @@ async fn test_lsp_references_filtered_by_git_ignore() {
     // through whole (git unavailable = no filtering).
     let plain = tempfile::tempdir().expect("tempdir");
     let plain_ctx = tool_ctx(plain.path());
-    let output = run_tool(&tool, &plain_ctx, json!({
-        "operation": "findReferences",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 4
-    }))
+    let output = run_tool(
+        &tool,
+        &plain_ctx,
+        json!({
+            "operation": "findReferences",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 4
+        }),
+    )
     .await;
     assert!(!output.is_error, "references succeed: {}", output.text);
     assert!(
@@ -268,12 +306,16 @@ async fn test_lsp_tool_output_truncated_at_limit() {
     let tool = LspTool::new(Arc::clone(&manager));
     let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 1
+        }),
+    )
     .await;
     assert!(!output.is_error, "hover succeeds");
     assert!(
@@ -295,12 +337,16 @@ async fn test_lsp_route_miss_returns_no_server_error() {
     let tool = LspTool::new(Arc::clone(&manager));
     let source = write_source(dir.path(), "script.py", "print(1)\n");
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 1
+        }),
+    )
     .await;
     assert!(output.is_error, "the unrouted extension rides is_error");
     assert!(
@@ -323,14 +369,22 @@ async fn test_lsp_tool_empty_result_explanatory_text() {
     let tool = LspTool::new(Arc::clone(&manager));
     let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
     let ctx = tool_ctx(dir.path());
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "goToDefinition",
-        "file_path": source.to_string_lossy(),
-        "line": 1,
-        "character": 3
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "goToDefinition",
+            "file_path": source.to_string_lossy(),
+            "line": 1,
+            "character": 3
+        }),
+    )
     .await;
-    assert!(!output.is_error, "an empty result is not an error: {}", output.text);
+    assert!(
+        !output.is_error,
+        "an empty result is not an error: {}",
+        output.text
+    );
     assert!(
         output.text.contains("No definition found") && output.text.contains("not on a symbol"),
         "the explanatory text lands: {}",
@@ -347,29 +401,41 @@ async fn test_lsp_tool_invalid_args_rejected() {
     let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
     let ctx = tool_ctx(dir.path());
     // Missing `character`.
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": source.to_string_lossy(),
-        "line": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": 1
+        }),
+    )
     .await;
     assert!(output.is_error);
     assert!(output.text.contains("character"), "{}", output.text);
     // A negative `line`.
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "hover",
-        "file_path": source.to_string_lossy(),
-        "line": -1,
-        "character": 1
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": -1,
+            "character": 1
+        }),
+    )
     .await;
     assert!(output.is_error);
     assert!(output.text.contains("1-based"), "{}", output.text);
     // An unknown operation.
-    let output = run_tool(&tool, &ctx, json!({
-        "operation": "rename",
-        "file_path": source.to_string_lossy()
-    }))
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "rename",
+            "file_path": source.to_string_lossy()
+        }),
+    )
     .await;
     assert!(output.is_error);
     assert!(output.text.contains("unknown operation"), "{}", output.text);

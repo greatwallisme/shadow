@@ -1947,6 +1947,16 @@ fn redact_event(event: &Event) -> Event {
                 content: shadow_audit::sanitize_text(content),
             }
         }
+        EventKind::LspDiagnosticsInjected { server, content } => {
+            EventKind::LspDiagnosticsInjected {
+                server: server.clone(),
+                // The diagnostics block embeds server-produced file findings
+                // — disk-derived conversation content: the same text
+                // redaction as the 172/174 injection family scrubs
+                // credential-shaped lines before export (contract 204 / 049).
+                content: shadow_audit::sanitize_text(content),
+            }
+        }
         EventKind::DreamFinished { ok, summary } => EventKind::DreamFinished {
             ok: *ok,
             // The reflection summary quotes transcript / memory content
@@ -4056,14 +4066,15 @@ mod tests {
             loaded.header.version.0,
             shadow_protocol::CURRENT_SESSION_VERSION
         );
-        // Contract 193 + the v16 round (199): the identity tail now runs
-        // [14, 15, 16] — the resume migration applies every registered step
-        // up to the current version; the v15 checkpointing step and the v16
-        // partial-compaction step are both header-identity.
+        // Contract 193 + the v16 (199) + v17 (204) rounds: the identity tail
+        // now runs [14, 15, 16, 17] — the resume migration applies every
+        // registered step up to the current version; the v15 checkpointing,
+        // v16 partial-compaction and v17 lsp-diagnostics steps are all
+        // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16],
-            "exactly the v14 + v15 + v16 identity steps apply"
+            vec![14, 15, 16, 17],
+            "exactly the v14 + v15 + v16 + v17 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -4075,6 +4086,55 @@ mod tests {
             }
             .min_session_version(),
             14
+        );
+    }
+
+    #[test]
+    fn test_lsp_wire_v17_resume_of_v16_session() {
+        // Contract 204: a v16 session JSONL (pre-LSP vocabulary — with the
+        // injected-family events the era carried) loads through the
+        // registered v17 identity step; the in-memory header rides to the
+        // current version, the reminder-family events keep their semantics,
+        // and the injected bodies replay byte-for-byte.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "a1b2c3d4-0000-4000-8000-000000000002";
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":16,\"session_id\":\"{id}\",\"created_at\":\"2026-09-01T00:00:00Z\",\"parent_id\":null,\"model\":\"m\"}}"
+        );
+        let reminder = r#"{"seq":1,"ts":"2026-09-01T00:00:01Z","turn_id":"t1","kind":{"type":"todo_reminder_injected","content":"<system-reminder>todo: ship it</system-reminder>"}}"#;
+        let recall = r#"{"seq":2,"ts":"2026-09-01T00:00:02Z","turn_id":"t1","kind":{"type":"memory_recall_injected","topics":["goals"],"content":"<system-reminder>recalled</system-reminder>"}}"#;
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        std::fs::write(&path, format!("{header}\n{reminder}\n{recall}\n"))
+            .expect("writes v16 fixture");
+
+        let loaded = store.resume(id).expect("v16 session resumes");
+        assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
+        assert_eq!(
+            loaded.migrated,
+            vec![17],
+            "exactly the v17 identity step applies"
+        );
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.events.len(), 2, "nothing dropped");
+        // The old injection family keeps its semantics: both bodies are
+        // reachable through the single accessor, byte-for-byte.
+        let bodies: Vec<Option<&str>> = loaded
+            .events
+            .iter()
+            .map(|event| event.kind.injected_reminder_text())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                Some("<system-reminder>todo: ship it</system-reminder>"),
+                Some("<system-reminder>recalled</system-reminder>"),
+            ],
+            "the injected family replays byte-for-byte on the v17 reader"
         );
     }
 
@@ -4100,8 +4160,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16],
-            "exactly the v15 + v16 identity steps apply"
+            vec![15, 16, 17],
+            "exactly the v15 + v16 + v17 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

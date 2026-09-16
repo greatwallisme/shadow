@@ -166,6 +166,15 @@ async fn assemble_driver()
     // source; the failed list rides for parity with interactive/rpc.
     let (_mcp_reports, _mcp_failed) =
         crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
+    let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
+    let context = match lsp_manager.as_ref() {
+        Some(manager) => context
+            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
+            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
+        None => context,
+    };
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;

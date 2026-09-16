@@ -306,6 +306,10 @@ struct TuiAssembly {
     stripped_warnings: Vec<String>,
     effort: Option<shadow_provider::EffortLevel>,
     mcp_background: crate::run::McpBackgroundWiring,
+    /// Contract 204: the LSP manager when `[lsp]` declared servers — the
+    /// session-exit reaping face (every live server shuts down in the one
+    /// exit funnel).
+    lsp_manager: Option<std::sync::Arc<shadow_lsp::LspManager>>,
     /// Carried through for the contract-182 display fold: the mode string
     /// already encodes the flag (ask + flag => never), but `display_mode`
     /// consumes the boolean face.
@@ -402,6 +406,21 @@ async fn build_agent(
     // `run` / rpc): web_search enters the table only with a resolved
     // provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract 203/204: the LSP manager registers the `lsp` tool (route
+    // table only — lazy spawn on the first file access) and rides the
+    // context faces: the edit-sync hook (subagent contexts inherit it) and
+    // the turn-boundary diagnostics source (main loop ONLY — the child
+    // builder skips the field). Zero `[lsp]` config leaves everything
+    // untouched (the zero-surface face).
+    let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
+    let context = match lsp_manager.as_ref() {
+        Some(manager) => context
+            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
+            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
+        None => context,
+    };
     // Contract 186: declared MCP servers NO LONGER block the first frame.
     // The interactive entry resolves the declaration here and hands the
     // concurrent handshakes to a background task; the event loop's wiring
@@ -501,6 +520,7 @@ async fn build_agent(
             stripped_warnings,
             effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
+            lsp_manager,
             no_approve,
             debug_tx,
             fresh_session: false,
@@ -525,6 +545,7 @@ async fn build_agent(
             stripped_warnings,
             effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
+            lsp_manager,
             no_approve,
             debug_tx,
             // The fresh-session face (contract 192): this branch IS the
@@ -585,6 +606,7 @@ async fn run_tui(
         stripped_warnings,
         effort,
         mcp_background,
+        lsp_manager,
         no_approve,
         debug_tx,
         fresh_session,
@@ -734,6 +756,13 @@ async fn run_tui(
     // zombie after every clean quit.
     request_reader_shutdown(&exit_flip_tx);
     let _ = guard.restore();
+    // Contract 204 exit arm: every live LSP server shuts down in the ONE
+    // exit funnel (shutdown -> exit -> kill per server) — the terminal
+    // hangup path funnels here too, so no orphan server survives the
+    // session.
+    if let Some(manager) = &lsp_manager {
+        manager.shutdown_all().await;
+    }
     // Contract 160 exit arm (interactive): drain in-flight extractions
     // (surfacing the gate-denial diagnostics) and run the opt-in dream
     // consolidation AFTER the terminal is restored — memory bookkeeping must

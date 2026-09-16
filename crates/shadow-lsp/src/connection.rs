@@ -402,22 +402,27 @@ impl Connection {
         self.reap(Duration::ZERO, Duration::from_secs(2)).await;
     }
 
-    /// Shared stop tail: terminal state transition, then a grace window for
-    /// the server to exit on its own after the `exit` notification before
-    /// the kill signal fires (a well-behaved server's final frames — and its
-    /// own bookkeeping — land before any SIGKILL), finally a bounded wait
-    /// for the reaper task.
+    /// Shared stop tail: a grace window for the server to exit on its own
+    /// after the `exit` notification (a well-behaved server's final frames
+    /// and its own bookkeeping land before any kill), THEN the terminal
+    /// transition + kill signal + a bounded wait. The grace runs BEFORE
+    /// `die()` on purpose: `die()` signals the kill, so signalling first
+    /// would void the grace.
     async fn reap(&self, grace: Duration, timeout: Duration) {
-        self.shared.die("shutdown");
-        let Some(mut handle) = lock(&self.wait_handle).take() else {
-            self.shared.kill_signal.notify_one();
+        let mut handle = lock(&self.wait_handle).take();
+        if !grace.is_zero()
+            && let Some(slot) = handle.as_mut()
+            && tokio::time::timeout(grace, &mut *slot).await.is_ok()
+        {
+            // The server exited on its own after the exit notification.
+            self.shared.die("shutdown");
             return;
-        };
-        if !grace.is_zero() && tokio::time::timeout(grace, &mut handle).await.is_ok() {
-            return; // the server exited on its own after `exit`
         }
+        self.shared.die("shutdown");
         self.shared.kill_signal.notify_one();
-        let _ = tokio::time::timeout(timeout, &mut handle).await;
+        if let Some(slot) = handle {
+            let _ = tokio::time::timeout(timeout, slot).await;
+        }
     }
 
     /// Serializes and writes one framed value.

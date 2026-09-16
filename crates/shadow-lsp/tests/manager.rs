@@ -14,16 +14,27 @@ fn mock_bin() -> &'static str {
 
 /// Builds a server config driving the mock binary with `script`; the method
 /// log path is appended to the script and returned alongside.
-fn mock_server(name: &str, dir: &std::path::Path, extensions: &[(&str, &str)], script: Value) -> (LspServerConfig, std::path::PathBuf) {
+fn mock_server(
+    name: &str,
+    dir: &std::path::Path,
+    extensions: &[(&str, &str)],
+    script: Value,
+) -> (LspServerConfig, std::path::PathBuf) {
     let log = dir.join(format!("{name}.log"));
     let mut script = script;
     script["log"] = json!(log);
     let script_path = dir.join(format!("{name}-script.json"));
-    std::fs::write(&script_path, serde_json::to_string_pretty(&script).expect("script serializes"))
-        .expect("script writes");
+    std::fs::write(
+        &script_path,
+        serde_json::to_string_pretty(&script).expect("script serializes"),
+    )
+    .expect("script writes");
     let mut config = LspServerConfig::new(
         name,
-        vec![mock_bin().to_owned(), script_path.to_string_lossy().into_owned()],
+        vec![
+            mock_bin().to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        ],
         extensions
             .iter()
             .map(|(extension, language)| (extension.to_string(), language.to_string()))
@@ -43,7 +54,10 @@ fn read_log(log: &std::path::Path) -> Vec<String> {
 
 /// Counts one method's occurrences in a log.
 fn count_method(log: &std::path::Path, method: &str) -> usize {
-    read_log(log).into_iter().filter(|line| line == method).count()
+    read_log(log)
+        .into_iter()
+        .filter(|line| line == method)
+        .count()
 }
 
 /// Polls `condition` every 10ms for up to 3s.
@@ -84,8 +98,14 @@ async fn test_lsp_route_first_registration_wins() {
     assert!(manager.routes_file(std::path::Path::new("x.rs")));
 
     let source = write_source(dir.path(), "a.rs");
-    let document = manager.open_document(&source).await.expect("opens on the first server");
-    assert_eq!(document.server, "first", "the extension routes to the first registration");
+    let document = manager
+        .open_document(&source)
+        .await
+        .expect("opens on the first server");
+    assert_eq!(
+        document.server, "first",
+        "the extension routes to the first registration"
+    );
     assert!(wait_for(|| !read_log(&first_log).is_empty()).await);
     assert!(read_log(&first_log).contains(&"initialize".to_owned()));
     assert!(
@@ -109,7 +129,10 @@ async fn test_lsp_lazy_spawn_on_first_file_access() {
         "building the manager spawned no process (lazy spawn)"
     );
     let source = write_source(dir.path(), "a.rs");
-    manager.open_document(&source).await.expect("first access starts the server");
+    manager
+        .open_document(&source)
+        .await
+        .expect("first access starts the server");
     assert!(
         read_log(&log).contains(&"initialize".to_owned()),
         "the first file access spawned and handshook: {:?}",
@@ -157,7 +180,8 @@ async fn test_lsp_lru_eviction_sends_did_close() {
 #[tokio::test]
 async fn test_lsp_restart_exhaustion_permanent_error() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (mut config, log) = mock_server("flaky", dir.path(), &[("rs", "rust")], crash_on_did_open());
+    let (mut config, log) =
+        mock_server("flaky", dir.path(), &[("rs", "rust")], crash_on_did_open());
     config.max_restarts = 2;
     let manager = LspManager::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
@@ -166,7 +190,9 @@ async fn test_lsp_restart_exhaustion_permanent_error() {
         assert!(
             opened.is_ok(),
             "cycle {cycle} opens before the budget runs out: {}",
-            opened.err().map_or(String::new(), |error| error.to_string())
+            opened
+                .err()
+                .map_or(String::new(), |error| error.to_string())
         );
         assert!(
             wait_for(|| {
@@ -186,8 +212,14 @@ async fn test_lsp_restart_exhaustion_permanent_error() {
     let status = manager.server_status("flaky").expect("status");
     assert_eq!(status.state, LspServerState::Failed);
     assert_eq!(status.crash_restarts, 2, "the budget was fully consumed");
-    let subsequent = manager.open_document(&source).await.expect_err("fast failure");
-    assert!(subsequent.to_string().contains("permanently failed"), "{subsequent}");
+    let subsequent = manager
+        .open_document(&source)
+        .await
+        .expect_err("fast failure");
+    assert!(
+        subsequent.to_string().contains("permanently failed"),
+        "{subsequent}"
+    );
     assert_eq!(
         count_method(&log, "initialize"),
         3,
@@ -203,7 +235,10 @@ async fn test_lsp_restart_disabled_fails_immediately() {
     config.restart_on_crash = false;
     let manager = LspManager::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
-    manager.open_document(&source).await.expect("first open succeeds");
+    manager
+        .open_document(&source)
+        .await
+        .expect("first open succeeds");
     assert!(
         wait_for(|| {
             !manager
@@ -251,10 +286,15 @@ async fn test_lsp_settings_push_and_configuration_reply() {
         }]
     });
     let (mut config, log) = mock_server("configured", dir.path(), &[("rs", "rust")], script);
-    config.settings = Some(json!({"rust-analyzer": {"check": {"command": "clippy"}, "cargo": {"features": "all"}}}));
+    config.settings = Some(
+        json!({"rust-analyzer": {"check": {"command": "clippy"}, "cargo": {"features": "all"}}}),
+    );
     let manager = LspManager::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
-    manager.open_document(&source).await.expect("starts with settings");
+    manager
+        .open_document(&source)
+        .await
+        .expect("starts with settings");
     assert!(
         wait_for(|| response_log.exists()).await,
         "the server pulled workspace/configuration"
@@ -264,10 +304,9 @@ async fn test_lsp_settings_push_and_configuration_reply() {
         "the settings push landed after start: {:?}",
         read_log(&log)
     );
-    let response: Value = serde_json::from_str(
-        &std::fs::read_to_string(&response_log).expect("response readable"),
-    )
-    .expect("response parses");
+    let response: Value =
+        serde_json::from_str(&std::fs::read_to_string(&response_log).expect("response readable"))
+            .expect("response parses");
     assert_eq!(
         response["result"],
         json!([
@@ -293,19 +332,39 @@ async fn wait_crash(manager: &LspManager, name: &str) -> bool {
 #[tokio::test]
 async fn test_lsp_manual_restart_independent_counter() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (mut config, log) = mock_server("counted", dir.path(), &[("rs", "rust")], crash_on_did_open());
+    let (mut config, log) = mock_server(
+        "counted",
+        dir.path(),
+        &[("rs", "rust")],
+        crash_on_did_open(),
+    );
     config.max_restarts = 3;
     let manager = LspManager::new(vec![config], 50);
     let source = write_source(dir.path(), "a.rs");
     manager.open_document(&source).await.expect("start 1");
     assert!(wait_crash(&manager, "counted").await, "crash 1 landed");
-    manager.open_document(&source).await.expect("crash restart 1");
+    manager
+        .open_document(&source)
+        .await
+        .expect("crash restart 1");
     assert!(wait_crash(&manager, "counted").await, "crash 2 landed");
-    manager.restart_server("counted").await.expect("manual restart 1");
-    manager.restart_server("counted").await.expect("manual restart 2");
-    manager.open_document(&source).await.expect("access after manual restarts");
+    manager
+        .restart_server("counted")
+        .await
+        .expect("manual restart 1");
+    manager
+        .restart_server("counted")
+        .await
+        .expect("manual restart 2");
+    manager
+        .open_document(&source)
+        .await
+        .expect("access after manual restarts");
     assert!(wait_crash(&manager, "counted").await, "crash 3 landed");
-    manager.open_document(&source).await.expect("crash restart 2");
+    manager
+        .open_document(&source)
+        .await
+        .expect("crash restart 2");
 
     let status = manager.server_status("counted").expect("status");
     assert_eq!(status.manual_restarts, 2, "two operator restarts");
@@ -351,14 +410,22 @@ async fn test_lsp_shutdown_timeout_force_kill() {
 #[tokio::test]
 async fn test_lsp_one_server_start_failure_isolated() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (mut broken, _broken_log) = mock_server("broken", dir.path(), &[("py", "python")], json!({"silent": true}));
+    let (mut broken, _broken_log) = mock_server(
+        "broken",
+        dir.path(),
+        &[("py", "python")],
+        json!({"silent": true}),
+    );
     broken.startup_timeout = Duration::from_millis(150);
     let (healthy, _healthy_log) = mock_server("healthy", dir.path(), &[("rs", "rust")], json!({}));
     let manager = LspManager::new(vec![broken, healthy], 50);
     let python = write_source(dir.path(), "a.py");
     let rust = write_source(dir.path(), "a.rs");
 
-    manager.open_document(&rust).await.expect("the healthy server serves its route");
+    manager
+        .open_document(&rust)
+        .await
+        .expect("the healthy server serves its route");
     let error = manager
         .open_document(&python)
         .await
@@ -375,7 +442,10 @@ async fn test_lsp_one_server_start_failure_isolated() {
         began.elapsed()
     );
     assert!(subsequent.to_string().contains("timed out"), "{subsequent}");
-    manager.open_document(&rust).await.expect("the healthy server is undisturbed");
+    manager
+        .open_document(&rust)
+        .await
+        .expect("the healthy server is undisturbed");
     assert_eq!(
         manager.server_status("broken").map(|status| status.state),
         Some(LspServerState::Failed)

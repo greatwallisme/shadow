@@ -15,13 +15,13 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::Value;
-use shadow_core::tools::{InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use shadow_core::tools::{
+    InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+};
 
 use crate::error::LspError;
 use crate::manager::{LspManager, OpenDocument, path_for_uri};
-use crate::protocol::{
-    CallHierarchyItem, DocumentSymbol, Location, Position, WorkspaceSymbol,
-};
+use crate::protocol::{CallHierarchyItem, DocumentSymbol, Location, Position, WorkspaceSymbol};
 
 /// The total output budget (contract 203 已定决策): beyond it the output
 /// truncates with a marker.
@@ -169,7 +169,9 @@ impl LspTool {
         let raw_operation = args
             .get("operation")
             .and_then(Value::as_str)
-            .ok_or_else(|| ToolOutput::error("lsp: `operation` is required (one of the 9 operations)"))?;
+            .ok_or_else(|| {
+                ToolOutput::error("lsp: `operation` is required (one of the 9 operations)")
+            })?;
         let operation = Operation::parse(raw_operation).ok_or_else(|| {
             ToolOutput::error(format!(
                 "lsp: unknown operation `{raw_operation}` (expected goToDefinition / findReferences / \
@@ -200,7 +202,9 @@ impl LspTool {
         };
         let query = args.get("query").and_then(Value::as_str).map(str::to_owned);
         if operation == Operation::WorkspaceSymbol && query.as_deref().is_none_or(str::is_empty) {
-            return Err(ToolOutput::error("lsp: `workspaceSymbol` requires a non-empty `query`"));
+            return Err(ToolOutput::error(
+                "lsp: `workspaceSymbol` requires a non-empty `query`",
+            ));
         }
         Ok(Args {
             operation,
@@ -225,7 +229,10 @@ impl LspTool {
             Operation::WorkspaceSymbol => {
                 let client = match &args.file_path {
                     Some(path) if !path.is_empty() => {
-                        self.manager.open_document(&resolve_path(ctx, path)).await?.client
+                        self.manager
+                            .open_document(&resolve_path(ctx, path))
+                            .await?
+                            .client
                     }
                     _ => self.manager.any_client().await?,
                 };
@@ -245,7 +252,9 @@ impl LspTool {
                 let hover = document.client.hover(&document.uri, position).await?;
                 Ok(format_hover(position, hover))
             }
-            Operation::GoToDefinition | Operation::FindReferences | Operation::GoToImplementation => {
+            Operation::GoToDefinition
+            | Operation::FindReferences
+            | Operation::GoToImplementation => {
                 let document = self.open(ctx, args).await?;
                 let position = args.position.expect("position validated");
                 let mut locations = match args.operation {
@@ -255,7 +264,12 @@ impl LspTool {
                     Operation::FindReferences => {
                         document.client.references(&document.uri, position).await?
                     }
-                    _ => document.client.implementation(&document.uri, position).await?,
+                    _ => {
+                        document
+                            .client
+                            .implementation(&document.uri, position)
+                            .await?
+                    }
                 };
                 filter_git_ignored_locations(ctx, &mut locations).await;
                 Ok(format_locations(args.operation, &locations))
@@ -263,17 +277,26 @@ impl LspTool {
             Operation::PrepareCallHierarchy => {
                 let document = self.open(ctx, args).await?;
                 let position = args.position.expect("position validated");
-                let items = document.client.prepare_call_hierarchy(&document.uri, position).await?;
+                let items = document
+                    .client
+                    .prepare_call_hierarchy(&document.uri, position)
+                    .await?;
                 Ok(format_prepare(&items))
             }
             Operation::IncomingCalls | Operation::OutgoingCalls => {
                 let document = self.open(ctx, args).await?;
                 let position = args.position.expect("position validated");
                 if args.operation == Operation::IncomingCalls {
-                    let calls = document.client.incoming_calls(&document.uri, position).await?;
+                    let calls = document
+                        .client
+                        .incoming_calls(&document.uri, position)
+                        .await?;
                     Ok(format_incoming(&calls))
                 } else {
-                    let calls = document.client.outgoing_calls(&document.uri, position).await?;
+                    let calls = document
+                        .client
+                        .outgoing_calls(&document.uri, position)
+                        .await?;
                     Ok(format_outgoing(&calls))
                 }
             }
@@ -315,7 +338,9 @@ impl Tool for LspTool {
 /// Reads a 1-based integer argument; every violation is an `is_error`.
 fn integer_arg(args: &Value, key: &str) -> Result<u32, ToolOutput> {
     let Some(value) = args.get(key) else {
-        return Err(ToolOutput::error(format!("lsp: `{key}` is required (1-based)")));
+        return Err(ToolOutput::error(format!(
+            "lsp: `{key}` is required (1-based)"
+        )));
     };
     let Some(number) = value.as_i64() else {
         return Err(ToolOutput::error(format!(
@@ -327,7 +352,8 @@ fn integer_arg(args: &Value, key: &str) -> Result<u32, ToolOutput> {
             "lsp: `{key}` is 1-based, got {number}"
         )));
     }
-    u32::try_from(number).map_err(|source| ToolOutput::error(format!("lsp: `{key}` out of range: {source}")))
+    u32::try_from(number)
+        .map_err(|source| ToolOutput::error(format!("lsp: `{key}` out of range: {source}")))
 }
 
 /// Resolves a possibly-relative path against the session cwd.
@@ -366,7 +392,11 @@ fn format_locations(operation: Operation, locations: &[Location]) -> String {
              lives in a library the LSP server has not indexed."
         );
     }
-    let plural = if locations.len() == 1 { label } else { "results" };
+    let plural = if locations.len() == 1 {
+        label
+    } else {
+        "results"
+    };
     let mut out = format!("Found {} {plural}:\n", locations.len());
     let mut current_file = String::new();
     for location in locations {
@@ -443,7 +473,10 @@ fn format_workspace_symbols(query: &str, symbols: &[WorkspaceSymbol]) -> String 
              workspace, or the query matches no symbol name."
         );
     }
-    let mut out = format!("Workspace symbols matching `{query}` ({}):\n", symbols.len());
+    let mut out = format!(
+        "Workspace symbols matching `{query}` ({}):\n",
+        symbols.len()
+    );
     for symbol in symbols {
         let container = symbol
             .container_name
@@ -570,7 +603,10 @@ fn symbol_kind_label(kind: u32) -> &'static str {
 /// Drops locations whose paths `git check-ignore` reports (batched, bounded;
 /// git unavailable = the list passes through unfiltered).
 async fn filter_git_ignored_locations(ctx: &ToolContext, locations: &mut Vec<Location>) {
-    let paths: Vec<String> = locations.iter().map(|l| path_for_uri(&l.uri).to_owned()).collect();
+    let paths: Vec<String> = locations
+        .iter()
+        .map(|l| path_for_uri(&l.uri).to_owned())
+        .collect();
     let Some(ignored) = git_ignored_paths(ctx, paths).await else {
         return;
     };
@@ -634,5 +670,8 @@ async fn git_ignored_paths(
         }
         Some(ignored)
     };
-    tokio::time::timeout(GIT_IGNORE_TIMEOUT, work).await.ok().flatten()
+    tokio::time::timeout(GIT_IGNORE_TIMEOUT, work)
+        .await
+        .ok()
+        .flatten()
 }

@@ -125,6 +125,12 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // and never enter the summary (contract 160 revision).
             format!("memory_recall_injected: {}", topics.join(", "))
         }
+        EventKind::LspDiagnosticsInjected { server, .. } => {
+            // The 172/174 audit face again: the fact is WHICH servers pushed
+            // the injected block; the diagnostics body itself never enters
+            // the summary (contract 204 导出边 redaction).
+            format!("lsp_diagnostics_injected: {server}")
+        }
         EventKind::DreamStarted { trigger } => {
             format!("dream_started ({trigger})")
         }

@@ -325,6 +325,41 @@ impl AgentLoop {
         // `drive_turn`: the appended user message joins THIS turn's request.
         self.todo_reminder_boundary(&turn_id, &mut events).await;
 
+        // LSP diagnostics injection (contract 204, D2 定夺默认开): after the
+        // previous turn's edits synced through the LSP edit hook, the
+        // server's fresh pushes drain into ONE `<new-diagnostics>` block
+        // appended at THIS turn boundary — the same tail channel as the
+        // reminder family (mid-sequence insertion would break the cache
+        // prefix). The subagent context never carries `lsp_diagnostics`
+        // (the child builder skips the field), so the 仅主循环 gate is
+        // structural: a child turn reads `None` here and pays one branch.
+        if let Some(source) = self.context.lsp_diagnostics.as_ref()
+            && let Some((servers, block)) = source.drain_diagnostics_block()
+        {
+            let body = format!(
+                "{open}{block}{close}",
+                open = shadow_instructions::REMINDER_OPEN,
+                close = shadow_instructions::REMINDER_CLOSE
+            );
+            self.messages.push(ChatMessage::text("user", body.clone()));
+            self.publish_ctx_snapshot();
+            let seq = next_seq(&events);
+            self.emit_event(
+                &mut events,
+                Event {
+                    seq,
+                    ts: self.clock.now(),
+                    turn_id: turn_id.clone(),
+                    kind: EventKind::LspDiagnosticsInjected {
+                        server: servers,
+                        content: body,
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+        }
+
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
