@@ -55,7 +55,12 @@ pub struct LspClientConfig {
     /// Passthrough `initializationOptions` for the handshake.
     pub initialization_options: Option<Value>,
     /// Server settings (declares `workspace.configuration`; the 203 layer
-    /// pushes them after start and answers `workspace/configuration`).
+    /// pushes them after start and answers `workspace/configuration`). The
+    /// answer face MUST be installed before the first await once the
+    /// connection exists — the manager installs both callback faces
+    /// pre-handshake (review round B7: a declared capability without a
+    /// reachable answer face turns the server's configuration pull into a
+    /// silent `-32601` fallback).
     pub settings: Option<Value>,
     /// Handshake deadline.
     pub startup_timeout: Duration,
@@ -308,6 +313,13 @@ impl LspClient {
     }
 
     /// Registers the crash callback, fired exactly once on unexpected death.
+    ///
+    /// Register BEFORE the handshake: a server dying mid-handshake fires
+    /// the callback only if it is already installed (review round E2). The
+    /// [`LspClient::connect`] seam cannot express that ordering, so process
+    /// tests go through [`LspClient::over_connection`] + [`LspClient::initialize`]
+    /// and register in between — the same pre-first-await discipline the
+    /// manager's callback faces follow.
     pub fn on_crash(&self, callback: Box<dyn FnOnce(&str) + Send>) {
         self.conn.set_crash_callback(callback);
     }
@@ -433,7 +445,9 @@ impl LspClient {
             if documents.contains_key(uri) {
                 return Err(LspError::Usage {
                     server: self.name.clone(),
-                    message: format!("document already open: `{uri}` (use did_change to update it)"),
+                    message: format!(
+                        "document already open: `{uri}` (use did_change to update it)"
+                    ),
                 });
             }
             let base = lock(&self.forgotten).remove(uri).unwrap_or(0);

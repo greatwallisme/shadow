@@ -1,7 +1,7 @@
 //! Integration tests: the contract-204 diagnostics pipeline over the
 //! JSON-scripted mock server — buffer push wiring, per-server gates,
-//! listener-failure counting, the edit-sync hook, exit reaping, reset and
-//! the diagnostics trust pin.
+//! stale-drop counting, the edit-sync hook, exit reaping, reset and the
+//! diagnostics trust pin.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,11 +106,12 @@ async fn test_lsp_diagnostics_injected_after_edit() {
     let source_path = write_source(dir.path(), "a.rs");
     let uri = format!("file://{}", source_path.to_string_lossy());
     let mut script = script_with_push(&uri, "boom");
-    // A second push, one lifetime after the first: it must land after the
-    // edit hook below clears the delivered state (the reinjection path).
+    // The second push is REQUEST-driven (review round E5): it fires when
+    // the mock receives the edit hook's `didSave` — deterministically after
+    // that hook cleared the delivered state — instead of racing a
+    // wall-clock delay that flaked under load.
     script["push"].as_array_mut().expect("array").push(json!({
-        "after": "initialized",
-        "delay_ms": 700,
+        "after": "textDocument/didSave",
         "notification": {
             "method": "textDocument/publishDiagnostics",
             "params": {
@@ -205,32 +206,68 @@ async fn test_lsp_diagnostics_disabled_per_server() {
 }
 
 #[tokio::test]
-async fn test_lsp_diagnostics_callback_failure_counted() {
+async fn test_lsp_diagnostics_stale_drops_counted() {
+    // Review round C15 (spec 204 可观测 revision): the queryable per-server
+    // counter tracks the ONE real production drop source — the client's
+    // stale-version gate — instead of a host-listener failure path with no
+    // production installer. The stale push is request-driven: it fires on
+    // the mock's receipt of `didOpen`, at which point the client has
+    // already recorded version 1, so version 0 is deterministically stale.
     let dir = tempfile::tempdir().expect("tempdir");
-    let source_path = write_source(dir.path(), "a.rs");
-    let uri = format!("file://{}", source_path.to_string_lossy());
-    let config = mock_server(
+    let counted_source = write_source(dir.path(), "a.rs");
+    let clean_source = write_source(dir.path(), "b.go");
+    let counted_uri = format!("file://{}", counted_source.to_string_lossy());
+    let counted = mock_server(
         "counted",
         dir.path(),
         &[("rs", "rust")],
-        script_with_push(&uri, "x"),
+        json!({
+            "push": [{
+                "after": "textDocument/didOpen",
+                "notification": {
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {
+                        "uri": counted_uri,
+                        "version": 0,
+                        "diagnostics": [{
+                            "range": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 4}
+                            },
+                            "severity": 1,
+                            "message": "stale push",
+                            "source": "mock"
+                        }]
+                    }
+                }
+            }]
+        }),
     );
-    let manager = Arc::new(LspManager::new(vec![config], 50));
-    manager.set_diagnostics_listener(Arc::new(|_server, _notification| {
-        Err("listener down".to_owned())
-    }));
+    let clean = mock_server("clean", dir.path(), &[("go", "go")], json!({}));
+    let manager = Arc::new(LspManager::new(vec![counted, clean], 50));
     manager
-        .open_document(&source_path)
+        .open_document(&counted_source)
         .await
-        .expect("the document opens");
+        .expect("the counted doc opens");
+    manager
+        .open_document(&clean_source)
+        .await
+        .expect("the clean doc opens");
     assert!(
         wait_for(|| manager
             .server_status("counted")
-            .map(|status| status.diagnostics_failures)
+            .map(|status| status.stale_drops)
             .unwrap_or_default()
-            >= 1)
+            == 1)
         .await,
-        "the listener failure incremented the queryable counter"
+        "the stale drop incremented the queryable counter"
+    );
+    assert_eq!(
+        manager
+            .server_status("clean")
+            .map(|status| status.stale_drops),
+        Some(0),
+        "the counter stays per-server"
     );
     manager.shutdown_all().await;
 }
@@ -277,9 +314,27 @@ async fn test_lsp_session_exit_reaps_all_servers() {
         client_a.child_exited() && client_b.child_exited(),
         "both reaped"
     );
-    // No orphan survives: both PIDs are gone from the process table.
-    let alive = |pid: u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
-    assert!(!alive(pid_a) && !alive(pid_b), "no residual child process");
+    // The pinned teardown ORDER, evidenced from the servers' own method
+    // logs (review round E4: cross-platform — the old /proc probe was a
+    // silent pass on macOS/Windows and PID-reuse flaky on Linux).
+    for log in [dir.path().join("rust.log"), dir.path().join("go.log")] {
+        let methods = read_log(&log);
+        let shutdown = methods.iter().position(|method| method == "shutdown");
+        let exit = methods.iter().position(|method| method == "exit");
+        assert!(shutdown.is_some(), "shutdown received: {methods:?}");
+        assert!(exit.is_some(), "exit received: {methods:?}");
+        assert!(
+            shutdown.unwrap_or_default() < exit.unwrap_or_default(),
+            "shutdown precedes exit: {methods:?}"
+        );
+    }
+    // Linux-extra belt-and-braces: the reaped PIDs are gone from the
+    // process table (the cross-platform proof above is the main assert).
+    #[cfg(target_os = "linux")]
+    {
+        let alive = |pid: u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+        assert!(!alive(pid_a) && !alive(pid_b), "no residual child process");
+    }
 }
 
 #[tokio::test]
@@ -288,11 +343,12 @@ async fn test_lsp_clear_resets_diagnostics_state() {
     let source_path = write_source(dir.path(), "a.rs");
     let uri = format!("file://{}", source_path.to_string_lossy());
     let mut script = script_with_push(&uri, "once");
-    // A second push, one lifetime after the first: it must land after the
-    // reset below (the delivered set would otherwise swallow it).
+    // The second push is REQUEST-driven (review round E5): it fires when
+    // the mock receives the `documentSymbol` request the test sends AFTER
+    // the reset — deterministically following the reset, instead of racing
+    // a wall-clock delay that flaked under load.
     script["push"].as_array_mut().expect("array").push(json!({
-        "after": "initialized",
-        "delay_ms": 700,
+        "after": "textDocument/documentSymbol",
         "notification": {
             "method": "textDocument/publishDiagnostics",
             "params": {
@@ -312,7 +368,7 @@ async fn test_lsp_clear_resets_diagnostics_state() {
     }));
     let config = mock_server("rust", dir.path(), &[("rs", "rust")], script);
     let manager = Arc::new(LspManager::new(vec![config], 50));
-    manager
+    let document = manager
         .open_document(&source_path)
         .await
         .expect("the document opens");
@@ -327,6 +383,13 @@ async fn test_lsp_clear_resets_diagnostics_state() {
     // /clear: the pending, delivered and document records all clear.
     let source: Arc<dyn LspDiagnosticsSource> = std::sync::Arc::<LspManager>::clone(&manager);
     source.reset_diagnostics();
+    // The request that detonates the scripted second push — strictly after
+    // the reset above.
+    document
+        .client
+        .document_symbols(&document.uri)
+        .await
+        .expect("the symbol request lands");
     assert!(
         wait_for(|| manager.has_pending_diagnostics()).await,
         "post-reset the re-push injects afresh (the delivered set cleared)"

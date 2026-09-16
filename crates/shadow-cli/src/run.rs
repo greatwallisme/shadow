@@ -1147,6 +1147,26 @@ pub(crate) fn wire_lsp_into_registry(
     Some(manager)
 }
 
+/// Attaches the two 204 context faces (edit-sync hook + turn-boundary
+/// diagnostics source) over one manager — the SINGLE assembly point for the
+/// four entries (review round D6: the nine-line block was copy-pasted across
+/// interactive/run/rpc/serve, and two of the review's missed-arm findings
+/// were exactly that kind of drift; the type system does not catch a
+/// half-wired entry, a single implementation does).
+pub(crate) fn attach_lsp_faces(
+    context: shadow_core::ToolContext,
+    manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>,
+) -> shadow_core::ToolContext {
+    match manager {
+        Some(manager) => context
+            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
+            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
+                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
+        None => context,
+    }
+}
+
 /// Runs every declared handshake concurrently (contract 186) — the half a
 /// background task owns. Registration never happens here: it lands in the
 /// caller ([`land_mcp_wiring`]) so the interactive entry can keep the
@@ -2778,14 +2798,7 @@ pub async fn run(
     // access) and rides the context faces (edit-sync hook + turn-boundary
     // diagnostics source); zero `[lsp]` config registers nothing.
     let lsp_manager = wire_lsp_into_registry(&registry, config.as_ref());
-    let context = match lsp_manager.as_ref() {
-        Some(manager) => context
-            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
-            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
-        None => context,
-    };
+    let context = attach_lsp_faces(context, lsp_manager.as_ref());
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
     let flags = match flag_state_from(config.as_ref()) {
@@ -2948,7 +2961,7 @@ pub async fn run(
                 &e,
                 lsp_manager.as_ref(),
             )
-            .await
+            .await;
         }
     };
     if let Some(mut rx) = debug_rx {
@@ -5039,7 +5052,7 @@ mod tests {
         // The declarations arrive via the GLOBAL layer: since review round
         // C1 the project layer is stripped for the lsp.servers family, so
         // the global layer is the operator surface for LSP servers.
-        let (dir, _guard) = temp_dir();
+        let (_dir, _guard) = temp_dir();
         let global = toml::from_str::<toml::Table>(
             "[lsp.servers.bad]\ncommand = \"x\"\n\n\
              [lsp.servers.good]\ncommand = \"rust-analyzer\"\n\
@@ -5098,19 +5111,25 @@ mod tests {
         let before = registry.len();
         let manager = super::wire_lsp_into_registry(&registry, Some(&config));
         let manager = manager.expect("the declaration wires a manager");
-        assert!(registry.contains("lsp"), "the tool registered despite the dead command");
+        assert!(
+            registry.contains("lsp"),
+            "the tool registered despite the dead command"
+        );
         assert_eq!(registry.len(), before + 1, "exactly the lsp tool added");
         let source = dir.join("a.rs");
         std::fs::write(&source, "fn main() {}\n").expect("source writes");
         let tool = registry.get("lsp").expect("tool resolves");
         let ctx = ToolContext::new(dir.clone(), std::env::temp_dir());
         let outcome = tool
-            .run(&ctx, serde_json::json!({
-                "operation": "hover",
-                "file_path": source.to_string_lossy(),
-                "line": 1,
-                "character": 1
-            }))
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "operation": "hover",
+                    "file_path": source.to_string_lossy(),
+                    "line": 1,
+                    "character": 1
+                }),
+            )
             .await
             .expect("the call resolves");
         assert!(
@@ -9104,8 +9123,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .any(|message| message.role == "user"
-                    && message.content.as_deref() == Some(block)),
+                .any(|message| message.role == "user" && message.content.as_deref() == Some(block)),
             "the diagnostics block replays byte-for-byte: {messages:?}"
         );
     }
@@ -9213,10 +9231,11 @@ mod tests {
             "MARKER-diagnostics",
         ] {
             assert!(
-                messages
-                    .iter()
-                    .any(|message| message.role == "user"
-                        && message.content.as_deref().is_some_and(|content| content.contains(marker))),
+                messages.iter().any(|message| message.role == "user"
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains(marker))),
                 "{marker} replays as a user message: {messages:?}"
             );
         }

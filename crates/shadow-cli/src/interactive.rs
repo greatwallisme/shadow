@@ -413,14 +413,7 @@ async fn build_agent(
     // builder skips the field). Zero `[lsp]` config leaves everything
     // untouched (the zero-surface face).
     let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
-    let context = match lsp_manager.as_ref() {
-        Some(manager) => context
-            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
-            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
-        None => context,
-    };
+    let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());
     // Contract 186: declared MCP servers NO LONGER block the first frame.
     // The interactive entry resolves the declaration here and hands the
     // concurrent handshakes to a background task; the event loop's wiring

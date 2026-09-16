@@ -555,8 +555,9 @@ impl Drop for Connection {
 /// follows a half-written frame is stream garbage — the connection cannot
 /// recover, so it dies instead of poisoning later requests.
 async fn write_frame(shared: &Shared, frame: &[u8]) -> Result<(), String> {
-    let timed_out =
-        || format!("write timed out after {WRITE_TIMEOUT:?} (server may have stopped reading stdin)");
+    let timed_out = || {
+        format!("write timed out after {WRITE_TIMEOUT:?} (server may have stopped reading stdin)")
+    };
     let mut writer = shared.writer.lock().await;
     match tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(frame)).await {
         Ok(Ok(())) => {}
@@ -670,9 +671,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            let _ = frames.send(Decoded::Terminal(format!(
-                                "frame error: {error}"
-                            )));
+                            let _ = frames.send(Decoded::Terminal(format!("frame error: {error}")));
                             return;
                         }
                     }
@@ -743,9 +742,7 @@ fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
                         // A proxy/gateway may normalize the numeric id to
                         // its string form (JSON-RPC allows both shapes);
                         // match either echo of our numeric request id.
-                        Value::Number(number) => {
-                            pending.remove(&Value::String(number.to_string()))
-                        }
+                        Value::Number(number) => pending.remove(&Value::String(number.to_string())),
                         Value::String(raw) => raw
                             .parse::<u64>()
                             .ok()

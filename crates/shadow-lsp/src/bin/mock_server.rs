@@ -29,6 +29,13 @@
 //!   ]
 //! }
 //! ```
+//!
+//! `after` (review rounds E5/E7) fires the entry when the NAMED moment
+//! arrives: `"initialized"` gates the handshake completion; any client→server
+//! method in [`TRIGGERABLE_METHODS`] gates on that method's receipt
+//! (`"textDocument/didSave"` = deterministic push-after-edit). An `after`
+//! outside that vocabulary can never fire — the mock refuses the script at
+//! startup instead of failing the test with a misleading timeout.
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -41,6 +48,32 @@ use shadow_lsp::{FrameDecoder, encode_frame};
 /// The id base for server-to-client requests (client ids count from 1, so a
 /// high base cannot collide).
 const CLIENT_REQUEST_ID_BASE: u64 = 900_000;
+
+/// The handshake-completion trigger (`after` special value).
+const TRIGGER_INITIALIZED: &str = "initialized";
+
+/// The trigger vocabulary (review round E7): every client→server method the
+/// shadow client can actually send, so an `after` value outside this set is
+/// a script bug that could never fire — refused at startup, not silently.
+/// Built from the protocol constants (the single method-name source).
+const TRIGGERABLE_METHODS: &[&str] = &[
+    shadow_lsp::protocol::NOTIFICATION_INITIALIZED,
+    shadow_lsp::protocol::NOTIFICATION_EXIT,
+    shadow_lsp::protocol::NOTIFICATION_DID_OPEN,
+    shadow_lsp::protocol::NOTIFICATION_DID_CHANGE,
+    shadow_lsp::protocol::NOTIFICATION_DID_SAVE,
+    shadow_lsp::protocol::NOTIFICATION_DID_CLOSE,
+    shadow_lsp::protocol::NOTIFICATION_DID_CHANGE_CONFIGURATION,
+    shadow_lsp::protocol::METHOD_DEFINITION,
+    shadow_lsp::protocol::METHOD_REFERENCES,
+    shadow_lsp::protocol::METHOD_HOVER,
+    shadow_lsp::protocol::METHOD_DOCUMENT_SYMBOL,
+    shadow_lsp::protocol::METHOD_WORKSPACE_SYMBOL,
+    shadow_lsp::protocol::METHOD_IMPLEMENTATION,
+    shadow_lsp::protocol::METHOD_PREPARE_CALL_HIERARCHY,
+    shadow_lsp::protocol::METHOD_INCOMING_CALLS,
+    shadow_lsp::protocol::METHOD_OUTGOING_CALLS,
+];
 
 #[derive(Debug, Deserialize)]
 struct Script {
@@ -153,6 +186,38 @@ fn fail(code: i32, message: &str) -> ! {
     std::process::exit(code);
 }
 
+/// Refuses a script whose `after` trigger can never fire (review round E7
+/// fail-fast): the mock is a test facility, so a typo there must surface at
+/// startup instead of as a misleading receive-timeout in the test.
+fn validate_triggers(script: &Script) {
+    let triggerable =
+        |after: &str| after == TRIGGER_INITIALIZED || TRIGGERABLE_METHODS.contains(&after);
+    for push in &script.push {
+        if !triggerable(&push.after) {
+            fail(
+                65,
+                &format!(
+                    "script `push.after` is never triggerable: `{}` (vocabulary: `initialized` \
+                     or one of the client-sent LSP methods)",
+                    push.after
+                ),
+            );
+        }
+    }
+    for request in &script.client_requests {
+        if !triggerable(&request.after) {
+            fail(
+                65,
+                &format!(
+                    "script `client_requests.after` is never triggerable: `{}` (vocabulary: \
+                     `initialized` or one of the client-sent LSP methods)",
+                    request.after
+                ),
+            );
+        }
+    }
+}
+
 fn result_reply(id: &Value, result: &Value) -> Value {
     serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -183,6 +248,7 @@ fn main() {
 }
 
 fn run(script: &Script) {
+    validate_triggers(script);
     let stdout: SharedStdout = Arc::new(Mutex::new(std::io::stdout()));
     // Append: a restarted server logs into the SAME file as its previous
     // incarnation (the crash-restart tests count across instances).
@@ -261,28 +327,28 @@ fn dispatch_method(
     message: &Value,
     state: &mut MockState,
 ) -> bool {
-    match method {
-        "exit" => {
-            // Optional bookkeeping window: a server sleeping here must only
-            // die if the client kills it — the sentinel line proves a
-            // natural exit landed (the stop-grace contract).
-            if let Some(delay) = script.exit_delay_ms {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                if let Some(log) = state.log.as_mut() {
-                    let _ = log.write_all(b"graceful_exit\n");
-                    let _ = log.flush();
-                }
+    if method == "exit" {
+        // Optional bookkeeping window: a server sleeping here must only
+        // die if the client kills it — the sentinel line proves a
+        // natural exit landed (the stop-grace contract).
+        if let Some(delay) = script.exit_delay_ms {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if let Some(log) = state.log.as_mut() {
+                let _ = log.write_all(b"graceful_exit\n");
+                let _ = log.flush();
             }
-            return true;
         }
-        "initialized" => {
-            trigger_after_initialized(script, stdout, &mut state.client_request_logs);
-            if let Some(code) = script.exit_after_initialized {
-                std::process::exit(code);
-            }
-            return false;
-        }
-        _ => {}
+        return true;
+    }
+    // Method-gated triggers fire on EVERY matching arrival (review rounds
+    // E5/E7): `initialized` gates the handshake moment, any client→server
+    // method gates on its own receipt — a deterministic push-after-edit
+    // replaces the wall-clock delay scripts.
+    fire_triggers(script, stdout, method, &mut state.client_request_logs);
+    if method == "initialized"
+        && let Some(code) = script.exit_after_initialized
+    {
+        std::process::exit(code);
     }
     let Some(id) = id else {
         // A plain notification (didOpen/didChange/...): logged only — and
@@ -315,19 +381,29 @@ fn dispatch_method(
         }
         return false;
     }
-    respond_by_rules(script, stdout, method, id, &mut state.rule_budgets);
+    respond_by_rules(
+        script,
+        stdout,
+        method,
+        id,
+        message.get("params").unwrap_or(&Value::Null),
+        &mut state.rule_budgets,
+    );
     false
 }
 
-/// Fires `push` notifications and server→client `client_requests` gated on
-/// the `initialized` notification.
-fn trigger_after_initialized(
+/// Fires `push` notifications and server→client `client_requests` whose
+/// `after` names `method` (the handshake-completion trigger is the
+/// `"initialized"` special value; everything else is the client→server
+/// method's own receipt — review rounds E5/E7).
+fn fire_triggers(
     script: &Script,
     stdout: &SharedStdout,
+    method: &str,
     client_request_logs: &mut HashMap<u64, String>,
 ) {
     for push in &script.push {
-        if push.after != "initialized" {
+        if push.after != method {
             continue;
         }
         let notification = push.notification.clone();
@@ -341,7 +417,7 @@ fn trigger_after_initialized(
         });
     }
     for (index, client_request) in script.client_requests.iter().enumerate() {
-        if client_request.after != "initialized" {
+        if client_request.after != method {
             continue;
         }
         let id = CLIENT_REQUEST_ID_BASE + index as u64;
@@ -361,25 +437,33 @@ fn respond_by_rules(
     stdout: &SharedStdout,
     method: &str,
     id: Value,
+    params: &Value,
     rule_budgets: &mut [usize],
 ) {
     for (index, rule) in script.request_rules.iter().enumerate() {
         if rule.method != "*" && rule.method != method {
             continue;
         }
-        if rule.times_error.is_some() && rule_budgets.get(index).copied().unwrap_or(0) > 0 {
-            if let Some(budget) = rule_budgets.get_mut(index) {
-                *budget -= 1;
-            }
-            let Some(times) = rule.times_error.as_ref() else {
-                return;
+        if let Some(times) = rule.times_error.as_ref() {
+            let Some(budget) = rule_budgets.get_mut(index) else {
+                continue;
             };
+            if *budget == 0 {
+                // Budget exhausted: the documented semantics fall through
+                // to the NEXT rule (the exhausted rule's own result would
+                // serve a Null masquerading as success — review round E3).
+                continue;
+            }
+            *budget -= 1;
             let message = times.message.as_deref().unwrap_or("content modified");
             write_frame(stdout, &error_reply(&id, times.code, message));
             return;
         }
+        // The echo carries the REAL received params (review round E6: the
+        // former fixed `Null` contradicted the head-comment's echo promise
+        // and zeroed the process-level parameter assertions).
         let result = if rule.echo {
-            serde_json::json!({"method": method, "params": Value::Null})
+            serde_json::json!({"method": method, "params": params})
         } else {
             rule.result.clone().unwrap_or(Value::Null)
         };
@@ -400,12 +484,13 @@ fn respond_by_rules(
         }
         return;
     }
-    // Default: echo the method so tests can assert the request mapping.
+    // Default: echo the method and params so tests can assert the request
+    // mapping end to end.
     write_frame(
         stdout,
         &result_reply(
             &id,
-            &serde_json::json!({"method": method, "params": Value::Null}),
+            &serde_json::json!({"method": method, "params": params}),
         ),
     );
 }

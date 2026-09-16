@@ -132,7 +132,7 @@ impl LspTool {
                         },
                         "file_path": {
                             "type": "string",
-                            "description": "The source file to query (required for every operation except workspaceSymbol)."
+                            "description": "The source file to query (required for every operation except workspaceSymbol; for workspaceSymbol it is an optional routing hint only — the document is not opened)."
                         },
                         "line": {
                             "type": "integer",
@@ -218,7 +218,11 @@ impl LspTool {
         let result = self.dispatch(ctx, args).await;
         match result {
             Ok(text) => ToolOutput::ok(truncate_output(text)),
-            Err(error) => ToolOutput::error(format!("lsp: {error}")),
+            // The error branch rides the SAME budget as the output branch
+            // (review round C14): server-originated protocol messages are
+            // external content and were an unbounded channel into the model
+            // context.
+            Err(error) => ToolOutput::error(truncate_output(format!("lsp: {error}"))),
         }
     }
 
@@ -228,10 +232,13 @@ impl LspTool {
             Operation::WorkspaceSymbol => {
                 let client = match &args.file_path {
                     Some(path) if !path.is_empty() => {
+                        // The file_path is a ROUTING hint only (review
+                        // round C13): the global read-only query never
+                        // opens the document — no full-file read, no
+                        // didOpen, no LRU occupancy, no 10MB gate.
                         self.manager
-                            .open_document(&resolve_path(ctx, path))
+                            .client_for_path(&resolve_path(ctx, path))
                             .await?
-                            .client
                     }
                     _ => self.manager.any_client().await?,
                 };
@@ -334,6 +341,20 @@ impl Tool for LspTool {
     }
 }
 
+/// Renders an offending JSON argument value bounded: short values echo
+/// verbatim, long ones collapse to a head plus byte total (review round
+/// C14 — the raw `Value` display was an unbounded echo of harness-side
+/// input into the model context, a channel no other tool error face has).
+fn bounded_value(value: &Value) -> String {
+    const MAX_INLINE_CHARS: usize = 120;
+    let rendered = value.to_string();
+    if rendered.chars().count() <= MAX_INLINE_CHARS {
+        return rendered;
+    }
+    let head: String = rendered.chars().take(MAX_INLINE_CHARS).collect();
+    format!("{head}...(total {} bytes)", rendered.len())
+}
+
 /// Reads a 1-based integer argument; every violation is an `is_error`.
 fn integer_arg(args: &Value, key: &str) -> Result<u32, ToolOutput> {
     let Some(value) = args.get(key) else {
@@ -343,7 +364,8 @@ fn integer_arg(args: &Value, key: &str) -> Result<u32, ToolOutput> {
     };
     let Some(number) = value.as_i64() else {
         return Err(ToolOutput::error(format!(
-            "lsp: `{key}` must be an integer, got `{value}`"
+            "lsp: `{key}` must be an integer, got `{}`",
+            bounded_value(value)
         )));
     };
     if number < 1 {
@@ -602,10 +624,7 @@ fn symbol_kind_label(kind: u32) -> &'static str {
 /// Drops locations whose paths `git check-ignore` reports (batched, bounded;
 /// git unavailable = the list passes through unfiltered).
 async fn filter_git_ignored_locations(ctx: &ToolContext, locations: &mut Vec<Location>) {
-    let paths: Vec<String> = locations
-        .iter()
-        .map(|l| path_for_uri(&l.uri))
-        .collect();
+    let paths: Vec<String> = locations.iter().map(|l| path_for_uri(&l.uri)).collect();
     let Some(ignored) = git_ignored_paths(ctx, paths).await else {
         return;
     };

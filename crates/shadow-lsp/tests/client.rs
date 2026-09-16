@@ -146,7 +146,10 @@ async fn in_memory_client_with_timeout(request_timeout: Duration) -> (Arc<LspCli
         async move { client.initialize(&config).await }
     });
     let initialize = server.read_message().await;
-    assert_eq!(initialize["method"], "initialize", "the handshake opens the session");
+    assert_eq!(
+        initialize["method"], "initialize",
+        "the handshake opens the session"
+    );
     server
         .respond(
             initialize["id"].as_u64().expect("numeric id"),
@@ -222,11 +225,19 @@ async fn test_lsp_initialize_handshake_declares_capabilities() {
         params["processId"].as_u64(),
         Some(u64::from(std::process::id()))
     );
-    let expected_root = format!(
-        "file://{}",
-        std::env::current_dir().expect("cwd").to_string_lossy()
+    let root = params["rootUri"].as_str().expect("rootUri is a string");
+    // The oracle is the INVERSE transform, not a copied formula (review
+    // round E1): decode the wire URI back to a path and compare — this
+    // holds on every platform, where the old
+    // `format!("file://{}", cwd)` oracle codified the implementation's
+    // Linux branch and could never catch a Windows backslash regression.
+    assert_eq!(
+        shadow_protocol::uri::file_path(root).as_ref(),
+        std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .as_ref()
     );
-    assert_eq!(params["rootUri"], json!(expected_root));
     assert_eq!(
         params["initializationOptions"],
         json!({"customOption": {"depth": 3}})
@@ -363,9 +374,17 @@ async fn test_lsp_nine_operations_map_to_methods() {
 
 #[tokio::test]
 async fn test_lsp_content_modified_retry_succeeds() {
+    // The success rule exists so the third attempt returns a REAL payload
+    // (review round E3: without it the mock's Null echo fell through and
+    // `is_ok()` on an empty parse masqueraded as "received a normal
+    // result").
     let script = json!({
         "request_rules": [
-            {"method": "textDocument/definition", "times_error": {"code": -32801, "count": 2}}
+            {"method": "textDocument/definition", "times_error": {"code": -32801, "count": 2}},
+            {"method": "textDocument/definition",
+             "result": {"uri": "file:///result.rs",
+                        "range": {"start": {"line": 0, "character": 4},
+                                  "end": {"line": 0, "character": 9}}}}
         ]
     });
     let dir = tempfile::tempdir().expect("tempdir");
@@ -374,14 +393,20 @@ async fn test_lsp_content_modified_retry_succeeds() {
         .await
         .expect("handshake succeeds");
     let position = Position::one_based(1, 1).expect("valid position");
-    let result = client.definition(DOC_URI, position).await;
-    assert!(
-        result.is_ok(),
-        "third attempt succeeds: {}",
-        result
-            .err()
-            .map_or(String::new(), |error| error.to_string())
-    );
+    let locations = client
+        .definition(DOC_URI, position)
+        .await
+        .expect("third attempt succeeds");
+    // The retry-success payload is asserted FIELD BY FIELD: a wrong id
+    // route or a parse regression can no longer hide behind an empty vec.
+    // The wire range {0,4}-{0,9} reads back 1-based at the protocol
+    // boundary (the single conversion point).
+    assert_eq!(locations.len(), 1, "{locations:?}");
+    assert_eq!(locations[0].uri, "file:///result.rs");
+    assert_eq!(locations[0].range.start.line, 1);
+    assert_eq!(locations[0].range.start.character, 5);
+    assert_eq!(locations[0].range.end.line, 1);
+    assert_eq!(locations[0].range.end.character, 10);
     let attempts = read_log(&log)
         .into_iter()
         .filter(|method| method == "textDocument/definition")
@@ -480,18 +505,28 @@ async fn test_lsp_child_crash_sets_error_state() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, _log) = mock_config(&dir, json!({"exit_after_initialized": 1}));
     let crash_count = Arc::new(AtomicUsize::new(0));
-    let client = LspClient::connect(&config)
-        .await
-        .expect("handshake succeeds");
+    // Registered BEFORE the handshake (review round E2): the mock dies on
+    // `initialized` — INSIDE the handshake — so the old post-`connect`
+    // registration raced the die(), left the one-shot slot `None` and
+    // swallowed the callback (an intermittent red with no code defect).
+    let conn = Connection::spawn(&config.name, &config.command, &config.env).expect("mock spawns");
+    let client = LspClient::over_connection(conn, &config);
     let counter = Arc::clone(&crash_count);
     client.on_crash(Box::new(move |_reason| {
         counter.fetch_add(1, Ordering::Relaxed);
     }));
+    client
+        .initialize(&config)
+        .await
+        .expect("handshake succeeds");
     assert!(
         wait_for(|| client.state() == ClientState::Error).await,
         "a non-zero child exit flips the client to the error state"
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wait_for(|| crash_count.load(Ordering::Relaxed) == 1).await,
+        "the crash callback fired"
+    );
     assert_eq!(
         crash_count.load(Ordering::Relaxed),
         1,
@@ -1215,4 +1250,34 @@ async fn test_lsp_string_normalized_response_id_routes() {
         .expect("the string-normalized echo still routes");
     assert_eq!(value["fine"], json!(true));
     assert_eq!(connection.state(), ConnectionState::Active);
+}
+
+#[tokio::test]
+async fn test_lsp_mock_refuses_never_triggerable_after() {
+    // Review round E7: an `after` outside the trigger vocabulary could
+    // never fire — the mock refuses the script at startup (non-zero exit)
+    // instead of letting the test die on a misleading receive-timeout.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, _log) = mock_config(
+        &dir,
+        json!({
+            "push": [{
+                "after": "textDocument/completion",
+                "notification": {
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": DOC_URI, "version": 1, "diagnostics": []}
+                }
+            }]
+        }),
+    );
+    let error = LspClient::connect(&config)
+        .await
+        .expect_err("the mock refuses the script");
+    assert!(
+        matches!(
+            error,
+            LspError::Handshake { .. } | LspError::Transport { .. }
+        ),
+        "startup refusal reads as a start failure: {error}"
+    );
 }

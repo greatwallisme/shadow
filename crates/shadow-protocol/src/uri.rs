@@ -101,13 +101,19 @@ mod tests {
             "file:///home/u/50%25off%3Fa"
         );
         // Non-ASCII passes through as UTF-8 (the encoder's documented scope).
-        assert_eq!(file_url(Path::new("/home/用户/主.rs")), "file:///home/用户/主.rs");
+        assert_eq!(
+            file_url(Path::new("/home/用户/主.rs")),
+            "file:///home/用户/主.rs"
+        );
     }
 
     #[test]
     fn test_uri_file_path_decodes_and_restores() {
         assert_eq!(file_path("file:///a%20b/c.rs"), "/a b/c.rs");
-        assert_eq!(file_path("file:///C:/repo/src/main.rs"), "C:/repo/src/main.rs");
+        assert_eq!(
+            file_path("file:///C:/repo/src/main.rs"),
+            "C:/repo/src/main.rs"
+        );
         // Trailing single `%` and bad hex stay literal instead of panicking.
         assert_eq!(file_path("file:///a%zz"), "/a%zz");
         assert_eq!(file_path("file:///a%2"), "/a%2");
@@ -130,7 +136,10 @@ mod tests {
     fn test_uri_drive_form_is_produced_and_consumed() {
         // The DECODE side is platform-neutral: a server running anywhere may
         // hand back a file:///C:/... URI and it folds to a usable path.
-        assert_eq!(file_path("file:///C:/repo/src/main.rs"), "C:/repo/src/main.rs");
+        assert_eq!(
+            file_path("file:///C:/repo/src/main.rs"),
+            "C:/repo/src/main.rs"
+        );
         // The wire form for a drive-shaped POSIX path is preserved verbatim.
         assert_eq!(file_url(Path::new("/C:/repo/x.rs")), "file:///C:/repo/x.rs");
     }

@@ -699,7 +699,8 @@ mod tests {
 
         // A MarkupContent object has `kind` + `value` but no `language`:
         // it stays plain text.
-        let markup = super::flatten_marked(&serde_json::json!({"kind": "markdown", "value": "only docs"}));
+        let markup =
+            super::flatten_marked(&serde_json::json!({"kind": "markdown", "value": "only docs"}));
         assert_eq!(markup, "only docs");
     }
 
@@ -715,11 +716,11 @@ mod tests {
         let explicit = super::parse_diagnostic(&with_code(serde_json::json!("E0432")))
             .expect("string code parses");
         assert_eq!(explicit.code.as_deref(), Some("E0432"));
-        let numeric =
-            super::parse_diagnostic(&with_code(serde_json::json!(432))).expect("number code parses");
+        let numeric = super::parse_diagnostic(&with_code(serde_json::json!(432)))
+            .expect("number code parses");
         assert_eq!(numeric.code.as_deref(), Some("432"));
-        let nulled = super::parse_diagnostic(&with_code(serde_json::Value::Null))
-            .expect("null code parses");
+        let nulled =
+            super::parse_diagnostic(&with_code(serde_json::Value::Null)).expect("null code parses");
         assert_eq!(
             nulled.code, None,
             "an explicit null code is absence, not the string \"null\""

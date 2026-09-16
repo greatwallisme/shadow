@@ -458,3 +458,67 @@ async fn test_lsp_tool_invalid_args_rejected() {
     );
     manager.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn test_lsp_tool_workspace_symbol_with_file_path_never_opens() {
+    // Review round C13: the workspaceSymbol `file_path` is a ROUTING hint
+    // only — the global read-only query must not open the document (no
+    // full-file read, no didOpen, no LRU occupancy) nor trip the 10MB gate
+    // on an unrelated large file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, log) = mock_manager(dir.path(), &[("rs", "rust")], json!({}));
+    let tool = LspTool::new(Arc::clone(&manager));
+    let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
+    let ctx = tool_ctx(dir.path());
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "workspaceSymbol",
+            "file_path": source.to_string_lossy(),
+            "query": "main"
+        }),
+    )
+    .await;
+    assert!(!output.is_error, "the query resolves: {}", output.text);
+    assert!(
+        !read_log(&log).contains(&"textDocument/didOpen".to_owned()),
+        "the routing hint never opened the document: {:?}",
+        read_log(&log)
+    );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_lsp_tool_oversized_arg_error_is_bounded() {
+    // Review round C14: an offending JSON argument echoes BOUNDED — the
+    // raw `Value` display was an unbounded channel into the model context.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (manager, _log) = mock_manager(dir.path(), &[("rs", "rust")], json!({}));
+    let tool = LspTool::new(Arc::clone(&manager));
+    let source = write_source(dir.path(), "main.rs", "fn main() {}\n");
+    let ctx = tool_ctx(dir.path());
+    let output = run_tool(
+        &tool,
+        &ctx,
+        json!({
+            "operation": "hover",
+            "file_path": source.to_string_lossy(),
+            "line": "x".repeat(200_000),
+            "character": 1
+        }),
+    )
+    .await;
+    assert!(output.is_error, "the oversized value is rejected");
+    assert!(
+        output.text.len() < 1_000,
+        "the error stays bounded: {} bytes",
+        output.text.len()
+    );
+    assert!(
+        output.text.contains("total") && output.text.contains("bytes"),
+        "a long value collapses to a byte summary: {}",
+        output.text
+    );
+    manager.shutdown_all().await;
+}

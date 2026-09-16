@@ -27,11 +27,18 @@ pub const MAX_DELIVERED_URIS: usize = 500;
 
 /// The truncation marker appended when the block hits the char cap.
 const TRUNCATED_MARKER: &str = "\n...[truncated]";
+/// Budget slack reserved for the per-drain overflow annotation
+/// ([`overflow_marker`]): `"\\n...["` + up to 20 digits + the fixed tail
+/// stays far below this, so the 4000-char block invariant holds even when
+/// both markers land (review round C17 — the cap drops must be visible,
+/// not silent).
+const OVERFLOW_MARKER_SLACK: usize = 48;
 
 /// The block's fixed wrapper: every drain output is `header + lines +
 /// footer`, with [`TRUNCATED_MARKER`] appended after the footer when the
 /// line budget stopped the drain early.
-const BLOCK_HEADER: &str = "<new-diagnostics>The following new diagnostic issues were detected:\n\n";
+const BLOCK_HEADER: &str =
+    "<new-diagnostics>The following new diagnostic issues were detected:\n\n";
 const BLOCK_FOOTER: &str = "</new-diagnostics>";
 
 /// One buffered diagnostic waiting for the next turn boundary.
@@ -42,8 +49,15 @@ struct PendingEntry {
 }
 
 /// The JSON normalization fingerprint of one diagnostic (contract 204
-/// 去重决策): all fields, object keys sorted — structurally equal
-/// diagnostics from re-pushes dedup regardless of key order.
+/// 去重决策): all fields. The fingerprint's JSON is built HERE from the
+/// typed struct — no parsed wire JSON ever enters it — so object key order
+/// is `serde_json`'s map order, which (without the `preserve_order`
+/// feature) is the lexicographic `BTreeMap` order. That premise is pinned
+/// by `test_lsp_json_object_serialization_is_key_order_canonical`: if a
+/// dependency unification ever flips the map type, that test goes red and
+/// an explicit key sort must come back (review round C20 — the always-
+/// identity `sort_json_keys` copy was deleted instead of riding a silent
+/// feature-premise).
 fn canonical(diagnostic: &crate::protocol::Diagnostic) -> String {
     let severity = diagnostic
         .severity
@@ -64,26 +78,7 @@ fn canonical(diagnostic: &crate::protocol::Diagnostic) -> String {
         "source": diagnostic.source,
         "message": diagnostic.message,
     });
-    sort_json_keys(&value).to_string()
-}
-
-/// Recursively sorts object keys so equal shapes stringify identically.
-fn sort_json_keys(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                sorted.insert(key.clone(), sort_json_keys(&map[key]));
-            }
-            serde_json::Value::Object(sorted)
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(sort_json_keys).collect())
-        }
-        other => other.clone(),
-    }
+    value.to_string()
 }
 
 /// The turn-boundary diagnostics buffer.
@@ -231,10 +226,22 @@ impl DiagnosticsBuffer {
         // recorded as delivered — the server's identical re-push revives it,
         // the same revival semantics the cap drops already have — and it is
         // not counted in the overflow counter (which tracks cap drops).
+        // The budget also reserves the overflow-annotation slack so both
+        // markers can land inside the invariant.
         let budget = MAX_BLOCK_CHARS
             - BLOCK_HEADER.chars().count()
             - BLOCK_FOOTER.chars().count()
-            - TRUNCATED_MARKER.chars().count();
+            - TRUNCATED_MARKER.chars().count()
+            - OVERFLOW_MARKER_SLACK;
+        // The round cap's exact drop count (review round C16): when the cap
+        // trips, every kept entry that has not been emitted is dropped —
+        // the old code counted only the current entry, undercounting by
+        // everything still queued in this and the following files.
+        let total_kept: usize = by_file
+            .values()
+            .map(|entries| entries.len().min(MAX_PER_FILE))
+            .sum();
+        let overflow_at_start = self.overflow;
         let mut lines = String::new();
         let mut written = 0_usize;
         let mut emitted = 0_usize;
@@ -249,7 +256,7 @@ impl DiagnosticsBuffer {
             self.overflow += entries_iter.count() as u64;
             for entry in kept {
                 if emitted >= MAX_PER_ROUND {
-                    self.overflow += 1;
+                    self.overflow += (total_kept - emitted) as u64;
                     break 'files;
                 }
                 let line = format!(
@@ -283,6 +290,10 @@ impl DiagnosticsBuffer {
         if truncated {
             body.push_str(TRUNCATED_MARKER);
         }
+        let dropped_by_caps = self.overflow - overflow_at_start;
+        if dropped_by_caps > 0 {
+            body.push_str(&overflow_marker(dropped_by_caps));
+        }
         servers.sort();
         Some((servers.join(", "), body))
     }
@@ -313,6 +324,14 @@ impl DiagnosticsBuffer {
             .get_mut(uri)
             .expect("slot just created or already present")
     }
+}
+
+/// The per-drain overflow annotation: the model-visible face of the
+/// overflow counter (review rounds C16/C17 — cap drops must be counted
+/// exactly AND reach a consumer; the injected block is the one diagnostics
+/// face with a reader). Same marker family as [`TRUNCATED_MARKER`].
+fn overflow_marker(dropped: u64) -> String {
+    format!("\n...[{dropped} dropped by the caps]")
 }
 
 /// `L:C` from the 1-based range start.
@@ -350,6 +369,7 @@ mod tests {
         PushOutcome,
     };
     use crate::protocol::{Diagnostic, PublishDiagnostics, Range, Severity};
+    use serde_json::json;
 
     fn diagnostic(line: u32, severity: Severity, message: &str) -> Diagnostic {
         Diagnostic {
@@ -450,6 +470,63 @@ mod tests {
     }
 
     #[test]
+    fn test_lsp_diagnostics_round_cap_counts_every_drop() {
+        // Review round C16: the round-cap break must count ALL remaining
+        // kept entries, not just the current one. 4 files x 14 entries:
+        // per-file drops = 4 x 4 = 16, kept = 40, emitted = 30, so the
+        // round-cap break drops exactly 10 more -> overflow == 26, and the
+        // annotation surfaces the count to the block's reader.
+        let mut buffer = DiagnosticsBuffer::new();
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            let uri = format!("file:///{name}");
+            let diagnostics = (0..14)
+                .map(|index| {
+                    diagnostic(
+                        index as u32 + 1,
+                        Severity::Warning,
+                        &format!("{name}-{index}"),
+                    )
+                })
+                .collect();
+            push(&mut buffer, &uri, diagnostics, 1);
+        }
+        let (_, block) = buffer.drain_block().expect("drains");
+        assert_eq!(buffer.overflow_count(), 26, "{block}");
+        assert!(
+            block.contains("...[26 dropped by the caps]"),
+            "the overflow annotation lands: {block}"
+        );
+    }
+
+    #[test]
+    fn test_lsp_json_object_serialization_is_key_order_canonical() {
+        // Review round C20 premise pin: the canonical fingerprint relies on
+        // `serde_json` serializing object keys in map order (the default
+        // `BTreeMap` = sorted), so structurally equal diagnostics
+        // fingerprint identically. If a feature unification ever enables
+        // `preserve_order`, insertion order leaks into the wire form and
+        // this test goes red — the fingerprint then needs an explicit sort
+        // again.
+        let insertion_a = {
+            let mut map = serde_json::Map::new();
+            map.insert("b".to_owned(), json!(1));
+            map.insert("a".to_owned(), json!(2));
+            serde_json::Value::Object(map)
+        };
+        let insertion_b = {
+            let mut map = serde_json::Map::new();
+            map.insert("a".to_owned(), json!(2));
+            map.insert("b".to_owned(), json!(1));
+            serde_json::Value::Object(map)
+        };
+        assert_eq!(
+            insertion_a.to_string(),
+            insertion_b.to_string(),
+            "object key order must not leak into serialization"
+        );
+    }
+
+    #[test]
     fn test_lsp_diagnostics_block_truncated_at_4000() {
         let mut buffer = DiagnosticsBuffer::new();
         let long_message = "x".repeat(600);
@@ -485,10 +562,7 @@ mod tests {
             "the budget stop marks the block: {block}"
         );
         assert!(block.chars().count() <= MAX_BLOCK_CHARS);
-        let emitted = block
-            .lines()
-            .filter(|line| line.contains("a.rs:L"))
-            .count();
+        let emitted = block.lines().filter(|line| line.contains("a.rs:L")).count();
         assert!(
             emitted < MAX_PER_FILE,
             "the budget stopped before the file cap: {emitted}"
@@ -511,7 +585,12 @@ mod tests {
         let c = "file:///c.rs";
         for uri in [a, b, c] {
             assert_eq!(
-                push(&mut buffer, uri, vec![diagnostic(1, Severity::Error, uri)], 1),
+                push(
+                    &mut buffer,
+                    uri,
+                    vec![diagnostic(1, Severity::Error, uri)],
+                    1
+                ),
                 PushOutcome::Buffered(1)
             );
             buffer.drain_block().expect("drains");

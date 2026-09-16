@@ -277,14 +277,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     let (mcp_reports, _mcp_failed) =
         crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
     let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
-    let context = match lsp_manager.as_ref() {
-        Some(manager) => context
-            .with_lsp_edit_hook(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspEditHook>)
-            .with_lsp_diagnostics(std::sync::Arc::clone(manager)
-                as std::sync::Arc<dyn shadow_core::tools::LspDiagnosticsSource>),
-        None => context,
-    };
+    let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / interactive.
     let flags = match crate::run::flag_state_from(config.as_ref()) {
@@ -425,6 +418,14 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             // the exit dream reports on stderr only — zero persistence.
             crate::run::run_exit_dream(recaller, Some(&agent), None).await;
         }
+    }
+    // Contract 204 exit arm (review round D3): stdin EOF is the session
+    // end, so the lsp manager reaps every live server (shutdown→exit→kill)
+    // the same way the interactive exit funnel and run's fail/happy paths
+    // do — a leaked Arc here would orphan the lazily spawned servers on a
+    // long-running rpc host.
+    if let Some(manager) = &lsp_manager {
+        manager.shutdown_all().await;
     }
     ExitCode::SUCCESS
 }

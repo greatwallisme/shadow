@@ -32,6 +32,10 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   [2026-09-16 评审修复轮 F1 定夺：修订留痕现格式，零改码] 整块按「行预算」截断：
   行粒度停止（不切半行），被预算截断的条目不记入已投递集合（server 原样重推可复活，
   与限量丢弃同语义），尾部加 `...[truncated]` 标注
+  [2026-09-16 评审修复轮 C16/C17 定夺：修订留痕溢出标注] 本轮因每文件/每轮上限丢弃
+  条目时，块尾追加 `...[N dropped by the caps]` 标注（与 truncated 标注同族）——溢出
+  计数必须精确（round-cap 触发时计入全部未注入条目，而非仅当前条）且必须到达消费者，
+  注入块是诊断面唯一有读者的位置
 - 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
   跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
 - 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；
@@ -41,8 +45,12 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   didSave；经 ToolContext 携带的 LspManager 句柄（Option，未装配时零开销跳过）
 - 闸门：仅主循环注入；per-server `diagnostics = false` 不注册诊断回调
   （subagent 回合不注入，对齐 CC 4486.js:104；默认 true，D2 定夺）
-- 可观测：诊断回调连续失败计数入 server 状态面（反面清单 4：CC 仅裸 WARNING 无
-  计数，shadow 须有可查询计数）
+- 可观测：诊断丢弃计数（陈旧版本推送丢弃）入 server 状态面（反面清单 4：CC 仅裸
+  WARNING 无计数，shadow 须有可查询计数）
+  [2026-09-16 评审修复轮 C15 定夺：修订留痕现语义] 原「诊断回调连续失败计数」依赖的
+  host listener 生产无安装者（计数结构性恒 0，死面）；实现删除该 listener 面与
+  record_diagnostics_failure，改以 client 陈旧版本丢弃计数为真实丢弃源（每 server
+  可查询、可区分），溢出丢弃面由注入块溢出标注承担（见注入成文修订）
 - 退出回收：会话退出/终端挂断（145 生命周期路径）时管理器对全部存活 server 执行
   shutdown→exit→kill 顺序回收，进程足迹归零（资源纪律：不留孤儿 LSP 进程）
 - /clear 重置：会话清空（contract 178 路径）时诊断 pending、已投递集与文档打开状态
@@ -158,11 +166,18 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   当 回合边界注入诊断
   那么 既有消息数组逐条不变且注入体仅附加于增量位置（缓存前缀守卫）
 
-场景: 诊断回调失败计数可查询
-  测试: test_lsp_diagnostics_callback_failure_counted
-  假设 某 server 的诊断回调连续失败 3 次
-  当 查询 server 状态面
-  那么 失败计数为 3 且可区分于其他 server
+场景: 诊断丢弃计数可查询
+  测试: test_lsp_diagnostics_stale_drops_counted
+  假设 某 server 收到一条陈旧版本诊断推送（另一 server 无丢弃）
+  当 查询 server 状态面（可观测语义源为陈旧版本丢弃计数）
+  那么 丢弃计数为 1 且可区分于其他 server
+
+场景: 上限丢弃精确计数并标注进注入块
+  测试: test_lsp_diagnostics_round_cap_counts_every_drop
+  假设 四个文件各 14 条诊断（每文件限量 10、每轮限量 30）
+  当 注入整形触发每轮上限
+  那么 溢出计数为全部被丢弃条目数（每文件超限 16 + 每轮截断 10 = 26）且注入块尾
+    带 `...[26 dropped by the caps]` 溢出标注
 
 场景: 装配失败降级会话继续
   测试: test_lsp_wiring_failure_degrades_session_build

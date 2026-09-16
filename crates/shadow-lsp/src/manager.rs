@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -28,7 +28,6 @@ use crate::client::{ClientState, LspClient, LspClientConfig};
 use crate::connection::Connection;
 use crate::diagnostics::DiagnosticsBuffer;
 use crate::error::LspError;
-use crate::protocol::PublishDiagnostics;
 
 /// The file-size guard (contract 203 已定决策): opening a file larger than
 /// this refuses BEFORE any `didOpen` is sent.
@@ -166,7 +165,7 @@ pub enum LspServerState {
 }
 
 /// The observable per-server status face (contract 203 可观测决策; the 204
-/// diagnostics-failure counter lives here too).
+/// stale-drop counter lives here too).
 #[derive(Debug, Clone)]
 pub struct ServerStatus {
     /// Server name.
@@ -179,8 +178,12 @@ pub struct ServerStatus {
     pub crash_restarts: u32,
     /// Operator-triggered restarts used (independent budget).
     pub manual_restarts: u32,
-    /// Diagnostics-callback failures observed (contract 204 可观测).
-    pub diagnostics_failures: u64,
+    /// Diagnostics pushes dropped by this server's stale-version gate —
+    /// the one REAL production drop source (review round C15: the old
+    /// diagnostics-callback-failure counter had no production installer
+    /// and was structurally zero; see the 204 spec's revised 可观测
+    /// decision). Live-client only: a stopped slot reports 0.
+    pub stale_drops: u64,
     /// The permanent-failure reason, when failed.
     pub error: Option<String>,
 }
@@ -193,10 +196,6 @@ struct ServerSlot {
     start_lock: tokio::sync::Mutex<()>,
     crash_restarts: AtomicU32,
     manual_restarts: AtomicU32,
-    /// The diagnostics-callback failure counter, behind an `Arc` so the
-    /// client callbacks (which must be `'static`) can increment it
-    /// (contract 204 可观测).
-    diagnostics_failures: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for ServerSlot {
@@ -211,7 +210,9 @@ enum SlotState {
     Ready(Arc<LspClient>),
     /// Gracefully stopped; never implicitly restarted (review round C9).
     Stopped,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 /// One open document tracked by the LRU.
@@ -280,14 +281,6 @@ pub struct OpenDocument {
     pub client: Arc<LspClient>,
 }
 
-/// The diagnostics listener the host may install on top of the manager's
-/// own turn-boundary buffer (server name + payload). `Err` records a
-/// diagnostics-callback failure on the server's status face (contract 204
-/// 可观测: the counter is queryable per server); per-server
-/// `diagnostics = false` servers never invoke it.
-pub type DiagnosticsListener =
-    Arc<dyn Fn(&str, &PublishDiagnostics) -> Result<(), String> + Send + Sync>;
-
 /// The multi-server manager.
 pub struct LspManager {
     servers: HashMap<String, LspServerConfig>,
@@ -301,7 +294,6 @@ pub struct LspManager {
     /// (one lock face for both entries, review rounds C3/C4).
     open_locks: Mutex<OpenLocks>,
     max_open_documents: usize,
-    diagnostics_listener: Mutex<Option<DiagnosticsListener>>,
     /// The turn-boundary diagnostics buffer (contract 204): every
     /// diagnostics-enabled server's pushes land here; the main loop drains
     /// it at turn boundaries through the [`shadow_core::tools::LspDiagnosticsSource`]
@@ -350,7 +342,6 @@ impl LspManager {
                     start_lock: tokio::sync::Mutex::new(()),
                     crash_restarts: AtomicU32::new(0),
                     manual_restarts: AtomicU32::new(0),
-                    diagnostics_failures: Arc::new(AtomicU64::new(0)),
                 },
             );
             configs.insert(server.name.clone(), server);
@@ -364,7 +355,6 @@ impl LspManager {
             documents: Mutex::new(DocumentLru::default()),
             open_locks: Mutex::new(HashMap::new()),
             max_open_documents,
-            diagnostics_listener: Mutex::new(None),
             diagnostics_buffer: Arc::new(Mutex::new(DiagnosticsBuffer::new())),
         }
     }
@@ -375,21 +365,9 @@ impl LspManager {
         &self.conflicts
     }
 
-    /// Installs the diagnostics listener (the 204 layer's entry point).
-    pub fn set_diagnostics_listener(&self, listener: DiagnosticsListener) {
-        *lock(&self.diagnostics_listener) = Some(listener);
-    }
-
-    /// Records a diagnostics-callback failure on one server (contract 204
-    /// 可观测: the failure counter is queryable per server).
-    pub fn record_diagnostics_failure(&self, server: &str) {
-        if let Some(slot) = self.slots.get(server) {
-            slot.diagnostics_failures.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     /// Whether any declared server routes `path`'s extension (the 204
-    /// edit-hook zero-cost skip for unrouted files).
+    /// edit-hook zero-cost skip for unrouted files — the ONE routing gate
+    /// the edit path and the tests share, review round C17).
     #[must_use]
     pub fn routes_file(&self, path: &Path) -> bool {
         extension_of(path).is_some_and(|extension| self.route.contains_key(extension.as_str()))
@@ -405,15 +383,16 @@ impl LspManager {
     #[must_use]
     pub fn server_status(&self, name: &str) -> Option<ServerStatus> {
         let slot = self.slots.get(name)?;
-        let (state, client_active, error) = match &*lock(&slot.state) {
-            SlotState::NotStarted => (LspServerState::NotStarted, false, None),
+        let (state, client_active, error, stale_drops) = match &*lock(&slot.state) {
+            SlotState::NotStarted => (LspServerState::NotStarted, false, None, 0),
             SlotState::Ready(client) => (
                 LspServerState::Ready,
                 client.state() == ClientState::Active,
                 None,
+                client.stale_dropped_count(),
             ),
-            SlotState::Stopped => (LspServerState::Stopped, false, None),
-            SlotState::Failed { error } => (LspServerState::Failed, false, Some(error.clone())),
+            SlotState::Stopped => (LspServerState::Stopped, false, None, 0),
+            SlotState::Failed { error } => (LspServerState::Failed, false, Some(error.clone()), 0),
         };
         Some(ServerStatus {
             name: name.to_owned(),
@@ -421,9 +400,43 @@ impl LspManager {
             client_active,
             crash_restarts: slot.crash_restarts.load(Ordering::Relaxed),
             manual_restarts: slot.manual_restarts.load(Ordering::Relaxed),
-            diagnostics_failures: slot.diagnostics_failures.load(Ordering::Relaxed),
+            stale_drops,
             error,
         })
+    }
+
+    /// Resolves a path's routed server — the ONE route decision both the
+    /// open face and the routing-hint face share (review round C13).
+    /// Returns `(lowercase extension, server name)`.
+    fn routed_server(&self, path: &Path) -> Result<(String, String), LspError> {
+        let extension = extension_of(path).ok_or_else(|| {
+            usage_error(format!(
+                "path `{}` has no extension any lsp server routes",
+                path.display()
+            ))
+        })?;
+        let server = self.route.get(extension.as_str()).cloned().ok_or_else(|| {
+            usage_error(format!(
+                "no lsp server declared for extension `.{extension}` (path `{}`)",
+                path.display()
+            ))
+        })?;
+        Ok((extension, server))
+    }
+
+    /// A client for the routing-only file hints (the `workspaceSymbol`
+    /// `file_path`, review round C13): resolves the routed server and
+    /// lazily starts it WITHOUT opening the document — a global read-only
+    /// query must not pay the full-file read, the `didOpen`, the LRU
+    /// occupancy, or trip the 10MB gate on an unrelated large file.
+    ///
+    /// # Errors
+    ///
+    /// Usage when no server routes the extension; the server-layer error
+    /// when the start fails.
+    pub async fn client_for_path(&self, path: &Path) -> Result<Arc<LspClient>, LspError> {
+        let (_, server) = self.routed_server(path)?;
+        self.ensure_started(&server).await
     }
 
     /// Opens a document for the position-based operations: routes by
@@ -438,25 +451,14 @@ impl LspManager {
     /// Usage when no server routes the extension, the file is too large or
     /// unreadable; the server-layer error when the start fails.
     pub async fn open_document(&self, path: &Path) -> Result<OpenDocument, LspError> {
-        let extension = extension_of(path).ok_or_else(|| {
-            usage_error(format!(
-                "path `{}` has no extension any lsp server routes",
-                path.display()
-            ))
-        })?;
-        let server = self.route.get(extension.as_str()).cloned().ok_or_else(|| {
-            usage_error(format!(
-                "no lsp server declared for extension `.{extension}` (path `{}`)",
-                path.display()
-            ))
-        })?;
+        let (extension, server) = self.routed_server(path)?;
         let uri = uri_for_path(path);
         // The size gate fires BEFORE any spawn and before any didOpen
         // (contract 203 超大文件场景): a cold session must never pay a full
         // server start only to reject the file afterwards.
-        let metadata = tokio::fs::metadata(path).await.map_err(|source| {
-            usage_error(format!("cannot stat `{}`: {source}", path.display()))
-        })?;
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .map_err(|source| usage_error(format!("cannot stat `{}`: {source}", path.display())))?;
         if metadata.len() > MAX_FILE_BYTES {
             return Err(usage_error(format!(
                 "file `{}` is {} bytes, above the {} byte limit",
@@ -488,9 +490,9 @@ impl LspManager {
             .get(&server)
             .and_then(|config| config.extension_to_language.get(extension.as_str()))
             .map_or("plaintext", String::as_str);
-        let text = tokio::fs::read_to_string(path).await.map_err(|source| {
-            usage_error(format!("cannot read `{}`: {source}", path.display()))
-        })?;
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|source| usage_error(format!("cannot read `{}`: {source}", path.display())))?;
         client.did_open(&uri, language_id, &text).await?;
         let evicted =
             lock(&self.documents).insert(uri.clone(), server.clone(), self.max_open_documents);
@@ -550,10 +552,7 @@ impl LspManager {
         Err(usage_error(if failures.is_empty() {
             "no lsp server is configured (zero `[lsp.servers]` declarations)".to_owned()
         } else {
-            format!(
-                "no lsp server could be started: {}",
-                failures.join("; ")
-            )
+            format!("no lsp server could be started: {}", failures.join("; "))
         }))
     }
 
@@ -695,20 +694,13 @@ impl LspManager {
         // a still-None slot.
         if config.diagnostics {
             let buffer_slot = Arc::clone(&self.diagnostics_buffer);
-            let listener = lock(&self.diagnostics_listener).clone();
-            let failure_counter = Arc::clone(&slot.diagnostics_failures);
             let server = name.to_owned();
             client.on_diagnostics(Box::new(move |notification| {
-                // The buffer push ALWAYS lands (the turn-boundary face);
-                // the host listener (when installed) runs after it, and its
-                // failure increments the server's queryable counter
-                // (contract 204 可观测).
+                // The buffer push ALWAYS lands (the turn-boundary face).
+                // Stale-version drops are counted one layer down, by the
+                // client's own gate — the queryable per-server drop counter
+                // (contract 204 可观测, review round C15 revision).
                 lock(&buffer_slot).push(&server, &notification);
-                if let Some(listener) = &listener
-                    && listener(&server, &notification).is_err()
-                {
-                    failure_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
             }));
         }
         if let Some(settings) = &config.settings {
@@ -765,10 +757,9 @@ impl LspManager {
     /// set into the next turn boundary. Best-effort by contract: the
     /// caller's write already landed.
     pub async fn sync_edited_file(&self, path: &Path) {
-        let Some(extension) = extension_of(path) else {
-            return;
-        };
-        if !self.route.contains_key(extension.as_str()) {
+        // The routing gate rides the same single-source query the tests pin
+        // (review round C17: the inline copy here had drifted from it).
+        if !self.routes_file(path) {
             return;
         }
         let uri = uri_for_path(path);
@@ -790,6 +781,9 @@ impl LspManager {
             return;
         };
         if purged_by_restart {
+            let Some(extension) = extension_of(path) else {
+                return;
+            };
             let language_id = self
                 .servers
                 .get(&doc.server)
