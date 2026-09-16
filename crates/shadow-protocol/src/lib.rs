@@ -18,6 +18,7 @@ pub mod http;
 pub mod question;
 pub mod redact;
 pub mod session;
+pub mod uri;
 
 pub use event::{
     CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CLOSE_REASONS, DEBUG_CATEGORIES,
@@ -36,6 +37,7 @@ pub use question::{
 };
 pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};
+pub use uri::{file_path, file_url};
 
 /// Current session file format version.
 ///

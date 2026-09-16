@@ -1118,33 +1118,11 @@ pub fn materialize_result_counted(
 
 /// Renders an absolute `file://` URL for a path on any platform.
 ///
-/// Windows drive letters become `/C:/...` and separators are normalized to
-/// `/`, so the URL is valid on linux, macOS and windows alike. Spaces and the
-/// URL-significant characters (`#`, `%`, `?`) are percent-encoded.
+/// Thin wrapper over the single source [`shadow_protocol::uri::file_url`]
+/// (kept so the crate-internal call sites are unchanged).
 #[must_use]
 pub(crate) fn file_url(path: &std::path::Path) -> String {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join(path)
-    };
-    let mut raw = abs.to_string_lossy().replace('\\', "/");
-    if !raw.starts_with('/') {
-        raw.insert(0, '/');
-    }
-    let mut encoded = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            ' ' => encoded.push_str("%20"),
-            '#' => encoded.push_str("%23"),
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3F"),
-            c => encoded.push(c),
-        }
-    }
-    format!("file://{encoded}")
+    shadow_protocol::uri::file_url(path)
 }
 
 /// Polls a cancel flag until it flips; resolves immediately when `flag` is
@@ -1195,44 +1173,11 @@ const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// This is the single read-side of the spill-path encoding: every consumer
 /// that turns a `Spilled { path }` into a filesystem read goes through here
 /// (the b5a00b6 review C2 finding — `Path::new(url)` treats the whole URL as
-/// a relative path and the read silently fails).
+/// a relative path and the read silently fails). Thin wrapper over the
+/// single source [`shadow_protocol::uri::file_path`].
 #[must_use]
 pub(crate) fn file_url_path(url: &str) -> std::borrow::Cow<'_, str> {
-    let body = url.strip_prefix("file://").unwrap_or(url);
-    // Windows drive form produced by `file_url`: "/C:/..." → "C:/...".
-    let bytes = body.as_bytes();
-    let body = if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        &body[1..]
-    } else {
-        body
-    };
-    if !body.contains('%') {
-        return std::borrow::Cow::Borrowed(body);
-    }
-    let mut decoded: Vec<u8> = Vec::with_capacity(body.len());
-    let raw = body.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%'
-            && i + 3 <= raw.len()
-            && raw[i + 1].is_ascii_hexdigit()
-            && raw[i + 2].is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or_default();
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                decoded.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        decoded.push(raw[i]);
-        i += 1;
-    }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
+    shadow_protocol::uri::file_path(url)
 }
 
 #[cfg(test)]

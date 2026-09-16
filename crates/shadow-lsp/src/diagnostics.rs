@@ -28,6 +28,12 @@ pub const MAX_DELIVERED_URIS: usize = 500;
 /// The truncation marker appended when the block hits the char cap.
 const TRUNCATED_MARKER: &str = "\n...[truncated]";
 
+/// The block's fixed wrapper: every drain output is `header + lines +
+/// footer`, with [`TRUNCATED_MARKER`] appended after the footer when the
+/// line budget stopped the drain early.
+const BLOCK_HEADER: &str = "<new-diagnostics>The following new diagnostic issues were detected:\n\n";
+const BLOCK_FOOTER: &str = "</new-diagnostics>";
+
 /// One buffered diagnostic waiting for the next turn boundary.
 #[derive(Debug, Clone)]
 struct PendingEntry {
@@ -219,34 +225,51 @@ impl DiagnosticsBuffer {
         }
         // Severity sort within each file (Error > Warning > Info > Hint),
         // then the per-file cap; the round cap trims across files in
-        // sorted-file order.
+        // sorted-file order. The whole block runs on a LINE budget sized so
+        // the wrapped body never exceeds [`MAX_BLOCK_CHARS`] (review round
+        // C5): a line that does not fit stops the drain WITHOUT being
+        // recorded as delivered — the server's identical re-push revives it,
+        // the same revival semantics the cap drops already have — and it is
+        // not counted in the overflow counter (which tracks cap drops).
+        let budget = MAX_BLOCK_CHARS
+            - BLOCK_HEADER.chars().count()
+            - BLOCK_FOOTER.chars().count()
+            - TRUNCATED_MARKER.chars().count();
         let mut lines = String::new();
+        let mut written = 0_usize;
         let mut emitted = 0_usize;
+        let mut truncated = false;
         let mut delivered_now: Vec<(String, String)> = Vec::new();
         'files: for (uri, mut entries) in by_file {
             entries.sort_by_key(|entry| entry.diagnostic.severity.map_or(Severity::Hint, |s| s));
             let kept_count = entries.len().min(MAX_PER_FILE);
             let mut entries_iter = entries.into_iter();
             let kept: Vec<PendingEntry> = entries_iter.by_ref().take(kept_count).collect();
-            let dropped_count = entries_iter.count();
+            // The per-file cap drop: never delivered (revivable), counted.
+            self.overflow += entries_iter.count() as u64;
             for entry in kept {
                 if emitted >= MAX_PER_ROUND {
                     self.overflow += 1;
                     break 'files;
                 }
-                let _ = std::fmt::Write::write_fmt(
-                    &mut lines,
-                    format_args!(
-                        "{}:{}: {}\n",
-                        crate::manager::path_for_uri(&uri),
-                        format_position(&entry.diagnostic),
-                        format_diagnostic(&entry.diagnostic),
-                    ),
+                let line = format!(
+                    "{}:{}: {}\n",
+                    crate::manager::path_for_uri(&uri),
+                    format_position(&entry.diagnostic),
+                    format_diagnostic(&entry.diagnostic),
                 );
+                let line_chars = line.chars().count();
+                if written + line_chars > budget {
+                    // Block budget exhausted (review round C5): this entry
+                    // and everything after it stay revivable.
+                    truncated = true;
+                    break 'files;
+                }
+                lines.push_str(&line);
+                written += line_chars;
                 delivered_now.push((uri.clone(), canonical(&entry.diagnostic)));
                 emitted += 1;
             }
-            self.overflow += dropped_count as u64;
         }
         if emitted == 0 {
             return None;
@@ -256,19 +279,20 @@ impl DiagnosticsBuffer {
             let delivered_for_uri = self.delivered_entry(&uri);
             delivered_for_uri.insert(fingerprint);
         }
-        let mut body = format!(
-            "<new-diagnostics>The following new diagnostic issues were detected:\n\n{lines}</new-diagnostics>"
-        );
-        if body.chars().count() > MAX_BLOCK_CHARS {
-            let keep = MAX_BLOCK_CHARS - TRUNCATED_MARKER.chars().count();
-            body = body.chars().take(keep).collect::<String>() + TRUNCATED_MARKER;
+        let mut body = format!("{BLOCK_HEADER}{lines}{BLOCK_FOOTER}");
+        if truncated {
+            body.push_str(TRUNCATED_MARKER);
         }
         servers.sort();
         Some((servers.join(", "), body))
     }
 
     /// The delivered set for one URI, creating the slot and refreshing the
-    /// LRU recency when new.
+    /// LRU recency when new — and on every re-push too (review round C7,
+    /// true LRU: "a re-pushed URI is an active URI" now holds, so an active
+    /// file cannot be evicted ahead of one-shot dead files; the O(n) refresh
+    /// at the 500 cap is the deliberate trade — pushes land at second
+    /// cadence, not per frame).
     fn delivered_entry(&mut self, uri: &str) -> &mut HashSet<String> {
         if !self.delivered.contains_key(uri) {
             self.delivered_order.push_back(uri.to_owned());
@@ -278,6 +302,12 @@ impl DiagnosticsBuffer {
             {
                 self.delivered.remove(&oldest);
             }
+        } else if let Some(position) = self.delivered_order.iter().position(|key| key == uri) {
+            let refreshed = self
+                .delivered_order
+                .remove(position)
+                .expect("position just found");
+            self.delivered_order.push_back(refreshed);
         }
         self.delivered
             .get_mut(uri)
@@ -315,7 +345,10 @@ fn format_diagnostic(diagnostic: &crate::protocol::Diagnostic) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagnosticsBuffer, MAX_BLOCK_CHARS, MAX_PER_FILE, MAX_PER_ROUND, PushOutcome};
+    use super::{
+        DiagnosticsBuffer, MAX_BLOCK_CHARS, MAX_DELIVERED_URIS, MAX_PER_FILE, MAX_PER_ROUND,
+        PushOutcome,
+    };
     use crate::protocol::{Diagnostic, PublishDiagnostics, Range, Severity};
 
     fn diagnostic(line: u32, severity: Severity, message: &str) -> Diagnostic {
@@ -431,6 +464,100 @@ mod tests {
             block.chars().count()
         );
         assert!(block.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_budget_truncated_entries_stay_revivable() {
+        // Review round C5: an entry cut by the block budget is NOT recorded
+        // as delivered — the server's identical re-push buffers it afresh.
+        // (The pre-fix behavior marked it delivered at drain time, so it
+        // could never inject again.)
+        let mut buffer = DiagnosticsBuffer::new();
+        let uri = "file:///a.rs";
+        let long_message = "x".repeat(600);
+        let diagnostics: Vec<Diagnostic> = (0..MAX_PER_FILE)
+            .map(|index| diagnostic(index as u32 + 1, Severity::Error, &long_message))
+            .collect();
+        push(&mut buffer, uri, diagnostics.clone(), 1);
+        let (_, block) = buffer.drain_block().expect("drains");
+        assert!(
+            block.ends_with("...[truncated]"),
+            "the budget stop marks the block: {block}"
+        );
+        assert!(block.chars().count() <= MAX_BLOCK_CHARS);
+        let emitted = block
+            .lines()
+            .filter(|line| line.contains("a.rs:L"))
+            .count();
+        assert!(
+            emitted < MAX_PER_FILE,
+            "the budget stopped before the file cap: {emitted}"
+        );
+        assert_eq!(
+            push(&mut buffer, uri, diagnostics, 2),
+            PushOutcome::Buffered(MAX_PER_FILE - emitted),
+            "the un-shown entries stay revivable"
+        );
+    }
+
+    #[test]
+    fn test_lsp_delivered_lru_refreshes_on_repush() {
+        // Review round C7: the delivered set is a TRUE LRU — a re-pushed
+        // (active) URI refreshes its recency instead of being evicted as the
+        // oldest insertion.
+        let mut buffer = DiagnosticsBuffer::new();
+        let a = "file:///a.rs";
+        let b = "file:///b.rs";
+        let c = "file:///c.rs";
+        for uri in [a, b, c] {
+            assert_eq!(
+                push(&mut buffer, uri, vec![diagnostic(1, Severity::Error, uri)], 1),
+                PushOutcome::Buffered(1)
+            );
+            buffer.drain_block().expect("drains");
+        }
+        // a is the active URI: two identical re-pushes refresh its recency
+        // (each lands in the delivered hit path).
+        for version in [2_u64, 3] {
+            assert_eq!(
+                push(
+                    &mut buffer,
+                    a,
+                    vec![diagnostic(1, Severity::Error, a)],
+                    version
+                ),
+                PushOutcome::Unchanged,
+                "the identical re-push dedups"
+            );
+        }
+        // Fill past the cap: exactly the least-recently-used URI (b) falls
+        // out; the refreshed a and the touched c survive. The survivors are
+        // asserted BEFORE b's re-push: that push refills the freed slot and
+        // evicts the new front on its own.
+        for index in 0..(MAX_DELIVERED_URIS - 2) {
+            let uri = format!("file:///u{index:03}.rs");
+            push(
+                &mut buffer,
+                &uri,
+                vec![diagnostic(1, Severity::Warning, "bulk")],
+                1,
+            );
+        }
+        assert_eq!(
+            push(&mut buffer, a, vec![diagnostic(1, Severity::Error, a)], 4),
+            PushOutcome::Unchanged,
+            "a survived the eviction via its recency refreshes"
+        );
+        assert_eq!(
+            push(&mut buffer, c, vec![diagnostic(1, Severity::Error, c)], 2),
+            PushOutcome::Unchanged,
+            "c survived the eviction"
+        );
+        assert_eq!(
+            push(&mut buffer, b, vec![diagnostic(1, Severity::Error, b)], 2),
+            PushOutcome::Buffered(1),
+            "b was evicted as least-recently-used"
+        );
     }
 
     #[test]

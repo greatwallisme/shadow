@@ -146,7 +146,7 @@ async fn test_lsp_diagnostics_injected_after_edit() {
         .expect("the boundary drains");
     assert_eq!(servers, "rust");
     assert!(
-        block.contains(shadow_lsp::path_for_uri(&uri)) && block.contains("boom"),
+        block.contains(shadow_lsp::path_for_uri(&uri).as_str()) && block.contains("boom"),
         "{block}"
     );
 

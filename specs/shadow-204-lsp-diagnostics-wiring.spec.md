@@ -26,8 +26,12 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   同族位置），增量附加不动既有消息序列（缓存前缀稳定第一法则；诊断块禁止插入
   消息中段）
 - 注入成文：`<new-diagnostics>The following new diagnostic issues were detected:` +
-  每条 `<glyph> [Line L:C] message [code] (source)` 格式；整体超 4000 字符截断加
-  截断标注（对齐 CC process/3066.js:409-425 模板）
+  每条 `{path}:{L}:{C}: [{Severity}] {message} [{code}] ({source})` 格式。severity
+  用文案词而非 CC process/3066.js:409-425 的 glyph 符号（对模型语义密度更高，且回避
+  emoji 硬约束）；`{path}:` 前缀为 shadow 扩展（多文件批次下区分诊断来源）。
+  [2026-09-16 评审修复轮 F1 定夺：修订留痕现格式，零改码] 整块按「行预算」截断：
+  行粒度停止（不切半行），被预算截断的条目不记入已投递集合（server 原样重推可复活，
+  与限量丢弃同语义），尾部加 `...[truncated]` 标注
 - 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
   跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
 - 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；

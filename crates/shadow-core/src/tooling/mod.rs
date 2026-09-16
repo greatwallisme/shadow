@@ -1338,8 +1338,10 @@ impl Tool for EditTool {
                 message: e.to_string(),
             })??;
             // Contract 204: the LSP edit-sync hook (didChange full text +
-            // didSave on the routed server) — fire-and-forget, the write
-            // already landed.
+            // didSave on the routed server) — awaited but bounded: the
+            // connection's write deadline caps the wait, so a hung server
+            // cannot stall the tool result. Best-effort by contract: the
+            // write already landed.
             if let Some(hook) = &ctx.lsp_edit {
                 hook.file_edited(&hook_path).await;
             }
@@ -1412,8 +1414,10 @@ impl Tool for WriteTool {
                 tool: "write".to_owned(),
                 message: format!("{display}: {e}"),
             })?;
-            // Contract 204: the LSP edit-sync hook — fire-and-forget, the
-            // write already landed.
+            // Contract 204: the LSP edit-sync hook — awaited but bounded:
+            // the connection's write deadline caps the wait, so a hung
+            // server cannot stall the tool result. Best-effort by contract:
+            // the write already landed.
             if let Some(hook) = &ctx.lsp_edit {
                 hook.file_edited(&hook_path).await;
             }
@@ -1472,8 +1476,10 @@ impl Tool for ApplyPatchTool {
                 tool: "apply_patch".to_owned(),
                 message: e.to_string(),
             })??;
-            // Contract 204: the LSP edit-sync hook — fire-and-forget, the
-            // write already landed.
+            // Contract 204: the LSP edit-sync hook — awaited but bounded:
+            // the connection's write deadline caps the wait, so a hung
+            // server cannot stall the tool result. Best-effort by contract:
+            // the write already landed.
             if let Some(hook) = &ctx.lsp_edit {
                 hook.file_edited(&hook_path).await;
             }

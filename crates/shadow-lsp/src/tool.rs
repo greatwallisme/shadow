@@ -18,6 +18,7 @@ use serde_json::Value;
 use shadow_core::tools::{
     InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::error::LspError;
 use crate::manager::{LspManager, OpenDocument, path_for_uri};
@@ -30,10 +31,8 @@ pub const MAX_TOOL_OUTPUT_CHARS: usize = 100_000;
 /// The truncation marker appended when the output hits the budget.
 const TRUNCATED_MARKER: &str = "\n...[truncated]";
 
-/// `git check-ignore` batch size (contract 203 已定决策: 分批 50).
-const GIT_IGNORE_BATCH: usize = 50;
-
-/// The whole git-ignore filtering budget (contract 203 已定决策: 整体 5s).
+/// The whole git-ignore filtering budget (contract 203 已定决策: 整体 5s,
+/// now covering ONE git process instead of one per 50-path batch).
 const GIT_IGNORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The 9 operations the tool exposes (model-facing names, contract 203).
@@ -605,30 +604,38 @@ fn symbol_kind_label(kind: u32) -> &'static str {
 async fn filter_git_ignored_locations(ctx: &ToolContext, locations: &mut Vec<Location>) {
     let paths: Vec<String> = locations
         .iter()
-        .map(|l| path_for_uri(&l.uri).to_owned())
+        .map(|l| path_for_uri(&l.uri))
         .collect();
     let Some(ignored) = git_ignored_paths(ctx, paths).await else {
         return;
     };
-    locations.retain(|location| !ignored.contains(path_for_uri(&location.uri)));
+    locations.retain(|location| !ignored.contains(path_for_uri(&location.uri).as_str()));
 }
 
 /// The workspace-symbol twin of [`filter_git_ignored_locations`].
 async fn filter_git_ignored_workspace(ctx: &ToolContext, symbols: &mut Vec<WorkspaceSymbol>) {
     let paths: Vec<String> = symbols
         .iter()
-        .map(|symbol| path_for_uri(&symbol.location.uri).to_owned())
+        .map(|symbol| path_for_uri(&symbol.location.uri))
         .collect();
     let Some(ignored) = git_ignored_paths(ctx, paths).await else {
         return;
     };
-    symbols.retain(|symbol| !ignored.contains(path_for_uri(&symbol.location.uri)));
+    symbols.retain(|symbol| !ignored.contains(path_for_uri(&symbol.location.uri).as_str()));
 }
 
-/// Runs `git check-ignore` over `paths` (batches of [`GIT_IGNORE_BATCH`],
-/// the whole operation bounded by [`GIT_IGNORE_TIMEOUT`]). `None` = git
+/// Runs `git check-ignore` over `paths` through ONE `--stdin -z` process
+/// (the whole operation bounded by [`GIT_IGNORE_TIMEOUT`]). `None` = git
 /// unavailable/failed: the caller keeps every result (contract 203
 /// git 不可用跳过过滤).
+///
+/// Repository-root pre-partition (review round C12): the batched argv form
+/// fatal-errorred (exit 128, whole filter abandoned) on any path outside
+/// the repository — a normal shape for references results — while paths
+/// outside the repo root can never match an ignore rule (ignore scope is
+/// repository-internal), so they are classified not-ignored by
+/// construction and never reach git. `git` echoes fed paths back verbatim,
+/// so the returned set's members compare equal to the caller's strings.
 async fn git_ignored_paths(
     ctx: &ToolContext,
     paths: Vec<String>,
@@ -638,34 +645,78 @@ async fn git_ignored_paths(
     }
     let cwd = ctx.cwd.clone();
     let work = async move {
+        let probe = tokio::process::Command::new("git")
+            .arg("rev-parse")
+            .arg("--show-toplevel")
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !probe.status.success() {
+            // Not inside a repository: no path can be ignored.
+            return Some(std::collections::HashSet::new());
+        }
+        let root = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        if root.is_empty() {
+            return None;
+        }
+        // Textual root-prefix match on the slash-normalized form; a
+        // symlinked or `..`-shaped alias can only over-exclude here (its
+        // paths then skip the filter), never corrupt the in-repo answers.
+        let in_repo: Vec<String> = paths
+            .into_iter()
+            .filter(|path| {
+                let normalized = path.replace('\\', "/");
+                normalized == root || normalized.starts_with(&format!("{root}/"))
+            })
+            .collect();
+        if in_repo.is_empty() {
+            return Some(std::collections::HashSet::new());
+        }
+        let mut child = tokio::process::Command::new("git")
+            .arg("check-ignore")
+            .arg("--stdin")
+            .arg("-z")
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        // Writer and reader run concurrently: check-ignore answers
+        // streamingly, so a large path list must not fill the stdin pipe
+        // while the stdout pipe stays unread.
+        let writer = async {
+            for path in &in_repo {
+                let _ = stdin.write_all(path.as_bytes()).await;
+                let _ = stdin.write_all(b"\0").await;
+            }
+            // Dropping the handle is the ONLY way to close the child's
+            // stdin: tokio's `ChildStdin::shutdown` is a no-op, and git
+            // reads to EOF before answering — without the drop the
+            // pipeline deadlocks until the timeout kills it.
+            drop(stdin);
+        };
+        let reader = async {
+            let mut out = Vec::new();
+            let _ = stdout.read_to_end(&mut out).await;
+            out
+        };
+        let ((), output) = tokio::join!(writer, reader);
+        let _ = child.wait().await;
+        // The matched subset (NUL-separated, verbatim echoes); exit codes
+        // 0/1 both mean the answers on stdout are authoritative.
         let mut ignored = std::collections::HashSet::new();
-        for batch in paths.chunks(GIT_IGNORE_BATCH) {
-            // Paths ride argv (bounded by the batch size): exit 0 prints the
-            // ignored subset, exit 1 means nothing is ignored, anything
-            // else (128 = not a repo, spawn failure) counts as unavailable.
-            let output = tokio::process::Command::new("git")
-                .arg("check-ignore")
-                .arg("--")
-                .args(batch)
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await
-                .ok()?;
-            match output.status.code() {
-                Some(0) => {
-                    for line in String::from_utf8_lossy(&output.stdout).lines() {
-                        let line = line.trim();
-                        if !line.is_empty() {
-                            ignored.insert(line.to_owned());
-                        }
-                    }
-                }
-                Some(1) => {}
-                _ => return None,
+        for entry in output.split(|byte| *byte == 0) {
+            if !entry.is_empty() {
+                ignored.insert(String::from_utf8_lossy(entry).into_owned());
             }
         }
         Some(ignored)

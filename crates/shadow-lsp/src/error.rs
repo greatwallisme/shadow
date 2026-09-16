@@ -11,6 +11,10 @@ pub enum LspErrorKind {
     Protocol,
     /// The server did not complete the LSP handshake.
     Handshake,
+    /// A client-side violation of the local preconditions (an operation on a
+    /// document that was never opened, a routing miss, an oversized file) —
+    /// never a server verdict.
+    Usage,
 }
 
 /// Errors produced by the LSP client.
@@ -29,6 +33,12 @@ pub enum LspError {
     /// The server did not complete the LSP handshake.
     #[error("lsp handshake failed for `{server}`: {message}")]
     Handshake { server: String, message: String },
+    /// A client-side precondition violation (local misuse of the protocol
+    /// face) — never a server verdict, so it never inflates server
+    /// protocol-error counts (review round B6: `Protocol { code: 0 }` was a
+    /// non-existent JSON-RPC code standing in for a local failure).
+    #[error("lsp usage error for `{server}`: {message}")]
+    Usage { server: String, message: String },
 }
 
 impl LspError {
@@ -39,6 +49,7 @@ impl LspError {
             Self::Transport { .. } => LspErrorKind::Transport,
             Self::Protocol { .. } => LspErrorKind::Protocol,
             Self::Handshake { .. } => LspErrorKind::Handshake,
+            Self::Usage { .. } => LspErrorKind::Usage,
         }
     }
 
@@ -48,11 +59,13 @@ impl LspError {
         match self {
             Self::Transport { server, .. }
             | Self::Protocol { server, .. }
-            | Self::Handshake { server, .. } => server,
+            | Self::Handshake { server, .. }
+            | Self::Usage { server, .. } => server,
         }
     }
 
-    /// Maps the error to a session `error` event kind (contract 202 错误三分类).
+    /// Maps the error to a session `error` event kind (contract 202 错误三分类
+    /// + the usage class).
     #[must_use]
     pub fn event_kind(&self) -> shadow_protocol::EventKind {
         shadow_protocol::EventKind::Error {
@@ -60,6 +73,7 @@ impl LspError {
                 LspErrorKind::Transport => "lsp_transport".to_owned(),
                 LspErrorKind::Protocol => "lsp_protocol".to_owned(),
                 LspErrorKind::Handshake => "lsp_handshake".to_owned(),
+                LspErrorKind::Usage => "lsp_usage".to_owned(),
             },
             message: self.to_string(),
         }
@@ -85,10 +99,15 @@ mod tests {
             server: "demo".to_owned(),
             message: "initialize timed out".to_owned(),
         };
+        let usage = LspError::Usage {
+            server: "demo".to_owned(),
+            message: "document was never opened".to_owned(),
+        };
         let kinds = [
             (transport.event_kind(), "lsp_transport"),
             (protocol.event_kind(), "lsp_protocol"),
             (handshake.event_kind(), "lsp_handshake"),
+            (usage.event_kind(), "lsp_usage"),
         ];
         for (event, expected) in kinds {
             let shadow_protocol::EventKind::Error { kind, .. } = event else {
@@ -99,5 +118,7 @@ mod tests {
         assert_eq!(transport.kind(), LspErrorKind::Transport);
         assert_eq!(protocol.kind(), LspErrorKind::Protocol);
         assert_eq!(handshake.kind(), LspErrorKind::Handshake);
+        assert_eq!(usage.kind(), LspErrorKind::Usage);
+        assert_eq!(usage.server(), "demo");
     }
 }

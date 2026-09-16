@@ -298,10 +298,17 @@ fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
         .get("severity")
         .and_then(Value::as_u64)
         .and_then(Severity::from_number);
-    let code = value.get("code").map(|code| match code {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    });
+    let code = value
+        .get("code")
+        .filter(|code| !code.is_null())
+        .map(|code| match code {
+            Value::String(text) => text.clone(),
+            // LSP allows number codes; bool is outside the spec but the
+            // fallback costs nothing and never invents a value. An explicit
+            // `null` code is absence (filtered above), never the string
+            // "null".
+            other => other.to_string(),
+        });
     let source = value
         .get("source")
         .and_then(Value::as_str)
@@ -438,14 +445,19 @@ fn flatten_marked(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n\n"),
         Value::Object(_) => {
-            if let Some(markup) = value.get("value").and_then(Value::as_str) {
-                markup.to_owned()
-            } else if let Some(code) = value.get("language").and_then(Value::as_str) {
+            // Field-shape discrimination: LSP MarkedString carries
+            // `language` + `value`, MarkupContent carries `kind` + `value` —
+            // BOTH carry `value`, so `language` is the only separating
+            // predicate and must be tested first (a `value`-first test makes
+            // the fenced branch unreachable for every legal MarkedString).
+            if let Some(language) = value.get("language").and_then(Value::as_str) {
                 let body = value
                     .get("value")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                format!("```{code}\n{body}\n```")
+                format!("```{language}\n{body}\n```")
+            } else if let Some(markup) = value.get("value").and_then(Value::as_str) {
+                markup.to_owned()
             } else {
                 String::new()
             }
@@ -670,5 +682,53 @@ mod tests {
                 character: 8
             }
         );
+    }
+
+    #[test]
+    fn hover_marked_string_keeps_language_fence_and_markup_stays_plain() {
+        let mixed = serde_json::json!([
+            {"language": "rust", "value": "let x = 1;"},
+            {"kind": "markdown", "value": "plain docs"}
+        ]);
+        let text = super::flatten_marked(&mixed);
+        assert!(
+            text.contains("```rust\nlet x = 1;\n```"),
+            "the MarkedString keeps its language fence: {text}"
+        );
+        assert!(text.contains("plain docs"), "{text}");
+
+        // A MarkupContent object has `kind` + `value` but no `language`:
+        // it stays plain text.
+        let markup = super::flatten_marked(&serde_json::json!({"kind": "markdown", "value": "only docs"}));
+        assert_eq!(markup, "only docs");
+    }
+
+    #[test]
+    fn diagnostic_code_null_is_absence_not_a_value() {
+        let with_code = |code: serde_json::Value| {
+            serde_json::json!({
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "code": code,
+                "message": "boom"
+            })
+        };
+        let explicit = super::parse_diagnostic(&with_code(serde_json::json!("E0432")))
+            .expect("string code parses");
+        assert_eq!(explicit.code.as_deref(), Some("E0432"));
+        let numeric =
+            super::parse_diagnostic(&with_code(serde_json::json!(432))).expect("number code parses");
+        assert_eq!(numeric.code.as_deref(), Some("432"));
+        let nulled = super::parse_diagnostic(&with_code(serde_json::Value::Null))
+            .expect("null code parses");
+        assert_eq!(
+            nulled.code, None,
+            "an explicit null code is absence, not the string \"null\""
+        );
+        let missing = super::parse_diagnostic(&serde_json::json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "message": "boom"
+        }))
+        .expect("missing code parses");
+        assert_eq!(missing.code, None);
     }
 }

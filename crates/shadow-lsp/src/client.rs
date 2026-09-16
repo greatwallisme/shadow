@@ -5,7 +5,7 @@
 //! with stale-version dropping.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -108,6 +108,15 @@ pub struct LspClient {
     retry_base_delay: Duration,
     /// Open documents: URI → current version (didOpen = 1, each didChange +1).
     documents: Arc<Mutex<HashMap<String, u64>>>,
+    /// Documents forgotten client-side by [`LspClient::forget_documents`]:
+    /// URI → the last known version. The server still holds those documents
+    /// open, so a re-open continues the sequence from here instead of
+    /// replaying an illegal second didOpen at version 1.
+    forgotten: Arc<Mutex<HashMap<String, u64>>>,
+    /// Set once the `initialize` handshake completes: protocol operations
+    /// before it are refused (a server would answer `-32002
+    /// ServerNotInitialized`, misattributed to the server).
+    initialized: AtomicBool,
     diagnostics_callback: DiagnosticsSlot,
     stale_dropped: Arc<AtomicU64>,
     /// The server's `initialize` result (server capabilities + serverInfo),
@@ -150,10 +159,12 @@ impl LspClient {
 
     /// Wraps an existing connection (the in-memory test seam and the 203
     /// manager's spawn isolation): no handshake is performed — call
-    /// [`LspClient::initialize`] next.
+    /// [`LspClient::initialize`] next. Protocol operations stay refused
+    /// until that handshake completes.
     #[must_use]
     pub fn over_connection(conn: Connection, config: &LspClientConfig) -> Self {
         let documents = Arc::new(Mutex::new(HashMap::new()));
+        let forgotten = Arc::new(Mutex::new(HashMap::new()));
         let stale_dropped = Arc::new(AtomicU64::new(0));
         let diagnostics_callback: DiagnosticsSlot = Arc::new(Mutex::new(None));
         // The connection-level notification face filters the single
@@ -174,7 +185,7 @@ impl LspClient {
                 if let Some(current) = current
                     && version < current
                 {
-                    handler_stale.fetch_add(1, Ordering::SeqCst);
+                    handler_stale.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }
@@ -190,6 +201,8 @@ impl LspClient {
             shutdown_timeout: config.shutdown_timeout,
             retry_base_delay: config.retry_base_delay,
             documents,
+            forgotten,
+            initialized: AtomicBool::new(false),
             diagnostics_callback,
             stale_dropped,
             initialize_result: Mutex::new(None),
@@ -227,13 +240,14 @@ impl LspClient {
             .await
             .map(|result| {
                 *lock(&self.initialize_result) = Some(result);
+                self.initialized.store(true, Ordering::Relaxed);
             })
             .map_err(|error| LspError::Handshake {
                 server: self.name.clone(),
                 message: match error {
-                    LspError::Transport { message, .. } | LspError::Handshake { message, .. } => {
-                        message
-                    }
+                    LspError::Transport { message, .. }
+                    | LspError::Handshake { message, .. }
+                    | LspError::Usage { message, .. } => message,
                     LspError::Protocol { code, message, .. } => {
                         format!("initialize rejected (code {code}): {message}")
                     }
@@ -245,6 +259,25 @@ impl LspClient {
     #[must_use]
     pub fn server_initialize_result(&self) -> Option<Value> {
         lock(&self.initialize_result).clone()
+    }
+
+    /// The protocol-face gate: every operation and document notification is
+    /// refused before the `initialize` handshake completes, so a premature
+    /// call surfaces as a client-side handshake error instead of a server
+    /// `-32002 ServerNotInitialized` misattributed to the server.
+    ///
+    /// # Errors
+    ///
+    /// Handshake while `initialized` is unset.
+    fn ensure_initialized(&self) -> Result<(), LspError> {
+        if self.initialized.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(LspError::Handshake {
+            server: self.name.clone(),
+            message: "client is not initialized: the initialize handshake has not completed"
+                .to_owned(),
+        })
     }
 
     /// The client lifecycle state (contract 202 崩溃场景).
@@ -289,8 +322,10 @@ impl LspClient {
     ///
     /// # Errors
     ///
-    /// Transport on a dead connection or write failure.
+    /// Handshake when the client is not initialized; transport on a dead
+    /// connection or write failure.
     pub async fn did_change_configuration(&self, settings: &Value) -> Result<(), LspError> {
+        self.ensure_initialized()?;
         let params = serde_json::json!({ "settings": settings });
         self.conn
             .notify(
@@ -335,7 +370,7 @@ impl LspClient {
     /// The stale-version diagnostics drop counter (contract 202 陈旧场景).
     #[must_use]
     pub fn stale_dropped_count(&self) -> u64 {
-        self.stale_dropped.load(Ordering::SeqCst)
+        self.stale_dropped.load(Ordering::Relaxed)
     }
 
     /// The current version of an open document (`None` when not open).
@@ -347,9 +382,18 @@ impl LspClient {
     /// Drops every open-document record client-side WITHOUT notifying the
     /// server (the `/clear` reset path, contract 204 — the CC
     /// resetAllState discipline: session state resets locally, servers are
-    /// not notified).
+    /// not notified). The last known version of each dropped document is
+    /// kept as a watermark: the server still holds those documents open, so
+    /// a later re-open continues the server-side version sequence instead
+    /// of replaying an illegal second didOpen at version 1 (whose version
+    /// regression would also let stale server pushes sail past the
+    /// monotonic stale filter).
     pub fn forget_documents(&self) {
-        lock(&self.documents).clear();
+        let mut documents = lock(&self.documents);
+        let mut forgotten = lock(&self.forgotten);
+        for (uri, version) in documents.drain() {
+            forgotten.insert(uri, version);
+        }
     }
 
     /// Graceful stop: `shutdown` → `exit` → connection release → child kill
@@ -365,20 +409,35 @@ impl LspClient {
 
     // ---- Document synchronization (contract 202 文档同步决策) ----
 
-    /// `textDocument/didOpen`: registers version 1 and sends the full text.
+    /// `textDocument/didOpen`: opens the document's version sequence at 1
+    /// and sends the full text — or, after a client-side
+    /// [`LspClient::forget_documents`] (the server still holds the document
+    /// open there), continues from the forgotten watermark so the
+    /// server-side sequence never regresses and the stale filter keeps
+    /// comparing against a monotonic local version.
     ///
     /// # Errors
     ///
-    /// Transport on a dead connection or write failure.
+    /// Handshake when the client is not initialized; Usage when the document
+    /// is already open (the LSP base protocol allows one didOpen per open
+    /// session — use `did_change` to update it); transport on write failure.
     pub async fn did_open(
         &self,
         uri: &str,
         language_id: &str,
         text: &str,
     ) -> Result<u64, LspError> {
+        self.ensure_initialized()?;
         let version = {
             let mut documents = lock(&self.documents);
-            let version = documents.get(uri).map_or(1, |current| current + 1);
+            if documents.contains_key(uri) {
+                return Err(LspError::Usage {
+                    server: self.name.clone(),
+                    message: format!("document already open: `{uri}` (use did_change to update it)"),
+                });
+            }
+            let base = lock(&self.forgotten).remove(uri).unwrap_or(0);
+            let version = base + 1;
             documents.insert(uri.to_owned(), version);
             version
         };
@@ -399,14 +458,16 @@ impl LspClient {
     ///
     /// # Errors
     ///
-    /// Protocol when the document was never opened; transport on write failure.
+    /// Handshake when the client is not initialized; Usage when the document
+    /// was never opened (a local precondition, not a server verdict);
+    /// transport on write failure.
     pub async fn did_change(&self, uri: &str, text: &str) -> Result<u64, LspError> {
+        self.ensure_initialized()?;
         let version = {
             let mut documents = lock(&self.documents);
             let Some(current) = documents.get_mut(uri) else {
-                return Err(LspError::Protocol {
+                return Err(LspError::Usage {
                     server: self.name.clone(),
-                    code: 0,
                     message: format!("didChange for a document that was never opened: {uri}"),
                 });
             };
@@ -425,8 +486,10 @@ impl LspClient {
     ///
     /// # Errors
     ///
-    /// Transport on a dead connection or write failure.
+    /// Handshake when the client is not initialized; transport on write
+    /// failure.
     pub async fn did_save(&self, uri: &str) -> Result<(), LspError> {
+        self.ensure_initialized()?;
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
         self.conn.notify(NOTIFICATION_DID_SAVE, params).await
     }
@@ -435,14 +498,20 @@ impl LspClient {
     ///
     /// # Errors
     ///
-    /// Transport on a dead connection or write failure.
+    /// Handshake when the client is not initialized; transport on write
+    /// failure.
     pub async fn did_close(&self, uri: &str) -> Result<(), LspError> {
+        self.ensure_initialized()?;
         lock(&self.documents).remove(uri);
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
         self.conn.notify(NOTIFICATION_DID_CLOSE, params).await
     }
 
     // ---- The 9-operation protocol surface (contract 202 映射决策) ----
+    // Every operation errors as Handshake before the initialize handshake
+    // completes and as Protocol when the server answers a JSON-RPC error
+    // (retried per the -32801 discipline); transport failures ride the
+    // connection layer.
 
     /// `textDocument/hover` at a 1-based position.
     pub async fn hover(
@@ -450,6 +519,7 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Option<HoverResult>, LspError> {
+        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_HOVER, params).await?;
         Ok(protocol::parse_hover(&value))
@@ -461,6 +531,7 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
+        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_DEFINITION, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -472,6 +543,7 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
+        self.ensure_initialized()?;
         let params = protocol::references_params(uri, position);
         let value = self.request(METHOD_REFERENCES, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -479,6 +551,7 @@ impl LspClient {
 
     /// `textDocument/documentSymbol` for one document.
     pub async fn document_symbols(&self, uri: &str) -> Result<Vec<DocumentSymbol>, LspError> {
+        self.ensure_initialized()?;
         let params = serde_json::json!({ "textDocument": { "uri": uri } });
         let value = self.request(METHOD_DOCUMENT_SYMBOL, params).await?;
         Ok(protocol::parse_document_symbols(&value))
@@ -486,6 +559,7 @@ impl LspClient {
 
     /// `workspace/symbol` with a query string.
     pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<WorkspaceSymbol>, LspError> {
+        self.ensure_initialized()?;
         let params = serde_json::json!({ "query": query });
         let value = self.request(METHOD_WORKSPACE_SYMBOL, params).await?;
         Ok(protocol::parse_workspace_symbols(&value))
@@ -497,6 +571,7 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<Location>, LspError> {
+        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_IMPLEMENTATION, params).await?;
         Ok(protocol::parse_locations(&value))
@@ -508,6 +583,7 @@ impl LspClient {
         uri: &str,
         position: Position,
     ) -> Result<Vec<CallHierarchyItem>, LspError> {
+        self.ensure_initialized()?;
         let params = protocol::text_document_position_params(uri, position);
         let value = self.request(METHOD_PREPARE_CALL_HIERARCHY, params).await?;
         Ok(protocol::parse_call_hierarchy_items(&value))
@@ -583,18 +659,11 @@ impl LspClient {
     }
 }
 
-/// Derives the default `rootUri` from the process cwd (contract 202 握手场景).
-/// Windows drive paths are normalized to forward slashes with the extra
-/// leading slash the file URI scheme expects; percent-encoding of exotic
-/// characters is out of scope (workspace paths with spaces still parse in
-/// every server exercised against this face).
+/// Derives the default `rootUri` from the process cwd (contract 202 握手场景)
+/// through the single-source encoder ([`shadow_protocol::uri::file_url`]):
+/// percent-encoding and the Windows drive form are applied, not skipped.
 #[must_use]
 fn default_root_uri() -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    let text = cwd.to_string_lossy().replace('\\', "/");
-    if text.starts_with('/') {
-        format!("file://{text}")
-    } else {
-        format!("file:///{text}")
-    }
+    shadow_protocol::uri::file_url(&cwd)
 }

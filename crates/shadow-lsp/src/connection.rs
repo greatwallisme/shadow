@@ -6,6 +6,12 @@
 //! means the connection is dead — state flips to dead, the crash callback
 //! fires exactly once, and every in-flight request resolves as a transport
 //! error.
+//!
+//! Transport hardening (review round): every frame write carries a deadline
+//! (a server that stops reading stdin cannot hang the client), frame decoding
+//! is cursor-based with an unframed-flood cap, and frame dispatch runs off
+//! the read loop on its own task so a slow server-request handler can never
+//! stall response routing or EOF detection.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -17,6 +23,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Child;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
@@ -24,9 +31,18 @@ use crate::error::LspError;
 use crate::frame::{FrameDecoder, encode_frame};
 use crate::protocol::{JSONRPC_VERSION, METHOD_NOT_FOUND_CODE, METHOD_SHUTDOWN, NOTIFICATION_EXIT};
 
+/// The write-path deadline: a server that stopped reading stdin fills its OS
+/// pipe buffer (64KiB class), after which `write_all` would block forever and
+/// hang every request, the notification face and the stop sequence with it.
+/// Each write and flush gets this deadline; exhaustion kills the connection
+/// (a half-written frame corrupts all later bytes, so the stream cannot
+/// recover).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The grace window after the `exit` notification for a well-behaved server
-/// to exit on its own before the kill signal fires (contract 202 停止顺序).
-const EXIT_NOTIFICATION_GRACE: Duration = Duration::from_millis(500);
+/// to exit on its own before the kill signal fires, reused as the stdout
+/// harvest window after a natural child exit (contract 202 停止顺序).
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 /// The connection lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,12 +77,13 @@ pub type ServerRequestHandler = Arc<
 /// The one-shot crash callback, fired exactly once on unexpected death.
 type CrashCallback = Box<dyn FnOnce(&str) + Send>;
 
-/// Shared, interior-mutable connection state (read loop / wait task / API).
+/// Shared, interior-mutable connection state (read loop / reaper task /
+/// dispatch task / API).
 struct Shared {
     server: String,
     state: Mutex<ConnectionState>,
     dead_reason: Mutex<Option<String>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    pending: Mutex<HashMap<Value, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
     notification_handler: Mutex<Option<NotificationHandler>>,
@@ -74,7 +91,13 @@ struct Shared {
     crash_callback: Mutex<Option<CrashCallback>>,
     child_pid: Mutex<Option<u32>>,
     child_exited: Mutex<bool>,
+    /// The reaper's exit note (`process exited ...`), recorded when `wait`
+    /// returns so the read loop can compose it into the EOF death reason.
+    exit_status: Mutex<Option<String>>,
     kill_signal: Notify,
+    /// Fired by `die`: wakes the reaper's stdout harvest window once the
+    /// terminal transition happened.
+    death_signal: Notify,
 }
 
 impl std::fmt::Debug for Shared {
@@ -109,6 +132,11 @@ impl Shared {
     /// Terminal transition: fail every pending request and fire the crash
     /// callback exactly once on an UNEXPECTED death. Idempotent — the first
     /// call wins.
+    ///
+    /// This deliberately does NOT signal the kill: the kill is the duty of
+    /// the paths that know the child must die now (EOF / frame error / read
+    /// error / an exhausted grace window / Drop). Signalling from here would
+    /// void every grace window the callers set up before dying.
     fn die(&self, reason: &str) {
         let expected = {
             let mut state = lock(&self.state);
@@ -127,9 +155,8 @@ impl Shared {
         for sender in pending {
             let _ = sender.send(Reply::Died(reason.to_owned()));
         }
-        // A dead connection must never orphan a live child whose stdout
-        // vanished (contract 202 stdio EOF 场景): always signal the kill.
-        self.kill_signal.notify_one();
+        // Wake the reaper's harvest window: the terminal transition happened.
+        self.death_signal.notify_one();
         if !expected {
             let callback = lock(&self.crash_callback).take();
             if let Some(callback) = callback {
@@ -139,12 +166,22 @@ impl Shared {
     }
 }
 
-/// One live LSP connection: a framed writer, a background read loop and —
-/// for spawned servers — the child lifecycle.
+/// One live LSP connection: a framed writer, a background read loop, a frame
+/// dispatch task and — for spawned servers — the child lifecycle.
 pub struct Connection {
     shared: Arc<Shared>,
     read_handle: JoinHandle<()>,
     wait_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// One item handed from the read loop to the dispatch task.
+enum Decoded {
+    /// A complete frame body to classify and route.
+    Frame(Vec<u8>),
+    /// The stream ended (EOF / frame error / read error). Carrying the death
+    /// through the SAME queue is what keeps the answer-then-exit ordering:
+    /// every earlier frame is routed before the pending drain can strand it.
+    Terminal(String),
 }
 
 impl std::fmt::Debug for Connection {
@@ -153,6 +190,21 @@ impl std::fmt::Debug for Connection {
             .field("server", &self.shared.server)
             .field("state", &self.shared.state())
             .finish_non_exhaustive()
+    }
+}
+
+/// Removes the request's pending slot when the request future is dropped
+/// before its response routes (a caller cancelling via `select!`, a timeout
+/// wrapper or an abort must not leak the slot). Removal is idempotent: once
+/// the router or a timeout arm took the entry, the drop finds nothing.
+struct PendingSlotGuard {
+    shared: Arc<Shared>,
+    key: Value,
+}
+
+impl Drop for PendingSlotGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).remove(&self.key);
     }
 }
 
@@ -247,12 +299,19 @@ impl Connection {
             crash_callback: Mutex::new(None),
             child_pid: Mutex::new(None),
             child_exited: Mutex::new(false),
+            exit_status: Mutex::new(None),
             kill_signal: Notify::new(),
+            death_signal: Notify::new(),
         });
+        let (frames_tx, frames_rx) = unbounded_channel::<Decoded>();
         let read_shared = Arc::clone(&shared);
         let read_handle = tokio::spawn(async move {
-            read_loop(reader, read_shared).await;
+            read_loop(reader, read_shared, frames_tx).await;
         });
+        // No stored handle: the dispatch task ends on its own when the read
+        // loop's sender drops (EOF, read error, or the Drop abort).
+        let dispatch_shared = Arc::clone(&shared);
+        tokio::spawn(dispatch_task(dispatch_shared, frames_rx));
         Self {
             shared,
             read_handle,
@@ -305,22 +364,46 @@ impl Connection {
     /// (a late response is then dropped, never misrouted), while the read
     /// loop and the server-push face keep flowing.
     ///
+    /// The routed response is matched by the JSON-RPC id value; a
+    /// string-normalized echo of a numeric id (proxy/gateway shape) still
+    /// matches.
+    ///
     /// # Errors
     ///
-    /// Transport when the connection is dead, the write fails or the
-    /// deadline expires; protocol when the server answers a JSON-RPC error.
+    /// Transport when the connection is dead or shutting down, the write
+    /// fails or times out, or the deadline expires; protocol when the server
+    /// answers a JSON-RPC error.
     pub async fn request(
         &self,
         method: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, LspError> {
-        if self.shared.state() == ConnectionState::Dead {
-            return Err(self.transport_error("connection is dead"));
+        match self.shared.state() {
+            ConnectionState::Active => {}
+            ConnectionState::ShuttingDown => {
+                return Err(self.transport_error("connection is shutting down"));
+            }
+            ConnectionState::Dead => return Err(self.transport_error("connection is dead")),
         }
-        let id = self.shared.next_id.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        self.request_inner(method, params, timeout).await
+    }
+
+    /// The gate-free request path: `stop()`'s own shutdown round-trip must
+    /// flow while the state is ShuttingDown, so it bypasses the public gate.
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, LspError> {
+        let id = self.shared.next_id.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let guard = PendingSlotGuard {
+            shared: Arc::clone(&self.shared),
+            key: Value::from(id),
+        };
         let (sender, receiver) = oneshot::channel();
-        lock(&self.shared.pending).insert(id, sender);
+        lock(&self.shared.pending).insert(guard.key.clone(), sender);
         let mut request = serde_json::json!({
             "jsonrpc": JSONRPC_VERSION,
             "id": id,
@@ -330,14 +413,14 @@ impl Connection {
             request["params"] = params;
         }
         if let Err(message) = self.write_value(&request).await {
-            lock(&self.shared.pending).remove(&id);
             return Err(self.transport_error(&message));
         }
         let reply = match timeout {
             Some(deadline) => match tokio::time::timeout(deadline, receiver).await {
                 Ok(reply) => reply,
                 Err(_elapsed) => {
-                    lock(&self.shared.pending).remove(&id);
+                    // The guard drops the pending slot; a late response then
+                    // finds no slot and is dropped, never misrouted.
                     return Err(
                         self.transport_error(&format!("`{method}` timed out after {deadline:?}"))
                     );
@@ -364,11 +447,22 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// Transport when the connection is dead or the write fails.
+    /// Transport when the connection is dead or shutting down, or the write
+    /// fails or times out.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
-        if self.shared.state() == ConnectionState::Dead {
-            return Err(self.transport_error("connection is dead"));
+        match self.shared.state() {
+            ConnectionState::Active => {}
+            ConnectionState::ShuttingDown => {
+                return Err(self.transport_error("connection is shutting down"));
+            }
+            ConnectionState::Dead => return Err(self.transport_error("connection is dead")),
         }
+        self.notify_inner(method, params).await
+    }
+
+    /// The gate-free notification path: `stop()`'s own `exit` notification
+    /// must flow while the state is ShuttingDown.
+    async fn notify_inner(&self, method: &str, params: Value) -> Result<(), LspError> {
         let mut notification = serde_json::json!({
             "jsonrpc": JSONRPC_VERSION,
             "method": method,
@@ -387,12 +481,14 @@ impl Connection {
     /// force-killed and the call still returns (contract 203 强杀场景).
     pub async fn stop(&self, shutdown_timeout: Duration) {
         if self.shared.begin_shutdown() {
+            // The shutdown round-trip is the one writer allowed in the
+            // ShuttingDown window: it goes through the gate-free inner faces.
             let _ = self
-                .request(METHOD_SHUTDOWN, Value::Null, Some(shutdown_timeout))
+                .request_inner(METHOD_SHUTDOWN, Value::Null, Some(shutdown_timeout))
                 .await;
-            let _ = self.notify(NOTIFICATION_EXIT, Value::Null).await;
+            let _ = self.notify_inner(NOTIFICATION_EXIT, Value::Null).await;
         }
-        self.reap(EXIT_NOTIFICATION_GRACE, shutdown_timeout).await;
+        self.reap(SHUTDOWN_GRACE, shutdown_timeout).await;
     }
 
     /// Abrupt teardown (no exit grace): marks the shutdown expected (no
@@ -405,9 +501,9 @@ impl Connection {
     /// Shared stop tail: a grace window for the server to exit on its own
     /// after the `exit` notification (a well-behaved server's final frames
     /// and its own bookkeeping land before any kill), THEN the terminal
-    /// transition + kill signal + a bounded wait. The grace runs BEFORE
-    /// `die()` on purpose: `die()` signals the kill, so signalling first
-    /// would void the grace.
+    /// transition + kill signal + a bounded wait. `die()` does not signal
+    /// the kill itself (that is the unexpected-death paths' duty), so the
+    /// kill signal fires here exactly when the grace is exhausted.
     async fn reap(&self, grace: Duration, timeout: Duration) {
         let mut handle = lock(&self.wait_handle).take();
         if !grace.is_zero()
@@ -429,16 +525,7 @@ impl Connection {
     async fn write_value(&self, value: &Value) -> Result<(), String> {
         let body =
             serde_json::to_vec(value).map_err(|error| format!("serialization failed: {error}"))?;
-        let frame = encode_frame(&body);
-        let mut writer = self.shared.writer.lock().await;
-        writer
-            .write_all(&frame)
-            .await
-            .map_err(|error| format!("write failed: {error}"))?;
-        writer
-            .flush()
-            .await
-            .map_err(|error| format!("flush failed: {error}"))
+        write_frame(&self.shared, &encode_frame(&body)).await
     }
 
     /// Builds a transport error carrying this connection's server name.
@@ -453,7 +540,8 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         // Dropping never counts as a crash: mark the shutdown expected,
-        // resolve pending requests, break the read loop and signal the kill.
+        // resolve pending requests, break the read loop (which ends the
+        // dispatch task via the dropped channel sender) and signal the kill.
         // kill_on_drop on the child is the final backstop.
         self.shared.begin_shutdown();
         self.shared.die("connection dropped");
@@ -462,25 +550,67 @@ impl Drop for Connection {
     }
 }
 
+/// Writes one raw frame under the write deadline. A timeout kills the
+/// connection: the frame may have landed half-written, and every byte that
+/// follows a half-written frame is stream garbage — the connection cannot
+/// recover, so it dies instead of poisoning later requests.
+async fn write_frame(shared: &Shared, frame: &[u8]) -> Result<(), String> {
+    let timed_out =
+        || format!("write timed out after {WRITE_TIMEOUT:?} (server may have stopped reading stdin)");
+    let mut writer = shared.writer.lock().await;
+    match tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(frame)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(format!("write failed: {error}")),
+        Err(_elapsed) => {
+            let message = timed_out();
+            shared.die(&message);
+            shared.kill_signal.notify_one();
+            return Err(message);
+        }
+    }
+    match tokio::time::timeout(WRITE_TIMEOUT, writer.flush()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("flush failed: {error}")),
+        Err(_elapsed) => {
+            let message = timed_out();
+            shared.die(&message);
+            shared.kill_signal.notify_one();
+            Err(message)
+        }
+    }
+}
+
 /// The child reaper task: awaits exit (crash判据 1: non-zero exit) or the
 /// kill signal, then reaps so no zombie survives.
+///
+/// A natural exit does NOT die the connection immediately: complete response
+/// frames may still sit unread in the stdout pipe (a server that answers and
+/// exits quickly would otherwise get its answers resolved as transport
+/// errors). The exit is recorded and the read loop gets a harvest window to
+/// drain the pipe and observe the EOF that finishes the connection; only if
+/// EOF never arrives does this task fail the connection itself.
 async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
     tokio::select! {
         status = child.wait() => {
             *lock(&shared.child_exited) = true;
-            match status {
-                Ok(exit) if exit.success() => {
-                    // A zero exit without a shutdown request still kills the
-                    // connection (stdout EOF判据 fires alongside); the state
-                    // transition here is idempotent with the read loop's.
-                    shared.die("process exited");
-                }
-                Ok(exit) => {
-                    shared.die(&format!("process exited with {exit}"));
-                }
-                Err(error) => {
-                    shared.die(&format!("waiting on the child failed: {error}"));
-                }
+            let note = match status {
+                Ok(exit) if exit.success() => "process exited".to_owned(),
+                Ok(exit) => format!("process exited with {exit}"),
+                Err(error) => format!("waiting on the child failed: {error}"),
+            };
+            *lock(&shared.exit_status) = Some(note.clone());
+            if tokio::time::timeout(SHUTDOWN_GRACE, shared.death_signal.notified())
+                .await
+                .is_err()
+            {
+                // EOF never arrived: stdout is not closing (a hung or
+                // fd-inheriting server). The read loop cannot finish the
+                // connection, so this task does; the kill signal is a
+                // formality (the child is already gone) that keeps the
+                // shutdown contract uniform.
+                let reason = format!("{note}; stdout never reached EOF");
+                shared.die(&reason);
+                shared.kill_signal.notify_one();
             }
         }
         () = shared.kill_signal.notified() => {
@@ -491,46 +621,95 @@ async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
     }
 }
 
-/// The background read loop (crash判据 2: stdio EOF): decodes frames,
-/// routes responses by id, dispatches notifications and answers
-/// server-to-client requests. Terminal conditions (EOF / frame error / read
-/// error) drive the connection's death transition.
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<Shared>) {
+/// The background read loop (crash判据 2: stdio EOF): decodes frames and
+/// hands them to the dispatch task over an unbounded channel — never awaits
+/// frame handling itself, so neither a slow server-request handler nor a
+/// contended write lock can stall response harvesting or EOF detection.
+/// Terminal conditions (EOF / frame error / read error) are queued as
+/// [`Decoded::Terminal`] so the death transition happens AFTER every
+/// earlier frame has been routed.
+async fn read_loop<R: AsyncRead + Unpin>(
+    mut reader: R,
+    shared: Arc<Shared>,
+    frames: UnboundedSender<Decoded>,
+) {
     let mut decoder = FrameDecoder::new();
     let mut chunk = [0_u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => {
-                let reason = match decoder.finish() {
+                let eof_reason = match decoder.finish() {
                     Ok(()) => "server closed the stream (stdio EOF)".to_owned(),
                     Err(partial) => format!("stdio EOF with a partial frame: {partial}"),
                 };
-                shared.die(&reason);
+                // Compose the reaper's exit note into the reason: the EOF
+                // plus how the process itself exited is the full death
+                // record (the harvest window made this ordering possible).
+                let reason = match lock(&shared.exit_status).clone() {
+                    Some(note) => format!("{eof_reason}; {note}"),
+                    None => eof_reason,
+                };
+                let _ = frames.send(Decoded::Terminal(reason));
                 return;
             }
             Ok(read) => {
                 decoder.feed(&chunk[..read]);
                 loop {
                     match decoder.next_frame() {
-                        Ok(Some(body)) => dispatch(&shared, &body).await,
+                        Ok(Some(body)) => {
+                            // The dispatch task lives exactly as long as
+                            // this sender, so the send cannot fail here; a
+                            // closed channel would be a defect — die
+                            // directly (no dispatch task remains to consume
+                            // a Terminal) and stop reading.
+                            if frames.send(Decoded::Frame(body)).is_err() {
+                                shared.die("dispatch channel closed");
+                                shared.kill_signal.notify_one();
+                                return;
+                            }
+                        }
                         Ok(None) => break,
                         Err(error) => {
-                            shared.die(&format!("frame error: {error}"));
+                            let _ = frames.send(Decoded::Terminal(format!(
+                                "frame error: {error}"
+                            )));
                             return;
                         }
                     }
                 }
             }
             Err(error) => {
-                shared.die(&format!("read failed: {error}"));
+                let _ = frames.send(Decoded::Terminal(format!("read failed: {error}")));
                 return;
             }
         }
     }
 }
 
+/// Consumes decoded frames off the read loop's channel. Response routing and
+/// notification dispatch keep their FIFO order; a server-to-client request
+/// is answered on its own task so its handler's await can never stall the
+/// frame queue. The notification handler runs inline by contract — the 204
+/// diagnostic callback is a synchronous short critical section; if a handler
+/// ever becomes slow, evaluate a handler pool there (out of scope here).
+async fn dispatch_task(shared: Arc<Shared>, mut frames: UnboundedReceiver<Decoded>) {
+    while let Some(item) = frames.recv().await {
+        match item {
+            Decoded::Frame(body) => dispatch(&shared, &body),
+            Decoded::Terminal(reason) => {
+                // The queue drained: every earlier frame was routed, so the
+                // pending drain can no longer strand a delivered response.
+                // The kill signal rides along — the child must not outlive
+                // a dead stdio face.
+                shared.die(&reason);
+                shared.kill_signal.notify_one();
+            }
+        }
+    }
+}
+
 /// Classifies and routes one decoded frame body.
-async fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
+fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
     let Ok(message) = serde_json::from_slice::<Value>(body) else {
         // Unparseable frames are skipped, not fatal (shadow-mcp contract 089
         // discipline): the stream keeps flowing for the real responses.
@@ -540,7 +719,13 @@ async fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
     match (method, id) {
         (Some(method), Some(id)) => {
-            answer_server_request(shared, id, method.to_owned(), &message).await;
+            // Detached: the handler's await must stay off the frame queue.
+            // If the connection dies while the handler runs, the reply write
+            // fails against the dead pipe and is discarded (best-effort).
+            let task_shared = Arc::clone(shared);
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            let method = method.to_owned();
+            tokio::spawn(answer_server_request(task_shared, id, method, params));
         }
         (Some(method), None) => {
             let handler = lock(&shared.notification_handler).clone();
@@ -550,10 +735,25 @@ async fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
             }
         }
         (None, Some(id)) => {
-            let Some(numeric_id) = id.as_u64() else {
-                return;
+            let sender = {
+                let mut pending = lock(&shared.pending);
+                match pending.remove(&id) {
+                    Some(sender) => Some(sender),
+                    None => match &id {
+                        // A proxy/gateway may normalize the numeric id to
+                        // its string form (JSON-RPC allows both shapes);
+                        // match either echo of our numeric request id.
+                        Value::Number(number) => {
+                            pending.remove(&Value::String(number.to_string()))
+                        }
+                        Value::String(raw) => raw
+                            .parse::<u64>()
+                            .ok()
+                            .and_then(|numeric| pending.remove(&Value::from(numeric))),
+                        _ => None,
+                    },
+                }
             };
-            let sender = lock(&shared.pending).remove(&numeric_id);
             if let Some(sender) = sender {
                 let reply = match message.get("error") {
                     Some(error) => {
@@ -577,34 +777,29 @@ async fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
 /// Answers a server-to-client request: the installed handler wins; absent a
 /// handler (or a `None` from it) the reply is `MethodNotFound` (contract 202
 /// 未知客户端请求场景 — 按协议回错).
-async fn answer_server_request(shared: &Arc<Shared>, id: Value, method: String, message: &Value) {
+async fn answer_server_request(shared: Arc<Shared>, id: Value, method: String, params: Value) {
     let handler = lock(&shared.request_handler).clone();
     let reply = match handler {
-        Some(handler) => {
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
-            match handler(method.clone(), params).await {
-                Some(Ok(result)) => {
-                    serde_json::json!({"jsonrpc": JSONRPC_VERSION, "id": id, "result": result})
-                }
-                Some(Err((code, text))) => serde_json::json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "id": id,
-                    "error": {"code": code, "message": text}
-                }),
-                None => method_not_found(&id, &method),
+        Some(handler) => match handler(method.clone(), params).await {
+            Some(Ok(result)) => {
+                serde_json::json!({"jsonrpc": JSONRPC_VERSION, "id": id, "result": result})
             }
-        }
+            Some(Err((code, text))) => serde_json::json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": id,
+                "error": {"code": code, "message": text}
+            }),
+            None => method_not_found(&id, &method),
+        },
         None => method_not_found(&id, &method),
     };
-    // A failed answer write means the connection is broken; the read loop's
-    // next read surfaces the death, so this is intentionally best-effort.
     let Ok(body) = serde_json::to_vec(&reply) else {
         return;
     };
-    let frame = encode_frame(&body);
-    let mut writer = shared.writer.lock().await;
-    let _ = writer.write_all(&frame).await;
-    let _ = writer.flush().await;
+    // Best-effort: a failed or timed-out answer write means the connection
+    // is broken; the write deadline's death transition (or the read loop's
+    // next terminal read) surfaces it, so the error itself is discarded.
+    let _ = write_frame(&shared, &encode_frame(&body)).await;
 }
 
 /// Builds a `MethodNotFound` JSON-RPC error response.
@@ -617,4 +812,33 @@ fn method_not_found(id: &Value, method: &str) -> Value {
             "message": format!("method not implemented by the client: `{method}`")
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cancelling a request future (select!/timeout/abort) must release its
+    /// pending slot: a long-lived connection that drops requests leaks one
+    /// map entry per cancellation otherwise (id keys never repeat).
+    #[tokio::test]
+    async fn test_lsp_cancelled_request_releases_pending_slot() {
+        let (client_writer, _hung_server_reader) = tokio::io::duplex(65_536);
+        let (_silent_server_writer, client_reader) = tokio::io::duplex(65_536);
+        let connection = Connection::from_io("mem", client_reader, client_writer);
+        for _ in 0..200 {
+            let request = connection.request("test/slow", serde_json::json!({}), None);
+            tokio::select! {
+                _ = request => panic!("the silent server must never answer"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+        assert_eq!(
+            lock(&connection.shared.pending).len(),
+            0,
+            "every cancelled request freed its slot instead of leaking it"
+        );
+        // The connection itself is untouched by the cancellations.
+        assert_eq!(connection.state(), ConnectionState::Active);
+    }
 }

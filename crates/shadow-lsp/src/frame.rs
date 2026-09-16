@@ -13,6 +13,11 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Header terminator per the LSP base protocol.
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 
+/// Consumed-prefix compaction threshold: once more than this many bytes at
+/// the head of the buffer have been consumed by produced frames, they are
+/// drained in a single move instead of one memmove per frame.
+const COMPACT_THRESHOLD: usize = 64 * 1024;
+
 /// Errors produced while decoding frames.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FrameError {
@@ -22,7 +27,10 @@ pub enum FrameError {
     /// The `Content-Length` value was not a valid unsigned number.
     #[error("invalid Content-Length value `{raw}`")]
     InvalidLength { raw: String },
-    /// The declared body size exceeds [`MAX_FRAME_BYTES`].
+    /// The declared body size exceeds [`MAX_FRAME_BYTES`] — or, when no
+    /// header terminator ever materializes, the buffered byte count crossed
+    /// [`MAX_FRAME_BYTES`] (the unframed-flood guard; `declared` is then the
+    /// buffered byte count, not a header declaration).
     #[error("frame declares {declared} bytes, above the 16MiB cap")]
     Oversized { declared: usize },
     /// The stream ended with a partial frame still buffered.
@@ -41,10 +49,13 @@ pub fn encode_frame(body: &[u8]) -> Vec<u8> {
 }
 
 /// An incremental frame decoder: bytes are fed as they arrive; complete
-/// frames are drained one at a time.
+/// frames are cut at a consumption cursor (batch decoding costs one compacting
+/// move per [`COMPACT_THRESHOLD`] window, not one memmove per frame).
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Head bytes of `buf` already consumed by produced frames.
+    consumed: usize,
 }
 
 impl FrameDecoder {
@@ -54,33 +65,50 @@ impl FrameDecoder {
         Self::default()
     }
 
-    /// Appends freshly read bytes to the decode buffer.
+    /// Appends freshly read bytes to the decode buffer, compacting the
+    /// consumed prefix when it grows past the threshold.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if self.consumed == self.buf.len() {
+            self.buf.clear();
+            self.consumed = 0;
+        } else if self.consumed > COMPACT_THRESHOLD {
+            self.buf.drain(..self.consumed);
+            self.consumed = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// Whether unparsed bytes remain buffered (a partial frame at EOF).
     #[must_use]
     pub fn has_pending(&self) -> bool {
-        !self.buf.is_empty()
+        self.pending_len() > 0
     }
 
     /// The number of unparsed buffered bytes.
     #[must_use]
     pub fn pending_len(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.consumed
     }
 
     /// Parses and drains the next complete frame body.
     ///
     /// `Ok(None)` means the buffer holds a partial frame and more bytes are
     /// needed. Malformed headers and oversized declarations are hard errors
-    /// (contract 202 畸形帧/超大帧场景).
+    /// (contract 202 畸形帧/超大帧场景). A byte stream that never produces a
+    /// header terminator is capped too: the declared-length check below is
+    /// only reachable once a header parses, so an unframed flood (binary
+    /// garbage, a bare-`\n` stream) would otherwise buffer without bound.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        let Some(header_end) = find_subsequence(&self.buf, HEADER_TERMINATOR) else {
+        let start = self.consumed;
+        let Some(header_end) = find_subsequence(&self.buf[start..], HEADER_TERMINATOR) else {
+            if self.buf.len() - start > MAX_FRAME_BYTES {
+                return Err(FrameError::Oversized {
+                    declared: self.buf.len() - start,
+                });
+            }
             return Ok(None);
         };
-        let content_length = parse_content_length(&self.buf[..header_end])?;
+        let content_length = parse_content_length(&self.buf[start..start + header_end])?;
         if content_length > MAX_FRAME_BYTES {
             // Rejected before any allocation sized by the declared length.
             return Err(FrameError::Oversized {
@@ -89,23 +117,22 @@ impl FrameDecoder {
         }
         let body_start = header_end + HEADER_TERMINATOR.len();
         let frame_end = body_start + content_length;
-        if self.buf.len() < frame_end {
+        if self.buf.len() - start < frame_end {
             return Ok(None);
         }
-        let body = self.buf[body_start..frame_end].to_vec();
-        self.buf.drain(..frame_end);
+        let body = self.buf[start + body_start..start + frame_end].to_vec();
+        self.consumed = start + frame_end;
         Ok(Some(body))
     }
 
     /// Terminal check at end of stream: any buffered bytes are an
     /// incomplete frame (contract 202 半帧 EOF 场景).
     pub fn finish(&self) -> Result<(), FrameError> {
-        if self.buf.is_empty() {
+        let pending = self.pending_len();
+        if pending == 0 {
             Ok(())
         } else {
-            Err(FrameError::PartialAtEof {
-                pending: self.buf.len(),
-            })
+            Err(FrameError::PartialAtEof { pending })
         }
     }
 }
@@ -241,5 +268,86 @@ mod tests {
             Err(FrameError::PartialAtEof { pending: 23 + 50 }),
             "header bytes and the half body are still buffered"
         );
+    }
+
+    #[test]
+    fn test_lsp_frame_terminatorless_flood_is_capped() {
+        // A byte flood that never produces a header terminator (binary
+        // garbage, a bare-`\n` stream, a panic backtrace on stdout) must stop
+        // buffering at the frame cap instead of growing without bound.
+        let mut decoder = FrameDecoder::new();
+        let chunk = vec![0xFF_u8; 1024 * 1024];
+        let mut overflow = None;
+        for _ in 0..=(MAX_FRAME_BYTES / chunk.len() + 4) {
+            decoder.feed(&chunk);
+            match decoder.next_frame() {
+                Ok(Some(_) | None) => {}
+                Err(error) => {
+                    overflow = Some(error);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            overflow,
+            Some(FrameError::Oversized {
+                declared: decoder.pending_len()
+            }),
+            "the flood is reported as an oversized frame at the watermark"
+        );
+        assert!(
+            decoder.pending_len() <= MAX_FRAME_BYTES + chunk.len(),
+            "the buffer stops at the cap plus at most one read chunk"
+        );
+    }
+
+    #[test]
+    fn test_lsp_frame_max_body_round_trip() {
+        // A frame whose body is exactly the cap must still parse: its header
+        // terminator is present, so the unframed-flood guard never applies.
+        let body = vec![b'x'; MAX_FRAME_BYTES];
+        let frame = encode_frame(&body);
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&frame);
+        let restored = decoder
+            .next_frame()
+            .expect("max-size frame parses")
+            .expect("max-size frame complete");
+        assert_eq!(restored.len(), MAX_FRAME_BYTES);
+        assert!(!decoder.has_pending());
+        decoder.finish().expect("nothing buffered at EOF");
+    }
+
+    #[test]
+    fn test_lsp_frame_batch_past_compaction_threshold() {
+        // A batch past the compaction threshold drains fully with correct
+        // pending accounting, and the compacted decoder keeps parsing.
+        let body = vec![b'a'; 1024];
+        let mut batch = Vec::new();
+        for _ in 0..100 {
+            batch.extend_from_slice(&encode_frame(&body));
+        }
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&batch);
+        for _ in 0..100 {
+            let restored = decoder
+                .next_frame()
+                .expect("batch frame parses")
+                .expect("batch frame complete");
+            assert_eq!(restored.len(), body.len());
+        }
+        assert!(decoder.next_frame().expect("no residue").is_none());
+        assert!(!decoder.has_pending());
+
+        let tail = encode_frame(br#"{"jsonrpc":"2.0","method":"tail"}"#);
+        decoder.feed(&tail[..10]);
+        assert_eq!(decoder.pending_len(), 10, "compaction freed consumed bytes");
+        decoder.feed(&tail[10..]);
+        let restored = decoder
+            .next_frame()
+            .expect("tail frame parses")
+            .expect("tail frame complete");
+        assert_eq!(restored, br#"{"jsonrpc":"2.0","method":"tail"}"#);
+        assert!(!decoder.has_pending());
     }
 }

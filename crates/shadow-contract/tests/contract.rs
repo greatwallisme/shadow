@@ -400,7 +400,7 @@ fn test_session_version6_registration_and_roundtrip() {
     );
     assert!(
         migrations.iter().any(|step| step.change.version == 16),
-        "migration registry carries the v17 lsp_diagnostics step"
+        "migration registry carries the v16 partial-compaction step"
     );
     assert!(
         migrations.iter().any(|step| step.change.version == 17),

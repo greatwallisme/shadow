@@ -53,6 +53,18 @@ pub enum SecurityKey {
     /// checkout would lose every backup without any signal — so only
     /// global/env/trusted-local layers may set it.
     Checkpointing,
+    /// The LSP server-execution family `lsp.servers.<name>.*` (review round
+    /// C1): a declared server's `command` compiles to the platform process
+    /// the host spawns lazily on the FIRST file access routed to it, `env`
+    /// shapes that process, and `settings`/`initialization_options` steer it
+    /// post-spawn — the same execution surface as
+    /// [`SecurityKey::HookCommand`] and [`SecurityKey::BashCommandPrefix`],
+    /// classified by EXECUTION SURFACE as one subtree. Only
+    /// global/env/trusted-local layers may declare servers; the strip
+    /// layering naturally leaves global-layer declarations untouched, so an
+    /// operator's own `~/.config/shadow.toml` keeps working while a hostile
+    /// checkout's `[lsp.servers]` is stripped with a recorded violation.
+    LspServer,
 }
 
 /// Policy over security-sensitive keys.
@@ -96,6 +108,14 @@ impl SecurityKeyPolicy {
                     return Some(SecurityKey::HookCommand);
                 }
             }
+        }
+        // The LSP server-execution family (review round C1): the whole
+        // `lsp.servers.<name>` subtree declares a process the host spawns
+        // lazily on the first routed file access — the same execution
+        // surface as the hooks family, so the whole subtree is
+        // operator-trusted only (class-level discipline, hooks precedent).
+        if k.starts_with("lsp.servers.") {
+            return Some(SecurityKey::LspServer);
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);
@@ -266,6 +286,39 @@ mod tests {
         assert!(!SecurityKeyPolicy::is_security_sensitive(
             "hooks.not_an_event.prompt"
         ));
+    }
+
+    #[test]
+    fn test_lsp_server_family_is_security_key() {
+        // Review round C1: a declared LSP server is a process the host
+        // spawns lazily on the first routed file access — the same RCE
+        // surface as the hooks family, so the whole per-server subtree is
+        // security-classified while neighbouring non-executable [lsp] keys
+        // stay project-overridable.
+        for key in [
+            "lsp.servers.rust-analyzer.command",
+            "lsp.servers.rust-analyzer.env",
+            "lsp.servers.gopls.settings",
+            "lsp.servers.gopls.initialization_options",
+            "lsp.servers.gopls.diagnostics",
+            "lsp.servers.gopls.restart_on_crash",
+        ] {
+            assert_eq!(
+                SecurityKeyPolicy::classify(key),
+                Some(SecurityKey::LspServer),
+                "{key} must be classified as security-sensitive"
+            );
+            assert!(
+                !SecurityKeyPolicy::project_can_override(key),
+                "a project layer must not declare {key}"
+            );
+        }
+        for key in ["lsp.enabled", "lsp.max_open_documents"] {
+            assert!(
+                !SecurityKeyPolicy::is_security_sensitive(key),
+                "{key} is not an execution surface and stays project-overridable"
+            );
+        }
     }
 
     #[test]

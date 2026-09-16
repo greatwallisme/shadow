@@ -10,6 +10,8 @@
 //!   "echo_initialize_params": true,          // initialize result = {"params": <received>}
 //!   "silent": false,                         // never respond to anything (timeout tests)
 //!   "exit_after_initialized": 1,             // exit with this code on `initialized`
+//!   "exit_delay_ms": 300,                    // sleep before exiting on `exit`, then log `graceful_exit`
+//!   "exit_after_response": "textDocument/definition",  // exit(0) right after this rule's reply
 //!   "respond_shutdown": true,                // false = hang on `shutdown` (force-kill tests)
 //!   "request_rules": [                       // matched in order; first applicable wins
 //!     {"method": "textDocument/definition", "times_error": {"code": -32801, "count": 2}},
@@ -52,6 +54,10 @@ struct Script {
     silent: bool,
     #[serde(default)]
     exit_after_initialized: Option<i32>,
+    #[serde(default)]
+    exit_delay_ms: Option<u64>,
+    #[serde(default)]
+    exit_after_response: Option<String>,
     #[serde(default)]
     exit_after_notification: Option<ExitAfterNotification>,
     #[serde(default = "default_respond_shutdown")]
@@ -118,6 +124,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The mock's mutable session state: rule error budgets, the response-log
+/// registry for server→client requests, and the method log file.
+struct MockState {
+    rule_budgets: Vec<usize>,
+    client_request_logs: HashMap<u64, String>,
+    log: Option<std::fs::File>,
+}
+
 type SharedStdout = Arc<Mutex<std::io::Stdout>>;
 
 fn write_frame(stdout: &SharedStdout, value: &Value) {
@@ -172,19 +186,22 @@ fn run(script: &Script) {
     let stdout: SharedStdout = Arc::new(Mutex::new(std::io::stdout()));
     // Append: a restarted server logs into the SAME file as its previous
     // incarnation (the crash-restart tests count across instances).
-    let mut log = script.log.as_ref().and_then(|path| {
+    let log = script.log.as_ref().and_then(|path| {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .ok()
     });
-    let mut rule_budgets: Vec<usize> = script
-        .request_rules
-        .iter()
-        .map(|rule| rule.times_error.as_ref().map_or(0, |times| times.count))
-        .collect();
-    let mut client_request_logs: HashMap<u64, String> = HashMap::new();
+    let mut state = MockState {
+        rule_budgets: script
+            .request_rules
+            .iter()
+            .map(|rule| rule.times_error.as_ref().map_or(0, |times| times.count))
+            .collect(),
+        client_request_logs: HashMap::new(),
+        log,
+    };
 
     let mut decoder = FrameDecoder::new();
     let mut chunk = [0_u8; 8192];
@@ -212,26 +229,18 @@ fn run(script: &Script) {
                 (None, Some(id)) => {
                     // A response to one of OUR server→client requests.
                     if let Some(numeric) = id.as_u64()
-                        && let Some(path) = client_request_logs.remove(&numeric)
+                        && let Some(path) = state.client_request_logs.remove(&numeric)
                     {
                         let _ = std::fs::write(path, &frame);
                     }
                 }
                 (Some(method), id) => {
-                    if let Some(log) = log.as_mut() {
+                    if let Some(log) = state.log.as_mut() {
                         let _ = log.write_all(method.as_bytes());
                         let _ = log.write_all(b"\n");
                         let _ = log.flush();
                     }
-                    if dispatch_method(
-                        script,
-                        &stdout,
-                        method,
-                        id,
-                        &message,
-                        &mut rule_budgets,
-                        &mut client_request_logs,
-                    ) {
+                    if dispatch_method(script, &stdout, method, id, &message, &mut state) {
                         return;
                     }
                 }
@@ -250,13 +259,24 @@ fn dispatch_method(
     method: &str,
     id: Option<Value>,
     message: &Value,
-    rule_budgets: &mut [usize],
-    client_request_logs: &mut HashMap<u64, String>,
+    state: &mut MockState,
 ) -> bool {
     match method {
-        "exit" => return true,
+        "exit" => {
+            // Optional bookkeeping window: a server sleeping here must only
+            // die if the client kills it — the sentinel line proves a
+            // natural exit landed (the stop-grace contract).
+            if let Some(delay) = script.exit_delay_ms {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                if let Some(log) = state.log.as_mut() {
+                    let _ = log.write_all(b"graceful_exit\n");
+                    let _ = log.flush();
+                }
+            }
+            return true;
+        }
         "initialized" => {
-            trigger_after_initialized(script, stdout, client_request_logs);
+            trigger_after_initialized(script, stdout, &mut state.client_request_logs);
             if let Some(code) = script.exit_after_initialized {
                 std::process::exit(code);
             }
@@ -295,7 +315,7 @@ fn dispatch_method(
         }
         return false;
     }
-    respond_by_rules(script, stdout, method, id, rule_budgets);
+    respond_by_rules(script, stdout, method, id, &mut state.rule_budgets);
     false
 }
 
@@ -372,6 +392,11 @@ fn respond_by_rules(
             });
         } else {
             write_frame(stdout, &result_reply(&id, &result));
+            if script.exit_after_response.as_deref() == Some(method) {
+                // Answer-then-exit: the reply frame is in the pipe when the
+                // process vanishes (the client must still deliver it).
+                std::process::exit(0);
+            }
         }
         return;
     }

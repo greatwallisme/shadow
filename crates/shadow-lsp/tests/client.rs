@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::future::join_all;
 use serde_json::{Value, json};
 use shadow_lsp::{
-    ClientState, Connection, FrameDecoder, LspClient, LspClientConfig, LspError, Position,
-    PublishDiagnostics, encode_frame,
+    ClientState, Connection, ConnectionState, FrameDecoder, LspClient, LspClientConfig, LspError,
+    Position, PublishDiagnostics, encode_frame,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -118,8 +119,10 @@ impl ServerEnd {
     }
 }
 
-/// Builds a client over an in-memory pipe pair; no handshake is performed.
-fn in_memory_client_with_timeout(request_timeout: Duration) -> (Arc<LspClient>, ServerEnd) {
+/// Builds an initialized client over an in-memory pipe pair: the initialize
+/// handshake completes eagerly here so every test starts from an initialized
+/// client (the B8 gate refuses protocol operations before it).
+async fn in_memory_client_with_timeout(request_timeout: Duration) -> (Arc<LspClient>, ServerEnd) {
     let (client_writer, server_reader) = tokio::io::duplex(65_536);
     let (server_writer, client_reader) = tokio::io::duplex(65_536);
     let conn = Connection::from_io("mem", client_reader, client_writer);
@@ -127,17 +130,55 @@ fn in_memory_client_with_timeout(request_timeout: Duration) -> (Arc<LspClient>, 
     config.request_timeout = request_timeout;
     config.retry_base_delay = Duration::from_millis(1);
     let client = Arc::new(LspClient::over_connection(conn, &config));
+    let mut server = ServerEnd {
+        reader: server_reader,
+        writer: server_writer,
+        decoder: FrameDecoder::new(),
+    };
+    // The real handshake runs on its own task (initialize awaits its
+    // response) while this task plays the server: answer `initialize`, then
+    // drain the `initialized` notification. Only `initialize()` sets the
+    // client's initialized flag, so the manual dance alone would leave the
+    // B8 gate closed.
+    let handshake = tokio::spawn({
+        let client = Arc::clone(&client);
+        let config = config.clone();
+        async move { client.initialize(&config).await }
+    });
+    let initialize = server.read_message().await;
+    assert_eq!(initialize["method"], "initialize", "the handshake opens the session");
+    server
+        .respond(
+            initialize["id"].as_u64().expect("numeric id"),
+            json!({"capabilities": {}}),
+        )
+        .await;
+    let initialized = server.read_message().await;
+    assert_eq!(initialized["method"], "initialized");
+    handshake
+        .await
+        .expect("handshake task joins")
+        .expect("in-memory handshake succeeds");
+    (client, server)
+}
+
+/// The default in-memory pair (500ms per-request budget).
+async fn in_memory_client() -> (Arc<LspClient>, ServerEnd) {
+    in_memory_client_with_timeout(Duration::from_millis(500)).await
+}
+
+/// A raw connection over an in-memory pair (connection-face tests: the
+/// server-request handler, the shutdown gate, the id normalization).
+fn in_memory_connection() -> (Arc<Connection>, ServerEnd) {
+    let (client_writer, server_reader) = tokio::io::duplex(65_536);
+    let (server_writer, client_reader) = tokio::io::duplex(65_536);
+    let conn = Arc::new(Connection::from_io("mem", client_reader, client_writer));
     let server = ServerEnd {
         reader: server_reader,
         writer: server_writer,
         decoder: FrameDecoder::new(),
     };
-    (client, server)
-}
-
-/// The default in-memory pair (500ms per-request budget).
-fn in_memory_client() -> (Arc<LspClient>, ServerEnd) {
-    in_memory_client_with_timeout(Duration::from_millis(500))
+    (conn, server)
 }
 
 /// A diagnostics-callback capture channel (async receiver: a blocking recv
@@ -444,7 +485,7 @@ async fn test_lsp_child_crash_sets_error_state() {
         .expect("handshake succeeds");
     let counter = Arc::clone(&crash_count);
     client.on_crash(Box::new(move |_reason| {
-        counter.fetch_add(1, Ordering::SeqCst);
+        counter.fetch_add(1, Ordering::Relaxed);
     }));
     assert!(
         wait_for(|| client.state() == ClientState::Error).await,
@@ -452,7 +493,7 @@ async fn test_lsp_child_crash_sets_error_state() {
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
-        crash_count.load(Ordering::SeqCst),
+        crash_count.load(Ordering::Relaxed),
         1,
         "the crash callback fired exactly once"
     );
@@ -551,7 +592,7 @@ async fn test_lsp_spawn_failure_is_transport_error() {
 
 #[tokio::test]
 async fn test_lsp_stale_diagnostics_are_dropped() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let (mut receiver, callback) = diagnostics_capture();
     client.on_diagnostics(callback);
     client
@@ -607,7 +648,7 @@ async fn test_lsp_stale_diagnostics_are_dropped() {
 
 #[tokio::test]
 async fn test_lsp_diagnostics_without_version_kept() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let (mut receiver, callback) = diagnostics_capture();
     client.on_diagnostics(callback);
     client
@@ -645,7 +686,7 @@ async fn test_lsp_diagnostics_without_version_kept() {
 
 #[tokio::test]
 async fn test_lsp_document_sync_versions_increment() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let version = client
         .did_open(DOC_URI, "rust", "fn a() {}\n")
         .await
@@ -692,12 +733,13 @@ async fn test_lsp_document_sync_versions_increment() {
         .did_change(DOC_URI, "fn d() {}\n")
         .await
         .expect_err("unopened didChange");
-    assert!(matches!(error, LspError::Protocol { .. }), "{error}");
+    // A local precondition violation, not a server verdict (review round B6).
+    assert!(matches!(error, LspError::Usage { .. }), "{error}");
 }
 
 #[tokio::test]
 async fn test_lsp_request_timeout_is_transport_error() {
-    let (client, mut server) = in_memory_client_with_timeout(Duration::from_millis(100));
+    let (client, mut server) = in_memory_client_with_timeout(Duration::from_millis(100)).await;
     let (mut receiver, callback) = diagnostics_capture();
     client.on_diagnostics(callback);
     let position = Position::one_based(4, 2).expect("valid position");
@@ -735,7 +777,7 @@ async fn test_lsp_request_timeout_is_transport_error() {
 
 #[tokio::test]
 async fn test_lsp_position_one_based_conversion() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let position = Position::one_based(10, 5).expect("valid position");
     let handle = tokio::spawn({
         let client = Arc::clone(&client);
@@ -789,7 +831,7 @@ async fn test_lsp_position_one_based_conversion() {
 
 #[tokio::test]
 async fn test_lsp_call_hierarchy_two_phase_first_item() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let item_range = range_json(2, 0, 8);
     let item_a = json!({
         "name": "caller_a",
@@ -829,7 +871,7 @@ async fn test_lsp_call_hierarchy_two_phase_first_item() {
 
 #[tokio::test]
 async fn test_lsp_concurrent_responses_routed_by_id() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let position = Position::one_based(7, 3).expect("valid position");
     let hover_handle = tokio::spawn({
         let client = Arc::clone(&client);
@@ -882,7 +924,7 @@ async fn test_lsp_concurrent_responses_routed_by_id() {
 
 #[tokio::test]
 async fn test_lsp_unknown_notifications_ignored() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     server
         .push_notification("window/logMessage", json!({"type": 3, "message": "noise"}))
         .await;
@@ -925,7 +967,7 @@ async fn test_lsp_unknown_notifications_ignored() {
 
 #[tokio::test]
 async fn test_lsp_stdin_eof_fails_pending_requests() {
-    let (client, mut server) = in_memory_client();
+    let (client, mut server) = in_memory_client().await;
     let position = Position::one_based(2, 2).expect("valid position");
     let handle = tokio::spawn({
         let client = Arc::clone(&client);
@@ -945,4 +987,232 @@ async fn test_lsp_stdin_eof_fails_pending_requests() {
         wait_for(|| client.state() == ClientState::Error).await,
         "EOF flips the client to the error state"
     );
+}
+
+// ---------- transport hardening (review round) ----------
+
+#[tokio::test]
+async fn test_lsp_write_deadline_fails_a_hung_stream() {
+    // The peer never reads: once the duplex buffer fills, an unbounded
+    // write would hang forever and take every later operation with it.
+    let (client_writer, _unread_reader) = tokio::io::duplex(65_536);
+    let (_silent_writer, client_reader) = tokio::io::duplex(65_536);
+    let connection = Connection::from_io("mem", client_reader, client_writer);
+    let big = "x".repeat(200_000);
+    let started = std::time::Instant::now();
+    let error = connection
+        .request("test/big", json!({ "text": big }), None)
+        .await
+        .expect_err("the write deadline fires");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&error, LspError::Transport { message, .. } if message.contains("write timed out")),
+        "the hung write surfaces as a transport timeout: {error}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8),
+        "the deadline bounds the write: {elapsed:?}"
+    );
+    assert_eq!(
+        connection.state(),
+        ConnectionState::Dead,
+        "a half-written frame corrupts every later byte: the connection cannot recover"
+    );
+    assert!(
+        connection
+            .dead_reason()
+            .is_some_and(|reason| reason.contains("write timed out")),
+        "the death record names the write timeout"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_stop_lets_natural_exit_land_within_grace() {
+    // The server needs 150ms of bookkeeping after the exit notification —
+    // well inside the 500ms grace — so stop must NOT kill it mid-flight.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, json!({"exit_delay_ms": 150}));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    client.stop().await;
+    assert!(client.child_exited(), "the child was reaped");
+    assert!(
+        read_log(&log).iter().any(|line| line == "graceful_exit"),
+        "the server finished its own bookkeeping before any kill: {:?}",
+        read_log(&log)
+    );
+    assert_eq!(client.state(), ClientState::Error);
+}
+
+#[tokio::test]
+async fn test_lsp_stop_kills_after_the_grace_exhausts() {
+    // A server that never finishes its exit cannot hold stop hostage: the
+    // grace exhausts, the kill fires and stop stays bounded.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, json!({"exit_delay_ms": 60_000}));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let started = std::time::Instant::now();
+    client.stop().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the kill keeps stop bounded instead of waiting out the server: {elapsed:?}"
+    );
+    assert!(
+        client.child_exited(),
+        "the overstaying child was killed and reaped"
+    );
+    assert!(
+        !read_log(&log).iter().any(|line| line == "graceful_exit"),
+        "the kill landed before the server's sleep finished"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_slow_server_request_handler_never_stalls_routing() {
+    let (connection, mut server) = in_memory_connection();
+    connection.set_server_request_handler(Arc::new(|_method, _params| {
+        Box::pin(async {
+            // Deliberately slower than every assertion below.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some(Ok(json!("handled slowly")))
+        })
+    }));
+    let mut handles = Vec::new();
+    for _ in 0..100 {
+        let conn = Arc::clone(&connection);
+        handles.push(tokio::spawn(async move {
+            conn.request("test/hover", json!({}), Some(Duration::from_secs(5)))
+                .await
+        }));
+    }
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        let request = server.read_message().await;
+        assert_eq!(request["method"], "test/hover");
+        ids.push(request["id"].as_u64().expect("numeric id"));
+    }
+    // The slow server-to-client request goes out; its handler now sleeps a
+    // full second on the client side.
+    server
+        .write_message(json!({
+            "jsonrpc": "2.0",
+            "id": "srv-1",
+            "method": "workspace/anything",
+            "params": {}
+        }))
+        .await;
+    // Every response routes while that handler is still sleeping.
+    for id in &ids {
+        server
+            .write_message(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}))
+            .await;
+    }
+    let results = tokio::time::timeout(Duration::from_millis(500), join_all(handles))
+        .await
+        .expect("all responses route while the handler is still sleeping");
+    for joined in results {
+        let value = joined
+            .expect("request task joins")
+            .expect("request resolves");
+        assert_eq!(value["ok"], json!(true));
+    }
+    // The slow handler's answer lands once its sleep is done.
+    let answer = server.read_message().await;
+    assert_eq!(answer["id"], json!("srv-1"));
+    assert_eq!(answer["result"], json!("handled slowly"));
+    assert_eq!(connection.state(), ConnectionState::Active);
+}
+
+#[tokio::test]
+async fn test_lsp_answer_then_quick_exit_delivers_the_result() {
+    // The server answers and vanishes in the same breath: the queued reply
+    // must be routed before the EOF death can drain the pending slots.
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/definition",
+             "result": [{"uri": DOC_URI, "range": range_json(0, 0, 4)}]}
+        ],
+        "exit_after_response": "textDocument/definition"
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, _log) = mock_config(&dir, script);
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    let locations = client
+        .definition(DOC_URI, position)
+        .await
+        .expect("the reply survives the immediate exit");
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].uri, DOC_URI);
+    client.kill_and_reap().await;
+}
+
+#[tokio::test]
+async fn test_lsp_requests_refused_while_shutting_down() {
+    let (connection, mut server) = in_memory_connection();
+    let stop = tokio::spawn({
+        let conn = Arc::clone(&connection);
+        async move { conn.stop(Duration::from_secs(10)).await }
+    });
+    let shutdown = server.read_message().await;
+    assert_eq!(shutdown["method"], "shutdown");
+    assert!(
+        wait_for(|| connection.state() == ConnectionState::ShuttingDown).await,
+        "stop enters the shutting-down window"
+    );
+    let request_error = connection
+        .request("test/late", json!({}), Some(Duration::from_secs(1)))
+        .await
+        .expect_err("the gate refuses requests while shutting down");
+    assert!(
+        matches!(&request_error, LspError::Transport { message, .. }
+            if message.contains("shutting down")),
+        "{request_error}"
+    );
+    let notify_error = connection
+        .notify("test/late", json!({}))
+        .await
+        .expect_err("the gate refuses notifications while shutting down");
+    assert!(
+        matches!(&notify_error, LspError::Transport { message, .. }
+            if message.contains("shutting down")),
+        "{notify_error}"
+    );
+    // stop()'s own round-trip is the one writer allowed inside the window.
+    let id = shutdown["id"].as_u64().expect("numeric id");
+    server.respond(id, Value::Null).await;
+    let exit = server.read_message().await;
+    assert_eq!(exit["method"], "exit");
+    stop.await.expect("stop joins");
+    assert_eq!(connection.state(), ConnectionState::Dead);
+}
+
+#[tokio::test]
+async fn test_lsp_string_normalized_response_id_routes() {
+    let (connection, mut server) = in_memory_connection();
+    let handle = tokio::spawn({
+        let conn = Arc::clone(&connection);
+        async move {
+            conn.request("test/hover", json!({}), Some(Duration::from_secs(5)))
+                .await
+        }
+    });
+    let request = server.read_message().await;
+    let id = request["id"].as_u64().expect("numeric id");
+    // A proxy/gateway may normalize the numeric id to its string form.
+    server
+        .write_message(json!({"jsonrpc": "2.0", "id": id.to_string(), "result": {"fine": true}}))
+        .await;
+    let value = handle
+        .await
+        .expect("request task joins")
+        .expect("the string-normalized echo still routes");
+    assert_eq!(value["fine"], json!(true));
+    assert_eq!(connection.state(), ConnectionState::Active);
 }

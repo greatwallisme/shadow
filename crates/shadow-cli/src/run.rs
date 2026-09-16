@@ -531,6 +531,16 @@ impl ReconState {
         self.seqs.push(self.current_seq);
     }
 
+    /// The verbatim-replay face shared by EVERY `*Injected` channel (review
+    /// round D1): the live turn's provider prefix already contained this
+    /// user message, so resume must reproduce it byte-for-byte. The
+    /// structural guard test `test_resume_replays_every_injected_channel`
+    /// fails for any future injected variant that bypasses this face.
+    fn push_injected_user(&mut self, content: &str) {
+        self.flush_pending_assistant();
+        self.push_stamped(shadow_provider::ChatMessage::text("user", content));
+    }
+
     /// The `from`-mode compaction transform (contract 199): the pending
     /// segment flushes first, messages stamped ≤ pivot survive verbatim,
     /// the summary marker is appended after them. `pivot_seq: None` (a
@@ -726,16 +736,14 @@ pub(crate) fn reconstruct_messages_stamped(
                 // The reminder replays verbatim (contract 172 review fix
                 // F3): the event carries the exact body the live loop
                 // pushed, so the resumed prefix stays byte-identical.
-                state.flush_pending_assistant();
-                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
+                state.push_injected_user(content);
             }
             EventKind::TodoReminderInjected { content } => {
                 // The task-list reminder replays verbatim (contract 174):
                 // the same previously-sent prefix face as the lazy channel
                 // — a resume that drops it changes bytes the provider
                 // already saw.
-                state.flush_pending_assistant();
-                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
+                state.push_injected_user(content);
             }
             EventKind::HookContextInjected { content, .. } => {
                 // The hook additional-context body replays verbatim
@@ -743,16 +751,23 @@ pub(crate) fn reconstruct_messages_stamped(
                 // prefix face as the lazy/reminder/recall channel — a
                 // resume that drops it changes bytes the provider already
                 // saw, and the live turn DID receive the context.
-                state.flush_pending_assistant();
-                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
+                state.push_injected_user(content);
             }
             EventKind::MemoryRecallInjected { content, .. } => {
                 // The recalled-memory reminder replays verbatim (contract
                 // 160 revision): the same previously-sent prefix face — a
                 // resume that drops it changes bytes the provider already
                 // saw.
-                state.flush_pending_assistant();
-                state.push_stamped(shadow_provider::ChatMessage::text("user", content));
+                state.push_injected_user(content);
+            }
+            EventKind::LspDiagnosticsInjected { content, .. } => {
+                // The injected diagnostics block replays verbatim (contract
+                // 204, review round D1): the live turn's provider prefix
+                // already contained this user message — the same
+                // previously-sent face as the lazy/reminder/hook/recall
+                // channels, and a resume that drops it breaks the cache
+                // prefix and loses context the model actually received.
+                state.push_injected_user(content);
             }
             EventKind::BashExec {
                 command,
@@ -2541,15 +2556,21 @@ fn persist_terminal_events(
 
 /// Persists a failed turn's terminal events and emits the run failure
 /// report (one shape for the json and plain modes), so `run` stays under the
-/// line budget and the failure path has a single home.
-fn fail_turn(
+/// line budget and the failure path has a single home. The LSP ordered reap
+/// rides this funnel (review round D2): the failed turn is exactly where
+/// lazily spawned servers are most likely to leak.
+async fn fail_turn(
     json: bool,
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
     agent: &AgentLoop,
     error: &shadow_core::agent::LoopError,
+    lsp_manager: Option<&std::sync::Arc<shadow_lsp::LspManager>>,
 ) -> ExitCode {
     persist_terminal_events(store, session_id, agent);
+    if let Some(manager) = lsp_manager {
+        manager.shutdown_all().await;
+    }
     if json {
         let report = serde_json::json!({
             "ok": false,
@@ -2918,7 +2939,17 @@ pub async fn run(
     let debug_rx = debug_pair.is_some().then(|| agent.subscribe());
     let mut events = match agent.run_turn().await {
         Ok(events) => events,
-        Err(e) => return fail_turn(json, &store, session_id.as_deref(), &agent, &e),
+        Err(e) => {
+            return fail_turn(
+                json,
+                &store,
+                session_id.as_deref(),
+                &agent,
+                &e,
+                lsp_manager.as_ref(),
+            )
+            .await
+        }
     };
     if let Some(mut rx) = debug_rx {
         drain_debug_traces_to_stderr(&mut rx);
@@ -5005,17 +5036,18 @@ mod tests {
         // Contract 203: one illegal `[lsp.servers.*]` section emits its
         // classified error line and drops out; the session keeps building
         // and the well-formed server still registers the tool.
+        // The declarations arrive via the GLOBAL layer: since review round
+        // C1 the project layer is stripped for the lsp.servers family, so
+        // the global layer is the operator surface for LSP servers.
         let (dir, _guard) = temp_dir();
-        std::fs::write(
-            dir.join("shadow.toml"),
+        let global = toml::from_str::<toml::Table>(
             "[lsp.servers.bad]\ncommand = \"x\"\n\n\
              [lsp.servers.good]\ncommand = \"rust-analyzer\"\n\
              [lsp.servers.good.extension_to_language]\nrs = \"rust\"\n",
         )
-        .expect("writes toml");
+        .expect("parses global");
         let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
-            .with_project_dir(&dir)
-            .with_project_trust(true)
+            .with_global(global)
             .load()
             .expect("loads");
         let registry = builtin_registry();
@@ -5050,16 +5082,16 @@ mod tests {
         // only), the lsp tool registers, the other tools stay intact, and
         // the tool's first call surfaces the start failure as is_error
         // instead of aborting the session build.
+        // Global-layer declaration surface (review round C1 strips the
+        // project layer for the lsp.servers family).
         let (dir, _guard) = temp_dir();
-        std::fs::write(
-            dir.join("shadow.toml"),
+        let global = toml::from_str::<toml::Table>(
             "[lsp.servers.dead]\ncommand = \"/nonexistent/shadow-lsp-dead-cmd\"\n\
              [lsp.servers.dead.extension_to_language]\nrs = \"rust\"\n",
         )
-        .expect("writes toml");
+        .expect("parses global");
         let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
-            .with_project_dir(&dir)
-            .with_project_trust(true)
+            .with_global(global)
             .load()
             .expect("loads");
         let registry = builtin_registry();
@@ -9046,5 +9078,147 @@ mod tests {
         let (messages, seqs) = reconstruct_messages_stamped(&events);
         assert_eq!(messages.len(), seqs.len());
         assert_eq!(seqs, vec![7, 11], "kept message stamp + marker stamp");
+    }
+
+    #[test]
+    fn test_resume_replays_lsp_diagnostics_injected() {
+        // Contract 204 (review round D1): the injected diagnostics block
+        // replays byte-for-byte — the live turn's provider prefix contained
+        // this user message, so a resume that dropped it would break the
+        // cache prefix and lose context the model actually received.
+        let block = "<new-diagnostics>The following new diagnostic issues were detected:\n\n\
+                     /tmp/x/src/main.rs:1:1: [Error] boom\n\
+                     </new-diagnostics>";
+        let events = [
+            user_event(1, "question"),
+            event(
+                2,
+                "turn-1",
+                EventKind::LspDiagnosticsInjected {
+                    server: "rust".to_owned(),
+                    content: block.to_owned(),
+                },
+            ),
+        ];
+        let (messages, _) = reconstruct_messages_stamped(&events);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user"
+                    && message.content.as_deref() == Some(block)),
+            "the diagnostics block replays byte-for-byte: {messages:?}"
+        );
+    }
+
+    /// The `*Injected` variant names in the protocol's event enum, scanned
+    /// from the source (the structural half of the replay guard). Only
+    /// bare-identifier declaration lines count: construction sites carry a
+    /// `Self::`/`EventKind::`/`let` prefix and are not variant names.
+    fn injected_variant_names(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !trimmed.ends_with("Injected {") {
+                continue;
+            }
+            let name = trimmed.trim_end_matches('{').trim();
+            if name.ends_with("Injected")
+                && !name.contains(':')
+                && !name.contains(' ')
+                && !name.contains('=')
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn test_resume_replays_every_injected_channel() {
+        // Structural guard (review round D1): EVERY `*Injected` event kind
+        // in the protocol must carry a verbatim-replay arm inside
+        // reconstruct_messages_stamped. The source scan fails at test time
+        // the moment a future injected variant is added without its replay
+        // arm (the fifth-brother class), and the behavioral half proves
+        // each current channel actually replays.
+        let event_source = include_str!("../../shadow-protocol/src/event.rs");
+        let run_source = include_str!("run.rs");
+        let names = injected_variant_names(event_source);
+        assert!(
+            names.len() >= 5,
+            "the scan sees every injected channel: {names:?}"
+        );
+        let reconstruct_start = run_source
+            .find("pub(crate) fn reconstruct_messages_stamped")
+            .expect("the reconstruct fn is present");
+        let reconstruct_body = &run_source[reconstruct_start..];
+        for name in &names {
+            let arm = format!("EventKind::{name}");
+            assert!(
+                reconstruct_body.contains(&arm),
+                "reconstruct_messages_stamped must replay `{name}` verbatim"
+            );
+        }
+
+        // Behavioral half: every current channel's content lands as a user
+        // message in the rebuilt conversation.
+        let events = [
+            event(
+                1,
+                "turn-1",
+                EventKind::LazyInstructionInjected {
+                    path: "/tmp/instructions/a.md".to_owned(),
+                    content: "MARKER-lazy".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::TodoReminderInjected {
+                    content: "MARKER-todo".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::HookContextInjected {
+                    hook: "demo".to_owned(),
+                    event: "user_prompt_submit".to_owned(),
+                    content: "MARKER-hook".to_owned(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::MemoryRecallInjected {
+                    topics: vec!["topic-a".to_owned()],
+                    content: "MARKER-recall".to_owned(),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::LspDiagnosticsInjected {
+                    server: "rust".to_owned(),
+                    content: "MARKER-diagnostics".to_owned(),
+                },
+            ),
+        ];
+        let (messages, _) = reconstruct_messages_stamped(&events);
+        for marker in [
+            "MARKER-lazy",
+            "MARKER-todo",
+            "MARKER-hook",
+            "MARKER-recall",
+            "MARKER-diagnostics",
+        ] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.role == "user"
+                        && message.content.as_deref().is_some_and(|content| content.contains(marker))),
+                "{marker} replays as a user message: {messages:?}"
+            );
+        }
     }
 }

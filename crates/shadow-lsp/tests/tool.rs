@@ -235,14 +235,21 @@ async fn test_lsp_references_filtered_by_git_ignore() {
     std::fs::write(dir.path().join(".gitignore"), "target/\n").expect("gitignore writes");
     let source = write_source(dir.path(), "src/main.rs", "fn main() {}\n");
     let generated = write_source(dir.path(), "target/gen.rs", "fn generated() {}\n");
+    // A result OUTSIDE the repository (registry sources, macro expansions):
+    // the batched argv form fatal-errorred (exit 128) on it and abandoned
+    // the WHOLE filter — the mixed batch is the C12 regression shape.
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let outside = write_source(outside_dir.path(), "ext/ref.rs", "fn ext() {}\n");
     let source_uri = format!("file://{}", source.to_string_lossy());
     let generated_uri = format!("file://{}", generated.to_string_lossy());
+    let outside_uri = format!("file://{}", outside.to_string_lossy());
     let script = json!({
         "request_rules": [
             {"method": "textDocument/references",
              "result": [
                 {"uri": source_uri, "range": range_json(0, 3, 7)},
-                {"uri": generated_uri, "range": range_json(0, 3, 7)}
+                {"uri": generated_uri, "range": range_json(0, 3, 7)},
+                {"uri": outside_uri, "range": range_json(0, 3, 7)}
              ]}
         ]
     });
@@ -264,7 +271,12 @@ async fn test_lsp_references_filtered_by_git_ignore() {
     assert!(output.text.contains("src/main.rs"), "{}", output.text);
     assert!(
         !output.text.contains("target/gen.rs"),
-        "the git-ignored entry was filtered: {}",
+        "the git-ignored entry was filtered even in a mixed batch: {}",
+        output.text
+    );
+    assert!(
+        output.text.contains("ext/ref.rs"),
+        "the outside-repo reference survives the filter (it can never be ignored): {}",
         output.text
     );
 
