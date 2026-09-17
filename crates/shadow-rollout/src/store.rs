@@ -852,6 +852,19 @@ impl SessionStore {
         })
     }
 
+    /// Reads ONLY the header of a session file (contract 206 fix): the
+    /// resume-time profile fold needs the header before the assembly faces
+    /// consume a profile, and a full [`Self::resume`] parse there would both
+    /// front-load the whole event stream and seed the agent ahead of the
+    /// lazy-dedup arming (contract 205 review F1's ordering). Parsing stays
+    /// single-sourced in `parse_header` — the same typed header every other
+    /// reader sees, migration vocabulary included.
+    pub fn header(&self, session_id: &str) -> Result<SessionHeader, SessionError> {
+        let path = self.session_path(session_id)?;
+        let line = read_header_line(&path)?;
+        parse_header(&line).map_err(|detail| SessionError::Corrupt { path, detail })
+    }
+
     /// Lists resumable sessions newest-first (contracts 192 + 194): the
     /// single metadata face behind the resume picker, `--continue` and the
     /// startup unclean-exit check — no consumer re-derives its own directory
@@ -5102,6 +5115,47 @@ mod tests {
                 Err(SessionError::Corrupt { .. })
             ),
             "a corrupt profile word fails the fork loudly"
+        );
+    }
+
+    #[test]
+    fn test_header_reads_only_the_header_line() {
+        // Contract 206 fix: the header-only read serves the run-mode resume
+        // profile fold — the SAME typed header resume parses (the fork's
+        // inherited profile rides through), a missing id is a loud NotFound,
+        // and a corrupt profile word fails Corrupt exactly like the strict
+        // resume parse (no lenient second vocabulary).
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        let header = store.header(&id).expect("header reads");
+        assert_eq!(
+            header.startup_profile,
+            shadow_protocol::StartupProfile::Minimal,
+            "the typed header carries the creation profile"
+        );
+        assert_eq!(header.model, "m");
+        assert!(
+            matches!(
+                store.header("no-such-session"),
+                Err(SessionError::Io { .. })
+            ),
+            "a missing file fails the open, not the resume-face NotFound"
+        );
+        let path = store.session_path(&id).expect("path");
+        let raw = std::fs::read_to_string(&path).expect("header reads");
+        let doctored = raw.replacen(
+            "\"startup_profile\":\"minimal\"",
+            "\"startup_profile\":\"minmal\"",
+            1,
+        );
+        assert_ne!(raw, doctored, "the doctoring must hit the profile word");
+        std::fs::write(&path, doctored).expect("header writes");
+        assert!(
+            matches!(store.header(&id), Err(SessionError::Corrupt { .. })),
+            "a corrupt profile word fails the header read loudly"
         );
     }
 

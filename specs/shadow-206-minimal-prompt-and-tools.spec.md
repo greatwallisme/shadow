@@ -47,6 +47,16 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   纯显示（154），非注入器，保留不动
 - Full 不变量：Full 剖面下组合点输出、工具清单、工具 schema description 三面
   与现状基线快照逐字节相同（守卫测试断言）
+- resume 剖面折叠 [2026-09-18 修复轮定夺]：run 模式 resume 时装配面（registry 收窄/
+  web 闸/prompt 组装）一律折叠会话头剖面——205 既有定夺「resume 按标记还原」在本合约
+  装配面落地，launch 旗标仅 fresh 会话生效；resume 目标解析前移至装配之前（`--continue`
+  空库与坏 id 的错误文案与退出码逐字不变，仅时机前移对齐 184 F5 fail-fast 纪律）；
+  header 读取失败静默延后 launch 剖面，由 resolve_session 既有种子失败面原样上报；
+  205 F1 装配先于种子的次序不动
+- 扩展同名 todo 工具不安装提醒边界 [2026-09-18 修复轮定夺]：todo 提醒边界守卫从
+  注册名在场改为内建身份 is_builtin 判定——MCP/Lua 注册仅名字碰撞跳过，Minimal 无
+  内建可碰撞，其空闲回合不触碰内建状态文件；名字在场判定会让提醒在无工具可执行时
+  反复注入
 
 ## 边界
 
@@ -56,11 +66,15 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
 <!-- tooling/**：工具定义、search_hint 与注册表收窄装配。 -->
 <!-- agent/turn.rs：2026-09-17 立约期补记——todo_reminder_boundary 的唯一调用点在本文件 run_turn（turn.rs:313），「提醒边界随注册面一并不安装」的既定决策必须在此加注册面守卫一行，原清单漏列；仅限该安装守卫，不碰其余逻辑。 -->
 <!-- run.rs：组合点 Minimal 分支。 -->
+<!-- rollout/store.rs：2026-09-18 修复轮补记——resume 剖面折叠需要 header 只读 API（typed 解析单源 parse_header 复用），否则装配面拿不到会话头剖面；纯只读，零格式变更。 -->
+<!-- tools/mod.rs：2026-09-18 修复轮补记——提醒边界守卫需内建身份访问器 is_builtin（extension_tiers 私有且无既有读面，Tool trait 无 as_any）。 -->
 
 - crates/shadow-core/src/prompt/**
 - crates/shadow-core/src/tooling/**
 - crates/shadow-core/src/agent/turn.rs
+- crates/shadow-core/src/tools/mod.rs
 - crates/shadow-cli/src/run.rs
+- crates/shadow-rollout/src/store.rs
 - specs/shadow-206-minimal-prompt-and-tools.spec.md
 
 ### 禁止做
@@ -153,3 +167,15 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   那么 三面均逐字节相同
   <!-- lint-ack: verification-metadata-suggestion — 纯内存装配 golden 对比，替身不适用 -->
 <!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，装配面行为无需 Rule 提升面 -->
+
+场景: run resume 装配折叠会话头剖面单源
+  测试: test_run_resume_effective_profile_follows_header
+  假设 run 模式以与头部相反的 launch 剖面恢复既有会话
+  当 装配剖面折叠执行
+  那么 resume 双向折叠头剖面、fresh 折叠 launch 剖面、header 不可读延后 launch 剖面
+
+场景: 扩展同名 todo 不安装提醒边界
+  测试: test_minimal_todo_boundary_ignores_extension_namesake
+  假设 Minimal 注册表经扩展通道注册名为 todo 的非内建工具且磁盘残留含未完成项的 todo 状态
+  当 连续多回合空闲边界事件流收集完成
+  那么 todo 提醒零产出且 Full 控制组同状态照常触发

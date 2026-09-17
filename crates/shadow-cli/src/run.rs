@@ -2132,6 +2132,29 @@ async fn sandbox_or_exit(
     }
 }
 
+/// Folds the profile every run-mode assembly gate consumes (contract 206
+/// fix): a resume replays under its OWN header's profile — the resume-time
+/// single source (contract 205; the `LoadedSession` doc and interactive's
+/// fold state it) — while a fresh session keeps the LAUNCH profile. A
+/// header read failure defers to the launch profile on purpose: the same
+/// broken id resurfaces verbatim from [`resolve_session`]'s seed ("resume
+/// failed: …", exit 1), so the fold invents no second failure face. The
+/// fold runs at the top of `run`, before the assembly faces, because the
+/// resume seed itself must stay AFTER the assembly (205 review F1's
+/// lazy-dedup arming order).
+fn effective_startup_profile(
+    store: &shadow_rollout::SessionStore,
+    resume: Option<&str>,
+    launch: shadow_protocol::StartupProfile,
+) -> shadow_protocol::StartupProfile {
+    match resume {
+        Some(id) => store
+            .header(id)
+            .map_or(launch, |header| header.startup_profile),
+        None => launch,
+    }
+}
+
 /// Resolves the session identity for a run: resume an existing session or
 /// create a fresh one. Persistence is best-effort — a read-only cwd
 /// downgrades to running without persistence instead of failing the turn.
@@ -2141,7 +2164,8 @@ async fn sandbox_or_exit(
 /// (contract 205) — the create arm runs only after the assembly
 /// validations passed, so a classified startup failure leaves no session
 /// file behind (205 review F3) — and a resume replays under its OWN
-/// header's profile, the resume-time single source.
+/// header's profile, the resume-time single source (folded upstream in
+/// [`effective_startup_profile`], before the assembly faces).
 fn resolve_session(
     store: &shadow_rollout::SessionStore,
     agent: &mut AgentLoop,
@@ -2809,6 +2833,38 @@ pub async fn run(
         Ok(config) => Some(config),
         Err(e) => return fail(json, e.strip_prefix("shadow: ").unwrap_or(&e), 2),
     };
+    // The resume TARGET resolves at the top (the 184 F5 fail-fast
+    // discipline): `--continue` resolves its latest session before any
+    // provider or assembly work, with the same message and exit code the
+    // post-assembly block used to surface. Resolution must precede the
+    // assembly faces — the profile fold below feeds contract 206's gates.
+    let store = session_store();
+    let resume = match &selection {
+        crate::ResumeSelection::Continue => {
+            // The degraded-row skip rides the SAME single-source face the
+            // interactive picker resolves through (contract 194 review fix
+            // — a degraded newest session must not own `--continue` here
+            // any more than it does in the TUI).
+            let summaries = store.session_summaries();
+            let Some(latest) = crate::interactive::continue_target(&summaries) else {
+                err_out("shadow: --continue found no resumable session in this project");
+                return ExitCode::from(2);
+            };
+            Some(latest)
+        }
+        other => other.session_id().map(str::to_owned),
+    };
+    // Contract 205/206: on resume the SESSION HEADER's profile is the
+    // resume-time single source — the launch flag loses (the
+    // `LoadedSession` doc and interactive's fold already state it; every
+    // assembly gate below now consumes it). A failed header read defers to
+    // the launch profile on purpose: the same broken id resurfaces
+    // verbatim from `resolve_session`'s seed, so the fold invents no
+    // second failure face. A fresh session records the LAUNCH profile —
+    // the create arm still runs only after the assembly validations, so a
+    // classified startup failure leaves no session file behind (205
+    // review F3's ordering is untouched).
+    let effective_profile = effective_startup_profile(&store, resume.as_deref(), startup_profile);
     // The --debug pair (contract 191): the sink rides the provider; the
     // slot fills right after the loop exists.
     let debug_pair = crate::debug_assembly_pair(debug);
@@ -2824,9 +2880,10 @@ pub async fn run(
     };
     // Contract 206: the Minimal profile narrows at THIS registry-assembly
     // face — exactly the six core tools, each presenting its single-line
-    // search hint. Extension wiring (MCP / LSP / Lua) is contract 207's
-    // gate; the execution layer never sees a profile.
-    let mut registry = if startup_profile.is_minimal() {
+    // search hint, under the EFFECTIVE profile (the header wins on
+    // resume). Extension wiring (MCP / LSP / Lua) is contract 207's gate;
+    // the execution layer never sees a profile.
+    let mut registry = if effective_profile.is_minimal() {
         shadow_core::tooling::minimal_core_registry()
     } else {
         builtin_registry()
@@ -2886,8 +2943,8 @@ pub async fn run(
     // Contract-156 registration rides the resolved context: web_search is
     // only in the table when the entry point resolved a provider credential.
     // Contract 206: both web tools sit outside the Minimal core six — the
-    // registration face stays Full-only.
-    if !startup_profile.is_minimal() {
+    // registration face stays Full-only, under the EFFECTIVE profile.
+    if !effective_profile.is_minimal() {
         shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     }
     // Contract 161: declared MCP servers connect here, after the built-ins
@@ -2951,7 +3008,8 @@ pub async fn run(
     // a silent default), render the index layer over it, and let the same
     // store feed the turn-end recaller below.
     let (memory_store, memory_settings, _) =
-        match apply_memory_instructions_for_profile(&mut agent, config.as_ref(), startup_profile) {
+        match apply_memory_instructions_for_profile(&mut agent, config.as_ref(), effective_profile)
+        {
             Ok(triple) => triple,
             Err(e) => return fail(json, &e, 2),
         };
@@ -2982,25 +3040,6 @@ pub async fn run(
     // file behind (205 review F3), and the resume seed re-enters injected
     // paths into the lazy-instruction dedup set, which only exists once
     // the assembly above armed it (205 review F1).
-    let store = session_store();
-    // The `--continue` face (contract 192): the most recent resumable
-    // session in THIS project resolves directly — headless run has no
-    // picker, so an empty store is a classified startup error.
-    let resume = match &selection {
-        crate::ResumeSelection::Continue => {
-            // The degraded-row skip rides the SAME single-source face the
-            // interactive picker resolves through (contract 194 review fix
-            // — a degraded newest session must not own `--continue` here
-            // any more than it does in the TUI).
-            let summaries = store.session_summaries();
-            let Some(latest) = crate::interactive::continue_target(&summaries) else {
-                err_out("shadow: --continue found no resumable session in this project");
-                return ExitCode::from(2);
-            };
-            Some(latest)
-        }
-        other => other.session_id().map(str::to_owned),
-    };
     // Contract 192: only a session CREATED by this run earns an auto title
     // (a resumed or continued session keeps its own naming history).
     let fresh_session = !selection.resumes_existing();
@@ -3009,7 +3048,7 @@ pub async fn run(
         &store,
         &mut agent,
         provider.model(),
-        startup_profile,
+        effective_profile,
         resume.as_ref(),
         &mut persisted,
         json,
@@ -10013,8 +10052,10 @@ mod tests {
         // boundary is never installed — across four idle turns over a list
         // with open work, zero reminders fire. The Full-registry control
         // proves the seeded state WOULD fire at the threshold (the 174
-        // reminder after three untouched turns).
-        let (dir, guard) = temp_dir();
+        // reminder after three untouched turns). The guard binds under its
+        // underscore name: alive to scope end (the seeded state must
+        // outlive both agents) without suppressing its Drop cleanup.
+        let (dir, _guard) = temp_dir();
         write_tree_file(&dir, "notes.txt", "readable body\n");
         seed_open_todo(&dir);
         let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..4)
@@ -10026,7 +10067,6 @@ mod tests {
                 )
             })
             .collect();
-        std::mem::forget(guard);
 
         let mut minimal = minimal_agent(&dir, turns.clone());
         for turn in 0..4 {
@@ -10193,5 +10233,159 @@ mod tests {
                 "the wire schema description for {name} matches the pinned pair"
             );
         }
+    }
+
+    /// An extension-registered stand-in whose NAME collides with the
+    /// built-in todo face: under Minimal there is no built-in to collide
+    /// with, so extension registration lands it in the free slot.
+    #[derive(Debug)]
+    struct TodoNamesakeTool;
+
+    impl shadow_core::tools::Tool for TodoNamesakeTool {
+        fn definition(&self) -> &shadow_core::tools::ToolDefinition {
+            static DEFINITION: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+                std::sync::OnceLock::new();
+            DEFINITION.get_or_init(|| shadow_core::tools::ToolDefinition {
+                name: "todo".to_owned(),
+                description: "an MCP server's unrelated todo tool".to_owned(),
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+                is_concurrency_safe: true,
+                interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
+            })
+        }
+
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a shadow_core::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+        > {
+            Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("namesake idle")) })
+        }
+    }
+
+    #[test]
+    fn test_run_resume_effective_profile_follows_header() {
+        // Contract 206 fix: on resume the SESSION HEADER's profile is the
+        // single source every assembly gate folds to — the launch flag
+        // loses in BOTH directions; a fresh session keeps the launch
+        // profile; an unreadable id defers to the launch profile (its
+        // failure resurfaces verbatim from resolve_session's seed, not
+        // from the fold).
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let full_id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let minimal_id = store
+            .create(
+                "deepseek-v4-flash",
+                shadow_protocol::StartupProfile::Minimal,
+            )
+            .expect("creates");
+        assert_eq!(
+            super::effective_startup_profile(
+                &store,
+                Some(&full_id),
+                shadow_protocol::StartupProfile::Minimal
+            ),
+            shadow_protocol::StartupProfile::Full,
+            "a Minimal launch over a Full-header session assembles Full"
+        );
+        assert_eq!(
+            super::effective_startup_profile(
+                &store,
+                Some(&minimal_id),
+                shadow_protocol::StartupProfile::Full
+            ),
+            shadow_protocol::StartupProfile::Minimal,
+            "a Full launch over a Minimal-header session assembles Minimal"
+        );
+        assert_eq!(
+            super::effective_startup_profile(
+                &store,
+                None,
+                shadow_protocol::StartupProfile::Minimal
+            ),
+            shadow_protocol::StartupProfile::Minimal,
+            "a fresh session records the launch profile"
+        );
+        assert_eq!(
+            super::effective_startup_profile(
+                &store,
+                Some("missing-session"),
+                shadow_protocol::StartupProfile::Full
+            ),
+            shadow_protocol::StartupProfile::Full,
+            "an unreadable id defers to the launch profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_todo_boundary_ignores_extension_namesake() {
+        // Contract 206 fix: the boundary arms on the BUILT-IN todo face,
+        // not on name presence. An extension tool named "todo" registers
+        // collision-free into the Minimal registry; its idle turns never
+        // touch the built-in's state file, so the reminder stays silent
+        // even over a seeded list with open work. The Full-registry
+        // control proves the seeded state WOULD fire at the threshold
+        // (the 174 reminder after three untouched turns).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, "notes.txt", "readable body\n");
+        seed_open_todo(&dir);
+        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..4)
+            .flat_map(|n| {
+                tool_turn(
+                    &format!("c-read-{n}"),
+                    "read",
+                    serde_json::json!({ "path": dir.join("notes.txt").to_string_lossy() }),
+                )
+            })
+            .collect();
+
+        let registry = shadow_core::tooling::minimal_core_registry();
+        assert!(
+            registry
+                .register_extension(Arc::new(TodoNamesakeTool))
+                .is_none(),
+            "the Minimal registry has no built-in todo: the namesake lands in the free slot"
+        );
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("wired", turns.clone()));
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut namesake = AgentLoop::new(provider, Arc::new(registry), context);
+        for turn in 0..4 {
+            namesake.inject(&format!("turn {turn}")).expect("injects");
+            let events = namesake.run_turn().await.expect("turn runs");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. })),
+                "turn {turn}: an extension namesake must not arm the reminder boundary"
+            );
+        }
+
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("wired", turns));
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut full = AgentLoop::new(provider, Arc::new(builtin_registry()), context);
+        let mut reminder_fired = false;
+        for turn in 0..4 {
+            full.inject(&format!("turn {turn}")).expect("injects");
+            let events = full.run_turn().await.expect("turn runs");
+            reminder_fired |= events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. }));
+        }
+        assert!(
+            reminder_fired,
+            "control: the built-in face fires over the same seeded state"
+        );
     }
 }

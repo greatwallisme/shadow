@@ -937,6 +937,29 @@ impl ToolRegistry {
             .contains_key(name)
     }
 
+    /// True when `name` resolves to a tool registered through the BUILT-IN
+    /// path (`register`) — never through the extension channels
+    /// (`register_extension` / `register_extension_replacing`), and never
+    /// when no tool owns the name (contract 206 fix). The todo reminder
+    /// boundary arms on this predicate, not on name presence: an extension
+    /// tool named "todo" registers collision-free into a registry without
+    /// the built-in, and its idle turns never touch the built-in's state
+    /// file, so a name-presence check would fire reminders no tool can act
+    /// on. A replacing registration overwrites the incumbent's tier entry,
+    /// so a replaced built-in reads as extension-owned.
+    #[must_use]
+    pub fn is_builtin(&self, name: &str) -> bool {
+        if self
+            .extension_tiers
+            .read()
+            .expect("extension tier lock")
+            .contains_key(name)
+        {
+            return false;
+        }
+        self.contains(name)
+    }
+
     /// The registered tool names in insertion order. Collected to owned
     /// `String`s: the map rides a lock, so borrowed keys cannot outlive the
     /// read guard.
@@ -1574,5 +1597,70 @@ mod tests {
         let outcome = registry
             .register_extension_replacing(named_tool("fresh", "x"), ExtensionTier::LuaGlobal);
         assert_eq!(outcome, ExtensionRegisterOutcome::Registered);
+    }
+
+    #[test]
+    fn test_is_builtin_distinguishes_register_path_from_extension_tiers() {
+        use std::sync::Arc;
+
+        use super::{ExtensionRegisterOutcome, ExtensionTier};
+
+        // Contract 206: the todo reminder boundary arms on the BUILT-IN
+        // face, not on name presence — a name only extensions registered,
+        // or no tool at all, must read as non-built-in; a skipped
+        // collision leaves the built-in in place; a replacement makes the
+        // name extension-owned.
+        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
+            Arc::new(NamedTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
+                },
+            })
+        }
+        let registry = ToolRegistry::new();
+        assert!(!registry.is_builtin("todo"), "no tool, no built-in");
+        registry.register(named_tool("todo", "builtin double"));
+        assert!(
+            registry.is_builtin("todo"),
+            "register() is the built-in path"
+        );
+        assert!(
+            registry
+                .register_extension(named_tool("todo", "mcp namesake"))
+                .is_some(),
+            "the collision skips the extension"
+        );
+        assert!(
+            registry.is_builtin("todo"),
+            "a skipped collision leaves the built-in owning the name"
+        );
+        assert!(
+            registry
+                .register_extension(named_tool("grep", "mcp grep"))
+                .is_none(),
+            "a free slot registers the extension"
+        );
+        assert!(
+            !registry.is_builtin("grep"),
+            "an extension-owned name reads non-built-in"
+        );
+        assert_eq!(
+            registry
+                .register_extension_replacing(named_tool("todo", "lua"), ExtensionTier::LuaGlobal),
+            ExtensionRegisterOutcome::RefusedByBuiltIn("todo".to_owned()),
+            "the replacing channel never takes a name from the built-in"
+        );
+        assert!(
+            registry.is_builtin("todo"),
+            "a refused replacement leaves the built-in owning the name"
+        );
     }
 }

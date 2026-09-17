@@ -310,10 +310,13 @@ impl AgentLoop {
         // list re-enters attention (CC's turn-boundary reminder; same append
         // channel as contract 172 — the prefix never changes). Emitted BEFORE
         // `drive_turn`: the appended user message joins THIS turn's request.
-        // Contract 206: the reminder rides the registered face — with the
-        // Todo tool unregistered (Minimal profile) the boundary is not
-        // installed, so the tail injection can never fire.
-        if self.registry.contains("todo") {
+        // Contract 206: the reminder rides the BUILT-IN todo face — name
+        // presence alone would let an extension tool named "todo" arm the
+        // boundary (extension registration only skips on collision, and
+        // under Minimal there is no built-in to collide), while its idle
+        // turns never touch the built-in's state file, so the reminder
+        // would fire with no tool to act on.
+        if self.registry.is_builtin("todo") {
             self.todo_reminder_boundary(&turn_id, &mut events).await;
         }
 
