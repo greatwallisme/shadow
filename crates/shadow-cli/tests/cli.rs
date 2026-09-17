@@ -538,6 +538,27 @@ fn test_invalid_flag_rejected() {
 }
 
 #[test]
+fn test_minimal_flag_rejected_on_non_session_modes() {
+    // 205 review F9: the profile switch is a session-face input — the
+    // non-session subcommands refuse it loudly (the --debug precedent)
+    // instead of silently ignoring it.
+    let output = Command::new(binary())
+        .args(["doctor", "--minimal"])
+        .output()
+        .expect("shadow spawns");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the refusal is the classified usage exit"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--minimal") && stderr.contains("not supported in doctor mode"),
+        "the refusal names the flag and the mode: {stderr:?}"
+    );
+}
+
+#[test]
 fn test_rpc_over_stdio() {
     let mut child = Command::new(binary())
         .arg("rpc")
@@ -1238,6 +1259,40 @@ fn test_minimal_resume_of_full_session_stays_full() {
         second.status.success(),
         "resume under --minimal succeeds with zero errors: {:?}",
         String::from_utf8_lossy(&second.stderr),
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_run_classified_startup_failure_leaves_no_session_file() {
+    // 205 review F3: the session identity resolves AFTER the assembly
+    // validations — a classified startup failure ([memory] zero cadence)
+    // must not leave a session file behind. The 205 reorder created the
+    // session first, littering header-only JSONLs on every failed launch.
+    let (dir, guard) = temp_root_with_config("[memory]\nextract_every_n_turns = 0\n");
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .args(["run", "--fixture"])
+        .arg(&fixture)
+        .arg("hello")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .output()
+        .expect("run spawns");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the classified startup exit: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sessions = dir.join(".shadow/sessions");
+    assert!(
+        !sessions.exists()
+            || std::fs::read_dir(&sessions)
+                .expect("sessions dir reads")
+                .next()
+                .is_none(),
+        "no session file is written before the validations pass"
     );
     drop(guard);
 }

@@ -483,10 +483,32 @@ async fn build_agent(
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
-    // The resume seed runs BEFORE the prompt assembly (contract 205): the
-    // session header is the profile's resume-time single source, so the
-    // composition below folds to the session's own header profile — the
-    // launch flag only shapes fresh sessions.
+    // Contract 160: resolve the memory store and typed settings once (invalid
+    // `[memory]` keys fail the session build — the classified startup error,
+    // never a silent default), render the index layer into the composed
+    // prompt, and build the turn-end recaller over the SAME store with the
+    // SAME resolution.
+    let (memory_store, memory_settings, prompt_layers) =
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly).
+    let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
+    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
+    // Contract 186: the wiring arm's prompt rebuild composes over THIS
+    // snapshot (the exact strings the freeze just used) — only the tool
+    // listing moves when the background MCP lands.
+    mcp_background.layers = Some(prompt_layers);
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
+        shadow_core::memory::MemoryRecaller::new(
+            store, settings, provider, &agent, registry, boundary,
+        )
+    });
+    let debug_tx = debug.then(|| agent.debug_trace_tx());
+    // The resume seed runs AFTER the prompt assembly armed the
+    // lazy-instruction tracker (205 review F1): seed_lazy_injected_from_events
+    // re-enters injected paths into the dedup set, which only exists once the
+    // assembly above armed it. The session header remains the profile's
+    // resume-time single source — the marker folds to the seeded header.
     let mut effective_profile = startup_profile;
     let mut restored_events: Vec<shadow_protocol::Event> = Vec::new();
     if let Some(id) = resume {
@@ -507,27 +529,6 @@ async fn build_agent(
             summary_path.exists().then_some(summary_path),
         );
     }
-    // Contract 160: resolve the memory store and typed settings once (invalid
-    // `[memory]` keys fail the session build — the classified startup error,
-    // never a silent default), render the index layer into the composed
-    // prompt, and build the turn-end recaller over the SAME store with the
-    // SAME resolution.
-    let (memory_store, memory_settings, prompt_layers) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref(), effective_profile)?;
-    // Contract 200: the resolved `[compaction]` collapse settings ride the
-    // SAME assembly pass (invalid keys fail the session build loudly).
-    let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
-    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
-    // Contract 186: the wiring arm's prompt rebuild composes over THIS
-    // snapshot (the exact strings the freeze just used) — only the tool
-    // listing moves when the background MCP lands.
-    mcp_background.layers = Some(prompt_layers);
-    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
-        shadow_core::memory::MemoryRecaller::new(
-            store, settings, provider, &agent, registry, boundary,
-        )
-    });
-    let debug_tx = debug.then(|| agent.debug_trace_tx());
     if resume.is_some() {
         Ok(TuiAssembly {
             agent,
@@ -1860,6 +1861,12 @@ pub(crate) fn resume_into_session(
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
     *session_id = Some(target.to_owned());
+    // Contract 205: the session header is the profile's resume-time single
+    // source on EVERY resume face — the mid-session switch re-points the
+    // status-bar marker at the target session's own header (205 review F4:
+    // the boot-time injection alone left the bar showing the stale
+    // profile after a switch).
+    model.startup_profile = loaded.startup_profile;
     model.clear_timeline();
     for event in loaded.events.iter().cloned() {
         model.apply(event);
@@ -15265,6 +15272,32 @@ mod tests {
             "the notice names the resumed session: {notice}"
         );
         assert!(!notice.is_empty(), "the swap reports itself");
+    }
+
+    #[test]
+    fn test_resume_switch_repoints_profile_marker() {
+        // 205 review F4: the mid-session switch re-points the status-bar
+        // marker at the TARGET session's own header — the boot-time
+        // injection alone left the bar showing the stale profile after a
+        // switch.
+        let (store, _dir) = temp_store();
+        let minimal_id = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        store
+            .append_batch(&minimal_id, &[prompt_event("hi"), completion_event()])
+            .expect("appends");
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        model.startup_profile = shadow_protocol::StartupProfile::Full;
+        let mut session_id: Option<String> = None;
+        super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &minimal_id)
+            .expect("resumes");
+        assert_eq!(
+            model.startup_profile,
+            shadow_protocol::StartupProfile::Minimal,
+            "the marker folds to the target session's header profile"
+        );
     }
 
     #[test]

@@ -122,6 +122,41 @@ async fn test_core_gate_routes_through_sandbox() {
     assert!(matches!(unchecked, Ok(())));
 }
 
+#[tokio::test]
+async fn test_sandbox_child_env_strips_shadow_minimal() {
+    // Contract 205: the session-scoped startup switch is stripped by the
+    // SAME single spawn-face strip the bash tool's direct face uses — the
+    // sandbox face is where a per-face env_remove would leak (the 205
+    // review F2). Verified by REAL execution: the var is set in THIS
+    // (parent) process and the sandboxed child's env must not carry it.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let gate = CoreSandboxGate::new(sandbox);
+    // SAFETY: test process; matches the env-mutation discipline the
+    // shadow-mcp / shadow-ssh / shadow-lua test suites already use. The
+    // std unsafe contract on `set_var` excludes CONCURRENT env access —
+    // under `cargo test` parallelism another thread reading the env is a
+    // formal race, accepted for this narrow window (set immediately
+    // before the exec, removed immediately after it).
+    unsafe { std::env::set_var("SHADOW_MINIMAL", "1") };
+    let outcome = gate
+        .exec(
+            "printf %s \"${SHADOW_MINIMAL-UNSET}\"",
+            &PathBuf::from("."),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("gate exec runs");
+    // SAFETY: mirror of the set above; the child has exited by now.
+    unsafe { std::env::remove_var("SHADOW_MINIMAL") };
+    assert!(
+        outcome.success && outcome.output.contains("UNSET"),
+        "the sandboxed child env must not carry SHADOW_MINIMAL: {:?}",
+        outcome.output
+    );
+}
+
 /// Boundary semantics do not depend on the backend being installed: the
 /// config alone decides what is inside. Mirrors `check_path` for hosts
 /// without bwrap so the escape rejection is always testable.

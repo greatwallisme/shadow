@@ -217,7 +217,7 @@ async fn assemble_driver(
     // over. Invalid `[memory]` config fails the serve startup with the same
     // classified diagnostics — never a silent empty-layer session.
     let (memory_store, memory_settings, _) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref(), startup_profile)?;
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
     // The turn-end recaller (contract 160): serve sessions observe completed
     // turns exactly like `shadow run` does. The exit-drain arm (`drain` /
     // dream) is a long-lived-server non-goal: the process has no exit

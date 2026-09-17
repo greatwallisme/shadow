@@ -809,6 +809,18 @@ impl AgentLoop {
         self.lazy_instructions = Some(tracker);
     }
 
+    /// The number of paths currently held in the lazy-injection dedup set
+    /// (contract 172 observability): `None` when no tracker is armed (an
+    /// untrusted project arms none). The assembly-order guard pins the
+    /// resume seed against this — the seed must land AFTER the assembly
+    /// armed the tracker (contract 205 review F1).
+    #[must_use]
+    pub fn lazy_injected_count(&self) -> Option<usize> {
+        let tracker = self.lazy_instructions.as_ref()?;
+        let tracker = tracker.lock().ok()?;
+        Some(tracker.injected_len())
+    }
+
     /// The prefix-stability manager this loop builds requests through.
     #[must_use]
     pub fn context_manager(&self) -> &ContextManager {

@@ -54,12 +54,26 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   的剖面参数与 fork 继承不变量的必经通路）与 crates/shadow-webui/assets/**
   （WebUI 标记 chip 的资产物理位置）；rpc 场景按 193 零持久化不变量修订断言面
   （rpc 无会话文件，剖面头面由 run/interactive/serve 承载）
+- 实现期修订二 [2026-09-17] (205 评审修复轮)：剖面穿层收敛为「有消费者的面」——
+  四入口签名、`store.create`/`fork` 头落盘、serve `assemble_driver`+`ServeHarness`
+  +meta、TUI 状态栏、bash 子进程 env 剥除；组装层（`apply_project_instructions_with_globals`
+  及 hooks/MCP/LSP/load_config 收口）**不设空置穿层参数**，其消费随 206/207
+  与真实闸门同批落地；装配序保持「校验/组装（装载 lazy 去重集）→ 会话解析
+  （种子+落盘）」，分类启动失败零会话文件残留
+- 实现期修订三（205 评审修复轮）[2026-09-17]：非会话子命令（config / doctor /
+  reload / audit / mcp）显式拒绝 `--minimal`（沿 `--debug` 的拒绝先例，exit 2
+  点名旗标与模式），不静默吞旗标；serve 接受不变（NO_FLAGS_DEBUG 不含
+  `--minimal`）；rpc 接受旗标（会话模式），拒绝清单不含
 - 剖面可见性 [2026-09-17 用户定夺]：Minimal 会话在 TUI 状态栏与 WebUI 会话
   界面显示极简标记——TUI 走 `permission_mode` 同路（interactive 传入 TUI
   model，TUI 只渲染不决策，标记渲染紧邻 mode 段）；WebUI 经 serve driver
   会话 meta 透传显示于会话头；Full 剖面零标记（输出与现状逐字节相同）。
   CC 对照：CC bare 无任何模式指示（主要面向 headless `-p`），shadow 反其道
   显示——用户须知道命令面为何收窄
+- 标记渲染修订（205 评审修复轮）[2026-09-17]：状态栏 minimal 标记为**最低
+  优先级可降级段**——按实测宽度定价（前缀+标记+effort+分隔+硬地板 ≤ 终端宽
+  才渲染），先于 contract-131/154 硬地板与 contract-182 effort 段让位；
+  会话中 /resume 切换与启动装配同路重注入目标会话头剖面
 
 ## 边界
 
@@ -140,11 +154,29 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   当 resume 还原
   那么 剖面为 Full 且进程零错误退出码零警告
 
+场景: resume 种子落在组装装载去重集之后
+  测试: test_resume_seed_lands_after_assembly_arms_lazy_dedup
+  假设 受信项目会话含 LazyInstructionInjected 事件
+  当 组装（apply_memory_instructions 装载 lazy 去重集）先于 resolve_session 种子
+  那么 lazy_injected_count 为 1（种子进入已装载去重集，wire 前缀不因重复注入漂移）
+
+场景: 分类启动失败零会话文件残留
+  测试: test_run_classified_startup_failure_leaves_no_session_file
+  假设 全局层配置含 memory.extract_every_n_turns = 0 的误配
+  当 shadow run 以 fixture 启动
+  那么 exit 2 且 .shadow/sessions 无任何会话文件（装配校验先于会话解析落盘，`store.create` 在校验通过后执行）
+
 场景: fork-at-zero 继承剖面
   测试: test_fork_at_zero_inherits_profile
   假设 Minimal 剖面（startup_profile="minimal"）会话内执行 /clear
   当 新会话文件创建
   那么 新会话头 startup_profile 仍为 "minimal"
+
+场景: fork 头解析单源坏词响报
+  测试: test_fork_refuses_corrupt_parent_profile_loudly
+  假设 父会话头 startup_profile 词 serde 不可分类
+  当 fork 继承剖面
+  那么 响报 Corrupt 且不静默落 Full（resume 同文件同拒，fork 与 resume 走同一严格头解析器；缺键旧头按 serde default 读 Full）
 
 场景: bash 子进程环境剥除 SHADOW_MINIMAL
   测试: test_bash_child_env_strips_shadow_minimal
@@ -164,11 +196,17 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   当 headless 会话装配完成
   那么 共享工厂收到 Minimal 且会话头 startup_profile 为 "minimal"
 
-场景: rpc 以 Minimal 剖面装配
-  测试: test_minimal_rpc_assembles_with_profile
+场景: rpc 以 Minimal 剖面折叠
+  测试: test_minimal_rpc_folds_with_zero_persistence
   假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
-  当 会话装配完成
-  那么 run 共享装配工厂收到 Minimal 且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订：rpc 无会话文件故无头面，剖面头面由 run/interactive/serve 承载）
+  当 dispatch 折叠启动剖面
+  那么 Minimal 折叠到达 rpc 调用且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订二：rpc 无会话文件故无头面，亦无空置穿层参数，组装层消费随 206/207 落地）
+
+场景: 非会话子命令拒绝 --minimal
+  测试: test_minimal_flag_rejected_on_non_session_modes
+  假设 shadow doctor --minimal 启动
+  当 dispatch 校验全局旗标
+  那么 exit 2 且诊断点名 --minimal 与 doctor 模式（--debug 拒绝先例；config/doctor/reload/audit/mcp 同清单，serve 清单不含 --minimal 照常接受）
 
 场景: serve 以 Minimal 剖面装配
   测试: test_serve_assembles_with_minimal_profile
@@ -182,6 +220,18 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   假设 Minimal 剖面 interactive 会话启动
   当 状态栏渲染完成
   那么 minimal 标记紧邻 permission mode 段显示且 Full 剖面同位置零标记
+
+场景: 状态栏 minimal 标记先于硬地板让位
+  测试: test_minimal_marker_yields_to_hard_floor_at_narrow_width
+  假设 30 列终端与满窗 ctx 的 Minimal 会话（contract-131 最宽紧凑地板 17 列）
+  当 状态栏渲染完成
+  那么 minimal 标记让位不渲染且地板逐字节完好，32 列宽标记与地板共存
+
+场景: 会话中 resume 切换重注入剖面标记
+  测试: test_resume_switch_repoints_profile_marker
+  假设 Full 启动的 TUI 中切换到 minimal 头会话
+  当 resume_into_session 完成种子
+  那么 model.startup_profile 重指向目标会话头剖面（标记与会话实况一致）
 
 场景: WebUI 会话界面显示极简标记
   测试: test_minimal_webui_shows_marker

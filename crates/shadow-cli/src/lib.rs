@@ -63,11 +63,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     debug: bool,
 
-    /// Run with the minimal startup profile (contract 205): discovery,
-    /// hooks, MCP, LSP, keyring reads and background prefetches closed at
-    /// the assembly layer, the minimal prompt asset and the six-core tool
-    /// set. `SHADOW_MINIMAL=1` folds the same way; resume follows the
-    /// session HEADER's profile — the flag only shapes new sessions.
+    /// Record the minimal startup profile on the session (contract 205
+    /// skeleton). `SHADOW_MINIMAL=1` folds the same way; resume follows the
+    /// session HEADER's profile — the flag only shapes new sessions. The
+    /// profile is surfaced on the TUI status bar and the serve WebUI; the
+    /// reduced discovery, prompt and tool faces land in contracts 206/207.
     #[arg(long, global = true)]
     minimal: bool,
 }
@@ -232,6 +232,7 @@ struct GlobalSwitches {
     continue_present: bool,
     no_approve: bool,
     debug: bool,
+    minimal: bool,
 }
 
 /// The resolved session-start selection (contract 192): the `--resume` /
@@ -284,6 +285,7 @@ fn reject_unsupported_flags(
             "--continue" => switches.continue_present,
             "--no-approve" => switches.no_approve,
             "--debug" => switches.debug,
+            "--minimal" => switches.minimal,
             _ => false,
         })
         .collect();
@@ -319,17 +321,23 @@ pub fn fold_startup_profile(flag: bool, env_value: Option<&str>) -> StartupProfi
     clippy::too_many_lines,
     reason = "one flat match over the subcommands: every arm is the same guard-then-delegate pair, and splitting the arms would scatter the dispatch table"
 )]
+/// The commands that honor neither global trust flag. `--minimal` joins
+/// them (205 review F9): a minimal profile is meaningless on the
+/// non-session faces, and the --debug precedent refuses it loudly instead
+/// of silently ignoring the switch.
+const NO_FLAGS: &[&str] = &["--resume", "--continue", "--no-approve", "--minimal"];
+/// serve additionally refuses --debug (contract 191: no session event
+/// channel on the remote face). `--minimal` is NOT here: a serve instance
+/// runs every remote session under its startup profile (contract 205).
+const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--continue", "--no-approve", "--debug"];
+
 pub async fn dispatch(cli: Cli) -> ExitCode {
-    // The commands that honor neither global trust flag.
-    const NO_FLAGS: &[&str] = &["--resume", "--continue", "--no-approve"];
-    // serve additionally refuses --debug (contract 191: no session event
-    // channel on the remote face).
-    const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--continue", "--no-approve", "--debug"];
     let switches = GlobalSwitches {
         resume_present: cli.resume.is_some(),
         continue_present: cli.continue_session,
         no_approve: cli.no_approve,
         debug: cli.debug,
+        minimal: cli.minimal,
     };
     // The startup profile folds ONCE here (contract 205): the flag OR the
     // environment — and no assembly point re-reads the variable.
@@ -385,7 +393,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             {
                 return code;
             }
-            rpc::run(cli.no_approve, cli.debug, startup_profile).await
+            rpc::run(cli.no_approve, cli.debug).await
         }
         Some(Command::Serve { addr }) => {
             // --debug is refused on serve (contract 191 Forbidden): the
@@ -1177,7 +1185,10 @@ fn write_reload_baseline(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, SAMPLE_CONFIG, fold_startup_profile};
+    use super::{
+        Cli, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG, fold_startup_profile,
+        reject_unsupported_flags,
+    };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
 
@@ -1311,6 +1322,49 @@ mod tests {
     }
 
     // --- Contract 205: the startup profile fold ---------------------------
+
+    #[test]
+    fn test_minimal_flag_refused_on_non_session_modes() {
+        // 205 review F9: the profile switch is a session-face input. The
+        // non-session subcommands refuse it loudly (the --debug
+        // precedent), while the serve list keeps accepting it — the
+        // refusal list and the acceptance list are the SAME module
+        // constants dispatch consumes.
+        let switches = GlobalSwitches {
+            resume_present: false,
+            continue_present: false,
+            no_approve: false,
+            debug: false,
+            minimal: true,
+        };
+        assert!(
+            reject_unsupported_flags(&switches, "config", NO_FLAGS).is_some(),
+            "config refuses --minimal"
+        );
+        assert!(
+            reject_unsupported_flags(&switches, "doctor", NO_FLAGS).is_some(),
+            "doctor refuses --minimal"
+        );
+        assert!(
+            reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG).is_none(),
+            "serve accepts --minimal (contract 205)"
+        );
+        assert!(
+            reject_unsupported_flags(
+                &GlobalSwitches {
+                    resume_present: false,
+                    continue_present: false,
+                    no_approve: false,
+                    debug: false,
+                    minimal: false,
+                },
+                "config",
+                NO_FLAGS
+            )
+            .is_none(),
+            "no minimal flag, no refusal"
+        );
+    }
 
     #[test]
     fn test_minimal_flag_folds_to_startup_profile() {

@@ -319,13 +319,17 @@ impl SessionStore {
     /// The child INHERITS the parent's startup profile (contract 205): a
     /// fork-at-zero continuation or a rewind branch keeps the session face
     /// it forked from — the store owns the invariant, callers cannot
-    /// drift it.
+    /// drift it. The parent header parses through the SAME strict single
+    /// parser the resume face uses: a profile word serde cannot classify is
+    /// a loud [`SessionError::Corrupt`], never a silently-Full fork of a
+    /// session resume itself would refuse.
     ///
     /// # Errors
     ///
     /// Returns an error when the parent session is unknown, `fork_at` is
     /// missing (a fork must bound its inherited prefix or the child's own seqs
-    /// would collide with the parent's), or the fork file cannot be written.
+    /// would collide with the parent's), the parent header fails the strict
+    /// header parse, or the fork file cannot be written.
     pub fn fork(
         &self,
         parent_id: &str,
@@ -341,11 +345,17 @@ impl SessionStore {
         let fork_at = fork_at.ok_or_else(|| SessionError::ForkPointRequired {
             parent_id: parent_id.to_owned(),
         })?;
+        let parent_header = parse_header(&read_header_line(&parent_path)?).map_err(|detail| {
+            SessionError::Corrupt {
+                path: parent_path.clone(),
+                detail,
+            }
+        })?;
         let header = SessionHeader::fork_of(
             parent_id.to_owned(),
             Uuid::now_v7().to_string(),
             model.to_owned(),
-            inherited_parent_profile(read_header_json(&parent_path)?),
+            parent_header.startup_profile,
         );
         let session_id = header.session_id.clone();
         self.write_header(&header, Some(fork_at))?;
@@ -1328,21 +1338,6 @@ fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
     line
 }
 
-/// The parent's startup profile, read out of a raw header JSON value
-/// (contract 205 fork inheritance): the same serde-default discipline as the
-/// header field itself — a pre-v19 parent (missing key) forks as Full.
-fn inherited_parent_profile(header: serde_json::Value) -> shadow_protocol::StartupProfile {
-    #[derive(serde::Deserialize)]
-    struct ParentProfile {
-        #[serde(default)]
-        startup_profile: shadow_protocol::StartupProfile,
-    }
-    serde_json::from_value::<ParentProfile>(header).map_or_else(
-        |_| shadow_protocol::StartupProfile::Full,
-        |p| p.startup_profile,
-    )
-}
-
 /// Parses a header JSON line into a [`SessionHeader`].
 fn parse_header(line: &str) -> Result<SessionHeader, String> {
     serde_json::from_str(line).map_err(|e| format!("invalid header: {e}"))
@@ -1623,11 +1618,11 @@ fn collapse_prompt_text(text: &str) -> String {
     }
 }
 
-/// Reads and parses ONLY the first line of a session file (the header),
-/// as a raw JSON value — the shared first-line read behind the fork-point
-/// and header-version probes, so neither walks the whole JSONL
-/// (contract 046 single-first-line discipline).
-fn read_header_json(path: &Path) -> Result<Value, SessionError> {
+/// Reads ONLY the first line of a session file (the header), trimmed —
+/// the shared first-line read behind the fork-point and header-version
+/// probes, so neither walks the whole JSONL (contract 046
+/// single-first-line discipline).
+fn read_header_line(path: &Path) -> Result<String, SessionError> {
     let file = fs::File::open(path).map_err(|source| SessionError::Io {
         path: path.to_path_buf(),
         source,
@@ -1640,7 +1635,15 @@ fn read_header_json(path: &Path) -> Result<Value, SessionError> {
             path: path.to_path_buf(),
             source,
         })?;
-    serde_json::from_str(first.trim_end()).map_err(|e| SessionError::Corrupt {
+    Ok(first.trim_end().to_owned())
+}
+
+/// Reads and parses ONLY the first line of a session file (the header),
+/// as a raw JSON value. Lenient on purpose: the field probes that consume
+/// it read individual keys, not the typed header — the strict typed parse
+/// lives in [`parse_header`].
+fn read_header_json(path: &Path) -> Result<Value, SessionError> {
+    serde_json::from_str(&read_header_line(path)?).map_err(|e| SessionError::Corrupt {
         path: path.to_path_buf(),
         detail: format!("invalid header: {e}"),
     })
@@ -2045,6 +2048,8 @@ mod tests {
 
     use chrono::Utc;
     use shadow_protocol::{Event, EventKind, EventOrigin, SessionHeader, ToolResultRef};
+
+    use crate::SessionError;
 
     use super::{
         ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
@@ -5069,5 +5074,59 @@ mod tests {
             "the fork inherits the parent profile"
         );
         assert_eq!(loaded.header.parent_id, Some(parent));
+    }
+
+    #[test]
+    fn test_fork_refuses_corrupt_parent_profile_loudly() {
+        // The fork face parses the parent header through the SAME strict
+        // parser resume uses: a profile word serde cannot classify is a
+        // loud Corrupt, never a silently-Full child of a parent the resume
+        // face itself would refuse.
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir);
+        let parent = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        let path = store.session_path(&parent).expect("path");
+        let raw = std::fs::read_to_string(&path).expect("header reads");
+        let doctored = raw.replacen(
+            "\"startup_profile\":\"minimal\"",
+            "\"startup_profile\":\"minmal\"",
+            1,
+        );
+        assert_ne!(raw, doctored, "the doctoring must hit the profile word");
+        std::fs::write(&path, doctored).expect("header writes");
+        assert!(
+            matches!(
+                store.fork(&parent, "m", Some(0)),
+                Err(SessionError::Corrupt { .. })
+            ),
+            "a corrupt profile word fails the fork loudly"
+        );
+    }
+
+    #[test]
+    fn test_fork_of_legacy_parent_without_profile_key_is_full() {
+        // A pre-v19 parent header carries NO startup_profile key: the
+        // strict parser's serde default reads it as Full and the child
+        // records Full — the same default-fill the resume face applies.
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir);
+        let parent = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        store.append(&parent, &event(1, "warm")).expect("appends");
+        let path = store.session_path(&parent).expect("path");
+        let raw = std::fs::read_to_string(&path).expect("header reads");
+        let legacy = raw.replacen(",\"startup_profile\":\"minimal\"", "", 1);
+        assert_ne!(raw, legacy, "the strip must hit the profile key");
+        std::fs::write(&path, legacy).expect("header writes");
+        let child = store.fork(&parent, "m", Some(1)).expect("forks");
+        let loaded = store.resume(&child).expect("child resumes");
+        assert_eq!(
+            loaded.header.startup_profile,
+            shadow_protocol::StartupProfile::Full,
+            "a keyless parent header forks as Full"
+        );
     }
 }

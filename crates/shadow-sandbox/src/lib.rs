@@ -326,6 +326,11 @@ impl Sandbox {
         // cwd. Container mode passes the host current dir to the runtime
         // client; the container-internal workdir stays operator-controlled.
         builder.current_dir(cwd);
+        // Contract 205: the session-scoped startup switch is stripped by
+        // the SAME single strip the bash tool's direct face uses — a
+        // per-face env_remove here would leak `SHADOW_MINIMAL` through the
+        // sandbox face of every tool-executed nested `shadow`.
+        shadow_core::tooling::strip_session_env(&mut builder);
         // kill_on_drop is the backstop when the whole future is dropped
         // (tool timeout); the process-group guard below covers the tree.
         builder.kill_on_drop(true);

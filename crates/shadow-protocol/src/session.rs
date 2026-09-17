@@ -39,7 +39,10 @@ pub enum StartupProfile {
 
 impl StartupProfile {
     /// The wire word written into the session header (`"full"` /
-    /// `"minimal"`); the same words the TUI / WebUI markers render.
+    /// `"minimal"`); the same words the TUI / WebUI markers render. serde
+    /// (`rename_all`) owns the vocabulary — this view must stay equal to
+    /// it, which [`Self::as_str`]'s lockstep test pins against
+    /// `serde_json::to_value` rather than a second literal list.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -118,10 +121,23 @@ mod tests {
 
     #[test]
     fn test_startup_profile_wire_words_roundtrip() {
-        // The wire words are the single vocabulary every face (header,
-        // TUI marker, WebUI chip, diagnostics) renders.
-        assert_eq!(StartupProfile::Full.as_str(), "full");
-        assert_eq!(StartupProfile::Minimal.as_str(), "minimal");
+        // serde owns the wire vocabulary (`rename_all`); `as_str` is a
+        // derived view pinned HERE against the actual serde output for
+        // every variant — never against a second literal list.
+        for (profile, serde_word) in [
+            (StartupProfile::Full, "full"),
+            (StartupProfile::Minimal, "minimal"),
+        ] {
+            let wire = serde_json::to_value(profile)
+                .ok()
+                .and_then(|wire| wire.as_str().map(str::to_owned));
+            assert_eq!(
+                wire.as_deref(),
+                Some(serde_word),
+                "as_str must stay equal to the serde wire word: {profile:?}"
+            );
+            assert_eq!(profile.as_str(), serde_word);
+        }
         let minimal = SessionHeader::new("s".to_owned(), "m".to_owned(), StartupProfile::Minimal);
         assert_eq!(minimal.startup_profile, StartupProfile::Minimal);
         assert!(StartupProfile::Minimal.is_minimal());

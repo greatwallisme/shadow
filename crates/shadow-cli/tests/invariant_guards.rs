@@ -72,6 +72,14 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
+    // --- contract-205 review F1: the lazy-injection dedup-set readout is a
+    // contract-172 observability query — production assembles through it
+    // only via tests today (the assembly-order regression pin); the count
+    // faces a real consumer when the diagnostics surface reads it.
+    (
+        "lazy_injected_count",
+        "contract-172 observability query over the lazy dedup set; the assembly-order guard (205 review F1) pins the resume seed against it",
+    ),
     // --- contract-188: the shim keeps the historic five-arg signature for
     // embedders; production (CLI/SDK) wires through `wire_runtime_capabilities_tuned`
     // / `cli_runtime_tuned`, which read `shadow.toml` agent settings.
@@ -804,7 +812,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        41,
+        42,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

@@ -283,6 +283,18 @@ pub fn spawn_child_capped(
         .spawn()
 }
 
+/// Strips the session-scoped startup switch from a child process env
+/// (contract 205): `SHADOW_MINIMAL` never crosses the process boundary —
+/// a nested `shadow` inside a tool-executed command decides its own
+/// profile explicitly (the CC `ENV_VARS_TO_REMOVE` parity). This is the
+/// SINGLE strip every spawn face routes through: the bash tool's direct
+/// `local_shell` face AND the sandbox executors' `run_with_timeout` face
+/// (`shadow-sandbox`) — a per-face `env_remove` leaks through the face it
+/// missed.
+pub fn strip_session_env(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    command.env_remove("SHADOW_MINIMAL")
+}
+
 /// Collects a spawned child's piped output under the shared byte cap —
 /// THE single collection path for subprocess output (contract 122).
 ///
@@ -2080,16 +2092,11 @@ async fn local_shell(
     // the graceful path — the spawn-latency race the 133 regression pins.
     let deadline = drain_deadline(run_timeout);
     let mut command_builder = tokio::process::Command::new("sh");
-    command_builder
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        // Contract 205: the minimal switch never crosses the boundary — a
-        // nested `shadow` inside a bash tool call must not inherit the
-        // parent session's profile by accident (the CC ENV_VARS_TO_REMOVE
-        // parity; the variable is folded once at the dispatch entry, so the
-        // child decides its own profile explicitly).
-        .env_remove("SHADOW_MINIMAL")
+    command_builder.arg("-c").arg(command).current_dir(cwd);
+    // Contract 205: the strip is a free function so the sandbox executors
+    // (shadow-sandbox `run_with_timeout`) route through the SAME single
+    // strip — a per-face env_remove leaks through the face it missed.
+    strip_session_env(&mut command_builder)
         .kill_on_drop(true)
         .process_group(0);
     let mut child = spawn_child_capped(&mut command_builder).map_err(|e| ToolError::Execution {
@@ -6829,16 +6836,20 @@ mod tests {
         // inherit the parent session's profile. Verified by REAL shell
         // execution: the var is set in THIS (parent) process, and the
         // child's env must not carry it. No other test in this binary
-        // reads the variable, so the temporary set is race-free here.
-        // SAFETY-free single-threaded env mutation is not available; this
-        // test's window is the whole binary's only reader of the name.
+        // reads the variable, so no observed value can be perturbed.
         let (dir, _guard) = temp_dir();
         let ctx = Arc::new(crate::tools::ToolContext::new(
             dir.clone(),
             std::env::temp_dir(),
         ));
-        // SAFETY: test process; the name has no other reader in this
-        // binary, and the value is removed before the test returns.
+        // SAFETY: test process; matches the env-mutation discipline the
+        // shadow-mcp / shadow-ssh / shadow-lua test suites already use.
+        // The std unsafe contract on `set_var` excludes CONCURRENT env
+        // access (any `getenv` on another thread during the window is a
+        // formal race, and a concurrently spawned child inherits the
+        // variable) — accepted for this narrow window (set immediately
+        // before the spawn, removed immediately after), the same
+        // acceptance those suites make.
         unsafe { std::env::set_var("SHADOW_MINIMAL", "1") };
         let tool = BashTool;
         let output = tool

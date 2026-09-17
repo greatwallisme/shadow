@@ -5480,6 +5480,17 @@ impl Renderer {
             PermissionMode::Never => Some(Color::Red),
             _ => None,
         };
+        // Transient hints follow the state segments (the removed shortcuts
+        // hint's slot): exit confirmation and the running interrupt hint
+        // keep their former wording — but never at the cost of the
+        // contract-131 hard floor. The floor is measured, not assumed: the
+        // model+ctx segments depend on the width themselves (label form,
+        // percent form), so the stats spans are built first and the hint is
+        // priced against what actually remains. Degradation ladder
+        // (contract-154 keeps the trailing `%` inside the width): full text
+        // -> single `!` -> absent.
+        let stats = self.stats_spans(model, width);
+        let floor = stats.iter().map(Span::width).sum::<usize>() as u16;
         // Contract 182 width bands, driven by the contract-131 hard-floor
         // arithmetic (the widest compact stats row is `deepseek ctx 100%`
         // = 17 columns):
@@ -5492,27 +5503,33 @@ impl Renderer {
         if width >= MODE_FLOOR_WIDTH {
             spans.push(self.span(model.permission_mode.label(), mode_color));
             // Contract 205: the minimal marker rides the mode segment —
-            // Full renders nothing (byte-identical to the pre-205 bar).
+            // Full renders nothing (byte-identical to the pre-205 bar). The
+            // marker is the NEWEST, lowest-priority face on the bar: it is
+            // priced the way the hints are (measured against the floor, not
+            // assumed), and yields before the contract-131/154 hard floor
+            // and the contract-182 effort segment — the 205 review F5 (an
+            // unpriced 11-column push clipped the stats floor at 25-42
+            // columns).
             if model.startup_profile.is_minimal() {
-                spans.push(Span::raw(" · "));
-                spans.push(self.span("minimal", Some(self.palette.dim)));
+                let prefix = spans.iter().map(Span::width).sum::<usize>() as u16;
+                let sep: u16 = if width < NARROW_BREAKPOINT { 1 } else { 3 };
+                let effort_w: u16 = if width >= NARROW_BREAKPOINT {
+                    Span::raw(" · ").width() as u16 + Span::raw(model.effort.label()).width() as u16
+                } else {
+                    0
+                };
+                let marker_w = Span::raw(" · ").width() as u16
+                    + Span::raw(model.startup_profile.as_str()).width() as u16;
+                if prefix + marker_w + effort_w + sep + floor <= width {
+                    spans.push(Span::raw(" · "));
+                    spans.push(self.span(model.startup_profile.as_str(), Some(self.palette.dim)));
+                }
             }
             if width >= NARROW_BREAKPOINT {
                 spans.push(Span::raw(" · "));
                 spans.push(self.span(model.effort.label(), Some(self.palette.dim)));
             }
         }
-        // Transient hints follow the state segments (the removed shortcuts
-        // hint's slot): exit confirmation and the running interrupt hint
-        // keep their former wording — but never at the cost of the
-        // contract-131 hard floor. The floor is measured, not assumed: the
-        // model+ctx segments depend on the width themselves (label form,
-        // percent form), so the stats spans are built first and the hint is
-        // priced against what actually remains. Degradation ladder
-        // (contract-154 keeps the trailing `%` inside the width): full text
-        // -> single `!` -> absent.
-        let stats = self.stats_spans(model, width);
-        let floor = stats.iter().map(Span::width).sum::<usize>() as u16;
         let full_hint = if model.exit_pending {
             Some("press ctrl+c again to exit")
         } else if model.activity.running {
@@ -9017,6 +9034,68 @@ mod tests {
             footer.matches("ask").count(),
             1,
             "permission mode still appears exactly once"
+        );
+    }
+
+    #[test]
+    fn test_minimal_marker_yields_to_hard_floor_at_narrow_width() {
+        // 205 review F5: the marker is the lowest-priority face on the bar
+        // — it is PRICED against the contract-131/154 hard floor instead of
+        // pushing it off. At 30 columns the 11-column marker cannot fit
+        // before the floor (`deepseek ctx 100%` = 17 + `ask` 3 + sep 1),
+        // so it yields and the floor survives byte-intact.
+        let mut model = Model::new();
+        model.startup_profile = shadow_protocol::StartupProfile::Minimal;
+        model.apply(turn_started());
+        // The WIDEST compact floor is the contract-131 worst case
+        // (`deepseek ctx 100%` = 17 columns) — a full window pins it.
+        model.stats = super::UiStats {
+            ctx_used: 10_000,
+            ctx_window: 10_000,
+            ..model.stats.clone()
+        };
+        let lines = render_lines(&mut model, 30, 8);
+        let footer = lines.last().expect("footer");
+        assert!(
+            !footer.contains("minimal"),
+            "the marker yields before the floor: {footer:?}"
+        );
+        assert!(
+            footer.contains("deepseek") && footer.contains("ctx 100%"),
+            "the floor survives: {footer:?}"
+        );
+
+        // Two columns wider the same bar fits: marker and floor together.
+        let lines = render_lines(&mut model, 32, 8);
+        let footer = lines.last().expect("footer");
+        assert!(
+            footer.contains("ask · minimal") && footer.contains("ctx 100%"),
+            "marker and floor coexist once the width allows: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_minimal_marker_yields_to_effort_segment() {
+        // From NARROW_BREAKPOINT (40) up the contract-182 effort segment
+        // joins; the marker yields before effort too (the newest,
+        // lowest-priority face never crowds the state segments).
+        let mut model = Model::new();
+        model.startup_profile = shadow_protocol::StartupProfile::Minimal;
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 1000,
+            ctx_window: 10_000,
+            ..model.stats.clone()
+        };
+        let lines = render_lines(&mut model, 40, 8);
+        let footer = lines.last().expect("footer");
+        assert!(
+            !footer.contains("minimal"),
+            "the marker yields before the effort segment: {footer:?}"
+        );
+        assert!(
+            footer.contains("default"),
+            "the effort segment survives: {footer:?}"
         );
     }
 

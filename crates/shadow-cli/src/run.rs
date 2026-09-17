@@ -2137,10 +2137,11 @@ async fn sandbox_or_exit(
 /// downgrades to running without persistence instead of failing the turn.
 /// The loaded events ride along (empty for a fresh session) so the
 /// compaction-input attach reuses this SINGLE load instead of a second
-/// `store.load` (contract 118). The effective startup profile rides back
-/// (contract 205): a resumed session folds to its OWN header's profile —
-/// the launch flag only shapes fresh sessions — so the caller composes the
-/// prompt from the same resolution.
+/// `store.load` (contract 118). A fresh session records the LAUNCH profile
+/// (contract 205) — the create arm runs only after the assembly
+/// validations passed, so a classified startup failure leaves no session
+/// file behind (205 review F3) — and a resume replays under its OWN
+/// header's profile, the resume-time single source.
 fn resolve_session(
     store: &shadow_rollout::SessionStore,
     agent: &mut AgentLoop,
@@ -2149,7 +2150,7 @@ fn resolve_session(
     resume: Option<&String>,
     persisted: &mut bool,
     json: bool,
-) -> Option<(String, Vec<Event>, shadow_protocol::StartupProfile)> {
+) -> Option<(String, Vec<Event>)> {
     match resume {
         // The resume seed reads the SAME store the create arm writes (the
         // caller passes the process store in production; tests pass a temp
@@ -2163,8 +2164,7 @@ fn resolve_session(
                 agent.set_compact_counter(shadow_core::compaction::last_compact_index(
                     &loaded.events,
                 ));
-                let effective = loaded.startup_profile;
-                Some((id.clone(), loaded.events, effective))
+                Some((id.clone(), loaded.events))
             }
             Err(e) => {
                 if json {
@@ -2182,7 +2182,7 @@ fn resolve_session(
             }
         },
         None => match store.create(provider_model, startup_profile) {
-            Ok(id) => Some((id, Vec::new(), startup_profile)),
+            Ok(id) => Some((id, Vec::new())),
             Err(e) => {
                 *persisted = false;
                 err_out(format!(
@@ -2315,7 +2315,6 @@ fn open_memory_store_in(
 pub(crate) fn apply_memory_instructions(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
-    startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<
     (
         Option<shadow_memory::MemoryStore>,
@@ -2344,7 +2343,6 @@ pub(crate) fn apply_memory_instructions(
         shadow_instructions::InstructionLoader::platform_global_dir(),
         &layer,
         crate::completion::global_skills_dir(),
-        startup_profile,
     );
     // Contract 180: a read-time index truncation is operator-visible — the
     // same WARNING the model received rides the stderr diagnostic trail
@@ -2484,9 +2482,6 @@ pub(crate) fn apply_project_instructions_with_globals(
     global_dir: Option<std::path::PathBuf>,
     memory_layer: &str,
     skills_global_dir: Option<std::path::PathBuf>,
-    // Contract 206 renames this back when the Minimal composition branch
-    // lands; the param is threaded NOW so the assembly signatures settle.
-    _startup_profile: shadow_protocol::StartupProfile,
 ) -> SessionPromptLayers {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
@@ -2876,10 +2871,42 @@ pub async fn run(
     if let Err(e) = apply_hooks(&mut agent, &wired_context, config.as_ref()) {
         return fail(json, &e, 2);
     }
-    // The session identity resolves BEFORE the prompt assembly (contract
-    // 205): the session header is the profile's resume-time single source,
-    // so the composition below must already fold to the effective profile —
-    // a resumed session's own header, not the launch flag.
+    // Contract 160: resolve the memory store once (invalid `[memory]` keys
+    // fail the run here — a zero cadence is a classified startup error, never
+    // a silent default), render the index layer over it, and let the same
+    // store feed the turn-end recaller below.
+    let (memory_store, memory_settings, _) =
+        match apply_memory_instructions(&mut agent, config.as_ref()) {
+            Ok(triple) => triple,
+            Err(e) => return fail(json, &e, 2),
+        };
+    // Contract 200: the resolved `[compaction]` collapse settings ride the
+    // SAME assembly pass (invalid keys fail the session build loudly).
+    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
+        Ok(settings) => settings,
+        Err(e) => return fail(json, &e, 2),
+    };
+    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
+    // The recaller forks the assembled session (provider, registry, prompt
+    // prefix); `None` when memory is disabled — no store, no observer. The
+    // settings ride the SAME resolution the assembly made (one pass, no
+    // re-resolve).
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
+        let boundary = child_boundary_from(&limits);
+        shadow_core::memory::MemoryRecaller::new(
+            store,
+            settings,
+            Arc::clone(&provider),
+            &agent,
+            Arc::clone(agent.registry()),
+            boundary,
+        )
+    });
+    // The session identity resolves AFTER the assembly: a classified
+    // startup failure ([memory] / [compaction]) must not leave a session
+    // file behind (205 review F3), and the resume seed re-enters injected
+    // paths into the lazy-instruction dedup set, which only exists once
+    // the assembly above armed it (205 review F1).
     let store = session_store();
     // The `--continue` face (contract 192): the most recent resumable
     // session in THIS project resolves directly — headless run has no
@@ -2912,47 +2939,15 @@ pub async fn run(
         &mut persisted,
         json,
     );
-    let (session_id, session_events, effective_profile) = match resolved {
-        Some((id, events, profile)) => (Some(id), Some(events), profile),
-        None => (None, None, startup_profile),
+    let (session_id, session_events) = match resolved {
+        Some((id, events)) => (Some(id), Some(events)),
+        None => (None, None),
     };
     // A failed --resume exits after the diagnostic; a failed create only
     // downgrades persistence (the turn still runs).
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(1);
     }
-    // Contract 160: resolve the memory store once (invalid `[memory]` keys
-    // fail the run here — a zero cadence is a classified startup error, never
-    // a silent default), render the index layer over it, and let the same
-    // store feed the turn-end recaller below. The composition folds to the
-    // session's effective profile (contract 205).
-    let (memory_store, memory_settings, _) =
-        match apply_memory_instructions(&mut agent, config.as_ref(), effective_profile) {
-            Ok(triple) => triple,
-            Err(e) => return fail(json, &e, 2),
-        };
-    // Contract 200: the resolved `[compaction]` collapse settings ride the
-    // SAME assembly pass (invalid keys fail the session build loudly).
-    let collapse = match shadow_config::collapse_settings_from_config(config.as_ref()) {
-        Ok(settings) => settings,
-        Err(e) => return fail(json, &e, 2),
-    };
-    agent.set_collapse_config(collapse.collapse_model, collapse.collapse_stage_tokens);
-    // The recaller forks the assembled session (provider, registry, prompt
-    // prefix); `None` when memory is disabled — no store, no observer. The
-    // settings ride the SAME resolution the assembly made (one pass, no
-    // re-resolve).
-    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
-        let boundary = child_boundary_from(&limits);
-        shadow_core::memory::MemoryRecaller::new(
-            store,
-            settings,
-            Arc::clone(&provider),
-            &agent,
-            Arc::clone(agent.registry()),
-            boundary,
-        )
-    });
     attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
     // UserPrompt event in one call (contract 076). Contract 160 revision:
@@ -3425,7 +3420,6 @@ mod tests {
             shadow_instructions::InstructionLoader::platform_global_dir(),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
     }
 
@@ -7091,7 +7085,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7129,7 +7122,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let positions = [
@@ -7172,7 +7164,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7210,7 +7201,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7229,7 +7219,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
         assert_eq!(
@@ -7299,7 +7288,6 @@ mod tests {
             Some(bad_root.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(prompt.contains("# Shadow"), "baseline survives the failure");
@@ -7328,7 +7316,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let frozen = agent
             .context_manager()
@@ -7383,7 +7370,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let first = agent
             .context_manager()
@@ -7427,7 +7413,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let root_pos = prompt
@@ -7457,7 +7442,6 @@ mod tests {
             None,
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7570,7 +7554,6 @@ mod tests {
             None,
             "MEMORY-INDEX-LINE",
             Some(dir.join("no-global-skills")),
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7610,7 +7593,6 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7645,7 +7627,6 @@ mod tests {
             None,
             "",
             Some(dir.join("global-skills")),
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7673,7 +7654,6 @@ mod tests {
             None,
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7838,7 +7818,6 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
-            shadow_protocol::StartupProfile::Full,
         );
         let frozen = agent.context_manager().system_prompt().expect("prompt set");
         assert!(frozen.contains("- alpha:"), "first skill listed");
@@ -7851,7 +7830,6 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
-            shadow_protocol::StartupProfile::Full,
         );
         assert_eq!(
             agent.context_manager().system_prompt().as_deref(),
@@ -7882,7 +7860,6 @@ mod tests {
                 None,
                 "",
                 Some(dir.join("no-global-skills")),
-                shadow_protocol::StartupProfile::Full,
             );
             prompts.push(agent.context_manager().system_prompt().expect("prompt"));
         }
@@ -9405,14 +9382,79 @@ mod tests {
             &mut persisted,
             false,
         );
-        let (resolved_id, _events, effective) = resolved.expect("resume resolves");
+        let (resolved_id, _events) = resolved.expect("resume resolves");
         assert_eq!(resolved_id, id, "the same session resumes");
+        assert!(persisted);
+        // The header is the profile's resume-time single source: the seed
+        // replays under the session's OWN profile — the launch flag loses.
+        let mut seeded = wired_agent(&dir);
+        let loaded = super::seed_from_store(&mut seeded, &id, &store).expect("seeds");
         assert_eq!(
-            effective,
+            loaded.startup_profile,
             shadow_protocol::StartupProfile::Full,
             "the header profile wins over the launch flag"
         );
-        assert!(persisted);
+    }
+
+    #[test]
+    fn test_resume_seed_lands_after_assembly_arms_lazy_dedup() {
+        // 205 review F1 regression pin: the assembly arms the
+        // lazy-instruction tracker; the resume seed re-enters the injected
+        // paths into THAT armed set. The 205 reorder seeded BEFORE the arm
+        // — seed_lazy_injected_from_events hit an unarmed tracker and
+        // silently no-oped, so the resumed session re-injected a duplicate
+        // reminder and broke the wire prefix. The restored order (assembly
+        // → resolution) leaves the dedup set populated.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "mod/AGENTS.md", "mod guidance\n");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads trusted config");
+        assert!(config.project_trusted(), "the fixture must arm a tracker");
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let injected = shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "t1".to_owned(),
+            kind: shadow_protocol::EventKind::LazyInstructionInjected {
+                path: dir.join("mod").join("AGENTS.md").display().to_string(),
+                content: "<system-reminder>mod guidance</system-reminder>".to_owned(),
+            },
+            origin: None,
+        };
+        store.append(&id, &injected).expect("appends");
+        // The restored order: assembly FIRST (arms the tracker), then the
+        // resume seed — the dedup set ends up holding the injected path.
+        let mut agent = wired_agent(&dir);
+        super::apply_memory_instructions(&mut agent, Some(&config))
+            .expect("the assembly arms the tracker");
+        assert_eq!(
+            agent.lazy_injected_count(),
+            Some(0),
+            "armed, nothing seeded yet"
+        );
+        let mut persisted = true;
+        super::resolve_session(
+            &store,
+            &mut agent,
+            "deepseek-v4-flash",
+            shadow_protocol::StartupProfile::Full,
+            Some(&id),
+            &mut persisted,
+            false,
+        )
+        .expect("resume resolves");
+        assert_eq!(
+            agent.lazy_injected_count(),
+            Some(1),
+            "the seeded injection re-entered the armed dedup set"
+        );
     }
 
     #[test]
@@ -9436,25 +9478,27 @@ mod tests {
     }
 
     #[test]
-    fn test_minimal_rpc_assembles_with_profile() {
-        // The rpc face shares the run assembly factory: the profile rides
-        // `apply_memory_instructions` into the composition (the same call
-        // the rpc entry makes), and rpc PERSISTS NO SESSION FILE (contract
-        // 193) — so the header face of this profile lives on the serve /
-        // run / interactive sessions only. Amended-scenario note: the
-        // spec's "会话头 startup_profile 为 minimal" premise is physically
-        // impossible on rpc; the observable face is the factory receiving
-        // Minimal plus the zero-session invariant.
+    fn test_minimal_rpc_folds_with_zero_persistence() {
+        // The rpc face has NO session persistence (contract 193) and, in
+        // the 205 skeleton, no other profile consumer — the observable
+        // face is the dispatch fold reaching the rpc invocation (the flag
+        // parses on rpc) plus the zero-session invariant. Amended-scenario
+        // note (205 review F8): the earlier "factory receives Minimal"
+        // premise threaded a param rpc could not consume; the assembly
+        // threading lands with 206/207 together with its real consumer.
+        let cli = <crate::Cli as clap::Parser>::try_parse_from(["shadow", "--minimal", "rpc"])
+            .expect("parses");
+        assert!(
+            cli.minimal,
+            "--minimal parses on the rpc subcommand (global flag)"
+        );
+        assert_eq!(
+            crate::fold_startup_profile(cli.minimal, None),
+            shadow_protocol::StartupProfile::Minimal,
+            "the dispatch fold reaches the rpc invocation"
+        );
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
-        let mut agent = wired_agent(&dir);
-        let (memory_store, _settings, _layers) = super::apply_memory_instructions(
-            &mut agent,
-            None,
-            shadow_protocol::StartupProfile::Minimal,
-        )
-        .expect("the shared factory assembles under Minimal");
-        assert!(memory_store.is_none(), "no config, no memory store");
         let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
         assert!(
             store.session_summaries().is_empty(),
@@ -9518,7 +9562,6 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
-            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent
             .context_manager()
