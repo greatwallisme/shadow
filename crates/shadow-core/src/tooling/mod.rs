@@ -2084,6 +2084,12 @@ async fn local_shell(
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
+        // Contract 205: the minimal switch never crosses the boundary — a
+        // nested `shadow` inside a bash tool call must not inherit the
+        // parent session's profile by accident (the CC ENV_VARS_TO_REMOVE
+        // parity; the variable is folded once at the dispatch entry, so the
+        // child decides its own profile explicitly).
+        .env_remove("SHADOW_MINIMAL")
         .kill_on_drop(true)
         .process_group(0);
     let mut child = spawn_child_capped(&mut command_builder).map_err(|e| ToolError::Execution {
@@ -6814,6 +6820,43 @@ mod tests {
         fn check_path(&self, _path: &std::path::Path) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn test_bash_child_env_strips_shadow_minimal() {
+        // Contract 205: the minimal switch never crosses the process
+        // boundary — a nested `shadow` inside a bash tool call must not
+        // inherit the parent session's profile. Verified by REAL shell
+        // execution: the var is set in THIS (parent) process, and the
+        // child's env must not carry it. No other test in this binary
+        // reads the variable, so the temporary set is race-free here.
+        // SAFETY-free single-threaded env mutation is not available; this
+        // test's window is the whole binary's only reader of the name.
+        let (dir, _guard) = temp_dir();
+        let ctx = Arc::new(crate::tools::ToolContext::new(
+            dir.clone(),
+            std::env::temp_dir(),
+        ));
+        // SAFETY: test process; the name has no other reader in this
+        // binary, and the value is removed before the test returns.
+        unsafe { std::env::set_var("SHADOW_MINIMAL", "1") };
+        let tool = BashTool;
+        let output = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "printf '%s' \"${SHADOW_MINIMAL-UNSET}\"" }),
+            )
+            .await
+            .expect("bash runs");
+        // SAFETY: mirror of the set above; the child has exited by now.
+        unsafe { std::env::remove_var("SHADOW_MINIMAL") };
+        // The sanitized output wraps the capture in external-data markers;
+        // the needle is the child's own print, not the wrapper.
+        assert!(
+            !output.is_error && output.text.contains("UNSET"),
+            "the child env must not carry SHADOW_MINIMAL: {:?}",
+            output.text
+        );
     }
 
     #[tokio::test]

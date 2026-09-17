@@ -279,6 +279,11 @@ impl ServeHarness {
     /// resolved it into the tool context — one cwd per session,
     /// structurally impossible to diverge).
     ///
+    /// `startup_profile` is the serve process's folded startup profile
+    /// (contract 205): the session header records it, so every remote
+    /// session this serve instance creates carries the profile the
+    /// operator started the process under.
+    ///
     /// # Errors
     ///
     /// Returns the storage error when the session file cannot be written.
@@ -288,8 +293,11 @@ impl ServeHarness {
         recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
         audit_enabled: bool,
         project_root: &std::path::Path,
+        startup_profile: shadow_protocol::StartupProfile,
     ) -> Result<Self, String> {
-        let session_id = store.create(harness.model()).map_err(|e| e.to_string())?;
+        let session_id = store
+            .create(harness.model(), startup_profile)
+            .map_err(|e| e.to_string())?;
         let audit = audit_enabled.then(|| {
             let path = audit_log_path(project_root, &session_id);
             let mut log = AuditLog::with_header(&session_id, chrono::Utc::now());

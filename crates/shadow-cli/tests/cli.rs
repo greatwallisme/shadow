@@ -570,7 +570,9 @@ fn test_cli_resume_session() {
     let (dir, _guard) = temp_root();
     // Persist a session with one event under <dir>/.shadow.
     let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
-    let session_id = store.create("deepseek-v4-flash").expect("session creates");
+    let session_id = store
+        .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+        .expect("session creates");
     store
         .append(
             &session_id,
@@ -930,6 +932,7 @@ fn seed_session(dir: &Path, session_id: &str) {
         created_at: chrono::Utc::now(),
         parent_id: None,
         model: "deepseek-v4-flash".to_owned(),
+        startup_profile: shadow_protocol::StartupProfile::Full,
     };
     let events = [
         Event {
@@ -1100,4 +1103,141 @@ fn test_audit_export_refuses_overwrite() {
     );
     let content = std::fs::read_to_string(&out_path).expect("file survives");
     assert_eq!(content, "precious bytes", "the existing file is untouched");
+}
+
+// --- Contract 205: the minimal startup profile ---
+
+#[test]
+fn test_minimal_run_assembles_with_profile() {
+    // `shadow run --minimal` folds the Minimal profile at dispatch and
+    // records it on the fresh session's header (the --fixture provider
+    // keeps the run offline; the session lands under the temp root's
+    // project store).
+    let (dir, guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .args(["run", "--minimal", "--fixture"])
+        .arg(&fixture)
+        .arg("hello")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .output()
+        .expect("run spawns");
+    assert!(
+        output.status.success(),
+        "run --minimal succeeds: {:?} {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let sessions = dir.join(".shadow/sessions");
+    let mut minimal_headers = 0;
+    for entry in std::fs::read_dir(&sessions).expect("sessions dir reads") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let first = std::fs::read_to_string(&path)
+            .expect("session reads")
+            .lines()
+            .next()
+            .expect("header line")
+            .to_owned();
+        let header: serde_json::Value = serde_json::from_str(&first).expect("header parses");
+        assert_eq!(
+            header["startup_profile"], "minimal",
+            "the fresh session records the minimal profile: {first}"
+        );
+        minimal_headers += 1;
+    }
+    assert_eq!(minimal_headers, 1, "exactly the one run session exists");
+    drop(guard);
+}
+
+#[test]
+fn test_minimal_env_var_run_records_profile() {
+    // `SHADOW_MINIMAL=1` folds the same Minimal profile with no flag.
+    let (dir, guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .args(["run", "--fixture"])
+        .arg(&fixture)
+        .arg("hello")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("SHADOW_MINIMAL", "1")
+        .output()
+        .expect("run spawns");
+    assert!(output.status.success(), "env run succeeds");
+    let sessions = dir.join(".shadow/sessions");
+    for entry in std::fs::read_dir(&sessions).expect("sessions dir reads") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let first = std::fs::read_to_string(&path)
+            .expect("session reads")
+            .lines()
+            .next()
+            .expect("header line")
+            .to_owned();
+        let header: serde_json::Value = serde_json::from_str(&first).expect("header parses");
+        assert_eq!(
+            header["startup_profile"], "minimal",
+            "the env variable folds Minimal on the header"
+        );
+    }
+    drop(guard);
+}
+
+#[test]
+fn test_minimal_resume_of_full_session_stays_full() {
+    // The header is the resume-time single source: --minimal resuming a
+    // Full session runs Full with a zero-error process (exit code 0). The
+    // resumed session file's header line is never rewritten (append-only).
+    let (dir, guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    // Seed a Full-profile session through a plain run.
+    let first = Command::new(binary())
+        .args(["run", "--fixture"])
+        .arg(&fixture)
+        .arg("hello")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env_remove("SHADOW_MINIMAL")
+        .output()
+        .expect("first run spawns");
+    assert!(first.status.success(), "first run succeeds");
+    let sessions = dir.join(".shadow/sessions");
+    let mut full_id = String::new();
+    for entry in std::fs::read_dir(&sessions).expect("sessions dir reads") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let first_line = std::fs::read_to_string(&path)
+            .expect("session reads")
+            .lines()
+            .next()
+            .expect("header")
+            .to_owned();
+        let header: serde_json::Value = serde_json::from_str(&first_line).expect("parses");
+        assert_eq!(header["startup_profile"], "full", "seed session is Full");
+        full_id = header["session_id"].as_str().expect("id").to_owned();
+    }
+    // Resume it under --minimal: the effective profile folds back to the
+    // header's Full and the process exits clean.
+    let second = Command::new(binary())
+        .args(["run", "--minimal", "--resume", &full_id, "--fixture"])
+        .arg(&fixture)
+        .arg("again")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .output()
+        .expect("resume run spawns");
+    assert!(
+        second.status.success(),
+        "resume under --minimal succeeds with zero errors: {:?}",
+        String::from_utf8_lossy(&second.stderr),
+    );
+    drop(guard);
 }

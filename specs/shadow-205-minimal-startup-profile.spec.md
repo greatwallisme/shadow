@@ -1,0 +1,192 @@
+spec: task
+name: "极简模式启动剖面：--minimal 旗标 / StartupProfile 穿层 / 会话头标记 / 四模式与派生继承"
+inherits: project
+tags: [minimal-mode, startup-profile, cli, session, wiring]
+depends: []
+estimate: 1d
+---
+
+## 意图
+
+为 shadow 引入极简模式的启动剖面骨架（对齐 CC `--bare`/`CLAUDE_CODE_SIMPLE`，
+研究定案见 `doc/reference/cc-minimal-mode-research.md` §六）：`--minimal` 全局
+旗标与 `SHADOW_MINIMAL=1` 环境变量（OR 语义）在 `dispatch` 入口收口折叠为
+`StartupProfile{Full, Minimal}`，作为参数穿入全部共享装配函数——不复制 CC 的
+全局 env 散布检查。本合约只做剖面：旗标/env 解析、装配穿层、会话头标记落盘与
+resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖面可见性标记
+（TUI 状态栏/WebUI 会话头）；prompt 与工具面（206）、发现面闸门（207）由后续
+合约承接。
+
+## 已定决策
+
+- 旗标：`crates/shadow-cli/src/lib.rs` `Cli` 增 `#[arg(long, global = true)]
+  minimal: bool`（沿 `debug` 旗标先例；`global = true` 使 run/rpc/serve 子命令
+  全部可达）。`--` 分隔符之后的 argv 不参与判定（clap 解析天然满足）；用户
+  prompt/参数文本中的 `--minimal` 字样不触发
+- 环境变量：`SHADOW_MINIMAL=1` 与旗标 OR 语义；仅在 `dispatch` 入口收口读取
+  一次折叠进 `StartupProfile`，装配点之外禁止任何 env 直查（结构守卫纪律：
+  改装配层，不散布检查点）
+- 剖面类型：`pub enum StartupProfile { Full, Minimal }` 定义于
+  `crates/shadow-protocol`（与会话头 `startup_profile` 字段同源单源；core 消费
+  bash 子进程 env 剥除、cli/tui/server 穿层均符合依赖方向——禁止定义于
+  shadow-cli，core 反向依赖 cli 触红线）；dispatch 收口折叠后穿入
+  `load_config` 链、`apply_project_instructions_with_globals`、`hooks_from_config`、
+  `start_mcp_background_wiring`、`attach_lsp_faces`、serve `assemble_driver`
+  （均在 shadow-cli）、shadow-core bash 工具 env 构造（`tooling/mod.rs`）
+- 作用面 [2026-09-17 用户定夺]：四模式全部接受——interactive/run/rpc/serve；
+  serve 实例的全部远程会话沿用其启动剖面（宽于 191 `debug` 的 serve 拒绝先例，
+  serve 仍拒绝 `debug` 不变）
+- 会话头标记：`shadow-protocol` 会话 JSONL meta 增 `startup_profile` 字段
+  （serde default `"full"`）；`CURRENT_SESSION_VERSION` bump 一档 + shadow-contract
+  快照与迁移钉补步（034 纪律）；旧版本会话 resume 读回 Full 不破
+- resume 语义：会话头标记是剖面的唯一真源——resume 按标记还原，启动旗标仅在
+  新建会话时生效；`--minimal` resume 一个 Full 会话按 Full 运行且不报错
+- fork/派生继承 [2026-09-17 用户定夺，偏离 CC 阻断语义]：fork-at-zero 新会话
+  （/clear //reset //new）与 193 rewind 分支继承父会话剖面标记，不阻断
+  （shadow 无 CC 式会话复制功能，fork-at-zero 是内部延续）；极简无子代理派生
+  （206 六核心件清单排除 task），不存在子代理继承面
+- 子进程环境：bash 工具执行 env 构造剥除 `SHADOW_MINIMAL`（对齐 CC
+  `ENV_VARS_TO_REMOVE`；嵌套 `shadow` 不因继承意外进入极简）
+- Full 不变量：Full 剖面下装配输出与现状基线快照逐字节相同——系统提示词组合
+  输出、工具清单、hooks 注册三面零 diff（守卫测试逐字节断言；快照由本合约
+  实施提交先行固化）
+- 剖面可见性 [2026-09-17 用户定夺]：Minimal 会话在 TUI 状态栏与 WebUI 会话
+  界面显示极简标记——TUI 走 `permission_mode` 同路（interactive 传入 TUI
+  model，TUI 只渲染不决策，标记渲染紧邻 mode 段）；WebUI 经 serve driver
+  会话 meta 透传显示于会话头；Full 剖面零标记（输出与现状逐字节相同）。
+  CC 对照：CC bare 无任何模式指示（主要面向 headless `-p`），shadow 反其道
+  显示——用户须知道命令面为何收窄
+
+## 边界
+
+### Allowed Changes
+- crates/shadow-cli/**
+- crates/shadow-protocol/**
+- crates/shadow-contract/**
+- crates/shadow-core/src/tooling/mod.rs（仅剖面参数穿层：bash 子进程 env 剥除
+  SHADOW_MINIMAL）
+- crates/shadow-tui/**（仅状态栏 minimal 标记渲染面）
+- crates/shadow-server/**（仅 WebUI 会话头 minimal 标记与 driver meta 透传）
+- specs/shadow-205-minimal-startup-profile.spec.md
+
+### 禁止做
+- 不在本合约实现任何发现面闸门（指令/记忆/skills/agents/hooks/MCP/LSP/Lua/keyring
+  的关闭行为属 207）
+- 不改 baseline.md、不新建 baseline-minimal.md、不改工具描述（206 职责）
+- 不新增全局 env 扫描点（`SHADOW_MINIMAL` 只在 `dispatch` 收口读取一次）
+- 不新增 CLI 子命令、不新增 shadow.toml 配置键
+- 不改 serve WS 消息既有字段语义（WebUI minimal 标记经会话 meta additive
+  字段透传，serde default 旧客户端兼容——204 v18 同纪律）
+
+## 排除范围
+
+- prompt 资产与工具面（206）
+- 发现面/预取/keyring/压缩重组沿用闸门（207）
+- 显式放行旗标：`--add-dir`/`--mcp-config`/`--agents` 等价物不新设
+  [2026-09-17 D3 用户定夺——shadow 现有 CLI 无任何 CC 式显式放行承载物，
+  极简显式输入 = 用户 prompt + 既有旗标（resume/-c/no_approve/debug 照常）]
+- SDK crate（shadow-sdk）独立 API 面变更（rpc 路径经 run 共享工厂自然获得剖面，
+  SDK 直连 API 的显式剖面参数留待后续批次）
+- resume 会话选择器列表的剖面列（选择器仍按现状显示，仅会话进入后的状态栏
+  显示标记；列表列可后补）
+
+## 完成条件
+
+场景: --minimal 旗标折叠为 Minimal 剖面
+  测试: test_minimal_flag_folds_to_startup_profile
+  假设 `Cli` 解析到 --minimal 旗标
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Minimal 且共享装配函数收到 Minimal
+
+场景: SHADOW_MINIMAL 环境变量等价
+  测试: test_shadow_minimal_env_folds_to_startup_profile
+  假设 进程环境含 SHADOW_MINIMAL=1 且命令行无 --minimal
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Minimal
+
+场景: 旗标与环境变量 OR 语义
+  测试: test_minimal_flag_and_env_are_or_semantics
+  假设 四组启动形态分别仅旗标、仅环境变量、两者皆有、两者皆无
+  当 dispatch 逐组折叠
+  那么 前三组产出 Minimal 且最后一组产出 Full
+
+场景: prompt 文本中的 --minimal 字样不触发
+  测试: test_minimal_literal_in_prompt_does_not_trigger
+  假设 run 子命令 prompt 文本含 "--minimal" 字样且命令行无该旗标、环境无该变量
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Full
+
+场景: 会话头标记落盘
+  测试: test_minimal_session_header_records_profile
+  假设 以 Minimal 剖面（startup_profile="minimal"）新建会话
+  当 会话 JSONL meta 落盘
+  那么 startup_profile 字段值为 "minimal"
+
+场景: 旧版本会话 resume 读回 Full 不破
+  测试: test_resume_legacy_session_without_profile_field_is_full
+  假设 一份缺 startup_profile 字段的旧版本会话 JSONL
+  当 resume 还原
+  那么 剖面为 Full 且会话可继续回放
+
+场景: resume 按会话头标记还原
+  测试: test_resume_profile_follows_session_header_not_flag
+  假设 一份 startup_profile 为 "full" 的会话且本次启动携带 --minimal
+  当 resume 还原
+  那么 剖面为 Full 且进程零错误退出码零警告
+
+场景: fork-at-zero 继承剖面
+  测试: test_fork_at_zero_inherits_profile
+  假设 Minimal 剖面（startup_profile="minimal"）会话内执行 /clear
+  当 新会话文件创建
+  那么 新会话头 startup_profile 仍为 "minimal"
+
+场景: bash 子进程环境剥除 SHADOW_MINIMAL
+  测试: test_bash_child_env_strips_shadow_minimal
+  假设 Minimal 会话进程环境含 SHADOW_MINIMAL=1
+  当 bash 工具构造子进程 env
+  那么 子进程 env 不含 SHADOW_MINIMAL 且其余继承项不变
+
+场景: interactive 模式作用面以 Minimal 剖面装配
+  测试: test_minimal_interactive_assembles_with_profile
+  假设 shadow --minimal 以 startup_profile="minimal" 剖面启动 interactive TUI
+  当 会话装配完成
+  那么 共享装配函数收到 Minimal 且会话头 startup_profile 为 "minimal"
+
+场景: run 以 Minimal 剖面装配
+  测试: test_minimal_run_assembles_with_profile
+  假设 shadow run --minimal "任务" 以 startup_profile="minimal" 剖面启动
+  当 headless 会话装配完成
+  那么 共享工厂收到 Minimal 且会话头 startup_profile 为 "minimal"
+
+场景: rpc 以 Minimal 剖面装配
+  测试: test_minimal_rpc_assembles_with_profile
+  假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
+  当 会话装配完成
+  那么 run 共享装配工厂收到 Minimal 且 rpc 不持久化任何会话文件（193 既有不变量，2026-09-17 实现期修订：rpc 无会话文件，原「会话头 startup_profile 为 minimal」前提物理不可能，剖面头面由 run/interactive/serve 承载）
+
+场景: serve 以 Minimal 剖面装配
+  测试: test_serve_assembles_with_minimal_profile
+  假设 shadow serve 以 Minimal 剖面（startup_profile="minimal"）启动
+  当 驱动装配完成
+  那么 assemble_driver 收到 Minimal 且该实例派生的会话头 startup_profile 为 "minimal"
+  并且 `debug` 旗标在 serve 下仍被拒绝的既有先例不变
+
+场景: TUI 状态栏显示极简标记
+  测试: test_minimal_tui_status_bar_shows_marker
+  假设 Minimal 剖面 interactive 会话启动
+  当 状态栏渲染完成
+  那么 minimal 标记紧邻 permission mode 段显示且 Full 剖面同位置零标记
+
+场景: WebUI 会话界面显示极简标记
+  测试: test_minimal_webui_shows_marker
+  假设 shadow serve --minimal 且客户端打开 WebUI 会话
+  当 会话界面渲染完成
+  那么 会话头显示 minimal 标记且 Full 剖面 serve 同位置零标记
+
+场景: Full 剖面装配输出逐字节不变
+  测试: test_full_profile_assembly_is_byte_identical
+  假设 同一项目夹具以 Full 剖面装配
+  当 对比系统提示词组合输出、工具清单、hooks 注册三面与现状基线快照
+  那么 三面均逐字节相同
+  <!-- lint-ack: verification-metadata-suggestion — 纯内存装配函数 golden 对比，替身不适用 -->
+<!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，剖面行为无需 Rule 提升面 -->

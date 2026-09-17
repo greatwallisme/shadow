@@ -37,6 +37,17 @@ header h1 {
   background: rgba(241, 76, 76, 0.2);
 }
 
+/* Contract 205: the minimal startup-profile chip (same pill shape). */
+.profile {
+  font-size: 0.75rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+}
+
+.profile.minimal {
+  background: rgba(210, 153, 34, 0.25);
+}
+
 main {
   flex: 1;
   display: flex;

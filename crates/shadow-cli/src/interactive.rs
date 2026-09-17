@@ -166,7 +166,12 @@ impl DialogApprovalGate {
     }
 }
 
-pub async fn run(selection: crate::ResumeSelection, no_approve: bool, debug: bool) -> ExitCode {
+pub async fn run(
+    selection: crate::ResumeSelection,
+    no_approve: bool,
+    debug: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> ExitCode {
     let mut session_id: Option<String> = None;
     // The contract-192 startup faces resolve BEFORE the assembly: which
     // session (if any) to resume, whether the picker pre-opens, and the
@@ -226,6 +231,7 @@ pub async fn run(selection: crate::ResumeSelection, no_approve: bool, debug: boo
         startup_resume.as_deref(),
         startup,
         no_approve,
+        startup_profile,
         &mut session_id,
         Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
         Some(Arc::clone(&question_gate)),
@@ -323,6 +329,10 @@ struct TuiAssembly {
     /// Contract 192: the startup faces (picker pre-open filter + unclean
     /// notice) resolved by `run` before the assembly.
     startup: StartupFace,
+    /// Contract 205: the session's effective startup profile — the folded
+    /// launch profile for a fresh session, the session HEADER's profile when
+    /// resuming. The TUI marker and the command-surface filter read this.
+    startup_profile: shadow_protocol::StartupProfile,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -338,10 +348,15 @@ struct TuiAssembly {
     clippy::too_many_lines,
     reason = "one session assembly: config, provider, registry wiring, limits and persistence seed read as one linear script (same shape as `run`); splitting it would hide the ordering constraints"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the assembly consumes the whole startup face at once (contract 192/205): each parameter is a distinct operator or session input, and a params struct would only rename the list"
+)]
 async fn build_agent(
     resume: Option<&str>,
     startup: StartupFace,
     no_approve: bool,
+    startup_profile: shadow_protocol::StartupProfile,
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
     question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
@@ -468,13 +483,37 @@ async fn build_agent(
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
+    // The resume seed runs BEFORE the prompt assembly (contract 205): the
+    // session header is the profile's resume-time single source, so the
+    // composition below folds to the session's own header profile — the
+    // launch flag only shapes fresh sessions.
+    let mut effective_profile = startup_profile;
+    let mut restored_events: Vec<shadow_protocol::Event> = Vec::new();
+    if let Some(id) = resume {
+        let loaded = crate::run::seed_from_session(&mut agent, id)?;
+        agent.set_turn_counter(loaded.last_turn);
+        // Seed the compaction counter from the same loaded stream: a
+        // continued session must never reuse a `compact-N` id a previous run
+        // recorded (contract 117).
+        agent.set_compact_counter(shadow_core::compaction::last_compact_index(&loaded.events));
+        effective_profile = loaded.startup_profile;
+        restored_events = loaded.events;
+        *session_id = Some(id.to_owned());
+        // Contract 110: the resumed session's file state and summary path
+        // feed the auto-compaction round.
+        let summary_path = crate::run::session_summary_path_for(id);
+        agent.set_compaction_inputs(
+            shadow_core::compaction::file_state_from_events(&restored_events),
+            summary_path.exists().then_some(summary_path),
+        );
+    }
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed
     // prompt, and build the turn-end recaller over the SAME store with the
     // SAME resolution.
     let (memory_store, memory_settings, prompt_layers) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref(), effective_profile)?;
     // Contract 200: the resolved `[compaction]` collapse settings ride the
     // SAME assembly pass (invalid keys fail the session build loudly).
     let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
@@ -489,24 +528,10 @@ async fn build_agent(
         )
     });
     let debug_tx = debug.then(|| agent.debug_trace_tx());
-    if let Some(id) = resume {
-        let loaded = crate::run::seed_from_session(&mut agent, id)?;
-        agent.set_turn_counter(loaded.last_turn);
-        // Seed the compaction counter from the same loaded stream: a
-        // continued session must never reuse a `compact-N` id a previous run
-        // recorded (contract 117).
-        agent.set_compact_counter(shadow_core::compaction::last_compact_index(&loaded.events));
-        *session_id = Some(id.to_owned());
-        // Contract 110: the resumed session's file state and summary path
-        // feed the auto-compaction round.
-        let summary_path = crate::run::session_summary_path_for(id);
-        agent.set_compaction_inputs(
-            shadow_core::compaction::file_state_from_events(&loaded.events),
-            summary_path.exists().then_some(summary_path),
-        );
+    if resume.is_some() {
         Ok(TuiAssembly {
             agent,
-            restored: loaded.events,
+            restored: restored_events,
             mode: mode.to_owned(),
             recaller,
             tool_context: context,
@@ -518,10 +543,11 @@ async fn build_agent(
             debug_tx,
             fresh_session: false,
             startup,
+            startup_profile: effective_profile,
         })
     } else {
         let store = crate::run::session_store();
-        match store.create(&model) {
+        match store.create(&model, startup_profile) {
             Ok(id) => *session_id = Some(id),
             Err(e) => {
                 err_out(format!(
@@ -545,6 +571,7 @@ async fn build_agent(
             // fresh-session path — build_agent's resume arm is above.
             fresh_session: true,
             startup,
+            startup_profile,
         })
     }
 }
@@ -604,6 +631,7 @@ async fn run_tui(
         debug_tx,
         fresh_session,
         startup,
+        startup_profile,
     } = assembled;
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
@@ -627,6 +655,10 @@ async fn run_tui(
         cli_effort_to_display,
     );
     model.permission_mode = runtime_mode;
+    // Contract 205: the status-bar marker rides the same injection path —
+    // the assembly resolved the session's effective profile (header on
+    // resume), the TUI only displays it.
+    model.startup_profile = startup_profile;
     model.effort = runtime_effort;
     for event in restored {
         model.apply(event);
@@ -6641,7 +6673,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
-        let session = store.create("ask").expect("session creates");
+        let session = store
+            .create("ask", shadow_protocol::StartupProfile::Full)
+            .expect("session creates");
         store
             .append_batch(&session, &events)
             .expect("batch appends");
@@ -8491,7 +8525,9 @@ mod tests {
         let store = shadow_rollout::SessionStore::new(
             std::env::temp_dir().join(format!("shadow-interactive-resume-{}", std::process::id())),
         );
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -8753,7 +8789,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
 
         // Two tracked files enter tracking through the backup single point.
@@ -8873,7 +8911,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (agent, _engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut model = Model::default();
         let opened = super::open_rewind_picker(&agent, Some(&store), Some(&id), &mut model);
         assert!(opened.is_some(), "the picker opens");
@@ -8912,7 +8952,9 @@ mod tests {
             )
         };
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let prompt_event = agent.submit_prompt("turn").expect("submits");
         super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
@@ -8953,7 +8995,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let checkpoint_seq =
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
@@ -9015,7 +9059,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let checkpoint_seq =
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
@@ -9065,7 +9111,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let checkpoint_seq =
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
@@ -9134,7 +9182,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let checkpoint_seq =
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
@@ -9174,7 +9224,9 @@ mod tests {
         let blobs = tempfile::tempdir().expect("blobs");
         let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let checkpoint_seq =
             drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
@@ -9236,7 +9288,9 @@ mod tests {
         // turn runs (contract 065).
         let guard = TempDirGuard::new("prompt");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut agent = plain_agent();
         let prompt_event = agent.submit_prompt("帮我重构").expect("submits");
         let mut notice = Model::default();
@@ -9262,7 +9316,9 @@ mod tests {
         // is not rejected for starting with assistant (contract 065).
         let guard = TempDirGuard::new("user-first");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let provider = Arc::new(ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -9306,7 +9362,9 @@ mod tests {
         // dangling unanswered prompt (contract 065).
         let guard = TempDirGuard::new("failed");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let provider = Arc::new(ScriptedProvider::failing("deepseek-v4-flash", "boom"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
@@ -9343,7 +9401,9 @@ mod tests {
         // source: the returned list).
         let guard = TempDirGuard::new("midturnflush");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let (mut agent, notify) = live_turn_agent();
         let prompt_event = agent.submit_prompt("go").expect("submits");
         let mut notice = Model::default();
@@ -9494,7 +9554,9 @@ mod tests {
         // persisted is not written twice, and an empty tail writes nothing.
         let guard = TempDirGuard::new("flushtail");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
         let event = |seq: u64, text: &str| shadow_protocol::Event {
             seq,
@@ -9603,7 +9665,9 @@ mod tests {
         returned.insert(5, usage);
         let guard = TempDirGuard::new("gapheal");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut notice = Model::default();
         let advanced =
             super::persist_turn_tail(&store, Some(&id), &returned, flusher.cursor, &mut notice);
@@ -10200,7 +10264,9 @@ mod tests {
         // forms.
         let (mut agent, notify) = live_turn_agent();
         let store = shadow_rollout::SessionStore::new(std::env::temp_dir().join(".shadow-149"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut rx = agent.subscribe();
         let mut run = Box::pin(agent.run_turn());
         // Consume one live event so the live path is provably active.
@@ -11191,7 +11257,9 @@ mod tests {
         // (contract 065).
         let guard = TempDirGuard::new("once");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let provider = Arc::new(ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -11241,7 +11309,9 @@ mod tests {
         // mode holds no session store and is explicitly exempt.
         let guard = TempDirGuard::new("symmetric");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         // Interactive side (the persist entry the event loop calls).
         let mut interactive_agent = plain_agent();
         let interactive_event = interactive_agent
@@ -11313,7 +11383,9 @@ mod tests {
         // same session, item for item (contract 070).
         let guard = TempDirGuard::new("seed-events");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for (seq, kind) in [
             (
                 1u64,
@@ -11367,7 +11439,9 @@ mod tests {
         // 075 integration).
         let guard = TempDirGuard::new("resume-compact");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         // turn-3 events, a compact-x event, turn-4 events — in store order.
         let events: Vec<(u64, String, shadow_protocol::EventKind)> = vec![
             (
@@ -11455,7 +11529,9 @@ mod tests {
         // probe counts parses by reconstructing from the SAME loaded events).
         let guard = TempDirGuard::new("read-once");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -11495,7 +11571,9 @@ mod tests {
         // event sequence — nothing lost, nothing duplicated (contract 070).
         let guard = TempDirGuard::new("render-equiv");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for (seq, kind) in [
             (
                 1u64,
@@ -11728,7 +11806,9 @@ mod tests {
         // continue the seq numbering without collisions (contract 066).
         let guard = TempDirGuard::new("fork");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for i in 0..5u64 {
             store
                 .append(
@@ -11875,7 +11955,9 @@ mod tests {
         // UserPrompt with no seq collisions (contract 073, critical).
         let guard = TempDirGuard::new("switch");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut agent = compactable_agent_with_replies(
             30,
             vec![
@@ -11941,7 +12023,9 @@ mod tests {
         // (contract 073).
         let guard = TempDirGuard::new("turns-child");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &parent,
@@ -12024,7 +12108,9 @@ mod tests {
         // (contract 073).
         let guard = TempDirGuard::new("chain-fork");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut agent = compactable_agent_with_replies(
             30,
             vec![
@@ -12112,7 +12198,9 @@ mod tests {
         // writes the parent, with no half-switched state (contract 073).
         let guard = TempDirGuard::new("fork-fail");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut agent = compactable_agent_with_replies(
             30,
             vec![vec![shadow_provider::ProviderChunk::Text {
@@ -12160,7 +12248,9 @@ mod tests {
         // before the outcome is constructed).
         let guard = TempDirGuard::new("persist-fail");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         // Behavioral: a session path occupied by a directory fails the batch
         // append — the same error the command surfaces.
         let blocked = "blockedchild";
@@ -12300,7 +12390,9 @@ mod tests {
         // (contract 066 regression).
         let guard = TempDirGuard::new("chain");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for i in 0..4 {
             store
                 .append(
@@ -12379,7 +12471,9 @@ mod tests {
         use std::io::BufRead as _;
         let guard = TempDirGuard::new("fork-model");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -13303,7 +13397,9 @@ mod tests {
         // stays byte-intact and resumable.
         let guard = TempDirGuard::new("clear-fork");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         run_turn_into(&store, &parent, &mut compactable_agent(10), "warm").await;
         let mut agent = compactable_agent(20);
         agent.inject("pre-clear context").expect("injects");
@@ -13333,7 +13429,9 @@ mod tests {
         // same seam any disk failure surfaces: fork of an unknown session.
         let guard = TempDirGuard::new("clear-fork-fail");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
-        store.create("deepseek-v4-flash").expect("creates");
+        store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut agent = compactable_agent(20);
         agent.inject("pre-clear context").expect("injects");
         let mut active = Some("missing-parent".to_owned());
@@ -14668,7 +14766,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
         let store = shadow_rollout::SessionStore::new(dir.clone());
-        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        let sid = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("session creates");
         let report = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(report.ok, "the pass settles before persistence: {report:?}");
         // The production route's two event builders, byte-for-byte.
@@ -14751,7 +14851,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
         let store = shadow_rollout::SessionStore::new(dir.clone());
-        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        let sid = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("session creates");
         crate::run::run_exit_dream(&recaller, None, Some((&store, &sid))).await;
         let loaded = store.resume(&sid).expect("session resumes");
         let started = loaded.events.iter().find_map(|event| match &event.kind {
@@ -14804,7 +14906,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
         let store = shadow_rollout::SessionStore::new(dir.clone());
-        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        let sid = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("session creates");
         crate::run::run_exit_dream(&recaller, None, None).await;
         let loaded = store.resume(&sid).expect("session resumes");
         assert!(
@@ -15097,14 +15201,18 @@ mod tests {
     #[test]
     fn test_resume_picker_lists_sessions_mtime_desc() {
         let (store, _dir) = temp_store();
-        let older = store.create("m").expect("creates");
+        let older = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(
                 &older,
                 &[prompt_event("fix the login bug"), completion_event()],
             )
             .expect("appends");
-        let newer = store.create("m").expect("creates");
+        let newer = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(
                 &newer,
@@ -15139,7 +15247,9 @@ mod tests {
     #[test]
     fn test_resume_picker_enter_resumes_same_id() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event("hello again"), completion_event()])
             .expect("appends");
@@ -15160,7 +15270,9 @@ mod tests {
     #[test]
     fn test_resume_arg_uuid_resumes_directly() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event("named by prompt"), completion_event()])
             .expect("appends");
@@ -15173,7 +15285,9 @@ mod tests {
     #[test]
     fn test_rename_writes_user_title_event() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &prompt_event("work")).expect("appends");
         let notice = super::rename_session(&store, &id, "fix login bug").expect("renames");
         let title = store.session_title(&id).expect("reads").expect("titled");
@@ -15192,7 +15306,9 @@ mod tests {
         // The pre-open face: an EMPTY prefill is still a picker open over
         // the store (the same call `event_loop` makes at startup).
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &prompt_event("only")).expect("appends");
         let mut model = Model::new();
         super::open_resume_picker(&store, &mut model, Some(""));
@@ -15204,7 +15320,9 @@ mod tests {
     #[test]
     fn test_picker_fork_keys_new_session_id() {
         let (store, _dir) = temp_store();
-        let parent = store.create("m").expect("creates");
+        let parent = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&parent, &[prompt_event("root work"), completion_event()])
             .expect("appends");
@@ -15232,7 +15350,9 @@ mod tests {
     #[test]
     fn test_picker_preview_renders_tail() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut events = Vec::new();
         for index in 0..450 {
             events.push(prompt_event(&format!("message {index}")));
@@ -15257,7 +15377,9 @@ mod tests {
         // Tail = TurnStarted with no completion reads as interrupted; a
         // completed tail does not.
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let started = shadow_protocol::Event {
             seq: 0,
             ts: shadow_core::agent::session_clock().now(),
@@ -15297,7 +15419,9 @@ mod tests {
     fn test_resume_ambiguous_title_prefills_picker() {
         let (store, _dir) = temp_store();
         for _ in 0..2 {
-            let id = store.create("m").expect("creates");
+            let id = store
+                .create("m", shadow_protocol::StartupProfile::Full)
+                .expect("creates");
             store
                 .append_batch(&id, &[prompt_event("work"), completion_event()])
                 .expect("appends");
@@ -15350,7 +15474,9 @@ mod tests {
         // and the hint; a header-only session stays bare (nothing to
         // resume).
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event("kept"), completion_event()])
             .expect("appends");
@@ -15376,14 +15502,18 @@ mod tests {
         let hint = format!("shadow: resume this session with `shadow --resume {id}`");
         assert!(hint.contains(&id));
         // The header-only case: zero events -> no close append.
-        let bare = store.create("m").expect("creates");
+        let bare = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         assert_eq!(store.session_event_count(&bare).expect("counts"), 0);
     }
 
     #[test]
     fn test_auto_title_after_first_turn() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(
                 &id,
@@ -15431,11 +15561,15 @@ mod tests {
     #[test]
     fn test_continue_flag_resumes_most_recent() {
         let (store, _dir) = temp_store();
-        let older = store.create("m").expect("creates");
+        let older = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&older, &[prompt_event("older"), completion_event()])
             .expect("appends");
-        let newer = store.create("m").expect("creates");
+        let newer = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&newer, &[prompt_event("newer"), completion_event()])
             .expect("appends");
@@ -15453,7 +15587,9 @@ mod tests {
     #[test]
     fn test_auto_title_failure_falls_back() {
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(
                 &id,
@@ -15493,11 +15629,15 @@ mod tests {
     fn test_continue_target_uses_facts_path() {
         use std::io::{Seek, SeekFrom, Write as _};
         let (store, _dir) = temp_store();
-        let older = store.create("m").expect("creates");
+        let older = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&older, &[prompt_event("older"), completion_event()])
             .expect("appends");
-        let newest = store.create("m").expect("creates");
+        let newest = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&newest, &[prompt_event("newest"), completion_event()])
             .expect("appends");
@@ -15532,11 +15672,15 @@ mod tests {
     #[test]
     fn test_continue_target_skips_corrupt_row() {
         let (store, _dir) = temp_store();
-        let older = store.create("m").expect("creates");
+        let older = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&older, &[prompt_event("older"), completion_event()])
             .expect("appends");
-        let newest = store.create("m").expect("creates");
+        let newest = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&newest, &[prompt_event("newest"), completion_event()])
             .expect("appends");
@@ -15570,7 +15714,9 @@ mod tests {
     fn test_picker_renders_degraded_row_and_refuses_enter() {
         use std::io::{Seek, Write as _};
         let (store, _dir) = temp_store();
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event("grew too big"), completion_event()])
             .expect("appends");
@@ -15620,7 +15766,9 @@ mod tests {
     fn picker_store() -> (tempfile::TempDir, shadow_rollout::SessionStore, String) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for seq in 1..=3 {
             store
                 .append(
@@ -15670,7 +15818,9 @@ mod tests {
     fn test_picker_needs_two_messages() {
         let (dir, _store, _id) = picker_store();
         let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut model = test_model();
         open_compact_pivot_picker(Some(&store), Some(&id), &mut model);
         assert!(

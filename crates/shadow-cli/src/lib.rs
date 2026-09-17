@@ -23,7 +23,13 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+use shadow_protocol::StartupProfile;
+
 /// shadow — a lightweight agent harness.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the global switches ARE the CLI's flag set (contract 192/205): resume / continue / no-approve / debug / minimal are five independent operator decisions, and grouping the bools into a masked enum would hide the one-to-one clap mapping"
+)]
 #[derive(Debug, Parser)]
 #[command(name = "shadow", version, about, long_about = None)]
 pub struct Cli {
@@ -56,6 +62,14 @@ pub struct Cli {
     /// notifications (contract 191). Session modes only; serve refuses it.
     #[arg(long, global = true)]
     debug: bool,
+
+    /// Run with the minimal startup profile (contract 205): discovery,
+    /// hooks, MCP, LSP, keyring reads and background prefetches closed at
+    /// the assembly layer, the minimal prompt asset and the six-core tool
+    /// set. `SHADOW_MINIMAL=1` folds the same way; resume follows the
+    /// session HEADER's profile — the flag only shapes new sessions.
+    #[arg(long, global = true)]
+    minimal: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -284,6 +298,21 @@ fn reject_unsupported_flags(
     Some(ExitCode::from(2))
 }
 
+/// Folds the two minimal switches into the startup profile (contract 205):
+/// the `--minimal` flag and `SHADOW_MINIMAL=1` OR together. The dispatch
+/// entry is the ONLY site that reads the variable — no assembly point ever
+/// re-checks the environment (the structural no-scattered-env discipline).
+/// The contract names the exact trigger value `1`; every other value
+/// (including `0`) folds to Full.
+#[must_use]
+pub fn fold_startup_profile(flag: bool, env_value: Option<&str>) -> StartupProfile {
+    if flag || env_value == Some("1") {
+        StartupProfile::Minimal
+    } else {
+        StartupProfile::Full
+    }
+}
+
 /// Dispatches one parsed invocation. The binary `main` delegates here so
 /// integration tests can drive the same dispatch path.
 #[allow(
@@ -302,6 +331,10 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         no_approve: cli.no_approve,
         debug: cli.debug,
     };
+    // The startup profile folds ONCE here (contract 205): the flag OR the
+    // environment — and no assembly point re-reads the variable.
+    let startup_profile =
+        fold_startup_profile(cli.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
     // The contract-192 selection folds the two resume flags once: both at
     // once is a usage error, a bare `--resume` is Picker (interactive
     // only), and `--continue` wins nothing over an explicit id because it
@@ -317,7 +350,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         (false, None) => ResumeSelection::Fresh,
     };
     match cli.command {
-        None => interactive::run(selection, cli.no_approve, cli.debug).await,
+        None => interactive::run(selection, cli.no_approve, cli.debug, startup_profile).await,
         Some(Command::Run {
             prompt,
             json,
@@ -333,7 +366,16 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
-            run::run(prompt, json, fixture, selection, cli.no_approve, cli.debug).await
+            run::run(
+                prompt,
+                json,
+                fixture,
+                selection,
+                cli.no_approve,
+                cli.debug,
+                startup_profile,
+            )
+            .await
         }
         Some(Command::Rpc) => {
             // rpc accepts --no-approve (the one-shot trust override rides
@@ -343,7 +385,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             {
                 return code;
             }
-            rpc::run(cli.no_approve, cli.debug).await
+            rpc::run(cli.no_approve, cli.debug, startup_profile).await
         }
         Some(Command::Serve { addr }) => {
             // --debug is refused on serve (contract 191 Forbidden): the
@@ -352,7 +394,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             if let Some(code) = reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG) {
                 return code;
             }
-            serve::run(addr).await
+            serve::run(addr, startup_profile).await
         }
         Some(Command::Config { init }) => {
             if let Some(code) = reject_unsupported_flags(&switches, "config", NO_FLAGS) {
@@ -1135,8 +1177,9 @@ fn write_reload_baseline(
 
 #[cfg(test)]
 mod tests {
-    use super::SAMPLE_CONFIG;
+    use super::{Cli, SAMPLE_CONFIG, fold_startup_profile};
     use clap::Parser as _;
+    use shadow_protocol::StartupProfile;
 
     #[test]
     fn test_debug_flag_parses_all_modes() {
@@ -1265,5 +1308,69 @@ mod tests {
                 "the {key} key is documented in the memory section"
             );
         }
+    }
+
+    // --- Contract 205: the startup profile fold ---------------------------
+
+    #[test]
+    fn test_minimal_flag_folds_to_startup_profile() {
+        // The clap surface carries the flag (global: every mode reaches it).
+        let cli = Cli::try_parse_from(["shadow", "--minimal", "run", "x"]).expect("parses");
+        assert!(cli.minimal, "--minimal parses as a global flag");
+        let profile =
+            fold_startup_profile(cli.minimal, std::env::var("SHADOW_MINIMAL").ok().as_deref());
+        assert_eq!(profile, StartupProfile::Minimal);
+    }
+
+    #[test]
+    fn test_shadow_minimal_env_folds_to_startup_profile() {
+        // The exact contract value is `1`; the flag is absent.
+        assert_eq!(
+            fold_startup_profile(false, Some("1")),
+            StartupProfile::Minimal,
+        );
+        // Any other value (including an explicit off) folds to Full.
+        assert_eq!(fold_startup_profile(false, Some("0")), StartupProfile::Full);
+        assert_eq!(fold_startup_profile(false, Some("")), StartupProfile::Full);
+        assert_eq!(fold_startup_profile(false, None), StartupProfile::Full);
+    }
+
+    #[test]
+    fn test_minimal_flag_and_env_are_or_semantics() {
+        // Four launch shapes: flag only / env only / both / neither.
+        assert_eq!(
+            fold_startup_profile(true, None),
+            StartupProfile::Minimal,
+            "flag alone folds Minimal"
+        );
+        assert_eq!(
+            fold_startup_profile(false, Some("1")),
+            StartupProfile::Minimal,
+            "env alone folds Minimal"
+        );
+        assert_eq!(
+            fold_startup_profile(true, Some("1")),
+            StartupProfile::Minimal,
+            "both fold Minimal (OR, not conflict)"
+        );
+        assert_eq!(
+            fold_startup_profile(false, None),
+            StartupProfile::Full,
+            "neither folds Full"
+        );
+    }
+
+    #[test]
+    fn test_minimal_literal_in_prompt_does_not_trigger() {
+        // The `--` token grammar is clap's: the flag matches a distinct
+        // argv token, never a substring inside the run prompt — a prompt
+        // that merely SAYS `--minimal` stays Full.
+        let cli =
+            Cli::try_parse_from(["shadow", "run", "please use --minimal here"]).expect("parses");
+        assert!(!cli.minimal, "prompt text never sets the flag");
+        assert_eq!(
+            fold_startup_profile(cli.minimal, None),
+            StartupProfile::Full
+        );
     }
 }

@@ -5,6 +5,7 @@
   "use strict";
 
   var state = document.getElementById("conn-state");
+  var marker = document.getElementById("profile-marker");
   var transcript = document.getElementById("transcript");
   var form = document.getElementById("composer");
   var input = document.getElementById("message");
@@ -137,6 +138,19 @@
     }
   }
 
+  // Contract 205: the session-meta face — show the minimal marker only
+  // when the serve process runs the Minimal startup profile.
+  function loadProfileMarker() {
+    fetch("/meta")
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (meta) {
+        if (meta && meta.startup_profile === "minimal") {
+          marker.hidden = false;
+        }
+      })
+      .catch(function () { /* the marker is cosmetic; offline stays hidden */ });
+  }
+
   function setState(label, connected) {
     state.textContent = label;
     state.className = "state " + (connected ? "connected" : "disconnected");
@@ -177,6 +191,8 @@
 
   // Token comes from the URL query (?token=...) set by the operator; it is
   // only used for the handshake and never stored on disk.
+  loadProfileMarker();
+
   function connect() {
     var proto = location.protocol === "https:" ? "wss:" : "ws:";
     var url = proto + "//" + location.host + "/ws";

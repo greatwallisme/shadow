@@ -1798,6 +1798,10 @@ pub struct Model {
     /// `ask` / `allow` / `never`, injected by the CLI loop from its own
     /// runtime state — the render layer never decides, it only displays.
     pub permission_mode: PermissionMode,
+    /// The session's startup profile the status bar mirrors (contract 205):
+    /// injected by the CLI loop from the session header / launch fold — the
+    /// render layer never decides, it only displays. Full renders nothing.
+    pub startup_profile: shadow_protocol::StartupProfile,
     /// The runtime reasoning effort the status bar mirrors (contract 182):
     /// injected by the CLI loop; `low` / `medium` / `high` / `max`.
     pub effort: EffortLevel,
@@ -2311,6 +2315,7 @@ impl Model {
             turn_count: 0,
             dreaming: false,
             permission_mode: PermissionMode::Ask,
+            startup_profile: shadow_protocol::StartupProfile::Full,
             effort: EffortLevel::Default,
             pending_text: Vec::new(),
             usage_in: 0,
@@ -5486,6 +5491,12 @@ impl Renderer {
         //   would visually merge into one token (`askmedium`).
         if width >= MODE_FLOOR_WIDTH {
             spans.push(self.span(model.permission_mode.label(), mode_color));
+            // Contract 205: the minimal marker rides the mode segment —
+            // Full renders nothing (byte-identical to the pre-205 bar).
+            if model.startup_profile.is_minimal() {
+                spans.push(Span::raw(" · "));
+                spans.push(self.span("minimal", Some(self.palette.dim)));
+            }
             if width >= NARROW_BREAKPOINT {
                 spans.push(Span::raw(" · "));
                 spans.push(self.span(model.effort.label(), Some(self.palette.dim)));
@@ -8974,6 +8985,38 @@ mod tests {
             footer.matches("ask").count(),
             1,
             "permission mode appears exactly once in the footer"
+        );
+    }
+
+    #[test]
+    fn test_minimal_tui_status_bar_shows_marker() {
+        // Contract 205: the Minimal profile marker rides the mode segment —
+        // rendered immediately after the permission mode label, before the
+        // effort tier. Full renders NOTHING extra (byte-identical bar).
+        let mut full = Model::new();
+        full.apply(turn_started());
+        let full_lines = render_lines(&mut full, 120, 8);
+        let full_footer = full_lines.last().expect("footer row");
+        assert!(
+            !full_footer.contains("minimal"),
+            "Full profile renders no marker: {full_footer:?}"
+        );
+
+        let mut minimal = Model::new();
+        minimal.startup_profile = shadow_protocol::StartupProfile::Minimal;
+        minimal.apply(turn_started());
+        let lines = render_lines(&mut minimal, 120, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(
+            footer.contains("ask · minimal"),
+            "the minimal marker rides the mode segment: {footer:?}"
+        );
+        // The mode label still renders exactly once — the marker is an
+        // additive segment, not a relabel.
+        assert_eq!(
+            footer.matches("ask").count(),
+            1,
+            "permission mode still appears exactly once"
         );
     }
 

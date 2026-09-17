@@ -37,7 +37,7 @@ pub use question::{
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,
 };
 pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
-pub use session::{SessionFormat, SessionHeader, SessionVersion};
+pub use session::{SessionFormat, SessionHeader, SessionVersion, StartupProfile};
 pub use text::count_phrase;
 pub use uri::{file_path, file_url};
 
@@ -140,7 +140,13 @@ pub use uri::{file_path, file_url};
 /// that one kind: `summary`/`preview` (serde defaults, empty on v17-era
 /// lines) carry the TUI notice's headline/detail faces. The HEADER is
 /// untouched and every v1..=17 file reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 18;
+///
+/// v18 -> v19 (contract 205) is an additive FIELDS change on the HEADER:
+/// `SessionHeader` gains `startup_profile` (serde default = Full), the
+/// resume-time single source of the session's startup profile. Every
+/// v1..=18 file deserializes unchanged with the field defaulting to Full,
+/// and event lines are untouched.
+pub const CURRENT_SESSION_VERSION: u32 = 19;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

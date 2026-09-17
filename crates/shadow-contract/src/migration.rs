@@ -199,6 +199,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "LSP diagnostics notice faces: summary/preview fields (contract 204 revision)",
             "header unchanged; lsp_diagnostics_injected lines gain additive summary/preview fields",
         ),
+        // v18 -> v19 is an additive FIELDS change on the HEADER (contract
+        // 205): `SessionHeader` gains `startup_profile` (serde default =
+        // Full), the resume-time single source of the session's startup
+        // profile. Older headers deserialize with the default — the step is
+        // a default-fill identity — and EVENT lines are untouched.
+        step(
+            19,
+            "startup profile: SessionHeader startup_profile field (contract 205)",
+            "header gains the additive startup_profile field; missing values default to full",
+        ),
     ]
 }
 

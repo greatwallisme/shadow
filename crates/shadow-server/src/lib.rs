@@ -52,6 +52,10 @@ pub struct ServeState {
     /// carries this same gate, so a `question_answer` frame resolves the
     /// exact park the running turn waits on.
     pub questions: std::sync::Arc<shadow_core::tools::ParkQuestionGate>,
+    /// The folded startup profile of the serve PROCESS (contract 205): every
+    /// session this instance creates records it in its header, and the
+    /// `/meta` face renders it for the WebUI marker.
+    pub startup_profile: shadow_protocol::StartupProfile,
     /// Session-wide monotonic event counter backing every WS frame's `seq`
     /// (HLD §2.2 append order). Shared across connections so a reconnect
     /// continues the session order instead of restarting at zero (contract
@@ -69,6 +73,7 @@ impl Clone for ServeState {
             auth: self.auth.clone(),
             assets: self.assets.clone(),
             questions: Arc::clone(&self.questions),
+            startup_profile: self.startup_profile,
             event_seq: Arc::clone(&self.event_seq),
             driver: Arc::clone(&self.driver),
         }
@@ -105,6 +110,10 @@ pub fn router(state: ServeState) -> Router {
         .route("/app.js", get(asset_handler))
         .route("/style.css", get(asset_handler))
         .route("/healthz", get(health_handler))
+        // Contract 205: the session-meta face the WebUI reads for the
+        // minimal marker. Unauthenticated like `/healthz` — it carries the
+        // profile word and nothing else; no credential or session content.
+        .route("/meta", get(meta_handler))
         .with_state(state)
 }
 
@@ -140,6 +149,12 @@ pub async fn serve(addr: SocketAddr, state: ServeState) -> Result<(), ServeError
 
 async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
+}
+
+async fn meta_handler(State(state): State<ServeState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "startup_profile": state.startup_profile.as_str(),
+    }))
 }
 
 async fn index_handler(State(state): State<ServeState>) -> impl IntoResponse {

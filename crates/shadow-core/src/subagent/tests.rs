@@ -2272,7 +2272,9 @@ async fn test_session_log_summary_only() {
     );
     let dir = tempfile::tempdir().expect("temp dir");
     let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
-    let id = store.create("deepseek-v4-flash").expect("creates");
+    let id = store
+        .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
     store
         .append_batch(&id, &produced)
         .expect("the produced set appends");

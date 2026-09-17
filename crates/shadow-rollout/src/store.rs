@@ -301,15 +301,25 @@ impl SessionStore {
     /// # Errors
     ///
     /// Returns an error when the sessions directory cannot be created.
-    pub fn create(&self, model: &str) -> Result<String, SessionError> {
+    pub fn create(
+        &self,
+        model: &str,
+        startup_profile: shadow_protocol::StartupProfile,
+    ) -> Result<String, SessionError> {
         self.create_session(&SessionHeader::new(
             Uuid::now_v7().to_string(),
             model.to_owned(),
+            startup_profile,
         ))
     }
 
     /// Creates a fork of `parent_id`, inheriting the parent prefix up to
     /// `fork_at` (the parent event `seq` to inherit through, inclusive).
+    ///
+    /// The child INHERITS the parent's startup profile (contract 205): a
+    /// fork-at-zero continuation or a rewind branch keeps the session face
+    /// it forked from — the store owns the invariant, callers cannot
+    /// drift it.
     ///
     /// # Errors
     ///
@@ -335,6 +345,7 @@ impl SessionStore {
             parent_id.to_owned(),
             Uuid::now_v7().to_string(),
             model.to_owned(),
+            inherited_parent_profile(read_header_json(&parent_path)?),
         );
         let session_id = header.session_id.clone();
         self.write_header(&header, Some(fork_at))?;
@@ -1317,6 +1328,21 @@ fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
     line
 }
 
+/// The parent's startup profile, read out of a raw header JSON value
+/// (contract 205 fork inheritance): the same serde-default discipline as the
+/// header field itself — a pre-v19 parent (missing key) forks as Full.
+fn inherited_parent_profile(header: serde_json::Value) -> shadow_protocol::StartupProfile {
+    #[derive(serde::Deserialize)]
+    struct ParentProfile {
+        #[serde(default)]
+        startup_profile: shadow_protocol::StartupProfile,
+    }
+    serde_json::from_value::<ParentProfile>(header).map_or_else(
+        |_| shadow_protocol::StartupProfile::Full,
+        |p| p.startup_profile,
+    )
+}
+
 /// Parses a header JSON line into a [`SessionHeader`].
 fn parse_header(line: &str) -> Result<SessionHeader, String> {
     serde_json::from_str(line).map_err(|e| format!("invalid header: {e}"))
@@ -2063,7 +2089,9 @@ mod tests {
     fn test_append_only_write() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "a")).expect("append a");
         store.append(&id, &event(2, "b")).expect("append b");
         store.append(&id, &event(3, "c")).expect("append c");
@@ -2089,7 +2117,9 @@ mod tests {
     fn test_resume_restores_context() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         for i in 0..3 {
             store
                 .append(&id, &event(i as u64 + 1, &format!("m{i}")))
@@ -2106,7 +2136,9 @@ mod tests {
     fn test_fork_inherits_parent_prefix() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
         for i in 0..5 {
             store
                 .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
@@ -2161,7 +2193,9 @@ mod tests {
         // nearest prompt that follows it in the SPLICED stream.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
         store
             .append(&parent, &checkpoint_line(1, "a.rs"))
             .expect("checkpoint appends");
@@ -2205,7 +2239,9 @@ mod tests {
         // fully resumable independent session.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
         for i in 0..4 {
             store
                 .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
@@ -2245,7 +2281,9 @@ mod tests {
         // revision / 049 — same face as UserPrompt).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut summary_event = event(1, "ignored");
         summary_event.kind = EventKind::Compaction {
             reason: "manual".to_owned(),
@@ -2274,7 +2312,9 @@ mod tests {
     fn test_version_auto_migration() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "x")).expect("appends");
         // A v1 file is the current format; loading migrates (identity) and
         // preserves event count.
@@ -2321,7 +2361,11 @@ mod tests {
         let id = "00000000-0000-0000-0000-000000000000";
         let path = store.session_path(id).expect("session path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
-        let header = SessionHeader::new(id.to_owned(), "deepseek-v4-flash".to_owned());
+        let header = SessionHeader::new(
+            id.to_owned(),
+            "deepseek-v4-flash".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        );
         let header_line = serde_json::to_string(&header).expect("header serializes");
         std::fs::write(&path, format!("{header_line}\n{{not valid json}}\n"))
             .expect("writes corrupt file");
@@ -2348,7 +2392,9 @@ mod tests {
     fn test_session_events_exportable() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -2398,7 +2444,9 @@ mod tests {
     fn test_count_events_ignores_header() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
         assert_eq!(
             count_events(&store.session_path(&id).expect("path")).expect("counts"),
@@ -2421,7 +2469,9 @@ mod tests {
     fn test_fork_child_seq_continues() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
         for i in 0..3 {
             store
                 .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
@@ -2446,7 +2496,9 @@ mod tests {
         // grandchild's own fork point, nor collide seqs with them.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
         for i in 0..3 {
             store
                 .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
@@ -2479,7 +2531,9 @@ mod tests {
         // audit pipeline would (single redaction source, contract 031).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let error = Event {
             seq: 1,
             ts: Utc::now(),
@@ -2506,7 +2560,9 @@ mod tests {
     fn test_append_batch_sequential_seq() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         // Adjacent same-index text deltas merge at the persistence
         // boundary (contract 155), so the seq probe uses kinds the
         // projection passes through: a prompt, a delta, and a usage row.
@@ -2560,7 +2616,9 @@ mod tests {
         // dense.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let trace = |seq: u64| Event {
             seq,
             ts: Utc::now(),
@@ -2605,7 +2663,12 @@ mod tests {
         let id = "a1b2c3d4e5f6a1b2c3d4e5f6";
         let path = store.session_path(id).expect("path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
-        let header = SessionHeader::fork_of(id.to_owned(), id.to_owned(), "m".to_owned());
+        let header = SessionHeader::fork_of(
+            id.to_owned(),
+            id.to_owned(),
+            "m".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        );
         std::fs::write(
             &path,
             format!(
@@ -2629,8 +2692,18 @@ mod tests {
         let a_path = store.session_path(a).expect("path a");
         let b_path = store.session_path(b).expect("path b");
         std::fs::create_dir_all(a_path.parent().expect("parent")).expect("dir creates");
-        let a_header = SessionHeader::fork_of(b.to_owned(), a.to_owned(), "m".to_owned());
-        let b_header = SessionHeader::fork_of(a.to_owned(), b.to_owned(), "m".to_owned());
+        let a_header = SessionHeader::fork_of(
+            b.to_owned(),
+            a.to_owned(),
+            "m".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        );
+        let b_header = SessionHeader::fork_of(
+            a.to_owned(),
+            b.to_owned(),
+            "m".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        );
         std::fs::write(
             &a_path,
             serde_json::to_string(&a_header).expect("serializes"),
@@ -2676,7 +2749,9 @@ mod tests {
         // session without re-reading the whole file per event (contract 046).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let batch: Vec<Event> = (0..500)
             .map(|i| event(i as u64 + 1, &format!("e{i}")))
             .collect();
@@ -2698,7 +2773,9 @@ mod tests {
         // a seq (contract 046).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let external = Event {
@@ -2745,7 +2822,9 @@ mod tests {
         // 046).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "ok")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let mut file = std::fs::OpenOptions::new()
@@ -2769,7 +2848,9 @@ mod tests {
         // (contract 046).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "durable")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let content = std::fs::read_to_string(&path).expect("readable after sync");
@@ -2799,7 +2880,9 @@ mod tests {
         // blank line cannot drift the next append seq (contract 046).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let mut file = std::fs::OpenOptions::new()
@@ -2820,7 +2903,9 @@ mod tests {
     fn test_sessions_dir_permissions_0700() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        store.create("m").expect("creates");
+        store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let dir = store.sessions_dir();
         let mode = std::fs::metadata(&dir)
             .expect("dir exists")
@@ -2835,7 +2920,9 @@ mod tests {
         // scrubbed on export, the same as the audit surface (contract 049).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -2866,7 +2953,9 @@ mod tests {
         // both parse — never concatenated into one bad line (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let path = store.session_path(&id).expect("path");
         let content = std::fs::read_to_string(&path).expect("reads");
         std::fs::write(&path, content.trim_end_matches('\n')).expect("strips newline");
@@ -2883,7 +2972,9 @@ mod tests {
         // over the discarded partial line (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "ok")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let mut file = std::fs::OpenOptions::new()
@@ -2918,7 +3009,9 @@ mod tests {
         // trims the torn line (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "ok")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let mut file = std::fs::OpenOptions::new()
@@ -2949,7 +3042,9 @@ mod tests {
         // serialized) must never allocate a duplicate seq (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let store_a = SessionStore::new(&root);
         let store_b = SessionStore::new(&root);
         let a_id = id.clone();
@@ -2983,7 +3078,9 @@ mod tests {
         // line (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append(&id, &event(1, "ok")).expect("appends");
         let path = store.session_path(&id).expect("path");
         let mut file = std::fs::OpenOptions::new()
@@ -3010,7 +3107,9 @@ mod tests {
         // (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let path = store.session_path(&id).expect("path");
         assert!(path.exists(), "header file exists");
         let content = std::fs::read_to_string(&path).expect("header readable");
@@ -3030,7 +3129,9 @@ mod tests {
         // O(1) instead of re-counting the file per event) (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let batch: Vec<Event> = (0..500)
             .map(|i| event(i as u64 + 1, &format!("e{i}")))
             .collect();
@@ -3055,7 +3156,9 @@ mod tests {
         // fully into memory (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let path = store.session_path(&id).expect("path");
         // A sparse file with a large logical size (no actual disk usage).
         let file = std::fs::OpenOptions::new()
@@ -3076,7 +3179,9 @@ mod tests {
         // sensitive keys (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -3109,7 +3214,9 @@ mod tests {
         // the same sanitize_text source (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let bearer = "Authorization: Bearer sk-live-abc123";
         for event in [
             Event {
@@ -3160,7 +3267,9 @@ mod tests {
         // does not over-scrub (contract 052).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(
                 &id,
@@ -3191,7 +3300,9 @@ mod tests {
         // exactly two data lines.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let reasoning = |seq: u64, text: &str| Event {
             seq,
             ts: Utc::now(),
@@ -3251,7 +3362,9 @@ mod tests {
         // assistant_text lines).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let fragment = |seq: u64, index: u32, chunk: &str| Event {
             seq,
             ts: Utc::now(),
@@ -3291,7 +3404,9 @@ mod tests {
         // existing reassignment mechanism (contract 155).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let batch: Vec<Event> = (0..4)
             .map(|i| Event {
                 seq: i + 1,
@@ -3326,7 +3441,9 @@ mod tests {
         // protection stays truthful; no Corrupt-on-unknown-line).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         // Downgrade the header to v5 in place: the pre-v6 resume case
         // (the store itself never rewrites the header on append).
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
@@ -3418,7 +3535,9 @@ mod tests {
         // downgraded.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         assert_eq!(
             SessionStore::header_version(&path).expect("reads"),
@@ -3454,6 +3573,13 @@ mod tests {
     }
 
     #[test]
+    // The 205 startup-profile argument nudged this test one line over the
+    // 100-line pedantic cap; the body is a single scenario and splitting it
+    // would hide the write-boundary sequence it pins.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one write-boundary scenario: the subagent payload stream and its record set are pinned in one sequence, and a split would scatter the ordering assertions"
+    )]
     fn test_append_batch_drops_subagent_payload_keeps_records() {
         // Contract 187 summary persistence at the write boundary (187-F2):
         // a subagent's payload stream (origin-bearing deltas, tool calls
@@ -3462,7 +3588,9 @@ mod tests {
         // whichever entry mode drove the turn.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let origin = EventOrigin {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
@@ -3568,7 +3696,9 @@ mod tests {
         // true count (the early return must not corrupt the count cache).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let origin = EventOrigin {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
@@ -3632,7 +3762,9 @@ mod tests {
         // child record set relies on this face).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let batch = vec![
             Event {
                 seq: 1,
@@ -3710,7 +3842,9 @@ mod tests {
         // see only vocabulary they defined, never Corrupt).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads");
         let downgraded = raw.replacen(
@@ -3822,7 +3956,9 @@ mod tests {
         // first_prompt is the whitespace-collapsed truncated prompt.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let older = store.create("m").expect("creates older");
+        let older = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates older");
         store
             .append(&older, &prompt_event(1, "fix  the\nlogin bug please"))
             .expect("prompt appends");
@@ -3835,9 +3971,13 @@ mod tests {
                 ],
             )
             .expect("titles append");
-        let header_only = store.create("m").expect("creates header-only");
+        let header_only = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates header-only");
         let _ = header_only;
-        let newer = store.create("m").expect("creates newer");
+        let newer = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates newer");
         store
             .append(&newer, &prompt_event(1, "second session"))
             .expect("prompt appends");
@@ -3883,7 +4023,9 @@ mod tests {
         // closed is the unclean shape; each qualifier is load-bearing.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "hello"))
             .expect("prompt appends");
@@ -3902,7 +4044,9 @@ mod tests {
             "a closed session is never unclean"
         );
         // A header-only file (zero events) never nags the startup face.
-        let _empty = store.create("m").expect("creates empty");
+        let _empty = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates empty");
         let after_empty = store.session_summaries();
         assert_eq!(after_empty.len(), 1, "header-only files are not listed");
         // A pre-v14 file can never carry the close record (downgrade
@@ -3937,7 +4081,9 @@ mod tests {
         // decides) rather than a silent false-negative.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         assert!(
             store.session_title(&id).expect("reads").is_none(),
             "a fresh session has no title"
@@ -3969,7 +4115,9 @@ mod tests {
         // file for the picker.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "kept"))
             .expect("prompt appends");
@@ -3997,7 +4145,9 @@ mod tests {
         // the auto generator's existence check sees it.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[title_event(0, "Auto Name", "auto")])
             .expect("auto first");
@@ -4021,7 +4171,9 @@ mod tests {
         // degraded row instead of vanishing (the 194 supersession).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "kept"))
             .expect("prompt appends");
@@ -4086,8 +4238,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18],
-            "exactly the v14 + v15 + v16 + v17 + v18 identity steps apply"
+            vec![14, 15, 16, 17, 18, 19],
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -4126,8 +4278,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18],
-            "exactly the v17 + v18 identity steps apply"
+            vec![17, 18, 19],
+            "exactly the v17 + v18 + v19 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -4177,8 +4329,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18],
-            "exactly the v18 identity step applies"
+            vec![18, 19],
+            "exactly the v18 + v19 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -4208,7 +4360,9 @@ mod tests {
         // lines from summary and preview exactly like the body.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let mut diagnostics_event = event(1, "ignored");
         diagnostics_event.kind = EventKind::LspDiagnosticsInjected {
             server: "rust".to_owned(),
@@ -4252,8 +4406,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18],
-            "exactly the v15 + v16 + v17 + v18 identity steps apply"
+            vec![15, 16, 17, 18, 19],
+            "exactly the v15 + v16 + v17 + v18 + v19 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -4314,7 +4468,9 @@ mod tests {
     fn test_session_summaries_adopt_facts_on_stamp_match() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "hello"))
             .expect("prompt appends");
@@ -4336,7 +4492,9 @@ mod tests {
     fn test_append_updates_facts_count_and_stamp() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "one"))
             .expect("prompt appends");
@@ -4363,7 +4521,9 @@ mod tests {
     fn test_title_set_updates_facts() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "work"))
             .expect("prompt appends");
@@ -4388,7 +4548,9 @@ mod tests {
     fn test_session_closed_updates_facts() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "work"))
             .expect("prompt appends");
@@ -4405,7 +4567,9 @@ mod tests {
     fn test_fork_writes_facts_with_inherited_count() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let parent = store.create("m").expect("creates");
+        let parent = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(
                 &parent,
@@ -4434,7 +4598,9 @@ mod tests {
     fn test_fork_child_listed_without_full_chain_rebuild() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let grand = store.create("m").expect("creates");
+        let grand = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let events: Vec<Event> = (1..=1000).map(|seq| prompt_event(seq, "filler")).collect();
         store.append_batch(&grand, &events).expect("appends");
         let child = store.fork(&grand, "m", Some(1000)).expect("forks");
@@ -4460,7 +4626,9 @@ mod tests {
     fn test_missing_facts_triggers_rebuild_and_writeback() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event(1, "a"), prompt_event(2, "b")])
             .expect("appends");
@@ -4490,7 +4658,9 @@ mod tests {
     fn test_stale_stamp_falls_back_to_full_scan() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append_batch(&id, &[prompt_event(1, "a"), prompt_event(2, "b")])
             .expect("appends");
@@ -4535,7 +4705,9 @@ mod tests {
     fn test_corrupt_facts_falls_back_to_full_scan() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "hello"))
             .expect("prompt appends");
@@ -4559,7 +4731,9 @@ mod tests {
     fn test_oversized_session_degraded_row() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "kept"))
             .expect("prompt appends");
@@ -4598,7 +4772,9 @@ mod tests {
         // size gate rides the cache lookup, not just the scan fallback).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "grew past the gate"))
             .expect("prompt appends");
@@ -4628,11 +4804,15 @@ mod tests {
     fn test_corrupt_session_degraded_row() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let broken = store.create("m").expect("creates");
+        let broken = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&broken, &prompt_event(1, "good line"))
             .expect("prompt appends");
-        let healthy = store.create("m").expect("creates");
+        let healthy = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&healthy, &prompt_event(1, "other session"))
             .expect("prompt appends");
@@ -4662,7 +4842,9 @@ mod tests {
     fn test_append_succeeds_when_facts_unwritable() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "one"))
             .expect("prompt appends");
@@ -4691,7 +4873,9 @@ mod tests {
     fn test_facts_write_leaves_no_temp_file() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "hello"))
             .expect("prompt appends");
@@ -4714,7 +4898,9 @@ mod tests {
     fn test_single_session_queries_read_facts() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store
             .append(&id, &prompt_event(1, "hello"))
             .expect("prompt appends");
@@ -4737,7 +4923,9 @@ mod tests {
         // is header-identity.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let id = store.create("m").expect("creates");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         let from_event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -4795,5 +4983,91 @@ mod tests {
         );
         assert_eq!(legacy.events[0].kind.compaction_mode(), "full");
         assert_eq!(legacy.events[0].kind.compaction_pivot_seq(), None);
+    }
+
+    // --- Contract 205: the session header carries the startup profile -----
+
+    #[test]
+    fn test_minimal_session_header_records_profile() {
+        // A Minimal-profile create persists the wire word on the header
+        // line, and a resume reads it back unchanged.
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(
+            loaded.header.startup_profile,
+            shadow_protocol::StartupProfile::Minimal,
+            "the header records the minimal profile"
+        );
+    }
+
+    #[test]
+    fn test_resume_legacy_session_without_profile_field_is_full() {
+        // A pre-v19 header has NO startup_profile key: the serde-default
+        // direction reads it as Full and the session replays unchanged.
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir.clone());
+        let legacy = serde_json::json!({
+            "format": "shadow-session",
+            "version": 18,
+            "session_id": "legacy-1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "parent_id": null,
+            "model": "m"
+        })
+        .to_string();
+        let event = r#"{"seq":1,"ts":"2026-01-01T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hi"}}"#;
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir creates");
+        std::fs::write(
+            sessions.join("legacy-1.jsonl"),
+            format!("{legacy}\n{event}\n"),
+        )
+        .expect("legacy file writes");
+        let loaded = store.resume("legacy-1").expect("legacy session resumes");
+        assert_eq!(
+            loaded.header.startup_profile,
+            shadow_protocol::StartupProfile::Full,
+            "a header without the field resumes as Full"
+        );
+        assert_eq!(loaded.events.len(), 1, "the legacy session replays");
+    }
+
+    #[test]
+    fn test_fork_at_zero_inherits_profile() {
+        // The store owns the inheritance invariant: a fork of a Minimal
+        // session (fork-at-zero = the /clear //reset //new face; rewind
+        // branches ride the same call) records Minimal on the child.
+        let (dir, _guard) = temp_root();
+        let store = SessionStore::new(dir);
+        let parent = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("creates");
+        store
+            .append_batch(
+                &parent,
+                &[shadow_protocol::Event {
+                    seq: 1,
+                    ts: chrono::Utc::now(),
+                    turn_id: "t1".to_owned(),
+                    kind: shadow_protocol::EventKind::UserPrompt {
+                        text: "hi".to_owned(),
+                        images: Vec::new(),
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("appends");
+        let child = store.fork(&parent, "m", Some(0)).expect("forks");
+        let loaded = store.resume(&child).expect("child resumes");
+        assert_eq!(
+            loaded.header.startup_profile,
+            shadow_protocol::StartupProfile::Minimal,
+            "the fork inherits the parent profile"
+        );
+        assert_eq!(loaded.header.parent_id, Some(parent));
     }
 }

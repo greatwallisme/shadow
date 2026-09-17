@@ -40,7 +40,7 @@ use crate::out;
 const TOKEN_ENV: &str = "SHADOW_SERVE_TOKEN";
 
 /// Runs the remote server until interrupted.
-pub async fn run(addr: SocketAddr) -> ExitCode {
+pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProfile) -> ExitCode {
     let auth = match std::env::var(TOKEN_ENV) {
         Ok(configured) => match TokenAuth::from_config(configured) {
             Ok(auth) => auth,
@@ -55,7 +55,7 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions) = match assemble_driver().await {
+    let (driver, questions) = match assemble_driver(startup_profile).await {
         Ok(assembled) => assembled,
         Err(e) => {
             err_out(format!("shadow: {e}"));
@@ -68,6 +68,9 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
         // Contract 189: the parked-question gate the session's ToolContext
         // carries — a `question_answer` frame resolves the live park.
         questions,
+        // Contract 205: the profile every session this process creates
+        // records — the WebUI meta face renders it.
+        startup_profile,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(driver),
     };
@@ -101,8 +104,9 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
 /// adopts it — the composed-prompt discipline (158) and the memory/single
 /// resolution (160) are shared verbatim, so a serve session sees the same
 /// system prompt a `shadow run` session would.
-async fn assemble_driver()
--> Result<(ServeRunner, Arc<shadow_core::tools::ParkQuestionGate>), String> {
+async fn assemble_driver(
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Result<(ServeRunner, Arc<shadow_core::tools::ParkQuestionGate>), String> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     let config = match crate::run::precheck_hooks() {
@@ -213,7 +217,7 @@ async fn assemble_driver()
     // over. Invalid `[memory]` config fails the serve startup with the same
     // classified diagnostics — never a silent empty-layer session.
     let (memory_store, memory_settings, _) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref(), startup_profile)?;
     // The turn-end recaller (contract 160): serve sessions observe completed
     // turns exactly like `shadow run` does. The exit-drain arm (`drain` /
     // dream) is a long-lived-server non-goal: the process has no exit
@@ -244,6 +248,13 @@ async fn assemble_driver()
     // cwd already resolved for the assembly (review fix: one cwd per
     // session, passed structurally instead of re-resolved in the driver).
     let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;
-    let serve_harness = ServeHarness::new(harness, store, recaller, audit_enabled, &cwd)?;
+    let serve_harness = ServeHarness::new(
+        harness,
+        store,
+        recaller,
+        audit_enabled,
+        &cwd,
+        startup_profile,
+    )?;
     Ok((ServeRunner::new(Box::new(serve_harness)), questions))
 }

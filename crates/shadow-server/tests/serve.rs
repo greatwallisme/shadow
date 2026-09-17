@@ -38,6 +38,7 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),
+        startup_profile: shadow_protocol::StartupProfile::Full,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
     }
@@ -55,6 +56,7 @@ fn state_with_questions(
         auth,
         assets: WebAssets::embedded(),
         questions,
+        startup_profile: shadow_protocol::StartupProfile::Full,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
     }
@@ -135,6 +137,7 @@ impl Fixture {
             None,
             audit_enabled,
             &project_root,
+            shadow_protocol::StartupProfile::Full,
         )
         .expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
@@ -1139,6 +1142,7 @@ async fn test_serve_concurrent_request_busy_frame() {
         None,
         false,
         &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Full,
     )
     .expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
@@ -1214,8 +1218,15 @@ async fn test_serve_try_submit_serializes() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, store, None, false, &dir.path().join("proj"))
-        .expect("session creates");
+    let serve_harness = ServeHarness::new(
+        harness,
+        store,
+        None,
+        false,
+        &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Full,
+    )
+    .expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let r1 = Arc::clone(&runner);
@@ -1314,6 +1325,7 @@ async fn test_serve_frames_stream_during_turn() {
         None,
         false,
         &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Full,
     )
     .expect("creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
@@ -1433,6 +1445,7 @@ async fn test_serve_failed_turn_classified_error_stream() {
         None,
         false,
         &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Full,
     )
     .expect("creates");
     let session_id = serve_harness.session_id().to_owned();
@@ -2297,5 +2310,154 @@ async fn test_ws_user_input_image_preflight_length_reject() {
             .unwrap_or_default()
             .contains("exceeds the size limit"),
         "length-cap reason surfaces: {frame}"
+    );
+}
+
+// --- Contract 205: the startup profile on the serve faces ---
+
+#[tokio::test]
+async fn test_serve_assembles_with_minimal_profile() {
+    // The serve instance's folded profile rides ServeHarness::new into
+    // `store.create`: every session the process creates records it on its
+    // header (the `debug` refusal precedent is unchanged — serve still
+    // rejects `--debug`, profile acceptance is orthogonal).
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+        "serve-profile",
+        vec![vec![ProviderChunk::Text {
+            text: "ok".to_owned(),
+        }]],
+    ));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        false,
+        &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Minimal,
+    )
+    .expect("session creates");
+    let loaded = store.resume(serve_harness.session_id()).expect("resumes");
+    assert_eq!(
+        loaded.header.startup_profile,
+        shadow_protocol::StartupProfile::Minimal,
+        "the serve-created session records the minimal profile"
+    );
+}
+
+#[tokio::test]
+async fn test_minimal_webui_shows_marker() {
+    // The /meta face is the WebUI's profile source: Minimal serves
+    // "minimal", Full serves "full" (the zero-mark face). The HTML header
+    // ships the marker chip either way — its VISIBILITY is the client's
+    // decision from the meta value.
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("webui-profile", Vec::new()));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(
+        harness,
+        store,
+        None,
+        false,
+        &dir.path().join("proj"),
+        shadow_protocol::StartupProfile::Minimal,
+    )
+    .expect("session creates");
+    let state = ServeState {
+        auth: configured("t"),
+        assets: WebAssets::embedded(),
+        questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+            |_payload, _call_id| {},
+        ))),
+        startup_profile: shadow_protocol::StartupProfile::Minimal,
+        event_seq: Arc::new(AtomicU64::new(0)),
+        driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    let meta: serde_json::Value = http()
+        .get(format!("http://{addr}/meta"))
+        .send()
+        .await
+        .expect("meta fetch")
+        .json()
+        .await
+        .expect("meta json");
+    assert_eq!(
+        meta["startup_profile"], "minimal",
+        "the meta face names the minimal profile"
+    );
+    let index = http()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect("index fetch")
+        .text()
+        .await
+        .expect("index text");
+    assert!(
+        index.contains("profile-marker"),
+        "the header ships the marker chip"
+    );
+
+    // The Full face: the same route answers "full" (zero-mark on the
+    // client side is the meta value, not a missing route).
+    let full_state = state_with(configured("t"), {
+        let harness = shadow_sdk::AgentHarness::new(
+            Arc::new(ScriptedProvider::new("webui-full", Vec::new())) as Arc<dyn Provider>,
+            Arc::new(shadow_core::tooling::builtin_registry()),
+            &context,
+        );
+        let serve_harness = ServeHarness::new(
+            harness,
+            Arc::new(SessionStore::new(dir.path().join("full"))),
+            None,
+            false,
+            &dir.path().join("proj-full"),
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("full session creates");
+        Arc::new(ServeRunner::new(Box::new(serve_harness)))
+    });
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, router(full_state)).await;
+    });
+    let meta2: serde_json::Value = http()
+        .get(format!("http://{addr2}/meta"))
+        .send()
+        .await
+        .expect("full meta fetch")
+        .json()
+        .await
+        .expect("full meta json");
+    assert_eq!(
+        meta2["startup_profile"], "full",
+        "the full profile serves the zero-mark value"
     );
 }

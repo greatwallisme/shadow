@@ -3050,7 +3050,9 @@ mod tests {
         // one append path and reloads as the same wire kind.
         let dir = tempfile::tempdir().expect("temp dir");
         let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
-        let id = store.create("deepseek-v4-flash").expect("creates");
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
         store.append_batch(&id, &events).expect("appends");
         let loaded = store.resume(&id).expect("resumes");
         assert!(
@@ -8725,8 +8727,9 @@ mod tests {
         // contract 192, and the file_checkpoint kind at v15 /
         // contract 193, the lsp_diagnostics_injected kind at v17 and its
         // summary/preview fields at v18 / contract 204's 2026-09-17
-        // revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 18);
+        // revision, and the startup_profile header field at v19 /
+        // contract 205).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 19);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8897,7 +8900,7 @@ mod tests {
         // at v11 / contract 187, and the lsp diagnostics notice fields at
         // v18 / contract 204's 2026-09-17 revision). The kind roundtrips
         // through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 18);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 19);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

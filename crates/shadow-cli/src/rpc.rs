@@ -168,7 +168,11 @@ async fn dispatch_line(
     clippy::too_many_lines,
     reason = "one-shot assembly + request loop: provider, limits, memory wiring and the exit drain read as one linear script; splitting it would hide the ordering constraints (limits before prompt, drain after the loop)"
 )]
-pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
+pub async fn run(
+    no_approve: bool,
+    debug: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> ExitCode {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     let config = match crate::run::precheck_hooks() {
@@ -339,7 +343,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
     let (memory_store, memory_settings, _) =
-        match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
+        match crate::run::apply_memory_instructions(&mut agent, config.as_ref(), startup_profile) {
             Ok(triple) => triple,
             Err(e) => {
                 crate::err_out(format!("shadow: {e}"));

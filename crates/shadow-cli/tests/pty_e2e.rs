@@ -2315,3 +2315,89 @@ async fn zz_probe_display_stops_mid_turn() {
     let _ = child.wait();
 }
 // --- END TEMP review probe ---
+
+// --- Contract 205: the minimal profile on the interactive face ---
+
+/// A self-contained spawn over the shared pty shape with extra CLI args:
+/// `script -qec "stty ...; shadow <args>"` in a hermetic root (the same
+/// window size, process group and stderr tagging as [`spawn_shadow_in`]).
+fn spawn_shadow_with_args_in(
+    dir: &std::path::Path,
+    extra_args: &[&str],
+    tag: &str,
+) -> (Child, OutputReader, std::path::PathBuf) {
+    let root = hermetic_root(tag);
+    let command = format!(
+        "stty rows 24 cols 80; {} {}",
+        env!("CARGO_BIN_EXE_shadow"),
+        extra_args.join(" ")
+    );
+    let mut child = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr({
+            std::fs::File::create(format!("/tmp/shadow-pty-stderr-{tag}.log"))
+                .expect("stderr log file creates")
+        })
+        .env("HOME", &root)
+        .current_dir(dir)
+        .spawn()
+        .expect("script spawns shadow in a pty");
+    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    (child, reader, root)
+}
+
+#[test]
+fn test_minimal_interactive_assembles_with_profile() {
+    // `shadow --minimal` boots the TUI with the profile marker riding the
+    // footer's mode segment, and the fresh session's header records
+    // "minimal". The session file is written synchronously at assembly, so
+    // the header is read while the session is live.
+    let dir = hermetic_root("minimal-cwd");
+    let (child, reader, _root) = spawn_shadow_with_args_in(&dir, &["--minimal"], "minimal");
+    let guard = ChildGuard(Some(child));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(
+        boot.contains("minimal"),
+        "the minimal marker rides the footer at boot: {boot:?}"
+    );
+    // The store root is the child's CWD (`<cwd>/.shadow`), not its HOME.
+    let sessions = dir.join(".shadow/sessions");
+    let mut saw_minimal_header = false;
+    for entry in std::fs::read_dir(&sessions).expect("sessions dir reads") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let first = std::fs::read_to_string(&path)
+            .expect("session reads")
+            .lines()
+            .next()
+            .expect("header line")
+            .to_owned();
+        let header: serde_json::Value = serde_json::from_str(&first).expect("header parses");
+        assert_eq!(
+            header["startup_profile"], "minimal",
+            "the interactive session records the minimal profile: {first}"
+        );
+        saw_minimal_header = true;
+    }
+    assert!(saw_minimal_header, "a session file exists after boot");
+    drop(guard);
+}
+
+#[test]
+fn test_full_profile_interactive_renders_no_marker() {
+    // The zero-mark face: a Full-profile boot's footer carries no
+    // "minimal" segment (byte-identical to the pre-205 bar).
+    let (child, reader) = spawn_shadow();
+    let guard = ChildGuard(Some(child));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(
+        !boot.contains("minimal"),
+        "Full renders no marker: {boot:?}"
+    );
+    drop(guard);
+}

@@ -423,6 +423,32 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event fields only — header identity, serde defaults fill the pair",
     )
     .expect("shipped session v18 migration registers");
+    // Contract 205: the startup profile lands on the wire — the HEADER
+    // gains the additive `startup_profile` field (serde default = Full),
+    // the resume-time single source of the session's startup face. Additive
+    // header fields only — event lines are untouched, and every pre-v19
+    // header deserializes with the default through the migration pin.
+    log.register(
+        BreakingChange {
+            version: 19,
+            surface: Surface::Session,
+            description: "SessionHeader gains startup_profile (contract 205)".to_owned(),
+        },
+        "session: additive header field only — missing values default to full",
+    )
+    .expect("shipped session v19 migration registers");
+    // Contract 205: the CLI surface gains the `--minimal` global flag (the
+    // folded startup profile, accepted on every mode including serve).
+    // Additive flag only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 4,
+            surface: Surface::Cli,
+            description: "global `--minimal` flag (contract 205)".to_owned(),
+        },
+        "cli: additive flag only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v4 registration registers");
     // Contract 193: the configuration surface — the `[features]` section
     // with the single `checkpointing` key (the file-checkpoint
     // recoverability switch, security-classified). Additive schema on
