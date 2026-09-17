@@ -280,7 +280,7 @@ impl crate::tools::LspEditHook for EdgeProbeHook {
 struct EdgeProbeSource;
 
 impl crate::tools::LspDiagnosticsSource for EdgeProbeSource {
-    fn drain_diagnostics_block(&self) -> Option<(String, String)> {
+    fn drain_diagnostics_block(&self) -> Option<crate::tools::LspDiagnosticsInjection> {
         None
     }
 

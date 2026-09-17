@@ -142,13 +142,17 @@ async fn test_lsp_diagnostics_injected_after_edit() {
         wait_for(|| manager.has_pending_diagnostics()).await,
         "the pushed diagnostics buffered"
     );
-    let (servers, block) = manager
+    let round = manager
         .drain_diagnostics_block()
         .expect("the boundary drains");
-    assert_eq!(servers, "rust");
+    assert_eq!(round.servers, "rust");
     assert!(
-        block.contains(shadow_lsp::path_for_uri(&uri).as_str()) && block.contains("boom"),
-        "{block}"
+        round
+            .content
+            .contains(shadow_lsp::path_for_uri(&uri).as_str())
+            && round.content.contains("boom"),
+        "{}",
+        round.content
     );
 
     // The edit hook: clear-delivered → didChange → didSave; the mock's
@@ -172,10 +176,14 @@ async fn test_lsp_diagnostics_injected_after_edit() {
         wait_for(|| manager.has_pending_diagnostics()).await,
         "post-edit pushes buffer afresh (delivered cleared)"
     );
-    let (_, block) = manager
+    let round = manager
         .drain_diagnostics_block()
         .expect("the second drain injects");
-    assert!(block.contains("boom after fix"), "{block}");
+    assert!(
+        round.content.contains("boom after fix"),
+        "{}",
+        round.content
+    );
     manager.shutdown_all().await;
 }
 
@@ -429,7 +437,7 @@ async fn test_lsp_diagnostics_bypass_data_boundary() {
             }],
         },
     );
-    let (_, block) = buffer.drain_block().expect("drains");
+    let block = buffer.drain_block().expect("drains").block;
     assert!(
         block.contains(payload),
         "the message rides verbatim (the same trust level as local tool output): {block}"

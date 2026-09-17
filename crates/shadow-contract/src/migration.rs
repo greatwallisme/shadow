@@ -189,6 +189,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "turn-boundary LSP diagnostics: lsp_diagnostics_injected kind (contract 204)",
             "header unchanged; event lines gain the additive lsp_diagnostics_injected kind",
         ),
+        // v17 -> v18 is additive FIELDS on one EVENT kind (contract 204's
+        // 2026-09-17 revision): `lsp_diagnostics_injected` gains the
+        // serde-default `summary`/`preview` pair (TUI notice faces), the
+        // HEADER is untouched, and v17-era lines read with both fields
+        // empty — the step is an identity on the header.
+        step(
+            18,
+            "LSP diagnostics notice faces: summary/preview fields (contract 204 revision)",
+            "header unchanged; lsp_diagnostics_injected lines gain additive summary/preview fields",
+        ),
     ]
 }
 

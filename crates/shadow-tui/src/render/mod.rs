@@ -308,7 +308,9 @@ pub enum NoticeLevel {
     Debug,
 }
 
-/// A one-line status notice (turn start, permission, compaction, error, ...).
+/// A status notice (turn start, permission, compaction, error, ...) with
+/// optional detail lines (contract 204 revision: the diagnostics notice
+/// previews the injected entries under its headline).
 #[derive(Debug, Clone)]
 pub struct Notice {
     /// Notice severity.
@@ -318,6 +320,9 @@ pub struct Notice {
     /// The rendered `* <message>` line, built once at construction so the
     /// per-frame loop does not re-format a fresh String (contract 071).
     rendered: String,
+    /// Detail lines rendered dim under the headline; empty = the classic
+    /// one-line notice.
+    details: Vec<String>,
 }
 
 impl Notice {
@@ -353,6 +358,7 @@ impl Notice {
             level,
             message,
             rendered,
+            details: Vec::new(),
         }
     }
 
@@ -360,6 +366,14 @@ impl Notice {
     #[must_use]
     pub fn rendered(&self) -> &str {
         &self.rendered
+    }
+
+    /// Attaches the dim detail lines rendered under the headline (contract
+    /// 204 revision: the diagnostics notice previews the injected entries).
+    #[must_use]
+    pub fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
+        self
     }
 }
 
@@ -767,10 +781,13 @@ pub enum TimelineBlock {
         closed: bool,
         height: BlockHeight,
     },
-    /// A severity-carrying status notice.
+    /// A severity-carrying status notice. `details` are the dim sub-lines
+    /// rendered under the headline (contract 204 revision: the diagnostics
+    /// notice previews the injected entries); empty = one-line notice.
     Notice {
         level: NoticeLevel,
         message: String,
+        details: Vec<String>,
         height: BlockHeight,
     },
     /// One `!` direct-exec block (contract 141): the `$ command` head line,
@@ -1627,6 +1644,7 @@ pub fn insert_pivot_notice(
     let notice = TimelineBlock::Notice {
         level: NoticeLevel::Info,
         message,
+        details: Vec::new(),
         height: BlockHeight::default(),
     };
     match position {
@@ -2753,15 +2771,29 @@ impl Model {
                     topics.join(", ")
                 )));
             }
-            // Contract 204: a turn-boundary LSP diagnostics block folded to
-            // an info notice — the body itself is conversation content the
-            // model received (persisted + replayed as the tail user
-            // message); the timeline only surfaces THAT it was injected and
-            // from which servers.
-            EventKind::LspDiagnosticsInjected { ref server, .. } => {
-                self.push_notice(Notice::info(format!(
-                    "LSP diagnostics injected: {server}"
-                )));
+            // Contract 204 (2026-09-17 修订): the injected diagnostics block
+            // surfaces as an info notice with its detail preview — the body
+            // itself is conversation content the model received (persisted +
+            // replayed as the tail user message); the headline carries the
+            // severity summary and the dim detail lines quote the first
+            // injected entries verbatim. v17-era events (empty summary) fold
+            // back to the bare single-line notice.
+            EventKind::LspDiagnosticsInjected {
+                ref server,
+                ref summary,
+                ref preview,
+                ..
+            } => {
+                let headline = if summary.is_empty() {
+                    format!("LSP diagnostics injected: {server}")
+                } else {
+                    format!("LSP diagnostics injected: {server} ({summary})")
+                };
+                let mut notice = Notice::info(headline);
+                if !preview.is_empty() {
+                    notice = notice.with_details(preview.clone());
+                }
+                self.push_notice(notice);
             }
             // Contract 184 F6 revision: hook-provided additional context
             // folded to an info notice — the body itself is conversation
@@ -3227,6 +3259,10 @@ impl Model {
     /// single-source discipline preserved); the subagent rows ride the
     /// card itself (review 187-F5), so measure and draw read one row
     /// family by construction.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered match per block kind is the height contract; extracting arms would scatter the per-kind wrap discipline the height cache assumes"
+    )]
     fn block_rows(block: &TimelineBlock, width: usize) -> usize {
         let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
         let block_height = match block {
@@ -3317,8 +3353,18 @@ impl Model {
                 .iter()
                 .map(|text| wrap_rows_ratatui([text.as_str()], width))
                 .sum::<usize>(),
-            TimelineBlock::Notice { level, message, .. } => {
-                wrap_rows_ratatui([notice_prefix(*level), message], width)
+            TimelineBlock::Notice {
+                level,
+                message,
+                details,
+                ..
+            } => {
+                let rows = wrap_rows_ratatui([notice_prefix(*level), message], width);
+                details
+                    .iter()
+                    .map(|detail| wrap_rows_ratatui([detail.as_str()], width))
+                    .sum::<usize>()
+                    + rows
             }
             TimelineBlock::BashExec {
                 command,
@@ -3441,6 +3487,7 @@ impl Model {
         self.blocks.push_back(TimelineBlock::Notice {
             level: notice.level,
             message: notice.message,
+            details: notice.details,
             height: BlockHeight::default(),
         });
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
@@ -5078,7 +5125,12 @@ impl Renderer {
             TimelineBlock::Tool { card, .. } => {
                 lines.extend(self.tool_card_lines(card, width, running_marker));
             }
-            TimelineBlock::Notice { level, message, .. } => {
+            TimelineBlock::Notice {
+                level,
+                message,
+                details,
+                ..
+            } => {
                 let color = match level {
                     NoticeLevel::Info => Some(self.palette.accent),
                     NoticeLevel::Warn => Some(self.palette.warn),
@@ -5088,6 +5140,14 @@ impl Renderer {
                 lines.push(Line::from(
                     self.span(format!("{}{message}", notice_prefix(*level)), color),
                 ));
+                // The dim detail lines under the headline (contract 204
+                // revision): the diagnostics notice previews the injected
+                // entries verbatim.
+                for detail in details {
+                    lines.push(Line::from(
+                        self.span(format!("  {detail}"), Some(self.palette.dim)),
+                    ));
+                }
             }
             TimelineBlock::BashExec {
                 command,
@@ -7138,6 +7198,71 @@ mod tests {
         // degrades to the tail — never a wrong middle position.
         crate::render::insert_pivot_notice(&mut blocks, 99, "tail notice".to_owned());
         assert!(matches!(blocks.back(), Some(TimelineBlock::Notice { .. })));
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_notice_shows_details() {
+        // Contract 204 revision: the diagnostics notice surfaces the
+        // severity summary in the headline and quotes the first injected
+        // entries as dim detail lines — the details face rides the event.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LspDiagnosticsInjected {
+                server: "rust".to_owned(),
+                content: "<new-diagnostics>body</new-diagnostics>".to_owned(),
+                summary: "1 error, 1 warning".to_owned(),
+                preview: vec![
+                    "/a.rs:L1:1: [Error] boom (rustc)".to_owned(),
+                    "/b.rs:L2:1: [Warning] watch".to_owned(),
+                ],
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 80, 20).join("\n");
+        assert!(
+            joined.contains("LSP diagnostics injected: rust (1 error, 1 warning)"),
+            "the headline carries the summary: {joined}"
+        );
+        assert!(
+            joined.contains("/a.rs:L1:1: [Error] boom (rustc)"),
+            "entry lines render: {joined}"
+        );
+        assert!(joined.contains("/b.rs:L2:1: [Warning] watch"), "{joined}");
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_notice_folds_for_legacy_event() {
+        // Contract 204 revision back-compat: a v17-era event (no
+        // summary/preview pair) folds to the bare single-line notice.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LspDiagnosticsInjected {
+                server: "rust".to_owned(),
+                content: "<new-diagnostics>body</new-diagnostics>".to_owned(),
+                summary: String::new(),
+                preview: Vec::new(),
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 80, 20).join("\n");
+        assert!(
+            joined.contains("LSP diagnostics injected: rust"),
+            "the legacy notice still names the server: {joined}"
+        );
+        assert!(
+            !joined.contains("LSP diagnostics injected: rust ("),
+            "no summary tail on a legacy event: {joined}"
+        );
+        assert!(
+            !joined.contains("boom"),
+            "no detail lines on a legacy event: {joined}"
+        );
     }
 
     #[test]

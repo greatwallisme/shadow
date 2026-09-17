@@ -6143,19 +6143,28 @@ mod tests {
         }
     }
 
-    /// A scripted diagnostics source (contract 204 test double): the block
+    /// A scripted diagnostics source (contract 204 test double): the round
     /// arms once, then reports empty; reset clears the armed flag.
     #[derive(Debug, Default)]
-    struct ScriptedLspSource(std::sync::Mutex<Option<(String, String)>>);
+    struct ScriptedLspSource(std::sync::Mutex<Option<crate::tools::LspDiagnosticsInjection>>);
 
     impl ScriptedLspSource {
         fn arm(&self, server: &str, block: &str) {
-            *self.0.lock().expect("lock") = Some((server.to_owned(), block.to_owned()));
+            *self.0.lock().expect("lock") = Some(crate::tools::LspDiagnosticsInjection {
+                servers: server.to_owned(),
+                content: block.to_owned(),
+                summary: String::new(),
+                preview: Vec::new(),
+            });
+        }
+
+        fn arm_round(&self, round: crate::tools::LspDiagnosticsInjection) {
+            *self.0.lock().expect("lock") = Some(round);
         }
     }
 
     impl crate::tools::LspDiagnosticsSource for ScriptedLspSource {
-        fn drain_diagnostics_block(&self) -> Option<(String, String)> {
+        fn drain_diagnostics_block(&self) -> Option<crate::tools::LspDiagnosticsInjection> {
             self.0.lock().expect("lock").take()
         }
 
@@ -6164,11 +6173,52 @@ mod tests {
         }
     }
 
+    /// A tool that arms the scripted diagnostics source when it runs —
+    /// the edit hook's push timing (findings land while the tool round
+    /// executes), for the mid-turn injection test.
+    #[derive(Debug)]
+    struct ArmingTool(Arc<ScriptedLspSource>);
+
+    impl Tool for ArmingTool {
+        fn definition(&self) -> &ToolDefinition {
+            static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+            DEF.get_or_init(|| ToolDefinition {
+                name: "arm".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                self.0.arm_round(crate::tools::LspDiagnosticsInjection {
+                    servers: "rust".to_owned(),
+                    content: "<new-diagnostics>The following new diagnostic issues were \
+                              detected:\n\n/src/a.rs:L1:1: [Error] boom (rustc)\n\
+                              </new-diagnostics>"
+                        .to_owned(),
+                    summary: "1 error".to_owned(),
+                    preview: vec!["/src/a.rs:L1:1: [Error] boom (rustc)".to_owned()],
+                });
+                Ok(ToolOutput::ok("armed"))
+            })
+        }
+    }
+
     #[tokio::test]
     async fn test_lsp_diagnostics_injected_after_edit() {
-        // Contract 204, core face: the block armed by the previous turn's
-        // pushes drains at the NEXT turn boundary as one LspDiagnosticsInjected
-        // event (TodoReminderInjected 同族) whose body lands as the tail user
+        // Contract 204, core face (2026-09-17 修订): the round armed by the
+        // previous turn's pushes drains at the next request assembly as one
+        // LspDiagnosticsInjected event whose body lands as the tail user
         // message — never mid-sequence.
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
@@ -6222,6 +6272,77 @@ mod tests {
                 .count(),
             1,
             "exactly one diagnostics message appended"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lsp_diagnostics_injected_midturn_before_next_request() {
+        // Contract 204 revision (CC parity): diagnostics pushed DURING a
+        // tool round (the edit hook's push timing) drain before the NEXT
+        // provider request — the model reads them in the same turn instead
+        // of at the next turn boundary. The block lands after the
+        // tool-result message and before the final assistant reply, and
+        // the persisted event carries the summary/preview notice faces.
+        let (cwd, _guard) = temp_cwd();
+        let source = Arc::new(ScriptedLspSource::default());
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-arm".to_owned(),
+                    tool_name: "arm".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(ArmingTool(Arc::clone(&source))));
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_lsp_diagnostics(
+                Arc::clone(&source) as Arc<dyn crate::tools::LspDiagnosticsSource>
+            ),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let injected: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::LspDiagnosticsInjected { .. }))
+            .collect();
+        assert_eq!(injected.len(), 1, "one injection inside the same turn");
+        assert!(
+            matches!(
+                &injected[0].kind,
+                EventKind::LspDiagnosticsInjected { server, summary, preview, .. }
+                    if server == "rust"
+                        && summary == "1 error"
+                        && preview == ["/src/a.rs:L1:1: [Error] boom (rustc)".to_owned()].as_slice()
+            ),
+            "the event carries the notice faces: {:?}",
+            injected[0].kind
+        );
+        let messages = loop_.messages();
+        let diag_index = messages
+            .iter()
+            .position(|m| {
+                m.role == "user"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("<new-diagnostics>"))
+            })
+            .expect("the block landed");
+        let tool_index = messages
+            .iter()
+            .position(|m| m.role == "tool")
+            .expect("the tool result landed");
+        let final_assistant = messages
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .expect("the reply landed");
+        assert!(
+            tool_index < diag_index && diag_index < final_assistant,
+            "the block rides between the tool result and the final reply"
         );
     }
 
@@ -8602,8 +8723,10 @@ mod tests {
         // the cache observability kind and usage fields at v13 /
         // contract 190, the resume-surface metadata kinds at v14 /
         // contract 192, and the file_checkpoint kind at v15 /
-        // contract 193).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 17);
+        // contract 193, the lsp_diagnostics_injected kind at v17 and its
+        // summary/preview fields at v18 / contract 204's 2026-09-17
+        // revision).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 18);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8771,9 +8894,10 @@ mod tests {
         // tool_result image form at v8 / contract 181, the hook_failed
         // record at v9 / contract 184, the hook_context_injected record at
         // v10 / contract 184 revision, the subagent observability records
-        // at v11 / contract 187). The kind roundtrips through serde
-        // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 17);
+        // at v11 / contract 187, and the lsp diagnostics notice fields at
+        // v18 / contract 204's 2026-09-17 revision). The kind roundtrips
+        // through serde snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 18);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

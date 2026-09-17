@@ -325,41 +325,6 @@ impl AgentLoop {
         // `drive_turn`: the appended user message joins THIS turn's request.
         self.todo_reminder_boundary(&turn_id, &mut events).await;
 
-        // LSP diagnostics injection (contract 204, D2 定夺默认开): after the
-        // previous turn's edits synced through the LSP edit hook, the
-        // server's fresh pushes drain into ONE `<new-diagnostics>` block
-        // appended at THIS turn boundary — the same tail channel as the
-        // reminder family (mid-sequence insertion would break the cache
-        // prefix). The subagent context never carries `lsp_diagnostics`
-        // (the child builder skips the field), so the 仅主循环 gate is
-        // structural: a child turn reads `None` here and pays one branch.
-        if let Some(source) = self.context.lsp_diagnostics.as_ref()
-            && let Some((servers, block)) = source.drain_diagnostics_block()
-        {
-            let body = format!(
-                "{open}{block}{close}",
-                open = shadow_instructions::REMINDER_OPEN,
-                close = shadow_instructions::REMINDER_CLOSE
-            );
-            self.messages.push(ChatMessage::text("user", body.clone()));
-            self.publish_ctx_snapshot();
-            let seq = next_seq(&events);
-            self.emit_event(
-                &mut events,
-                Event {
-                    seq,
-                    ts: self.clock.now(),
-                    turn_id: turn_id.clone(),
-                    kind: EventKind::LspDiagnosticsInjected {
-                        server: servers,
-                        content: body,
-                    },
-                    origin: None,
-                },
-            )
-            .await;
-        }
-
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
@@ -632,6 +597,20 @@ impl AgentLoop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
+            // LSP diagnostics injection (contract 204, D2 定夺默认开;
+            // 2026-09-17 修订): drained before EVERY provider request —
+            // the first loop iteration subsumes the old turn-boundary arm,
+            // and every later iteration gives the model the findings from
+            // the previous tool round's edits in the very next request (CC
+            // parity) instead of holding them until the turn ends. Tail
+            // append only: the block rides the message tail and the
+            // existing messages never change (cache-prefix law); the
+            // injection is persisted as one `LspDiagnosticsInjected` event
+            // so resume/rebuild replays it byte-for-byte. The subagent
+            // context never carries `lsp_diagnostics` (the child builder
+            // skips the field), so the 仅主循环 gate is structural: a
+            // child turn reads `None` here and pays one branch.
+            self.lsp_diagnostics_before_request(turn_id, events).await;
             let phase = loop {
                 match self
                     .run_provider_phase(turn_id, events, &mut text_index)
@@ -1711,6 +1690,47 @@ impl AgentLoop {
         .await;
         // The window restarts after a fired reminder (no-stacking rule).
         self.turns_since_todo_touch = 0;
+    }
+
+    /// Runs the pre-request LSP diagnostics injection (contract 204, D2
+    /// 定夺默认开; 2026-09-17 修订): the drained `<new-diagnostics>` block
+    /// rides the tail-reminder channel (system-reminder wrap, same append
+    /// face as 172/174) with its persisted announcement event. Called once
+    /// per provider request from [`Self::drive_turn`]'s loop head — the
+    /// turn-start arm keeps the old boundary timing, the mid-turn arms are
+    /// the CC-parity gain. Drain-once semantics keep retries byte-stable:
+    /// a rebuilt request re-reads the already-appended message instead of
+    /// re-draining an emptied buffer.
+    async fn lsp_diagnostics_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        if let Some(source) = self.context.lsp_diagnostics.as_ref()
+            && let Some(round) = source.drain_diagnostics_block()
+        {
+            let body = format!(
+                "{open}{block}{close}",
+                open = shadow_instructions::REMINDER_OPEN,
+                block = round.content,
+                close = shadow_instructions::REMINDER_CLOSE
+            );
+            self.messages.push(ChatMessage::text("user", body.clone()));
+            self.publish_ctx_snapshot();
+            let seq = next_seq(events);
+            self.emit_event(
+                events,
+                Event {
+                    seq,
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::LspDiagnosticsInjected {
+                        server: round.servers,
+                        content: body,
+                        summary: round.summary,
+                        preview: round.preview,
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+        }
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume

@@ -9,9 +9,11 @@ estimate: 2d
 ## 意图
 
 shadow-lsp 第三层：诊断被动注入与全系统装配。文件编辑落盘后，LSP server 推回的
-新诊断以限量去重的回合边界提醒进入模型上下文（D2 定夺默认开）——对齐 CC 的
+新诊断以限量去重的提醒块进入模型上下文（D2 定夺默认开；2026-09-17 修订：drain 点
+加密为每次 provider 请求组装前，CC parity）——对齐 CC 的
 `<new-diagnostics>` 通道（shell/3068.js 限量去重 + messages/4486.js 附件管线 +
-Edit/Write 触发器）。事件词汇入 injected 注入族（EventKind 新变体 + 审计面 +
+Edit/Write 触发器）。注入事件携带 TUI 摘要/预览面（v18 additive 字段）。
+事件词汇入 injected 注入族（EventKind 新变体 + 审计面 +
 wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件循环臂落地）。
 
 ## 已定决策
@@ -20,11 +22,17 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   必须同时进入 `injected_reminder_text()` match（event.rs:796-804，新增注入类不进
   此 match 会静默丢体）与 `is_audit_event()`（event.rs:874-932，harness 生成内容
   必须可审计）
-- wire：`CURRENT_SESSION_VERSION` v16 → v17 + shadow-contract 版本化迁移钉补步
-  （合约 034 纪律）；旧 v16 会话 JSONL resume 不破
-- 注入时机：回合边界附加（与 174 TodoReminderInjected / 160 MemoryRecallInjected
-  同族位置），增量附加不动既有消息序列（缓存前缀稳定第一法则；诊断块禁止插入
-  消息中段）
+- wire：`CURRENT_SESSION_VERSION` v16 → v17（事件变体）→ v18（2026-09-17 修订：
+  `LspDiagnosticsInjected` 增 `summary`/`preview` additive 字段，serde default，
+  旧事件缺省读空——TUI 对 v17 形事件回退折叠单行）+ shadow-contract 版本化迁移
+  钉补步（合约 034 纪律）；旧 v16/v17 会话 JSONL resume 不破
+- 注入时机 [2026-09-17 修订定夺]：每次 provider 请求组装前 drain 一次（CC parity：
+  回合起点一次覆盖原回合边界臂，回合内每次工具轮之间再一次）——上一工具轮的编辑
+  诊断在下一请求即时可达模型，不再等待下一用户回合。修正 D2 原始归因错误：工具轮
+  间附加本就是纯尾部追加，既有消息逐字节不变，不破缓存前缀（缓存第一法则约束的是
+  「禁止插入既有消息中段」与「注入体确定性可重放」，两者均满足：注入体持久化为
+  LspDiagnosticsInjected 事件，resume/重放逐字节还原）。与 174/160 同族的是
+  tail-reminder 通道与 system-reminder 包裹，非注入时机；174/160 维持回合边界不动
 - 注入成文：`<new-diagnostics>The following new diagnostic issues were detected:` +
   每条 `{path}:{L}:{C}: [{Severity}] {message} [{code}] ({source})` 格式。severity
   用文案词而非 CC process/3066.js:409-425 的 glyph 符号（对模型语义密度更高，且回避
@@ -42,6 +50,10 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   时注入块必产出（极端不可整行容纳时交付仅含首尾包装与截断标注的最小块），被跳过
   条目不记已投递集合（server 原样重推可复活）；溢出精确计数扩展到 round-cap 触发
   后未访问文件的每文件超限丢弃
+  [2026-09-17 修订定夺：TUI 摘要/预览面] 注入事件增 `summary`（发出条目的 severity
+  计数文案 + caps 丢弃数，单行）与 `preview`（前 6 条注入行原文）两字段——TUI
+  notice 从折叠单行升级为「headline + 预览明细」；字段由 shadow-lsp 块整形单源
+  产出（DrainedRound），core 透传进事件，TUI 只渲染不解析
 - 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
   跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
 - 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；
@@ -75,36 +87,48 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
 ### Allowed Changes
 - crates/shadow-protocol/src/**
 - crates/shadow-contract/src/**
-- crates/shadow-core/src/**（文件编辑工具尾部挂钩 + 装配接线）
+- crates/shadow-core/src/**（文件编辑工具尾部挂钩 + 装配接线 + 请求组装点 drain）
 - crates/shadow-cli/src/**
 - crates/shadow-lsp/**
 - crates/shadow-audit/src/**（若审计投影需适配新事件）
+- crates/shadow-tui/src/**（notice 明细预览渲染，2026-09-17 修订）
+- crates/shadow-rollout/src/**（导出边 summary/preview redaction + v18 迁移测试）
 - specs/shadow-204-lsp-diagnostics-wiring.spec.md
 
 ### 禁止做
 - 不改既有注入族（172/174/160/184）的语义与 wire 形状（仅新增变体）
 - 不改系统提示组装（诊断不入 system prompt）
-- 诊断块不得插入既有消息中段（只能回合边界附加）
+- 诊断块不得插入既有消息中段（只能尾部增量附加；每次请求组装前 drain 一次，
+  2026-09-17 修订）
 - 不改 203 之前的 shadow-lsp 传输/协议语义
 - 不把诊断内容写入会话 rollout 的 user prompt 记录（注入事件走自身 EventKind）
 
 ## 排除范围
 
-- TUI 诊断展示面（状态栏/浮窗类呈现，另行合约）
+- TUI 重呈现面（状态栏诊断计数 / 浮窗 / 错误跳转导航另行合约；notice 明细预览已由
+  2026-09-17 修订纳入本合约）
 - 诊断自动修复（codeAction/apply）能力
 - 非 stdio 传输、远程会话 LSP
 - workspace/diagnostic 拉取式协议（仅 push 式 publishDiagnostics）
 
 ## 完成条件
+<!-- lint-ack: bdd-rule-grouping — 30 场景继承原规格扁平结构，注入族场景按时间线阅读即分组，不强拆 Rule -->
 
-场景: 编辑落盘后新诊断注入回合边界
+场景: 编辑落盘后新诊断在下一请求组装注入
   测试: test_lsp_diagnostics_injected_after_edit
   假设 已配置桩 server 且 diagnostics 为 true，编辑前的诊断已随 publishDiagnostics
     到达 pending 区
   当 文件编辑工具落盘触发挂钩（清除已投递记录 → didChange 全量文本 → didSave）
     且 server 推回新诊断
-  那么 注入时机为下一回合边界（TodoReminderInjected 同族）：出现 LspDiagnosticsInjected
-    事件且内容含行列与 severity 文案，注入位置为回合边界附加
+  那么 注入时机为下一次 provider 请求组装前：出现 LspDiagnosticsInjected
+    事件且内容含行列与 severity 文案，注入位置为尾部附加
+
+场景: 工具轮间新诊断在下一请求即时注入
+  测试: test_lsp_diagnostics_injected_midturn_before_next_request
+  假设 回合内第一工具轮执行期间 server 推回新诊断（编辑挂钩已同步）
+  当 第一工具轮结束、第二次 provider 请求组装
+  那么 诊断块随第二次请求注入（无需等待回合结束），注入位置为工具结果消息之后的
+    尾部附加
 
 场景: 新注入变体进单一访问器
   测试: test_lsp_diagnostics_injected_in_reminder_accessor
@@ -121,6 +145,25 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
 场景: wire v17 迁移后旧会话可 resume
   测试: test_lsp_wire_v17_resume_of_v16_session
   假设 一份 v16 会话 JSONL（含旧注入族事件）
+  当 以新二进制 resume
+  那么 会话重建成功且旧事件语义不变
+
+场景: 注入事件携带摘要与预览（v18 additive）
+  测试: test_lsp_diagnostics_injected_event_carries_summary_preview
+  假设 一次 drain 产出含 Error/Warning 计数与 caps 丢弃的注入块
+  当 LspDiagnosticsInjected 事件构造并序列化
+  那么 summary 含 severity 计数与丢弃数文案且 preview 为前 6 条注入行，既有
+    server/content 字段语义不变
+
+场景: v17 旧事件反序列化回退
+  测试: test_lsp_wire_v18_deserializes_v17_diagnostics_event
+  假设 一条不含 summary/preview 字段的 v17 形 lsp_diagnostics_injected 事件行
+  当 以 v18 读取器反序列化
+  那么 两字段为空缺省且 server/content 语义不变（TUI 回退折叠单行）
+
+场景: wire v18 迁移后旧会话可 resume
+  测试: test_lsp_wire_v18_resume_of_v17_session
+  假设 一份 v17 会话 JSONL（含 lsp_diagnostics_injected 事件）
   当 以新二进制 resume
   那么 会话重建成功且旧事件语义不变
 
@@ -159,7 +202,7 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   测试: test_lsp_diagnostics_deduplicated_across_rounds
   假设 同一批诊断已随上一轮注入
   当 server 原样重推同一批诊断
-  那么 下一回合边界无 LspDiagnosticsInjected 事件
+  那么 下一次请求组装无 LspDiagnosticsInjected 事件
 
 场景: 编辑清已投递记录使修复后诊断可再注入
   测试: test_lsp_edit_clears_delivered_for_reinjection
@@ -170,20 +213,38 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
 场景: per-server 关闭不注入
   测试: test_lsp_diagnostics_disabled_per_server
   假设 server 配置 `diagnostics = false` 且该 server 推回诊断
-  当 回合边界到达
+  当 请求组装到达
   那么 无该 server 的 LspDiagnosticsInjected 事件（lsp 工具仍可用）
 
 场景: 子代理回合不注入诊断
   测试: test_lsp_diagnostics_absent_in_subagent_turns
   假设 子代理回合内发生编辑并产生新诊断
-  当 子代理回合边界到达
+  当 子代理回合的请求组装到达
   那么 无 LspDiagnosticsInjected 事件（主循环闸门生效，主循环回合照常注入）
 
 场景: 注入不改动既有消息序列
   测试: test_lsp_diagnostics_injection_preserves_prefix
   假设 一段固定历史消息序列
-  当 回合边界注入诊断
+  当 任意请求组装点注入诊断（回合起点或工具轮间）
   那么 既有消息数组逐条不变且注入体仅附加于增量位置（缓存前缀守卫）
+
+场景: 导出边摘要与预览同样 redaction
+  测试: test_lsp_diagnostics_export_redacts_summary_and_preview
+  假设 注入事件 summary/preview 含凭证形态行
+  当 导出边投影
+  那么 summary 与 preview 逐条过 049 文本 redaction（与 content 同款）
+
+场景: TUI notice 展示摘要与预览
+  测试: test_lsp_diagnostics_notice_shows_details
+  假设 渲染器收到带 summary/preview 的 LspDiagnosticsInjected 事件
+  当 投影时间线
+  那么 notice headline 含 server 与 summary 且预览行以明细形式可见
+
+场景: TUI 对旧事件回退折叠单行
+  测试: test_lsp_diagnostics_notice_folds_for_legacy_event
+  假设 渲染器收到无 summary/preview 的 v17 形事件
+  当 投影时间线
+  那么 notice 为折叠单行（无明细区）
 
 场景: 诊断丢弃计数可查询
   测试: test_lsp_diagnostics_stale_drops_counted

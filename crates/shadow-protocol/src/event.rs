@@ -454,12 +454,15 @@ pub enum EventKind {
         content: String,
     },
     /// Freshly pushed LSP diagnostics entered the conversation as a
-    /// turn-boundary `<new-diagnostics>` user message (contract 204, D2 定夺
-    /// 默认开): after a file edit synced through the manager, the language
-    /// server's publishDiagnostics pushed new findings and the drained
-    /// block (per-file 10 / per-round 30 caps, delivered-set dedup) was
-    /// appended to the conversation tail — the cache-prefix law forbids
-    /// mid-sequence insertion, so the block only ever rides the tail.
+    /// tail-appended `<new-diagnostics>` user message (contract 204, D2 定夺
+    /// 默认开; 2026-09-17 修订: drained before EVERY provider request
+    /// assembly — CC parity, the turn-start arm subsumes the old
+    /// turn-boundary one): after a file edit synced through the manager,
+    /// the language server's publishDiagnostics pushed new findings and the
+    /// drained block (per-file 10 / per-round 30 caps, delivered-set dedup)
+    /// was appended to the conversation tail before the next request —
+    /// the cache-prefix law forbids mid-sequence insertion, and tail-append
+    /// growth preserves it at every assembly point.
     /// Recorded at injection so a resumed session reconstructs the message
     /// byte-for-byte — the same face [`EventKind::TodoReminderInjected`]
     /// covers for the reminder channel (audit-visible: harness-injected
@@ -470,6 +473,19 @@ pub enum EventKind {
         server: String,
         /// The injected block body (the full `<new-diagnostics>` form).
         content: String,
+        /// The user-facing one-line summary for the TUI notice (contract
+        /// 204 revision, wire v18): severity counts of the delivered
+        /// entries plus the caps-drop count, e.g. `2 errors, 1 warning;
+        /// 4 dropped by the caps`. Empty on v17-era events (serde default)
+        /// — the TUI falls back to the folded single-line notice.
+        #[serde(default)]
+        summary: String,
+        /// The first preview lines of the injected block, verbatim from the
+        /// block's own entry formatting (contract 204 revision, wire v18):
+        /// the TUI renders them as the notice's detail lines. Empty on
+        /// v17-era events (serde default).
+        #[serde(default)]
+        preview: Vec<String>,
     },
     /// A lifecycle hook failed at runtime (contract 184 F4): spawn failure,
     /// non-zero exit, signal death, timeout, agent-spawn failure, or an
@@ -792,7 +808,11 @@ impl EventKind {
             // new findings. Writing into a pre-v17 header file OMITS the
             // line (the established downgrade discipline — a bounded
             // observability loss) instead of emitting a shape an older
-            // reader would reject.
+            // reader would reject. The v18 `summary`/`preview` fields are
+            // additive serde-default extensions (contract 204 revision):
+            // they ride the kind's line and do not move the vocabulary
+            // version — a v17 reader deserializes the line with the fields
+            // defaulting to empty.
             Self::LspDiagnosticsInjected { .. } => 17,
             // Session-title and clean-close records are v14 vocabulary
             // (contract 192): host-written metadata lines. Writing into a
@@ -2081,12 +2101,14 @@ mod tests {
         // the turn_usage diagnostic fields), contract 192 to 14 (the
         // resume-surface metadata kinds), contract 193 to 15 (the
         // file-checkpoint kind), contract 199 to 16 (the partial-compact
-        // mode/pivot fields) and contract 204 to 17 (the turn-boundary
-        // lsp_diagnostics_injected kind). Whole-block kinds roundtrip
+        // mode/pivot fields), contract 204 to 17 (the turn-boundary
+        // lsp_diagnostics_injected kind) and contract 204's 2026-09-17
+        // revision to 18 (the additive summary/preview fields on the same
+        // kind). Whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 17);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 18);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2286,6 +2308,8 @@ mod tests {
         let kind = EventKind::LspDiagnosticsInjected {
             server: "rust".to_owned(),
             content: "<new-diagnostics>The following new diagnostic issues were detected:\n\n/x.rs:\n  Error [Line 1:1] boom (rustc)\n</new-diagnostics>".to_owned(),
+            summary: String::new(),
+            preview: Vec::new(),
         };
         let text = kind
             .injected_reminder_text()
@@ -2318,8 +2342,74 @@ mod tests {
         let kind = EventKind::LspDiagnosticsInjected {
             server: "rust".to_owned(),
             content: "<new-diagnostics>x</new-diagnostics>".to_owned(),
+            summary: String::new(),
+            preview: Vec::new(),
         };
         assert!(kind.is_audit_event());
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_injected_event_carries_summary_preview() {
+        // Contract 204 revision (wire v18): the TUI notice faces ride the
+        // event — summary (severity counts + caps drops) and preview (the
+        // first block lines, verbatim) roundtrip byte-stable beside the
+        // untouched server/content pair.
+        let preview = vec![
+            "/a.rs:L1:1: [Error] boom (rustc)".to_owned(),
+            "/b.rs:L2:1: [Warning] watch out".to_owned(),
+        ];
+        let event = Event {
+            seq: 1,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LspDiagnosticsInjected {
+                server: "rust".to_owned(),
+                content: "<new-diagnostics>body</new-diagnostics>".to_owned(),
+                summary: "1 error, 1 warning; 4 dropped by the caps".to_owned(),
+                preview: preview.clone(),
+            },
+            origin: None,
+        };
+        let line = serde_json::to_string(&event).expect("serializes");
+        assert!(line.contains(r#""summary":"1 error, 1 warning"#), "{line}");
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        match back.kind {
+            EventKind::LspDiagnosticsInjected {
+                server,
+                summary,
+                preview: back_preview,
+                ..
+            } => {
+                assert_eq!(server, "rust");
+                assert_eq!(summary, "1 error, 1 warning; 4 dropped by the caps");
+                assert_eq!(back_preview, preview);
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_lsp_wire_v18_deserializes_v17_diagnostics_event() {
+        // Contract 204 revision back-compat: a v17-era line has no
+        // summary/preview pair — the v18 reader fills the serde defaults
+        // (empty), so old sessions resume and the TUI falls back to the
+        // folded single-line notice.
+        let v17_line = r#"{"seq":1,"ts":"2023-11-14T22:13:20Z","turn_id":"turn-1","kind":{"type":"lsp_diagnostics_injected","server":"rust","content":"<new-diagnostics>body</new-diagnostics>"}}"#;
+        let back: Event = serde_json::from_str(v17_line).expect("v17 shape reads");
+        match back.kind {
+            EventKind::LspDiagnosticsInjected {
+                server,
+                content,
+                summary,
+                preview,
+            } => {
+                assert_eq!(server, "rust");
+                assert_eq!(content, "<new-diagnostics>body</new-diagnostics>");
+                assert!(summary.is_empty(), "summary defaults empty");
+                assert!(preview.is_empty(), "preview defaults empty");
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
     }
 
     // Contract 187: the origin attribution field and the subagent

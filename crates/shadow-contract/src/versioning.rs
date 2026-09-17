@@ -406,6 +406,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, min_session_version gates the append",
     )
     .expect("shipped session v17 migration registers");
+    // Contract 204's 2026-09-17 revision: the diagnostics injection moves
+    // to per-request assembly (CC parity) and the kind gains the additive
+    // `summary`/`preview` notice faces on the wire. Additive event fields
+    // only — the header is untouched, v17-era lines deserialize with both
+    // fields empty through the serde defaults, and `min_session_version`
+    // 18 gates the append.
+    log.register(
+        BreakingChange {
+            version: 18,
+            surface: Surface::Session,
+            description: "lsp_diagnostics_injected gains summary/preview notice faces".to_owned(),
+        },
+        "session: additive event fields only — header identity, serde defaults fill the pair",
+    )
+    .expect("shipped session v18 migration registers");
     // Contract 193: the configuration surface — the `[features]` section
     // with the single `checkpointing` key (the file-checkpoint
     // recoverability switch, security-classified). Additive schema on

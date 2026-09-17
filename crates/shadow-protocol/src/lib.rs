@@ -133,7 +133,12 @@ pub use uri::{file_path, file_url};
 /// reads unchanged (the kind is absent, not defaulted). The kind rides the
 /// same downgrade discipline (`min_session_version` 17): writing into a
 /// pre-v17 header file omits the line.
-pub const CURRENT_SESSION_VERSION: u32 = 17;
+///
+/// v17 -> v18 (contract 204's 2026-09-17 revision) is additive FIELDS on
+/// that one kind: `summary`/`preview` (serde defaults, empty on v17-era
+/// lines) carry the TUI notice's headline/detail faces. The HEADER is
+/// untouched and every v1..=17 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 18;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

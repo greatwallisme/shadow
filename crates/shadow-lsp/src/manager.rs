@@ -895,8 +895,15 @@ impl shadow_core::tools::LspEditHook for LspManager {
 }
 
 impl shadow_core::tools::LspDiagnosticsSource for LspManager {
-    fn drain_diagnostics_block(&self) -> Option<(String, String)> {
-        lock(&self.diagnostics_buffer).drain_block()
+    fn drain_diagnostics_block(&self) -> Option<shadow_core::tools::LspDiagnosticsInjection> {
+        lock(&self.diagnostics_buffer).drain_block().map(|round| {
+            shadow_core::tools::LspDiagnosticsInjection {
+                servers: round.servers,
+                content: round.block,
+                summary: round.summary,
+                preview: round.preview,
+            }
+        })
     }
 
     fn reset_diagnostics(&self) {

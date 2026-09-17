@@ -1947,7 +1947,12 @@ fn redact_event(event: &Event) -> Event {
                 content: shadow_audit::sanitize_text(content),
             }
         }
-        EventKind::LspDiagnosticsInjected { server, content } => {
+        EventKind::LspDiagnosticsInjected {
+            server,
+            content,
+            summary,
+            preview,
+        } => {
             EventKind::LspDiagnosticsInjected {
                 server: server.clone(),
                 // The diagnostics block embeds server-produced file findings
@@ -1955,6 +1960,14 @@ fn redact_event(event: &Event) -> Event {
                 // redaction as the 172/174 injection family scrubs
                 // credential-shaped lines before export (contract 204 / 049).
                 content: shadow_audit::sanitize_text(content),
+                // The notice faces quote the same block lines: the redaction
+                // edge covers every carrier of conversation content, not
+                // just the body (contract 204 revision / 049).
+                summary: shadow_audit::sanitize_text(summary),
+                preview: preview
+                    .iter()
+                    .map(|line| shadow_audit::sanitize_text(line))
+                    .collect(),
             }
         }
         EventKind::DreamFinished { ok, summary } => EventKind::DreamFinished {
@@ -4073,8 +4086,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17],
-            "exactly the v14 + v15 + v16 + v17 identity steps apply"
+            vec![14, 15, 16, 17, 18],
+            "exactly the v14 + v15 + v16 + v17 + v18 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -4113,8 +4126,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17],
-            "exactly the v17 identity step applies"
+            vec![17, 18],
+            "exactly the v17 + v18 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -4135,6 +4148,85 @@ mod tests {
                 Some("<system-reminder>recalled</system-reminder>"),
             ],
             "the injected family replays byte-for-byte on the v17 reader"
+        );
+    }
+
+    #[test]
+    fn test_lsp_wire_v18_resume_of_v17_session() {
+        // Contract 204's 2026-09-17 revision: a v17 session JSONL (the
+        // diagnostics kind without the summary/preview pair) loads through
+        // the registered v18 identity step; the in-memory header rides to
+        // the current version, and the v17-shaped event deserializes with
+        // both fields empty while the body replays byte-for-byte.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "a1b2c3d4-0000-4000-8000-000000000003";
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":17,\"session_id\":\"{id}\",\"created_at\":\"2026-09-01T00:00:00Z\",\"parent_id\":null,\"model\":\"m\"}}"
+        );
+        let block = "<new-diagnostics>The following new diagnostic issues were detected:\n\n/src/a.rs:L1:1: [Error] boom (rustc)\n</new-diagnostics>";
+        let event = format!(
+            r#"{{"seq":1,"ts":"2026-09-01T00:00:01Z","turn_id":"t1","kind":{{"type":"lsp_diagnostics_injected","server":"rust","content":{}}}}}"#,
+            serde_json::to_string(block).expect("serializes")
+        );
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        std::fs::write(&path, format!("{header}\n{event}\n")).expect("writes v17 fixture");
+
+        let loaded = store.resume(id).expect("v17 session resumes");
+        assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
+        assert_eq!(
+            loaded.migrated,
+            vec![18],
+            "exactly the v18 identity step applies"
+        );
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.events.len(), 1, "nothing dropped");
+        match &loaded.events[0].kind {
+            EventKind::LspDiagnosticsInjected {
+                server,
+                content,
+                summary,
+                preview,
+            } => {
+                assert_eq!(server, "rust");
+                assert_eq!(content, block, "the body replays byte-for-byte");
+                assert!(summary.is_empty(), "the v17 shape defaults empty");
+                assert!(preview.is_empty(), "the v17 shape defaults empty");
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_export_redacts_summary_and_preview() {
+        // Contract 204 revision / 049: the notice faces quote the same
+        // block lines, so the export projection scrubs credential-shaped
+        // lines from summary and preview exactly like the body.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut diagnostics_event = event(1, "ignored");
+        diagnostics_event.kind = EventKind::LspDiagnosticsInjected {
+            server: "rust".to_owned(),
+            content: "api_key = sk-live-secret-value".to_owned(),
+            summary: "see api_key = sk-live-secret-value".to_owned(),
+            preview: vec!["/a.rs:L1:1: [Error] api_key = sk-live-secret-value".to_owned()],
+        };
+        store.append(&id, &diagnostics_event).expect("appends");
+        let exported = store
+            .export(&id, crate::ExportFormat::Jsonl)
+            .expect("exports");
+        assert!(
+            !exported.contains("sk-live-secret-value"),
+            "raw secret must not survive export on any carrier: {exported}"
+        );
+        assert!(
+            exported.contains("lsp_diagnostics_injected"),
+            "the event itself still exports"
         );
     }
 
@@ -4160,8 +4252,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17],
-            "exactly the v15 + v16 + v17 identity steps apply"
+            vec![15, 16, 17, 18],
+            "exactly the v15 + v16 + v17 + v18 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

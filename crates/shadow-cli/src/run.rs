@@ -9124,6 +9124,8 @@ mod tests {
                 EventKind::LspDiagnosticsInjected {
                     server: "rust".to_owned(),
                     content: block.to_owned(),
+                    summary: String::new(),
+                    preview: Vec::new(),
                 },
             ),
         ];
@@ -9236,6 +9238,8 @@ mod tests {
                 EventKind::LspDiagnosticsInjected {
                     server: "rust".to_owned(),
                     content: "MARKER-diagnostics".to_owned(),
+                    summary: String::new(),
+                    preview: Vec::new(),
                 },
             ),
         ];

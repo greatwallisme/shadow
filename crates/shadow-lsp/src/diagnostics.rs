@@ -3,8 +3,9 @@
 //! `shell/3068.js` pending registry + `shell/3069.js` delivered LRU shape.
 //!
 //! Pipeline: `publishDiagnostics` pushes land in `pending` (per server+URI,
-//! latest push replaces that server's entry for the URI); the turn boundary
-//! drains everything not yet delivered into one block (severity-sorted,
+//! latest push replaces that server's entry for the URI); every provider
+//! request assembly (2026-09-17 修订，CC parity) drains everything not yet
+//! delivered into one block (severity-sorted,
 //! per-file 10 / per-round 30 caps, 4000-char block cap) and records the
 //! delivered fingerprints; a file edit clears BOTH the pending entries and
 //! the delivered fingerprints for that URI so the post-fix push injects
@@ -51,7 +52,27 @@ const BLOCK_HEADER: &str =
     "<new-diagnostics>The following new diagnostic issues were detected:\n\n";
 const BLOCK_FOOTER: &str = "</new-diagnostics>";
 
-/// One buffered diagnostic waiting for the next turn boundary.
+/// The TUI notice preview cap (contract 204 revision): the first N entry
+/// lines ride the injection event verbatim for the notice's detail face.
+const PREVIEW_LINES: usize = 6;
+
+/// One drained diagnostics round: the `<new-diagnostics>` block body plus
+/// the TUI notice faces (contract 204 revision) — all cut by this shaper
+/// so the block and its preview can never drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainedRound {
+    /// The contributing server names (comma-joined when several pushed).
+    pub servers: String,
+    /// The injected block body (the full `<new-diagnostics>` form).
+    pub block: String,
+    /// The notice headline: severity counts of the delivered entries plus
+    /// the caps-drop / truncation tails.
+    pub summary: String,
+    /// The first [`PREVIEW_LINES`] entry lines, verbatim from the block.
+    pub preview: Vec<String>,
+}
+
+/// One buffered diagnostic waiting for the next request assembly.
 #[derive(Debug, Clone)]
 struct PendingEntry {
     server: String,
@@ -199,10 +220,14 @@ impl DiagnosticsBuffer {
         !self.pending.is_empty()
     }
 
-    /// Drains everything pending into the `<new-diagnostics>` block:
-    /// severity-sorted, capped, dedup-recorded. Returns
-    /// `(servers, block_body)` — `None` when nothing new waits.
-    pub fn drain_block(&mut self) -> Option<(String, String)> {
+    /// Drains everything pending into the diagnostics round: block body
+    /// (severity-sorted, capped, dedup-recorded) plus the TUI notice faces
+    /// (contract 204 revision). `None` when nothing new waits.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the drain interleaves caps/truncation accounting with the block, summary and preview faces; extracting arms would separate the drop-count invariants from the code whose ordering they pin"
+    )]
+    pub fn drain_block(&mut self) -> Option<DrainedRound> {
         if self.pending.is_empty() {
             return None;
         }
@@ -266,6 +291,10 @@ impl DiagnosticsBuffer {
         let mut truncated = false;
         let mut file_drops_counted = 0_u64;
         let mut delivered_now: Vec<(String, String)> = Vec::new();
+        // The notice faces (contract 204 revision): delivered-entry severity
+        // counts and the first [`PREVIEW_LINES`] entry lines verbatim.
+        let mut counts = (0_usize, 0_usize, 0_usize, 0_usize);
+        let mut preview: Vec<String> = Vec::new();
         'files: for (uri, mut entries) in by_file {
             entries.sort_by_key(|entry| entry.diagnostic.severity.map_or(Severity::Hint, |s| s));
             let kept_count = entries.len().min(MAX_PER_FILE);
@@ -296,6 +325,18 @@ impl DiagnosticsBuffer {
                 }
                 lines.push_str(&line);
                 written += line_chars;
+                match entry.diagnostic.severity {
+                    Some(Severity::Error) => counts.0 += 1,
+                    Some(Severity::Warning) => counts.1 += 1,
+                    Some(Severity::Information) => counts.2 += 1,
+                    Some(Severity::Hint) => counts.3 += 1,
+                    // A severity-less wire entry carries no label to count —
+                    // the block body remains the complete face for it.
+                    None => {}
+                }
+                if preview.len() < PREVIEW_LINES {
+                    preview.push(line.trim_end_matches('\n').to_owned());
+                }
                 delivered_now.push((uri.clone(), canonical(&entry.diagnostic)));
                 emitted += 1;
             }
@@ -322,7 +363,12 @@ impl DiagnosticsBuffer {
             body.push_str(&overflow_marker(dropped_by_caps));
         }
         servers.sort();
-        Some((servers.join(", "), body))
+        Some(DrainedRound {
+            servers: servers.join(", "),
+            summary: notice_summary(counts, dropped_by_caps, truncated),
+            block: body,
+            preview,
+        })
     }
 
     /// The delivered set for one URI, creating the slot and refreshing the
@@ -359,6 +405,36 @@ impl DiagnosticsBuffer {
 /// face with a reader). Same marker family as [`TRUNCATED_MARKER`].
 fn overflow_marker(dropped: u64) -> String {
     format!("\n...[{dropped} dropped by the caps]")
+}
+
+/// The TUI notice headline (contract 204 revision): the delivered entries'
+/// severity counts in fixed order plus the caps-drop / truncation tails.
+/// Severity-less entries (`None` on the wire) carry no count — the block
+/// body remains the complete face for them.
+fn notice_summary(
+    counts: (usize, usize, usize, usize),
+    dropped_by_caps: u64,
+    truncated: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_count = |count: usize, singular: &str, plural: &str| {
+        if count == 1 {
+            parts.push(format!("1 {singular}"));
+        } else if count > 1 {
+            parts.push(format!("{count} {plural}"));
+        }
+    };
+    push_count(counts.0, "error", "errors");
+    push_count(counts.1, "warning", "warnings");
+    push_count(counts.2, "info", "infos");
+    push_count(counts.3, "hint", "hints");
+    if dropped_by_caps > 0 {
+        parts.push(format!("{dropped_by_caps} dropped by the caps"));
+    }
+    if truncated {
+        parts.push("block truncated".to_owned());
+    }
+    parts.join(", ")
 }
 
 /// `L:C` from the 1-based range start.
@@ -405,7 +481,7 @@ fn format_diagnostic(diagnostic: &crate::protocol::Diagnostic) -> String {
 mod tests {
     use super::{
         DiagnosticsBuffer, MAX_BLOCK_CHARS, MAX_DELIVERED_URIS, MAX_PER_FILE, MAX_PER_ROUND,
-        PushOutcome,
+        PREVIEW_LINES, PushOutcome,
     };
     use crate::protocol::{Diagnostic, PublishDiagnostics, Range, Severity};
     use serde_json::json;
@@ -453,7 +529,7 @@ mod tests {
             ],
             1,
         );
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         let error_index = block.find("error text").expect("error present");
         let warning_index = block.find("warning text").expect("warning present");
         let hint_index = block.find("hint text").expect("hint present");
@@ -467,6 +543,94 @@ mod tests {
     }
 
     #[test]
+    fn test_lsp_diagnostics_round_summary_and_preview() {
+        // Contract 204 revision: the drain also cuts the TUI notice faces —
+        // severity counts of the delivered entries and the first
+        // PREVIEW_LINES entry lines, verbatim from the block itself.
+        let mut buffer = DiagnosticsBuffer::new();
+        push(
+            &mut buffer,
+            "file:///a.rs",
+            vec![
+                diagnostic(1, Severity::Error, "boom"),
+                diagnostic(2, Severity::Error, "bang"),
+                diagnostic(3, Severity::Warning, "watch"),
+                diagnostic(4, Severity::Hint, "psst"),
+            ],
+            1,
+        );
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(
+            round.summary, "2 errors, 1 warning, 1 hint",
+            "{}",
+            round.summary
+        );
+        assert_eq!(round.preview.len(), 4);
+        assert!(
+            round.preview[0].ends_with("L1:1: [Error] boom [E0308] (rustc)"),
+            "{}",
+            round.preview[0]
+        );
+        for line in &round.preview {
+            assert!(
+                round.block.contains(line),
+                "preview lines are block lines: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_preview_capped_at_six() {
+        // Contract 204 revision: the preview face caps at PREVIEW_LINES even
+        // when the block keeps more (the block stays the complete face).
+        let mut buffer = DiagnosticsBuffer::new();
+        let diagnostics = (0..9)
+            .map(|index| diagnostic(index as u32 + 1, Severity::Error, &format!("e{index}")))
+            .collect();
+        push(&mut buffer, "file:///a.rs", diagnostics, 1);
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(round.preview.len(), PREVIEW_LINES);
+        assert_eq!(round.summary, "9 errors", "{}", round.summary);
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_summary_carries_caps_tail() {
+        // Contract 204 revision: the caps-drop tail reaches the notice
+        // headline without reading the block (the C16/C17 consumer rule).
+        let mut buffer = DiagnosticsBuffer::new();
+        let diagnostics = (0..14)
+            .map(|index| diagnostic(index as u32 + 1, Severity::Warning, &format!("w{index}")))
+            .collect();
+        push(&mut buffer, "file:///a.rs", diagnostics, 1);
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(
+            round.summary, "10 warnings, 4 dropped by the caps",
+            "{}",
+            round.summary
+        );
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_summary_carries_truncation_tail() {
+        // Contract 204 revision: the zero-delivery round (one line longer
+        // than the whole block budget) still names the truncation in the
+        // headline instead of degrading to an empty one.
+        let mut buffer = DiagnosticsBuffer::new();
+        let long_uri = format!("file:///{}", "d".repeat(MAX_BLOCK_CHARS));
+        push(
+            &mut buffer,
+            &long_uri,
+            vec![diagnostic(1, Severity::Error, "trapped")],
+            1,
+        );
+        let round = buffer
+            .drain_block()
+            .expect("pending entries must never be swallowed silently");
+        assert_eq!(round.summary, "block truncated", "{}", round.summary);
+        assert!(round.preview.is_empty(), "nothing was delivered");
+    }
+
+    #[test]
     fn test_lsp_diagnostics_capped_per_file() {
         let mut buffer = DiagnosticsBuffer::new();
         let uri = "file:///a.rs";
@@ -474,7 +638,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Warning, &format!("w{index}")))
             .collect();
         push(&mut buffer, uri, diagnostics, 1);
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         let entries = block.lines().filter(|line| line.contains("a.rs:L")).count();
         assert_eq!(entries, MAX_PER_FILE, "{block}");
         assert_eq!(buffer.overflow_count(), 4, "the extra four were counted");
@@ -499,7 +663,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         let emitted = block.lines().filter(|line| line.contains(":L")).count();
         assert_eq!(emitted, MAX_PER_ROUND, "{block}");
         assert!(
@@ -529,7 +693,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         assert_eq!(buffer.overflow_count(), 26, "{block}");
         assert!(
             block.contains("...[26 dropped by the caps]"),
@@ -563,9 +727,10 @@ mod tests {
             ],
             1,
         );
-        let (servers, block) = buffer
+        let round = buffer
             .drain_block()
             .expect("one oversized message must not zero out the round");
+        let (servers, block) = (round.servers, round.block);
         assert_eq!(servers, "rust");
         assert!(
             block.contains("normal one") && block.contains("normal two"),
@@ -600,9 +765,10 @@ mod tests {
             vec![diagnostic(1, Severity::Error, "trapped")],
             1,
         );
-        let (servers, block) = buffer
+        let round = buffer
             .drain_block()
             .expect("pending entries must never be swallowed silently");
+        let (servers, block) = (round.servers, round.block);
         assert_eq!(servers, "rust");
         assert!(block.starts_with("<new-diagnostics>"));
         assert!(
@@ -633,7 +799,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         assert_eq!(buffer.overflow_count(), 54, "{block}");
         assert!(
             block.contains("...[54 dropped by the caps]"),
@@ -677,7 +843,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Error, &long_message))
             .collect();
         push(&mut buffer, "file:///a.rs", diagnostics, 1);
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         assert!(
             block.chars().count() <= MAX_BLOCK_CHARS,
             "{} chars",
@@ -699,7 +865,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Error, &long_message))
             .collect();
         push(&mut buffer, uri, diagnostics.clone(), 1);
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         assert!(
             block.ends_with("...[truncated]"),
             "the budget stop marks the block: {block}"
@@ -791,7 +957,7 @@ mod tests {
             push(&mut buffer, uri, diagnostics.clone(), 1),
             PushOutcome::Buffered(1)
         );
-        let (_, _) = buffer.drain_block().expect("first drain injects");
+        let _ = buffer.drain_block().expect("first drain injects");
         assert_eq!(
             push(&mut buffer, uri, diagnostics, 2),
             PushOutcome::Unchanged,
@@ -815,7 +981,7 @@ mod tests {
             PushOutcome::Buffered(1),
             "the post-fix push injects afresh"
         );
-        let (_, block) = buffer.drain_block().expect("drains");
+        let block = buffer.drain_block().expect("drains").block;
         assert!(block.contains("after fix"), "{block}");
     }
 
@@ -839,11 +1005,12 @@ mod tests {
                 diagnostics: vec![diagnostic(2, Severity::Warning, "from toml")],
             },
         );
-        let (servers, block) = buffer.drain_block().expect("drains");
-        assert_eq!(servers, "rust, toml");
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(round.servers, "rust, toml");
         assert!(
-            block.contains("from rust") && block.contains("from toml"),
-            "{block}"
+            round.block.contains("from rust") && round.block.contains("from toml"),
+            "{}",
+            round.block
         );
     }
 

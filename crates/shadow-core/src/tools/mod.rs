@@ -199,16 +199,33 @@ pub trait LspEditHook: Send + Sync + std::fmt::Debug {
     fn file_edited<'a>(&'a self, path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()>;
 }
 
-/// LSP turn-boundary diagnostics source (contract 204, D2 定夺): the main
-/// loop's turn-boundary arm drains newly pushed diagnostics into the
-/// injection block. Present ONLY on the main loop's context — a subagent
-/// context is built field-by-field and never carries it (the 子代理不注入
-/// gate is structural, not a runtime check).
+/// One drained diagnostics round (contract 204): the `<new-diagnostics>`
+/// block body plus the TUI notice faces (2026-09-17 修订) — `summary` is
+/// the one-line severity-count headline, `preview` the first block lines
+/// verbatim. All built by the shadow-lsp block shaper (single source);
+/// core only relays them into the persisted event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDiagnosticsInjection {
+    /// The contributing server names (comma-joined when several pushed).
+    pub servers: String,
+    /// The injected block body (the full `<new-diagnostics>` form).
+    pub content: String,
+    /// Severity counts of the delivered entries plus the caps-drop count.
+    pub summary: String,
+    /// The first preview lines of the block, verbatim.
+    pub preview: Vec<String>,
+}
+
+/// LSP diagnostics source (contract 204, D2 定夺; 2026-09-17 修订: drained
+/// before every provider request assembly, the turn-start arm subsumes the
+/// old turn-boundary one). Present ONLY on the main loop's context — a
+/// subagent context is built field-by-field and never carries it (the
+/// 子代理不注入 gate is structural, not a runtime check).
 pub trait LspDiagnosticsSource: Send + Sync + std::fmt::Debug {
-    /// Drains newly arrived diagnostics into the `<new-diagnostics>` block:
-    /// `(servers, content)` when anything new was pushed, `None` otherwise
-    /// (delivered-set dedup already applied).
-    fn drain_diagnostics_block(&self) -> Option<(String, String)>;
+    /// Drains newly arrived diagnostics into the injection round when
+    /// anything new was pushed, `None` otherwise (delivered-set dedup
+    /// already applied).
+    fn drain_diagnostics_block(&self) -> Option<LspDiagnosticsInjection>;
 
     /// `/clear` reset (contract 204): pending entries, the delivered set and
     /// the document-open state all clear; post-reset edits inject afresh.
