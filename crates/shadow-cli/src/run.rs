@@ -9307,4 +9307,119 @@ mod tests {
             }
         }
     }
+
+    // --- Contract 205 Phase 0: the Full-profile assembly baseline --------
+
+    /// Builds the Full-baseline fixture project: a git root, one AGENTS.md
+    /// instruction file, one discoverable skill, and one command hook (the
+    /// hook rides the GLOBAL layer — the project layer strips shell hooks
+    /// with a recorded security violation). Shared by every Full-profile
+    /// golden test (contracts 205/206/207).
+    fn full_baseline_fixture() -> (std::path::PathBuf, std::path::PathBuf, TempDirGuard) {
+        let (dir, guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            "AGENTS.md",
+            "baseline fixture project instruction line\n",
+        );
+        write_tree_file(
+            &dir,
+            ".shadow/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: Demo skill for the baseline fixture\n---\nDemo body\n",
+        );
+        let global = dir.join("global-shadow.toml");
+        write_tree_file(
+            &dir,
+            "global-shadow.toml",
+            "[hooks.pre_tool_use]\ncommand = \"echo hooked\"\n",
+        );
+        (dir, global, guard)
+    }
+
+    #[test]
+    fn test_full_profile_assembly_is_byte_identical() {
+        // Contract 205 Full invariant, snapshot-first discipline: the three
+        // Full assembly faces (composed system prompt, tool registry
+        // listing, hooks registration) stay byte-identical to the committed
+        // pre-minimal baseline. Volatile fields (fixture cwd, OS version
+        // probe, composition date) are normalized to placeholders on BOTH
+        // sides; every other byte is pinned. Contracts 206/207 layer their
+        // own Full invariants over the same baseline.
+        let (dir, global, _guard) = full_baseline_fixture();
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_global_path(&global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("fixture config loads");
+
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+        );
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        // The date placeholder comes from the SAME clock the composition
+        // read, not the wall clock — the two can disagree around midnight.
+        let today = agent
+            .context_manager()
+            .current_date()
+            .date_naive()
+            .to_string();
+        assert_eq!(
+            normalize_full_baseline(&prompt, &dir, &today),
+            include_str!("../tests/fixtures/full_baseline_prompt.txt"),
+            "the composed Full prompt drifted from the committed baseline"
+        );
+
+        let registry = builtin_registry();
+        let pairs = shadow_core::prompt::registry_tool_pairs(&registry);
+        assert_eq!(
+            format!("{pairs:?}"),
+            include_str!("../tests/fixtures/full_baseline_tools.txt").trim_end(),
+            "the Full tool listing (names + descriptions, insertion order) drifted"
+        );
+
+        let entries = shadow_config::hooks_from_config(Some(&config)).expect("hooks parse");
+        assert_eq!(
+            format!("{entries:?}"),
+            "[HookEntry { event: \"pre_tool_use\", matcher: None, command: \
+             Shell(\"echo hooked\"), timeout_ms: 5000, failure_policy: Continue, \
+             on_timeout: Pass }]",
+            "the Full hooks registration drifted"
+        );
+    }
+
+    /// Normalizes the volatile fields of a composed Full prompt (the fixture
+    /// cwd path, the OS version probe line, the composition date) to
+    /// placeholders, so the committed golden stays stable across machines
+    /// and days while every static byte stays pinned. The golden file holds
+    /// the same placeholders.
+    fn normalize_full_baseline(prompt: &str, dir: &std::path::Path, today: &str) -> String {
+        let cwd = dir.to_string_lossy().into_owned();
+        prompt
+            .lines()
+            .map(|line| {
+                if line.starts_with(" - OS Version: ") {
+                    " - OS Version: <OS_VERSION>"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(&cwd, "<FIXTURE_CWD>")
+            .replace(today, "<DATE>")
+    }
 }
