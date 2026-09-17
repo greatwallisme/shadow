@@ -1,0 +1,151 @@
+spec: task
+name: "极简 prompt 与工具面：baseline-minimal 资产 / 组合点分支 / search_hint 单行 / 工具收窄 / 注入器旁路"
+inherits: project
+tags: [minimal-mode, prompt, tools, token-economy]
+depends: [shadow-205-minimal-startup-profile]
+estimate: 2d
+---
+
+## 意图
+
+极简模式的用户可见面（对齐 CC token 经济学三大件，研究定案
+`doc/reference/cc-minimal-mode-research.md` §3.2/§6.2）：Minimal 剖面下系统
+提示词换独立 `baseline-minimal.md` 资产、发现类四层（project-context/memory/
+skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内建工具全部实现
+`search_hint()` 单行描述变体并在 Minimal 下替换完整 prompt；工具清单收窄为
+核心六件（无 task，极简无子代理派生）；todo/token/skill-listing 等 tail 注入
+器整体旁路。Full 剖面输出逐字节不变。
+
+## 已定决策
+
+- prompt 资产：新增 `crates/shadow-core/src/prompt/assets/baseline-minimal.md`，
+  与 `baseline.md` 同一 `include_str!` 单源纪律；内容 = 身份句 + 安全策略 +
+  精简 Harness 骨架（参照 CC `getSimpleSystemPrompt` 形态）；不含 attribution、
+  commit/PR 长指引段（显式排除，不依赖结构消失）；零 emoji
+- 组合点分支：`apply_project_instructions_with_globals` Minimal 分支产出
+  baseline-minimal + `CWD:`/`Date:` 环境行；project-context/memory/skills/agents
+  四层不产文本，且对应发现器（`discover_project_context` 的
+  `InstructionLoader`、`SkillLoader::discover`、`AgentLoader`、memory resolver）
+  在 Minimal 下零调用；`enable_lazy_instructions` 不调用（LazyTracker 不创建）
+- 工具描述单行化 [D4 定夺一并做]：`shadow-core` 工具定义面增 `search_hint()`
+  单行变体；全部内建工具必须实现且非空单行（守卫测试穷举注册表断言，无兜底
+  分支——编译期穷尽替代 CC 的首段兜底）；Minimal 下工具 JSON schema 的
+  description 取 `search_hint()`，Full 下取完整 prompt 不变
+- 工具集收窄 [D4 定夺，清单为本合约落定]：Minimal 清单 = bash/read/edit/write/
+  glob/grep 六核心件；排除集 = task/ls/apply_patch/ssh/todo/web_search/
+  web_fetch——task 排除即极简无子代理派生 [2026-09-17 用户定夺：派生子代理
+  是多一层模型循环与上下文装配的非核心面，对齐 CC bare 默认清单（无 subagent
+  工具，仅 coordinator 特性模式追加）]；todo 排除与注入器旁路互洽；权限管线
+  不受损——收窄后的工具仍走完整 execpolicy 三层审批（极简不放权）
+- 三许可模式照常 [2026-09-17 定夺]：Minimal 下 `PermissionMode` 三态语义与
+  状态栏 label 显示完整保留——ask 弹审批对话框、allow 自动放行、never 直接
+  拒绝，`--no_approve` 折算语义与 Full 一致；极简不改变任何许可判定路径
+- 注入器旁路：Minimal 下 todo 状态提醒（174 `todo_reminder_boundary`）零产出
+  ——旁路在装配层整体生效而非逐条判空（todo 工具已排除，提醒边界随注册面
+  一并不安装）；shadow 的 tail 注入族其余成员归 207（记忆召回/记忆闸、LSP
+  诊断/spawn 闸、skills 层/发现闸），本合约不重复断言；token 面是 footer ctx%
+  纯显示（154），非注入器，保留不动
+- Full 不变量：Full 剖面下组合点输出、工具清单、工具 schema description 三面
+  与现状基线快照逐字节相同（守卫测试断言）
+
+## 边界
+
+### Allowed Changes
+- crates/shadow-core/src/prompt/**
+- crates/shadow-core/src/tooling/**（工具定义、search_hint 与注册表收窄装配）
+- crates/shadow-core/src/agent/turn.rs（2026-09-17 立约期补记：todo_reminder_boundary
+  的唯一调用点在本文件 run_turn（turn.rs:313），「提醒边界随注册面一并不安装」的
+  既定决策必须在此加注册面守卫一行，原清单漏列；仅限该安装守卫，不碰其余逻辑）
+- crates/shadow-cli/src/run.rs（组合点 Minimal 分支）
+- specs/shadow-206-minimal-prompt-and-tools.spec.md
+
+### 禁止做
+- 不改 shadow-provider / shadow-protocol / shadow-contract（wire 零变更，本合约
+  纯装配与展示面）
+- 不改 Full 剖面任何输出（守卫测试在位，破坏即红）
+- 不在工具执行层做 minimal 判定（收窄只发生在注册表装配，执行层零感知）
+- 不削弱权限管线（execpolicy 判定路径零改动）
+- 不写占位 search_hint（每个工具的单行描述必须语义完整可独立阅读）
+
+## 排除范围
+
+- 发现面闸门副作用（记忆抽取/dream/MCP 连接/LSP spawn/keyring 的关闭行为属 207；
+  本合约只断言四层文本为零与发现器零调用）
+- baseline.md 既有内容修订
+- 压缩后重组的沿用剖面断言（207）
+
+## 完成条件
+
+场景: Minimal 组合点输出三件套
+  测试: test_minimal_prompt_composition_three_parts
+  假设 Minimal 剖面下调用 apply_project_instructions_with_globals
+  当 系统提示词组合完成
+  那么 输出含 baseline-minimal 身份句、含 CWD 行与 Date 行、不含项目上下文/记忆/技能/代理四层文本
+
+场景: Minimal 下发现器零调用
+  测试: test_minimal_skips_all_discoverers
+  假设 Minimal 剖面且项目夹具含 .shadow 指令/技能/代理/记忆文件
+  当 会话装配完成
+  那么 InstructionLoader、SkillLoader、AgentLoader、memory resolver 零调用且提示词零发现层文本
+
+场景: Minimal 下 LazyTracker 不创建
+  测试: test_minimal_does_not_enable_lazy_instructions
+  假设 Minimal 剖面且项目为 trusted
+  当 会话装配完成
+  那么 enable_lazy_instructions 零调用
+
+场景: baseline-minimal 资产单源
+  测试: test_baseline_minimal_asset_is_included_str_single_source
+  假设 crates/shadow-core/src/prompt/assets/baseline-minimal.md 存在
+  当 编译期 include_str! 引用检查执行
+  那么 资产经 include_str! 单源引用且内容含身份句与安全策略段、不含 emoji
+
+场景: 全部内建工具 search_hint 非空单行
+  测试: test_all_builtin_tools_have_single_line_search_hint
+  假设 工具注册表全集
+  当 穷举每个内建工具调用 search_hint
+  那么 返回非空且不含换行的单行文本
+
+场景: Minimal 工具 schema 用单行描述
+  测试: test_minimal_tool_schema_uses_search_hint
+  假设 Minimal 剖面下构建 provider 请求工具定义
+  当 读取 bash 工具的 schema description
+  那么 值等于该工具 search_hint 且短于完整 prompt
+
+场景: Minimal 工具清单收窄为六核心件
+  测试: test_minimal_tool_registry_narrows_to_six_core
+  假设 Minimal 剖面下装配工具注册表
+  当 列出全部已注册工具
+  那么 集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/todo/web_search/web_fetch
+
+场景: Minimal 下三许可模式 ask/allow/never 语义不变
+  测试: test_minimal_permissions_pipeline_intact
+  假设 Minimal 剖面会话分别在 ask/allow/never 三模式下提交同一条需审批的 bash 命令
+  当 execpolicy 三层判定执行
+  那么 ask 弹审批对话框、allow 自动放行、never 直接拒绝且判定结果与 Full 剖面一致、状态栏 label 照常显示
+
+场景: Minimal 注入器旁路零产出
+  测试: test_minimal_injectors_bypassed
+  假设 Minimal 剖面会话装配完成且模型连续多回合成功调用 todo 以外的工具
+  当 全部回合边界事件流收集完成
+  那么 todo 提醒（174 边界）零产出且 todo 提醒边界未安装
+
+场景: Minimal 下不可派生子代理
+  测试: test_minimal_no_subagent_derivation
+  假设 Minimal 会话模型发起 task 工具调用
+  当 dispatch 执行
+  那么 报未知工具错误且零子代理进程 spawn
+
+场景: Minimal 下调用被排除的工具报未知工具错误
+  测试: test_minimal_excluded_tool_errors_as_unknown
+  假设 Minimal 会话工具清单已收窄为六核心件
+  当 模型发起 web_fetch 工具调用
+  那么 返回未知工具错误且不产生任何执行副作用
+
+场景: Full 剖面三面输出逐字节不变
+  测试: test_full_profile_prompt_and_tools_byte_identical
+  假设 同一项目夹具以 Full 剖面装配
+  当 对比组合点输出、工具清单、工具 schema description 与现状基线快照
+  那么 三面均逐字节相同
+  <!-- lint-ack: verification-metadata-suggestion — 纯内存装配 golden 对比，替身不适用 -->
+<!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，装配面行为无需 Rule 提升面 -->

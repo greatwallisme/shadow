@@ -50,6 +50,10 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
 - Full 不变量：Full 剖面下装配输出与现状基线快照逐字节相同——系统提示词组合
   输出、工具清单、hooks 注册三面零 diff（守卫测试逐字节断言；快照由本合约
   实施提交先行固化）
+- 实现期修订 [2026-09-17]：Allowed 清单补记 crates/shadow-rollout/**（create/fork
+  的剖面参数与 fork 继承不变量的必经通路）与 crates/shadow-webui/assets/**
+  （WebUI 标记 chip 的资产物理位置）；rpc 场景按 193 零持久化不变量修订断言面
+  （rpc 无会话文件，剖面头面由 run/interactive/serve 承载）
 - 剖面可见性 [2026-09-17 用户定夺]：Minimal 会话在 TUI 状态栏与 WebUI 会话
   界面显示极简标记——TUI 走 `permission_mode` 同路（interactive 传入 TUI
   model，TUI 只渲染不决策，标记渲染紧邻 mode 段）；WebUI 经 serve driver
@@ -67,6 +71,8 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   SHADOW_MINIMAL）
 - crates/shadow-tui/**（仅状态栏 minimal 标记渲染面）
 - crates/shadow-server/**（仅 WebUI 会话头 minimal 标记与 driver meta 透传）
+- crates/shadow-rollout/**（create/fork 剖面通路，清单补记见已定决策修订条）
+- crates/shadow-webui/assets/**（WebUI 标记资产，清单补记见已定决策修订条）
 - specs/shadow-205-minimal-startup-profile.spec.md
 
 ### 禁止做
@@ -162,7 +168,7 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   测试: test_minimal_rpc_assembles_with_profile
   假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
   当 会话装配完成
-  那么 run 共享装配工厂收到 Minimal 且 rpc 不持久化任何会话文件（193 既有不变量，2026-09-17 实现期修订：rpc 无会话文件，原「会话头 startup_profile 为 minimal」前提物理不可能，剖面头面由 run/interactive/serve 承载）
+  那么 run 共享装配工厂收到 Minimal 且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订：rpc 无会话文件故无头面，剖面头面由 run/interactive/serve 承载）
 
 场景: serve 以 Minimal 剖面装配
   测试: test_serve_assembles_with_minimal_profile
