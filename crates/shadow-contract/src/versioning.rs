@@ -410,8 +410,10 @@ pub fn shipped_changelog() -> ChangeLog {
     // to per-request assembly (CC parity) and the kind gains the additive
     // `summary`/`preview` notice faces on the wire. Additive event fields
     // only — the header is untouched, v17-era lines deserialize with both
-    // fields empty through the serde defaults, and `min_session_version`
-    // 18 gates the append.
+    // fields empty through the serde defaults, and the kind's gate stays
+    // `min_session_version` 17 (additive fields do not move the vocabulary
+    // version): v18-shaped lines also ride into v17-header files, which a
+    // v17 reader tolerates because Event carries no deny_unknown_fields.
     log.register(
         BreakingChange {
             version: 18,

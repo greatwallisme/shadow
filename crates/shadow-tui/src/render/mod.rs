@@ -2002,13 +2002,22 @@ fn edit_write_count_summary(text: &str) -> Option<String> {
     let counts = tail.strip_suffix(')')?;
     let (pos, neg) = counts
         .split_once(" -")
-        .map_or((counts, 0), |(p, n)| (p, n.parse::<u64>().unwrap_or(0)));
-    let added = pos.parse::<u64>().ok()?;
-    let plural = |n: u64| if n == 1 { "" } else { "s" };
+        .map_or((counts, 0), |(p, n)| (p, n.parse::<usize>().unwrap_or(0)));
+    let added = pos.parse::<usize>().ok()?;
     Some(match (added, neg) {
-        (a, 0) => format!("Added {a} line{}", plural(a)),
-        (0, r) => format!("Removed {r} line{}", plural(r)),
-        (a, r) => format!("Added {a} line{}, removed {r} line{}", plural(a), plural(r)),
+        (a, 0) => format!(
+            "Added {}",
+            shadow_protocol::count_phrase(a, "line", "lines")
+        ),
+        (0, r) => format!(
+            "Removed {}",
+            shadow_protocol::count_phrase(r, "line", "lines")
+        ),
+        (a, r) => format!(
+            "Added {}, removed {}",
+            shadow_protocol::count_phrase(a, "line", "lines"),
+            shadow_protocol::count_phrase(r, "line", "lines")
+        ),
     })
 }
 
@@ -3362,7 +3371,11 @@ impl Model {
                 let rows = wrap_rows_ratatui([notice_prefix(*level), message], width);
                 details
                     .iter()
-                    .map(|detail| wrap_rows_ratatui([detail.as_str()], width))
+                    // Measure the SAME string the renderer draws
+                    // ("  {detail}"): skipping the two-cell indent
+                    // undercounts a width-straddling detail by one row and
+                    // the scroll bound hides the tail rows (review round #1).
+                    .map(|detail| wrap_rows_ratatui(["  ", detail.as_str()], width))
                     .sum::<usize>()
                     + rows
             }
@@ -7260,8 +7273,44 @@ mod tests {
             "no summary tail on a legacy event: {joined}"
         );
         assert!(
-            !joined.contains("boom"),
-            "no detail lines on a legacy event: {joined}"
+            !joined.contains("<new-diagnostics>"),
+            "no detail lines (and no content leak) on a legacy event: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_notice_details_measured_with_indent() {
+        // Contract 204 修复轮 (#1): detail rows are drawn with a two-cell
+        // indent ("  {detail}"), so the height measure must wrap the SAME
+        // string the renderer draws — a detail of exactly `width` cells is
+        // one measured row without the indent but two drawn rows with it,
+        // and an undercounted block hides tail rows below the scroll bound.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LspDiagnosticsInjected {
+                server: "rust".to_owned(),
+                content: "<new-diagnostics>body</new-diagnostics>".to_owned(),
+                summary: "1 error".to_owned(),
+                preview: vec!["x".repeat(80)],
+            },
+            origin: None,
+        });
+        // The draw side: the indent pushes the 80-cell detail past width —
+        // the spillover "xx" lands on a continuation row.
+        let lines = render_lines(&mut model, 80, 20);
+        assert!(
+            lines.iter().any(|line| line.trim_end() == "xx"),
+            "the detail wraps onto a second drawn row: {lines:?}"
+        );
+        // The measure side counts the same two rows (headline 1 + detail 2).
+        let block = model.blocks.back().expect("the notice block");
+        assert_eq!(
+            Model::block_rows(block, 80),
+            3,
+            "the measure counts the indent it draws"
         );
     }
 

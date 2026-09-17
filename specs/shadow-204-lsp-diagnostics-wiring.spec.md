@@ -54,6 +54,12 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   计数文案 + caps 丢弃数，单行）与 `preview`（前 6 条注入行原文）两字段——TUI
   notice 从折叠单行升级为「headline + 预览明细」；字段由 shadow-lsp 块整形单源
   产出（DrainedRound），core 透传进事件，TUI 只渲染不解析
+  [2026-09-17 评审修复轮定夺：修订留痕摘要/预览两则] ①severity 缺省（wire 无
+  severity 字段，LSP 合法且部分 server 常态省略）条目按通用标签 `diagnostic(s)`
+  兜底计数——有交付则 summary 恒非空，TUI 以空 summary 判 v17 旧事件不歧义；
+  ②preview 改述为前 6 条注入行的单行化形态（内嵌换行折叠为空格，防裸控制字符
+  进 TUI 单行 ratatui Line），非逐字——注入块体仍 message 原文；计数文案的
+  单复数词形走 shadow-protocol `count_phrase` 单源（`1 error`/`N errors`）
 - 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
   跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
 - 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；
@@ -245,6 +251,50 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   假设 渲染器收到无 summary/preview 的 v17 形事件
   当 投影时间线
   那么 notice 为折叠单行（无明细区）
+
+场景: 摘要与预览由 drain 同源剪裁
+  测试: test_lsp_diagnostics_round_summary_and_preview
+  假设 一轮含 Error/Warning/Hint 多 severity 条目的诊断推送
+  当 drain 产出注入轮
+  那么 summary 含按固定序的 severity 计数文案且 preview 每条均为注入块内对应行
+    （块与预览无漂移）
+
+场景: 预览限量六条
+  测试: test_lsp_diagnostics_preview_capped_at_six
+  假设 单文件单轮到达 9 条诊断
+  当 drain 产出注入轮
+  那么 preview 恰为前 6 条注入行（注入块仍保留全部已投递条目）
+
+场景: 摘要携带 caps 丢弃尾注
+  测试: test_lsp_diagnostics_summary_carries_caps_tail
+  假设 单文件单轮到达 14 条诊断触发每文件限量
+  当 drain 产出注入轮
+  那么 summary 含发出条目计数与「N dropped by the caps」尾注（无需读块即可见丢弃）
+
+场景: 摘要携带截断尾注
+  测试: test_lsp_diagnostics_summary_carries_truncation_tail
+  假设 一条超出整块字符预算的诊断使本轮零交付
+  当 drain 产出最小注入块
+  那么 summary 为「block truncated」且 preview 为空（零交付不退化为空摘要）
+
+场景: severity 缺省条目计入兜底计数
+  测试: test_lsp_diagnostics_summary_counts_severityless
+  假设 server 推送 3 条无 severity 字段诊断（LSP 合法缺省）
+  当 drain 产出注入轮
+  那么 summary 含「N diagnostics」兜底计数而非空串（v18 事件不被误判为 v17
+    旧事件）；混合轮次 severity 缺省条目与带标签条目并列计数
+
+场景: 预览行单行化
+  测试: test_lsp_diagnostics_preview_flattens_newlines
+  假设 server 推送一条 message 含内嵌换行的诊断
+  当 drain 产出注入轮
+  那么 preview 行不含裸换行（内嵌换行折叠为空格），注入块体内 message 原文不变
+
+场景: TUI 明细行测量与渲染逐格同源
+  测试: test_lsp_diagnostics_notice_details_measured_with_indent
+  假设 渲染器收到 preview 含恰为终端宽度显示格明细行的 LspDiagnosticsInjected 事件
+  当 投影时间线并测量块高
+  那么 测量行数与实绘行数一致（明细行 2 格缩进计入测量，滚动下界不藏尾部行）
 
 场景: 诊断丢弃计数可查询
   测试: test_lsp_diagnostics_stale_drops_counted

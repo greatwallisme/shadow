@@ -53,7 +53,8 @@ const BLOCK_HEADER: &str =
 const BLOCK_FOOTER: &str = "</new-diagnostics>";
 
 /// The TUI notice preview cap (contract 204 revision): the first N entry
-/// lines ride the injection event verbatim for the notice's detail face.
+/// lines ride the injection event — single-lined by [`single_line`], the
+/// block body stays verbatim — for the notice's detail face.
 const PREVIEW_LINES: usize = 6;
 
 /// One drained diagnostics round: the `<new-diagnostics>` block body plus
@@ -65,10 +66,13 @@ pub struct DrainedRound {
     pub servers: String,
     /// The injected block body (the full `<new-diagnostics>` form).
     pub block: String,
-    /// The notice headline: severity counts of the delivered entries plus
-    /// the caps-drop / truncation tails.
+    /// The notice headline: severity counts of the delivered entries
+    /// (severity-less entries under the generic label) plus the caps-drop /
+    /// truncation tails.
     pub summary: String,
-    /// The first [`PREVIEW_LINES`] entry lines, verbatim from the block.
+    /// The first [`PREVIEW_LINES`] entry lines from the block, single-lined
+    /// (interior newlines flattened to spaces) for the notice's detail
+    /// face; the block body keeps every message verbatim.
     pub preview: Vec<String>,
 }
 
@@ -292,8 +296,11 @@ impl DiagnosticsBuffer {
         let mut file_drops_counted = 0_u64;
         let mut delivered_now: Vec<(String, String)> = Vec::new();
         // The notice faces (contract 204 revision): delivered-entry severity
-        // counts and the first [`PREVIEW_LINES`] entry lines verbatim.
-        let mut counts = (0_usize, 0_usize, 0_usize, 0_usize);
+        // counts (bucketed by [`severity_bucket`], severity-less entries
+        // counted under the generic label) and the first [`PREVIEW_LINES`]
+        // entry lines, single-lined for the notice's detail face.
+        let mut counts = [0_usize; 4];
+        let mut severity_less = 0_usize;
         let mut preview: Vec<String> = Vec::new();
         'files: for (uri, mut entries) in by_file {
             entries.sort_by_key(|entry| entry.diagnostic.severity.map_or(Severity::Hint, |s| s));
@@ -310,13 +317,19 @@ impl DiagnosticsBuffer {
                     self.overflow += total_file_drops - file_drops_counted;
                     break 'files;
                 }
+                // The entry line is built WITHOUT its block newline so the
+                // preview face can move the owned String (the per-request
+                // drain is the hot path): the block side appends the '\n',
+                // the preview side flattens interior newlines only when
+                // present (a multi-line server message would otherwise land
+                // a raw control character inside one TUI notice row).
                 let line = format!(
-                    "{}:{}: {}\n",
+                    "{}:{}: {}",
                     crate::manager::path_for_uri(&uri),
                     format_position(&entry.diagnostic),
                     format_diagnostic(&entry.diagnostic),
                 );
-                let line_chars = line.chars().count();
+                let line_chars = line.chars().count() + 1;
                 if written + line_chars > budget {
                     // Block budget exhausted (review round C5): this entry
                     // and everything after it stay revivable.
@@ -324,18 +337,18 @@ impl DiagnosticsBuffer {
                     break 'files;
                 }
                 lines.push_str(&line);
+                lines.push('\n');
                 written += line_chars;
                 match entry.diagnostic.severity {
-                    Some(Severity::Error) => counts.0 += 1,
-                    Some(Severity::Warning) => counts.1 += 1,
-                    Some(Severity::Information) => counts.2 += 1,
-                    Some(Severity::Hint) => counts.3 += 1,
-                    // A severity-less wire entry carries no label to count —
-                    // the block body remains the complete face for it.
-                    None => {}
+                    Some(severity) => counts[severity_bucket(severity)] += 1,
+                    // Severity-less wire entries count under the generic
+                    // label so a severity-less round still yields a
+                    // non-empty headline — the TUI keys the v17 legacy fold
+                    // on an empty summary (review round #3).
+                    None => severity_less += 1,
                 }
                 if preview.len() < PREVIEW_LINES {
-                    preview.push(line.trim_end_matches('\n').to_owned());
+                    preview.push(single_line(line));
                 }
                 delivered_now.push((uri.clone(), canonical(&entry.diagnostic)));
                 emitted += 1;
@@ -365,7 +378,7 @@ impl DiagnosticsBuffer {
         servers.sort();
         Some(DrainedRound {
             servers: servers.join(", "),
-            summary: notice_summary(counts, dropped_by_caps, truncated),
+            summary: notice_summary(counts, severity_less, dropped_by_caps, truncated),
             block: body,
             preview,
         })
@@ -407,27 +420,68 @@ fn overflow_marker(dropped: u64) -> String {
     format!("\n...[{dropped} dropped by the caps]")
 }
 
+/// The severity bucket order for the notice headline counts (single
+/// source): Error, Warning, Information, Hint. The count array and the
+/// headline read-out both key on this so a swapped positional slot cannot
+/// silently mislabel the TUI headline (review round #11).
+const fn severity_bucket(severity: Severity) -> usize {
+    match severity {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Information => 2,
+        Severity::Hint => 3,
+    }
+}
+
+/// Flattens one block entry line for the notice's preview face: interior
+/// newlines (a multi-line server message) become spaces so the preview
+/// never carries a raw control character into a single TUI row (review
+/// round #5). The block body keeps the message verbatim. Moves the owned
+/// String untouched when no newline is present (the common case).
+fn single_line(line: String) -> String {
+    if line.contains('\n') {
+        line.replace('\n', " ").trim_end().to_owned()
+    } else {
+        line
+    }
+}
+
 /// The TUI notice headline (contract 204 revision): the delivered entries'
-/// severity counts in fixed order plus the caps-drop / truncation tails.
-/// Severity-less entries (`None` on the wire) carry no count — the block
-/// body remains the complete face for them.
+/// severity counts in fixed [`severity_bucket`] order — severity-less
+/// entries under the generic `diagnostic(s)` label so a severity-less
+/// round never yields an empty headline (the TUI keys the v17 legacy fold
+/// on an empty summary, review round #3) — plus the caps-drop / truncation
+/// tails.
 fn notice_summary(
-    counts: (usize, usize, usize, usize),
+    counts: [usize; 4],
+    severity_less: usize,
     dropped_by_caps: u64,
     truncated: bool,
 ) -> String {
+    // The label table rides [`severity_bucket`]'s order: index == bucket.
+    const LABELS: [(&str, &str); 4] = [
+        ("error", "errors"),
+        ("warning", "warnings"),
+        ("info", "infos"),
+        ("hint", "hints"),
+    ];
     let mut parts: Vec<String> = Vec::new();
-    let mut push_count = |count: usize, singular: &str, plural: &str| {
-        if count == 1 {
-            parts.push(format!("1 {singular}"));
-        } else if count > 1 {
-            parts.push(format!("{count} {plural}"));
+    for (bucket, (singular, plural)) in LABELS.iter().enumerate() {
+        if counts[bucket] > 0 {
+            parts.push(shadow_protocol::count_phrase(
+                counts[bucket],
+                singular,
+                plural,
+            ));
         }
-    };
-    push_count(counts.0, "error", "errors");
-    push_count(counts.1, "warning", "warnings");
-    push_count(counts.2, "info", "infos");
-    push_count(counts.3, "hint", "hints");
+    }
+    if severity_less > 0 {
+        parts.push(shadow_protocol::count_phrase(
+            severity_less,
+            "diagnostic",
+            "diagnostics",
+        ));
+    }
     if dropped_by_caps > 0 {
         parts.push(format!("{dropped_by_caps} dropped by the caps"));
     }
@@ -628,6 +682,97 @@ mod tests {
             .expect("pending entries must never be swallowed silently");
         assert_eq!(round.summary, "block truncated", "{}", round.summary);
         assert!(round.preview.is_empty(), "nothing was delivered");
+    }
+
+    /// A severity-less wire diagnostic (`severity: None` — legal per LSP,
+    /// some servers omit it routinely): no code, a generic source.
+    fn severityless(line: u32, message: &str) -> Diagnostic {
+        Diagnostic {
+            range: Range {
+                start: crate::protocol::Position { line, character: 1 },
+                end: crate::protocol::Position { line, character: 9 },
+            },
+            severity: None,
+            code: None,
+            source: Some("acme".to_owned()),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_summary_counts_severityless() {
+        // Contract 204 修复轮 (#3): severity-less entries count under the
+        // generic label, so a severity-less-only round still yields a
+        // non-empty headline — the TUI keys the v17 legacy fold on an empty
+        // summary, and an empty headline on a v18 event would silently
+        // misclassify the round as a legacy event.
+        let mut buffer = DiagnosticsBuffer::new();
+        push(
+            &mut buffer,
+            "file:///a.rs",
+            vec![
+                severityless(1, "plain one"),
+                severityless(2, "plain two"),
+                severityless(3, "plain three"),
+            ],
+            1,
+        );
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(round.summary, "3 diagnostics", "{}", round.summary);
+        assert_eq!(round.preview.len(), 3);
+        for line in &round.preview {
+            assert!(
+                round.block.contains(line),
+                "preview lines are block lines: {line}"
+            );
+        }
+        // A mixed round counts severity-less beside the labelled severities.
+        push(
+            &mut buffer,
+            "file:///b.rs",
+            vec![
+                diagnostic(1, Severity::Error, "boom"),
+                severityless(2, "plain four"),
+            ],
+            1,
+        );
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(round.summary, "1 error, 1 diagnostic", "{}", round.summary);
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_preview_flattens_newlines() {
+        // Contract 204 修复轮 (#5): a multi-line server message would land a
+        // raw '\n' inside one TUI notice row — the preview face single-lines
+        // every entry while the block body keeps the message verbatim.
+        let mut buffer = DiagnosticsBuffer::new();
+        push(
+            &mut buffer,
+            "file:///a.rs",
+            vec![diagnostic(
+                1,
+                Severity::Error,
+                "mismatched types\nexpected `u32`\nfound `&str`",
+            )],
+            1,
+        );
+        let round = buffer.drain_block().expect("drains");
+        assert_eq!(round.preview.len(), 1);
+        assert!(
+            !round.preview[0].contains('\n'),
+            "the preview line is single-lined: {:?}",
+            round.preview[0]
+        );
+        assert!(
+            round.preview[0].contains("mismatched types expected `u32` found `&str`"),
+            "interior newlines flatten to spaces: {}",
+            round.preview[0]
+        );
+        assert!(
+            round.block.contains("mismatched types\nexpected `u32`"),
+            "the block keeps the message verbatim: {}",
+            round.block
+        );
     }
 
     #[test]

@@ -439,12 +439,10 @@ fn format_locations(operation: Operation, locations: &[Location]) -> String {
              lives in a library the LSP server has not indexed."
         );
     }
-    let plural = if locations.len() == 1 {
-        label
-    } else {
-        "results"
-    };
-    let mut out = format!("Found {} {plural}:\n", locations.len());
+    let mut out = format!(
+        "Found {}:\n",
+        shadow_protocol::count_phrase(locations.len(), label, "results")
+    );
     let mut current_file = String::new();
     for location in locations {
         let file = path_for_uri(&location.uri);

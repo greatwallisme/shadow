@@ -475,15 +475,17 @@ pub enum EventKind {
         content: String,
         /// The user-facing one-line summary for the TUI notice (contract
         /// 204 revision, wire v18): severity counts of the delivered
-        /// entries plus the caps-drop count, e.g. `2 errors, 1 warning;
-        /// 4 dropped by the caps`. Empty on v17-era events (serde default)
-        /// — the TUI falls back to the folded single-line notice.
+        /// entries — severity-less entries under the generic
+        /// `diagnostic(s)` label — plus the caps-drop count, e.g.
+        /// `2 errors, 1 warning, 4 dropped by the caps`. Empty on v17-era
+        /// events (serde default) — the TUI falls back to the folded
+        /// single-line notice.
         #[serde(default)]
         summary: String,
-        /// The first preview lines of the injected block, verbatim from the
-        /// block's own entry formatting (contract 204 revision, wire v18):
-        /// the TUI renders them as the notice's detail lines. Empty on
-        /// v17-era events (serde default).
+        /// The first preview lines of the injected block from the block's
+        /// own entry formatting, single-lined (interior newlines flattened
+        /// to spaces) for the notice's detail face (contract 204 revision,
+        /// wire v18). Empty on v17-era events (serde default).
         #[serde(default)]
         preview: Vec<String>,
     },
@@ -2365,7 +2367,7 @@ mod tests {
             kind: EventKind::LspDiagnosticsInjected {
                 server: "rust".to_owned(),
                 content: "<new-diagnostics>body</new-diagnostics>".to_owned(),
-                summary: "1 error, 1 warning; 4 dropped by the caps".to_owned(),
+                summary: "1 error, 1 warning, 4 dropped by the caps".to_owned(),
                 preview: preview.clone(),
             },
             origin: None,
@@ -2381,7 +2383,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(server, "rust");
-                assert_eq!(summary, "1 error, 1 warning; 4 dropped by the caps");
+                assert_eq!(summary, "1 error, 1 warning, 4 dropped by the caps");
                 assert_eq!(back_preview, preview);
             }
             other => panic!("wrong kind: {other:?}"),
