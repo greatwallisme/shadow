@@ -51,12 +51,16 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
 ## 边界
 
 ### Allowed Changes
+
+<!-- 注解一律写在注释里：行内中文括号会使 glob 解析失败（16-phase1 先例，193 实现期复发确认，206 实现期三度复发确认）。 -->
+<!-- tooling/**：工具定义、search_hint 与注册表收窄装配。 -->
+<!-- agent/turn.rs：2026-09-17 立约期补记——todo_reminder_boundary 的唯一调用点在本文件 run_turn（turn.rs:313），「提醒边界随注册面一并不安装」的既定决策必须在此加注册面守卫一行，原清单漏列；仅限该安装守卫，不碰其余逻辑。 -->
+<!-- run.rs：组合点 Minimal 分支。 -->
+
 - crates/shadow-core/src/prompt/**
-- crates/shadow-core/src/tooling/**（工具定义、search_hint 与注册表收窄装配）
-- crates/shadow-core/src/agent/turn.rs（2026-09-17 立约期补记：todo_reminder_boundary
-  的唯一调用点在本文件 run_turn（turn.rs:313），「提醒边界随注册面一并不安装」的
-  既定决策必须在此加注册面守卫一行，原清单漏列；仅限该安装守卫，不碰其余逻辑）
-- crates/shadow-cli/src/run.rs（组合点 Minimal 分支）
+- crates/shadow-core/src/tooling/**
+- crates/shadow-core/src/agent/turn.rs
+- crates/shadow-cli/src/run.rs
 - specs/shadow-206-minimal-prompt-and-tools.spec.md
 
 ### 禁止做

@@ -310,7 +310,12 @@ impl AgentLoop {
         // list re-enters attention (CC's turn-boundary reminder; same append
         // channel as contract 172 — the prefix never changes). Emitted BEFORE
         // `drive_turn`: the appended user message joins THIS turn's request.
-        self.todo_reminder_boundary(&turn_id, &mut events).await;
+        // Contract 206: the reminder rides the registered face — with the
+        // Todo tool unregistered (Minimal profile) the boundary is not
+        // installed, so the tail injection can never fire.
+        if self.registry.contains("todo") {
+            self.todo_reminder_boundary(&turn_id, &mut events).await;
+        }
 
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the

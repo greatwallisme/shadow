@@ -18,6 +18,8 @@ use crate::tools::{
 };
 
 pub mod image;
+mod search_hint;
+pub use search_hint::minimal_core_registry;
 
 /// Builds the registry with the built-in tool set in fixed insertion order.
 #[must_use]

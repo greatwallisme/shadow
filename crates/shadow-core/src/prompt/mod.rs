@@ -46,6 +46,12 @@ pub mod texts;
 /// guard pins the two together).
 const BASELINE_MD: &str = include_str!("assets/baseline.md");
 
+/// The compiled-in minimal baseline markdown (contract 206): identity +
+/// safety + a minimal harness skeleton, composed only under the Minimal
+/// startup profile. Single-sourced here like [`BASELINE_MD`] — no other
+/// module may `include_str!` the asset.
+const BASELINE_MINIMAL_MD: &str = include_str!("assets/baseline-minimal.md");
+
 /// The standalone `{{TOOLS}}` marker line the baseline's tools section uses.
 const TOOLS_MARKER: &str = "{{TOOLS}}";
 
@@ -74,6 +80,10 @@ use texts::{
 pub enum BaselineSource {
     /// The compiled-in markdown asset (production).
     Bundled,
+    /// The compiled-in minimal markdown asset (contract 206, Minimal
+    /// startup profile): identity + safety + minimal harness, no discovery
+    /// layers and no environment block beyond CWD/Date.
+    BundledMinimal,
     /// A test-injected static baseline; `{{TOOLS}}` expansion and layer
     /// wrapping run the exact same path as production.
     Custom(&'static str),
@@ -85,6 +95,7 @@ impl BaselineSource {
     fn text(self) -> &'static str {
         match self {
             Self::Bundled => BASELINE_MD,
+            Self::BundledMinimal => BASELINE_MINIMAL_MD,
             Self::Custom(text) => text,
         }
     }
@@ -438,6 +449,51 @@ mod tests {
         assert!(!prompt.is_empty());
         assert!(prompt.contains("# Shadow"));
         assert!(prompt.contains("## Working principles"));
+    }
+
+    #[test]
+    fn test_baseline_minimal_asset_is_included_str_single_source() {
+        // Contract 206: the minimal baseline is a compiled-in asset referenced
+        // through exactly one `include_str!` face (this module's const) — a
+        // second include would fork the prompt source. The content carries
+        // the identity sentence and the safety section, and stays emoji-free
+        // (the workspace no-emoji rule is part of the contract).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/prompt/mod.rs"))
+                .expect("reads its own source");
+        assert_eq!(
+            source
+                .matches("include_str!(\"assets/baseline-minimal.md\")")
+                .count(),
+            1,
+            "the minimal baseline asset has exactly one include face"
+        );
+        assert!(
+            BASELINE_MINIMAL_MD.contains("You are shadow, a fast, lightweight coding agent"),
+            "identity sentence present"
+        );
+        assert!(
+            BASELINE_MINIMAL_MD.contains("## Safety"),
+            "safety section present"
+        );
+        assert!(
+            !BASELINE_MINIMAL_MD.chars().any(is_emoji_codepoint),
+            "asset stays emoji-free"
+        );
+    }
+
+    /// Emoji code-point ranges (the workspace no-emoji rule): misc symbols,
+    /// dingbats, pictographs, arrows, regional indicators, variation
+    /// selectors and the ZWJ joiner. Prose punctuation (em dash, curly
+    /// quotes) stays outside these ranges by design.
+    fn is_emoji_codepoint(c: char) -> bool {
+        matches!(u32::from(c),
+            0x1F000..=0x1FAFF
+                | 0x2600..=0x27BF
+                | 0x2B00..=0x2BFF
+                | 0xFE00..=0xFE0F
+                | 0x200D
+        )
     }
 
     #[test]

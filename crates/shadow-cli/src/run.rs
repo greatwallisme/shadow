@@ -2323,6 +2323,27 @@ pub(crate) fn apply_memory_instructions(
     ),
     String,
 > {
+    apply_memory_instructions_for_profile(agent, config, shadow_protocol::StartupProfile::Full)
+}
+
+/// [`apply_memory_instructions`] under an explicit startup profile
+/// (contract 206). Minimal skips the memory layer resolver — a discovery
+/// face, zero calls — and composes the minimal prompt through the shared
+/// assembly; the store-level gate itself belongs to contract 207. The
+/// entry faces that do not thread the profile yet (contract 207's scope)
+/// keep calling the Full-delegating wrapper unchanged.
+pub(crate) fn apply_memory_instructions_for_profile(
+    agent: &mut AgentLoop,
+    config: Option<&shadow_config::Config>,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Result<
+    (
+        Option<shadow_memory::MemoryStore>,
+        Option<shadow_config::MemorySettings>,
+        SessionPromptLayers,
+    ),
+    String,
+> {
     let (memory_store, settings) = open_memory_store(config)?;
     // ONE read for the layer AND its truncation warning (contract 180
     // second revision, single-read fix): the earlier shape rendered the
@@ -2331,9 +2352,16 @@ pub(crate) fn apply_memory_instructions(
     // that did not describe what the model received (double-read TOCTOU,
     // review finding 6). The shared `MemoryLayerAssembly` carries both
     // faces of the same read.
-    let assembly = memory_store
-        .as_ref()
-        .map(shadow_core::memory::memory_layer_with_truncation);
+    let assembly = if startup_profile.is_minimal() {
+        // Contract 206: the resolver is a discovery face — zero calls under
+        // Minimal, so the layer stays empty and no truncation warning can
+        // exist (nothing was read).
+        None
+    } else {
+        memory_store
+            .as_ref()
+            .map(shadow_core::memory::memory_layer_with_truncation)
+    };
     let layer = assembly
         .as_ref()
         .map_or_else(String::new, |assembly| assembly.layer.clone());
@@ -2343,6 +2371,7 @@ pub(crate) fn apply_memory_instructions(
         shadow_instructions::InstructionLoader::platform_global_dir(),
         &layer,
         crate::completion::global_skills_dir(),
+        startup_profile,
     );
     // Contract 180: a read-time index truncation is operator-visible — the
     // same WARNING the model received rides the stderr diagnostic trail
@@ -2395,6 +2424,11 @@ pub(crate) struct SessionPromptLayers {
     pub skills: String,
     /// The rendered subagent catalogue layer.
     pub agents: String,
+    /// The startup profile this freeze composed under (contract 206): the
+    /// late-toolset rebuild recomposes with the SAME baseline source, so a
+    /// background wiring landing can never resurrect the full baseline in
+    /// a Minimal session.
+    pub startup_profile: shadow_protocol::StartupProfile,
 }
 
 /// Rebuilds the session prompt for a LATE toolset change (contract 186):
@@ -2410,6 +2444,7 @@ pub(crate) fn rebuild_prompt_for_late_toolset(
 ) -> String {
     compose_session_prompt(
         agent,
+        layers.startup_profile,
         &layers.user_instructions,
         &layers.project_context,
         &layers.memory,
@@ -2428,6 +2463,7 @@ pub(crate) fn rebuild_prompt_for_late_toolset(
 /// rebuild can never drift from the startup shape.
 fn compose_session_prompt(
     agent: &AgentLoop,
+    startup_profile: shadow_protocol::StartupProfile,
     user_instructions: &str,
     project_context: &str,
     memory: &str,
@@ -2442,7 +2478,20 @@ fn compose_session_prompt(
     // on-disk change can flip a session-stable field mid-session.
     let context = agent.frozen_prompt_context();
     let cwd = context.cwd;
-    let environment = context.environment;
+    // Contract 206: Minimal keeps ONLY the CWD/Date tail — no environment
+    // block — and expands the standalone minimal baseline asset. The Full
+    // composition below is byte-identical to the pre-minimal shape.
+    let minimal = startup_profile.is_minimal();
+    let environment = if minimal {
+        None
+    } else {
+        Some(&context.environment)
+    };
+    let baseline = if minimal {
+        shadow_core::prompt::BaselineSource::BundledMinimal
+    } else {
+        shadow_core::prompt::BaselineSource::Bundled
+    };
     let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
     let tool_refs: Vec<(&str, &str)> = tools
         .iter()
@@ -2456,14 +2505,10 @@ fn compose_session_prompt(
         agents,
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
-        environment: Some(&environment),
+        environment,
     };
-    shadow_core::prompt::compose_system_prompt(
-        shadow_core::prompt::BaselineSource::Bundled,
-        &layers,
-        &tool_refs,
-    )
-    .expect("baseline asset contains the tools marker exactly once")
+    shadow_core::prompt::compose_system_prompt(baseline, &layers, &tool_refs)
+        .expect("baseline asset contains the tools marker exactly once")
 }
 
 /// The assembly with the global instruction directory injected: production
@@ -2482,7 +2527,23 @@ pub(crate) fn apply_project_instructions_with_globals(
     global_dir: Option<std::path::PathBuf>,
     memory_layer: &str,
     skills_global_dir: Option<std::path::PathBuf>,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> SessionPromptLayers {
+    // Contract 206 Minimal branch — the standalone baseline-minimal asset
+    // over CWD/Date only. Every discovery face is skipped BEFORE
+    // construction: no instruction loader, no project-context walk, no
+    // skills or agents listing, no config instruction layers, and no lazy
+    // channel (trusted projects included). The frozen layers carry the
+    // profile so the late-toolset rebuild recomposes with the same
+    // baseline source.
+    if startup_profile.is_minimal() {
+        let prompt = compose_session_prompt(agent, startup_profile, "", "", "", "", "");
+        agent.set_system_prompt(prompt);
+        return SessionPromptLayers {
+            startup_profile,
+            ..SessionPromptLayers::default()
+        };
+    }
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
@@ -2506,6 +2567,7 @@ pub(crate) fn apply_project_instructions_with_globals(
     let agents = agents_listing_layer(agent);
     let prompt = compose_session_prompt(
         agent,
+        startup_profile,
         &joined,
         &project_context,
         memory_layer,
@@ -2522,6 +2584,7 @@ pub(crate) fn apply_project_instructions_with_globals(
         memory: memory_layer.to_owned(),
         skills,
         agents,
+        startup_profile,
     }
 }
 
@@ -2759,7 +2822,15 @@ pub async fn run(
             return fail(json, &e, 2);
         }
     };
-    let mut registry = builtin_registry();
+    // Contract 206: the Minimal profile narrows at THIS registry-assembly
+    // face — exactly the six core tools, each presenting its single-line
+    // search hint. Extension wiring (MCP / LSP / Lua) is contract 207's
+    // gate; the execution layer never sees a profile.
+    let mut registry = if startup_profile.is_minimal() {
+        shadow_core::tooling::minimal_core_registry()
+    } else {
+        builtin_registry()
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let rules = match crate::load_rules(&cwd, config.as_ref()) {
         Ok(rules) => rules,
@@ -2814,7 +2885,11 @@ pub async fn run(
     );
     // Contract-156 registration rides the resolved context: web_search is
     // only in the table when the entry point resolved a provider credential.
-    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract 206: both web tools sit outside the Minimal core six — the
+    // registration face stays Full-only.
+    if !startup_profile.is_minimal() {
+        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    }
     // Contract 161: declared MCP servers connect here, after the built-ins
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
     // that server only.
@@ -2876,7 +2951,7 @@ pub async fn run(
     // a silent default), render the index layer over it, and let the same
     // store feed the turn-end recaller below.
     let (memory_store, memory_settings, _) =
-        match apply_memory_instructions(&mut agent, config.as_ref()) {
+        match apply_memory_instructions_for_profile(&mut agent, config.as_ref(), startup_profile) {
             Ok(triple) => triple,
             Err(e) => return fail(json, &e, 2),
         };
@@ -3420,6 +3495,7 @@ mod tests {
             shadow_instructions::InstructionLoader::platform_global_dir(),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
     }
 
@@ -7085,6 +7161,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7122,6 +7199,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let positions = [
@@ -7164,6 +7242,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7201,6 +7280,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7219,6 +7299,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
         assert_eq!(
@@ -7288,6 +7369,7 @@ mod tests {
             Some(bad_root.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(prompt.contains("# Shadow"), "baseline survives the failure");
@@ -7316,6 +7398,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let frozen = agent
             .context_manager()
@@ -7337,7 +7420,15 @@ mod tests {
 
         let layer = super::project_context_layer_or_warn(&dir, Some(dir.join("global")), true);
         assert!(layer.contains("v2 chain guidance"), "{layer}");
-        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "", "", "");
+        let rebuilt = super::compose_session_prompt(
+            &agent,
+            shadow_protocol::StartupProfile::Full,
+            "",
+            &layer,
+            "",
+            "",
+            "",
+        );
         assert!(
             !rebuilt.contains("v1 chain guidance") && rebuilt.contains("v2 chain guidance"),
             "recomposition carries only the new content"
@@ -7370,6 +7461,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let first = agent
             .context_manager()
@@ -7384,7 +7476,15 @@ mod tests {
 
         // The on-disk change the rebuild must ignore for the env block.
         let _ = std::fs::remove_dir_all(dir.join(".git"));
-        let rebuilt = super::compose_session_prompt(&agent, "", "", "", "", "");
+        let rebuilt = super::compose_session_prompt(
+            &agent,
+            shadow_protocol::StartupProfile::Full,
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
         let rebuilt_line = rebuilt
             .lines()
             .find(|line| line.starts_with(marker))
@@ -7413,6 +7513,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let root_pos = prompt
@@ -7442,6 +7543,7 @@ mod tests {
             None,
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7554,6 +7656,7 @@ mod tests {
             None,
             "MEMORY-INDEX-LINE",
             Some(dir.join("no-global-skills")),
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7593,6 +7696,7 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7627,6 +7731,7 @@ mod tests {
             None,
             "",
             Some(dir.join("global-skills")),
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7654,6 +7759,7 @@ mod tests {
             None,
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -7818,6 +7924,7 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
+            shadow_protocol::StartupProfile::Full,
         );
         let frozen = agent.context_manager().system_prompt().expect("prompt set");
         assert!(frozen.contains("- alpha:"), "first skill listed");
@@ -7830,6 +7937,7 @@ mod tests {
             None,
             "",
             Some(dir.join("no-global-skills")),
+            shadow_protocol::StartupProfile::Full,
         );
         assert_eq!(
             agent.context_manager().system_prompt().as_deref(),
@@ -7860,6 +7968,7 @@ mod tests {
                 None,
                 "",
                 Some(dir.join("no-global-skills")),
+                shadow_protocol::StartupProfile::Full,
             );
             prompts.push(agent.context_manager().system_prompt().expect("prompt"));
         }
@@ -9562,6 +9671,7 @@ mod tests {
             Some(dir.join("global")),
             "",
             None,
+            shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent
             .context_manager()
@@ -9619,5 +9729,469 @@ mod tests {
             .join("\n")
             .replace(&cwd, "<FIXTURE_CWD>")
             .replace(today, "<DATE>")
+    }
+
+    // --- Contract 206: minimal prompt and tool face ----------------------
+
+    /// An agent wired like `wired_agent` but with the Minimal core registry
+    /// and a scripted multi-turn provider — the harness for the loop-level
+    /// Minimal behavior tests.
+    fn minimal_agent(cwd: &Path, turns: Vec<Vec<shadow_provider::ProviderChunk>>) -> AgentLoop {
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("wired", turns));
+        let registry = Arc::new(shadow_core::tooling::minimal_core_registry());
+        let context = Arc::new(ToolContext::new(cwd.to_owned(), std::env::temp_dir()));
+        AgentLoop::new(provider, registry, context)
+    }
+
+    /// Scripted entries for one agentic turn: the model's tool-call
+    /// response, then the plain-text continuation response that closes the
+    /// turn (each inner `Vec` is one provider response).
+    fn tool_turn(
+        call_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Vec<Vec<shadow_provider::ProviderChunk>> {
+        vec![
+            vec![shadow_provider::ProviderChunk::ToolCall {
+                call_id: call_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                arguments,
+            }],
+            vec![shadow_provider::ProviderChunk::Text {
+                text: "next".to_owned(),
+            }],
+        ]
+    }
+
+    /// Seeds one pending entry through the SAME file shape the atomic
+    /// writer persists (`<cwd>/.shadow/todo.json`, snake_case statuses).
+    fn seed_open_todo(cwd: &Path) {
+        write_tree_file(
+            cwd,
+            ".shadow/todo.json",
+            "[\n  {\n    \"content\": \"open work item\",\n    \"status\": \"pending\"\n  }\n]",
+        );
+    }
+
+    #[test]
+    fn test_minimal_prompt_composition_three_parts() {
+        // Contract 206: the Minimal composition point emits exactly the
+        // three parts — the baseline-minimal identity sentence, the CWD
+        // line and the Date line. None of the four discovery layers (and
+        // no fixture discovery text) appears.
+        let (dir, global, _guard) = full_baseline_fixture();
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_global_path(&global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("fixture config loads");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        assert!(
+            prompt.contains("You are shadow, a fast, lightweight coding agent"),
+            "baseline-minimal identity sentence present"
+        );
+        let cwd_line = format!("Current working directory: {}", dir.display());
+        assert!(prompt.contains(&cwd_line), "CWD line present: {prompt}");
+        let today = agent
+            .context_manager()
+            .current_date()
+            .date_naive()
+            .to_string();
+        assert!(
+            prompt.contains(&format!("Today's date: {today}")),
+            "Date line present"
+        );
+        for marker in [
+            "<project-context>",
+            "<memory>",
+            "<available_skills>",
+            "<available_agents>",
+            "baseline fixture project instruction line",
+            "Demo skill for the baseline fixture",
+        ] {
+            assert!(!prompt.contains(marker), "no discovery face: {marker}");
+        }
+    }
+
+    #[test]
+    fn test_minimal_skips_all_discoverers() {
+        // Contract 206: same fixture, two assemblies. Full discovers the
+        // instruction chain and the skill listing (proving the fixtures are
+        // discoverable); Minimal produces zero discovery-layer text — the
+        // loaders never ran, so nothing they would have injected appears.
+        let (dir, global, _guard) = full_baseline_fixture();
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_global_path(&global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("fixture config loads");
+
+        let mut full = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut full,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        let full_prompt = full.context_manager().system_prompt().expect("full set");
+        assert!(
+            full_prompt.contains("baseline fixture project instruction line"),
+            "control: the instruction fixture is discoverable under Full"
+        );
+        assert!(
+            full_prompt.contains("Demo skill for the baseline fixture"),
+            "control: the skill fixture is discoverable under Full"
+        );
+
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        for marker in [
+            "<project-context>",
+            "<memory>",
+            "<available_skills>",
+            "<available_agents>",
+            "baseline fixture project instruction line",
+            "Demo skill for the baseline fixture",
+        ] {
+            assert!(!prompt.contains(marker), "zero discovery text: {marker}");
+        }
+    }
+
+    #[test]
+    fn test_minimal_does_not_enable_lazy_instructions() {
+        // Contract 206: even a TRUSTED project arms no lazy tracker under
+        // Minimal — the enable call is inside the skipped Full branch. The
+        // Full control proves the fixture would arm one.
+        let (dir, global, _guard) = full_baseline_fixture();
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_global_path(&global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("trusted fixture config loads");
+
+        let mut full = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut full,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        assert!(
+            full.lazy_injected_count().is_some(),
+            "control: a trusted Full assembly arms the lazy tracker"
+        );
+
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        assert!(
+            agent.lazy_injected_count().is_none(),
+            "Minimal arms no lazy tracker, trusted or not"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_permissions_pipeline_intact() {
+        // Contract 206: the narrowed registry rides the SAME execpolicy
+        // pipeline — for each probed (mode, command) pair the Minimal
+        // verdict equals the Full verdict, and the mode semantics read
+        // through: `npm install lodash` is Ask-classified (035 baseline),
+        // so ask and never both refuse it headless (no operator); the
+        // heuristic-safe `echo` executes under every mode — auto-approval
+        // included. (The allow-mode auto-approval of an Ask-classified
+        // command is pinned at the model level by the contract-035 tests;
+        // dispatching it here would run real npm.) The status-bar label
+        // face is the TUI's own (pinned by contract 205's marker test);
+        // nothing in this assembly touches it.
+        let probes = [
+            ("ask", "npm install lodash", false),
+            ("ask", "echo pipeline-probe", true),
+            ("never", "npm install lodash", false),
+            ("never", "echo pipeline-probe", true),
+            ("allow", "echo pipeline-probe", true),
+        ];
+        for (mode, command, executes) in probes {
+            let (dir, _guard) = temp_dir();
+            let turns = tool_turn("c-perm", "bash", serde_json::json!({ "command": command }));
+            let mut outcomes = Vec::new();
+            for profile in [
+                shadow_protocol::StartupProfile::Full,
+                shadow_protocol::StartupProfile::Minimal,
+            ] {
+                let provider: Arc<dyn shadow_provider::Provider> =
+                    Arc::new(ScriptedProvider::new("wired", turns.clone()));
+                let registry = Arc::new(if profile.is_minimal() {
+                    shadow_core::tooling::minimal_core_registry()
+                } else {
+                    builtin_registry()
+                });
+                let gate = Arc::new(shadow_core::tools::PolicyGate::new(
+                    crate::permission_model(
+                        false,
+                        mode,
+                        shadow_execpolicy::rules::RuleFile::default(),
+                    ),
+                ));
+                let context = Arc::new(
+                    ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+                );
+                let mut agent = AgentLoop::new(provider, registry, context);
+                agent.inject("probe").expect("injects");
+                let events = agent.run_turn().await.expect("turn runs");
+                let verdict = events.iter().find_map(|event| match &event.kind {
+                    EventKind::ToolResult {
+                        call_id,
+                        ok,
+                        tool_name,
+                        ..
+                    } if call_id == "c-perm" => Some((*ok, tool_name.clone())),
+                    _ => None,
+                });
+                outcomes.push(verdict.expect("the bash call produced a tool result"));
+            }
+            assert_eq!(
+                outcomes[0], outcomes[1],
+                "{mode} / {command}: the Minimal verdict equals the Full verdict"
+            );
+            let (ok, tool_name) = outcomes[1].clone();
+            assert_eq!(tool_name.as_deref(), Some("bash"));
+            assert_eq!(ok, executes, "{mode} / {command}: mode semantics hold");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_minimal_injectors_bypassed() {
+        // Contract 206: with the todo tool unregistered the reminder
+        // boundary is never installed — across four idle turns over a list
+        // with open work, zero reminders fire. The Full-registry control
+        // proves the seeded state WOULD fire at the threshold (the 174
+        // reminder after three untouched turns).
+        let (dir, guard) = temp_dir();
+        write_tree_file(&dir, "notes.txt", "readable body\n");
+        seed_open_todo(&dir);
+        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..4)
+            .flat_map(|n| {
+                tool_turn(
+                    &format!("c-read-{n}"),
+                    "read",
+                    serde_json::json!({ "path": dir.join("notes.txt").to_string_lossy() }),
+                )
+            })
+            .collect();
+        std::mem::forget(guard);
+
+        let mut minimal = minimal_agent(&dir, turns.clone());
+        for turn in 0..4 {
+            minimal.inject(&format!("turn {turn}")).expect("injects");
+            let events = minimal.run_turn().await.expect("turn runs");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. })),
+                "turn {turn}: no reminder fires without the registered face"
+            );
+        }
+
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("wired", turns));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut full = AgentLoop::new(provider, registry, context);
+        let mut reminder_fired = false;
+        for turn in 0..4 {
+            full.inject(&format!("turn {turn}")).expect("injects");
+            let events = full.run_turn().await.expect("turn runs");
+            reminder_fired |= events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TodoReminderInjected { .. }));
+        }
+        assert!(
+            reminder_fired,
+            "control: the Full assembly fires the reminder at the threshold"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_no_subagent_derivation() {
+        // Contract 206: task is outside the core six — a task call surfaces
+        // as an unknown tool (failed result, no execution) and no subagent
+        // process or events exist (every event stays parent-originated).
+        let (dir, _guard) = temp_dir();
+        let mut script = tool_turn("c-task", "task", serde_json::json!({ "prompt": "derive" }));
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut agent = minimal_agent(&dir, script);
+        agent.inject("spawn something").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        let task_result = events.iter().find_map(|event| match &event.kind {
+            EventKind::ToolResult {
+                call_id,
+                ok,
+                tool_name,
+                ..
+            } if call_id == "c-task" => Some((*ok, tool_name.clone())),
+            _ => None,
+        });
+        let (ok, tool_name) = task_result.expect("the task call produced a tool result");
+        assert_eq!(tool_name.as_deref(), Some("task"));
+        assert!(!ok, "the unregistered task tool fails as unknown");
+        assert!(
+            events.iter().all(|event| event.origin.is_none()),
+            "zero subagent-originated events"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ToolResult { ok: true, .. })),
+            "no tool call succeeded beyond the scripted close"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_excluded_tool_errors_as_unknown() {
+        // Contract 206: web_fetch is excluded from the Minimal registry —
+        // a call resolves to the unknown-tool error path with zero side
+        // effects (nothing was fetched, nothing executed).
+        let (dir, _guard) = temp_dir();
+        let mut script = tool_turn(
+            "c-fetch",
+            "web_fetch",
+            serde_json::json!({ "url": "https://example.invalid/page" }),
+        );
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut agent = minimal_agent(&dir, script);
+        agent.inject("fetch that").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        let fetch_result = events.iter().find_map(|event| match &event.kind {
+            EventKind::ToolResult {
+                call_id,
+                ok,
+                tool_name,
+                ..
+            } if call_id == "c-fetch" => Some((*ok, tool_name.clone())),
+            _ => None,
+        });
+        let (ok, tool_name) = fetch_result.expect("the web_fetch call produced a tool result");
+        assert_eq!(tool_name.as_deref(), Some("web_fetch"));
+        assert!(!ok, "the excluded tool errors as unknown");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ToolResult { ok: true, .. })),
+            "zero execution side effects"
+        );
+    }
+
+    #[test]
+    fn test_full_profile_prompt_and_tools_byte_identical() {
+        // Contract 206 Full invariant, three faces over the same pre-minimal
+        // baseline: (1) the composed prompt, (2) the tool listing pairs and
+        // (3) the wire schema descriptions — the description the tool table
+        // serves must equal the pinned pair text, proving the hint wrapper
+        // never touches the Full face.
+        let (dir, global, _guard) = full_baseline_fixture();
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_global_path(&global)
+        .with_project_dir(&dir)
+        .with_project_trust(true)
+        .load()
+        .expect("fixture config loads");
+
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        let today = agent
+            .context_manager()
+            .current_date()
+            .date_naive()
+            .to_string();
+        assert_eq!(
+            normalize_full_baseline(&prompt, &dir, &today),
+            include_str!("../tests/fixtures/full_baseline_prompt.txt"),
+            "the composed Full prompt drifted"
+        );
+
+        let registry = builtin_registry();
+        let pairs = shadow_core::prompt::registry_tool_pairs(&registry);
+        assert_eq!(
+            format!("{pairs:?}"),
+            include_str!("../tests/fixtures/full_baseline_tools.txt").trim_end(),
+            "the Full tool listing (names + descriptions, insertion order) drifted"
+        );
+        for (name, description) in &pairs {
+            let tool = registry
+                .get(name)
+                .unwrap_or_else(|| panic!("pinned tool {name} resolves in the Full registry"));
+            assert_eq!(
+                tool.definition().description,
+                *description,
+                "the wire schema description for {name} matches the pinned pair"
+            );
+        }
     }
 }
