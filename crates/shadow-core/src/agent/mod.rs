@@ -6150,7 +6150,7 @@ mod tests {
 
     impl ScriptedLspSource {
         fn arm(&self, server: &str, block: &str) {
-            *self.0.lock().expect("lock") = Some(crate::tools::LspDiagnosticsInjection {
+            self.arm_round(crate::tools::LspDiagnosticsInjection {
                 servers: server.to_owned(),
                 content: block.to_owned(),
                 summary: String::new(),

@@ -57,25 +57,6 @@ const BLOCK_FOOTER: &str = "</new-diagnostics>";
 /// block body stays verbatim — for the notice's detail face.
 const PREVIEW_LINES: usize = 6;
 
-/// One drained diagnostics round: the `<new-diagnostics>` block body plus
-/// the TUI notice faces (contract 204 revision) — all cut by this shaper
-/// so the block and its preview can never drift apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrainedRound {
-    /// The contributing server names (comma-joined when several pushed).
-    pub servers: String,
-    /// The injected block body (the full `<new-diagnostics>` form).
-    pub block: String,
-    /// The notice headline: severity counts of the delivered entries
-    /// (severity-less entries under the generic label) plus the caps-drop /
-    /// truncation tails.
-    pub summary: String,
-    /// The first [`PREVIEW_LINES`] entry lines from the block, single-lined
-    /// (interior newlines flattened to spaces) for the notice's detail
-    /// face; the block body keeps every message verbatim.
-    pub preview: Vec<String>,
-}
-
 /// One buffered diagnostic waiting for the next request assembly.
 #[derive(Debug, Clone)]
 struct PendingEntry {
@@ -231,7 +212,7 @@ impl DiagnosticsBuffer {
         clippy::too_many_lines,
         reason = "the drain interleaves caps/truncation accounting with the block, summary and preview faces; extracting arms would separate the drop-count invariants from the code whose ordering they pin"
     )]
-    pub fn drain_block(&mut self) -> Option<DrainedRound> {
+    pub fn drain_block(&mut self) -> Option<shadow_core::tools::LspDiagnosticsInjection> {
         if self.pending.is_empty() {
             return None;
         }
@@ -376,10 +357,10 @@ impl DiagnosticsBuffer {
             body.push_str(&overflow_marker(dropped_by_caps));
         }
         servers.sort();
-        Some(DrainedRound {
+        Some(shadow_core::tools::LspDiagnosticsInjection {
             servers: servers.join(", "),
             summary: notice_summary(counts, severity_less, dropped_by_caps, truncated),
-            block: body,
+            content: body,
             preview,
         })
     }
@@ -583,7 +564,7 @@ mod tests {
             ],
             1,
         );
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         let error_index = block.find("error text").expect("error present");
         let warning_index = block.find("warning text").expect("warning present");
         let hint_index = block.find("hint text").expect("hint present");
@@ -627,7 +608,7 @@ mod tests {
         );
         for line in &round.preview {
             assert!(
-                round.block.contains(line),
+                round.content.contains(line),
                 "preview lines are block lines: {line}"
             );
         }
@@ -722,7 +703,7 @@ mod tests {
         assert_eq!(round.preview.len(), 3);
         for line in &round.preview {
             assert!(
-                round.block.contains(line),
+                round.content.contains(line),
                 "preview lines are block lines: {line}"
             );
         }
@@ -769,9 +750,9 @@ mod tests {
             round.preview[0]
         );
         assert!(
-            round.block.contains("mismatched types\nexpected `u32`"),
+            round.content.contains("mismatched types\nexpected `u32`"),
             "the block keeps the message verbatim: {}",
-            round.block
+            round.content
         );
     }
 
@@ -783,7 +764,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Warning, &format!("w{index}")))
             .collect();
         push(&mut buffer, uri, diagnostics, 1);
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         let entries = block.lines().filter(|line| line.contains("a.rs:L")).count();
         assert_eq!(entries, MAX_PER_FILE, "{block}");
         assert_eq!(buffer.overflow_count(), 4, "the extra four were counted");
@@ -808,7 +789,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         let emitted = block.lines().filter(|line| line.contains(":L")).count();
         assert_eq!(emitted, MAX_PER_ROUND, "{block}");
         assert!(
@@ -838,7 +819,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         assert_eq!(buffer.overflow_count(), 26, "{block}");
         assert!(
             block.contains("...[26 dropped by the caps]"),
@@ -875,7 +856,7 @@ mod tests {
         let round = buffer
             .drain_block()
             .expect("one oversized message must not zero out the round");
-        let (servers, block) = (round.servers, round.block);
+        let (servers, block) = (round.servers, round.content);
         assert_eq!(servers, "rust");
         assert!(
             block.contains("normal one") && block.contains("normal two"),
@@ -913,7 +894,7 @@ mod tests {
         let round = buffer
             .drain_block()
             .expect("pending entries must never be swallowed silently");
-        let (servers, block) = (round.servers, round.block);
+        let (servers, block) = (round.servers, round.content);
         assert_eq!(servers, "rust");
         assert!(block.starts_with("<new-diagnostics>"));
         assert!(
@@ -944,7 +925,7 @@ mod tests {
                 .collect();
             push(&mut buffer, &uri, diagnostics, 1);
         }
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         assert_eq!(buffer.overflow_count(), 54, "{block}");
         assert!(
             block.contains("...[54 dropped by the caps]"),
@@ -988,7 +969,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Error, &long_message))
             .collect();
         push(&mut buffer, "file:///a.rs", diagnostics, 1);
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         assert!(
             block.chars().count() <= MAX_BLOCK_CHARS,
             "{} chars",
@@ -1010,7 +991,7 @@ mod tests {
             .map(|index| diagnostic(index as u32 + 1, Severity::Error, &long_message))
             .collect();
         push(&mut buffer, uri, diagnostics.clone(), 1);
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         assert!(
             block.ends_with("...[truncated]"),
             "the budget stop marks the block: {block}"
@@ -1126,7 +1107,7 @@ mod tests {
             PushOutcome::Buffered(1),
             "the post-fix push injects afresh"
         );
-        let block = buffer.drain_block().expect("drains").block;
+        let block = buffer.drain_block().expect("drains").content;
         assert!(block.contains("after fix"), "{block}");
     }
 
@@ -1153,9 +1134,9 @@ mod tests {
         let round = buffer.drain_block().expect("drains");
         assert_eq!(round.servers, "rust, toml");
         assert!(
-            round.block.contains("from rust") && round.block.contains("from toml"),
+            round.content.contains("from rust") && round.content.contains("from toml"),
             "{}",
-            round.block
+            round.content
         );
     }
 

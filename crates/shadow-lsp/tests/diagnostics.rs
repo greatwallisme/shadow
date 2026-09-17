@@ -437,7 +437,7 @@ async fn test_lsp_diagnostics_bypass_data_boundary() {
             }],
         },
     );
-    let block = buffer.drain_block().expect("drains").block;
+    let block = buffer.drain_block().expect("drains").content;
     assert!(
         block.contains(payload),
         "the message rides verbatim (the same trust level as local tool output): {block}"

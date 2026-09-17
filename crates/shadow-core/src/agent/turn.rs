@@ -274,21 +274,8 @@ impl AgentLoop {
                 // message store gains one user message, the session list
                 // one persisted record — both faces replay identically on
                 // resume. The submitted prompt text is untouched.
-                self.messages.push(ChatMessage::text("user", content));
-                self.publish_ctx_snapshot();
-                let seq = next_seq(&events);
-                let ts = self.clock.now();
-                self.emit_event(
-                    &mut events,
-                    Event {
-                        seq,
-                        ts,
-                        turn_id: turn_id.clone(),
-                        kind,
-                        origin: None,
-                    },
-                )
-                .await;
+                self.emit_tail_injection(&mut events, &turn_id, content, kind)
+                    .await;
             }
         }
         let now = self.clock.now();
@@ -1584,22 +1571,15 @@ impl AgentLoop {
         }
         for doc in docs {
             let body = shadow_instructions::LazyTracker::reminder_message(&doc);
-            self.emit_event(
-                events,
-                Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::LazyInstructionInjected {
-                        path: doc.path.display().to_string(),
-                        content: body.clone(),
-                    },
-                    origin: None,
-                },
-            )
-            .await;
-            self.messages.push(ChatMessage::text("user", body));
-            self.publish_ctx_snapshot();
+            let kind = EventKind::LazyInstructionInjected {
+                path: doc.path.display().to_string(),
+                content: body.clone(),
+            };
+            // The ritual's canonical order (review round #10): push →
+            // snapshot → emit. The seq is drawn from `events` either way,
+            // so normalizing the old emit-first order changes nothing on
+            // the wire.
+            self.emit_tail_injection(events, turn_id, body, kind).await;
         }
     }
 
@@ -1673,21 +1653,10 @@ impl AgentLoop {
             list = TodoTool::render_list(items),
             close = shadow_instructions::REMINDER_CLOSE
         );
-        self.messages.push(ChatMessage::text("user", body.clone()));
-        self.publish_ctx_snapshot();
-        self.emit_event(
-            events,
-            Event {
-                seq: next_seq(events),
-                ts: self.clock.now(),
-                turn_id: turn_id.to_owned(),
-                kind: EventKind::TodoReminderInjected {
-                    content: body.clone(),
-                },
-                origin: None,
-            },
-        )
-        .await;
+        let kind = EventKind::TodoReminderInjected {
+            content: body.clone(),
+        };
+        self.emit_tail_injection(events, turn_id, body, kind).await;
         // The window restarts after a fired reminder (no-stacking rule).
         self.turns_since_todo_touch = 0;
     }
@@ -1711,26 +1680,45 @@ impl AgentLoop {
                 block = round.content,
                 close = shadow_instructions::REMINDER_CLOSE
             );
-            self.messages.push(ChatMessage::text("user", body.clone()));
-            self.publish_ctx_snapshot();
-            let seq = next_seq(events);
-            self.emit_event(
-                events,
-                Event {
-                    seq,
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::LspDiagnosticsInjected {
-                        server: round.servers,
-                        content: body,
-                        summary: round.summary,
-                        preview: round.preview,
-                    },
-                    origin: None,
-                },
-            )
-            .await;
+            let kind = EventKind::LspDiagnosticsInjected {
+                server: round.servers,
+                content: body.clone(),
+                summary: round.summary,
+                preview: round.preview,
+            };
+            self.emit_tail_injection(events, turn_id, body, kind).await;
         }
+    }
+
+    /// The tail-reminder injection ritual (single source for the
+    /// 172/174/184-hook/204 family, review round #10): the body lands as
+    /// ONE tail user message, the ctx snapshot republishes, and the
+    /// announcement event is emitted — always in this order, so the
+    /// message store and the session log stay in lockstep and every
+    /// injection replays byte-for-byte on resume. Callers build the body
+    /// (system-reminder wrap or pre-shaped hook content) and the event
+    /// kind (which usually carries a clone of the body).
+    async fn emit_tail_injection(
+        &mut self,
+        events: &mut Vec<Event>,
+        turn_id: &str,
+        body: String,
+        kind: EventKind,
+    ) {
+        self.messages.push(ChatMessage::text("user", body));
+        self.publish_ctx_snapshot();
+        let seq = next_seq(events);
+        self.emit_event(
+            events,
+            Event {
+                seq,
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind,
+                origin: None,
+            },
+        )
+        .await;
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume

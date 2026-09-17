@@ -53,7 +53,9 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   [2026-09-17 修订定夺：TUI 摘要/预览面] 注入事件增 `summary`（发出条目的 severity
   计数文案 + caps 丢弃数，单行）与 `preview`（前 6 条注入行原文）两字段——TUI
   notice 从折叠单行升级为「headline + 预览明细」；字段由 shadow-lsp 块整形单源
-  产出（DrainedRound），core 透传进事件，TUI 只渲染不解析
+  产出（DrainedRound——[2026-09-17 评审修复轮定夺：修订留痕] 双份结构退役，
+  整形器直接产出 shadow-core `LspDiagnosticsInjection` 单类型，无中间映射），
+  core 透传进事件，TUI 只渲染不解析
   [2026-09-17 评审修复轮定夺：修订留痕摘要/预览两则] ①severity 缺省（wire 无
   severity 字段，LSP 合法且部分 server 常态省略）条目按通用标签 `diagnostic(s)`
   兜底计数——有交付则 summary 恒非空，TUI 以空 summary 判 v17 旧事件不歧义；
