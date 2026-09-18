@@ -18,6 +18,7 @@ pub mod http;
 pub mod question;
 pub mod redact;
 pub mod session;
+pub mod subagent_log;
 pub mod text;
 pub mod uri;
 
@@ -38,6 +39,7 @@ pub use question::{
 };
 pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
 pub use session::{SessionFormat, SessionHeader, SessionVersion, StartupProfile};
+pub use subagent_log::{SUBAGENT_LOG_FORMAT_ID, SUBAGENT_LOG_VERSION, SubagentLogHeader};
 pub use text::count_phrase;
 pub use uri::{file_path, file_url};
 

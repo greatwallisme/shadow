@@ -237,6 +237,37 @@ fn test_production_task_tool_invokes_subagent() {
         !stdout.contains("SubagentUnavailable") && !stderr.contains("SubagentUnavailable"),
         "production task tool must not be SubagentUnavailable: stdout={stdout} stderr={stderr}"
     );
+    // Contract 211: the same delegation also lands a self-contained child
+    // run log under the session's own directory — the real chain's on-disk
+    // face, binary and store included.
+    let sessions = dir.join(".shadow").join("sessions");
+    let session_files: Vec<_> = std::fs::read_dir(&sessions)
+        .expect("sessions dir reads")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert_eq!(session_files.len(), 1, "exactly one session ran");
+    let session_id = session_files[0]
+        .path()
+        .file_stem()
+        .expect("session file stem")
+        .to_string_lossy()
+        .into_owned();
+    let subagents = sessions.join(&session_id).join("subagents");
+    let child_logs: Vec<_> = std::fs::read_dir(&subagents)
+        .expect("subagents dir reads")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(child_logs.len(), 1, "one delegation writes one child log");
+    let log = std::fs::read_to_string(child_logs[0].path()).expect("child log reads");
+    assert!(
+        log.contains("subagent did the work"),
+        "the child's transcript body is on disk: {log}"
+    );
+    assert!(
+        log.contains("subagent_start") && log.contains("subagent_stop"),
+        "the child log is self-contained: {log}"
+    );
 }
 
 #[test]

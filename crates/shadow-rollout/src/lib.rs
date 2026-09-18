@@ -7,6 +7,7 @@
 
 pub mod history;
 pub mod store;
+pub(crate) mod subagent_log;
 
 pub use history::{HISTORY_MAX_ENTRIES, HistoryEntry, HistoryLog};
 pub use store::{

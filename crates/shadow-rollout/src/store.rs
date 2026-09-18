@@ -13,10 +13,12 @@ use std::os::unix::io::AsRawFd;
 use serde_json::Value;
 use shadow_protocol::{
     CURRENT_SESSION_VERSION, Event, EventKind, SESSION_VERSION_RESUME_SURFACE, SessionHeader,
-    TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES,
+    SubagentLogHeader, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES,
 };
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::subagent_log;
 
 /// Errors produced by the session store.
 #[derive(Debug, Error)]
@@ -498,6 +500,16 @@ impl SessionStore {
         if events.is_empty() {
             return Ok(());
         }
+        // The subagent run-log divert (contract 211): every origin-bearing,
+        // non-DebugTrace event lands in its child's own JSONL under the
+        // session's directory, so a delegation's full transcript survives on
+        // disk without growing the parent file by a single byte — the parent
+        // projection below is untouched. The divert is best-effort like the
+        // facts sidecar (`write_facts`): a child-log write failure yields
+        // silently to the parent write, because failing the parent batch over
+        // the sidecar would either strand a retry's duplicate rows in the
+        // session file or lose the transcript to a caller that gave up.
+        let _ = self.persist_subagent_logs(session_id, events);
         // The persistence projection (contract 155): contiguous delta runs
         // merge into whole-block events here — the single point every
         // persistence path (run / interactive / rpc / serve / subagent
@@ -608,6 +620,142 @@ impl SessionStore {
             pre_stamp,
         );
         Ok(())
+    }
+
+    /// Persists one batch's subagent rows into per-child run logs (contract
+    /// 211): groups origin-bearing, non-DebugTrace events by
+    /// `origin.subagent_id` and appends each group to
+    /// `sessions/<session_id>/subagents/<subagent_id>.jsonl` with a
+    /// child-file-local dense seq. Parent rows (no origin) never enter, and
+    /// the parent file's own projection is byte-for-byte unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a child-log write failure; [`Self::append_batch`] treats
+    /// that as best-effort and yields to the parent write.
+    fn persist_subagent_logs(
+        &self,
+        session_id: &str,
+        events: &[Event],
+    ) -> Result<(), SessionError> {
+        let mut groups: std::collections::BTreeMap<&str, Vec<&Event>> =
+            std::collections::BTreeMap::new();
+        for event in events {
+            let Some(origin) = event.origin.as_ref() else {
+                continue;
+            };
+            // DebugTrace stays live-only for ANY origin (contract 191): the
+            // child log is a persistence face, so the same exclusion applies.
+            if matches!(event.kind, EventKind::DebugTrace { .. }) {
+                continue;
+            }
+            groups
+                .entry(origin.subagent_id.as_str())
+                .or_default()
+                .push(event);
+        }
+        for (subagent_id, group) in groups {
+            // An origin is data: a crafted child id must never reach the
+            // path layer, so unsafe shapes are skipped, not sanitized.
+            if !subagent_log::child_id_is_path_safe(subagent_id) {
+                continue;
+            }
+            self.append_child_log(session_id, subagent_id, &group)?;
+        }
+        Ok(())
+    }
+
+    /// Appends one child's grouped rows to its run-log file, creating the
+    /// file — and its directory chain — with the [`SubagentLogHeader`] as
+    /// the first line on the child's first batch (contract 211 is lazy: a
+    /// session without subagent runs never grows a `subagents/` directory).
+    fn append_child_log(
+        &self,
+        session_id: &str,
+        subagent_id: &str,
+        group: &[&Event],
+    ) -> Result<(), SessionError> {
+        let path = subagent_log::log_path(&self.sessions_dir(), session_id, subagent_id);
+        // `log_path` always carries a parent directory by construction.
+        let Some(dir) = path.parent() else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir).map_err(|source| SessionError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        // The same exclusive lock discipline as the session append (contract
+        // 052): a cross-process reader of the child log never sees a torn
+        // count, and two writers cannot interleave half a batch.
+        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        // Lock creation leaves an empty file behind, so content length — not
+        // existence — decides freshness.
+        let fresh = fs::metadata(&path)
+            .map(|meta| meta.len() == 0)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let count = if fresh {
+            0
+        } else {
+            ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            self.cached_count(&path, &Self::child_log_count_key(session_id, subagent_id))?
+        };
+        // The child log records the same whole-block projection as the
+        // session file (contract 155's single consolidation source) under the
+        // CURRENT header vocabulary: one line per complete text/reasoning
+        // block, directly comparable with the parent's own rows.
+        let owned: Vec<Event> = group.iter().map(|event| (*event).clone()).collect();
+        let consolidated =
+            shadow_protocol::consolidate_deltas_for_version(&owned, CURRENT_SESSION_VERSION);
+        let header = fresh.then(|| {
+            let first = group.first().expect("divert groups are non-empty");
+            let origin = first
+                .origin
+                .as_ref()
+                .expect("divert group rows carry origin by construction");
+            SubagentLogHeader::new(
+                session_id.to_owned(),
+                subagent_id.to_owned(),
+                origin.agent_name.clone(),
+                origin.parent_call_id.clone(),
+                first.ts,
+            )
+        });
+        subagent_log::write_batch(&path, header.as_ref(), &consolidated, count + 1)?;
+        // The count advances only after a successful write (the same
+        // write-boundary rule as the session append): a failed child write
+        // leaves the cache stale on purpose, so the next append re-counts
+        // from the file and the child seq stays dense.
+        let stamp = Self::file_stamp(&path).unwrap_or(FileStamp {
+            modified: std::time::UNIX_EPOCH,
+            len: 0,
+        });
+        if let Ok(mut counts) = self.counts.write() {
+            counts.insert(
+                Self::child_log_count_key(session_id, subagent_id),
+                (count + consolidated.len() as u64, stamp),
+            );
+        }
+        if fresh {
+            let _ = fsync_dir(dir);
+        }
+        Ok(())
+    }
+
+    /// The count-cache key for one child log. It embeds a `/`, which a
+    /// validated session id can never contain (the `SessionIdInvalid`
+    /// charset), so the key cannot collide with a session row in the same
+    /// map.
+    fn child_log_count_key(session_id: &str, subagent_id: &str) -> String {
+        format!("{session_id}/{subagent_id}")
     }
 
     /// Loads a session and its full event stream, migrating the schema version
@@ -2060,7 +2208,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use chrono::Utc;
-    use shadow_protocol::{Event, EventKind, EventOrigin, SessionHeader, ToolResultRef};
+    use shadow_protocol::{
+        Event, EventKind, EventOrigin, SessionHeader, SubagentLogHeader, ToolResultRef,
+    };
 
     use crate::SessionError;
 
@@ -2101,6 +2251,644 @@ mod tests {
             },
             origin: None,
         }
+    }
+
+    /// An origin-bearing event as the subagent live stream produces them
+    /// (contract 187): the child id doubles as the turn id.
+    fn child_event(
+        seq: u64,
+        kind: EventKind,
+        subagent_id: &str,
+        depth: u32,
+        parent_call_id: Option<&str>,
+    ) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: subagent_id.to_owned(),
+            kind,
+            origin: Some(EventOrigin {
+                subagent_id: subagent_id.to_owned(),
+                agent_name: "general-purpose".to_owned(),
+                depth,
+                parent_call_id: parent_call_id.map(str::to_owned),
+            }),
+        }
+    }
+
+    /// Reads one child run log as raw lines (the header line first).
+    fn child_log_lines(store: &SessionStore, session_id: &str, subagent_id: &str) -> Vec<String> {
+        let path = crate::subagent_log::log_path(&store.sessions_dir(), session_id, subagent_id);
+        std::fs::read_to_string(path)
+            .expect("child log reads")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Parses a child log's event rows (everything after the header).
+    fn child_log_events(store: &SessionStore, session_id: &str, subagent_id: &str) -> Vec<Event> {
+        child_log_lines(store, session_id, subagent_id)[1..]
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("child row parses"))
+            .collect()
+    }
+
+    #[test]
+    fn test_subagent_log_self_contained_transcript() {
+        // Contract 211, the self-containment promise: one delegation's whole
+        // transcript — text block, tool call, tool result — lands in ITS OWN
+        // file with dense child-local seqs, replayable without the parent.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aece-51b4-77a2-94ff-3bcf854b980d";
+        let batch = vec![
+            child_event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "scanning files".to_owned(),
+                },
+                child,
+                1,
+                Some("call-1"),
+            ),
+            child_event(
+                2,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "a.rs" }),
+                },
+                child,
+                1,
+                Some("call-1"),
+            ),
+            child_event(
+                3,
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: Some("read".to_owned()),
+                    budget_kind: Some("inline".to_owned()),
+                    reference: ToolResultRef::Inline("file body".to_owned()),
+                },
+                child,
+                1,
+                Some("call-1"),
+            ),
+        ];
+        store.append_batch(&id, &batch).expect("appends");
+        let events = child_log_events(&store, &id, child);
+        assert_eq!(
+            events.len(),
+            3,
+            "delta run consolidates to one block row plus the tool rows"
+        );
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.seq, index as u64 + 1, "dense child-local seqs");
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::AssistantText { text, .. } if text.contains("scanning files")
+            )),
+            "the transcript body survives: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::ToolCall { tool_name, .. } if tool_name == "read"))
+        );
+    }
+
+    #[test]
+    fn test_parent_session_free_of_child_transcript() {
+        // P1 (the user's hard rule): the SAME batch leaves the parent file
+        // with ZERO child-transcript rows — the persist_mid_turn projection
+        // is untouched by the divert.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aed0-4593-70f0-8a92-26e150cf9c0f";
+        let batch = vec![
+            child_event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "child only".to_owned(),
+                },
+                child,
+                1,
+                None,
+            ),
+            child_event(
+                2,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "grep".to_owned(),
+                    arguments: serde_json::json!({ "pattern": "x" }),
+                },
+                child,
+                1,
+                None,
+            ),
+        ];
+        store.append_batch(&id, &batch).expect("appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert!(
+            loaded.events.is_empty(),
+            "no child transcript row lands in the parent: {:?}",
+            loaded.events
+        );
+    }
+
+    #[test]
+    fn test_subagent_log_header_carries_parent_binding() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000001";
+        let mut event = child_event(
+            1,
+            EventKind::SubagentStop {
+                subagent_id: child.to_owned(),
+                ok: true,
+            },
+            child,
+            1,
+            Some("call-42"),
+        );
+        if let Some(origin) = event.origin.as_mut() {
+            origin.agent_name = "explorer".to_owned();
+        }
+        store.append_batch(&id, &[event]).expect("appends");
+        let line = child_log_lines(&store, &id, child).remove(0);
+        let header: SubagentLogHeader = serde_json::from_str(&line).expect("header parses");
+        assert_eq!(header.format, "shadow-subagent-log");
+        assert_eq!(header.parent_session_id, id);
+        assert_eq!(header.subagent_id, child);
+        assert_eq!(header.agent_name, "explorer");
+        assert_eq!(header.parent_call_id.as_deref(), Some("call-42"));
+    }
+
+    #[test]
+    fn test_v19_origin_without_parent_call_id_logs() {
+        // A v19-era origin (no parent_call_id) still logs: the header keeps
+        // the field present as an explicit null.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000002";
+        store
+            .append_batch(
+                &id,
+                &[child_event(
+                    1,
+                    EventKind::SubagentStop {
+                        subagent_id: child.to_owned(),
+                        ok: true,
+                    },
+                    child,
+                    1,
+                    None,
+                )],
+            )
+            .expect("appends");
+        let lines = child_log_lines(&store, &id, child);
+        assert!(
+            lines[0].contains("\"parent_call_id\":null"),
+            "v19 binding stays an explicit wire null: {}",
+            lines[0]
+        );
+        assert_eq!(child_log_events(&store, &id, child).len(), 1);
+    }
+
+    #[test]
+    fn test_whitelist_rows_also_land_in_child_log() {
+        // The start/usage/stop summary rows exist in BOTH faces: the parent
+        // keeps its transcript-visible index, the child log stays
+        // self-contained.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000003";
+        let batch = vec![
+            child_event(
+                1,
+                EventKind::SubagentStart {
+                    agent_name: "general-purpose".to_owned(),
+                    subagent_id: child.to_owned(),
+                    depth: 1,
+                    fingerprint: 9,
+                },
+                child,
+                1,
+                Some("call-7"),
+            ),
+            child_event(
+                2,
+                EventKind::SubagentUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 2,
+                    completion_tokens: 3,
+                    rounds: 1,
+                    duration_ms: 5,
+                },
+                child,
+                1,
+                Some("call-7"),
+            ),
+            child_event(
+                3,
+                EventKind::SubagentStop {
+                    subagent_id: child.to_owned(),
+                    ok: true,
+                },
+                child,
+                1,
+                Some("call-7"),
+            ),
+        ];
+        store.append_batch(&id, &batch).expect("appends");
+        let parent_kinds: Vec<&str> = store
+            .resume(&id)
+            .expect("resumes")
+            .events
+            .iter()
+            .map(|event| event.kind.type_name())
+            .collect();
+        assert_eq!(
+            parent_kinds,
+            vec!["subagent_start", "subagent_usage", "subagent_stop"]
+        );
+        let child_kinds: Vec<&str> = child_log_events(&store, &id, child)
+            .iter()
+            .map(|event| event.kind.type_name())
+            .collect();
+        assert_eq!(child_kinds, parent_kinds, "both faces carry the same rows");
+    }
+
+    #[test]
+    fn test_parallel_subagents_log_to_distinct_files() {
+        // Fan-out (contract 188): two children in one batch file into two
+        // distinct logs, each containing only its own rows.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let first = "01a0aeee-0000-0000-0000-00000000000a";
+        let second = "01a0aeee-0000-0000-0000-00000000000b";
+        store
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "first child".to_owned(),
+                        },
+                        first,
+                        1,
+                        Some("call-a"),
+                    ),
+                    child_event(
+                        2,
+                        EventKind::ToolCall {
+                            call_id: "c2".to_owned(),
+                            tool_name: "grep".to_owned(),
+                            arguments: serde_json::json!({ "pattern": "x" }),
+                        },
+                        second,
+                        1,
+                        Some("call-b"),
+                    ),
+                ],
+            )
+            .expect("appends");
+        for (child, call) in [(first, "call-a"), (second, "call-b")] {
+            let events = child_log_events(&store, &id, child);
+            assert_eq!(events.len(), 1, "{child} gets exactly its own rows");
+            for event in &events {
+                let origin = event.origin.as_ref().expect("child rows carry origin");
+                assert_eq!(origin.subagent_id, child);
+                assert_eq!(origin.parent_call_id.as_deref(), Some(call));
+            }
+        }
+    }
+
+    #[test]
+    fn test_grandchild_events_log_to_own_file() {
+        // Nesting (contract 187): a depth-2 grandchild's rows file under its
+        // OWN id, with its depth preserved — not folded into the parent
+        // child's log.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let parent_child = "01a0aeee-0000-0000-0000-00000000000p";
+        let grandchild = "01a0aeee-0000-0000-0000-00000000000g";
+        store
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "depth one".to_owned(),
+                        },
+                        parent_child,
+                        1,
+                        Some("call-1"),
+                    ),
+                    child_event(
+                        2,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "depth two".to_owned(),
+                        },
+                        grandchild,
+                        2,
+                        Some("call-2"),
+                    ),
+                ],
+            )
+            .expect("appends");
+        let grandchild_events = child_log_events(&store, &id, grandchild);
+        assert_eq!(grandchild_events.len(), 1);
+        let origin = grandchild_events[0]
+            .origin
+            .as_ref()
+            .expect("child rows carry origin");
+        assert_eq!(origin.depth, 2, "the grandchild's own depth survives");
+        assert_eq!(grandchild_events[0].turn_id, grandchild);
+        assert_eq!(child_log_events(&store, &id, parent_child).len(), 1);
+    }
+
+    #[test]
+    fn test_subagent_log_appends_dense_across_batches() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000004";
+        let first: Vec<Event> = vec![
+            child_event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "round one".to_owned(),
+                },
+                child,
+                1,
+                Some("call-1"),
+            ),
+            child_event(
+                2,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "a.rs" }),
+                },
+                child,
+                1,
+                Some("call-1"),
+            ),
+        ];
+        store.append_batch(&id, &first).expect("first appends");
+        store
+            .append_batch(
+                &id,
+                &[child_event(
+                    3,
+                    EventKind::TextDelta {
+                        index: 0,
+                        text: "round two".to_owned(),
+                    },
+                    child,
+                    1,
+                    Some("call-1"),
+                )],
+            )
+            .expect("second appends");
+        let seqs: Vec<u64> = child_log_events(&store, &id, child)
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3], "batches continue one dense stream");
+    }
+
+    #[test]
+    fn test_no_subagent_no_subagents_dir() {
+        // Laziness: a session with no origin-bearing rows never grows the
+        // `subagents/` directory at all.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&id, &[event(1, "plain parent row")])
+            .expect("appends");
+        assert!(
+            !store.sessions_dir().join(&id).join("subagents").exists(),
+            "no child runs means no child log directory"
+        );
+    }
+
+    #[test]
+    fn test_session_list_ignores_subagent_dir() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000005";
+        store
+            .append_batch(
+                &id,
+                &[child_event(
+                    1,
+                    EventKind::SubagentStop {
+                        subagent_id: child.to_owned(),
+                        ok: true,
+                    },
+                    child,
+                    1,
+                    None,
+                )],
+            )
+            .expect("appends");
+        assert_eq!(store.session_ids(), vec![id.clone()]);
+        assert_eq!(store.session_summaries().len(), 1);
+        assert_eq!(store.session_summaries()[0].session_id, id);
+    }
+
+    #[test]
+    fn test_debug_trace_excluded_from_subagent_log() {
+        // Contract 191 extends to the child log: a debug row is live-only on
+        // ANY origin, and its sibling rows are unaffected.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000006";
+        store
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::DebugTrace {
+                            category: "provider_request".to_owned(),
+                            message: "request model=m".to_owned(),
+                        },
+                        child,
+                        1,
+                        None,
+                    ),
+                    child_event(
+                        2,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "real payload".to_owned(),
+                        },
+                        child,
+                        1,
+                        None,
+                    ),
+                ],
+            )
+            .expect("appends");
+        let raw = child_log_lines(&store, &id, child).join("\n");
+        assert!(!raw.contains("debug_trace"), "debug stays live-only: {raw}");
+        assert_eq!(child_log_events(&store, &id, child).len(), 1);
+        assert!(store.resume(&id).expect("resumes").events.is_empty());
+    }
+
+    #[test]
+    fn test_subagent_log_failure_does_not_block_parent() {
+        // The best-effort sidecar promise: with the child log's path held by
+        // a directory (every open fails), the parent append still succeeds
+        // and its whitelist rows still land.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000007";
+        let occupied = store
+            .sessions_dir()
+            .join(&id)
+            .join("subagents")
+            .join(format!("{child}.jsonl"));
+        std::fs::create_dir_all(&occupied).expect("occupying dir creates");
+        store
+            .append_batch(
+                &id,
+                &[child_event(
+                    1,
+                    EventKind::SubagentStop {
+                        subagent_id: child.to_owned(),
+                        ok: false,
+                    },
+                    child,
+                    1,
+                    None,
+                )],
+            )
+            .expect("parent append survives the child-log failure");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 1, "the whitelist row still lands");
+        assert_eq!(loaded.events[0].kind.type_name(), "subagent_stop");
+        assert!(occupied.is_dir(), "the child log stayed unwritable");
+    }
+
+    #[test]
+    fn test_resume_unaffected_by_subagent_logs() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000008";
+        store
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::SubagentStart {
+                            agent_name: "general-purpose".to_owned(),
+                            subagent_id: child.to_owned(),
+                            depth: 1,
+                            fingerprint: 3,
+                        },
+                        child,
+                        1,
+                        None,
+                    ),
+                    child_event(
+                        2,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "live only".to_owned(),
+                        },
+                        child,
+                        1,
+                        None,
+                    ),
+                ],
+            )
+            .expect("appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 1, "only the whitelist row loads back");
+        assert_eq!(loaded.events[0].kind.type_name(), "subagent_start");
+    }
+
+    #[test]
+    fn test_subagent_logging_default_on_without_config() {
+        // Default-on, zero knobs: a bare store with no configuration step
+        // produces the child log from the first origin-bearing batch.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-000000000009";
+        store
+            .append_batch(
+                &id,
+                &[child_event(
+                    1,
+                    EventKind::SubagentStop {
+                        subagent_id: child.to_owned(),
+                        ok: true,
+                    },
+                    child,
+                    1,
+                    None,
+                )],
+            )
+            .expect("appends");
+        assert_eq!(child_log_lines(&store, &id, child).len(), 2);
     }
 
     #[test]
