@@ -3,7 +3,7 @@
 mod commands;
 
 pub use commands::{
-    Command, CommandDispatcher, CommandError, CommandResult, PLUGIN_SEPARATOR, lua_command,
+    Builtin, Command, CommandDispatcher, CommandError, CommandResult, PLUGIN_SEPARATOR, lua_command,
 };
 
 #[cfg(test)]

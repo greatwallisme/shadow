@@ -102,6 +102,25 @@ pub(crate) fn build_provider(
     config: Option<&shadow_config::Config>,
     debug_sink: Option<shadow_provider::DebugSink>,
 ) -> Result<Arc<dyn Provider>, String> {
+    build_provider_for_profile(
+        fixture,
+        config,
+        debug_sink,
+        shadow_protocol::StartupProfile::Full,
+    )
+}
+
+/// [`build_provider`] under an explicit startup profile (contract 207): the
+/// OS-keyring leg of the credential chain is a discovery face the Minimal
+/// profile never consults — the env / auth-file / config-key chain resolves
+/// exactly as before. The entry points without a profile face (rpc) keep
+/// the Full-delegating wrapper unchanged.
+pub(crate) fn build_provider_for_profile(
+    fixture: Option<&str>,
+    config: Option<&shadow_config::Config>,
+    debug_sink: Option<shadow_provider::DebugSink>,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Result<Arc<dyn Provider>, String> {
     // Effort validation precedes the fixture short-circuit (contract 139):
     // a mistyped tier fails at startup regardless of how the provider is
     // sourced.
@@ -123,21 +142,22 @@ pub(crate) fn build_provider(
         .to_owned();
     match provider_name.as_str() {
         "deepseek" => {
-            let adapter = DeepSeekProvider::new(deepseek_config(config, effort)?);
+            let adapter = DeepSeekProvider::new(deepseek_config(config, effort, startup_profile)?);
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
             }))
         }
         "openai" => {
-            let adapter = OpenAIProvider::new(openai_config(config, effort)?);
+            let adapter = OpenAIProvider::new(openai_config(config, effort, startup_profile)?);
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
             }))
         }
         "anthropic" => {
-            let adapter = AnthropicProvider::new(anthropic_config(config, effort)?);
+            let adapter =
+                AnthropicProvider::new(anthropic_config(config, effort, startup_profile)?);
             Ok(Arc::new(match debug_sink {
                 Some(sink) => adapter.with_debug_sink(sink),
                 None => adapter,
@@ -200,6 +220,7 @@ fn provider_base_url(config: Option<&shadow_config::Config>, name: &str) -> Opti
 fn deepseek_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<DeepSeekConfig, String> {
     let mut cfg = DeepSeekConfig::new(
         config
@@ -211,7 +232,7 @@ fn deepseek_config(
     if let Some(url) = provider_base_url(config, "deepseek") {
         cfg.base_url = url;
     }
-    if let Some(key) = resolve_provider_key(config, "deepseek")? {
+    if let Some(key) = resolve_provider_key_for_profile(config, "deepseek", startup_profile)? {
         cfg.api_key = Some(key);
     }
     Ok(cfg)
@@ -222,6 +243,7 @@ fn deepseek_config(
 fn openai_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<OpenAIProviderConfig, String> {
     let mut cfg = OpenAIProviderConfig::new(
         config
@@ -236,7 +258,7 @@ fn openai_config(
     if let Some(url) = provider_base_url(config, "openai") {
         cfg.base_url = url;
     }
-    if let Some(key) = resolve_provider_key(config, "openai")? {
+    if let Some(key) = resolve_provider_key_for_profile(config, "openai", startup_profile)? {
         cfg.api_key = Some(key);
     }
     Ok(cfg)
@@ -247,6 +269,7 @@ fn openai_config(
 fn anthropic_config(
     config: Option<&shadow_config::Config>,
     effort: Option<EffortLevel>,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<AnthropicConfig, String> {
     let mut cfg = AnthropicConfig::new(
         config
@@ -258,7 +281,7 @@ fn anthropic_config(
     if let Some(url) = provider_base_url(config, "anthropic") {
         cfg.base_url = url;
     }
-    if let Some(key) = resolve_provider_key(config, "anthropic")? {
+    if let Some(key) = resolve_provider_key_for_profile(config, "anthropic", startup_profile)? {
         cfg.api_key = Some(key);
     }
     Ok(cfg)
@@ -276,6 +299,20 @@ fn anthropic_config(
 pub(crate) fn resolve_provider_key(
     config: Option<&shadow_config::Config>,
     provider_name: &str,
+) -> Result<Option<Secret>, String> {
+    resolve_provider_key_for_profile(config, provider_name, shadow_protocol::StartupProfile::Full)
+}
+
+/// [`resolve_provider_key`] under an explicit startup profile (contract 207):
+/// the OS-keyring leg is a discovery face the Minimal profile never
+/// consults. The env / auth-file / config-key chain is untouched; a
+/// keyring-only setup fails the Minimal assembly with the explicit
+/// credential error instead of silently deferring to a per-request auth
+/// failure (the same classified-startup discipline as contract 048).
+pub(crate) fn resolve_provider_key_for_profile(
+    config: Option<&shadow_config::Config>,
+    provider_name: &str,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<Option<Secret>, String> {
     match config.map(|c| c.credential_source(provider_name)) {
         Some(CredentialSource::EnvVar(name)) => {
@@ -302,6 +339,16 @@ pub(crate) fn resolve_provider_key(
             }
         }
         Some(CredentialSource::Keyring(_)) => {
+            // Contract 207: under Minimal the keyring slot is closed before
+            // any resolution is attempted — nothing it could find would
+            // change the outcome (the configured source IS the keyring).
+            if startup_profile.is_minimal() {
+                return Err(format!(
+                    "provider `{provider_name}` configures credential source `keyring`; the \
+                     minimal profile does not read the OS keyring — set an env var or \
+                     `auth_file` instead"
+                ));
+            }
             // Keyring requires a build with the `keyring` feature; the env
             // fallback keeps the documented behavior.
             let resolver = CredentialResolver::new(provider_env_var(provider_name), None);
@@ -320,7 +367,22 @@ pub(crate) fn resolve_provider_key(
             let resolver = CredentialResolver::new(provider_env_var(provider_name), None);
             match resolver.resolve() {
                 Ok(secret) => Ok(Some(secret)),
-                Err(CredentialError::NotFound { .. }) => Ok(None),
+                Err(CredentialError::NotFound { .. }) => {
+                    if startup_profile.is_minimal() {
+                        // Contract 207: with env and config key both absent,
+                        // the only remaining leg of the documented chain is
+                        // the OS keyring — the Minimal profile reports the
+                        // missing credential explicitly instead of deferring
+                        // to a per-request auth failure.
+                        Err(format!(
+                            "no credential for `{provider_name}` (env {}, auth file or config \
+                             key); the minimal profile does not consult the OS keyring",
+                            provider_env_var(provider_name)
+                        ))
+                    } else {
+                        Ok(None)
+                    }
+                }
                 Err(e) => Err(format!(
                     "credential resolution failed for `{provider_name}`: {e}"
                 )),
@@ -1366,6 +1428,27 @@ pub(crate) fn start_mcp_background_wiring(
     }
 }
 
+/// [`start_mcp_background_wiring`] under an explicit startup profile
+/// (contract 207): Minimal returns the empty wiring WITHOUT calling the
+/// background task — no declaration read, no catalog read, no handshake
+/// spawn, no reserved registration, and no prompt recomposition can ever
+/// land (the interactive event loop's wiring arm sees `outcomes: None`).
+pub(crate) fn mcp_background_wiring_for_profile(
+    registry: &shadow_core::tools::ToolRegistry,
+    config: Option<&shadow_config::Config>,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> McpBackgroundWiring {
+    if startup_profile.is_minimal() {
+        return McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+        };
+    }
+    start_mcp_background_wiring(registry, config)
+}
+
 /// This is the one CLI assembly factory — `run` and `rpc` both route
 /// through it so the two entry points cannot drift. The web-search target
 /// arrives pre-resolved (see [`resolve_web_search`]): the factory attaches,
@@ -1678,6 +1761,30 @@ pub(crate) fn discover_agent_specs(
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> (Vec<shadow_core::subagent::SubagentSpec>, Vec<String>) {
+    discover_agent_specs_for_profile(
+        cwd,
+        global_dir,
+        trusted,
+        shadow_protocol::StartupProfile::Full,
+    )
+}
+
+/// [`discover_agent_specs`] under an explicit startup profile (contract
+/// 207): Minimal skips the directory sources entirely — the loader is never
+/// constructed, so zero agent definitions load and no parse warning can
+/// exist. Derivation itself stays structurally impossible: the `task` tool
+/// sits outside the Minimal core six (contract 206), so a spawn request is
+/// an unknown-tool error. The entry point without a profile face (rpc)
+/// keeps the Full-delegating wrapper unchanged.
+pub(crate) fn discover_agent_specs_for_profile(
+    cwd: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
+    trusted: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> (Vec<shadow_core::subagent::SubagentSpec>, Vec<String>) {
+    if startup_profile.is_minimal() {
+        return (Vec::new(), Vec::new());
+    }
     let mut loader = shadow_agents::AgentLoader::new();
     if let Some(global) = global_dir {
         loader = loader.with_source(global, shadow_agents::AgentPriority::User);
@@ -1719,6 +1826,27 @@ pub(crate) fn apply_hooks(
     wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
     config: Option<&shadow_config::Config>,
 ) -> Result<(), String> {
+    apply_hooks_for_profile(
+        agent,
+        wired_context,
+        config,
+        shadow_protocol::StartupProfile::Full,
+    )
+}
+
+/// [`apply_hooks`] under an explicit startup profile (contract 207): the
+/// section is still RESOLVED under Minimal (a misconfigured hook section
+/// keeps failing the startup through the same precheck discipline), then
+/// the assembled registry is hard-disabled — the zero-execution equivalent
+/// face of `HookRegistry::disable_all`, so every `HookEvent` dispatch is a
+/// no-op without a second hook mechanism. The entry point without a
+/// profile face (rpc) keeps the Full-delegating wrapper unchanged.
+pub(crate) fn apply_hooks_for_profile(
+    agent: &mut shadow_core::agent::AgentLoop,
+    wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
+    config: Option<&shadow_config::Config>,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
     if entries.is_empty() {
         return Ok(());
@@ -1726,6 +1854,9 @@ pub(crate) fn apply_hooks(
     let mut registry = shadow_hooks::HookRegistry::new();
     for entry in entries {
         registry.add(shadow_hooks::Hook::new(hook_from_entry(&entry)));
+    }
+    if startup_profile.is_minimal() {
+        registry.disable_all(true);
     }
     let mut runner = shadow_hooks::HookRunner::new(Arc::new(registry));
     if let Some(subagent) = wired_context.subagent.clone() {
@@ -2142,7 +2273,7 @@ async fn sandbox_or_exit(
 /// fold runs at the top of `run`, before the assembly faces, because the
 /// resume seed itself must stay AFTER the assembly (205 review F1's
 /// lazy-dedup arming order).
-fn effective_startup_profile(
+pub(crate) fn effective_startup_profile(
     store: &shadow_rollout::SessionStore,
     resume: Option<&str>,
     launch: shadow_protocol::StartupProfile,
@@ -2351,11 +2482,13 @@ pub(crate) fn apply_memory_instructions(
 }
 
 /// [`apply_memory_instructions`] under an explicit startup profile
-/// (contract 206). Minimal skips the memory layer resolver — a discovery
-/// face, zero calls — and composes the minimal prompt through the shared
-/// assembly; the store-level gate itself belongs to contract 207. The
-/// entry faces that do not thread the profile yet (contract 207's scope)
-/// keep calling the Full-delegating wrapper unchanged.
+/// (contract 206/207). Minimal closes the whole memory pipeline BEFORE any
+/// store exists: the store directory is never created, `[memory]` settings
+/// are never resolved, the index is never read — the `(None, _)` disabled
+/// semantics the entries already build their recaller over, so extraction,
+/// dream and recall produce zero events and zero file writes. Full keeps
+/// the single-read assembly below; the entry point without a profile face
+/// (rpc) keeps calling the Full-delegating wrapper unchanged.
 pub(crate) fn apply_memory_instructions_for_profile(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
@@ -2368,6 +2501,17 @@ pub(crate) fn apply_memory_instructions_for_profile(
     ),
     String,
 > {
+    if startup_profile.is_minimal() {
+        let layers = apply_project_instructions_with_globals(
+            agent,
+            config,
+            shadow_instructions::InstructionLoader::platform_global_dir(),
+            "",
+            crate::completion::global_skills_dir(),
+            startup_profile,
+        );
+        return Ok((None, None, layers));
+    }
     let (memory_store, settings) = open_memory_store(config)?;
     // ONE read for the layer AND its truncation warning (contract 180
     // second revision, single-read fix): the earlier shape rendered the
@@ -2777,6 +2921,22 @@ pub(crate) fn spawn_config_reload_debug_watcher(
     cwd: std::path::PathBuf,
     tx: shadow_core::agent::DebugTraceTx,
 ) {
+    spawn_config_reload_debug_watcher_for_profile(cwd, tx, shadow_protocol::StartupProfile::Full);
+}
+
+/// [`spawn_config_reload_debug_watcher`] under an explicit startup profile
+/// (contract 207): a Minimal session starts ZERO background prefetch tasks
+/// — under Minimal the call returns before the thread spawn, so no watcher
+/// exists even when `--debug` armed the debug slot. The entry point without
+/// a profile face (rpc) keeps the Full-delegating wrapper unchanged.
+pub(crate) fn spawn_config_reload_debug_watcher_for_profile(
+    cwd: std::path::PathBuf,
+    tx: shadow_core::agent::DebugTraceTx,
+    startup_profile: shadow_protocol::StartupProfile,
+) {
+    if startup_profile.is_minimal() {
+        return;
+    }
     std::thread::spawn(move || {
         let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
             &cwd,
@@ -2868,10 +3028,11 @@ pub async fn run(
     // The --debug pair (contract 191): the sink rides the provider; the
     // slot fills right after the loop exists.
     let debug_pair = crate::debug_assembly_pair(debug);
-    let provider = match build_provider(
+    let provider = match build_provider_for_profile(
         fixture.as_deref(),
         config.as_ref(),
         debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+        effective_profile,
     ) {
         Ok(provider) => provider,
         Err(e) => {
@@ -2902,7 +3063,8 @@ pub async fn run(
     // before the runtime is wired (assembly-time discovery, no re-scan).
     // The trust flag reads the SAME gate the instructions chain rides
     // (164 review fix F2 — a tripped gate contributes no project tier).
-    let (custom_specs, agent_warnings) = discover_agent_specs(&cwd, global_agents_dir(), trusted);
+    let (custom_specs, agent_warnings) =
+        discover_agent_specs_for_profile(&cwd, global_agents_dir(), trusted, effective_profile);
     report_agent_spec_warnings(&agent_warnings);
     let sandbox = match sandbox_or_exit(config.as_ref(), json).await {
         Ok(sandbox) => sandbox,
@@ -2949,21 +3111,38 @@ pub async fn run(
     }
     // Contract 161: declared MCP servers connect here, after the built-ins
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
-    // that server only.
-    wire_mcp_into_registry(&registry, config.as_ref()).await;
+    // that server only. Contract 207: Minimal skips the wiring entirely —
+    // zero connections, zero MCP tools, zero prompt recomposition.
+    if !effective_profile.is_minimal() {
+        wire_mcp_into_registry(&registry, config.as_ref()).await;
+    }
     // Contract 203/204: the LSP manager registers the `lsp` tool next (route
     // table only — no server process at startup, lazy spawn on first file
     // access) and rides the context faces (edit-sync hook + turn-boundary
     // diagnostics source); zero `[lsp]` config registers nothing.
-    let lsp_manager = wire_lsp_into_registry(&registry, config.as_ref());
-    let context = attach_lsp_faces(context, lsp_manager.as_ref());
+    // Contract 207: Minimal attaches neither face — no route entry, no
+    // edit-sync hook, no diagnostics source, so `LspDiagnosticsInjected`
+    // can never be produced and no server process can ever spawn.
+    let lsp_manager = if effective_profile.is_minimal() {
+        None
+    } else {
+        wire_lsp_into_registry(&registry, config.as_ref())
+    };
+    let context = if effective_profile.is_minimal() {
+        context
+    } else {
+        attach_lsp_faces(context, lsp_manager.as_ref())
+    };
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
+    // Contract 207: Minimal treats the experimental channel as off.
     let flags = match flag_state_from(config.as_ref()) {
         Ok(flags) => flags,
         Err(e) => return fail(json, &e, 2),
     };
-    if let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await {
+    if !effective_profile.is_minimal()
+        && let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
+    {
         return fail(json, &e, 2);
     }
     let registry = Arc::new(registry);
@@ -3000,7 +3179,12 @@ pub async fn run(
     // shared assembly (a misconfigured hook fails the startup here, the
     // same contract-048 discipline the provider credentials apply). The
     // wired context feeds the agent-hook bridge (163 review fix F2).
-    if let Err(e) = apply_hooks(&mut agent, &wired_context, config.as_ref()) {
+    if let Err(e) = apply_hooks_for_profile(
+        &mut agent,
+        &wired_context,
+        config.as_ref(),
+        effective_profile,
+    ) {
         return fail(json, &e, 2);
     }
     // Contract 160: resolve the memory store once (invalid `[memory]` keys
@@ -3220,13 +3404,23 @@ pub async fn run(
     // Contract 192 auto-title (headless face): the first turn of a fresh
     // session generates the 3-7 word title BEFORE the process exits — the
     // awaited shape, because a spawned task would die with the runtime and
-    // the title would silently never land.
+    // the title would silently never land. Contract 207: the side-channel
+    // request is a background prefetch — the profile-aware wrapper owns
+    // the Minimal gate (zero requests; the session keeps its id-first
+    // naming, the /resume selector's existing no-title row shape).
     if fresh_session
         && persisted
         && let Some(sid) = session_id.as_deref()
     {
         let tail = shadow_core::agent::conversation_tail_text(agent.messages());
-        maybe_auto_title(agent.provider_handle(), store.clone(), sid.to_owned(), tail).await;
+        maybe_auto_title_for_profile(
+            agent.provider_handle(),
+            store.clone(),
+            sid.to_owned(),
+            tail,
+            effective_profile,
+        )
+        .await;
     }
     ExitCode::SUCCESS
 }
@@ -3259,6 +3453,24 @@ pub(crate) async fn maybe_auto_title(
         origin: None,
     };
     let _ = store.append_batch(&session_id, &[event]);
+}
+
+/// [`maybe_auto_title`] under an explicit startup profile (contract 207):
+/// Minimal starts zero background prefetch — the side-channel LLM request
+/// never exists, so the session keeps its id-first naming and the /resume
+/// selector renders its existing no-title row shape (contract 192's
+/// degradation, nothing new). Full delegates unchanged.
+pub(crate) async fn maybe_auto_title_for_profile(
+    provider: std::sync::Arc<dyn shadow_provider::Provider>,
+    store: shadow_rollout::SessionStore,
+    session_id: String,
+    tail: String,
+    startup_profile: shadow_protocol::StartupProfile,
+) {
+    if startup_profile.is_minimal() {
+        return;
+    }
+    maybe_auto_title(provider, store, session_id, tail).await;
 }
 
 /// Surfaces the extraction gate-denial diagnostic trail on stderr (contract
@@ -4693,19 +4905,19 @@ mod tests {
         // `provider.<name>.base_url` overrides it in all three adapters
         // (contracts 004/021/028, 2026-08-23 user requirement).
         assert_eq!(
-            super::deepseek_config(None, None)
+            super::deepseek_config(None, None, shadow_protocol::StartupProfile::Full)
                 .expect("config builds")
                 .base_url,
             "https://api.deepseek.com/v1"
         );
         assert_eq!(
-            super::openai_config(None, None)
+            super::openai_config(None, None, shadow_protocol::StartupProfile::Full)
                 .expect("config builds")
                 .base_url,
             "https://api.openai.com/v1"
         );
         assert_eq!(
-            super::anthropic_config(None, None)
+            super::anthropic_config(None, None, shadow_protocol::StartupProfile::Full)
                 .expect("config builds")
                 .base_url,
             "https://api.anthropic.com"
@@ -4720,19 +4932,27 @@ mod tests {
             let config = loader(&dir);
             let wired = match name {
                 "deepseek" => {
-                    super::deepseek_config(Some(&config), None)
-                        .expect("config builds")
-                        .base_url
+                    super::deepseek_config(
+                        Some(&config),
+                        None,
+                        shadow_protocol::StartupProfile::Full,
+                    )
+                    .expect("config builds")
+                    .base_url
                 }
                 "openai" => {
-                    super::openai_config(Some(&config), None)
+                    super::openai_config(Some(&config), None, shadow_protocol::StartupProfile::Full)
                         .expect("config builds")
                         .base_url
                 }
                 _ => {
-                    super::anthropic_config(Some(&config), None)
-                        .expect("config builds")
-                        .base_url
+                    super::anthropic_config(
+                        Some(&config),
+                        None,
+                        shadow_protocol::StartupProfile::Full,
+                    )
+                    .expect("config builds")
+                    .base_url
                 }
             };
             assert_eq!(
@@ -10233,6 +10453,881 @@ mod tests {
                 "the wire schema description for {name} matches the pinned pair"
             );
         }
+    }
+
+    // --- contract 207: discovery gates -------------------------------------
+
+    /// The production segment of one CLI source file (everything before its
+    /// test module) — the same split the structural guards use.
+    fn production_of_207(file: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&source)
+            .to_owned()
+    }
+
+    /// Asserts the profile gate rides the wiring call: the text preceding
+    /// the call site of `call` mentions `is_minimal` within the same
+    /// statement block. The call-site gate IS the spec's mechanism — this
+    /// pins it against silent reordering (fmt-stable: the needle is the
+    /// call expression, the window is the enclosing statement).
+    fn assert_call_gated_207(file: &str, call: &str) {
+        let production = production_of_207(file);
+        let pos = production
+            .find(call)
+            .unwrap_or_else(|| panic!("{file}: `{call}` call present"));
+        let start = pos.saturating_sub(400);
+        assert!(
+            production[start..pos].contains("is_minimal"),
+            "{file}: `{call}` must sit behind the profile gate (contract 207)"
+        );
+    }
+
+    /// Waits up to ~2s for `predicate` (background faces land
+    /// asynchronously); returns its final value.
+    fn wait_until_207(mut predicate: impl FnMut() -> bool) -> bool {
+        for _ in 0..40 {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        predicate()
+    }
+
+    #[test]
+    fn test_minimal_short_circuits_instruction_discovery() {
+        // Contract 207: Minimal closes the instruction-discovery face at the
+        // assembly — the project walk and the InstructionLoader never run
+        // (the 206 Minimal branch returns before both). Every discovery
+        // layer is empty; the fixture text is provably discoverable under
+        // Full (control).
+        let (dir, _global, _guard) = full_baseline_fixture();
+        let config = trusted_config(&dir);
+        let mut agent = wired_agent(&dir);
+        let layers = super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        assert_eq!(layers.user_instructions, "");
+        assert_eq!(layers.project_context, "");
+        assert_eq!(layers.skills, "");
+        assert_eq!(layers.agents, "");
+        assert_eq!(layers.memory, "");
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(!prompt.contains("baseline fixture project instruction line"));
+        assert!(!prompt.contains("<project-context>"));
+        let mut full = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut full,
+            Some(&config),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        let full_prompt = full
+            .context_manager()
+            .system_prompt()
+            .expect("full prompt set");
+        assert!(
+            full_prompt.contains("baseline fixture project instruction line"),
+            "control: the instruction fixture is discoverable under Full"
+        );
+    }
+
+    #[test]
+    fn test_minimal_disables_memory_pipeline() {
+        // Contract 207: the whole memory pipeline is the `(None, _)`
+        // disabled semantics — the store is never opened (no directory is
+        // even created), the settings never resolve, the index never read,
+        // and the existing memory files stay byte-identical. Full resolves
+        // the same fixture to a live store + rendered layer (control).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            ".shadow/memory/user-prefs.md",
+            "---\nname: user-prefs\ndescription: likes quiet\ntype: user\n---\nbody\n",
+        );
+        write_tree_file(
+            &dir,
+            ".shadow/memory/MEMORY.md",
+            "- [user-prefs](user-prefs.md) — likes quiet\n",
+        );
+        write_tree_file(&dir, "shadow.toml", "[memory]\nenabled = true\n");
+        let config = trusted_config(&dir);
+        let before_index =
+            std::fs::read_to_string(dir.join(".shadow/memory/MEMORY.md")).expect("index");
+        let before_topic =
+            std::fs::read_to_string(dir.join(".shadow/memory/user-prefs.md")).expect("topic");
+
+        let mut agent = wired_agent(&dir);
+        let (store, settings, layers) = super::apply_memory_instructions_for_profile(
+            &mut agent,
+            Some(&config),
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect("minimal memory assembly");
+        assert!(store.is_none(), "no store under Minimal");
+        assert!(settings.is_none(), "no settings under Minimal");
+        assert_eq!(layers.memory, "", "the index is never read");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".shadow/memory/MEMORY.md")).expect("index"),
+            before_index,
+            "the index is never rewritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".shadow/memory/user-prefs.md")).expect("topic"),
+            before_topic,
+            "the topic file is never rewritten"
+        );
+
+        // A memory-less project: not even the store DIRECTORY is created.
+        let (fresh, _fresh_guard) = temp_dir();
+        write_tree_file(&fresh, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&fresh, "shadow.toml", "[memory]\nenabled = true\n");
+        let fresh_config = trusted_config(&fresh);
+        let mut fresh_agent = wired_agent(&fresh);
+        let (fresh_store, _, _) = super::apply_memory_instructions_for_profile(
+            &mut fresh_agent,
+            Some(&fresh_config),
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect("assembly");
+        assert!(fresh_store.is_none());
+        assert!(
+            !fresh.join(".shadow").join("memory").exists(),
+            "the store directory is never created under Minimal"
+        );
+
+        // Control (hermetic core): the same composition the Full branch
+        // makes — the store resolves over the fixture root and the index
+        // layer renders. (`open_memory_store` reads the process cwd; the
+        // `_in` pure core is the same resolution with the root injected.)
+        let (full_store, full_settings) =
+            super::open_memory_store_in(Some(&config), &dir).expect("full memory resolution");
+        assert!(full_store.is_some(), "control: Full resolves the store");
+        assert!(
+            full_settings.enabled,
+            "control: the settings resolve enabled"
+        );
+        let assembly =
+            shadow_core::memory::memory_layer_with_truncation(full_store.as_ref().expect("store"));
+        assert!(
+            assembly.layer.contains("user-prefs"),
+            "control: the index layer renders: {}",
+            assembly.layer
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_skips_agent_dirs_no_subagent() {
+        // Contract 207: Minimal skips the agent directory sources — the
+        // loader never runs, zero definitions load, zero warnings exist.
+        // Derivation stays structurally impossible: `task` is outside the
+        // Minimal core six, so a spawn request is the unknown-tool error.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            ".shadow/agents/local.md",
+            "---\nname: local-only\ndescription: From the project\n---\n\n",
+        );
+        let (specs, warnings) = super::discover_agent_specs_for_profile(
+            &dir,
+            None,
+            true,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        assert!(
+            specs.iter().all(|spec| spec.name != "local-only"),
+            "zero agent definitions load: {specs:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "no discovery diagnostics exist: {warnings:?}"
+        );
+        let (full_specs, _) = super::discover_agent_specs_for_profile(
+            &dir,
+            None,
+            true,
+            shadow_protocol::StartupProfile::Full,
+        );
+        assert!(
+            full_specs.iter().any(|spec| spec.name == "local-only"),
+            "control: the trusted Full pass loads the same definition"
+        );
+        let mut script = tool_turn("c-task", "task", serde_json::json!({ "prompt": "derive" }));
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut agent = minimal_agent(&dir, script);
+        agent.inject("spawn something").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult { call_id, ok, tool_name, .. }
+                    if call_id == "c-task" && !*ok && tool_name.as_deref() == Some("task")
+            )),
+            "the task spawn request fails as an unknown tool: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_hooks_disabled_all() {
+        // Contract 207: the hook section still resolves (misconfiguration
+        // keeps failing the startup), but the assembled registry is
+        // hard-disabled — a `pre_tool_use` dispatch executes nothing. The
+        // Full control proves the fixture hook really writes the marker.
+        let (dir, _guard) = temp_dir();
+        let marker = dir.join("hook-marker");
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        let global = dir.join("global-shadow.toml");
+        std::fs::write(
+            &global,
+            format!(
+                "[hooks.pre_tool_use]\ncommand = \"echo hooked >> {}\"\n",
+                marker.display()
+            ),
+        )
+        .expect("global hooks write");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global_path(&global)
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads");
+        let wired_context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+
+        let mut script = tool_turn("c-echo", "bash", serde_json::json!({"command": "echo hi"}));
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut minimal = minimal_agent(&dir, script);
+        super::apply_hooks_for_profile(
+            &mut minimal,
+            &wired_context,
+            Some(&config),
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect("hooks assemble");
+        minimal.inject("run the tool").expect("injects");
+        minimal.run_turn().await.expect("turn runs");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !marker.exists(),
+            "the disabled registry executes zero hooks"
+        );
+
+        let mut full_script =
+            tool_turn("c-echo", "bash", serde_json::json!({"command": "echo hi"}));
+        full_script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut full = minimal_agent(&dir, full_script);
+        super::apply_hooks_for_profile(
+            &mut full,
+            &wired_context,
+            Some(&config),
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("hooks assemble");
+        full.inject("run the tool").expect("injects");
+        full.run_turn().await.expect("turn runs");
+        assert!(
+            wait_until_207(|| marker.exists()),
+            "control: the Full registry really runs the hook"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_skips_mcp_wiring() {
+        // Contract 207: the background wiring wrapper returns the empty
+        // wiring WITHOUT calling `start_mcp_background_wiring` — no
+        // declaration read, no handshake spawn, no reserved registration,
+        // no prompt recomposition. The Full control spawns the declared
+        // server process (the marker proves the spawn).
+        let (dir, _guard) = temp_dir();
+        let marker = dir.join("mcp-spawn-marker");
+        // `mcp.servers` rides the project layer (contract 161: only the
+        // `env` credential leaves are stripped); `command` is argv[0] and
+        // `args` completes the argv.
+        write_tree_file(
+            &dir,
+            "shadow.toml",
+            &format!(
+                "[mcp.servers.spawner]\ncommand = \"sh\"\nargs = [\"-c\", \"touch {}\"]\n",
+                marker.display()
+            ),
+        );
+        let config = trusted_config(&dir);
+        let registry = Arc::new(builtin_registry());
+        let wiring = super::mcp_background_wiring_for_profile(
+            &registry,
+            Some(&config),
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        assert!(wiring.servers.is_empty(), "no declarations even resolve");
+        assert!(wiring.outcomes.is_none(), "no handshake task exists");
+        assert!(wiring.reserved.is_empty(), "no catalog reservations");
+        assert!(wiring.layers.is_none(), "no prompt recomposition rides");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "zero MCP processes spawn");
+        let full_wiring = super::mcp_background_wiring_for_profile(
+            &registry,
+            Some(&config),
+            shadow_protocol::StartupProfile::Full,
+        );
+        let handle = full_wiring
+            .outcomes
+            .expect("control: Full starts the background handshakes");
+        let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("the handshake task finishes")
+            .expect("the handshake task joins");
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "control: one handshake ran per declared server"
+        );
+    }
+
+    #[test]
+    fn test_minimal_skips_lsp_faces() {
+        // Contract 207: Minimal attaches neither LSP face. The behavioral
+        // control proves the fixture really registers the route tool under
+        // Full; the structural arms pin the call-site gates in all three
+        // entry files (the gate IS the spec's mechanism — a reordering that
+        // drops it goes red here).
+        // The declaration rides the GLOBAL layer (the same injected-table
+        // shape the contract-203 tests use): `lsp.servers` is stripped from
+        // the project tier.
+        let global = toml::from_str::<toml::Table>(
+            "[lsp.servers.fake]\ncommand = \"definitely-not-a-binary-207\"\n[lsp.servers.fake.extension_to_language]\nrs = \"rust\"\n",
+        )
+        .expect("parses global lsp table");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("config loads");
+        let full_registry = builtin_registry();
+        let manager = super::wire_lsp_into_registry(&full_registry, Some(&config));
+        assert!(manager.is_some(), "control: Full constructs the manager");
+        assert!(
+            full_registry.get("lsp").is_some(),
+            "control: the lsp route tool registers under Full"
+        );
+        let minimal_registry = shadow_core::tooling::minimal_core_registry();
+        assert!(
+            minimal_registry.get("lsp").is_none(),
+            "the Minimal registry carries no lsp route"
+        );
+        assert_call_gated_207(
+            "run.rs",
+            "wire_lsp_into_registry(&registry, config.as_ref())",
+        );
+        assert_call_gated_207("run.rs", "attach_lsp_faces(context, lsp_manager.as_ref())");
+        assert_call_gated_207(
+            "interactive.rs",
+            "crate::run::wire_lsp_into_registry(&registry",
+        );
+        assert_call_gated_207("interactive.rs", "crate::run::attach_lsp_faces(context");
+        assert_call_gated_207("serve.rs", "crate::run::wire_lsp_into_registry(&registry");
+        assert_call_gated_207("serve.rs", "crate::run::attach_lsp_faces(context");
+    }
+
+    #[tokio::test]
+    async fn test_minimal_treats_experimental_lua_off() {
+        // Contract 207: Minimal treats the experimental Lua channel as off —
+        // the assembly never calls the wiring. The Full control proves the
+        // fixture really registers; the structural arms pin the call-site
+        // gates in all three entry files.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(
+            &dir,
+            ".shadow/lua/greeter.lua",
+            r#"shadow.register_tool(
+    "session_greeter",
+    "Greets from a script",
+    { type = "object", properties = { who = { type = "string" } } },
+    function(args) return "hi " .. args.who end
+)
+"#,
+        );
+        write_tree_file(
+            &dir,
+            "shadow.toml",
+            "[flags]\nexperimental_lua = true\n\n[lua]\nenabled = true\n",
+        );
+        let config = trusted_config(&dir);
+        let flags = super::flag_state_from(Some(&config)).expect("flags resolve");
+        let mut full_registry = builtin_registry();
+        super::wire_lua_into_registry(&mut full_registry, &flags, Some(&config), &dir)
+            .await
+            .expect("loads");
+        assert!(
+            full_registry.get("session_greeter").is_some(),
+            "control: the channel registers under Full"
+        );
+        assert_call_gated_207(
+            "run.rs",
+            "wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)",
+        );
+        assert_call_gated_207(
+            "interactive.rs",
+            "crate::run::wire_lua_into_registry(&mut registry",
+        );
+        assert_call_gated_207(
+            "serve.rs",
+            "crate::run::wire_lua_into_registry(&mut registry",
+        );
+    }
+
+    #[test]
+    fn test_minimal_skips_keyring_env_chain_works() {
+        // Contract 207: the env leg of the credential chain is untouched —
+        // a Minimal assembly with the conventional env var resolves the key
+        // exactly like Full.
+        let var = "SHADOWTEST207_API_KEY";
+        // SAFETY: single-threaded test; the unique variable name is restored
+        // (removed) right after both resolutions.
+        unsafe { std::env::set_var(var, "sk-minimal-env-207") };
+        let minimal = super::resolve_provider_key_for_profile(
+            None,
+            "shadowtest207",
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect("minimal resolves");
+        let full = super::resolve_provider_key_for_profile(
+            None,
+            "shadowtest207",
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("full resolves");
+        // SAFETY: single-threaded test; the unique variable name must not
+        // leak into any other test's resolution.
+        unsafe { std::env::remove_var(var) };
+        assert_eq!(
+            minimal.map(|secret| secret.expose().to_owned()),
+            Some("sk-minimal-env-207".to_owned()),
+            "the env credential resolves under Minimal"
+        );
+        assert_eq!(
+            full.map(|secret| secret.expose().to_owned()),
+            Some("sk-minimal-env-207".to_owned()),
+            "control: the same chain under Full"
+        );
+    }
+
+    #[test]
+    fn test_minimal_keyring_only_credentials_error() {
+        // Contract 207: with env and config key both absent, the only
+        // remaining leg is the OS keyring — Minimal fails the assembly with
+        // the explicit credential error instead of falling back (Full keeps
+        // its deferred Ok(None), byte-identical to the pre-207 behavior).
+        let var = "SHADOWTEST207B_API_KEY";
+        // SAFETY: single-threaded test; the unique variable name must not
+        // leak into any other test's resolution.
+        unsafe { std::env::remove_var(var) };
+        let error = super::resolve_provider_key_for_profile(
+            None,
+            "shadowtest207b",
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect_err("the keyring-only setup errors under Minimal");
+        assert!(
+            error.contains("minimal profile does not consult the OS keyring"),
+            "the error names the closed keyring leg: {error}"
+        );
+        assert!(
+            error.contains("SHADOWTEST207B_API_KEY"),
+            "the error names the env leg it did consult: {error}"
+        );
+        let full = super::resolve_provider_key_for_profile(
+            None,
+            "shadowtest207b",
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("full keeps the deferred face");
+        assert!(full.is_none(), "control: Full defers to request time");
+    }
+
+    #[tokio::test]
+    async fn test_minimal_skips_background_prefetch() {
+        // Contract 207: zero background prefetch tasks. (1) The hot-reload
+        // watcher wrapper returns before the thread spawn — no trace ever
+        // fires even across a config change; the Full control delivers the
+        // trace. (2) The title wrapper issues zero side-channel requests —
+        // the session keeps its id-first naming; the Full control records
+        // the auto title.
+        let (dir, guard) = temp_dir();
+        let _ = &guard;
+        let config_path = dir.join("shadow.toml");
+        std::fs::write(&config_path, "model = \"gpt-5\"\n").expect("baseline writes");
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, registry, context);
+        let mut rx = agent.subscribe();
+        super::spawn_config_reload_debug_watcher_for_profile(
+            dir.clone(),
+            agent.debug_trace_tx(),
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        std::fs::write(&config_path, "model = \"gpt-6\"\n").expect("change writes");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        let mut stray = 0usize;
+        while std::time::Instant::now() < deadline {
+            if rx.try_recv().is_ok() {
+                stray += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(stray, 0, "the Minimal watcher never starts");
+        let control_provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let control_registry = Arc::new(builtin_registry());
+        let control_context =
+            Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let control = AgentLoop::new(control_provider, control_registry, control_context);
+        let mut control_rx = control.subscribe();
+        super::spawn_config_reload_debug_watcher_for_profile(
+            dir.clone(),
+            control.debug_trace_tx(),
+            shadow_protocol::StartupProfile::Full,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::fs::write(&config_path, "model = \"gpt-7\"\n").expect("second change");
+        let mut saw_reload = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(event) = control_rx.try_recv()
+                && let shadow_protocol::EventKind::DebugTrace { category, .. } = event.kind
+            {
+                assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
+                saw_reload = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(saw_reload, "control: the Full watcher delivers the trace");
+
+        // Title arm: a fresh session under Minimal earns no side-channel
+        // request; the Full control records the auto title event.
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let title_provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "Fixture Title".to_owned(),
+            }]],
+        ));
+        let minimal_session = store
+            .create("m", shadow_protocol::StartupProfile::Minimal)
+            .expect("minimal session creates");
+        super::maybe_auto_title_for_profile(
+            title_provider,
+            store.clone(),
+            minimal_session.clone(),
+            "conversation tail".to_owned(),
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .await;
+        assert_eq!(
+            store.session_title(&minimal_session).ok().flatten(),
+            None,
+            "zero side-channel requests: no title lands"
+        );
+        let full_title_provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "Fixture Title".to_owned(),
+            }]],
+        ));
+        let full_session = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("full session creates");
+        super::maybe_auto_title_for_profile(
+            full_title_provider,
+            store.clone(),
+            full_session.clone(),
+            "conversation tail".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        )
+        .await;
+        assert_eq!(
+            store
+                .session_title(&full_session)
+                .ok()
+                .flatten()
+                .map(|title| title.title),
+            Some("Fixture Title".to_owned()),
+            "control: the Full arm records the auto title"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_minimal_compact_works() {
+        // Contract 207: the compaction family is fully retained — the
+        // explicit round runs over a Minimal session and persists the 027
+        // summary through the same path it always did.
+        let (dir, _guard) = temp_dir();
+        let mut agent = minimal_agent(&dir, Vec::new());
+        // Compressible history: the same shape the existing compact tests
+        // use (enough verbatim volume that the 20k-token keep budget cannot
+        // retain every message).
+        agent.restore_messages(
+            (0..40)
+                .map(|i| {
+                    shadow_provider::ChatMessage::text(
+                        if i % 2 == 0 { "user" } else { "assistant" },
+                        format!("message {i} {}", "filler ".repeat(2_000)),
+                    )
+                })
+                .collect(),
+        );
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        let before_len = agent.messages().len();
+        let events = agent
+            .compact_session(
+                &compactor,
+                &shadow_core::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("the explicit compaction round runs");
+        assert!(!events.is_empty(), "the round emits its event pair");
+        let after = agent.messages();
+        assert!(
+            after.len() < before_len,
+            "the conversation is replaced by the compacted result"
+        );
+        assert!(
+            after.iter().any(|message| message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("compacted session summary"))),
+            "the 027 summary message heads the rebuilt conversation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_reassembly_keeps_minimal() {
+        // Contract 207: the post-compaction recomposition consumes the
+        // session profile — the system prompt stays the baseline-minimal
+        // three-part form byte-for-byte, and no discoverer text appears.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "post-compact discovery probe\n");
+        write_tree_file(&dir, "shadow.toml", "[memory]\nenabled = true\n");
+        let config = trusted_config(&dir);
+        let mut agent = minimal_agent(&dir, Vec::new());
+        super::apply_memory_instructions_for_profile(
+            &mut agent,
+            Some(&config),
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .expect("minimal assembly");
+        let before = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        assert!(before.contains("You are shadow, a fast, lightweight coding agent"));
+        agent.restore_messages(
+            (0..40)
+                .map(|i| {
+                    shadow_provider::ChatMessage::text(
+                        if i % 2 == 0 { "user" } else { "assistant" },
+                        format!("message {i} {}", "filler ".repeat(2_000)),
+                    )
+                })
+                .collect(),
+        );
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        agent
+            .compact_session(
+                &compactor,
+                &shadow_core::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("the compaction round runs");
+        let after = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set")
+            .clone();
+        assert_eq!(
+            after, before,
+            "the recomposed prefix keeps the Minimal form"
+        );
+        for marker in [
+            "<project-context>",
+            "<memory>",
+            "<available_skills>",
+            "<available_agents>",
+            "post-compact discovery probe",
+        ] {
+            assert!(!after.contains(marker), "zero discovery text: {marker}");
+        }
+    }
+
+    #[test]
+    fn test_minimal_trusted_equals_untrusted_layers() {
+        // Contract 207: the same trusted fixture assembled as Minimal and as
+        // untrusted Full — both discovery-layer sets are the empty text (the
+        // trust gate and the profile gate close the same faces).
+        let (dir, _global, _guard) = full_baseline_fixture();
+        let trusted = trusted_config(&dir);
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .load()
+            .expect("untrusted config loads");
+        let mut minimal = wired_agent(&dir);
+        let minimal_layers = super::apply_project_instructions_with_globals(
+            &mut minimal,
+            Some(&trusted),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        let mut full_untrusted = wired_agent(&dir);
+        let full_layers = super::apply_project_instructions_with_globals(
+            &mut full_untrusted,
+            Some(&untrusted),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        for (name, minimal_text, full_text) in [
+            (
+                "user_instructions",
+                &minimal_layers.user_instructions,
+                &full_layers.user_instructions,
+            ),
+            (
+                "project_context",
+                &minimal_layers.project_context,
+                &full_layers.project_context,
+            ),
+            ("skills", &minimal_layers.skills, &full_layers.skills),
+            ("agents", &minimal_layers.agents, &full_layers.agents),
+        ] {
+            assert_eq!(minimal_text, "", "Minimal {name} layer is empty");
+            assert_eq!(full_text, "", "untrusted Full {name} layer is empty");
+        }
+        assert!(
+            !full_layers.user_instructions.contains("baseline fixture"),
+            "the untrusted gate strips the project instruction tier"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_full_profile_four_assembly_paths_intact() {
+        // Contract 207 Full invariant: with hooks / mcp / lsp / memory all
+        // configured, the four assembly paths behave exactly as before —
+        // hooks execute, the MCP wiring connects, the LSP manager and its
+        // route tool exist, the memory store resolves with its layer.
+        let (dir, _guard) = temp_dir();
+        let hook_marker = dir.join("hooks-intact-marker");
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            ".shadow/memory/topic.md",
+            "---\nname: topic\ndescription: intact probe\ntype: project\n---\nbody\n",
+        );
+        write_tree_file(
+            &dir,
+            ".shadow/memory/MEMORY.md",
+            "- [topic](topic.md) — intact probe\n",
+        );
+        // memory + mcp ride the project layer (contract 161: only the
+        // `env` credential leaves strip); hooks + lsp are stripped from the
+        // project tier and ride the GLOBAL layer (the injected-table shape
+        // the contract-163/203 tests use).
+        write_tree_file(
+            &dir,
+            "shadow.toml",
+            "[memory]\nenabled = true\n\n[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-207-dead\"\n",
+        );
+        let global = toml::from_str::<toml::Table>(&format!(
+            "[hooks.pre_tool_use]\ncommand = \"echo hooked >> {}\"\n\n[lsp.servers.fake]\ncommand = \"definitely-not-a-binary-207\"\n[lsp.servers.fake.extension_to_language]\nrs = \"rust\"\n",
+            hook_marker.display()
+        ))
+        .expect("parses global table");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads");
+
+        // Path 1 — hooks: the assembled registry executes a pre_tool_use.
+        let wired_context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut script = tool_turn("c-echo", "bash", serde_json::json!({"command": "echo hi"}));
+        script.push(vec![shadow_provider::ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]);
+        let mut agent = minimal_agent(&dir, script);
+        super::apply_hooks_for_profile(
+            &mut agent,
+            &wired_context,
+            Some(&config),
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("hooks assemble");
+        agent.inject("run the tool").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        assert!(
+            wait_until_207(|| hook_marker.exists()),
+            "hooks: the Full registry executes the hook"
+        );
+
+        // Path 2 — MCP: the wiring connects the declared server.
+        let registry = Arc::new(builtin_registry());
+        let (reports, failed) = super::wire_mcp_into_registry(&registry, Some(&config)).await;
+        assert!(
+            !reports.is_empty() || !failed.is_empty(),
+            "mcp: the wiring resolves the declared server"
+        );
+
+        // Path 3 — LSP: the manager exists and the route tool registers.
+        let lsp_registry = builtin_registry();
+        let lsp_manager = super::wire_lsp_into_registry(&lsp_registry, Some(&config));
+        assert!(lsp_manager.is_some(), "lsp: the manager constructs");
+        assert!(
+            lsp_registry.get("lsp").is_some(),
+            "lsp: the route tool registers"
+        );
+
+        // Path 4 — memory: the store resolves and the layer renders. The
+        // hermetic core (`open_memory_store_in` with the fixture root
+        // injected) is the same resolution the Full branch makes — the
+        // cwd-reading wrapper is not testable hermetically.
+        let (memory_store, memory_settings) =
+            super::open_memory_store_in(Some(&config), &dir).expect("memory resolution");
+        assert!(memory_store.is_some(), "memory: the store resolves");
+        assert!(memory_settings.enabled, "memory: the settings resolve");
+        let assembly = shadow_core::memory::memory_layer_with_truncation(
+            memory_store.as_ref().expect("store"),
+        );
+        assert!(
+            assembly.layer.contains("topic"),
+            "memory: the index layer renders: {}",
+            assembly.layer
+        );
     }
 
     /// An extension-registered stand-in whose NAME collides with the

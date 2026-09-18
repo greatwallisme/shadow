@@ -1614,7 +1614,7 @@ fn test_serve_assembly_applies_prompt_layers_structural() {
     let serve_source = std::fs::read_to_string("../../crates/shadow-cli/src/serve.rs")
         .expect("cli serve assembly readable");
     let layers_at = serve_source
-        .find("apply_memory_instructions(&mut agent")
+        .find("apply_memory_instructions_for_profile(")
         .expect("the memory-aware assembly runs on the loop");
     let recaller_at = serve_source
         .find("MemoryRecaller::new(")

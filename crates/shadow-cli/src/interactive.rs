@@ -251,10 +251,15 @@ pub async fn run(
     // per change (user decision option A).
     if let (Some((slot, _)), Some(tx)) = (&debug_pair, &assembled.debug_tx) {
         crate::fill_debug_slot(slot, tx.clone());
-        crate::run::spawn_config_reload_debug_watcher(
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            tx.clone(),
-        );
+        // Contract 207: a Minimal session starts no background prefetch —
+        // the hot-reload watcher stays down even when `--debug` armed the
+        // slot (the trace channel itself still works for its other rows).
+        if !assembled.startup_profile.is_minimal() {
+            crate::run::spawn_config_reload_debug_watcher(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                tx.clone(),
+            );
+        }
     }
     let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
@@ -377,19 +382,40 @@ async fn build_agent(
         .as_ref()
         .map(crate::run::stripped_key_warnings)
         .unwrap_or_default();
-    let provider = crate::run::build_provider(None, config.as_ref(), debug_sink.clone())?;
+    let provider = crate::run::build_provider_for_profile(
+        None,
+        config.as_ref(),
+        debug_sink.clone(),
+        startup_profile,
+    )?;
     let model = provider.model().to_owned();
-    let mut registry = builtin_registry();
+    // Contract 205/207: the SESSION HEADER's profile is the resume-time
+    // single source — every assembly gate below consumes the folded value,
+    // the same fold `run` makes before its assembly faces (the full seed
+    // stays after the assembly: the lazy-dedup arming order, 205 review
+    // F1). A fresh session folds to the launch profile, so the Full path
+    // is byte-identical.
+    let mut effective_profile = crate::run::effective_startup_profile(
+        &crate::run::session_store(),
+        resume,
+        startup_profile,
+    );
+    let mut registry = if effective_profile.is_minimal() {
+        shadow_core::tooling::minimal_core_registry()
+    } else {
+        builtin_registry()
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
-    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
+    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs_for_profile(
         &cwd,
         crate::run::global_agents_dir(),
         config
             .as_ref()
             .is_some_and(shadow_config::Config::project_trusted),
+        effective_profile,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
@@ -419,27 +445,49 @@ async fn build_agent(
     );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / rpc): web_search enters the table only with a resolved
-    // provider credential.
-    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // provider credential. Contract 207: both web tools sit outside the
+    // Minimal core six — the registration face stays Full-only.
+    if !effective_profile.is_minimal() {
+        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    }
     // Contract 203/204: the LSP manager registers the `lsp` tool (route
     // table only — lazy spawn on the first file access) and rides the
     // context faces: the edit-sync hook (subagent contexts inherit it) and
     // the turn-boundary diagnostics source (main loop ONLY — the child
     // builder skips the field). Zero `[lsp]` config leaves everything
-    // untouched (the zero-surface face).
-    let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
-    let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());
+    // untouched (the zero-surface face). Contract 207: Minimal attaches
+    // neither face — no route entry, no edit-sync hook, no diagnostics
+    // source, no server process can ever spawn.
+    let lsp_manager = if effective_profile.is_minimal() {
+        None
+    } else {
+        crate::run::wire_lsp_into_registry(&registry, config.as_ref())
+    };
+    let context = if effective_profile.is_minimal() {
+        context
+    } else {
+        crate::run::attach_lsp_faces(context, lsp_manager.as_ref())
+    };
     // Contract 186: declared MCP servers NO LONGER block the first frame.
     // The interactive entry resolves the declaration here and hands the
     // concurrent handshakes to a background task; the event loop's wiring
     // arm lands the registration, the prompt rebuild and the timeline
     // notice when each batch is ready (run/rpc/serve keep the aggregate
     // await face — their one-shot execution needs the full table first).
-    let mut mcp_background = crate::run::start_mcp_background_wiring(&registry, config.as_ref());
+    // Contract 207: Minimal skips the wiring entirely — zero connections,
+    // zero MCP tools, zero prompt recomposition.
+    let mut mcp_background = crate::run::mcp_background_wiring_for_profile(
+        &registry,
+        config.as_ref(),
+        effective_profile,
+    );
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
+    // Contract 207: Minimal treats the experimental channel as off.
     let flags = crate::run::flag_state_from(config.as_ref())?;
-    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+    if !effective_profile.is_minimal() {
+        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+    }
     let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).
@@ -482,14 +530,25 @@ async fn build_agent(
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
-    crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
+    crate::run::apply_hooks_for_profile(
+        &mut agent,
+        &wired_context,
+        config.as_ref(),
+        effective_profile,
+    )?;
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed
     // prompt, and build the turn-end recaller over the SAME store with the
-    // SAME resolution.
+    // SAME resolution. Contract 207: under Minimal the whole pipeline is
+    // the `(None, _)` disabled semantics — no store, no resolver, no
+    // recaller, zero extraction / dream / recall events.
     let (memory_store, memory_settings, prompt_layers) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+        crate::run::apply_memory_instructions_for_profile(
+            &mut agent,
+            config.as_ref(),
+            effective_profile,
+        )?;
     // Contract 200: the resolved `[compaction]` collapse settings ride the
     // SAME assembly pass (invalid keys fail the session build loudly).
     let collapse = shadow_config::collapse_settings_from_config(config.as_ref())?;
@@ -508,8 +567,8 @@ async fn build_agent(
     // lazy-instruction tracker (205 review F1): seed_lazy_injected_from_events
     // re-enters injected paths into the dedup set, which only exists once the
     // assembly above armed it. The session header remains the profile's
-    // resume-time single source — the marker folds to the seeded header.
-    let mut effective_profile = startup_profile;
+    // resume-time single source — the marker folds to the seeded header
+    // (the same value the assembly gates above already consumed).
     let mut restored_events: Vec<shadow_protocol::Event> = Vec::new();
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
@@ -637,7 +696,10 @@ async fn run_tui(
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
     // no-persistence fallback (a create failure left nothing to title).
-    let title_pending = fresh_session && session_id.is_some();
+    // Contract 207: Minimal arms nothing — the side-channel title request
+    // is a background prefetch, and the session keeps its id-first naming
+    // (the /resume selector's existing no-title row shape).
+    let title_pending = fresh_session && session_id.is_some() && !startup_profile.is_minimal();
     let mut session_id = session_id;
     let branch = current_branch();
     let mut model = Model::new();
@@ -740,7 +802,7 @@ async fn run_tui(
         .as_ref()
         .zip(session_id.as_deref())
         .map(|(store, sid)| (store.clone(), sid.to_owned()));
-    let (skills, skill_errors) = discover_skills();
+    let (skills, skill_errors) = discover_skills(startup_profile);
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
     }
@@ -2809,12 +2871,12 @@ async fn event_loop(
     // skills form the slash candidates; project files are scanned per
     // keystroke under the entry cap. Contract 183 revision: no MCP source —
     // the menu never lists server entries, `/mcp` is the only server surface.
-    let dispatcher = shadow_commands::CommandDispatcher::new();
+    let dispatcher = dispatcher_for_profile(model.startup_profile);
     let dispatcher_entries = dispatcher
         .entries()
         .map(|(name, description)| (name.to_owned(), description.to_owned()))
         .collect::<Vec<_>>();
-    let slash_entries = completion_slash_entries(&dispatcher_entries);
+    let slash_entries = completion_slash_entries(&dispatcher_entries, model.startup_profile);
     let sources = crate::completion::build_sources(&slash_entries, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
@@ -3911,6 +3973,12 @@ async fn submit_route(
         // its RAII guard (no bare await on the future, no frozen
         // screen, no hardcoded canceled ok).
         SubmitRoute::Dream => {
+            if model.startup_profile.is_minimal() {
+                // Contract 207: the memory domain is filtered from the
+                // Minimal command surface — the name reads as unregistered.
+                render_filtered_dispatch(dispatcher, "dream", model);
+                return RouteOutcome::Handled;
+            }
             let started = shadow_protocol::Event {
                 seq: 0,
                 ts: shadow_core::agent::session_clock().now(),
@@ -3994,6 +4062,11 @@ async fn submit_route(
         // the write reaches the prompt next session (snapshot
         // discipline), never mid-session.
         SubmitRoute::Remember(text) => {
+            if model.startup_profile.is_minimal() {
+                // Contract 207: filtered memory domain — unregistered shape.
+                render_filtered_dispatch(dispatcher, "remember", model);
+                return RouteOutcome::Handled;
+            }
             let report = run_remember_command(recaller, &text);
             if text.trim().is_empty() {
                 model.apply(transient_error_event("command", &report));
@@ -4026,7 +4099,11 @@ async fn submit_route(
             // dispatcher's unknown-command error would deny a command the
             // host itself routes (`/mcp docs-rs` must not claim `/mcp` is
             // unknown while bare `/mcp` opens the panel).
-            if let Some(notice) = host_args_notice(&line, dispatcher_names.iter().copied()) {
+            if let Some(notice) = host_args_notice(
+                &line,
+                dispatcher_names.iter().copied(),
+                model.startup_profile,
+            ) {
                 model.info_notice(notice);
                 return RouteOutcome::Handled;
             }
@@ -4047,6 +4124,13 @@ async fn submit_route(
         // timeline never persists this and no provider round runs.
         // `/mcp` alone is the route (parameter forms retired).
         SubmitRoute::Mcp => {
+            if model.startup_profile.is_minimal() {
+                // Contract 207: the MCP domain is filtered — zero servers
+                // are wired, so the panel arm never runs and the name reads
+                // as unregistered.
+                render_filtered_dispatch(dispatcher, "mcp", model);
+                return RouteOutcome::Handled;
+            }
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
             model.mcp_panel = Some(mcp_panel_from(mcp_reports, mcp_failed, connecting));
             return RouteOutcome::Handled;
@@ -5731,12 +5815,95 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
 /// (contract 142 revision): the dispatcher entries (name + description)
 /// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
 /// on a name collision (it registered the name first, so its meaning never
+/// The builtin names a profile filters out of the command surface
+/// (contract 207): the memory domain — under Minimal the memory pipeline
+/// never loads (no store, no recaller), so `/dream` and `/remember` have
+/// nothing to act on. A filtered name reads as unregistered: absent from
+/// the completion menu, and a hard-typed line gets the same
+/// unknown-command error any unregistered name produces.
+const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember"];
+
+/// The host-routed names a profile filters out (contract 207): `/mcp` —
+/// under Minimal zero MCP servers are wired, so the server panel has
+/// nothing to show. The retained host set (`exit` / `quit` / `clear` /
+/// `reset` / `new` / `resume` / `rename` / `status` / `rewind` …) is
+/// untouched: filtering runs per functional domain, never per visible bit.
+const MINIMAL_FILTERED_HOST: &[&str] = &["mcp"];
+
+/// Whether `name` stays registered on the builtin command face for
+/// `profile` (contract 207) — the single predicate the dispatcher
+/// constructor and the tests consume.
+#[must_use]
+fn builtin_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
+    !(profile.is_minimal() && MINIMAL_FILTERED_BUILTINS.contains(&name))
+}
+
+/// Whether `name` stays registered on the host-routed command face for
+/// `profile` (contract 207) — the single predicate the completion menu,
+/// the host-args notice and the `/mcp` route arm consume.
+#[must_use]
+fn host_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
+    !(profile.is_minimal() && MINIMAL_FILTERED_HOST.contains(&name))
+}
+
+/// The dispatcher for one session profile (contract 207): Full is the
+/// stock builtin table verbatim (`CommandDispatcher::new`); Minimal
+/// rebuilds it WITHOUT the filtered memory-domain commands, so `dispatch`
+/// itself answers the unknown-command error — no post-dispatch veto, no
+/// second command table.
+#[must_use]
+pub(crate) fn dispatcher_for_profile(
+    profile: shadow_protocol::StartupProfile,
+) -> shadow_commands::CommandDispatcher {
+    if !profile.is_minimal() {
+        return shadow_commands::CommandDispatcher::new();
+    }
+    let mut dispatcher = shadow_commands::CommandDispatcher::default();
+    for (name, builtin) in [
+        ("status", shadow_commands::Builtin::Status),
+        ("help", shadow_commands::Builtin::Help),
+        ("compact", shadow_commands::Builtin::Compact),
+        ("effort", shadow_commands::Builtin::Effort),
+        ("rewind", shadow_commands::Builtin::Rewind),
+    ] {
+        if !builtin_command_allowed(profile, name) {
+            continue;
+        }
+        dispatcher.register(name, shadow_commands::Command::Builtin(builtin));
+    }
+    dispatcher
+}
+
+/// Renders a filtered command line through the dispatcher (contract 207):
+/// the three filtered route arms (`/dream`, `/remember`, `/mcp`) hand the
+/// name back to the registry so a Minimal session sees the exact
+/// unknown-command shape any unregistered name produces — never a
+/// domain-specific notice that would betray the filter.
+fn render_filtered_dispatch(
+    dispatcher: &shadow_commands::CommandDispatcher,
+    name: &str,
+    model: &mut Model,
+) {
+    match dispatcher.dispatch(name, "") {
+        shadow_commands::CommandResult::Output(text) => model.info_notice(text),
+        shadow_commands::CommandResult::Error(e) => {
+            model.apply(transient_error_event("command", &e.to_string()));
+        }
+    }
+}
+
 /// changes). One assembly point so the menu, the fuzzy matcher and the
 /// event loop cannot drift apart.
 #[must_use]
-pub fn completion_slash_entries(dispatcher_entries: &[(String, String)]) -> Vec<(String, String)> {
+pub fn completion_slash_entries(
+    dispatcher_entries: &[(String, String)],
+    startup_profile: shadow_protocol::StartupProfile,
+) -> Vec<(String, String)> {
     let mut entries = dispatcher_entries.to_vec();
-    for host in HOST_SLASH_TABLE.iter().filter(|entry| entry.visible) {
+    for host in HOST_SLASH_TABLE
+        .iter()
+        .filter(|entry| entry.visible && host_command_allowed(startup_profile, entry.name))
+    {
         if !entries.iter().any(|(name, _)| name == host.name) {
             entries.push((host.name.to_owned(), host.description.to_owned()));
         }
@@ -5781,6 +5948,7 @@ pub fn skill_line_override<'a>(
 fn host_args_notice<'a>(
     line: &str,
     dispatcher_names: impl IntoIterator<Item = &'a str>,
+    startup_profile: shadow_protocol::StartupProfile,
 ) -> Option<String> {
     let (token, rest) = line
         .trim()
@@ -5791,7 +5959,7 @@ fn host_args_notice<'a>(
     }
     HOST_SLASH_TABLE
         .iter()
-        .any(|entry| entry.name == token)
+        .any(|entry| entry.name == token && host_command_allowed(startup_profile, entry.name))
         .then(|| format!("`/{token}` takes no arguments — submit `/{token}` alone"))
 }
 
@@ -6165,7 +6333,15 @@ fn mcp_pending_count(
 /// Discovers invocable skills for the slash menu (contract 142): the project
 /// tree plus the global directory, gated by project trust like every other
 /// project-content surface. Parse errors are diagnostics, not fatal.
-fn discover_skills() -> (Vec<shadow_skills::Skill>, Vec<String>) {
+/// Contract 207: Minimal skips the discovery face entirely — zero
+/// `SkillLoader` calls, so the menu's skill area is empty and no parse
+/// diagnostic can exist.
+fn discover_skills(
+    startup_profile: shadow_protocol::StartupProfile,
+) -> (Vec<shadow_skills::Skill>, Vec<String>) {
+    if startup_profile.is_minimal() {
+        return (Vec::new(), Vec::new());
+    }
     let config = crate::run::load_config().ok();
     let trusted = config
         .as_ref()
@@ -7299,7 +7475,7 @@ mod tests {
             ),
             ("compact".to_owned(), "Fold the conversation".to_owned()),
         ];
-        let entries = completion_slash_entries(&dispatcher);
+        let entries = completion_slash_entries(&dispatcher, shadow_protocol::StartupProfile::Full);
         let sources = crate::completion::build_sources(&entries, &[]);
         let labels: Vec<String> = sources
             .slash
@@ -7598,8 +7774,10 @@ mod tests {
             "build_agent never awaits the aggregate MCP wiring"
         );
         assert!(
-            build_agent.contains("start_mcp_background_wiring"),
-            "build_agent starts the background wiring instead"
+            build_agent.contains("mcp_background_wiring_for_profile"),
+            "build_agent starts the background wiring instead (through the \
+             contract-207 profile wrapper, which delegates to \
+             start_mcp_background_wiring on Full)"
         );
         // A delayed handshake outlives the START call: the returned wiring
         // reports itself as still pending (not empty).
@@ -15022,30 +15200,281 @@ mod tests {
         // a command the host itself routes (bare `/mcp` opens the panel).
         let none: [&str; 0] = [];
         assert_eq!(
-            host_args_notice("/mcp docs-rs", none).as_deref(),
+            host_args_notice("/mcp docs-rs", none, shadow_protocol::StartupProfile::Full,)
+                .as_deref(),
             Some("`/mcp` takes no arguments — submit `/mcp` alone")
         );
         assert_eq!(
-            host_args_notice("/exit now", none).as_deref(),
+            host_args_notice("/exit now", none, shadow_protocol::StartupProfile::Full,).as_deref(),
             Some("`/exit` takes no arguments — submit `/exit` alone")
         );
         // Hidden aliases stay covered: hidden means "not in the menu",
         // never "not executable".
         assert_eq!(
-            host_args_notice("/quit x", none).as_deref(),
+            host_args_notice("/quit x", none, shadow_protocol::StartupProfile::Full,).as_deref(),
             Some("`/quit` takes no arguments — submit `/quit` alone")
         );
         // The arg-less form is routed by the host before this arm.
-        assert_eq!(host_args_notice("/mcp", none), None);
-        assert_eq!(host_args_notice("/exit", none), None);
+        assert_eq!(
+            host_args_notice("/mcp", none, shadow_protocol::StartupProfile::Full),
+            None
+        );
+        assert_eq!(
+            host_args_notice("/exit", none, shadow_protocol::StartupProfile::Full),
+            None
+        );
         // The colon form is ONE unknown token and the guarded token is not
         // the command — both keep the dispatcher's honest unknown-command
         // error.
-        assert_eq!(host_args_notice("/mcp:docs-rs", none), None);
-        assert_eq!(host_args_notice("/mcpdocs", none), None);
-        assert_eq!(host_args_notice("plain prompt", none), None);
+        assert_eq!(
+            host_args_notice("/mcp:docs-rs", none, shadow_protocol::StartupProfile::Full),
+            None
+        );
+        assert_eq!(
+            host_args_notice("/mcpdocs", none, shadow_protocol::StartupProfile::Full),
+            None
+        );
+        assert_eq!(
+            host_args_notice("plain prompt", none, shadow_protocol::StartupProfile::Full),
+            None
+        );
         // A dispatcher-claimed name keeps its own argument handling.
-        assert_eq!(host_args_notice("/compact x", ["compact"]), None);
+        assert_eq!(
+            host_args_notice(
+                "/compact x",
+                ["compact"],
+                shadow_protocol::StartupProfile::Full,
+            ),
+            None
+        );
+    }
+
+    // --- contract 207: command-surface profile filtering --------------------
+
+    #[test]
+    fn test_minimal_empty_skills_layer_completion_empty() {
+        // Contract 207: Minimal skips the skill discovery face entirely —
+        // zero SkillLoader calls, the skills layer is empty text, and the
+        // completion menu's skill area has zero entries. The Full control
+        // proves the fixture is discoverable both as a layer and as menu
+        // entries.
+        let (skills, errors) = super::discover_skills(shadow_protocol::StartupProfile::Minimal);
+        assert!(skills.is_empty(), "zero skills discovered under Minimal");
+        assert!(errors.is_empty(), "zero discovery diagnostics exist");
+        let sources = crate::completion::build_sources(
+            &completion_slash_entries(&[], shadow_protocol::StartupProfile::Minimal),
+            &skills,
+        );
+        assert!(
+            sources
+                .slash
+                .iter()
+                .all(|(_, kind)| !matches!(kind, crate::completion::ItemKind::Skill { .. })),
+            "the menu skill area is empty"
+        );
+
+        // Control: the same fixture under Full renders the listing layer
+        // and a menu entry.
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let skill_dir = dir.path().join(".shadow").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir creates");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill for the minimal-menu fixture\n---\nbody\n",
+        )
+        .expect("skill writes");
+        let config = shadow_config::ConfigLoader::new(Arc::new(std::collections::BTreeMap::<
+            String,
+            String,
+        >::new()))
+        .with_project_dir(dir.path())
+        .with_project_trust(true)
+        .load()
+        .expect("config loads");
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
+            shadow_core::agent::ScriptedProvider::new("wired", Vec::new()),
+        );
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(
+                dir.path().to_owned(),
+                std::env::temp_dir(),
+            )),
+        );
+        let layers = crate::run::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&config),
+            None,
+            "",
+            None,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        assert_eq!(layers.skills, "", "the Minimal skills layer is empty text");
+        assert!(
+            !agent
+                .context_manager()
+                .system_prompt()
+                .expect("prompt set")
+                .contains("<available_skills>"),
+            "no skill listing reaches the prompt"
+        );
+        let mut full_agent = AgentLoop::new(
+            Arc::new(shadow_core::agent::ScriptedProvider::new(
+                "wired",
+                Vec::new(),
+            )),
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(
+                dir.path().to_owned(),
+                std::env::temp_dir(),
+            )),
+        );
+        let full_layers = crate::run::apply_project_instructions_with_globals(
+            &mut full_agent,
+            Some(&config),
+            None,
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        assert!(
+            full_layers
+                .skills
+                .contains("Demo skill for the minimal-menu fixture"),
+            "control: the Full layer renders the discovered skill: {}",
+            full_layers.skills
+        );
+    }
+
+    #[test]
+    fn test_minimal_command_surface_filtered() {
+        // Contract 207: the builtin registration face and the host table
+        // filter the disabled functional domains — /dream /remember (memory)
+        // and /mcp (MCP) read as unregistered: absent from the menu, and the
+        // retained set stays reachable.
+        let minimal = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
+        let minimal_names: Vec<&str> = minimal.names().collect();
+        for kept in ["status", "help", "compact", "effort", "rewind"] {
+            assert!(
+                minimal_names.contains(&kept),
+                "the retained builtin {kept} stays registered"
+            );
+        }
+        assert!(
+            !minimal_names.contains(&"dream") && !minimal_names.contains(&"remember"),
+            "the memory domain is filtered from the builtin face: {minimal_names:?}"
+        );
+        assert!(super::builtin_command_allowed(
+            shadow_protocol::StartupProfile::Full,
+            "dream"
+        ));
+        assert!(!super::builtin_command_allowed(
+            shadow_protocol::StartupProfile::Minimal,
+            "dream"
+        ));
+        assert!(!super::host_command_allowed(
+            shadow_protocol::StartupProfile::Minimal,
+            "mcp"
+        ));
+        // The menu merges both faces under one profile: the dispatcher
+        // entries come from the SAME profile-filtered registration face the
+        // event loop builds (the builtin filter runs at the source).
+        let dispatcher_entries: Vec<(String, String)> = minimal
+            .entries()
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+            .collect();
+        let minimal_entries = completion_slash_entries(
+            &dispatcher_entries,
+            shadow_protocol::StartupProfile::Minimal,
+        );
+        let names: Vec<&str> = minimal_entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for filtered in ["dream", "remember", "mcp"] {
+            assert!(
+                !names.contains(&filtered),
+                "/{filtered} is absent from the Minimal menu"
+            );
+        }
+        // The menu lists the VISIBLE retained face (/resume is a route-only
+        // command — it has no menu row under Full either, and stays routed);
+        // retention is by functional domain, never by the visible bit.
+        for kept in [
+            "status", "help", "compact", "effort", "rewind", "clear", "exit",
+        ] {
+            assert!(
+                names.contains(&kept),
+                "/{kept} stays in the retained set: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_minimal_disabled_commands_dispatch_unknown() {
+        // Contract 207: a hard-typed filtered command reports the exact
+        // unknown-command error any unregistered name produces — the arms
+        // render through the dispatcher itself, never a domain notice. Zero
+        // memory reads/writes and zero MCP faces are touched (the dispatcher
+        // answers before any host logic runs).
+        let minimal = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
+        for (line, name) in [("dream", "dream"), ("remember", "remember"), ("mcp", "mcp")] {
+            match minimal.dispatch(line, "") {
+                shadow_commands::CommandResult::Error(
+                    shadow_commands::CommandError::UnknownCommand { name: got },
+                ) => assert_eq!(got, name, "/{name} reports unknown"),
+                other => panic!("/{name} must dispatch as unknown, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_full_profile_command_surface_intact() {
+        // Contract 207 Full invariant: the builtin face is the stock table
+        // verbatim, the three filtered commands stay reachable, and the menu
+        // lists all of them.
+        let full = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let stock = shadow_commands::CommandDispatcher::new();
+        let full_names: Vec<&str> = full.names().collect();
+        let stock_names: Vec<&str> = stock.names().collect();
+        assert_eq!(full_names, stock_names, "the Full face is the stock table");
+        match full.dispatch("dream", "") {
+            shadow_commands::CommandResult::Output(text) => {
+                assert!(
+                    text.contains("dream"),
+                    "the builtin stays reachable: {text}"
+                );
+            }
+            shadow_commands::CommandResult::Error(e) => {
+                panic!("the dream builtin stays reachable: {e:?}")
+            }
+        }
+        match full.dispatch("remember", "") {
+            shadow_commands::CommandResult::Output(text) => {
+                assert!(
+                    text.contains("remember"),
+                    "the builtin stays reachable: {text}"
+                );
+            }
+            shadow_commands::CommandResult::Error(e) => {
+                panic!("the remember builtin stays reachable: {e:?}")
+            }
+        }
+        assert_eq!(route_submit("/mcp"), SubmitRoute::Mcp);
+        let dispatcher_entries: Vec<(String, String)> = stock
+            .entries()
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+            .collect();
+        let full_entries =
+            completion_slash_entries(&dispatcher_entries, shadow_protocol::StartupProfile::Full);
+        let names: Vec<&str> = full_entries.iter().map(|(name, _)| name.as_str()).collect();
+        for kept in ["dream", "remember", "mcp"] {
+            assert!(
+                names.contains(&kept),
+                "/{kept} stays listed under Full: {names:?}"
+            );
+        }
     }
 
     #[test]
@@ -15144,7 +15573,7 @@ mod tests {
         // 183 revision): the `/mcp` command itself stays in the completion
         // universe with its one-sentence explanation, and the retired
         // parameter form no longer appears anywhere in the help face.
-        let entries = completion_slash_entries(&[]);
+        let entries = completion_slash_entries(&[], shadow_protocol::StartupProfile::Full);
         let (_, description) = entries
             .iter()
             .find(|(name, _)| name == "mcp")

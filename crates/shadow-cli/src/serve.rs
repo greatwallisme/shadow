@@ -104,6 +104,10 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
 /// adopts it — the composed-prompt discipline (158) and the memory/single
 /// resolution (160) are shared verbatim, so a serve session sees the same
 /// system prompt a `shadow run` session would.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one-shot assembly: the profile gates read as one linear script beside the faces they guard (contract 207); splitting them would hide the ordering constraints the run/interactive assemblies share"
+)]
 async fn assemble_driver(
     startup_profile: shadow_protocol::StartupProfile,
 ) -> Result<(ServeRunner, Arc<shadow_core::tools::ParkQuestionGate>), String> {
@@ -116,19 +120,25 @@ async fn assemble_driver(
             return Err(e);
         }
     };
-    let provider = crate::run::build_provider(None, config.as_ref(), None)?;
-    let mut registry = shadow_core::tooling::builtin_registry();
+    let provider =
+        crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
+    let mut registry = if startup_profile.is_minimal() {
+        shadow_core::tooling::minimal_core_registry()
+    } else {
+        shadow_core::tooling::builtin_registry()
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as the other
     // entries; `cwd` is cloned into the context below, so it stays live).
-    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
+    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs_for_profile(
         &cwd,
         crate::run::global_agents_dir(),
         config
             .as_ref()
             .is_some_and(shadow_config::Config::project_trusted),
+        startup_profile,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
@@ -165,22 +175,44 @@ async fn assemble_driver(
         accepts_images,
     )
     .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::tools::QuestionGate>);
-    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract-156 registration rides the resolved context; contract 206
+    // keeps both web tools outside the Minimal core six — the registration
+    // face stays Full-only.
+    if !startup_profile.is_minimal() {
+        shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    }
     // Contract 183: reports are the serve-side `mcp.servers` increment
     // source; the failed list rides for parity with interactive/rpc.
-    let (_mcp_reports, _mcp_failed) =
-        crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
-    let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
+    // Contract 207: Minimal skips the wiring entirely — zero connections,
+    // zero MCP tools, zero prompt recomposition.
+    if !startup_profile.is_minimal() {
+        let (_mcp_reports, _mcp_failed) =
+            crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
+    }
     // Contract 204 lifecycle note (review round D3): the serve manager's
     // lifetime is the PROCESS lifetime — sessions do not reap it (the route
     // table and registry outlive any one session by design, and serve has
     // no natural exit funnel); process shutdown relies on kill_on_drop. A
-    // zero-`[lsp]` deployment never constructs one.
-    let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());
+    // zero-`[lsp]` deployment never constructs one. Contract 207: Minimal
+    // attaches neither face — no route entry, no edit-sync hook, no
+    // diagnostics source, no server process can ever spawn.
+    let lsp_manager = if startup_profile.is_minimal() {
+        None
+    } else {
+        crate::run::wire_lsp_into_registry(&registry, config.as_ref())
+    };
+    let context = if startup_profile.is_minimal() {
+        context
+    } else {
+        crate::run::attach_lsp_faces(context, lsp_manager.as_ref())
+    };
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
+    // Contract 207: Minimal treats the experimental channel as off.
     let flags = crate::run::flag_state_from(config.as_ref())?;
-    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+    if !startup_profile.is_minimal() {
+        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+    }
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent
@@ -209,15 +241,28 @@ async fn assemble_driver(
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
-    crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
+    // Contract 207: under Minimal the assembled registry is hard-disabled —
+    // zero-execution equivalent face, every `HookEvent` dispatch a no-op.
+    crate::run::apply_hooks_for_profile(
+        &mut agent,
+        &wired_context,
+        config.as_ref(),
+        startup_profile,
+    )?;
     // The ONE memory-aware assembly (contract 160, the same call the CLI
     // entries make): renders the AGENTS.md chain, `[project] instructions`,
     // the memory index layer and the skills listing into the composed system
     // prompt, and resolves the store + typed settings the recaller builds
     // over. Invalid `[memory]` config fails the serve startup with the same
     // classified diagnostics — never a silent empty-layer session.
-    let (memory_store, memory_settings, _) =
-        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    // Contract 207: under Minimal the whole pipeline is the `(None, _)`
+    // disabled semantics — no store, no resolver, no recaller, zero
+    // extraction / dream / recall events.
+    let (memory_store, memory_settings, _) = crate::run::apply_memory_instructions_for_profile(
+        &mut agent,
+        config.as_ref(),
+        startup_profile,
+    )?;
     // The turn-end recaller (contract 160): serve sessions observe completed
     // turns exactly like `shadow run` does. The exit-drain arm (`drain` /
     // dream) is a long-lived-server non-goal: the process has no exit

@@ -1156,7 +1156,7 @@ fn test_interactive_precheck_precedes_provider() {
         // (the sink third arg loosened this to a bare call once): the
         // interactive assembly still constructs the provider FROM the
         // prechecked config, not any build_provider occurrence.
-        .find("crate::run::build_provider(None, config.as_ref()")
+        .find("crate::run::build_provider_for_profile(")
         .expect("the provider construction exists");
     assert!(
         precheck < provider,
@@ -1202,7 +1202,7 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
         .expect("run_tui doc follows build_agent");
     let build_agent = &production[build_start..build_end];
     assert!(
-        build_agent.contains("start_mcp_background_wiring"),
+        build_agent.contains("mcp_background_wiring_for_profile"),
         "build_agent starts the background wiring"
     );
     assert!(
