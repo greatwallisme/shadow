@@ -413,6 +413,7 @@ impl Tool for AskUserQuestionTool {
             // timeout, declared on the definition (2026-09-11 review fix —
             // the orchestrator reads this attribute, no tool-name match).
             parks_on_operator: true,
+            self_bounded: false,
             // The operator sits at the main loop, never inside a subagent
             // (2026-09-11 review fix: the subagent face filters on this
             // attribute, no tool-name match).

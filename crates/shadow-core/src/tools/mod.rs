@@ -62,6 +62,14 @@ pub struct ToolDefinition {
     /// (2026-09-11 review fix, contract 189 — same declaration pattern as
     /// `outer_timeout_arg` above).
     pub parks_on_operator: bool,
+    /// The tool enforces its own whole-call deadline and must NOT be wrapped
+    /// in the orchestrator's per-call outer timeout: dropping the future
+    /// would discard the tool's record-completion path — for the task tool,
+    /// the subagent runtime's usage/stop records (the exact loss shape
+    /// review fix 188-F1 closed for cancellation, reintroduced through the
+    /// timeout back door). Declared here instead of an orchestrator-side
+    /// tool-name match, same pattern as `parks_on_operator` (contract 208).
+    pub self_bounded: bool,
     /// The tool may only run in the main agent's registry: it needs the
     /// operator, which a subagent does not have (its caller is the parent
     /// loop's tool face, not a human). The subagent face filters on this
@@ -1329,6 +1337,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
             })
@@ -1394,6 +1403,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
             })
@@ -1462,6 +1472,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
             })
@@ -1524,6 +1535,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
             })
@@ -1621,6 +1633,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
             })

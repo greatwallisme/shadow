@@ -1197,6 +1197,14 @@ pub struct SessionLimits {
     pub max_output_tokens: Option<u64>,
     /// Opt-in whole-turn wall clock from `[agent] turn_timeout_secs`.
     pub turn_timeout: Option<std::time::Duration>,
+    /// Opt-in whole-run wall clock for subagent delegations from
+    /// `[agent] subagent_turn_timeout_secs` (contract 208): `None` (the
+    /// default, spelled `0`) leaves a delegation unbounded in wall clock —
+    /// still bounded per step by the provider stream idle timeout and the
+    /// per-call exec timeout. Kept separate from `turn_timeout` so the
+    /// parent turn's budget never doubles as the child's model-latency
+    /// budget (the coupling killed healthy delegations at ~119s).
+    pub subagent_turn_timeout: Option<std::time::Duration>,
     /// Resolved image-acceptance bit (contract 181):
     /// `[provider.<active>] accept_images` override ?? the supplied
     /// capability default. `false` on an OpenAI-compatible endpoint without
@@ -1356,6 +1364,7 @@ pub fn resolve_session_limits_with_images(
             context_window: capability_context_window,
             max_output_tokens: None,
             turn_timeout: None,
+            subagent_turn_timeout: None,
             accepts_images: capability_accepts_images,
         });
     };
@@ -1369,6 +1378,12 @@ pub fn resolve_session_limits_with_images(
         read_positive_u64(config, &format!("provider.{active}.max_output_tokens"))?;
     // `turn_timeout_secs = 0` means explicitly unbounded (the default).
     let turn_timeout = read_non_negative_u64(config, "agent.turn_timeout_secs")?
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_secs);
+    // `subagent_turn_timeout_secs = 0` means explicitly unbounded (the
+    // default, contract 208): a delegation's wall clock is opt-in and
+    // independent of the parent turn's own whole-turn budget.
+    let subagent_turn_timeout = read_non_negative_u64(config, "agent.subagent_turn_timeout_secs")?
         .filter(|value| *value > 0)
         .map(std::time::Duration::from_secs);
     // `accept_images` overrides the capability bit either way (contract
@@ -1388,6 +1403,7 @@ pub fn resolve_session_limits_with_images(
         context_window,
         max_output_tokens,
         turn_timeout,
+        subagent_turn_timeout,
         accepts_images,
     })
 }
@@ -2950,6 +2966,52 @@ mod tests {
             .load()
             .expect("loads merged config");
         assert_eq!(config.permission_mode(), "allow");
+    }
+
+    #[test]
+    fn test_subagent_turn_timeout_key_resolution() {
+        // Contract 208: the dedicated subagent whole-run clock resolves
+        // from `[agent] subagent_turn_timeout_secs` into
+        // SessionLimits.subagent_turn_timeout.
+        let global =
+            toml::from_str("[agent]\nsubagent_turn_timeout_secs = 300\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        let limits = super::resolve_session_limits_with_images(200_000, false, Some(&config))
+            .expect("resolves limits");
+        assert_eq!(
+            limits.subagent_turn_timeout,
+            Some(std::time::Duration::from_mins(5)),
+            "the dedicated key resolves into the subagent clock"
+        );
+    }
+
+    #[test]
+    fn test_subagent_turn_timeout_zero_is_unbounded() {
+        // `0` is the explicit unbounded spelling (the same convention as
+        // the parent turn's key); absence resolves identically — a
+        // delegation is unbounded in wall clock by default.
+        let zero =
+            toml::from_str("[agent]\nsubagent_turn_timeout_secs = 0\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(zero)
+            .load()
+            .expect("loads merged config");
+        let limits = super::resolve_session_limits_with_images(200_000, false, Some(&config))
+            .expect("resolves limits");
+        assert_eq!(limits.subagent_turn_timeout, None, "0 spells unbounded");
+
+        let config = loader_with(BTreeMap::new())
+            .load()
+            .expect("loads merged config");
+        let limits = super::resolve_session_limits_with_images(200_000, false, Some(&config))
+            .expect("resolves limits");
+        assert_eq!(
+            limits.subagent_turn_timeout, None,
+            "absence spells unbounded"
+        );
     }
 
     #[test]

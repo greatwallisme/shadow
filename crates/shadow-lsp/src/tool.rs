@@ -157,6 +157,7 @@ impl LspTool {
                 external_output: true,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: true,
             },
             manager,

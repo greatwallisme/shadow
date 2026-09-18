@@ -333,7 +333,12 @@ async fn run_one(
         .map_or(ctx.timeout, |ms| {
             std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT)
         });
-    let outcome = if block || ask_gated || parks_on_operator {
+    // Contract 208: a self-bounded tool (the task tool) owns its whole-call
+    // deadline. Wrapping it in the outer timeout would drop the future
+    // mid-delegation and discard the runtime's usage/stop records — the
+    // same loss shape 188-F1 closed for cancellation, so the exemption
+    // joins the block/parks arm rather than shortening any budget.
+    let outcome = if block || ask_gated || parks_on_operator || tool.definition().self_bounded {
         finish_outcome(
             tool.as_ref(),
             &call_ctx,
@@ -610,6 +615,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             },
             concurrent,
@@ -783,6 +789,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             },
             concurrent,
@@ -896,6 +903,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             },
         }));
@@ -995,6 +1003,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 })
             }
@@ -1336,6 +1345,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
                 start,
@@ -1463,6 +1473,79 @@ mod tests {
         assert!(
             !unmarked[0].ok,
             "an unmarked slow Cancel call still times out"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_self_bounded_tool_skips_outer_timeout() {
+        // Contract 208: a self-bounded tool (the task tool) owns its
+        // whole-call deadline — the outer per-call timeout must NOT wrap
+        // it, because dropping the future mid-run would discard the tool's
+        // record-completion path (188-F1's loss shape through the timeout
+        // back door). A run longer than the exec budget completes; the
+        // control (a plain slow tool) still times out, proving the
+        // exemption is keyed on the declared flag, not the runtime.
+        #[derive(Debug)]
+        struct SelfBoundedSlowTool;
+        impl Tool for SelfBoundedSlowTool {
+            fn definition(&self) -> &ToolDefinition {
+                static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+                DEF.get_or_init(|| ToolDefinition {
+                    name: "self-bounded-slow".to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: true,
+                    main_agent_only: false,
+                })
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Ok(ToolOutput::ok("delegation done"))
+                })
+            }
+        }
+        let registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "plain-slow",
+            InterruptBehavior::Cancel,
+            200,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ));
+        registry.register(Arc::new(SelfBoundedSlowTool));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (mut ctx, _guard) = temp_ctx();
+        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        let bounded = orchestrator
+            .execute(Arc::clone(&ctx), vec![call(0, "c-1", "self-bounded-slow")])
+            .await;
+        assert!(
+            bounded[0].ok,
+            "the self-bounded call survives past the exec budget"
+        );
+        assert!(
+            bounded[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("delegation done")),
+            "the self-bounded call returns its real result"
+        );
+        let plain = orchestrator
+            .execute(ctx, vec![call(0, "c-2", "plain-slow")])
+            .await;
+        assert!(
+            !plain[0].ok,
+            "a plain slow tool still times out (the exemption does not leak)"
         );
     }
 
@@ -1714,6 +1797,7 @@ mod tests {
                 external_output: true,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }

@@ -117,7 +117,10 @@ impl AgentHarness {
             shadow_core::subagent::ChildBoundary {
                 context_window: Some(limits.context_window),
                 max_output_tokens: limits.max_output_tokens,
-                turn_timeout: limits.turn_timeout,
+                // Contract 208: the child's whole-run clock comes from the
+                // dedicated `[agent] subagent_turn_timeout_secs` key, not
+                // the parent turn's budget.
+                turn_timeout: limits.subagent_turn_timeout,
             },
             Vec::new(),
             // The SDK harness builds with no config layers: the default
@@ -483,6 +486,7 @@ mod tests {
                 context_window: 500_000,
                 max_output_tokens: Some(4_096),
                 turn_timeout: Some(std::time::Duration::from_secs(1)),
+                subagent_turn_timeout: None,
                 accepts_images: false,
             },
         );
@@ -540,6 +544,7 @@ mod tests {
                 context_window: 128_000,
                 max_output_tokens: None,
                 turn_timeout: None,
+                subagent_turn_timeout: None,
                 accepts_images: false,
             },
         );

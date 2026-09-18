@@ -333,10 +333,11 @@ fn test_result_capped_1000() {
 
 #[test]
 fn test_event_text_capped_to_result_budget() {
-    // The event stream cannot bypass the 1000-token result cap: TextDelta
-    // payloads past the budget are dropped (contract 026 — the result never
-    // re-ents the parent uncapped, on any surface).
-    let over = "y".repeat(5000);
+    // The event stream cannot bypass the text budget (contract 208): the
+    // report face is metered by SUBAGENT_TEXT_TOKEN_CAP (7900 usable Latin
+    // tokens at 4 chars each), and a truncated batch carries the truncation
+    // marker so the derived final text cannot hide the cut.
+    let over = "y".repeat(40_000);
     let mut events = vec![shadow_protocol::Event {
         seq: 1,
         ts: chrono::Utc::now(),
@@ -347,14 +348,19 @@ fn test_event_text_capped_to_result_budget() {
         },
         origin: None,
     }];
-    let mut budget = super::ResultBudget::new();
-    budget.cap_events(&mut events);
+    let mut budgets = super::TailBudgets::new();
+    budgets.cap(&mut events);
     let clipped = events[0]
         .kind
         .text_delta_text()
         .expect("test constructs a TextDelta event");
-    assert_eq!(clipped.chars().count(), 3600, "delta clipped to budget");
-    // A later event gets nothing once the budget is spent.
+    assert_eq!(
+        clipped.chars().count(),
+        31_600 + super::TEXT_TRUNCATION_MARKER.chars().count(),
+        "delta clipped to the text budget plus the marker"
+    );
+    // A later event gets nothing once the budget is spent — but still
+    // carries the marker so the cut stays visible on every face.
     let mut second = vec![shadow_protocol::Event {
         seq: 2,
         ts: chrono::Utc::now(),
@@ -365,19 +371,25 @@ fn test_event_text_capped_to_result_budget() {
         },
         origin: None,
     }];
-    budget.cap_events(&mut second);
+    budgets.cap(&mut second);
     let later = second[0]
         .kind
         .text_delta_text()
         .expect("test constructs a TextDelta event");
-    assert!(later.is_empty(), "budget exhausted: later delta dropped");
+    assert_eq!(
+        later,
+        super::TEXT_TRUNCATION_MARKER,
+        "budget exhausted: later delta is the marker only"
+    );
 }
 
 #[test]
-fn test_error_and_tool_payloads_share_result_budget() {
-    // Error messages and tool-call arguments are parent-visible payloads:
-    // they draw from the SAME budget as the text deltas and final text, so a
-    // large error trace cannot bypass the cap (contract 026).
+fn test_error_and_tool_args_share_payload_budget_not_text() {
+    // Error messages and tool-call arguments are parent-visible payloads
+    // (contract 208): they draw from the shared PAYLOAD budget so a large
+    // error trace cannot bypass the cap — but unlike the pre-208 unified
+    // accounting they never touch the report's text budget.
+    let mut budgets = super::TailBudgets::new();
     let mut events = vec![shadow_protocol::Event {
         seq: 1,
         ts: chrono::Utc::now(),
@@ -388,8 +400,7 @@ fn test_error_and_tool_payloads_share_result_budget() {
         },
         origin: None,
     }];
-    let mut budget = super::ResultBudget::new();
-    budget.cap_events(&mut events);
+    budgets.cap(&mut events);
     if let EventKind::Error { message, .. } = &events[0].kind {
         assert_eq!(message.chars().count(), 3600, "error text capped");
     } else {
@@ -398,32 +409,198 @@ fn test_error_and_tool_payloads_share_result_budget() {
             "test constructs an Error event"
         );
     }
-    // With the budget spent, the final text gets nothing.
-    let final_text = budget.cap_string("result".to_owned());
-    assert!(final_text.is_empty(), "final text shares the spent budget");
-}
-
-#[test]
-fn test_events_and_final_text_share_one_budget() {
-    // Combined re-entry (events + final text) never exceeds the single
-    // 1000-token budget: half spent on deltas leaves half for the result.
-    let mut budget = super::ResultBudget::new();
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
+    // The spent PAYLOAD budget leaves the TEXT budget untouched: a report
+    // written after a budget-eating error survives in full (the fix the
+    // 21-character-empty-shell failure demanded).
+    let mut report = vec![shadow_protocol::Event {
+        seq: 2,
         ts: chrono::Utc::now(),
         turn_id: "t".to_owned(),
         kind: EventKind::TextDelta {
             index: 0,
-            text: "d".repeat(1800),
+            text: "r".repeat(4000),
         },
         origin: None,
     }];
-    budget.cap_events(&mut events);
-    let final_text = budget.cap_string("r".repeat(5000));
+    budgets.cap(&mut report);
+    let report_text = report[0]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
     assert_eq!(
-        final_text.chars().count(),
-        1800,
-        "only the other half remains"
+        report_text.chars().count(),
+        4000,
+        "text budget is independent of the payload budget"
+    );
+}
+
+#[tokio::test]
+async fn test_report_budget_enlarged_survives_long_report() {
+    // Contract 208: the enlarged TEXT budget (7900 usable tokens) carries a
+    // real-world-sized report end to end — the observed failure class saw a
+    // 7270 completion-token report wiped to its 21-character opening line
+    // by the old unified 900-token budget.
+    let long = "x".repeat(28_000);
+    let provider: Arc<dyn Provider> = Arc::new(LongTextProvider { text: long });
+    let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
+    let (events, result) = runtime
+        .run("general-purpose", "produce a long answer")
+        .await
+        .expect("spawn succeeds");
+    let delta_chars: usize = events
+        .iter()
+        .filter_map(|e| e.kind.text_delta_text())
+        .map(str::chars)
+        .map(Iterator::count)
+        .sum();
+    assert_eq!(
+        delta_chars, 28_000,
+        "a 7000-token report survives untruncated"
+    );
+    assert_eq!(
+        result.chars().count(),
+        28_000,
+        "the full report reaches the parent"
+    );
+    assert!(
+        !result.contains(super::TEXT_TRUNCATION_MARKER),
+        "no truncation marker on a budget-fitting report"
+    );
+}
+
+#[tokio::test]
+async fn test_text_truncation_marker_on_both_faces() {
+    // Contract 208: text past the budget truncates and the marker rides the
+    // capped event stream — the final text DERIVED from that stream ends
+    // with the same bytes, so the event face and the injection face cannot
+    // drift (contract 105's no-drift clause under the new accounting).
+    let long = "x".repeat(40_000);
+    let provider: Arc<dyn Provider> = Arc::new(LongTextProvider { text: long });
+    let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
+    let (events, result) = runtime
+        .run("general-purpose", "produce a long answer")
+        .await
+        .expect("spawn succeeds");
+    assert!(
+        result.ends_with(super::TEXT_TRUNCATION_MARKER),
+        "the injected result carries the truncation marker"
+    );
+    let delta = events
+        .iter()
+        .filter_map(|e| e.kind.text_delta_text())
+        .collect::<String>();
+    assert!(
+        delta.ends_with(super::TEXT_TRUNCATION_MARKER),
+        "the capped event stream carries the same marker bytes"
+    );
+    assert_eq!(
+        result, delta,
+        "event face and injection face are byte-identical"
+    );
+    let kept = delta
+        .strip_suffix(super::TEXT_TRUNCATION_MARKER)
+        .expect("marker present");
+    assert_eq!(
+        kept.chars().count(),
+        31_600,
+        "the report truncates exactly at the usable text budget"
+    );
+}
+
+#[tokio::test]
+async fn test_payload_budget_still_caps_1000() {
+    // Contract 208: the PAYLOAD ceiling is unchanged — a text-free
+    // (tool-only) child's big result truncates at the RESULT_TOKEN_CAP
+    // budget on the event face, and the final answer still reaches the
+    // parent through the independent fallback budget (contract 097/113).
+    let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
+    let runtime = answer_tool_runtime(provider, &"f".repeat(6_000));
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    let payload_chars: usize = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Inline(text),
+                ..
+            } => Some(text.chars().count()),
+            _ => None,
+        })
+        .sum();
+    // The payload pass charges the ToolCall arguments (~4 tokens) BEFORE
+    // the result, so the result keeps 896 of the 900 usable tokens:
+    // 896 Latin tokens = 3584 chars. The ceiling itself is unchanged.
+    assert_eq!(
+        payload_chars, 3_584,
+        "the tool payload stays capped by the unchanged 1000-token budget"
+    );
+    assert!(
+        !result.is_empty() && result.chars().count() <= 3_600,
+        "the fallback still delivers the (capped) product to the parent"
+    );
+}
+
+#[test]
+fn test_text_survives_payload_exhaustion() {
+    // Contract 208: a large tool result can no longer wipe the report. The
+    // payload pass alone meters the ToolResult; the text pass alone meters
+    // the TextDelta — neither charge reaches the other budget.
+    let mut budgets = super::TailBudgets::new();
+    let mut events = vec![
+        shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::ToolResult {
+                call_id: "call-1".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Inline("f".repeat(5000)),
+            },
+            origin: None,
+        },
+        shadow_protocol::Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: "d".repeat(4000),
+            },
+            origin: None,
+        },
+    ];
+    budgets.cap(&mut events);
+    let payload_len = match &events[0].kind {
+        EventKind::ToolResult {
+            reference: shadow_protocol::ToolResultRef::Inline(text),
+            ..
+        } => text.chars().count(),
+        other => panic!("test constructs a ToolResult event, got {other:?}"),
+    };
+    assert_eq!(
+        payload_len, 3600,
+        "tool result capped by the payload budget"
+    );
+    let delta = events[1]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert_eq!(
+        delta.chars().count(),
+        4000,
+        "report survives the payload-heavy batch untouched"
+    );
+    assert_eq!(
+        budgets.payload.remaining_tokens, 0,
+        "payload budget exhausted by the result"
+    );
+    assert_eq!(
+        budgets.text.remaining_tokens, 6900,
+        "text budget charged only by the delta (1000 tokens)"
     );
 }
 
@@ -444,8 +621,8 @@ fn test_tool_call_truncation_never_bypasses_budget() {
         },
         origin: None,
     }];
-    let mut budget = super::ResultBudget::new();
-    budget.cap_events(&mut events);
+    let mut budgets = super::TailBudgets::new();
+    budgets.cap(&mut events);
     let arguments = events[0]
         .kind
         .tool_call_arguments()
@@ -540,33 +717,34 @@ async fn test_final_text_derived_from_capped_events_not_double_charged() {
         .run("general-purpose", "produce a long answer")
         .await
         .expect("spawn succeeds");
-    // The injected final text is NOT empty — it carries the budget-capped
-    // (3600-char) content, not a wiped string.
+    // The injected final text is NOT empty — it carries the text-budget
+    // content (4000 Latin chars fit the 7900 usable tokens untruncated),
+    // not a wiped string, and no truncation marker rides along.
     assert!(
         !result.is_empty(),
         "final text must survive (no double charge), got empty result"
     );
-    // The combined parent-visible payload (event deltas + injected final)
-    // stays within the 1000-token budget because the final text IS the capped
-    // event text — the same bytes are never charged twice.
+    // The final text IS the capped event text — the same bytes are never
+    // charged twice (contract 097), now metered by the text budget
+    // (contract 208).
     let delta_chars: usize = events
         .iter()
         .filter_map(|e| e.kind.text_delta_text())
         .map(|t| t.chars().count())
         .sum();
     assert!(
-        delta_chars <= 3600,
-        "event deltas capped to the 900-token budget, got {delta_chars}"
+        delta_chars <= 31_600,
+        "event deltas capped to the text budget, got {delta_chars}"
     );
-    assert_eq!(result.chars().count(), delta_chars.min(3600));
+    assert_eq!(result.chars().count(), delta_chars);
 }
 
 #[test]
 fn test_result_budget_charges_bytes_once() {
-    // Guard: the same text passed through cap_events (as a TextDelta) and then
-    // read back as the derived final text must not be double-charged. The
-    // budget reports the delta's cost ONCE.
-    let mut budget = super::ResultBudget::new();
+    // Guard: the same text passed through the tail capping (as a TextDelta)
+    // and then read back as the derived final text must not be double-
+    // charged. The budget reports the delta's cost ONCE.
+    let mut budgets = super::TailBudgets::new();
     let text = "d".repeat(400);
     let mut events = vec![shadow_protocol::Event {
         seq: 1,
@@ -578,9 +756,17 @@ fn test_result_budget_charges_bytes_once() {
         },
         origin: None,
     }];
-    budget.cap_events(&mut events);
-    // 400 Latin chars = 100 tokens consumed of the 900-token budget.
-    assert_eq!(budget.remaining_tokens, 800, "one charge for the delta");
+    budgets.cap(&mut events);
+    // 400 Latin chars = 100 tokens consumed of the 7900-token TEXT budget
+    // (contract 208: the report face), the payload budget untouched.
+    assert_eq!(
+        budgets.text.remaining_tokens, 7800,
+        "one charge for the delta"
+    );
+    assert_eq!(
+        budgets.payload.remaining_tokens, 900,
+        "payload budget untouched by a text delta"
+    );
     // Re-reading the same (capped) text as the final view charges nothing.
     let derived = events[0]
         .kind
@@ -835,59 +1021,73 @@ fn tool_runtime(provider: Arc<dyn Provider>) -> Arc<SubagentRuntime> {
 
 #[tokio::test]
 async fn test_tool_heavy_turn_final_matches_capped_events() {
-    // A tool payload that exhausts the event budget, then a long final text:
-    // the injected final text equals the (wiped) event-visible text — never a
-    // fresh-budget re-read of the child's full answer (contract 105).
+    // A tool payload that exhausts the PAYLOAD budget, then a long final
+    // text: the report survives on the text budget (contract 208 — the
+    // pre-208 unified accounting wiped it to empty), and the injected final
+    // text is still the capped event face itself, never a fresh-budget
+    // re-read of the child's full answer (contract 105).
     let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
         &"v".repeat(5_000),
         &"x".repeat(4_000),
     ));
-    let runtime = tool_runtime(provider);
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("static")));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                max_turns: Some(1),
+                ..tool_spec()
+            },
+        ]),
+    );
     let (events, result) = runtime
         .run("general-purpose", "do the work")
         .await
         .expect("spawn succeeds");
-    let delta_chars: usize = events
+    let delta = events
         .iter()
         .filter_map(|e| e.kind.text_delta_text())
-        .map(str::chars)
-        .map(Iterator::count)
-        .sum();
-    assert_eq!(delta_chars, 0, "the wiped delta is empty on the event face");
+        .collect::<String>();
     assert_eq!(
-        result, "",
+        delta.chars().count(),
+        4_000,
+        "the report survives the payload-heavy turn on the text budget"
+    );
+    assert_eq!(
+        result, delta,
         "the injected text matches the event face (no fresh-budget refund)"
+    );
+    assert!(
+        !result.contains(super::TEXT_TRUNCATION_MARKER),
+        "the report fits the text budget untruncated"
     );
 }
 
 #[tokio::test]
 async fn test_partially_charged_final_not_refunded() {
-    // A tool round consuming 800 of the 900 event-budget tokens, then a
-    // 400-token final text: the result is truncated to the remaining 100
-    // tokens (400 chars) — the full answer is NOT re-read (contract 105).
+    // A payload-heavy tool round, then a 1600-char final text: the TEXT
+    // budget (contract 208) carries the answer in full, and the result is
+    // still the capped event text itself — never the child's full answer
+    // re-read through a fresh budget (contract 105's no-refund rule holds
+    // under the split accounting).
     let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
         &"v".repeat(3_200),
         &"x".repeat(1_600),
     ));
-    let runtime = tool_runtime(provider);
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("static")));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                max_turns: Some(1),
+                ..tool_spec()
+            },
+        ]),
+    );
     let (events, result) = runtime
         .run("general-purpose", "do the work")
         .await
         .expect("spawn succeeds");
-    // The tool round spends most of the 900-token budget (the JSON-wrapped
-    // arguments plus the tool result), so the final text truncates to the
-    // remaining ~94 tokens — it is NOT the full 400-token answer re-read
-    // through a fresh budget.
-    assert!(
-        result.chars().count() < 400,
-        "the result is truncated below the full answer, got {} chars",
-        result.chars().count()
-    );
-    assert_eq!(
-        result.chars().count() % 4,
-        0,
-        "latin truncation lands on a 4-char token boundary"
-    );
     let delta_chars: usize = events
         .iter()
         .filter_map(|e| e.kind.text_delta_text())
@@ -895,17 +1095,27 @@ async fn test_partially_charged_final_not_refunded() {
         .map(Iterator::count)
         .sum();
     assert_eq!(
-        delta_chars,
+        delta_chars, 1_600,
+        "the answer fits the text budget untouched by the payload spend"
+    );
+    assert_eq!(
         result.chars().count(),
-        "the event face shows the same truncated text as the injected result"
+        delta_chars,
+        "the injected result is the event face, not a fresh re-read"
+    );
+    assert!(
+        !result.contains(super::TEXT_TRUNCATION_MARKER),
+        "no truncation marker: the answer fits the text budget"
     );
 }
 
 #[tokio::test]
 async fn test_combined_parent_visible_within_cap() {
-    // The combined parent-visible payload (capped event texts + injected
-    // result) never exceeds RESULT_TOKEN_CAP — the invariant the wiped-text
-    // fallback refund used to break (contract 105).
+    // The parent-visible payload stays within its budgets (contract 208):
+    // the payload class (tool result + call arguments) within the
+    // RESULT_TOKEN_CAP budget, the text class (report deltas) within the
+    // SUBAGENT_TEXT_TOKEN_CAP budget — and the injected result adds no
+    // charge beyond the event text it views (contract 105).
     let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
         &"v".repeat(5_000),
         &"x".repeat(4_000),
@@ -915,24 +1125,36 @@ async fn test_combined_parent_visible_within_cap() {
         .run("general-purpose", "do the work")
         .await
         .expect("spawn succeeds");
-    let charged: u64 = events
-        .iter()
-        .map(|e| match &e.kind {
-            EventKind::TextDelta { text, .. }
-            | EventKind::ToolResult {
-                reference: shadow_protocol::ToolResultRef::Inline(text),
-                ..
-            } => crate::compaction::estimate_tokens(text),
-            EventKind::ToolCall { arguments, .. } => {
-                crate::compaction::estimate_tokens(&arguments.to_string())
+    let mut payload = 0u64;
+    let mut text = 0u64;
+    for e in &events {
+        match &e.kind {
+            EventKind::TextDelta { text: delta, .. } => {
+                text += crate::compaction::estimate_tokens(delta);
             }
-            _ => 0,
-        })
-        .sum::<u64>()
-        + crate::compaction::estimate_tokens(&result);
+            EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Inline(delta),
+                ..
+            } => payload += crate::compaction::estimate_tokens(delta),
+            EventKind::ToolCall { arguments, .. } => {
+                payload += crate::compaction::estimate_tokens(&arguments.to_string());
+            }
+            _ => {}
+        }
+    }
     assert!(
-        charged <= super::RESULT_TOKEN_CAP as u64,
-        "combined parent-visible payload {charged} exceeds the result cap"
+        payload <= super::RESULT_TOKEN_CAP as u64,
+        "payload charge {payload} exceeds the payload cap (the degraded-JSON \
+         argument face may round a few tokens over the usable budget)"
+    );
+    assert!(
+        text <= (super::SUBAGENT_TEXT_TOKEN_CAP - super::WRAPPER_RESERVE_TOKENS) as u64,
+        "text charge {text} exceeds the text budget"
+    );
+    assert_eq!(
+        crate::compaction::estimate_tokens(&result),
+        text,
+        "the result view adds no charge beyond the event text"
     );
 }
 
@@ -1328,6 +1550,7 @@ impl StaticTool {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             },
             output: output.to_owned(),
@@ -1960,6 +2183,7 @@ fn test_depth_two_registry_filters_task() {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }
@@ -2978,17 +3202,15 @@ async fn test_fanout_fifth_queues() {
 
 #[tokio::test]
 async fn test_queue_time_counts_toward_timeout() {
-    // Queue time counts toward the boundary's whole-turn budget (the
-    // contract-186 decision in kind) — and the test makes the DEDUCTION
-    // the decisive variable. With 2 permits, the first wave (400ms) holds
-    // both; w3 (300ms runtime) is admitted at ~400ms with only ~200ms left
-    // of its 600ms budget and times out. The delays key off the PROMPT
-    // (the file's deterministic idiom). Slack analysis: the wave clears at
-    // 400ms against 600ms (1.5x); the deduction face fires at ~200ms
-    // remaining against a 300ms runtime (1.5x); the no-deduction counter-
-    // factual (600ms full budget vs 300ms runtime) sits at 2x — every side
-    // clears scheduling jitter, so the verdict tracks the SEMANTICS, not
-    // the machine.
+    // Contract 208 revision: the queue budget (the context's exec timeout
+    // minus the admission grace) is a SEPARATE limit from the run. A spawn
+    // that cannot clear the gate within it fails fast with a recorded stop
+    // (188-F3), while a spawn that CLEARS the queue gets its full run
+    // budget — queue time no longer deducts. With 2 permits, the first
+    // wave (400ms) holds both; w3's queue budget (~249ms from a 1250ms
+    // exec timeout) expires while the wave still holds — deterministic
+    // (1.6x slack) — and the admitted pair runs 400ms against that same
+    // 249ms admission budget to completion, proving no deduction.
     #[derive(Debug)]
     struct PromptTimedProvider;
     impl Provider for PromptTimedProvider {
@@ -3013,12 +3235,7 @@ async fn test_queue_time_counts_toward_timeout() {
                 .and_then(|m| m.content.clone())
                 .unwrap_or_default();
             Box::pin(async move {
-                let delay = if key.contains('3') {
-                    std::time::Duration::from_millis(300)
-                } else {
-                    std::time::Duration::from_millis(400)
-                };
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 Ok(Box::pin(futures::stream::iter(vec![
                     Ok(ProviderChunk::Text { text: key }),
                     Ok(ProviderChunk::Usage {
@@ -3031,11 +3248,18 @@ async fn test_queue_time_counts_toward_timeout() {
         }
     }
     let provider: Arc<dyn Provider> = Arc::new(PromptTimedProvider);
+    let context = {
+        let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
+        Arc::new(
+            ToolContext::new(dir.clone(), dir)
+                .with_exec_timeout(std::time::Duration::from_millis(1_250)),
+        )
+    };
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
             Arc::new(ToolRegistry::new()),
-            temp_context(),
+            context,
         )
         .with_specs(vec![
             SubagentSpec::new("w1"),
@@ -3047,7 +3271,7 @@ async fn test_queue_time_counts_toward_timeout() {
         .with_child_boundary(ChildBoundary {
             context_window: None,
             max_output_tokens: None,
-            turn_timeout: Some(std::time::Duration::from_millis(600)),
+            turn_timeout: None,
         }),
     );
     let results = tokio::join!(
@@ -3055,29 +3279,424 @@ async fn test_queue_time_counts_toward_timeout() {
         runtime.run("w2", "2"),
         runtime.run("w3", "3")
     );
-    let (first, second, third) = results;
     assert!(
-        first.is_ok() && second.is_ok(),
-        "the admitted pair runs within budget"
+        results.0.is_ok() && results.1.is_ok(),
+        "the admitted pair runs its FULL budget — queue time does not deduct"
     );
-    // The queued third spawn is admitted with an exhausted run budget: its
-    // child loop times out immediately and the delegation surfaces the
-    // failure through the FULL lifecycle record set (error + stop ok=false)
-    // inside `Err(FailedWithRecords)` — never a record-free Err.
-    let (third_events, _) = delegation_outcome(third);
+    // The third spawn never clears the queue: the expiry is a regular,
+    // recorded failure — a stop(ok:false) record under the queue-expiry
+    // marker, no start record (never admitted).
+    let Err(super::SubagentError::FailedWithRecords { records, error }) = results.2 else {
+        panic!(
+            "the queue-expired spawn fails with records, got {:?}",
+            results.2.as_ref().map(|_| "ok")
+        );
+    };
     assert!(
-        third_events.iter().any(|e| matches!(
+        error.contains("queued past the admission budget"),
+        "the failure names the queue budget, got {error}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the queue expiry reports a not-ok stop: {records:?}"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
+        "a queue-expired spawn was never admitted (no start record)"
+    );
+}
+
+#[tokio::test]
+async fn test_subagent_run_unbounded_by_default() {
+    // Contract 208: the default delegation has NO whole-run wall clock —
+    // the context's exec timeout derives only the QUEUE budget. A child
+    // that legitimately runs longer than the exec timeout completes
+    // instead of dying at ~exec-timeout-minus-grace (the observed 119s
+    // failure): the 300ms run against a 1100ms context timeout (99ms
+    // admission budget) discriminates — the pre-208 shape armed the child
+    // loop at 99ms and failed.
+    #[derive(Debug)]
+    struct SlowProvider;
+    impl Provider for SlowProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text {
+                        text: "done".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 5,
+                        completion_tokens: 1,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+    let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
+    let context = {
+        let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
+        Arc::new(
+            ToolContext::new(dir.clone(), dir)
+                .with_exec_timeout(std::time::Duration::from_millis(1_100)),
+        )
+    };
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), context)
+            .with_specs(vec![SubagentSpec::new("w")]),
+    );
+    let (events, _) = runtime
+        .run("w", "go")
+        .await
+        .expect("the delegation outlives the exec-timeout admission budget");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: true, .. })),
+        "the unbounded delegation completes ok"
+    );
+}
+
+/// A provider whose first call runs one fast tool round, then stalls
+/// forever (the internal-timeout harvest fixture): the child loop's own
+/// whole-turn timeout cuts the stalled round mid-flight.
+#[derive(Debug)]
+struct ToolThenStalledProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for ToolThenStalledProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+    fn model(&self) -> &'static str {
+        "tool-then-stalled"
+    }
+    fn name(&self) -> &'static str {
+        "tool-then-stalled"
+    }
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if phase == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "static".to_owned(),
+                        arguments: serde_json::json!({ "payload": "work" }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
+                    }),
+                ])) as Streaming)
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                Ok(Box::pin(futures::stream::iter(Vec::<
+                    Result<ProviderChunk, ProviderError>,
+                >::new())) as Streaming)
+            }
+        })
+    }
+}
+
+/// A provider whose first turn completes with plain text, then stalls on
+/// the next turn (the later-turn deadline fixture): turn 1 ends after its
+/// text round; turn 2's first provider call sleeps past the deadline.
+#[derive(Debug)]
+struct TextThenStalledProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for TextThenStalledProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+    fn model(&self) -> &'static str {
+        "text-then-stalled"
+    }
+    fn name(&self) -> &'static str {
+        "text-then-stalled"
+    }
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if phase == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text {
+                        text: "turn one".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 8,
+                    }),
+                ])) as Streaming)
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                Ok(Box::pin(futures::stream::iter(Vec::<
+                    Result<ProviderChunk, ProviderError>,
+                >::new())) as Streaming)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_internal_timeout_harvests_partial_events() {
+    // Contract 208: the internal whole-turn timeout fires mid-delegation
+    // and the failure arms the harvest — the completed round's events
+    // (tool call/result + TurnUsage) land in the record set, so the
+    // SubagentUsage rollup reports the REAL rounds instead of a rounds:0
+    // fiction (the observed 119s-all-lost shape). The loop's
+    // finalization face (TurnCompleted{failure} + the "turn timed out"
+    // Error event) is part of the retained view.
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenStalledProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("static")));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context())
+            .with_specs(vec![SubagentSpec {
+                max_turns: Some(1),
+                ..tool_spec()
+            }])
+            .with_child_boundary(ChildBoundary {
+                context_window: None,
+                max_output_tokens: None,
+                turn_timeout: Some(std::time::Duration::from_millis(400)),
+            }),
+    );
+    let Err(super::SubagentError::FailedWithRecords { records, error }) =
+        runtime.run("general-purpose", "do the work").await
+    else {
+        panic!("the timed-out delegation fails with records");
+    };
+    assert!(
+        error.contains("turn timed out"),
+        "the failure is the child loop's internal timeout, got {error}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { ok: true, .. })),
+        "the completed tool round's result is harvested: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnUsage { .. })),
+        "the completed round's usage is harvested (rounds become truthful)"
+    );
+    assert!(
+        records.iter().any(|e| matches!(
             &e.kind,
-            EventKind::Error { message, .. } if message.contains("timed out")
+            EventKind::TurnCompleted {
+                failure: Some(failure),
+                ..
+            } if failure == "interrupted"
         )),
-        "the budget exhaustion surfaces as a timeout error event: {third_events:?}"
+        "the loop's finalization face is in the retained view"
     );
     assert!(
-        third_events
+        records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message == "turn timed out"
+        )),
+        "the classified timeout error event is harvested"
+    );
+    let usage = records
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::SubagentUsage { rounds, .. } => Some(*rounds),
+            _ => None,
+        })
+        .expect("usage record present");
+    assert!(usage >= 1, "usage rounds truthful, got {usage}");
+    assert!(
+        records
             .iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
         "the timed-out delegation reports not-ok"
     );
+}
+
+#[tokio::test]
+async fn test_later_turn_deadline_harvests() {
+    // Contract 208: the turn 2..N deadline is RE-ARMED inside the child
+    // loop (with_turn_timeout with the absolute deadline's remainder) —
+    // expiry runs the loop's finalization path and harvests, instead of
+    // an external tokio::timeout dropping the run_turn future and losing
+    // the turn's events. Turn 1 completes with text; turn 2 stalls past
+    // the boundary; turn 1's product AND turn 2's finalization face
+    // survive in the record set.
+    let provider: Arc<dyn Provider> = Arc::new(TextThenStalledProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
+            .with_specs(vec![SubagentSpec {
+                max_turns: Some(2),
+                ..SubagentSpec::new("general-purpose")
+            }])
+            .with_child_boundary(ChildBoundary {
+                context_window: None,
+                max_output_tokens: None,
+                turn_timeout: Some(std::time::Duration::from_millis(400)),
+            }),
+    );
+    let Err(super::SubagentError::FailedWithRecords { records, error }) =
+        runtime.run("general-purpose", "do the work").await
+    else {
+        panic!("the deadline-cut delegation fails with records");
+    };
+    assert!(
+        error.contains("turn timed out"),
+        "the deadline expiry surfaces as the loop's timeout, got {error}"
+    );
+    assert!(
+        records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::TextDelta { text, .. } if text == "turn one"
+        )),
+        "turn 1's product survives in the record set: {records:?}"
+    );
+    assert!(
+        records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::TurnCompleted {
+                failure: Some(failure),
+                ..
+            } if failure == "interrupted"
+        )),
+        "turn 2's cut went through the loop's finalization (internal re-arm), not an external drop"
+    );
+    let usage = records
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::SubagentUsage { rounds, .. } => Some(*rounds),
+            _ => None,
+        })
+        .expect("usage record present");
+    assert!(
+        usage >= 1,
+        "rounds truthful across the cut turn, got {usage}"
+    );
+}
+
+/// A provider whose first call runs one fast tool round, then fails
+/// outright (the generic-error harvest fixture).
+#[derive(Debug)]
+struct ToolThenFailingProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for ToolThenFailingProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+    fn model(&self) -> &'static str {
+        "tool-then-failing"
+    }
+    fn name(&self) -> &'static str {
+        "tool-then-failing"
+    }
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if phase == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "static".to_owned(),
+                        arguments: serde_json::json!({ "payload": "work" }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
+                    }),
+                ])) as Streaming)
+            } else {
+                Err(ProviderError::Upstream {
+                    status: 503,
+                    message: "boom".to_owned(),
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_generic_error_harvests_partial_events() {
+    // Contract 208: a generic child failure (provider 503 after a
+    // completed tool round) harvests the events the failed turn already
+    // produced — the usage rollup stays truthful and the failure reason
+    // stays visible (the Error event is not filtered out).
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenFailingProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("static")));
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                max_turns: Some(1),
+                ..tool_spec()
+            },
+        ]),
+    );
+    let Err(super::SubagentError::FailedWithRecords { records, error }) =
+        runtime.run("general-purpose", "do the work").await
+    else {
+        panic!("the provider-error delegation fails with records");
+    };
+    assert!(
+        error.contains("boom"),
+        "the provider error surfaces in the failure, got {error}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { ok: true, .. })),
+        "the completed tool round is harvested: {records:?}"
+    );
+    let usage = records
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::SubagentUsage { rounds, .. } => Some(*rounds),
+            _ => None,
+        })
+        .expect("usage record present");
+    assert!(usage >= 1, "rounds truthful after the error, got {usage}");
 }
 
 #[tokio::test]

@@ -1971,7 +1971,11 @@ pub(crate) fn child_boundary_from(
     shadow_core::subagent::ChildBoundary {
         context_window: Some(limits.context_window),
         max_output_tokens: limits.max_output_tokens,
-        turn_timeout: limits.turn_timeout,
+        // Contract 208: children take their whole-run clock from the
+        // DEDICATED `[agent] subagent_turn_timeout_secs` key — the parent
+        // turn's `[agent] turn_timeout_secs` no longer doubles as the
+        // child's model-latency budget (default None = unbounded).
+        turn_timeout: limits.subagent_turn_timeout,
     }
 }
 
@@ -7064,6 +7068,46 @@ mod tests {
     }
 
     #[test]
+    fn test_child_boundary_uses_subagent_timeout_key() {
+        // Contract 208: the child's whole-run clock comes from the
+        // dedicated subagent key. (Key-to-limits resolution is pinned in
+        // shadow-config's own tests; this pins the shared mapping every
+        // entry point uses.)
+        let limits = shadow_config::SessionLimits {
+            context_window: 200_000,
+            max_output_tokens: None,
+            turn_timeout: None,
+            subagent_turn_timeout: Some(std::time::Duration::from_mins(5)),
+            accepts_images: false,
+        };
+        let boundary = crate::run::child_boundary_from(&limits);
+        assert_eq!(
+            boundary.turn_timeout,
+            Some(std::time::Duration::from_mins(5)),
+            "the boundary takes the child clock from the dedicated key"
+        );
+    }
+
+    #[test]
+    fn test_parent_turn_timeout_no_longer_bounds_children() {
+        // Contract 208: the parent turn's `[agent] turn_timeout_secs` no
+        // longer doubles as the child's whole-run budget — a boundary built
+        // from limits whose subagent key is unset is unbounded.
+        let limits = shadow_config::SessionLimits {
+            context_window: 200_000,
+            max_output_tokens: None,
+            turn_timeout: Some(std::time::Duration::from_secs(30)),
+            subagent_turn_timeout: None,
+            accepts_images: false,
+        };
+        let boundary = crate::run::child_boundary_from(&limits);
+        assert!(
+            boundary.turn_timeout.is_none(),
+            "the parent's turn budget does not bound children"
+        );
+    }
+
+    #[test]
     fn test_compose_assembly_before_prompt_seeding() {
         // The assembly point sits before prompt seeding: driving the first
         // turn already sends the composed system prompt (and the window
@@ -7074,6 +7118,7 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: None,
             turn_timeout: None,
+            subagent_turn_timeout: None,
             accepts_images: false,
         };
         let mut agent = apply_session_limits(agent, &limits);
@@ -11362,6 +11407,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }

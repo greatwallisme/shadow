@@ -2009,6 +2009,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }
@@ -3319,6 +3320,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }
@@ -3405,6 +3407,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 },
                 delay,
@@ -3707,6 +3710,7 @@ mod tests {
                     external_output: false,
                     outer_timeout_arg: None,
                     parks_on_operator: false,
+                    self_bounded: false,
                     main_agent_only: false,
                 })
             }
@@ -6205,6 +6209,7 @@ mod tests {
                 external_output: false,
                 outer_timeout_arg: None,
                 parks_on_operator: false,
+                self_bounded: false,
                 main_agent_only: false,
             })
         }

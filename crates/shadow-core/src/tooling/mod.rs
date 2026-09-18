@@ -134,6 +134,7 @@ fn def(
         external_output,
         outer_timeout_arg: None,
         parks_on_operator: false,
+        self_bounded: false,
         main_agent_only: false,
     }
 }
@@ -2231,8 +2232,14 @@ struct TaskTool;
 impl Tool for TaskTool {
     fn definition(&self) -> &ToolDefinition {
         static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
-        DEF.get_or_init(|| {
-            def(
+        DEF.get_or_init(|| ToolDefinition {
+            // Contract 208: the delegation bounds itself (the child
+            // boundary's opt-in whole-run clock). The orchestrator's
+            // per-call outer timeout must not drop the runtime's future —
+            // that would discard the usage/stop records, 188-F1's loss
+            // shape through the timeout back door.
+            self_bounded: true,
+            ..def(
                 crate::subagent::TASK_TOOL_NAME,
                 "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent. Multiple task calls in one batch run concurrently (bounded by the subagent concurrency gate).",
                 serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." } }, "required": ["prompt"] }),

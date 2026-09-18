@@ -268,6 +268,7 @@ impl shadow_core::tools::Tool for IncumbentTool {
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
+            self_bounded: false,
             main_agent_only: false,
         })
     }
@@ -654,6 +655,7 @@ impl shadow_core::tools::Tool for StaticProbe {
             external_output: false,
             outer_timeout_arg: None,
             parks_on_operator: false,
+            self_bounded: false,
             main_agent_only: false,
         })
     }

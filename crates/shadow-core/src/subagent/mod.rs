@@ -28,12 +28,30 @@ use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
 use crate::compaction::fit_tokens;
 use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
 
-/// Result budget for a subagent's final text (contract 026): 1000 tokens,
-/// including a 100-token reserve for the wrapper text around the payload.
+/// Payload budget for a subagent's parent-visible event payloads
+/// (contract 026, re-scoped by 208): 1000 tokens over the TOOL-payload
+/// class — tool results, call arguments, error messages. The report text
+/// is metered separately by [`SUBAGENT_TEXT_TOKEN_CAP`] so a large read
+/// can no longer wipe the child's final answer.
 pub const RESULT_TOKEN_CAP: usize = 1000;
-/// Tokens reserved for the wrapper text, subtracted from [`RESULT_TOKEN_CAP`]
-/// before truncating the payload.
+/// Tokens reserved for the wrapper text, subtracted from
+/// [`RESULT_TOKEN_CAP`] and [`SUBAGENT_TEXT_TOKEN_CAP`] before truncating
+/// the payload.
 pub const WRAPPER_RESERVE_TOKENS: usize = 100;
+/// Text budget for a subagent's parent-visible report (contract 208):
+/// 8000 tokens, an order of magnitude above the payload budget because
+/// the report IS the delegation's product — the observed real-world
+/// delegation wrote a 7270 completion-token report that the old unified
+/// 900-token budget wiped down to its 21-character opening line. CC
+/// parity: the parent receives the agent's final message, not a
+/// transcript-share cap.
+pub const SUBAGENT_TEXT_TOKEN_CAP: usize = 8000;
+/// The marker appended to the LAST text event when the text budget
+/// exhausts mid-report (contract 208). It rides the capped event stream,
+/// so the derived final text carries the same bytes — the event face and
+/// the injection face cannot drift (contract 105's no-drift clause holds
+/// under the new accounting).
+const TEXT_TRUNCATION_MARKER: &str = "\n[subagent report truncated]";
 
 /// Errors surfaced by the subagent runtime.
 #[derive(Debug, Error)]
@@ -123,21 +141,14 @@ pub const DEFAULT_MAX_DEPTH: u32 = shadow_config::DEFAULT_MAX_DEPTH;
 /// same shape [`crate::tools::DEFAULT_EXEC_TIMEOUT`] rides.
 pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_CONCURRENCY;
 
-/// The minimum run budget left after a queue wait consumed the whole
-/// whole-turn boundary (contract 188): an exhausted budget still gets a
-/// bounded attempt so the timeout surfaces through the child loop's
-/// regular failure path (keeping the full lifecycle record set) instead of
-/// looping forever.
-const MIN_RUN_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
-
 /// The admission budget is derived from the parent tool context's per-call
-/// timeout by shaving this grace off (review fix 188-F2): the queue gets a
-/// hard upper bound derived from the SAME knob the orchestrator would
-/// otherwise hard-cut the whole delegation with (no second tunable, no
-/// drift), and a delegation that clears the queue still carries a nonzero
-/// run budget under that single deadline. One second: large enough that
-/// short delegations are unaffected, small enough not to matter against a
-/// 120 s default.
+/// timeout by shaving this grace off (review fix 188-F2, contract 208
+/// revision): the grace bounds ONLY the concurrent-gate wait — a queue wait
+/// longer than the exec timeout is gate saturation and fails fast with a
+/// recorded stop. The RUN itself is bounded solely by the boundary's opt-in
+/// whole-run clock (default unbounded), never by this knob. One second:
+/// large enough that short queues are unaffected, small enough not to
+/// matter against a 120 s default.
 const QUEUE_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The live channel's capacity (review fix 187-F7 / 188-F6): sized to hold a
@@ -584,17 +595,18 @@ impl SubagentRuntime {
         // Queue time counts toward the boundary's whole-turn timeout when
         // one is set (the contract-186 concurrency-limiter decision in
         // kind); whatever remains after admission bounds the run itself.
-        let wait_started = std::time::Instant::now();
         let gate = self.gate();
-        // ONE admission budget (review fix 188-F2/F3): the boundary timeout
-        // when set; otherwise the parent tool context's per-call timeout
-        // minus a grace so the admitted phase still gets a bounded run.
-        // Either way the queue is NEVER unbounded by omission, and a queue
-        // expiry is a regular, recorded failure (F3), not a bare Err.
-        let admission = self
-            .boundary
-            .turn_timeout
-            .or_else(|| self.admission_from_context());
+        // ONE queue budget (contract 208 revision of the 188-F2/F3 shape):
+        // the parent tool context's per-call timeout minus a grace bounds
+        // ONLY the concurrent-gate wait — a spawn that cannot be admitted
+        // within it fails fast with a recorded stop (F3). It no longer
+        // bounds the RUN: arming the child loop's whole-turn clock from the
+        // exec timeout made the child's model latency compete with the bash
+        // command budget and killed healthy delegations at ~119s. The run
+        // is bounded solely by the boundary's opt-in turn_timeout (default
+        // None = unbounded, per-step bounded by the provider stream idle
+        // timeout and the per-call exec timeout).
+        let admission = self.admission_from_context();
         let acquired = match admission {
             Some(limit) => {
                 let queued = tokio::time::timeout(limit, gate.acquire_owned()).await;
@@ -643,23 +655,11 @@ impl SubagentRuntime {
                 }
             },
         };
-        // One budget: the run deadline is the admission budget MINUS the
-        // queue time already spent (saturating — a queue that consumed the
-        // whole budget leaves a minimal grace so the run still gets a
-        // bounded attempt rather than an instant timeout). The remainder
-        // arms the CHILD loop's own whole-turn timeout, so an expiry
-        // surfaces through the child's regular failure path and keeps the
-        // full lifecycle record set (start / error / usage / stop) — the
-        // shape the interrupt-harvest guarantee (contract 187) needs.
-        let effective = ChildBoundary {
-            turn_timeout: admission.map(|limit| {
-                limit
-                    .saturating_sub(wait_started.elapsed())
-                    .max(MIN_RUN_GRACE)
-            }),
-            ..self.boundary
-        };
-        self.run_gated(spec, prompt, depth, acquired, &effective)
+        // Contract 208: the boundary passes through UNMODIFIED — queue time
+        // no longer eats into the run budget, because the queue budget is a
+        // separate limit now. The run faces only the boundary's opt-in
+        // whole-run clock.
+        self.run_gated(spec, prompt, depth, acquired, &self.boundary)
             .await
     }
 
@@ -1006,55 +1006,45 @@ impl SubagentRuntime {
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
         let max_turns = spec.max_turns.unwrap_or(1);
-        // ONE result budget bounds every surface the parent can read — the
-        // event stream payloads (TextDelta / tool args / tool results /
-        // errors). The final text is DERIVED from the already-capped TextDelta
-        // stream, not re-read and re-charged from `child.messages()`: charging
-        // the same bytes twice would halve the effective budget and inject an
-        // empty result once the deltas consumed it (contract 097).
-        let mut budget = ResultBudget::new();
+        // TWO result budgets bound what the parent can read (contract 208
+        // revision of the unified 097 accounting): the TEXT budget carries
+        // the child's report — the delegation's actual product — sized an
+        // order of magnitude above the payload budget, and the PAYLOAD
+        // budget (tool results / call arguments / errors) keeps the
+        // RESULT_TOKEN_CAP ceiling. The final text is still DERIVED from the
+        // already-capped TextDelta stream, never re-read from
+        // `child.messages()`: charging the same bytes twice is forbidden
+        // (contract 097/105).
+        let mut budgets = TailBudgets::new();
         let mut capped_final_text = String::new();
         // The fallback discriminator is the PRE-truncation event shape: did
         // the child produce ANY text delta at all? A text that the budget
-        // later wiped is still "text produced" — re-reading the child's full
-        // answer under a fresh budget for it would double-charge the same
-        // bytes and push the combined parent-visible payload past the cap
-        // (contract 105). Only a genuinely text-free (tool-only) child falls
-        // back.
+        // later truncated is still "text produced" — re-reading the child's
+        // full answer under a fresh budget for it would double-charge the
+        // same bytes and push the combined parent-visible payload past the
+        // cap (contract 105). Only a genuinely text-free (tool-only) child
+        // falls back.
         let mut saw_text_delta = false;
-        // The delegation deadline (review fix 188-F4): the queue-adjusted
-        // budget bounds the WHOLE delegation, not each turn. The first turn
-        // rides the child loop's own whole-turn timeout (armed with the full
-        // remaining budget in `build_child_loop_with`); every LATER turn is
-        // additionally bounded by the absolute deadline's remainder — the
-        // previous shape re-armed the full budget inside the child loop on
-        // every run_turn, letting an N-turn child escape the parent
-        // boundary as queue + N × budget.
+        // The delegation deadline (review fix 188-F4, contract 208
+        // mechanism): the boundary's opt-in whole-run clock bounds the WHOLE
+        // delegation, not each turn. Turn 1 rides the value armed in
+        // `build_child_loop_with`; every LATER turn RE-ARMS the child loop's
+        // own whole-turn timeout with the absolute deadline's remainder, so
+        // an expiry runs the loop's finalization path (TurnCompleted{failure},
+        // the classified Error event, the last_events retention) instead of
+        // an external `tokio::time::timeout` dropping the run_turn future
+        // mid-flight — that drop loses the turn's partial events, which only
+        // land in last_events at the loop's own tail. The absolute anchor
+        // keeps an N-turn child from escaping the boundary as N × budget.
         let deadline = boundary
             .turn_timeout
             .map(|limit| std::time::Instant::now() + limit);
-        for turn_index in 0..max_turns {
-            // The remainder of the delegation budget bounds this turn when
-            // one is already spent (turn 2..N); the child loop's internal
-            // cap is the full budget, so the remainder is strictly the
-            // binding constraint. A turn the deadline cuts mid-flight ends
-            // the delegation — completed turns keep their events in
-            // `events`, the failure below completes the record set.
-            let attempt = match (turn_index > 0).then_some(deadline).flatten() {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    tokio::time::timeout(remaining, child.run_turn()).await
-                }
-                None => Ok(child.run_turn().await),
-            };
-            let turn_outcome = match attempt {
-                Ok(outcome) => outcome,
-                Err(_elapsed) => {
-                    return Err(SubagentError::Failed(
-                        "subagent delegation exceeded its whole-turn budget".to_owned(),
-                    ));
-                }
-            };
+        for _turn_index in 0..max_turns {
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                child = child.with_turn_timeout(remaining);
+            }
+            let turn_outcome = child.run_turn().await;
             match turn_outcome {
                 Ok(mut turn_events) => {
                     if turn_events
@@ -1063,7 +1053,7 @@ impl SubagentRuntime {
                     {
                         saw_text_delta = true;
                     }
-                    budget.cap_events(&mut turn_events);
+                    budgets.cap(&mut turn_events);
                     // Field-level attribution (contract 187): every child
                     // event carries the spawn's origin record AND the
                     // subagent id as its turn id — the runtime normalizes
@@ -1104,7 +1094,7 @@ impl SubagentRuntime {
                     // The runtime's select result completes the record set
                     // with the error + stop(ok:false) records downstream.
                     let mut tail: Vec<Event> = child.last_events().to_vec();
-                    budget.cap_events(&mut tail);
+                    budgets.cap(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
                     Self::renumber_tail(&mut tail, events);
                     for event in &tail {
@@ -1131,7 +1121,7 @@ impl SubagentRuntime {
                         .filter(|e| !matches!(&e.kind, EventKind::Error { .. }))
                         .cloned()
                         .collect();
-                    budget.cap_events(&mut tail);
+                    budgets.cap(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
                     // Zero-product discrimination (shadow-148): an EMPTY
                     // first phase is a provider failure or silent refusal,
@@ -1162,7 +1152,23 @@ impl SubagentRuntime {
                 Err(error) => {
                     // Any other child failure aborts the delegation — a
                     // text-producing child going empty is a genuine failure
-                    // (contract 044), not a completion.
+                    // (contract 044), not a completion. Contract 208
+                    // extends the 187 interrupt-harvest guarantee here: the
+                    // failed turn's already-produced events are retained by
+                    // the loop's finalization (last_events, the error-path
+                    // view) and are harvested so the SubagentUsage rollup
+                    // reports the REAL rounds/tokens instead of a rounds:0
+                    // fiction. The Error event stays in the tail — the
+                    // failure reason must be visible on the live face, and
+                    // it already persists for subagent origins.
+                    let mut tail: Vec<Event> = child.last_events().to_vec();
+                    budgets.cap(&mut tail);
+                    Self::attribute_tail(&mut tail, origin);
+                    Self::renumber_tail(&mut tail, events);
+                    for event in &tail {
+                        self.live_send(event.clone());
+                    }
+                    events.extend(tail);
                     return Err(SubagentError::Failed(error.to_string()));
                 }
             }
@@ -1252,48 +1258,107 @@ struct ResultBudget {
 }
 
 impl ResultBudget {
-    /// The full budget: `cap - reserve` tokens.
+    /// The payload budget (contract 208): `RESULT_TOKEN_CAP - reserve`
+    /// tokens for tool results, call arguments and error messages.
     fn new() -> Self {
+        Self::with_cap(RESULT_TOKEN_CAP)
+    }
+
+    /// A budget with an explicit cap, minus the wrapper reserve (contract
+    /// 208): the text face builds one with [`SUBAGENT_TEXT_TOKEN_CAP`].
+    fn with_cap(cap_tokens: usize) -> Self {
         Self {
-            remaining_tokens: RESULT_TOKEN_CAP.saturating_sub(WRAPPER_RESERVE_TOKENS) as u64,
+            remaining_tokens: cap_tokens.saturating_sub(WRAPPER_RESERVE_TOKENS) as u64,
         }
     }
 
     /// Takes text through the budget, truncating to what remains (on a char
     /// boundary, CJK-weighted) and decrementing the budget by the KEPT
     /// prefix's token cost — never double-charging bytes already charged.
-    fn take(&mut self, text: &mut String) {
+    /// Returns true when any characters were dropped (contract 208: the
+    /// text pass uses this to place the truncation marker).
+    fn take(&mut self, text: &mut String) -> bool {
         if self.remaining_tokens == 0 {
+            let dropped = !text.is_empty();
             text.clear();
-            return;
+            return dropped;
         }
         let (fit_chars, kept_tokens) = fit_tokens(text, self.remaining_tokens);
-        if text.chars().count() > fit_chars {
+        let truncated = text.chars().count() > fit_chars;
+        if truncated {
             let kept: String = text.chars().take(fit_chars).collect();
             *text = kept;
         }
         self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
+        truncated
     }
 
-    /// Caps every text-bearing event payload (all event kinds, so a large
-    /// tool-call argument or error message cannot bypass the budget).
-    fn cap_events(&mut self, events: &mut [Event]) {
-        for event in events {
+    /// Caps a standalone result string through this budget (used for the
+    /// independent tool-only-turn fallback, never for the event-derived final
+    /// text — that path is charged once already, contract 097).
+    fn cap_string(&mut self, text: String) -> String {
+        let mut owned = text;
+        self.take(&mut owned);
+        owned
+    }
+}
+
+/// The two per-delegation result budgets (contract 208): TEXT first, payload
+/// second. Replaces the single unified `cap_events` pass whose interleaved
+/// accounting let a large tool result spend the whole budget before the
+/// child ever wrote its report.
+struct TailBudgets {
+    text: ResultBudget,
+    payload: ResultBudget,
+}
+
+impl TailBudgets {
+    fn new() -> Self {
+        Self {
+            text: ResultBudget::with_cap(SUBAGENT_TEXT_TOKEN_CAP),
+            payload: ResultBudget::new(),
+        }
+    }
+
+    /// Two-pass capping (contract 208 revision of the 105 accounting order):
+    /// pass 1 charges streamed assistant text against the TEXT budget — the
+    /// report gets first claim — and, on exhaustion, appends the truncation
+    /// marker to the LAST text-bearing event so the capped stream and the
+    /// final text derived from it stay byte-identical; pass 2 charges tool
+    /// payloads (results / call arguments / errors) against the PAYLOAD
+    /// budget. Returns true when the text pass truncated.
+    fn cap(&mut self, events: &mut [Event]) -> bool {
+        let mut truncated = false;
+        for event in events.iter_mut() {
             // Streamed assistant text extracts through the protocol's
             // dual-form accessor (contract 155), so both the delta and the
             // whole-block forms are capped by one arm.
-            if let Some(text) = event.kind.streamed_text_mut() {
-                self.take(text);
-                continue;
+            if let Some(text) = event.kind.streamed_text_mut()
+                && self.text.take(text)
+            {
+                truncated = true;
             }
+        }
+        if truncated
+            && let Some(text) = events
+                .iter_mut()
+                .rev()
+                .find(|event| event.kind.streamed_text().is_some())
+                .and_then(|event| event.kind.streamed_text_mut())
+        {
+            text.push_str(TEXT_TRUNCATION_MARKER);
+        }
+        for event in events.iter_mut() {
             match &mut event.kind {
                 EventKind::ToolResult {
                     reference: ToolResultRef::Inline(text),
                     ..
-                } => self.take(text),
+                } => {
+                    self.payload.take(text);
+                }
                 EventKind::ToolCall { arguments, .. } => {
                     let mut rendered = arguments.to_string();
-                    self.take(&mut rendered);
+                    self.payload.take(&mut rendered);
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&rendered) {
                         *arguments = parsed;
                     } else if rendered.is_empty() {
@@ -1307,19 +1372,13 @@ impl ResultBudget {
                         *arguments = serde_json::Value::String(rendered);
                     }
                 }
-                EventKind::Error { message, .. } => self.take(message),
+                EventKind::Error { message, .. } => {
+                    self.payload.take(message);
+                }
                 _ => {}
             }
         }
-    }
-
-    /// Caps a standalone result string through this budget (used for the
-    /// independent tool-only-turn fallback, never for the event-derived final
-    /// text — that path is charged once already, contract 097).
-    fn cap_string(&mut self, text: String) -> String {
-        let mut owned = text;
-        self.take(&mut owned);
-        owned
+        truncated
     }
 }
 
