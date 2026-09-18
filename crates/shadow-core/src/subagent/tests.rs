@@ -359,8 +359,10 @@ fn test_event_text_capped_to_result_budget() {
         31_600 + super::TEXT_TRUNCATION_MARKER.chars().count(),
         "delta clipped to the text budget plus the marker"
     );
-    // A later event gets nothing once the budget is spent — but still
-    // carries the marker so the cut stays visible on every face.
+    // A later event gets nothing once the budget is spent, and it carries
+    // NO second marker (contract 209): the cut was already marked at the
+    // first exhaustion point, and a second marker would read as a second,
+    // separate cut in the parent's transcript.
     let mut second = vec![shadow_protocol::Event {
         seq: 2,
         ts: chrono::Utc::now(),
@@ -376,10 +378,13 @@ fn test_event_text_capped_to_result_budget() {
         .kind
         .text_delta_text()
         .expect("test constructs a TextDelta event");
-    assert_eq!(
-        later,
-        super::TEXT_TRUNCATION_MARKER,
-        "budget exhausted: later delta is the marker only"
+    assert!(
+        later.is_empty(),
+        "budget exhausted: the later delta is dropped, got {later:?}"
+    );
+    assert!(
+        !later.contains(super::TEXT_TRUNCATION_MARKER),
+        "no second marker after the first exhaustion point"
     );
 }
 
@@ -645,6 +650,226 @@ fn test_tool_call_truncation_never_bypasses_budget() {
     assert!(
         arguments.is_string(),
         "degraded arguments must be a JSON string, got {arguments}"
+    );
+}
+
+#[test]
+fn test_text_truncation_marker_placed_once_per_delegation() {
+    // Contract 209: the truncation marker is placed at most ONCE per
+    // delegation — at the first exhaustion point. Later text the budget
+    // drops stays unmarked, so the injected report never carries two
+    // markers that would read as two separate cuts in the transcript.
+    let mut budgets = super::TailBudgets::new();
+    let mut first = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 0,
+            text: "y".repeat(40_000),
+        },
+        origin: None,
+    }];
+    budgets.cap(&mut first);
+    let first_text = first[0]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert!(
+        first_text.ends_with(super::TEXT_TRUNCATION_MARKER),
+        "the first truncation point carries the marker"
+    );
+    let mut second = vec![shadow_protocol::Event {
+        seq: 2,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 1,
+            text: "more".to_owned(),
+        },
+        origin: None,
+    }];
+    budgets.cap(&mut second);
+    let second_text = second[0]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert!(
+        second_text.is_empty(),
+        "later text the budget cannot pay for is dropped"
+    );
+    let combined = format!("{first_text}{second_text}");
+    assert_eq!(
+        combined.matches(super::TEXT_TRUNCATION_MARKER).count(),
+        1,
+        "exactly one marker per delegation, got {combined:?}"
+    );
+}
+
+#[test]
+fn test_error_message_keeps_floor_under_exhausted_payload() {
+    // Contract 209: the classified failure reason must survive a payload
+    // budget exhausted by earlier turns — the message keeps the
+    // ERROR_MESSAGE_FLOOR_TOKENS floor instead of being wiped to an empty
+    // string on the record face.
+    let mut budgets = super::TailBudgets::new();
+    let mut spend = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::ToolResult {
+            call_id: "call-1".to_owned(),
+            ok: true,
+            tool_name: Some("read".to_owned()),
+            budget_kind: Some("inline".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Inline("f".repeat(5000)),
+        },
+        origin: None,
+    }];
+    budgets.cap(&mut spend);
+    assert_eq!(
+        budgets.payload.remaining_tokens, 0,
+        "payload budget spent by the earlier result"
+    );
+    let timeout_message = "turn timed out".to_owned();
+    let mut tail = vec![shadow_protocol::Event {
+        seq: 2,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::Error {
+            kind: "interrupted".to_owned(),
+            message: timeout_message.clone(),
+        },
+        origin: None,
+    }];
+    budgets.cap(&mut tail);
+    match &tail[0].kind {
+        EventKind::Error { message, .. } => {
+            assert_eq!(
+                message, &timeout_message,
+                "a floor-sized message survives verbatim"
+            );
+        }
+        other => panic!("test constructs an Error event, got {other:?}"),
+    }
+    // A LONG error keeps the floor's worth of tokens (100 tokens = 400
+    // Latin chars) instead of vanishing entirely.
+    let mut long_tail = vec![shadow_protocol::Event {
+        seq: 3,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::Error {
+            kind: "provider".to_owned(),
+            message: "e".repeat(5000),
+        },
+        origin: None,
+    }];
+    budgets.cap(&mut long_tail);
+    match &long_tail[0].kind {
+        EventKind::Error { message, .. } => {
+            assert_eq!(
+                message.chars().count(),
+                400,
+                "a long message keeps the 100-token floor"
+            );
+        }
+        other => panic!("test constructs an Error event, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_reasoning_stream_capped() {
+    // Contract 209: chain-of-thought is metered by its OWN observability
+    // budget (2000 tokens) — the uncapped stream was an unbounded
+    // parent-visible surface. Truncation here is silent: the reasoning
+    // face is never injected, so no report marker may appear on it.
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::ReasoningDelta {
+            text: "r".repeat(12_000),
+        },
+        origin: None,
+    }];
+    let mut budgets = super::TailBudgets::new();
+    budgets.cap(&mut events);
+    let reasoning = events[0]
+        .kind
+        .streamed_reasoning()
+        .expect("test constructs a ReasoningDelta event");
+    assert_eq!(
+        reasoning.chars().count(),
+        7_600,
+        "reasoning truncates at the 2000-token observability budget"
+    );
+    assert!(
+        !reasoning.contains(super::TEXT_TRUNCATION_MARKER),
+        "the reasoning face carries no report marker"
+    );
+}
+
+#[test]
+fn test_reasoning_budget_independent_of_text() {
+    // Contract 209: the reasoning budget is a third, independent class —
+    // a reasoning stream charged to its ceiling leaves the report's TEXT
+    // budget and the tool PAYLOAD budget untouched (no cross-class
+    // competition).
+    let mut events = vec![
+        shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::ReasoningDelta {
+                text: "r".repeat(12_000),
+            },
+            origin: None,
+        },
+        shadow_protocol::Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: "d".repeat(4000),
+            },
+            origin: None,
+        },
+        shadow_protocol::Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::ToolResult {
+                call_id: "call-1".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Inline("f".repeat(2000)),
+            },
+            origin: None,
+        },
+    ];
+    let mut budgets = super::TailBudgets::new();
+    budgets.cap(&mut events);
+    assert_eq!(
+        budgets.reasoning.remaining_tokens, 0,
+        "reasoning budget exhausted by the stream"
+    );
+    let delta = events[1]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert_eq!(delta.chars().count(), 4000, "report untouched by reasoning");
+    let payload = match &events[2].kind {
+        EventKind::ToolResult {
+            reference: shadow_protocol::ToolResultRef::Inline(text),
+            ..
+        } => text.chars().count(),
+        other => panic!("test constructs a ToolResult event, got {other:?}"),
+    };
+    assert_eq!(
+        payload, 2000,
+        "payload untouched by reasoning (500 tokens fits the 900-token budget)"
     );
 }
 
@@ -3289,6 +3514,113 @@ async fn test_queue_time_counts_toward_timeout() {
     let Err(super::SubagentError::FailedWithRecords { records, error }) = results.2 else {
         panic!(
             "the queue-expired spawn fails with records, got {:?}",
+            results.2.as_ref().map(|_| "ok")
+        );
+    };
+    assert!(
+        error.contains("queued past the admission budget"),
+        "the failure names the queue budget, got {error}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the queue expiry reports a not-ok stop: {records:?}"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
+        "a queue-expired spawn was never admitted (no start record)"
+    );
+}
+
+#[tokio::test]
+async fn test_queue_budget_bounded_under_admission_grace() {
+    // Contract 209: the queue budget is ALWAYS positive. A context timeout
+    // at or below the admission grace (500ms against a 1s grace) used to
+    // underflow `checked_sub` into `None`, which armed NO timeout at all —
+    // the queued spawn waited unbounded for a permit and slipped in once
+    // the wave finished. Now the budget clamps to MIN_QUEUE_BUDGET (1ms):
+    // the spawn fails fast through the regular recorded queue expiry while
+    // the wave still holds both permits. tokio::join! polls w1/w2/w3 in
+    // order, and a semaphore acquire with available permits resolves on
+    // the first poll, so the wave deterministically takes both permits
+    // before w3 queues.
+    #[derive(Debug)]
+    struct WaveProvider;
+    impl Provider for WaveProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "wave"
+        }
+        fn name(&self) -> &'static str {
+            "wave"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text {
+                        text: "done".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 5,
+                        completion_tokens: 1,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+    let provider: Arc<dyn Provider> = Arc::new(WaveProvider);
+    let context = {
+        let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
+        Arc::new(
+            ToolContext::new(dir.clone(), dir)
+                .with_exec_timeout(std::time::Duration::from_millis(500)),
+        )
+    };
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::new(ToolRegistry::new()),
+            context,
+        )
+        .with_specs(vec![
+            SubagentSpec::new("w1"),
+            SubagentSpec::new("w2"),
+            SubagentSpec::new("w3"),
+        ])
+        .with_subagent_concurrency(2)
+        .with_max_depth(DEFAULT_MAX_DEPTH)
+        .with_child_boundary(ChildBoundary {
+            context_window: None,
+            max_output_tokens: None,
+            turn_timeout: None,
+        }),
+    );
+    let results = tokio::join!(
+        runtime.run("w1", "1"),
+        runtime.run("w2", "2"),
+        runtime.run("w3", "3")
+    );
+    assert!(
+        results.0.is_ok() && results.1.is_ok(),
+        "the admitted pair completes its wave"
+    );
+    // The discriminator: the underflow used to leave w3 waiting UNBOUNDED
+    // for a permit — it would have slipped in after the wave and completed
+    // ok. The clamp fails it fast instead, through the same recorded
+    // queue-expiry face as any other saturation.
+    let Err(super::SubagentError::FailedWithRecords { records, error }) = results.2 else {
+        panic!(
+            "the underflow-budgeted spawn fails fast, got {:?}",
             results.2.as_ref().map(|_| "ok")
         );
     };

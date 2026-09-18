@@ -50,8 +50,26 @@ pub const SUBAGENT_TEXT_TOKEN_CAP: usize = 8000;
 /// exhausts mid-report (contract 208). It rides the capped event stream,
 /// so the derived final text carries the same bytes — the event face and
 /// the injection face cannot drift (contract 105's no-drift clause holds
-/// under the new accounting).
+/// under the new accounting). At most ONE marker per delegation (contract
+/// 209): the first truncation point marks the cut, and later text the
+/// budget drops stays unmarked — a second marker would read as a second,
+/// separate cut in the parent's transcript.
 const TEXT_TRUNCATION_MARKER: &str = "\n[subagent report truncated]";
+/// Reasoning budget for a subagent's parent-visible chain-of-thought
+/// (contract 209): 2000 tokens, its own class between the report (8000)
+/// and the tool payload (1000). Reasoning is observability — never
+/// injected into the parent conversation — but an uncapped stream is an
+/// unbounded parent-visible surface, so it is metered separately and
+/// truncated WITHOUT the report marker: nothing on this face claims to be
+/// the delegation's product.
+pub const SUBAGENT_REASONING_TOKEN_CAP: usize = 2000;
+/// The guaranteed floor for an error message under the payload budget
+/// (contract 209): a budget exhausted by earlier turns' tool results must
+/// not wipe the classified failure reason from the record face, so the
+/// message keeps at least this many tokens even when the budget cannot
+/// pay for them (the charge saturates at zero — no overdraw past what is
+/// left).
+const ERROR_MESSAGE_FLOOR_TOKENS: u64 = 100;
 
 /// Errors surfaced by the subagent runtime.
 #[derive(Debug, Error)]
@@ -150,6 +168,14 @@ pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_
 /// large enough that short queues are unaffected, small enough not to
 /// matter against a 120 s default.
 const QUEUE_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The minimal positive queue budget for a context timeout at or below the
+/// admission grace (contract 209): the `checked_sub` underflow used to
+/// yield `None`, which armed NO timeout at all — a context that carried a
+/// tight timeout got an unbounded queue wait, the exact inversion of the
+/// fail-fast shape. One millisecond: one poll tick, then the regular
+/// recorded queue-expiry failure.
+const MIN_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The live channel's capacity (review fix 187-F7 / 188-F6): sized to hold a
 /// worst-case burst of a whole segment's spawn records without blocking a
@@ -592,10 +618,6 @@ impl SubagentRuntime {
             .ok_or_else(|| SubagentError::UnknownAgent(name.to_owned()))?;
         // The subagent-layer gate (contract 188): acquire BEFORE the child
         // identity is minted so a queued spawn holds no lifecycle records.
-        // Queue time counts toward the boundary's whole-turn timeout when
-        // one is set (the contract-186 concurrency-limiter decision in
-        // kind); whatever remains after admission bounds the run itself.
-        let gate = self.gate();
         // ONE queue budget (contract 208 revision of the 188-F2/F3 shape):
         // the parent tool context's per-call timeout minus a grace bounds
         // ONLY the concurrent-gate wait — a spawn that cannot be admitted
@@ -605,55 +627,45 @@ impl SubagentRuntime {
         // command budget and killed healthy delegations at ~119s. The run
         // is bounded solely by the boundary's opt-in turn_timeout (default
         // None = unbounded, per-step bounded by the provider stream idle
-        // timeout and the per-call exec timeout).
-        let admission = self.admission_from_context();
-        let acquired = match admission {
-            Some(limit) => {
-                let queued = tokio::time::timeout(limit, gate.acquire_owned()).await;
-                match queued {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        // The semaphore is never closed; this arm is a
-                        // programming-error backstop, surfaced as a failed
-                        // delegation instead of a panic. No records exist
-                        // yet — the gate is acquired before the identity is
-                        // minted.
-                        return Err(SubagentError::Failed(
-                            "subagent concurrency gate closed".to_owned(),
-                        ));
-                    }
-                    Err(_elapsed) => {
-                        // Queue expiry (F3): the queue ate the whole
-                        // budget. The child identity was never minted (the
-                        // gate is acquired before the start record), so the
-                        // recorded set is the one lifecycle fact we CAN
-                        // write: a terminal stop(ok:false) under the
-                        // queue-expiry marker. Synthesized here — queued
-                        // spawns hold no events vec — and handed to the
-                        // sink together with the failure (the 187/188
-                        // record-harvest contract).
-                        let subagent_id = uuid::Uuid::now_v7().to_string();
-                        let ts = self.clock.now();
-                        let records =
-                            Self::queue_timeout_records(&spec.name, subagent_id, depth, ts);
-                        return Err(SubagentError::FailedWithRecords {
-                            records,
-                            error: SubagentError::Failed(
-                                "subagent queued past the admission budget".to_owned(),
-                            )
-                            .to_string(),
-                        });
-                    }
-                }
+        // timeout and the per-call exec timeout). The budget is ALWAYS
+        // positive (contract 209): a timeout at or below the grace clamps
+        // to MIN_QUEUE_BUDGET instead of losing the bound entirely.
+        let gate = self.gate();
+        let queued =
+            tokio::time::timeout(self.admission_from_context(), gate.acquire_owned()).await;
+        let acquired = match queued {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                // The semaphore is never closed; this arm is a
+                // programming-error backstop, surfaced as a failed
+                // delegation instead of a panic. No records exist
+                // yet — the gate is acquired before the identity is
+                // minted.
+                return Err(SubagentError::Failed(
+                    "subagent concurrency gate closed".to_owned(),
+                ));
             }
-            None => match gate.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    return Err(SubagentError::Failed(
-                        "subagent concurrency gate closed".to_owned(),
-                    ));
-                }
-            },
+            Err(_elapsed) => {
+                // Queue expiry (F3): the queue ate the whole
+                // budget. The child identity was never minted (the
+                // gate is acquired before the start record), so the
+                // recorded set is the one lifecycle fact we CAN
+                // write: a terminal stop(ok:false) under the
+                // queue-expiry marker. Synthesized here — queued
+                // spawns hold no events vec — and handed to the
+                // sink together with the failure (the 187/188
+                // record-harvest contract).
+                let subagent_id = uuid::Uuid::now_v7().to_string();
+                let ts = self.clock.now();
+                let records = Self::queue_timeout_records(&spec.name, subagent_id, depth, ts);
+                return Err(SubagentError::FailedWithRecords {
+                    records,
+                    error: SubagentError::Failed(
+                        "subagent queued past the admission budget".to_owned(),
+                    )
+                    .to_string(),
+                });
+            }
         };
         // Contract 208: the boundary passes through UNMODIFIED — queue time
         // no longer eats into the run budget, because the queue budget is a
@@ -663,18 +675,20 @@ impl SubagentRuntime {
             .await
     }
 
-    /// The admission budget when the boundary carries no whole-turn
-    /// timeout: the parent tool context's per-call timeout, shortened by a
-    /// grace so a delegation that clears the queue is not admitted with a
-    /// zero-length run budget. `None` only when the context itself carries
-    /// no timeout (an embedder stripped the default) — that shape keeps the
-    /// historical unbounded queue, now EXPLICITLY (the operator removed
-    /// every bound), instead of by omission.
-    fn admission_from_context(&self) -> Option<std::time::Duration> {
+    /// The queue budget: the parent tool context's per-call timeout
+    /// shortened by [`QUEUE_ADMISSION_GRACE`]. ALWAYS positive (contract
+    /// 209): a timeout at or below the grace — a tight explicit exec
+    /// timeout, an embedder's sub-second duration — clamps to
+    /// [`MIN_QUEUE_BUDGET`] so the queue fails fast through the regular
+    /// recorded expiry instead of running unbounded. The former
+    /// `checked_sub`-underflow-to-`None` shape armed no timeout at all: a
+    /// context that DID carry a tight timeout got an unbounded queue, the
+    /// exact inversion of the fail-fast guarantee.
+    fn admission_from_context(&self) -> std::time::Duration {
         self.context
             .timeout
             .checked_sub(QUEUE_ADMISSION_GRACE)
-            .filter(|budget| *budget > std::time::Duration::ZERO)
+            .unwrap_or(MIN_QUEUE_BUDGET)
     }
 
     /// [`Self::run_at_depth`]'s admitted phase: the gate permit is already
@@ -970,16 +984,17 @@ impl SubagentRuntime {
     }
 
     /// Drives the child loop under the spec's restrictions. `boundary` is
-    /// the (queue-adjusted) boundary set this admission runs under
-    /// (contract 188): the run deadline it carries is whatever remained of
-    /// the parent's whole-turn budget after the queue wait.
+    /// the delegation's boundary set, passed through UNMODIFIED from the
+    /// runtime (contract 208 revision): the run deadline it carries is the
+    /// boundary's own opt-in whole-run clock — the queue wait is a
+    /// separate limit and never deducts from it.
     #[expect(
         clippy::too_many_lines,
         reason = "the turn loop arms (success / cancelled / tool-only soft completion / failure) and the tool-only aggregate tail read as one contract narrative; splitting them would hide the harvest-vs-fail boundaries the reviews pinned (188-F1, 187-F10, 188-F4)"
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "each argument is one facet of the single delegation this private method drives (spec identity, user prompt, depth, the composed prefix hashed at admission, attribution origin, the records vec, the queue-adjusted boundary); a parameter struct would only re-list them one level down"
+        reason = "each argument is one facet of the single delegation this private method drives (spec identity, user prompt, depth, the composed prefix hashed at admission, attribution origin, the records vec, the delegation boundary); a parameter struct would only re-list them one level down"
     )]
     async fn run_child(
         &self,
@@ -1278,12 +1293,20 @@ impl ResultBudget {
     /// Returns true when any characters were dropped (contract 208: the
     /// text pass uses this to place the truncation marker).
     fn take(&mut self, text: &mut String) -> bool {
-        if self.remaining_tokens == 0 {
+        let available = self.remaining_tokens;
+        self.take_within(text, available)
+    }
+
+    /// Truncates `text` to `available` tokens and charges the KEPT prefix
+    /// against the budget, saturating at zero — a floor above the remaining
+    /// budget keeps its tokens without overdrawing past what is left.
+    fn take_within(&mut self, text: &mut String, available: u64) -> bool {
+        if available == 0 {
             let dropped = !text.is_empty();
             text.clear();
             return dropped;
         }
-        let (fit_chars, kept_tokens) = fit_tokens(text, self.remaining_tokens);
+        let (fit_chars, kept_tokens) = fit_tokens(text, available);
         let truncated = text.chars().count() > fit_chars;
         if truncated {
             let kept: String = text.chars().take(fit_chars).collect();
@@ -1291,6 +1314,16 @@ impl ResultBudget {
         }
         self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
         truncated
+    }
+
+    /// Takes text through the budget with a guaranteed floor (contract
+    /// 209): a budget that cannot pay [`ERROR_MESSAGE_FLOOR_TOKENS`] still
+    /// keeps that many tokens of the text — a classified failure reason
+    /// must never be fully wiped by payloads charged earlier in the same
+    /// delegation.
+    fn take_with_floor(&mut self, text: &mut String, floor_tokens: u64) -> bool {
+        let available = self.remaining_tokens.max(floor_tokens);
+        self.take_within(text, available)
     }
 
     /// Caps a standalone result string through this budget (used for the
@@ -1303,13 +1336,20 @@ impl ResultBudget {
     }
 }
 
-/// The two per-delegation result budgets (contract 208): TEXT first, payload
-/// second. Replaces the single unified `cap_events` pass whose interleaved
-/// accounting let a large tool result spend the whole budget before the
-/// child ever wrote its report.
+/// The three per-delegation result budgets (contract 208, reasoning face
+/// added by 209): TEXT first, reasoning second, payload third. Replaces the
+/// single unified `cap_events` pass whose interleaved accounting let a
+/// large tool result spend the whole budget before the child ever wrote
+/// its report.
 struct TailBudgets {
     text: ResultBudget,
     payload: ResultBudget,
+    reasoning: ResultBudget,
+    /// The truncation marker is placed at most ONCE per delegation
+    /// (contract 209): the first text-budget exhaustion marks the cut;
+    /// later text the budget drops stays unmarked, so the injected report
+    /// never carries two markers that would read as two separate cuts.
+    marker_placed: bool,
 }
 
 impl TailBudgets {
@@ -1317,16 +1357,21 @@ impl TailBudgets {
         Self {
             text: ResultBudget::with_cap(SUBAGENT_TEXT_TOKEN_CAP),
             payload: ResultBudget::new(),
+            reasoning: ResultBudget::with_cap(SUBAGENT_REASONING_TOKEN_CAP),
+            marker_placed: false,
         }
     }
 
-    /// Two-pass capping (contract 208 revision of the 105 accounting order):
-    /// pass 1 charges streamed assistant text against the TEXT budget — the
-    /// report gets first claim — and, on exhaustion, appends the truncation
-    /// marker to the LAST text-bearing event so the capped stream and the
-    /// final text derived from it stay byte-identical; pass 2 charges tool
-    /// payloads (results / call arguments / errors) against the PAYLOAD
-    /// budget. Returns true when the text pass truncated.
+    /// Three-pass capping (contract 208 revision of the 105 accounting
+    /// order, reasoning face added by 209): pass 1 charges streamed
+    /// assistant text against the TEXT budget — the report gets first
+    /// claim — and, on the FIRST exhaustion, appends the truncation marker
+    /// to the LAST text-bearing event so the capped stream and the final
+    /// text derived from it stay byte-identical; pass 2 charges streamed
+    /// reasoning against its own observability budget (no marker — this
+    /// face is never injected); pass 3 charges tool payloads (results /
+    /// call arguments / errors) against the PAYLOAD budget, errors under a
+    /// guaranteed floor. Returns true when the text pass truncated.
     fn cap(&mut self, events: &mut [Event]) -> bool {
         let mut truncated = false;
         for event in events.iter_mut() {
@@ -1340,6 +1385,7 @@ impl TailBudgets {
             }
         }
         if truncated
+            && !self.marker_placed
             && let Some(text) = events
                 .iter_mut()
                 .rev()
@@ -1347,6 +1393,16 @@ impl TailBudgets {
                 .and_then(|event| event.kind.streamed_text_mut())
         {
             text.push_str(TEXT_TRUNCATION_MARKER);
+            self.marker_placed = true;
+        }
+        for event in events.iter_mut() {
+            // Chain-of-thought is capped by the SAME dual-form one-arm
+            // shape (contract 155): its budget is independent of the
+            // report's, and truncation here is silent — the reasoning face
+            // is observability only.
+            if let Some(text) = event.kind.streamed_reasoning_mut() {
+                self.reasoning.take(text);
+            }
         }
         for event in events.iter_mut() {
             match &mut event.kind {
@@ -1373,7 +1429,11 @@ impl TailBudgets {
                     }
                 }
                 EventKind::Error { message, .. } => {
-                    self.payload.take(message);
+                    // The failure reason rides under the floor (contract
+                    // 209): a payload budget exhausted by earlier turns'
+                    // tool results must not wipe it from the record face.
+                    self.payload
+                        .take_with_floor(message, ERROR_MESSAGE_FLOOR_TOKENS);
                 }
                 _ => {}
             }

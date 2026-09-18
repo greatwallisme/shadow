@@ -758,6 +758,16 @@ impl EventKind {
         }
     }
 
+    /// The mutable streamed chain-of-thought text, in either streaming form
+    /// (the mutable face of [`EventKind::streamed_reasoning`], for payload
+    /// rewriting such as the subagent result budget — contract 209).
+    pub fn streamed_reasoning_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::ReasoningDelta { text, .. } | Self::ReasoningText { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     /// The minimum session schema version whose event vocabulary includes
     /// this kind (contract 155): the whole-block persistence kinds exist
     /// only from v6 on (a `Compaction` carrying a summary body only from v7
