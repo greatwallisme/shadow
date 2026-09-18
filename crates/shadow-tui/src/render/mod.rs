@@ -411,11 +411,13 @@ pub struct ToolCard {
     /// Appended only (the read that triggered the load is already shown).
     attached_notices: Vec<String>,
     /// The delegation rows this card owns (contract 187, review 187-F6):
-    /// appended at `SubagentStart` (FIFO onto the oldest pending `task`
-    /// card) and folded at stop/usage — archived as the card's static rows
-    /// when the tool result lands. Stored on the card so per-card height
-    /// invalidation is exact and a historical card never grows rows that
-    /// belong to later delegations. `None` for every non-task card (the
+    /// appended at `SubagentStart` (exact match on the start's
+    /// `parent_call_id`; FIFO onto the oldest pending `task` card only for
+    /// legacy records without the field) and folded at stop/usage —
+    /// archived as the card's static rows when the tool result lands.
+    /// Stored on the card so per-card height invalidation is exact and a
+    /// historical card never grows rows that belong to later delegations.
+    /// `None` for every non-task card (the
     /// overwhelmingly common case): the boxed indirection keeps the `Tool`
     /// timeline variant's size at the 185 large-variant discipline while
     /// the rows still live and die with the card.
@@ -472,6 +474,12 @@ pub struct SubagentUsageFold {
     pub duration_ms: u64,
     /// Output tokens the child produced.
     pub completion_tokens: u64,
+    /// TurnUsage frames the rollup summed. Zero means NO turn ever
+    /// finalized before the delegation died (the provider's usage frame
+    /// only lands at turn end), so a zero `completion_tokens` alongside
+    /// zero rounds is UNKNOWN cost, not a true zero — the row face renders
+    /// the distinction.
+    pub rounds: u32,
 }
 
 /// Terminal state of one subagent row (review 187-F15): `Finished` is set
@@ -2103,10 +2111,16 @@ fn capped_row_family(total: usize, cap: usize) -> Option<(usize, usize)> {
 /// One subagent row's display face (contract 187, review 187-F26 single
 /// source): the running face is the label plus the live progress fields —
 /// elapsed (event-driven: the delta between the start ts and the latest
-/// live event ts the row has seen), the most recent action and the live
-/// token count — the terminal face folds the usage rollup in —
+/// live event ts the row has seen) and the most recent action, joined by
+/// the live token count ONLY once one exists (a provider's usage frame is
+/// a turn-final event, so a first turn in flight has no token truth yet —
+/// rendering a zero there would claim a measurement that never happened) —
+/// and the terminal face folds the usage rollup in —
 /// `Done · duration · tokens · ok` — with `ok` coming from the stop record
-/// only (review 187-F15).
+/// only (review 187-F15). A rollup that summed zero turns reports its
+/// token face as `tokens unknown`: the delegation died before any turn
+/// finalized, so its true cost is unknowable, not zero (the usage-unknown
+/// face, 2026-09-18).
 #[must_use]
 fn subagent_row_face(row: &SubagentRow) -> String {
     match row.state {
@@ -2120,35 +2134,52 @@ fn subagent_row_face(row: &SubagentRow) -> String {
             } else {
                 format!(" \u{00b7} {}", row.last_action)
             };
-            format!(
-                "{}{elapsed}{action} \u{00b7} {} tokens",
-                row.label,
-                fmt_tokens(row.tokens_live)
-            )
+            let tokens = if row.tokens_live > 0 {
+                format!(" \u{00b7} {} tokens", fmt_tokens(row.tokens_live))
+            } else {
+                String::new()
+            };
+            format!("{}{elapsed}{action}{tokens}", row.label)
         }
         SubagentState::Finished => {
             let usage = row.usage.unwrap_or(SubagentUsageFold {
                 duration_ms: 0,
                 completion_tokens: 0,
+                rounds: 0,
             });
             format!(
-                "Done · {:.1}s · {} tokens · ok",
+                "Done · {:.1}s · {} · ok",
                 f64::from(u32::try_from(usage.duration_ms).unwrap_or(u32::MAX)) / 1000.0,
-                fmt_tokens(usage.completion_tokens)
+                usage_tokens_face(&usage),
             )
         }
         SubagentState::Failed => {
             let usage = row.usage.unwrap_or(SubagentUsageFold {
                 duration_ms: 0,
                 completion_tokens: 0,
+                rounds: 0,
             });
             format!(
-                "Done · {:.1}s · {} tokens · failed",
+                "Done · {:.1}s · {} · failed",
                 f64::from(u32::try_from(usage.duration_ms).unwrap_or(u32::MAX)) / 1000.0,
-                fmt_tokens(usage.completion_tokens)
+                usage_tokens_face(&usage),
             )
         }
         SubagentState::Unknown => format!("{} · unknown outcome (stop record lost)", row.label),
+    }
+}
+
+/// The token face of a usage rollup: `N tokens` when at least one turn
+/// finalized (the count is provider truth), `tokens unknown` when the
+/// rollup summed zero turns (the delegation died before the provider's
+/// turn-final usage frame ever arrived — a zero there is absence of
+/// evidence, not a measured zero).
+#[must_use]
+fn usage_tokens_face(usage: &SubagentUsageFold) -> String {
+    if usage.rounds == 0 {
+        "tokens unknown".to_owned()
+    } else {
+        format!("{} tokens", fmt_tokens(usage.completion_tokens))
     }
 }
 
@@ -2718,7 +2749,15 @@ impl Model {
                 ref agent_name,
                 ref subagent_id,
                 ..
-            } => self.apply_subagent_start(agent_name, subagent_id, event.ts),
+            } => self.apply_subagent_start(
+                agent_name,
+                subagent_id,
+                event.ts,
+                event
+                    .origin
+                    .as_ref()
+                    .and_then(|origin| origin.parent_call_id.as_deref()),
+            ),
             EventKind::SubagentStop {
                 ref subagent_id,
                 ok,
@@ -2732,13 +2771,14 @@ impl Model {
             EventKind::SubagentUsage {
                 ref completion_tokens,
                 ref duration_ms,
+                ref rounds,
                 ..
             } => {
                 let subagent_id = event
                     .origin
                     .as_ref()
                     .map_or("?", |origin| origin.subagent_id.as_str());
-                self.apply_subagent_usage(subagent_id, *completion_tokens, *duration_ms);
+                self.apply_subagent_usage(subagent_id, *completion_tokens, *duration_ms, *rounds);
             }
             EventKind::SubagentCacheGuard {
                 ref agent_name,
@@ -2897,11 +2937,12 @@ impl Model {
     }
 
     /// Projects a `subagent_start` into its owning `task` card's row list
-    /// (contract 187, review 187-F6 revision): the row is appended FIFO
-    /// onto the oldest pending `task` card — the card with no result yet —
-    /// which is the delegation the child belongs to (multiple `task` calls
-    /// in one parallel batch share the timeline; the first-dispatched card
-    /// owns the first-started child). A card with no pending `task` match
+    /// (contract 187, fan-out attribution revision): the row binds to the
+    /// card whose call id equals the start's `parent_call_id` — the exact
+    /// delegation the child belongs to, correct under a parallel fan-out
+    /// where several cards are pending at once. The FIFO fallback (oldest
+    /// result-less `task` card) serves only legacy records without the
+    /// field (v19-era session replay). A card with no match at all
     /// (a resumed session, an evicted card) degrades to the plain started
     /// notice — the lifecycle record is never lost.
     /// Folds one origin-bearing child payload event into the owning row's
@@ -2949,24 +2990,26 @@ impl Model {
         agent_name: &str,
         subagent_id: &str,
         started_at: chrono::DateTime<chrono::Utc>,
+        parent_call_id: Option<&str>,
     ) {
         // The description comes from the owning card's own arguments (the
-        // tool's prompt/description face). The FIFO scan takes the OLDEST
-        // result-less task card: with several dispatches in flight each
-        // start binds to the earliest not-yet-resolved card, matching the
-        // dispatch order the batch was built in.
-        let pending: Option<usize> =
-            self.blocks
-                .iter()
-                .enumerate()
-                .find_map(|(index, block)| match block {
-                    TimelineBlock::Tool { card, .. }
-                        if card.tool_name == "task" && card.result.is_none() =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
-                });
+        // tool's prompt/description face). Attribution is EXACT when the
+        // start carries its parent call id (wire v20): the spawning `task`
+        // call's correlation id is the card key, so a parallel fan-out's
+        // simultaneously-pending cards each own their own child. The legacy
+        // FIFO fallback (oldest result-less task card) serves only records
+        // without the field — v19-era session replay — where positional
+        // inference is the best available signal.
+        let pending: Option<usize> = match parent_call_id {
+            Some(call_id) => self.blocks.iter().position(|block| {
+                matches!(block, TimelineBlock::Tool { card, .. }
+                    if card.tool_name == "task" && card.call_id == call_id)
+            }),
+            None => self.blocks.iter().position(|block| {
+                matches!(block, TimelineBlock::Tool { card, .. }
+                    if card.tool_name == "task" && card.result.is_none())
+            }),
+        };
         let Some(index) = pending else {
             self.push_notice(Notice::info(format!(
                 "Subagent started: {agent_name} ({subagent_id})"
@@ -3022,11 +3065,13 @@ impl Model {
         subagent_id: &str,
         completion_tokens: u64,
         duration_ms: u64,
+        rounds: u32,
     ) {
         let folded = self.fold_subagent_row(subagent_id, |row| {
             row.usage = Some(SubagentUsageFold {
                 duration_ms,
                 completion_tokens,
+                rounds,
             });
         });
         if !folded {
@@ -11118,6 +11163,7 @@ mod dream_tests {
                 subagent_id: "sub-1".to_owned(),
                 agent_name: "worker".to_owned(),
                 depth: 1,
+                parent_call_id: None,
             }),
         ] {
             let mut model = Model::new();
@@ -11307,7 +11353,8 @@ mod dream_tests {
             mid_row.usage.expect("usage folded"),
             SubagentUsageFold {
                 duration_ms: 4_500,
-                completion_tokens: 350
+                completion_tokens: 350,
+                rounds: 1
             }
         );
         model.apply(typed_event(
@@ -11335,6 +11382,79 @@ mod dream_tests {
         );
         assert!(done_row.contains("350 tokens"), "tokens on the face");
         assert!(done_row.contains("ok"), "ok face from the stop record only");
+    }
+
+    #[test]
+    fn test_row_face_distinguishes_unknown_tokens_from_zero() {
+        // The usage-unknown face (2026-09-18): a provider's usage frame is
+        // a TURN-FINAL event, so a running first turn has no token truth
+        // (the live face omits the segment instead of claiming a zero), and
+        // a delegation that died before any turn finalized — the real-run
+        // shape `turn timed out` with a rounds:0 rollup — has an UNKNOWABLE
+        // cost, which the terminal face reports as `tokens unknown` rather
+        // than the misleading `0 tokens`.
+        let mut model = Model::new();
+        model.apply(task_card(1, "call-task", "review"));
+        model.apply(subagent_start(2, "sub-9"));
+        let running = tool_card_of(&model).subagent_rows()[0].clone();
+        let face = subagent_row_face(&running);
+        assert!(
+            !face.contains("tokens"),
+            "a running row with no usage frame claims no tokens: {face}"
+        );
+        // A zero-round rollup (the timed-out child's real shape) is absence
+        // of measurement, not a measured zero — both terminal states.
+        let mut zero_rollup = typed_event(
+            3,
+            EventKind::SubagentUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+                rounds: 0,
+                duration_ms: 119_002,
+            },
+        );
+        zero_rollup.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-9".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-task".to_owned()),
+        });
+        model.apply(zero_rollup);
+        let mut stop = typed_event(
+            4,
+            EventKind::SubagentStop {
+                subagent_id: "sub-9".to_owned(),
+                ok: false,
+            },
+        );
+        stop.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-9".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-task".to_owned()),
+        });
+        model.apply(stop);
+        let failed = tool_card_of(&model).subagent_rows()[0].clone();
+        let face = subagent_row_face(&failed);
+        assert!(
+            face.contains("tokens unknown"),
+            "a zero-round rollup is unknown cost: {face}"
+        );
+        assert!(!face.contains("0 tokens"), "no fake zero: {face}");
+        assert!(face.contains("failed"), "the stop's ok face survives");
+        // A rollup WITH turns keeps the counted face.
+        let measured = SubagentRow {
+            usage: Some(SubagentUsageFold {
+                duration_ms: 4_500,
+                completion_tokens: 350,
+                rounds: 2,
+            }),
+            state: SubagentState::Finished,
+            ..running
+        };
+        let face = subagent_row_face(&measured);
+        assert!(face.contains("350 tokens"), "counted face: {face}");
     }
 
     #[test]
@@ -11394,6 +11514,7 @@ mod dream_tests {
             subagent_id: "sub-9".to_owned(),
             agent_name: "reviewer".to_owned(),
             depth: 1,
+            parent_call_id: None,
         });
         child_call.turn_id = "sub-9".to_owned();
         model.apply(child_call);
@@ -11413,6 +11534,7 @@ mod dream_tests {
             subagent_id: "sub-9".to_owned(),
             agent_name: "reviewer".to_owned(),
             depth: 1,
+            parent_call_id: None,
         });
         child_usage.turn_id = "sub-9".to_owned();
         model.apply(child_usage);
@@ -11526,6 +11648,20 @@ mod dream_tests {
         )
     }
 
+    /// A start stamped with the fan-out attribution key (wire v20): the
+    /// spawning `task` call's correlation id rides the origin record, the
+    /// exact face production emits.
+    fn subagent_start_for(seq: u64, id: &str, parent_call_id: &str) -> shadow_protocol::Event {
+        let mut event = subagent_start(seq, id);
+        event.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: id.to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+            parent_call_id: Some(parent_call_id.to_owned()),
+        });
+        event
+    }
+
     fn subagent_stop(seq: u64, id: &str, ok: bool) -> shadow_protocol::Event {
         typed_event(
             seq,
@@ -11554,6 +11690,7 @@ mod dream_tests {
             subagent_id: id.to_owned(),
             agent_name: "reviewer".to_owned(),
             depth: 1,
+            parent_call_id: None,
         });
         event
     }
@@ -11626,34 +11763,53 @@ mod dream_tests {
     }
 
     #[test]
-    fn test_subagent_rows_fifo_bind_to_pending_cards() {
-        // Review 187-F6: two task calls in one batch; each start binds to
-        // the OLDEST result-less task card, and rows never leak onto other
-        // cards. The second card is still pending, so it owns the second
-        // start only after the first resolves... no — FIFO takes the oldest
-        // PENDING card, so start-1 and start-2 land on card 1 and card 2
-        // only when card 1 has a result. Drive the real order: both starts
-        // arrive while both cards are pending.
+    fn test_subagent_rows_bind_by_parent_call_id_under_fanout() {
+        // The fan-out attribution pin (contract 187, wire v20 revision):
+        // two task calls dispatched in one parallel batch are BOTH pending
+        // when their starts stream in, so positional inference is
+        // structurally wrong — the former FIFO binding stacked both rows on
+        // the first card and left the second card empty. Each start now
+        // binds to the card its `parent_call_id` names, order-independent.
+        let mut model = Model::new();
+        model.apply(task_card(1, "call-a", "first delegation"));
+        model.apply(task_card(2, "call-b", "second delegation"));
+        model.apply(subagent_start_for(3, "sub-1", "call-b"));
+        model.apply(subagent_start_for(4, "sub-2", "call-a"));
+        // Exact keys win over timeline order: each card owns exactly its
+        // own child, the reversed arrival order notwithstanding.
+        assert_eq!(nth_tool_card(&model, 0).subagent_rows().len(), 1);
+        assert_eq!(nth_tool_card(&model, 1).subagent_rows().len(), 1);
+        // The rows carry their own ids, so the stops fold on the owning
+        // cards: sub-1 lives on call-b (the second card).
+        model.apply(usage_event(5, "sub-1", 10, 100));
+        model.apply(subagent_stop(6, "sub-1", true));
+        model.apply(subagent_stop(7, "sub-2", false));
+        assert_eq!(
+            nth_tool_card(&model, 1).subagent_rows()[0].state,
+            SubagentState::Finished
+        );
+        assert_eq!(
+            nth_tool_card(&model, 0).subagent_rows()[0].state,
+            SubagentState::Failed
+        );
+    }
+
+    #[test]
+    fn test_subagent_rows_fifo_fallback_for_legacy_starts() {
+        // Legacy replay face (v19-era lines carry no `parent_call_id`):
+        // starts without the field keep the 187-F6 FIFO binding — the
+        // oldest result-less task card — and a resolved card is skipped.
         let mut model = Model::new();
         model.apply(task_card(1, "call-a", "first delegation"));
         model.apply(task_card(2, "call-b", "second delegation"));
         model.apply(subagent_start(3, "sub-1"));
         model.apply(subagent_start(4, "sub-2"));
-        // Both starts bound to the OLDEST pending card (call-a): one card
-        // can own multiple rows when several delegations race on one card.
+        // Both starts bound to the OLDEST pending card (call-a): the best
+        // positional inference available for records without the key.
         assert_eq!(nth_tool_card(&model, 0).subagent_rows().len(), 2);
         assert_eq!(nth_tool_card(&model, 1).subagent_rows().len(), 0);
-        // The rows carry their own ids, so the later stops still fold.
-        model.apply(usage_event(5, "sub-1", 10, 100));
-        model.apply(subagent_stop(6, "sub-1", true));
-        model.apply(subagent_stop(7, "sub-2", false));
-        let card = nth_tool_card(&model, 0);
-        assert_eq!(card.subagent_rows()[0].state, SubagentState::Finished);
-        assert_eq!(card.subagent_rows()[1].state, SubagentState::Failed);
-        // A resolved (result-bearing) card is skipped by the FIFO scan:
-        // a third start lands on the still-pending call-b card.
         model.apply(typed_event(
-            8,
+            5,
             EventKind::ToolResult {
                 call_id: "call-a".to_owned(),
                 ok: true,
@@ -11662,8 +11818,24 @@ mod dream_tests {
                 budget_kind: None,
             },
         ));
-        model.apply(subagent_start(9, "sub-3"));
+        model.apply(subagent_start(6, "sub-3"));
         assert_eq!(nth_tool_card(&model, 1).subagent_rows().len(), 1);
+    }
+
+    #[test]
+    fn test_subagent_start_with_unknown_call_id_degrades_to_notice() {
+        // A `parent_call_id` naming no timeline card — a depth-2
+        // grandchild (its parent call lives in the child loop, never as a
+        // parent-timeline card) or an evicted card — degrades to the plain
+        // started notice and NEVER lands on a wrong card.
+        let mut model = Model::new();
+        model.apply(task_card(1, "call-a", "own delegation"));
+        model.apply(subagent_start_for(2, "sub-9", "child-loop-call"));
+        assert_eq!(nth_tool_card(&model, 0).subagent_rows().len(), 0);
+        assert!(
+            last_notice_contains(&model, "sub-9"),
+            "the lifecycle record survives as a notice"
+        );
     }
 
     #[test]

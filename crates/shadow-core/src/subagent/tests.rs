@@ -1516,7 +1516,10 @@ async fn test_no_parallel_fanout() {
 async fn test_task_runner_caps_and_events() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
     let runner = TaskRunner::new(runtime);
-    let result = runner.run("hello world").await.expect("runner succeeds");
+    let result = runner
+        .run(None, "hello world")
+        .await
+        .expect("runner succeeds");
     // The runner returns the child's final assistant text, not the prompt.
     assert_eq!(result, "first reply");
     let events = runner.take_events();
@@ -1527,6 +1530,35 @@ async fn test_task_runner_caps_and_events() {
     );
     // A second call does not replay the drained events.
     assert!(runner.take_events().is_empty());
+}
+
+#[tokio::test]
+async fn test_spawn_stamps_parent_call_id_on_every_origin() {
+    // Fan-out attribution (contract 187, wire v20): the `task` call's
+    // correlation id rides EVERY lifecycle record's origin — start, child
+    // payload, usage and stop alike — so a presentation layer binds each
+    // child's rows to its exact parent card under a parallel fan-out
+    // (several cards pending at once defeats positional inference).
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let runner = TaskRunner::new(runtime);
+    runner
+        .run(Some("call-42"), "hello world")
+        .await
+        .expect("runner succeeds");
+    let events = runner.take_events();
+    assert!(events.len() >= 2, "start and stop records exist");
+    for event in &events {
+        let origin = event
+            .origin
+            .as_ref()
+            .unwrap_or_else(|| panic!("every child record carries an origin: {event:?}"));
+        assert_eq!(
+            origin.parent_call_id.as_deref(),
+            Some("call-42"),
+            "the parent call id rides record {seq}",
+            seq = event.seq
+        );
+    }
 }
 
 #[tokio::test]
@@ -1619,7 +1651,7 @@ fn test_child_registry_filters_tools() {
 async fn test_task_runner_error_maps_to_tool_error() {
     let runtime = runtime_with(Vec::new());
     let runner = TaskRunner::new(runtime);
-    let error: ToolError = runner.run("anything").await.expect_err("no specs");
+    let error: ToolError = runner.run(None, "anything").await.expect_err("no specs");
     assert!(error.to_string().contains("task"));
 }
 
@@ -1687,7 +1719,7 @@ async fn test_task_runner_bare_prompt_passthrough() {
     let runtime = echo_runtime(vec![SubagentSpec::new("general-purpose")]);
     let runner = TaskRunner::new(runtime);
     for bare in ["\"hello world\"", "42", "[\"a\"]", "true", "\"\""] {
-        let echoed = runner.run(bare).await.expect("bare prompt runs");
+        let echoed = runner.run(None, bare).await.expect("bare prompt runs");
         assert_eq!(
             echoed, bare,
             "bare JSON-scalar/array prompt must pass through verbatim"
@@ -1706,7 +1738,7 @@ async fn test_task_runner_structured_obj_resolves() {
     ]);
     let runner = TaskRunner::new(runtime);
     let echoed = runner
-        .run("{\"agent\":\"worker\",\"prompt\":\"do the thing\"}")
+        .run(None, "{\"agent\":\"worker\",\"prompt\":\"do the thing\"}")
         .await
         .expect("structured request runs");
     assert_eq!(
@@ -1715,7 +1747,7 @@ async fn test_task_runner_structured_obj_resolves() {
     );
     // Missing `prompt` falls back to the whole raw string.
     let echoed = runner
-        .run("{\"agent\":\"worker\"}")
+        .run(None, "{\"agent\":\"worker\"}")
         .await
         .expect("object without prompt runs");
     assert_eq!(
@@ -2753,8 +2785,8 @@ async fn test_origin_attribution_parallel_interleave() {
     // child's id, never the sibling's.
     let runtime = runtime_with(vec![SubagentSpec::new("alpha"), SubagentSpec::new("beta")]);
     let (alpha_result, beta_result) = tokio::join!(
-        runtime.run_at_depth("alpha", "a", 1),
-        runtime.run_at_depth("beta", "b", 1)
+        runtime.run_at_depth("alpha", "a", 1, None),
+        runtime.run_at_depth("beta", "b", 1, None)
     );
     let (alpha_spawn, beta_spawn) = (alpha_result.expect("alpha"), beta_result.expect("beta"));
     // 交错流物理上把两个 spawn 的事件并到一条时间线里核对：以 beta 的
@@ -2806,7 +2838,7 @@ async fn test_depth_two_allows_grandchild() {
     // Driving the grandchild runner resolves a real spawn whose records
     // attribute to depth 2 under the same agent table.
     let result = grandchild_runner
-        .run("grandchild work")
+        .run(None, "grandchild work")
         .await
         .expect("the grandchild spawns for real");
     assert_eq!(result, "first reply");
@@ -3029,7 +3061,7 @@ async fn test_max_depth_three_composes_runner_at_depth_two() {
         .as_ref()
         .expect("depth 3 <= ceiling 3 keeps a live runner");
     let result = runner
-        .run("third-generation work")
+        .run(None, "third-generation work")
         .await
         .expect("the depth-3 spawn runs");
     assert_eq!(result, "first reply");
@@ -3061,7 +3093,7 @@ async fn test_grandchild_records_survive_parent_drain_without_rewind() {
             .expect("depth-1 child keeps a live runner"),
     );
     let result = child_runner
-        .run("delegate to the third generation")
+        .run(None, "delegate to the third generation")
         .await
         .expect("the grandchild spawns");
     assert_eq!(result, "first reply");
@@ -3135,7 +3167,7 @@ async fn test_subagent_events_forwarded_live() {
     let mut live = runner
         .take_live_receiver()
         .expect("the root runner serves the live channel");
-    let spawn = tokio::spawn(async move { runner.run("worker").await });
+    let spawn = tokio::spawn(async move { runner.run(None, "worker").await });
     // While the child is still sleeping in its provider, the start record
     // is already on the live channel — the run cannot have completed.
     let first = tokio::time::timeout(std::time::Duration::from_millis(150), live.recv())
@@ -4156,8 +4188,8 @@ async fn test_backfill_follows_original_order() {
     let runner = TaskRunner::new(Arc::clone(&runtime));
     // Drive BOTH spawns concurrently through the runner; the slow one was
     // DECLARED first (driven first below), the fast one completes first.
-    let slow_fut = runner.run("slow work");
-    let fast_fut = runner.run("fast work");
+    let slow_fut = runner.run(None, "slow work");
+    let fast_fut = runner.run(None, "fast work");
     let (slow_result, fast_result) = tokio::join!(slow_fut, fast_fut);
     let slow = slow_result.expect("slow spawn ok");
     let fast = fast_result.expect("fast spawn ok");
@@ -4259,8 +4291,8 @@ async fn test_event_log_follows_declaration_order() {
     let runner = TaskRunner::new(Arc::clone(&runtime));
     // Both spawns use the default agent (bare payloads); their identity is
     // the prompt text the provider echoes back.
-    let first = runner.run("slow child");
-    let second = runner.run("fast child");
+    let first = runner.run(None, "slow child");
+    let second = runner.run(None, "fast child");
     let (first_result, second_result) = tokio::join!(first, second);
     assert!(first_result.is_ok() && second_result.is_ok());
     let events = runner.take_events();
@@ -5243,6 +5275,7 @@ async fn test_task_no_longer_barriers_batch() {
     impl crate::tools::SubagentRunner for ParkedRunner {
         fn run(
             &self,
+            _parent_call_id: Option<&str>,
             _prompt: &str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
         {

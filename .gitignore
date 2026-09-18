@@ -20,6 +20,7 @@ shadow.toml
 # Debug/verification screenshots (defect evidence lives in session JSONL + memory, not the repo)
 fail.png
 img4readtest.png
+tui_crop/
 
 # planning-with-files session archives (process artifacts, never committed)
 .planning/

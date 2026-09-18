@@ -50,6 +50,15 @@ pub struct EventOrigin {
     /// children at depth 2 (the depth-2 grandchild is the v1 default ceiling,
     /// contract 187 depth guard).
     pub depth: u32,
+    /// The spawning `task` tool call's correlation id (wire v20): the exact
+    /// key a presentation layer binds the child's lifecycle rows to. A
+    /// parallel fan-out dispatches several `task` calls whose cards are all
+    /// pending at once, so positional inference (oldest-pending-first) is
+    /// structurally wrong — every spawn stamps its parent call id and the
+    /// binding is exact. `None` on v19-era lines (serde default): readers
+    /// fall back to the legacy FIFO binding for those records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
 }
 
 /// The `DebugTrace` category vocabulary (contract 191): the single source
@@ -2116,11 +2125,14 @@ mod tests {
         // mode/pivot fields), contract 204 to 17 (the turn-boundary
         // lsp_diagnostics_injected kind) and contract 204's 2026-09-17
         // revision to 18 (the additive summary/preview fields on the same
-        // kind). Whole-block kinds roundtrip
+        // kind), contract 205 to 19 (the startup_profile header field) and
+        // contract 187's 2026-09-18 fan-out attribution revision to 20
+        // (the additive parent_call_id field on EventOrigin). Whole-block
+        // kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 19);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 20);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2427,6 +2439,33 @@ mod tests {
     // Contract 187: the origin attribution field and the subagent
     // observability kinds are v11 vocabulary, additive on every older line.
 
+    #[test]
+    fn test_origin_wire_v20_deserializes_v19_line() {
+        // Fan-out attribution back-compat (wire v20): a v19-era origin has
+        // no `parent_call_id` — the v20 reader fills the serde default
+        // (None), so old sessions resume and presentation layers keep the
+        // legacy FIFO row binding. The Some face serializes the key; the
+        // None face omits it, so a v19 reader sees at most an unknown
+        // field, which serde ignores.
+        let v19_line = r#"{"seq":1,"ts":"2023-11-14T22:13:20Z","turn_id":"sub-1","kind":{"type":"subagent_start","agent_name":"reviewer","subagent_id":"sub-1","depth":1,"fingerprint":7},"origin":{"subagent_id":"sub-1","agent_name":"reviewer","depth":1}}"#;
+        let back: Event = serde_json::from_str(v19_line).expect("v19 shape reads");
+        let origin = back.origin.expect("origin present");
+        assert_eq!(origin.parent_call_id, None, "the field defaults absent");
+        let mut stamped = origin.clone();
+        stamped.parent_call_id = Some("call-9".to_owned());
+        let wire = serde_json::to_string(&stamped).expect("origin serializes");
+        assert!(
+            wire.contains("parent_call_id"),
+            "Some carries the key: {wire}"
+        );
+        assert!(
+            !serde_json::to_string(&origin)
+                .expect("origin serializes")
+                .contains("parent_call_id"),
+            "None omits the key"
+        );
+    }
+
     fn v11_event(seq: u64, kind: EventKind, origin: Option<EventOrigin>) -> Event {
         Event {
             seq,
@@ -2462,6 +2501,7 @@ mod tests {
             subagent_id: "sub-1".to_owned(),
             agent_name: "general-purpose".to_owned(),
             depth: 1,
+            parent_call_id: None,
         };
         let child = v11_event(
             2,
@@ -2592,6 +2632,7 @@ mod tests {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
             depth: 1,
+            parent_call_id: None,
         };
         let persisted_child_kinds = [
             EventKind::SubagentStart {
@@ -2647,6 +2688,7 @@ mod tests {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
             depth: 1,
+            parent_call_id: None,
         };
         let live_only_child_kinds = [
             EventKind::TextDelta {
@@ -2760,6 +2802,7 @@ mod tests {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
             depth: 1,
+            parent_call_id: None,
         };
         assert!(
             kind.persists_mid_turn(Some(&origin)),
@@ -2808,6 +2851,7 @@ mod tests {
             subagent_id: "sub-1".to_owned(),
             agent_name: "worker".to_owned(),
             depth: 1,
+            parent_call_id: None,
         };
         assert!(
             !kind.persists_mid_turn(Some(&origin)),
@@ -2948,6 +2992,7 @@ mod tests {
                 subagent_id: "sub-1".to_owned(),
                 agent_name: "worker".to_owned(),
                 depth: 1,
+                parent_call_id: None,
             };
             Event {
                 turn_id: "sub-1".to_owned(),
@@ -3009,6 +3054,7 @@ mod tests {
                 subagent_id: "sub-2".to_owned(),
                 agent_name: "reviewer".to_owned(),
                 depth: 1,
+                parent_call_id: None,
             }),
             ..v11_event(
                 2,

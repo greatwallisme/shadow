@@ -3824,6 +3824,7 @@ mod tests {
     impl crate::tools::SubagentRunner for EventfulRunner {
         fn run(
             &self,
+            _parent_call_id: Option<&str>,
             _prompt: &str,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String, crate::tools::ToolError>> + Send>,
@@ -8745,8 +8746,9 @@ mod tests {
         // contract 193, the lsp_diagnostics_injected kind at v17 and its
         // summary/preview fields at v18 / contract 204's 2026-09-17
         // revision, and the startup_profile header field at v19 /
-        // contract 205).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 19);
+        // contract 205, and the fan-out attribution origin field at v20 /
+        // contract 187's 2026-09-18 revision).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 20);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8917,7 +8919,7 @@ mod tests {
         // at v11 / contract 187, and the lsp diagnostics notice fields at
         // v18 / contract 204's 2026-09-17 revision). The kind roundtrips
         // through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 19);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 20);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -11171,7 +11173,10 @@ mod tests {
             .subagent
             .as_ref()
             .expect("the wired runner is present")
-            .run(&serde_json::json!({ "agent": "general-purpose", "prompt": "hi" }).to_string())
+            .run(
+                None,
+                &serde_json::json!({ "agent": "general-purpose", "prompt": "hi" }).to_string(),
+            )
             .await
             .expect("spawns");
         agent.inject("next").expect("injects");

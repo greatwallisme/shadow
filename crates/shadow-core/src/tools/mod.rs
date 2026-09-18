@@ -354,8 +354,15 @@ pub struct SandboxedOutput {
 /// Runs a nested subagent turn for the `task` tool.
 pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     /// Runs one nested turn with the given prompt and returns the final text.
+    /// `parent_call_id` is the `task` tool call's own correlation id (the
+    /// per-call context stamp): it rides every child event's origin record
+    /// so presentation layers bind the child's lifecycle rows to the exact
+    /// parent card instead of FIFO-guessing among pending cards. `None`
+    /// when the embedder dispatched the tool outside the orchestrator's
+    /// per-call stamping.
     fn run(
         &self,
+        parent_call_id: Option<&str>,
         prompt: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>;
 

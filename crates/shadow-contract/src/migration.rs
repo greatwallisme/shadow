@@ -31,6 +31,10 @@ fn step(version: u32, description: &str, automatic: &str) -> MigrationStep {
 /// Version 1 is the initial release; the list grows with every breaking
 /// session-format change. Each step transforms one version into the next.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one step block per shipped schema version; the migration chain reads as a linear ledger"
+)]
 pub fn session_migrations() -> Vec<MigrationStep> {
     vec![
         // v0 (pre-release dev format) headers lack `model`; migration
@@ -208,6 +212,14 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             19,
             "startup profile: SessionHeader startup_profile field (contract 205)",
             "header gains the additive startup_profile field; missing values default to full",
+        ),
+        // v19 -> v20 is purely additive: `EventOrigin` gains
+        // `parent_call_id` on EVENT lines only, the HEADER shape is
+        // unchanged, so the step is an identity on the header.
+        step(
+            20,
+            "fan-out attribution: EventOrigin parent_call_id field",
+            "header unchanged; origin records gain an additive parent_call_id field",
         ),
     ]
 }

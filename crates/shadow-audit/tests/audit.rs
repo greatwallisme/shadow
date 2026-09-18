@@ -25,6 +25,7 @@ fn event_with_origin(seq: u64, kind: EventKind) -> Event {
             subagent_id: "sub-1".to_owned(),
             agent_name: "reviewer".to_owned(),
             depth: 1,
+            parent_call_id: None,
         }),
     }
 }

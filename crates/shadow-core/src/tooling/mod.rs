@@ -2276,7 +2276,7 @@ impl Tool for TaskTool {
                 .subagent
                 .as_ref()
                 .ok_or(ToolError::SubagentUnavailable)?;
-            let spawn = runner.run(payload.as_deref().unwrap_or(prompt));
+            let spawn = runner.run(ctx.call_id.as_deref(), payload.as_deref().unwrap_or(prompt));
             // Interrupt face (review fix 188-F1): cancellation is the
             // RUNTIME's decision — the runtime's admitted-phase select races
             // the same flag and lands the full lifecycle record set even

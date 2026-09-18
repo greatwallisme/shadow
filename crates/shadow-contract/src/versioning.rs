@@ -437,6 +437,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive header field only — missing values default to full",
     )
     .expect("shipped session v19 migration registers");
+    // Contract 187's fan-out attribution revision: `EventOrigin` gains
+    // `parent_call_id` (the spawning `task` call's correlation id). Additive
+    // event-line field only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 20,
+            surface: Surface::Session,
+            description: "EventOrigin gains parent_call_id (fan-out attribution)".to_owned(),
+        },
+        "session: additive origin field only — v19-era lines keep the legacy FIFO row binding",
+    )
+    .expect("shipped session v20 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

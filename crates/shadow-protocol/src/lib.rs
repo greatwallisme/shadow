@@ -146,7 +146,14 @@ pub use uri::{file_path, file_url};
 /// resume-time single source of the session's startup profile. Every
 /// v1..=18 file deserializes unchanged with the field defaulting to Full,
 /// and event lines are untouched.
-pub const CURRENT_SESSION_VERSION: u32 = 19;
+///
+/// v19 -> v20 (contract 187's 2026-09-18 fan-out attribution revision) is
+/// an additive FIELDS change on `EventOrigin` only: `parent_call_id`
+/// (serde default = absent on v19-era lines) carries the spawning `task`
+/// call's correlation id so a parallel fan-out's child rows bind to their
+/// exact parent card. The HEADER is untouched and every v1..=19 file
+/// reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 20;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

@@ -595,13 +595,15 @@ impl SubagentRuntime {
         name: &str,
         prompt: &str,
     ) -> Result<(Vec<Event>, String), SubagentError> {
-        self.run_at_depth(name, prompt, 1).await
+        self.run_at_depth(name, prompt, 1, None).await
     }
 
     /// [`Self::run`] at an explicit nesting depth (contract 187): the parent
     /// loop spawns at depth 1, a child spawning a grandchild passes depth 2.
     /// The depth rides every event's `origin` record so a session JSONL can
-    /// reconstruct the whole spawn tree.
+    /// reconstruct the whole spawn tree. `parent_call_id` (wire v20) rides
+    /// the same origin record — the spawning `task` call's correlation id,
+    /// the exact key presentation layers bind the child's rows to.
     ///
     /// # Errors
     ///
@@ -612,6 +614,7 @@ impl SubagentRuntime {
         name: &str,
         prompt: &str,
         depth: u32,
+        parent_call_id: Option<&str>,
     ) -> Result<(Vec<Event>, String), SubagentError> {
         let spec = self
             .spec(name)
@@ -657,7 +660,8 @@ impl SubagentRuntime {
                 // record-harvest contract).
                 let subagent_id = uuid::Uuid::now_v7().to_string();
                 let ts = self.clock.now();
-                let records = Self::queue_timeout_records(&spec.name, subagent_id, depth, ts);
+                let records =
+                    Self::queue_timeout_records(&spec.name, subagent_id, depth, parent_call_id, ts);
                 return Err(SubagentError::FailedWithRecords {
                     records,
                     error: SubagentError::Failed(
@@ -671,8 +675,15 @@ impl SubagentRuntime {
         // no longer eats into the run budget, because the queue budget is a
         // separate limit now. The run faces only the boundary's opt-in
         // whole-run clock.
-        self.run_gated(spec, prompt, depth, acquired, &self.boundary)
-            .await
+        self.run_gated(
+            spec,
+            prompt,
+            depth,
+            parent_call_id,
+            acquired,
+            &self.boundary,
+        )
+        .await
     }
 
     /// The queue budget: the parent tool context's per-call timeout
@@ -701,6 +712,7 @@ impl SubagentRuntime {
         spec: &SubagentSpec,
         prompt: &str,
         depth: u32,
+        parent_call_id: Option<&str>,
         _permit: tokio::sync::OwnedSemaphorePermit,
         boundary: &ChildBoundary,
     ) -> Result<(Vec<Event>, String), SubagentError> {
@@ -742,6 +754,7 @@ impl SubagentRuntime {
             subagent_id: subagent_id.clone(),
             agent_name: spec.name.clone(),
             depth,
+            parent_call_id: parent_call_id.map(str::to_owned),
         });
         let mut events = vec![Event {
             seq: 1,
@@ -884,12 +897,14 @@ impl SubagentRuntime {
         agent_name: &str,
         subagent_id: String,
         depth: u32,
+        parent_call_id: Option<&str>,
         ts: chrono::DateTime<chrono::Utc>,
     ) -> Vec<Event> {
         let origin = Some(EventOrigin {
             subagent_id: subagent_id.clone(),
             agent_name: agent_name.to_owned(),
             depth,
+            parent_call_id: parent_call_id.map(str::to_owned),
         });
         vec![Event {
             seq: 1,
@@ -1533,12 +1548,14 @@ impl SubagentRunner for TaskRunner {
 
     fn run(
         &self,
+        parent_call_id: Option<&str>,
         prompt: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
     {
         let runtime = Arc::clone(&self.runtime);
         let events = Arc::clone(&self.events);
         let depth = self.depth;
+        let parent_call_id = parent_call_id.map(str::to_owned);
         let prompt = prompt.to_owned();
         Box::pin(async move {
             // The prompt is either a bare payload or a JSON OBJECT naming the
@@ -1569,7 +1586,10 @@ impl SubagentRunner for TaskRunner {
                 // Bare payload (not a JSON object): pass through unchanged.
                 _ => (default_spec, prompt.clone()),
             };
-            let (produced, result) = match runtime.run_at_depth(&name, &payload, depth).await {
+            let (produced, result) = match runtime
+                .run_at_depth(&name, &payload, depth, parent_call_id.as_deref())
+                .await
+            {
                 Ok((produced, result)) => (produced, result),
                 // The record-harvest face (review fix 188-F1/F3, 187-F10):
                 // a failed or cancelled delegation lands its lifecycle
