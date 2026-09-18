@@ -64,6 +64,17 @@ Full 剖面全部装配路径逐字节不变。
   命令保持注册呈空态——shadow 不沿袭：其命令注册收束在装配层，按剖面过滤
   零成本，且与极简「只保留显式输入」哲学一致。机制：HOST_SLASH_TABLE 与
   Builtin 注册面消费 StartupProfile 单点过滤，Full 下全量不变
+- 命令面冻结与 Lua flag 态 [2026-09-18 评审修复轮定夺]：三路由臂（/dream
+  /remember /mcp）与 host_args_notice 消费**启动时冻结的命令面剖面**（构建
+  dispatcher 与补全菜单的同一值），绝不读活 `model.startup_profile` 状态栏
+  marker——会话内 `/resume` 按 205 F4 仅重指 marker（显示面），装配与命令面
+  恒为启动态（「闸门全收束装配层」的必然推论；读活值会让 Full 启动→resume
+  Minimal 头会话后 /dream /remember 渲染冻结 Full dispatcher 的成功形
+  builtin 回执而真实动体被跳过=假确认）。flags 态是 Lua 通道唯一输入：
+  Minimal 下不计算不校验（`[flags]` 误配与过期旗标警告在通道关闭时零产出），
+  三入口调用点随 wire_lua 一并置于剖面闸内。Minimal dispatcher 注册枚举
+  镜像 stock 全表、由 denylist 谓词过滤，全集等价测试钉定（stock 新增
+  builtin 未入枚举即红，杜绝静默缺席）
 - Full 不变量：Full 剖面下 hooks 注册、MCP 装配、LSP 装配、记忆装配四路径
   行为与现状逐字节相同
 
@@ -145,6 +156,12 @@ Full 剖面全部装配路径逐字节不变。
   假设 Full 剖面会话展开补全菜单并提交 /dream /remember /mcp
   当 对比命令条目集与命令执行路径
   那么 与现状基线快照逐字节相同且三条命令照常可达
+
+场景: 会话内 resume 不改命令面裁决
+  测试: test_resume_swap_keeps_command_face_on_boot_profile
+  假设 命令面剖面与状态栏 marker 刻意相左（双向）
+  当 提交 /remember
+  那么 Minimal 面报未知命令、Full 面跑真实臂（None recaller 报禁用文本），两向均不出现成功形假回执
 
 场景: Minimal agents 目录跳过且子代理不可派生
   测试: test_minimal_skips_agent_dirs_no_subagent

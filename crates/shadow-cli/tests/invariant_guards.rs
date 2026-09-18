@@ -1132,8 +1132,9 @@ fn test_rpc_mode_wires_config_reload_debug_watcher() {
     ))
     .expect("interactive source reads");
     assert!(
-        interactive.contains("crate::run::spawn_config_reload_debug_watcher("),
-        "the interactive assembly spawns the config-reload debug watcher"
+        interactive.contains("crate::run::spawn_config_reload_debug_watcher_for_profile("),
+        "the interactive assembly spawns the config-reload debug watcher \
+         through the contract-207 profile wrapper"
     );
 }
 

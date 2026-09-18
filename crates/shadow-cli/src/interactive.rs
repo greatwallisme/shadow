@@ -252,14 +252,14 @@ pub async fn run(
     if let (Some((slot, _)), Some(tx)) = (&debug_pair, &assembled.debug_tx) {
         crate::fill_debug_slot(slot, tx.clone());
         // Contract 207: a Minimal session starts no background prefetch —
-        // the hot-reload watcher stays down even when `--debug` armed the
-        // slot (the trace channel itself still works for its other rows).
-        if !assembled.startup_profile.is_minimal() {
-            crate::run::spawn_config_reload_debug_watcher(
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                tx.clone(),
-            );
-        }
+        // the profile-aware wrapper owns the gate, so the hot-reload
+        // watcher stays down even when `--debug` armed the slot (the trace
+        // channel itself still works for its other rows).
+        crate::run::spawn_config_reload_debug_watcher_for_profile(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            tx.clone(),
+            assembled.startup_profile,
+        );
     }
     let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
@@ -483,9 +483,11 @@ async fn build_agent(
     );
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
-    // Contract 207: Minimal treats the experimental channel as off.
-    let flags = crate::run::flag_state_from(config.as_ref())?;
+    // Contract 207: Minimal treats the experimental channel as off — the
+    // flag state is an input of that channel alone, so under Minimal it is
+    // neither computed nor validated (the same off face as the wiring).
     if !effective_profile.is_minimal() {
+        let flags = crate::run::flag_state_from(config.as_ref())?;
         crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
     }
     let registry = Arc::new(registry);
@@ -2871,12 +2873,19 @@ async fn event_loop(
     // skills form the slash candidates; project files are scanned per
     // keystroke under the entry cap. Contract 183 revision: no MCP source —
     // the menu never lists server entries, `/mcp` is the only server surface.
-    let dispatcher = dispatcher_for_profile(model.startup_profile);
+    // Contract 207 review fix: the COMMAND FACE's profile freezes here, the
+    // same value that builds the dispatcher and the menu below. It must stay
+    // distinct from `model.startup_profile` — an in-session `/resume`
+    // re-points that marker at the target session's header (contract 205
+    // review F4, display only) while the assembly, and with it every
+    // functional gate, remains the boot one.
+    let command_profile = model.startup_profile;
+    let dispatcher = dispatcher_for_profile(command_profile);
     let dispatcher_entries = dispatcher
         .entries()
         .map(|(name, description)| (name.to_owned(), description.to_owned()))
         .collect::<Vec<_>>();
-    let slash_entries = completion_slash_entries(&dispatcher_entries, model.startup_profile);
+    let slash_entries = completion_slash_entries(&dispatcher_entries, command_profile);
     let sources = crate::completion::build_sources(&slash_entries, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
@@ -3669,6 +3678,7 @@ async fn event_loop(
                     tool_context,
                     recaller,
                     &dispatcher,
+                    command_profile,
                     &sources,
                     &mcp_background,
                     &mcp_reports,
@@ -3803,6 +3813,7 @@ async fn submit_route(
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     dispatcher: &shadow_commands::CommandDispatcher,
+    command_profile: shadow_protocol::StartupProfile,
     sources: &crate::completion::CompletionSources,
     mcp_background: &crate::run::McpBackgroundWiring,
     mcp_reports: &[shadow_mcp::McpServerReport],
@@ -3973,7 +3984,15 @@ async fn submit_route(
         // its RAII guard (no bare await on the future, no frozen
         // screen, no hardcoded canceled ok).
         SubmitRoute::Dream => {
-            if model.startup_profile.is_minimal() {
+            // Contract 207 review fix: the gate consumes the FROZEN command
+            // face (`command_profile`, the value that built `dispatcher`),
+            // never the live `model.startup_profile` marker — an in-session
+            // `/resume` re-points the marker (205 review F4) while the
+            // command face and the assembly stay the boot one. Reading the
+            // marker here produced a lying acknowledgment: the filtered arm
+            // rendered the Full dispatcher's success-shaped builtin output
+            // for a name whose real body the guard had just skipped.
+            if command_profile.is_minimal() {
                 // Contract 207: the memory domain is filtered from the
                 // Minimal command surface — the name reads as unregistered.
                 render_filtered_dispatch(dispatcher, "dream", model);
@@ -4062,7 +4081,10 @@ async fn submit_route(
         // the write reaches the prompt next session (snapshot
         // discipline), never mid-session.
         SubmitRoute::Remember(text) => {
-            if model.startup_profile.is_minimal() {
+            // Same frozen-face gate as the Dream arm (contract 207 review
+            // fix): the marker follows the resumed session's header, the
+            // command face follows the boot assembly.
+            if command_profile.is_minimal() {
                 // Contract 207: filtered memory domain — unregistered shape.
                 render_filtered_dispatch(dispatcher, "remember", model);
                 return RouteOutcome::Handled;
@@ -4099,11 +4121,9 @@ async fn submit_route(
             // dispatcher's unknown-command error would deny a command the
             // host itself routes (`/mcp docs-rs` must not claim `/mcp` is
             // unknown while bare `/mcp` opens the panel).
-            if let Some(notice) = host_args_notice(
-                &line,
-                dispatcher_names.iter().copied(),
-                model.startup_profile,
-            ) {
+            if let Some(notice) =
+                host_args_notice(&line, dispatcher_names.iter().copied(), command_profile)
+            {
                 model.info_notice(notice);
                 return RouteOutcome::Handled;
             }
@@ -4124,7 +4144,11 @@ async fn submit_route(
         // timeline never persists this and no provider round runs.
         // `/mcp` alone is the route (parameter forms retired).
         SubmitRoute::Mcp => {
-            if model.startup_profile.is_minimal() {
+            // Same frozen-face gate (contract 207 review fix): zero servers
+            // are wired on the boot Minimal assembly, so the panel arm never
+            // runs there — and a Full assembly keeps its panel even after an
+            // in-session `/resume` onto a Minimal-header session.
+            if command_profile.is_minimal() {
                 // Contract 207: the MCP domain is filtered — zero servers
                 // are wired, so the panel arm never runs and the name reads
                 // as unregistered.
@@ -5831,8 +5855,11 @@ const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember"];
 const MINIMAL_FILTERED_HOST: &[&str] = &["mcp"];
 
 /// Whether `name` stays registered on the builtin command face for
-/// `profile` (contract 207) — the single predicate the dispatcher
-/// constructor and the tests consume.
+/// `profile` (contract 207) — the denylist definition of the filter. The
+/// constructor realizes it as the retained allowlist; the whole-set test
+/// (`test_minimal_command_surface_filtered`) pins the two against each
+/// other, so a builtin added to the stock table turns the drift loud
+/// instead of silently absent under Minimal.
 #[must_use]
 fn builtin_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) -> bool {
     !(profile.is_minimal() && MINIMAL_FILTERED_BUILTINS.contains(&name))
@@ -5847,10 +5874,14 @@ fn host_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) ->
 }
 
 /// The dispatcher for one session profile (contract 207): Full is the
-/// stock builtin table verbatim (`CommandDispatcher::new`); Minimal
-/// rebuilds it WITHOUT the filtered memory-domain commands, so `dispatch`
-/// itself answers the unknown-command error — no post-dispatch veto, no
-/// second command table.
+/// stock builtin table verbatim (`CommandDispatcher::new`); Minimal walks
+/// the SAME full stock enumeration and drops the names the
+/// [`builtin_command_allowed`] filter denies, so the denylist stays the
+/// single production source of the filter and `dispatch` itself answers
+/// the unknown-command error (no post-dispatch veto, no second command
+/// table). The whole-set test pins this enumeration against
+/// `CommandDispatcher::new`: a builtin added there must appear in this
+/// loop too, or the Minimal face silently misses it.
 #[must_use]
 pub(crate) fn dispatcher_for_profile(
     profile: shadow_protocol::StartupProfile,
@@ -5863,6 +5894,8 @@ pub(crate) fn dispatcher_for_profile(
         ("status", shadow_commands::Builtin::Status),
         ("help", shadow_commands::Builtin::Help),
         ("compact", shadow_commands::Builtin::Compact),
+        ("dream", shadow_commands::Builtin::Dream),
+        ("remember", shadow_commands::Builtin::Remember),
         ("effort", shadow_commands::Builtin::Effort),
         ("rewind", shadow_commands::Builtin::Rewind),
     ] {
@@ -15361,6 +15394,25 @@ mod tests {
                 "the retained builtin {kept} stays registered"
             );
         }
+        // Contract 207 review fix: the Minimal face covers EVERY stock
+        // builtin except the filtered memory domain — the constructor's
+        // enumeration and the denylist predicate stay pinned against the
+        // stock table, so a builtin added to `CommandDispatcher::new` turns
+        // this test red instead of silently missing under Minimal.
+        let stock = shadow_commands::CommandDispatcher::new();
+        let mut expected: Vec<&str> = stock
+            .names()
+            .filter(|name| {
+                super::builtin_command_allowed(shadow_protocol::StartupProfile::Minimal, name)
+            })
+            .collect();
+        expected.sort_unstable();
+        let mut actual: Vec<&str> = minimal.names().collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "the Minimal face is the stock table minus the filtered memory domain"
+        );
         assert!(
             !minimal_names.contains(&"dream") && !minimal_names.contains(&"remember"),
             "the memory domain is filtered from the builtin face: {minimal_names:?}"
@@ -15726,6 +15778,132 @@ mod tests {
             model.startup_profile,
             shadow_protocol::StartupProfile::Minimal,
             "the marker folds to the target session's header profile"
+        );
+    }
+
+    /// One `/remember <text>` submission through the route arm with an
+    /// explicit command-face profile and a possibly-disagreeing marker;
+    /// returns the notice texts the arm rendered.
+    async fn submit_remember_with(
+        command_face: shadow_protocol::StartupProfile,
+        marker: shadow_protocol::StartupProfile,
+    ) -> Vec<String> {
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        model.startup_profile = marker;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut session_id: Option<String> = None;
+        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
+        let mut prompt = crate::editing::LineEdit::new();
+        let mut router = RouterState {
+            exit_pending: false,
+        };
+        let mut exec_counter = 0u64;
+        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let dispatcher = super::dispatcher_for_profile(command_face);
+        let sources = crate::completion::build_sources(&[], &[]);
+        let mcp_background = crate::run::McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+        };
+        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+        let mcp_failed: Vec<String> = Vec::new();
+        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+        let mut rename_target: Option<String> = None;
+        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let outcome = super::submit_route(
+            "/remember fix the bug",
+            &mut agent,
+            &mut model,
+            &mut terminal,
+            &renderer,
+            None,
+            &mut session_id,
+            &mut runtime_effort,
+            &mut prompt,
+            &mut router,
+            &mut exec_counter,
+            &mut rx,
+            shutdown_rx,
+            &tool_context,
+            None,
+            &dispatcher,
+            command_face,
+            &sources,
+            &mcp_background,
+            &mcp_reports,
+            &mcp_failed,
+            &mut resume_all,
+            &mut rename_target,
+            &mut rewind_checkpoints,
+        )
+        .await;
+        assert!(
+            matches!(outcome, super::RouteOutcome::Handled),
+            "the remember submission stays host-handled"
+        );
+        model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    }
+
+    #[tokio::test]
+    async fn test_resume_swap_keeps_command_face_on_boot_profile() {
+        // Contract 207 review fix: the Dream / Remember / Mcp arms consume
+        // the FROZEN command-face profile (the value that built the
+        // dispatcher), never the live `model.startup_profile` marker — an
+        // in-session `/resume` re-points the marker (205 review F4) while
+        // the command face stays the boot assembly. The old shape read the
+        // marker, so a Full boot that resumed a Minimal-header session
+        // routed `/remember` into the filtered arm and rendered the Full
+        // dispatcher's success-shaped builtin ack ("remember: manual memory
+        // append triggered") while the real body was skipped — a lying
+        // confirmation. Both disagreement directions follow the face:
+        // face=Minimal answers unknown; face=Full runs the real arm (the
+        // None recaller reports the honest disabled text).
+        let notices = submit_remember_with(
+            shadow_protocol::StartupProfile::Minimal,
+            shadow_protocol::StartupProfile::Full,
+        )
+        .await;
+        let rendered = notices.join("\n");
+        assert!(
+            rendered.contains("unknown command"),
+            "the Minimal face answers unknown: {rendered}"
+        );
+        assert!(
+            !rendered.contains("triggered") && !rendered.contains("memory is disabled"),
+            "neither a builtin ack nor the disabled face may render on the filtered arm: {rendered}"
+        );
+
+        let notices = submit_remember_with(
+            shadow_protocol::StartupProfile::Full,
+            shadow_protocol::StartupProfile::Minimal,
+        )
+        .await;
+        let rendered = notices.join("\n");
+        assert!(
+            rendered.contains("memory is disabled"),
+            "the real remember arm runs on the Full face: {rendered}"
+        );
+        assert!(
+            !rendered.contains("unknown command") && !rendered.contains("triggered"),
+            "neither the filtered shape nor a fake ack may render on the real arm: {rendered}"
         );
     }
 

@@ -208,9 +208,11 @@ async fn assemble_driver(
     };
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
-    // Contract 207: Minimal treats the experimental channel as off.
-    let flags = crate::run::flag_state_from(config.as_ref())?;
+    // Contract 207: Minimal treats the experimental channel as off — the
+    // flag state is an input of that channel alone, so under Minimal it is
+    // neither computed nor validated (the same off face as the wiring).
     if !startup_profile.is_minimal() {
+        let flags = crate::run::flag_state_from(config.as_ref())?;
         crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
     }
     let registry = Arc::new(registry);

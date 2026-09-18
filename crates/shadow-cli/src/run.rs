@@ -3135,15 +3135,18 @@ pub async fn run(
     };
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
-    // Contract 207: Minimal treats the experimental channel as off.
-    let flags = match flag_state_from(config.as_ref()) {
-        Ok(flags) => flags,
-        Err(e) => return fail(json, &e, 2),
-    };
-    if !effective_profile.is_minimal()
-        && let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
-    {
-        return fail(json, &e, 2);
+    // Contract 207: Minimal treats the experimental channel as off — the
+    // flag state is an input of that channel alone, so under Minimal it is
+    // neither computed nor validated (no `[flags]` parse failure and no
+    // expired-flag warning can exist where the channel itself never opens).
+    if !effective_profile.is_minimal() {
+        let flags = match flag_state_from(config.as_ref()) {
+            Ok(flags) => flags,
+            Err(e) => return fail(json, &e, 2),
+        };
+        if let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await {
+            return fail(json, &e, 2);
+        }
     }
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
@@ -10890,6 +10893,16 @@ mod tests {
             "serve.rs",
             "crate::run::wire_lua_into_registry(&mut registry",
         );
+        // Contract 207 review fix: the flag state is an input of the Lua
+        // channel alone — under Minimal it is neither computed nor
+        // validated, so the call site itself sits behind the profile gate
+        // in all three entries.
+        assert_call_gated_207("run.rs", "flag_state_from(config.as_ref())");
+        assert_call_gated_207(
+            "interactive.rs",
+            "crate::run::flag_state_from(config.as_ref())",
+        );
+        assert_call_gated_207("serve.rs", "crate::run::flag_state_from(config.as_ref())");
     }
 
     #[test]
