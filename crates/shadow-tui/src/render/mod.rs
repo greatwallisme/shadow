@@ -3624,19 +3624,6 @@ pub struct Renderer {
     color_mode: ColorMode,
 }
 
-/// The content pane always renders full width — the earlier wide-screen
-/// cap-and-center design (120+ → 100 columns, centered) left viewport-wide
-/// blank gutters on 200+-column terminals (shadow9.png); no reference
-/// harness (codex / claude-code) caps content width either.
-///
-/// Standard breakpoint: full stats below it, progressive drops below 80/40.
-const STANDARD_BREAKPOINT: u16 = 80;
-const NARROW_BREAKPOINT: u16 = 40;
-/// Width from which the status bar's always-on permission-mode segment
-/// renders (contract 182): below it the segment would push the contract-131
-/// model+ctx hard floor past the line width, so the floor wins.
-const MODE_FLOOR_WIDTH: u16 = 25;
-
 /// The `?` help overlay rows (contract 131; `/clear` added by the contract
 /// 027 revision round): the full binding list, dim. The rows double as the
 /// help pane height source.
@@ -3885,7 +3872,13 @@ impl Renderer {
         // input's presence: short terminals that drop the editor drop the
         // rules too.
         let input_rule = u16::from(input_height > 0);
-        let chrome = 2 + input_rule + input_height + input_rule + help_height + 1;
+        // Contract 212: the footer packs greedily into as many rows as the
+        // width demands (every segment renders at every width), so the
+        // chrome counts the footer's real row count and the content pane
+        // absorbs the difference (its `.max(1)` floor unchanged).
+        let footer_lines = self.footer_lines(model, area.width);
+        let footer_height = u16::try_from(footer_lines.len()).unwrap_or(u16::MAX);
+        let chrome = 2 + input_rule + input_height + input_rule + help_height + footer_height;
         // header + sep + input top rule + input + input bottom rule + help + footer
         let content_height = area.height.saturating_sub(chrome).max(1);
 
@@ -3906,7 +3899,7 @@ impl Renderer {
             Constraint::Length(input_height),
             Constraint::Length(input_rule),
             Constraint::Length(help_height),
-            Constraint::Length(1),
+            Constraint::Length(footer_height),
         ])
         .areas(area);
         // The scroll bound's height is the CONTENT PANE's real rows — the
@@ -3982,7 +3975,7 @@ impl Renderer {
         if help_height > 0 {
             frame.render_widget(Paragraph::new(self.help_lines()), help);
         }
-        frame.render_widget(Paragraph::new(self.footer_line(model, area.width)), footer);
+        frame.render_widget(Paragraph::new(footer_lines), footer);
         if !short
             && input_height > 0
             && let Some(state) = &model.completion
@@ -5487,214 +5480,139 @@ impl Renderer {
         format!("{}%", basis_points / 100.0)
     }
 
-    /// Narrow-footer compaction (contract 154): integer band or a sub-1%
-    /// floor marker — positive usage never renders as zero, and the widest
-    /// label ("ctx 100%") matches contract 131's hard-floor budget so the
-    /// trailing `%` survives on extremely narrow terminals.
-    #[must_use]
-    fn format_ctx_percent_compact(used: u64, window: u64) -> Option<String> {
-        if window == 0 {
-            return None;
-        }
-        if used == 0 {
-            return Some("0%".to_owned());
-        }
-        // Thousandths of a percent, capped at exactly 100%; rounded to the
-        // nearest whole percent — zero after rounding means the true ratio
-        // is under 0.05%, shown as an explicit sub-1% marker instead of a
-        // lying "0%".
-        let t = (u128::from(used).saturating_mul(100_000) / u128::from(window)).min(100_000);
-        match (t + 500) / 1000 {
-            0 => Some("<1%".to_owned()),
-            pct => Some(format!("{pct}%")),
-        }
-    }
-
-    /// Footer: the runtime state segments on the left (permission mode +
-    /// effort, contract 182; then the transient exit/running hints) and the
-    /// width-degrading stats on the right (contract 131). The former
-    /// `? for shortcuts` / `? to close help` hints are removed (contract
-    /// 182, user decision) — the `?` key itself still toggles help.
-    fn footer_line<'a>(&self, model: &Model, width: u16) -> Line<'a> {
-        let mut spans = Vec::new();
-        // Contract 182: the mode and effort lead the line at every width —
-        // the user's requirement is that the current state is always
-        // visible. `never` renders in the warning color so the most
-        // restrictive (and most surprising) mode stands out.
+    /// The footer packs the runtime state segments (permission mode +
+    /// minimal marker + effort, then the transient exit/running hint) and
+    /// the stats segments greedily into as many rows as the width demands
+    /// (contract 212). The former width-degradation ladders (contracts
+    /// 131/154/182/205: dropped segments, compact labels, the `!` hint
+    /// rung) are retired — every segment renders at every width, and a row
+    /// that cannot hold the next segment wraps it whole. A segment is never
+    /// split mid-token, no row starts with (or ends with) a dangling `·`
+    /// separator, and a wide terminal keeps the historical single row
+    /// byte-for-byte (the 3-space face gap between the state and stats
+    /// faces survives mid-row and vanishes at a wrap boundary, where it
+    /// would only indent). The former `? for shortcuts` hint stays removed
+    /// (contract 182, user decision) — the `?` key itself toggles help.
+    fn footer_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
+        use unicode_width::UnicodeWidthStr as _;
+        // Fixed segment order — the historical single-line order, so a wide
+        // terminal renders byte-identically: state face first, stats face
+        // after. `stats_start` marks the face boundary: the first stats
+        // segment leads with the 3-space face gap instead of ` · `.
+        // `never` renders in the warning color so the most restrictive (and
+        // most surprising) mode stands out.
         let mode_color = match model.permission_mode {
             PermissionMode::Never => Some(Color::Red),
             _ => None,
         };
-        // Transient hints follow the state segments (the removed shortcuts
-        // hint's slot): exit confirmation and the running interrupt hint
-        // keep their former wording — but never at the cost of the
-        // contract-131 hard floor. The floor is measured, not assumed: the
-        // model+ctx segments depend on the width themselves (label form,
-        // percent form), so the stats spans are built first and the hint is
-        // priced against what actually remains. Degradation ladder
-        // (contract-154 keeps the trailing `%` inside the width): full text
-        // -> single `!` -> absent.
-        let stats = self.stats_spans(model, width);
-        let floor = stats.iter().map(Span::width).sum::<usize>() as u16;
-        // Contract 182 width bands, driven by the contract-131 hard-floor
-        // arithmetic (the widest compact stats row is `deepseek ctx 100%`
-        // = 17 columns):
-        // - below MODE_FLOOR_WIDTH (25) the mode segment cannot fit before
-        //   the floor, so the floor wins and the mode segment yields;
-        // - from MODE_FLOOR_WIDTH up, the mode (3-5 cols) always fits;
-        // - from NARROW_BREAKPOINT (40) up, the effort segment joins. The
-        //   mode·effort separator itself never collapses — two bare words
-        //   would visually merge into one token (`askmedium`).
-        if width >= MODE_FLOOR_WIDTH {
-            spans.push(self.span(model.permission_mode.label(), mode_color));
-            // Contract 205: the minimal marker rides the mode segment —
-            // Full renders nothing (byte-identical to the pre-205 bar). The
-            // marker is the NEWEST, lowest-priority face on the bar: it is
-            // priced the way the hints are (measured against the floor, not
-            // assumed), and yields before the contract-131/154 hard floor
-            // and the contract-182 effort segment — the 205 review F5 (an
-            // unpriced 11-column push clipped the stats floor at 25-42
-            // columns).
-            if model.startup_profile.is_minimal() {
-                let prefix = spans.iter().map(Span::width).sum::<usize>() as u16;
-                let sep: u16 = if width < NARROW_BREAKPOINT { 1 } else { 3 };
-                let effort_w: u16 = if width >= NARROW_BREAKPOINT {
-                    Span::raw(" · ").width() as u16 + Span::raw(model.effort.label()).width() as u16
-                } else {
-                    0
-                };
-                let marker_w = Span::raw(" · ").width() as u16
-                    + Span::raw(model.startup_profile.as_str()).width() as u16;
-                if prefix + marker_w + effort_w + sep + floor <= width {
-                    spans.push(Span::raw(" · "));
-                    spans.push(self.span(model.startup_profile.as_str(), Some(self.palette.dim)));
-                }
-            }
-            if width >= NARROW_BREAKPOINT {
-                spans.push(Span::raw(" · "));
-                spans.push(self.span(model.effort.label(), Some(self.palette.dim)));
-            }
+        let mut segments: Vec<(String, Option<Color>)> =
+            vec![(model.permission_mode.label().to_owned(), mode_color)];
+        // The contract-205 minimal marker keeps its slot behind the mode —
+        // now unconditionally (contract 212 retired its pricing ladder).
+        if model.startup_profile.is_minimal() {
+            segments.push((
+                model.startup_profile.as_str().to_owned(),
+                Some(self.palette.dim),
+            ));
         }
-        let full_hint = if model.exit_pending {
+        segments.push((model.effort.label().to_owned(), Some(self.palette.dim)));
+        // Transient hints follow the state segments (the removed shortcuts
+        // hint's slot): exit confirmation, then the running interrupt hint.
+        let hint = if model.exit_pending {
             Some("press ctrl+c again to exit")
         } else if model.activity.running {
             Some("esc to interrupt")
         } else {
             None
         };
-        let prefix = spans.iter().map(Span::width).sum::<usize>() as u16;
-        let sep: u16 = if width < NARROW_BREAKPOINT { 1 } else { 3 };
-        let hint = match full_hint {
-            Some(text) if prefix + sep + Span::raw(text).width() as u16 + sep + floor <= width => {
-                Some(text)
-            }
-            // Ladder rung 2: a single glyph keeps the state visible when the
-            // sentence does not fit. The final rung (no room at all, and the
-            // no-hint case) falls through to `None` — the floor wins.
-            Some(_) if prefix + sep + 1 + sep + floor <= width => Some("!"),
-            _ => None,
-        };
         if let Some(hint) = hint {
-            spans.push(Span::raw(if width < NARROW_BREAKPOINT {
-                " "
-            } else {
-                " · "
-            }));
-            spans.push(self.span(hint, Some(self.palette.dim)));
+            segments.push((hint.to_owned(), Some(self.palette.dim)));
         }
-        // Same narrow philosophy as the segment separators below: on very
-        // narrow terminals the hint gap collapses too, so the model+ctx
-        // hard floor keeps its trailing `%` inside the width (contract 154).
-        spans.push(Span::raw(if width < NARROW_BREAKPOINT {
-            " "
-        } else {
-            "   "
-        }));
+        let stats_start = segments.len();
         // Contract 180: a live dream pass shows the yellow `dreaming...`
-        // segment in the status bar (the user's hard requirement) — armed by
-        // `DreamStarted`, cleared by `DreamFinished`, so it disappears the
-        // moment the pass ends.
+        // segment — armed by `DreamStarted`, cleared by `DreamFinished`, so
+        // it disappears the moment the pass ends.
         if model.dreaming {
-            spans.push(self.span("dreaming...", Some(Color::Yellow)));
-            spans.push(Span::raw(if width < NARROW_BREAKPOINT {
-                " "
-            } else {
-                " · "
-            }));
+            segments.push(("dreaming...".to_owned(), Some(Color::Yellow)));
         }
-        spans.extend(stats);
-        Line::from(spans)
+        segments.extend(self.stats_segments(model));
+
+        // Greedy atomic packing: a segment moves to the next row together
+        // with its separator; at a row start the separator is dropped (and
+        // with it the face gap). A segment wider than the whole row still
+        // gets its own row — the terminal clips it (the contract-212
+        // declared degenerate face, physically unreachable above ~20
+        // columns).
+        let mut packed: Vec<Vec<Span<'a>>> = Vec::new();
+        let mut current: Vec<Span<'a>> = Vec::new();
+        let mut current_width = 0usize;
+        for (index, (text, color)) in segments.into_iter().enumerate() {
+            let separator = if index == stats_start { "   " } else { " · " };
+            let wrap = current_width > 0
+                && current_width + separator.width() + text.width() > usize::from(width);
+            if wrap {
+                packed.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            // A row never starts with a separator: the leading ` · ` (and
+            // the stats face gap) exist only mid-row.
+            if !current.is_empty() {
+                current_width += separator.width();
+                current.push(Span::raw(separator));
+            }
+            current_width += text.width();
+            current.push(self.span(text, color));
+        }
+        packed.push(current);
+        packed.into_iter().map(Line::from).collect()
     }
 
-    /// The right-side stats segments, dropped in order as the width shrinks:
-    /// model and ctx% are never dropped (contract 131 hard floor); the rest
-    /// appears only at standard width.
-    fn stats_spans<'a>(&self, model: &Model, width: u16) -> Vec<Span<'a>> {
-        let mut segments: Vec<Span<'a>> = Vec::new();
-        // Each segment is separated by a `·` so adjacent stats never merge
-        // visually (contract 131).
-        let mut push_segment = |text: String, color: Option<Color>| {
-            if !segments.is_empty() {
-                // Extremely narrow: a single space separator keeps the
-                // model+ctx% hard floor from being squeezed out.
-                segments.push(Span::raw(if width < NARROW_BREAKPOINT {
-                    " "
-                } else {
-                    " · "
-                }));
-            }
-            segments.push(self.span(text, color));
-        };
+    /// The stats segments in fixed order (contract 212): model·provider,
+    /// ctx%, turn, cache-hit rate, token flow, branch — every segment at
+    /// every width (the contract-131/154 width drops and compact label
+    /// forms are retired; packing wraps instead). The ctx label consumes
+    /// the single decimal formatter, and its color keeps the contract-154
+    /// permille thresholds (>90% error, >70% warn).
+    fn stats_segments(&self, model: &Model) -> Vec<(String, Option<Color>)> {
+        let mut segments: Vec<(String, Option<Color>)> = Vec::new();
         if let Some(turn) = &model.turn {
-            // Extremely narrow: the bare model name (the provider suffix is
-            // dropped first) so model+ctx% still fit the hard floor.
-            let label = if width < NARROW_BREAKPOINT {
-                turn.model.clone()
-            } else {
-                format!("{}·{}", turn.model, turn.provider)
-            };
-            push_segment(label, Some(self.palette.accent));
+            segments.push((
+                format!("{}·{}", turn.model, turn.provider),
+                Some(self.palette.accent),
+            ));
         }
-        // Contract 154: the decimal formatter only fits above the narrow
-        // breakpoint; below it the compact integer/sub-1% form keeps the
-        // model+ctx hard floor inside the width so `%` is never clipped.
-        let percent = if width < NARROW_BREAKPOINT {
-            Self::format_ctx_percent_compact(model.stats.ctx_used, model.stats.ctx_window)
-        } else {
+        if let Some(percent) =
             Self::format_ctx_percent(model.stats.ctx_used, model.stats.ctx_window)
-        };
-        if let Some(percent) = percent {
+        {
             let color = match Self::ctx_permille(model.stats.ctx_used, model.stats.ctx_window) {
                 Some(per_mille) if per_mille > 900 => Some(self.palette.ctx_error),
                 Some(per_mille) if per_mille > 700 => Some(self.palette.ctx_warn),
                 _ => None,
             };
-            push_segment(format!("ctx {percent}"), color);
+            segments.push((format!("ctx {percent}"), color));
         }
-        if width >= STANDARD_BREAKPOINT {
-            push_segment(format!("turn {}", model.turn_count), None);
-            if let Some(hit) = model.stats.cache_hit {
-                // `hit` is the steady-state prompt-cache hit RATE in tenths
-                // of a percent (0..=1000): one decimal keeps sub-percent
-                // movement visible in a 1M-window session. The label names
-                // the unit explicitly so it reads alongside `ctx N.N%` and
-                // the token arrows without ambiguity.
-                push_segment(
-                    format!("hit {}.{}%", hit / 10, hit % 10),
-                    Some(self.palette.ok),
-                );
-            }
-            push_segment(
-                format!(
-                    "↑{} ↓{}",
-                    fmt_tokens(model.stats.tokens_in),
-                    fmt_tokens(model.stats.tokens_out)
-                ),
-                None,
-            );
-            if !model.stats.branch.is_empty() {
-                push_segment(model.stats.branch.clone(), None);
-            }
+        segments.push((format!("turn {}", model.turn_count), None));
+        if let Some(hit) = model.stats.cache_hit {
+            // `hit` is the steady-state prompt-cache hit RATE in tenths of
+            // a percent (0..=1000): one decimal keeps sub-percent movement
+            // visible in a 1M-window session. The label names the unit
+            // explicitly so it reads alongside `ctx N.N%` and the token
+            // arrows without ambiguity.
+            segments.push((
+                format!("hit {}.{}%", hit / 10, hit % 10),
+                Some(self.palette.ok),
+            ));
+        }
+        segments.push((
+            format!(
+                "↑{} ↓{}",
+                fmt_tokens(model.stats.tokens_in),
+                fmt_tokens(model.stats.tokens_out)
+            ),
+            None,
+        ));
+        if !model.stats.branch.is_empty() {
+            segments.push((model.stats.branch.clone(), None));
         }
         segments
     }
@@ -5837,6 +5755,46 @@ mod tests {
         buffer_lines(terminal.backend().buffer())
     }
 
+    /// The footer region as rendered rows (contract 212): the footer is no
+    /// longer a single row — the LAST n rows of the frame are its packed
+    /// lines, with n from the same single-source packing. The frame is
+    /// rendered tall enough (`rows + 7`) that the layout never has to
+    /// compress the footer (chrome = header+sep+2 rules+input+footer rows,
+    /// content pane keeps 2 rows).
+    fn footer_rows(model: &mut Model, width: u16) -> Vec<String> {
+        let counter = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let rows = counter.footer_lines(model, width).len();
+        let height = u16::try_from(rows + 7).unwrap_or(u16::MAX);
+        let lines = render_lines(model, width, height);
+        let rows = rows.min(lines.len());
+        lines[lines.len() - rows..].to_vec()
+    }
+
+    /// The footer region joined into one string — the assertion surface for
+    /// "every segment visible" that does not depend on which row a segment
+    /// wrapped onto.
+    fn footer_joined(model: &mut Model, width: u16) -> String {
+        footer_rows(model, width).join("\n")
+    }
+
+    /// A fully-populated footer model (contract 212 scenario base): running
+    /// hint, turn identity, ctx/hit/token/branch stats — every segment face
+    /// present at once.
+    fn full_footer_model() -> Model {
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity.running = true;
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            cache_hit: Some(990),
+            tokens_in: 12_000,
+            tokens_out: 3_400,
+            branch: "main".to_owned(),
+        };
+        model
+    }
+
     /// The legacy full-build content render (contract 185 golden
     /// baseline): full content_lines + Paragraph scroll into the same
     /// content-only area the production frame's content pane occupies —
@@ -5937,9 +5895,12 @@ mod tests {
 
     #[test]
     fn test_golden_frame_render() {
-        // Contract 131 frame: one-line header (brand + model + provider), a
-        // separator, the markdown timeline (`• ` bullet), the rule-bounded
-        // input band and the stats footer (`ask · default` state + stats).
+        // Contract 131 frame (contract 212 revision): one-line header
+        // (brand + model + provider), a separator, the markdown timeline
+        // (`• ` bullet), the rule-bounded input band and the stats footer
+        // (`ask · default` state + stats) — at 40 columns the footer packs
+        // onto TWO rows (model identity, then the remaining stats) and the
+        // content pane yields one row for it.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
@@ -5953,11 +5914,11 @@ mod tests {
                 "• Hello, world!                         ",
                 "Second line.                            ",
                 "                                        ",
-                "                                        ",
                 "────────────────────────────────────────",
                 "❯                                       ",
                 "────────────────────────────────────────",
                 "ask · default   deepseek·deepseek-chat  ",
+                "turn 1 · ↑0 ↓0                          ",
             ]
         );
     }
@@ -6957,8 +6918,9 @@ mod tests {
 
     #[test]
     fn test_narrow_footer_model_floor_preserved() {
-        // The 131 hard floor survives the merge (contract 151): at 30
-        // columns the bare model name and ctx% still render.
+        // The 131 model+ctx floor survives the merge (contract 151), now
+        // via wrapping (contract 212): at 30 columns both segments render
+        // whole, on whichever rows the packing puts them.
         let mut model = Model::new();
         model.apply(turn_started());
         model.stats = super::UiStats {
@@ -6966,10 +6928,9 @@ mod tests {
             ctx_window: 10_000,
             ..model.stats.clone()
         };
-        let lines = render_lines(&mut model, 30, 8);
-        let footer = lines.last().expect("footer");
+        let footer = footer_joined(&mut model, 30);
         assert!(
-            footer.contains("deepseek") && footer.contains("ctx"),
+            footer.contains("deepseek") && footer.contains("ctx 10.0%"),
             "model+ctx floor: {footer:?}"
         );
     }
@@ -6982,7 +6943,7 @@ mod tests {
         model.apply(turn_started());
         let lines = render_lines(&mut model, 60, 8);
         let header = &lines[0];
-        let footer = lines.last().expect("footer");
+        let footer = footer_joined(&mut model, 60);
         assert!(
             !header.contains("deepseek"),
             "header drops model: {header:?}"
@@ -8992,6 +8953,234 @@ mod tests {
     }
 
     #[test]
+    fn test_footer_wide_single_line_unchanged() {
+        // Contract 212, wide-screen invariant: with every segment present
+        // and room to spare (112 of 120 columns), the footer is still
+        // exactly ONE row and byte-identical to the pre-212 single line —
+        // fixed order, ` · ` separators, the 3-space state/stats face gap.
+        let mut model = full_footer_model();
+        let rows = footer_rows(&mut model, 120);
+        assert_eq!(rows.len(), 1, "single row at wide width: {rows:?}");
+        assert_eq!(
+            rows[0].trim_end(),
+            "ask · default · esc to interrupt   deepseek·deepseek-chat · ctx 50.0% · turn 1 · hit 99.0% · ↑12.0k ↓3.4k · main",
+            "wide footer byte-identical: {:?}",
+            rows[0]
+        );
+    }
+
+    #[test]
+    fn test_footer_narrow_wraps_all_segments_visible() {
+        // Contract 212 core: at 30 columns EVERY segment renders (the
+        // former ladders dropped half the bar) — packed across multiple
+        // rows, none missing.
+        let mut model = full_footer_model();
+        let rows = footer_rows(&mut model, 30);
+        assert!(rows.len() > 1, "packed beyond one row: {rows:?}");
+        let footer = rows.join("\n");
+        for segment in [
+            "ask",
+            "default",
+            "esc to interrupt",
+            "deepseek·deepseek-chat",
+            "ctx 50.0%",
+            "turn 1",
+            "hit 99.0%",
+            "↑12.0k ↓3.4k",
+            "main",
+        ] {
+            assert!(footer.contains(segment), "{segment} visible: {footer:?}");
+        }
+    }
+
+    #[test]
+    fn test_footer_wrap_keeps_segments_atomic() {
+        // Contract 212: a segment is never split — each lands whole on
+        // exactly one row (no cross-row fragmentation like
+        // `deepseek·deepseek-` / `chat`).
+        let mut model = full_footer_model();
+        let rows = footer_rows(&mut model, 30);
+        for segment in ["esc to interrupt", "deepseek·deepseek-chat", "↑12.0k ↓3.4k"] {
+            let hits = rows.iter().filter(|row| row.contains(segment)).count();
+            assert_eq!(hits, 1, "{segment} whole on one row: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_footer_wrap_no_dangling_separator() {
+        // Contract 212: the packing drops a separator at a wrap boundary,
+        // so no row starts with (or ends with) a dangling `·`.
+        let mut model = full_footer_model();
+        for width in [15u16, 30] {
+            for row in footer_rows(&mut model, width) {
+                let trimmed = row.trim();
+                assert!(
+                    !trimmed.starts_with('·') && !trimmed.ends_with('·'),
+                    "no dangling separator at {width}: {row:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_footer_lines_never_exceed_width() {
+        // Contract 212 hard packing rule: no packed row exceeds the
+        // terminal width — EXCEPT the declared degenerate face where a
+        // single atomic segment alone is wider than the terminal (that
+        // row hosts exactly that one segment and the terminal clips it).
+        let model = full_footer_model();
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        for width in [15u16, 20, 30, 45, 80, 120] {
+            for line in renderer.footer_lines(&model, width) {
+                let w: usize = line.spans.iter().map(Span::width).sum();
+                assert!(
+                    w <= usize::from(width) || line.spans.len() == 1,
+                    "row exceeds {width} without being a lone segment: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_footer_wrap_preserves_segment_order() {
+        // Contract 212: wrapping never reorders — each segment's position
+        // in the packed rows follows the single-line order.
+        let mut model = full_footer_model();
+        let wide = footer_joined(&mut model, 120);
+        let packed = footer_joined(&mut model, 30);
+        let mut cursor = 0usize;
+        for segment in [
+            "ask",
+            "default",
+            "esc to interrupt",
+            "deepseek·deepseek-chat",
+            "ctx 50.0%",
+            "turn 1",
+            "hit 99.0%",
+            "↑12.0k ↓3.4k",
+            "main",
+        ] {
+            assert!(
+                wide.contains(segment) && packed.contains(segment),
+                "{segment} present at both widths"
+            );
+            let Some(at) = packed.find(segment) else {
+                panic!("{segment} missing from packed rows: {packed:?}");
+            };
+            assert!(at >= cursor, "{segment} out of order at {at}");
+            cursor = at;
+        }
+    }
+
+    #[test]
+    fn test_footer_mode_visible_below_old_floor() {
+        // Contract 212 retires the 25-column mode floor: at 20 columns the
+        // permission mode still leads the packed rows.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let footer = footer_joined(&mut model, 20);
+        assert!(
+            footer.starts_with("ask"),
+            "mode visible at 20 cols: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_footer_full_format_below_narrow_breakpoint() {
+        // Contract 212 retires the 40-column compaction: at 30 columns the
+        // model carries its provider suffix and ctx keeps the decimal form
+        // — no compact degradation below the old breakpoint.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 1000,
+            ctx_window: 10_000,
+            ..model.stats.clone()
+        };
+        let footer = footer_joined(&mut model, 30);
+        assert!(
+            footer.contains("deepseek·deepseek-chat"),
+            "provider suffix visible: {footer:?}"
+        );
+        assert!(
+            footer.contains("ctx 10.0%"),
+            "decimal ctx visible: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_footer_extra_rows_shrink_content_pane() {
+        // Contract 212: the packed footer's extra rows come OUT of the
+        // content pane (its `.max(1)` floor unchanged) — the content height
+        // difference between frames equals the footer row difference.
+        let mut model = full_footer_model();
+        let counter = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let wide_rows = counter.footer_lines(&model, 120).len();
+        render_lines(&mut model, 120, 12);
+        let wide_content = model.content_height;
+        let narrow_rows = counter.footer_lines(&model, 30).len();
+        render_lines(&mut model, 30, 12);
+        let narrow_content = model.content_height;
+        assert_eq!(wide_rows, 1, "wide footer still one row");
+        assert!(narrow_rows > 1, "narrow footer packs: {narrow_rows}");
+        let Ok(extra) = u16::try_from(narrow_rows - wide_rows) else {
+            panic!("footer row delta overflows u16");
+        };
+        assert_eq!(
+            wide_content - narrow_content,
+            extra,
+            "content shrinks by exactly the footer's extra rows"
+        );
+    }
+
+    #[test]
+    fn test_footer_extreme_short_frame_no_panic() {
+        // Contract 212 declared degenerate face: a frame too short to hold
+        // every packed row compresses the layout instead of panicking —
+        // the draw always completes and the frame keeps its shape.
+        let mut model = full_footer_model();
+        let packed = footer_rows(&mut model, 20);
+        assert!(!packed.is_empty(), "packing itself stays total");
+        let frame = render_lines(&mut model, 20, 5);
+        assert_eq!(frame.len(), 5, "frame renders at the degenerate size");
+    }
+
+    #[test]
+    fn test_footer_no_empty_rows_when_segments_absent() {
+        // Contract 212: packing never emits filler — with no hint, no
+        // dreaming and no branch, every packed row carries content.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let rows = footer_rows(&mut model, 30);
+        assert!(rows.len() > 1, "idle narrow still packs: {rows:?}");
+        for row in &rows {
+            assert!(!row.trim().is_empty(), "no empty row: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_footer_dreaming_segment_wraps() {
+        // Contract 180's dreaming segment keeps its yellow color and its
+        // state-face slot under contract 212, packing like any other
+        // segment at narrow widths.
+        let mut model = full_footer_model();
+        model.dreaming = true;
+        let footer = footer_joined(&mut model, 30);
+        assert!(
+            footer.contains("dreaming..."),
+            "dreaming visible: {footer:?}"
+        );
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let lines = renderer.footer_lines(&model, 30);
+        let dream = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content == "dreaming...")
+            .expect("dreaming segment");
+        assert_eq!(dream.style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
     fn test_footer_tokens_from_turn_usage_events() {
         // The footer's token flow accumulates TurnUsage provider truth
         // across turns (contract 150): 12k+2k in, 3.4k+1k out.
@@ -8999,8 +9188,7 @@ mod tests {
         model.apply(turn_started());
         model.apply(turn_usage_event(9000, 3000, 3400));
         model.apply(turn_usage_event(1500, 500, 1000));
-        let lines = render_lines(&mut model, 120, 8);
-        let footer = lines.last().expect("footer row");
+        let footer = footer_joined(&mut model, 120);
         let up = char::from_u32(0x2191).expect("up arrow");
         let down = char::from_u32(0x2193).expect("down arrow");
         assert!(
@@ -9032,8 +9220,7 @@ mod tests {
             tokens_out: 3_400,
             branch: "main".to_owned(),
         };
-        let lines = render_lines(&mut model, 120, 8);
-        let footer = lines.last().expect("footer row");
+        let footer = footer_joined(&mut model, 120);
         assert!(footer.contains("deepseek"), "model always visible");
         assert!(footer.contains("ctx 50.0%"), "ctx% always visible");
         assert!(footer.contains("hit 99.0%"), "cache hit rate visible");
@@ -9057,8 +9244,7 @@ mod tests {
         // effort tier. Full renders NOTHING extra (byte-identical bar).
         let mut full = Model::new();
         full.apply(turn_started());
-        let full_lines = render_lines(&mut full, 120, 8);
-        let full_footer = full_lines.last().expect("footer row");
+        let full_footer = footer_joined(&mut full, 120);
         assert!(
             !full_footer.contains("minimal"),
             "Full profile renders no marker: {full_footer:?}"
@@ -9067,8 +9253,7 @@ mod tests {
         let mut minimal = Model::new();
         minimal.startup_profile = shadow_protocol::StartupProfile::Minimal;
         minimal.apply(turn_started());
-        let lines = render_lines(&mut minimal, 120, 8);
-        let footer = lines.last().expect("footer row");
+        let footer = footer_joined(&mut minimal, 120);
         assert!(
             footer.contains("ask · minimal"),
             "the minimal marker rides the mode segment: {footer:?}"
@@ -9083,47 +9268,34 @@ mod tests {
     }
 
     #[test]
-    fn test_minimal_marker_yields_to_hard_floor_at_narrow_width() {
-        // 205 review F5: the marker is the lowest-priority face on the bar
-        // — it is PRICED against the contract-131/154 hard floor instead of
-        // pushing it off. At 30 columns the 11-column marker cannot fit
-        // before the floor (`deepseek ctx 100%` = 17 + `ask` 3 + sep 1),
-        // so it yields and the floor survives byte-intact.
+    fn test_footer_minimal_marker_always_visible() {
+        // Contract 212 retires the 205 pricing ladder: the marker is no
+        // longer the lowest-priority face that yields — at 30 columns it
+        // wraps onto its own row while the model+ctx segments stay whole.
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Minimal;
         model.apply(turn_started());
-        // The WIDEST compact floor is the contract-131 worst case
-        // (`deepseek ctx 100%` = 17 columns) — a full window pins it.
         model.stats = super::UiStats {
             ctx_used: 10_000,
             ctx_window: 10_000,
             ..model.stats.clone()
         };
-        let lines = render_lines(&mut model, 30, 8);
-        let footer = lines.last().expect("footer");
+        let footer = footer_joined(&mut model, 30);
         assert!(
-            !footer.contains("minimal"),
-            "the marker yields before the floor: {footer:?}"
+            footer.contains("minimal"),
+            "marker always visible: {footer:?}"
         );
         assert!(
-            footer.contains("deepseek") && footer.contains("ctx 100%"),
-            "the floor survives: {footer:?}"
-        );
-
-        // Two columns wider the same bar fits: marker and floor together.
-        let lines = render_lines(&mut model, 32, 8);
-        let footer = lines.last().expect("footer");
-        assert!(
-            footer.contains("ask · minimal") && footer.contains("ctx 100%"),
-            "marker and floor coexist once the width allows: {footer:?}"
+            footer.contains("deepseek·deepseek-chat") && footer.contains("ctx 100.0%"),
+            "model+ctx stay whole beside it: {footer:?}"
         );
     }
 
     #[test]
-    fn test_minimal_marker_yields_to_effort_segment() {
-        // From NARROW_BREAKPOINT (40) up the contract-182 effort segment
-        // joins; the marker yields before effort too (the newest,
-        // lowest-priority face never crowds the state segments).
+    fn test_minimal_marker_and_effort_coexist_narrow() {
+        // Contract 212: no yielding before the effort segment either — at
+        // 40 columns marker and effort both render (packed on the same row
+        // here), with no priority ordering left on the bar.
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Minimal;
         model.apply(turn_started());
@@ -9132,15 +9304,10 @@ mod tests {
             ctx_window: 10_000,
             ..model.stats.clone()
         };
-        let lines = render_lines(&mut model, 40, 8);
-        let footer = lines.last().expect("footer");
+        let footer = footer_joined(&mut model, 40);
         assert!(
-            !footer.contains("minimal"),
-            "the marker yields before the effort segment: {footer:?}"
-        );
-        assert!(
-            footer.contains("default"),
-            "the effort segment survives: {footer:?}"
+            footer.contains("minimal") && footer.contains("default"),
+            "marker and effort coexist: {footer:?}"
         );
     }
 
@@ -9171,19 +9338,21 @@ mod tests {
         // horizontal rule above (timeline/editor separation) and below
         // (editor/footer separation) — the claude-code/codex shape. Both
         // rules span the full width; the caret row sits between them.
+        // (60 columns keeps the contract-212 footer to a single row, so
+        // the rule rows stay addressable from the frame end.)
         let mut model = Model::new();
         model.apply(turn_started());
-        let lines = render_lines(&mut model, 40, 10);
+        let lines = render_lines(&mut model, 60, 10);
         let last = lines.len() - 1;
         assert_eq!(
             lines[last - 1],
-            "─".repeat(40),
+            "─".repeat(60),
             "solid rule below the input row"
         );
         assert!(lines[last - 2].starts_with("❯"), "the editor row between");
         assert_eq!(
             lines[last - 3],
-            "─".repeat(40),
+            "─".repeat(60),
             "solid rule above the input row"
         );
         assert!(
@@ -9289,8 +9458,7 @@ mod tests {
             ctx_window: 967_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 120, 8);
-        assert!(lines.last().expect("footer").contains("ctx 1.0%"));
+        assert!(footer_joined(&mut model, 120).contains("ctx 1.0%"));
     }
 
     #[test]
@@ -9341,12 +9509,12 @@ mod tests {
                 ctx_window: 100_000,
                 ..super::UiStats::default()
             };
-            let spans = renderer.stats_spans(&model, 120);
-            let seg = spans
+            let segments = renderer.stats_segments(&model);
+            let seg = segments
                 .iter()
-                .find(|span| span.content.starts_with("ctx "))
+                .find(|(text, _)| text.starts_with("ctx "))
                 .expect("ctx segment present");
-            assert_eq!(seg.style.fg, want, "permille boundary at used={used}");
+            assert_eq!(seg.1, want, "permille boundary at used={used}");
         }
     }
 
@@ -9364,11 +9532,11 @@ mod tests {
     }
 
     #[test]
-    fn test_footer_hint_yields_to_hard_floor() {
-        // Contract 182 review fix, esc wording per contract 197: at width
-        // 33 with a running turn, the interrupt hint must never squeeze the
-        // model+ctx hard floor — the trailing `%` stays inside the width
-        // (contract 154), the hint collapses to `!` or vanishes instead.
+    fn test_footer_hint_full_text_at_narrow() {
+        // Contract 212 retires the `!` ladder (esc wording per contract
+        // 197): at 33 columns with a running turn the FULL interrupt hint
+        // renders — wrapped onto its own row if needed — and no segment is
+        // dropped or glyph-collapsed to make room.
         let mut model = Model::new();
         model.apply(turn_started());
         model.activity.running = true;
@@ -9377,24 +9545,23 @@ mod tests {
             ctx_window: 967_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 33, 8);
-        let footer = lines.last().expect("footer row");
-        assert!(footer.contains("ctx 100%"), "floor intact: {footer:?}");
+        let footer = footer_joined(&mut model, 33);
         assert!(
-            footer.trim_end().ends_with('%'),
-            "percent sign intact: {footer:?}"
+            footer.contains("esc to interrupt"),
+            "full hint at narrow width: {footer:?}"
         );
         assert!(
-            !footer.contains("esc to interrupt"),
-            "full hint must yield at this width: {footer:?}"
+            footer.contains("ctx 100.0%"),
+            "ctx segment whole beside it: {footer:?}"
         );
+        assert!(!footer.contains('!'), "no `!` collapse rung: {footer:?}");
     }
 
     #[test]
-    fn test_footer_exit_hint_yields_floor_at_30() {
-        // Contract 182 review fix: at width 30 with exit armed, the full
-        // exit hint previously erased the entire model+ctx floor; now it
-        // degrades (single `!` or absent) and the floor stays complete.
+    fn test_footer_exit_hint_full_at_narrow() {
+        // Contract 212: at width 30 with exit armed, the full exit hint
+        // renders (wrapped) instead of degrading to `!` or vanishing; the
+        // ctx segment stays whole.
         let mut model = Model::new();
         model.apply(turn_started());
         model.exit_pending = true;
@@ -9403,16 +9570,14 @@ mod tests {
             ctx_window: 967_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 30, 8);
-        let footer = lines.last().expect("footer row");
-        assert!(footer.contains("ctx 100%"), "floor intact: {footer:?}");
+        let footer = footer_joined(&mut model, 30);
         assert!(
-            footer.trim_end().ends_with('%'),
-            "percent sign intact: {footer:?}"
+            footer.contains("press ctrl+c again to exit"),
+            "full exit hint at narrow width: {footer:?}"
         );
         assert!(
-            !footer.contains("press ctrl+c again to exit"),
-            "full hint must yield at this width: {footer:?}"
+            footer.contains("ctx 100.0%"),
+            "ctx segment whole beside it: {footer:?}"
         );
     }
 
@@ -9424,8 +9589,7 @@ mod tests {
         let mut model = Model::new();
         model.apply(turn_started());
         model.activity.running = true;
-        let lines = render_lines(&mut model, 100, 8);
-        let footer = lines.last().expect("footer row");
+        let footer = footer_joined(&mut model, 100);
         assert!(
             footer.contains("esc to interrupt"),
             "the running hint names esc: {footer:?}"
@@ -9448,8 +9612,7 @@ mod tests {
             ctx_window: 967_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 100, 8);
-        let footer = lines.last().expect("footer row");
+        let footer = footer_joined(&mut model, 100);
         assert!(
             footer.contains("esc to interrupt"),
             "full hint at wide width: {footer:?}"
@@ -9464,16 +9627,17 @@ mod tests {
     }
 
     #[test]
-    fn test_footer_never_mode_warning_color() {
-        // Contract 182: `never` renders in the warning color (red) so the
-        // most restrictive mode stands out; the label stays lowercase.
+    fn test_footer_never_mode_color_preserved() {
+        // Contract 182 color semantics survive contract 212's re-packing:
+        // `never` renders in the warning color (red) across the packed
+        // rows; the label stays lowercase.
         let mut model = Model::new();
         model.permission_mode = super::PermissionMode::Never;
         let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::TrueColor);
-        let line = renderer.footer_line(&model, 80);
-        let mode_span = line
-            .spans
+        let lines = renderer.footer_lines(&model, 30);
+        let mode_span = lines
             .iter()
+            .flat_map(|line| line.spans.iter())
             .find(|span| span.content == "never")
             .expect("never segment");
         assert_eq!(mode_span.style.fg, Some(ratatui::style::Color::Red));
@@ -9487,24 +9651,31 @@ mod tests {
         model.help = true;
         model.permission_mode = super::PermissionMode::Allow;
         model.effort = super::EffortLevel::High;
-        let lines = render_lines(&mut model, 80, 8);
-        let footer = lines.last().expect("footer row");
-        assert!(footer.starts_with("allow · high"), "footer: {footer:?}");
-        assert!(!footer.contains("close help"), "footer: {footer:?}");
-        assert!(!footer.contains("shortcuts"), "footer: {footer:?}");
+        let footer = footer_rows(&mut model, 80);
+        assert!(footer[0].starts_with("allow · high"), "footer: {footer:?}");
+        assert!(
+            !footer.join("\n").contains("close help"),
+            "footer: {footer:?}"
+        );
+        assert!(
+            !footer.join("\n").contains("shortcuts"),
+            "footer: {footer:?}"
+        );
     }
 
     #[test]
     fn test_footer_narrow_no_bare_question_hint() {
-        // Contract 182: the collapsed `?` hint is gone; at the narrow band
-        // (25..40) the footer leads with the mode alone — effort yields so
-        // the contract-131 model+ctx floor keeps its budget.
+        // Contract 182's collapsed `?` hint stays gone under contract 212;
+        // the footer still leads with the mode segment (now on the packed
+        // first row instead of the only row).
         let mut model = Model::new();
         model.apply(turn_started());
-        let lines = render_lines(&mut model, 30, 8);
-        let footer = lines.last().expect("footer row");
-        assert!(footer.starts_with("ask"), "footer: {footer:?}");
-        assert!(!footer.contains('?'), "no bare question mark: {footer:?}");
+        let footer = footer_rows(&mut model, 30);
+        assert!(footer[0].starts_with("ask"), "footer: {footer:?}");
+        assert!(
+            !footer.join("\n").contains('?'),
+            "no bare question mark: {footer:?}"
+        );
     }
 
     #[test]
@@ -9515,8 +9686,8 @@ mod tests {
         model.permission_mode = super::PermissionMode::Allow;
         model.effort = super::EffortLevel::Max;
         let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::TrueColor);
-        let line = renderer.footer_line(&model, 80);
-        let text = line
+        let lines = renderer.footer_lines(&model, 80);
+        let text = lines[0]
             .spans
             .iter()
             .map(|span| span.content.as_ref())
@@ -9525,16 +9696,16 @@ mod tests {
     }
 
     #[test]
-    fn test_narrow_ctx_label_no_clipped_percent() {
-        // Contract 154 narrow degradation: below NARROW_BREAKPOINT the label
-        // compacts to integer / sub-1% form so the widest shape ("ctx 100%")
-        // fits contract 131's hard floor even at 20 columns — the trailing
-        // `%` must never be clipped away.
+    fn test_footer_decimal_ctx_whole_at_narrow() {
+        // Contract 212 retires the contract-154 compact forms (`<1%`,
+        // integer band): the decimal ctx label renders at EVERY width, and
+        // since a segment is never split the trailing `%` always rides with
+        // its number.
         for width in [20u16, 30] {
             let cases: [(u64, &str); 3] = [
-                (4_000, "ctx <1%"),
-                (50_000, "ctx 5%"),
-                (1_100_000, "ctx 100%"),
+                (4_000, "ctx 0.4%"),
+                (50_000, "ctx 5.2%"),
+                (1_100_000, "ctx 100.0%"),
             ];
             for (used, want) in cases {
                 let mut model = Model::new();
@@ -9544,15 +9715,10 @@ mod tests {
                     ctx_window: 967_000,
                     ..super::UiStats::default()
                 };
-                let lines = render_lines(&mut model, width, 8);
-                let footer = lines.last().expect("footer row");
+                let footer = footer_joined(&mut model, width);
                 assert!(
                     footer.contains(want),
-                    "compact ctx label at width {width}, used={used}: {footer:?}"
-                );
-                assert!(
-                    footer.trim_end().ends_with('%'),
-                    "percent sign intact at width {width}, used={used}: {footer:?}"
+                    "decimal ctx label at width {width}, used={used}: {footer:?}"
                 );
             }
         }
@@ -9588,9 +9754,10 @@ mod tests {
     }
 
     #[test]
-    fn test_render_stats_drop_order_by_width() {
-        // Contract 131 responsive: below the standard breakpoint the
-        // secondary stats drop, but model and ctx% survive at every width.
+    fn test_footer_stats_visible_below_standard_breakpoint() {
+        // Contract 212 retires the 80-column drop: at 60 columns turn, hit,
+        // tokens and branch render too (packed), with model and ctx whole —
+        // the same full segment set the wide row shows.
         let mut model = Model::new();
         model.apply(turn_started());
         model.stats = super::UiStats {
@@ -9601,24 +9768,28 @@ mod tests {
             tokens_out: 3_400,
             branch: "main".to_owned(),
         };
-        let wide = render_lines(&mut model, 120, 8);
-        let wide_footer = wide.last().expect("footer");
-        assert!(wide_footer.contains("hit 99.0%"), "wide keeps hit rate");
-
-        let standard = render_lines(&mut model, 60, 8);
-        let standard_footer = standard.last().expect("footer");
+        let footer = footer_joined(&mut model, 60);
+        assert!(footer.contains("hit 99.0%"), "hit rate visible: {footer:?}");
         assert!(
-            !standard_footer.contains("hit 99.0%"),
-            "60 cols drops hit rate"
+            footer.contains("turn 1"),
+            "turn counter visible: {footer:?}"
         );
-        assert!(standard_footer.contains("deepseek"), "model survives");
-        assert!(standard_footer.contains("ctx 50.0%"), "ctx% survives");
+        assert!(
+            footer.contains("↑12.0k ↓3.4k"),
+            "token flow visible: {footer:?}"
+        );
+        assert!(footer.contains("main"), "branch visible: {footer:?}");
+        assert!(
+            footer.contains("deepseek·deepseek-chat") && footer.contains("ctx 50.0%"),
+            "model and ctx whole: {footer:?}"
+        );
     }
 
     #[test]
     fn test_render_extreme_narrow_model_ctx_only() {
-        // Contract 131 hard floor: extremely narrow still shows model and
-        // ctx%, never panics.
+        // The contract-131 floor, contract-212 form: at 30 columns the full
+        // model·provider identity and the decimal ctx label render whole —
+        // wrapping, never dropping, and never panicking.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "hello"));
@@ -9627,10 +9798,15 @@ mod tests {
             ctx_window: 100_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 30, 8);
-        let footer = lines.last().expect("footer");
-        assert!(footer.contains("deepseek"), "model survives at 30 cols");
-        assert!(footer.contains("ctx 50%"), "ctx% survives at 30 cols");
+        let footer = footer_joined(&mut model, 30);
+        assert!(
+            footer.contains("deepseek·deepseek-chat"),
+            "model survives at 30 cols: {footer:?}"
+        );
+        assert!(
+            footer.contains("ctx 50.0%"),
+            "ctx% survives at 30 cols: {footer:?}"
+        );
     }
 
     #[test]
