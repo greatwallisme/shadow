@@ -20,10 +20,16 @@ use crate::env::ColorMode;
 mod diff;
 mod markdown;
 mod question;
+mod subagent_view;
 
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
+use subagent_view::{SUBAGENT_STREAM_MAP_CAP, project_face};
+pub use subagent_view::{
+    StreamBlock, StreamFace, SubagentStream, SubagentViewKey, SubagentViewPanel, SubagentViewRow,
+    subagent_view_key,
+};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
@@ -1757,6 +1763,16 @@ pub struct Model {
     /// inventory snapshot opened by the Mcp submit arm, closed by Esc —
     /// modal view state, the loop owns the keyboard while it is open.
     pub mcp_panel: Option<McpPanel>,
+    /// The open subagent live view (contract 213): the newest task card's
+    /// row snapshot under the same modal discipline — the loop owns the
+    /// keyboard while it is open, the editor suspends, the timeline is
+    /// untouched underneath.
+    pub subagent_view: Option<SubagentViewPanel>,
+    /// The per-subagent live-view streams (contract 213): filled from the
+    /// apply path's own origin-bearing events, bounded per child
+    /// (`SUBAGENT_STREAM_CAP`) and in child count (`SUBAGENT_STREAM_MAP_CAP`,
+    /// oldest-inserted evicted) — presentation state, never decisions.
+    pub subagent_streams: Vec<(String, SubagentStream)>,
     /// The open `/status` panel (contract 190): the cache-diagnostics
     /// snapshot opened by the Status submit arm, closed by Esc — same
     /// modal discipline as the `/mcp` panel.
@@ -2336,6 +2352,8 @@ impl Model {
             approval_selected: 0,
             completion: None,
             mcp_panel: None,
+            subagent_view: None,
+            subagent_streams: Vec::new(),
             status_panel: None,
             resume_picker: None,
             rewind_picker: None,
@@ -2575,6 +2593,13 @@ impl Model {
             self.flush_text();
         }
         self.close_reasoning_block(&event);
+        // The live-view buffer (contract 213): every origin-bearing event
+        // lands in its child's stream no matter which face consumes it
+        // below — the view is a projection over exactly the events the TUI
+        // already receives, never a second forwarding path.
+        if let Some(origin) = event.origin.as_ref() {
+            self.record_subagent_stream(&origin.subagent_id, &event.kind);
+        }
         // The subagent-attributed payload face (contract 187, review fix
         // 187-F7): child events stream live through the same bus, but the
         // PARENT timeline never absorbs them — the owning task card's row
@@ -3080,6 +3105,95 @@ impl Model {
                 f64::from(u32::try_from(duration_ms).unwrap_or(u32::MAX)) / 1000.0
             )));
         }
+    }
+
+    /// Records one origin-bearing event into its child's live-view stream
+    /// (contract 213): bounded per child (`SUBAGENT_STREAM_CAP`) and in
+    /// child count (`SUBAGENT_STREAM_MAP_CAP`, oldest-inserted evicted so
+    /// a fan-out-heavy session cannot accumulate unbounded buffers).
+    fn record_subagent_stream(&mut self, subagent_id: &str, kind: &EventKind) {
+        let Some(face) = project_face(kind) else {
+            return;
+        };
+        self.stream_entry(subagent_id).push_face(face);
+    }
+
+    /// Rebuilds one child's stream from its PERSISTED run log (contract
+    /// 213 revision, the completeness source): the log is written by the
+    /// core producer side and never passes through the TUI consumer
+    /// channel, so the consumer-side lag resync (`live view lagged`,
+    /// which drops in-flight broadcast events) can never starve it — the
+    /// in-process buffer alone came up nearly empty on heavy audit tasks
+    /// (the 213 review repro: 2358 events dropped). Existing blocks are
+    /// replaced; the live apply path keeps appending on top afterwards.
+    pub fn hydrate_subagent_stream(&mut self, subagent_id: &str, events: &[Event]) {
+        if events.is_empty() {
+            return;
+        }
+        let stream = self.stream_entry(subagent_id);
+        stream.blocks.clear();
+        for event in events {
+            stream.record(&event.kind);
+        }
+    }
+
+    /// The lazily-created, evicted stream slot for one child.
+    fn stream_entry(&mut self, subagent_id: &str) -> &mut SubagentStream {
+        let index = if let Some(index) = self
+            .subagent_streams
+            .iter()
+            .position(|(id, _)| id == subagent_id)
+        {
+            index
+        } else {
+            if self.subagent_streams.len() >= SUBAGENT_STREAM_MAP_CAP {
+                self.subagent_streams.remove(0);
+            }
+            self.subagent_streams
+                .push((subagent_id.to_owned(), SubagentStream::default()));
+            self.subagent_streams.len() - 1
+        };
+        let Some((_, stream)) = self.subagent_streams.get_mut(index) else {
+            unreachable!("index came from the same vec scan");
+        };
+        stream
+    }
+
+    /// Opens the live view over EVERY `task` card's subagent rows in
+    /// timeline order, flattened (contract 213): a parallel fan-out spans
+    /// several cards, and per-card-only navigation would strand every
+    /// delegation but the newest one. `false` when there are no rows at
+    /// all — the key is inert rather than an empty shell.
+    pub fn open_subagent_view(&mut self) -> bool {
+        let mut rows: Vec<SubagentViewRow> = Vec::new();
+        for block in &self.blocks {
+            let TimelineBlock::Tool { card, .. } = block else {
+                continue;
+            };
+            if card.tool_name != "task" {
+                continue;
+            }
+            let Some(card_rows) = card.subagent_rows.as_ref() else {
+                continue;
+            };
+            rows.extend(card_rows.iter().map(|row| SubagentViewRow {
+                subagent_id: row.subagent_id.clone(),
+                label: row.label.clone(),
+            }));
+        }
+        if rows.is_empty() {
+            return false;
+        }
+        // The newest row is the entry point: Ctrl-R answers "what is the
+        // latest delegation doing", not "show me the oldest".
+        let selected = rows.len() - 1;
+        self.subagent_view = Some(SubagentViewPanel {
+            rows,
+            selected,
+            scroll: 0,
+            follow: true,
+        });
+        true
     }
 
     /// Folds one subagent row by id across every card (the stop/usage
@@ -3824,6 +3938,12 @@ impl Renderer {
 
     /// Draws one frame: header, separator, timeline content, tool cards,
     /// input line, help overlay (when open) and the stats footer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the frame composer: one linear band sequence (header/sep/content/input/\
+                  help/footer/overlays) read top to bottom; splitting it would scatter the \
+                  layout arithmetic the 131 contract keeps in one place"
+    )]
     pub fn draw(&self, frame: &mut Frame, model: &mut Model) {
         let area = frame.area();
         // Flush buffered text deltas (in index order) before rendering so the
@@ -3952,6 +4072,7 @@ impl Renderer {
         let editor_suspended = model.approval.is_some()
             || model.mcp_panel.is_some()
             || model.status_panel.is_some()
+            || model.subagent_view.is_some()
             || model.resume_picker.is_some()
             || model.rewind_picker.is_some()
             || model.rewind_choice.is_some()
@@ -3986,11 +4107,13 @@ impl Renderer {
         self.draw_modal_overlays(frame, model, area);
     }
 
-    /// The modal overlay dispatch (contracts 153/169/183/189/190): approval
-    /// dialog, `/mcp` panel, `/status` panel and the AskUserQuestion dialog,
-    /// each drawn over the full frame area when open. One modal owns the
-    /// focus at a time; the draw order is the visual stacking order.
-    fn draw_modal_overlays(&self, frame: &mut Frame, model: &Model, area: Rect) {
+    /// The modal overlay dispatch (contracts 153/169/183/189/190/213):
+    /// approval dialog, `/mcp` panel, `/status` panel, the AskUserQuestion
+    /// dialog and the subagent live view, each drawn over the full frame
+    /// area when open. One modal owns the focus at a time; the draw order
+    /// is the visual stacking order. `&mut Model` because the live view's
+    /// follow resolution is draw-seeded (the measured-height precedent).
+    fn draw_modal_overlays(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
         if let Some(dialog) = &model.approval {
             self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
         }
@@ -4020,6 +4143,120 @@ impl Renderer {
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
+        }
+        if model.subagent_view.is_some() {
+            self.draw_subagent_view_overlay(frame, model, area);
+        }
+    }
+
+    /// The subagent live view (contract 213): a full-frame bordered panel
+    /// over the selected child's stream — body text, tool actions and
+    /// results, lifecycle lines and failures in arrival order, plus the
+    /// bottom hint row. Follow mode pins the scroll to the newest line; a
+    /// manual scroll up takes over, and scrolling back to the bottom
+    /// re-arms it — resolved here because only the render pass knows the
+    /// real content height (the same draw-seeded precedent as
+    /// `set_measured_height`).
+    fn draw_subagent_view_overlay(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
+        let title = {
+            let Some(panel) = model.subagent_view.as_ref() else {
+                return;
+            };
+            match panel.selected_row() {
+                Some(row) => format!(
+                    "subagent {} ({}/{})",
+                    row.label,
+                    panel.selected + 1,
+                    panel.rows.len()
+                ),
+                None => "subagent".to_owned(),
+            }
+        };
+        let stream = model.subagent_view.as_ref().and_then(|panel| {
+            let id = &panel.selected_row()?.subagent_id;
+            model
+                .subagent_streams
+                .iter()
+                .find(|(stream_id, _)| stream_id == id)
+                .map(|(_, stream)| stream)
+        });
+        let mut rows: Vec<Line> = Vec::new();
+        match stream {
+            Some(stream) if !stream.is_empty() => {
+                for block in &stream.blocks {
+                    self.push_stream_face(&mut rows, &block.face);
+                }
+            }
+            _ => {
+                rows.push(Line::from(self.span(
+                    "no in-process buffer for this run — the live view keeps the current process only",
+                    Some(self.palette.dim),
+                )));
+            }
+        }
+        rows.push(Line::from(self.span(
+            "esc close · tab next agent · ↑↓ scroll",
+            Some(self.palette.dim),
+        )));
+        let viewport = usize::from(area.height).saturating_sub(2).max(1);
+        let max_offset = rows.len().saturating_sub(viewport);
+        if let Some(panel) = model.subagent_view.as_mut() {
+            if panel.follow {
+                panel.scroll = max_offset;
+            } else if panel.scroll >= max_offset {
+                panel.follow = true;
+                panel.scroll = max_offset;
+            } else {
+                panel.scroll = panel.scroll.min(max_offset);
+            }
+        }
+        let offset = model.subagent_view.as_ref().map_or(0, |panel| panel.scroll);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(title, Some(self.palette.accent)));
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(block)
+                .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
+            area,
+        );
+    }
+
+    /// Unfolds one stream face into render lines (the contract 213
+    /// projection): text as body lines, actions with the live `●` marker,
+    /// results with the family's `⎿` marker, lifecycle dim, failures red.
+    fn push_stream_face(&self, rows: &mut Vec<Line<'_>>, face: &StreamFace) {
+        match face {
+            StreamFace::Text(text) => {
+                for line in text.lines() {
+                    rows.push(Line::from(self.span(line.to_owned(), None)));
+                }
+            }
+            StreamFace::Action { tool, summary } => {
+                let mut spans = vec![self.span(format!("● {tool}"), Some(self.palette.accent))];
+                if !summary.is_empty() {
+                    spans.push(self.span(format!(" {summary}"), Some(self.palette.dim)));
+                }
+                rows.push(Line::from(spans));
+            }
+            StreamFace::Result { tool, ok } => {
+                let (marker, color) = if *ok {
+                    ("ok", Some(self.palette.dim))
+                } else {
+                    ("failed", Some(self.palette.error))
+                };
+                rows.push(Line::from(self.span(format!("⎿ {tool} {marker}"), color)));
+            }
+            StreamFace::Lifecycle(text) => {
+                rows.push(Line::from(self.span(text.clone(), Some(self.palette.dim))));
+            }
+            StreamFace::Failure(text) => {
+                rows.push(Line::from(
+                    self.span(text.clone(), Some(self.palette.error)),
+                ));
+            }
         }
     }
 
@@ -5869,6 +6106,669 @@ mod tests {
 
     fn text_content(buf: &[String]) -> String {
         buf.join("\n")
+    }
+
+    /// Contract 213: the live subagent view's model-level faces — buffer
+    /// fill from the apply path, open/close, scroll/follow semantics, the
+    /// bounded stream and the byte-stable timeline underneath.
+    mod subagent_view_213 {
+        use super::{MOCK_TS, Model, Palette, Renderer, Terminal, TestBackend};
+        use crate::render::{ColorMode, Event, EventKind, TimelineBlock};
+
+        fn typed(seq: u64, kind: EventKind, id: &str, call: &str) -> Event {
+            Event {
+                seq,
+                ts: chrono::DateTime::parse_from_rfc3339(MOCK_TS)
+                    .expect("mock ts parses")
+                    .with_timezone(&chrono::Utc),
+                turn_id: id.to_owned(),
+                kind,
+                origin: Some(shadow_protocol::EventOrigin {
+                    subagent_id: id.to_owned(),
+                    agent_name: "worker".to_owned(),
+                    depth: 1,
+                    parent_call_id: Some(call.to_owned()),
+                }),
+            }
+        }
+
+        /// A pending `task` card with one archived-era row (contract 213's
+        /// degraded face: a resume-era row the live process never buffered).
+        fn card_with_orphan_row(model: &mut Model) {
+            use crate::render::{SubagentRow, SubagentState, SubagentUsageFold};
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-1","tool_name":"task","arguments":{"prompt":"do it"}}"#,
+            ));
+            let Some(TimelineBlock::Tool { card, .. }) = model.blocks.back_mut() else {
+                panic!("task card expected");
+            };
+            card.subagent_rows = Some(Box::new(vec![SubagentRow {
+                subagent_id: "sub-old".to_owned(),
+                label: "worker (do it)".to_owned(),
+                usage: None::<SubagentUsageFold>,
+                state: SubagentState::Unknown,
+                started_at: None,
+                last_action: String::new(),
+                tokens_live: 0,
+            }]));
+        }
+
+        /// A pending `task` card plus one live-bound child row with the
+        /// standard three-event history (text, action, result).
+        fn seeded(model: &mut Model, id: &str) {
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-1","tool_name":"task","arguments":{"prompt":"do it"}}"#,
+            ));
+            model.apply(typed(
+                2,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: id.to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                id,
+                "call-1",
+            ));
+            model.apply(typed(
+                3,
+                EventKind::AssistantText {
+                    index: 0,
+                    text: "child says hi".to_owned(),
+                },
+                id,
+                "call-1",
+            ));
+            model.apply(typed(
+                4,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "ls -la" }),
+                },
+                id,
+                "call-1",
+            ));
+            model.apply(typed(
+                5,
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: Some("bash".to_owned()),
+                    budget_kind: None,
+                    reference: shadow_protocol::ToolResultRef::Inline("done".to_owned()),
+                },
+                id,
+                "call-1",
+            ));
+        }
+
+        fn frame_text(model: &mut Model) -> String {
+            let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+            terminal
+                .draw(|frame| renderer.draw(frame, model))
+                .expect("draws");
+            super::text_content(&super::buffer_lines(terminal.backend().buffer()))
+        }
+
+        fn has_foreground(model: &mut Model, want: ratatui::style::Color) -> bool {
+            let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+            terminal
+                .draw(|frame| renderer.draw(frame, model))
+                .expect("draws");
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|cell| cell.fg == want)
+        }
+
+        fn error_color() -> ratatui::style::Color {
+            Palette::default().error
+        }
+
+        fn child_stream_len(model: &Model, id: &str) -> usize {
+            model
+                .subagent_streams
+                .iter()
+                .find(|(stream_id, _)| stream_id == id)
+                .map_or(0, |(_, stream)| stream.len())
+        }
+
+        #[test]
+        fn test_subagent_view_opens_with_buffered_events() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(text.contains("worker"), "title names the agent: {text}");
+            assert!(text.contains("child says hi"), "body text: {text}");
+            assert!(text.contains("● bash"), "tool action line: {text}");
+            assert!(text.contains("⎿ bash ok"), "tool result line: {text}");
+        }
+
+        #[test]
+        fn test_subagent_view_live_arrival_follows_bottom() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            assert!(
+                model
+                    .subagent_view
+                    .as_ref()
+                    .is_some_and(|panel| panel.follow)
+            );
+            let before = child_stream_len(&model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "tail line".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert_eq!(child_stream_len(&model, "sub-1"), before + 1);
+            let text = frame_text(&mut model);
+            assert!(text.contains("tail line"), "newest line visible: {text}");
+            assert!(
+                model
+                    .subagent_view
+                    .as_ref()
+                    .is_some_and(|panel| panel.follow),
+                "follow stays armed at the bottom"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_no_task_card_inert() {
+            let mut model = Model::new();
+            model.apply(super::turn_started());
+            model.apply(super::text_delta(0, "plain timeline"));
+            let before = frame_text(&mut model);
+            assert!(!model.open_subagent_view());
+            assert!(model.subagent_view.is_none());
+            assert_eq!(frame_text(&mut model), before, "frame byte-identical");
+        }
+
+        #[test]
+        fn test_subagent_view_card_without_rows_inert() {
+            let mut model = Model::new();
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-1","tool_name":"task","arguments":{"prompt":"do it"}}"#,
+            ));
+            assert!(!model.open_subagent_view());
+            assert!(model.subagent_view.is_none());
+        }
+
+        #[test]
+        fn test_subagent_view_esc_closes_and_restores_editor() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            model.prompt = "draft text".to_owned();
+            let open_frame = frame_text(&mut model);
+            assert!(
+                !open_frame.contains("draft text"),
+                "the editor suspends while the view owns the frame: {open_frame}"
+            );
+            model.subagent_view = None;
+            let closed_frame = frame_text(&mut model);
+            assert!(
+                closed_frame.contains("draft text"),
+                "the prompt re-renders byte-identical once the view closes"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_modal_focus_exclusive() {
+            use crate::render::subagent_view_key;
+            use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            // A printable character classifies as None: the modal dispatch
+            // swallows it before the router, so the editor never sees it.
+            let press = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            ));
+            assert_eq!(subagent_view_key(&press), None);
+            assert!(model.prompt.is_empty());
+        }
+
+        #[test]
+        fn test_subagent_view_tab_switches_rows() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-2".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-2",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_ref().expect("open");
+            assert_eq!(panel.rows.len(), 2);
+            assert_eq!(panel.selected, 1, "the newest row is the entry point");
+            let text = frame_text(&mut model);
+            assert!(text.contains("(2/2)"), "title shows the position: {text}");
+            let panel = model.subagent_view.as_mut().expect("open");
+            panel.switch_next();
+            let text = frame_text(&mut model);
+            assert!(text.contains("(1/2)"), "switched: {text}");
+            assert_eq!(
+                model.subagent_view.as_ref().expect("open").selected,
+                0,
+                "wraps to the first row"
+            );
+        }
+
+        /// A multi-line assistant body tall enough to overflow the test
+        /// viewport (24 rows), so scroll/follow has a real range.
+        fn body_lines(count: usize) -> String {
+            use std::fmt::Write as _;
+            let mut body = String::new();
+            for line in 0..count {
+                // `writeln!` into a `String` is infallible: `Write for
+                // String` never produces the `fmt::Error`.
+                let _ = writeln!(body, "body line {line}");
+            }
+            body
+        }
+
+        #[test]
+        fn test_subagent_view_scroll_up_pauses_follow() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::AssistantText {
+                    index: 1,
+                    text: body_lines(30),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_mut().expect("open");
+            panel.scroll_up();
+            assert!(!panel.follow, "a manual scroll takes over");
+            let scroll = panel.scroll;
+            model.apply(typed(
+                7,
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "the unread tail".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            let text = frame_text(&mut model);
+            let panel = model.subagent_view.as_ref().expect("open");
+            assert!(!panel.follow, "new events do not re-arm follow");
+            assert!(panel.scroll >= scroll, "the scroll never jumps forward");
+            assert!(
+                !text.contains("the unread tail"),
+                "a paused view keeps the operator's position: {text}"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_bottom_resumes_follow() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::AssistantText {
+                    index: 1,
+                    text: body_lines(30),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_mut().expect("open");
+            panel.scroll_up();
+            for _ in 0..40 {
+                let panel = model.subagent_view.as_mut().expect("open");
+                panel.scroll_down();
+            }
+            model.apply(typed(
+                7,
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "the caught-up tail".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            let text = frame_text(&mut model);
+            assert!(
+                model
+                    .subagent_view
+                    .as_ref()
+                    .is_some_and(|panel| panel.follow),
+                "reaching the bottom re-arms follow"
+            );
+            assert!(
+                text.contains("the caught-up tail"),
+                "the newest line is visible again: {text}"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_buffer_bounded() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            let cap = crate::render::subagent_view::SUBAGENT_STREAM_CAP;
+            for index in 0..(cap + 904) {
+                model.apply(typed(
+                    u64::try_from(index + 10).unwrap_or(u64::MAX),
+                    EventKind::ToolCall {
+                        call_id: format!("c{index}"),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                    "sub-1",
+                    "call-1",
+                ));
+            }
+            assert_eq!(
+                child_stream_len(&model, "sub-1"),
+                cap,
+                "the stream holds exactly the cap"
+            );
+            assert!(model.open_subagent_view());
+            frame_text(&mut model);
+        }
+
+        #[test]
+        fn test_subagent_view_error_event_rendered_red() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::Error {
+                    kind: "provider".to_owned(),
+                    message: "boom".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(text.contains("provider: boom"), "the failure line: {text}");
+            assert!(has_foreground(&mut model, error_color()), "rendered red");
+        }
+
+        #[test]
+        fn test_subagent_view_tool_result_error_visible() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            model.apply(typed(
+                6,
+                EventKind::ToolResult {
+                    call_id: "c2".to_owned(),
+                    ok: false,
+                    tool_name: Some("edit".to_owned()),
+                    budget_kind: None,
+                    reference: shadow_protocol::ToolResultRef::Inline("conflict".to_owned()),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(text.contains("⎿ bash ok"), "the ok row: {text}");
+            assert!(text.contains("⎿ edit failed"), "the failed row: {text}");
+            assert!(has_foreground(&mut model, error_color()), "failed is red");
+        }
+
+        #[test]
+        fn test_subagent_view_reopen_keeps_buffer() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            model.subagent_view = None;
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("child says hi"),
+                "the buffer survived: {text}"
+            );
+            assert_eq!(child_stream_len(&model, "sub-1"), 4);
+        }
+
+        #[test]
+        fn test_subagent_view_empty_buffer_degraded_face() {
+            let mut model = Model::new();
+            card_with_orphan_row(&mut model);
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("no in-process buffer"),
+                "the degraded face names itself: {text}"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_timeline_unchanged() {
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            // The running row's elapsed face is computed AT DRAW TIME from
+            // its start anchor — two frames can straddle a 0.1s tick and
+            // differ in that one number. Blank the anchor so the byte
+            // comparison tests what it means to test (the view never
+            // touches the timeline), not wall-clock luck.
+            for block in &mut model.blocks {
+                if let TimelineBlock::Tool { card, .. } = block
+                    && let Some(rows) = card.subagent_rows.as_mut()
+                {
+                    for row in rows.iter_mut() {
+                        row.started_at = None;
+                    }
+                }
+            }
+            let before = frame_text(&mut model);
+            assert!(model.open_subagent_view());
+            let open_frame = frame_text(&mut model);
+            assert_ne!(before, open_frame, "the view replaces the frame");
+            model.subagent_view = None;
+            assert_eq!(
+                frame_text(&mut model),
+                before,
+                "the timeline is byte-identical after close"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_stream_map_bounded() {
+            // The map cap: fan-out-heavy sessions cannot accumulate
+            // unbounded streams — the oldest-inserted child is evicted.
+            let mut model = Model::new();
+            open_card_fixture(&mut model);
+            let cap = crate::render::subagent_view::SUBAGENT_STREAM_MAP_CAP;
+            for index in 0..(cap + 10) {
+                let id = format!("sub-{index}");
+                model.apply(typed(
+                    u64::try_from(index + 1).unwrap_or(u64::MAX),
+                    EventKind::SubagentStart {
+                        agent_name: "worker".to_owned(),
+                        subagent_id: id.clone(),
+                        depth: 1,
+                        fingerprint: 7,
+                    },
+                    &id,
+                    "call-1",
+                ));
+            }
+            assert_eq!(model.subagent_streams.len(), cap, "eviction holds");
+            assert_eq!(
+                model.subagent_streams.first().map(|(id, _)| id.as_str()),
+                Some("sub-10"),
+                "the oldest ten were evicted"
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_hydrates_from_run_log() {
+            // The completeness source (contract 213 revision): a consumer
+            // lag drops in-flight broadcast events, so the in-process
+            // buffer alone came up nearly empty on heavy tasks. Hydrating
+            // from the persisted run log rebuilds the FULL stream.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            // Simulate the lag starvation: only the start survives.
+            let stream = model
+                .subagent_streams
+                .iter_mut()
+                .find(|(id, _)| id == "sub-1")
+                .map(|(_, stream)| stream)
+                .expect("seeded stream");
+            let kept = stream.blocks.front().cloned().expect("start block");
+            stream.blocks.clear();
+            stream.blocks.push_back(kept);
+            assert_eq!(stream.len(), 1);
+            // The log events rebuild the full history.
+            let log_events = vec![
+                typed(
+                    1,
+                    EventKind::SubagentStart {
+                        agent_name: "worker".to_owned(),
+                        subagent_id: "sub-1".to_owned(),
+                        depth: 1,
+                        fingerprint: 7,
+                    },
+                    "sub-1",
+                    "call-1",
+                ),
+                typed(
+                    2,
+                    EventKind::AssistantText {
+                        index: 0,
+                        text: "auditing the module".to_owned(),
+                    },
+                    "sub-1",
+                    "call-1",
+                ),
+                typed(
+                    3,
+                    EventKind::ToolCall {
+                        call_id: "c9".to_owned(),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": "cargo test" }),
+                    },
+                    "sub-1",
+                    "call-1",
+                ),
+            ];
+            model.hydrate_subagent_stream("sub-1", &log_events);
+            assert_eq!(child_stream_len(&model, "sub-1"), 3);
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("auditing the module"),
+                "hydrated body text: {text}"
+            );
+            assert!(text.contains("● bash"), "hydrated action: {text}");
+            // An empty log never clobbers the live buffer.
+            model.hydrate_subagent_stream("sub-1", &[]);
+            assert_eq!(child_stream_len(&model, "sub-1"), 3);
+        }
+
+        #[test]
+        fn test_subagent_view_flattens_all_task_cards() {
+            // A parallel fan-out spans SEVERAL task cards: the view flattens
+            // every card's rows in timeline order, so no delegation is
+            // stranded behind per-card navigation (the 213 review repro —
+            // two parallel children, only one reachable).
+            let mut model = Model::new();
+            open_card_fixture(&mut model);
+            model.apply(typed(
+                2,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-a".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-a",
+                "call-1",
+            ));
+            model.apply(super::event(
+                3,
+                r#"{"type":"tool_call","call_id":"call-2","tool_name":"task","arguments":{"prompt":"second"}}"#,
+            ));
+            model.apply(typed(
+                4,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-b".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-b",
+                "call-2",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_ref().expect("open");
+            assert_eq!(panel.rows.len(), 2, "both cards' rows are reachable");
+            assert_eq!(panel.selected, 1, "the newest row is the entry point");
+            assert_eq!(
+                panel.selected_row().map(|row| row.subagent_id.as_str()),
+                Some("sub-b")
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_close_key_never_reaches_router_interrupt() {
+            // The loop's modal dispatch swallows EVERY key while the view is
+            // open, so the router's running-Esc=Interrupt arm can never fire
+            // through an open view. The mechanical anchor: both close keys
+            // classify as Close, never as None (which would fall through).
+            use crate::render::{SubagentViewKey, subagent_view_key};
+            use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+            let press = |code: KeyCode, modifiers: KeyModifiers| {
+                crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                    code,
+                    modifiers,
+                    KeyEventKind::Press,
+                ))
+            };
+            assert_eq!(
+                subagent_view_key(&press(KeyCode::Esc, KeyModifiers::NONE)),
+                Some(SubagentViewKey::Close),
+                "Esc closes the view — it must never interrupt the turn"
+            );
+            assert_eq!(
+                subagent_view_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                Some(SubagentViewKey::Close)
+            );
+            assert_eq!(
+                subagent_view_key(&press(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                Some(SubagentViewKey::Close)
+            );
+        }
+
+        fn open_card_fixture(model: &mut Model) {
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-1","tool_name":"task","arguments":{"prompt":"do it"}}"#,
+            ));
+        }
     }
 
     #[test]

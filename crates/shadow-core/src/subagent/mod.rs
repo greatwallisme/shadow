@@ -1074,7 +1074,48 @@ impl SubagentRuntime {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 child = child.with_turn_timeout(remaining);
             }
+            // STREAMING-GRANULARITY RELAY (contract 213 revision): until
+            // this relay existed a delegation was silent for its WHOLE
+            // first round — the harvest faces forward a turn's records only
+            // AFTER `run_turn` returns, and an audit-style first round
+            // thinks for minutes, so the operator saw nothing but the spawn
+            // line while the child streamed reasoning and text the entire
+            // time. The relay tails the child's producer-side mirror every
+            // 100ms and live-forwards each new record, attributed here.
+            // The parent's ts-keyed dedup absorbs the harvest re-offer.
+            let relay = if let Some(origin) = origin {
+                let mirror = child.events_mirror();
+                let sender = self.live_channel.lock().ok().map(|slot| slot.clone());
+                let subagent_id = origin.subagent_id.clone();
+                let origin = origin.clone();
+                sender.map(|sender| {
+                    tokio::spawn(async move {
+                        let mut sent = 0usize;
+                        let mut ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(100));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            ticker.tick().await;
+                            let Ok(snapshot) = mirror.try_read() else {
+                                continue;
+                            };
+                            while sent < snapshot.len() {
+                                let mut event = snapshot[sent].clone();
+                                event.turn_id.clone_from(&subagent_id);
+                                event.origin = Some(origin.clone());
+                                let _unused = sender.try_send(event);
+                                sent += 1;
+                            }
+                        }
+                    })
+                })
+            } else {
+                None
+            };
             let turn_outcome = child.run_turn().await;
+            if let Some(handle) = relay {
+                handle.abort();
+            }
             match turn_outcome {
                 Ok(mut turn_events) => {
                     if turn_events

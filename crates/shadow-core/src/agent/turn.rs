@@ -187,6 +187,11 @@ impl AgentLoop {
         reason = "the turn driver reads as one boundary-ordered script (drain, prompt face, start, compaction, lazy, todo, phases, completion); splitting arms would hide the ordering the boundary contract pins"
     )]
     pub async fn run_turn(&mut self) -> Result<Vec<Event>, LoopError> {
+        // The producer-side mirror restarts with the turn (contract 213
+        // revision): it must reflect exactly THIS turn's emitted events.
+        if let Ok(mut mirror) = self.events_mirror.write() {
+            mirror.clear();
+        }
         if self.is_cancelled() {
             return Err(LoopError::Cancelled);
         }

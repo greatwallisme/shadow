@@ -9,7 +9,7 @@
 //! transcript survives on disk without growing the main session log.
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use shadow_protocol::{Event, SubagentLogHeader};
@@ -53,6 +53,53 @@ pub(crate) fn child_id_is_path_safe(subagent_id: &str) -> bool {
 /// Serializes the first line of a child log file.
 fn header_line(header: &SubagentLogHeader) -> String {
     serde_json::to_string(header).expect("subagent log header serializes")
+}
+
+/// One child's run log as read back (contract 213 revision): the typed
+/// header plus every parseable event line, in file order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentRunLog {
+    pub header: SubagentLogHeader,
+    pub events: Vec<Event>,
+}
+
+/// Reads one child's run log (contract 213 revision). The log is written
+/// by the CORE producer side — it never passes through the TUI consumer
+/// channel, so a lagging consumer (the `live view lagged` resync, which
+/// drops in-flight broadcast events) can never starve it. That makes it
+/// the completeness source for any view over a child's work. Returns
+/// `None` when the child has no log on disk: the write face is
+/// best-effort, so an absent file is a normal state, not an error.
+/// Corrupt event lines are skipped (the header line must parse, or the
+/// file is treated as absent).
+pub fn read_run_log(
+    sessions_dir: &Path,
+    session_id: &str,
+    subagent_id: &str,
+) -> Result<Option<SubagentRunLog>, SessionError> {
+    let path = log_path(sessions_dir, session_id, subagent_id);
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Ok(None);
+    };
+    let mut lines = std::io::BufReader::new(file).lines();
+    let header = match lines.next() {
+        Some(Ok(line)) => match serde_json::from_str(&line) {
+            Ok(header) => header,
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let mut events = Vec::new();
+    for line in lines {
+        let line = line.map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if let Ok(event) = serde_json::from_str(&line) {
+            events.push(event);
+        }
+    }
+    Ok(Some(SubagentRunLog { header, events }))
 }
 
 /// Writes the optional header line plus the batch's event lines in ONE
@@ -100,8 +147,61 @@ pub(crate) fn write_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{SUBAGENTS_DIR, child_id_is_path_safe, log_path};
+    use super::{SUBAGENTS_DIR, SubagentLogHeader, child_id_is_path_safe, log_path, read_run_log};
+    use shadow_protocol::{Event, EventKind};
+
     use std::path::Path;
+
+    fn child_event(seq: u64) -> Event {
+        Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "child-1".to_owned(),
+            kind: EventKind::SubagentStop {
+                subagent_id: "child-1".to_owned(),
+                ok: true,
+            },
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_read_run_log_roundtrip_and_absent_file() {
+        // The read face (contract 213 revision): write_batch's output reads
+        // back as the typed header plus the dense-seq events; an absent
+        // file is `None` (best-effort write face = a normal state), and a
+        // header-less file reads as nothing.
+        let dir = std::env::temp_dir().join(format!("shadow-read-log-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sess").join(SUBAGENTS_DIR)).expect("mkdir");
+        let path = log_path(&dir, "sess", "child-1");
+        let header = SubagentLogHeader::new(
+            "sess".to_owned(),
+            "child-1".to_owned(),
+            "worker".to_owned(),
+            None,
+            chrono::Utc::now(),
+        );
+        super::write_batch(&path, Some(&header), &[child_event(1), child_event(2)], 1)
+            .expect("writes");
+        let log = read_run_log(&dir, "sess", "child-1")
+            .expect("reads")
+            .expect("log exists");
+        assert_eq!(log.header.subagent_id, "child-1");
+        assert_eq!(log.events.len(), 2);
+        assert!(
+            read_run_log(&dir, "sess", "absent")
+                .expect("reads")
+                .is_none()
+        );
+        std::fs::write(&path, "not json\n").expect("overwrites");
+        assert!(
+            read_run_log(&dir, "sess", "child-1")
+                .expect("reads")
+                .is_none(),
+            "a header-less file is treated as absent"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn test_log_path_layout() {

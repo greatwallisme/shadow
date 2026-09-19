@@ -2148,8 +2148,39 @@ fn persist_turn_tail(
     }
 }
 
-/// Mid-turn streaming persistence (contract 155): the interactive turn loop
-/// lands the events it has already received on disk while the turn is still
+/// Hydrates the open view's streams from the persisted run logs (contract
+/// 213 revision): the log is the completeness source — the core writes it
+/// producer-side, so the consumer-side lag resync (`live view lagged`,
+/// which drops in-flight broadcast events and left the in-process buffer
+/// nearly empty on heavy audit tasks) can never starve it. Best-effort:
+/// a missing log leaves whatever the live buffer holds.
+fn hydrate_subagent_view_logs(
+    model: &mut shadow_tui::render::Model,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+) {
+    let (Some(store), Some(session_id)) = (store, session_id) else {
+        return;
+    };
+    let Some(panel) = model.subagent_view.as_ref() else {
+        return;
+    };
+    let ids: Vec<String> = panel
+        .rows
+        .iter()
+        .map(|row| row.subagent_id.clone())
+        .collect();
+    let sessions_dir = store.sessions_dir();
+    for id in ids {
+        match shadow_rollout::read_run_log(&sessions_dir, session_id, &id) {
+            Ok(Some(log)) => model.hydrate_subagent_stream(&id, &log.events),
+            Ok(None) => {}
+            Err(e) => model.warn_notice(format!("subagent log read failed: {e}")),
+        }
+    }
+}
+
+/// Mid-turn streaming persistence (contract 155): the interactive turn loop/// lands the events it has already received on disk while the turn is still
 /// running, so a crash or terminal hangup mid-turn loses at most the
 /// throttle window — not the whole turn — and `tail -f` on the session file
 /// shows blocks as they stream.
@@ -2197,6 +2228,23 @@ struct LiveTurnFlusher {
     /// everything past the cursor from the returned list — the single
     /// source heals the window).
     degraded: bool,
+}
+
+impl LiveTurnFlusher {
+    /// Re-baselines the buffer from the PRODUCER-side event vec after a
+    /// broadcast `Lagged` drop (contract 213 review fix). The dropped
+    /// window would otherwise park every later seq in `skipped` — the
+    /// contiguous rule sees a gap it can never heal — and mid-turn
+    /// persistence would silently freeze until turn end: a running child's
+    /// run log stopped growing, so the live view read an empty log for the
+    /// whole delegation. The producer vec (`AgentLoop::last_events`) never
+    /// loses events; the `seq > cursor` filter inside the flush keeps the
+    /// already-landed prefix from being rewritten.
+    fn resync_from(&mut self, events: Vec<shadow_protocol::Event>) {
+        self.pending = events;
+        self.skipped.clear();
+        self.next_seq = self.pending.first().map_or(0, |event| event.seq);
+    }
 }
 
 /// The index PAST the last closed-run boundary in `events` (the exclusive
@@ -3325,6 +3373,46 @@ async fn event_loop(
             }
             continue;
         }
+        // The subagent live view owns the keyboard exclusively (contract
+        // 213): ↑/↓ and PageUp/PageDown scroll, Tab switches rows within
+        // the owning card, Esc/Ctrl-C/Ctrl-R close — every other key is
+        // swallowed, the same modal discipline the `/mcp` panel uses. The
+        // check sits before the other modals' dispatch it stacks against:
+        // a modal outranks a menu, and an open view outranks the router.
+        if model.subagent_view.is_some() {
+            match shadow_tui::render::subagent_view_key(&event) {
+                Some(shadow_tui::render::SubagentViewKey::Up) => {
+                    if let Some(panel) = model.subagent_view.as_mut() {
+                        panel.scroll_up();
+                    }
+                }
+                Some(shadow_tui::render::SubagentViewKey::Down) => {
+                    if let Some(panel) = model.subagent_view.as_mut() {
+                        panel.scroll_down();
+                    }
+                }
+                Some(shadow_tui::render::SubagentViewKey::PageUp) => {
+                    if let Some(panel) = model.subagent_view.as_mut() {
+                        panel.page(-5);
+                    }
+                }
+                Some(shadow_tui::render::SubagentViewKey::PageDown) => {
+                    if let Some(panel) = model.subagent_view.as_mut() {
+                        panel.page(5);
+                    }
+                }
+                Some(shadow_tui::render::SubagentViewKey::Switch) => {
+                    if let Some(panel) = model.subagent_view.as_mut() {
+                        panel.switch_next();
+                    }
+                }
+                Some(shadow_tui::render::SubagentViewKey::Close) => {
+                    model.subagent_view = None;
+                }
+                None => {}
+            }
+            continue;
+        }
         // The `/resume` picker owns the keyboard exclusively (contract
         // 192): type-to-filter drives the row list, Ctrl-chords act
         // (Ctrl+V preview / Ctrl+R rename / Ctrl+F fork), Enter resumes,
@@ -3578,6 +3666,17 @@ async fn event_loop(
             UiAction::Exit => return Ok(()),
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+            UiAction::OpenSubagentView => {
+                // Toggle semantics (contract 213): open over the newest
+                // card's latest row, close when already open, inert when
+                // nothing owns rows.
+                if model.subagent_view.is_some() {
+                    model.subagent_view = None;
+                } else {
+                    model.open_subagent_view();
+                    hydrate_subagent_view_logs(model, store.as_ref(), session_id.as_deref());
+                }
+            }
             UiAction::CycleMode => {
                 cycle_runtime_mode(tool_context, runtime_mode);
                 model.permission_mode = *runtime_mode;
@@ -4373,6 +4472,44 @@ async fn submit_route(
                     }
                     raw = rx.recv() => {
                         let Some(raw) = raw else { return RouteOutcome::Exit };
+                        // The subagent live view owns the keyboard first
+                        // (contract 213): without this arm a running Esc —
+                        // the bang exec's process-cancel key — would kill
+                        // the command instead of closing the view.
+                        if model.subagent_view.is_some() {
+                            match shadow_tui::render::subagent_view_key(&raw) {
+                                Some(shadow_tui::render::SubagentViewKey::Up) => {
+                                    if let Some(panel) = model.subagent_view.as_mut() {
+                                        panel.scroll_up();
+                                    }
+                                }
+                                Some(shadow_tui::render::SubagentViewKey::Down) => {
+                                    if let Some(panel) = model.subagent_view.as_mut() {
+                                        panel.scroll_down();
+                                    }
+                                }
+                                Some(shadow_tui::render::SubagentViewKey::PageUp) => {
+                                    if let Some(panel) = model.subagent_view.as_mut() {
+                                        panel.page(-5);
+                                    }
+                                }
+                                Some(shadow_tui::render::SubagentViewKey::PageDown) => {
+                                    if let Some(panel) = model.subagent_view.as_mut() {
+                                        panel.page(5);
+                                    }
+                                }
+                                Some(shadow_tui::render::SubagentViewKey::Switch) => {
+                                    if let Some(panel) = model.subagent_view.as_mut() {
+                                        panel.switch_next();
+                                    }
+                                }
+                                Some(shadow_tui::render::SubagentViewKey::Close) => {
+                                    model.subagent_view = None;
+                                }
+                                None => {}
+                            }
+                            continue;
+                        }
                         if is_bang_cancel_key(&raw)
                             && let Some(tx) = cancel_tx.take()
                         {
@@ -4395,6 +4532,17 @@ async fn submit_route(
                             UiAction::Scroll(delta) => model.scroll_by(delta),
                             UiAction::ToggleLatestTool => {
                                 model.toggle_latest_tool();
+                            }
+                            UiAction::OpenSubagentView => {
+                                // Same toggle semantics as the idle loop
+                                // (contract 213); the busy exec loop only
+                                // reaches this between command batches.
+                                if model.subagent_view.is_some() {
+                                    model.subagent_view = None;
+                                } else {
+                                    model.open_subagent_view();
+                                    hydrate_subagent_view_logs(model, store, session_id.as_deref());
+                                }
                             }
                             UiAction::CaretLeft => prompt.left(),
                             UiAction::CaretRight => prompt.right(),
@@ -4591,6 +4739,11 @@ async fn drive_turn(
     // ticker reads the tenths-of-a-percent rate mid-turn instead of
     // waiting for the completion arm's full refresh_stats.
     let hit_rate_snapshot = agent.hit_rate_snapshot();
+    // The producer-side event mirror (contract 213 revision): taken BEFORE
+    // the turn future borrows the agent — after a broadcast lag it is the
+    // only complete view of the running turn, and the flusher re-baselines
+    // from it instead of freezing mid-turn persistence.
+    let events_mirror = agent.events_mirror();
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
@@ -5051,12 +5204,21 @@ async fn drive_turn(
                                     tokio::sync::broadcast::error::TryRecvError::Lagged(n),
                                 ) => {
                                     // Contract 175 semantics stay the
-                                    // single lag owner: surface the
-                                    // drop, the cursor re-anchors on
-                                    // the next successful recv.
+                                    // single lag owner: surface the drop.
+                                    // The flusher re-baselines from the
+                                    // producer mirror — without this the
+                                    // dropped window's seq gap parks every
+                                    // later event and mid-turn persistence
+                                    // freezes (the 213 review repro: a
+                                    // running child's run log never grew).
                                     model.warn_notice(format!(
                                         "live view lagged: {n} events"
                                     ));
+                                    let snapshot = match events_mirror.read() {
+                                        Ok(events) => events.clone(),
+                                        Err(poisoned) => poisoned.into_inner().clone(),
+                                    };
+                                    flusher.resync_from(snapshot);
                                     break;
                                 }
                             }
@@ -5071,6 +5233,14 @@ async fn drive_turn(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         model.warn_notice(format!("live view lagged: {n} events"));
+                        // Same producer-side re-baseline (contract 213
+                        // revision): the lagged window must not park the
+                        // rest of the turn out of mid-turn persistence.
+                        let snapshot = match events_mirror.read() {
+                            Ok(events) => events.clone(),
+                            Err(poisoned) => poisoned.into_inner().clone(),
+                        };
+                        flusher.resync_from(snapshot);
                         frame_dirty = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -5168,6 +5338,55 @@ async fn drive_turn(
                     }
                     continue;
                 }
+                // The subagent live view owns the keyboard exclusively while
+                // open (contract 213) — MID-TURN this is not cosmetic: the
+                // router maps a running Esc to Interrupt, so without this
+                // dispatch closing the view with Esc would CANCEL the whole
+                // turn and every running delegation with it (the 213 review
+                // repro: two spawned children died as `cancelled`, 0 tokens).
+                // While the view is open, Esc/Ctrl-C/Ctrl-R close it and
+                // every other key is swallowed.
+                if model.subagent_view.is_some() {
+                    match shadow_tui::render::subagent_view_key(&event) {
+                        Some(shadow_tui::render::SubagentViewKey::Up) => {
+                            if let Some(panel) = model.subagent_view.as_mut() {
+                                panel.scroll_up();
+                            }
+                        }
+                        Some(shadow_tui::render::SubagentViewKey::Down) => {
+                            if let Some(panel) = model.subagent_view.as_mut() {
+                                panel.scroll_down();
+                            }
+                        }
+                        Some(shadow_tui::render::SubagentViewKey::PageUp) => {
+                            if let Some(panel) = model.subagent_view.as_mut() {
+                                panel.page(-5);
+                            }
+                        }
+                        Some(shadow_tui::render::SubagentViewKey::PageDown) => {
+                            if let Some(panel) = model.subagent_view.as_mut() {
+                                panel.page(5);
+                            }
+                        }
+                        Some(shadow_tui::render::SubagentViewKey::Switch) => {
+                            if let Some(panel) = model.subagent_view.as_mut() {
+                                panel.switch_next();
+                            }
+                        }
+                        Some(shadow_tui::render::SubagentViewKey::Close) => {
+                            model.subagent_view = None;
+                        }
+                        None => {}
+                    }
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                    continue;
+                }
                 let action = key_router(&event, router, true, prompt.text(), prompt.cursor());
                 match action {
                     UiAction::Interrupt => {
@@ -5191,6 +5410,16 @@ async fn drive_turn(
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
                     UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+                    UiAction::OpenSubagentView => {
+                        // Mid-turn is exactly when the view matters
+                        // (contract 213): watch the delegation run.
+                        if model.subagent_view.is_some() {
+                            model.subagent_view = None;
+                        } else {
+                            model.open_subagent_view();
+                            hydrate_subagent_view_logs(model, store, session_id);
+                        }
+                    }
                     UiAction::HelpToggle => model.help = !model.help,
                     // Mid-turn the input bar is NOT an editing surface (every
                     // edit action drops in the catch-all below), so the 195
@@ -5282,6 +5511,10 @@ pub enum UiAction {
     KillToLineStart,
     /// Toggle the newest tool card's expanded state (Ctrl-O, contract 151).
     ToggleLatestTool,
+    /// Open the live subagent view over the newest task card's latest row
+    /// (Ctrl-R, contract 213); executing it while the view is open closes
+    /// it, and no owning card makes it inert.
+    OpenSubagentView,
     /// Cycle the runtime permission mode (shift+tab, contract 182).
     CycleMode,
     /// No action (e.g. the first Ctrl-C armed the exit confirmation).
@@ -5438,6 +5671,16 @@ pub fn key_router(
         {
             state.exit_pending = false;
             UiAction::ToggleLatestTool
+        }
+        // Ctrl-R opens the live subagent view over the newest task card
+        // (contract 213). No idle-only gate: the view exists precisely to
+        // watch a delegation mid-flight. While the view is open the key
+        // classifies as Close in the modal dispatch before this router.
+        Event::Key(key)
+            if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::OpenSubagentView
         }
         // `?` opens the help only while the prompt is empty; inside a
         // prompt it is an ordinary character (so `/quit` types intact).
@@ -7371,6 +7614,55 @@ mod tests {
         assert_eq!(
             key_router(&ctrl(KeyCode::Char('u')), &mut state, false, "ab\ncd", 4),
             UiAction::KillToLineStart
+        );
+    }
+
+    #[test]
+    fn test_key_router_ctrl_r_opens_subagent_view() {
+        // Contract 213: Ctrl-R requests the live subagent view — idle AND
+        // mid-turn (the view exists to watch a delegation run), and the
+        // press must never arm the exit confirmation. While the view is
+        // open the key is classified as Close by the modal dispatch before
+        // this router, so the router only ever produces the open request.
+        let mut state = RouterState::default();
+        let ctrl = |kind: crossterm::event::KeyEventKind, code: KeyCode| {
+            key(kind, code, KeyModifiers::CONTROL)
+        };
+        assert_eq!(
+            key_router(
+                &ctrl(crossterm::event::KeyEventKind::Press, KeyCode::Char('r')),
+                &mut state,
+                false,
+                "",
+                0
+            ),
+            UiAction::OpenSubagentView
+        );
+        assert!(
+            !state.exit_pending,
+            "the open request never arms the exit confirmation"
+        );
+        assert_eq!(
+            key_router(
+                &ctrl(crossterm::event::KeyEventKind::Press, KeyCode::Char('r')),
+                &mut state,
+                true,
+                "ab",
+                2
+            ),
+            UiAction::OpenSubagentView,
+            "the view opens mid-turn too"
+        );
+        assert_eq!(
+            key_router(
+                &ctrl(crossterm::event::KeyEventKind::Release, KeyCode::Char('r')),
+                &mut state,
+                false,
+                "",
+                0
+            ),
+            UiAction::None,
+            "the release half is inert"
         );
     }
 

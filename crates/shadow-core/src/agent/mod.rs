@@ -318,6 +318,13 @@ pub struct AgentLoop {
     /// The events of the most recent turn, retained after a terminal error so
     /// callers can inspect the error event a failed turn produced.
     last_events: Vec<Event>,
+    /// The producer-side mirror of the RUNNING turn's events (contract 213
+    /// revision): written at the emit anchor, readable through a shared
+    /// handle while the turn future holds `&mut self`. The broadcast bus
+    /// loses events to a slow consumer (`Lagged`); this mirror never does,
+    /// so the presentation layer's persistence can re-baseline from it
+    /// after a lag instead of freezing until turn end.
+    events_mirror: Arc<std::sync::RwLock<Vec<Event>>>,
     /// Control-plane events (steer instructions) emitted outside a turn and
     /// drained into the next turn's stream, so they are persisted and resumed
     /// (contract 044).
@@ -535,7 +542,7 @@ pub struct AgentLoop {
     /// keeps its key absent, so the drain still lands it (the 188-F1
     /// harvest guarantee). Cleared never: spawn-local seqs are unique per
     /// spawn and the set is empty for any session without delegations.
-    live_forwarded: std::collections::HashSet<(String, u64)>,
+    live_forwarded: std::collections::HashSet<(String, chrono::DateTime<chrono::Utc>)>,
 }
 
 /// Result of one provider request phase.
@@ -624,6 +631,7 @@ impl AgentLoop {
             schema_memo: Arc::new(RwLock::new(None)),
             environment_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
+            events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
             pending_events: Vec::new(),
             cancel,
             turn_timeout: None,

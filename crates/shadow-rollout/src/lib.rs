@@ -14,3 +14,4 @@ pub use store::{
     CheckpointFact, ExportFormat, LoadedSession, SessionDegraded, SessionError, SessionStore,
     SessionSummary, SessionTitle,
 };
+pub use subagent_log::{SubagentRunLog, read_run_log};

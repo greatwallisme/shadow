@@ -112,6 +112,10 @@ impl AgentLoop {
         // face and keeps the verbatim payload through the Vec push below).
         let bus_event = Self::project_image_reference_for_bus(event.clone());
         let _unused = self.event_bus.send(bus_event);
+        // The producer-side mirror (contract 213 revision): every emitted
+        // event lands here no matter which consumer is listening — the bus
+        // drops to a slow consumer, the mirror does not.
+        let mirror_event = event.clone();
         if self.hooks.is_some() {
             // The kind feeds the hook dispatch; borrow it before the move.
             // No re-entrancy exists: the record kinds dispatch itself may
@@ -121,24 +125,56 @@ impl AgentLoop {
             let kind = event.kind.clone();
             let turn_id = event.turn_id.clone();
             events.push(event);
+            self.record_event_mirror(mirror_event);
             return self.dispatch_hooks(events, &kind, &turn_id).await;
         }
         events.push(event);
+        self.record_event_mirror(mirror_event);
         HookVerdict::None
     }
 
+    /// Writes one emitted event into the shared mirror. A poisoned lock
+    /// means another writer panicked mid-turn; the mirror is a recovery
+    /// aid, so a lost snapshot degrades to the pre-lag behavior instead of
+    /// poisoning the turn.
+    fn record_event_mirror(&self, event: Event) {
+        if let Ok(mut mirror) = self.events_mirror.write() {
+            mirror.push(event);
+        }
+    }
+
+    /// The shared handle to the running turn's producer-side event mirror
+    /// (contract 213 revision). Take it BEFORE the turn future borrows
+    /// `&mut self`; read it after a broadcast `Lagged` to re-baseline the
+    /// presentation layer's persistence.
+    #[must_use]
+    pub fn events_mirror(&self) -> Arc<std::sync::RwLock<Vec<Event>>> {
+        Arc::clone(&self.events_mirror)
+    }
+
     /// Live-forwards one child record through the emit anchor (review fix
-    /// 187-F7 / 188-F6): the dedup key rides the spawn-local seq BEFORE the
-    /// parent rewrites it — a cancelled parent that misses some forwardings
-    /// still receives the full record set through the drains, because the
-    /// un-forwarded keys are simply absent from [`Self::live_forwarded`].
-    /// The forwarded event keeps its origin and child turn_id; only seq is
-    /// re-assigned so the parent stream stays globally ordered (the 187
-    /// attribution contract).
+    /// 187-F7 / 188-F6): the dedup key rides the emit timestamp — stable
+    /// across BOTH delivery faces (the in-turn streaming relay AND the
+    /// turn-end harvest), unlike the spawn-local seq each face numbers
+    /// differently (contract 213 streaming-granularity revision). A
+    /// cancelled parent that misses some forwardings still receives the
+    /// full record set through the drains, because the un-forwarded keys
+    /// are simply absent from [`Self::live_forwarded`]. The forwarded
+    /// event keeps its origin and child turn_id; only seq is re-assigned
+    /// so the parent stream stays globally ordered (the 187 attribution
+    /// contract).
     pub(super) async fn forward_live_event(&mut self, events: &mut Vec<Event>, event: Event) {
         if let Some(origin) = event.origin.as_ref() {
-            self.live_forwarded
-                .insert((origin.subagent_id.clone(), event.seq));
+            let key = (origin.subagent_id.clone(), event.ts);
+            // The streaming relay (contract 213 revision) delivers a turn's
+            // records WHILE it runs; the turn-end harvest re-offers the same
+            // records (stable ts, one clock). First delivery wins — the
+            // re-offer is consumed here so the timeline and the session vec
+            // never see a doubled transcript.
+            if self.live_forwarded.remove(&key) {
+                return;
+            }
+            self.live_forwarded.insert(key);
         }
         let mut event = event;
         event.seq = next_seq(events);
@@ -151,11 +187,11 @@ impl AgentLoop {
     /// (each key is consumed exactly once — a forwarded record is never
     /// delivered by a second face).
     pub(super) fn already_live_forwarded(
-        forwarded: &mut std::collections::HashSet<(String, u64)>,
+        forwarded: &mut std::collections::HashSet<(String, chrono::DateTime<chrono::Utc>)>,
         event: &Event,
     ) -> bool {
         match event.origin.as_ref() {
-            Some(origin) => forwarded.remove(&(origin.subagent_id.clone(), event.seq)),
+            Some(origin) => forwarded.remove(&(origin.subagent_id.clone(), event.ts)),
             None => false,
         }
     }

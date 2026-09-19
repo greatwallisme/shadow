@@ -681,6 +681,45 @@ impl SessionStore {
         }
     }
 
+    /// The ts of the child log's last written event (the dedup cursor), or
+    /// `None` when the tail holds no parseable line. Reads a bounded tail
+    /// window: the last line is all the cursor needs, never the whole file.
+    fn child_log_last_ts(
+        path: &std::path::Path,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, SessionError> {
+        use std::io::Read as _;
+        let mut file = fs::File::open(path).map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let len = file
+            .metadata()
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        let window = len.min(8192);
+        file.seek(SeekFrom::End(-(i64::try_from(window).unwrap_or(i64::MAX))))
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        // The window may open mid-line: everything before the first newline
+        // is a fragment — drop it, then take the last non-empty line.
+        let text = String::from_utf8_lossy(&tail);
+        let line = text.lines().rfind(|l| !l.trim().is_empty());
+        Ok(line
+            .and_then(|line| serde_json::from_str::<Event>(line).ok())
+            .map(|event| event.ts))
+    }
+
     /// Appends one child's grouped rows to its run-log file, creating the
     /// file — and its directory chain — with the [`SubagentLogHeader`] as
     /// the first line on the child's first batch (contract 211 is lazy: a
@@ -724,11 +763,31 @@ impl SessionStore {
             })?;
             self.cached_count(&path, &Self::child_log_count_key(session_id, subagent_id))?
         };
+        // The content-level dedup cursor (contract 213 revision): the same
+        // logical event can reach this point twice — a mid-turn flush batch
+        // AND the turn-end tail both carry it, and their cursors are
+        // independent faces. Event seq cannot serve as the key (it is
+        // turn-local, reset every turn); the event ts can: the emitter
+        // stamps it from one clock, so a re-offered batch is exactly the
+        // events at or before the file's last written ts. The tail window
+        // read is bounded — the last line is all we need.
+        let last_written_ts = if fresh {
+            None
+        } else {
+            Self::child_log_last_ts(&path)?
+        };
         // The child log records the same whole-block projection as the
         // session file (contract 155's single consolidation source) under the
         // CURRENT header vocabulary: one line per complete text/reasoning
         // block, directly comparable with the parent's own rows.
-        let owned: Vec<Event> = group.iter().map(|event| (*event).clone()).collect();
+        let owned: Vec<Event> = group
+            .iter()
+            .filter(|event| last_written_ts.is_none_or(|ts| event.ts > ts))
+            .map(|event| (*event).clone())
+            .collect();
+        if owned.is_empty() {
+            return Ok(());
+        }
         let consolidated =
             shadow_protocol::consolidate_deltas_for_version(&owned, CURRENT_SESSION_VERSION);
         let header = fresh.then(|| {
@@ -2258,6 +2317,55 @@ mod tests {
             std::env::temp_dir().join(format!("shadow-rollout-tests-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir creates");
         (dir.clone(), TempRootGuard { path: dir })
+    }
+
+    #[test]
+    fn test_child_log_divert_is_content_idempotent() {
+        // Contract 213 revision: the same origin events can reach the divert
+        // TWICE — a mid-turn flush batch and the turn-end tail both carry
+        // them, and their cursors are independent faces. The ts cursor
+        // dedups: the re-offer writes nothing new, so the live view's log
+        // source never shows a doubled transcript.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-1".to_owned()),
+        };
+        let event = |seq: u64, ts: chrono::DateTime<Utc>| Event {
+            seq,
+            ts,
+            turn_id: "sub-1".to_owned(),
+            kind: EventKind::SubagentStart {
+                agent_name: "worker".to_owned(),
+                subagent_id: "sub-1".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+            origin: Some(origin.clone()),
+        };
+        let batch = vec![
+            event(1, Utc::now() - chrono::Duration::seconds(2)),
+            event(2, Utc::now() - chrono::Duration::seconds(1)),
+        ];
+        store.append_batch(&id, &batch).expect("first land");
+        store.append_batch(&id, &batch).expect("re-offer");
+        let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-1")
+            .expect("reads")
+            .expect("log exists");
+        assert_eq!(log.events.len(), 2, "the re-offer added no duplicates");
+        // A genuinely newer event still lands after the dedup cursor.
+        let newer = vec![event(3, Utc::now())];
+        store.append_batch(&id, &newer).expect("newer lands");
+        let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-1")
+            .expect("reads")
+            .expect("log exists");
+        assert_eq!(log.events.len(), 3, "new events are not swallowed");
     }
 
     /// Removes a temp root on drop.
