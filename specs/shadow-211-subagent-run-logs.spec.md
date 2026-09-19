@@ -36,7 +36,8 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
 - 独立编号（场景 `续批追加编号稠密`）：子日志内事件 seq 按文件独立稠密重编号（header 不占
   seq，首个事件 seq=1），跨批次接续；`turn_id`/`ts` 保持事件原值
 - 懒创建（场景 `无子代理不产生子目录`）：首个命中事件到达时才创建目录与文件；会话无子代理
-  时不产生 `subagents/` 目录
+  时不产生 `subagents/` 目录；首建目录链每级新建 dirent 在 fresh 落盘时一并 fsync
+  （contract 052 header-fsync 同理）
 - 默认开启无开关（场景 `默认开启无需配置`）：落盘内容 = 内存已有流量的子集，零新增运行开销；
   不加配置键
 - DebugTrace 排除（场景 `debug 事件不落子日志`）：contract 191 debug 面 live-only 语义延伸
@@ -44,6 +45,14 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
 - 分流失败保底（场景 `子日志写失败不阻断父落盘`）：子日志为旁路 sink，写失败按同文件
   facts 旁路（contract 194，write_facts）同一先例静默让路、父文件照常落盘——子代理日志
   永不放大为主落盘错误（P1 延伸；父批次重试的重复行风险大于旁路日志缺口）
+- 分流时序后置（场景 `父写失败零分流重试不重复`）：分流在父投影落地之后、`session_path`
+  校验之后执行——父写失败零分流，调用方重试（interactive 的 turn-tail 尾部重冲刷）对子
+  日志幂等、不产生重复行；非法会话 id 在任何子日志路径工作之前报 `SessionIdInvalid`，
+  store 根内外零目录副作用（场景 `非法会话 id 零文件系统副作用`）
+- 逐子隔离（场景 `单子日志失败兄弟照常落盘`）：同批多子代理时单个子日志写失败只静默弃己组，
+  不中止兄弟组的落盘
+- Windows 设备名拒绝（场景 `Windows 保留设备名 id 不安全`）：child id 命中 Windows 保留
+  设备名（CON/PRN/AUX/NUL/COM0-9/LPT0-9，大小写不敏感）判不安全、拒绝落盘
 - delta 整并（场景 `子代理逐轮明细落盘自包含`）：子日志按父会话同一投影纪律
   （contract 155 单源 consolidate，当前 header 词汇）把连续 delta 整并为整块行——
   一行一个完整文本/推理块，与父会话文件同形可对照
@@ -180,4 +189,42 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   假设 子日志文件路径被同名目录占位（子日志写必失败）
   当 含 origin 事件的批次 append
   那么 append 返回 Ok 且父文件照常承载白名单行（失败保底决策）
+
+场景: 父写失败零分流重试不重复
+  测试:
+    过滤: test_subagent_log_divert_after_parent_lands_no_retry_duplicates
+    层级: 单元
+  假设 会话文件路径被目录占位（父写必失败）后恢复原文件并重试同一批次
+  当 失败轮与重试轮先后 append
+  那么 失败轮子日志零落盘、重试轮恰好一份 header 一份事件行且 seq 为 1
+
+场景: 非法会话 id 零文件系统副作用
+  测试:
+    过滤: test_invalid_session_id_no_filesystem_side_effect
+    层级: 单元
+  假设 append_batch 收到字符集非法的会话 id（含 .. 或 /）
+  当 批次 append
+  那么 返回 SessionIdInvalid 且 store 根内外均无新建目录
+
+场景: 单子日志失败兄弟照常落盘
+  测试:
+    过滤: test_sibling_child_log_survives_one_child_failure
+    层级: 单元
+  假设 同批两个子代理、首个子日志路径被目录占位（写必失败）
+  当 分流执行
+  那么 append 返回 Ok、被占路径保持目录、兄弟子日志照常承载己方行
+
+场景: 跨实例续批编号仍稠密
+  测试: test_child_log_dense_across_store_instances
+  假设 同一根先后构造两个 SessionStore 实例、同一子代理跨实例续批
+  当 第二实例分流执行
+  那么 子日志恰一行 header、事件 seq 全程为 1 起稠密
+
+场景: Windows 保留设备名 id 不安全
+  测试:
+    过滤: test_child_id_path_safety
+    层级: 单元
+  假设 child id 为 CON、nul、Com1、lpt9 之一
+  当 child_id_is_path_safe 判定
+  那么 全部返回 false 且 console 与 null-object 返回 true
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景，与 105/187/206/208/209 既有修复合约结构一致，无 Rule 提升面 -->

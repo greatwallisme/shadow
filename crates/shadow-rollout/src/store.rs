@@ -500,16 +500,12 @@ impl SessionStore {
         if events.is_empty() {
             return Ok(());
         }
-        // The subagent run-log divert (contract 211): every origin-bearing,
-        // non-DebugTrace event lands in its child's own JSONL under the
-        // session's directory, so a delegation's full transcript survives on
-        // disk without growing the parent file by a single byte — the parent
-        // projection below is untouched. The divert is best-effort like the
-        // facts sidecar (`write_facts`): a child-log write failure yields
-        // silently to the parent write, because failing the parent batch over
-        // the sidecar would either strand a retry's duplicate rows in the
-        // session file or lose the transcript to a caller that gave up.
-        let _ = self.persist_subagent_logs(session_id, events);
+        // Validation before any path-layer work (review fix): the subagent
+        // divert joins the session id into child-log paths, so the id must
+        // already be vetted by the time the divert runs — an invalid id
+        // errors here with zero filesystem side effect instead of creating
+        // directories ahead of the parent face's rejection.
+        let path = self.session_path(session_id)?;
         // The persistence projection (contract 155): contiguous delta runs
         // merge into whole-block events here — the single point every
         // persistence path (run / interactive / rpc / serve / subagent
@@ -534,9 +530,13 @@ impl SessionStore {
             .cloned()
             .collect();
         if summary.is_empty() {
+            // An all-live-only batch (mid-turn child delta flushes) lands no
+            // parent rows, but its child transcript rows still divert — the
+            // id is already validated and the parent face is definitionally
+            // landed (nothing to write).
+            self.persist_subagent_logs(session_id, events);
             return Ok(());
         }
-        let events: &[Event] = &summary;
         //
         // The projection is version-aware (contract 155 review fix): the
         // whole-block kinds are v6 vocabulary, so a batch destined for an
@@ -546,13 +546,12 @@ impl SessionStore {
         // therefore never leave a pre-v6 file holding lines that file's
         // schema never defined (which would surface as Corrupt, not
         // VersionTooNew, on an older reader).
-        let path = self.session_path(session_id)?;
         let _lock = lock_file(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
         let consolidated =
-            shadow_protocol::consolidate_deltas_for_version(events, Self::header_version(&path)?);
+            shadow_protocol::consolidate_deltas_for_version(&summary, Self::header_version(&path)?);
         ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -619,6 +618,21 @@ impl SessionStore {
             consolidated.len() as u64,
             pre_stamp,
         );
+        // The subagent run-log divert (contract 211), AFTER the parent face
+        // has landed (review fix): every origin-bearing, non-DebugTrace event
+        // lands in its child's own JSONL under the session's directory, so a
+        // delegation's full transcript survives on disk without growing the
+        // parent file by a single byte. Running it here makes the divert
+        // retry-idempotent — a failed parent write diverts nothing, so a
+        // caller that re-flushes the batch on Err (the interactive turn-tail
+        // path) re-runs the divert exactly once, against a child count that
+        // was never advanced. The divert itself is per-child best-effort and
+        // silent (the `write_facts` sidecar precedent): a child-log write
+        // failure yields to the parent result this batch already produced,
+        // never the reverse. Child locks are taken only while this session's
+        // parent lock is held exclusively, so at most one writer can sit in a
+        // child-log section for this session — no lock-order cycle exists.
+        self.persist_subagent_logs(session_id, events);
         Ok(())
     }
 
@@ -629,15 +643,16 @@ impl SessionStore {
     /// child-file-local dense seq. Parent rows (no origin) never enter, and
     /// the parent file's own projection is byte-for-byte unchanged.
     ///
-    /// # Errors
+    /// Call preconditions, both owned by [`Self::append_batch`]: the session
+    /// id is already validated (`session_path` ran first), and the parent
+    /// face of the batch has landed — a failed parent write diverts nothing,
+    /// so a caller that retries the batch cannot strand duplicate child rows.
     ///
-    /// Propagates a child-log write failure; [`Self::append_batch`] treats
-    /// that as best-effort and yields to the parent write.
-    fn persist_subagent_logs(
-        &self,
-        session_id: &str,
-        events: &[Event],
-    ) -> Result<(), SessionError> {
+    /// Per-child best-effort isolation (the `write_facts` sidecar
+    /// precedent): one child's write failure yields silently and never
+    /// starves its siblings' logs in the same batch, nor the parent result
+    /// this call follows.
+    fn persist_subagent_logs(&self, session_id: &str, events: &[Event]) {
         let mut groups: std::collections::BTreeMap<&str, Vec<&Event>> =
             std::collections::BTreeMap::new();
         for event in events {
@@ -660,9 +675,10 @@ impl SessionStore {
             if !subagent_log::child_id_is_path_safe(subagent_id) {
                 continue;
             }
-            self.append_child_log(session_id, subagent_id, &group)?;
+            // Per-group isolation: a failed child yields silently instead of
+            // aborting the remaining siblings in this batch.
+            let _ = self.append_child_log(session_id, subagent_id, &group);
         }
-        Ok(())
     }
 
     /// Appends one child's grouped rows to its run-log file, creating the
@@ -745,7 +761,22 @@ impl SessionStore {
             );
         }
         if fresh {
+            // fsync every directory whose entries this append may have
+            // created: `fsync(file)` does not persist the file's own dirent,
+            // and a dirent sitting only in the page cache vanishes with its
+            // parent's entry (the contract 052 header-fsync rationale). The
+            // chain is `sessions/<id>/subagents/<child>.jsonl`: the file's
+            // entry needs the subagents dir synced, the subagents entry needs
+            // `sessions/<id>/` synced, and that dir's own entry needs
+            // `sessions/` synced. Over-syncing pre-existing levels is cheap
+            // and only happens on a child's first batch.
             let _ = fsync_dir(dir);
+            if let Some(parent) = dir.parent() {
+                let _ = fsync_dir(parent);
+                if let Some(grandparent) = parent.parent() {
+                    let _ = fsync_dir(grandparent);
+                }
+            }
         }
         Ok(())
     }
@@ -2889,6 +2920,209 @@ mod tests {
             )
             .expect("appends");
         assert_eq!(child_log_lines(&store, &id, child).len(), 2);
+    }
+
+    #[test]
+    fn test_subagent_log_divert_after_parent_lands_no_retry_duplicates() {
+        // The divert runs only after the parent face has landed (review
+        // fix): a failed parent write diverts nothing, so a caller that
+        // retries the batch (the interactive turn-tail re-flush on Err)
+        // lands the child rows exactly once.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let path = store.session_path(&id).expect("path");
+        let original = std::fs::read_to_string(&path).expect("header-only session reads");
+        let child = "01a0aeee-0000-0000-0000-0000000000aa";
+        let batch = [child_event(
+            1,
+            EventKind::SubagentStop {
+                subagent_id: child.to_owned(),
+                ok: true,
+            },
+            child,
+            1,
+            Some("call-1"),
+        )];
+        // A directory occupying the session file path fails the parent face
+        // at the lock (deterministic I/O failure) and must leave no
+        // child-log row behind.
+        std::fs::remove_file(&path).expect("session file removes");
+        std::fs::create_dir(&path).expect("occupying dir creates");
+        let err = store
+            .append_batch(&id, &batch)
+            .expect_err("occupied parent path fails the parent write");
+        assert!(matches!(err, SessionError::Io { .. }));
+        assert!(
+            !store.sessions_dir().join(&id).join("subagents").exists(),
+            "a failed parent write diverts nothing"
+        );
+        // The retry (parent path restored) lands the child rows once.
+        std::fs::remove_dir(&path).expect("occupying dir removes");
+        std::fs::write(&path, original).expect("restores the original header");
+        store.append_batch(&id, &batch).expect("retry appends");
+        let lines = child_log_lines(&store, &id, child);
+        assert_eq!(lines.len(), 2, "one header plus one event row: {lines:?}");
+        let events = child_log_events(&store, &id, child);
+        assert_eq!(events.len(), 1, "the retry does not duplicate child rows");
+        assert_eq!(events[0].seq, 1);
+    }
+
+    #[test]
+    fn test_invalid_session_id_no_filesystem_side_effect() {
+        // Validation precedes every path-layer write (review fix): a crafted
+        // session id errors before the divert joins it into paths, leaving no
+        // directory inside or outside the store root.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let child = "01a0aeee-0000-0000-0000-0000000000ab";
+        let batch = [child_event(
+            1,
+            EventKind::SubagentStop {
+                subagent_id: child.to_owned(),
+                ok: true,
+            },
+            child,
+            1,
+            None,
+        )];
+        let err = store
+            .append_batch("../escape", &batch)
+            .expect_err("charset-invalid id rejects");
+        assert!(matches!(err, SessionError::SessionIdInvalid { .. }));
+        assert!(
+            !root.join("escape").exists(),
+            "no traversal directory outside the store root"
+        );
+        let err = store
+            .append_batch("a/b", &batch)
+            .expect_err("slash-bearing id rejects");
+        assert!(matches!(err, SessionError::SessionIdInvalid { .. }));
+        assert!(
+            !store.sessions_dir().join("a").exists(),
+            "no junk directory inside the sessions root"
+        );
+    }
+
+    #[test]
+    fn test_sibling_child_log_survives_one_child_failure() {
+        // Per-child best-effort isolation (review fix): the first child's
+        // unwritable log must not starve its siblings' logs in the same
+        // batch.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let bad = "01a0aeee-0000-0000-0000-0000000000ac";
+        let good = "01a0aeee-0000-0000-0000-0000000000ad";
+        let occupied = store
+            .sessions_dir()
+            .join(&id)
+            .join("subagents")
+            .join(format!("{bad}.jsonl"));
+        std::fs::create_dir_all(&occupied).expect("occupying dir creates");
+        store
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::SubagentStop {
+                            subagent_id: bad.to_owned(),
+                            ok: true,
+                        },
+                        bad,
+                        1,
+                        None,
+                    ),
+                    child_event(
+                        2,
+                        EventKind::SubagentStop {
+                            subagent_id: good.to_owned(),
+                            ok: true,
+                        },
+                        good,
+                        1,
+                        None,
+                    ),
+                ],
+            )
+            .expect("parent append survives the child-log failure");
+        assert!(occupied.is_dir(), "the blocked child stayed unwritable");
+        assert_eq!(
+            child_log_events(&store, &id, good).len(),
+            1,
+            "the sibling's rows still land"
+        );
+    }
+
+    #[test]
+    fn test_child_log_dense_across_store_instances() {
+        // A new store instance (process restart) holds no count cache: the
+        // child log's next append must re-count the file — whose first line
+        // is the header, not an event — and stay dense (review fix: this is
+        // the only path that exercises `count_events` against a child log).
+        let (root, _guard) = temp_root();
+        let store_a = SessionStore::new(&root);
+        let id = store_a
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aeee-0000-0000-0000-0000000000ae";
+        store_a
+            .append_batch(
+                &id,
+                &[
+                    child_event(
+                        1,
+                        EventKind::TextDelta {
+                            index: 0,
+                            text: "round one".to_owned(),
+                        },
+                        child,
+                        1,
+                        Some("call-1"),
+                    ),
+                    child_event(
+                        2,
+                        EventKind::ToolCall {
+                            call_id: "c1".to_owned(),
+                            tool_name: "read".to_owned(),
+                            arguments: serde_json::json!({ "path": "a.rs" }),
+                        },
+                        child,
+                        1,
+                        Some("call-1"),
+                    ),
+                ],
+            )
+            .expect("first instance appends");
+        drop(store_a);
+        let store_b = SessionStore::new(&root);
+        store_b
+            .append_batch(
+                &id,
+                &[child_event(
+                    3,
+                    EventKind::TextDelta {
+                        index: 0,
+                        text: "round two".to_owned(),
+                    },
+                    child,
+                    1,
+                    Some("call-1"),
+                )],
+            )
+            .expect("second instance appends");
+        let lines = child_log_lines(&store_b, &id, child);
+        assert_eq!(lines.len(), 4, "exactly one header line: {lines:?}");
+        let seqs: Vec<u64> = child_log_events(&store_b, &id, child)
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3], "recount across instances stays dense");
     }
 
     #[test]
