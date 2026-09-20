@@ -36,7 +36,13 @@ estimate: 1d
   140 评审校正为与实现一致）：`TimelineBlock` 新增
   `Reasoning { source, rendered, closed }` 变体，`OnceLock` 缓存纪律与 `Assistant`
   同构（071）；纯文本行、不经 markdown 渲染器（思维链是原始思考流，markdown 结构化
-  会失真）；`palette.dim` 前景色、块首行前缀 `✻ `、续行两空格缩进，`ColorMode::None`
+  会失真）；`palette.dim` 前景色、块首行前缀 `✻ `、内容续行两空格缩进——**空白续行渲染
+  恰一空行、不带缩进**（2026-09-20 修订：`reasoning_row_texts` 给空白源行产出 `"  "` 缩进
+  行是 whitespace-only 行，wrapped Timeline Paragraph 的 WordWrapper（`Wrap { trim: false }`，
+  ratatui 0.29 `reflow.rs process_input` 对 whitespace-only 行先推空余行再推空白行）把每条
+  whitespace-only 行画成两物理行，`\n\n` 段间空行在屏上翻倍（实机截图逐像素标定：句间
+  108px = 3 行距）；空行（无空白字符）渲染恰一物理行，`reasoning_row_texts` 单一源同步
+  估算与绘制，140 奇偶纪律不破），`ColorMode::None`
   经既有 `span()` 自动降级无色；流式折叠由**块级 `closed` 标志**控制（无 Model 级
   标志；仅 `blocks.back()` 的打开块可追加）——`ReasoningDelta` 追加进打开块，任何
   其他事件把 back 块置 `closed`，后续 reasoning 另起新块（每工具轮一块，不跨
@@ -123,6 +129,13 @@ estimate: 1d
   假设 从 reasoning_delta 事件 JSON 反序列化出 Event
   当 apply 并渲染一帧
   那么 与直接构造同一事件的渲染结果逐字节一致
+
+场景: 段间空行恰渲染一空行
+  测试: test_reasoning_blank_line_renders_one_row
+  假设 一条 ReasoningDelta 文本两段之间含 `\n\n` 空行
+  当 渲染一帧
+  那么 两段之间缓冲区中恰有一条全空白物理行（`reasoning_row_texts` 把空白续行产出为
+      空行，whitespace-only 行不再进入 wrapped Paragraph——WordWrapper 对其双画）
 
 ### Rule: tui-reasoning-integrity — 分块防护与不变量
 场景: 跨 ToolCall 的 reasoning 分块不合并

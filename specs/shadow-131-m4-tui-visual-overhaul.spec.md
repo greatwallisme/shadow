@@ -28,12 +28,19 @@ TUI（pi、claude-code、codex）观感差距大。
 ## 已定决策
 
 - **视觉基调（对齐 pi/claude-code 暗色底 + codex 语义色）**：用户消息通栏暗色底块（`› ` 前缀，行宽 pad
-  实现通栏 bg），助手消息 markdown 渲染无背景（首行 `• ` bullet + 续行缩进）。角色区分靠「是否有底」，
+  实现通栏 bg；2026-09-20 修订：**空白提示行例外——渲染恰一空行、无 pad 无 bg**，带 pad 的
+  空白行是 whitespace-only 行，wrapped Timeline Paragraph 的 WordWrapper（`Wrap { trim: false }`）
+  把每条 whitespace-only 行画成两物理行（与 137 reasoning 空行翻倍同根同修），空行渲染恰一
+  物理行），助手消息 markdown 渲染无背景（首行 `• ` bullet + 续行缩进）。角色区分靠「是否有底」，
   不靠标签/边框。
 - **markdown 渲染**：TextDelta 流即 markdown 源（source-driven，同 codex）。新增依赖
   `pulldown-cmark 0.10`（workspace、default-features=false）。块级渲染标题（保留 `#`）/列表/引用/围栏
   代码块/表格，行内 code→cyan、bold/italic→修饰、link→cyan+下划线；**克制裁式：仅 4 语义色 + dim/bold
-  修饰，防撞终端主题**（codex styles.md 法则）。流式**表格 holdback**：表格 block 未结束前不上屏，避免
+  修饰，防撞终端主题**（codex styles.md 法则）。**代码块逐源行一行，内部空行渲染恰一空行**
+  （2026-09-20 修订：旧 `split('\n')` + 关闭后跳过循环把每条内部空行当块尾随换行吞掉（0 空行），
+  改 `split_inclusive('\n')` 按终结符关行——无终结符的 chunk 保持开行供下一 Text 事件续接
+  （pulldown 可能从行中切分代码文本），终结符紧跟终结符即空行，`close_line` 对空开行仍发
+  `Line::default()` 恰一物理行）。流式**表格 holdback**：表格 block 未结束前不上屏，避免
   折坏的半表（对齐 codex streaming/table_holdback）。
 - **流式渲染策略（防性能/结构回归）**：已提交的历史块渲染为行并**缓存**（对齐 071 行缓存纪律——只对
   未提交的流式尾部做增量 markdown 解析，绝不每帧对全量文本重解析）；TextDelta 按块追加进 md 源缓冲，
@@ -186,6 +193,13 @@ TUI（pi、claude-code、codex）观感差距大。
   当 渲染该帧
   那么 表格行不上屏（避免半表）——表格换行后完整上屏（对齐 codex table_holdback）
 
+场景: 代码块内部空行渲染恰一空行
+  测试: test_markdown_code_block_blank_line_renders_one_row
+  假设 围栏代码块内两行代码之间含空行
+  当 渲染一帧
+  那么 两行代码之间缓冲区中恰有一条全空白物理行（`split_inclusive('\n')` 按终结符关行，
+      内部空行不再被当块尾随换行吞掉）
+
 ### Rule: activity-indicator — 思考/输出可见与动画可测
 场景: 三色级字形
   （2026-09-10 修订：静默工作=全色彩模式含 None 的 ●/◌ 形状闪烁；streaming=●+
@@ -284,6 +298,13 @@ TUI（pi、claude-code、codex）观感差距大。
   测试: test_render_user_block_background
   当 UserPrompt 事件入 Model 后渲染
   那么 首行 `› ` 前缀 + 行宽 pad 的暗色 bg（TextBackend buffer 断言该行存在 bg 样式、其余内容不受影响）
+
+场景: 空白提示行渲染恰一空行
+  测试: test_user_blank_line_renders_one_row
+  假设 多行提示文本两行之间含空行
+  当 渲染一帧
+  那么 两行之间缓冲区中恰有一条全空白物理行（空白行无 pad——pad 产生的 whitespace-only
+      行会被 wrapped Paragraph 双画，block_rows 估算臂与 push_block_lines 绘制臂同规则镜像）
 
 ### Rule: footer-stats — 实时 stats 与最低保真
 场景: model 与 ctx% 恒显

@@ -248,27 +248,33 @@ impl LineBuilder {
                 }
                 Event::Text(text) => {
                     // Whole code block is dim: the shared style applies to
-                    // every line; text events carry trailing newlines, so
-                    // split on them — and CLOSE the line after each part, so
-                    // every source line is its own rendered line. Appending
-                    // the parts into one open line merged the whole block
-                    // into a single wrapped blob (the Top-5 file list in the
-                    // field session rendered as one run-on row and the
-                    // estimator's row count diverged from the render).
-                    for part in text.split('\n') {
-                        if part.is_empty() && self.open.is_none() {
-                            // The trailing newline of the block (or a blank
-                            // source line already closed): nothing to close.
-                            continue;
-                        }
+                    // every line. `split_inclusive` keeps each terminator
+                    // attached: a chunk ending in `\n` closes its row, a
+                    // chunk without one stays OPEN so the next Text event
+                    // (pulldown may split code text mid-line) appends to the
+                    // same row. A terminator directly after another closes an
+                    // EMPTY row — interior blank lines render exactly one
+                    // blank row each (2026-09-20: the old `split('\n')` +
+                    // skip-when-closed loop treated every blank line as the
+                    // block's trailing newline and swallowed it), while the
+                    // final terminator closes the last content row and adds
+                    // nothing. `close_line` still emits the empty open line
+                    // as one `Line::default()`, which the wrapped timeline
+                    // Paragraph renders as ONE physical row (only
+                    // whitespace-only rows double).
+                    for chunk in text.split_inclusive('\n') {
+                        let terminated = chunk.ends_with('\n');
+                        let content = chunk.strip_suffix('\n').unwrap_or(chunk);
                         let line = self.ensure_open();
-                        if !part.is_empty() {
+                        if !content.is_empty() {
                             line.spans.push(Span::styled(
-                                part.to_owned(),
+                                content.to_owned(),
                                 Style::new().add_modifier(Modifier::DIM),
                             ));
                         }
-                        self.close_line();
+                        if terminated {
+                            self.close_line();
+                        }
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => self.close_line(),

@@ -675,9 +675,13 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// The chain-of-thought row texts (contract 137): a `✻ ` prefix on the
-/// block's first row and two-space continuation indent. Single source for
-/// both the styled renderer and the height estimator so the two cannot
-/// drift.
+/// block's first row and two-space continuation indent on content rows.
+/// Blank continuation rows render EMPTY — the wrapped timeline Paragraph's
+/// WordWrapper emits a whitespace-only line as TWO physical rows (trim=false
+/// preserves the run and ratatui 0.29's `process_input` pushes the empty
+/// remainder first), so an indented blank row doubled every `\n\n` gap on
+/// screen; an empty row renders one row. Single source for both the styled
+/// renderer and the height estimator so the two cannot drift.
 fn reasoning_row_texts(source: &str) -> Vec<String> {
     source
         .lines()
@@ -685,6 +689,8 @@ fn reasoning_row_texts(source: &str) -> Vec<String> {
         .map(|(index, line)| {
             if index == 0 {
                 format!("✻ {line}")
+            } else if line.trim().is_empty() {
+                String::new()
             } else {
                 format!("  {line}")
             }
@@ -3560,6 +3566,11 @@ impl Model {
                 .split('\n')
                 .enumerate()
                 .map(|(index, line)| {
+                    if index > 0 && line.trim().is_empty() {
+                        // Mirror of push_block_lines' User arm: a blank prompt
+                        // line renders one empty, unpadded row.
+                        return 1;
+                    }
                     let prefix = if index == 0 {
                         USER_PREFIX_FIRST
                     } else {
@@ -5513,6 +5524,14 @@ impl Renderer {
                 let style = Style::new().bg(self.palette.user_bg);
                 for (index, source_line) in text.split('\n').enumerate() {
                     let prefix = if index == 0 { "› " } else { "  " };
+                    if index > 0 && source_line.trim().is_empty() {
+                        // A blank prompt line renders ONE empty row, unpadded:
+                        // a padded row is whitespace-only and the wrapped
+                        // Paragraph doubles those (see reasoning_row_texts) —
+                        // the mirror measure is block_rows' User arm.
+                        lines.push(Line::default());
+                        continue;
+                    }
                     let content = format!("{prefix}{source_line}");
                     let mut line = Line::from(self.span(content, None));
                     for span in &mut line.spans {
@@ -8752,6 +8771,87 @@ mod tests {
         assert_eq!(
             plain.spans[0].style.fg, None,
             "no-color mode drops the tint"
+        );
+    }
+
+    /// Blank rendered rows strictly between the two marker rows (the draw-level
+    /// blank-row counter behind the 2026-09-20 `\n\n` regression tests).
+    fn blank_rows_between(lines: &[String], start_marker: &str, end_marker: &str) -> usize {
+        let start = lines
+            .iter()
+            .position(|l| l.contains(start_marker))
+            .expect("start marker row renders");
+        let end = lines
+            .iter()
+            .position(|l| l.contains(end_marker))
+            .expect("end marker row renders");
+        lines[start + 1..end]
+            .iter()
+            .filter(|l| l.trim().is_empty())
+            .count()
+    }
+
+    #[test]
+    fn test_reasoning_blank_line_renders_one_row() {
+        // A `\n\n` paragraph gap in the chain of thought renders as EXACTLY
+        // one blank row (2026-09-20 user finding): the block's blank
+        // continuation rows used to carry the two-space indent, and the
+        // wrapped Paragraph's WordWrapper emits a whitespace-only line as
+        // TWO physical rows (trim=false; ratatui 0.29 reflow push order), so
+        // every gap doubled on screen.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta(
+            "Sentence one ends here.\n\nSentence two ends here.",
+        ));
+        let lines = render_lines(&mut model, 120, 30);
+        assert_eq!(
+            blank_rows_between(&lines, "Sentence one", "Sentence two"),
+            1,
+            "one \\n\\n gap renders one blank row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_user_blank_line_renders_one_row() {
+        // Same whitespace-only doubling class on the user block: a blank
+        // line inside a multi-line prompt renders one empty, unpadded row
+        // instead of a padded (whitespace-only) row the Paragraph doubles.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(user_prompt("line one\n\nline three"));
+        let lines = render_lines(&mut model, 120, 30);
+        assert_eq!(
+            blank_rows_between(&lines, "line one", "line three"),
+            1,
+            "one blank prompt line renders one blank row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_code_block_blank_line_renders_one_row() {
+        // An interior blank line inside a fenced code block renders as
+        // EXACTLY one blank row (2026-09-20 user-approved follow-up): the
+        // code-block Text arm used to treat every blank source line as the
+        // block's trailing newline and swallowed it (0 blank rows).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(Event {
+            seq: 2,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: "```rust\nfn one() {}\n\nfn three() {}\n```".to_owned(),
+            },
+            origin: None,
+        });
+        model.flush_text();
+        let lines = render_lines(&mut model, 120, 30);
+        assert_eq!(
+            blank_rows_between(&lines, "fn one", "fn three"),
+            1,
+            "one blank code line renders one blank row: {lines:?}"
         );
     }
 
