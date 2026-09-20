@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use super::{EventKind, tool_arg_summary};
+use super::{Event, EventKind, tool_arg_summary};
 
 /// How many visible events one subagent's stream buffer keeps. A long
 /// running child must never grow the model without bound, and the view is
@@ -21,6 +21,14 @@ use super::{EventKind, tool_arg_summary};
 /// 4096 covers every run observed in practice many times over; raising it
 /// costs memory per child, lowering it truncates long delegations.
 pub const SUBAGENT_STREAM_CAP: usize = 4096;
+
+/// How many bytes one merged [`StreamFace::Text`] block may hold before
+/// the merge breaks and a new block starts (review fix): consecutive text
+/// merging into ONE block is what keeps a delta stream readable, but the
+/// cap counts blocks — a text-only run would grow a single unbounded
+/// `String` and never trigger it. 64 KiB is an order of magnitude above
+/// any screen the operator reads at once and bounds the worst case.
+pub const SUBAGENT_TEXT_MERGE_MAX: usize = 64 * 1024;
 
 /// How many subagents keep a stream at once. The per-subagent cap bounds
 /// each stream; this one bounds the map, so a session that fans out
@@ -45,44 +53,55 @@ pub enum StreamFace {
 }
 
 /// One buffered event; the renderer unfolds its face into one or more
-/// lines at draw time.
+/// lines at draw time. `ts` is the STARTING event's emit timestamp: the
+/// identity the log-merge (contract 213 revision) aligns on — a buffered
+/// block older than the run log's cursor is already persisted, one newer
+/// exists only in the buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamBlock {
     pub face: StreamFace,
+    pub ts: chrono::DateTime<chrono::Utc>,
 }
 
 /// The per-subagent stream buffer: projected events in arrival order,
-/// bounded to [`SUBAGENT_STREAM_CAP`] blocks (oldest dropped).
+/// bounded to [`SUBAGENT_STREAM_CAP`] blocks (oldest dropped) and to
+/// [`SUBAGENT_TEXT_MERGE_MAX`] bytes per merged text block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentStream {
     pub blocks: VecDeque<StreamBlock>,
 }
 
 impl SubagentStream {
-    /// Projects one event kind and buffers it when visible. Kinds outside
-    /// the visible set (usage ticks, debug traces, cache guards, parent
+    /// Projects one event and buffers it when visible. Kinds outside the
+    /// visible set (usage ticks, debug traces, cache guards, parent
     /// alerts) are NOT buffered — the view shows what the child did, not
     /// the harness's accounting noise. Returns whether it was recorded.
-    pub fn record(&mut self, kind: &EventKind) -> bool {
-        let Some(face) = project_face(kind) else {
+    pub fn record(&mut self, event: &Event) -> bool {
+        let Some(face) = project_face(&event.kind) else {
             return false;
         };
-        self.push_face(face);
+        self.push_face(face, event.ts);
         true
     }
 
     /// Appends one already-projected face, merging consecutive text faces
     /// so a `TextDelta` stream reads as prose instead of one block per
-    /// delta. The cap still counts blocks, so a text-only run stays
-    /// bounded by merged blocks rather than delta counts.
-    pub fn push_face(&mut self, face: StreamFace) {
+    /// delta — until the merge bound, so a text-only run splits into
+    /// bounded blocks rather than growing one unbounded `String`.
+    pub fn push_face(&mut self, face: StreamFace, ts: chrono::DateTime<chrono::Utc>) {
         if let (StreamFace::Text(incoming), Some(last)) = (&face, self.blocks.back_mut())
             && let StreamFace::Text(held) = &mut last.face
+            && held.len() + incoming.len() <= SUBAGENT_TEXT_MERGE_MAX
         {
             held.push_str(incoming);
             return;
         }
-        self.blocks.push_back(StreamBlock { face });
+        self.blocks.push_back(StreamBlock { face, ts });
+        self.enforce_cap();
+    }
+
+    /// Drops the oldest blocks past the per-child cap.
+    fn enforce_cap(&mut self) {
         while self.blocks.len() > SUBAGENT_STREAM_CAP {
             self.blocks.pop_front();
         }
@@ -265,10 +284,10 @@ pub fn subagent_view_key(event: &crossterm::event::Event) -> Option<SubagentView
 #[cfg(test)]
 mod tests {
     use super::{
-        SUBAGENT_STREAM_CAP, StreamFace, SubagentStream, SubagentViewKey, project_face,
-        subagent_view_key,
+        SUBAGENT_STREAM_CAP, SUBAGENT_TEXT_MERGE_MAX, StreamFace, SubagentStream, SubagentViewKey,
+        project_face, subagent_view_key,
     };
-    use crate::render::EventKind;
+    use crate::render::{Event, EventKind};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> crossterm::event::Event {
@@ -277,6 +296,23 @@ mod tests {
             modifiers,
             KeyEventKind::Press,
         ))
+    }
+
+    /// A distinct fixed ts (the identity the log-merge aligns on).
+    fn fixed_ts(index: u64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(i64::try_from(index).unwrap_or(i64::MAX), 0)
+            .expect("fixed epoch ts parses")
+    }
+
+    /// One recorded event at that ts.
+    fn ev(index: u64, kind: EventKind) -> Event {
+        Event {
+            seq: index,
+            ts: fixed_ts(index),
+            turn_id: "child-1".to_owned(),
+            kind,
+            origin: None,
+        }
     }
 
     #[test]
@@ -344,39 +380,94 @@ mod tests {
     #[test]
     fn test_text_faces_merge_into_prose() {
         let mut stream = SubagentStream::default();
+        let mut index = 0u64;
         for text in ["Hello ", "world", "\nnext line"] {
-            assert!(stream.record(&EventKind::TextDelta {
-                index: 0,
-                text: text.to_owned(),
-            }));
+            index += 1;
+            assert!(stream.record(&ev(
+                index,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: text.to_owned(),
+                }
+            )));
         }
         assert_eq!(stream.len(), 1, "consecutive text merges into one block");
         let Some(StreamFace::Text(held)) = stream.blocks.front().map(|b| &b.face) else {
             panic!("text face expected");
         };
         assert_eq!(held, "Hello world\nnext line");
+        // The merged block keeps its STARTING event's ts (the merge identity).
+        assert_eq!(stream.blocks.front().map(|b| b.ts), Some(fixed_ts(1)));
         // A tool call breaks the merge: the next text starts a new block.
-        assert!(stream.record(&EventKind::ToolCall {
-            call_id: "c".to_owned(),
-            tool_name: "bash".to_owned(),
-            arguments: serde_json::json!({}),
-        }));
-        assert!(stream.record(&EventKind::TextDelta {
-            index: 1,
-            text: "after".to_owned(),
-        }));
+        index += 1;
+        assert!(stream.record(&ev(
+            index,
+            EventKind::ToolCall {
+                call_id: "c".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({}),
+            }
+        )));
+        index += 1;
+        assert!(stream.record(&ev(
+            index,
+            EventKind::TextDelta {
+                index: 1,
+                text: "after".to_owned(),
+            }
+        )));
         assert_eq!(stream.len(), 3);
+    }
+
+    #[test]
+    fn test_merged_text_block_is_byte_bounded() {
+        // The merge bound (review fix): a text-only run splits into blocks
+        // once one block reaches SUBAGENT_TEXT_MERGE_MAX bytes — the buffer
+        // never grows one unbounded String.
+        let mut stream = SubagentStream::default();
+        let chunk = "x".repeat(4096);
+        let total = u64::try_from(SUBAGENT_TEXT_MERGE_MAX / chunk.len() + 4).unwrap_or(u64::MAX);
+        for index in 0..total {
+            stream.record(&ev(
+                index,
+                EventKind::TextDelta {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    text: chunk.clone(),
+                },
+            ));
+        }
+        assert!(
+            stream.len() >= 2,
+            "the merge breaks at the byte bound: {} blocks",
+            stream.len()
+        );
+        let first_len = stream
+            .blocks
+            .front()
+            .map(|b| match &b.face {
+                StreamFace::Text(text) => text.len(),
+                _ => 0,
+            })
+            .unwrap_or_default();
+        assert!(
+            first_len <= SUBAGENT_TEXT_MERGE_MAX,
+            "no merged block exceeds the bound: {first_len}"
+        );
     }
 
     #[test]
     fn test_stream_buffer_is_bounded_to_cap() {
         let mut stream = SubagentStream::default();
-        for index in 0..(SUBAGENT_STREAM_CAP + 1000) {
-            stream.record(&EventKind::ToolCall {
-                call_id: format!("c{index}"),
-                tool_name: "bash".to_owned(),
-                arguments: serde_json::json!({}),
-            });
+        let total = u64::try_from(SUBAGENT_STREAM_CAP + 1000).unwrap_or(u64::MAX);
+        for index in 0..total {
+            stream.record(&ev(
+                index,
+                EventKind::ToolCall {
+                    call_id: format!("c{index}"),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+            ));
         }
         assert_eq!(stream.len(), SUBAGENT_STREAM_CAP);
         // The oldest blocks were dropped: the front block is the

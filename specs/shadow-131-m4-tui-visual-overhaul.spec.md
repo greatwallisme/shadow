@@ -295,10 +295,10 @@ TUI（pi、claude-code、codex）观感差距大。
   那么 footer 显示 model·provider 与 ctx%＋cache/↑↓/turn/branch（右段 stats）；
       permission mode 全行恰出现一次（合约 182 左段单源，右段 mode 退役）
 
-场景: 窄屏降级顺序
-  测试: test_render_stats_drop_order_by_width
+场景: 窄屏分段折行
+  测试: test_footer_narrow_wraps_all_segments_visible
   当 宽度 120→80→60→30 逐个渲染
-  那么 80 标准界以下丢弃 cache→↓→turn→branch（mode 右段已退役，见 footer-stats），**model 与 ctx% 始终可见**；
+  那么 丢弃阶梯已退役（合约 212），全部分段贪心折行整段可见、行首行尾零悬挂分隔，**model 与 ctx% 始终可见**；
       每宽不 panic（响应式矩阵）
 
 场景: 极窄只剩必显

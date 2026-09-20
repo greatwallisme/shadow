@@ -1045,7 +1045,15 @@ impl SubagentRuntime {
         // already-capped TextDelta stream, never re-read from
         // `child.messages()`: charging the same bytes twice is forbidden
         // (contract 097/105).
-        let mut budgets = TailBudgets::new();
+        // The budgets charge at the EMIT ANCHOR (contract 213 revision): the
+        // child loop carries the shared handle and truncates each event
+        // BEFORE any face copies it, so the turn vec, the live bus, the
+        // producer mirror and every relay-forwarded copy hold the capped
+        // form from one single charge — the harvest pass no longer re-caps
+        // (a second pass would double-charge the same bytes against the
+        // same budget).
+        let budgets = std::sync::Arc::new(std::sync::Mutex::new(TailBudgets::new()));
+        let mut child = child.with_tail_budgets(std::sync::Arc::clone(&budgets));
         let mut capped_final_text = String::new();
         // The fallback discriminator is the PRE-truncation event shape: did
         // the child produce ANY text delta at all? A text that the budget
@@ -1083,6 +1091,19 @@ impl SubagentRuntime {
             // time. The relay tails the child's producer-side mirror every
             // 100ms and live-forwards each new record, attributed here.
             // The parent's ts-keyed dedup absorbs the harvest re-offer.
+            //
+            // The forwarding cursor is the last forwarded event's TS, never
+            // a buffer index (review fix): the mirror resets at every
+            // `run_turn` entry, so an index read against the PRE-clear
+            // snapshot (the first tick fires before the clear loses the
+            // race on a multi-thread runtime) kept counting across the
+            // reset and skipped the next turn's first N records — or its
+            // whole output when the turn was shorter than N. The emitter
+            // stamps ts from one clock in emit order, so a strict ts filter
+            // survives the reset; a same-ts pair straddling a tick is
+            // healed by the harvest re-offer's dedup. A failed `try_send`
+            // (mpsc full) retries the same window next tick instead of
+            // advancing past it.
             let relay = if let Some(origin) = origin {
                 let mirror = child.events_mirror();
                 let sender = self.live_channel.lock().ok().map(|slot| slot.clone());
@@ -1090,7 +1111,7 @@ impl SubagentRuntime {
                 let origin = origin.clone();
                 sender.map(|sender| {
                     tokio::spawn(async move {
-                        let mut sent = 0usize;
+                        let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
                         let mut ticker =
                             tokio::time::interval(std::time::Duration::from_millis(100));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1099,12 +1120,18 @@ impl SubagentRuntime {
                             let Ok(snapshot) = mirror.try_read() else {
                                 continue;
                             };
-                            while sent < snapshot.len() {
-                                let mut event = snapshot[sent].clone();
+                            for record in snapshot.iter() {
+                                if last_ts.is_some_and(|ts| record.ts <= ts) {
+                                    continue;
+                                }
+                                let mut event = record.clone();
                                 event.turn_id.clone_from(&subagent_id);
                                 event.origin = Some(origin.clone());
-                                let _unused = sender.try_send(event);
-                                sent += 1;
+                                if sender.try_send(event).is_ok() {
+                                    last_ts = Some(record.ts);
+                                } else {
+                                    break;
+                                }
                             }
                         }
                     })
@@ -1124,7 +1151,6 @@ impl SubagentRuntime {
                     {
                         saw_text_delta = true;
                     }
-                    budgets.cap(&mut turn_events);
                     // Field-level attribution (contract 187): every child
                     // event carries the spawn's origin record AND the
                     // subagent id as its turn id — the runtime normalizes
@@ -1165,7 +1191,6 @@ impl SubagentRuntime {
                     // The runtime's select result completes the record set
                     // with the error + stop(ok:false) records downstream.
                     let mut tail: Vec<Event> = child.last_events().to_vec();
-                    budgets.cap(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
                     Self::renumber_tail(&mut tail, events);
                     for event in &tail {
@@ -1192,7 +1217,6 @@ impl SubagentRuntime {
                         .filter(|e| !matches!(&e.kind, EventKind::Error { .. }))
                         .cloned()
                         .collect();
-                    budgets.cap(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
                     // Zero-product discrimination (shadow-148): an EMPTY
                     // first phase is a provider failure or silent refusal,
@@ -1233,7 +1257,6 @@ impl SubagentRuntime {
                     // failure reason must be visible on the live face, and
                     // it already persists for subagent origins.
                     let mut tail: Vec<Event> = child.last_events().to_vec();
-                    budgets.cap(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
                     Self::renumber_tail(&mut tail, events);
                     for event in &tail {
@@ -1324,6 +1347,7 @@ impl SubagentRuntime {
 /// TOKENS via [`estimate_tokens`] / [`fit_tokens`], not raw chars, so a
 /// pure-CJK child result is metered at 1 token/char and cannot overrun the
 /// 1000-token cap ~4x the way a fixed chars/4 rule allowed.
+#[derive(Debug)]
 struct ResultBudget {
     remaining_tokens: u64,
 }
@@ -1397,7 +1421,8 @@ impl ResultBudget {
 /// single unified `cap_events` pass whose interleaved accounting let a
 /// large tool result spend the whole budget before the child ever wrote
 /// its report.
-struct TailBudgets {
+#[derive(Debug)]
+pub(crate) struct TailBudgets {
     text: ResultBudget,
     payload: ResultBudget,
     reasoning: ResultBudget,
@@ -1428,7 +1453,7 @@ impl TailBudgets {
     /// face is never injected); pass 3 charges tool payloads (results /
     /// call arguments / errors) against the PAYLOAD budget, errors under a
     /// guaranteed floor. Returns true when the text pass truncated.
-    fn cap(&mut self, events: &mut [Event]) -> bool {
+    pub(crate) fn cap(&mut self, events: &mut [Event]) -> bool {
         let mut truncated = false;
         for event in events.iter_mut() {
             // Streamed assistant text extracts through the protocol's

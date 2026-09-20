@@ -776,7 +776,7 @@ pub enum TimelineBlock {
     /// 071 line caching).
     Assistant {
         source: String,
-        rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+        rendered: RenderedMarkdown,
         height: BlockHeight,
     },
     /// A streamed chain-of-thought block (contract 137): dim plain text,
@@ -861,6 +861,78 @@ impl BlockHeight {
     /// Drops the memo (the block's content mutated; contract 185).
     fn invalidate(&self) {
         self.0.set(None);
+    }
+}
+
+/// The assistant block's rendered markdown lines, keyed by the content
+/// width they were rendered at (contract 214): the table grid is baked
+/// into the lines, so a cache from another width must not be reused — a
+/// resize re-renders and reflows the grid. Plain wrapped text re-wraps per
+/// frame through [`wrap_rows_ratatui`]; only markdown lines carry layout,
+/// so only they need the width key.
+#[derive(Debug, Default)]
+pub struct RenderedMarkdown {
+    /// The cached lines with the content width they were rendered at;
+    /// None until the first render.
+    cache: std::cell::RefCell<Option<(u16, Vec<Line<'static>>)>>,
+}
+
+impl Clone for RenderedMarkdown {
+    fn clone(&self) -> Self {
+        Self {
+            cache: std::cell::RefCell::new(self.cache.borrow().clone()),
+        }
+    }
+}
+
+impl RenderedMarkdown {
+    /// The cached lines at `width`, rendering through `init` on a miss
+    /// (first render, or the cache holding another width). The returned
+    /// guard holds the cache borrowed; drop it before mutating the model.
+    fn lines_at(
+        &self,
+        width: u16,
+        init: impl FnOnce() -> Vec<Line<'static>>,
+    ) -> std::cell::Ref<'_, (u16, Vec<Line<'static>>)> {
+        {
+            let mut guard = self.cache.borrow_mut();
+            if guard.as_ref().is_none_or(|(cached, _)| *cached != width) {
+                *guard = Some((width, init()));
+            }
+        }
+        std::cell::Ref::map(self.cache.borrow(), |cached| {
+            // Unreachable: the block above seeds the cache at exactly this
+            // width, so the Option is always Some here (quality-gate
+            // justified-unreachable form).
+            cached
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("cache seeded at this width above"))
+        })
+    }
+
+    /// The cached lines when they were rendered at exactly `width`, WITHOUT
+    /// seeding on a miss: the measure path reads through only (185
+    /// revision — a seed here would freeze a palette-less render).
+    fn cached_at(&self, width: u16) -> Option<std::cell::Ref<'_, (u16, Vec<Line<'static>>)>> {
+        let guard = self.cache.borrow();
+        guard
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == width)
+            .then(|| {
+                std::cell::Ref::map(guard, |cached| {
+                    // Unreachable: the width check above already confirmed
+                    // the entry is Some and matches (quality-gate
+                    // justified-unreachable form).
+                    cached
+                        .as_ref()
+                        .unwrap_or_else(|| unreachable!("width match checked above"))
+                })
+            })
+    }
+
+    /// Drops the cache (the block's source grew; contract 071).
+    fn invalidate(&self) {
+        *self.cache.borrow_mut() = None;
     }
 }
 
@@ -2440,13 +2512,13 @@ impl Model {
                 height,
             }) => {
                 source.push_str(&streamed);
-                rendered.take();
+                rendered.invalidate();
                 height.invalidate();
             }
             _ => {
                 self.blocks.push_back(TimelineBlock::Assistant {
                     source: streamed,
-                    rendered: std::sync::OnceLock::new(),
+                    rendered: RenderedMarkdown::default(),
                     height: BlockHeight::default(),
                 });
             }
@@ -2598,7 +2670,7 @@ impl Model {
         // below — the view is a projection over exactly the events the TUI
         // already receives, never a second forwarding path.
         if let Some(origin) = event.origin.as_ref() {
-            self.record_subagent_stream(&origin.subagent_id, &event.kind);
+            self.record_subagent_stream(&origin.subagent_id, &event);
         }
         // The subagent-attributed payload face (contract 187, review fix
         // 187-F7): child events stream live through the same bus, but the
@@ -3111,30 +3183,58 @@ impl Model {
     /// (contract 213): bounded per child (`SUBAGENT_STREAM_CAP`) and in
     /// child count (`SUBAGENT_STREAM_MAP_CAP`, oldest-inserted evicted so
     /// a fan-out-heavy session cannot accumulate unbounded buffers).
-    fn record_subagent_stream(&mut self, subagent_id: &str, kind: &EventKind) {
-        let Some(face) = project_face(kind) else {
+    fn record_subagent_stream(&mut self, subagent_id: &str, event: &Event) {
+        let Some(face) = project_face(&event.kind) else {
             return;
         };
-        self.stream_entry(subagent_id).push_face(face);
+        self.stream_entry(subagent_id).push_face(face, event.ts);
     }
 
-    /// Rebuilds one child's stream from its PERSISTED run log (contract
-    /// 213 revision, the completeness source): the log is written by the
-    /// core producer side and never passes through the TUI consumer
-    /// channel, so the consumer-side lag resync (`live view lagged`,
-    /// which drops in-flight broadcast events) can never starve it — the
-    /// in-process buffer alone came up nearly empty on heavy audit tasks
-    /// (the 213 review repro: 2358 events dropped). Existing blocks are
-    /// replaced; the live apply path keeps appending on top afterwards.
+    /// Merges one child's PERSISTED run log into its live-view stream
+    /// (contract 213 revision, the completeness source): the log is
+    /// written by the core producer side and never passes through the TUI
+    /// consumer channel, so the consumer-side lag resync (`live view
+    /// lagged`, which drops in-flight broadcast events) can never starve
+    /// it — the in-process buffer alone came up nearly empty on heavy
+    /// audit tasks (the 213 review repro: 2358 events dropped).
+    ///
+    /// The merge is bounded by the log's newest source ts, NOT a wholesale
+    /// replacement (review fix): buffered blocks at or before that cursor
+    /// are already persisted (dropped), the tail strictly after it exists
+    /// only in this buffer — the open text block the mid-turn flush
+    /// deliberately does not hold — and a wholesale replay would DELETE it
+    /// from the view. Same-ts blocks drop so no line is ever doubled.
     pub fn hydrate_subagent_stream(&mut self, subagent_id: &str, events: &[Event]) {
         if events.is_empty() {
             return;
         }
-        let stream = self.stream_entry(subagent_id);
-        stream.blocks.clear();
+        let Some(index) = self
+            .subagent_streams
+            .iter()
+            .position(|(id, _)| id == subagent_id)
+        else {
+            let mut stream = SubagentStream::default();
+            for event in events {
+                stream.record(event);
+            }
+            if self.subagent_streams.len() >= SUBAGENT_STREAM_MAP_CAP {
+                self.subagent_streams.remove(0);
+            }
+            self.subagent_streams.push((subagent_id.to_owned(), stream));
+            return;
+        };
+        let previous = std::mem::take(&mut self.subagent_streams[index].1);
+        let mut merged = SubagentStream::default();
         for event in events {
-            stream.record(&event.kind);
+            merged.record(event);
         }
+        let cutoff = events.last().map(|event| event.ts);
+        for block in previous.blocks {
+            if cutoff.is_none_or(|ts| block.ts > ts) {
+                merged.push_face(block.face, block.ts);
+            }
+        }
+        self.subagent_streams[index].1 = merged;
     }
 
     /// The lazily-created, evicted stream slot for one child.
@@ -3484,18 +3584,23 @@ impl Model {
             TimelineBlock::Assistant {
                 source, rendered, ..
             } => {
-                // Read-through only: seeding the shared `rendered` lock
+                // Read-through only: seeding the shared `rendered` cache
                 // here would freeze a PALETTE-LESS render (render_markdown
                 // defaults the accent) before the draw path can seed the
                 // palette-aware one — the measure would poison colors for
                 // any non-default palette (185 revision). Measure from the
-                // drawn lines when present, else from a throwaway render;
-                // the draw path seeds the lock in the same frame.
+                // drawn lines when present, else from a throwaway render
+                // that is NOT cached; the draw path seeds the cache in the
+                // same frame. The cache is keyed by width (contract 214): a
+                // hit at this width measures the table grid laid out at
+                // THIS width, keeping the measure and the screen
+                // row-for-row.
+                let cached = rendered.cached_at(width_u16);
                 let throwaway;
-                let lines = if let Some(drawn) = rendered.get() {
-                    drawn
+                let lines: &[Line<'static>] = if let Some(guard) = &cached {
+                    &guard.1
                 } else {
-                    throwaway = render_markdown(source).lines;
+                    throwaway = render_markdown_with(source, MdColors::default(), width_u16).lines;
                     &throwaway
                 };
                 lines
@@ -4108,12 +4213,21 @@ impl Renderer {
     }
 
     /// The modal overlay dispatch (contracts 153/169/183/189/190/213):
-    /// approval dialog, `/mcp` panel, `/status` panel, the AskUserQuestion
-    /// dialog and the subagent live view, each drawn over the full frame
-    /// area when open. One modal owns the focus at a time; the draw order
-    /// is the visual stacking order. `&mut Model` because the live view's
-    /// follow resolution is draw-seeded (the measured-height precedent).
+    /// the subagent live view, the approval dialog, `/mcp` panel,
+    /// `/status` panel and the AskUserQuestion dialog, each drawn over the
+    /// full frame area when open. One modal owns the focus at a time; the
+    /// draw order is the visual stacking order. The live view sits at the
+    /// BOTTOM of the stack (review fix): a parked ask or dialog can open
+    /// over a delegation the operator is watching, and the keyboard
+    /// dispatch already routes dialog keys ahead of the view — paint must
+    /// agree, or the dialog is invisible and its keys fire blind (an Esc
+    /// meant for the view would deny the child's ask). `&mut Model`
+    /// because the live view's follow resolution is draw-seeded (the
+    /// measured-height precedent).
     fn draw_modal_overlays(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
+        if model.subagent_view.is_some() {
+            self.draw_subagent_view_overlay(frame, model, area);
+        }
         if let Some(dialog) = &model.approval {
             self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
         }
@@ -4143,9 +4257,6 @@ impl Renderer {
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
-        }
-        if model.subagent_view.is_some() {
-            self.draw_subagent_view_overlay(frame, model, area);
         }
     }
 
@@ -4199,7 +4310,24 @@ impl Renderer {
             Some(self.palette.dim),
         )));
         let viewport = usize::from(area.height).saturating_sub(2).max(1);
-        let max_offset = rows.len().saturating_sub(viewport);
+        // The scroll bound is the WRAPPED height (review fix): the
+        // Paragraph folds long lines through the same WordWrapper the
+        // timeline uses (`wrap_rows_ratatui`, the on-screen measure), so
+        // follow mode pins to the true bottom and a manual scroll down can
+        // actually reach it — an unwrapped row count under a wrapping
+        // Paragraph would park the view short of the newest line. The
+        // content width is the frame minus the two border columns.
+        let content_width = usize::from(area.width).saturating_sub(2).max(1);
+        let total_rows: usize = rows
+            .iter()
+            .map(|line| {
+                wrap_rows_ratatui(
+                    line.spans.iter().map(|span| span.content.as_ref()),
+                    content_width,
+                )
+            })
+            .sum();
+        let max_offset = total_rows.saturating_sub(viewport);
         if let Some(panel) = model.subagent_view.as_mut() {
             if panel.follow {
                 panel.scroll = max_offset;
@@ -4219,6 +4347,7 @@ impl Renderer {
         frame.render_widget(
             Paragraph::new(rows)
                 .block(block)
+                .wrap(Wrap { trim: false })
                 .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
             area,
         );
@@ -5190,16 +5319,19 @@ impl Renderer {
         model.wrapped_height().max(1)
     }
 
-    /// Renders markdown with the renderer's palette: the accent voice for
+    /// Renders markdown with the renderer's palette (the accent voice for
     /// headings and table rules comes from the same [`Palette`] as the rest
-    /// of the frame (single source; the markdown layer never hard-codes it).
-    fn markdown_lines(&self, source: &str) -> Vec<Line<'static>> {
+    /// of the frame — single source; the markdown layer never hard-codes it)
+    /// at the given content width, so the table grid reflows with the pane
+    /// (contract 214).
+    fn markdown_lines(&self, source: &str, width: u16) -> Vec<Line<'static>> {
         render_markdown_with(
             source,
             MdColors {
                 accent: self.palette.accent,
                 ..MdColors::default()
             },
+            width,
         )
         .lines
     }
@@ -5393,8 +5525,10 @@ impl Renderer {
             TimelineBlock::Assistant {
                 source, rendered, ..
             } => {
-                let rendered_lines = rendered.get_or_init(|| self.markdown_lines(source));
-                for (index, md_line) in rendered_lines.iter().enumerate() {
+                let width16 = u16::try_from(width).unwrap_or(u16::MAX);
+                let rendered_lines =
+                    rendered.lines_at(width16, || self.markdown_lines(source, width16));
+                for (index, md_line) in rendered_lines.1.iter().enumerate() {
                     let mut line = Line::default();
                     if index == 0 {
                         line.spans.push(self.span("• ", Some(self.palette.dim)));
@@ -6493,6 +6627,203 @@ mod tests {
             );
             assert!(model.open_subagent_view());
             frame_text(&mut model);
+        }
+
+        /// One event at a distinct ts (the identity the hydrate merge
+        /// aligns on — the MOCK_TS of `typed` is shared by every event).
+        fn stamped(seq: u64, offset_ms: i64, kind: EventKind, id: &str, call: &str) -> Event {
+            let mut event = typed(seq, kind, id, call);
+            event.ts += chrono::Duration::milliseconds(offset_ms);
+            event
+        }
+
+        /// The run-log face of a CLOSED run: the start record plus the
+        /// closed text/tool run, as `read_run_log` would return them —
+        /// everything up to the tool result; the open text tail is not
+        /// persisted yet.
+        fn closed_run_log(id: &str) -> Vec<Event> {
+            vec![
+                stamped(
+                    2,
+                    0,
+                    EventKind::SubagentStart {
+                        agent_name: "worker".to_owned(),
+                        subagent_id: id.to_owned(),
+                        depth: 1,
+                        fingerprint: 7,
+                    },
+                    id,
+                    "call-1",
+                ),
+                stamped(
+                    3,
+                    0,
+                    EventKind::AssistantText {
+                        index: 0,
+                        text: "logged".to_owned(),
+                    },
+                    id,
+                    "call-1",
+                ),
+                stamped(
+                    4,
+                    10,
+                    EventKind::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                    id,
+                    "call-1",
+                ),
+                stamped(
+                    5,
+                    20,
+                    EventKind::ToolResult {
+                        call_id: "c1".to_owned(),
+                        ok: true,
+                        tool_name: Some("bash".to_owned()),
+                        budget_kind: None,
+                        reference: shadow_protocol::ToolResultRef::Inline("done".to_owned()),
+                    },
+                    id,
+                    "call-1",
+                ),
+            ]
+        }
+
+        #[test]
+        fn test_hydrate_merge_keeps_the_unpersisted_tail() {
+            // The hydrate merge (review fix): blocks at or before the log's
+            // newest ts are already persisted (dropped, no doubles); the
+            // tail strictly after it — the open block the mid-turn flush
+            // does not hold — survives a wholesale replay would delete.
+            let mut model = Model::new();
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-1","tool_name":"task","arguments":{"prompt":"do it"}}"#,
+            ));
+            model.apply(stamped(
+                2,
+                0,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-1".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-1",
+                "call-1",
+            ));
+            model.apply(stamped(
+                3,
+                0,
+                EventKind::AssistantText {
+                    index: 0,
+                    text: "logged".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            model.apply(stamped(
+                4,
+                10,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            model.apply(stamped(
+                5,
+                20,
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: Some("bash".to_owned()),
+                    budget_kind: None,
+                    reference: shadow_protocol::ToolResultRef::Inline("done".to_owned()),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            model.apply(stamped(
+                6,
+                30,
+                EventKind::TextDelta {
+                    index: 1,
+                    text: " fresh live tail".to_owned(),
+                },
+                "sub-1",
+                "call-1",
+            ));
+            let log = closed_run_log("sub-1");
+            model.hydrate_subagent_stream("sub-1", &log);
+            assert_eq!(
+                child_stream_len(&model, "sub-1"),
+                5,
+                "four log blocks + the live tail, nothing doubled"
+            );
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(text.contains("logged"), "log body present: {text}");
+            assert!(
+                text.contains("fresh live tail"),
+                "the unpersisted tail survives the merge: {text}"
+            );
+        }
+
+        #[test]
+        fn test_approval_dialog_paints_over_the_live_view() {
+            // The stacking fix (review fix): a parked ask opens over a
+            // delegation the operator is watching — the dialog paints on
+            // top of the view, matching the keyboard order (dialog keys
+            // route first), so an Esc meant for the view can never deny
+            // the ask blind.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            assert!(model.open_subagent_view());
+            model.approval = Some(super::ApprovalDialog {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "rm -rf /".to_owned(),
+            });
+            model.approval_selected = 0;
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("Yes, proceed"),
+                "the parked ask paints over the live view: {text}"
+            );
+            assert!(text.contains("rm -rf /"), "the ask text is visible: {text}");
+        }
+
+        #[test]
+        fn test_long_lines_wrap_and_follow_reaches_the_true_bottom() {
+            // The wrap fix (review fix): the view folds long lines through
+            // the same WordWrapper as the timeline, so the tail of a long
+            // line is RENDERED at all and follow mode (wrapping-aware
+            // bound) shows it without manual scrolling.
+            let mut model = Model::new();
+            seeded(&mut model, "sub-1");
+            let long_line = format!("{}TAIL_MARKER", "word ".repeat(40));
+            model.apply(stamped(
+                6,
+                40,
+                EventKind::AssistantText {
+                    index: 1,
+                    text: long_line,
+                },
+                "sub-1",
+                "call-1",
+            ));
+            assert!(model.open_subagent_view());
+            let text = frame_text(&mut model);
+            assert!(
+                text.contains("TAIL_MARKER"),
+                "the folded tail of a long line is visible in follow mode: {text}"
+            );
         }
 
         #[test]
@@ -11839,6 +12170,148 @@ mod tests {
             degraded_fg,
             Some(Color::DarkGray),
             "the degraded row renders dim"
+        );
+    }
+
+    /// A table source whose intrinsic grid (51 display cells) overflows a
+    /// 40-cell pane: narrow renders must reflow, wide renders must not.
+    const NARROW_TABLE_SOURCE: &str = "表格如下：\n\n| 工具 | 作用 | 说明 |\n\
+        | --- | --- | --- |\n\
+        | exec | 远程执行命令 | 在目标机器上执行 shell 指令 |\n\
+        | write | 写入内容 | 覆盖或新建目标路径下的文件 |\n";
+
+    /// Cell index just past the rightmost grid-border glyph of every buffer
+    /// row that carries one — the grid's extent in buffer cells (CJK content
+    /// occupies one buffer cell per glyph, so border positions, not display
+    /// widths, are the pane-fit measure).
+    fn grid_row_ends(buffer: &ratatui::buffer::Buffer) -> Vec<usize> {
+        let mut ends = Vec::new();
+        for y in 0..buffer.area.height {
+            let mut row = String::new();
+            for x in 0..buffer.area.width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            if let Some(pos) = row.rfind(['│', '┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘'])
+            {
+                ends.push(row[..pos].chars().count() + 1);
+            }
+        }
+        ends
+    }
+
+    #[test]
+    fn test_markdown_assistant_rendered_cache_width_keyed() {
+        // Contract 214: the rendered-line cache is keyed by content width.
+        // The same block rendered at 100 bakes a wide grid; rendering at 40
+        // must reflow it, not reuse the wide lines (which would overflow).
+        let mut model = Model::new();
+        model.apply(text_delta(0, NARROW_TABLE_SOURCE));
+        model.flush_text();
+        let wide = render_buffer(&mut model, 100, 40);
+        let wide_ends = grid_row_ends(&wide);
+        assert!(
+            wide_ends.iter().any(|end| *end > 40),
+            "wide render keeps the intrinsic grid: {wide_ends:?}"
+        );
+        let narrow = render_buffer(&mut model, 40, 40);
+        let narrow_ends = grid_row_ends(&narrow);
+        assert!(
+            !narrow_ends.is_empty() && narrow_ends.iter().all(|end| *end <= 40),
+            "narrow render reflows the grid: {narrow_ends:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_block_rows_matches_draw_rows_narrow() {
+        // Contract 185 at narrow width with a reflowed table: the per-block
+        // measure, the wrapped bound, and the drawn grid agree at the pane
+        // width — a reflow moves measure and screen together.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, NARROW_TABLE_SOURCE));
+        model.flush_text();
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(40, 60)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw frame");
+        let pane_width = model.content_width;
+        let bound = model.wrapped_height();
+        let measured: usize = model
+            .blocks
+            .iter()
+            .map(|block| Model::block_rows(block, usize::from(pane_width)))
+            .sum();
+        assert_eq!(
+            measured, bound,
+            "block_rows mirrors the bound at width {pane_width}"
+        );
+        let ends = grid_row_ends(terminal.backend().buffer());
+        assert!(
+            ends.iter().all(|end| *end <= usize::from(pane_width)),
+            "every grid line fits the pane: {ends:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_streaming_narrow_reflow() {
+        // Contract 131 holdback survives the width-aware grid: a half table
+        // stays off screen while streaming, and the closed grid forms at the
+        // pane width in one shot — nothing wider than the pane ever lands.
+        let mut model = Model::new();
+        model.apply(text_delta(
+            0,
+            "表格如下：\n\n| 工具 | 作用 |\n| --- | --- |\n| exec",
+        ));
+        model.flush_text();
+        let mid_stream = render_lines(&mut model, 40, 40);
+        assert!(
+            !mid_stream.iter().any(|row| row.contains('┌')),
+            "half table held back: {mid_stream:?}"
+        );
+        model.apply(text_delta(1, " | 远程执行命令 |\n| write | 写内容 |\n"));
+        model.flush_text();
+        let closed = render_lines(&mut model, 40, 40);
+        assert!(
+            closed.iter().any(|row| row.contains('┌')),
+            "closed table draws: {closed:?}"
+        );
+        for row in closed.iter().filter(|row| row.contains('│')) {
+            let end = row
+                .rfind(['│', '┌', '┬', '┐', '├', '┤', '└', '┴', '┘'])
+                .map_or(0, |pos| pos + 1);
+            assert!(end <= 40, "grid fits the pane: {row:?}");
+        }
+    }
+
+    #[test]
+    fn test_markdown_measure_never_seeds_palette_less_cache() {
+        // 185 revision, contract 214: block_rows on a never-drawn block must
+        // NOT seed the shared markdown cache with a PALETTE-LESS render —
+        // the draw that follows with a custom palette must render fresh, so
+        // the table rules carry the CUSTOM accent, not the default cyan.
+        let mut model = Model::new();
+        model.apply(text_delta(0, NARROW_TABLE_SOURCE));
+        model.flush_text();
+        Model::block_rows(model.blocks.back().expect("assistant block"), 100);
+        let palette = Palette {
+            accent: Color::Red,
+            ..Palette::default()
+        };
+        let renderer = Renderer::new(palette, ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw frame");
+        let rules_red = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "─" && cell.fg == Color::Red);
+        assert!(
+            rules_red,
+            "table rules carry the custom accent after a measure-only pass"
         );
     }
 }

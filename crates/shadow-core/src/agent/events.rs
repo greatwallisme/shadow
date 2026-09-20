@@ -104,8 +104,11 @@ impl AgentLoop {
     pub(super) async fn emit_event(
         &mut self,
         events: &mut Vec<Event>,
-        event: Event,
+        mut event: Event,
     ) -> HookVerdict {
+        // The delegation tail budgets charge BEFORE any face copies the
+        // event (contract 213 revision): one charge, every face capped.
+        self.charge_tail_budgets(&mut event);
         // The live-bus face renders the image SUMMARY (contract 181
         // revision: base64 never reaches the subscribers — TUI timeline, SDK
         // stream, serve WS — the session JSONL is the single on-disk image
@@ -140,6 +143,23 @@ impl AgentLoop {
     fn record_event_mirror(&self, event: Event) {
         if let Ok(mut mirror) = self.events_mirror.write() {
             mirror.push(event);
+        }
+    }
+
+    /// Charges one event through the installed delegation tail budgets
+    /// (contract 208), BEFORE any face copies it — so the turn vec, the
+    /// live bus, the producer mirror and every relay-forwarded copy carry
+    /// the capped form from one single charge (contract 213 revision; the
+    /// runtime's harvest pass no longer re-caps, which would double-charge
+    /// the same bytes). A poisoned lock means the budget holder panicked
+    /// mid-turn; the event degrades uncapped for this emission instead of
+    /// poisoning the turn (the mirror's recovery-aid posture). No-op
+    /// without budgets: parent loops never spend the branch.
+    fn charge_tail_budgets(&self, event: &mut Event) {
+        if let Some(budgets) = &self.tail_budgets
+            && let Ok(mut budgets) = budgets.lock()
+        {
+            budgets.cap(std::slice::from_mut(event));
         }
     }
 

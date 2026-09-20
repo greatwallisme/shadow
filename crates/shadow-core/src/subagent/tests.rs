@@ -5360,3 +5360,33 @@ async fn test_fanout_parallel_path_supersedes_serial_boundary() {
     assert!(!first.expect("first").1.is_empty());
     assert!(!second.expect("second").1.is_empty());
 }
+
+#[test]
+fn test_tail_budget_charge_is_single_sited() {
+    // The emit-anchor charge (213 revision): the budgets charge each event
+    // ONCE, in the emit anchor's single helper — any second `budgets.cap`
+    // call site (the old harvest passes) would double-charge the same
+    // bytes against the shared budget. Structural anchors so a future edit
+    // cannot silently reintroduce a second charge.
+    let subagent_source = include_str!("mod.rs");
+    let events_source = include_str!("../agent/events.rs");
+    let production = format!(
+        "{}{}",
+        &subagent_source[..subagent_source
+            .find("#[cfg(test)]")
+            .unwrap_or(subagent_source.len())],
+        &events_source[..events_source
+            .find("#[cfg(test)]")
+            .unwrap_or(events_source.len())],
+    );
+    assert_eq!(
+        production.matches("budgets.cap(").count(),
+        1,
+        "the emit anchor's charge is the single cap call site"
+    );
+    assert_eq!(
+        production.matches("fn cap(").count(),
+        1,
+        "the three-pass cap is defined once"
+    );
+}

@@ -247,4 +247,10 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   假设 纯拉丁文本结果
   当 预算计费
   那么 计费权重与既有基线一致（原语义原样，文本面上限按 208 修订为准）
+
+场景: 预算在发射锚点单点计费
+  测试: test_tail_budget_charge_is_single_sited
+  假设 子代理循环携带共享 TailBudgets（213 修订：发射锚点逐事件计费）
+  当 扫描生产代码的 cap 调用面
+  那么 计费点恰一处、三段裁剪算法定义恰一处（二次计费面结构性排除）
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景与 105/187/206 既有修复合约结构一致，无 Rule 提升面 -->

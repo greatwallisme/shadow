@@ -176,4 +176,40 @@ subagent 运行时 TUI 只有一行折叠摘要（最近工具名 + tokens），
   假设 固定事件流已渲染主时间线
   当 打开再关闭视图
   那么 主时间线拼接文本与开视图前逐字节一致
-<!-- lint-ack: error-path — 无操作面（3/4）、模态焦点（6）、暂停跟随（8）、缓冲有界（10）、错误面（11/12）、空态退化（14）、主时间线不变（15）即本合约异常路径主体，对 2 个 happy path 已失衡于异常侧 -->
+
+场景: 审批弹窗盖在实时视图之上
+  测试: test_approval_dialog_paints_over_the_live_view
+  假设 视图打开中、子代理触发父 gate 权限询问
+  当 询问弹窗与视图同帧堆叠渲染
+  那么 弹窗与选项文本可见（视图沉底），与键分发序（dialog 先）一致
+
+场景: 日志装载合并不吞未持久化尾部
+  测试: test_hydrate_merge_keeps_the_unpersisted_tail
+  假设 缓冲含已落地闭合 run 与尚未持久化的开放文本尾部
+  当 用运行日志装载该子代理流
+  那么 日志块去重落地、开放尾部保留且无任何行双写
+
+场景: 长行折行渲染且跟随抵达真实底部
+  测试: test_long_lines_wrap_and_follow_reaches_the_true_bottom
+  假设 视图含超宽文本行、跟随模式开启
+  当 视图渲染
+  那么 长行按时间线同一 WordWrapper 折行、折行尾部在跟随态可见
+
+场景: 合并文本块字节有界
+  测试: test_merged_text_block_is_byte_bounded
+  假设 纯文本流持续灌入单块合并
+  当 单块达到 64 KiB 合并上限
+  那么 合并断开新起一块，任何块都不超上限
+
+场景: resync 丢弃已落地前缀并重锚 next_seq
+  测试: test_flusher_resync_drops_landed_prefix_and_reanchors_next_seq
+  假设 mid-turn 已落地 seq 1..=4 后广播 Lagged，生产端镜像含全回合
+  当 flusher 以镜像重基线
+  那么 pending 只含 seq>cursor、后续活事件被连续接受且不重写已落地行
+
+场景: 视图键分发单源消费
+  测试: test_dispatch_subagent_view_key_consumes_exclusively
+  假设 同一分发帮助函数被 idle/bang/turn 三个循环共享
+  当 视图开/合两态下分发各类按键
+  那么 开态全消费（分类键驱动、其余吞掉）、合态零消费模型不动
+<!-- lint-ack: error-path — 无操作面（3/4）、模态焦点（6）、暂停跟随（8）、缓冲有界（10）、错误面（11/12）、空态退化（14）、主时间线不变（15）、堆叠/装载/折行/合并/resync/单源（16-21）即本合约异常路径主体，对 2 个 happy path 已失衡于异常侧 -->

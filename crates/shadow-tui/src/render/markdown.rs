@@ -23,30 +23,43 @@ pub struct MarkdownRender {
     pub table_open: bool,
 }
 
-/// Renders `source` into styled lines (pure; see [`MarkdownRender`]).
+/// Renders `source` into styled lines (pure; see [`MarkdownRender`]). The
+/// content width is unbounded, so tables keep the legacy fixed grid
+/// byte-for-byte — the width-aware pass only engages through
+/// [`render_markdown_with`] (contract 214 wide-screen parity).
 #[must_use]
 pub fn render_markdown(source: &str) -> MarkdownRender {
-    render_markdown_with(source, MdColors::default())
+    render_markdown_with(source, MdColors::default(), u16::MAX)
 }
 
 /// Renders `source` with the caller's color vocabulary (the render layer
 /// passes its [`MdColors`] so headings and table rules share the palette
-/// single source instead of hard-coding a color here).
+/// single source instead of hard-coding a color here) and the available
+/// content width: a table whose intrinsic grid exceeds `width` shrinks its
+/// columns and wraps cell text inside the grid (contract 214).
 #[must_use]
-pub fn render_markdown_with(source: &str, colors: MdColors) -> MarkdownRender {
+pub fn render_markdown_with(source: &str, colors: MdColors, width: u16) -> MarkdownRender {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
-    let mut renderer = LineBuilder::new(colors);
+    let mut renderer = LineBuilder::new(colors, width);
     for event in Parser::new_ext(source, options) {
         renderer.push(event);
     }
-    let mut result = renderer.finish();
+    let table_open = source_ends_in_table(source);
     // pulldown-cmark tolerantly CLOSES a truncated table (it always emits
     // `End(Table)`), so event-level holdback can never trigger; the source
     // itself decides: a trailing line that starts with `|` means the table
     // is still streaming and must be held off screen (codex table_holdback
-    // intent, contract 131).
-    result.table_open = source_ends_in_table(source);
+    // intent, contract 131). The flag is consumed HERE (contract 214): the
+    // half table's grid — the last one drawn — is truncated so the
+    // streaming screen never shows it, and the row measure inherits the
+    // same view for free.
+    let held_table = table_open.then_some(renderer.table_start).flatten();
+    let mut result = renderer.finish();
+    result.table_open = table_open;
+    if let Some(start) = held_table {
+        result.lines.truncate(start);
+    }
     result
 }
 
@@ -135,6 +148,10 @@ struct LineBuilder {
     in_table_head: bool,
     /// Completed cell texts of the current table row.
     table_cells: Vec<String>,
+    /// Line index where the most recent table's grid started: the holdback
+    /// truncates from here when the source ends inside a table (contract
+    /// 131/214).
+    table_start: Option<usize>,
     /// Completed rows of the open table, held until `End(Table)` so the
     /// whole grid renders at once with computed column widths.
     table_rows: Vec<Vec<String>>,
@@ -146,12 +163,17 @@ struct LineBuilder {
     /// from the heading voice instead of the inline one.
     heading_level: Option<usize>,
     colors: MdColors,
+    /// The available content width: a table whose intrinsic grid exceeds
+    /// this shrinks its columns and wraps cell text inside the grid
+    /// (contract 214).
+    width: u16,
 }
 
 impl LineBuilder {
-    fn new(colors: MdColors) -> Self {
+    fn new(colors: MdColors, width: u16) -> Self {
         Self {
             colors,
+            width,
             ..Self::default()
         }
     }
@@ -450,19 +472,39 @@ impl LineBuilder {
     /// accent, cells padded to the widest entry per column (CJK-aware), the
     /// header bold and divided from the body. A markdown table always has a
     /// header (row 0).
+    ///
+    /// Width-aware (contract 214): when the intrinsic grid exceeds the
+    /// builder's content width, columns shrink — deficit shared
+    /// proportionally to each column's own width, one display cell floor —
+    /// and cell text wraps inside the grid, every physical line a complete
+    /// `│ … │` row. A grid that fits is byte-identical with the legacy
+    /// fixed grid.
     fn draw_table(&mut self, rows: &[Vec<String>]) {
         if rows.is_empty() {
             return;
         }
+        self.table_start = Some(self.lines.len());
         let accent = Style::new().fg(self.colors.accent);
-        let widths = column_widths(rows);
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if columns == 0 {
+            return;
+        }
+        let intrinsic = column_widths(rows);
         // Single-source geometry: a row is `│ <cell padded to w> │ … │` — the
         // cell field is w cells wide followed by ONE space before the next
-        // border. The rules place a junction exactly on those border columns:
-        // `┌` + (w0+1) dashes + `┬` + (w1+1) dashes + `┐` = the row width.
-        // (The former arithmetic appended stray dashes around the junctions,
-        // so every rule ran two cells wider than the rows — the screenshot's
-        // ragged, overhanging borders.)
+        // border, so a row spans Σw + (n+1) borders + n spaces = Σw + 2n + 1
+        // display cells, and the rules place a junction exactly on those
+        // border columns: `┌` + (w0+1) dashes + `┬` + (w1+1) dashes + `┐` is
+        // the same width. (The former arithmetic appended stray dashes around
+        // the junctions, so every rule ran two cells wider than the rows —
+        // the screenshot's ragged, overhanging borders.)
+        let fixed = 2 * columns + 1;
+        let available = usize::from(self.width);
+        let widths = if intrinsic.iter().sum::<usize>() + fixed <= available {
+            intrinsic
+        } else {
+            shrink_columns(&intrinsic, available.saturating_sub(fixed))
+        };
         let rule = |left: &str, mid: &str, right: &str| {
             let mut out = String::from(left);
             for (index, w) in widths.iter().enumerate() {
@@ -481,22 +523,38 @@ impl LineBuilder {
                 self.lines
                     .push(Line::from(Span::styled(rule("├", "┼", "┤"), accent)));
             }
-            let body: String = cells
-                .iter()
-                .enumerate()
-                .map(|(col, cell)| {
-                    let pad = widths[col].saturating_sub(cell_width(cell));
-                    format!("{cell}{} ", " ".repeat(pad))
+            // Each cell folds into as many physical segments as its column
+            // requires; the logical row occupies the tallest count and short
+            // segments render as blank fields. Missing columns (a ragged
+            // source row) render as blank fields too, keeping every line as
+            // wide as the rules.
+            let segments: Vec<Vec<String>> = (0..columns)
+                .map(|col| {
+                    cells
+                        .get(col)
+                        .map_or_else(|| vec![String::new()], |cell| wrap_cell(cell, widths[col]))
                 })
-                .collect::<Vec<_>>()
-                .join("│");
+                .collect();
+            let tall = segments.iter().map(Vec::len).max().unwrap_or(1);
             let style = if index == 0 {
                 accent.add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
             };
-            self.lines
-                .push(Line::from(Span::styled(format!("│{body}│"), style)));
+            for field in 0..tall {
+                let body: String = segments
+                    .iter()
+                    .zip(widths.iter())
+                    .map(|(seg, w)| {
+                        let text = seg.get(field).map_or_else(String::new, String::clone);
+                        let pad = w.saturating_sub(cell_width(&text));
+                        format!("{text}{} ", " ".repeat(pad))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("│");
+                self.lines
+                    .push(Line::from(Span::styled(format!("│{body}│"), style)));
+            }
         }
         self.lines
             .push(Line::from(Span::styled(rule("└", "┴", "┘"), accent)));
@@ -522,13 +580,42 @@ fn level_number(level: HeadingLevel) -> usize {
     }
 }
 
-/// The display width of one cell's text: CJK-aware so the column widths pad
-/// to aligned borders for wide glyphs too (the same measure the terminal
-/// itself uses).
+/// The display width of one character: CJK and other wide glyphs count 2,
+/// unknown widths count 0 so control and combining characters never inflate
+/// the column measure.
+fn char_width(ch: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// The emoji-presentation selector: a base character followed by VS16
+/// renders double-width on terminals even when the base alone is narrow —
+/// unicode-width counts the base only, so the sequence needs its own rule.
+const VARIATION_SELECTOR_16: char = '\u{FE0F}';
+
+/// The display width of one character pair: a base followed by VS16 counts
+/// 2 (the terminal draws it wide), a bare base its own width.
+fn char_pair_width(base: char, next: Option<&char>) -> usize {
+    let width = char_width(base);
+    if next == Some(&VARIATION_SELECTOR_16) && width <= 1 {
+        2
+    } else {
+        width
+    }
+}
+
+/// The display width of one cell's text: CJK-aware AND
+/// emoji-presentation-aware (a base + VS16 pair counts 2), so the column
+/// measure matches what the screen actually shows.
 fn cell_width(cell: &str) -> usize {
-    cell.chars()
-        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-        .sum()
+    let mut chars = cell.chars().peekable();
+    let mut total = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == VARIATION_SELECTOR_16 {
+            continue;
+        }
+        total += char_pair_width(ch, chars.peek());
+    }
+    total
 }
 
 /// Per-column widths across all rows: the max cell width per column, the
@@ -546,12 +633,99 @@ fn column_widths(rows: &[Vec<String>]) -> Vec<usize> {
         .collect()
 }
 
+/// Distributes `budget` display cells across the columns of a grid whose
+/// intrinsic widths do not fit (contract 214): every column keeps a
+/// one-cell floor and the deficit is shared proportionally to each column's
+/// own width — wide columns give up more — with the rounding remainder
+/// handed to the widest columns first. Deterministic: integer arithmetic,
+/// ties break by column order.
+fn shrink_columns(intrinsic: &[usize], budget: usize) -> Vec<usize> {
+    let desires: Vec<usize> = intrinsic
+        .iter()
+        .map(|width| width.saturating_sub(1))
+        .collect();
+    let total: usize = desires.iter().sum();
+    let remaining = budget.saturating_sub(intrinsic.len());
+    if remaining >= total {
+        // Not a real deficit (or a degenerate budget): keep the grid.
+        return intrinsic.to_vec();
+    }
+    let mut widths: Vec<usize> = Vec::with_capacity(intrinsic.len());
+    let mut assigned = 0usize;
+    for desire in &desires {
+        let share = remaining
+            .checked_mul(*desire)
+            .and_then(|product| product.checked_div(total))
+            .unwrap_or(0)
+            .min(*desire);
+        widths.push(1 + share);
+        assigned += share;
+    }
+    let mut leftover = remaining.saturating_sub(assigned);
+    let mut order: Vec<usize> = (0..intrinsic.len()).collect();
+    order.sort_by_key(|&index| (std::cmp::Reverse(desires[index]), index));
+    for index in order {
+        if leftover == 0 {
+            break;
+        }
+        if widths[index] < intrinsic[index] {
+            widths[index] += 1;
+            leftover -= 1;
+        }
+    }
+    widths
+}
+
+/// Wraps one cell's text into display-width segments of at most `limit`
+/// cells (contract 214): text that already fits returns verbatim so the
+/// fitting grid stays byte-identical with the legacy output; wrapping text
+/// breaks at spaces first and hard-breaks an over-wide word at the glyph
+/// boundary — a wide character is never split in half, and zero-width
+/// characters ride with the current segment.
+fn wrap_cell(text: &str, limit: usize) -> Vec<String> {
+    if cell_width(text) <= limit {
+        return vec![text.to_owned()];
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for word in text.split(' ') {
+        if used > 0 {
+            if used + 1 + cell_width(word) <= limit {
+                current.push(' ');
+                used += 1;
+            } else {
+                segments.push(std::mem::take(&mut current));
+                used = 0;
+            }
+        }
+        let mut chars = word.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let width = char_pair_width(ch, chars.peek());
+            if width > 0 && used + width > limit {
+                segments.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            // The selector rides with its base: never split the pair across
+            // segments, and never count it twice.
+            if chars.peek() == Some(&VARIATION_SELECTOR_16) {
+                current.push(VARIATION_SELECTOR_16);
+                chars.next();
+            }
+            used += width;
+        }
+    }
+    segments.push(current);
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::Line;
 
-    use super::render_markdown;
+    use super::{LineBuilder, MdColors, render_markdown, render_markdown_with};
 
     /// Plain text of a line, spans concatenated.
     fn text(line: &Line<'_>) -> String {
@@ -869,5 +1043,382 @@ mod tests {
             joined.iter().any(|l| l.starts_with("2. 外二")),
             "outer numbering resumes after the nested list: {joined:?}"
         );
+    }
+
+    /// Display width of a line (spans concatenated, CJK counts 2).
+    fn display_width(line: &Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .map(|span| super::cell_width(&span.content))
+            .sum()
+    }
+
+    /// A three-column source whose intrinsic grid is 51 display cells.
+    const WIDE_TABLE: &str = "| 工具 | 作用 | 说明 |\n\
+                              | --- | --- | --- |\n\
+                              | exec | 远程执行命令 | 在目标机器上执行 shell 指令 |\n\
+                              | write | 写入内容 | 覆盖或新建目标路径下的文件 |\n";
+
+    /// The per-column content widths the rendered grid declares: the run
+    /// lengths of the top rule minus the junction padding.
+    fn rule_widths(line: &Line<'_>) -> Vec<usize> {
+        text(line)
+            .split(['┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘'])
+            .filter(|run| !run.is_empty())
+            .map(|run| run.chars().count() - 1)
+            .collect()
+    }
+
+    #[test]
+    fn test_markdown_table_wide_width_byte_identical() {
+        // Contract 214: with the content width at least the intrinsic grid,
+        // the width-aware pass must not move a single byte — the legacy
+        // entry (no width) and the width entry render identically.
+        let legacy = render_markdown(WIDE_TABLE);
+        let widthed = render_markdown_with(WIDE_TABLE, MdColors::default(), 200);
+        assert_eq!(legacy.lines, widthed.lines, "wide render is byte-identical");
+    }
+
+    #[test]
+    fn test_markdown_table_narrow_rows_all_bordered() {
+        let out = render_markdown_with(WIDE_TABLE, MdColors::default(), 40);
+        assert!(out.lines.iter().any(|l| text(l).starts_with('│')));
+        for line in &out.lines {
+            let plain = text(line);
+            assert!(
+                display_width(line) <= 40,
+                "every line fits the width: {plain:?}"
+            );
+            if plain.starts_with('│') {
+                assert!(
+                    plain.ends_with('│'),
+                    "data rows close their grid: {plain:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_narrow_borders_align() {
+        let out = render_markdown_with(WIDE_TABLE, MdColors::default(), 40);
+        // Every line of the reflowed grid shares one border geometry: the
+        // display offsets of the border glyphs must be identical across the
+        // whole table (a wrapped row's continuation lines included).
+        let borders_of = |line: &Line<'_>| -> Vec<usize> {
+            let mut offsets = Vec::new();
+            let mut cells = 0usize;
+            for ch in text(line).chars() {
+                if matches!(
+                    ch,
+                    '│' | '┌' | '┐' | '┬' | '├' | '┼' | '┤' | '└' | '┴' | '┘'
+                ) {
+                    offsets.push(cells);
+                }
+                cells += super::char_width(ch);
+            }
+            offsets
+        };
+        let first = borders_of(&out.lines[0]);
+        assert!(first.len() > 2, "grid has interior borders: {first:?}");
+        for line in &out.lines {
+            assert_eq!(
+                borders_of(line),
+                first,
+                "border columns align: {:?}",
+                text(line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_narrow_cell_content_preserved() {
+        // Zero loss under hard wrapping: every content glyph the source
+        // carries lands in the grid exactly once — the squashed render
+        // (whitespace and borders removed) has exactly the same length as
+        // the squashed source cells.
+        let out = render_markdown_with(WIDE_TABLE, MdColors::default(), 30);
+        let joined: String = out.lines.iter().map(text).collect();
+        let squash = |s: &str| {
+            s.chars()
+                .filter(|ch| {
+                    !matches!(
+                        ch,
+                        ' ' | '│'
+                            | '┌'
+                            | '┬'
+                            | '┐'
+                            | '├'
+                            | '┼'
+                            | '┤'
+                            | '└'
+                            | '┴'
+                            | '┘'
+                            | '─'
+                    )
+                })
+                .collect::<String>()
+        };
+        let rendered = squash(&joined);
+        let cells = [
+            "工具",
+            "作用",
+            "说明",
+            "exec",
+            "远程执行命令",
+            "在目标机器上执行 shell 指令",
+            "write",
+            "写入内容",
+            "覆盖或新建目标路径下的文件",
+        ];
+        let source: usize = cells.iter().map(|cell| squash(cell).chars().count()).sum();
+        assert_eq!(rendered.chars().count(), source, "every glyph lands once");
+        assert!(rendered.contains("作用"), "short cells stay whole");
+    }
+
+    #[test]
+    fn test_markdown_table_narrow_row_height_max_fills_blanks() {
+        // Column 0 wraps to three physical lines while column 1 needs one:
+        // the logical row is three lines tall and column 1's continuation
+        // fields are blank.
+        let source = "| left | right |\n| --- | --- |\n| abcdef ghijkl mnopqr | s |\n";
+        let out = render_markdown_with(source, MdColors::default(), 16);
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        let divider = joined
+            .iter()
+            .position(|line| line.starts_with('├'))
+            .expect("divider row");
+        let data = &joined[divider + 1..joined.len() - 1];
+        assert_eq!(data.len(), 3, "tall row spans 3 physical lines: {joined:?}");
+        for (field, continuation) in data.iter().enumerate() {
+            let fields: Vec<&str> = continuation.split('│').collect();
+            if field == 0 {
+                assert!(
+                    fields[1].contains("abcdef"),
+                    "first segment: {continuation:?}"
+                );
+            } else {
+                assert!(
+                    fields[2].trim().is_empty(),
+                    "short cell continuation is blank: {continuation:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_shrink_proportional() {
+        // Intrinsic (40, 6) at width 30: the wide column gives up far more
+        // than the narrow one, both keep at least one cell.
+        let long = "a".repeat(40);
+        let source = format!("| {long} | bbbbbb |\n| --- | --- |\n| {long} | bbbbbb |\n");
+        let out = render_markdown_with(&source, MdColors::default(), 30);
+        let widths = rule_widths(&out.lines[0]);
+        assert_eq!(widths.len(), 2, "two columns: {widths:?}");
+        assert!(
+            40 - widths[0] > 6 - widths[1],
+            "wide column shrinks more: {widths:?}"
+        );
+        assert!(
+            widths.iter().all(|width| *width >= 1),
+            "one-cell floor: {widths:?}"
+        );
+        for line in &out.lines {
+            assert_eq!(
+                display_width(line),
+                30,
+                "grid spans the width: {:?}",
+                text(line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_shrink_floor_one_cell() {
+        // Four narrow columns at width 20: the shrink keeps every column at
+        // least one display cell and the grid inside the width.
+        let source = "| aaaa | bbbb | cccc | dddd |\n| --- | --- | --- | --- |\n";
+        let out = render_markdown_with(source, MdColors::default(), 20);
+        let widths = rule_widths(&out.lines[0]);
+        assert_eq!(widths.len(), 4, "four columns: {widths:?}");
+        assert!(
+            widths.iter().all(|width| *width >= 1),
+            "one-cell floor: {widths:?}"
+        );
+        for line in &out.lines {
+            assert!(
+                display_width(line) <= 20,
+                "grid fits the width: {:?}",
+                text(line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_shrink_cjk_display_width() {
+        // A 44-cell single-column CJK grid at width 16: measured and cut by
+        // display width, so every line lands exactly on the width and no
+        // double-width glyph is ever split across segments.
+        let cell = "思维链在终端里按词边界换行估算必须与渲染同源";
+        let source = format!("| {cell} |\n| --- |\n| {cell} |\n");
+        let out = render_markdown_with(&source, MdColors::default(), 16);
+        for line in &out.lines {
+            assert_eq!(
+                display_width(line),
+                16,
+                "grid spans the width: {:?}",
+                text(line)
+            );
+        }
+        let divider = out
+            .lines
+            .iter()
+            .position(|line| text(line).starts_with('├'))
+            .expect("divider row");
+        for line in &out.lines[divider + 1..out.lines.len() - 1] {
+            let plain = text(line);
+            let fields: Vec<&str> = plain.split('│').collect();
+            let segment = fields[1].trim();
+            let width = segment.chars().map(super::char_width).sum::<usize>();
+            assert_eq!(width % 2, 0, "no half glyph: {segment:?}");
+        }
+        // The 22-cell cell wraps into 6-glyph segments at this width; assert
+        // a within-segment fragment instead of the whole string.
+        let joined: String = out.lines.iter().map(text).collect();
+        assert!(
+            joined.contains("思维链在终端"),
+            "cell content preserved: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_cell_wrap_word_boundary() {
+        // "alpha beta" in a 7-cell column folds at the space: whole words,
+        // never a mid-word split.
+        let source = "| alpha beta |\n| --- |\n| alpha beta |\n";
+        let out = render_markdown_with(source, MdColors::default(), 9);
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        assert!(
+            joined.iter().any(|line| line.contains("│alpha")),
+            "first word on its own segment: {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|line| line.contains("│beta")),
+            "second word on its own segment: {joined:?}"
+        );
+        assert!(
+            joined.iter().all(|line| !line.contains("alpha b")),
+            "no mid-word split: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_cell_wrap_long_word_hard_break() {
+        // A 40-cell unbroken word in a column shrunk to 7: hard-broken at
+        // the display-width boundary into 6 whole segments.
+        let long = "a".repeat(40);
+        let source = format!("| {long} |\n| --- |\n| {long} |\n");
+        let out = render_markdown_with(&source, MdColors::default(), 10);
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        let divider = joined
+            .iter()
+            .position(|line| line.starts_with('├'))
+            .expect("divider row");
+        let data = &joined[divider + 1..joined.len() - 1];
+        assert_eq!(data.len(), 6, "40 cells at width 7 fold to 6: {joined:?}");
+        for line in &out.lines {
+            assert!(
+                display_width(line) <= 10,
+                "every line fits: {:?}",
+                text(line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_ragged_row_blank_cells() {
+        // A data row with fewer cells than the header: the missing columns
+        // render as blank fields and the row stays as wide as the rules
+        // (the legacy grid let ragged rows run narrow).
+        let source = "| left | right |\n| --- | --- |\n| only |\n";
+        let out = render_markdown_with(source, MdColors::default(), 60);
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        let row = &joined[3];
+        assert_eq!(
+            row.chars().map(super::char_width).sum::<usize>(),
+            joined[0].chars().map(super::char_width).sum::<usize>(),
+            "ragged row is rule-wide: {row:?}"
+        );
+        let fields: Vec<&str> = row.split('│').collect();
+        assert!(
+            fields[2].trim().is_empty(),
+            "missing column renders blank: {row:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_floor_grid_beyond_limit() {
+        // Six columns at width 16: below the 3-per-column viability bound,
+        // the grid holds its one-cell-per-column floor (contract 214
+        // decision: no key-value fallback).
+        let source = "| a | b | c | d | e | f |\n| --- | --- | --- | --- | --- | --- |\n";
+        let out = render_markdown_with(source, MdColors::default(), 16);
+        let widths = rule_widths(&out.lines[0]);
+        assert_eq!(widths, vec![1; 6], "every column at the floor: {widths:?}");
+        assert!(text(out.lines.last().expect("bottom rule")).starts_with('└'));
+    }
+
+    #[test]
+    fn test_markdown_table_emoji_presentation_width() {
+        // A ⚠️ cell (U+26A0 + VS16) renders TWO terminal cells while
+        // unicode-width counts one: the column measure must count the pair
+        // as 2, or every border after the emoji row shifts on a real
+        // terminal (the field-report misalignment).
+        assert_eq!(super::cell_width("⚠️"), 2);
+        assert_eq!(super::cell_width("⚠"), 1);
+        assert_eq!(super::cell_width("✅"), 2);
+        let source = "| 状态 | 说明 |\n| --- | --- |\n| ⚠️ | 短 |\n| ✅ | 长一些的内容 |\n";
+        let out = render_markdown_with(source, MdColors::default(), 30);
+        let widths: Vec<usize> = out.lines.iter().map(display_width).collect();
+        assert!(
+            widths.iter().all(|width| *width == widths[0]),
+            "emoji row aligns with the rest: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_empty_rows_no_output() {
+        let mut builder = LineBuilder::new(MdColors::default(), 40);
+        builder.draw_table(&[]);
+        assert!(builder.finish().lines.is_empty());
+    }
+
+    #[test]
+    fn test_markdown_table_zero_width_no_panic() {
+        // Combining marks and zero-width spaces measure 0: the grid stays
+        // aligned and rendering never fails on the degenerate input.
+        let source = "| e\u{0301}toile\u{200B} | 星辰 |\n| --- | --- |\n| combined | 联合 |\n";
+        let out = render_markdown_with(source, MdColors::default(), 12);
+        let joined: String = out.lines.iter().map(text).collect();
+        for line in &out.lines {
+            assert!(
+                display_width(line) <= 12,
+                "grid fits the width: {:?}",
+                text(line)
+            );
+        }
+        // Both columns shrink hard at this width, so the assertions are per
+        // segment: no glyph is split, but longer content does fold.
+        for cell in [
+            "e\u{0301}toil",
+            "e\u{200B}",
+            "combi",
+            "ned",
+            "星",
+            "辰",
+            "联",
+            "合",
+        ] {
+            assert!(joined.contains(cell), "cell survives: {cell:?}");
+        }
     }
 }

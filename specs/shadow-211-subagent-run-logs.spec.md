@@ -227,4 +227,16 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   假设 child id 为 CON、nul、Com1、lpt9 之一
   当 child_id_is_path_safe 判定
   那么 全部返回 false 且 console 与 null-object 返回 true
+
+场景: 合并 run 重报价不重写尾部
+  测试: test_child_log_divert_dedup_survives_consolidated_runs
+  假设 同一 text-delta run 随 mid-turn 批与回合尾批两次到达分流
+  当 第二次分流执行
+  那么 日志恰一条合并行（游标取写入侧源事件，非文件末行的 run 头 ts）
+
+场景: 同 ts 新 seq 事件不被游标吞掉
+  测试: test_child_log_divert_keeps_same_ts_newer_seq_event
+  假设 新事件 ts 恰等于游标 ts 而 seq 更大
+  当 分流过滤（(ts, seq) 字典序）
+  那么 该事件照常落地（严格 ts 过滤的永久丢行排除）
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景，与 105/187/206/208/209 既有修复合约结构一致，无 Rule 提升面 -->

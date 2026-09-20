@@ -204,7 +204,7 @@ pub enum ExportFormat {
 #[derive(Debug, Clone, Default)]
 pub struct SessionStore {
     root: PathBuf,
-    counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, (u64, FileStamp)>>>,
+    counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, CountEntry>>>,
     fork_points: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Option<u64>>>>,
 }
 
@@ -225,6 +225,12 @@ impl Default for FileStamp {
         }
     }
 }
+
+/// One count-cache entry: the appended-event count, the file stamp the
+/// count was valid for, and the exact child-log dedup cursor — the
+/// (ts, source seq) of the last SOURCE event this process wrote (contract
+/// 213 revision). `None` for session rows and on any cache miss.
+type CountEntry = (u64, FileStamp, Option<(chrono::DateTime<chrono::Utc>, u64)>);
 
 impl SessionStore {
     /// Creates a store rooted at `<project>/.shadow`.
@@ -462,14 +468,14 @@ impl SessionStore {
     fn cached_count(&self, path: &Path, session_id: &str) -> Result<u64, SessionError> {
         let stamp = Self::file_stamp(path);
         if let Ok(counts) = self.counts.read()
-            && let Some((n, cached_stamp)) = counts.get(session_id)
+            && let Some((n, cached_stamp, _)) = counts.get(session_id)
             && Some(*cached_stamp) == stamp
         {
             return Ok(*n);
         }
         let n = count_events(path)?;
         if let Ok(mut counts) = self.counts.write() {
-            counts.insert(session_id.to_owned(), (n, stamp.unwrap_or_default()));
+            counts.insert(session_id.to_owned(), (n, stamp.unwrap_or_default(), None));
         }
         Ok(n)
     }
@@ -481,7 +487,9 @@ impl SessionStore {
     fn bump_count(&self, session_id: &str, path: &Path) {
         let stamp = Self::file_stamp(path).unwrap_or_default();
         if let Ok(mut counts) = self.counts.write() {
-            let entry = counts.entry(session_id.to_owned()).or_insert((0, stamp));
+            let entry = counts
+                .entry(session_id.to_owned())
+                .or_insert((0, stamp, None));
             entry.0 += 1;
             entry.1 = stamp;
         }
@@ -600,7 +608,7 @@ impl SessionStore {
         if let Ok(mut counts) = self.counts.write() {
             counts.insert(
                 session_id.to_owned(),
-                (own_events + consolidated.len() as u64, stamp),
+                (own_events + consolidated.len() as u64, stamp, None),
             );
         }
         if let Err(source) = file.sync_all() {
@@ -681,9 +689,13 @@ impl SessionStore {
         }
     }
 
-    /// The ts of the child log's last written event (the dedup cursor), or
-    /// `None` when the tail holds no parseable line. Reads a bounded tail
-    /// window: the last line is all the cursor needs, never the whole file.
+    /// The ts of the child log's last written line (the DEGRADED dedup
+    /// cursor fallback), or `None` when the tail holds no parseable line.
+    /// Only reached cross-restart, when the count cache holds no exact
+    /// cursor: the line carries the CONSOLIDATED run head's ts, so this
+    /// read can under-dedup one boundary run — never used on the
+    /// same-process write face. Reads a bounded tail window: the last line
+    /// is all the fallback needs, never the whole file.
     fn child_log_last_ts(
         path: &std::path::Path,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, SessionError> {
@@ -766,23 +778,47 @@ impl SessionStore {
         // The content-level dedup cursor (contract 213 revision): the same
         // logical event can reach this point twice — a mid-turn flush batch
         // AND the turn-end tail both carry it, and their cursors are
-        // independent faces. Event seq cannot serve as the key (it is
-        // turn-local, reset every turn); the event ts can: the emitter
-        // stamps it from one clock, so a re-offered batch is exactly the
-        // events at or before the file's last written ts. The tail window
-        // read is bounded — the last line is all we need.
-        let last_written_ts = if fresh {
+        // independent faces. The EXACT cursor lives in the count cache: the
+        // (ts, source seq) of the last SOURCE event this process wrote. The
+        // file's own last line cannot serve: the child log records the
+        // CONSOLIDATED whole-block projection (contract 155's single
+        // consolidation source), whose ts is the run HEAD's — a cursor read
+        // back from it sits stale inside every consolidated delta run and
+        // re-writes the run's tail on the re-offer. The (ts, seq) pair is
+        // lexicographic: ts dominates (the emitter stamps it from one clock
+        // and emit order is monotone), and seq breaks same-ts ties within a
+        // turn, so a genuinely new event that shares the cursor's ts still
+        // lands. The file scan (`child_log_last_ts`) is only the degraded
+        // cross-restart fallback: a fresh process reads the consolidated
+        // head ts and may under-dedup one boundary run — same-process
+        // double-writes, the production face, always take the exact path.
+        let key = Self::child_log_count_key(session_id, subagent_id);
+        let cached_cursor = if fresh {
             None
         } else {
-            Self::child_log_last_ts(&path)?
+            let stamp = Self::file_stamp(&path);
+            if let Ok(counts) = self.counts.read()
+                && let Some((_, cached_stamp, cursor)) = counts.get(&key)
+                && Some(*cached_stamp) == stamp
+            {
+                *cursor
+            } else {
+                None
+            }
         };
-        // The child log records the same whole-block projection as the
-        // session file (contract 155's single consolidation source) under the
-        // CURRENT header vocabulary: one line per complete text/reasoning
-        // block, directly comparable with the parent's own rows.
+        let last_cursor: Option<(chrono::DateTime<chrono::Utc>, Option<u64>)> = match cached_cursor
+        {
+            Some((ts, seq)) => Some((ts, Some(seq))),
+            None if fresh => None,
+            None => Self::child_log_last_ts(&path)?.map(|ts| (ts, None)),
+        };
         let owned: Vec<Event> = group
             .iter()
-            .filter(|event| last_written_ts.is_none_or(|ts| event.ts > ts))
+            .filter(|event| match last_cursor {
+                None => true,
+                Some((ts, Some(seq))) => event.ts > ts || (event.ts == ts && event.seq > seq),
+                Some((ts, None)) => event.ts > ts,
+            })
             .map(|event| (*event).clone())
             .collect();
         if owned.is_empty() {
@@ -814,9 +850,17 @@ impl SessionStore {
             len: 0,
         });
         if let Ok(mut counts) = self.counts.write() {
+            // The exact dedup cursor rides the count cache: the (ts, source
+            // seq) of the LAST SOURCE event in this batch (emit order is
+            // monotone, so owned's last element carries the max pair), not
+            // the consolidated head ts the file's last line shows.
+            let cursor = owned
+                .last()
+                .map(|event| (event.ts, event.seq))
+                .expect("owned is non-empty past the early return");
             counts.insert(
                 Self::child_log_count_key(session_id, subagent_id),
-                (count + consolidated.len() as u64, stamp),
+                (count + consolidated.len() as u64, stamp, Some(cursor)),
             );
         }
         if fresh {
@@ -2366,6 +2410,93 @@ mod tests {
             .expect("reads")
             .expect("log exists");
         assert_eq!(log.events.len(), 3, "new events are not swallowed");
+    }
+
+    #[test]
+    fn test_child_log_divert_dedup_survives_consolidated_runs() {
+        // The cursor MUST come from the write-side source events, not the
+        // file's last line: the log stores the CONSOLIDATED projection whose
+        // ts is the run head's, so a line-read cursor sits stale inside the
+        // run and the re-offer re-writes every delta after the head. The
+        // exact (ts, seq) cursor keeps the whole run deduped.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let origin = EventOrigin {
+            subagent_id: "sub-run".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-1".to_owned()),
+        };
+        let delta = |seq: u64, ts: chrono::DateTime<Utc>| Event {
+            seq,
+            ts,
+            turn_id: "sub-run".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: format!("chunk {seq} "),
+            },
+            origin: Some(origin.clone()),
+        };
+        let base = Utc::now() - chrono::Duration::seconds(2);
+        let run = vec![
+            delta(1, base),
+            delta(2, base + chrono::Duration::milliseconds(10)),
+            delta(3, base + chrono::Duration::milliseconds(20)),
+        ];
+        store.append_batch(&id, &run).expect("first land");
+        store.append_batch(&id, &run).expect("re-offer of the run");
+        let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-run")
+            .expect("reads")
+            .expect("log exists");
+        assert_eq!(
+            log.events.len(),
+            1,
+            "one consolidated line; the re-offer re-wrote no run tail"
+        );
+    }
+
+    #[test]
+    fn test_child_log_divert_keeps_same_ts_newer_seq_event() {
+        // A genuinely new event whose ts EQUALS the cursor's ts must land:
+        // the cursor is lexicographic (ts, seq), so seq breaks the tie —
+        // the strict ts-only filter silently dropped it forever.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let origin = EventOrigin {
+            subagent_id: "sub-tie".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+            parent_call_id: Some("call-1".to_owned()),
+        };
+        let event = |seq: u64, ts: chrono::DateTime<Utc>| Event {
+            seq,
+            ts,
+            turn_id: "sub-tie".to_owned(),
+            kind: EventKind::SubagentStart {
+                agent_name: "worker".to_owned(),
+                subagent_id: "sub-tie".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+            origin: Some(origin.clone()),
+        };
+        let at = Utc::now() - chrono::Duration::seconds(1);
+        store
+            .append_batch(&id, &[event(1, at)])
+            .expect("first land");
+        store
+            .append_batch(&id, &[event(2, at)])
+            .expect("same-ts newer seq lands");
+        let log = crate::read_run_log(&store.sessions_dir(), &id, "sub-tie")
+            .expect("reads")
+            .expect("log exists");
+        assert_eq!(log.events.len(), 2, "the tie-broken event is not swallowed");
     }
 
     /// Removes a temp root on drop.

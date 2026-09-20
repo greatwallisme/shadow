@@ -2148,6 +2148,34 @@ fn persist_turn_tail(
     }
 }
 
+/// Dispatches one terminal event to the open subagent live view (contract
+/// 213): the single keyboard arm shared by the idle loop, the bang exec
+/// loop and the turn loop. The view owns the keyboard exclusively while
+/// open — keys it classifies drive it, every other key is swallowed (the
+/// modal discipline), and closing with Esc must never leak into the
+/// running turn below. Returns whether the event was consumed; `false`
+/// means the view is closed and the event still needs routing.
+fn dispatch_subagent_view_key(
+    model: &mut shadow_tui::render::Model,
+    event: &crossterm::event::Event,
+) -> bool {
+    let Some(view_key) = shadow_tui::render::subagent_view_key(event) else {
+        return model.subagent_view.is_some();
+    };
+    let Some(panel) = model.subagent_view.as_mut() else {
+        return false;
+    };
+    match view_key {
+        shadow_tui::render::SubagentViewKey::Up => panel.scroll_up(),
+        shadow_tui::render::SubagentViewKey::Down => panel.scroll_down(),
+        shadow_tui::render::SubagentViewKey::PageUp => panel.page(-5),
+        shadow_tui::render::SubagentViewKey::PageDown => panel.page(5),
+        shadow_tui::render::SubagentViewKey::Switch => panel.switch_next(),
+        shadow_tui::render::SubagentViewKey::Close => model.subagent_view = None,
+    }
+    true
+}
+
 /// Hydrates the open view's streams from the persisted run logs (contract
 /// 213 revision): the log is the completeness source — the core writes it
 /// producer-side, so the consumer-side lag resync (`live view lagged`,
@@ -2180,7 +2208,8 @@ fn hydrate_subagent_view_logs(
     }
 }
 
-/// Mid-turn streaming persistence (contract 155): the interactive turn loop/// lands the events it has already received on disk while the turn is still
+/// Mid-turn streaming persistence (contract 155): the interactive turn loop
+/// lands the events it has already received on disk while the turn is still
 /// running, so a crash or terminal hangup mid-turn loses at most the
 /// throttle window — not the whole turn — and `tail -f` on the session file
 /// shows blocks as they stream.
@@ -2231,19 +2260,29 @@ struct LiveTurnFlusher {
 }
 
 impl LiveTurnFlusher {
-    /// Re-baselines the buffer from the PRODUCER-side event vec after a
-    /// broadcast `Lagged` drop (contract 213 review fix). The dropped
-    /// window would otherwise park every later seq in `skipped` — the
-    /// contiguous rule sees a gap it can never heal — and mid-turn
-    /// persistence would silently freeze until turn end: a running child's
-    /// run log stopped growing, so the live view read an empty log for the
-    /// whole delegation. The producer vec (`AgentLoop::last_events`) never
-    /// loses events; the `seq > cursor` filter inside the flush keeps the
-    /// already-landed prefix from being rewritten.
+    /// Re-baselines the buffer from the PRODUCER-side event mirror after a
+    /// broadcast `Lagged` drop (contract 213 revision). The dropped window
+    /// would otherwise park every later seq in `skipped` — the contiguous
+    /// rule sees a gap it can never heal — and mid-turn persistence would
+    /// silently freeze until turn end: a running child's run log stopped
+    /// growing, so the live view read an empty log for the whole
+    /// delegation. The producer mirror never loses events. The re-baseline
+    /// drops the prefix at or below the cursor (the mid-turn flush path
+    /// carries no seq filter of its own — `persist_turn_tail`'s
+    /// `seq > cursor` lives on the TAIL path — so re-baselining with the
+    /// whole mirror would REWRITE the landed prefix into the session file)
+    /// and re-anchors `next_seq` on the unlanded tail, so the contiguous
+    /// rule accepts the events that follow instead of parking them.
     fn resync_from(&mut self, events: Vec<shadow_protocol::Event>) {
-        self.pending = events;
+        self.pending = events
+            .into_iter()
+            .filter(|event| event.seq > self.cursor)
+            .collect();
         self.skipped.clear();
-        self.next_seq = self.pending.first().map_or(0, |event| event.seq);
+        self.next_seq = self
+            .pending
+            .last()
+            .map_or(self.cursor, |event| event.seq + 1);
     }
 }
 
@@ -3379,38 +3418,9 @@ async fn event_loop(
         // swallowed, the same modal discipline the `/mcp` panel uses. The
         // check sits before the other modals' dispatch it stacks against:
         // a modal outranks a menu, and an open view outranks the router.
-        if model.subagent_view.is_some() {
-            match shadow_tui::render::subagent_view_key(&event) {
-                Some(shadow_tui::render::SubagentViewKey::Up) => {
-                    if let Some(panel) = model.subagent_view.as_mut() {
-                        panel.scroll_up();
-                    }
-                }
-                Some(shadow_tui::render::SubagentViewKey::Down) => {
-                    if let Some(panel) = model.subagent_view.as_mut() {
-                        panel.scroll_down();
-                    }
-                }
-                Some(shadow_tui::render::SubagentViewKey::PageUp) => {
-                    if let Some(panel) = model.subagent_view.as_mut() {
-                        panel.page(-5);
-                    }
-                }
-                Some(shadow_tui::render::SubagentViewKey::PageDown) => {
-                    if let Some(panel) = model.subagent_view.as_mut() {
-                        panel.page(5);
-                    }
-                }
-                Some(shadow_tui::render::SubagentViewKey::Switch) => {
-                    if let Some(panel) = model.subagent_view.as_mut() {
-                        panel.switch_next();
-                    }
-                }
-                Some(shadow_tui::render::SubagentViewKey::Close) => {
-                    model.subagent_view = None;
-                }
-                None => {}
-            }
+        // The dispatch itself is the single-source helper (one arm shared
+        // by the idle loop, the bang exec loop and the turn loop).
+        if dispatch_subagent_view_key(model, &event) {
             continue;
         }
         // The `/resume` picker owns the keyboard exclusively (contract
@@ -3667,15 +3677,12 @@ async fn event_loop(
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => model.toggle_latest_tool(),
             UiAction::OpenSubagentView => {
-                // Toggle semantics (contract 213): open over the newest
-                // card's latest row, close when already open, inert when
-                // nothing owns rows.
-                if model.subagent_view.is_some() {
-                    model.subagent_view = None;
-                } else {
-                    model.open_subagent_view();
-                    hydrate_subagent_view_logs(model, store.as_ref(), session_id.as_deref());
-                }
+                // Open over the newest card's latest row, inert when nothing
+                // owns rows. Only reachable with the view CLOSED: while it
+                // is open, Ctrl-R classifies as Close in the modal dispatch
+                // before this router (contract 213).
+                model.open_subagent_view();
+                hydrate_subagent_view_logs(model, store.as_ref(), session_id.as_deref());
             }
             UiAction::CycleMode => {
                 cycle_runtime_mode(tool_context, runtime_mode);
@@ -4475,39 +4482,9 @@ async fn submit_route(
                         // The subagent live view owns the keyboard first
                         // (contract 213): without this arm a running Esc —
                         // the bang exec's process-cancel key — would kill
-                        // the command instead of closing the view.
-                        if model.subagent_view.is_some() {
-                            match shadow_tui::render::subagent_view_key(&raw) {
-                                Some(shadow_tui::render::SubagentViewKey::Up) => {
-                                    if let Some(panel) = model.subagent_view.as_mut() {
-                                        panel.scroll_up();
-                                    }
-                                }
-                                Some(shadow_tui::render::SubagentViewKey::Down) => {
-                                    if let Some(panel) = model.subagent_view.as_mut() {
-                                        panel.scroll_down();
-                                    }
-                                }
-                                Some(shadow_tui::render::SubagentViewKey::PageUp) => {
-                                    if let Some(panel) = model.subagent_view.as_mut() {
-                                        panel.page(-5);
-                                    }
-                                }
-                                Some(shadow_tui::render::SubagentViewKey::PageDown) => {
-                                    if let Some(panel) = model.subagent_view.as_mut() {
-                                        panel.page(5);
-                                    }
-                                }
-                                Some(shadow_tui::render::SubagentViewKey::Switch) => {
-                                    if let Some(panel) = model.subagent_view.as_mut() {
-                                        panel.switch_next();
-                                    }
-                                }
-                                Some(shadow_tui::render::SubagentViewKey::Close) => {
-                                    model.subagent_view = None;
-                                }
-                                None => {}
-                            }
+                        // the command instead of closing the view. The
+                        // dispatch is the single-source helper.
+                        if dispatch_subagent_view_key(model, &raw) {
                             continue;
                         }
                         if is_bang_cancel_key(&raw)
@@ -4534,15 +4511,13 @@ async fn submit_route(
                                 model.toggle_latest_tool();
                             }
                             UiAction::OpenSubagentView => {
-                                // Same toggle semantics as the idle loop
+                                // Same open semantics as the idle loop
                                 // (contract 213); the busy exec loop only
-                                // reaches this between command batches.
-                                if model.subagent_view.is_some() {
-                                    model.subagent_view = None;
-                                } else {
-                                    model.open_subagent_view();
-                                    hydrate_subagent_view_logs(model, store, session_id.as_deref());
-                                }
+                                // reaches this between command batches, and
+                                // only with the view closed (an open view
+                                // closes in the modal dispatch above).
+                                model.open_subagent_view();
+                                hydrate_subagent_view_logs(model, store, session_id.as_deref());
                             }
                             UiAction::CaretLeft => prompt.left(),
                             UiAction::CaretRight => prompt.right(),
@@ -5345,39 +5320,9 @@ async fn drive_turn(
                 // turn and every running delegation with it (the 213 review
                 // repro: two spawned children died as `cancelled`, 0 tokens).
                 // While the view is open, Esc/Ctrl-C/Ctrl-R close it and
-                // every other key is swallowed.
-                if model.subagent_view.is_some() {
-                    match shadow_tui::render::subagent_view_key(&event) {
-                        Some(shadow_tui::render::SubagentViewKey::Up) => {
-                            if let Some(panel) = model.subagent_view.as_mut() {
-                                panel.scroll_up();
-                            }
-                        }
-                        Some(shadow_tui::render::SubagentViewKey::Down) => {
-                            if let Some(panel) = model.subagent_view.as_mut() {
-                                panel.scroll_down();
-                            }
-                        }
-                        Some(shadow_tui::render::SubagentViewKey::PageUp) => {
-                            if let Some(panel) = model.subagent_view.as_mut() {
-                                panel.page(-5);
-                            }
-                        }
-                        Some(shadow_tui::render::SubagentViewKey::PageDown) => {
-                            if let Some(panel) = model.subagent_view.as_mut() {
-                                panel.page(5);
-                            }
-                        }
-                        Some(shadow_tui::render::SubagentViewKey::Switch) => {
-                            if let Some(panel) = model.subagent_view.as_mut() {
-                                panel.switch_next();
-                            }
-                        }
-                        Some(shadow_tui::render::SubagentViewKey::Close) => {
-                            model.subagent_view = None;
-                        }
-                        None => {}
-                    }
+                // every other key is swallowed. The dispatch is the
+                // single-source helper.
+                if dispatch_subagent_view_key(model, &event) {
                     frame_dirty = false;
                     if terminal
                         .draw(|frame| renderer.draw(frame, model))
@@ -5412,13 +5357,11 @@ async fn drive_turn(
                     UiAction::ToggleLatestTool => model.toggle_latest_tool(),
                     UiAction::OpenSubagentView => {
                         // Mid-turn is exactly when the view matters
-                        // (contract 213): watch the delegation run.
-                        if model.subagent_view.is_some() {
-                            model.subagent_view = None;
-                        } else {
-                            model.open_subagent_view();
-                            hydrate_subagent_view_logs(model, store, session_id);
-                        }
+                        // (contract 213): watch the delegation run. Only
+                        // reachable with the view closed — the modal
+                        // dispatch above owns Ctrl-R while it is open.
+                        model.open_subagent_view();
+                        hydrate_subagent_view_logs(model, store, session_id);
                     }
                     UiAction::HelpToggle => model.help = !model.help,
                     // Mid-turn the input bar is NOT an editing surface (every
@@ -10242,6 +10185,112 @@ mod tests {
         );
         // Draining is complete: a second drain is empty (no re-land).
         assert!(!flusher.has_residue(), "the drain is one-shot");
+    }
+
+    #[test]
+    fn test_flusher_resync_drops_landed_prefix_and_reanchors_next_seq() {
+        // The resync fix (213 review): after a Lagged drop, the producer
+        // mirror re-baselines the flusher — but the mirror holds the WHOLE
+        // turn, so the re-baseline must (a) drop the prefix at or below the
+        // cursor (the mid-turn flush carries no seq filter of its own;
+        // keeping the prefix would REWRITE landed lines into the session
+        // file) and (b) re-anchor `next_seq` past the unlanded tail, so the
+        // contiguous rule accepts the events that follow instead of
+        // parking them in `skipped` (the pre-fix double defect).
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        // 1..=3 arrive and land mid-turn (the closer closes the run).
+        for seq in 1..=3 {
+            flusher.push(event(seq));
+        }
+        flusher.push(turn_usage_event(4, 0, 0, 0));
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 4, "the closer lands the run");
+        flusher.settle_attempt(batch, true);
+        assert_eq!(flusher.cursor, 4, "the landed prefix is on disk");
+        // The receiver lags; the producer mirror re-baselines with the
+        // whole turn (1..=5).
+        flusher.resync_from(vec![event(1), event(2), event(3), event(4), event(5)]);
+        assert!(
+            flusher.pending.iter().all(|event| event.seq > 4),
+            "the landed prefix is dropped from pending"
+        );
+        // A subsequent live event is ACCEPTED, not parked (the pre-fix
+        // next_seq sat on the mirror's first seq and parked everything).
+        flusher.push(event(6));
+        assert!(
+            flusher.skipped.is_empty(),
+            "the next live event is accepted"
+        );
+        let residue = flusher.drain_residue();
+        let seqs: Vec<u64> = residue.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![5, 6], "only the unlanded tail remains");
+    }
+
+    #[test]
+    fn test_dispatch_subagent_view_key_consumes_exclusively() {
+        // The single-source dispatch (213 review): with the view open every
+        // key is consumed — classified keys drive it, everything else is
+        // swallowed — and with it closed nothing is consumed and the model
+        // is untouched.
+        let mut model = shadow_tui::render::Model::new();
+        let press = |code: crossterm::event::KeyCode| {
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new_with_kind(
+                code,
+                crossterm::event::KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Press,
+            ))
+        };
+        // View closed: nothing is consumed, even keys the view would take.
+        assert!(
+            !super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Up)),
+            "a closed view consumes nothing"
+        );
+        // Open over nothing: inert (no rows) — still owns the keyboard.
+        assert!(!model.open_subagent_view(), "no card: the open is inert");
+        model.subagent_view = Some(shadow_tui::render::SubagentViewPanel {
+            rows: vec![shadow_tui::render::SubagentViewRow {
+                subagent_id: "s".to_owned(),
+                label: "w".to_owned(),
+            }],
+            selected: 0,
+            scroll: 0,
+            follow: false,
+        });
+        if let Some(panel) = model.subagent_view.as_mut() {
+            panel.scroll = 3;
+        }
+        assert!(
+            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Up)),
+            "a classified key is consumed"
+        );
+        assert_eq!(
+            model.subagent_view.as_ref().map(|panel| panel.scroll),
+            Some(2),
+            "the classified key drove the view"
+        );
+        assert!(
+            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Char('x'))),
+            "an unclassified key is swallowed while the view is open"
+        );
+        assert!(
+            model.subagent_view.is_some(),
+            "typing never reaches the editor"
+        );
+        assert!(
+            super::dispatch_subagent_view_key(&mut model, &press(KeyCode::Esc)),
+            "Esc is consumed"
+        );
+        assert!(model.subagent_view.is_none(), "Esc closed the view");
     }
 
     #[test]
