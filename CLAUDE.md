@@ -45,7 +45,11 @@ cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
 cargo clippy --workspace --all-targets           # 零警告为硬性标准（workspace lints 含 pedantic/cargo/restriction 组）
 cargo fmt                                        # 提交前统一格式
 cargo build -p shadow-cli                        # 主二进制 `shadow`（crates/shadow-cli）
+cargo build --release --target x86_64-unknown-linux-musl -p shadow-cli   # 静态分发二进制：musl 静态链接，任意 Linux 发行版可跑（前置：musl-tools + cmake）
+cargo build --release --target aarch64-unknown-linux-musl -p shadow-cli  # 同上 ARM64（前置：musl.cc 交叉工具链，export PATH=/opt/aarch64-linux-musl-cross/bin:$PATH）
 ```
+
+musl 静态分发接线（`.cargo/config.toml`）：两 target 的 linker 与 `CC_/AR_` 环境变量已按 triple 配置，gnu/开发/测试构建不受影响；`[profile.release]` 含 thin LTO + codegen-units=1 + strip=symbols，panic 保持 unwind（TUI 终态恢复依赖 Drop，050 契约）。
 
 agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`）：
 ```bash

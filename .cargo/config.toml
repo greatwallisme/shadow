@@ -1,0 +1,32 @@
+# Static musl distribution builds (commands in CLAUDE.md "常用命令"):
+#   cargo build --release --target x86_64-unknown-linux-musl -p shadow-cli
+#   cargo build --release --target aarch64-unknown-linux-musl -p shadow-cli
+#
+# Recipe: crt-static makes rustc drive a fully static-pie link using the
+# self-contained musl CRT shipped in the target's rust-std (verified:
+# `file` reports "static-pie linked" and the binary runs with no loader).
+# The linker stays at the target default (host cc driver + self-contained
+# objects); overriding it with Debian's musl-gcc wrapper produced dynamic
+# musl binaries that segfaulted at startup (reproduced on a zero-dependency
+# crate, so it is a toolchain-wrapper limitation, not a workspace issue).
+# The C-bearing crates (mlua vendored Lua, ring, aws-lc-sys) still need a
+# C compiler speaking musl for their object files: Debian `musl-tools`
+# provides the x86_64 wrapper, aarch64 comes from the musl.cc cross
+# toolchain (expected on PATH, e.g. /opt/aarch64-linux-musl-cross/bin).
+# cmake is required in the tree because aws-lc-sys builds through it.
+# All keys below are target-suffixed, so gnu/dev/test builds are untouched.
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+# Cross link: the default host cc/ld cannot read aarch64 objects
+# ("file in wrong format"), so drive the link through the musl.cc gcc.
+linker = "aarch64-linux-musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CC_x86_64_unknown_linux_musl = "musl-gcc"
+AR_x86_64_unknown_linux_musl = "ar"
+CC_aarch64_unknown_linux_musl = "aarch64-linux-musl-gcc"
+AR_aarch64_unknown_linux_musl = "aarch64-linux-musl-ar"
