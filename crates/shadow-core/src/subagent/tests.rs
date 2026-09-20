@@ -474,11 +474,11 @@ async fn test_report_budget_enlarged_survives_long_report() {
 }
 
 #[tokio::test]
-async fn test_text_truncation_marker_on_both_faces() {
-    // Contract 208: text past the budget truncates and the marker rides the
-    // capped event stream — the final text DERIVED from that stream ends
-    // with the same bytes, so the event face and the injection face cannot
-    // drift (contract 105's no-drift clause under the new accounting).
+async fn test_truncation_marker_report_sourced_records_full() {
+    // Contract 208 marker, contract 215 faces: text past the budget
+    // truncates in the INJECTION PROJECTION only — the injected report ends
+    // with the marker bytes derived from the capped clone, while the record
+    // face keeps the full stream untruncated and unmarked.
     let long = "x".repeat(40_000);
     let provider: Arc<dyn Provider> = Arc::new(LongTextProvider { text: long });
     let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
@@ -488,21 +488,22 @@ async fn test_text_truncation_marker_on_both_faces() {
         .expect("spawn succeeds");
     assert!(
         result.ends_with(super::TEXT_TRUNCATION_MARKER),
-        "the injected result carries the truncation marker"
+        "the injected report carries the truncation marker"
     );
     let delta = events
         .iter()
         .filter_map(|e| e.kind.text_delta_text())
         .collect::<String>();
-    assert!(
-        delta.ends_with(super::TEXT_TRUNCATION_MARKER),
-        "the capped event stream carries the same marker bytes"
-    );
     assert_eq!(
-        result, delta,
-        "event face and injection face are byte-identical"
+        delta.chars().count(),
+        40_000,
+        "the record face keeps the full text untruncated"
     );
-    let kept = delta
+    assert!(
+        !delta.contains(super::TEXT_TRUNCATION_MARKER),
+        "the record face carries no marker"
+    );
+    let kept = result
         .strip_suffix(super::TEXT_TRUNCATION_MARKER)
         .expect("marker present");
     assert_eq!(
@@ -514,10 +515,10 @@ async fn test_text_truncation_marker_on_both_faces() {
 
 #[tokio::test]
 async fn test_payload_budget_still_caps_1000() {
-    // Contract 208: the PAYLOAD ceiling is unchanged — a text-free
-    // (tool-only) child's big result truncates at the RESULT_TOKEN_CAP
-    // budget on the event face, and the final answer still reaches the
-    // parent through the independent fallback budget (contract 097/113).
+    // Contract 208 ceiling, contract 215 faces: the record face keeps the
+    // tool result FULL (the payload budget no longer truncates records),
+    // and the final answer still reaches the parent within the payload
+    // ceiling through the independent fallback budget (contract 097/113).
     let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
     let runtime = answer_tool_runtime(provider, &"f".repeat(6_000));
     let (events, result) = runtime
@@ -534,16 +535,128 @@ async fn test_payload_budget_still_caps_1000() {
             _ => None,
         })
         .sum();
-    // The payload pass charges the ToolCall arguments (~4 tokens) BEFORE
-    // the result, so the result keeps 896 of the 900 usable tokens:
-    // 896 Latin tokens = 3584 chars. The ceiling itself is unchanged.
     assert_eq!(
-        payload_chars, 3_584,
-        "the tool payload stays capped by the unchanged 1000-token budget"
+        payload_chars,
+        3 * 6_000,
+        "the record face keeps every round's full tool result (no payload \
+         truncation; the fixture serves three tool rounds)"
     );
     assert!(
         !result.is_empty() && result.chars().count() <= 3_600,
         "the fallback still delivers the (capped) product to the parent"
+    );
+}
+
+/// A provider replaying two tool-call rounds with distinct arguments and no
+/// text: round 0's large result drains the payload wallet, round 1 proves
+/// the record face keeps later calls intact (contract 215).
+#[derive(Debug)]
+struct TwoCallArgsProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for TwoCallArgsProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "two-call-args"
+    }
+
+    fn name(&self) -> &'static str {
+        "two-call-args"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let chunks: Vec<Result<ProviderChunk, ProviderError>> = match phase {
+                0 => vec![
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "c0".to_owned(),
+                        tool_name: "static".to_owned(),
+                        arguments: serde_json::json!({ "payload": "v".repeat(6_000) }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
+                    }),
+                ],
+                1 => vec![
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "static".to_owned(),
+                        arguments: serde_json::json!({ "command": "ls -la /shadow" }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
+                    }),
+                ],
+                _ => vec![Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
+                })],
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_payload_exhaustion_keeps_arguments_full() {
+    // Contract 215: the payload wallet draining in round 0 (a 6000-char
+    // result alone exceeds the 900 usable tokens) must NOT wipe later
+    // rounds on the record face — every ToolCall keeps its exact arguments
+    // (never null) and every ToolResult keeps its full inline text. The
+    // injected fallback answer stays bounded by the fresh independent
+    // budget (contract 097/113).
+    let provider: Arc<dyn Provider> = Arc::new(TwoCallArgsProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let runtime = answer_tool_runtime(provider, &"f".repeat(6_000));
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    let later_call = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCall {
+                call_id, arguments, ..
+            } if call_id == "c1" => Some(arguments),
+            _ => None,
+        })
+        .expect("round-1 tool call recorded");
+    assert_eq!(
+        later_call,
+        &serde_json::json!({ "command": "ls -la /shadow" }),
+        "the post-exhaustion call keeps its exact arguments (never null)"
+    );
+    let result_chars: usize = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Inline(text),
+                ..
+            } => Some(text.chars().count()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        result_chars, 12_000,
+        "both rounds' results stay full on the record face"
+    );
+    assert!(
+        !result.is_empty() && result.chars().count() <= 3_600,
+        "the fallback answer stays within the independent payload budget"
     );
 }
 
@@ -949,9 +1062,9 @@ async fn test_final_text_derived_from_capped_events_not_double_charged() {
         !result.is_empty(),
         "final text must survive (no double charge), got empty result"
     );
-    // The final text IS the capped event text — the same bytes are never
-    // charged twice (contract 097), now metered by the text budget
-    // (contract 208).
+    // The final text IS the capped projection of the event text — the same
+    // bytes are never charged twice (contract 097), metered by the text
+    // budget (contract 208) on the injection clone (contract 215).
     let delta_chars: usize = events
         .iter()
         .filter_map(|e| e.kind.text_delta_text())
@@ -1092,8 +1205,8 @@ async fn test_tool_only_turn_result_budget_applies() {
         combined_tokens <= super::RESULT_TOKEN_CAP as u64,
         "the combined parent-visible message ({combined_tokens}) stays within the cap"
     );
-    // The event face shows the same capped payloads (event surface =
-    // injection surface, contract 105).
+    // The record face keeps every round's result full (contract 215) while
+    // the injected message above stays within the cap.
     let event_result_tokens: u64 = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -1105,8 +1218,8 @@ async fn test_tool_only_turn_result_budget_applies() {
         })
         .sum();
     assert!(
-        event_result_tokens <= budget_tokens,
-        "event result payloads stay within the shared budget"
+        event_result_tokens > budget_tokens,
+        "record faces keep the full payloads untruncated (contract 215)"
     );
 }
 
@@ -1336,11 +1449,11 @@ async fn test_partially_charged_final_not_refunded() {
 
 #[tokio::test]
 async fn test_combined_parent_visible_within_cap() {
-    // The parent-visible payload stays within its budgets (contract 208):
-    // the payload class (tool result + call arguments) within the
-    // RESULT_TOKEN_CAP budget, the text class (report deltas) within the
-    // SUBAGENT_TEXT_TOKEN_CAP budget — and the injected result adds no
-    // charge beyond the event text it views (contract 105).
+    // The parent-visible face stays within its budgets (contract 208) while
+    // the record face stays full (contract 215): the injected report is the
+    // text class within the SUBAGENT_TEXT_TOKEN_CAP budget and adds no
+    // charge beyond the text it derives from, while the records carry the
+    // full payload class (tool result + call arguments) untruncated.
     let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
         &"v".repeat(5_000),
         &"x".repeat(4_000),
@@ -1368,9 +1481,8 @@ async fn test_combined_parent_visible_within_cap() {
         }
     }
     assert!(
-        payload <= super::RESULT_TOKEN_CAP as u64,
-        "payload charge {payload} exceeds the payload cap (the degraded-JSON \
-         argument face may round a few tokens over the usable budget)"
+        payload > super::RESULT_TOKEN_CAP as u64,
+        "the record face carries the full payload class untruncated"
     );
     assert!(
         text <= (super::SUBAGENT_TEXT_TOKEN_CAP - super::WRAPPER_RESERVE_TOKENS) as u64,
@@ -1379,7 +1491,7 @@ async fn test_combined_parent_visible_within_cap() {
     assert_eq!(
         crate::compaction::estimate_tokens(&result),
         text,
-        "the result view adds no charge beyond the event text"
+        "the injected result is the text face, untruncated within the budget"
     );
 }
 
@@ -5363,30 +5475,45 @@ async fn test_fanout_parallel_path_supersedes_serial_boundary() {
 
 #[test]
 fn test_tail_budget_charge_is_single_sited() {
-    // The emit-anchor charge (213 revision): the budgets charge each event
-    // ONCE, in the emit anchor's single helper — any second `budgets.cap`
-    // call site (the old harvest passes) would double-charge the same
-    // bytes against the shared budget. Structural anchors so a future edit
-    // cannot silently reintroduce a second charge.
+    // The injection-projection charge (contract 215 revision): the budgets
+    // charge each round's events ONCE, through the single clone-cap site in
+    // run_child — the old emit-anchor helper is gone, and any second
+    // `budgets.cap` call site would double-charge the same bytes against
+    // the shared budget. Structural anchors so a future edit cannot
+    // silently reintroduce a second charge or the anchor face.
     let subagent_source = include_str!("mod.rs");
     let events_source = include_str!("../agent/events.rs");
+    let agent_source = include_str!("../agent/mod.rs");
     let production = format!(
-        "{}{}",
+        "{}{}{}",
         &subagent_source[..subagent_source
             .find("#[cfg(test)]")
             .unwrap_or(subagent_source.len())],
         &events_source[..events_source
             .find("#[cfg(test)]")
             .unwrap_or(events_source.len())],
+        &agent_source[..agent_source
+            .find("#[cfg(test)]")
+            .unwrap_or(agent_source.len())],
     );
     assert_eq!(
         production.matches("budgets.cap(").count(),
         1,
-        "the emit anchor's charge is the single cap call site"
+        "the injection projection's charge is the single cap call site"
     );
     assert_eq!(
         production.matches("fn cap(").count(),
         1,
         "the three-pass cap is defined once"
+    );
+    assert_eq!(
+        production.matches("charge_tail_budgets").count(),
+        0,
+        "the emit-anchor charge helper must not return"
+    );
+    assert_eq!(
+        production.matches("tail_budgets").count(),
+        0,
+        "the loop-carried budget handle must not return"
     );
 }

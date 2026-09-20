@@ -325,13 +325,6 @@ pub struct AgentLoop {
     /// so the presentation layer's persistence can re-baseline from it
     /// after a lag instead of freezing until turn end.
     events_mirror: Arc<std::sync::RwLock<Vec<Event>>>,
-    /// The delegation tail budgets (contract 208) installed on a CHILD loop
-    /// by the subagent runtime: the emit anchor charges every event through
-    /// them BEFORE any face copies it, so the turn vec, the live bus, the
-    /// producer mirror and every forwarded copy hold the capped form from
-    /// one single charge. `None` on parent loops — charging is a no-op
-    /// there (the 163 zero-overhead bypass posture).
-    tail_budgets: Option<Arc<std::sync::Mutex<crate::subagent::TailBudgets>>>,
     /// Control-plane events (steer instructions) emitted outside a turn and
     /// drained into the next turn's stream, so they are persisted and resumed
     /// (contract 044).
@@ -639,7 +632,6 @@ impl AgentLoop {
             environment_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
-            tail_budgets: None,
             pending_events: Vec::new(),
             cancel,
             turn_timeout: None,
@@ -743,22 +735,6 @@ impl AgentLoop {
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = Some(timeout);
-        self
-    }
-
-    /// Installs the delegation's shared tail budgets (contract 208) on this
-    /// loop: the emit anchor charges every event through them BEFORE any
-    /// face copies it — one charge, every face capped (contract 213
-    /// revision; the harvest pass no longer re-caps, which would
-    /// double-charge the same bytes). The subagent runtime's single
-    /// child-loop construction path is the only caller; parent loops keep
-    /// `None` and never spend the branch.
-    #[must_use]
-    pub(crate) fn with_tail_budgets(
-        mut self,
-        budgets: Arc<std::sync::Mutex<crate::subagent::TailBudgets>>,
-    ) -> Self {
-        self.tail_budgets = Some(budgets);
         self
     }
 

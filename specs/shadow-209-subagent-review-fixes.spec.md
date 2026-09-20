@@ -112,11 +112,11 @@ estimate: 0.5d
   当 两遍 cap 计费执行
   那么 标记仅在首个截断点出现一次、后续 slice 文本被清空且不含第二个标记
 
-场景: 双面标记字节同源
-  测试: test_text_truncation_marker_on_both_faces
+场景: 标记注入面同源
+  测试: test_truncation_marker_report_sourced_records_full
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
-  当 两遍计费与标记追加执行
-  那么 事件面与注入面携带同一标记字节且恰一次（208 语义回归 + F3 唯一性）
+  当 注入克隆计费与标记追加执行
+  那么 注入报告携带同一标记字节且恰一次且记录面保存全量文本（208 语义回归 + 215 记录面全量 + F3 唯一性）
 
 场景: 事件面文本预算截断
   测试: test_event_text_capped_to_result_budget

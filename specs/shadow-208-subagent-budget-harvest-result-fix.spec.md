@@ -37,7 +37,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   block/ask_gated/parks_on_operator 豁免臂同构，禁 orchestrator 侧工具名匹配（319-327 行
   既有纪律）
 - D2 收割统一（场景 `首轮内部超时收割`/`后续轮 deadline 内部重装收割`/`通用错误臂收割`）：run_child 的内部超时（LoopError::TimedOut）与通用 `Err(error)` 臂均收割
-  `child.last_events()`（cap→attribute→renumber→live_send→extend），不滤 Error 事件
+  `child.last_events()`（attribute→renumber→live_send→extend；215 修订后计费不在收割链，见 `预算在派生克隆单点计费`），不滤 Error 事件
   （失败原因须在 live 面可见；Error 对 subagent origin 本就落盘，event.rs persists_mid_turn
   既有臂）；收割后 finish_gated 聚合的 SubagentUsage rounds/tokens 真实化。可观测面=场景
   `首轮内部超时收割`、`后续轮 deadline 内部重装收割`、`通用错误臂收割`
@@ -49,9 +49,9 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   `SUBAGENT_TEXT_TOKEN_CAP = 8000`（常量预留 100 wrapper，实付 7900），覆盖实测 7270 token
   报告量级；载荷面（ToolResult::Inline / ToolCall arguments / Error）维持
   RESULT_TOKEN_CAP=1000 预算（常量与 WRAPPER_RESERVE_TOKENS 不改）
-- D3 截断标记（场景 `截断标记双面一致`）：文本预算中途耗尽时，在最后一个文本事件的文本尾部追加
-  `\n[subagent report truncated]`——标记随 cap 后事件流入 capped_final_text 派生，事件面与
-  注入面自动同源，不新增 wire 事件 kind。可观测面=场景 `截断标记双面一致`
+- D3 截断标记（场景 `截断标记注入面同源`）：文本预算中途耗尽时，在注入克隆最后一个文本事件的文本尾部追加
+  `\n[subagent report truncated]`——215 修订后标记只落注入克隆，capped_final_text 从克隆派生，
+  报告与标记逐字节同源，不新增 wire 事件 kind。可观测面=场景 `截断标记注入面同源`
 - D3 回落不动：纯 tool 轮独立预算回落（097/113）原样；`fit_tokens` 加权计费原样；
   `take()` 擦除原语语义原样（仅返回是否截断的布尔供标记用）
 - 105 修订条（场景 `载荷面 1000 token 上限不放大`）：原冻结条款「cap_events 截断语义不得改」修订为「按载荷类分账的计费序」；
@@ -59,6 +59,10 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   可观测面=场景 `载荷面 1000 token 上限不放大`
 - 187 修订条：收割保证范围从「父中断 / EmptyResponse」扩展到「内部超时 / 通用错误 /
   deadline」；摘要落盘策略（persists_mid_turn）不动——失败现场以 live 面 + 真实化 usage 承载
+- 215 修订条（场景 `预算在派生克隆单点计费`/`记录面参数全量`/`记录面结果文本全量`）：计费点从
+  发射锚（213 修订）迁至 run_child 每轮的注入克隆——TailBudgets 三 pass 机制原样；镜像/收割/
+  子日志记录面收未裁剪事件，ToolCall `arguments` 不再为预算置 null、ToolResult 文本不再为预算
+  清空；105 修订条与两禁止做原样保留。可观测面=场景 `预算在派生克隆单点计费`/`记录面参数全量`/`记录面结果文本全量`
 
 ## 边界
 
@@ -206,17 +210,17 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   当 文本预算计费
   那么 报告全量存活且不含截断标记
 
-场景: 截断标记双面一致
-  测试: test_text_truncation_marker_on_both_faces
+场景: 截断标记注入面同源
+  测试: test_truncation_marker_report_sourced_records_full
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
-  当 两遍计费与标记追加执行
-  那么 最终文本以截断标记结尾且 cap 后事件流携带同一标记字节
+  当 注入克隆计费与标记追加执行
+  那么 注入报告以截断标记结尾且记录面事件流保存全量文本
 
 场景: 载荷面 1000 token 上限不放大
   测试: test_payload_budget_still_caps_1000
   假设 无文本事件、仅大 ToolResult::Inline 载荷
   当 载荷预算计费
-  那么 载荷在 RESULT_TOKEN_CAP 预算内截断且 final 走独立回落预算
+  那么 记录面保存全量载荷文本且回落产物仍在 RESULT_TOKEN_CAP 预算内
 
 场景: 纯 tool 轮回落回归
   测试: test_tool_only_turn_final_survives_independent_budget
@@ -233,7 +237,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
 场景: 最终文本派生回归
   测试: test_final_text_derived_from_capped_events_not_double_charged
   假设 文本轮完成
-  当 最终文本从 cap 后事件流派生
+  当 最终文本从 cap 后注入克隆派生
   那么 不重读 child.messages 且不二次计费（原语义原样）
 
 场景: CJK 加权回归
@@ -248,9 +252,9 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   当 预算计费
   那么 计费权重与既有基线一致（原语义原样，文本面上限按 208 修订为准）
 
-场景: 预算在发射锚点单点计费
+场景: 预算在派生克隆单点计费
   测试: test_tail_budget_charge_is_single_sited
-  假设 子代理循环携带共享 TailBudgets（213 修订：发射锚点逐事件计费）
+  假设 run_child 持有共享 TailBudgets（215 修订：派生克隆逐轮计费）
   当 扫描生产代码的 cap 调用面
-  那么 计费点恰一处、三段裁剪算法定义恰一处（二次计费面结构性排除）
+  那么 计费点恰一处、三段裁剪算法定义恰一处且发射锚无计费（二次计费面结构性排除）
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景与 105/187/206 既有修复合约结构一致，无 Rule 提升面 -->

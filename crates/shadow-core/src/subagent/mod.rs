@@ -1042,18 +1042,19 @@ impl SubagentRuntime {
         // order of magnitude above the payload budget, and the PAYLOAD
         // budget (tool results / call arguments / errors) keeps the
         // RESULT_TOKEN_CAP ceiling. The final text is still DERIVED from the
-        // already-capped TextDelta stream, never re-read from
-        // `child.messages()`: charging the same bytes twice is forbidden
-        // (contract 097/105).
-        // The budgets charge at the EMIT ANCHOR (contract 213 revision): the
-        // child loop carries the shared handle and truncates each event
-        // BEFORE any face copies it, so the turn vec, the live bus, the
-        // producer mirror and every relay-forwarded copy hold the capped
-        // form from one single charge — the harvest pass no longer re-caps
-        // (a second pass would double-charge the same bytes against the
-        // same budget).
-        let budgets = std::sync::Arc::new(std::sync::Mutex::new(TailBudgets::new()));
-        let mut child = child.with_tail_budgets(std::sync::Arc::clone(&budgets));
+        // capped stream, never re-read from `child.messages()`: charging the
+        // same bytes twice is forbidden (contract 097/105).
+        // The budgets charge the INJECTION PROJECTION (contract 215 revision
+        // of the 213 emit-anchor placement): each round's events are capped
+        // through a clone — the single cap call site — and only the report
+        // derivation reads that clone. The record faces (the turn vec the
+        // harvest extends, the producer mirror the live relay tails, the
+        // per-child run log the store diverts) keep the full-fidelity events:
+        // call arguments and result texts survive payload exhaustion
+        // verbatim, so the run stays traceable (the audit-real-world failure
+        // this fixes: a first round of large reads drained the wallet and
+        // every later `bash` call logged `arguments: null`).
+        let mut budgets = TailBudgets::new();
         let mut capped_final_text = String::new();
         // The fallback discriminator is the PRE-truncation event shape: did
         // the child produce ANY text delta at all? A text that the budget
@@ -1157,13 +1158,15 @@ impl SubagentRuntime {
                     // the child's internal turn id (`turn-1`, `turn-2`, …)
                     // to the spawn's own identity over the child's payload.
                     Self::attribute_tail(&mut turn_events, origin);
-                    // The final text is the accumulated (already-capped)
-                    // streamed assistant text — the bytes were charged
-                    // exactly once when the events were capped above, so
-                    // deriving the final text here does NOT spend the budget
-                    // again. The dual-form accessor (contract 155) keeps the
-                    // derivation valid whichever form the stream carries.
-                    for event in &turn_events {
+                    // The final text derives from the capped CLONE (the
+                    // injection projection) — the bytes were charged exactly
+                    // once, on that clone, so deriving here does NOT spend
+                    // the budget again. The dual-form accessor (contract
+                    // 155) keeps the derivation valid whichever form the
+                    // stream carries.
+                    let mut injection = turn_events.clone();
+                    budgets.cap(&mut injection);
+                    for event in &injection {
                         if let Some(text) = event.kind.streamed_text() {
                             capped_final_text.push_str(text);
                         }
@@ -1269,16 +1272,15 @@ impl SubagentRuntime {
         }
         if !saw_text_delta {
             // A tool-only child produced no text deltas: the final text is
-            // the aggregate of its tool results (the child's actual product)
-            // from the ALREADY-CAPPED event stream — the event surface IS
-            // the injection surface, so the same bytes are never charged
-            // twice (contract 105). The aggregate is then bounded by a FRESH
-            // independent budget so the result still reaches the parent even
-            // when the event budget was spent on tool payloads (contract
-            // 097/113). The child's assistant message content is NOT a
-            // fallback source: it is only ever populated by TextDelta
-            // accumulation, so on this branch it is always empty (contract
-            // 113 dead-source regression).
+            // the aggregate of its tool results (the child's actual product).
+            // Since the 215 revision the records hold full-fidelity results,
+            // and the aggregate is bounded by a FRESH independent budget —
+            // charged once here — so the result still reaches the parent
+            // within the payload ceiling no matter how much the records
+            // carry (contract 097/113). The child's assistant message
+            // content is NOT a fallback source: it is only ever populated by
+            // TextDelta accumulation, so on this branch it is always empty
+            // (contract 113 dead-source regression).
             let parts: Vec<String> = events
                 .iter()
                 .filter_map(|event| match &event.kind {
