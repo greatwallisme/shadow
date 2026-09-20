@@ -30,23 +30,29 @@ estimate: 0.5d
   doc（原 972-975 行）、`#[expect]` reason（原 982 行）——同步重写为与实现一致的单一语义源，
   不再出现「queue-adjusted」「排队计入边界预算」等已废止措辞
 - F3 标记唯一（场景 `截断标记每次委派至多一次`）：`TailBudgets` 持标记已置位旗标，
-  `TEXT_TRUNCATION_MARKER` 每次委派至多追加一次——置于首个截断点的最后文本事件；后续轮
-  被丢弃的文本静默截断不再重复标记（截断事实已由首标记承载）。场景 `事件面文本预算截断`
-  按此修订（原「后续 delta 仅标记」钉死双标记语义，废止）
-- F4 错误消息保底（场景 `错误消息在载荷预算耗尽后保底`）：新增
-  `ERROR_MESSAGE_FLOOR_TOKENS = 100` 与 `take_with_floor`——载荷预算可付时按剩余截断
-  （原语义原样），付不起时错误消息保底 floor token 不清空；`EventKind::Error` 的计费臂
-  换用之。失败原因在 live 面与记录面不再被前轮载荷击穿抹除。可观测面=场景
-  `错误消息在载荷预算耗尽后保底`、回归场景 `错误与工具参数共享受载荷预算`
-- F5 reasoning 封顶（场景 `reasoning 流按独立预算封顶`）：`shadow-protocol` 的
-  `EventKind` 新增 `streamed_reasoning_mut`（与 `streamed_text_mut` 同构，盖
-  ReasoningDelta/ReasoningText 双形态）；`TailBudgets` 新增第三独立预算
-  `SUBAGENT_REASONING_TOKEN_CAP = 2000`（报告 8000 > reasoning 2000 > 载荷 1000），
-  `cap` 增第三遍计费。reasoning 是 observability 面不注入父对话，截断不加标记。可观测面=
-  场景 `reasoning 流按独立预算封顶`、`reasoning 封顶不侵占报告与载荷预算`
+  `TEXT_TRUNCATION_MARKER` 每次委派至多追加一次；后续轮被丢弃的文本静默截断不再重复
+  标记（截断事实已由首标记承载）。场景 `报告面文本预算截断` 按此修订（原「后续 delta
+  仅标记」钉死双标记语义，废止）。215 二次修订落点=首个截断轮的报告投影尾部
+- F4 错误消息保底（场景 `错误消息在载荷预算耗尽后保底`，215 二次修订废止）：曾新增
+  `ERROR_MESSAGE_FLOOR_TOKENS = 100` 与 `take_with_floor`——载荷预算可付时按剩余截断，
+  付不起时错误消息保底 floor token 不清空。215 记录/注入解耦后载荷面整体退役：记录面
+  全量保存错误消息（可观测性由记录面承接，floor 保护对象不复存在），floor 原语与场景
+  `错误消息在载荷预算耗尽后保底`、`错误与工具参数共享受载荷预算` 一并退役
+- F5 reasoning 封顶（场景 `reasoning 流按独立预算封顶`，215 二次修订废止计费面）：
+  曾新增 `SUBAGENT_REASONING_TOKEN_CAP = 2000` 预算与 `cap` 第三遍计费
+  （`streamed_reasoning_mut` 访问器保留于 shadow-protocol）。215 记录/注入解耦后
+  reasoning 记录面全量保存、注入面仅文本——reasoning 截断计费失去消费者，第三遍随
+  载荷面一并退役，场景 `reasoning 流按独立预算封顶`、`reasoning 封顶不侵占报告与
+  载荷预算` 退役
+- 215 二次修订条（评审修复：注入克隆逐轮三趟计费的 payload/reasoning 两趟零消费者、
+  纯 tool 委派整轮 clone 成死功）：`TailBudgets` 瘦身为文本钱包+标记旗标，run_child
+  以零拷贝文本投影逐轮计费（`take_report_text` 借用切片截断、`take_view` 擦除原语、
+  `place_truncation_marker` 报告尾部落标记）——注入报告有界与标记逐字节同源不变、
+  记录面全量不变、独立回落不变（097/113）。可观测面=场景 `报告面文本预算截断`、
+  `截断标记每次委派至多一次`、`标记注入面同源`
 - 常量与计费原语不动：`RESULT_TOKEN_CAP`/`WRAPPER_RESERVE_TOKENS`/
   `SUBAGENT_TEXT_TOKEN_CAP` 值原样；`fit_tokens` 加权原样；文本/载荷两遍计费序原样
-  （208 D3 分账不重开）
+  （208 D3 分账不重开）。215 二次修订废止其中的载荷计费序（文本趟+独立回落保留）
 
 ## 边界
 
@@ -108,57 +114,33 @@ estimate: 0.5d
 
 场景: 截断标记每次委派至多一次
   测试: test_text_truncation_marker_placed_once_per_delegation
-  假设 首个 slice 文本超文本预算耗尽、后续 slice 再产文本
-  当 两遍 cap 计费执行
-  那么 标记仅在首个截断点出现一次、后续 slice 文本被清空且不含第二个标记
+  假设 首轮文本超文本预算耗尽、后续轮再产文本
+  当 两轮文本投影计费执行
+  那么 标记恰出现一次且落首个截断轮的报告尾部、后续轮文本被清空且不含第二个标记
 
 场景: 标记注入面同源
   测试: test_truncation_marker_report_sourced_records_full
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
-  当 注入克隆计费与标记追加执行
+  当 文本投影计费与标记追加执行
   那么 注入报告携带同一标记字节且恰一次且记录面保存全量文本（208 语义回归 + 215 记录面全量 + F3 唯一性）
 
-场景: 事件面文本预算截断
+场景: 报告面文本预算截断
   测试: test_event_text_capped_to_result_budget
-  假设 文本超预算耗尽后再入后续 delta
-  当 cap 计费执行
-  那么 首 slice 截断至预算加唯一标记、后续 delta 清空且无第二标记（按 F3 修订）
-
-场景: 错误消息在载荷预算耗尽后保底
-  测试: test_error_message_keeps_floor_under_exhausted_payload
-  假设 前 slice 大 ToolResult 耗尽载荷预算、后 slice 含错误事件
-  当 cap 计费执行
-  那么 错误消息按 ERROR_MESSAGE_FLOOR_TOKENS 保底存活不清空
-
-场景: 错误与工具参数共享受载荷预算
-  测试: test_error_and_tool_args_share_payload_budget_not_text
-  假设 载荷预算充足且事件流含大错误消息
-  当 cap 计费执行
-  那么 错误消息按载荷预算截断且不触碰文本预算（208 语义回归）
-
-场景: reasoning 流按独立预算封顶
-  测试: test_reasoning_stream_capped
-  假设 事件流含超 SUBAGENT_REASONING_TOKEN_CAP 的 ReasoningDelta 累计
-  当 cap 计费执行
-  那么 reasoning 文本在 2000 token 预算内截断且不加截断标记
-
-场景: reasoning 封顶不侵占报告与载荷预算
-  测试: test_reasoning_budget_independent_of_text
-  假设 reasoning 计费满额后同一事件流再入报告文本与工具载荷
-  当 cap 计费执行
-  那么 报告与载荷按各自预算原样计费互不挤占
+  假设 文本超预算耗尽后再入后续轮文本
+  当 文本投影计费执行
+  那么 报告截断至预算加唯一标记、后续轮清空且无第二标记（按 F3 修订；215 二次修订后裁剪仅在注入投影、记录面全量）
 
 场景: 文本优先——载荷击穿后报告存活
   测试: test_text_survives_payload_exhaustion
   假设 事件流含超载荷预算的大 ToolResult 与其后的报告 TextDelta
-  当 两遍计费执行
-  那么 报告完整存活、载荷被截、互不挤占（208 语义回归）
+  当 文本投影计费执行
+  那么 报告完整存活、记录面保存全量载荷、互不挤占（208 语义回归 + 215 二次修订）
 
 场景: 载荷面 1000 token 上限不放大
   测试: test_payload_budget_still_caps_1000
   假设 纯 tool 轮大载荷
-  当 载荷预算计费
-  那么 载荷在 RESULT_TOKEN_CAP 预算内截断（208 语义回归）
+  当 独立回落预算计费
+  那么 记录面保存全量载荷文本且回落产物在 RESULT_TOKEN_CAP 预算内（208 语义回归 + 215 记录面全量）
 
 场景: 放大后的报告预算容纳长报告
   测试: test_report_budget_enlarged_survives_long_report
@@ -172,7 +154,7 @@ estimate: 0.5d
     替身: scripted_provider
   假设 子代理边界 turn_timeout 武装且子循环先产出事件再超时
   当 run_child 返回 Err
-  那么 已产出事件收割、usage rounds 大于 0（208 语义回归，F4 保底适用于收割尾）
+  那么 已产出事件收割、usage rounds 大于 0（208 语义回归，失败原因由记录面全量承载）
 
 场景: 后续轮 deadline 内部重装收割
   测试:
@@ -188,3 +170,4 @@ estimate: 0.5d
   当 run_child 落入通用 Err 臂
   那么 事件收割进 events 且 rounds 大于 0、仍返回 Failed（208 语义回归）
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景，与 105/187/206/208 既有修复合约结构一致，无 Rule 提升面 -->
+<!-- lint-ack: decision-coverage — F4/F5 的载荷保底与 reasoning 计费面经 215 二次修订废止（记录面全量承接其保护对象），废止决策按历史保留、其场景随机制一并退役 -->

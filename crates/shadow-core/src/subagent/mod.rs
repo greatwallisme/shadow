@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use shadow_protocol::event::EventOrigin;
-use shadow_protocol::{Event, EventKind, ToolResultRef};
+use shadow_protocol::{Event, EventKind};
 use shadow_provider::{ChatMessage, Provider};
 use thiserror::Error;
 
@@ -55,22 +55,6 @@ pub const SUBAGENT_TEXT_TOKEN_CAP: usize = 8000;
 /// budget drops stays unmarked — a second marker would read as a second,
 /// separate cut in the parent's transcript.
 const TEXT_TRUNCATION_MARKER: &str = "\n[subagent report truncated]";
-/// Reasoning budget for a subagent's parent-visible chain-of-thought
-/// (contract 209): 2000 tokens, its own class between the report (8000)
-/// and the tool payload (1000). Reasoning is observability — never
-/// injected into the parent conversation — but an uncapped stream is an
-/// unbounded parent-visible surface, so it is metered separately and
-/// truncated WITHOUT the report marker: nothing on this face claims to be
-/// the delegation's product.
-pub const SUBAGENT_REASONING_TOKEN_CAP: usize = 2000;
-/// The guaranteed floor for an error message under the payload budget
-/// (contract 209): a budget exhausted by earlier turns' tool results must
-/// not wipe the classified failure reason from the record face, so the
-/// message keeps at least this many tokens even when the budget cannot
-/// pay for them (the charge saturates at zero — no overdraw past what is
-/// left).
-const ERROR_MESSAGE_FLOOR_TOKENS: u64 = 100;
-
 /// Errors surfaced by the subagent runtime.
 #[derive(Debug, Error)]
 pub enum SubagentError {
@@ -1036,24 +1020,22 @@ impl SubagentRuntime {
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
         let max_turns = spec.max_turns.unwrap_or(1);
-        // TWO result budgets bound what the parent can read (contract 208
-        // revision of the unified 097 accounting): the TEXT budget carries
-        // the child's report — the delegation's actual product — sized an
-        // order of magnitude above the payload budget, and the PAYLOAD
-        // budget (tool results / call arguments / errors) keeps the
-        // RESULT_TOKEN_CAP ceiling. The final text is still DERIVED from the
-        // capped stream, never re-read from `child.messages()`: charging the
-        // same bytes twice is forbidden (contract 097/105).
-        // The budgets charge the INJECTION PROJECTION (contract 215 revision
-        // of the 213 emit-anchor placement): each round's events are capped
-        // through a clone — the single cap call site — and only the report
-        // derivation reads that clone. The record faces (the turn vec the
-        // harvest extends, the producer mirror the live relay tails, the
-        // per-child run log the store diverts) keep the full-fidelity events:
-        // call arguments and result texts survive payload exhaustion
-        // verbatim, so the run stays traceable (the audit-real-world failure
-        // this fixes: a first round of large reads drained the wallet and
-        // every later `bash` call logged `arguments: null`).
+        // The parent reads ONE bounded product (contract 208 text face,
+        // contract 215 projection): the child's report — the delegation's
+        // actual product — metered by the TEXT budget, plus the fresh-budget
+        // tool-only fallback below (contract 097/113). The report derives
+        // from a ZERO-COPY text projection (contract 215 text-only charge):
+        // each round's text contributions are truncated through a borrowed
+        // view — no per-round event clone — because the record faces (the
+        // turn vec the harvest extends, the producer mirror the live relay
+        // tails, the per-child run log the store diverts) keep the
+        // full-fidelity events and nothing reads a capped payload or
+        // reasoning stream anymore. The former payload and reasoning passes
+        // charged only the injection clone after the 215 split, so their
+        // truncations had no reader (the review finding this revision
+        // fixes); the audit-real-world failure 215 fixed stays fixed —
+        // records keep `arguments` and result texts verbatim no matter how
+        // the wallet drains.
         let mut budgets = TailBudgets::new();
         let mut capped_final_text = String::new();
         // The fallback discriminator is the PRE-truncation event shape: did
@@ -1158,18 +1140,28 @@ impl SubagentRuntime {
                     // the child's internal turn id (`turn-1`, `turn-2`, …)
                     // to the spawn's own identity over the child's payload.
                     Self::attribute_tail(&mut turn_events, origin);
-                    // The final text derives from the capped CLONE (the
-                    // injection projection) — the bytes were charged exactly
-                    // once, on that clone, so deriving here does NOT spend
-                    // the budget again. The dual-form accessor (contract
-                    // 155) keeps the derivation valid whichever form the
+                    // The report accumulates a zero-copy text projection of
+                    // the round (contract 215): each contribution is charged
+                    // and truncated through a borrowed slice — the bytes are
+                    // charged exactly once, and the record vec is never
+                    // cloned or mutated. The dual-form accessor (contract
+                    // 155) keeps the projection valid whichever form the
                     // stream carries.
-                    let mut injection = turn_events.clone();
-                    budgets.cap(&mut injection);
-                    for event in &injection {
+                    let mut round_truncated = false;
+                    for event in &turn_events {
                         if let Some(text) = event.kind.streamed_text() {
-                            capped_final_text.push_str(text);
+                            let (kept, truncated) = budgets.take_report_text(text);
+                            round_truncated |= truncated;
+                            capped_final_text.push_str(kept);
                         }
+                    }
+                    if round_truncated {
+                        // The once-per-delegation marker rides the first
+                        // truncating round's tail — byte-identical to the
+                        // former clone's last-text-event placement, because
+                        // only text contributions reach the accumulator
+                        // (contract 209 single-marker clause).
+                        budgets.place_truncation_marker(&mut capped_final_text);
                     }
                     // Live forwarding (contract 187, review fix 187-F7 /
                     // 188-F6): the harvested, attributed, capped tail hits
@@ -1375,37 +1367,37 @@ impl ResultBudget {
     /// Returns true when any characters were dropped (contract 208: the
     /// text pass uses this to place the truncation marker).
     fn take(&mut self, text: &mut String) -> bool {
-        let available = self.remaining_tokens;
-        self.take_within(text, available)
-    }
-
-    /// Truncates `text` to `available` tokens and charges the KEPT prefix
-    /// against the budget, saturating at zero — a floor above the remaining
-    /// budget keeps its tokens without overdrawing past what is left.
-    fn take_within(&mut self, text: &mut String, available: u64) -> bool {
-        if available == 0 {
-            let dropped = !text.is_empty();
-            text.clear();
-            return dropped;
-        }
-        let (fit_chars, kept_tokens) = fit_tokens(text, available);
-        let truncated = text.chars().count() > fit_chars;
+        let (kept, truncated) = self.take_view(text);
         if truncated {
-            let kept: String = text.chars().take(fit_chars).collect();
-            *text = kept;
+            *text = kept.to_owned();
         }
-        self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
         truncated
     }
 
-    /// Takes text through the budget with a guaranteed floor (contract
-    /// 209): a budget that cannot pay [`ERROR_MESSAGE_FLOOR_TOKENS`] still
-    /// keeps that many tokens of the text — a classified failure reason
-    /// must never be fully wiped by payloads charged earlier in the same
-    /// delegation.
-    fn take_with_floor(&mut self, text: &mut String, floor_tokens: u64) -> bool {
-        let available = self.remaining_tokens.max(floor_tokens);
-        self.take_within(text, available)
+    /// Zero-copy view of [`Self::take`]: computes the same kept prefix and
+    /// the same charge, but returns it as a borrowed slice instead of
+    /// mutating an owned String — the report projection (contract 215)
+    /// accumulates these views and clones no event payload. The 209 floor
+    /// variant died with the payload face: records keep error messages in
+    /// full and nothing reads a capped clone anymore.
+    fn take_view<'a>(&mut self, text: &'a str) -> (&'a str, bool) {
+        let available = self.remaining_tokens;
+        if available == 0 {
+            return ("", !text.is_empty());
+        }
+        let (fit_chars, kept_tokens) = fit_tokens(text, available);
+        let truncated = text.chars().count() > fit_chars;
+        let kept = if truncated {
+            // Byte index of the fit_chars-th char: the same char-boundary
+            // cut `take` collects, without the owned String.
+            text.char_indices()
+                .nth(fit_chars)
+                .map_or(text, |(index, _)| &text[..index])
+        } else {
+            text
+        };
+        self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
+        (kept, truncated)
     }
 
     /// Caps a standalone result string through this budget (used for the
@@ -1418,16 +1410,17 @@ impl ResultBudget {
     }
 }
 
-/// The three per-delegation result budgets (contract 208, reasoning face
-/// added by 209): TEXT first, reasoning second, payload third. Replaces the
-/// single unified `cap_events` pass whose interleaved accounting let a
-/// large tool result spend the whole budget before the child ever wrote
-/// its report.
+/// The per-delegation report budget (contract 208 text face). The payload
+/// and reasoning faces were removed by the 215 record/injection split:
+/// records keep full-fidelity results, arguments and reasoning, and the
+/// parent-visible surface is the text report plus the fresh-budget
+/// tool-only fallback (contract 097/113), so nothing reads a capped
+/// payload or reasoning stream anymore. The wallet keeps first claim on
+/// the report — the property the 208 revision of the unified 097
+/// accounting introduced.
 #[derive(Debug)]
 pub(crate) struct TailBudgets {
     text: ResultBudget,
-    payload: ResultBudget,
-    reasoning: ResultBudget,
     /// The truncation marker is placed at most ONCE per delegation
     /// (contract 209): the first text-budget exhaustion marks the cut;
     /// later text the budget drops stays unmarked, so the injected report
@@ -1439,89 +1432,29 @@ impl TailBudgets {
     fn new() -> Self {
         Self {
             text: ResultBudget::with_cap(SUBAGENT_TEXT_TOKEN_CAP),
-            payload: ResultBudget::new(),
-            reasoning: ResultBudget::with_cap(SUBAGENT_REASONING_TOKEN_CAP),
             marker_placed: false,
         }
     }
 
-    /// Three-pass capping (contract 208 revision of the 105 accounting
-    /// order, reasoning face added by 209): pass 1 charges streamed
-    /// assistant text against the TEXT budget — the report gets first
-    /// claim — and, on the FIRST exhaustion, appends the truncation marker
-    /// to the LAST text-bearing event so the capped stream and the final
-    /// text derived from it stay byte-identical; pass 2 charges streamed
-    /// reasoning against its own observability budget (no marker — this
-    /// face is never injected); pass 3 charges tool payloads (results /
-    /// call arguments / errors) against the PAYLOAD budget, errors under a
-    /// guaranteed floor. Returns true when the text pass truncated.
-    pub(crate) fn cap(&mut self, events: &mut [Event]) -> bool {
-        let mut truncated = false;
-        for event in events.iter_mut() {
-            // Streamed assistant text extracts through the protocol's
-            // dual-form accessor (contract 155), so both the delta and the
-            // whole-block forms are capped by one arm.
-            if let Some(text) = event.kind.streamed_text_mut()
-                && self.text.take(text)
-            {
-                truncated = true;
-            }
-        }
-        if truncated
-            && !self.marker_placed
-            && let Some(text) = events
-                .iter_mut()
-                .rev()
-                .find(|event| event.kind.streamed_text().is_some())
-                .and_then(|event| event.kind.streamed_text_mut())
-        {
-            text.push_str(TEXT_TRUNCATION_MARKER);
+    /// Charges one report text contribution through the text wallet
+    /// (contract 208 text pass): truncates to what the wallet still pays
+    /// (CJK-weighted, on a char boundary) and returns the KEPT prefix as a
+    /// borrowed slice, so the report derivation clones nothing and the
+    /// record face is never touched. Returns true when any characters were
+    /// dropped — the caller places the truncation marker at the round tail.
+    fn take_report_text<'a>(&mut self, text: &'a str) -> (&'a str, bool) {
+        self.text.take_view(text)
+    }
+
+    /// Places the truncation marker at most once per delegation (contract
+    /// 209) at the tail of the report accumulator. Only text contributions
+    /// reach the accumulator, so this tail placement is byte-identical to
+    /// the former clone's last-text-event placement.
+    fn place_truncation_marker(&mut self, report: &mut String) {
+        if !self.marker_placed {
+            report.push_str(TEXT_TRUNCATION_MARKER);
             self.marker_placed = true;
         }
-        for event in events.iter_mut() {
-            // Chain-of-thought is capped by the SAME dual-form one-arm
-            // shape (contract 155): its budget is independent of the
-            // report's, and truncation here is silent — the reasoning face
-            // is observability only.
-            if let Some(text) = event.kind.streamed_reasoning_mut() {
-                self.reasoning.take(text);
-            }
-        }
-        for event in events.iter_mut() {
-            match &mut event.kind {
-                EventKind::ToolResult {
-                    reference: ToolResultRef::Inline(text),
-                    ..
-                } => {
-                    self.payload.take(text);
-                }
-                EventKind::ToolCall { arguments, .. } => {
-                    let mut rendered = arguments.to_string();
-                    self.payload.take(&mut rendered);
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&rendered) {
-                        *arguments = parsed;
-                    } else if rendered.is_empty() {
-                        *arguments = serde_json::Value::Null;
-                    } else {
-                        // Truncation cut the JSON mid-structure so it no
-                        // longer parses. Keeping the original uncapped value
-                        // would silently bypass the budget; degrade to the
-                        // truncated text as a JSON string so the cap always
-                        // holds and the payload stays valid JSON.
-                        *arguments = serde_json::Value::String(rendered);
-                    }
-                }
-                EventKind::Error { message, .. } => {
-                    // The failure reason rides under the floor (contract
-                    // 209): a payload budget exhausted by earlier turns'
-                    // tool results must not wipe it from the record face.
-                    self.payload
-                        .take_with_floor(message, ERROR_MESSAGE_FLOOR_TOKENS);
-                }
-                _ => {}
-            }
-        }
-        truncated
     }
 }
 

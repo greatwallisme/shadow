@@ -17,18 +17,26 @@ run_child 的注入克隆：注入报告维持 208 上限，记录面收全量�
 
 ## 已定决策
 
-- D1 计费点搬迁（场景 `预算在派生克隆单点计费`/`发射锚计费面结构性移除`）：`emit_event` 的
+- D1 计费点搬迁（场景 `预算在文本投影单点计费`/`发射锚计费面结构性移除`）：`emit_event` 的
   `charge_tail_budgets` 调用删除，`with_tail_budgets` 挂载与 `tail_budgets` 字段删除；
   `TailBudgets` 改由 `run_child` 持有，每轮对 `turn_events` 克隆执行一次 cap，
   `capped_final_text` 从 capped 克隆派生。扣费仍每字节恰一次（结构性测试钉定 cap 调用面恰一处）
 - D2 记录面全量（场景 `记录面参数全量`/`记录面结果文本全量`）：镜像（213 relay 轮询源）、
   轮尾收割、211 分流子日志收到未经预算裁剪的原始事件——载荷耗尽后 `arguments`
   逐字节保留（不再为预算置 null），ToolResult Inline 文本全量保留（不再为预算清空）
-- D3 注入面有界（场景 `注入报告有界且带标记`）：报告=文本面从 capped 克隆派生，
+- D3 注入面有界（场景 `注入报告有界且带标记`）：报告=文本面经投影派生，
   `SUBAGENT_TEXT_TOKEN_CAP` 与 `RESULT_TOKEN_CAP` 与 `WRAPPER_RESERVE_TOKENS` 常量不动
-  （105 冻结保持）；截断标记只落注入克隆最后一个文本事件，与 `capped_final_text` 逐字节同源
-- D4 机制原样（场景 `预算内双面一致回归`/`预算在派生克隆单点计费`）：`TailBudgets` 三 pass
-  计费序、`fit_tokens` 加权、per-delegation 共享钱包、`take()` 擦除原语全部不变
+  （105 冻结保持）；截断标记落首个截断轮的报告投影尾部（二次修订落点，与 `capped_final_text`
+  逐字节同源）。原「只落注入克隆最后一个文本事件」随二次修订的零拷贝投影废止——落点逐字节等价
+- D4 机制原样（场景 `预算内双面一致回归`，二次修订收窄）：`fit_tokens` 加权、
+  per-delegation 共享钱包、`take()` 擦除原语不变；原「三 pass 计费序不变」由二次修订
+  废止——payload/reasoning 两趟在记录面全量解耦后零消费者，随注入克隆一并退役，文本趟+独立回落保留
+- D7 零拷贝文本投影（215 二次修订条，场景 `预算在文本投影单点计费`）：评审确认注入克隆
+  逐轮三趟计费中 payload/reasoning 两趟零消费者、纯 tool 委派整轮 clone 为死功——
+  `TailBudgets` 瘦身为文本钱包+标记旗标，run_child 以 `take_report_text`/`take_view`/
+  `place_truncation_marker` 逐轮零拷贝计费，报告字节与原克隆派生逐字节一致；
+  `ERROR_MESSAGE_FLOOR_TOKENS`/`SUBAGENT_REASONING_TOKEN_CAP`/`take_with_floor` 退役，
+  其保护对象由记录面全量承接。可观测面=场景 `预算在文本投影单点计费`、`注入报告有界且带标记`
 - D5 回落原样（场景 `纯 tool 轮回落回归`）：纯 tool 轮独立预算回落（097/113）不动，
   回落产物仍在载荷上限内
 - D6 父循环零行为（场景 `发射锚计费面结构性移除`）：父循环本就无预算（None 分支从不 spend），
@@ -49,7 +57,7 @@ run_child 的注入克隆：注入报告维持 208 上限，记录面收全量�
 ### Forbidden
 
 - 不改 shadow-protocol 事件词汇与 wire schema（Event 与 EventKind 形状不变）
-- 不改三个预算常量与 `TailBudgets` 计费算法
+- 不改三个预算常量与 `TailBudgets` 文本趟计费算法（二次修订废止三 pass 冻结：payload/reasoning 面退役）
 - 不改 211 分流写入器（shadow-rollout subagent_log）与 213 视图消费器
 - 不改父会话 `persists_mid_turn` 排除（父会话文件继续不落子代理载荷流）
 - 不引入新依赖
@@ -71,20 +79,20 @@ run_child 的注入克隆：注入报告维持 208 上限，记录面收全量�
 场景: 注入报告有界且带标记
   测试: test_truncation_marker_report_sourced_records_full
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
-  当 `turn_events` 克隆计费与标记追加执行
+  当 文本投影计费与标记追加执行
   那么 注入报告以截断标记结尾且 `capped_final_text` 与标记逐字节同源且记录面保存全量文本
 
 场景: 预算内双面一致回归
   测试: test_final_text_derived_from_capped_events_not_double_charged
   假设 子代理文本在文本预算内
-  当 派生克隆计费执行
+  当 文本投影计费执行
   那么 记录面文本与注入报告逐字节一致且无截断标记
 
-场景: 预算在派生克隆单点计费
+场景: 预算在文本投影单点计费
   测试: test_tail_budget_charge_is_single_sited
-  假设 run_child 持有共享 TailBudgets
-  当 扫描生产代码的 cap 调用面
-  那么 计费点恰一处、三段裁剪算法定义恰一处且 `charge_tail_budgets` 不复存在
+  假设 run_child 持有共享 TailBudgets（二次修订：零拷贝文本投影）
+  当 扫描生产代码的计费调用面
+  那么 投影计费点恰一处、零拷贝擦除原语定义恰一处且 `charge_tail_budgets` 不复存在
 
 场景: 发射锚计费面结构性移除
   测试: test_tail_budget_charge_is_single_sited

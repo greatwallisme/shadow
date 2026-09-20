@@ -64,10 +64,12 @@ deltas、一半给 result」钉为意图——但 events 与 final text 是**同
   已计费用的目标面。`test_events_and_final_text_share_one_budget` 场景的意图
   「events+final 不超 1000」在「final 是已计费用的视图」下天然满足（非双计）。
 - 零回归纪律：026 既有场景原样通过——`test_result_capped_1000`、
-  `test_event_text_capped_to_result_budget`、`test_error_and_tool_payloads_share_result_budget`、
-  `test_tool_call_truncation_never_bypasses_budget`、`test_task_runner_caps_and_events`、
+  `test_event_text_capped_to_result_budget`、
+  `test_task_runner_caps_and_events`、
   `test_no_parallel_fanout`。凡原断言改为与「单次计费 + CJK 加权」语义一致的等价
-  值。
+  值。`test_error_and_tool_payloads_share_result_budget` 早前已随载荷分账退役（208）；
+  `test_tool_call_truncation_never_bypasses_budget` 由 215 二次修订退役——ToolCall
+  arguments 不再经过任何裁剪面（记录面全量、注入面仅文本），该守卫的保护对象已不存在
 
 <!-- lint-ack: error-path — 本合约七场景全部是预算超限失败面的钉定（双计清零/超限截断/回退可达/多字节边界），场景即失败路径，无独立 happy path 可言 -->
 <!-- lint-ack: decision-coverage — 零回归条引用的测试多属 026 合约自身场景面（由 026 lifecycle 守护）；本合约本地钉定为 026 结果封顶零回归（test_result_capped_1000）与拉丁零回归（test_latin_result_budget_unchanged） -->

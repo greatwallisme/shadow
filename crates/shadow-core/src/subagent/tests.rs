@@ -331,111 +331,51 @@ fn test_result_capped_1000() {
     assert_eq!(short, "short");
 }
 
-#[test]
-fn test_event_text_capped_to_result_budget() {
-    // The event stream cannot bypass the text budget (contract 208): the
-    // report face is metered by SUBAGENT_TEXT_TOKEN_CAP (7900 usable Latin
-    // tokens at 4 chars each), and a truncated batch carries the truncation
-    // marker so the derived final text cannot hide the cut.
-    let over = "y".repeat(40_000);
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 0,
-            text: over,
-        },
-        origin: None,
-    }];
-    let mut budgets = super::TailBudgets::new();
-    budgets.cap(&mut events);
-    let clipped = events[0]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert_eq!(
-        clipped.chars().count(),
-        31_600 + super::TEXT_TRUNCATION_MARKER.chars().count(),
-        "delta clipped to the text budget plus the marker"
-    );
-    // A later event gets nothing once the budget is spent, and it carries
-    // NO second marker (contract 209): the cut was already marked at the
-    // first exhaustion point, and a second marker would read as a second,
-    // separate cut in the parent's transcript.
-    let mut second = vec![shadow_protocol::Event {
-        seq: 2,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 1,
-            text: "more".to_owned(),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut second);
-    let later = second[0]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert!(
-        later.is_empty(),
-        "budget exhausted: the later delta is dropped, got {later:?}"
-    );
-    assert!(
-        !later.contains(super::TEXT_TRUNCATION_MARKER),
-        "no second marker after the first exhaustion point"
-    );
+/// Drives one delegation's report derivation through the runtime's exact
+/// round shape (charge each text contribution, place the marker at the
+/// first truncating round's tail) so the primitive tests exercise the
+/// production sequence (contract 215 projection).
+fn derive_report(budgets: &mut super::TailBudgets, rounds: &[&str]) -> String {
+    let mut report = String::new();
+    for text in rounds {
+        let mut round_truncated = false;
+        let (kept, truncated) = budgets.take_report_text(text);
+        round_truncated |= truncated;
+        report.push_str(kept);
+        if round_truncated {
+            budgets.place_truncation_marker(&mut report);
+        }
+    }
+    report
 }
 
 #[test]
-fn test_error_and_tool_args_share_payload_budget_not_text() {
-    // Error messages and tool-call arguments are parent-visible payloads
-    // (contract 208): they draw from the shared PAYLOAD budget so a large
-    // error trace cannot bypass the cap — but unlike the pre-208 unified
-    // accounting they never touch the report's text budget.
+fn test_event_text_capped_to_result_budget() {
+    // The report face cannot bypass the text budget (contract 208, 215
+    // text-only projection): a contribution past SUBAGENT_TEXT_TOKEN_CAP
+    // (7900 usable Latin tokens at 4 chars each) truncates and the
+    // once-per-delegation marker closes the report, so the derived final
+    // text cannot hide the cut.
+    let over = "y".repeat(40_000);
     let mut budgets = super::TailBudgets::new();
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::Error {
-            kind: "tool".to_owned(),
-            message: "e".repeat(5000),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut events);
-    if let EventKind::Error { message, .. } = &events[0].kind {
-        assert_eq!(message.chars().count(), 3600, "error text capped");
-    } else {
-        assert!(
-            matches!(&events[0].kind, EventKind::Error { .. }),
-            "test constructs an Error event"
-        );
-    }
-    // The spent PAYLOAD budget leaves the TEXT budget untouched: a report
-    // written after a budget-eating error survives in full (the fix the
-    // 21-character-empty-shell failure demanded).
-    let mut report = vec![shadow_protocol::Event {
-        seq: 2,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 0,
-            text: "r".repeat(4000),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut report);
-    let report_text = report[0]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
+    let report = derive_report(&mut budgets, &[over.as_str(), "more"]);
     assert_eq!(
-        report_text.chars().count(),
-        4000,
-        "text budget is independent of the payload budget"
+        report.chars().count(),
+        31_600 + super::TEXT_TRUNCATION_MARKER.chars().count(),
+        "report clipped to the text budget plus the marker"
+    );
+    // The later round gets nothing once the budget is spent, and it carries
+    // NO second marker (contract 209): the cut was already marked at the
+    // first exhaustion round, and a second marker would read as a second,
+    // separate cut in the parent's transcript.
+    assert_eq!(
+        report.matches(super::TEXT_TRUNCATION_MARKER).count(),
+        1,
+        "exactly one marker on the report"
+    );
+    assert!(
+        report.ends_with(super::TEXT_TRUNCATION_MARKER),
+        "the dropped later round leaves no tail text"
     );
 }
 
@@ -662,171 +602,12 @@ async fn test_payload_exhaustion_keeps_arguments_full() {
 
 #[test]
 fn test_text_survives_payload_exhaustion() {
-    // Contract 208: a large tool result can no longer wipe the report. The
-    // payload pass alone meters the ToolResult; the text pass alone meters
-    // the TextDelta — neither charge reaches the other budget.
-    let mut budgets = super::TailBudgets::new();
-    let mut events = vec![
-        shadow_protocol::Event {
-            seq: 1,
-            ts: chrono::Utc::now(),
-            turn_id: "t".to_owned(),
-            kind: EventKind::ToolResult {
-                call_id: "call-1".to_owned(),
-                ok: true,
-                tool_name: Some("read".to_owned()),
-                budget_kind: Some("inline".to_owned()),
-                reference: shadow_protocol::ToolResultRef::Inline("f".repeat(5000)),
-            },
-            origin: None,
-        },
-        shadow_protocol::Event {
-            seq: 2,
-            ts: chrono::Utc::now(),
-            turn_id: "t".to_owned(),
-            kind: EventKind::TextDelta {
-                index: 0,
-                text: "d".repeat(4000),
-            },
-            origin: None,
-        },
-    ];
-    budgets.cap(&mut events);
-    let payload_len = match &events[0].kind {
-        EventKind::ToolResult {
-            reference: shadow_protocol::ToolResultRef::Inline(text),
-            ..
-        } => text.chars().count(),
-        other => panic!("test constructs a ToolResult event, got {other:?}"),
-    };
-    assert_eq!(
-        payload_len, 3600,
-        "tool result capped by the payload budget"
-    );
-    let delta = events[1]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert_eq!(
-        delta.chars().count(),
-        4000,
-        "report survives the payload-heavy batch untouched"
-    );
-    assert_eq!(
-        budgets.payload.remaining_tokens, 0,
-        "payload budget exhausted by the result"
-    );
-    assert_eq!(
-        budgets.text.remaining_tokens, 6900,
-        "text budget charged only by the delta (1000 tokens)"
-    );
-}
-
-#[test]
-fn test_tool_call_truncation_never_bypasses_budget() {
-    // Truncation can cut the arguments JSON mid-structure; the re-parse then
-    // fails. The original uncapped value must NOT survive that failure — the
-    // degraded form (truncated text as a JSON string) keeps the hard cap.
-    let deep = format!("{{\"payload\":\"{}\"}}", "v".repeat(5000));
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::ToolCall {
-            call_id: "call-1".to_owned(),
-            tool_name: "bash".to_owned(),
-            arguments: serde_json::from_str(&deep).expect("fixture parses"),
-        },
-        origin: None,
-    }];
-    let mut budgets = super::TailBudgets::new();
-    budgets.cap(&mut events);
-    let arguments = events[0]
-        .kind
-        .tool_call_arguments()
-        .expect("ToolCall event");
-    // The degraded value is the truncated text wrapped as a JSON string: its
-    // serialized length stays near the 3600-char budget, never the original
-    // ~5000+ chars (JSON quoting of the payload's inner quotes adds a few
-    // escaped characters over the raw cap).
-    let serialized = arguments.to_string();
-    let serialized_len = serialized.chars().count();
-    assert!(
-        serialized_len < 3700,
-        "capped ToolCall serialized to {serialized_len} chars, budget bypassed"
-    );
-    assert!(
-        serialized_len < deep.chars().count(),
-        "degraded form must be smaller than the original uncapped arguments"
-    );
-    // And it is still valid JSON (a string value), not the original object.
-    assert!(
-        arguments.is_string(),
-        "degraded arguments must be a JSON string, got {arguments}"
-    );
-}
-
-#[test]
-fn test_text_truncation_marker_placed_once_per_delegation() {
-    // Contract 209: the truncation marker is placed at most ONCE per
-    // delegation — at the first exhaustion point. Later text the budget
-    // drops stays unmarked, so the injected report never carries two
-    // markers that would read as two separate cuts in the transcript.
-    let mut budgets = super::TailBudgets::new();
-    let mut first = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 0,
-            text: "y".repeat(40_000),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut first);
-    let first_text = first[0]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert!(
-        first_text.ends_with(super::TEXT_TRUNCATION_MARKER),
-        "the first truncation point carries the marker"
-    );
-    let mut second = vec![shadow_protocol::Event {
-        seq: 2,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 1,
-            text: "more".to_owned(),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut second);
-    let second_text = second[0]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert!(
-        second_text.is_empty(),
-        "later text the budget cannot pay for is dropped"
-    );
-    let combined = format!("{first_text}{second_text}");
-    assert_eq!(
-        combined.matches(super::TEXT_TRUNCATION_MARKER).count(),
-        1,
-        "exactly one marker per delegation, got {combined:?}"
-    );
-}
-
-#[test]
-fn test_error_message_keeps_floor_under_exhausted_payload() {
-    // Contract 209: the classified failure reason must survive a payload
-    // budget exhausted by earlier turns — the message keeps the
-    // ERROR_MESSAGE_FLOOR_TOKENS floor instead of being wiped to an empty
-    // string on the record face.
-    let mut budgets = super::TailBudgets::new();
-    let mut spend = vec![shadow_protocol::Event {
+    // Contract 208 invariant under the 215 text-only projection: a huge
+    // tool result cannot touch the report — the projection meters ONLY the
+    // text contribution and never reads the payload event, and the record
+    // face keeps the result verbatim (no budget can wipe a record anymore;
+    // the arguments-null defect 215 fixed stays fixed).
+    let result = shadow_protocol::Event {
         seq: 1,
         ts: chrono::Utc::now(),
         turn_id: "t".to_owned(),
@@ -838,151 +619,52 @@ fn test_error_message_keeps_floor_under_exhausted_payload() {
             reference: shadow_protocol::ToolResultRef::Inline("f".repeat(5000)),
         },
         origin: None,
-    }];
-    budgets.cap(&mut spend);
-    assert_eq!(
-        budgets.payload.remaining_tokens, 0,
-        "payload budget spent by the earlier result"
-    );
-    let timeout_message = "turn timed out".to_owned();
-    let mut tail = vec![shadow_protocol::Event {
-        seq: 2,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::Error {
-            kind: "interrupted".to_owned(),
-            message: timeout_message.clone(),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut tail);
-    match &tail[0].kind {
-        EventKind::Error { message, .. } => {
-            assert_eq!(
-                message, &timeout_message,
-                "a floor-sized message survives verbatim"
-            );
-        }
-        other => panic!("test constructs an Error event, got {other:?}"),
-    }
-    // A LONG error keeps the floor's worth of tokens (100 tokens = 400
-    // Latin chars) instead of vanishing entirely.
-    let mut long_tail = vec![shadow_protocol::Event {
-        seq: 3,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::Error {
-            kind: "provider".to_owned(),
-            message: "e".repeat(5000),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut long_tail);
-    match &long_tail[0].kind {
-        EventKind::Error { message, .. } => {
-            assert_eq!(
-                message.chars().count(),
-                400,
-                "a long message keeps the 100-token floor"
-            );
-        }
-        other => panic!("test constructs an Error event, got {other:?}"),
-    }
-}
-
-#[test]
-fn test_reasoning_stream_capped() {
-    // Contract 209: chain-of-thought is metered by its OWN observability
-    // budget (2000 tokens) — the uncapped stream was an unbounded
-    // parent-visible surface. Truncation here is silent: the reasoning
-    // face is never injected, so no report marker may appear on it.
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::ReasoningDelta {
-            text: "r".repeat(12_000),
-        },
-        origin: None,
-    }];
+    };
+    let delta = "d".repeat(4000);
     let mut budgets = super::TailBudgets::new();
-    budgets.cap(&mut events);
-    let reasoning = events[0]
-        .kind
-        .streamed_reasoning()
-        .expect("test constructs a ReasoningDelta event");
+    let report = derive_report(&mut budgets, &[delta.as_str()]);
     assert_eq!(
-        reasoning.chars().count(),
-        7_600,
-        "reasoning truncates at the 2000-token observability budget"
+        report.chars().count(),
+        4000,
+        "report survives the payload-heavy batch untouched"
     );
-    assert!(
-        !reasoning.contains(super::TEXT_TRUNCATION_MARKER),
-        "the reasoning face carries no report marker"
-    );
-}
-
-#[test]
-fn test_reasoning_budget_independent_of_text() {
-    // Contract 209: the reasoning budget is a third, independent class —
-    // a reasoning stream charged to its ceiling leaves the report's TEXT
-    // budget and the tool PAYLOAD budget untouched (no cross-class
-    // competition).
-    let mut events = vec![
-        shadow_protocol::Event {
-            seq: 1,
-            ts: chrono::Utc::now(),
-            turn_id: "t".to_owned(),
-            kind: EventKind::ReasoningDelta {
-                text: "r".repeat(12_000),
-            },
-            origin: None,
-        },
-        shadow_protocol::Event {
-            seq: 2,
-            ts: chrono::Utc::now(),
-            turn_id: "t".to_owned(),
-            kind: EventKind::TextDelta {
-                index: 0,
-                text: "d".repeat(4000),
-            },
-            origin: None,
-        },
-        shadow_protocol::Event {
-            seq: 3,
-            ts: chrono::Utc::now(),
-            turn_id: "t".to_owned(),
-            kind: EventKind::ToolResult {
-                call_id: "call-1".to_owned(),
-                ok: true,
-                tool_name: Some("read".to_owned()),
-                budget_kind: Some("inline".to_owned()),
-                reference: shadow_protocol::ToolResultRef::Inline("f".repeat(2000)),
-            },
-            origin: None,
-        },
-    ];
-    let mut budgets = super::TailBudgets::new();
-    budgets.cap(&mut events);
     assert_eq!(
-        budgets.reasoning.remaining_tokens, 0,
-        "reasoning budget exhausted by the stream"
+        budgets.text.remaining_tokens, 6900,
+        "text budget charged only by the delta (1000 tokens)"
     );
-    let delta = events[1]
-        .kind
-        .text_delta_text()
-        .expect("test constructs a TextDelta event");
-    assert_eq!(delta.chars().count(), 4000, "report untouched by reasoning");
-    let payload = match &events[2].kind {
+    let payload_len = match &result.kind {
         EventKind::ToolResult {
             reference: shadow_protocol::ToolResultRef::Inline(text),
             ..
         } => text.chars().count(),
         other => panic!("test constructs a ToolResult event, got {other:?}"),
     };
+    assert_eq!(payload_len, 5000, "the record face keeps the result full");
+}
+
+#[test]
+fn test_text_truncation_marker_placed_once_per_delegation() {
+    // Contract 209: the truncation marker is placed at most ONCE per
+    // delegation — at the first truncating round's tail. Later text the
+    // budget drops stays unmarked, so the injected report never carries
+    // two markers that would read as two separate cuts in the transcript.
+    let mut budgets = super::TailBudgets::new();
+    let over = "y".repeat(40_000);
+    let first = derive_report(&mut budgets, &[over.as_str()]);
+    assert!(
+        first.ends_with(super::TEXT_TRUNCATION_MARKER),
+        "the first truncation point carries the marker"
+    );
+    let second = derive_report(&mut budgets, &["more"]);
+    assert!(
+        second.is_empty(),
+        "later text the budget cannot pay for is dropped"
+    );
+    let combined = format!("{first}{second}");
     assert_eq!(
-        payload, 2000,
-        "payload untouched by reasoning (500 tokens fits the 900-token budget)"
+        combined.matches(super::TEXT_TRUNCATION_MARKER).count(),
+        1,
+        "exactly one marker per delegation, got {combined:?}"
     );
 }
 
@@ -1079,39 +761,22 @@ async fn test_final_text_derived_from_capped_events_not_double_charged() {
 
 #[test]
 fn test_result_budget_charges_bytes_once() {
-    // Guard: the same text passed through the tail capping (as a TextDelta)
-    // and then read back as the derived final text must not be double-
-    // charged. The budget reports the delta's cost ONCE.
+    // Guard: a text contribution passed through the report projection is
+    // charged exactly ONCE — one take, one deduction (contract 097/208,
+    // 215 projection).
     let mut budgets = super::TailBudgets::new();
     let text = "d".repeat(400);
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 0,
-            text: text.clone(),
-        },
-        origin: None,
-    }];
-    budgets.cap(&mut events);
+    let report = derive_report(&mut budgets, &[text.as_str()]);
     // 400 Latin chars = 100 tokens consumed of the 7900-token TEXT budget
-    // (contract 208: the report face), the payload budget untouched.
+    // (contract 208: the report face).
     assert_eq!(
         budgets.text.remaining_tokens, 7800,
-        "one charge for the delta"
+        "one charge for the contribution"
     );
     assert_eq!(
-        budgets.payload.remaining_tokens, 900,
-        "payload budget untouched by a text delta"
+        report, text,
+        "the report is the untruncated contribution, derived once"
     );
-    // Re-reading the same (capped) text as the final view charges nothing.
-    let derived = events[0]
-        .kind
-        .text_delta_text()
-        .expect("TextDelta")
-        .to_owned();
-    assert_eq!(derived.chars().count(), 400);
 }
 
 /// A runtime whose child registry carries a `static` tool answering
@@ -5475,12 +5140,13 @@ async fn test_fanout_parallel_path_supersedes_serial_boundary() {
 
 #[test]
 fn test_tail_budget_charge_is_single_sited() {
-    // The injection-projection charge (contract 215 revision): the budgets
-    // charge each round's events ONCE, through the single clone-cap site in
-    // run_child — the old emit-anchor helper is gone, and any second
-    // `budgets.cap` call site would double-charge the same bytes against
-    // the shared budget. Structural anchors so a future edit cannot
-    // silently reintroduce a second charge or the anchor face.
+    // The report-text charge (contract 215 text-only projection): the
+    // wallet charges each text contribution ONCE, through the single
+    // zero-copy projection site in run_child — the old emit-anchor helper,
+    // the per-round event clone and the three-pass cap are gone, and any
+    // second charge site would double-charge the same bytes. Structural
+    // anchors so a future edit cannot silently reintroduce a second charge
+    // or the anchor face.
     let subagent_source = include_str!("mod.rs");
     let events_source = include_str!("../agent/events.rs");
     let agent_source = include_str!("../agent/mod.rs");
@@ -5497,14 +5163,19 @@ fn test_tail_budget_charge_is_single_sited() {
             .unwrap_or(agent_source.len())],
     );
     assert_eq!(
-        production.matches("budgets.cap(").count(),
+        production.matches(".take_report_text(").count(),
         1,
-        "the injection projection's charge is the single cap call site"
+        "the report projection is the single charge call site"
     );
     assert_eq!(
-        production.matches("fn cap(").count(),
+        production.matches("fn take_report_text").count(),
         1,
-        "the three-pass cap is defined once"
+        "the projection primitive is defined once"
+    );
+    assert_eq!(
+        production.matches("fn take_view").count(),
+        1,
+        "the zero-copy erase primitive is defined once"
     );
     assert_eq!(
         production.matches("charge_tail_budgets").count(),
