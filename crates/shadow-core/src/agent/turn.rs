@@ -90,6 +90,35 @@ pub(super) fn turns_since_todo_touch_next(current: u32, touched: bool) -> u32 {
     }
 }
 
+/// How many times one turn may re-send a provider request after a
+/// mid-stream idle kill (contract 216). The structure mirrors codex's
+/// stream-retry layer (`DEFAULT_STREAM_MAX_RETRIES = 5` guarding the
+/// sampling loop) and CC's `withRetry` budget; shadow takes 3 because every
+/// mid-stream retry re-generates the whole completion, and the exhaustion
+/// path must stay unit-testable against the real backoff ladder
+/// (500ms + 1s + 2s). Dispatch-level failures (429 / 503 / network at
+/// request time) keep their own adapter retry budget — this is the
+/// stream-phase twin, not a replacement.
+pub(super) const STREAM_RETRY_BUDGET: u32 = 3;
+
+/// True when a provider stream-phase failure is transient (contract 216):
+/// the idle kill, a mid-stream transport error, or a 5xx — the same
+/// transport+server family codex's `is_retryable` lets the stream loop
+/// re-send. Everything else fails the turn through the ordinary error
+/// face: 4xx / auth / in-band 200 error bodies are the upstream refusing
+/// the request (a re-send repeats the refusal), and the typed overflow
+/// families have their own recovery chains.
+fn is_transient_stream_error(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Upstream { status: 0, message } => {
+            message == shadow_provider::STREAM_IDLE_MESSAGE
+        }
+        ProviderError::Upstream { status, .. } => (500..=599).contains(status),
+        ProviderError::Network(_) => true,
+        _ => false,
+    }
+}
+
 /// The classified error kind for one failed turn (contract 044/091
 /// vocabulary, single source): `timeout` for a stream-idle deadline, the
 /// whole-turn timeout reports as `interrupted` (matching the cancellation
@@ -212,9 +241,11 @@ impl AgentLoop {
         self.request_cache = None;
         // Reactive recovery budgets are per-turn (contract 198): the strip
         // projection too — a later turn re-applies it on demand if the
-        // overflow recurs.
+        // overflow recurs. The mid-stream idle re-dispatch budget likewise
+        // (contract 216).
         self.reactive_recovery_attempted = false;
         self.media_strip_attempted = false;
+        self.stream_retry_remaining = STREAM_RETRY_BUDGET;
         self.strip_images_in_request = false;
         self.suppress_stop_hooks = false;
         self.collapse_drained_this_turn = false;
@@ -588,6 +619,13 @@ impl AgentLoop {
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
         let mut text_index = 0u32;
+        // One backoff instance across the turn's stream retries (contract
+        // 216, codex `ResponsesStreamRetryState` shape): consecutive stalls
+        // walk the exponential ladder instead of restarting at the base.
+        let mut retry_backoff = shadow_provider::ExponentialBackoff::new();
+        // The cancel handle for the retry backoff sleep (contract 216): the
+        // stream poll already races the flag; the sleep must too.
+        let cancel_flag = self.cancel.flag();
         // Set when a reactive recovery arm fired (contract 198): the FIRST
         // provider phase that succeeds afterwards proves the chain worked
         // and resets the auto breaker (same reset a successful auto round
@@ -651,6 +689,60 @@ impl AgentLoop {
                         .await;
                         self.inject_assistant_failure_placeholder(&LoopError::ContextOverflow);
                         return Err(LoopError::ContextOverflow);
+                    }
+                    Err(LoopError::Provider(ref error))
+                        if self.stream_retry_remaining > 0 && is_transient_stream_error(error) =>
+                    {
+                        // Mid-stream retry (contract 216), the codex
+                        // `responses_retry.rs` structure: a transient
+                        // stream-phase failure (the idle kill, a transport
+                        // drop, a 5xx) means the SAME request is rebuilt
+                        // from the message store (byte-identical, warm
+                        // cache prefix) and re-sent after bounded backoff —
+                        // the dispatch-level adapter retry loop's missing
+                        // stream-phase twin. The stalled attempt's partial
+                        // text stays in the timeline; the `StreamRetried`
+                        // face (codex's "Reconnecting... n/max"
+                        // WarningEvent) closes the open blocks so the
+                        // regenerated stream renders as a fresh one. Budget
+                        // exhaustion and every non-transient class fall
+                        // through to the ordinary error face below.
+                        self.stream_retry_remaining -= 1;
+                        let attempt = STREAM_RETRY_BUDGET - self.stream_retry_remaining;
+                        let wait = retry_backoff.next_interval();
+                        // codex order: surface the reconnect face FIRST, then
+                        // sleep — the user sees the retry before the wait,
+                        // never a silent gap. The sleep races the cancel
+                        // flag (contract 197 shape): an interrupt during the
+                        // backoff aborts instead of waiting it out.
+                        tracing::warn!(
+                            name: "turn.stream_retry",
+                            turn_id,
+                            attempt,
+                            retry_in_ms = wait.as_millis(),
+                            "transient provider stream failure; reconnecting"
+                        );
+                        self.emit_event(
+                            events,
+                            Event {
+                                seq: next_seq(events),
+                                ts: self.clock.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::StreamRetried {
+                                    attempt,
+                                    max_retries: STREAM_RETRY_BUDGET,
+                                },
+                                origin: None,
+                            },
+                        )
+                        .await;
+                        tokio::select! {
+                            biased;
+                            () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                                return Err(LoopError::Cancelled);
+                            }
+                            () = tokio::time::sleep(wait) => {}
+                        }
                     }
                     Err(error) => {
                         // A stream/provider failure surfaces as an error event

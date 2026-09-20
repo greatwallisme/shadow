@@ -239,6 +239,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::DebugTrace { .. }
         | EventKind::SessionTitleSet { .. }
         | EventKind::SessionClosed { .. }
+        // A mid-stream idle re-dispatch (contract 216) is in-phase recovery
+        // bookkeeping, not a lifecycle boundary: the turn's Stop/StopFailure
+        // faces fire once at the turn terminal, which already classifies a
+        // re-dispatch-exhausted failure correctly.
+        | EventKind::StreamRetried { .. }
         | EventKind::FileCheckpoint { .. } => None,
     }
 }

@@ -55,6 +55,20 @@ pub fn is_permanent_client_error(error: &ProviderError) -> bool {
     || matches!(error, ProviderError::RequestTooLarge { .. })
 }
 
+/// Parses a `Retry-After` seconds directive into the wait for the NEXT
+/// attempt (contract 216): a server directive replaces the exponential
+/// ladder for that attempt (CC `getRetryAfter` / codex `retry_delay`
+/// semantics). The HTTP-date form returns `None` (rare on streaming
+/// gateways; the ladder applies) and the value is bounded at 120s so a
+/// pathological header cannot park the turn.
+#[must_use]
+pub fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let text = value?.trim();
+    text.parse::<u64>()
+        .ok()
+        .map(|seconds| Duration::from_secs(seconds.min(120)))
+}
+
 /// Exponential backoff with bounded jitter for rate-limit retries.
 ///
 /// Each instance carries its own jitter seed so concurrent clients do not
@@ -268,8 +282,29 @@ impl Default for CircuitBreaker {
 mod tests {
     use std::time::Duration;
 
-    use super::{CircuitBreaker, ExponentialBackoff, is_permanent_client_error};
+    use super::{CircuitBreaker, ExponentialBackoff, is_permanent_client_error, parse_retry_after};
     use crate::error::ProviderError;
+
+    #[test]
+    fn test_parse_retry_after_seconds_directive() {
+        // Contract 216: a server seconds directive replaces the ladder for
+        // one attempt; HTTP-date and garbage fall back; pathological values
+        // are bounded.
+        assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(Some(" 5 ")), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after(Some("999999")),
+            Some(Duration::from_mins(2)),
+            "a pathological header is bounded at 120s"
+        );
+        assert_eq!(
+            parse_retry_after(Some("Fri, 31 Dec 1999 23:59:59 GMT")),
+            None,
+            "the HTTP-date form falls back to the ladder"
+        );
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+    }
 
     #[test]
     fn test_backoff_is_permanent_client_error_verdicts() {

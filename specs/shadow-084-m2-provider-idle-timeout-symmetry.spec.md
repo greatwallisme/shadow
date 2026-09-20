@@ -56,10 +56,12 @@ provider 层不变量，并以家族表驱动测试 + 结构守卫封死第四�
 
 ### 禁止做
 - 不改 `Provider` trait / `Streaming` 形状（idle 包裹是流内部机制，外部形状不变）
-- 不改 deepseek 既有 idle 行为语义（错误变体、超时值、STREAM_IDLE_TIMEOUT 常数值不变）
+- 不改 deepseek 既有 idle 行为语义（错误变体、超时值、STREAM_IDLE_TIMEOUT 常数值不变；
+  216 修订：常数值放宽为 60s 家族同值，错误变体与措辞纪律不变，超时值冻结由 216 承接）
 - 不新增 ProviderError 变体（idle 断流归 Network 家族，沿用 deepseek 映射）
 - 不做请求级（非流级）timeout（请求级已有 request_timeout 家族，不重叠）
-- 不引入重试/退避（idle 断流不自动重试；退避属 backoff.rs 既有机制，本合约不扩其语义）
+- 不引入重试/退避（idle 断流不自动重试；退避属 backoff.rs 既有机制，本合约不扩其语义；
+  216 修订：provider 层纪律不变，core 流相位有界重试由 216 另立承接）
 
 ## 完成条件
 

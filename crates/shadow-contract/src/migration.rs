@@ -221,6 +221,15 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "fan-out attribution: EventOrigin parent_call_id field",
             "header unchanged; origin records gain an additive parent_call_id field",
         ),
+        // v20 -> v21 is purely additive: the `stream_retried` EVENT kind
+        // (contract 216) joins the vocabulary, the HEADER shape is
+        // unchanged, and older files never contain it — the step is an
+        // identity on the header.
+        step(
+            21,
+            "stream idle re-dispatch: stream_retried kind (contract 216)",
+            "header unchanged; event lines gain the additive stream_retried kind",
+        ),
     ]
 }
 

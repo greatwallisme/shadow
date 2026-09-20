@@ -2896,6 +2896,19 @@ impl Model {
             EventKind::Error { kind, message } => {
                 self.push_notice(Notice::error(format!("{kind}: {message}")));
             }
+            // Mid-stream retry face (contract 216, codex's "Reconnecting...
+            // n/max" WarningEvent): the notice block also SEPARATES the
+            // stalled attempt's partial text from the regenerated stream —
+            // the next TextDelta opens a fresh assistant block because the
+            // timeline's back block is no longer `Assistant`.
+            EventKind::StreamRetried {
+                attempt,
+                max_retries,
+            } => {
+                self.push_notice(Notice::warn(format!(
+                    "Transient stream failure — reconnecting (attempt {attempt}/{max_retries})"
+                )));
+            }
             EventKind::LazyInstructionInjected { ref path, .. }
             | EventKind::LazyInstructionSkipped { ref path, .. } => {
                 self.apply_lazy_instruction_notice(&event.kind, path);
@@ -8809,6 +8822,39 @@ mod tests {
             blank_rows_between(&lines, "Sentence one", "Sentence two"),
             1,
             "one \\n\\n gap renders one blank row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_stream_retried_notice_separates_regenerated_stream() {
+        // Contract 216: the reconnect notice sits between the stalled
+        // attempt's partial text and the regenerated stream, so the fresh
+        // deltas open a new assistant block instead of appending into the
+        // stalled one (codex's "Reconnecting... n/max" face).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "partial"));
+        model.apply(event(
+            9,
+            r#"{"type":"stream_retried","attempt":1,"max_retries":3}"#,
+        ));
+        model.apply(text_delta(1, "regenerated"));
+        let lines = render_lines(&mut model, 120, 30);
+        let partial = lines
+            .iter()
+            .position(|l| l.contains("partial"))
+            .expect("partial text renders");
+        let notice = lines
+            .iter()
+            .position(|l| l.contains("reconnecting (attempt 1/3)"))
+            .expect("reconnect notice renders with the n/max form");
+        let fresh = lines
+            .iter()
+            .position(|l| l.contains("regenerated"))
+            .expect("regenerated text renders");
+        assert!(
+            partial < notice && notice < fresh,
+            "notice separates the stalled attempt from the regenerated stream: {lines:?}"
         );
     }
 

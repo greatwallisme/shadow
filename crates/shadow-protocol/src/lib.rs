@@ -155,7 +155,11 @@ pub use uri::{file_path, file_url};
 /// call's correlation id so a parallel fan-out's child rows bind to their
 /// exact parent card. The HEADER is untouched and every v1..=19 file
 /// reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 20;
+/// v20 -> v21 (contract 216) is purely additive: the `stream_retried`
+/// EVENT kind joins the vocabulary — a mid-stream idle timeout's one-shot
+/// re-dispatch face. The HEADER is untouched and every v1..=20 file reads
+/// unchanged (older files simply never contain the kind).
+pub const CURRENT_SESSION_VERSION: u32 = 21;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

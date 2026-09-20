@@ -379,6 +379,16 @@ pub enum EventKind {
     },
     /// A provider / tool / hook error surfaced into the stream.
     Error { kind: String, message: String },
+    /// A transient stream-phase failure triggered the turn loop's bounded
+    /// re-dispatch (contract 216): the stalled stream's partial face is
+    /// closed and the SAME request is re-sent (identical bytes, warm cache
+    /// prefix) after backoff. `attempt` counts the re-dispatches consumed
+    /// this turn, 1-based; `max_retries` is the turn's total re-dispatch
+    /// budget so render faces can show the codex-style "n/max" form.
+    /// Emitted BEFORE the backoff sleep and the regenerated stream's first
+    /// delta so render faces open a fresh block instead of appending into
+    /// the stalled attempt's partial text.
+    StreamRetried { attempt: u32, max_retries: u32 },
     /// A lazily collected module-level instruction file entered the
     /// conversation as a tail `<system-reminder>` user message (contract
     /// 172). Recorded at injection so a resumed session can reconstruct the
@@ -704,6 +714,7 @@ impl EventKind {
             Self::SubagentStop { .. } => "subagent_stop",
             Self::SuspiciousContent { .. } => "suspicious_content",
             Self::Error { .. } => "error",
+            Self::StreamRetried { .. } => "stream_retried",
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
             Self::TodoReminderInjected { .. } => "todo_reminder_injected",
@@ -847,6 +858,13 @@ impl EventKind {
             // discipline — a bounded recoverability loss) instead of
             // emitting a shape an older reader would reject.
             Self::FileCheckpoint { .. } => 15,
+            // A mid-stream idle retry face is v21 vocabulary (contract
+            // 216): the kind appears only when the retry loop re-sent a
+            // stalled request. Writing into a pre-v21 header file OMITS
+            // the line (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::StreamRetried { .. } => 21,
             _ => 1,
         }
     }
@@ -2125,14 +2143,15 @@ mod tests {
         // mode/pivot fields), contract 204 to 17 (the turn-boundary
         // lsp_diagnostics_injected kind) and contract 204's 2026-09-17
         // revision to 18 (the additive summary/preview fields on the same
-        // kind), contract 205 to 19 (the startup_profile header field) and
+        // kind), contract 205 to 19 (the startup_profile header field),
         // contract 187's 2026-09-18 fan-out attribution revision to 20
-        // (the additive parent_call_id field on EventOrigin). Whole-block
+        // (the additive parent_call_id field on EventOrigin) and contract
+        // 216 to 21 (the `stream_retried` mid-stream retry face). Whole-block
         // kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 20);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 21);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2161,6 +2180,10 @@ mod tests {
             },
             EventKind::SessionClosed {
                 reason: CLOSE_REASON_QUIT.to_owned(),
+            },
+            EventKind::StreamRetried {
+                attempt: 1,
+                max_retries: 3,
             },
         ] {
             let event = event(1, kind.clone());

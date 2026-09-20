@@ -92,7 +92,9 @@ stream-idle fallback」与 091 建立的结构守卫（断言 core 无 stream_id
   语义（091 禁止做条款继续有效）
 - 不允许在重试循环收敛中改动可重试判定集合 / 退避参数 / breaker 记录行为
   （is_retryable 单源与 OPENAI_MAX_RETRIES 常量原样）
-- 不改 `with_idle_timeout` 的超时语义与 STREAM_IDLE_TIMEOUT 常量值
+- 不改 `with_idle_timeout` 的超时语义与 STREAM_IDLE_TIMEOUT 常量值（216 修订：常数值
+  放宽为 60s 家族同值，超时语义与 STREAM_IDLE_MESSAGE 单源纪律不变，常数冻结由 216
+  承接）
 - 不新增依赖
 
 ## 完成条件

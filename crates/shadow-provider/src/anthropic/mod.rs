@@ -24,8 +24,8 @@ use crate::provider::{ChatRequest, Provider, Streaming};
 pub use crate::capability::MIN_CACHEABLE_TOKENS;
 /// Default request timeout for the Messages API (shared reliability constant).
 pub use crate::capability::REQUEST_TIMEOUT;
-/// Default stream idle timeout (Anthropic uses a longer window than the
-/// crate default; the wrapper itself is the shared crate-level source).
+/// Default stream idle timeout (60s, family-aligned with the crate default
+/// since contract 216; the wrapper itself is the shared crate-level source).
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
@@ -290,10 +290,14 @@ impl AnthropicProvider {
     #[must_use]
     pub fn new(config: AnthropicConfig) -> Self {
         // Connection + headers bounded; a flowing stream is never aborted
-        // mid-generation (same policy as the OpenAI adapter).
+        // mid-generation (same policy as the OpenAI adapter). The body
+        // read-gap backstop is the request timeout PLUS the idle window, so
+        // it always fires strictly AFTER `with_idle_timeout` — the provider
+        // idle wrapper stays the sole idle authority at every config
+        // (contract 091/216).
         let client = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout)
             .build()
             .expect("reqwest client builds");
         Self {
@@ -618,8 +622,15 @@ impl AnthropicProvider {
         body
     }
 
-    /// Sends one request attempt.
-    async fn attempt_once(&self, body: &Value) -> Result<reqwest::Response, ProviderError> {
+    /// Sends one request attempt. `retry_after_slot` receives a parsed
+    /// `Retry-After` directive when the response carries one (contract
+    /// 216): the caller's retry loop honors it for the next attempt instead
+    /// of the exponential ladder.
+    async fn attempt_once(
+        &self,
+        body: &Value,
+        retry_after_slot: &mut Option<Duration>,
+    ) -> Result<reqwest::Response, ProviderError> {
         let key = self
             .config
             .api_key
@@ -643,6 +654,14 @@ impl AnthropicProvider {
             401 => Err(ProviderError::Auth("invalid API key".to_owned())),
             429 | 503 => {
                 let status = response.status().as_u16();
+                // Capture the directive BEFORE the body consumes the
+                // response (contract 216).
+                *retry_after_slot = crate::backoff::parse_retry_after(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
                 let message = response.text().await.unwrap_or_default();
                 Err(ProviderError::RateLimited { status, message })
             }
@@ -736,7 +755,8 @@ impl AnthropicProvider {
             state.latch = None;
             return Ok(());
         }
-        let result = self.attempt_once(&body).await;
+        let mut warmup_retry_after: Option<Duration> = None;
+        let result = self.attempt_once(&body, &mut warmup_retry_after).await;
         // One critical section flips the warm-up status and (on failure)
         // releases the latch atomically — no observer can catch the pair
         // half-updated.
@@ -852,6 +872,9 @@ impl Provider for AnthropicProvider {
             let mut backoff = crate::backoff::ExponentialBackoff::new();
             let attempts = self.config.max_retries + 1;
             let mut attempt = 0;
+            // A server `Retry-After` directive from the latest 429/503
+            // replaces the ladder for that one retry (contract 216).
+            let mut retry_after: Option<Duration> = None;
             // Contract 191: one redacted request summary per dispatch cycle
             // (the body is fixed across retry attempts; the best-effort
             // warm-up pre-write is not separately traced).
@@ -862,7 +885,7 @@ impl Provider for AnthropicProvider {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
                 }
-                match self.attempt_once(&body).await {
+                match self.attempt_once(&body, &mut retry_after).await {
                     Ok(response) => {
                         self.record_breaker_success();
                         let bytes = response.bytes_stream();
@@ -877,7 +900,9 @@ impl Provider for AnthropicProvider {
                     Err(e) => {
                         if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
                             self.record_breaker_failure();
-                            let wait = backoff.next_interval();
+                            let wait = retry_after
+                                .take()
+                                .unwrap_or_else(|| backoff.next_interval());
                             crate::debug::report(&self.debug_sink, || {
                                 crate::backoff::retry_backoff_report(attempt, wait, &e)
                             });

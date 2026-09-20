@@ -449,6 +449,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive origin field only — v19-era lines keep the legacy FIFO row binding",
     )
     .expect("shipped session v20 migration registers");
+    // Contract 216: the `stream_retried` event kind joins the vocabulary —
+    // the mid-stream idle retry face. Additive on EVENT lines only, header
+    // identity, no data migration (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 21,
+            surface: Surface::Session,
+            description: "event vocabulary gains stream_retried (mid-stream idle retry face)"
+                .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v21 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

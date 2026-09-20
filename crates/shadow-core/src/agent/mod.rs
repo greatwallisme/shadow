@@ -454,6 +454,16 @@ pub struct AgentLoop {
     /// turn before the compaction escalation is allowed. Reset at every
     /// turn start.
     media_strip_attempted: bool,
+    /// Remaining mid-stream retry budget for the current turn (contract
+    /// 216): when the provider's `with_idle_timeout` kills a flowing
+    /// stream, the SAME request is rebuilt from the message store and
+    /// re-sent after a bounded exponential backoff — the codex
+    /// `responses_retry.rs` structure. Identical bytes keep the warm cache
+    /// prefix, so a transient gateway stall heals instead of killing the
+    /// turn (the 2026-09-20 Ark incident: five healthy-but-stalled streams
+    /// died at the 30s mark, every manual resubmit succeeded). Reset at
+    /// every turn start; the subagent loop inherits the same budget.
+    stream_retry_remaining: u32,
     /// The request-view projection for the media-strip recovery (contract
     /// 198): while set, `build_request` replaces every image content part
     /// with a text placeholder. The message STORE is never rewritten — a
@@ -657,6 +667,7 @@ impl AgentLoop {
             reactive_recovery_enabled: false,
             reactive_recovery_attempted: false,
             media_strip_attempted: false,
+            stream_retry_remaining: turn::STREAM_RETRY_BUDGET,
             strip_images_in_request: false,
             suppress_stop_hooks: false,
             collapse_store: crate::compaction::collapse::CollapseStore::new(),
@@ -1208,7 +1219,9 @@ impl ScriptedProvider {
         self
     }
 
-    /// A provider that always fails with a 5xx upstream error.
+    /// A provider that always fails with an in-band upstream refusal
+    /// (HTTP 200 carrying an error object — terminal, so the stream-phase
+    /// retry budget of contract 216 never opens for it).
     #[must_use]
     pub fn failing(model: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
@@ -1251,7 +1264,7 @@ impl ScriptedProvider {
     fn next_response(&self) -> Result<Vec<ProviderChunk>, ProviderError> {
         if let Some(message) = &self.fail_message {
             return Err(ProviderError::Upstream {
-                status: 500,
+                status: 200,
                 message: message.clone(),
             });
         }
@@ -2078,6 +2091,62 @@ mod tests {
                 let wrapped = shadow_provider::with_idle_timeout(pending, self.idle);
                 Ok(Box::pin(wrapped) as Streaming)
             })
+        }
+    }
+
+    /// A provider whose stream dies mid-flight with the provider-layer idle
+    /// error (contract 216): each dispatch consumes the next scripted page,
+    /// so tests assert the retry loop's dispatch count and per-attempt faces
+    /// without waiting out the real 60s idle window. The dispatch counter is
+    /// caller-owned and shared, so the loop keeps the sole provider handle
+    /// (no second `Arc` clone).
+    #[derive(Debug)]
+    struct StalledStreamProvider {
+        model: String,
+        script:
+            std::sync::Mutex<std::collections::VecDeque<Vec<Result<ProviderChunk, ProviderError>>>>,
+        dispatches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StalledStreamProvider {
+        fn new(
+            model: impl Into<String>,
+            script: Vec<Vec<Result<ProviderChunk, ProviderError>>>,
+            dispatches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                model: model.into(),
+                script: std::sync::Mutex::new(script.into()),
+                dispatches,
+            }
+        }
+    }
+
+    impl super::Provider for StalledStreamProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn name(&self) -> &'static str {
+            "stalled-stream"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            self.dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let page = self
+                .script
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(Box::pin(futures::stream::iter(page)) as Streaming) })
         }
     }
 
@@ -4013,13 +4082,16 @@ mod tests {
     async fn test_phase_timeout_still_applies() {
         // A phase that hangs beyond the provider-layer idle window fails even
         // when the whole-turn budget is generous (contract 038 fallback; the
-        // idle authority is the provider wrapper, contract 091).
+        // idle authority is the provider wrapper, contract 091). Contract
+        // 216: the hang burns the stream-retry budget first, so the
+        // whole-turn bound sits above the backoff ladder and the assertion
+        // lands on the post-exhaustion idle error.
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ =
-            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(1));
+            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(30));
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("phase times out");
         assert!(
@@ -4039,12 +4111,15 @@ mod tests {
         // A stream-idle timeout is tagged `timeout`, not `provider` (contract
         // 044): the terminal error event distinguishes a hang from an upstream
         // error. The idle error itself comes from the provider layer (091).
+        // Contract 216: the hang now burns the stream-retry budget first (3
+        // backoff sleeps ≈ 3.5s), so the whole-turn bound sits above it and
+        // the classification claim lands on the post-exhaustion failure.
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ =
-            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(1));
+            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(30));
         loop_.inject("go").expect("injects");
         let _ = loop_.run_turn().await.expect_err("phase times out");
         assert!(
@@ -4053,6 +4128,233 @@ mod tests {
                 EventKind::Error { kind, .. } if kind == "timeout"
             )),
             "stream-idle timeout event kind is `timeout`"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stream_idle_retry_then_succeeds() {
+        // Contract 216: a mid-stream idle kill re-sends the SAME request
+        // after backoff and the turn completes — one StreamRetried face, no
+        // terminal error, and the regenerated reply is the one persisted.
+        let (cwd, _guard) = temp_cwd();
+        let idle = || {
+            Err(ProviderError::Upstream {
+                status: 0,
+                message: shadow_provider::STREAM_IDLE_MESSAGE.to_owned(),
+            })
+        };
+        let dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(StalledStreamProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    Ok(ProviderChunk::Text {
+                        text: "partial ".to_owned(),
+                    }),
+                    idle(),
+                ],
+                vec![
+                    Ok(ProviderChunk::Text {
+                        text: "recovered".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 5,
+                    }),
+                ],
+            ],
+            std::sync::Arc::clone(&dispatches),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn survives the stall");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one re-send"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::StreamRetried { attempt: 1, .. }))
+                .count(),
+            1,
+            "one StreamRetried face for attempt 1"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Error { .. })),
+            "the retry face is not a terminal error"
+        );
+        let retried_pos = events
+            .iter()
+            .position(|e| matches!(&e.kind, EventKind::StreamRetried { attempt: 1, .. }))
+            .expect("retry face present");
+        let fresh_pos = events
+            .iter()
+            .position(
+                |e| matches!(&e.kind, EventKind::TextDelta { text, .. } if text == "recovered"),
+            )
+            .expect("regenerated delta present");
+        assert!(
+            retried_pos < fresh_pos,
+            "the reconnect face precedes the regenerated stream (emit-then-sleep)"
+        );
+        let reply = loop_
+            .messages()
+            .iter()
+            .filter_map(|m| match m.role.as_str() {
+                "assistant" => m.content.as_deref(),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_default();
+        assert_eq!(reply, "recovered", "the regenerated reply is persisted");
+    }
+
+    #[tokio::test]
+    async fn test_stream_idle_retry_budget_exhaustion_fails_as_timeout() {
+        // Contract 216: three retries walk the backoff ladder (0.5+1+2s),
+        // then the fourth idle kill fails the turn through the ordinary
+        // error face with the `timeout` classification intact (contract 044).
+        let (cwd, _guard) = temp_cwd();
+        let idle_page = || {
+            vec![Err(ProviderError::Upstream {
+                status: 0,
+                message: shadow_provider::STREAM_IDLE_MESSAGE.to_owned(),
+            })]
+        };
+        let dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(StalledStreamProvider::new(
+            "deepseek-v4-flash",
+            vec![idle_page(), idle_page(), idle_page(), idle_page()],
+            std::sync::Arc::clone(&dispatches),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let _ = loop_
+            .run_turn()
+            .await
+            .expect_err("budget exhaustion fails the turn");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "1 attempt + 3 retries"
+        );
+        let events = loop_.last_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::StreamRetried { .. }))
+                .count(),
+            3,
+            "one face per retry"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "timeout"
+            )),
+            "exhaustion keeps the timeout classification"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::TurnCompleted { failure: Some(failure), .. } if failure == "timeout"
+            )),
+            "the terminal marker agrees with the error face"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_network_stream_error_retries_then_succeeds() {
+        // Contract 216 transport family (codex `ConnectionFailed` /
+        // `ResponseStreamFailed`): a mid-stream drop is transient and the
+        // SAME request re-sends once the backoff elapses.
+        let (cwd, _guard) = temp_cwd();
+        let net_error = reqwest::Client::new()
+            .post("http://127.0.0.1:1")
+            .send()
+            .await
+            .expect_err("port 1 connect fails");
+        let dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(StalledStreamProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![Err(ProviderError::Network(net_error))],
+                vec![
+                    Ok(ProviderChunk::Text {
+                        text: "after reset".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 1,
+                    }),
+                ],
+            ],
+            std::sync::Arc::clone(&dispatches),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("the transport drop heals");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one re-send for the transport family"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::StreamRetried { attempt: 1, .. }))
+                .count(),
+            1,
+            "one retry face for the transport family"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_in_band_upstream_error_skips_stream_retry() {
+        // Contract 216 scope: an in-band error body (HTTP 200 carrying an
+        // `{"error": ...}` object — the upstream refusing the REQUEST, e.g.
+        // an unknown model) is not transient; a re-send repeats the refusal.
+        let (cwd, _guard) = temp_cwd();
+        let dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(StalledStreamProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![Err(ProviderError::Upstream {
+                status: 200,
+                message: "model not found".to_owned(),
+            })]],
+            std::sync::Arc::clone(&dispatches),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let _ = loop_
+            .run_turn()
+            .await
+            .expect_err("the in-band refusal fails the turn");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no stream-phase retry for a refusal"
+        );
+        assert!(
+            !loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::StreamRetried { .. })),
+            "no retry face for a non-transient class"
         );
     }
 
@@ -4348,8 +4650,10 @@ mod tests {
             let inner = Arc::clone(&self.inner);
             Box::pin(async move {
                 if first {
+                    // In-band refusal (terminal): the stream-phase retry
+                    // budget (contract 216) must not heal the first turn.
                     return Err(ProviderError::Upstream {
-                        status: 500,
+                        status: 200,
                         message: "first request fails".to_owned(),
                     });
                 }
@@ -8352,8 +8656,10 @@ mod tests {
                 let inner = Arc::clone(&self.inner);
                 Box::pin(async move {
                     if first {
+                        // In-band refusal (terminal, contract 216): the
+                        // first turn must fail outright, never heal.
                         return Err(ProviderError::Upstream {
-                            status: 500,
+                            status: 200,
                             message: "fails first".to_owned(),
                         });
                     }
@@ -8755,8 +9061,9 @@ mod tests {
         // summary/preview fields at v18 / contract 204's 2026-09-17
         // revision, and the startup_profile header field at v19 /
         // contract 205, and the fan-out attribution origin field at v20 /
-        // contract 187's 2026-09-18 revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 20);
+        // contract 187's 2026-09-18 revision, and the stream_retried kind
+        // at v21 / contract 216).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 21);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8927,7 +9234,7 @@ mod tests {
         // at v11 / contract 187, and the lsp diagnostics notice fields at
         // v18 / contract 204's 2026-09-17 revision). The kind roundtrips
         // through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 20);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 21);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

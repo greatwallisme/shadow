@@ -63,7 +63,9 @@ window」）。外层 30s 先于内层 60s 触发，适配器配置的更长窗�
 - crates/shadow-core/src/agent/tests.rs 或内联测试（受影响测试迁移）
 
 ### 禁止做
-- 不改 `with_idle_timeout` 包装语义与 `STREAM_IDLE_TIMEOUT` 常量值（30s 默认 / anthropic 60s）
+- 不改 `with_idle_timeout` 包装语义与 `STREAM_IDLE_TIMEOUT` 常量值（30s 默认 / anthropic
+  60s；216 修订：默认放宽为 60s 家族同值，包装语义与「idle 唯一权威在 provider 层」
+  不变，常数冻结由 216 承接）
 - 不改 `test_idle_timeout_family` / `test_idle_timeout_family_guard`（084 家族守卫原样通过）
 - 不为 anthropic 引入 `CircuitBreaker`（080 层级之外）
 - 不改 `LoopError::TimedOut` 变体与 turn_timeout 语义（`with_turn_timeout` 的回合级超时

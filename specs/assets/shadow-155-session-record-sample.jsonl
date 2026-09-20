@@ -1,4 +1,4 @@
-{"format":"shadow-session","version":20,"session_id":"01a02e4e-12dc-7fd2-9a09-9f0d56524567","created_at":"2026-08-23T11:07:43Z","parent_id":null,"model":"deepseek-v4-flash-ga-260731","startup_profile":"full"}
+{"format":"shadow-session","version":21,"session_id":"01a02e4e-12dc-7fd2-9a09-9f0d56524567","created_at":"2026-08-23T11:07:43Z","parent_id":null,"model":"deepseek-v4-flash-ga-260731","startup_profile":"full"}
 {"seq":1,"ts":"2026-08-23T11:08:08.973Z","turn_id":"turn-1","kind":{"type":"user_prompt","text":"这个项目的完成度怎么样"}}
 {"seq":2,"ts":"2026-08-23T11:08:08.975Z","turn_id":"turn-1","kind":{"type":"turn_started","model":"deepseek-v4-flash-ga-260731","provider":"deepseek"}}
 {"seq":3,"ts":"2026-08-23T11:08:09.100Z","turn_id":"turn-1","kind":{"type":"reasoning_text","text":"用户想了解项目完成度。我需要先查看 dev-plan 与 git log，统计各里程碑合约的闭环情况，再汇总为结论。"}}

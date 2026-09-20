@@ -208,10 +208,14 @@ impl OpenAIProvider {
         // headers must fail at request_timeout, not stall the turn). The body
         // itself is not under a total deadline: a completion may legitimately
         // stream for minutes, and each read may take up to request_timeout,
-        // so a flowing stream is never aborted mid-generation.
+        // so a flowing stream is never aborted mid-generation. The body
+        // read-gap backstop is the request timeout PLUS the idle window, so
+        // it always fires strictly AFTER `with_idle_timeout` — the provider
+        // idle wrapper stays the sole idle authority at every config
+        // (contract 091/216).
         let client = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
-            .read_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout + config.stream_idle_timeout)
             .build()
             .expect("reqwest client builds");
         Self {
@@ -345,9 +349,13 @@ impl OpenAIProvider {
     }
 
     /// Sends one request and maps the HTTP status to a provider error.
+    /// `retry_after_slot` receives a parsed `Retry-After` directive when the
+    /// response carries one (contract 216): the caller's retry loop honors
+    /// it for the next attempt instead of the exponential ladder.
     async fn attempt_once(
         &self,
         request: &ChatRequest,
+        retry_after_slot: &mut Option<Duration>,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self
             .config
@@ -374,6 +382,14 @@ impl OpenAIProvider {
             401 => Err(ProviderError::Auth("invalid API key".to_owned())),
             429 | 503 => {
                 let status = response.status().as_u16();
+                // Capture the directive BEFORE the body consumes the
+                // response (contract 216).
+                *retry_after_slot = crate::backoff::parse_retry_after(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
                 let message = response.text().await.unwrap_or_default();
                 Err(ProviderError::RateLimited { status, message })
             }
@@ -428,6 +444,9 @@ impl Provider for OpenAIProvider {
             // code after the loop).
             let attempts = OPENAI_MAX_RETRIES + 1;
             let mut attempt = 0;
+            // A server `Retry-After` directive from the latest 429/503
+            // replaces the ladder for that one retry (contract 216).
+            let mut retry_after: Option<Duration> = None;
             // Contract 191: one redacted request summary per dispatch cycle
             // (the body is fixed across retry attempts).
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
@@ -435,7 +454,7 @@ impl Provider for OpenAIProvider {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
                 }
-                match self.attempt_once(&request).await {
+                match self.attempt_once(&request, &mut retry_after).await {
                     Ok(resp) => {
                         self.record_success();
                         let bytes = resp.bytes_stream();
@@ -450,7 +469,9 @@ impl Provider for OpenAIProvider {
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
-                            let wait = backoff.next_interval();
+                            let wait = retry_after
+                                .take()
+                                .unwrap_or_else(|| backoff.next_interval());
                             crate::debug::report(&self.debug_sink, || {
                                 crate::backoff::retry_backoff_report(attempt, wait, &e)
                             });

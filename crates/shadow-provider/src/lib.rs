@@ -44,9 +44,16 @@ use futures::StreamExt as _;
 /// window is considered dead and ends with an error instead of stalling the
 /// turn forever. Crate-level single source for every chat adapter (HLD §7
 /// reliability-constant symmetry, contract 084); adapters with their own
-/// policy (Anthropic uses a longer window) override the default in their
-/// config, never by re-implementing the wrapper.
-pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// policy override the default in their config, never by re-implementing the
+/// wrapper.
+///
+/// 60s family-wide (contract 216 revision): reasoning models under gateway
+/// load legitimately pause longer than the old 30s default mid-generation —
+/// the 2026-09-20 Ark incident killed five healthy-but-stalled streams at
+/// exactly the 30s mark. The recovery face for a stall is the core loop's
+/// ONE re-dispatch (contract 216), not a shorter window: the window only
+/// bounds how long a genuinely dead connection stays undetected.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// The error message `with_idle_timeout` produces when a stream goes idle.
 /// The core's error classification matches this EXACT value to tag the event
@@ -302,6 +309,38 @@ mod tests {
         assert!(
             missing.is_empty(),
             "adapters missing the with_idle_timeout wrapper: {missing:?} — every stream_chat tail must consume the shared wrapper"
+        );
+    }
+
+    #[test]
+    fn test_stream_read_timeout_backstop_exceeds_idle_window() {
+        // Structural guard (contract 216): every adapter's reqwest client
+        // derives the body read-gap backstop as `request_timeout +
+        // stream_idle_timeout`, so the transport backstop can never fire at
+        // or before the idle wrapper. A builder reverting to a bare
+        // `read_timeout(config.request_timeout)` re-opens the race where the
+        // 60s transport cap and the 60s idle window fire together and the
+        // idle authority (contract 091) becomes config-dependent.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let derivation = "read_timeout(config.request_timeout + config.stream_idle_timeout)";
+        let mut missing = Vec::new();
+        for rel in [
+            "crates/shadow-provider/src/deepseek/mod.rs",
+            "crates/shadow-provider/src/openai/mod.rs",
+            "crates/shadow-provider/src/anthropic/mod.rs",
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            if !non_test.contains(derivation) {
+                missing.push(rel.to_owned());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "adapters missing the idle-exceeding read backstop: {missing:?} — read_timeout must be request_timeout + stream_idle_timeout"
         );
     }
 
