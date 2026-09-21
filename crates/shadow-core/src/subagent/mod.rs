@@ -1148,7 +1148,16 @@ impl SubagentRuntime {
                     // 155) keeps the projection valid whichever form the
                     // stream carries.
                     let mut round_truncated = false;
-                    for event in &turn_events {
+                    // Contract 216 revision: the stalled attempt's partial
+                    // text is abandoned (the regenerated reply IS the
+                    // product) — the projection skips it so the parent sees
+                    // exactly the child's actual reply and the report budget
+                    // is charged only for the bytes that are the answer.
+                    let abandoned = shadow_protocol::abandoned_stream_indices(&turn_events);
+                    for (event_index, event) in turn_events.iter().enumerate() {
+                        if abandoned.contains(&event_index) {
+                            continue;
+                        }
                         if let Some(text) = event.kind.streamed_text() {
                             let (kept, truncated) = budgets.take_report_text(text);
                             round_truncated |= truncated;

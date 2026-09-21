@@ -28,7 +28,8 @@ pub use event::{
     DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
     FileCheckpointEntry, FileCheckpointSource, ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER,
     TITLE_SOURCES, TRUNCATION_MARKER, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
-    UserImagePart, consolidate_deltas, consolidate_deltas_for_version,
+    UserImagePart, abandoned_stream_indices, consolidate_deltas, consolidate_deltas_for_version,
+    retained_streamed_text,
 };
 pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
 pub use gitprobe::git_repository_root;

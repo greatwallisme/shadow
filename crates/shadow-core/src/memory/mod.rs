@@ -756,11 +756,7 @@ async fn run_dream_unlocked(
             continue;
         };
         consecutive_failures = 0;
-        summary = turn_events
-            .iter()
-            .filter_map(|event| event.kind.streamed_text())
-            .collect::<Vec<_>>()
-            .join("");
+        summary = shadow_protocol::retained_streamed_text(&turn_events).join("");
         if is_quiet_turn(&turn_events) {
             break;
         }
@@ -1490,11 +1486,7 @@ async fn run_recall_selector(
     for _ in 0..RECALL_SELECTOR_MAX_TURNS {
         match child.run_turn().await {
             Ok(turn_events) => {
-                reply = turn_events
-                    .iter()
-                    .filter_map(|event| event.kind.streamed_text())
-                    .collect::<Vec<_>>()
-                    .join("");
+                reply = shadow_protocol::retained_streamed_text(&turn_events).join("");
                 if reply.trim().is_empty() {
                     continue;
                 }

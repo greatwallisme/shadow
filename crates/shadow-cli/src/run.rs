@@ -672,6 +672,31 @@ impl ReconState {
         self.reasoning.clear();
     }
 
+    /// Folds one streamed payload into the pending segment: chain-of-thought
+    /// in either form accumulates into the reasoning replay field (contract
+    /// 137) and assistant text in either form marks the segment (empty text
+    /// never does) — the protocol's dual-form single accessors (contract
+    /// 155). `retained` is false for the fragments a mid-stream retry
+    /// abandoned (contract 216): they never entered any provider context, so
+    /// they are consumed without folding. Returns whether the event was a
+    /// streamed payload the caller must not treat further.
+    fn fold_streamed(&mut self, kind: &EventKind, retained: bool) -> bool {
+        if let Some(text) = kind.streamed_reasoning() {
+            if retained {
+                self.reasoning.push_str(text);
+            }
+            return true;
+        }
+        if let Some(text) = kind.streamed_text().filter(|text| !text.is_empty()) {
+            if retained {
+                self.assistant_text.push_str(text);
+                self.has_assistant = true;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Emits the pending assistant segment: either an `assistant_tool_calls`
     /// message (announcement text plus the RESOLVED invocations) or a plain
     /// assistant text message, matching how the loop pushed them. Calls the
@@ -750,21 +775,13 @@ pub(crate) fn reconstruct_messages_stamped(
         reasoning: String::new(),
         resolved: resolved_call_ids(events),
     };
-    for event in events {
+    // Contract 216 revision: fragments a mid-stream retry abandoned never
+    // entered any provider context — the folds skip them so the rebuilt
+    // prefix matches the live message store (the cache-prefix law).
+    let abandoned = shadow_protocol::abandoned_stream_indices(events);
+    for (event_index, event) in events.iter().enumerate() {
         state.current_seq = event.seq;
-        // Dual-form streamed payloads (contract 155) extract through the
-        // protocol's single accessors: chain-of-thought in either form
-        // accumulates into the pending assistant segment (contract 137) so
-        // the rebuilt tool-call message carries the replay field the live
-        // loop attached, and assistant text in either form marks the
-        // segment (empty text never does).
-        if let Some(text) = event.kind.streamed_reasoning() {
-            state.reasoning.push_str(text);
-            continue;
-        }
-        if let Some(text) = event.kind.streamed_text().filter(|text| !text.is_empty()) {
-            state.assistant_text.push_str(text);
-            state.has_assistant = true;
+        if state.fold_streamed(&event.kind, !abandoned.contains(&event_index)) {
             continue;
         }
         match &event.kind {
@@ -1019,12 +1036,12 @@ pub(crate) fn turn_number(turn_id: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Assembles the assistant text from the event stream.
+/// Assembles the assistant text from the event stream: the protocol's
+/// retained projection (contract 216 revision) drops the fragments a
+/// mid-stream retry abandoned, so `shadow run`'s stdout / `--json` text is
+/// the reply the message store actually holds.
 fn assistant_text(events: &[Event]) -> String {
-    events
-        .iter()
-        .filter_map(|e| e.kind.streamed_text().map(str::to_owned))
-        .collect()
+    shadow_protocol::retained_streamed_text(events).concat()
 }
 
 /// Resolves the `[web.search]` section for one entry point (contract 156):
@@ -3771,9 +3788,9 @@ mod tests {
     use shadow_provider::openai::EffortLevel;
 
     use super::{
-        apply_session_limits, build_provider, discover_agent_specs, flag_state_from,
-        reconstruct_messages, reconstruct_messages_stamped, resolve_effort, wire_lua_into_registry,
-        wire_lua_into_registry_with_global_dir,
+        apply_session_limits, assistant_text, build_provider, discover_agent_specs,
+        flag_state_from, reconstruct_messages, reconstruct_messages_stamped, resolve_effort,
+        wire_lua_into_registry, wire_lua_into_registry_with_global_dir,
     };
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -8935,6 +8952,93 @@ mod tests {
     fn run_rs_source_local() -> String {
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
             .expect("run.rs source readable")
+    }
+    #[test]
+    fn test_reconstruct_retry_boundary_drops_abandoned_partials() {
+        // Contract 216 revision: fragments a mid-stream retry abandoned are
+        // not provider context — the rebuild carries ONLY the regenerated
+        // reply, byte-identical to the live message store, while the
+        // completed first phase keeps its text (anchored by its tool
+        // messages). `assistant_text` (the run-mode stdout / --json face)
+        // judges the same boundary through the same protocol source.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "go".to_owned(),
+                    images: Vec::new(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "phase one ".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: Some("read".to_owned()),
+                    budget_kind: Some("inline".to_owned()),
+                    reference: shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "partial ".to_owned(),
+                },
+            ),
+            event(
+                6,
+                "turn-1",
+                EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+            ),
+            event(
+                7,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "recovered".to_owned(),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        let assistant: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(
+            assistant,
+            vec!["phase one ", "recovered"],
+            "the completed phase's text stays; the stalled attempt's partial never enters the rebuilt prefix"
+        );
+        assert_eq!(
+            assistant_text(&events),
+            "phase one recovered",
+            "the run-mode output face skips the abandoned fragments too"
+        );
     }
     #[test]
     fn test_reconstruct_mixed_delta_and_consolidated() {

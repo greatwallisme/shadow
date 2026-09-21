@@ -132,6 +132,9 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   形态由 store 侧 test_append_batch_persists_consolidated_events 家族断言）；
   spec 137 的逐 delta 持久化表述、spec 150 的 CURRENT_SESSION_VERSION=4
   断言原地修订
+- 216 修订（2026-09-21）：重建面（`reconstruct_messages`）按重试边界跳过
+  `stream_retried` 废弃的流片段——重建前缀与活会话消息存储字节一致；双形式
+  收敛语义与合并落盘边界不变（判定单源在 protocol，场景见 216）
 
 ## 边界
 

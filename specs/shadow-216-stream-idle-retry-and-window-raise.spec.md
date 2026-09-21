@@ -57,6 +57,20 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
   时逐出承担（CC `disableKeepAlive` 场景的等价物）。
   <!-- lint-ack: decision-coverage — 偏差声明声明的是「不做什么」，无可验证的用户可见行为；预算 3 的可验证面由耗尽与成功两场景承载 -->
   <!-- lint-ack: observable-decision-coverage — 同上：fallback/unattended 是明确排除的架构特性，排除面无观测输出可断言，PRD/HLD 另有记载 -->
+- **重试边界投影（2026-09-21 评审修订）**：一条 `StreamRetried` 废弃其同 `turn_id`
+  紧邻前导的流片段游程（回溯至首个非流片段事件——已完成相位的段被工具消息锚定为保留）。
+  判定单源=protocol 的 `abandoned_stream_indices`（delta 与整块形式同判），折叠投影单源=
+  `retained_streamed_text`；全部 `streamed_text` / `streamed_reasoning` 折叠消费面走单源
+  ——resume/检查点重建（`reconstruct_messages`，run/rpc/serve/TUI resume 四入口同源）、
+  `shadow run` stdout 与 --json 文本面、子代理注入报告、memory dream 摘要与 recall
+  选择器——废弃片段不进任何重建前缀（与活会话消息存储字节一致，缓存前缀第一法则），
+  报告/预算也不为幻影字节计费。
+- **干净 EOF 显式排除（2026-09-21 裁定）**：零 chunk 干净关流（`EmptyResponse`）不入
+  瞬态族——空流可能是语义性拒答，重发只会重复；家族与 codex `is_retryable` 严格对齐。
+  <!-- lint-ack: decision-coverage — 排除面无用户可见行为可断言；禁止做条款与 in-band 拒绝场景承载相邻语义 -->
+- **usage 记录面不动（2026-09-21 评审澄清）**：重试的再次派发按 020 每调用模型照常
+  `record`——多轮工具回合本就同 `turn_id` 多行，重试行与同前缀行同构，非双记录缺陷。
+  <!-- lint-ack: decision-coverage — 澄清「不做什么」，020 场景承载可观测面 -->
 
 ## 边界
 
@@ -74,10 +88,16 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 - crates/shadow-contract/src/versioning.rs
 - crates/shadow-contract/tests/contract.rs
 - crates/shadow-tui/src/render/mod.rs
+- crates/shadow-cli/src/run.rs
+- crates/shadow-core/src/subagent/mod.rs
+- crates/shadow-core/src/subagent/tests.rs
 - doc/hld.md
 - specs/shadow-084-m2-provider-idle-timeout-symmetry.spec.md
 - specs/shadow-091-m3-anthropic-reliability-symmetry.spec.md
 - specs/shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene.spec.md
+- specs/shadow-155-m4-session-log-delta-consolidation.spec.md
+- specs/shadow-209-subagent-review-fixes.spec.md
+- specs/shadow-215-subagent-record-full-injection-bounded.spec.md
 
 ### 禁止做
 - 不改 `STREAM_IDLE_MESSAGE` 词汇与 core 分类匹配方式（095 单源纪律：匹配经符号引用，
@@ -85,6 +105,8 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 - 不改 dispatch 级 `is_retryable` 判定集合与适配器重试环（`max_retries` 语义原样）
 - 不改 `REQUEST_TIMEOUT` 常量与请求级超时语义
 - 不为非 idle 错误类开启流相位预算（Auth/InvalidRequest/BadFrame/4xx 永不重发）
+- 不为干净 EOF 零 chunk（`EmptyResponse`）开启重试（2026-09-21 裁定：空流可能是语义性
+  拒答，重发只会重复；家族与 codex `is_retryable` 严格对齐）
 - 不新增依赖
 
 ## 完成条件
@@ -213,3 +235,53 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
   假设 时间线已有部分文本
   当 `stream_retried` 事件折叠、随后新文本 delta 到达
   那么 提示行渲染于部分文本与重生文本之间（重生文本开新块不并入旧块）
+
+### Rule: retry-boundary-projection — 重试边界废弃片段不进任何投影面
+
+场景: 协议边界扫描废弃同回合片段（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_retry_supersedes_same_turn_run
+    层级: 单元
+  假设 事件切片含更早回合的完整文本与同回合部分文本加 `StreamRetried` 加重生文本
+  当 `abandoned_stream_indices` 扫描
+  那么 仅同回合 `StreamRetried` 前导片段废弃且更早回合文本与重生片段保留
+
+场景: 相位边界锚定保留（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_phase_boundary_anchors_retention
+    层级: 单元
+  假设 同回合已完成相位的文本后随工具消息再加失败相位片段加 `StreamRetried`
+  当 `abandoned_stream_indices` 扫描
+  那么 仅失败相位片段废弃（已完成相位文本被工具消息锚定为保留）
+
+场景: 整块形式同判与连续重试链
+  测试:
+    过滤: test_abandoned_stream_indices_whole_block_forms_and_chain
+    层级: 单元
+  假设 整块 `AssistantText` 与 `ReasoningDelta` 混合切片带连续 `StreamRetried`
+  当 `abandoned_stream_indices` 扫描
+  那么 整块与 delta 同判且无开放游程的重试零废弃且连续重试逐段废弃
+
+场景: 保留投影排除废弃片段
+  测试:
+    过滤: test_retained_streamed_text_joins_without_abandoned_fragments
+    层级: 单元
+  假设 重试切片与无重试切片各一
+  当 `retained_streamed_text` 折叠
+  那么 重试切片仅产重生文本且无重试切片全量折叠（216 前语义不变）
+
+场景: 重建面跳过废弃片段（critical）
+  标签: critical
+  测试: test_reconstruct_retry_boundary_drops_abandoned_partials
+  假设 会话事件含已完成相位文本与重试废弃片段加重生文本
+  当 `reconstruct_messages` 重建且 `assistant_text` 折叠
+  那么 重建助手消息恰为已完成相位文本加重生文本且 run 输出面同判（废弃片段不进前缀）
+
+场景: 子代理报告排除废弃片段（critical）
+  标签: critical
+  测试: test_report_excludes_retry_abandoned_partial
+  假设 子代理首派发流产出部分文本后 idle 死亡
+  当 回合层重发治愈且收割投影执行
+  那么 父可见报告恰为重生文本（废弃片段不入报告且报告预算不为幻影字节计费）

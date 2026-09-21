@@ -1493,6 +1493,77 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
         .collect()
 }
 
+/// The indices of streamed text / reasoning fragments a mid-stream retry
+/// (contract 216) ABANDONED: a `StreamRetried` supersedes the streamed
+/// fragment run of its own `turn_id` that immediately precedes it — the
+/// provider regenerates the whole completion from the same request, and the
+/// message store only ever holds the regenerated text. The run reaches back
+/// to the first event that is not a streamed fragment of the same turn, so
+/// a completed phase's segments (anchored by a tool-call announcement or a
+/// tool result) stay retained. The whole-block forms (`AssistantText` /
+/// `ReasoningText`, the consolidated file face) judge identically, so a
+/// slice read from a persisted session gets the same verdict as the live
+/// delta stream. Every face folding `streamed_text` / `streamed_reasoning`
+/// over an event slice must skip these indices: the abandoned partials
+/// never entered any provider request's context, and folding them back in
+/// diverges the rebuilt prefix from the live store (the cache-prefix law).
+#[must_use]
+pub fn abandoned_stream_indices(events: &[Event]) -> std::collections::HashSet<usize> {
+    let mut abandoned = std::collections::HashSet::new();
+    // The open run: indices of consecutive streamed fragments sharing one
+    // turn id. `None` means no run is open (nothing is pending abandonment).
+    let mut open: Option<(String, Vec<usize>)> = None;
+    for (index, event) in events.iter().enumerate() {
+        let streamed = matches!(
+            event.kind,
+            EventKind::TextDelta { .. }
+                | EventKind::AssistantText { .. }
+                | EventKind::ReasoningDelta { .. }
+                | EventKind::ReasoningText { .. }
+        );
+        if streamed {
+            match &mut open {
+                Some((turn_id, run)) if *turn_id == event.turn_id => run.push(index),
+                _ => open = Some((event.turn_id.clone(), vec![index])),
+            }
+            continue;
+        }
+        if matches!(event.kind, EventKind::StreamRetried { .. }) {
+            if let Some((_, run)) = open.take() {
+                abandoned.extend(run);
+            }
+            continue;
+        }
+        // Any other event anchors the open run as retained: it is a phase
+        // boundary (announcement, tool result, turn edge), so the stream it
+        // closed belongs to a completed phase the store kept.
+        open = None;
+    }
+    abandoned
+}
+
+/// The streamed assistant text of the slice with mid-stream retry
+/// abandonments removed (contract 216): fragments a `StreamRetried`
+/// superseded are excluded, so the joined text equals the message store's
+/// reply face. The projection face for consumers that fold
+/// `streamed_text` wholesale; loop-integrated consumers gate on
+/// [`abandoned_stream_indices`] instead.
+#[must_use]
+pub fn retained_streamed_text(events: &[Event]) -> Vec<&str> {
+    let abandoned = abandoned_stream_indices(events);
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            if abandoned.contains(&index) {
+                None
+            } else {
+                event.kind.streamed_text()
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,6 +1584,235 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<&'static str> {
         events.iter().map(|e| e.kind.type_name()).collect()
+    }
+
+    fn ev(seq: u64, turn: &str, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap_or_default(),
+            turn_id: turn.to_owned(),
+            kind,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_abandoned_stream_indices_retry_supersedes_same_turn_run() {
+        // Contract 216 boundary: a StreamRetried abandons the streamed
+        // fragment run of its own turn that precedes it; earlier turns and
+        // the regenerated run stay retained.
+        let events = vec![
+            ev(
+                1,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "kept ".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "turn-2",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "partial ".to_owned(),
+                },
+            ),
+            ev(
+                3,
+                "turn-2",
+                EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                4,
+                "turn-2",
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "recovered".to_owned(),
+                },
+            ),
+        ];
+        let abandoned = abandoned_stream_indices(&events);
+        assert_eq!(
+            abandoned,
+            std::iter::once(1).collect::<std::collections::HashSet<usize>>(),
+            "only the stalled attempt's fragment is abandoned; the earlier turn's text and the regenerated run are retained"
+        );
+    }
+
+    #[test]
+    fn test_abandoned_stream_indices_phase_boundary_anchors_retention() {
+        // A non-streamed event (the tool-call announcement of a completed
+        // phase) anchors the text before it as retained: only the failed
+        // phase's fragments fold into the abandonment.
+        let events = vec![
+            ev(
+                1,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "phase one ".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            ev(
+                3,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "stalled ".to_owned(),
+                },
+            ),
+            ev(
+                4,
+                "turn-1",
+                EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                5,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "final".to_owned(),
+                },
+            ),
+        ];
+        let abandoned = abandoned_stream_indices(&events);
+        assert_eq!(
+            abandoned,
+            std::iter::once(2).collect::<std::collections::HashSet<usize>>(),
+            "the completed phase's text survives the retry boundary"
+        );
+    }
+
+    #[test]
+    fn test_abandoned_stream_indices_whole_block_forms_and_chain() {
+        // The consolidated file face (AssistantText / ReasoningDelta) judges
+        // identically; a retry with no open run (dispatch-phase stall)
+        // abandons nothing, and consecutive retries chain.
+        let events = vec![
+            ev(
+                1,
+                "t",
+                EventKind::AssistantText {
+                    index: 0,
+                    text: "partial ".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t",
+                EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                3,
+                "t",
+                EventKind::ReasoningDelta {
+                    text: "think ".to_owned(),
+                },
+            ),
+            ev(
+                4,
+                "t",
+                EventKind::StreamRetried {
+                    attempt: 2,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                5,
+                "t",
+                EventKind::StreamRetried {
+                    attempt: 3,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                6,
+                "t",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "recovered".to_owned(),
+                },
+            ),
+        ];
+        let abandoned = abandoned_stream_indices(&events);
+        assert_eq!(
+            abandoned,
+            [0usize, 2]
+                .into_iter()
+                .collect::<std::collections::HashSet<usize>>(),
+            "the whole-block partial and the second attempt's reasoning fold abandon; the empty third retry takes nothing"
+        );
+    }
+
+    #[test]
+    fn test_retained_streamed_text_joins_without_abandoned_fragments() {
+        // The projection face: retried fragments drop out of the join; a
+        // slice without a retry folds everything (the pre-216 face).
+        let retried = vec![
+            ev(
+                1,
+                "t",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "partial ".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t",
+                EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+            ),
+            ev(
+                3,
+                "t",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "recovered".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(retained_streamed_text(&retried), vec!["recovered"]);
+        let plain = vec![
+            ev(
+                1,
+                "t",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            ev(
+                2,
+                "t",
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "b".to_owned(),
+                },
+            ),
+        ];
+        assert_eq!(retained_streamed_text(&plain), vec!["a", "b"]);
     }
 
     #[test]

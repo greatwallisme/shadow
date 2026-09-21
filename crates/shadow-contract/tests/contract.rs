@@ -455,7 +455,7 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v21 = json!({
+    let v22 = json!({
         "format": "shadow-session",
         "version": 22,
         "session_id": "s",
@@ -464,7 +464,7 @@ fn test_session_version6_registration_and_roundtrip() {
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v21)
+    let refused = migrate_header(&v22)
         .expect_err("v22 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(

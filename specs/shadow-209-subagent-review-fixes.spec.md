@@ -53,6 +53,9 @@ estimate: 0.5d
 - 常量与计费原语不动：`RESULT_TOKEN_CAP`/`WRAPPER_RESERVE_TOKENS`/
   `SUBAGENT_TEXT_TOKEN_CAP` 值原样；`fit_tokens` 加权原样；文本/载荷两遍计费序原样
   （208 D3 分账不重开）。215 二次修订废止其中的载荷计费序（文本趟+独立回落保留）
+- 216 修订（2026-09-21）：报告面的文本源改为**保留**流片段（`stream_retried` 废弃的
+  停滞尝试片段不入报告、不为幻影字节计费）；预算/标记/记录面全量三不变量原样
+  （判定单源在 protocol，场景见 216）
 
 ## 边界
 

@@ -380,6 +380,56 @@ fn test_event_text_capped_to_result_budget() {
 }
 
 #[tokio::test]
+async fn test_report_excludes_retry_abandoned_partial() {
+    // Contract 216 revision: a child turn healed by the mid-stream retry
+    // reports ONLY the regenerated reply. The stalled attempt's partial
+    // text is abandoned — it never entered any provider context and the
+    // child's message store holds just the regenerated reply — so the
+    // parent-facing result is the child's actual product, never the
+    // concatenated "partial regenerated" form, and the report budget is
+    // not charged for the phantom bytes.
+    let idle = || {
+        Err(ProviderError::Upstream {
+            status: 0,
+            message: shadow_provider::STREAM_IDLE_MESSAGE.to_owned(),
+        })
+    };
+    let provider: Arc<dyn Provider> = Arc::new(StalledThenRecoveredProvider::new(vec![
+        vec![
+            Ok(ProviderChunk::Text {
+                text: "partial ".to_owned(),
+            }),
+            idle(),
+        ],
+        vec![
+            Ok(ProviderChunk::Text {
+                text: "regenerated-report".to_owned(),
+            }),
+            Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 10,
+                completion_tokens: 5,
+            }),
+        ],
+    ]));
+    let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
+    let (events, result) = runtime
+        .run("general-purpose", "produce the answer")
+        .await
+        .expect("spawn succeeds");
+    assert_eq!(
+        result, "regenerated-report",
+        "the report is the regenerated reply alone, never the abandoned partial prefix"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::StreamRetried { .. })),
+        "the retry face rode the child's event tail"
+    );
+}
+
+#[tokio::test]
 async fn test_report_budget_enlarged_survives_long_report() {
     // Contract 208: the enlarged TEXT budget (7900 usable tokens) carries a
     // real-world-sized report end to end — the observed failure class saw a
@@ -709,6 +759,52 @@ impl Provider for LongTextProvider {
             ];
             Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
         })
+    }
+}
+
+/// A provider whose scripted pages stream per dispatch: page one dies
+/// mid-flight with the provider-layer idle kill (contract 216), later pages
+/// carry the full reply — the child loop's retry budget heals the turn.
+#[derive(Debug)]
+struct StalledThenRecoveredProvider {
+    script: std::sync::Mutex<std::collections::VecDeque<Vec<Result<ProviderChunk, ProviderError>>>>,
+    dispatches: AtomicUsize,
+}
+
+impl StalledThenRecoveredProvider {
+    fn new(script: Vec<Vec<Result<ProviderChunk, ProviderError>>>) -> Self {
+        Self {
+            script: std::sync::Mutex::new(script.into()),
+            dispatches: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Provider for StalledThenRecoveredProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "stalled-then-recovered"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        self.dispatches.fetch_add(1, Ordering::SeqCst);
+        let page = self
+            .script
+            .lock()
+            .expect("script lock")
+            .pop_front()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(Box::pin(futures::stream::iter(page)) as Streaming) })
     }
 }
 
