@@ -13,7 +13,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   纯视图状态 + `QuestionKey` 单源键处理——含 Other 行空格/数字捕获；作答组装在 `shadow-core`
   的 `build_outcome` 单源，本层只投影 `raw_answers`）。**无业务逻辑**；通过
   `ratatui::backend::TestBackend` 无真实终端即可全量测试。
-  渲染健壮性：渲染异常降级为 notice，不 panic
+  渲染健壮性：渲染异常降级为 notice，不 panic。footer 命中率段只投影 core 快照
+  （`UiStats.cache_hit`）：cache break 时 hit 不同步/不归零是 core 侧既定语义
+  （稳态累计窗 + 服务端 break 本就晚一个调用可观测），非本层缺陷——定谳与
+  待定夺项见 `crates/shadow-core/CLAUDE.md`「已知设计语义」节
 - `env/`（011）— 终端环境适配：TTY 检测、颜色协商、`TERM`/`NO_COLOR` 降级、stderr 路由、
   raw-mode / alternate-screen 生命周期、信号处理（SSH/tmux/CI 等环境鲁棒性）
 - `error.rs` — 类型化错误
