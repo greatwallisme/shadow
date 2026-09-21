@@ -21,7 +21,9 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
 
 - 单时间线：`ToolCard` 作为时间线块并入 content 流（与文本/思考块同序渲染），
   独立 tools 固定条与其高度预算删除；`draw()` 布局由七区收缩为六区（header /
-  sep / content / input / help / footer），`MAX_TOOL_CARDS` 驱逐语义随块迁移
+  sep / content / input / help / footer；2026-09-21 修订注：131 的活动行入列，
+  现为九区——header/sep/content/活动行/上缘线/输入/下缘线/help/footer——
+  活动行 idle 时零行收敛，结构守卫计数随行 8→9），`MAX_TOOL_CARDS` 驱逐语义随块迁移
   （时间线块预算继承文本块驱逐口径，卡片不再有独立上限通道）
 <!-- lint-ack: decision-coverage — 由 single-timeline 规则场景覆盖 -->
 - 时序即顺序：时间线块顺序唯一由事件到达顺序决定，表驱动断言「思考→工具调用→
@@ -52,7 +54,9 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   marker 在 styled 绘制期替换为 `running_card_marker`——`activity_glyph(
   color_mode, tick, streaming)` 单源（131 闪烁词汇），`●`/`◌` 形状与
   blink 颜色和 header 同相位，且随 header 的 30s 超限升级（131
-  `activity_over_threshold`）同取告警色——wedged turn 信号同样显在注视
+  `activity_over_threshold`；2026-09-21 修订注：指示器主显示面已迁至输入栏上方
+  活动行——单源 `running_card_marker` 不变，本条「同相位/同升级」的比对对象
+  相应读作该活动行）同取告警色——wedged turn 信号同样显在注视
   点；无回合在跑时恒 `None`（卡片保持静态状态符）。`live` 标记退役为
   单源清扫：`ToolResult` 折叠、回合结束（`TurnCompleted`，含 interrupted）
   与 resume 重放收尾三处退役——中断/崩溃遗留的 pending 卡回到静态 dim
@@ -128,6 +132,7 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   假设 render/mod.rs 生产段源码
   当 扫描 draw() 布局装配
   那么 不存在 tools 独立高度预算与 tool_lines 固定条渲染形态且布局为六区
+      （2026-09-21 修订注：131 活动行入列后为九区，守卫计数 8→9）
 
 场景: 既有滚动与自动跟随不回归
   测试:
@@ -199,12 +204,13 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   那么 head marker 分别呈现 `●`(Cyan)/`◌`(DarkGray) 且与纯文本宽度一致
   （140/177 wrap 单源不破）；完成卡恒显 `✓` 静态状态符
 
-场景: 运行 marker 随 header 30s 超限升级同色（2026-09-14 评审修复）
+场景: 运行 marker 随活动行 30s 超限升级同色（2026-09-14 评审修复；2026-09-21
+      比对对象随 131 迁移改读活动行）
   测试:
-    过滤: test_running_card_marker_matches_header_warn_override
+    过滤: test_running_card_marker_matches_activity_row_warn_override
     层级: 单元
   假设 回合进行中且活动时钟越过 ACTIVITY_WARN_SECS（30s）
-  当 header 与卡头各自取色
+  当 活动行与卡头各自取色
   那么 两者同取告警色（wedged turn 信号显在注视点）；阈值内两者同取
   blink 色——单源同相位含升级臂
 

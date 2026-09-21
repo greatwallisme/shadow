@@ -36,7 +36,12 @@ estimate: 1d
   140 评审校正为与实现一致）：`TimelineBlock` 新增
   `Reasoning { source, rendered, closed }` 变体，`OnceLock` 缓存纪律与 `Assistant`
   同构（071）；纯文本行、不经 markdown 渲染器（思维链是原始思考流，markdown 结构化
-  会失真）；`palette.dim` 前景色、块首行前缀 `✻ `、内容续行两空格缩进——**空白续行渲染
+  会失真）；`Color::Gray` 前景加斜体 `Modifier::ITALIC`（2026-09-21 修订，用户
+  findings：原 `palette.dim` 在暗底终端上过淡——思考行加深一档并改斜体；
+  `palette.dim` 是共享色（快捷键提示/卡片正文/diff 上下文等 dim 面全体复用），
+  本合约只改思考行的绘制样式、不动 dim 调色板字段本身；`ColorMode::None`
+  零修饰纪律不变——无色模式同时丢弃前景与斜体修饰）、块首行前缀 `✻ `、
+  内容续行两空格缩进——**空白续行渲染
   恰一空行、不带缩进**（2026-09-20 修订：`reasoning_row_texts` 给空白源行产出 `"  "` 缩进
   行是 whitespace-only 行，wrapped Timeline Paragraph 的 WordWrapper（`Wrap { trim: false }`，
   ratatui 0.29 `reflow.rs process_input` 对 whitespace-only 行先推空余行再推空白行）把每条
@@ -111,12 +116,12 @@ estimate: 1d
   那么 迁移归一为 v2 且事件保全
 
 ### Rule: tui-reasoning-render — 思考内容上屏（2026-08-21 决策变更）
-场景: 思考内容以 dim 块上屏（critical）
+场景: 思考内容以 Gray 斜体弱化块上屏（2026-09-21 修订，critical）
   标签: critical
-  测试: test_tui_renders_reasoning_dim_block
+  测试: test_tui_renders_reasoning_muted_block
   假设 渲染模型依次 apply TurnStarted 与一条 ReasoningDelta
   当 渲染一帧
-  那么 时间线新增 `TimelineBlock::Reasoning` 块：首行 `✻ ` 前缀、`palette.dim` 前景色且文本逐字对应
+  那么 时间线新增 `TimelineBlock::Reasoning` 块：首行 `✻ ` 前缀、`Color::Gray` 前景加斜体修饰且文本逐字对应，`ColorMode::None` 下前景与修饰齐落
 
 场景: reasoning 先于正文且顺序保持
   测试: test_tui_reasoning_precedes_assistant_text

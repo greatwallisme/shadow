@@ -78,7 +78,9 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   C8）：`compact()` 预过滤是唯一过滤点，摘要生成器依赖该前置条件不再对同一
   列表重复过滤（消除每轮一次全会话深拷贝与规则双属主漂移面）
 - `/compact` 执行臂本地 spinner（无进度条——摘要是一次 LLM 请求无中间进度）：
-  header 活动指示器点亮 `compacting {elapsed}`，完成后 timeline 折叠只剩
+  活动指示器点亮 `compacting {elapsed}`（2026-09-21 修订注：131 把指示器主显示面
+  自 header 迁至输入栏上方活动行，compacting 文案随迁，点亮语义不变），完成后
+  timeline 折叠只剩
   `Compacted X → Y tokens` 一条 notice（claude-code 对齐，用户已定夺）
 - 压缩后缓存基线重置：`notifyCompaction` 等价物防误报破缓存
 - 反污染：一次性内部请求显式禁用缓存写（`skip_cache_write`）

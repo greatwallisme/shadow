@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, EventOrigin, ToolResultRef};
@@ -4127,14 +4127,29 @@ impl Renderer {
         // absorbs the difference (its `.max(1)` floor unchanged).
         let footer_lines = self.footer_lines(model, area.width);
         let footer_height = u16::try_from(footer_lines.len()).unwrap_or(u16::MAX);
-        let chrome = 2 + input_rule + input_height + input_rule + help_height + footer_height;
-        // header + sep + input top rule + input + input bottom rule + help + footer
+        // The activity row (contract 131 2026-09-21 migration) exists only
+        // while a turn runs: idle frames collapse the band to zero rows, so
+        // the layout — and every height the scroll arithmetic derives from —
+        // keeps the pre-migration idle shape. Extremely short terminals drop
+        // it together with the input band.
+        let activity_line = self.activity_line(model);
+        let activity_height = u16::from(activity_line.is_some() && !short);
+        let chrome = 2
+            + input_rule
+            + input_height
+            + input_rule
+            + help_height
+            + footer_height
+            + activity_height;
+        // header + sep + activity + input top rule + input + input bottom
+        // rule + help + footer
         let content_height = area.height.saturating_sub(chrome).max(1);
 
         let [
             header,
             sep,
             content,
+            activity,
             input_top_rule,
             input,
             input_bottom_rule,
@@ -4144,6 +4159,7 @@ impl Renderer {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(content_height),
+            Constraint::Length(activity_height),
             Constraint::Length(input_rule),
             Constraint::Length(input_height),
             Constraint::Length(input_rule),
@@ -4179,6 +4195,14 @@ impl Renderer {
         // Paragraph takes its wrap width from the render rect. One area, one
         // width, both sides.
         frame.render_widget(paragraph, content_area);
+        // The activity row sits between the timeline and the input band's top
+        // rule (contract 131 2026-09-21 migration): the run state renders at
+        // the operator's fixation point, right above the editor.
+        if activity_height > 0
+            && let Some(line) = activity_line
+        {
+            frame.render_widget(Paragraph::new(line), activity);
+        }
         // The input band rules render with the input's presence (contract 131
         // revision): a full-width solid line above and below the editor.
         if input_rule > 0 {
@@ -5286,8 +5310,10 @@ impl Renderer {
         frame.render_widget(Paragraph::new(lines), rect);
     }
 
-    /// One-line header: brand + model (provider) on the left, the animated
-    /// activity indicator on the right (contract 131).
+    /// One-line header: brand + run state (contract 131). The animated
+    /// activity indicator no longer lives here — the 2026-09-21 migration
+    /// moved it to the band directly above the input rule (see
+    /// [`Self::activity_line`]), the operator's fixation point.
     fn header_line<'a>(&self, model: &Model) -> Line<'a> {
         // Model identity lives ONLY in the footer stats (contract 151): the
         // header carries the product mark and run state, no duplicate.
@@ -5296,27 +5322,34 @@ impl Renderer {
             Some(_) => spans.push(Span::raw(" · run")),
             None => spans.push(Span::raw(" · idle")),
         }
+        Line::from(spans)
+    }
+
+    /// The activity row (contract 131 2026-09-21 migration): the animated
+    /// glyph plus the tiered elapsed label — or the dedicated compacting
+    /// label (contract 027) — rendered in the band directly above the input
+    /// rule. `None` when no turn runs, which collapses the layout band to
+    /// zero rows so idle frames keep their pre-migration shape.
+    fn activity_line<'a>(&self, model: &Model) -> Option<Line<'a>> {
         // The activity indicator and the pending tool-card markers share
         // one source: `running_card_marker` supplies the glyph, the blink
         // color AND the 30s warn escalation (2026-09-14 review fix), so
         // the two surfaces cannot drift.
-        if let Some((glyph, color)) =
-            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error)
-        {
-            spans.push(Span::raw("  "));
-            // The compacting phase (contract 027 revision, claude-code
-            // parity) replaces the elapsed label with the dedicated spinner
-            // text — a compaction is one LLM request with no intermediate
-            // progress to report, so the spinner + elapsed seconds ARE the
-            // whole feedback surface.
-            let label = if model.activity.compacting {
-                format!("compacting {}", activity_label(model.activity.elapsed_secs))
-            } else {
-                activity_label(model.activity.elapsed_secs)
-            };
-            spans.push(self.span(format!("{glyph} {label}"), Some(color)));
-        }
-        Line::from(spans)
+        let (glyph, color) =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error)?;
+        // The compacting phase (contract 027 revision, claude-code parity)
+        // replaces the elapsed label with the dedicated spinner text — a
+        // compaction is one LLM request with no intermediate progress to
+        // report, so the spinner + elapsed seconds ARE the whole feedback
+        // surface.
+        let label = if model.activity.compacting {
+            format!("compacting {}", activity_label(model.activity.elapsed_secs))
+        } else {
+            activity_label(model.activity.elapsed_secs)
+        };
+        Some(Line::from(
+            self.span(format!("{glyph} {label}"), Some(color)),
+        ))
     }
 
     /// The scroll bound as the per-block cached row sum: each block's
@@ -5628,11 +5661,18 @@ impl Renderer {
         }
     }
 
-    /// One dim chain-of-thought row (contract 137): the [`reasoning_row_texts`]
-    /// text with `palette.dim` foreground, styled at draw time from the block's
-    /// cached row texts (contract 140).
+    /// One muted chain-of-thought row (contract 137): the [`reasoning_row_texts`]
+    /// text with a 16-color Gray foreground plus italic (2026-09-21 revision:
+    /// the old `palette.dim` read too faint on dark terminals; the shared dim
+    /// palette field itself is untouched), styled at draw time from the block's
+    /// cached row texts (contract 140). `ColorMode::None` keeps the
+    /// zero-styling discipline: the tint and the modifier both drop.
     fn reasoning_row_line<'a>(&self, text: &str) -> Line<'a> {
-        Line::from(self.span(text.to_owned(), Some(self.palette.dim)))
+        let style = match self.color_mode {
+            ColorMode::None => Style::new(),
+            _ => Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+        };
+        Line::from(Span::styled(text.to_owned(), style))
     }
 
     /// One `!` direct-exec row (contract 141): the block's cached row text
@@ -6093,6 +6133,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::{Position, Rect};
     use ratatui::style::Color;
+    use ratatui::style::Modifier;
     use ratatui::text::{Line, Span};
     use shadow_protocol::Event;
 
@@ -6161,13 +6202,15 @@ mod tests {
     /// The footer region as rendered rows (contract 212): the footer is no
     /// longer a single row — the LAST n rows of the frame are its packed
     /// lines, with n from the same single-source packing. The frame is
-    /// rendered tall enough (`rows + 7`) that the layout never has to
-    /// compress the footer (chrome = header+sep+2 rules+input+footer rows,
-    /// content pane keeps 2 rows).
+    /// rendered tall enough (`rows + 7`, plus the activity row while a turn
+    /// runs — contract 131 2026-09-21 migration) that the layout never has
+    /// to compress the footer (chrome = header+sep+activity+2 rules+input+
+    /// footer rows, content pane keeps 2 rows).
     fn footer_rows(model: &mut Model, width: u16) -> Vec<String> {
         let counter = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let rows = counter.footer_lines(model, width).len();
-        let height = u16::try_from(rows + 7).unwrap_or(u16::MAX);
+        let height =
+            u16::try_from(rows + 7 + usize::from(model.activity.running)).unwrap_or(u16::MAX);
         let lines = render_lines(model, width, height);
         let rows = rows.min(lines.len());
         lines[lines.len() - rows..].to_vec()
@@ -7648,8 +7691,8 @@ mod tests {
         );
         assert_eq!(
             prod.matches("Constraint::Length").count(),
-            8,
-            "eight-area layout (input band rules included)"
+            9,
+            "nine-area layout (input band rules + the activity row included)"
         );
     }
 
@@ -8642,9 +8685,11 @@ mod tests {
     }
 
     #[test]
-    fn test_activity_compacting_label_in_header() {
+    fn test_activity_compacting_label_in_activity_row() {
         // The compacting phase replaces the elapsed label with the dedicated
-        // spinner text (claude-code "Compacting conversation" parity).
+        // spinner text (claude-code "Compacting conversation" parity); since
+        // the 2026-09-21 migration (contract 131) it renders in the activity
+        // row above the input rule, with zero header residue.
         let mut model = Model::new();
         model.apply(turn_started());
         model.activity = Activity {
@@ -8660,12 +8705,108 @@ mod tests {
             joined.contains("compacting 3s"),
             "compacting label renders: {joined}"
         );
+        assert!(
+            !lines[0].contains("compacting"),
+            "the header carries no indicator residue: {lines:?}"
+        );
         // Without the flag the label is the plain elapsed form.
         model.activity.compacting = false;
         let lines = render_lines(&mut model, 60, 8);
         let joined = lines.join("\n");
         assert!(!joined.contains("compacting"), "flag off: no label");
         assert!(joined.contains("3s"), "elapsed label renders");
+    }
+
+    #[test]
+    fn test_activity_indicator_renders_above_input() {
+        // Contract 131 2026-09-21 migration: the animated indicator renders
+        // in its own band directly above the input rule, and the header
+        // keeps no residue.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "hello"));
+        model.activity = Activity {
+            running: true,
+            streaming: true,
+            elapsed_secs: 45,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 40, 14);
+        let input_row = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with('❯'))
+            .expect("input row on screen");
+        // The input band is rule-bounded: the row directly above the editor
+        // is its top rule, and the ACTIVITY row sits directly above that.
+        assert_eq!(
+            lines[input_row - 1].trim(),
+            "─".repeat(40),
+            "the input band keeps its top rule"
+        );
+        let activity = &lines[input_row - 2];
+        let compact: String = activity.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("45s"),
+            "the activity row shows the tiered elapsed: {activity:?}"
+        );
+        assert!(
+            compact.contains('●'),
+            "streaming keeps the on-phase glyph: {activity:?}"
+        );
+        assert!(
+            !lines[0].contains('●') && !lines[0].contains('◌') && !lines[0].contains("45s"),
+            "no header residue: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_idle_frame_drops_activity_row() {
+        // Contract 131 2026-09-21 migration: an idle frame collapses the
+        // activity band to zero rows — the frame shape is exactly the
+        // pre-migration idle layout (content flows into the rule-bounded
+        // input band with nothing in between).
+        let mut model = Model::new();
+        let lines = render_lines(&mut model, 40, 10);
+        let input_row = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with('❯'))
+            .expect("input row on screen");
+        assert_eq!(
+            lines[input_row - 1].trim(),
+            "─".repeat(40),
+            "the input top rule still bounds the band"
+        );
+        assert_eq!(
+            lines[input_row - 2].trim(),
+            "",
+            "no activity band above the rule when idle"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('●') && !line.contains('◌')),
+            "no indicator glyph anywhere in an idle frame: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_short_terminal_drops_activity_row() {
+        // Contract 131 height adaptation: below 8 rows the input band is
+        // dropped, and the 2026-09-21 migration drops the activity row with
+        // it — the content pane keeps every remaining row.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity = Activity {
+            running: true,
+            elapsed_secs: 45,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 40, 7);
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains('●') && !joined.contains('◌') && !joined.contains("45s"),
+            "no activity row on a short terminal: {joined}"
+        );
     }
 
     #[test]
@@ -8750,10 +8891,12 @@ mod tests {
     }
 
     #[test]
-    fn test_tui_renders_reasoning_dim_block() {
-        // The chain of thought streams into its own dim timeline block with
+    fn test_tui_renders_reasoning_muted_block() {
+        // The chain of thought streams into its own muted timeline block with
         // the `✻ ` prefix (contract 137; the 2026-08-21 decision change
-        // supersedes the old never-render rule).
+        // supersedes the old never-render rule; the 2026-09-21 revision
+        // restyles the rows to Gray + italic — the old DarkGray read too
+        // faint).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(reasoning_delta("用户想重构，先看结构"));
@@ -8766,7 +8909,8 @@ mod tests {
             compact.contains("✻用户想重构，先看结构"),
             "reasoning renders with the ✻ prefix: {lines:?}"
         );
-        // The dim style rides on the block rows; no-color degrades cleanly.
+        // The muted style rides on the block rows; no-color degrades cleanly
+        // (the tint AND the modifier both drop).
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let rows = reasoning_row_texts("草稿\n续行");
         let styled: Vec<Line> = rows
@@ -8776,14 +8920,25 @@ mod tests {
         assert_eq!(styled[0].spans[0].content.as_ref(), "✻ 草稿");
         assert_eq!(
             styled[0].spans[0].style.fg,
-            Some(Color::DarkGray),
-            "palette.dim foreground"
+            Some(Color::Gray),
+            "reasoning foreground deepens one step from palette.dim"
+        );
+        assert!(
+            styled[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC),
+            "reasoning rows render italic"
         );
         assert_eq!(styled[1].spans[0].content.as_ref(), "  续行");
         let plain = Renderer::new(Palette::default(), ColorMode::None).reasoning_row_line("✻ 草稿");
         assert_eq!(
             plain.spans[0].style.fg, None,
             "no-color mode drops the tint"
+        );
+        assert!(
+            !plain.spans[0].style.add_modifier.contains(Modifier::ITALIC),
+            "no-color mode drops the modifier too"
         );
     }
 
@@ -9542,12 +9697,14 @@ mod tests {
     }
 
     #[test]
-    fn test_running_card_marker_matches_header_warn_override() {
-        // Review fix (2026-09-14): the card marker rides the header's
-        // warning escalation too — past ACTIVITY_WARN_SECS both surfaces
-        // take the warn color (the wedged-turn signal is visible at the
-        // point of gaze), and under the threshold both take the blink
-        // color. One source, both surfaces, both regimes.
+    fn test_running_card_marker_matches_activity_row_warn_override() {
+        // Review fix (2026-09-14): the card marker rides the warning
+        // escalation of the activity indicator too — past ACTIVITY_WARN_SECS
+        // both surfaces take the warn color (the wedged-turn signal is
+        // visible at the point of gaze), and under the threshold both take
+        // the blink color. One source, both surfaces, both regimes. Since
+        // the 2026-09-21 migration (contract 131) the indicator's display
+        // home is the activity row, so the escalation is asserted there.
         let warn = Palette::default().ctx_error;
         let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
         let mut model = Model::new();
@@ -9557,27 +9714,31 @@ mod tests {
             elapsed_secs: super::ACTIVITY_WARN_SECS + 1,
             ..Activity::idle()
         };
-        let wedged = renderer.header_line(&model);
+        let wedged = renderer
+            .activity_line(&model)
+            .expect("the running turn renders the activity row");
         assert_eq!(
             wedged.spans.last().and_then(|span| span.style.fg),
             Some(warn),
-            "the header escalates past the threshold"
+            "the activity row escalates past the threshold"
         );
         assert_eq!(
             super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
             Some(('●', warn)),
-            "the card escalates with the header (tick 0 is the on phase)"
+            "the card escalates with the activity row (tick 0 is the on phase)"
         );
         model.activity = Activity {
             running: true,
             streaming: false,
             ..Activity::idle()
         };
-        let fresh = renderer.header_line(&model);
+        let fresh = renderer
+            .activity_line(&model)
+            .expect("the running turn renders the activity row");
         assert_eq!(
             fresh.spans.last().and_then(|span| span.style.fg),
             Some(Color::Cyan),
-            "under the threshold the header keeps the blink color"
+            "under the threshold the activity row keeps the blink color"
         );
         assert_eq!(
             super::running_card_marker(ColorMode::Sixteen, &model.activity, warn)
@@ -11623,7 +11784,7 @@ mod tests {
     #[test]
     fn test_render_activity_frame_sequence_golden() {
         // Contract 131: the activity indicator's animation advances across
-        // injected ticks — the header glyph cell changes color between
+        // injected ticks — the activity-row glyph cell changes color between
         // frames (TrueColor brightness sweep).
         let mut model = Model::new();
         model.apply(turn_started());
@@ -11637,14 +11798,16 @@ mod tests {
         let frame0 = render_buffer(&mut model, 60, 8);
         model.activity = model.activity.advance(2);
         let frame1 = render_buffer(&mut model, 60, 8);
-        // Find the activity glyph cell (the last non-blank cell of the
-        // header row) in each frame and assert the color advanced.
+        // Find the activity glyph cell (2026-09-21 migration: it renders in
+        // the activity row above the input rule, not the header) in each
+        // frame and assert the color advanced.
         let glyph_of = |buffer: &ratatui::buffer::Buffer| -> ratatui::style::Color {
-            (0..60)
-                .rev()
-                .find_map(|col| {
-                    let cell = buffer.cell((col, 0)).expect("header cell");
-                    (cell.symbol() == "●" || cell.symbol() == "◌").then_some(cell.fg)
+            (0..8)
+                .find_map(|row| {
+                    (0..60).rev().find_map(|col| {
+                        let cell = buffer.cell((col, row)).expect("frame cell");
+                        (cell.symbol() == "●" || cell.symbol() == "◌").then_some(cell.fg)
+                    })
                 })
                 .expect("activity glyph present")
         };

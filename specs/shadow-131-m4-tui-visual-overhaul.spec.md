@@ -49,8 +49,13 @@ TUI（pi、claude-code、codex）观感差距大。
   （按工具名提取：bash→command 参数、read/grep/glob→path、edit/write→path、ssh→action，fallback 单行
   JSON）+ 输出 `⎿` 缩进（dim）+ diff 双色保留。
 - **通知分级**：`·`(信息) / `⚠`(警告·黄) / `✖`(错误·红) / `ⓘ`(安全提示·青)。
-- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`●⇄◌` working 闪烁 /
-  `●` streaming + 时长；2026-09-10 修订）。
+- **header 1 行**：`shadow · run|idle`（`{model} ({provider})` 身份段已由 151 迁往 footer）。
+  活动指示（`●⇄◌` working 闪烁 / `●` streaming + 时长；2026-09-10 修订）
+  **2026-09-21 迁移（用户 findings，人机功效：注视点在内容区底部而非顶部）**：
+  自 header 右侧迁出为独立**活动行**，驻内容区底部、输入栏上缘线之上——仅回合
+  活动时占 1 行（idle 零行，布局带与滚动算术零漂移）；极矮终端（高度<8）随输入带
+  一并丢弃；glyph、分级时长、30s 超限告警升级与 compacting 专文案整体随迁
+  （151 工具卡 blink marker 与活动行仍同 `running_card_marker` 单源同相位）。
   时长分级格式（2026-08-30 原地修订，用户 findings）：`<60s → Ns`；`<1h → Nm Ns`
   （如 `2m 5s`，整分显 `2m 0s`）；`>=1h → Nh Nm Ns`（如 `1h 2m 3s`）——纯
   `activity_label(elapsed_secs)` 函数职责，空格分隔、达到的档位各段恒显
@@ -80,14 +85,14 @@ TUI（pi、claude-code、codex）观感差距大。
   tick 臂绘制门控同步收紧：`!dialog_parked && (frame_dirty || stats 变化 || blink 翻转)`——
   静默工具期 10fps 恒绘制收敛为 2fps（elapsed 时钟 0.5s 粒度仍前进，不重蹈 2026-09-01
   冻结时钟覆辙）；`activity_label(elapsed_secs)`
-  纯函数、按 header 决策的分级时长格式输出（`45s` / `2m 5s` / `1h 2m 3s`）、
+  纯函数、按活动指示行决策的分级时长格式输出（`45s` / `2m 5s` / `1h 2m 3s`）、
   elapsed > 默认工具期限(30s) 变黄（网络中断/卡死可感知，配既有 run/tool 期限兜底）。
 - **权限等待高亮**：`PermissionRequest` → activity=waiting（footer/输入区高亮「正在等待批准」，非阻塞）。
 - **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, **内容区全宽渲染，不
   限宽不居中**——2026-08-31 修订：原「内容限宽 100 居中」在 200+ 列终端两侧各空 ~55 列（shadow9.png），
   codex/claude-code 亦无内容限宽先例；footer 档位降级不变) / 标准(80-119,
   全量) / 窄(40-79, 仅 model·ctx%) / 极窄(<40, 仅 model·ctx%)；`CHROME_ROWS` 固定
-  4 改按高度动态（极矮<8 隐藏工具区/输入区）；SIGWINCH 重排**不丢内容**（scroll 在新宽度 wrapped-height
+  4 改按高度动态（极矮<8 隐藏工具区/输入区；2026-09-21 修订：活动行同弃））；SIGWINCH 重排**不丢内容**（scroll 在新宽度 wrapped-height
   上重建 clamp、follow 姿态保持，071 缓存按(宽,高)失效已就绪）；0 宽/0 高不 panic。
 - **stats 数据面（全部经 core 查询，不改 protocol/034）**：ctx 已用=`estimate_tokens_messages(messages)`、
   窗口=`budget().effective_window`；cache=`cache_diagnostics().steady_state_hit_rate()`；↑tokens=诊断累计
@@ -240,6 +245,26 @@ TUI（pi、claude-code、codex）观感差距大。
   当 activity_label 分别格式化 45 / 59 / 60 / 125 / 3600 / 3723 秒
   那么 输出 45s / 59s / 1m 0s / 2m 5s / 1h 0m 0s / 1h 2m 3s
     （<60s 纯秒；<1h 分秒两段；>=1h 时分秒三段；零值段不省略）
+
+场景: 活动指示驻输入栏上方行（2026-09-21 迁移, critical）
+  标签: critical
+  测试: test_activity_indicator_renders_above_input
+  假设 回合活动中的模型渲染一帧
+  当 读取完整帧行
+  那么 活动行恰为输入栏上缘线之上的一行，含闪烁 glyph 与分级时长，
+      且 header 行无指示器残留
+
+场景: idle 帧无活动行
+  测试: test_idle_frame_drops_activity_row
+  假设 idle 模型渲染一帧
+  当 读取完整帧行
+  那么 无活动行占位（布局带收敛，帧形与迁移前 idle 帧一致）
+
+场景: 极矮终端丢弃活动行
+  测试: test_short_terminal_drops_activity_row
+  假设 回合活动中的模型以高度小于 8 行渲染一帧
+  当 读取完整帧行
+  那么 无活动行（随输入带同弃，内容区保满行数）
 
 ### Rule: key-router — 键位路由为纯 reducer
 场景: 翻页键滚动
