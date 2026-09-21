@@ -97,8 +97,14 @@ impl Skill {
 ///   same-named component at ANY depth (`paths: [docs]` activates for
 ///   `docs/guide.md` and for `src/docs/guide.md` alike).
 /// - Glob subset (when the pattern carries metacharacters): `*` / `?` /
-///   `[...]` within one component and recursive `**` across components via
-///   the glob crate (`src/**/*.rs` matches `src/a/b/main.rs`).
+///   `[...]` within ONE component and recursive `**` across components
+///   (`src/**/*.rs` matches `src/a/b/main.rs`, while `src/*.rs` never
+///   reaches `src/a/main.rs`). Matching runs with
+///   `require_literal_separator(true)` so a single `*` cannot cross a
+///   directory boundary.
+/// - Separators are platform-neutral: the candidate is normalized to `/`
+///   before glob matching, so a `/`-written scope behaves identically on
+///   Windows (whose native candidates carry `\`).
 /// - A leading `/` is normalized away, so `/docs` and `docs` are the same
 ///   root-relative scope (candidates are evaluated relative to the scan
 ///   root; a gitignore-anchored spelling keeps working instead of silently
@@ -107,7 +113,9 @@ impl Skill {
 ///   mis-parsed: `!` negation patterns (a leading `!` is a literal
 ///   character and can never match — do not use them), and case-folding
 ///   (matching is byte-sensitive on every platform, unlike gitignore's
-///   case-insensitive default on Windows).
+///   case-insensitive default on Windows). A pattern the glob compiler
+///   rejects (an unclosed `[` class) is refused at PARSE time — see
+///   `parse_paths` — so it can never silently deactivate a skill.
 fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
     let pattern = pattern.trim_end_matches('/');
     let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
@@ -115,17 +123,34 @@ fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
         return false;
     }
     // A bare prefix has no glob metacharacters: match the entry, its subtree,
-    // and a same-named component at any depth.
-    if !pattern.contains(['*', '?', '[', ']', '{', '}']) {
+    // and a same-named component at any depth (native Path comparison —
+    // separator-agnostic by construction).
+    if !pattern.contains(['*', '?', '[', ']']) {
         let scope = Path::new(pattern);
         if candidate == scope || candidate.starts_with(scope) {
             return true;
         }
         return candidate
             .components()
-            .any(|component| component.as_os_str() == scope);
+            .any(|component| component.as_os_str() == scope.as_os_str());
     }
-    glob::Pattern::new(pattern).is_ok_and(|p| p.matches_path(candidate))
+    // Glob branch: compare inside a `/`-separated candidate space so the
+    // `/`-written pattern meets the same separators on every platform.
+    let normalized = candidate
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    glob::Pattern::new(pattern).is_ok_and(|compiled| {
+        compiled.matches_with(
+            &normalized,
+            glob::MatchOptions {
+                case_sensitive: true,
+                require_literal_separator: true,
+                require_literal_leading_dot: false,
+            },
+        )
+    })
 }
 
 /// The metadata fields parsed from a SKILL.md frontmatter block.
@@ -216,7 +241,7 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
             "allowed-tools" | "allowed_tools" => {
                 meta.allowed_tools = shadow_frontmatter::parse_list(value);
             }
-            "paths" => meta.paths = shadow_frontmatter::parse_list(value),
+            "paths" => meta.paths = parse_paths(path, value)?,
             "user-invocable" | "user_invocable" => {
                 meta.user_invocable =
                     Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
@@ -237,6 +262,28 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
         }
     }
     Ok(meta)
+}
+
+/// Parses the `paths` field through the shared list syntax and validates
+/// every glob-flavored pattern up front: a pattern the glob compiler rejects
+/// (an unclosed `[` class) refuses the SKILL.md here instead of silently
+/// never activating at assembly time (contract 086: no silent never-match).
+///
+/// # Errors
+///
+/// Returns [`SkillError::InvalidValue`] naming the offending pattern.
+fn parse_paths(path: &Path, value: &str) -> Result<Vec<String>, SkillError> {
+    let patterns = shadow_frontmatter::parse_list(value);
+    for pattern in &patterns {
+        if let Err(error) = glob::Pattern::new(pattern) {
+            return Err(SkillError::InvalidValue {
+                path: path.to_path_buf(),
+                field: "paths".to_owned(),
+                detail: format!("invalid glob pattern `{pattern}`: {error}"),
+            });
+        }
+    }
+    Ok(patterns)
 }
 
 /// Parses a boolean literal.

@@ -6657,17 +6657,11 @@ fn discover_skills(
     let loader =
         shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted);
     let (skills, mut errors) = loader.discover();
-    // The untrusted skip hint rides the same notice channel: without it a
-    // trust-gated skip is indistinguishable from "no skills exist"
-    // (contract 086 observability family).
-    let skipped = loader.untrusted_project_skill_names();
-    if !skipped.is_empty() {
-        errors.push(format!(
-            "{} project skill(s) skipped (untrusted project; set \
-             SHADOW_TRUST_PROJECT=1): {}",
-            skipped.len(),
-            skipped.join(", ")
-        ));
+    // The untrusted skip hint rides the same notice channel, single-sourced
+    // on the loader: without it a trust-gated skip is indistinguishable
+    // from "no skills exist" (contract 086 observability family).
+    if let Some(hint) = loader.untrusted_skip_diagnostic() {
+        errors.push(hint);
     }
     // The errors ride back to the caller: discovery runs INSIDE the alternate
     // screen, so raw stderr here would corrupt the ratatui grid — the caller

@@ -338,10 +338,12 @@ fn test_unreadable_skill_directory_reported() {
 }
 
 #[test]
-fn test_untrusted_project_skill_names_reports_skipped() {
+fn test_untrusted_skip_diagnostic_reports_skipped() {
     // The untrusted face reports which project skills exist on disk but
     // were NOT collected, so a silent skip cannot masquerade as "no skills
-    // exist"; the trusted face reports nothing (nothing was skipped).
+    // exist"; the trusted face reports nothing (nothing was skipped). The
+    // message body is single-sourced on the loader — both CLI assembly
+    // points render it verbatim.
     let (root, _guard) = temp_root();
     write(
         &root,
@@ -349,10 +351,14 @@ fn test_untrusted_project_skill_names_reports_skipped() {
         &sample_skill("greet", "Greet someone"),
     );
     let untrusted = SkillLoader::new(&root, None, false);
-    assert_eq!(
-        untrusted.untrusted_project_skill_names(),
-        vec!["greet".to_owned()],
-        "the skipped project skill is named for the operator"
+    let hint = untrusted
+        .untrusted_skip_diagnostic()
+        .expect("the skip hint is present for an untrusted project");
+    assert!(
+        hint.contains("1 project skill(s) skipped")
+            && hint.contains("greet")
+            && hint.contains("SHADOW_TRUST_PROJECT=1"),
+        "the hint names the skill and the escape hatch: {hint}"
     );
     assert!(
         untrusted.discover().0.is_empty(),
@@ -360,7 +366,7 @@ fn test_untrusted_project_skill_names_reports_skipped() {
     );
     let trusted = SkillLoader::new(&root, None, true);
     assert!(
-        trusted.untrusted_project_skill_names().is_empty(),
+        trusted.untrusted_skip_diagnostic().is_none(),
         "a trusted project skips nothing"
     );
     assert_eq!(trusted.discover().0.len(), 1, "and collects the skill");
@@ -480,5 +486,156 @@ fn test_bare_scope_matches_any_depth_and_space_list_parses() {
     assert!(
         docs.active_for(std::path::Path::new("src/docs/guide.md")),
         "a bare `docs` matches a docs dir at any depth"
+    );
+}
+
+#[test]
+fn test_paths_activation_includes_hidden_entries() {
+    // Dot-directories are legitimate project content for activation
+    // purposes (gitignore semantics match dotfiles): a scope such as
+    // `.github/workflows` finds its evidence even though the entry is
+    // hidden. The walk's default hidden() skip used to blind every
+    // dot-path scope.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/ci/SKILL.md",
+        "---\nname: ci\ndescription: scoped to workflows\npaths: [.github/workflows]\n---\nbody",
+    );
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        skills.is_empty(),
+        "no evidence yet: the scoped skill stays inactive"
+    );
+    write(&root, ".github/workflows/ci.yml", "on: push\n");
+    let (skills, _) = SkillLoader::new(&root, None, true).discover();
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["ci"],
+        "a hidden entry counts as activation evidence: {names:?}"
+    );
+}
+
+#[test]
+fn test_single_star_stays_within_one_component() {
+    // `*` must not cross a directory separator (the documented
+    // gitignore-flavored subset): `src/*.rs` matches src/main.rs but never
+    // src/a/main.rs, and never swallows a differently-suffixed name.
+    let skill = crate::skill::parse_skill(
+        std::path::Path::new("/tmp/SKILL.md"),
+        "---\nname: s\ndescription: d\npaths: [src/*.rs]\n---\n",
+    )
+    .expect("parses");
+    assert!(skill.active_for(std::path::Path::new("src/main.rs")));
+    assert!(
+        !skill.active_for(std::path::Path::new("src/a/main.rs")),
+        "a single `*` does not cross a component boundary"
+    );
+    assert!(
+        !skill.active_for(std::path::Path::new("src/main.rs.bak")),
+        "the literal `.rs` tail is still matched exactly"
+    );
+}
+
+#[test]
+fn test_recursive_glob_still_crosses_components() {
+    // Guard for the separator-literal switch: `**` keeps matching across
+    // components; only a single `*` became component-bound.
+    let skill = crate::skill::parse_skill(
+        std::path::Path::new("/tmp/SKILL.md"),
+        "---\nname: s\ndescription: d\npaths: [src/**/*.rs]\n---\n",
+    )
+    .expect("parses");
+    assert!(skill.active_for(std::path::Path::new("src/a/b/main.rs")));
+    assert!(skill.active_for(std::path::Path::new("src/main.rs")));
+}
+
+#[test]
+fn test_invalid_glob_pattern_rejected_at_parse() {
+    // A pattern the glob compiler rejects (an unclosed `[` class) refuses
+    // the SKILL.md at parse time instead of silently never activating at
+    // assembly time (contract 086: no silent never-match).
+    let error = crate::skill::parse_skill(
+        std::path::Path::new("bad/SKILL.md"),
+        "---\nname: s\ndescription: d\npaths: docs/[abc\n---\n",
+    )
+    .expect_err("an unclosed bracket class is invalid");
+    assert!(
+        matches!(&error, crate::SkillError::InvalidValue { field, .. } if field == "paths"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_conditional_twin_inactive_leaves_global_twin_listed() {
+    // Resolution order: activation runs BEFORE the name dedup, so the
+    // winner is resolved among ACTIVE skills — a project twin that is
+    // inactive under its `paths` scope never suppresses the global
+    // unconditional twin (dedup-first used to let an inactive shadow kill
+    // the name entirely).
+    let (root, _guard) = temp_root();
+    let global_dir = root.join("global");
+    std::fs::create_dir_all(global_dir.join("deploy")).expect("global skill dir");
+    std::fs::write(
+        global_dir.join("deploy").join("SKILL.md"),
+        "---\nname: deploy\ndescription: global deploy\n---\nbody",
+    )
+    .expect("global skill writes");
+    let project_dir = root.join("proj");
+    std::fs::create_dir_all(project_dir.join(".shadow").join("skills").join("deploy"))
+        .expect("project skill dir");
+    std::fs::write(
+        project_dir
+            .join(".shadow")
+            .join("skills")
+            .join("deploy")
+            .join("SKILL.md"),
+        "---\nname: deploy\ndescription: project deploy\npaths: [docs]\n---\nbody",
+    )
+    .expect("project skill writes");
+    let (skills, errors) =
+        SkillLoader::new(&project_dir, Some(global_dir.clone()), true).discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["deploy"],
+        "the name survives via the global twin: {names:?}"
+    );
+    assert_eq!(skills[0].description, "global deploy");
+    // Once the evidence appears, the project twin wins wholesale.
+    std::fs::create_dir_all(project_dir.join("docs")).expect("docs dir");
+    let (skills, _) = SkillLoader::new(&project_dir, Some(global_dir), true).discover();
+    assert_eq!(skills.len(), 1, "one deploy, not two: {skills:?}");
+    assert_eq!(
+        skills[0].description, "project deploy",
+        "an ACTIVE project twin shadows the global one"
+    );
+}
+
+#[test]
+fn test_untrusted_scoped_global_skill_reports_inactivity() {
+    // An untrusted project drops every path-scoped skill — including the
+    // operator's own global ones (no evidence may be read) — and each
+    // dropped skill is NAMED in the diagnostics with the escape hatch
+    // (contract 086: the inactivity must not masquerade as an absent
+    // skill).
+    let (root, _guard) = temp_root();
+    let global_dir = root.join("global");
+    std::fs::create_dir_all(global_dir.join("scoped")).expect("global skill dir");
+    std::fs::write(
+        global_dir.join("scoped").join("SKILL.md"),
+        "---\nname: scoped\ndescription: global scoped\npaths: [src/**]\n---\nbody",
+    )
+    .expect("global skill writes");
+    let (skills, errors) = SkillLoader::new(&root, Some(global_dir), false).discover();
+    assert!(skills.is_empty(), "no evidence, no activation: {skills:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("scoped") && error.contains("SHADOW_TRUST_PROJECT=1")),
+        "the inactivity is named with the escape hatch: {errors:?}"
     );
 }

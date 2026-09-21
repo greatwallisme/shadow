@@ -157,7 +157,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 7. **破缓存诊断**：命中率跌 >5% 且绝对跌 ≥ 2000 tok 即告警并归因（系统提示变/工具变/模型变/门闩翻转/TTL 过期/服务端）。
 8. **消息不可变**：发送后禁止改动已存 assistant 消息，UI 回填一律克隆。
 9. **压缩预算常量**：`effectiveWindow = contextWindow − reservedForSummary(≤20k)`；`autocompactThreshold = effectiveWindow − 13k`；session-memory 优先压缩。
-10. **skills 增量注入**：skill 描述以 `skill_listing` 附件注入 user 轮，`sentSkillNames` 去重，热加载后增量宣告变更。
+10. **skills 清单注入（shadow 改道定案）**：CC 以 `skill_listing` 附件在 user 轮增量注入并用 `sentSkillNames` 去重；shadow 评审定夺不采纳（该形态在 shadow 侧是零生产消费者的死代码，2026-09-21 删除）——改为 171 定案的静态 system prompt 快照层 `<available_skills>`，无增量注入通道（§8.3）。
 11. **配置热加载**：settings watcher（`depth:0`，1s 稳定阈值）+ skills watcher（`depth:2`，300ms 防抖，Bun 下 2s 轮询规避死锁 bug）；**ConfigChange hook 可 veto**（返回 exit 2 → 变更不生效）。
 12. **信任门控**：`autoMode` 分类器等 RCE 风险键明确排除 projectSettings；localSettings 因 gitignored 视为可信。
 
@@ -672,7 +672,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **发现**：项目级 `.shadow/skills/`（从 cwd 到 git root）+ 全局 `~/.shadow/skills/`；同名 skill 项目层整体胜出（含门控：项目 `disable-model-invocation` 锁住全局同名）；发现失败（不可读文件/目录、未受信跳过）一律可观测。
 - **清单**（2026-09-21 修订，171 定案 pi 形）：`<available_skills>` 清单作为静态 system prompt 快照层，行形态 `- {name}: {description} (when to use: …; version: …; load: {SKILL.md 路径})` 缺席段省略——模型拿到可解析的读入路径；启动装配发现一次，会话中期磁盘变更下会话生效。
 - **调用**：`/skill-name` 显式 + 清单 description 供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
-- **条件 skill**：`paths`（gitignore 式子集：裸前缀 + `**` 递归 glob；前导 `/` 按根相对归一；不支持 `!` 否定与大小写折叠）使 skill 成为条件式——受信项目装配时一次走树，文件匹配才激活（2026-09-21 接线）。
+- **条件 skill**：`paths`（gitignore 式子集：裸前缀 + `**` 递归跨分量 glob，单 `*` 锁单目录分量；前导 `/` 按根相对归一、平台分隔符归一；点路径不作证据盲区、`.git` 元数据剪枝、gitignore 忽略文件不作证据；无效 glob 拒绝于解析；不支持 `!` 否定与大小写折叠）使 skill 成为条件式——受信项目装配时一次走树，文件匹配才激活（2026-09-21 接线；同名解析在激活过滤之后：未激活的条件影子不锁全局同名 skill）。
 - **allowed-tools**：保留解析、暂不施加（shadow 无 skill 激活运行时边界）；强制收窄（激活边界+编排过滤+协议新事件）立项 spec 217，实现前该字段为咨询性文本。
 - 附带脚本可为 Lua（与 8.1/8.2 贯通）。
 

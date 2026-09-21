@@ -16,28 +16,34 @@ const MAX_ACTIVATION_SCAN_ENTRIES: usize = 50_000;
 /// Discovers skills from `.shadow/skills/<name>/SKILL.md` in the working
 /// directory tree up to the git root, plus the global skills directory.
 ///
-/// The returned list is RESOLVED — the two properties every consumer (the
+/// The returned list is RESOLVED — the properties every consumer (the
 /// model-facing listing, the slash menu) relies on, enforced here once
 /// instead of per consumer:
 ///
-/// - **Same-name resolution (project wins).** Collection order walks the
-///   project tree from `cwd` upward (deepest — most specific — scope
-///   first), then the global tier; the FIRST skill with a given name wins
-///   and every later same-name twin is dropped. A project skill therefore
-///   shadows a global one wholesale — including its gates: a project
-///   `disable-model-invocation: true` locks the name for the global twin
-///   too (the twin never reaches any consumer, so it cannot be invoked
-///   behind the project's back — the review SK-1 defect shape, where the
-///   resolution lived only in a type no production code called).
-/// - **Conditional activation.** When any discovered skill declares
-///   `paths`, the project tree is walked ONCE (gitignore-respecting,
-///   capped at [`MAX_ACTIVATION_SCAN_ENTRIES`] entries) and a scoped skill
-///   stays listed only if some tree entry matches. The scan runs only for
-///   trusted projects: the evidence is the project tree itself, which the
-///   trust gate owns (an untrusted project never contributes activation
-///   evidence, so path-conditional skills stay inactive there). Evaluated
-///   once per assembly, the result is part of the startup snapshot — no
-///   mid-session drift (contract 171 snapshot discipline).
+/// - **Conditional activation, THEN same-name resolution.** When any
+///   discovered skill declares `paths`, the project tree is walked ONCE
+///   (hidden entries included, gitignore-respecting, capped at
+///   [`MAX_ACTIVATION_SCAN_ENTRIES`]) and a scoped skill stays in the pool
+///   only if some tree entry matches. The name dedup runs AFTER that
+///   filter, so the winner is resolved among ACTIVE skills: a project twin
+///   that is inactive under its `paths` scope never suppresses the global
+///   unconditional twin — the name survives with the global entry instead
+///   of vanishing entirely. Once both twins are active, collection order
+///   decides: the project tree from `cwd` upward (deepest — most specific
+///   — scope first), then the global tier; the FIRST skill with a given
+///   name wins and every later same-name twin is dropped. A project skill
+///   therefore shadows a global one wholesale — including its gates: a
+///   project `disable-model-invocation: true` locks the name for the
+///   global twin too (the twin never reaches any consumer, so it cannot be
+///   invoked behind the project's back — the review SK-1 defect shape,
+///   where the resolution lived only in a type no production code called).
+/// - **The scan runs only for trusted projects**: the evidence is the
+///   project tree itself, which the trust gate owns. An untrusted project
+///   never contributes activation evidence, so path-conditional skills
+///   stay inactive there — and every such inactivity is NAMED in the
+///   diagnostics, never silent (contract 086 observability family).
+///   Evaluated once per assembly, the result is part of the startup
+///   snapshot — no mid-session drift (contract 171 snapshot discipline).
 #[derive(Debug, Clone)]
 pub struct SkillLoader {
     cwd: PathBuf,
@@ -69,67 +75,69 @@ impl SkillLoader {
         let mut skills = Vec::new();
         let mut errors = Vec::new();
         if self.trusted {
-            let root = git_repository_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
-            let mut dir = Some(self.cwd.as_path());
-            while let Some(current) = dir {
-                collect_dir(
-                    &current.join(".shadow").join("skills"),
-                    &mut skills,
-                    &mut errors,
-                );
-                if current == root {
-                    break;
-                }
-                dir = current.parent();
+            for skills_dir in project_skill_dirs(&self.cwd) {
+                collect_dir(&skills_dir, &mut skills, &mut errors);
             }
         }
         if let Some(global_dir) = &self.global_dir {
             collect_dir(global_dir, &mut skills, &mut errors);
         }
+        self.apply_path_activation(&mut skills, &mut errors);
         dedup_by_name(&mut skills);
-        self.apply_path_activation(&mut skills);
         (skills, errors)
     }
 
-    /// Names of project-tree skills that exist on disk but were NOT
-    /// collected because the project is untrusted (the trust gate skips the
-    /// project tier entirely). Always empty for a trusted project. The
-    /// session prompt never consumes this — the CLI surfaces it as a stderr
-    /// warning so a silent skip cannot masquerade as "no skills exist"
-    /// (contract 086 observability family; the untrusted face previously
-    /// gave the operator zero skill-specific signal).
+    /// The single-sourced skip hint for the operator: names the project-tier
+    /// skills that exist on disk but were NOT collected because the project
+    /// is untrusted, plus the trust escape hatch. `None` when nothing was
+    /// skipped (trusted projects always; also untrusted projects with no
+    /// project skills on disk). The session prompt never consumes this —
+    /// every CLI assembly point surfaces it so a trust-gated skip cannot
+    /// masquerade as "no skills exist" (contract 086 observability family;
+    /// the untrusted face previously gave the operator zero skill-specific
+    /// signal).
     #[must_use]
-    pub fn untrusted_project_skill_names(&self) -> Vec<String> {
+    pub fn untrusted_skip_diagnostic(&self) -> Option<String> {
+        let names = self.untrusted_project_skill_names();
+        if names.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} project skill(s) skipped (untrusted project; set SHADOW_TRUST_PROJECT=1): {}",
+            names.len(),
+            names.join(", ")
+        ))
+    }
+
+    /// Names of project-tier skills on disk under the trust gate. Empty for
+    /// a trusted project (nothing is skipped). Manifest detection matches
+    /// `collect_dir` (`exists()`, not `is_file()`) so the reported list is
+    /// exactly what collection WOULD have read.
+    fn untrusted_project_skill_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         if self.trusted {
             return names;
         }
-        let root = git_repository_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
-        let mut dir = Some(self.cwd.as_path());
-        while let Some(current) = dir {
-            let skills_dir = current.join(".shadow").join("skills");
-            if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-                let mut paths: Vec<_> = entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .collect();
-                paths.sort();
-                for skill_dir in paths {
-                    if skill_dir.join("SKILL.md").is_file() {
-                        names.push(
-                            skill_dir
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned(),
-                        );
-                    }
+        for skills_dir in project_skill_dirs(&self.cwd) {
+            let Ok(entries) = std::fs::read_dir(&skills_dir) else {
+                continue;
+            };
+            let mut paths: Vec<_> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            paths.sort();
+            for skill_dir in paths {
+                if skill_dir.join("SKILL.md").exists() {
+                    names.push(
+                        skill_dir
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
             }
-            if current == root {
-                break;
-            }
-            dir = current.parent();
         }
         names
     }
@@ -139,12 +147,21 @@ impl SkillLoader {
     /// until some skill declares `paths` (no scan, no cost). Under trust the
     /// tree walk supplies the evidence; without trust no evidence is read,
     /// so a scoped skill can never activate and is dropped rather than
-    /// treated as vacuously active (see the type-level docs).
-    fn apply_path_activation(&self, skills: &mut Vec<Skill>) {
+    /// treated as vacuously active — every dropped skill is NAMED in the
+    /// diagnostics (contract 086: a trust-driven inactivity must not
+    /// masquerade as an absent skill).
+    fn apply_path_activation(&self, skills: &mut Vec<Skill>, errors: &mut Vec<String>) {
         if !skills.iter().any(|skill| !skill.paths.is_empty()) {
             return;
         }
         if !self.trusted {
+            for skill in skills.iter().filter(|skill| !skill.paths.is_empty()) {
+                errors.push(format!(
+                    "path-scoped skill `{}` not activated: untrusted project supplies \
+                     no activation evidence (set SHADOW_TRUST_PROJECT=1)",
+                    skill.name
+                ));
+            }
             skills.retain(|skill| skill.paths.is_empty());
             return;
         }
@@ -153,19 +170,49 @@ impl SkillLoader {
     }
 }
 
+/// The `.shadow/skills` directories of the project tier, from `cwd` upward
+/// to the git root (or the filesystem root when no repository is found) —
+/// the single walk shared by collection and the untrusted skip report, so
+/// the two can never disagree about what the project tier contains.
+fn project_skill_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let root = git_repository_root(cwd).unwrap_or_else(|| filesystem_root(cwd));
+    let mut dirs = Vec::new();
+    let mut dir = Some(cwd);
+    while let Some(current) = dir {
+        dirs.push(current.join(".shadow").join("skills"));
+        if current == root {
+            break;
+        }
+        dir = current.parent();
+    }
+    dirs
+}
+
 /// Drops every skill whose name was already seen, keeping the first
 /// occurrence (deepest project scope first, then global — see
-/// [`SkillLoader::discover`]).
+/// [`SkillLoader::discover`]). Runs AFTER activation: the winner is
+/// resolved among ACTIVE skills, so an inactive conditional twin never
+/// suppresses a same-name skill that would otherwise be listed.
 fn dedup_by_name(skills: &mut Vec<Skill>) {
     let mut seen = std::collections::BTreeSet::new();
     skills.retain(|skill| seen.insert(skill.name.clone()));
 }
 
 /// Collects project-tree entries (relative to `cwd`) for `paths` activation,
-/// gitignore-respecting, capped at [`MAX_ACTIVATION_SCAN_ENTRIES`].
+/// capped at [`MAX_ACTIVATION_SCAN_ENTRIES`]. Hidden entries are INCLUDED
+/// (unlike ripgrep's default): gitignore semantics match dotfiles, so a
+/// scope such as `.github/workflows` must find evidence there — the only
+/// pruning beyond that is the git metadata dir itself, repository
+/// bookkeeping rather than project content. Gitignore/`.ignore` files are
+/// still respected: an ignored file (a generated artifact, `target/`)
+/// deliberately does not count as activation evidence.
 fn collect_tree_files(cwd: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for entry in ignore::WalkBuilder::new(cwd).build().flatten() {
+    let walker = ignore::WalkBuilder::new(cwd)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+        .build();
+    for entry in walker.flatten() {
         if files.len() >= MAX_ACTIVATION_SCAN_ENTRIES {
             break;
         }

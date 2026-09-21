@@ -2,13 +2,17 @@
 
 ## 模块
 
-- `discovery.rs` — `SkillLoader`：发现（cwd→git root 项目层 + 全局层）、同名解析
-  （keep-first，项目胜出含门控锁全局双胞胎，评审 SK-1）、条件激活（`paths` 非空时
-  受信项目树一次 gitignore 语义走树，评审 SK-3 接线）、未受信跳过提示
-  （`untrusted_project_skill_names`）、目录/manifest 级 IO 诊断（086）
+- `discovery.rs` — `SkillLoader`：发现（cwd→git root 项目层 + 全局层）、条件激活
+  （`paths` 非空时受信项目树一次走树：hidden 点路径不作证据盲区、`.git` 剪枝、
+  gitignore 忽略文件不作证据、上限命名常量，评审 SK-3 接线 + 1c1f8d7 复审修复）、
+  同名解析（keep-first，在激活过滤之后——未激活条件影子不锁全局同名；项目胜出
+  含门控锁全局双胞胎，评审 SK-1）、未受信双观测（`untrusted_skip_diagnostic`
+  项目层跳过提示单源 + scoped skill 未激活逐个点名诊断，086）、目录/manifest 级
+  IO 诊断（086）
 - `skill.rs` — `Skill` / `parse_skill`：SKILL.md 解析（frontmatter 切分与列表值
   语法单源在 `shadow-frontmatter`）；`paths` 语义=gitignore 式子集（裸前缀任意深度
-  + `**` 递归 glob + 前导 `/` 根相对归一；不支持 `!`、大小写敏感）
+  + `**` 递归跨分量 + 单 `*` 锁单目录分量 + 前导 `/` 根相对归一 + 平台分隔符归一；
+  无效 glob 拒绝于解析；不支持 `!`、大小写敏感）
 
 ## 已知设计语义
 

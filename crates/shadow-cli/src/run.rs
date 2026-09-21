@@ -2828,14 +2828,11 @@ fn skills_layer_with_diagnostics(
         .iter()
         .map(|error| format!("shadow: warning: skill skipped: {error}"))
         .collect();
-    let skipped = loader.untrusted_project_skill_names();
-    if !skipped.is_empty() {
-        diagnostics.push(format!(
-            "shadow: warning: {} project skill(s) skipped (untrusted project; \
-             set SHADOW_TRUST_PROJECT=1): {}",
-            skipped.len(),
-            skipped.join(", ")
-        ));
+    // The hint body is single-sourced on the loader; only the stderr prefix
+    // is a run-mode concern (interactive assembles its timeline-notice form
+    // from the same body).
+    if let Some(hint) = loader.untrusted_skip_diagnostic() {
+        diagnostics.push(format!("shadow: warning: {hint}"));
     }
     let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = skills
         .iter()

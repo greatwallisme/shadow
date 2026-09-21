@@ -13,7 +13,10 @@ satisfies: [REQ-SHADOW-012]
 system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-skills SK-1~SK-10
 处置）：原「`skill_listing` 附件注入 user 轮 + `sentSkillNames` 去重」设计与 171
 静态层直接相反且整块零生产消费者，死代码增量注入类型一并删除；同名解析、
-条件激活、路径线索补进生产路径。
+条件激活、路径线索补进生产路径。同日复审修复轮（1c1f8d7 findings 处置）：
+激活过滤先于同名去重（未激活条件影子不锁全局）、走树 hidden 点路径不作证据
+盲区（`.git` 剪枝）、单 `*` 锁单目录分量 + 无效 glob 拒绝于解析、未受信
+scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_diagnostic`。
 
 ## 已定决策
 
@@ -24,14 +27,19 @@ system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-s
 - git root 探测单源（2026-09-03 评审定夺）：`.git` 向上链探测统一经
   shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
   本 crate 私有 walk-up 副本收敛删除
-- 同名解析在生产发现路径（2026-09-21 修订）：`discover()` keep-first 按名去重
-  ——项目层先收集（cwd 向上、最深作用域优先）再全局层，同名项目 skill 整体
-  胜出含其门控：项目 `disable-model-invocation: true` 锁住全局同名 skill
+- 同名解析在生产发现路径（2026-09-21 修订；同日复审改序）：`discover()` 先按
+  `paths` 激活过滤、后 keep-first 按名去重——胜出者只从激活集合中选，未激活
+  的条件影子不锁全局同名 skill；两者皆激活时项目层先收集（cwd 向上、最深
+  作用域优先）再全局层，同名项目 skill 整体胜出含其门控：项目
+  `disable-model-invocation: true` 锁住全局同名 skill
   （评审 SK-1：原同名解析只存在于零消费者的 SkillManager）
-- 条件 skill（2026-09-21 接线）：`paths` 非空的 skill 仅当受信项目树扫描存在
-  匹配条目才进清单——装配时一次 gitignore 语义走树（上限
-  `MAX_ACTIVATION_SCAN_ENTRIES` 命名常量）；未受信项目不读树、scoped skill
-  不激活；斜杠菜单与模型清单同过 `discover()` 产出，条件语义两 face 一致
+- 条件 skill（2026-09-21 接线；同日复审补语义）：`paths` 非空的 skill 仅当受信
+  项目树扫描存在匹配条目才进清单——装配时一次走树（上限
+  `MAX_ACTIVATION_SCAN_ENTRIES` 命名常量；hidden 点路径不作证据盲区、`.git`
+  元数据剪枝、gitignore 忽略文件不作证据）；glob 匹配单 `*` 锁单目录分量、
+  `**` 递归跨分量、平台分隔符归一；无效 glob 拒绝于解析；未受信项目不读树、
+  scoped skill 不激活且逐个点名诊断；斜杠菜单与模型清单同过 `discover()` 产出，
+  条件语义两 face 一致
   （评审 SK-3：字段曾零接线）
 - 清单形态（2026-09-21 修订替代原注入决策）：清单由
   `shadow-core::prompt::skill_listing_layer` 渲染为系统提示词快照层（171），
@@ -48,6 +56,7 @@ system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-s
 - 附带脚本可为 Lua（贯通 015/016）
 <!-- lint-ack: decision-coverage — git root 单源由既有评审决策覆盖，无新增场景 -->
 <!-- lint-ack: decision-coverage — 列表值语法单源由 frontmatter/skills 测试覆盖，场景不单列 -->
+<!-- lint-ack: decision-coverage — 未受信跳过提示单源由 test_untrusted_skip_diagnostic_reports_skipped 覆盖，场景不单列 -->
 <!-- lint-ack: decision-coverage — 附带 Lua 脚本经 015/016 运行时执行，本合约仅声明能力存在 -->
 <!-- lint-ack: observable-decision-coverage — allowed-tools 立项为 spec 217，本合约仅保留解析 -->
 
@@ -98,6 +107,22 @@ system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-s
   当 树内无匹配条目时装配
   那么 scoped skill 不进清单且无条件 skill 照常；树内出现匹配条目后激活
 
+场景: 点路径证据可激活（2026-09-21 复审）
+  测试:
+    过滤: test_paths_activation_includes_hidden_entries
+    层级: 单元
+  假设 受信项目含声明 `paths: [.github/workflows]` 的 skill
+  当 树内出现隐藏点路径条目
+  那么 该条目计入激活证据、skill 进清单
+
+场景: 未受信 scoped skill 逐个点名（2026-09-21 复审）
+  测试:
+    过滤: test_untrusted_scoped_global_skill_reports_inactivity
+    层级: 单元
+  假设 未受信项目装配时存在声明 `paths` 的 skill
+  当 `discover()` 返回
+  那么 清单为零且诊断逐个点名未激活 skill 与 `SHADOW_TRUST_PROJECT=1`
+
 场景: 未受信跳过可观测（2026-09-21）
   测试:
     过滤: test_untrusted_skill_skip_is_reported_as_warning
@@ -128,6 +153,14 @@ system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-s
   那么 恰余项目一份，其门控生效，全局双胞胎不出现在模型可调用集合
   （项目胜出不被全局绕过）
 
+场景: 未激活条件影子不锁全局同名（2026-09-21 复审）
+  测试:
+    过滤: test_conditional_twin_inactive_leaves_global_twin_listed
+    层级: 单元
+  假设 项目与全局各有一个同名 skill 且项目侧声明未命中的 `paths`
+  当 `discover()` 解析
+  那么 全局同名 skill 照常进清单；树内证据出现后项目侧整体胜出
+
 ### Rule: gating — 门控
 
 场景: 双门控生效
@@ -148,3 +181,20 @@ system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-s
   假设 SKILL.md 缺 `description` 或 frontmatter 非法
   当 解析
   那么 返回解析错误且 skill 不激活
+
+场景: 无效 glob 拒绝于解析（2026-09-21 复审）
+  测试:
+    过滤: test_invalid_glob_pattern_rejected_at_parse
+    层级: 单元
+  假设 SKILL.md 的 `paths` 含 glob 编译器拒绝的 pattern
+  当 解析
+  那么 返回 InvalidValue 错误点名 pattern，不静默失活
+
+场景: 单 `*` 锁单目录分量（2026-09-21 复审）
+  测试:
+    过滤: test_single_star_stays_within_one_component
+    层级: 单元
+  假设 skill 声明 `paths: [src/*.rs]`
+  当 检查跨目录分量的候选匹配
+  那么 不匹配且 `src/main.rs` 匹配（`**` 递归跨分量由
+  test_recursive_glob_still_crosses_components 另行覆盖）

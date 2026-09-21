@@ -197,11 +197,24 @@ pub fn reload_skills(
     let mut new_entries = Vec::new();
     for (path, content) in candidates {
         let skill = shadow_skills::parse_skill(path, content).map_err(|e| e.to_string())?;
-        // The change-detected surface is name + description + body: a reload
-        // that only edits a description is still a change (the listing row
-        // the model sees would differ next session).
-        let fingerprint =
-            fingerprint(format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes());
+        // The change-detected surface is everything the model-facing listing
+        // row renders (name, description, when_to_use, version, load path)
+        // plus the membership input (`paths`) and the body the model reads
+        // on load: an edit to any of them changes what the model sees next
+        // session, so none may pass undetected.
+        let fingerprint = fingerprint(
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                skill.name,
+                skill.description,
+                skill.when_to_use.as_deref().unwrap_or(""),
+                skill.version.as_deref().unwrap_or(""),
+                skill.source_path.display(),
+                skill.paths.join(","),
+                skill.body
+            )
+            .as_bytes(),
+        );
         new_entries.push((skill.name, fingerprint));
     }
     let changes = compute_changes(ReloadKind::Skill, old, &new_entries);

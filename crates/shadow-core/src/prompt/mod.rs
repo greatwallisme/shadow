@@ -329,10 +329,6 @@ pub fn registry_tool_pairs(registry: &crate::tools::ToolRegistry) -> Vec<(String
         .collect()
 }
 
-/// Renders the skills layer content (contract 171): one
-/// `- {name}: {description}` line per invocable skill, followed by the two
-/// consumption guidance lines. An empty input yields an empty layer (the
-/// composer omits the section together with its `<available_skills>`
 /// One row of the skills listing layer (contract 171, revised 2026-09-21).
 /// Identity plus every model-facing locator in one borrowed record: the
 /// trigger hint (`when_to_use`), the metadata line (`version`) and the
@@ -355,9 +351,13 @@ pub struct SkillListingEntry<'a> {
     pub source_path: &'a std::path::Path,
 }
 
-/// markers); beyond [`MAX_SKILL_LISTING_LINES`] lines the listing is cut
-/// and the truncation note is appended so the model knows it is not seeing
-/// every skill.
+/// Renders the skills layer content (contract 171): one
+/// `- {name}: {description} (…metadata…)` row per invocable skill, followed
+/// by the two consumption guidance lines. An empty input yields an empty
+/// layer (the composer omits the section together with its
+/// `<available_skills>` markers); beyond [`MAX_SKILL_LISTING_LINES`] rows
+/// the listing is cut and the truncation note is appended so the model
+/// knows it is not seeing every skill.
 ///
 /// Rendered text is angle-bracket-neutralized (ASCII `<` `>` become the
 /// fullwidth lookalikes): a frontmatter value cannot forge the layer's own
