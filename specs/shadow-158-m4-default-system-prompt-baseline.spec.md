@@ -134,6 +134,31 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   precedence 长版严格包含其语义且多出 scope 树语义）；静态守卫场景的
   五段标题清单同步为九节标题清单（含 Harness 与 Executing actions with care，
   新增两节纳入回归保护）
+- 搜索工具检测（2026-09-21 用户定夺新增，同日两轮复审改判归属与形态）：会话
+  装配时对两族高效搜索二进制做外部探测——目录表单行一族：fd 族候选有序
+  fd → fdfind、rg 族候选有序 rg → ripgrep，探测经子进程 unix `which` /
+  windows `where` 逐候选发起，每族取首个命中名（canonical 短名优先：fd 与
+  fdfind 同在场取 fd；提示词只出现实际命中的那个名字，落选别名不得进文本
+  ——检测到 fd 就只提 fd，防模型按全名跑命令失败后回退 find）；探测命令
+  缺席或非零退出按该族未检测到处理，不造假值不回退伪造清单（与环境块探针
+  失败缺席语义同源）；结果以 `ToolHint` 行并入 `EnvironmentInfo` 的
+  `tool_hints` 字段（探测随 `EnvironmentInfo::collect` 一次完成）；目录表
+  是唯一扩展点——后续加族（编辑工具等）= 表加一行，零新类型零新提示词层
+  零新门控；随环境层一道会话冻结（`SessionPromptContext` 快照携带），会话
+  内不重检测、盘上后续安装不回灌（快照纪律同源）；探测函数经可注入 probe
+  承载，检测逻辑测试不触碰进程环境变量
+- 工具提示条目（2026-09-21 用户定夺：形态二块内条目，无独立小节）：环境块
+  在 OS Version 行后追加单行环境条目「 - Search tools: use `fd` instead of
+  `find`, use `rg` instead of `grep`」，仅列检测到的族、逗号并列、只出现
+  命中名；零检测整行缺席（块保持既有形态，无空行残留）；`PromptLayers`
+  零新增——条目随 environment 层门控，环境层 None（legacy 测试、Minimal
+  档、子代理身份组合）块与条目同缺席；渲染单通道（`EnvironmentInfo` 的
+  render 一个块到底，无第二标题无第二渲染面）；基线散文反向指引同步修订
+  ——Full 基线 Available tools 节「grep instead of rg/find invocations」
+  改为内置工具优先与 shell 搜索用环境块条目所列二进制双原则并存（specs/
+  assets 双副本字节一致守卫覆盖）；Minimal 基线同款矛盾句仅去反指
+  （grep instead of shell search invocations）不加条目指引——该档不携带
+  环境块，指向缺席条目即是撒谎
 - 排除面：分模型提示词变体（codex gpt-5 专档形态）、压缩/评审等子任务提示词、
   提示词多语言化、git branch 进 system（checkout 高频变化=高频全破前缀）；
   平台环境块已翻案入决策（见环境块条）——但环境块字段仅限四项会话稳定事实，
@@ -170,6 +195,12 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - 不在基线内写入任何平台专有绝对路径或环境变量名
 - 三入口中任何一处不得绕过 compose 直接以裸字符串 set_system_prompt 启动装配
 - 不动 effort/reasoning 等请求参数面（134~139 面）
+- 搜索工具提示面（2026-09-21 新增）：不提示未检测到的族——条目清单只含探测
+  命中名，族候选落选别名（fd 在场时的 fdfind、rg 在场时的 ripgrep）不得进
+  提示词文本；不会话内重检测——检测结果随环境层（`SessionPromptContext`
+  快照）冻结一次定格，禁止每回合或每次组合重探测；探测失败不造假值——
+  `which`/`where` 缺席或非零退出按未检测到处理，禁止回退伪造清单或硬编码
+  环境假设；不为任何工具族新设类型/层/渲染通道——扩展只走目录表加行
 
 ## 排除范围
 
@@ -303,6 +334,76 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
     层级: 单元
   当 解析基线 markdown 内容
   那么 含 系统 > 用户 > 项目指令文件 > 记忆 的优先级声明句
+
+### Rule: search-tools-hints — 检测工具环境条目
+
+场景: 检测命中按实际程序名提示（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_search_tools_lists_detected_names
+    层级: 单元
+  当 环境层 `EnvironmentInfo` 携带探测命中 fd 与 rg 的 `tool_hints` 组合系统提示词
+  那么 环境块含 Search tools 条目行、含 fd 替代 find 与 rg 替代 grep（`ToolHint` 行）
+
+场景: 族内别名 canonical 优先
+  测试:
+    过滤: test_search_tools_alias_canonical_first
+    层级: 单元
+  当 `detect_tool_hints` 探测 fd 与 fdfind 同在场
+  那么 条目只出现 fd 且 fdfind 不进提示词文本
+
+场景: 仅别名命中按别名提示
+  测试:
+    过滤: test_search_tools_alias_only_detected_name
+    层级: 单元
+  当 fd 缺席而 fdfind 命中、rg 缺席而 ripgrep 命中
+  那么 条目提示 fdfind 替代 find 与 ripgrep 替代 grep
+
+场景: 未检测族不提示
+  测试:
+    过滤: test_search_tools_undetected_family_omitted
+    层级: 单元
+  当 仅 fd 命中而 rg 族全缺席
+  那么 条目只含 fd 替代 find 且全文无 rg 与 ripgrep 字样
+
+场景: 零检测整行缺席
+  测试:
+    过滤: test_search_tools_entry_absent_when_none_detected
+    层级: 单元
+  当 两族全部未命中且环境层 `tool_hints` 为空时组合
+  那么 环境块不含 Search tools 条目行且无空行残留
+
+场景: 条目在环境块内
+  测试:
+    过滤: test_compose_search_tools_entry_inside_environment_block
+    层级: 单元
+  当 环境层携带检测命中时组合
+  那么 Search tools 条目行位于 # Environment 块内 Current working directory
+  尾注之前（无第二标题）
+
+场景: 探测子进程平台单源与缺席语义
+  测试:
+    过滤: test_search_tools_system_probe_platform_binary
+    层级: 单元
+  假设 测试平台存在系统自带探测命令
+  当 生产 `detect_tool_hints` 对平台必然存在的命令与确定不存在的命令名逐一探测
+  那么 unix 以 which windows 以 where 承载、存在命令命中且不存在命令按未
+  检测到处理（不造假值）
+
+场景: 会话内冻结不重检测
+  测试:
+    过滤: test_search_tools_frozen_across_prompt_rebuild
+    层级: 集成
+  当 会话装配完成后 AGENTS.md fingerprint 重建触发重组合
+  那么 Search tools 条目行字节与首装配逐字节相同（随环境层冻结快照不重探测）
+
+场景: 基线反向指引修订双原则并存
+  测试:
+    过滤: test_baseline_shell_search_guidance_reconciled
+    层级: 单元
+  当 解析基线 markdown 资产
+  那么 Available tools 节保留内置工具优先原则且含 shell 搜索遵循环境块
+  Search tools 条目的指引、不再含「以 grep 工具替代 rg/find」的单向矛盾句
 
 ### Rule: entry-wiring — 三入口同点装配
 

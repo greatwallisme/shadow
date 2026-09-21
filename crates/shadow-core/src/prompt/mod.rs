@@ -14,7 +14,9 @@
 //! <project-context> … </project-context>          (159 AGENTS.md chain)
 //! <memory> … </memory>                            (160 memory index)
 //! <available_skills> … </available_skills>       (171 skills listing)
-//! # Environment …                                 (session-stable env block)
+//! # Environment …                                 (session-stable env block,
+//!                                                  incl. the detected
+//!                                                  tools entry line)
 //! Current working directory: {cwd}
 //! Today's date: {YYYY-MM-DD}
 //! ```
@@ -35,7 +37,9 @@
 use chrono::NaiveDate;
 
 pub mod environment;
-pub use environment::{EnvironmentInfo, SessionPromptContext, collect_context};
+pub use environment::{
+    EnvironmentInfo, SessionPromptContext, ToolHint, collect_context, detect_tool_hints,
+};
 
 /// Single source for the fixed model-facing text snippets centralized from
 /// across shadow-core (consumers import from `prompt::texts`).
@@ -128,7 +132,9 @@ pub struct PromptLayers<'a> {
     /// The session-stable environment block facts (contract 158's
     /// environment-block revision): collected once at assembly and frozen
     /// for the session. `None` omits the block entirely (legacy tests and
-    /// embedders that opt out).
+    /// embedders that opt out). The detected tool hints ride the same
+    /// layer: their Search tools section renders right after the block,
+    /// so `None` gates both faces together.
     pub environment: Option<&'a EnvironmentInfo>,
 }
 
@@ -225,8 +231,9 @@ pub fn compose_system_prompt(
     }
 
     // Environment block (contract 158's environment-block revision): the
-    // session-stable facts — cwd/git/platform/OS — rendered between the
-    // content layers and the tail. `None` omits the block entirely.
+    // session-stable facts — cwd/git/platform/OS, plus the detected tools
+    // entry (158's search-tools revision) — rendered between the content
+    // layers and the tail. `None` omits the block entirely.
     if let Some(environment) = layers.environment {
         let rendered = environment.render();
         if !rendered.is_empty() {
@@ -685,6 +692,7 @@ mod tests {
             is_git_repository: true,
             platform: "linux",
             os_version: Some("Linux 6.1.0-27-amd64".to_owned()),
+            tool_hints: Vec::new(),
         };
         let mut layers = test_layers();
         layers.environment = Some(&environment);
@@ -728,6 +736,108 @@ mod tests {
         assert_eq!(environment.working_directory, "/tmp/proj");
         let rendered = environment.render();
         assert!(rendered.starts_with("# Environment\n"));
+    }
+
+    #[test]
+    fn test_compose_search_tools_lists_detected_names() {
+        // The environment entry names exactly the detected binaries: `fd`
+        // replaces `find`, `rg` replaces `grep` (contract 158's search-tools
+        // revision, user-adjudicated 2026-09-21). The hints ride the
+        // environment layer — no parallel prompt layer of their own.
+        let environment = EnvironmentInfo {
+            working_directory: "/tmp/proj".to_owned(),
+            is_git_repository: true,
+            platform: "linux",
+            os_version: None,
+            tool_hints: vec![
+                ToolHint {
+                    binary: "fd",
+                    replaces: "find",
+                },
+                ToolHint {
+                    binary: "rg",
+                    replaces: "grep",
+                },
+            ],
+        };
+        let mut layers = test_layers();
+        layers.environment = Some(&environment);
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(
+            prompt.contains(
+                " - Search tools: use `fd` instead of `find`, use `rg` instead of `grep`\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_compose_search_tools_entry_inside_environment_block() {
+        // The entry rides the environment block itself: between the block
+        // header and the cwd tail, after the OS-version line.
+        let environment = EnvironmentInfo {
+            working_directory: "/tmp/proj".to_owned(),
+            is_git_repository: true,
+            platform: "linux",
+            os_version: None,
+            tool_hints: vec![ToolHint {
+                binary: "fdfind",
+                replaces: "find",
+            }],
+        };
+        let mut layers = test_layers();
+        layers.environment = Some(&environment);
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        let env_pos = prompt.find("# Environment").expect("env block");
+        let entry_pos = prompt.find(" - Search tools: ").expect("entry line");
+        let tail_pos = prompt.find("Current working directory").expect("tail");
+        assert!(
+            env_pos < entry_pos && entry_pos < tail_pos,
+            "the entry lives inside the environment block, before the tail"
+        );
+    }
+
+    #[test]
+    fn test_search_tools_entry_absent_when_none_detected() {
+        // An all-undetected snapshot composes no entry line: the block
+        // keeps its pre-feature shape, no blank-line residue.
+        let environment = EnvironmentInfo {
+            working_directory: "/tmp/proj".to_owned(),
+            is_git_repository: true,
+            platform: "linux",
+            os_version: None,
+            tool_hints: Vec::new(),
+        };
+        let mut layers = test_layers();
+        layers.environment = Some(&environment);
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(!prompt.contains("Search tools"));
+        assert!(!prompt.contains("\n\n\n"), "no blank-line residue");
+    }
+
+    #[test]
+    fn test_baseline_shell_search_guidance_reconciled() {
+        // The baseline keeps the dedicated-tools-first principle and points
+        // shell searches at the environment entry; the old one-way
+        // contradiction ("grep instead of rg/find invocations") is gone.
+        let baseline = baseline_text();
+        assert!(baseline.contains("Prefer dedicated tools"));
+        assert!(baseline.contains("listed in the environment above"));
+        assert!(!baseline.contains("rg/find invocations"));
     }
 
     #[test]

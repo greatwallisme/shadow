@@ -1,7 +1,10 @@
 //! Session-stable environment facts for the system prompt's environment
-//! block (contract 158, environment-block revision).
+//! block (contract 158, environment-block revision) and the detected
+//! fast-search binaries for the Search tools section (contract 158's
+//! search-tools revision).
 
 use std::path::Path;
+use std::process::Command;
 
 use shadow_protocol::git_repository_root;
 // Imported at file top, cfg-gated: the probe function is pruned on non-
@@ -43,6 +46,11 @@ pub struct EnvironmentInfo {
     /// platform's version probe fails — the line is then omitted rather
     /// than shipping a fabricated value.
     pub os_version: Option<String>,
+    /// The fast tools probed once at assembly (contract 158's search-tools
+    /// revision), rendered as the Search tools section right after this
+    /// block and gated by the same `environment` layer — no parallel
+    /// prompt layer of its own. Empty on machines without the tools.
+    pub tool_hints: Vec<ToolHint>,
 }
 
 impl EnvironmentInfo {
@@ -56,7 +64,9 @@ impl EnvironmentInfo {
     ///
     /// The OS-version probe is best-effort per platform (`libc::uname` on
     /// unix, `RtlGetVersion` on windows); a probe failure omits the line
-    /// rather than inventing a value.
+    /// rather than inventing a value. The tool-hint probe spawns the
+    /// platform probe binary two to four times (bounded, milliseconds) —
+    /// like every field here the result freezes with the session.
     #[must_use]
     pub fn collect(cwd: &Path) -> Self {
         Self {
@@ -64,12 +74,16 @@ impl EnvironmentInfo {
             is_git_repository: git_repository_root(cwd).is_some(),
             platform: std::env::consts::OS,
             os_version: os_version(),
+            tool_hints: detect_tool_hints(),
         }
     }
 
     /// Renders the model-facing block. Always non-empty: the caller's
     /// opt-out is `PromptLayers::environment = None`, which skips the
-    /// whole block.
+    /// whole block. The detected tool hints ride the block itself as one
+    /// environment entry line after the OS-version line — no separate
+    /// section, no second render channel; the line is absent entirely on
+    /// machines where nothing was detected.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out =
@@ -92,8 +106,81 @@ impl EnvironmentInfo {
             out.push_str(version);
             out.push('\n');
         }
+        if !self.tool_hints.is_empty() {
+            let hints = self
+                .tool_hints
+                .iter()
+                .map(|hint| format!("use `{}` instead of `{}`", hint.binary, hint.replaces))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(" - Search tools: ");
+            out.push_str(&hints);
+            out.push('\n');
+        }
         out
     }
+}
+
+/// One detected fast tool: the exact binary name found on PATH and the
+/// classic command it replaces in a shell invocation (contract 158's
+/// search-tools revision, user-adjudicated 2026-09-21). A deliberately
+/// two-field row — adding a tool family is a row in [`TOOL_FAMILIES`],
+/// never a new type, a new prompt layer, or a new gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolHint {
+    /// The detected binary name, exactly as the probe resolved it (`fd`
+    /// when the short name exists, `fdfind` on Debian-style layouts) —
+    /// naming an alias the machine cannot run would send the model back
+    /// to the classic command after one failed attempt.
+    pub binary: &'static str,
+    /// The classic shell command this binary replaces (`find`, `grep`).
+    pub replaces: &'static str,
+}
+
+/// The detection catalog, one row per tool family, candidates in
+/// canonical-first probe order. This table is the ONLY extension point:
+/// a future family (edit tools, whatever comes next) lands as one more
+/// row and rides detection, rendering, gating and freezing unchanged.
+const TOOL_FAMILIES: [(&[&str], &str); 2] =
+    [(&["fd", "fdfind"], "find"), (&["rg", "ripgrep"], "grep")];
+
+/// Probes the catalog against the session PATH (one `which`/`where`
+/// spawn per candidate, two to four bounded spawns run once per session
+/// at assembly and frozen from then on). A missing probe binary or a
+/// non-zero exit counts as "not detected" — a machine without the tools
+/// simply gets no section, never a fabricated hint.
+#[must_use]
+pub fn detect_tool_hints() -> Vec<ToolHint> {
+    detect_tool_hints_with(probe_path)
+}
+
+/// Probes the catalog through an injected probe (hermetic tests — the
+/// detection logic never touches the process environment).
+#[must_use]
+pub fn detect_tool_hints_with(probe: impl Fn(&str) -> bool) -> Vec<ToolHint> {
+    TOOL_FAMILIES
+        .iter()
+        .filter_map(|(candidates, replaces)| {
+            candidates
+                .iter()
+                .copied()
+                .find(|name| probe(name))
+                .map(|binary| ToolHint { binary, replaces })
+        })
+        .collect()
+}
+
+/// Probes one binary name via the platform's external probe binary
+/// (`which` on unix, `where` on windows). A spawn failure (the probe
+/// binary itself missing on minimal images) is "not detected", matching
+/// the environment block's failed-probe-omits-the-line semantics.
+fn probe_path(name: &str) -> bool {
+    #[cfg(unix)]
+    let mut command = Command::new("which");
+    #[cfg(target_os = "windows")]
+    let mut command = Command::new("where");
+    command.arg(name);
+    command.output().is_ok_and(|out| out.status.success())
 }
 
 /// The cwd render + environment snapshot a session assembly needs, single
@@ -195,6 +282,18 @@ fn os_version() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// An environment snapshot over the given tool hints — the four base
+    /// facts are fixed so hint-line assertions read on their own.
+    fn env_with_hints(tool_hints: Vec<ToolHint>) -> EnvironmentInfo {
+        EnvironmentInfo {
+            working_directory: "/repo".to_owned(),
+            is_git_repository: true,
+            platform: "linux",
+            os_version: Some("Linux 6.1.0-27-amd64".to_owned()),
+            tool_hints,
+        }
+    }
+
     #[test]
     fn test_collect_reports_platform_and_git() {
         // The shadow workspace is a git checkout; the collector must see
@@ -277,6 +376,7 @@ mod tests {
             is_git_repository: true,
             platform: "linux",
             os_version: Some("Linux 6.1.0-27-amd64".to_owned()),
+            tool_hints: Vec::new(),
         };
         assert_eq!(
             info.render(),
@@ -295,6 +395,7 @@ mod tests {
             is_git_repository: false,
             platform: "windows",
             os_version: None,
+            tool_hints: Vec::new(),
         };
         let rendered = info.render();
         assert!(
@@ -302,5 +403,114 @@ mod tests {
             "a failed probe omits the line: {rendered}"
         );
         assert!(rendered.contains("Is a git repository: false"));
+    }
+
+    #[test]
+    fn test_search_tools_alias_canonical_first() {
+        // Both names on the probe resolve to the canonical short name: the
+        // hint names `fd`, never the Debian alias `fdfind` (the model would
+        // run fdfind, fail outside Debian layouts, and fall back to find —
+        // the exact regression the canonical-first order exists to prevent).
+        let hints = detect_tool_hints_with(|name| name == "fd" || name == "fdfind");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].binary, "fd");
+        assert_eq!(hints[0].replaces, "find");
+        // The families probe independently through one catalog walk: rg
+        // resolves alongside fd.
+        let hints = detect_tool_hints_with(|name| name != "ripgrep");
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].binary, "fd");
+        assert_eq!(hints[1].binary, "rg");
+        assert_eq!(hints[1].replaces, "grep");
+    }
+
+    #[test]
+    fn test_search_tools_alias_only_detected_name() {
+        // Debian-style layouts ship only the aliased binaries: the entry
+        // carries the exact detected name (fdfind / ripgrep), never the
+        // canonical short form the machine cannot run.
+        let hints = detect_tool_hints_with(|name| name == "fdfind" || name == "ripgrep");
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].binary, "fdfind");
+        assert_eq!(hints[1].binary, "ripgrep");
+        let rendered = env_with_hints(hints).render();
+        assert!(rendered.contains(
+            " - Search tools: use `fdfind` instead of `find`, use `ripgrep` instead of `grep`\n"
+        ));
+        assert!(
+            !rendered.contains("`fd`") && !rendered.contains("`rg`"),
+            "undetected canonical names stay out: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_search_tools_undetected_family_omitted() {
+        // Only the detected family is named: an undetected family
+        // contributes no row and neither of its names appears anywhere.
+        let hints = detect_tool_hints_with(|name| name == "fd");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].binary, "fd");
+        let rendered = env_with_hints(hints).render();
+        assert!(rendered.contains(" - Search tools: use `fd` instead of `find`\n"));
+        assert!(
+            !rendered.contains("rg") && !rendered.contains("ripgrep"),
+            "undetected family unnamed: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_search_tools_render_empty_when_none_detected() {
+        // Nothing detected renders no entry line at all — the block keeps
+        // its pre-feature shape on machines without the tools.
+        let rendered = env_with_hints(Vec::new()).render();
+        assert!(
+            !rendered.contains("Search tools"),
+            "no detection renders no entry: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_search_tools_render_entry_line() {
+        let rendered = env_with_hints(vec![
+            ToolHint {
+                binary: "fd",
+                replaces: "find",
+            },
+            ToolHint {
+                binary: "rg",
+                replaces: "grep",
+            },
+        ])
+        .render();
+        assert!(
+            rendered.contains(
+                " - Search tools: use `fd` instead of `find`, use `rg` instead of `grep`\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_search_tools_system_probe_platform_binary() {
+        // The production probe rides the platform's external probe binary
+        // (`which` on unix, `where` on windows): a name that exists on the
+        // platform resolves, a name that cannot exist reports undetected
+        // (spawn failure is "not found", never fabricated). The command
+        // choice is pinned structurally to the single production source.
+        #[cfg(unix)]
+        assert!(probe_path("sh"), "sh exists on every unix PATH");
+        #[cfg(target_os = "windows")]
+        assert!(probe_path("where"), "where.exe ships with windows");
+        assert!(!probe_path("shadow-no-such-binary-zzz"));
+        let source = include_str!("environment.rs");
+        #[cfg(unix)]
+        assert!(
+            source.contains("Command::new(\"which\")"),
+            "the unix probe is which"
+        );
+        #[cfg(target_os = "windows")]
+        assert!(
+            source.contains("Command::new(\"where\")"),
+            "the windows probe is where"
+        );
     }
 }

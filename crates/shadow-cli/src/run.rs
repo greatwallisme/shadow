@@ -7820,6 +7820,62 @@ mod tests {
     }
 
     #[test]
+    fn test_search_tools_frozen_across_prompt_rebuild() {
+        // Contract 158's search-tools revision: the probe result rides the
+        // same session-frozen memo as the environment block. A rebuild
+        // triggered by an AGENTS.md edit re-composes with the SAME
+        // snapshot — the Search tools entry (or its principled absence on
+        // a machine without the tools) never re-probes mid-session.
+        fn entry(prompt: &str) -> Option<&str> {
+            prompt
+                .lines()
+                .find(|line| line.starts_with(" - Search tools: "))
+        }
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "v1 chain guidance\n");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            Some(dir.join("global")),
+            "",
+            None,
+            shadow_protocol::StartupProfile::Full,
+        );
+        let first = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt frozen");
+        // The entry exists exactly when the machine probe detects tools
+        // (same process PATH, so a test-time re-probe observes the same
+        // truth — including "nothing detected" rendering no entry at all).
+        let hints = shadow_core::prompt::detect_tool_hints();
+        assert_eq!(
+            entry(&first).is_some(),
+            !hints.is_empty(),
+            "the entry exists iff the machine probe detected tools"
+        );
+
+        // The rebuild must reuse the frozen snapshot, not re-probe.
+        let _ = std::fs::remove_dir_all(dir.join(".git"));
+        let rebuilt = super::compose_session_prompt(
+            &agent,
+            shadow_protocol::StartupProfile::Full,
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            entry(&rebuilt),
+            entry(&first),
+            "rebuild reuses the frozen probe snapshot"
+        );
+    }
+
+    #[test]
     fn test_same_tier_docs_ordered_root_to_cwd() {
         // Two Project-tier documents on one chain: the repo-root doc's block
         // precedes the deeper one (near-cwd lands later, more significant).
@@ -10127,16 +10183,36 @@ mod tests {
     /// the same placeholders.
     fn normalize_full_baseline(prompt: &str, dir: &std::path::Path, today: &str) -> String {
         let cwd = dir.to_string_lossy().into_owned();
-        prompt
+        let mut lines: Vec<&str> = prompt
             .lines()
             .map(|line| {
                 if line.starts_with(" - OS Version: ") {
                     " - OS Version: <OS_VERSION>"
+                } else if line.starts_with(" - Search tools: ") {
+                    // The entry is machine-volatile (the session probe
+                    // result): its exact bytes have their own dedicated
+                    // tests in shadow-core's prompt module.
+                    " - Search tools: <SEARCH_TOOLS>"
                 } else {
                     line
                 }
             })
-            .collect::<Vec<_>>()
+            .collect();
+        // A machine without the tools renders no entry line at all —
+        // insert the placeholder so the golden stays stable across both
+        // shapes (anchored after the OS-version line like every probed
+        // fact).
+        if !lines
+            .iter()
+            .any(|line| line.starts_with(" - Search tools: "))
+        {
+            let anchor = lines
+                .iter()
+                .position(|line| line.starts_with(" - OS Version: "))
+                .unwrap_or_else(|| panic!("the environment block carries the anchors"));
+            lines.insert(anchor + 1, " - Search tools: <SEARCH_TOOLS>");
+        }
+        lines
             .join("\n")
             .replace(&cwd, "<FIXTURE_CWD>")
             .replace(today, "<DATE>")
