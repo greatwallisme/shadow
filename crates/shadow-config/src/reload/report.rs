@@ -197,9 +197,9 @@ pub fn reload_skills(
     let mut new_entries = Vec::new();
     for (path, content) in candidates {
         let skill = shadow_skills::parse_skill(path, content).map_err(|e| e.to_string())?;
-        // The announced content is the name + description + body; fingerprint
-        // the same fields as the SkillManager so a reload that only edits a
-        // description is still detected as a change.
+        // The change-detected surface is name + description + body: a reload
+        // that only edits a description is still a change (the listing row
+        // the model sees would differ next session).
         let fingerprint =
             fingerprint(format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes());
         new_entries.push((skill.name, fingerprint));

@@ -111,7 +111,7 @@ baseline fixture project instruction line
 
 <available_skills>
 The following skills provide specialized instructions for specific tasks.
-- demo: Demo skill for the baseline fixture
+- demo: Demo skill for the baseline fixture (load: <FIXTURE_CWD>/.shadow/skills/demo/SKILL.md)
 Use the read tool to load a skill's SKILL.md when the task matches its description.
 Resolve relative paths inside a SKILL.md against the skill's directory (the parent directory of SKILL.md) and use that absolute path in tool commands.
 

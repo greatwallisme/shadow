@@ -202,3 +202,20 @@ fn test_frontmatter_close_at_eof() {
         .expect("EOF-closed frontmatter parses");
     assert_eq!(agent.name, "a");
 }
+
+#[test]
+fn test_space_separated_tool_list_parses() {
+    // The shared frontmatter list syntax (comma OR whitespace entries):
+    // `tools: [read write]` used to parse as ONE entry "read write" that
+    // matched no tool name — leaving the agent with zero tools (agents
+    // audit AG-3, merged with the skills SK-7 single-source convergence).
+    let content = "---\nname: a\ndescription: d\ntools: [read write]\ndisallowedTools: [bash, edit]\n---\nbody";
+    let agent =
+        crate::agent::parse_agent(std::path::Path::new("/tmp/a.md"), content).expect("parses");
+    assert_eq!(agent.tools, vec!["read".to_owned(), "write".to_owned()]);
+    assert_eq!(
+        agent.disallowed_tools,
+        vec!["bash".to_owned(), "edit".to_owned()],
+        "the comma shape keeps working"
+    );
+}

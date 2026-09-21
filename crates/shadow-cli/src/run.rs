@@ -2811,27 +2811,45 @@ fn agents_listing_layer(agent: &AgentLoop) -> String {
 /// outside the trust gate) while the project tier still contributes
 /// (`without_global` parity — None never silently costs the trusted project
 /// its own skills). Only model-invocable skills enter the
-/// listing; parse errors are returned as diagnostics (the caller warns on
-/// stderr), never fatal — one corrupt SKILL.md must not cost the session
-/// its whole skills layer. Read ONCE here (snapshot discipline 158/171):
+/// listing; parse errors AND the untrusted skip hint are returned as
+/// diagnostics (the caller warns on stderr), never fatal — one corrupt
+/// SKILL.md must not cost the session its whole skills layer, and a
+/// trust-gated skip must not masquerade as "no skills exist" (contract 086
+/// observability family). Read ONCE here (snapshot discipline 158/171):
 /// mid-session disk changes reach the prompt next session.
 fn skills_layer_with_diagnostics(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> (String, Vec<String>) {
-    let (skills, errors) = shadow_skills::SkillLoader::new(cwd, global_dir, trusted).discover();
-    let diagnostics = errors
+    let loader = shadow_skills::SkillLoader::new(cwd, global_dir, trusted);
+    let (skills, errors) = loader.discover();
+    let mut diagnostics: Vec<String> = errors
         .iter()
         .map(|error| format!("shadow: warning: skill skipped: {error}"))
         .collect();
-    let pairs: Vec<(&str, &str)> = skills
+    let skipped = loader.untrusted_project_skill_names();
+    if !skipped.is_empty() {
+        diagnostics.push(format!(
+            "shadow: warning: {} project skill(s) skipped (untrusted project; \
+             set SHADOW_TRUST_PROJECT=1): {}",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
+    let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = skills
         .iter()
         .filter(|skill| skill.model_invocable())
-        .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+        .map(|skill| shadow_core::prompt::SkillListingEntry {
+            name: skill.name.as_str(),
+            description: skill.description.as_str(),
+            when_to_use: skill.when_to_use.as_deref(),
+            version: skill.version.as_deref(),
+            source_path: &skill.source_path,
+        })
         .collect();
     (
-        shadow_core::prompt::skill_listing_layer(&pairs),
+        shadow_core::prompt::skill_listing_layer(&entries),
         diagnostics,
     )
 }
@@ -8039,11 +8057,19 @@ mod tests {
             shadow_protocol::StartupProfile::Full,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        let alpha_line = format!(
+            "- alpha: Alpha skill for testing (load: {})\n",
+            dir.join(".shadow/skills/alpha/SKILL.md").display()
+        );
+        let beta_line = format!(
+            "- beta: Beta skill for testing (load: {})\n",
+            dir.join(".shadow/skills/beta/SKILL.md").display()
+        );
         assert!(
-            prompt.contains(
-                "<available_skills>\nThe following skills provide specialized instructions for specific tasks.\n- alpha: Alpha skill for testing\n- beta: Beta skill for testing\n"
-            ),
-            "intro line then both skills listed in discovery order: {prompt}"
+            prompt.contains(&format!(
+                "<available_skills>\nThe following skills provide specialized instructions for specific tasks.\n{alpha_line}{beta_line}"
+            )),
+            "intro line then both skills with their load paths, in discovery order: {prompt}"
         );
         let skills_pos = prompt.find("<available_skills>").expect("skills marker");
         let memory_pos = prompt.find("MEMORY-INDEX-LINE").expect("memory layer");
@@ -8288,6 +8314,36 @@ mod tests {
             "the warning names the corrupt skill: {:?}",
             warnings[0]
         );
+    }
+
+    #[test]
+    fn test_untrusted_skill_skip_is_reported_as_warning() {
+        // The untrusted project tier is skipped silently from the listing's
+        // point of view, but NOT from the operator's: the diagnostics carry
+        // the skip hint naming the skills and the trust escape hatch
+        // (contract 086 observability family; without it a trust-gated skip
+        // masquerades as "no skills exist").
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        let (layer, warnings) =
+            super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global")), false);
+        assert!(
+            layer.is_empty(),
+            "untrusted: zero skills in the listing: {layer}"
+        );
+        assert_eq!(warnings.len(), 1, "exactly the skip hint: {warnings:?}");
+        assert!(
+            warnings[0].contains("1 project skill(s) skipped")
+                && warnings[0].contains("alpha")
+                && warnings[0].contains("SHADOW_TRUST_PROJECT=1"),
+            "the hint names the skill and the escape hatch: {:?}",
+            warnings[0]
+        );
+        // Trusted: the same tree produces no hint (nothing was skipped).
+        let (_, warnings) =
+            super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global")), true);
+        assert!(warnings.is_empty(), "trusted: no diagnostics: {warnings:?}");
     }
 
     #[test]

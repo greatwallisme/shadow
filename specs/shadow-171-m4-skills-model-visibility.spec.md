@@ -20,12 +20,19 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
 指引，使模型可发现并自主加载技能。
 （修订 2026-08-27：实现评审 6 findings 原地修订——信任门控/全局目录
 Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三入口结构臂
-钉死测试空洞，场景 10 改「项目树零注入全局层照常」。）
+钉死测试空洞，场景 10 改「项目树零注入全局层照常」。
+修订 2026-09-21：清单行形态升级（skills 评审 SK-5 + when_to_use/version
+全渲染用户定夺）——行尾追加 `(when to use: …; version: …; load: {source_path})`
+缺席段省略段；模型由此拿到 SKILL.md 的可解析读入路径，全局 tier 技能不再是
+「被宣告但不可加载」。同名单名解析与 `paths` 条件激活在发现侧生产化（017
+同轮修订），本层消费其产出。）
 
 ## 已定决策
 
-- 渲染形态（pi 形移植）：层内容为 `<available_skills>` 包裹的
-  `- {name}: {description}` 行清单（skill.rs name/description 字段既有），
+- 渲染形态（pi 形移植；2026-09-21 行形态升级）：层内容为 `<available_skills>`
+  包裹的行清单，基础段 `- {name}: {description}`，行尾括注段
+  `(when to use: …; version: …; load: {source_path})` 缺席段省略——
+  `load` 段恒在（SKILL.md 绝对路径，模型 read 的目标），
   后随两行消费指引——「任务匹配某技能 description 时用 read 工具读取该
   SKILL.md 全文再执行」「SKILL.md 内相对路径以该技能目录为基准解析为
   绝对路径」（pi skills.ts:343-348 指引原文语义移植）
@@ -109,7 +116,7 @@ Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三�
   假设 项目树含两个技能（特征 description 各异）且项目受信
   当 装配会话
   那么 系统提示词 skills 层含 `<available_skills>` 包裹的两行
-  `- {name}: {description}` 且层序在记忆层之后尾注之前
+  `- {name}: {description} (load: {源路径})` 且层序在记忆层之后尾注之前
 
 场景: 消费指引随清单在场
   测试:

@@ -29,13 +29,22 @@ pub struct Skill {
     pub name: String,
     /// Frontmatter `description` (required).
     pub description: String,
-    /// `when_to_use` hint.
+    /// `when_to_use` hint, rendered into the listing row (171 revision
+    /// 2026-09-21) as the model-facing trigger hint.
     pub when_to_use: Option<String>,
-    /// `version`.
+    /// `version`, rendered into the listing row (metadata for the model and
+    /// the operator; no runtime behavior reads it).
     pub version: Option<String>,
-    /// `allowed-tools`: tools the skill may use.
+    /// `allowed-tools`: the tool whitelist a skill activation SHOULD narrow
+    /// to. PARSED BUT NOT ENFORCED today — shadow has no skill-activation
+    /// runtime boundary (the model loads SKILL.md with the read tool), so
+    /// nothing narrows the toolset; enforcement is contracted separately
+    /// (spec 217, activation boundary + orchestration filter). Until that
+    /// lands this field is advisory text, never a security property.
     pub allowed_tools: Vec<String>,
-    /// `paths`: gitignore-style path scopes that activate the skill.
+    /// `paths`: conditional-activation path scopes. A skill with a non-empty
+    /// scope activates only when the project tree holds a matching entry
+    /// (evaluated once per assembly over a gitignore-respecting walk).
     pub paths: Vec<String>,
     /// `user-invocable`: true unless explicitly disabled.
     pub user_invocable: bool,
@@ -49,9 +58,10 @@ pub struct Skill {
 
 impl Skill {
     /// True when `candidate` is inside the skill's declared path scope (an
-    /// empty scope matches everything). Paths follow gitignore conventions: a
-    /// bare prefix such as `docs` matches the entry itself and everything
-    /// beneath it, so `paths: [docs]` activates for `docs/guide.md`.
+    /// empty scope matches everything). Scopes follow the gitignore-flavored
+    /// subset documented on [`path_in_scope`]: a bare prefix such as `docs`
+    /// matches the entry itself and everything beneath it, so
+    /// `paths: [docs]` activates for `docs/guide.md`.
     #[must_use]
     pub fn active_for(&self, candidate: &Path) -> bool {
         self.paths.is_empty()
@@ -61,6 +71,17 @@ impl Skill {
                 .any(|pattern| path_in_scope(pattern, candidate))
     }
 
+    /// True when any entry of `candidates` is inside the skill's declared
+    /// path scope — the activation test the assembly scan runs over the
+    /// project-tree walk (an empty scope is unconditionally active).
+    #[must_use]
+    pub fn active_for_any(&self, candidates: &[std::path::PathBuf]) -> bool {
+        self.paths.is_empty()
+            || candidates
+                .iter()
+                .any(|candidate| self.active_for(candidate))
+    }
+
     /// True when the model may auto-invoke this skill (dual gating).
     #[must_use]
     pub fn model_invocable(&self) -> bool {
@@ -68,13 +89,28 @@ impl Skill {
     }
 }
 
-/// True when `candidate` matches a gitignore-style scope `pattern`.
+/// True when `candidate` matches a scope `pattern` — the gitignore-FLAVORED
+/// subset skills support, documented exactly (the SKILL.md field may not
+/// over-promise full gitignore semantics):
 ///
-/// A bare prefix matches its entry, its subtree, and — per the documented
-/// gitignore convention — any same-named directory at ANY depth (`paths:
-/// [docs]` activates for `docs/guide.md` and for `src/docs/guide.md` alike).
+/// - Bare prefix (`docs`): matches the entry itself, its subtree, and a
+///   same-named component at ANY depth (`paths: [docs]` activates for
+///   `docs/guide.md` and for `src/docs/guide.md` alike).
+/// - Glob subset (when the pattern carries metacharacters): `*` / `?` /
+///   `[...]` within one component and recursive `**` across components via
+///   the glob crate (`src/**/*.rs` matches `src/a/b/main.rs`).
+/// - A leading `/` is normalized away, so `/docs` and `docs` are the same
+///   root-relative scope (candidates are evaluated relative to the scan
+///   root; a gitignore-anchored spelling keeps working instead of silently
+///   never matching).
+/// - NOT supported, and rejected by documentation rather than silently
+///   mis-parsed: `!` negation patterns (a leading `!` is a literal
+///   character and can never match — do not use them), and case-folding
+///   (matching is byte-sensitive on every platform, unlike gitignore's
+///   case-insensitive default on Windows).
 fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
     let pattern = pattern.trim_end_matches('/');
+    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
     if pattern.is_empty() {
         return false;
     }
@@ -178,9 +214,9 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
             "when_to_use" => meta.when_to_use = Some(value.to_owned()),
             "version" => meta.version = Some(value.to_owned()),
             "allowed-tools" | "allowed_tools" => {
-                meta.allowed_tools = parse_list(value);
+                meta.allowed_tools = shadow_frontmatter::parse_list(value);
             }
-            "paths" => meta.paths = parse_list(value),
+            "paths" => meta.paths = shadow_frontmatter::parse_list(value),
             "user-invocable" | "user_invocable" => {
                 meta.user_invocable =
                     Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
@@ -201,30 +237,6 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
         }
     }
     Ok(meta)
-}
-
-/// Parses a comma / bracket / space separated list.
-#[must_use]
-fn parse_list(value: &str) -> Vec<String> {
-    let inner = value
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim();
-    // Whitespace-separated entries need no commas at all (`[src lib]`).
-    if !inner.contains(',') {
-        return inner
-            .split_whitespace()
-            .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
-            .filter(|item| !item.is_empty())
-            .collect();
-    }
-    inner
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
-        .collect()
 }
 
 /// Parses a boolean literal.

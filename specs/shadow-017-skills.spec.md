@@ -8,22 +8,48 @@ satisfies: [REQ-SHADOW-012]
 ---
 ## 意图
 
-实现 Agent Skills 规范：SKILL.md + frontmatter + 发现 + `skill_listing` 增量注入 + 条件 skill + 双门控。
-skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳定（§7.1）。
+实现 Agent Skills 规范：SKILL.md + frontmatter + 发现（同名解析与条件激活）+
+静态清单层 + 双门控。skills 清单作为 `compose_system_prompt` 的快照层进静态
+system prompt（171 定案 pi 形）。原地修订 2026-09-21（评审 shadow-skills SK-1~SK-10
+处置）：原「`skill_listing` 附件注入 user 轮 + `sentSkillNames` 去重」设计与 171
+静态层直接相反且整块零生产消费者，死代码增量注入类型一并删除；同名解析、
+条件激活、路径线索补进生产路径。
 
 ## 已定决策
 
-- 格式：`.shadow/skills/<name>/SKILL.md`，frontmatter 含 `name` / `description` / `when_to_use` / `version` / `allowed-tools` / `paths` 等字段
-- 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.shadow/skills/` + 插件提供
+- 格式：`.shadow/skills/<name>/SKILL.md`，frontmatter 字段封闭集 `name` /
+  `description` / `when_to_use` / `version` / `allowed-tools` / `paths` /
+  `user-invocable` / `disable-model-invocation`（未知键静默忽略）
+- 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.shadow/skills/`
 - git root 探测单源（2026-09-03 评审定夺）：`.git` 向上链探测统一经
   shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
   本 crate 私有 walk-up 副本收敛删除
-- 注入：skill 描述以 `skill_listing` 附件注入 user 轮，`sentSkillNames` 去重防重发
-- 变更后 `resetSentSkillNames()` 让下一轮增量宣告新增/变更
-- 条件 skill：`paths`（gitignore 式）文件匹配才激活
+- 同名解析在生产发现路径（2026-09-21 修订）：`discover()` keep-first 按名去重
+  ——项目层先收集（cwd 向上、最深作用域优先）再全局层，同名项目 skill 整体
+  胜出含其门控：项目 `disable-model-invocation: true` 锁住全局同名 skill
+  （评审 SK-1：原同名解析只存在于零消费者的 SkillManager）
+- 条件 skill（2026-09-21 接线）：`paths` 非空的 skill 仅当受信项目树扫描存在
+  匹配条目才进清单——装配时一次 gitignore 语义走树（上限
+  `MAX_ACTIVATION_SCAN_ENTRIES` 命名常量）；未受信项目不读树、scoped skill
+  不激活；斜杠菜单与模型清单同过 `discover()` 产出，条件语义两 face 一致
+  （评审 SK-3：字段曾零接线）
+- 清单形态（2026-09-21 修订替代原注入决策）：清单由
+  `shadow-core::prompt::skill_listing_layer` 渲染为系统提示词快照层（171），
+  启动装配发现一次、会话中期磁盘变更不回灌、下会话生效；行形态
+  `- {name}: {description} (when to use: …; version: …; load: {source_path})`
+  缺席段省略（171 修订：when_to_use/version 全渲染用户定夺 + SK-5 路径线索）
+- `allowed-tools` 保留解析、暂不施加（2026-09-21 定夺）：shadow 无 skill 激活
+  运行时边界，强制收窄需激活边界+编排过滤+协议新事件，立项 spec 217 后续单轮
+  实现；施加前该字段是咨询性文本非安全属性（评审 SK-4）
+- 列表值语法单源（2026-09-21 修订）：`paths` / `allowed-tools` 的方括号列表经
+  `shadow-frontmatter::parse_list`（逗号或空白切分、引号剥离），与 agents
+  `tools` 同源（评审 SK-7 / agents AG-3 收敛）
 - 双门控：`user-invocable` 与 `disable-model-invocation`
 - 附带脚本可为 Lua（贯通 015/016）
-<!-- lint-ack: decision-coverage — skill 附带 Lua 脚本经 015/016 运行时执行，本合约仅声明能力存在 -->
+<!-- lint-ack: decision-coverage — git root 单源由既有评审决策覆盖，无新增场景 -->
+<!-- lint-ack: decision-coverage — 列表值语法单源由 frontmatter/skills 测试覆盖，场景不单列 -->
+<!-- lint-ack: decision-coverage — 附带 Lua 脚本经 015/016 运行时执行，本合约仅声明能力存在 -->
+<!-- lint-ack: observable-decision-coverage — allowed-tools 立项为 spec 217，本合约仅保留解析 -->
 
 ## 边界
 
@@ -31,11 +57,17 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
 - crates/shadow-skills/**
 - crates/shadow-protocol/src/**（git root 探测单源 `git_repository_root`
   导出落点，158 同轮收敛）
+- crates/shadow-frontmatter/src/**（列表值语法单源 `parse_list` 落点，SK-7/AG-3）
+- crates/shadow-core/src/prompt/**（`skill_listing_layer` 行形态与条目结构，
+  171 同源渲染面）
+- crates/shadow-cli/src/**（skills 装配、斜杠补全与清单消费面）
 
 ### 禁止做
-- 不把 skill 描述写入静态 system prompt
-- 不绕过 `sentSkillNames` 去重重发已注入描述
+- 不在会话中期把磁盘 skill 变更回灌当前会话（快照纪律 171，变更下会话生效）
+- 不绕过发现路径的同名解析与条件激活（任何消费面不得自行全量拼清单）
+- 不把声明 `paths` 的 skill 在无项目树证据时视为激活
 - 不把不可信 skill 脚本直呼系统 API
+<!-- lint-ack: decision-coverage — 禁止做由快照/同名/条件三 Rule 场景锁定 -->
 
 ## 完成条件
 
@@ -45,10 +77,10 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
   标签: critical
   测试:
     过滤: test_project_skill_discovery
-    层级: 集成
+    层级: 单元
   假设 项目含 `.shadow/skills/<name>/SKILL.md`
-  当 会话启动
-  那么 skill 被发现且可被注入
+  当 `discover()` 执行
+  那么 skill 被发现且 name/description/when_to_use/version 齐备
 
 场景: 条件 skill 按 paths 激活
   测试:
@@ -58,23 +90,43 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
   当 检查该文件匹配
   那么 skill 激活；不匹配文件则不激活
 
-### Rule: injection — 注入
-
-场景: skill_listing 增量注入
+场景: 条件 skill 需项目树证据（2026-09-21 接线）
   测试:
-    过滤: test_skill_listing_incremental_inject
+    过滤: test_paths_conditional_skill_requires_tree_match
     层级: 单元
-  假设 会话进行中
-  当 注入 skill 描述
-  那么 以 `skill_listing` 附件进 user 轮且经 `sentSkillNames` 去重
+  假设 受信项目含声明 `paths` 的 skill 与一个无条件 skill
+  当 树内无匹配条目时装配
+  那么 scoped skill 不进清单且无条件 skill 照常；树内出现匹配条目后激活
 
-场景: 变更后增量宣告
+场景: 未受信跳过可观测（2026-09-21）
   测试:
-    过滤: test_skill_change_incremental_announce
+    过滤: test_untrusted_skill_skip_is_reported_as_warning
     层级: 单元
-  假设 一个已注入的 skill 内容变更
-  当 触发热加载
-  那么 下一轮仅宣告变更项，不重发未变 skill
+  假设 未受信项目树存在 SKILL.md
+  当 装配诊断返回
+  那么 清单为零且警告点名被跳过 skill 与 `SHADOW_TRUST_PROJECT=1`；
+    受信时无此警告
+
+### Rule: listing — 清单快照层（原 injection 规则 2026-09-21 修订）
+
+场景: 清单进系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_skills_listing_injected_into_system_prompt
+    层级: 集成
+  假设 受信项目含两个技能
+  当 装配会话
+  那么 系统提示词 skills 层含 `<available_skills>` 包裹的两行，行带
+  `load` 源路径，层序在记忆层之后尾注之前
+
+场景: 同名项目胜出且锁全局（2026-09-21 生产化）
+  测试:
+    过滤: test_project_skill_wins_over_global_same_name
+    层级: 单元
+  假设 项目与全局各有一个同名 skill 且项目侧 `disable-model-invocation: true`
+  当 `discover()` 解析
+  那么 恰余项目一份，其门控生效，全局双胞胎不出现在模型可调用集合
+  （项目胜出不被全局绕过）
 
 ### Rule: gating — 门控
 
@@ -83,8 +135,11 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
     过滤: test_dual_invocation_gate
     层级: 单元
   假设 skill 设置 `disable-model-invocation`
-  当 模型尝试自动调用
-  那么 仅 `/skill-name` 显式调用可触发
+  当 检查模型面
+  那么 `model_invocable` 为假且 `user_invocable` 保持真（仅 `/skill-name`
+  显式调用可触发）
+
+### Rule: frontmatter — 解析严格性
 
 场景: 无效 frontmatter 被拒绝
   测试:

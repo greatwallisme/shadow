@@ -6654,9 +6654,21 @@ fn discover_skills(
     // the loader then skips the global tier entirely — never a CWD-relative
     // stand-in, which would let a repo-supplied directory impersonate the
     // operator's globals (review 2026-09-01 on commit 082b5d2).
-    let (skills, errors) =
-        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted)
-            .discover();
+    let loader =
+        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted);
+    let (skills, mut errors) = loader.discover();
+    // The untrusted skip hint rides the same notice channel: without it a
+    // trust-gated skip is indistinguishable from "no skills exist"
+    // (contract 086 observability family).
+    let skipped = loader.untrusted_project_skill_names();
+    if !skipped.is_empty() {
+        errors.push(format!(
+            "{} project skill(s) skipped (untrusted project; set \
+             SHADOW_TRUST_PROJECT=1): {}",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
     // The errors ride back to the caller: discovery runs INSIDE the alternate
     // screen, so raw stderr here would corrupt the ratatui grid — the caller
     // surfaces them as timeline notices instead.

@@ -3505,6 +3505,7 @@ name = "shadow-skills"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "ignore",
  "serde",
  "serde_json",
  "shadow-frontmatter",

@@ -7,7 +7,7 @@
 
 ## 边界
 
-- frontmatter 切分用 `shadow-frontmatter` 单源；agent 专属字段集留在本 crate
+- frontmatter 切分与列表值语法（`parse_list`，SK-7/AG-3 收敛）用 `shadow-frontmatter` 单源；agent 专属字段集留在本 crate
 - agent 定义影响 system prompt 组装——前缀稳定纪律（005）同样适用
 
 ## 验证

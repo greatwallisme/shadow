@@ -668,11 +668,12 @@ invalidationCauses: [...]                 # 归因诊断用
 
 ### 8.3 Skills（Agent Skills 规范）
 
-- **格式**：`.shadow/skills/<name>/SKILL.md`；frontmatter 字段集：`name` / `description` / `when_to_use` / `version` / `allowed-tools` / `argument-hint` / `arguments` / `disable-model-invocation` / `user-invocable` / `model` / `context` / `agent` / `effort` / `shell` / `hooks` / `paths`。
-- **发现**：项目级 `.shadow/skills/`（从 cwd 到 git root）+ 全局 `~/.shadow/skills/` + 插件提供。
-- **注入**：skill 描述以 **`skill_listing` 附件注入 user 轮**（非静态 system prompt）；`sentSkillNames` 去重防重发；热加载后 `resetSentSkillNames()` 让下一轮把变更/新增增量宣告给模型。
-- **调用**：`/skill-name` 显式 + description 注入供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
-- **条件 skill**：`paths`（gitignore 式）使 skill 成为条件式——文件匹配才激活。
+- **格式**：`.shadow/skills/<name>/SKILL.md`；frontmatter 现行解析字段集：`name` / `description` / `when_to_use` / `version` / `allowed-tools` / `paths` / `user-invocable` / `disable-model-invocation`（`argument-hint` / `arguments` / `model` / `context` / `agent` / `effort` / `shell` / `hooks` 为预留未解析，2026-09-21 注记）。
+- **发现**：项目级 `.shadow/skills/`（从 cwd 到 git root）+ 全局 `~/.shadow/skills/`；同名 skill 项目层整体胜出（含门控：项目 `disable-model-invocation` 锁住全局同名）；发现失败（不可读文件/目录、未受信跳过）一律可观测。
+- **清单**（2026-09-21 修订，171 定案 pi 形）：`<available_skills>` 清单作为静态 system prompt 快照层，行形态 `- {name}: {description} (when to use: …; version: …; load: {SKILL.md 路径})` 缺席段省略——模型拿到可解析的读入路径；启动装配发现一次，会话中期磁盘变更下会话生效。
+- **调用**：`/skill-name` 显式 + 清单 description 供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
+- **条件 skill**：`paths`（gitignore 式子集：裸前缀 + `**` 递归 glob；前导 `/` 按根相对归一；不支持 `!` 否定与大小写折叠）使 skill 成为条件式——受信项目装配时一次走树，文件匹配才激活（2026-09-21 接线）。
+- **allowed-tools**：保留解析、暂不施加（shadow 无 skill 激活运行时边界）；强制收窄（激活边界+编排过滤+协议新事件）立项 spec 217，实现前该字段为咨询性文本。
 - 附带脚本可为 Lua（与 8.1/8.2 贯通）。
 
 ### 8.4 Agents（子代理 / 角色定义）

@@ -231,20 +231,14 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
     })
 }
 
-/// Parses a comma / bracket separated list.
+/// Parses an optional list field through the shared frontmatter list syntax
+/// — comma OR whitespace separated entries, quotes stripped. The local
+/// comma-only splitter this used to be silently turned `tools: [read write]`
+/// into a single entry matching no tool name (agents audit AG-3, merged with
+/// the skills audit SK-7 single-source convergence).
 #[must_use]
 fn list(value: Option<&String>) -> Vec<String> {
     value
-        .map(|value| {
-            value
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
-                .collect()
-        })
+        .map(|value| shadow_frontmatter::parse_list(value))
         .unwrap_or_default()
 }

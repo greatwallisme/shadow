@@ -24,3 +24,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 glob = "0.3"
+# Gitignore-respecting project-tree walk for `paths` conditional
+# activation (contract 017 revision 2026-09-21, single walk per assembly).
+ignore = { workspace = true }
