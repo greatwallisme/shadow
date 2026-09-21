@@ -2399,6 +2399,12 @@ impl LiveTurnFlusher {
     /// is only committed (cursor advance + drop) after the attempt reports
     /// success, so a failure keeps the events pending.
     fn take_batch(&mut self) -> Vec<shadow_protocol::Event> {
+        // Landed-prefix guard (2026-09-21 revision, belt beside the
+        // settle-time purge): a Lagged resync that overlapped an in-flight
+        // batch can leave landed seqs in pending until their settle lands.
+        // Taking a batch must never re-send one — drop the landed prefix
+        // before the cut so no path can append an already-written line.
+        self.pending.retain(|event| event.seq > self.cursor);
         if let Some(cut) = closed_run_prefix(&self.pending) {
             // A closed prefix exists: land through it and keep any open
             // run's tail pending.
@@ -2412,33 +2418,34 @@ impl LiveTurnFlusher {
         }
     }
 
-    /// Puts a displaced batch (detached by the lane when a newer flush was
-    /// sent) back at the head of pending: the events were never reported
-    /// landed, and pending was already taken — the re-queued run re-forms
-    /// the contiguous prefix from the batch's own seqs.
-    fn requeue(&mut self, batch: Vec<shadow_protocol::Event>) {
-        let mut restored = batch;
-        let mut tail = std::mem::take(&mut self.pending);
-        restored.append(&mut tail);
-        self.pending = restored;
-        self.next_seq = self.pending.last().map_or(0, |event| event.seq + 1);
-    }
-
     /// Commits a flush attempt's outcome: success advances the contiguous
-    /// cursor over the batch; failure PREPENDS the batch back onto pending
-    /// (events pushed while the batch was in flight sit behind it, in seq
-    /// order) and degrades mid-turn persistence for the rest of the turn
-    /// (one attempt per window was already made; the settle drain still
-    /// lands everything).
+    /// cursor over the batch AND drops any pending event at or below it;
+    /// failure PREPENDS the batch back onto pending (events pushed while
+    /// the batch was in flight sit behind it, in seq order) and degrades
+    /// mid-turn persistence for the rest of the turn (one attempt per
+    /// window was already made; the settle drain still lands everything).
+    ///
+    /// The success purge is the resync-overlap healing (2026-09-21
+    /// revision): a Lagged re-baseline that ran while this batch was in
+    /// flight re-inserted its events into `pending` — the resync's
+    /// `seq > cursor` filter read a cursor that had not advanced yet. With
+    /// the batch now on disk, those copies must leave pending before the
+    /// next take_batch, or the landed lines are appended a second time
+    /// (the observed duplicate reasoning_text / tool_result lines: one
+    /// emission's timestamp under two file seqs).
     fn settle_attempt(&mut self, batch: Vec<shadow_protocol::Event>, ok: bool) {
         self.last_flush = std::time::Instant::now();
         if ok {
             self.cursor = self.cursor.max(batch.last().map_or(0, |event| event.seq));
+            self.pending.retain(|event| event.seq > self.cursor);
         } else {
             self.degraded = true;
             let mut restored = batch;
             let mut tail = std::mem::take(&mut self.pending);
             restored.append(&mut tail);
+            // A resync overlap can have re-inserted the failed batch's
+            // seqs ahead of the prepend: dedup keeps one copy per seq.
+            restored.dedup_by_key(|event| event.seq);
             self.pending = restored;
         }
     }
@@ -2473,9 +2480,12 @@ impl LiveTurnFlusher {
 }
 
 /// The lane between the event loop and the off-loop flush task (contract
-/// 155 review fix): at most one flush is in flight at a time, and sending a
-/// new batch DETACHES a still-running older one — its fsync may or may not
-/// land, and its batch is handed back unlanded for the caller to re-queue.
+/// 155 review fix; single-flight since the 2026-09-21 revision): at most
+/// one flush is in flight at a time, and the caller must gate on `busy()`
+/// before sending — a batch is never detached. A detached batch's fate is
+/// unknowable (its write may land after the detach), so the re-queued copy
+/// could double-append lines whose write succeeded; waiting one throttle
+/// window instead keeps every batch's outcome observed exactly once.
 /// Outcomes are drained with `try_recv` (no awaiting), so the event loop is
 /// never parked on a slow-disk fsync.
 struct FlushLane {
@@ -2495,22 +2505,22 @@ impl FlushLane {
         }
     }
 
+    /// True while a flush is in flight: the caller skips this throttle
+    /// window (the pending events land on a later window or the tail).
+    fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
     /// Reserves the lane for one flush: the batch is recorded and its
-    /// completion port handed to the blocking task the caller spawns. A
-    /// still-running older flush is detached (abandoned): its recorded batch
-    /// is returned UNLANDED so the caller can put it back into pending.
-    fn send(
-        &mut self,
-        batch: Vec<shadow_protocol::Event>,
-    ) -> (
-        tokio::sync::oneshot::Sender<bool>,
-        Option<Vec<shadow_protocol::Event>>,
-    ) {
-        let displaced = self.rx.take().map(|_| std::mem::take(&mut self.sent));
+    /// completion port handed to the blocking task the caller spawns. The
+    /// caller must gate on `busy()` first — `send` on a busy lane would
+    /// strand the previous outcome port unobserved.
+    fn send(&mut self, batch: Vec<shadow_protocol::Event>) -> tokio::sync::oneshot::Sender<bool> {
+        debug_assert!(!self.busy(), "send is gated on !busy() by the caller");
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.sent = batch;
         self.rx = Some(rx);
-        (tx, displaced)
+        tx
     }
 
     /// Takes the completed outcome (batch, ok) if the in-flight flush has
@@ -5058,26 +5068,31 @@ async fn drive_turn(
                 // (155 review fix: a slow disk no longer stalls
                 // rendering, keys or live consumption).
                 flusher.settle(&mut flush_lane);
+                // Single-flight discipline (2026-09-21 revision): a batch
+                // whose outcome has not been reported yet is never
+                // displaced — its write may land after a detach, and the
+                // re-queued copy would append the landed lines twice. A
+                // busy lane simply skips this window; the events land on a
+                // later window or the completion tail.
                 if let (Some(store), Some(sid)) = (store, session_id)
                     && flusher.due(std::time::Instant::now())
+                    && !flush_lane.busy()
                 {
                     let batch = flusher.take_batch();
-                    let task_store = store.to_owned();
-                    let sid = sid.to_owned();
-                    let (tx, displaced) =
-                        flush_lane.send(batch.clone());
-                    if let Some(unlanded) = displaced {
-                        flusher.requeue(unlanded);
+                    if !batch.is_empty() {
+                        let task_store = store.to_owned();
+                        let sid = sid.to_owned();
+                        let tx = flush_lane.send(batch.clone());
+                        tokio::spawn(async move {
+                            let result =
+                                tokio::task::spawn_blocking(move || {
+                                    task_store.append_batch(&sid, &batch)
+                                })
+                                .await;
+                            let ok = result.is_ok_and(|r| r.is_ok());
+                            let _ = tx.send(ok);
+                        });
                     }
-                    tokio::spawn(async move {
-                        let result =
-                            tokio::task::spawn_blocking(move || {
-                                task_store.append_batch(&sid, &batch)
-                            })
-                            .await;
-                        let ok = result.is_ok_and(|r| r.is_ok());
-                        let _ = tx.send(ok);
-                    });
                 }
             }
             // The live bus arm (contract 149): apply each event as
@@ -9911,7 +9926,7 @@ mod tests {
             flusher.take_batch().is_empty(),
             "the open run holds — the file does not grow mid-block"
         );
-        let (tx, _displaced) = lane.send(batch.clone());
+        let tx = lane.send(batch.clone());
         let task_store = store.clone();
         let sid = id.clone();
         tokio::spawn(async move {
@@ -10490,13 +10505,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_lane_detaches_and_reports() {
-        // The off-loop flush lane (155 review fix): a completed flush
-        // reports (batch, true); a send while one is in flight detaches the
-        // older batch (handed back unlanded); a dropped sender reports
-        // failure so the caller re-queues.
+    async fn test_flush_lane_single_flight_skips_when_busy() {
+        // The off-loop flush lane (155 review fix; single-flight since the
+        // 2026-09-21 revision): a completed flush reports (batch, ok); the
+        // lane is BUSY until its outcome is observed, and the caller skips
+        // the window instead of detaching the in-flight batch — a detached
+        // batch's write may land after the detach, and the re-queued copy
+        // double-appended the landed lines (the observed duplicate
+        // reasoning_text / tool_result session lines). A dropped sender
+        // still reports failure so the batch parks back.
         let mut lane = super::FlushLane::new();
         assert!(lane.take_result().is_none(), "idle lane has no outcome");
+        assert!(!lane.busy(), "an idle lane is not busy");
         let first = vec![shadow_protocol::Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -10507,41 +10527,115 @@ mod tests {
             },
             origin: None,
         }];
-        let (tx, displaced) = lane.send(first.clone());
-        assert!(displaced.is_none(), "the first send displaces nothing");
+        let tx = lane.send(first.clone());
+        assert!(lane.busy(), "an in-flight flush holds the lane");
         assert!(lane.take_result().is_none(), "the flush is still in flight");
-        // A second send detaches the first (unlanded) and takes the lane.
-        let (tx2, displaced) = lane.send(vec![shadow_protocol::Event {
-            seq: 2,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TextDelta {
-                index: 1,
-                text: "b".to_owned(),
-            },
-            origin: None,
-        }]);
-        let displaced = displaced.expect("the in-flight batch is displaced");
-        assert_eq!(
-            displaced.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![1],
-            "the displaced batch is the first one"
-        );
-        drop(tx); // the detached flush's port dies silently
-        tx2.send(true).expect("reports");
-        let (batch, ok) = lane.take_result().expect("the second flush reports");
-        assert!(ok, "the reported outcome is the second flush's");
+        // The flush reports; the outcome pairs with its own batch.
+        tx.send(true).expect("reports");
+        let (batch, ok) = lane.take_result().expect("the flush reports");
+        assert!(ok, "the reported outcome is the flush's");
         assert_eq!(
             batch.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![2],
-            "the outcome pairs with the second batch"
+            vec![1],
+            "the outcome pairs with the sent batch"
         );
+        assert!(!lane.busy(), "an observed outcome frees the lane");
         // A dropped sender (task died) reports failure.
-        let (tx3, _) = lane.send(vec![]);
+        let tx3 = lane.send(vec![]);
         drop(tx3);
         let (batch, ok) = lane.take_result().expect("a closed port reports");
         assert!(!ok, "a dead flush task reports failure");
         assert!(batch.is_empty());
+        assert!(!lane.busy(), "the failure outcome frees the lane too");
+    }
+
+    #[test]
+    fn test_flusher_settle_purges_resync_overlapped_batch() {
+        // The resync-overlap dup (2026-09-21 revision, the observed
+        // duplicate session lines): a Lagged re-baseline that runs while a
+        // batch is in flight re-inserts its events into pending (the
+        // resync's `seq > cursor` filter read the not-yet-advanced
+        // cursor). The settle success arm must purge those landed copies,
+        // or the next take_batch appends the landed lines a second time.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        // 1..=4 stream in and close: the batch (1..=4) is taken and sent.
+        for seq in 1..=4 {
+            flusher.push(event(seq));
+        }
+        flusher.push(turn_usage_event(5, 0, 0, 0));
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 5, "the closer lands the run");
+        // The write is IN FLIGHT when the receiver lags: the mirror
+        // re-baseline re-inserts the unlanded-by-cursor events.
+        flusher.resync_from(vec![
+            event(1),
+            event(2),
+            event(3),
+            event(4),
+            turn_usage_event(5, 0, 0, 0),
+            event(6),
+        ]);
+        let overlapped: Vec<u64> = flusher.pending.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            overlapped,
+            vec![1, 2, 3, 4, 5, 6],
+            "the in-flight batch's seqs re-enter pending: {overlapped:?}"
+        );
+        // The write lands: the cursor advances over the batch and the
+        // overlapped copies must leave pending in the same step.
+        flusher.settle_attempt(batch, true);
+        assert_eq!(flusher.cursor, 5, "the landed batch advances the cursor");
+        let kept: Vec<u64> = flusher.pending.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            kept,
+            vec![6],
+            "only the genuinely unlanded tail stays pending: {kept:?}"
+        );
+        // The next window takes the tail only: the landed seqs are gone.
+        flusher.push(turn_usage_event(7, 0, 0, 0));
+        let next = flusher.take_batch();
+        assert_eq!(
+            next.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![6, 7],
+            "the next batch carries no landed seq"
+        );
+    }
+
+    #[test]
+    fn test_flusher_take_batch_drops_landed_prefix() {
+        // The belt guard (2026-09-21 revision): take_batch never emits a
+        // seq at or below the cursor, whatever path put it there.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        flusher.cursor = 4;
+        flusher.pending = vec![event(3), event(4), event(5)];
+        flusher.next_seq = 6;
+        flusher.push(turn_usage_event(6, 0, 0, 0));
+        let batch = flusher.take_batch();
+        assert_eq!(
+            batch.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![5, 6],
+            "the landed 3..=4 are dropped, the unlanded tail is kept"
+        );
     }
 
     fn live_turn_agent() -> (AgentLoop, std::sync::Arc<tokio::sync::Notify>) {

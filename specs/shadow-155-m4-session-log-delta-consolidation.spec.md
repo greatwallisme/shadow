@@ -106,10 +106,26 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   （单槽 oneshot）派发至 spawn_blocking 阻塞任务执行 append_batch（fsync
   不再驻留事件循环——渲染/按键/live 消费不再被慢盘拖停）；新批派发时在
   途旧批 detach（其批交回 pending，落盘与否则由尾部谓词按游标裁决）。
+  （2026-09-21 修订：detach 退役，改为单飞纪律，见下条修订决策）
   回合 select 声明 biased; 且 run future 列首位——完成与挂断同轮就绪时
   完成臂确定性胜出（随机选臂会把已完成回合的 Ok 列表丢在挂断臂地板上）
 <!-- lint-ack: observable-decision-coverage — 由结构守卫与 flush lane 两场景覆盖 -->
 <!-- lint-ack: observable-decision-coverage — 由中途刷盘与尾部去重两场景覆盖 -->
+- 单飞刷盘与双写根治（155 修订 2026-09-21，用户实测 finding：会话
+  01a0c19b 三组相邻 reasoning_text 字节级相同且同一纳秒 ts（×2/×2/×3），
+  会话 01a0c15f 一组 tool_result 同签名——同一事件对象被追加落盘多次，
+  store 写边界按行重编号 seq 掩盖了重号）。两条重入窗口：其一 FlushLane
+  在途 detach——被 detach 旧批的阻塞写可能随后落盘成功，而其批已按「未
+  落盘」交回 pending 重发；其二 Lagged 后 resync_from 以 seq 大于 cursor
+  过滤时 cursor 尚未随在途批结算推进，在途批事件被整体灌回 pending，结
+  算成功后驻留 pending 被下一窗重发。修法三面：lane 单飞——在途未回报
+  前 busy 为真、不派新批（detach 与 requeue 机制退役；慢盘超窗时跳窗，
+  事件由后窗或完成臂尾部补齐）；settle 成功臂清偿——cursor 推进同步清
+  出 pending 中不大于 cursor 的重入副本；take_batch 落盘前缀过滤兜底
+  （不大于 cursor 的事件永不出批），settle 失败前插加 dedup_by_key 防
+  重入副本与失败批共存。既有不变量全部保持：游标不跨未落盘间隙、完成臂
+  先 settle 再过滤、fsync 不驻留事件循环、500ms 节流窗与闭合批切分不变
+<!-- lint-ack: observable-decision-coverage — 由单飞跳窗与重入清偿两场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
   （reconstruct_messages）、cli interactive.rs（resume 种子路径）、core
@@ -169,7 +185,10 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   从未到过其赋值点）；中途刷盘失败禁止无退避逐 tick 重试（一次失败即
   degraded，完成臂尾部补齐）；fsync 禁止驻留事件循环（经 spawn_blocking
   阻塞任务执行）；完成臂尾部落盘必须先 settle 在途刷盘结果再过滤（游标
-  反映真实盘面，防止尾部重写任务刚落的行）
+  反映真实盘面，防止尾部重写任务刚落的行）；中途刷盘禁止 detach 在途批
+  （单飞纪律：在途未回报不派新批——被 detach 批的落盘结果不可知，重排
+  队副本会双写已落盘行）；take_batch 禁止产出不大于游标的事件（已落盘
+  行不得二次追加）
 - append_batch 写边界（store 侧单源）：计数推进以 write_all 成功为准，
   sync_all 失败容忍（best-effort 警告）——write 已落字节后 sync 报错时
   返回 Err 且计数已推进，重试不会重复已写行（撕裂尾由 046 读取侧修剪兜底）
@@ -462,14 +481,34 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   那么 select 声明 biased; 且 run future 为首位分支（同轮就绪完成臂
   确定性胜出）；挂断臂经 drain_residue() 排空且无 last_events() 调用
 
-场景: flush lane 单槽派发与在途 detach
+场景: flush lane 单飞派发（在途未回报不派新批）
   测试:
-    过滤: test_flush_lane_detaches_and_reports
+    过滤: test_flush_lane_single_flight_skips_when_busy
     层级: 单元
-  假设 FlushLane 单槽（oneshot 完成口）与一条在途刷盘
-  当 派发第二条且首条完成口随后报告
-  那么 在途旧批被交回（未落盘）且新批占据 lane；完成口报告 (批,成败)
-  配对正确；发送端死亡（Closed）报告失败以触发重排队
+  假设 FlushLane 单槽（oneshot 完成口）已有一条在途刷盘
+  当 查询 busy 并在在途未回报时尝试派发
+  那么 busy 为真、本窗跳过且在途批不被 detach；完成口报告 (批,成败)
+  配对正确且观察后 busy 复假；发送端死亡（Closed）报告失败
+
+场景: resync 重入副本在结算时清偿（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_settle_purges_resync_overlapped_batch
+    层级: 单元
+  假设 批次 1..=5 已取走且写盘在途、接收端 Lagged 后 resync_from 以未
+  结算 cursor 把 1..=6 灌回 pending
+  当 settle 提交在途批成功且 cursor 推进至 5
+  那么 pending 仅剩 6（1..=5 重入副本被清偿）；下一窗取批仅含 6..=7、
+  不含任何不大于 cursor 的事件（已落盘行不二次追加）
+
+场景: 取批落盘前缀过滤兜底
+  测试:
+    过滤: test_flusher_take_batch_drops_landed_prefix
+    层级: 单元
+  假设 pending 中混有不大于游标的事件（如 3..=4 已落盘、5..=6 未落盘）
+  当 take_batch 取批
+  那么 已落盘的 3..=4 被丢弃、出批仅含 5..=6（兜底保证任何重入路径都
+  不能二次追加已落盘行）
 
 场景: 写边界计数推进结构守卫
   测试:
