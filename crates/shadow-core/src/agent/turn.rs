@@ -1394,6 +1394,22 @@ impl AgentLoop {
                     tokio::pin!(grace);
                     tokio::select! {
                         outcome = &mut tool_future => {
+                            // The batch won the grace race: a real completion,
+                            // so the two exit drains run exactly like the
+                            // normal completion arm — the live tail, then any
+                            // starts that raced it (contract 219), land ahead
+                            // of the ToolResult events below (2026-09-22
+                            // review fix: this face used to drop both, losing
+                            // executed calls' start records).
+                            if let Some(mut receiver) = live.take() {
+                                while let Ok(event) = receiver.try_recv() {
+                                    self.forward_live_event(events, event).await;
+                                }
+                            }
+                            while let Ok(call_id) = started_rx.try_recv() {
+                                self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                                    .await;
+                            }
                             interrupted = false;
                             outcomes = Some(outcome);
                         }

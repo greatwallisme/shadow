@@ -15,6 +15,11 @@ estimate: 1d
 执行中的调用无法区分，73 秒排队期卡片假跑。本合约补 per-call 起跑事件与耗时字段，
 TUI 增加 queued 状态档。
 
+> 2026-09-22 评审修订（9504392 清偿轮，原地）：cancel 臂 grace 子 select 的
+> outcome 完成面补齐两条出口排水（live 尾巴 + `tool_call_started` 排水）——该脸
+> 原会静默丢弃宽限窗内完成调用的 started 记录，破坏「恒先于同调用 `tool_result`」
+> 配对与 exactly-one 不变量。发射点、计时单源与 TUI 三态语义均不变。
+
 ## 已定决策
 
 - 新事件 `tool_call_started`：字段 `call_id` 与 `tool_name`；envelope `ts` 即起跑
@@ -146,3 +151,8 @@ TUI 增加 queued 状态档。
   测试: test_tui_resume_archives_queued_cards
   当 重放无 started 事件的旧会话
   那么 queued 卡经归档后不闪
+
+场景: grace 完成臂 started 保留
+  测试: test_cancel_grace_completion_keeps_started_records
+  当 中断宽限窗内批次完成
+  那么 已执行调用恰有一条 `tool_call_started` 且先于其 `tool_result`

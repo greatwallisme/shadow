@@ -11,6 +11,11 @@ satisfies: [REQ-SHADOW-015]
 
 subagent 归因与可观测根治：子代理事件从「位置推断」升级为「字段级归因」（`Event.origin` 附加字段），子事件从「批后 drain」升级为「逐事件 live 转发」，子代理从「运行中零可见」升级为「live 进度行（耗时/当前动作/tokens）」。同时补齐深度守卫与子代理前缀指纹，使单父 JSONL 即可完整重建任意子代理时间线——CC 需 glob 独立 sidechain 文件、codex 需专职 trace reducer 才能完成的事，shadow 一个文件完成。
 
+> 2026-09-22 交叉修订注（9504392 清偿轮）：live 行/Done 行/notice 的耗时数字脸统一
+> 收敛到 `format_duration_ms` 单源（≥1000ms 一位小数秒、<1000ms 毫秒整数）——亚秒
+> 从 `0.4s` 变 `400ms`，行形状（`· elapsed · 动作 · tokens` / `Done · duration · …`）
+> 不变；量纲单一来源，一个数量不再有两种写法。
+
 ## 已定决策
 
 - `Event` 增附加字段 `origin: Option<Origin>`；`Origin::Subagent { subagent_id, agent_name, depth }`；序列化缺省 `None` 不落键，v1..=v11 文件互读不变（wire 升 v11，additive，同 v10 hook_context_injected 形态；origin 是 Event 字段不归 min_session_version omit 通道管，additive 于所有版本行、无 writer 版本约束，187-F18 如实定案）

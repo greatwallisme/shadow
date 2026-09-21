@@ -3968,6 +3968,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancel_grace_completion_keeps_started_records() {
+        // Contract 219 (2026-09-22 review fix): the cancel arm's grace
+        // sub-select has an OUTCOME face — the batch finishing inside
+        // CANCEL_UNWIND_GRACE — and that face is a real completion, so the
+        // exit drains run: every executed call keeps exactly one
+        // `tool_call_started`, ordered before its `tool_result`. This face
+        // used to drop the drains, silently losing the start records.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![ProviderChunk::ToolCall {
+                call_id: "call-x".to_owned(),
+                tool_name: "slow".to_owned(),
+                arguments: serde_json::json!({}),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(NapTool::nap("slow", Duration::from_millis(100))));
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when_after(
+            rx,
+            cancel,
+            |kind| matches!(kind, EventKind::ToolCall { .. }),
+            Duration::from_millis(20),
+        );
+        loop_.inject("go").expect("injects");
+        let result = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let result = result.expect("the turn must end before the deadline");
+        assert!(
+            matches!(result, Err(super::LoopError::Cancelled)),
+            "the grace completion still ends the cancelled turn: {result:?}"
+        );
+        let events = loop_.last_events();
+        let started_idx = events.iter().position(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolCallStarted { call_id, .. } if call_id == "call-x"
+            )
+        });
+        let result_idx = events.iter().position(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult { call_id, .. } if call_id == "call-x"
+            )
+        });
+        let started_idx = started_idx.expect("the executed call keeps its start record");
+        let result_idx = result_idx.expect("the grace completion keeps its real result");
+        assert!(
+            started_idx < result_idx,
+            "started precedes the result in the grace-completion face: {events:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_cancel_interrupts_pending_stream() {
         // Contract 197: a cancel during a SILENT stream stretch (the
         // provider parks after the first chunk) aborts the turn inside the

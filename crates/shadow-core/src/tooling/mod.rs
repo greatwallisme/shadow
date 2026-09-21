@@ -1215,13 +1215,21 @@ impl Tool for GlobTool {
                 });
             }
             let full = checked_path(ctx, &pattern, "glob")?;
-            let base = ctx.cwd.clone();
+            // The walk root canonicalizes (below), so the strip base must be
+            // canonical too: with a symlinked working directory (macOS `/tmp`
+            // -> `/private/tmp`, symlinked checkouts) an unresolved base can
+            // never prefix the walker's resolved paths and every relative
+            // pattern would degrade to the absolute fallback face (2026-09-22
+            // review fix).
+            let base = ctx.cwd.canonicalize().unwrap_or_else(|_| ctx.cwd.clone());
             let absolute = pattern.starts_with('/');
             let (root, sub) = split_glob_root(&full);
             // Symlink-root safety (the contract 157 review-fix shape): the
             // walker exempts the depth-0 root from its no-follow rule, so an
             // existing literal root canonicalizes and re-checks through the
-            // sandbox before the walk; a non-existent root matches nothing.
+            // sandbox before the walk. A non-existent root is left as-is —
+            // `glob_walk` turns it into the spec's empty-success face, never
+            // an I/O error.
             let root = if root.exists() {
                 let resolved = root.canonicalize().map_err(|e| ToolError::Execution {
                     tool: "glob".to_owned(),
@@ -1250,8 +1258,16 @@ impl Tool for GlobTool {
                 )
             };
             let cancel = ctx.cancel.get().cloned();
+            let depth = glob_max_depth(&sub);
             let out = tokio::task::spawn_blocking(move || {
-                glob_walk(cancel.as_ref(), &base, &root, absolute, matcher.as_ref())
+                glob_walk(
+                    cancel.as_ref(),
+                    &base,
+                    &root,
+                    absolute,
+                    matcher.as_ref(),
+                    depth,
+                )
             })
             .await
             .map_err(|e| ToolError::Execution {
@@ -1268,38 +1284,71 @@ impl Tool for GlobTool {
 /// separator-delimited components carrying no wildcard metacharacter — the
 /// part the ignore walker can start from — and the sub-pattern matches
 /// walker-relative paths. A pattern whose first component already carries a
-/// wildcard walks from the resolved root itself.
+/// wildcard walks from the resolved root itself. Components split on the
+/// PLATFORM separator (`std::path::is_separator`): a Windows-native
+/// backslash pattern resolves to a real root instead of an empty one (whose
+/// walk would hard-error), while Unix keeps `/` alone as the separator — a
+/// backslash stays a literal byte there, the reading every prior version
+/// had (2026-09-22 review fix).
 fn split_glob_root(full: &Path) -> (PathBuf, String) {
     let text = full.to_string_lossy();
-    let mut root = PathBuf::new();
-    let mut consumed = 0usize;
-    for component in text.split('/') {
-        if component.is_empty() {
-            // A leading '/' (absolute face) or a doubled separator: the root
-            // keeps the absolute face through a single leading push.
-            if root.as_os_str().is_empty() {
-                root.push("/");
-            }
-            consumed += component.len() + 1;
-            continue;
-        }
+    // Every platform separator is one ASCII byte, so the running offset is
+    // always a char boundary and `text[end..]` is the unsplit remainder.
+    let mut end = 0usize;
+    for component in text.split(std::path::is_separator) {
         if component.contains(['*', '?', '[', '{']) {
             break;
         }
-        root.push(component);
-        consumed += component.len() + 1;
+        end += component.len() + 1;
     }
-    let sub = if consumed >= text.len() {
-        String::new()
+    let (root, sub) = if end >= text.len() {
+        (text.as_ref(), "")
     } else {
-        text[consumed..].to_owned()
+        (&text[..end], &text[end..])
     };
+    // `components().as_path()` normalizes the trailing separator away
+    // (`src/` -> `src`) and collapses doubled interior ones while keeping
+    // real roots and Windows drive prefixes intact (`/` and `C:\` survive),
+    // so the walker opens — and the literal face prints — the asked-for
+    // form.
+    let root = Path::new(root).components().as_path().to_owned();
+    // The sub-pattern matches walker-relative paths in the `/` alphabet:
+    // platform separators fold to `/` (a no-op on Unix) so globset sees one
+    // separator on every platform.
+    let sub: String = sub
+        .chars()
+        .map(|c| if std::path::is_separator(c) { '/' } else { c })
+        .collect();
     (root, sub)
+}
+
+/// The walk depth bound a sub-pattern implies (contract 218, 2026-09-22
+/// review fix): a sub-pattern without a `**` component can only match at its
+/// own component count, so capping the walker there keeps an absolute-root
+/// pattern (`/*.md`) from descending whole subtrees it can never match. Any
+/// `**` component returns `None` (unbounded) — the one form that genuinely
+/// needs the full descent. A `{a,b}` alternate counts naively, which can
+/// only over-approximate the bound, never under-approximate it: every `/`
+/// inside the group still increments the count.
+fn glob_max_depth(sub: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for component in sub.split('/') {
+        if component == "**" {
+            return None;
+        }
+        if !component.is_empty() {
+            depth += 1;
+        }
+    }
+    Some(depth.max(1))
 }
 
 /// One match's output face (contract 218): absolute patterns print absolute
 /// paths, relative patterns print paths relative to the working directory —
-/// the pre-218 output shape, preserved through the rewrite.
+/// the pre-218 output shape, preserved through the rewrite. The strip base
+/// arrives canonicalized (the walk root is canonical), so the relative face
+/// survives a symlinked working directory instead of falling back to the
+/// absolute form.
 fn glob_print_face(base: &Path, path: &Path, absolute: bool) -> String {
     if absolute {
         path.to_string_lossy().into_owned()
@@ -1325,20 +1374,31 @@ fn glob_walk(
     root: &Path,
     absolute: bool,
     matcher: Option<&globset::GlobMatcher>,
+    max_depth: Option<usize>,
 ) -> Result<String, ToolError> {
-    let mut out = String::new();
     // Literal face: no metacharacters, no walk — an explicitly named path
     // is reported as-is when it exists, never swallowed by the ignore
     // rules (an explicit name is intent, not a search).
     let Some(matcher) = matcher else {
+        let mut out = String::new();
         if root.exists() {
             out.push_str(&glob_print_face(base, root, absolute));
             out.push('\n');
         }
         return Ok(out);
     };
+    // A non-existent literal root is a normal no-match, not an I/O failure
+    // (the spec 218 empty-match decision): a hypothesis directory pattern
+    // returns the empty success the pre-218 kernel returned, while a root
+    // that exists but cannot be OPENED still surfaces the hard error below
+    // (the grep review-fix semantics, untouched).
+    if !root.exists() {
+        return Ok(String::new());
+    }
+    // `None` (a `**` sub-pattern) is the walker's own unlimited default.
+    let mut lines: Vec<String> = Vec::new();
     let mut saw_root = false;
-    for entry in ignore::WalkBuilder::new(root).build() {
+    for entry in ignore::WalkBuilder::new(root).max_depth(max_depth).build() {
         if let Some(flag) = cancel
             && flag.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -1369,14 +1429,28 @@ fn glob_walk(
         }
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap_or(path);
-        let rel = rel.to_string_lossy().replace('\\', "/");
+        // Walker paths carry the platform separator; the matcher matches in
+        // the `/` alphabet, so separator chars fold (a no-op on Unix).
+        let rel: String = rel
+            .to_string_lossy()
+            .chars()
+            .map(|c| if std::path::is_separator(c) { '/' } else { c })
+            .collect();
         if rel.is_empty() {
             continue;
         }
         if matcher.is_match(&rel) {
-            out.push_str(&glob_print_face(base, path, absolute));
-            out.push('\n');
+            lines.push(glob_print_face(base, path, absolute));
         }
+    }
+    // Sorted output (2026-09-22 review fix): the walker yields directory
+    // order, which drifts across filesystems and runs; the pre-218 kernel
+    // sorted per directory. One lexicographic sort keeps the tool's output
+    // deterministic for the same tree.
+    lines.sort();
+    let mut out = lines.join("\n");
+    if !lines.is_empty() {
+        out.push('\n');
     }
     Ok(out)
 }
@@ -5255,6 +5329,82 @@ mod tests {
         assert!(
             matches!(err, ToolError::Execution { .. }),
             "the boundary check rejects: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_missing_literal_root_wildcard_empty_ok() {
+        // Contract 218 (2026-09-22 review fix): a wildcard pattern whose
+        // literal prefix does not exist is a normal no-match — the empty
+        // success the pre-218 kernel returned and the spec's empty-match
+        // decision pins. The walker's depth-0 open error must never become
+        // a hard tool error for this face.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("keep.txt"), "x").expect("visible file");
+        let out = glob_run(&dir, "no_such_dir/**/*.rs")
+            .await
+            .expect("a missing root is not an error");
+        assert!(unwrap_external(&out.text).is_empty(), "no matches");
+        assert!(!out.is_error, "the empty face stays a success");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_glob_relative_face_through_symlinked_cwd() {
+        // Contract 218 (2026-09-22 review fix): the walk root canonicalizes,
+        // so the strip base must canonicalize with it — a symlinked working
+        // directory (macOS /tmp -> /private/tmp, linked checkouts) keeps the
+        // relative output face instead of degrading to absolute paths. Unix
+        // only: creating the symlink IS the subject, and Windows links need
+        // privileges the test must not assume.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("real/src")).expect("real tree");
+        std::fs::write(dir.join("real/src/a.rs"), "x").expect("hit");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("real"), &link).expect("symlink");
+        let ctx = crate::tools::ToolContext::new(link, std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("glob")
+            .expect("glob registered")
+            .run(&ctx, serde_json::json!({ "pattern": "src/*.rs" }))
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(
+            body, "src/a.rs",
+            "the relative face survives the symlinked cwd: {body}"
+        );
+    }
+
+    #[test]
+    fn test_glob_max_depth_from_sub() {
+        // Contract 218 (2026-09-22 review fix): a sub-pattern without `**`
+        // bounds the walk at its own component count; any `**` component is
+        // unbounded. The brace case counts naively, which may only
+        // over-approximate.
+        assert_eq!(super::glob_max_depth("*.rs"), Some(1));
+        assert_eq!(super::glob_max_depth("a/b.txt"), Some(2));
+        assert_eq!(super::glob_max_depth("src/**/*.rs"), None);
+        assert_eq!(super::glob_max_depth("**"), None);
+        assert_eq!(super::glob_max_depth("{x/y,z}.rs"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_glob_output_sorted() {
+        // Contract 218 (2026-09-22 review fix): matches print in one
+        // lexicographic order regardless of the filesystem's directory
+        // order — the pre-218 kernel's deterministic face.
+        let (dir, _guard) = temp_dir();
+        for name in ["c.txt", "a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "x").expect("file");
+        }
+        let out = glob_run(&dir, "*.txt").await.expect("ok");
+        assert_eq!(
+            unwrap_external(&out.text),
+            "a.txt\nb.txt\nc.txt",
+            "output is sorted: {}",
+            unwrap_external(&out.text)
         );
     }
 

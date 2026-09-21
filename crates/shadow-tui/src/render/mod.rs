@@ -2243,7 +2243,8 @@ fn subagent_row_face(row: &SubagentRow) -> String {
         SubagentState::Running => {
             let elapsed = row.started_at.map_or_else(String::new, |started| {
                 let ms = (chrono::Utc::now() - started).num_milliseconds().max(0);
-                format!(" \u{00b7} {:.1}s", ms as f64 / 1000.0)
+                let ms = u64::try_from(ms).unwrap_or_default();
+                format!(" \u{00b7} {}", format_duration_ms(ms))
             });
             let action = if row.last_action.is_empty() {
                 String::new()
@@ -2264,8 +2265,8 @@ fn subagent_row_face(row: &SubagentRow) -> String {
                 rounds: 0,
             });
             format!(
-                "Done · {:.1}s · {} · ok",
-                f64::from(u32::try_from(usage.duration_ms).unwrap_or(u32::MAX)) / 1000.0,
+                "Done · {} · {} · ok",
+                format_duration_ms(usage.duration_ms),
                 usage_tokens_face(&usage),
             )
         }
@@ -2276,8 +2277,8 @@ fn subagent_row_face(row: &SubagentRow) -> String {
                 rounds: 0,
             });
             format!(
-                "Done · {:.1}s · {} · failed",
-                f64::from(u32::try_from(usage.duration_ms).unwrap_or(u32::MAX)) / 1000.0,
+                "Done · {} · {} · failed",
+                format_duration_ms(usage.duration_ms),
                 usage_tokens_face(&usage),
             )
         }
@@ -2335,11 +2336,13 @@ fn push_subagent_row_texts(rows: &mut Vec<String>, card: &ToolCard) {
 /// always sees how much was withheld. The subagent rows are read from the
 /// card itself (review 187-F6/F5): measure and draw share one row family by
 /// construction.
-#[must_use]
 /// The head-row duration face (contract 219): one decimal second at or over
 /// a second, whole milliseconds under — `1.5s` / `870ms`. The tail only
 /// renders when the session carried a duration, so legacy records keep the
-/// exact pre-219 head text.
+/// exact pre-219 head text. This is the render crate's single duration
+/// formatter (2026-09-22 review fix): the subagent row faces share it, so
+/// one quantity cannot grow two spellings in one file.
+#[must_use]
 fn format_duration_ms(duration_ms: u64) -> String {
     if duration_ms >= 1000 {
         // Integer-only projection of the one-decimal-second face: the whole
@@ -2353,6 +2356,17 @@ fn format_duration_ms(duration_ms: u64) -> String {
     }
 }
 
+/// One timeline tool card's display rows (contract 151): the same row texts
+/// feed the styled renderer and the wrap estimator, so the two cannot drift
+/// (the 140 single-source discipline applied to cards). Contract 177: the
+/// expanded card's bash arguments render as the raw command split per source
+/// line (capped, head/tail preserved) instead of the JSON-escaped
+/// single-string form, and the expanded plain result text gains a row cap —
+/// both capped families end in a `… (+N 行)` elision row so the operator
+/// always sees how much was withheld. The subagent rows are read from the
+/// card itself (review 187-F6/F5): measure and draw share one row family by
+/// construction.
+#[must_use]
 fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let marker = match &card.result {
@@ -3246,8 +3260,8 @@ impl Model {
         });
         if !folded {
             self.push_notice(Notice::info(format!(
-                "Subagent {subagent_id}: {completion_tokens} output tokens, {:.1}s",
-                f64::from(u32::try_from(duration_ms).unwrap_or(u32::MAX)) / 1000.0
+                "Subagent {subagent_id}: {completion_tokens} output tokens, {}",
+                format_duration_ms(duration_ms)
             )));
         }
     }
