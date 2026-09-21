@@ -79,6 +79,9 @@ include 过滤。本合约按 PRD §6.7.1「ripgrep 内核」定案兑现：内�
 <!-- lint-ack: decision-coverage — 由换行 pattern 可读拒绝场景覆盖 -->
 - 取消检查下沉到 sink 逐 match（评审修订）：单个巨型文件搜索期间取消
   旗翻转也能即时中止，不再只在文件间检查
+- glob 对齐（2026-09-21 修订注）：GlobTool 遍历语义对齐本合约 walker 默认
+  语义（gitignore/hidden 剪枝 + 不跟随符号链接，`globset` 匹配）——决策与
+  场景详见 shadow-218，本合约 grep 面零改动
 
 ## 边界
 

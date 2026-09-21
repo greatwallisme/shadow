@@ -218,7 +218,22 @@ pub enum EventKind {
         budget_kind: Option<String>,
         /// Inline content or a `file://` preview path when spilled.
         reference: ToolResultRef,
+        /// Wall-clock execution time of the call in milliseconds
+        /// (contract 219), measured by the orchestrator around the tool's
+        /// own run — queue wait excluded. Absent (and never serialized)
+        /// when no execution happened: hook denials, unknown tools, and
+        /// interrupt backfills.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
+    /// A call actually began executing (contract 219): emitted by the
+    /// orchestrator at the moment the call starts running — after its
+    /// parallel-segment permit is granted, or immediately before a serial
+    /// (barrier) call runs. A call that never ran (hook denial, unknown
+    /// tool) never gets one, so consumers can tell a queued call from a
+    /// running one. The paired [`EventKind::ToolResult`]'s `duration_ms`
+    /// measures from this point, queue wait excluded.
+    ToolCallStarted { call_id: String, tool_name: String },
     /// A permission decision was requested (decision ∈ allow/deny/ask).
     PermissionRequest {
         permission_kind: String,
@@ -701,6 +716,7 @@ impl EventKind {
             Self::AssistantText { .. } => "assistant_text",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
+            Self::ToolCallStarted { .. } => "tool_call_started",
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
             Self::PermissionGranted { .. } => "permission_granted",
@@ -865,6 +881,17 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::StreamRetried { .. } => 21,
+            // A tool-start record is v22 vocabulary (contract 219): the
+            // kind appears only when an orchestrated call actually began
+            // running. Writing into a pre-v22 header file OMITS the line
+            // (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject. The `duration_ms` field on `tool_result`
+            // is an additive serde-default extension (contract 219): it
+            // rides the kind's line and does not move the vocabulary
+            // version — a v21 reader deserializes the line with the field
+            // defaulting to absent.
+            Self::ToolCallStarted { .. } => 22,
             _ => 1,
         }
     }
@@ -942,7 +969,9 @@ impl EventKind {
     #[must_use]
     pub fn tool_name(&self) -> Option<&str> {
         match self {
-            Self::ToolCall { tool_name, .. } => Some(tool_name),
+            Self::ToolCall { tool_name, .. } | Self::ToolCallStarted { tool_name, .. } => {
+                Some(tool_name)
+            }
             Self::ToolResult { tool_name, .. } => tool_name.as_deref(),
             Self::PermissionRequest { tool, .. }
             | Self::PermissionGranted { tool, .. }
@@ -1406,6 +1435,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                         ok,
                         tool_name,
                         budget_kind,
+                        duration_ms,
                         reference:
                             ToolResultRef::Image {
                                 media_type,
@@ -1418,6 +1448,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                         ok,
                         tool_name,
                         budget_kind,
+                        duration_ms,
                         reference: ToolResultRef::Inline(
                             // Dimensions die with the image form: the v8
                             // downgrade projects a summary line that never
@@ -2390,6 +2421,7 @@ mod tests {
         // text-only tool result stays v1.
         assert_eq!(
             EventKind::ToolResult {
+                duration_ms: None,
                 call_id: String::new(),
                 ok: true,
                 tool_name: None,
@@ -2412,6 +2444,7 @@ mod tests {
                 ok: true,
                 tool_name: None,
                 budget_kind: None,
+                duration_ms: None,
                 reference: ToolResultRef::Inline(String::new()),
             }
             .min_session_version(),
@@ -2445,13 +2478,15 @@ mod tests {
         // revision to 18 (the additive summary/preview fields on the same
         // kind), contract 205 to 19 (the startup_profile header field),
         // contract 187's 2026-09-18 fan-out attribution revision to 20
-        // (the additive parent_call_id field on EventOrigin) and contract
-        // 216 to 21 (the `stream_retried` mid-stream retry face). Whole-block
+        // (the additive parent_call_id field on EventOrigin), contract
+        // 216 to 21 (the `stream_retried` mid-stream retry face) and
+        // contract 219 to 22 (the `tool_call_started` per-call start face).
+        // Whole-block
         // kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 21);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 22);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -2485,6 +2520,10 @@ mod tests {
                 attempt: 1,
                 max_retries: 3,
             },
+            EventKind::ToolCallStarted {
+                call_id: "call_1".to_owned(),
+                tool_name: "bash".to_owned(),
+            },
         ] {
             let event = event(1, kind.clone());
             let json = serde_json::to_string(&event).unwrap_or_default();
@@ -2494,6 +2533,54 @@ mod tests {
                 .unwrap_or_else(|e| panic!("roundtrip failed for {tag}: {e}"));
             assert_eq!(back.kind, kind);
         }
+    }
+
+    #[test]
+    fn test_tool_call_started_wire_shape() {
+        // Contract 219: the start record's wire face — the inner tag, the
+        // two identity fields, and the v22 vocabulary floor. The paired
+        // duration rides `tool_result`: serialized when the call executed,
+        // absent (never a key) when it did not.
+        let record = event(
+            1,
+            EventKind::ToolCallStarted {
+                call_id: "call_9".to_owned(),
+                tool_name: "glob".to_owned(),
+            },
+        );
+        let json = serde_json::to_string(&record).expect("serializes");
+        assert!(json.contains(r#""type":"tool_call_started""#), "{json}");
+        assert!(json.contains(r#""call_id":"call_9""#), "{json}");
+        assert!(json.contains(r#""tool_name":"glob""#), "{json}");
+        assert_eq!(record.kind.min_session_version(), 22);
+
+        let executed = event(
+            2,
+            EventKind::ToolResult {
+                call_id: "call_9".to_owned(),
+                ok: true,
+                tool_name: Some("glob".to_owned()),
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline("out".to_owned()),
+                duration_ms: Some(1500),
+            },
+        );
+        let json = serde_json::to_string(&executed).expect("serializes");
+        assert!(json.contains(r#""duration_ms":1500"#), "{json}");
+
+        let refused = event(
+            3,
+            EventKind::ToolResult {
+                call_id: "call_9".to_owned(),
+                ok: false,
+                tool_name: None,
+                budget_kind: Some("error".to_owned()),
+                reference: ToolResultRef::Inline("denied".to_owned()),
+                duration_ms: None,
+            },
+        );
+        let json = serde_json::to_string(&refused).expect("serializes");
+        assert!(!json.contains("duration_ms"), "{json}");
     }
 
     #[test]
@@ -2912,6 +2999,7 @@ mod tests {
                 tool_name: Some("read".to_owned()),
                 reference: ToolResultRef::Inline("ok".to_owned()),
                 budget_kind: None,
+                duration_ms: None,
             },
             EventKind::UserPrompt {
                 text: "q".to_owned(),
@@ -3032,6 +3120,7 @@ mod tests {
                 tool_name: Some("read".to_owned()),
                 reference: ToolResultRef::Inline("ok".to_owned()),
                 budget_kind: None,
+                duration_ms: None,
             },
             EventKind::TurnUsage {
                 prompt_cache_hit_tokens: 0,

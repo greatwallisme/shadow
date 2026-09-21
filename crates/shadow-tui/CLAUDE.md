@@ -9,6 +9,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 模块
 
 - `render/`（010）— 把 `shadow-protocol` 事件流投影为屏幕状态：流式文本、可折叠工具调用卡片、
+  工具卡三态（219：queued=静态 `◌` 不闪 / running=闪烁 / 终态，起跑靠 `tool_call_started` fold；
+  结果卡头行尾耗时段 `· 1.5s`，有值才显），
   diff 预览、`AskUserQuestion` 全屏问题对话框（`render/question.rs`，contract 189：`QuestionView`
   纯视图状态 + `QuestionKey` 单源键处理——含 Other 行空格/数字捕获；作答组装在 `shadow-core`
   的 `build_outcome` 单源，本层只投影 `raw_answers`）。**无业务逻辑**；通过

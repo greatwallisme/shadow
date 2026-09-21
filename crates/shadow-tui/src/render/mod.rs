@@ -403,6 +403,14 @@ pub struct ToolCard {
     /// turn's orphaned pending card keeps its static dim `●` instead of
     /// re-arming on the next turn's clock.
     pub live: bool,
+    /// Whether the call has actually begun running (contract 219): born
+    /// `false` at the `ToolCall` fold (QUEUED — announced but waiting for
+    /// its segment permit or a barrier), flipped by the `ToolCallStarted`
+    /// fold (RUNNING — the draw-time blink applies only here). A card that
+    /// retires without ever starting (hook denial) goes queued → terminal
+    /// directly. Legacy sessions without start records fold every card
+    /// queued; the turn-end/replay archival retires them like any other.
+    pub started: bool,
     /// Pretty-printed argument lines, serialized once on first expansion and
     /// reused by every later frame instead of re-running
     /// `serde_json::to_string_pretty` per redraw (contract 071). Arguments
@@ -518,6 +526,7 @@ impl ToolCard {
             expanded: false,
             result: None,
             live: true,
+            started: false,
             cached_arg_lines: std::sync::OnceLock::new(),
             summary_cache: std::sync::OnceLock::new(),
             attached_notices: Vec::new(),
@@ -570,12 +579,16 @@ pub struct ToolResultView {
     pub full_text: String,
     /// The spill path summary when the result was spilled to disk.
     pub spilled: Option<String>,
+    /// Wall-clock execution time in milliseconds (contract 219), when the
+    /// session carried one — `None` on hook denials, unknown tools, and
+    /// pre-v22 records. Rendered as the head-row duration tail.
+    pub duration_ms: Option<u64>,
 }
 
 impl ToolResultView {
     /// Projects a `ToolResult` payload into a view model.
     #[must_use]
-    pub fn from_reference(ok: bool, reference: ToolResultRef) -> Self {
+    pub fn from_reference(ok: bool, reference: ToolResultRef, duration_ms: Option<u64>) -> Self {
         match reference {
             ToolResultRef::Spilled { path } => Self {
                 ok,
@@ -583,6 +596,7 @@ impl ToolResultView {
                 diff: None,
                 full_text: String::new(),
                 spilled: Some(format!("(spilled) {path}")),
+                duration_ms,
             },
             // An image result renders as its one-line summary only: the
             // timeline never carries base64 bytes (contract 181), so the
@@ -593,6 +607,7 @@ impl ToolResultView {
                 diff: None,
                 full_text: String::new(),
                 spilled: None,
+                duration_ms,
             },
             ToolResultRef::Inline(text) => {
                 // Edit/write summaries carry the line-delta counts (2026-09-01
@@ -610,6 +625,7 @@ impl ToolResultView {
                     diff,
                     full_text: text,
                     spilled: None,
+                    duration_ms,
                 }
             }
         }
@@ -776,7 +792,13 @@ pub enum TimelineBlock {
     /// separate pane. The row-family cache keys on width like every other
     /// variant (185 revision: the card's expanded/result/notice state is
     /// mutation-invalidated at the same sites that drop the global memo).
-    Tool { card: ToolCard, height: BlockHeight },
+    /// Boxed since contract 219 (the same discipline as the 187 row box):
+    /// the card grew past the `large_enum_variant` threshold against the
+    /// smallest sibling, and the box keeps the whole timeline enum small.
+    Tool {
+        card: Box<ToolCard>,
+        height: BlockHeight,
+    },
     /// A streamed assistant block: the raw markdown source plus the cached
     /// rendered lines (recomputed only when the source changed — contract
     /// 071 line caching).
@@ -2314,6 +2336,23 @@ fn push_subagent_row_texts(rows: &mut Vec<String>, card: &ToolCard) {
 /// card itself (review 187-F6/F5): measure and draw share one row family by
 /// construction.
 #[must_use]
+/// The head-row duration face (contract 219): one decimal second at or over
+/// a second, whole milliseconds under — `1.5s` / `870ms`. The tail only
+/// renders when the session carried a duration, so legacy records keep the
+/// exact pre-219 head text.
+fn format_duration_ms(duration_ms: u64) -> String {
+    if duration_ms >= 1000 {
+        // Integer-only projection of the one-decimal-second face: the whole
+        // part and the single tenth digit, no float rounding surprises at
+        // large values.
+        let whole = duration_ms / 1000;
+        let tenth = (duration_ms % 1000) / 100;
+        format!("{whole}.{tenth}s")
+    } else {
+        format!("{duration_ms}ms")
+    }
+}
+
 fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let marker = match &card.result {
@@ -2325,9 +2364,17 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
     // display name (edit renders as Update) with the target argument in
     // parens. The single-string form is preserved so the wrap estimator
     // mirrors the styled render byte-for-byte (contract 140/177 single
-    // source); the color split happens at styled draw time only.
+    // source); the color split happens at styled draw time only. The
+    // duration tail (contract 219) rides the same single source — the wrap
+    // measure must see the exact text the styled draw renders.
+    let duration_tail = card
+        .result
+        .as_ref()
+        .and_then(|result| result.duration_ms)
+        .map(|ms| format!(" \u{b7} {}", format_duration_ms(ms)))
+        .unwrap_or_default();
     rows.push(format!(
-        "{marker} {}({})",
+        "{marker} {}({}){duration_tail}",
         tool_display_name(&card.tool_name),
         card.summary()
     ));
@@ -2744,12 +2791,19 @@ impl Model {
                 tool_name,
                 arguments,
             } => self.push_tool_card(call_id, tool_name, arguments),
+            // The queued/running boundary (contract 219): a start record
+            // flips the card from queued to running. Fired only for calls
+            // that actually began executing.
+            EventKind::ToolCallStarted { call_id, .. } => {
+                self.apply_tool_call_started(&call_id);
+            }
             EventKind::ToolResult {
                 call_id,
                 ok,
+                duration_ms,
                 reference,
                 ..
-            } => self.apply_tool_result(&call_id, ok, reference),
+            } => self.apply_tool_result(&call_id, ok, reference, duration_ms),
             EventKind::PermissionRequest {
                 permission_kind,
                 tool,
@@ -3448,7 +3502,7 @@ impl Model {
         let card = ToolCard::new(call_id, tool_name, arguments);
         self.tool_index.insert(card.call_id.clone());
         self.blocks.push_back(TimelineBlock::Tool {
-            card,
+            card: Box::new(card),
             height: BlockHeight::default(),
         });
         // The timeline block budget (MAX_TIMELINE_BLOCKS) governs eviction
@@ -3463,8 +3517,14 @@ impl Model {
     /// Folds a `ToolResult` event into the card resolved by `call_id` via the
     /// O(1) index (contract 052), warning when the card is unknown or was
     /// evicted.
-    fn apply_tool_result(&mut self, call_id: &str, ok: bool, reference: ToolResultRef) {
-        let view = ToolResultView::from_reference(ok, reference);
+    fn apply_tool_result(
+        &mut self,
+        call_id: &str,
+        ok: bool,
+        reference: ToolResultRef,
+        duration_ms: Option<u64>,
+    ) {
+        let view = ToolResultView::from_reference(ok, reference, duration_ms);
         let mut resolved = false;
         for block in &mut self.blocks {
             if let TimelineBlock::Tool { card, height } = block
@@ -3483,6 +3543,21 @@ impl Model {
             self.push_notice(Notice::warn(format!(
                 "Tool result for unknown call {call_id} ignored"
             )));
+        }
+    }
+
+    /// Marks the call's card RUNNING (contract 219): the `tool_call_started`
+    /// record is the queued/running boundary. An unknown or evicted call id
+    /// is ignored silently — a start for a card the timeline no longer holds
+    /// is bookkeeping, not a fold error worth a warning notice.
+    fn apply_tool_call_started(&mut self, call_id: &str) {
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool { card, .. } = block
+                && card.call_id == call_id
+            {
+                card.started = true;
+                return;
+            }
         }
     }
 
@@ -3993,6 +4068,7 @@ fn preview_scene_tool() -> Model {
         ts: preview_ts(),
         turn_id: "preview".to_owned(),
         kind: EventKind::ToolResult {
+            duration_ms: None,
             call_id: "call_1".to_owned(),
             ok: true,
             tool_name: Some("bash".to_owned()),
@@ -5764,17 +5840,22 @@ impl Renderer {
                     // The LIVE pending card's marker is the one place a
                     // card animates: the blink glyph and its blink color
                     // (warn override included) come from the header's
-                    // single source. A finished card keeps its static
-                    // state glyph and state color, and an ORPHANED pending
-                    // card (interrupted turn, live marker retired) stays
-                    // static — it must not blink like live work on a later
-                    // turn (2026-09-14 review fix).
-                    let (marker, marker_color) = match (&card.result, card.live, running_marker) {
-                        (None, true, Some((glyph, glyph_color))) => {
-                            (glyph.to_string(), Some(glyph_color))
-                        }
-                        _ => (marker.to_owned(), color),
-                    };
+                    // single source. A QUEUED card (announced, never
+                    // started — contract 219) stays static on the hollow
+                    // glyph: the queued face is precisely "not blinking",
+                    // state color included. A finished card keeps its
+                    // static state glyph and state color, and an ORPHANED
+                    // pending card (interrupted turn, live marker retired)
+                    // stays static — it must not blink like live work on a
+                    // later turn (2026-09-14 review fix).
+                    let (marker, marker_color) =
+                        match (&card.result, card.live, card.started, running_marker) {
+                            (None, true, false, _) => ("\u{25cc}".to_string(), color),
+                            (None, true, true, Some((glyph, glyph_color))) => {
+                                (glyph.to_string(), Some(glyph_color))
+                            }
+                            _ => (marker.to_owned(), color),
+                        };
                     out.push(Line::from(vec![
                         self.span(marker, marker_color),
                         self.span(
@@ -6096,6 +6177,7 @@ mod tier_underflow_regression {
         let view = ToolResultView::from_reference(
             true,
             shadow_protocol::ToolResultRef::Inline(text.to_owned()),
+            None,
         );
         let rows = view.tier_rows();
         assert_eq!(
@@ -6173,6 +6255,36 @@ mod tests {
         event(
             3,
             r#"{"type":"tool_call","call_id":"call_1","tool_name":"bash","arguments":{"cmd":"ls"}}"#,
+        )
+    }
+
+    fn tool_call_started() -> Event {
+        event(
+            4,
+            r#"{"type":"tool_call_started","call_id":"call_1","tool_name":"bash"}"#,
+        )
+    }
+
+    fn tool_call_2() -> Event {
+        event(
+            5,
+            r#"{"type":"tool_call","call_id":"call_2","tool_name":"glob","arguments":{"pattern":"**/x"}}"#,
+        )
+    }
+
+    fn tool_call_started_2() -> Event {
+        event(
+            6,
+            r#"{"type":"tool_call_started","call_id":"call_2","tool_name":"glob"}"#,
+        )
+    }
+
+    fn tool_result_with_duration(ms: u64) -> Event {
+        event(
+            4,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"call_1","ok":true,"budget_kind":null,"reference":"ok","duration_ms":{ms}}}"#
+            ),
         )
     }
 
@@ -6403,6 +6515,7 @@ mod tests {
             model.apply(typed(
                 5,
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: Some("bash".to_owned()),
@@ -6755,6 +6868,7 @@ mod tests {
                     5,
                     20,
                     EventKind::ToolResult {
+                        duration_ms: None,
                         call_id: "c1".to_owned(),
                         ok: true,
                         tool_name: Some("bash".to_owned()),
@@ -6815,6 +6929,7 @@ mod tests {
                 5,
                 20,
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: Some("bash".to_owned()),
@@ -6927,6 +7042,7 @@ mod tests {
             model.apply(typed(
                 6,
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c2".to_owned(),
                     ok: false,
                     tool_name: Some("edit".to_owned()),
@@ -7276,23 +7392,178 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_card_pending_marker() {
-        // A tool call without a result renders the pending `●` marker.
+    fn test_tool_card_queued_marker() {
+        // A freshly folded tool call is QUEUED (contract 219): announced but
+        // never started — the static hollow `◌` face, quiet regardless of
+        // the turn clock.
         let mut model = Model::new();
         model.apply(tool_call());
         let lines = render_lines(&mut model, 60, 12);
         assert!(
-            lines.iter().any(|line| line.contains("● Bash")),
-            "pending card shows the dim ● marker: {lines:?}"
+            lines.iter().any(|line| line.contains("◌ Bash")),
+            "queued card shows the static ◌ marker: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("● Bash")),
+            "a queued card never shows the solid pending marker: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_started_fold_flips_card_to_running() {
+        // Contract 219: the queued/running boundary is the
+        // `tool_call_started` fold.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        assert!(
+            model.blocks.back().is_some_and(|b| matches!(
+                b,
+                TimelineBlock::Tool { card, .. } if card.live && !card.started
+            )),
+            "a folded tool_call is queued"
+        );
+        model.apply(tool_call_started());
+        assert!(
+            model.blocks.back().is_some_and(|b| matches!(
+                b,
+                TimelineBlock::Tool { card, .. } if card.live && card.started
+            )),
+            "the started fold flips the card to running"
+        );
+    }
+
+    #[test]
+    fn test_tui_queued_card_static_marker_while_running() {
+        // Contract 219 critical: with the turn clock running, a QUEUED card
+        // renders the static hollow glyph while a RUNNING card rides the
+        // blink (tick 0 is the on phase, solid).
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_call_2());
+        model.apply(tool_call_started_2());
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 80, 24);
+        let queued = lines
+            .iter()
+            .find(|l| l.contains("Bash"))
+            .expect("queued card");
+        assert!(
+            queued.contains('◌'),
+            "queued face is the static hollow glyph: {queued}"
+        );
+        let running = lines
+            .iter()
+            .find(|l| l.contains("Glob"))
+            .expect("running card");
+        assert!(
+            running.contains('●'),
+            "running face is on the blink's on phase: {running}"
+        );
+    }
+
+    #[test]
+    fn test_tui_duration_render_seconds_and_millis() {
+        // Contract 219: >=1s renders one decimal second, <1s whole
+        // milliseconds — and the tail rides the head-row single source.
+        assert_eq!(super::format_duration_ms(1500), "1.5s");
+        assert_eq!(super::format_duration_ms(870), "870ms");
+        assert_eq!(super::format_duration_ms(62_345), "62.3s");
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_duration(1500));
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("\u{b7} 1.5s")),
+            "the seconds face renders on the head row: {lines:?}"
+        );
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_duration(870));
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("\u{b7} 870ms")),
+            "the milliseconds face renders on the head row: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_absent_duration_not_rendered() {
+        // Contract 219: a result without duration_ms keeps the exact
+        // pre-219 head text — no empty tail.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_ok());
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("\u{b7} ") && l.contains("Bash")),
+            "no duration tail without the field: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_turn_end_archives_queued_cards() {
+        // Contract 219: the turn-end archival retires a queued card — it
+        // renders the static solid glyph, never the queued face and never
+        // the blink, on any later clock.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply_turn_completed(None);
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("\u{25cf} Bash")),
+            "the archived card renders the static solid glyph: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains('\u{25cc}')),
+            "an archived card is no longer queued: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_resume_archives_queued_cards() {
+        // Contract 219: a legacy session (v21 and older) folds every card
+        // queued — the resume replay's archival pass retires them, so a
+        // replayed pending card never re-arms on the next turn's clock.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.clear_live_tool_cards();
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("\u{25cf} Bash")),
+            "the replay-archived card renders the static solid glyph: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains('\u{25cc}')),
+            "an archived card is no longer queued: {lines:?}"
         );
     }
 
     #[test]
     fn test_render_tool_status_ok_err_pending() {
         // Contract 131: the three tool states render distinct markers —
-        // pending `●` (dim), success `✓` (green), failure `✗` (red).
+        // pending `●` (dim), success `✓` (green), failure `✗` (red). The
+        // pending face here is a RUNNING call (contract 219 started fold):
+        // a never-started card renders the queued `◌` face instead, which
+        // test_tool_card_queued_marker pins.
         let mut model = Model::new();
         model.apply(tool_call());
+        model.apply(tool_call_started());
         let pending = render_lines(&mut model, 60, 12);
         assert!(
             pending.iter().any(|line| line.contains("● Bash")),
@@ -8266,7 +8537,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                super::TimelineBlock::Tool { card, .. } => Some(card),
+                super::TimelineBlock::Tool { card, .. } => Some(card.as_ref()),
                 _ => None,
             })
             .collect()
@@ -9610,14 +9881,16 @@ mod tests {
 
     #[test]
     fn test_running_card_head_substitutes_blink_glyph_at_draw_time() {
-        // Draw-path level (contract 151 revision): the pending card's
+        // Draw-path level (contract 151 revision): the RUNNING card's
         // styled head substitutes the frame's blink glyph — the PLAIN row
         // text keeps the width-1 solid marker so the wrap measure stays
         // the single source (contract 140/177); a finished card ignores
-        // the clock entirely.
+        // the clock entirely. The started fold (contract 219) is what
+        // makes the card running — a queued card stays static instead.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(tool_call());
+        model.apply(tool_call_started());
         model.activity = Activity {
             running: true,
             streaming: false,
@@ -9754,7 +10027,9 @@ mod tests {
         // sees a ToolResult — the orphaned pending card retires its live
         // marker at the turn boundary and keeps the static dim `●` when
         // the NEXT turn re-arms the clock, instead of blinking like live
-        // work.
+        // work. The call here is RUNNING (contract 219 started fold) until
+        // the interrupt cuts it — a never-started card would be queued and
+        // static even in flight.
         let warn = Palette::default().ctx_error;
         let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
         let running = Activity {
@@ -9764,6 +10039,7 @@ mod tests {
         };
         let mut model = Model::new();
         model.apply(tool_call());
+        model.apply(tool_call_started());
         assert!(
             model.blocks.iter().any(|b| matches!(
                 b,
@@ -12692,7 +12968,7 @@ mod command_text_render_177 {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                TimelineBlock::Tool { card, .. } => Some(card),
+                TimelineBlock::Tool { card, .. } => Some(card.as_ref()),
                 _ => None,
             })
             .collect()
@@ -13669,6 +13945,7 @@ mod dream_tests {
         model.apply(typed_event(
             5,
             EventKind::ToolResult {
+                duration_ms: None,
                 call_id: "call-a".to_owned(),
                 ok: true,
                 tool_name: None,
@@ -13708,6 +13985,7 @@ mod dream_tests {
         model.apply(typed_event(
             3,
             EventKind::ToolResult {
+                duration_ms: None,
                 call_id: "call-a".to_owned(),
                 ok: true,
                 tool_name: None,

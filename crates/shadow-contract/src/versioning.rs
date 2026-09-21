@@ -462,6 +462,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v21 migration registers");
+    // Contract 219: the `tool_call_started` event kind joins the vocabulary
+    // (the per-call queued/running boundary) and `tool_result` gains the
+    // additive `duration_ms` field. Additive on EVENT lines only, header
+    // identity, no data migration (older files deserialize the field as
+    // absent and never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 22,
+            surface: Surface::Session,
+            description: "event vocabulary gains tool_call_started + tool_result.duration_ms (per-call start observability)"
+                .to_owned(),
+        },
+        "session: additive event kind and additive field only — header identity, no data migration",
+    )
+    .expect("shipped session v22 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

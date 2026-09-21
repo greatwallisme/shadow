@@ -3925,6 +3925,7 @@ mod tests {
                     2,
                     "turn-1",
                     EventKind::ToolResult {
+                        duration_ms: None,
                         call_id: "call-i".to_owned(),
                         ok: true,
                         tool_name: Some("read".to_owned()),
@@ -4583,6 +4584,7 @@ mod tests {
                 5,
                 "turn-1",
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "call-1".to_owned(),
                     ok: true,
                     tool_name: Some("read".to_owned()),
@@ -5734,6 +5736,7 @@ mod tests {
                     4,
                     "turn-1",
                     EventKind::ToolResult {
+                        duration_ms: None,
                         call_id: "c1".to_owned(),
                         ok: true,
                         tool_name: Some("read".to_owned()),
@@ -5963,6 +5966,7 @@ mod tests {
             seq,
             turn_id,
             EventKind::ToolResult {
+                duration_ms: None,
                 call_id: call_id.to_owned(),
                 ok: true,
                 tool_name: Some("read".to_owned()),
@@ -9100,6 +9104,7 @@ mod tests {
                 4,
                 "turn-1",
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: Some("read".to_owned()),
@@ -9207,6 +9212,7 @@ mod tests {
                 7,
                 "turn-1",
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: None,
@@ -9308,6 +9314,7 @@ mod tests {
                 7,
                 "turn-1",
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: None,
@@ -9575,6 +9582,7 @@ mod tests {
                 7,
                 "turn-1",
                 EventKind::ToolResult {
+                    duration_ms: None,
                     call_id: "c1".to_owned(),
                     ok: true,
                     tool_name: None,

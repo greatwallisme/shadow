@@ -8,7 +8,7 @@ pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
     QuestionNotify, answered_text, build_outcome, clarify_feedback,
 };
-pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator};
+pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
 pub use park::{ParkResolve, ParkSlot};
 
 use std::path::{Path, PathBuf};
@@ -1060,6 +1060,13 @@ pub struct ToolCallOutcome {
     /// spilled result from memory instead of re-reading the spill file
     /// (contract 068). `None` for outcomes without result text (errors).
     pub result_chars: Option<usize>,
+    /// Wall-clock execution time of the call (contract 219), measured by
+    /// `run_one` around the tool's own run — queue wait excluded by
+    /// construction. `None` for calls that never produced an executed
+    /// outcome: unknown tools, panics, and interrupt backfills. A
+    /// permission refusal carries the (near-zero) elapsed time of the
+    /// refused attempt — the call did start, the gate just ended it.
+    pub duration: Option<std::time::Duration>,
 }
 
 /// Default single-result spill threshold (contract 006).

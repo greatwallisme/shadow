@@ -1741,6 +1741,7 @@ mod tests {
             ts: Utc::now(),
             turn_id: "turn-1".to_owned(),
             kind: EventKind::ToolResult {
+                duration_ms: None,
                 call_id: "call-i".to_owned(),
                 ok: true,
                 tool_name: Some("read".to_owned()),
@@ -1777,6 +1778,7 @@ mod tests {
             ts: Utc::now(),
             turn_id: "turn-1".to_owned(),
             kind: EventKind::ToolResult {
+                duration_ms: None,
                 call_id: "call-i".to_owned(),
                 ok: true,
                 tool_name: Some("read".to_owned()),
@@ -2195,13 +2197,342 @@ mod tests {
                 .iter()
                 .any(|k| matches!(k, EventKind::TextDelta { .. }))
         );
-        // Order: tool_call precedes its tool_result.
+        // Order: tool_call precedes its tool_result. Contract 219 refines
+        // the gap: the call's `tool_call_started` record lands between the
+        // two — call → started → result.
         let read_idx = kinds
             .iter()
             .position(|k| matches!(k, EventKind::ToolCall { tool_name, .. } if tool_name == "read"))
             .expect("read call");
-        let result_after_read = kinds[read_idx + 1];
+        assert!(
+            matches!(kinds[read_idx + 1], EventKind::ToolCallStarted { .. }),
+            "the call's start record follows the call"
+        );
+        let result_after_read = kinds[read_idx + 2];
         assert!(matches!(result_after_read, EventKind::ToolResult { .. }));
+    }
+
+    // --- contract 219: per-call start observability --------------------
+
+    /// A provider tool-call chunk with an explicit id/name (the 219 tests
+    /// need deterministic batch compositions beyond the read/bash fixtures).
+    fn stub_call(id: &str, name: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: id.to_owned(),
+            tool_name: name.to_owned(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// A read-only stub that sleeps before answering, so a sibling's queued
+    /// window (and a measurable execution duration) is observable.
+    #[derive(Debug)]
+    struct DelayedSafeTool {
+        def: crate::tools::ToolDefinition,
+        delay_ms: u64,
+    }
+
+    impl DelayedSafeTool {
+        fn new(name: &str, delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                def: crate::tools::ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: false,
+                    main_agent_only: false,
+                },
+                delay_ms,
+            })
+        }
+    }
+
+    impl crate::tools::Tool for DelayedSafeTool {
+        fn definition(&self) -> &crate::tools::ToolDefinition {
+            &self.def
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a crate::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+        {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                Ok(crate::tools::ToolOutput::ok("slow done"))
+            })
+        }
+    }
+
+    /// A state-changing stub: same shape, never admitted into a parallel
+    /// segment — the barrier face of the 219 scenarios.
+    #[derive(Debug)]
+    struct BarrierStubTool {
+        def: crate::tools::ToolDefinition,
+    }
+
+    impl BarrierStubTool {
+        fn new(name: &str) -> Arc<Self> {
+            Arc::new(Self {
+                def: crate::tools::ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: false,
+                    interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: false,
+                    main_agent_only: false,
+                },
+            })
+        }
+    }
+
+    impl crate::tools::Tool for BarrierStubTool {
+        fn definition(&self) -> &crate::tools::ToolDefinition {
+            &self.def
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a crate::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+        {
+            Box::pin(async move { Ok(crate::tools::ToolOutput::ok("barrier done")) })
+        }
+    }
+
+    fn stub_registry() -> Arc<crate::tools::ToolRegistry> {
+        let registry = crate::tools::ToolRegistry::new();
+        registry.register(DelayedSafeTool::new("slow_a", 60));
+        registry.register(DelayedSafeTool::new("slow_b", 60));
+        registry.register(BarrierStubTool::new("fence"));
+        Arc::new(registry)
+    }
+
+    fn started_positions(events: &[Event]) -> std::collections::HashMap<String, usize> {
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, event)| match &event.kind {
+                EventKind::ToolCallStarted { call_id, .. } => Some((call_id.clone(), idx)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_started_precedes_result() {
+        // Contract 219 critical: each call's `tool_call_started` lands
+        // BEFORE its `tool_result` — the queued/running boundary is on the
+        // wire ahead of the outcome, in both the parallel and the barrier
+        // face of one batch.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-a", "slow_a"), stub_call("call-f", "fence")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            stub_registry(),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("run the batch").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let started = started_positions(&events);
+        assert!(started.contains_key("call-a"), "safe call started");
+        assert!(started.contains_key("call-f"), "barrier call started");
+        for (call_id, start_idx) in &started {
+            let result_idx = events
+                .iter()
+                .position(|event| {
+                    matches!(
+                        &event.kind,
+                        EventKind::ToolResult { call_id: id, .. } if id == call_id
+                    )
+                })
+                .unwrap_or_else(|| panic!("result for {call_id}"));
+            assert!(
+                *start_idx < result_idx,
+                "started must precede its result for {call_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parallel_segment_calls_emit_started() {
+        // Contract 219: every call that actually begins running carries
+        // EXACTLY ONE start record — no duplicates, none missing.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-a", "slow_a"), stub_call("call-b", "slow_b")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            stub_registry(),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("run both").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let started = started_positions(&events);
+        assert_eq!(started.len(), 2, "one start per running call");
+        assert!(started.contains_key("call-a") && started.contains_key("call-b"));
+    }
+
+    #[tokio::test]
+    async fn test_barrier_call_emits_started() {
+        // Contract 219: the barrier call's start fires when it actually
+        // begins — AFTER the preceding parallel segment's call started, the
+        // exact queued window the bug report surfaced.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-a", "slow_a"), stub_call("call-f", "fence")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            stub_registry(),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("queued then barrier").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let started = started_positions(&events);
+        assert!(
+            started["call-f"] > started["call-a"],
+            "the barrier starts only after the segment's call: {started:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unknown_tool_never_started() {
+        // Contract 219: a call the registry cannot resolve never ran, so it
+        // never announces a start — its result alone backfills.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-x", "no_such_tool")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(crate::tools::ToolRegistry::new());
+        let mut loop_ = AgentLoop::new(
+            provider,
+            registry,
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("call the void").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            started_positions(&events).is_empty(),
+            "no start for an unknown tool: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult { reference, .. }
+                    if reference.as_inline().is_some_and(|text| text.contains("unknown tool"))
+            )),
+            "the unknown-tool result still backfills"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tool_result_duration_present_and_absent() {
+        // Contract 219: an executed call's result carries duration_ms > 0;
+        // a call that never executed (unknown tool) serializes WITHOUT the
+        // field — absence is the honest "never ran" face.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-a", "slow_a"), stub_call("call-x", "nope")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = crate::tools::ToolRegistry::new();
+        registry.register(DelayedSafeTool::new("slow_a", 60));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            Arc::new(registry),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("mixed batch").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let executed = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::ToolResult { call_id, duration_ms: Some(ms), .. }
+                        if call_id == "call-a" && *ms > 0
+                )
+            })
+            .expect("executed call carries a positive duration");
+        let _ = executed;
+        let unknown = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::ToolResult { call_id, .. } if call_id == "call-x"
+                )
+            })
+            .expect("unknown-tool result exists");
+        let json = serde_json::to_string(&unknown.kind).expect("serializes");
+        assert!(
+            !json.contains("duration_ms"),
+            "absent duration never serializes: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hook_denied_call_never_started() {
+        // Contract 219: a hook-denied call never reaches the orchestrator —
+        // zero start records, and its refusal result carries no duration.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"blocked\"}'",
+                )),
+            )
+            .matching("bash")
+            .labeled("hooks.pre_tool_use"),
+            vec![bash_call()],
+        );
+        agent.inject("run it").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        assert!(
+            started_positions(&events).is_empty(),
+            "no start for a hook-denied call: {events:?}"
+        );
+        let refusal = events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::ToolResult { ok: false, .. }))
+            .expect("the denial result exists");
+        let json = serde_json::to_string(&refusal.kind).expect("serializes");
+        assert!(
+            !json.contains("duration_ms"),
+            "no duration on a refusal: {json}"
+        );
     }
 
     #[tokio::test]
@@ -9062,8 +9393,9 @@ mod tests {
         // revision, and the startup_profile header field at v19 /
         // contract 205, and the fan-out attribution origin field at v20 /
         // contract 187's 2026-09-18 revision, and the stream_retried kind
-        // at v21 / contract 216).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 21);
+        // at v21 / contract 216, and the tool_call_started kind at v22 /
+        // contract 219).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 22);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -9232,9 +9564,10 @@ mod tests {
         // record at v9 / contract 184, the hook_context_injected record at
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187, and the lsp diagnostics notice fields at
-        // v18 / contract 204's 2026-09-17 revision). The kind roundtrips
-        // through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 21);
+        // v18 / contract 204's 2026-09-17 revision, and the
+        // tool_call_started record at v22 / contract 219). The kind
+        // roundtrips through serde snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 22);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -10627,6 +10960,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_call_started_no_hook_face() {
+        // Contract 219: the start record is frame-shaped bookkeeping — it
+        // dispatches NO hook face, so a hook never sees a third tool event
+        // between pre_tool_use and post_tool_use.
+        let kind = EventKind::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+        };
+        assert_eq!(
+            super::hooks::hook_face_for(&kind),
+            None,
+            "the start record stays outside the hook lifecycle"
+        );
+    }
+
+    #[test]
     fn test_hook_and_cancel_locks_component_privatized_structural() {
         // C2 decomposition guard: the four hook/cancel shared locks no
         // longer live on the struct — the CancelFlag component owns the
@@ -11548,6 +11897,7 @@ mod tests {
                         arguments: serde_json::json!({}),
                     },
                     shadow_hooks::HookEvent::PostToolUse => EventKind::ToolResult {
+                        duration_ms: None,
                         call_id: "c".to_owned(),
                         ok: true,
                         tool_name: Some("bash".to_owned()),
@@ -11555,6 +11905,7 @@ mod tests {
                         reference: shadow_protocol::ToolResultRef::Inline("r".to_owned()),
                     },
                     shadow_hooks::HookEvent::PostToolUseFailure => EventKind::ToolResult {
+                        duration_ms: None,
                         call_id: "c".to_owned(),
                         ok: false,
                         tool_name: Some("bash".to_owned()),
@@ -11741,6 +12092,7 @@ mod tests {
         // name, so post_tool_use faces resolve the matcher payload through
         // the protocol's single accessor.
         let kind = EventKind::ToolResult {
+            duration_ms: None,
             call_id: "c1".to_owned(),
             ok: true,
             tool_name: Some("bash".to_owned()),
@@ -11749,6 +12101,7 @@ mod tests {
         };
         assert_eq!(kind.tool_name(), Some("bash"));
         let legacy = EventKind::ToolResult {
+            duration_ms: None,
             call_id: "c1".to_owned(),
             ok: true,
             tool_name: None,

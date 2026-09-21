@@ -10,7 +10,10 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   `compaction.rs`（回合压缩驱动 + breaker，027/102）、`turn.rs`（回合状态机 + wire 请求构建，002/091/095）、
   `CancelFlag` 组件（mod.rs，048/153 cancel/epoch 私有化）
 - `context/` — **前缀稳定纪律** + 预算（005）：latch（system prompt / tools / model / flag 集合）进入稳定前缀后禁止变异
-- `tools/` + `tooling/` — 工具注册表 + 四层编排（006）与工具实现（含 image 输入）
+- `tools/` + `tooling/` — 工具注册表 + 四层编排（006）与工具实现（含 image 输入）；
+  glob 遍历与 grep 同语义（218：ignore walker + globset，gitignore/hidden 剪枝、
+  字面路径直查）；工具起跑有 wire 事件（219：`tool_call_started` + `tool_result.duration_ms`，
+  起跑点=segment permit 后 / barrier 前，计时不含排队）
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
 - `compaction/` — 压缩（027/178）：压缩作为一 turn 处理，压缩前后前缀不可混
 - `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99` 是 CI 硬门禁

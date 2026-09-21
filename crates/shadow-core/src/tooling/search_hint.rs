@@ -57,7 +57,7 @@ impl SearchHint for GrepTool {
 
 impl SearchHint for GlobTool {
     fn search_hint(&self) -> &'static str {
-        "Expand a glob pattern to matching paths."
+        "Expand a glob pattern to matching paths (respects .gitignore, skips hidden files)."
     }
 }
 

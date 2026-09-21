@@ -187,6 +187,10 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         EventKind::Error { .. } => Some(HookFace::StopFailure),
         EventKind::TurnCompleted { .. } => Some(HookFace::Stop),
         EventKind::TextDelta { .. }
+        // A tool-start record is frame-shaped bookkeeping (contract 219):
+        // the pre/post tool-use faces own the veto and outcome surfaces — a
+        // start face would be a third hook with no decision to make.
+        | EventKind::ToolCallStarted { .. }
         | EventKind::ReasoningDelta { .. }
         | EventKind::ReasoningText { .. }
         | EventKind::AssistantText { .. }

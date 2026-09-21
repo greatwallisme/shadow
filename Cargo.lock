@@ -3237,7 +3237,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures",
- "glob",
+ "globset",
  "grep-regex",
  "grep-searcher",
  "html2text",

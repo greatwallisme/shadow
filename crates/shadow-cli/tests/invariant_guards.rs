@@ -838,6 +838,7 @@ fn event(seq: u64, turn_id: &str, kind: Kind) -> Event {
                 arguments: serde_json::json!({}),
             },
             Kind::Result { id } => EventKind::ToolResult {
+                duration_ms: None,
                 call_id: id.to_owned(),
                 ok: true,
                 tool_name: Some("bash".to_owned()),

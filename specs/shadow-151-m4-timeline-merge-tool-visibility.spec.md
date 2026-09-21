@@ -28,6 +28,9 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
 <!-- lint-ack: decision-coverage — 由 single-timeline 规则场景覆盖 -->
 - 时序即顺序：时间线块顺序唯一由事件到达顺序决定，表驱动断言「思考→工具调用→
   工具结果→文本→思考」交织序列的渲染行序
+- queued 状态档与卡头耗时段（2026-09-21 修订注）：219 引入 `tool_call_started`
+  后卡片分 queued（静态 `◌` 不闪）/ running（维持闪烁）/ 终态三档，结果卡头行尾
+  增耗时段——语义与场景详见 shadow-219，本合约面不另设场景
 <!-- lint-ack: observable-decision-coverage — 由时序交织场景覆盖 -->
 - 结果按量显示（collapsed 形态即含结果，分级阈值表驱动）：
   输出 1-4 行 → 全部行渲染；5-32 行 → 首尾各 N 行（N=4）加 `… (+k 行)`

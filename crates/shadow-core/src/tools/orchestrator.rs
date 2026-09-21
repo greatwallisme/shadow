@@ -86,7 +86,7 @@ impl ToolOrchestrator {
         calls: Vec<ToolCallRequest>,
         asked: &std::collections::HashSet<String>,
     ) -> Vec<ToolCallOutcome> {
-        self.execute_batch(ctx, calls, asked, None).await
+        self.execute_batch(ctx, calls, asked, None, None).await
     }
 
     /// Executes a batch with a per-call completion witness (contract 197 fix
@@ -100,8 +100,10 @@ impl ToolOrchestrator {
         calls: Vec<ToolCallRequest>,
         asked: &std::collections::HashSet<String>,
         witness: Arc<CompletionWitness>,
+        starts: Option<ToolStartSender>,
     ) -> Vec<ToolCallOutcome> {
-        self.execute_batch(ctx, calls, asked, Some(&witness)).await
+        self.execute_batch(ctx, calls, asked, Some(&witness), starts.as_ref())
+            .await
     }
 
     async fn execute_batch(
@@ -110,6 +112,7 @@ impl ToolOrchestrator {
         calls: Vec<ToolCallRequest>,
         asked: &std::collections::HashSet<String>,
         witness: Option<&CompletionWitness>,
+        starts: Option<&ToolStartSender>,
     ) -> Vec<ToolCallOutcome> {
         let limits = self.limits;
         let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
@@ -128,6 +131,7 @@ impl ToolOrchestrator {
                         budget_kind: "error".to_owned(),
                         result_chars: None,
                         refused_by_gate: false,
+                        duration: None,
                     };
                     witness_push(witness, &outcome);
                     outcomes[original_order] = Some(outcome);
@@ -160,6 +164,7 @@ impl ToolOrchestrator {
                     limits.single_result_chars,
                     asked,
                     witness,
+                    starts,
                 )
                 .await;
                 index = segment_end;
@@ -173,14 +178,19 @@ impl ToolOrchestrator {
                 // The spawned future must own its ask-set (a `JoinSet` task is
                 // `'static`); one clone per serial call, not per batch item.
                 let asked = asked.clone();
+                let starts = starts.cloned();
+                let start_id = call_id.clone();
+                let barrier_ctx = Arc::clone(&ctx);
                 let mut join = JoinSet::new();
-                join.spawn(run_one(
-                    tool,
-                    Arc::clone(&ctx),
-                    call,
-                    limits.single_result_chars,
-                    asked,
-                ));
+                join.spawn(async move {
+                    // Contract 219: the barrier call announces itself right
+                    // before its execution wrap — everything before this line
+                    // was queue time.
+                    if let Some(sink) = &starts {
+                        let _ = sink.send(start_id);
+                    }
+                    run_one(tool, barrier_ctx, call, limits.single_result_chars, asked).await
+                });
                 let outcome = match join.join_next().await {
                     Some(Ok(ordered)) => ordered.outcome,
                     _ => panicked_outcome(call_id),
@@ -201,6 +211,12 @@ impl ToolOrchestrator {
 /// Runs a contiguous run of read-only calls concurrently, bounded by
 /// `semaphore`. A panicking task is backfilled with a `tool panicked` result so
 /// the outcome vector never shrinks (which would misattribute call ids).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "contract 219 adds the per-call start sink alongside the existing witness; \
+              the parameter list mirrors execute_batch's flat call shape and the two \
+              optional channels read clearest as plain parameters, not as a bundle"
+)]
 async fn run_parallel_segment(
     outcomes: &mut [Option<ToolCallOutcome>],
     segment: &[(ToolCallRequest, Arc<dyn Tool>)],
@@ -209,6 +225,7 @@ async fn run_parallel_segment(
     single_limit: usize,
     asked: &std::collections::HashSet<String>,
     witness: Option<&CompletionWitness>,
+    starts: Option<&ToolStartSender>,
 ) {
     let ids: Vec<(usize, String)> = segment
         .iter()
@@ -224,8 +241,15 @@ async fn run_parallel_segment(
         let call = call.clone();
         let tool = Arc::clone(tool);
         let asked = asked.clone();
+        let starts = starts.cloned();
         join.spawn(async move {
             let _permit = permit;
+            // Contract 219: the start record fires after the permit is
+            // granted — a call parked on the concurrency cap is queued, not
+            // running, and says so by its silence.
+            if let Some(sink) = &starts {
+                let _ = sink.send(call.call_id.clone());
+            }
             let ordered = run_one(tool, ctx, call, single_limit, asked).await;
             (ordered.original_order, ordered.outcome)
         });
@@ -250,6 +274,14 @@ async fn run_parallel_segment(
 /// finished before the batch future was dropped.
 pub type CompletionWitness = std::sync::Mutex<Vec<ToolCallOutcome>>;
 
+/// Per-call start sink (contract 219): the orchestrator sends a call id the
+/// moment that call actually begins running — inside the segment task after
+/// its permit is granted, or immediately before a serial (barrier) call
+/// runs. The turn's select loop drains it into `tool_call_started` events,
+/// which is the queued/running boundary every consumer reads. Calls that
+/// never run (unknown tool, hook denial) never send.
+pub type ToolStartSender = tokio::sync::mpsc::UnboundedSender<String>;
+
 /// Records one resolved outcome into the witness, when one is attached.
 /// A poisoned witness degrades to an empty one — the interrupt path then
 /// backfills everything as interrupted, the pre-fix behavior.
@@ -272,6 +304,7 @@ fn panicked_outcome(call_id: String) -> ToolCallOutcome {
         budget_kind: "error".to_owned(),
         result_chars: None,
         refused_by_gate: false,
+        duration: None,
     }
 }
 
@@ -338,7 +371,8 @@ async fn run_one(
     // mid-delegation and discard the runtime's usage/stop records — the
     // same loss shape 188-F1 closed for cancellation, so the exemption
     // joins the block/parks arm rather than shortening any budget.
-    let outcome = if block || ask_gated || parks_on_operator || tool.definition().self_bounded {
+    let run_started = std::time::Instant::now();
+    let mut outcome = if block || ask_gated || parks_on_operator || tool.definition().self_bounded {
         finish_outcome(
             tool.as_ref(),
             &call_ctx,
@@ -358,9 +392,15 @@ async fn run_one(
                 budget_kind: "error".to_owned(),
                 result_chars: None,
                 refused_by_gate: false,
+                duration: None,
             },
         }
     };
+    // Contract 219: one timing source for every outcome this wrap produces —
+    // executed, refused, or timed out. Queue wait (segment permit, barrier
+    // wait) is excluded by construction: the clock starts here, inside the
+    // execution wrap, exactly where the `tool_call_started` record fires.
+    outcome.duration = Some(run_started.elapsed());
     OrderedOutcome {
         original_order,
         outcome,
@@ -427,6 +467,7 @@ fn finish_outcome(
                         budget_kind: "image".to_owned(),
                         result_chars: None,
                         refused_by_gate: false,
+                        duration: None,
                     };
                 }
             }
@@ -461,6 +502,7 @@ fn finish_outcome(
                         budget_kind,
                         result_chars: Some(result_chars),
                         refused_by_gate: false,
+                        duration: None,
                     }
                 }
                 Err(e) => ToolCallOutcome {
@@ -470,6 +512,7 @@ fn finish_outcome(
                     budget_kind: "error".to_owned(),
                     result_chars: None,
                     refused_by_gate: false,
+                    duration: None,
                 },
             }
         }
@@ -494,6 +537,7 @@ fn finish_outcome(
                 reference: ToolResultRef::Inline(text),
                 budget_kind: "error".to_owned(),
                 result_chars: None,
+                duration: None,
             }
         }
     }
@@ -1092,6 +1136,7 @@ mod tests {
             budget_kind: "spilled".to_owned(),
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
+            duration: None,
         };
         // A 30K cap is under the ~50K spill: the carried count meters the
         // spill from memory (the encoded path no longer needs decoding) and
@@ -1119,6 +1164,7 @@ mod tests {
             budget_kind: "inline".to_owned(),
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
+            duration: None,
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -1130,6 +1176,7 @@ mod tests {
             budget_kind: "spilled".to_owned(),
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
+            duration: None,
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1167,6 +1214,7 @@ mod tests {
             budget_kind: "image".to_owned(),
             result_chars: None,
             refused_by_gate: false,
+            duration: None,
         };
         let result = super::apply_aggregate_budget(vec![image], 200_000);
         assert_eq!(result[0].budget_kind, "image", "the image stays intact");
@@ -1193,6 +1241,7 @@ mod tests {
             budget_kind: "image".to_owned(),
             result_chars: None,
             refused_by_gate: false,
+            duration: None,
         };
         let text = ToolCallOutcome {
             call_id: "txt".to_owned(),
@@ -1201,6 +1250,7 @@ mod tests {
             budget_kind: "inline".to_owned(),
             result_chars: Some(5),
             refused_by_gate: false,
+            duration: None,
         };
         let result = super::apply_aggregate_budget(vec![image, text], 200_000);
         assert_eq!(result[1].budget_kind, "inline", "text after a huge image");
@@ -1215,6 +1265,7 @@ mod tests {
             budget_kind: "inline".to_owned(),
             result_chars: Some(250_000),
             refused_by_gate: false,
+            duration: None,
         };
         let result = super::apply_aggregate_budget(vec![big_text], 200_000);
         assert_eq!(
@@ -1750,6 +1801,7 @@ mod tests {
             budget_kind: "spilled".to_owned(),
             result_chars: Some(big.chars().count()),
             refused_by_gate: false,
+            duration: None,
         };
         // A 10K cap is far under the ~50K spill: the carried count meters the
         // spill even though its file is already gone (contract 068).

@@ -160,7 +160,13 @@ pub use uri::{file_path, file_url};
 /// EVENT kind joins the vocabulary — a mid-stream idle timeout's one-shot
 /// re-dispatch face. The HEADER is untouched and every v1..=20 file reads
 /// unchanged (older files simply never contain the kind).
-pub const CURRENT_SESSION_VERSION: u32 = 21;
+///
+/// v21 -> v22 (contract 219) is purely additive: the `tool_call_started`
+/// EVENT kind joins the vocabulary — a per-call "actually began running"
+/// face emitted by the orchestrator — and `tool_result` gains the additive
+/// `duration_ms` field (serde default, absent on v21-era lines). The
+/// HEADER is untouched and every v1..=21 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 22;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

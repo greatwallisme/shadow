@@ -662,6 +662,7 @@ fn test_text_survives_payload_exhaustion() {
         ts: chrono::Utc::now(),
         turn_id: "t".to_owned(),
         kind: EventKind::ToolResult {
+            duration_ms: None,
             call_id: "call-1".to_owned(),
             ok: true,
             tool_name: Some("read".to_owned()),

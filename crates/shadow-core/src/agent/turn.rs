@@ -59,6 +59,7 @@ fn interrupted_outcomes(
                     budget_kind: "inline".to_owned(),
                     result_chars: None,
                     refused_by_gate: false,
+                    duration: None,
                 })
         })
         .collect()
@@ -1186,6 +1187,7 @@ impl AgentLoop {
                         tool_name,
                         budget_kind: Some("error".to_owned()),
                         reference: shadow_protocol::ToolResultRef::Inline(text),
+                        duration_ms: None,
                     },
                     origin: None,
                 },
@@ -1341,11 +1343,18 @@ impl AgentLoop {
         // the batch future itself is dropped (kill_on_drop teardown stays).
         let tool_witness: Arc<crate::tools::CompletionWitness> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Contract 219: the per-call start channel. The orchestrator sends a
+        // call id the moment that call actually begins running; the select
+        // loop below drains it into `tool_call_started` events while the
+        // batch is still in flight. The sender moves into the orchestrator,
+        // so the channel closes exactly when the batch ends.
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let tool_future = orchestrator.execute_asked_witnessed(
             Arc::clone(&self.context),
             tool_calls.clone(),
             &asked_ids,
             Arc::clone(&tool_witness),
+            Some(started_tx),
         );
         tokio::pin!(tool_future);
         let mut live = live_receiver;
@@ -1395,6 +1404,15 @@ impl AgentLoop {
                     }
                     break;
                 }
+                // Contract 219: a call that actually began running announces
+                // itself the moment it starts — the queued/running boundary
+                // every consumer reads. The arm sits BELOW the cancel arm so
+                // an interrupt wins the race; both exit faces drain the tail
+                // through `try_recv` so no start lands after its result.
+                Some(call_id) = started_rx.recv() => {
+                    self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                        .await;
+                }
                 outcome = &mut tool_future => {
                     // Drain any records that raced the completion before
                     // surfacing the outcomes: they are already on the bus
@@ -1404,6 +1422,12 @@ impl AgentLoop {
                         while let Ok(event) = receiver.try_recv() {
                             self.forward_live_event(events, event).await;
                         }
+                    }
+                    // Contract 219: starts that raced the batch completion
+                    // drain here, ahead of the ToolResult events below.
+                    while let Ok(call_id) = started_rx.try_recv() {
+                        self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                            .await;
                     }
                     interrupted = false;
                     outcomes = Some(outcome);
@@ -1434,6 +1458,13 @@ impl AgentLoop {
                     event.seq = next_seq(events);
                     self.emit_event(events, event).await;
                 }
+            }
+            // Contract 219: calls that started before the interrupt keep
+            // their honest start records; the never-started ones stay
+            // silent — the queued face is exactly the absence of a record.
+            while let Ok(call_id) = started_rx.try_recv() {
+                self.emit_tool_started(&call_id, &tool_calls, turn_id, events)
+                    .await;
             }
             // Completed calls keep their REAL results (witness-cloned at
             // resolution); only the uncompleted ones backfill as
@@ -1492,6 +1523,40 @@ impl AgentLoop {
         Ok(())
     }
 
+    /// Emits one `tool_call_started` record (contract 219). The tool name
+    /// rides along (hook-matcher parity with the other tool faces); the
+    /// envelope `ts` is the start instant itself, taken here at drain time —
+    /// the record's ARRIVAL order is the truth the consumers read, and the
+    /// batch's wall-clock cost face lives on the paired `tool_result`'s
+    /// `duration_ms`, measured inside the execution wrap.
+    async fn emit_tool_started(
+        &mut self,
+        call_id: &str,
+        tool_calls: &[ToolCallRequest],
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) {
+        let tool_name = tool_calls
+            .iter()
+            .find(|call| call.call_id == call_id)
+            .map(|call| call.tool_name.clone())
+            .unwrap_or_default();
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind: EventKind::ToolCallStarted {
+                    call_id: call_id.to_owned(),
+                    tool_name,
+                },
+                origin: None,
+            },
+        )
+        .await;
+    }
+
     /// Emits one ToolResult event plus its paired tool_result message per
     /// outcome, and rides the ask decision along (contract 153/044). The
     /// single message-shaping source shared by the normal completion face
@@ -1522,6 +1587,9 @@ impl AgentLoop {
                         tool_name,
                         budget_kind: Some(outcome.budget_kind.clone()),
                         reference: outcome.reference.clone(),
+                        duration_ms: outcome
+                            .duration
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                     },
                     origin: None,
                 },

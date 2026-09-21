@@ -1181,7 +1181,9 @@ fn parse_include_globs(args: &serde_json::Value) -> Result<Vec<String>, ToolErro
         .collect()
 }
 
-/// `glob` — expands a glob pattern under the working directory.
+/// `glob` — expands a glob pattern under the working directory (contract
+/// 218): the traversal is the grep walker's (ignore rules respected, hidden
+/// entries skipped), the matching is `globset` with glob semantics pinned.
 #[derive(Debug)]
 struct GlobTool;
 
@@ -1191,7 +1193,7 @@ impl Tool for GlobTool {
         DEF.get_or_init(|| {
             def(
                 "glob",
-                "Expand a glob pattern to matching paths.",
+                "Expand a glob pattern to matching paths. Respects .gitignore/.ignore and skips hidden files (including dot-directories like .git and .shadow); a pattern without wildcards is returned as-is when the named path exists.",
                 serde_json::json!({ "type": "object", "properties": { "pattern": { "type": "string" } }, "required": ["pattern"] }),
                 true,
                 true,
@@ -1205,31 +1207,178 @@ impl Tool for GlobTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let pattern = arg(&args, "pattern")?;
-            let full = checked_path(ctx, pattern, "glob")?;
-            let label = full.display().to_string();
+            let pattern = arg(&args, "pattern")?.to_owned();
+            if pattern.is_empty() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "glob".to_owned(),
+                    detail: "`pattern` must be a non-empty glob string".to_owned(),
+                });
+            }
+            let full = checked_path(ctx, &pattern, "glob")?;
+            let base = ctx.cwd.clone();
+            let absolute = pattern.starts_with('/');
+            let (root, sub) = split_glob_root(&full);
+            // Symlink-root safety (the contract 157 review-fix shape): the
+            // walker exempts the depth-0 root from its no-follow rule, so an
+            // existing literal root canonicalizes and re-checks through the
+            // sandbox before the walk; a non-existent root matches nothing.
+            let root = if root.exists() {
+                let resolved = root.canonicalize().map_err(|e| ToolError::Execution {
+                    tool: "glob".to_owned(),
+                    message: format!("{}: {e}", root.display()),
+                })?;
+                checked_path(ctx, &resolved.to_string_lossy(), "glob")?;
+                resolved
+            } else {
+                root
+            };
+            let matcher = if sub.is_empty() {
+                None
+            } else {
+                // `literal_separator` pinned ON: globset's default lets `*`
+                // and `?` cross a path separator, which would silently
+                // widen every pre-218 pattern's meaning. Only `**` crosses.
+                Some(
+                    globset::GlobBuilder::new(&sub)
+                        .literal_separator(true)
+                        .build()
+                        .map_err(|e| ToolError::InvalidArguments {
+                            tool: "glob".to_owned(),
+                            detail: format!("invalid pattern `{pattern}`: {e}"),
+                        })?
+                        .compile_matcher(),
+                )
+            };
+            let cancel = ctx.cancel.get().cloned();
             let out = tokio::task::spawn_blocking(move || {
-                let paths = glob::glob(&full.to_string_lossy()).map_err(|e| e.to_string())?;
-                let mut out = String::new();
-                for entry in paths {
-                    let entry = entry.map_err(|e| e.to_string())?;
-                    out.push_str(&entry.to_string_lossy());
-                    out.push('\n');
-                }
-                Ok::<_, String>(out)
+                glob_walk(cancel.as_ref(), &base, &root, absolute, matcher.as_ref())
             })
             .await
             .map_err(|e| ToolError::Execution {
                 tool: "glob".to_owned(),
                 message: e.to_string(),
-            })?
-            .map_err(|e| ToolError::Execution {
-                tool: "glob".to_owned(),
-                message: format!("{label}: {e}"),
-            })?;
+            })??;
             Ok(ToolOutput::ok(out))
         })
     }
+}
+
+/// Splits the resolved pattern into its literal walk root and the remaining
+/// sub-pattern (contract 218): the root is the longest prefix of whole
+/// separator-delimited components carrying no wildcard metacharacter — the
+/// part the ignore walker can start from — and the sub-pattern matches
+/// walker-relative paths. A pattern whose first component already carries a
+/// wildcard walks from the resolved root itself.
+fn split_glob_root(full: &Path) -> (PathBuf, String) {
+    let text = full.to_string_lossy();
+    let mut root = PathBuf::new();
+    let mut consumed = 0usize;
+    for component in text.split('/') {
+        if component.is_empty() {
+            // A leading '/' (absolute face) or a doubled separator: the root
+            // keeps the absolute face through a single leading push.
+            if root.as_os_str().is_empty() {
+                root.push("/");
+            }
+            consumed += component.len() + 1;
+            continue;
+        }
+        if component.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        root.push(component);
+        consumed += component.len() + 1;
+    }
+    let sub = if consumed >= text.len() {
+        String::new()
+    } else {
+        text[consumed..].to_owned()
+    };
+    (root, sub)
+}
+
+/// One match's output face (contract 218): absolute patterns print absolute
+/// paths, relative patterns print paths relative to the working directory —
+/// the pre-218 output shape, preserved through the rewrite.
+fn glob_print_face(base: &Path, path: &Path, absolute: bool) -> String {
+    if absolute {
+        path.to_string_lossy().into_owned()
+    } else {
+        path.strip_prefix(base)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// The synchronous glob walk (contract 218). The walker's defaults ARE the
+/// product semantics — `.gitignore` / `.ignore` / `.git/info/exclude`
+/// respected, hidden entries skipped, symlinks never followed — exactly the
+/// grep traversal (contract 157), so the two search tools can never drift
+/// into different traversals of the same tree. Matching runs against
+/// walker-relative paths with separators normalized to `/` (walker paths
+/// carry the platform separator on Windows). A cancelled walk surfaces as a
+/// typed cancellation (the grep convention), never as a partial success.
+fn glob_walk(
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    base: &Path,
+    root: &Path,
+    absolute: bool,
+    matcher: Option<&globset::GlobMatcher>,
+) -> Result<String, ToolError> {
+    let mut out = String::new();
+    // Literal face: no metacharacters, no walk — an explicitly named path
+    // is reported as-is when it exists, never swallowed by the ignore
+    // rules (an explicit name is intent, not a search).
+    let Some(matcher) = matcher else {
+        if root.exists() {
+            out.push_str(&glob_print_face(base, root, absolute));
+            out.push('\n');
+        }
+        return Ok(out);
+    };
+    let mut saw_root = false;
+    for entry in ignore::WalkBuilder::new(root).build() {
+        if let Some(flag) = cancel
+            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ToolError::Execution {
+                tool: "glob".to_owned(),
+                message: "cancelled".to_owned(),
+            });
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Walk errors after the root was opened are transient (entries
+            // vanishing mid-walk) and degrade to a silent skip; an error
+            // before any entry means the root itself could not be opened —
+            // a hard error (the grep review-fix semantics).
+            Err(err) => {
+                if saw_root {
+                    continue;
+                }
+                return Err(ToolError::Execution {
+                    tool: "glob".to_owned(),
+                    message: format!("{}: {err}", root.display()),
+                });
+            }
+        };
+        if !saw_root {
+            saw_root = true;
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        if matcher.is_match(&rel) {
+            out.push_str(&glob_print_face(base, path, absolute));
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }
 
 /// The write-before-edit backup single point (contract 193): every disk
@@ -4855,6 +5004,258 @@ mod tests {
             .expect("search succeeds");
         let body = unwrap_external(&out.text);
         assert_eq!(body, "visible.txt:1:needle", "only the visible hit remains");
+    }
+
+    // --- contract 218: glob traversal = the grep walker ----------------
+
+    /// Runs the `glob` tool against a fresh default context rooted at `dir`.
+    async fn glob_run(dir: &Path, pattern: &str) -> Result<crate::tools::ToolOutput, ToolError> {
+        let ctx = crate::tools::ToolContext::new(dir.to_path_buf(), std::env::temp_dir());
+        let registry = builtin_registry();
+        registry
+            .get("glob")
+            .expect("glob registered")
+            .run(&ctx, serde_json::json!({ "pattern": pattern }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_glob_respects_gitignore() {
+        // Contract 218: the walker's defaults ARE the product semantics —
+        // a gitignored subtree is pruned exactly like grep's walk.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".gitignore"), "build/\n").expect("gitignore");
+        std::fs::create_dir_all(dir.join("build/deep")).expect("build");
+        std::fs::write(dir.join("build/deep/needle.txt"), "x").expect("ignored hit");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::write(dir.join("src/needle.txt"), "x").expect("visible hit");
+        let out = glob_run(&dir, "**/needle.txt")
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(
+            body, "src/needle.txt",
+            "the gitignored subtree is pruned: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_skips_hidden() {
+        // Contract 218: dot-directories never enter the walk — runtime
+        // stores (.shadow) and plain hidden dirs alike.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::create_dir_all(dir.join(".shadow/store")).expect("shadow dir");
+        std::fs::write(dir.join(".shadow/store/needle.txt"), "x").expect("shadow hit");
+        std::fs::create_dir_all(dir.join(".hidden")).expect("hidden dir");
+        std::fs::write(dir.join(".hidden/needle.txt"), "x").expect("hidden hit");
+        std::fs::create_dir_all(dir.join("docs")).expect("docs");
+        std::fs::write(dir.join("docs/needle.txt"), "x").expect("visible hit");
+        let out = glob_run(&dir, "**/needle.txt")
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(
+            body, "docs/needle.txt",
+            "hidden directories are pruned: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_hidden_pruned_without_git() {
+        // Contract 218: the hidden skip is UNCONDITIONAL — it does not
+        // depend on a git repository being present (only the gitignore
+        // handling is require_git-gated).
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".hidden")).expect("hidden dir");
+        std::fs::write(dir.join(".hidden/needle.txt"), "x").expect("hidden hit");
+        std::fs::write(dir.join("needle.txt"), "x").expect("visible hit");
+        let out = glob_run(&dir, "needle.txt").await.expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "needle.txt", "hidden pruned with no .git: {body}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_star_not_crossing_separator() {
+        // Contract 218: `literal_separator` pinned — `*` never crosses a
+        // path separator; only `**` does (the globset default would widen
+        // every pre-218 pattern).
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("src/sub")).expect("src tree");
+        std::fs::write(dir.join("src/a.rs"), "x").expect("shallow");
+        std::fs::write(dir.join("src/sub/b.rs"), "x").expect("deep");
+        let shallow = unwrap_external(&glob_run(&dir, "src/*.rs").await.expect("ok").text);
+        assert_eq!(
+            shallow, "src/a.rs",
+            "`*` stays inside one component: {shallow}"
+        );
+        let both = unwrap_external(&glob_run(&dir, "src/**/*.rs").await.expect("ok").text);
+        assert!(
+            both.contains("src/a.rs") && both.contains("src/sub/b.rs"),
+            "`**` crosses components: {both}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_literal_path_passthrough() {
+        // Contract 218: an explicitly named path is returned even when the
+        // ignore rules would prune it — a literal name is intent, not a
+        // search.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".gitignore"), "build/\n").expect("gitignore");
+        std::fs::create_dir_all(dir.join("build")).expect("build");
+        std::fs::write(dir.join("build/out.txt"), "x").expect("ignored file");
+        let out = glob_run(&dir, "build/out.txt")
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(
+            body, "build/out.txt",
+            "the literal name is returned: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_literal_missing_empty_ok() {
+        // Contract 218: a missing literal path is an EMPTY SUCCESS — the
+        // pre-218 face for "no matches".
+        let (dir, _guard) = temp_dir();
+        let out = glob_run(&dir, "nope/missing.txt").await.expect("ok");
+        assert!(unwrap_external(&out.text).is_empty());
+        assert!(!out.is_error);
+    }
+
+    #[tokio::test]
+    async fn test_glob_absolute_pattern_output() {
+        // Contract 218: absolute patterns keep the absolute output face.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("path")).expect("tree");
+        std::fs::write(dir.join("path/a.txt"), "x").expect("hit");
+        let pattern = format!("{}/path/*.txt", dir.display());
+        let out = glob_run(&dir, &pattern).await.expect("ok");
+        let body = unwrap_external(&out.text);
+        assert_eq!(
+            body,
+            dir.join("path/a.txt").display().to_string(),
+            "absolute in, absolute out: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_relative_pattern_output() {
+        // Contract 218: relative patterns keep the relative output face.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("path")).expect("tree");
+        std::fs::write(dir.join("path/a.txt"), "x").expect("hit");
+        let out = glob_run(&dir, "path/*.txt").await.expect("ok");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "path/a.txt", "relative in, relative out: {body}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_leading_meta_root_cwd() {
+        // Contract 218: a pattern whose first component carries the
+        // wildcard walks from the resolved root itself.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "x").expect("top hit");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("sub/b.txt"), "x").expect("nested");
+        let out = glob_run(&dir, "*.txt").await.expect("ok");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "a.txt", "top-level only: {body}");
+    }
+
+    #[tokio::test]
+    async fn test_glob_matches_directory() {
+        // Contract 218: the walker yields directories too, so a pattern
+        // naming a directory matches the directory itself (the pre-218
+        // glob-crate face).
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("src/sub")).expect("tree");
+        let out = glob_run(&dir, "**/sub").await.expect("ok");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains("src/sub"),
+            "the directory itself matches: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_cancel_flag_aborts() {
+        // Contract 218: the walk checks the cancel flag like grep's — a
+        // pre-set flag surfaces the typed cancellation, never a partial
+        // success.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join("src")).expect("tree");
+        std::fs::write(dir.join("src/needle.txt"), "x").expect("hit");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.cancel
+            .set(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+            .expect("the cancel slot is free");
+        let registry = builtin_registry();
+        let err = registry
+            .get("glob")
+            .expect("glob registered")
+            .run(&ctx, serde_json::json!({ "pattern": "**/needle.txt" }))
+            .await
+            .expect_err("the armed flag cancels the walk");
+        assert!(
+            matches!(err, ToolError::Execution { ref message, .. } if message == "cancelled"),
+            "the typed cancellation surfaces: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_invalid_pattern_error() {
+        // Contract 218: globset compiles the sub-pattern — an unclosed
+        // character class is a typed argument error, not a silent empty.
+        let (dir, _guard) = temp_dir();
+        let err = glob_run(&dir, "src/[abc")
+            .await
+            .expect_err("an unclosed class fails to compile");
+        assert!(
+            matches!(err, ToolError::InvalidArguments { .. }),
+            "the parse failure is an argument error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_glob_pattern_missing_error() {
+        // Contract 218: `pattern` stays required — a missing argument is
+        // rejected before any path resolution.
+        let (dir, _guard) = temp_dir();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let err = registry
+            .get("glob")
+            .expect("glob registered")
+            .run(&ctx, serde_json::json!({}))
+            .await
+            .expect_err("a missing pattern is rejected");
+        assert!(matches!(err, ToolError::InvalidArguments { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_glob_outside_workspace_rejected() {
+        // Contract 218: the sandbox boundary check runs BEFORE any walk —
+        // the contract 043 lexical check is untouched by the rewrite.
+        let (dir, _guard) = temp_dir();
+        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+            Arc::new(TestSandbox { root: dir.clone() });
+        let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir()).with_sandbox(sandbox);
+        let registry = builtin_registry();
+        let err = registry
+            .get("glob")
+            .expect("glob registered")
+            .run(&ctx, serde_json::json!({ "pattern": "../escape.txt" }))
+            .await
+            .expect_err("the escape is rejected");
+        assert!(
+            matches!(err, ToolError::Execution { .. }),
+            "the boundary check rejects: {err}"
+        );
     }
 
     #[tokio::test]

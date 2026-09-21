@@ -892,6 +892,24 @@ mod tests {
     }
 
     #[test]
+    fn test_baseline_contains_search_discipline() {
+        // Contract 158's 2026-09-21 revision (the bug.md BUG-1 verdict): the
+        // baseline's tool discipline carries the search-boundary sentence —
+        // searches stay inside the workspace and a potentially slow command
+        // gets an explicit timeout, never an unbounded run. Static text, so
+        // the stable prefix is byte-identical across sessions.
+        let baseline = baseline_text();
+        assert!(
+            baseline.contains("Keep searches inside the workspace"),
+            "the search-boundary discipline is present"
+        );
+        assert!(
+            baseline.contains("explicit timeout instead of letting it run unbounded"),
+            "the explicit-timeout discipline is present"
+        );
+    }
+
+    #[test]
     fn test_baseline_contains_instruction_precedence() {
         // The compiled baseline declares the precedence order: system >
         // user > project instruction files > memory.

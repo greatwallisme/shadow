@@ -230,6 +230,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "stream idle re-dispatch: stream_retried kind (contract 216)",
             "header unchanged; event lines gain the additive stream_retried kind",
         ),
+        // v21 -> v22 is purely additive (contract 219): the
+        // `tool_call_started` EVENT kind joins the vocabulary (the per-call
+        // queued/running boundary) and `tool_result` gains the additive
+        // `duration_ms` field (serde default, absent on v21-era lines). The
+        // HEADER shape is unchanged, so the step is an identity on the
+        // header.
+        step(
+            22,
+            "tool start observability: tool_call_started kind + duration_ms field (contract 219)",
+            "header unchanged; event lines gain the additive tool_call_started kind and tool_result gains an additive duration_ms field",
+        ),
     ]
 }
 

@@ -16,6 +16,9 @@ satisfies: [REQ-SHADOW-023]
 - 外部契约冻结范围：CLI 标志与命令语义、SDK 类型面、会话 JSONL 格式、配置 schema、权限流程语义、MCP 配置格式
 - 破坏性变更必须版本化（`versioned`）+ 自动迁移，禁止静默替换
 - 会话 JSONL 带 `version` 字段，加载时自动迁移
+- v22 迁移步（2026-09-21 修订注）：shadow-219 词汇 v22（`tool_call_started` 事件
+  + `tool_result.duration_ms`）按本合约迁移步机制登记，EVENT-line-only 加法、
+  header 恒等
 - 上游兼容性基线：固定 provider SDK / API 版本，映射到 owner 模块，port 行为并测试；有意排除项记录
 - 契约回归：协议 conformance 扩展为「外部契约回归」（`contract_regression`），变更前跑兼容快照
 

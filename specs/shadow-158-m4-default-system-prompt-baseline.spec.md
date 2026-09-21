@@ -36,6 +36,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   答复结构（结论先行、变更清单），另含指令优先级声明（系统 > 用户 > 项目指令
   文件 > 记忆，codex AGENTS.md spec 移植）
 <!-- lint-ack: decision-coverage — 由基线静态编译守卫与优先级声明两场景覆盖 -->
+- 搜索纪律条目（2026-09-21 修订，bug.md BUG-1 用户定夺）：基线工具纪律段追加
+  搜索纪律句——搜索限于 workspace 内、可能耗时的命令显式传 timeout 不许无界
+  运行；仅全量基线承载（baseline-minimal 为刻意精简面不追加），静态前缀字节
+  稳定不变
+<!-- lint-ack: decision-coverage — 由 基线搜索纪律条目（2026-09-21 修订） 场景承载 -->
 - 动态工具表：注册表渲染进基线的 {{TOOLS}} 占位段，形态为 pi 形
   `- {name}: {一行用法}` 对（/root/project/reference/pi/packages/coding-agent/
   src/core/system-prompt.ts:83 实证形状——名字+一行用法成对，不是裸名逗号
@@ -209,6 +214,13 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - 基线多语言化与用户自定义基线模板
 
 ## 完成条件
+
+场景: 基线搜索纪律条目（2026-09-21 修订）
+  测试:
+    过滤: test_baseline_contains_search_discipline
+    层级: 单元
+  当 组装默认系统提示词基线
+  那么 基线含 workspace 内搜索与显式超时的纪律句且组合字节稳定
 
 ### Rule: baseline-composition — 组合单源与层序
 

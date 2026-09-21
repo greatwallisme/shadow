@@ -330,6 +330,7 @@ mod tests {
                 arguments: serde_json::json!({"command": "ls"}),
             },
             EventKind::ToolResult {
+                duration_ms: None,
                 call_id: "c".to_owned(),
                 ok: false,
                 tool_name: Some("bash".to_owned()),
