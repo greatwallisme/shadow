@@ -2383,6 +2383,18 @@ impl LiveTurnFlusher {
             && now.duration_since(self.last_flush) >= self.interval
     }
 
+    /// Re-arms the throttle window after an empty take (2026-09-21 review
+    /// fix): a wholly open delta run takes an empty batch on every due
+    /// check, and since the empty-batch send was dropped nothing refreshed
+    /// `last_flush` — the take_batch scan (a retain plus a closed-run walk
+    /// over the whole buffer) would re-run on every ticker tick for the
+    /// entire open block instead of once per window. Refreshing the anchor
+    /// here keeps the pre-revision cadence, and a closing event still
+    /// lands within one window of its close.
+    fn rearm_after_empty_take(&mut self, now: std::time::Instant) {
+        self.last_flush = now;
+    }
+
     /// Takes the unlanded contiguous run for a flush attempt, cut at its
     /// last CLOSED-run boundary (155 revision, user decision 2026-08-30):
     /// a delta run that is still open (a chain-of-thought or an answer
@@ -2443,8 +2455,12 @@ impl LiveTurnFlusher {
             let mut restored = batch;
             let mut tail = std::mem::take(&mut self.pending);
             restored.append(&mut tail);
-            // A resync overlap can have re-inserted the failed batch's
-            // seqs ahead of the prepend: dedup keeps one copy per seq.
+            // A resync overlap re-inserted the failed batch's seqs BEHIND
+            // the prepend, so the duplicates are not adjacent and a bare
+            // `dedup_by_key` would keep both copies (2026-09-21 review
+            // fix): sort into seq order first, then exactly one copy per
+            // seq survives whatever the interleaving was.
+            restored.sort_unstable_by_key(|event| event.seq);
             restored.dedup_by_key(|event| event.seq);
             self.pending = restored;
         }
@@ -2470,11 +2486,35 @@ impl LiveTurnFlusher {
 
     /// Drains the off-loop flush lane's outcome and commits it (155 review
     /// fix): a landed batch advances the contiguous cursor; a failed batch
-    /// parks back and degrades mid-turn persistence. Called before every
-    /// tail predicate so the cursor reflects the true disk state.
+    /// parks back and degrades mid-turn persistence. TRY-OBSERVE ONLY — an
+    /// outcome that has not arrived yet is left for a later call (the
+    /// ticker arm runs this every iteration; the loop never waits on a
+    /// write). The turn-end arms use [`Self::settle_waiting`] instead:
+    /// their tail predicates need the cursor to be the true disk state NOW.
     fn settle(&mut self, lane: &mut FlushLane) {
         if let Some((batch, ok)) = lane.take_result() {
             self.settle_attempt(batch, ok);
+        }
+    }
+
+    /// Settles the lane, waiting out a still-in-flight flush (2026-09-21
+    /// review fix, the third double-write window): [`Self::settle`]'s
+    /// `try_recv` cannot observe a batch whose blocking write has not
+    /// reported yet, so a turn-end tail predicate would filter against a
+    /// stale cursor and append the in-flight batch's lines while its write
+    /// is still running — two successful appends of one batch, the exact
+    /// duplicate-row class this flusher exists to prevent. Awaiting the
+    /// completion port costs nothing extra: the tail write would block on
+    /// the same parent file lock either way. An already-reported outcome
+    /// awaits instantly (buffered in the port); a port closed before its
+    /// task reported settles as a failure, like `try_recv`'s Closed arm.
+    async fn settle_waiting(&mut self, lane: &mut FlushLane) {
+        match lane.take_inflight() {
+            Some((batch, rx)) => {
+                let ok = rx.await.unwrap_or(false);
+                self.settle_attempt(batch, ok);
+            }
+            None => self.settle(lane),
         }
     }
 }
@@ -2485,9 +2525,11 @@ impl LiveTurnFlusher {
 /// before sending — a batch is never detached. A detached batch's fate is
 /// unknowable (its write may land after the detach), so the re-queued copy
 /// could double-append lines whose write succeeded; waiting one throttle
-/// window instead keeps every batch's outcome observed exactly once.
-/// Outcomes are drained with `try_recv` (no awaiting), so the event loop is
-/// never parked on a slow-disk fsync.
+/// window instead keeps every batch's outcome observed exactly once (and
+/// the turn-end arms wait the port out before their tail —
+/// `settle_waiting` — so turn end observes it too). Outcomes are drained
+/// with `try_recv` (no awaiting) on the event loop, so it is never parked
+/// on a slow-disk fsync.
 struct FlushLane {
     /// The batch currently in flight, kept so its outcome pairs with the
     /// right events on settle.
@@ -2540,6 +2582,22 @@ impl FlushLane {
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
         }
+    }
+
+    /// Takes the in-flight completion port together with its batch, for a
+    /// caller that can afford to WAIT for the outcome (the turn-end arms,
+    /// via [`LiveTurnFlusher::settle_waiting`]): an already-finished flush
+    /// awaits instantly (the result is buffered in the port), a running
+    /// one parks until its fsync reports. The lane is left idle either
+    /// way, so a later window may send again.
+    fn take_inflight(
+        &mut self,
+    ) -> Option<(
+        Vec<shadow_protocol::Event>,
+        tokio::sync::oneshot::Receiver<bool>,
+    )> {
+        let rx = self.rx.take()?;
+        Some((std::mem::take(&mut self.sent), rx))
     }
 }
 
@@ -4774,15 +4832,14 @@ async fn drive_turn(
                 model.question = None;
                 let events = match result {
                     Ok(events) => {
-                        // Settle the mid-turn flush task FIRST
-                        // (155 review fix): the off-loop task may
-                        // hold an in-flight batch that landed
-                        // after the flusher snapshot was taken —
-                        // settling advances the flusher's cursor
-                        // to the true disk state before the tail
-                        // predicate filters, so the tail never
-                        // re-writes lines the task just wrote.
-                        flusher.settle(&mut flush_lane);
+                        // Settle the mid-turn flush task FIRST,
+                        // WAITING OUT a still-running write (155
+                        // review fix; settle_waiting, 2026-09-21
+                        // review fix): a try-observe settle cannot
+                        // see a batch whose write has not reported,
+                        // and the tail predicate below would filter
+                        // a stale cursor and re-append its lines.
+                        flusher.settle_waiting(&mut flush_lane).await;
                         // Completion-side persistence (contracts
                         // 149 + 155): the returned list is the
                         // single source; the tail beyond the live
@@ -4873,10 +4930,11 @@ async fn drive_turn(
                         // 065).
                         if let Some(store) = store {
                             // The failed turn's retained view is
-                            // the single source here; settle
+                            // the single source here; settle —
+                            // waiting out an in-flight write —
                             // first so the tail predicate sees
                             // the flush task's true disk state.
-                            flusher.settle(&mut flush_lane);
+                            flusher.settle_waiting(&mut flush_lane).await;
                             flusher.cursor = persist_turn_tail(
                                 store,
                                 session_id,
@@ -4937,7 +4995,9 @@ async fn drive_turn(
                 // it (155 review fix — a stale prior-failure list
                 // here duplicated already-landed lines).
                 drop(run);
-                flusher.settle(&mut flush_lane);
+                // Wait out an in-flight mid-turn write before the residue
+                // drain filters (settle_waiting, 2026-09-21 review fix).
+                flusher.settle_waiting(&mut flush_lane).await;
                 if let Some(store) = store
                     && flusher.has_residue()
                 {
@@ -5073,13 +5133,20 @@ async fn drive_turn(
                 // displaced — its write may land after a detach, and the
                 // re-queued copy would append the landed lines twice. A
                 // busy lane simply skips this window; the events land on a
-                // later window or the completion tail.
+                // later window or the completion tail (which WAITS the
+                // port out before it filters — settle_waiting — so the
+                // batch can never land twice).
                 if let (Some(store), Some(sid)) = (store, session_id)
                     && flusher.due(std::time::Instant::now())
                     && !flush_lane.busy()
                 {
                     let batch = flusher.take_batch();
-                    if !batch.is_empty() {
+                    if batch.is_empty() {
+                        // One open delta run held: nothing to land, but
+                        // the scan must stay once per window — re-arm
+                        // (see rearm_after_empty_take).
+                        flusher.rearm_after_empty_take(std::time::Instant::now());
+                    } else {
                         let task_store = store.to_owned();
                         let sid = sid.to_owned();
                         let tx = flush_lane.send(batch.clone());
@@ -5248,7 +5315,9 @@ async fn drive_turn(
                     // rule as the hangup arm: the flusher's own
                     // residue, never the completed-turn view.
                     drop(run);
-                    flusher.settle(&mut flush_lane);
+                    // Wait out an in-flight mid-turn write before the
+                    // residue drain filters (settle_waiting, review fix).
+                    flusher.settle_waiting(&mut flush_lane).await;
                     if let Some(store) = store
                         && flusher.has_residue()
                     {
@@ -10635,6 +10704,142 @@ mod tests {
             batch.iter().map(|e| e.seq).collect::<Vec<_>>(),
             vec![5, 6],
             "the landed 3..=4 are dropped, the unlanded tail is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_settle_waiting_waits_out_inflight_before_tail() {
+        // The third double-write window (2026-09-21 review fix): the
+        // turn-end arms' tail predicate filters against the flusher
+        // cursor, so a batch whose blocking write is still in flight must
+        // be waited out and settled BEFORE any tail runs — the try-observe
+        // settle leaves the cursor stale and the tail re-appends the
+        // in-flight batch's lines (two successful appends of one batch).
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        for seq in 1..=4 {
+            flusher.push(event(seq));
+        }
+        flusher.push(turn_usage_event(5, 0, 0, 0));
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 5, "the closer lands the run");
+        let mut lane = super::FlushLane::new();
+        let tx = lane.send(batch);
+        // In flight and unreported: the try-observe settle must NOT
+        // advance the cursor — the stale-cursor premise a bare tail
+        // would filter on (the pre-fix duplicate shape).
+        flusher.settle(&mut lane);
+        assert_eq!(
+            flusher.cursor, 0,
+            "an unreported write leaves the cursor stale"
+        );
+        // The write reports late; the waiting settle absorbs the outcome
+        // and advances the cursor before any tail predicate runs.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+        flusher.settle_waiting(&mut lane).await;
+        assert_eq!(
+            flusher.cursor, 5,
+            "the waited-out batch advances the cursor"
+        );
+        assert!(
+            flusher.pending.iter().all(|event| event.seq > 5),
+            "no landed seq survives in pending"
+        );
+        assert!(!lane.busy(), "the waited-out outcome frees the lane");
+    }
+
+    #[test]
+    fn test_settle_failure_dedups_resync_overlap_copies() {
+        // The failure arm's dedup (2026-09-21 review fix): a resync
+        // overlap re-inserts the failed batch's seqs BEHIND the prepend,
+        // so the duplicates are non-adjacent and the bare dedup_by_key
+        // kept both copies; sort-then-dedup leaves one copy per seq
+        // whatever the interleaving was.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        for seq in 1..=4 {
+            flusher.push(event(seq));
+        }
+        flusher.push(turn_usage_event(5, 0, 0, 0));
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 5, "the closer lands the run");
+        // The resync runs while the (doomed) write is in flight: the
+        // mirror re-inserts 1..=6 behind the taken prefix.
+        flusher.resync_from(vec![
+            event(1),
+            event(2),
+            event(3),
+            event(4),
+            turn_usage_event(5, 0, 0, 0),
+            event(6),
+        ]);
+        flusher.settle_attempt(batch, false);
+        let kept: Vec<u64> = flusher.pending.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            kept,
+            vec![1, 2, 3, 4, 5, 6],
+            "one copy per seq survives, in seq order: {kept:?}"
+        );
+        assert!(flusher.degraded, "a failed attempt degrades the turn");
+        assert_eq!(flusher.cursor, 0, "a failed attempt advances nothing");
+    }
+
+    #[test]
+    fn test_empty_take_rearms_throttle_window() {
+        // The open-run scan gate (2026-09-21 review fix): a wholly open
+        // delta run takes an empty batch on every due check; the re-arm
+        // keeps the take_batch scan at once per window instead of once
+        // per ticker tick (and a closing event still lands within one
+        // window of its close).
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(500));
+        flusher.push(shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: 0,
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        });
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| {
+            t0.checked_add(std::time::Duration::from_millis(ms))
+                .expect("instant arithmetic stays in range")
+        };
+        assert!(!flusher.due(t0), "the fresh window gates the first scan");
+        assert!(flusher.due(at(500)), "the window opens at 500ms");
+        let batch = flusher.take_batch();
+        assert!(batch.is_empty(), "an open run takes empty");
+        flusher.rearm_after_empty_take(at(500));
+        assert!(
+            !flusher.due(at(500)),
+            "the re-arm gates the next scan to a fresh window"
+        );
+        assert!(
+            flusher.due(at(1000)),
+            "the window reopens one interval later"
         );
     }
 

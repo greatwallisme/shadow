@@ -122,10 +122,23 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   前 busy 为真、不派新批（detach 与 requeue 机制退役；慢盘超窗时跳窗，
   事件由后窗或完成臂尾部补齐）；settle 成功臂清偿——cursor 推进同步清
   出 pending 中不大于 cursor 的重入副本；take_batch 落盘前缀过滤兜底
-  （不大于 cursor 的事件永不出批），settle 失败前插加 dedup_by_key 防
-  重入副本与失败批共存。既有不变量全部保持：游标不跨未落盘间隙、完成臂
-  先 settle 再过滤、fsync 不驻留事件循环、500ms 节流窗与闭合批切分不变
+  （不大于 cursor 的事件永不出批），settle 失败前插排序去重
+  （sort_unstable_by_key 加 dedup_by_key——重入副本排在前插批之后、重复
+  不相邻，裸 dedup_by_key 会双副本并存；2026-09-21 同日评审修订）。既有
+  不变量全部保持：游标不跨未落盘间隙、收尾臂先 settle 再过滤、fsync 不
+  驻留事件循环、500ms 节流窗与闭合批切分不变
 <!-- lint-ack: observable-decision-coverage — 由单飞跳窗与重入清偿两场景覆盖 -->
+- 收尾臂在途结算等待与空批重窗（155 修订 2026-09-21 同日评审修复，第三
+  双写窗口）：settle 的 try_recv 观察不到写盘未回报的批次，回合四个收
+  尾臂（完成 Ok、完成 Err、挂断、输入死）紧随其后的尾谓词按陈旧 cursor
+  过滤，会把在途批事件再追加一遍而 lane 写随后落盘——同一批事件两次成
+  功 append。收尾臂改 settle_waiting：取走在途完成口并等待其回报（已回
+  报即返回，写任务死亡按失败结算），游标先到真实盘面再过滤；等待无额外
+  代价——尾写本就要在同一父文件锁上排队。空批重窗：整块开放 delta 块每
+  窗取批为空，空批不派发后节流锚无人刷新，take_batch 全量扫描退化为每
+  tick 一次——空批时 rearm_after_empty_take 重置节流锚，扫描恢复每窗
+  一次，闭合事件仍在一个窗内落盘
+<!-- lint-ack: observable-decision-coverage — 由收尾臂等待、排序去重与空批重窗三场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
   （reconstruct_messages）、cli interactive.rs（resume 种子路径）、core
@@ -184,8 +197,9 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   挂断/输入流死臂禁止以 agent.last_events() 为落盘源（被 drop 的 future
   从未到过其赋值点）；中途刷盘失败禁止无退避逐 tick 重试（一次失败即
   degraded，完成臂尾部补齐）；fsync 禁止驻留事件循环（经 spawn_blocking
-  阻塞任务执行）；完成臂尾部落盘必须先 settle 在途刷盘结果再过滤（游标
-  反映真实盘面，防止尾部重写任务刚落的行）；中途刷盘禁止 detach 在途批
+  阻塞任务执行）；收尾臂尾部落盘必须先 settle 并等待在途写回报再过滤
+  （try_recv 观察不到未回报批，按陈旧 cursor 过滤会把在途批事件二次追
+  加——settle_waiting，2026-09-21 同日评审修订）；中途刷盘禁止 detach 在途批
   （单飞纪律：在途未回报不派新批——被 detach 批的落盘结果不可知，重排
   队副本会双写已落盘行）；take_batch 禁止产出不大于游标的事件（已落盘
   行不得二次追加）
@@ -509,6 +523,36 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   当 take_batch 取批
   那么 已落盘的 3..=4 被丢弃、出批仅含 5..=6（兜底保证任何重入路径都
   不能二次追加已落盘行）
+
+场景: 收尾臂等待在途写回报再过滤（critical）
+  标签: critical
+  测试:
+    过滤: test_settle_waiting_waits_out_inflight_before_tail
+    层级: 单元
+  假设 批次 1..=5 已取走并派发、完成口尚未回报（写盘在途）
+  当 try-observe settle 观察不到回报（cursor 仍为 0）、随后 settle_waiting
+  等待完成口回报成功
+  那么 cursor 推进至 5 且 pending 无不大于 5 的 seq（尾谓词按真实盘面
+  过滤，在途批不再被尾写二次追加）；lane 复归空闲
+
+场景: 失败臂重入副本排序去重
+  测试:
+    过滤: test_settle_failure_dedups_resync_overlap_copies
+    层级: 单元
+  假设 批次 1..=5 已取走且写盘失败、resync 把 1..=6 灌回 pending（副本
+  位于前插批之后、重复不相邻）
+  当 settle 提交走失败臂排序去重
+  那么 pending 恰含 1..=6 各一份且按 seq 升序、cursor 仍为 0、回合
+  degraded（裸 dedup_by_key 留双副本的形态不再出现）
+
+场景: 空批取批重窗节流
+  测试:
+    过滤: test_empty_take_rearms_throttle_window
+    层级: 单元
+  假设 pending 仅含一条未闭合 TextDelta（整块开放 run）、节流窗 500ms
+  当 窗到取批为空并 rearm_after_empty_take 重置节流锚
+  那么 同一时刻 due 为假、一个窗后 due 复真（开放块期 take_batch 全量
+  扫描维持每窗一次，不随 ticker 每 tick 重扫）
 
 场景: 写边界计数推进结构守卫
   测试:
