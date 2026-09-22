@@ -1,7 +1,7 @@
 //! Feature-flag registry, runtime state and the `/experimental` command logic
 //! (contract 024).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -71,7 +71,10 @@ impl FlagRegistry {
         Self { definitions }
     }
 
-    /// The built-in flag catalogue (contract 024).
+    /// The built-in flag catalogue (contract 024). Names are stable
+    /// identifiers: `experimental_lua` predates the kebab-case convention of
+    /// the other entries and keeps its spelling for `[flags]` config-key
+    /// stability (a rename would strand existing user tables).
     #[must_use]
     pub fn builtin() -> Self {
         Self {
@@ -123,6 +126,12 @@ impl FlagRegistry {
     }
 }
 
+/// The catalogue names with a production consumer wired (contract 221):
+/// the declarative ledger `render` annotates against. Every name here must
+/// exist in [`FlagRegistry::builtin`] (the catalogue guard test pins it),
+/// and a flag outside this list flips as a no-op — `render` says so.
+const WIRED_FLAGS: [&str; 1] = ["experimental_lua"];
+
 /// One recorded runtime flip, retained for diagnostics attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlagChange {
@@ -136,15 +145,23 @@ pub struct FlagChange {
     pub at: DateTime<Utc>,
 }
 
+/// The recorded-flip ledger's retention cap (contract 024 revision):
+/// attribution needs the recent window, not unbounded history — the ledger
+/// keeps the most recent 256 flips.
+const CHANGES_CAP: usize = 256;
+
 /// A session-variable runtime switch over a [`FlagRegistry`].
 ///
-/// The current values are stored out-of-band from the immutable catalogue so a
-/// flip never mutates the registry and never changes the cache key.
+/// The current values are stored out-of-band from the immutable catalogue so
+/// a flip never mutates the registry and never touches the prompt surface:
+/// toggling a flag leaves the request bytes unchanged (contract 005 latch
+/// discipline; the end-to-end guard is contract 221's
+/// `test_flag_flip_preserves_request_bytes`).
 #[derive(Debug, Clone)]
 pub struct FlagState {
     registry: Arc<FlagRegistry>,
     values: Arc<RwLock<BTreeMap<String, bool>>>,
-    changes: Arc<RwLock<Vec<FlagChange>>>,
+    changes: Arc<RwLock<VecDeque<FlagChange>>>,
 }
 
 impl FlagState {
@@ -154,24 +171,34 @@ impl FlagState {
         Self {
             registry,
             values: Arc::new(RwLock::new(BTreeMap::new())),
-            changes: Arc::new(RwLock::new(Vec::new())),
+            changes: Arc::new(RwLock::new(VecDeque::new())),
         }
     }
 
     /// The built-in catalogue with `overrides` applied as the initial runtime
     /// value of the same-named flags (contract 164: the `[flags]` config
-    /// table feeds this at startup). Overrides outside the catalogue are
-    /// rejected by the config parser first, so a miss here is a catalogue
-    /// roll-off and must not fail the session build. A seed the catalogue
-    /// refuses (an EXPIRED flag — `set` errors while `is_enabled` quietly
-    /// reports the default) is returned as a diagnostic: the caller surfaces
-    /// it instead of letting the declared value silently do nothing
+    /// table feeds this at startup). The config gate
+    /// (`shadow-config::flags_from_config`) hard-fails unknown names before
+    /// they reach this constructor — the typo discipline, so a rolled-off
+    /// flag's stale `[flags]` key fails the STARTUP there and the operator
+    /// removes the key. A seed this catalogue still refuses (an EXPIRED
+    /// flag — `set` errors while `is_enabled` quietly reports the default)
+    /// is degraded to a named diagnostic here, never a silent no-op
     /// (contract 164 review fix F12).
     pub fn from_overrides_report(
         overrides: impl IntoIterator<Item = (String, bool)>,
     ) -> (Self, Vec<String>) {
+        Self::from_overrides_report_at(overrides, Utc::now())
+    }
+
+    /// [`Self::from_overrides_report`] against an explicit clock — the seam
+    /// that keeps expiry behavior off the wall clock (contract 024
+    /// revision). Private: the production entry stays the wall-clock form.
+    fn from_overrides_report_at(
+        overrides: impl IntoIterator<Item = (String, bool)>,
+        now: DateTime<Utc>,
+    ) -> (Self, Vec<String>) {
         let state = Self::new(Arc::new(FlagRegistry::builtin()));
-        let now = Utc::now();
         let mut warnings = Vec::new();
         for (name, value) in overrides {
             if let Err(error) = state.set(&name, value, now) {
@@ -237,42 +264,32 @@ impl FlagState {
         let from = values.get(name).copied().unwrap_or(def.default);
         values.insert(name.to_owned(), value);
         drop(values);
-        self.changes
+        let mut changes = self
+            .changes
             .write()
-            .expect("flag changes lock not poisoned")
-            .push(FlagChange {
-                name: name.to_owned(),
-                from,
-                to: value,
-                at: now,
-            });
+            .expect("flag changes lock not poisoned");
+        changes.push_back(FlagChange {
+            name: name.to_owned(),
+            from,
+            to: value,
+            at: now,
+        });
+        if changes.len() > CHANGES_CAP {
+            changes.pop_front();
+        }
         Ok(value)
     }
 
-    /// The recorded flips, oldest first.
+    /// The recorded flips, oldest first, capped at the most recent 256
+    /// entries (the retention window, not the full history).
     #[must_use]
     pub fn changes(&self) -> Vec<FlagChange> {
         self.changes
             .read()
             .expect("flag changes lock not poisoned")
-            .clone()
-    }
-
-    /// A stable fingerprint of the flag *names*, unchanged by value flips.
-    ///
-    /// The core uses this as part of the cache-key identity: toggling a
-    /// session-variable flag never invalidates the prompt-cache prefix
-    /// (contract 005).
-    #[must_use]
-    pub fn cache_key(&self) -> String {
-        let mut names = self.registry.names().collect::<Vec<_>>();
-        names.sort_unstable();
-        let mut bytes = Vec::new();
-        for name in &names {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'\n');
-        }
-        format!("{:016x}", shadow_protocol::fnv1a(&bytes))
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -300,11 +317,13 @@ impl ExperimentalCommand {
         let mut lines = Vec::new();
         for def in &active {
             let value = state.is_enabled_at(&def.name, now);
+            let wired = WIRED_FLAGS.contains(&def.name.as_str());
             lines.push(format!(
-                "{:<32} {:<8} {}",
+                "{:<32} {:<8} {}{}",
                 def.name,
                 if value { "on" } else { "off" },
-                def.description
+                def.description,
+                if wired { "" } else { " (not yet wired)" },
             ));
         }
         lines.push(format!(
@@ -326,7 +345,9 @@ impl ExperimentalCommand {
         now: DateTime<Utc>,
     ) -> Result<String, FlagError> {
         let applied = state.set(name, value, now)?;
-        Ok(format!("{name}: {applied}"))
+        // The confirmation carries the same on/off vocabulary as `render` —
+        // one command face, one lexicon (contract 221).
+        Ok(format!("{name}: {}", if applied { "on" } else { "off" }))
     }
 }
 
@@ -336,7 +357,9 @@ mod tests {
 
     use chrono::{Duration, TimeZone, Utc};
 
-    use super::{ExperimentalCommand, FlagDefinition, FlagError, FlagRegistry, FlagState};
+    use super::{
+        ExperimentalCommand, FlagDefinition, FlagError, FlagRegistry, FlagState, WIRED_FLAGS,
+    };
 
     fn fixed_now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap()
@@ -406,9 +429,18 @@ mod tests {
         assert!(rendered.contains("off"));
         assert!(rendered.contains("streaming-ui-deltas"));
         assert!(rendered.contains("on"));
-        // A toggle applies immediately and is reflected in the next render.
-        ExperimentalCommand::apply(&state, "beta-parallel-orchestrator", true, now)
-            .expect("toggle applies");
+        // Contract 221: a flag without a production consumer says so — a
+        // toggle on it would be a no-op, and the render never hides that.
+        assert!(rendered.contains("not yet wired"));
+        // A toggle applies immediately and is reflected in the next render;
+        // the confirmation carries the same on/off vocabulary (contract 221).
+        let confirmation =
+            ExperimentalCommand::apply(&state, "beta-parallel-orchestrator", true, now)
+                .expect("toggle applies");
+        assert!(
+            confirmation.contains("beta-parallel-orchestrator: on"),
+            "{confirmation}"
+        );
         assert!(state.is_enabled("beta-parallel-orchestrator"));
         let re_render = ExperimentalCommand::render(&state, now);
         assert!(re_render.contains("beta-parallel-orchestrator"));
@@ -416,25 +448,39 @@ mod tests {
     }
 
     #[test]
-    fn test_flag_flip_latch() {
+    fn test_changes_capped_ring() {
+        // Contract 024 revision: the flip ledger keeps the most recent 256
+        // entries — a long session of toggles is bounded memory, and the
+        // window's oldest entry is the first flip that survived the cap.
         let registry = Arc::new(FlagRegistry::builtin());
         let state = FlagState::new(registry);
         let now = fixed_now();
-        let before = state.cache_key();
-        state
-            .set("beta-parallel-orchestrator", true, now)
-            .expect("toggles");
-        state
-            .set("beta-parallel-orchestrator", false, now)
-            .expect("toggles");
-        let after = state.cache_key();
-        assert_eq!(before, after, "a value flip never changes the cache key");
-        // The flip is attributable to a recorded change.
+        let total = super::CHANGES_CAP + 44;
+        for index in 0..total {
+            state
+                .set("beta-parallel-orchestrator", index % 2 == 0, now)
+                .expect("toggles");
+        }
         let changes = state.changes();
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].name, "beta-parallel-orchestrator");
-        assert!(!changes[0].from);
-        assert!(changes[0].to);
+        assert_eq!(changes.len(), super::CHANGES_CAP);
+        // The retained window starts at flip 44: its `from` is flip 43's
+        // value (false), and the last entry is flip 299 (odd index → false).
+        assert!(!changes[0].from && changes[0].to);
+        assert!(!changes[super::CHANGES_CAP - 1].to);
+    }
+
+    #[test]
+    fn test_wired_flags_in_catalogue() {
+        // Contract 221: every name on the wired ledger must exist in the
+        // catalogue — a roll-off that strands a wired name turns this red
+        // instead of leaving dead consumption behind.
+        let registry = FlagRegistry::builtin();
+        for name in WIRED_FLAGS {
+            assert!(
+                registry.get(name).is_some(),
+                "wired flag {name} must stay in the catalogue"
+            );
+        }
     }
 
     #[test]
@@ -499,12 +545,33 @@ mod tests {
     fn test_from_overrides_seeds_runtime_values() {
         // Contract 164: the `[flags]` config table seeds the initial runtime
         // value of same-named catalogue flags; the rest keep their defaults.
-        let state = FlagState::from_overrides([("experimental_lua".to_owned(), true)]);
-        assert!(state.is_enabled("experimental_lua"));
-        assert!(!state.is_enabled("beta-parallel-orchestrator"));
-        // A catalogue miss is a no-op, never an error (the config gate
-        // rejects unknown names before they reach the state).
-        let state = FlagState::from_overrides([("rolled-off".to_owned(), true)]);
-        assert!(!state.is_enabled("rolled-off"));
+        // The explicit clock keeps the assertion off the wall clock — the
+        // 2030 expiry would otherwise turn this red on its own date.
+        let now = fixed_now();
+        let (state, warnings) =
+            FlagState::from_overrides_report_at([("experimental_lua".to_owned(), true)], now);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(state.is_enabled_at("experimental_lua", now));
+        assert!(!state.is_enabled_at("beta-parallel-orchestrator", now));
+        // A catalogue miss is a no-op diagnostic, never an error (the config
+        // gate rejects unknown names before they reach the state).
+        let (state, warnings) =
+            FlagState::from_overrides_report_at([("rolled-off".to_owned(), true)], now);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(!state.is_enabled_at("rolled-off", now));
+    }
+
+    #[test]
+    fn test_expired_seed_reports_default_at_clock() {
+        // The 2030 expiry is production behavior, not a time bomb: past the
+        // date a seeded value is ignored (the default answers) and the seed
+        // is reported — pinned deterministically under the explicit clock
+        // instead of failing on the wall clock's own schedule.
+        let after = Utc.with_ymd_and_hms(2030, 6, 1, 0, 0, 0).unwrap();
+        let (state, warnings) =
+            FlagState::from_overrides_report_at([("experimental_lua".to_owned(), true)], after);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("expired"), "{warnings:?}");
+        assert!(!state.is_enabled_at("experimental_lua", after));
     }
 }

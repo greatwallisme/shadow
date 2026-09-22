@@ -7,12 +7,14 @@
 //!   when the feature is enabled (see `shadow-flag-demo`).
 //! - **Runtime** — a session-variable switch ([`FlagState`]) that can be
 //!   browsed and toggled through the `/experimental` command
-//!   ([`ExperimentalCommand`]).
+//!   ([`ExperimentalCommand`], wired onto the dispatcher by contract 221).
 //!
-//! A runtime flag flip never changes the cache key: [`FlagState::cache_key`]
-//! fingerprints only the flag *names*, so toggling a value leaves the stable
-//! prefix untouched (contract 005 latch discipline, §7.1). Expired flags are
-//! removed from the toggleable surface and their runtime value is ignored.
+//! A runtime flag flip never changes the request bytes: values live in an
+//! out-of-band side table and never enter the system prompt or the stable
+//! prefix (contract 005 latch discipline, §7.1 — the end-to-end guard is
+//! `test_flag_flip_preserves_request_bytes`, contract 221). Expired flags
+//! are removed from the toggleable surface and their runtime value is
+//! ignored.
 
 mod registry;
 

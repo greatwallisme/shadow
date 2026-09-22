@@ -338,6 +338,10 @@ struct TuiAssembly {
     /// launch profile for a fresh session, the session HEADER's profile when
     /// resuming. The TUI marker and the command-surface filter read this.
     startup_profile: shadow_protocol::StartupProfile,
+    /// Contract 221: the session's runtime feature flags (`None` under the
+    /// Minimal profile, contract 207) — carried to the loop for the
+    /// `/experimental` arm.
+    flags: Option<std::sync::Arc<shadow_flags::FlagState>>,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -486,9 +490,17 @@ async fn build_agent(
     // Contract 207: Minimal treats the experimental channel as off — the
     // flag state is an input of that channel alone, so under Minimal it is
     // neither computed nor validated (the same off face as the wiring).
-    if !effective_profile.is_minimal() {
-        let flags = crate::run::flag_state_from(config.as_ref())?;
-        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
+    // Contract 221: the flag state outlives the wiring now — the loop holds
+    // it for `/experimental` — but under Minimal it is still neither
+    // computed nor validated (contract 207: the flag state is an input of
+    // the experimental channel alone).
+    let flags = if effective_profile.is_minimal() {
+        None
+    } else {
+        Some(crate::run::flag_state_from(config.as_ref())?)
+    };
+    if let Some(flags) = flags.as_ref() {
+        crate::run::wire_lua_into_registry(&mut registry, flags, config.as_ref(), &cwd).await?;
     }
     let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
@@ -606,6 +618,7 @@ async fn build_agent(
             fresh_session: false,
             startup,
             startup_profile: effective_profile,
+            flags,
         })
     } else {
         let store = crate::run::session_store();
@@ -634,6 +647,7 @@ async fn build_agent(
             fresh_session: true,
             startup,
             startup_profile,
+            flags,
         })
     }
 }
@@ -694,6 +708,7 @@ async fn run_tui(
         fresh_session,
         startup,
         startup_profile,
+        flags,
     } = assembled;
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
@@ -831,6 +846,7 @@ async fn run_tui(
             runtime_effort: &mut runtime_effort,
             branch: &branch,
             skills,
+            flags: flags.as_deref(),
             recaller: recaller.as_ref(),
             mcp_background,
             debug_tx,
@@ -2802,6 +2818,9 @@ struct TuiLoop<'a> {
     runtime_effort: &'a mut shadow_tui::render::EffortLevel,
     branch: &'a str,
     skills: Vec<shadow_skills::Skill>,
+    /// Contract 221: the session's runtime feature flags (`None` under the
+    /// Minimal profile, contract 207) — the `/experimental` arm's state.
+    flags: Option<&'a shadow_flags::FlagState>,
     recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
     /// Contract 186: the background MCP wiring rides the loop; its arm lands
     /// the registration (declaration order), the prompt rebuild and the
@@ -2852,6 +2871,7 @@ async fn event_loop(
         debug_tx,
         startup_prefill,
         mut title_pending,
+        flags,
     } = ctx;
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
@@ -3852,6 +3872,7 @@ async fn event_loop(
                     tool_context,
                     recaller,
                     &dispatcher,
+                    flags,
                     command_profile,
                     &sources,
                     &mcp_background,
@@ -3987,6 +4008,7 @@ async fn submit_route(
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     dispatcher: &shadow_commands::CommandDispatcher,
+    flags: Option<&shadow_flags::FlagState>,
     command_profile: shadow_protocol::StartupProfile,
     sources: &crate::completion::CompletionSources,
     mcp_background: &crate::run::McpBackgroundWiring,
@@ -4421,6 +4443,20 @@ async fn submit_route(
         // request body and the status bar mirrors it; the config
         // file is never touched. An absent argument shows the
         // current level and the valid set.
+        SubmitRoute::Experimental(parsed) => {
+            // Contract 221: the runtime flag surface — a purely local state
+            // read/write, no model turn, no session event; errors render as
+            // named notices, never silent no-ops.
+            let outcome = match parsed {
+                Err(usage) => Err(usage),
+                Ok(action) => experimental_output(flags, dispatcher, &action),
+            };
+            match outcome {
+                Ok(text) => model.info_notice(text),
+                Err(message) => model.apply(transient_error_event("experimental", &message)),
+            }
+            return RouteOutcome::Handled;
+        }
         SubmitRoute::Effort(parsed) => {
             match parsed {
                 Err(usage) => {
@@ -6125,10 +6161,12 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
 /// The builtin names a profile filters out of the command surface
 /// (contract 207): the memory domain — under Minimal the memory pipeline
 /// never loads (no store, no recaller), so `/dream` and `/remember` have
-/// nothing to act on. A filtered name reads as unregistered: absent from
-/// the completion menu, and a hard-typed line gets the same
+/// nothing to act on — and the experimental channel (contract 221): under
+/// Minimal the flag state is never built (207), so `/experimental` has
+/// nothing to browse or toggle. A filtered name reads as unregistered:
+/// absent from the completion menu, and a hard-typed line gets the same
 /// unknown-command error any unregistered name produces.
-const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember"];
+const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember", "experimental"];
 
 /// The host-routed names a profile filters out (contract 207): `/mcp` —
 /// under Minimal zero MCP servers are wired, so the server panel has
@@ -6181,6 +6219,7 @@ pub(crate) fn dispatcher_for_profile(
         ("remember", shadow_commands::Builtin::Remember),
         ("effort", shadow_commands::Builtin::Effort),
         ("rewind", shadow_commands::Builtin::Rewind),
+        ("experimental", shadow_commands::Builtin::Experimental),
     ] {
         if !builtin_command_allowed(profile, name) {
             continue;
@@ -6361,8 +6400,33 @@ pub enum SubmitRoute {
     /// argument form exists — any trailing text is ignored, the `/status`
     /// discipline.
     Rewind,
+    /// The experimental command (contract 221): browse and toggle the
+    /// runtime feature flags — a purely local state read/write, no model
+    /// turn, no session event. Carries the parsed action or the usage
+    /// error text; the host arm holds the session's flag state.
+    Experimental(Result<ExperimentalAction, String>),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
+}
+
+/// One parsed `/experimental` action (contract 221): the argument grammar
+/// of the runtime flag surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExperimentalAction {
+    /// `/experimental` — render the catalogue.
+    List,
+    /// `/experimental <name>` — flip the named flag.
+    Flip {
+        /// The flag name.
+        name: String,
+    },
+    /// `/experimental <name> on|off` — set the named flag explicitly.
+    Set {
+        /// The flag name.
+        name: String,
+        /// The explicit target value.
+        value: bool,
+    },
 }
 
 /// Advances the runtime permission mode by one shift+tab step (contract
@@ -6422,11 +6486,95 @@ fn cli_effort_to_display(effort: shadow_provider::EffortLevel) -> shadow_tui::re
     }
 }
 
+/// The `/experimental` usage error for an unparseable argument (contract
+/// 221): names the offending token and restates the grammar.
+fn experimental_usage(offending: &str) -> String {
+    format!("invalid argument `{offending}` (usage: /experimental [<name> [on|off]])")
+}
+
+/// Parses the `/experimental` argument tail (contract 221): no argument is
+/// the list form, `<name>` flips, `<name> on|off` sets, anything else is
+/// the usage error the host arm renders.
+fn parse_experimental(arg: &str) -> Result<ExperimentalAction, String> {
+    if arg.is_empty() {
+        return Ok(ExperimentalAction::List);
+    }
+    let mut parts = arg.split_whitespace();
+    let name = parts.next().unwrap_or_default();
+    match parts.next() {
+        None => Ok(ExperimentalAction::Flip {
+            name: name.to_owned(),
+        }),
+        Some("on") => match parts.next() {
+            None => Ok(ExperimentalAction::Set {
+                name: name.to_owned(),
+                value: true,
+            }),
+            Some(extra) => Err(experimental_usage(extra)),
+        },
+        Some("off") => match parts.next() {
+            None => Ok(ExperimentalAction::Set {
+                name: name.to_owned(),
+                value: false,
+            }),
+            Some(extra) => Err(experimental_usage(extra)),
+        },
+        Some(value) => Err(experimental_usage(value)),
+    }
+}
+
+/// The `/experimental` route (contract 221), `None` when the line is not
+/// this command — the same word-boundary rule as `/effort`:
+/// "/experimentalfoo" is NOT this command.
+fn experimental_route(trimmed: &str) -> Option<SubmitRoute> {
+    let rest = trimmed
+        .strip_prefix("/experimental")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))?;
+    // Parse here so the route carries the outcome — the host arm only
+    // applies state and renders.
+    Some(SubmitRoute::Experimental(parse_experimental(rest.trim())))
+}
+
+/// Runs one parsed `/experimental` action against the session's flag state
+/// (contract 221). Pure over the collaborators so every output face is
+/// directly testable. `None` flags is the Minimal face (contract 207): the
+/// dispatcher filter answers with the same unknown-command error any
+/// unregistered name gets. Errors are named, never silent.
+fn experimental_output(
+    flags: Option<&shadow_flags::FlagState>,
+    dispatcher: &shadow_commands::CommandDispatcher,
+    action: &ExperimentalAction,
+) -> Result<String, String> {
+    let Some(state) = flags else {
+        return match dispatcher.dispatch("experimental", "") {
+            shadow_commands::CommandResult::Output(text) => Ok(text),
+            shadow_commands::CommandResult::Error(error) => Err(error.to_string()),
+        };
+    };
+    let now = chrono::Utc::now();
+    match action {
+        ExperimentalAction::List => Ok(shadow_flags::ExperimentalCommand::render(state, now)),
+        ExperimentalAction::Flip { name } => {
+            let value = !state.is_enabled(name);
+            shadow_flags::ExperimentalCommand::apply(state, name, value, now)
+                .map_err(|error| error.to_string())
+        }
+        ExperimentalAction::Set { name, value } => {
+            shadow_flags::ExperimentalCommand::apply(state, name, *value, now)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
 /// Routes one submitted line (contracts 141/142/160/178). The quit
 /// classification wins first so `/quit` is never reinterpreted; `/compact`
 /// (with its optional focus text), `/clear` and the memory pair come before
 /// the generic slash arm so they keep their host paths; the `!!` prefix must
 /// be tested before `!` or every excluded run would lose its marker.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one routing table per submitted line: the arm ORDER is the priority contract (141/142/160/178/207/221), and splitting the table hides it"
+)]
 #[must_use]
 pub fn route_submit(line: &str) -> SubmitRoute {
     if matches!(classify_submit(line), SubmitOutcome::Quit) {
@@ -6497,6 +6645,9 @@ pub fn route_submit(line: &str) -> SubmitRoute {
                 })
         };
         return SubmitRoute::Effort(parsed);
+    }
+    if let Some(route) = experimental_route(trimmed) {
+        return route;
     }
     if trimmed == "/mcp" {
         // Contract 183 revision: the local MCP panel — `/mcp` alone is the
@@ -16076,6 +16227,112 @@ mod tests {
     }
 
     #[test]
+    fn test_experimental_route_parses_forms() {
+        use super::{ExperimentalAction, SubmitRoute, route_submit};
+        // Contract 221: the argument grammar routes before the dispatcher —
+        // list, flip, explicit set, the usage error, and the word-boundary
+        // rule ("/experimentalfoo" is NOT the command).
+        assert_eq!(
+            route_submit("/experimental"),
+            SubmitRoute::Experimental(Ok(ExperimentalAction::List))
+        );
+        assert_eq!(
+            route_submit("/experimental experimental_lua"),
+            SubmitRoute::Experimental(Ok(ExperimentalAction::Flip {
+                name: "experimental_lua".to_owned()
+            }))
+        );
+        assert_eq!(
+            route_submit("/experimental experimental_lua on"),
+            SubmitRoute::Experimental(Ok(ExperimentalAction::Set {
+                name: "experimental_lua".to_owned(),
+                value: true
+            }))
+        );
+        assert_eq!(
+            route_submit("/experimental experimental_lua off"),
+            SubmitRoute::Experimental(Ok(ExperimentalAction::Set {
+                name: "experimental_lua".to_owned(),
+                value: false
+            }))
+        );
+        let route = route_submit("/experimental experimental_lua turbo");
+        assert!(
+            matches!(
+                &route,
+                SubmitRoute::Experimental(Err(message)) if message.contains("usage")
+            ),
+            "an unparseable value is the usage error: {route:?}"
+        );
+        assert_ne!(
+            route_submit("/experimentalfoo"),
+            SubmitRoute::Experimental(Ok(ExperimentalAction::List)),
+            "the word-boundary rule keeps the joined form off this route"
+        );
+    }
+
+    #[test]
+    fn test_experimental_output_faces() {
+        use super::{ExperimentalAction, dispatcher_for_profile, experimental_output};
+        // Contract 221: the arm's whole output surface, pure over the flag
+        // state — list (with the wired annotation), flip, explicit set,
+        // unknown name, and the Minimal filter face.
+        let dispatcher = dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let flags = std::sync::Arc::new(shadow_flags::FlagState::from_overrides([(
+            "experimental_lua".to_owned(),
+            true,
+        )]));
+        let listed = experimental_output(Some(&flags), &dispatcher, &ExperimentalAction::List)
+            .expect("list renders");
+        assert!(listed.contains("experimental_lua"));
+        assert!(listed.contains("not yet wired"), "{listed}");
+        let flipped = experimental_output(
+            Some(&flags),
+            &dispatcher,
+            &ExperimentalAction::Flip {
+                name: "experimental_lua".to_owned(),
+            },
+        )
+        .expect("flip applies");
+        assert!(flipped.contains("experimental_lua: off"), "{flipped}");
+        assert!(!flags.is_enabled("experimental_lua"));
+        let set = experimental_output(
+            Some(&flags),
+            &dispatcher,
+            &ExperimentalAction::Set {
+                name: "experimental_lua".to_owned(),
+                value: true,
+            },
+        )
+        .expect("set applies");
+        assert!(set.contains("experimental_lua: on"), "{set}");
+        assert!(flags.is_enabled("experimental_lua"));
+        let unknown = experimental_output(
+            Some(&flags),
+            &dispatcher,
+            &ExperimentalAction::Flip {
+                name: "not-a-flag".to_owned(),
+            },
+        );
+        assert!(
+            unknown
+                .as_ref()
+                .is_err_and(|message| message.contains("unknown feature flag")),
+            "an unknown name is a named error: {unknown:?}"
+        );
+        // The Minimal face (no flag state): the dispatcher filter answers
+        // with the unknown-command error any unregistered name gets.
+        let minimal = dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
+        let filtered = experimental_output(None, &minimal, &ExperimentalAction::List);
+        assert!(
+            filtered
+                .as_ref()
+                .is_err_and(|message| message.contains("unknown command")),
+            "the Minimal face is the filter's unknown-command shape: {filtered:?}"
+        );
+    }
+
+    #[test]
     fn test_minimal_command_surface_filtered() {
         // Contract 207: the builtin registration face and the host table
         // filter the disabled functional domains — /dream /remember (memory)
@@ -16112,6 +16369,21 @@ mod tests {
             !minimal_names.contains(&"dream") && !minimal_names.contains(&"remember"),
             "the memory domain is filtered from the builtin face: {minimal_names:?}"
         );
+        // Contract 221: the experimental channel joins the filter — under
+        // Minimal the flag state is never built (207), so `/experimental`
+        // reads as unregistered there too.
+        assert!(
+            !minimal_names.contains(&"experimental"),
+            "the experimental channel is filtered from the builtin face: {minimal_names:?}"
+        );
+        assert!(super::builtin_command_allowed(
+            shadow_protocol::StartupProfile::Full,
+            "experimental"
+        ));
+        assert!(!super::builtin_command_allowed(
+            shadow_protocol::StartupProfile::Minimal,
+            "experimental"
+        ));
         assert!(super::builtin_command_allowed(
             shadow_protocol::StartupProfile::Full,
             "dream"
@@ -16533,6 +16805,7 @@ mod tests {
             &tool_context,
             None,
             &dispatcher,
+            None,
             command_face,
             &sources,
             &mcp_background,

@@ -29,4 +29,3 @@ path = "src/bin/flag_demo.rs"
 [dependencies]
 chrono = { workspace = true }
 thiserror = { workspace = true }
-shadow-protocol = { path = "../shadow-protocol" }

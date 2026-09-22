@@ -16,7 +16,11 @@ satisfies: [REQ-SHADOW-026]
 - 两级门控：构建期死代码消除 + 运行期开关
 - flag 清单、默认值与过期机制
 - `/experimental` 命令浏览与开关 flag
-- flag 翻转属「会话内可变旗标」，遵循门闩纪律（§7.1），不影响缓存键
+- flag 翻转属「会话内可变旗标」，遵循门闩纪律（§7.1）：旗标值走旁路表，
+  永不进入系统提示或前缀拼装路径，翻转不改请求字节
+- `[flags]` 未知键在 config 门硬失败（typo 纪律，008 侧）；旗标下线后用户须自行
+  移除配置键，不得静默改行为
+- 翻转归因台账保留最近 256 条（环形上界）
 - 与配置分层（§9.1）与热加载（§9.3）联动
 <!-- lint-ack: decision-coverage — 与配置分层、热加载的联动由合约 008 与 019 覆盖，本合约仅声明参与 -->
 
@@ -48,8 +52,16 @@ satisfies: [REQ-SHADOW-026]
     过滤: test_build_time_dead_code_elimination
     层级: 集成
   假设 构建期 flag 为关闭
-  当 编译 release 二进制
-  那么 对应功能代码被消除且不在产物中
+  当 编译二进制产物（测试构建）
+  那么 对应功能代码被消除且不在编译产物中
+
+场景: 翻转归因环形上界
+  测试:
+    过滤: test_changes_capped_ring
+    层级: 单元
+  假设 连续切换超过 256 次
+  当 读取翻转归因台账
+  那么 只保留最近 256 条且次序最旧在前
 
 场景: 过期 flag 移除
   测试:
@@ -63,19 +75,27 @@ satisfies: [REQ-SHADOW-026]
 
 场景: /experimental 浏览与开关
   测试:
-    过滤: test_experimental_command
+    过滤: test_experimental_output_faces
     层级: 集成
   假设 运行中的会话
   当 执行 `/experimental`
   那么 列出 flags 且可切换开关并即时生效
 
-场景: flag 翻转门闩纪律
+场景: flag 翻转不改请求字节
   测试:
-    过滤: test_flag_flip_latch
-    层级: 单元
+    过滤: test_flag_flip_preserves_request_bytes
+    层级: 集成
   假设 会话内翻转一个 flag
-  当 检查请求字节
-  那么 缓存键不受影响且变更归因可诊断
+  当 抓取翻转后下一回合的请求字节
+  那么 与不翻转的对照逐字节相同且变更归因可诊断
+
+场景: 配置未知旗标名硬失败
+  测试:
+    过滤: test_flags_from_config_overrides_and_rejects_unknown
+    层级: 集成
+  假设 shadow.toml 的 [flags] 表含目录外键名
+  当 启动解析配置
+  那么 启动失败并点名键名与目录全集
 
 场景: 无效 flag 拒绝
   测试:

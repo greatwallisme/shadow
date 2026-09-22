@@ -10843,7 +10843,14 @@ mod tests {
         let pos = production
             .find(call)
             .unwrap_or_else(|| panic!("{file}: `{call}` call present"));
-        let start = pos.saturating_sub(400);
+        // Byte-arithmetic window: snap the start down to a char boundary —
+        // a fixed `pos - 400` can land inside a multi-byte UTF-8 char once
+        // any edit shifts the surrounding comments (the panic this guard
+        // itself must never trip).
+        let mut start = pos.saturating_sub(400);
+        while start > 0 && !production.is_char_boundary(start) {
+            start -= 1;
+        }
         assert!(
             production[start..pos].contains("is_minimal"),
             "{file}: `{call}` must sit behind the profile gate (contract 207)"
@@ -11207,6 +11214,81 @@ mod tests {
         assert_call_gated_207("interactive.rs", "crate::run::attach_lsp_faces(context");
         assert_call_gated_207("serve.rs", "crate::run::wire_lsp_into_registry(&registry");
         assert_call_gated_207("serve.rs", "crate::run::attach_lsp_faces(context");
+    }
+
+    #[test]
+    fn test_production_flag_reader_in_catalogue() {
+        // Contract 221 (the read-side guard): the production read literal
+        // must stay a catalogue name — a roll-off that strands the reader
+        // turns this red next to the source-grep guard.
+        assert!(
+            shadow_flags::FlagRegistry::builtin()
+                .get("experimental_lua")
+                .is_some(),
+            "the production reader's flag must stay in the catalogue"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flag_flip_preserves_request_bytes() {
+        // Contract 221 (the 024 latch anchor, end to end): a runtime flag
+        // flip between turns never changes the next request's bytes — the
+        // values live out-of-band and nothing in the request path reads
+        // them. The control run pins the harness itself: with no flip the
+        // two runs' second requests are byte-identical, so a red here means
+        // flag values leaked into the request composition.
+        async fn two_turn_bodies(
+            flip: Option<&shadow_flags::FlagState>,
+        ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_bodies = std::sync::Arc::clone(&bodies);
+            let sink = shadow_provider::DebugSink::new(move |report| {
+                if report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST {
+                    sink_bodies
+                        .lock()
+                        .expect("bodies lock")
+                        .push(report.message);
+                }
+            });
+            let provider = Arc::new(
+                ScriptedProvider::new(
+                    "deepseek-v4-flash",
+                    vec![
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "first".to_owned(),
+                        }],
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "second".to_owned(),
+                        }],
+                    ],
+                )
+                .with_debug_sink(sink),
+            );
+            let registry = Arc::new(builtin_registry());
+            let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+            let mut agent = AgentLoop::new(provider, registry, context);
+            agent.inject("one").expect("injects");
+            agent.run_turn().await.expect("first turn");
+            if let Some(flags) = flip {
+                flags
+                    .set("beta-parallel-orchestrator", true, chrono::Utc::now())
+                    .expect("flips");
+            }
+            agent.inject("two").expect("injects");
+            agent.run_turn().await.expect("second turn");
+            bodies
+        }
+        let flags = shadow_flags::FlagState::from_overrides(Vec::<(String, bool)>::new());
+        let flipped = two_turn_bodies(Some(&flags)).await;
+        let control = two_turn_bodies(None).await;
+        let flipped = flipped.lock().expect("bodies lock").clone();
+        let control = control.lock().expect("bodies lock").clone();
+        assert_eq!(flipped.len(), 2, "exactly the two scripted requests");
+        assert_eq!(flipped, control, "the flip never changes request bytes");
+        assert!(
+            !flipped[1].contains("beta-parallel-orchestrator"),
+            "the flag surface stays out of the request entirely"
+        );
     }
 
     #[tokio::test]

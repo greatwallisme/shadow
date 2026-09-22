@@ -94,6 +94,13 @@ pub enum Builtin {
     /// three-choice restore; this builtin only serves non-interactive
     /// dispatchers with the usage summary.
     Rewind,
+    /// `/experimental [name] [on|off]`: browse and toggle the runtime
+    /// feature flags (contract 221). Host-driven like `/effort` — the
+    /// interactive loop intercepts the line at `route_submit` and applies
+    /// the session's flag state through `shadow-flags`' command logic;
+    /// this builtin only serves non-interactive dispatchers with the
+    /// usage summary.
+    Experimental,
 }
 
 impl Builtin {
@@ -110,6 +117,7 @@ impl Builtin {
             Self::Remember => "Append a manual memory entry",
             Self::Effort => "Show or set the reasoning effort level",
             Self::Rewind => "Rewind files and/or conversation to a checkpoint",
+            Self::Experimental => "Browse and toggle experimental feature flags",
         }
     }
 }
@@ -132,6 +140,7 @@ impl CommandDispatcher {
         dispatcher.register("remember", Command::Builtin(Builtin::Remember));
         dispatcher.register("effort", Command::Builtin(Builtin::Effort));
         dispatcher.register("rewind", Command::Builtin(Builtin::Rewind));
+        dispatcher.register("experimental", Command::Builtin(Builtin::Experimental));
         dispatcher
     }
 
@@ -256,6 +265,14 @@ impl CommandDispatcher {
                 "rewind: interactive only — open /rewind in the TUI to pick a checkpoint"
                     .to_owned(),
             ),
+            // Contract 221: in a non-interactive dispatcher there is no flag
+            // state to toggle, so the builtin reports the usage contract. The
+            // interactive loop routes `/experimental` lines before dispatch
+            // and never reaches this arm.
+            Builtin::Experimental => CommandResult::Output(
+                "experimental: usage `/experimental` to list flags; `/experimental <name> [on|off]` (session only)"
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -312,6 +329,21 @@ mod effort_tests {
             dispatcher.dispatch_line("/nope"),
             CommandResult::Error(CommandError::UnknownCommand { .. })
         ));
+    }
+
+    #[test]
+    fn test_experimental_builtin_usage() {
+        // Contract 221: the non-interactive face is the usage summary — a
+        // dispatcher without flag state never toggles, and the stock table
+        // registers the command.
+        let dispatcher = CommandDispatcher::new();
+        assert!(
+            dispatcher.names().any(|name| name == "experimental"),
+            "the stock table registers /experimental"
+        );
+        let result = dispatcher.dispatch_line("/experimental");
+        let text = result.output().expect("the usage face is an output");
+        assert!(text.contains("usage"), "{text}");
     }
 
     #[test]

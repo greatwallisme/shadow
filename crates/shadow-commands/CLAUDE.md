@@ -8,7 +8,9 @@
 ## 边界
 
 - Lua 扩展命令经 `shadow-lua`（`LuaSandbox`/`RegisteredCommand`）执行，勿在此做沙箱逻辑
-- `/experimental` 命令逻辑（`ExperimentalCommand`）在 `shadow-flags`，不在此 crate
+- `/experimental` 命令逻辑在 `shadow-flags`（221 接线）：此处只有 `Builtin::Experimental`
+  壳（穷举枚举 + 非交互 usage 文案），交互面由 shadow-cli 的 `route_submit` 拦截并持
+  `FlagState`
 
 ## 验证
 

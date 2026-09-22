@@ -4,19 +4,35 @@
 
 ## 模块
 
-- `registry.rs` — `FlagState`：运行时开关，经 `/experimental` 命令浏览与切换（命令在 `shadow-commands`）
+- `registry.rs` — `FlagState`：运行时开关与 `ExperimentalCommand` 命令逻辑；
+  `/experimental` 的命令面接线在 shadow-commands（内建壳）+ shadow-cli（`route_submit`
+  拦截与处理臂，221），本 crate 不持有命令分派
 - `bin/flag_demo.rs` — `shadow-flag-demo`：build-time 演示 bin
 
 ## 关键不变量
 
-- **运行时翻转旗标不得改变 cache key**：`FlagState::cache_key` 只指纹旗标**名**，值切换不影响稳定前缀（005 latch 纪律）
-- Build-time：`demo-buildtime` Cargo feature 经 `#[cfg]` 死码消除——字面量只在 feature 开启时编入产物（集成测试对编译后二进制断言）
-- 过期旗标从可切换面移除，运行时值被忽略
+- **旗标值走旁路表，永不进入系统提示或前缀拼装**：翻转不改请求字节（005 latch；
+  端到端守卫 `test_flag_flip_preserves_request_bytes` 在 shadow-cli，221）。
+  024 修订删除了零消费者的 `cache_key`——其旧文档声称「core 用作缓存键身份」与事实
+  不符，属纸面 API
+- `WIRED_FLAGS` 是已接线旗标的声明式台账：`render` 对名单外旗标注 `not yet wired`；
+  名单与目录一致性由 `test_wired_flags_in_catalogue`（本 crate）与
+  `test_production_flag_reader_in_catalogue`（cli 侧）双向钉死
+- 翻转归因台账保留最近 256 条（环形上界，`CHANGES_CAP`）
+- `[flags]` 未知键在 config 门硬失败（typo 纪律，与 `[features]`/`[compaction]` 同款）；
+  旗标下线后用户须自行移除配置键，不得静默改行为
+- Build-time：`demo-buildtime` Cargo feature 经 `#[cfg]` 死码消除——字面量只在 feature
+  开启时编入产物（集成测试对编译后二进制断言）
+- 过期旗标从可切换面移除，运行时值被忽略；测试时钟经私有 `from_overrides_report_at`
+  注入与墙钟解耦（2030 过期行为由 `test_expired_seed_reports_default_at_clock`
+  确定性钉死，不再有到点必红的墙钟单测）
 
 ## 验证
 
 ```bash
 cargo test -p shadow-flags --test buildtime
 cargo clippy -p shadow-flags --all-targets
-agent-spec lifecycle --code crates/shadow-flags specs/shadow-024-feature-flags.spec.md
+# 024/221 的场景锚跨 crate（cli/config 侧测试），lifecycle 须以仓库根为 --code：
+agent-spec lifecycle --code . specs/shadow-024-feature-flags.spec.md
+agent-spec lifecycle --code . specs/shadow-221-experimental-command-wiring.spec.md
 ```
