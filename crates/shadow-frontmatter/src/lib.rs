@@ -2,48 +2,71 @@
 //!
 //! Every markdown-bearing crate (agents, skills, instructions, memory) opens
 //! its topic files with the same `---` delimited frontmatter block. The
-//! block-splitting rules — CRLF tolerance, a closing `---` on the final line
-//! without a trailing newline — live here once so the same file parses
-//! identically everywhere. Field parsing stays with each crate: the field
+//! block-splitting rules — BOM stripping, CRLF tolerance, delimiter trailing
+//! whitespace, earliest closing `---` across mixed line endings, and a
+//! closing `---` on the final line without a trailing newline — live here
+//! once so the same file parses identically everywhere. Field parsing stays
+//! with each crate: the field
 //! sets differ by domain. The one shared VALUE syntax is the bracket list
 //! ([`parse_list`]): the same `[a, b]` / `[a b]` shape appears in skills
 //! (`paths`, `allowed-tools`) and agents (`tools`), and both crates must
 //! read it identically (skills audit SK-7 / agents audit AG-3 convergence).
 
-/// The byte length of the leading `---` frontmatter line plus its terminator,
-/// tolerating CRLF line endings so a Windows checkout parses identically.
+/// The byte length of the frontmatter opening line: an optional UTF-8 BOM,
+/// the `---` delimiter, ignored trailing spaces/tabs, and its terminator
+/// (`\n` or `\r\n`). Stripping the BOM and tolerating CRLF keep BOM-writing
+/// editors and Windows checkouts parsing identically.
 fn open_len(content: &str) -> Option<usize> {
-    let after = content.strip_prefix("---")?;
-    if after.starts_with('\n') {
-        Some(3 + 1)
-    } else if after.starts_with("\r\n") {
-        Some(3 + 2)
+    let body_start = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let bom = content.len() - body_start.len();
+    let after = body_start.strip_prefix("---")?;
+    let spaced = after.trim_start_matches([' ', '\t']);
+    let ws = after.len() - spaced.len();
+    let terminator = if spaced.starts_with('\n') {
+        1
+    } else if spaced.starts_with("\r\n") {
+        2
     } else {
-        None
-    }
+        return None;
+    };
+    Some(bom + 3 + ws + terminator)
 }
 
-/// Finds the closing `---` line in the frontmatter body, returning its start
-/// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
-/// final line without a trailing newline still closes the block (an optional
-/// CR may precede the EOF).
+/// Finds the closing `---` line, returning the offset of the newline that
+/// precedes it and the length consumed through its terminator. The earliest
+/// qualifying line wins by position — never by LF-before-CRLF pattern
+/// priority, which would let a later LF `---` in the body beat an earlier
+/// CRLF close and swallow the body (audit FM-1). Trailing spaces/tabs after
+/// the delimiter are ignored, and a close on the final line without a
+/// trailing newline still closes the block: trailing CR/whitespace before
+/// the EOF is consumed and never reaches the body.
 fn find_close(rest: &str) -> Option<(usize, usize)> {
-    if let Some(pos) = rest.find("\n---\n") {
-        return Some((pos, "\n---\n".len()));
-    }
-    if let Some(pos) = rest.find("\n---\r\n") {
-        return Some((pos, "\n---\r\n".len()));
-    }
-    let trimmed = rest.trim_end_matches('\r');
-    if trimmed.ends_with("\n---") {
-        let start = trimmed.len() - "\n---".len();
-        return Some((start, trimmed.len() - start));
+    for (start, _) in rest.match_indices('\n') {
+        let Some(after_delim) = rest[start + 1..].strip_prefix("---") else {
+            continue;
+        };
+        let after_ws = after_delim.trim_start_matches([' ', '\t']);
+        let sep_len = if after_ws.is_empty() {
+            rest.len() - start
+        } else if after_ws.starts_with('\n') {
+            rest.len() - after_ws.len() + 1 - start
+        } else if after_ws.starts_with("\r\n") {
+            rest.len() - after_ws.len() + 2 - start
+        } else if after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
+            rest.len() - start
+        } else {
+            continue;
+        };
+        return Some((start, sep_len));
     }
     None
 }
 
 /// Splits a markdown document into `(frontmatter, body)`. Returns `None`
-/// when no well-formed frontmatter block is present.
+/// when no well-formed frontmatter block is present. Two empty-block shapes
+/// are intentionally not unified (shadow-220): adjacent delimiters with no
+/// newline between them (`---\n---`) are rejected — the close line needs a
+/// preceding newline — while `---\n\n---` yields `("", "")`.
 #[must_use]
 pub fn split(content: &str) -> Option<(&str, &str)> {
     let open = open_len(content)?;
@@ -122,9 +145,75 @@ mod tests {
     fn test_split_empty_frontmatter_rejected() {
         // An empty frontmatter block (`---` immediately followed by `---`)
         // never matches the close pattern, which requires a newline before
-        // the closing delimiter. This matches the historical behavior of
-        // every consumer crate; unification must not change semantics.
+        // the closing delimiter. The historical behavior of every consumer
+        // crate; the blank-line variant (`---\n\n---`) does parse — the
+        // asymmetry is frozen by shadow-220, unification is out of scope.
         assert!(split("---\n---\nbody").is_none());
+    }
+
+    #[test]
+    fn test_split_close_earliest_across_line_endings() {
+        // The close is the earliest `---` line by position, not by
+        // LF-before-CRLF pattern priority: a CRLF close followed by a body
+        // LF `---` must not swallow the body into the frontmatter (FM-1).
+        let (front, body) = split("---\r\nname: x\r\n---\r\nbody\n---\nmore").expect("splits");
+        assert_eq!(front, "name: x\r");
+        assert_eq!(body, "body\n---\nmore");
+
+        let (front, body) = split("---\nfoo\n---\r\nbar\n---\nbaz").expect("splits");
+        assert_eq!(front, "foo");
+        assert_eq!(body, "bar\n---\nbaz");
+    }
+
+    #[test]
+    fn test_split_close_cr_at_eof_consumed() {
+        // A lone CR before the EOF belongs to the close and never reaches
+        // the body, as the find_close doc promises (FM-2).
+        let (front, body) = split("---\nname: x\n---\r").expect("splits");
+        assert_eq!(front, "name: x");
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn test_split_bom_tolerated() {
+        // A UTF-8 BOM in front of the opening delimiter is stripped instead
+        // of failing the whole block detection (FM-3).
+        let (front, body) = split("\u{feff}---\nname: x\n---\nbody").expect("splits");
+        assert_eq!(front, "name: x");
+        assert_eq!(body, "body");
+
+        let (front, body) = split("\u{feff}---\r\nname: x\r\n---\r\nbody").expect("splits");
+        assert_eq!(front, "name: x\r");
+        assert_eq!(body, "body");
+    }
+
+    #[test]
+    fn test_split_delimiter_trailing_whitespace() {
+        // Trailing spaces/tabs on the delimiter lines are ignored, in LF and
+        // CRLF files and at the EOF close (FM-4).
+        let (front, body) = split("--- \nname: x\n---\nbody").expect("splits");
+        assert_eq!(front, "name: x");
+        assert_eq!(body, "body");
+
+        let (front, body) = split("---\nname: x\n---\t\nbody").expect("splits");
+        assert_eq!(front, "name: x");
+        assert_eq!(body, "body");
+
+        let (front, body) = split("---\r\nname: x\r\n--- \r\nbody").expect("splits");
+        assert_eq!(front, "name: x\r");
+        assert_eq!(body, "body");
+
+        let (front, body) = split("---\nname: x\n---  ").expect("splits");
+        assert_eq!(front, "name: x");
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn test_split_empty_frontmatter_blank_line_variant() {
+        // The blank-line empty block yields an empty frontmatter and body —
+        // unlike the adjacent-delimiter shape above. The asymmetry is
+        // historical; shadow-220 freezes both sides as-is.
+        assert_eq!(split("---\n\n---"), Some(("", "")));
     }
 
     #[test]
