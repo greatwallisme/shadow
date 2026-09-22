@@ -15,9 +15,14 @@
   端到端守卫 `test_flag_flip_preserves_request_bytes` 在 shadow-cli，221）。
   024 修订删除了零消费者的 `cache_key`——其旧文档声称「core 用作缓存键身份」与事实
   不符，属纸面 API
-- `WIRED_FLAGS` 是已接线旗标的声明式台账：`render` 对名单外旗标注 `not yet wired`；
-  名单与目录一致性由 `test_wired_flags_in_catalogue`（本 crate）与
-  `test_production_flag_reader_in_catalogue`（cli 侧）双向钉死
+- `WIRED_FLAGS` 是已接线旗标的声明式台账（携 `FlagWiring` 生效层级）：
+  `render` 对名单外旗标注 `not yet wired`；装配期生效旗标（`AtStartup`，
+  experimental_lua 的消费点在 wire_lua_into_registry，仅会话装配期读）由
+  `render` / `apply` 标注 `takes effect next session`，不夸大会话内效果。
+  一致性三方钉死——`test_wired_flags_in_catalogue`（本 crate，台账⊆目录）、
+  `test_production_flag_readers_sit_on_wired_ledger`（cli 侧源码扫描，
+  生产字面读点集合==台账，双向）、`test_production_flag_reader_in_catalogue`
+  （cli 侧，读者旗标在目录）
 - 翻转归因台账保留最近 256 条（环形上界，`CHANGES_CAP`）
 - `[flags]` 未知键在 config 门硬失败（typo 纪律，与 `[features]`/`[compaction]` 同款）；
   旗标下线后用户须自行移除配置键，不得静默改行为

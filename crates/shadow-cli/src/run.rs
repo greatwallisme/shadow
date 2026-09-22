@@ -11229,14 +11229,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_production_flag_readers_sit_on_wired_ledger() {
+        // Contract 221 revision (the reverse ledger direction): every flag
+        // literal the production tree reads must sit on shadow-flags'
+        // `WIRED_FLAGS` ledger, and the ledger must not name a dead reader —
+        // both directions as one set equality. A reader wired without a
+        // ledger entry renders a false `not yet wired`; a ledger entry whose
+        // consumer rolled off leaves dead annotation behind. The scan is the
+        // literal-reader family over this crate's production sources (test
+        // segments are cut off by the same `#[cfg(test)]` split the 207
+        // guards use); the `/experimental` command face reads the catalogue
+        // by runtime name and needs no ledger entry.
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut readers = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&src).unwrap_or_else(|e| panic!("src dir: {e}")) {
+            let entry = entry.unwrap_or_else(|e| panic!("src entry: {e}"));
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_else(|| panic!("src file name: {}", path.display()));
+            let production = production_of_207(file);
+            for needle in ["is_enabled(\"", "is_enabled_at(\""] {
+                let mut from = 0;
+                while let Some(found) = production[from..].find(needle) {
+                    let start = from + found + needle.len();
+                    let rest = &production[start..];
+                    let end = rest
+                        .find('"')
+                        .unwrap_or_else(|| panic!("{file}: unterminated flag literal"));
+                    readers.insert(rest[..end].to_owned());
+                    from = start + end;
+                }
+            }
+        }
+        let wired: std::collections::BTreeSet<String> = shadow_flags::WIRED_FLAGS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(
+            readers, wired,
+            "the production literal readers and the wired ledger must coincide"
+        );
+    }
+
     #[tokio::test]
     async fn test_flag_flip_preserves_request_bytes() {
-        // Contract 221 (the 024 latch anchor, end to end): a runtime flag
-        // flip between turns never changes the next request's bytes — the
-        // values live out-of-band and nothing in the request path reads
-        // them. The control run pins the harness itself: with no flip the
-        // two runs' second requests are byte-identical, so a red here means
-        // flag values leaked into the request composition.
+        // Contract 221 (the 024 latch anchor): a runtime flag flip between
+        // turns never changes the next request's bytes — the values live
+        // out-of-band and nothing in the request path reads them. The flip
+        // rides the production command face; the control run pins the
+        // harness itself, so a red here means flag values leaked into the
+        // request composition. The proof's boundary is honest: the harness
+        // under test holds no flag state, so this anchors the out-of-band
+        // flip path — the read-side ledger is pinned separately by the
+        // wired-ledger guards (test_production_flag_readers_sit_on_wired_ledger).
         async fn two_turn_bodies(
             flip: Option<&shadow_flags::FlagState>,
         ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
@@ -11270,9 +11321,16 @@ mod tests {
             agent.inject("one").expect("injects");
             agent.run_turn().await.expect("first turn");
             if let Some(flags) = flip {
-                flags
-                    .set("beta-parallel-orchestrator", true, chrono::Utc::now())
-                    .expect("flips");
+                // The flip rides the production command face, not the raw
+                // setter — the same path an operator's `/experimental`
+                // toggle takes.
+                shadow_flags::ExperimentalCommand::apply(
+                    flags,
+                    "beta-parallel-orchestrator",
+                    true,
+                    chrono::Utc::now(),
+                )
+                .expect("flips");
             }
             agent.inject("two").expect("injects");
             agent.run_turn().await.expect("second turn");

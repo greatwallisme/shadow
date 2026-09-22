@@ -21,6 +21,8 @@ satisfies: [REQ-SHADOW-026]
 - `[flags]` 未知键在 config 门硬失败（typo 纪律，008 侧）；旗标下线后用户须自行
   移除配置键，不得静默改行为
 - 翻转归因台账保留最近 256 条（环形上界）
+- 接线台账带生效层级（221 修订）：零消费者标注 `not yet wired`；装配期生效
+  旗标注 `next session`（翻转下次会话落地），不夸大会话内效果
 - 与配置分层（§9.1）与热加载（§9.3）联动
 <!-- lint-ack: decision-coverage — 与配置分层、热加载的联动由合约 008 与 019 覆盖，本合约仅声明参与 -->
 
@@ -76,23 +78,24 @@ satisfies: [REQ-SHADOW-026]
 场景: /experimental 浏览与开关
   测试:
     过滤: test_experimental_output_faces
-    层级: 集成
+    层级: 单元
   假设 运行中的会话
   当 执行 `/experimental`
-  那么 列出 flags 且可切换开关并即时生效
+  那么 列出 flags 与接线标注（含 `not yet wired` / `next session`）且可切换
+    开关并即时落旗标状态
 
 场景: flag 翻转不改请求字节
   测试:
     过滤: test_flag_flip_preserves_request_bytes
-    层级: 集成
-  假设 会话内翻转一个 flag
+    层级: 单元
+  假设 会话内经命令面翻转一个 flag
   当 抓取翻转后下一回合的请求字节
   那么 与不翻转的对照逐字节相同且变更归因可诊断
 
 场景: 配置未知旗标名硬失败
   测试:
     过滤: test_flags_from_config_overrides_and_rejects_unknown
-    层级: 集成
+    层级: 单元
   假设 shadow.toml 的 [flags] 表含目录外键名
   当 启动解析配置
   那么 启动失败并点名键名与目录全集

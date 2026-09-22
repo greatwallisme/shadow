@@ -126,11 +126,47 @@ impl FlagRegistry {
     }
 }
 
-/// The catalogue names with a production consumer wired (contract 221):
-/// the declarative ledger `render` annotates against. Every name here must
-/// exist in [`FlagRegistry::builtin`] (the catalogue guard test pins it),
-/// and a flag outside this list flips as a no-op — `render` says so.
-const WIRED_FLAGS: [&str; 1] = ["experimental_lua"];
+/// How a wired flag's production consumer reads it (contract 221
+/// revision): `Live` means a flip lands in the running session;
+/// `AtStartup` means the consumer reads the flag once at session assembly,
+/// so a flip takes effect at the next session start. The faces annotate
+/// this instead of letting an `on` confirmation overstate the effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagWiring {
+    /// The consumer re-reads the flag during the session.
+    Live,
+    /// The consumer reads the flag only at session assembly.
+    AtStartup,
+}
+
+/// The catalogue names with a production consumer, and how that consumer
+/// reads them (contract 221): the declarative ledger `render` and `apply`
+/// annotate against. Every name here must exist in [`FlagRegistry::builtin`]
+/// (the catalogue guard test pins it), the cli-side source scan pins the
+/// production literal readers onto this ledger in both directions, and a
+/// flag outside this list flips as a no-op — `render` says so.
+pub const WIRED_FLAGS: [(&str, FlagWiring); 1] = [("experimental_lua", FlagWiring::AtStartup)];
+
+/// The `render` / `apply` annotation for one catalogue flag: unwired names
+/// say so, startup-wired names say the flip lands next session, live-wired
+/// names need no annotation. One vocabulary for both faces (contract 221).
+fn wiring_note(name: &str) -> &'static str {
+    match WIRED_FLAGS.iter().find(|(wired, _)| *wired == name) {
+        Some((_, FlagWiring::AtStartup)) => " (takes effect next session)",
+        Some((_, FlagWiring::Live)) | None => "",
+    }
+}
+
+/// The `render` annotation for one catalogue flag: the wiring note, or the
+/// explicit `not yet wired` marker for a flag with no production consumer
+/// (a flip on it would be a no-op, and the render never hides that).
+fn wired_annotation(name: &str) -> &'static str {
+    if WIRED_FLAGS.iter().any(|(wired, _)| *wired == name) {
+        wiring_note(name)
+    } else {
+        " (not yet wired)"
+    }
+}
 
 /// One recorded runtime flip, retained for diagnostics attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,17 +353,16 @@ impl ExperimentalCommand {
         let mut lines = Vec::new();
         for def in &active {
             let value = state.is_enabled_at(&def.name, now);
-            let wired = WIRED_FLAGS.contains(&def.name.as_str());
             lines.push(format!(
                 "{:<32} {:<8} {}{}",
                 def.name,
                 if value { "on" } else { "off" },
                 def.description,
-                if wired { "" } else { " (not yet wired)" },
+                wired_annotation(&def.name),
             ));
         }
         lines.push(format!(
-            "{} flag(s); usage: /experimental <name> [on|off]",
+            "{} flag(s); usage: /experimental [<name> [on|off]]",
             active.len()
         ));
         lines.join("\n")
@@ -346,8 +381,14 @@ impl ExperimentalCommand {
     ) -> Result<String, FlagError> {
         let applied = state.set(name, value, now)?;
         // The confirmation carries the same on/off vocabulary as `render` —
-        // one command face, one lexicon (contract 221).
-        Ok(format!("{name}: {}", if applied { "on" } else { "off" }))
+        // one command face, one lexicon (contract 221) — and, like `render`,
+        // never overstates the effect: a startup-only wired flag says the
+        // flip lands next session.
+        let note = wiring_note(name);
+        Ok(format!(
+            "{name}: {}{note}",
+            if applied { "on" } else { "off" }
+        ))
     }
 }
 
@@ -432,6 +473,16 @@ mod tests {
         // Contract 221: a flag without a production consumer says so — a
         // toggle on it would be a no-op, and the render never hides that.
         assert!(rendered.contains("not yet wired"));
+        // Contract 221 revision: the wired ledger carries the wiring kind —
+        // experimental_lua's consumer reads at assembly, so both faces say
+        // the flip lands next session instead of overstating the effect.
+        assert!(rendered.contains("takes effect next session"), "{rendered}");
+        let startup_flip = ExperimentalCommand::apply(&state, "experimental_lua", true, now)
+            .expect("flip applies");
+        assert!(
+            startup_flip.contains("experimental_lua: on (takes effect next session)"),
+            "{startup_flip}"
+        );
         // A toggle applies immediately and is reflected in the next render;
         // the confirmation carries the same on/off vocabulary (contract 221).
         let confirmation =
@@ -475,7 +526,7 @@ mod tests {
         // catalogue — a roll-off that strands a wired name turns this red
         // instead of leaving dead consumption behind.
         let registry = FlagRegistry::builtin();
-        for name in WIRED_FLAGS {
+        for (name, _) in WIRED_FLAGS {
             assert!(
                 registry.get(name).is_some(),
                 "wired flag {name} must stay in the catalogue"

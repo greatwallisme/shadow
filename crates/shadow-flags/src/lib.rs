@@ -20,6 +20,7 @@ mod registry;
 
 pub use registry::{
     ExperimentalCommand, FlagChange, FlagDefinition, FlagError, FlagRegistry, FlagState,
+    FlagWiring, WIRED_FLAGS,
 };
 
 /// Build-time marker emitted only when the `demo-buildtime` feature is on.

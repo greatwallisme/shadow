@@ -4444,12 +4444,21 @@ async fn submit_route(
         // file is never touched. An absent argument shows the
         // current level and the valid set.
         SubmitRoute::Experimental(parsed) => {
-            // Contract 221: the runtime flag surface — a purely local state
-            // read/write, no model turn, no session event; errors render as
-            // named notices, never silent no-ops.
+            // Contract 207: the frozen filter face wins before anything
+            // else — under Minimal the flag state is never built, so EVERY
+            // form of the line (the parse-error usage text included) reads
+            // as unregistered, the same face /dream and /remember get.
+            // Contract 221: with the state present, the runtime flag
+            // surface — a purely local state read/write, no model turn, no
+            // session event; errors render as named notices, never silent
+            // no-ops.
+            let Some(state) = flags else {
+                render_filtered_dispatch(dispatcher, "experimental", model);
+                return RouteOutcome::Handled;
+            };
             let outcome = match parsed {
                 Err(usage) => Err(usage),
-                Ok(action) => experimental_output(flags, dispatcher, &action),
+                Ok(action) => experimental_output(state, &action),
             };
             match outcome {
                 Ok(text) => model.info_notice(text),
@@ -6154,10 +6163,6 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
     }
 }
 
-/// The full slash-command universe offered to the completion menu
-/// (contract 142 revision): the dispatcher entries (name + description)
-/// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
-/// on a name collision (it registered the name first, so its meaning never
 /// The builtin names a profile filters out of the command surface
 /// (contract 207): the memory domain — under Minimal the memory pipeline
 /// never loads (no store, no recaller), so `/dream` and `/remember` have
@@ -6165,7 +6170,8 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
 /// Minimal the flag state is never built (207), so `/experimental` has
 /// nothing to browse or toggle. A filtered name reads as unregistered:
 /// absent from the completion menu, and a hard-typed line gets the same
-/// unknown-command error any unregistered name produces.
+/// unknown-command error any unregistered name produces — every form of
+/// the line, the host arm gates before any domain-specific text.
 const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember", "experimental"];
 
 /// The host-routed names a profile filters out (contract 207): `/mcp` —
@@ -6247,6 +6253,10 @@ fn render_filtered_dispatch(
     }
 }
 
+/// The full slash-command universe offered to the completion menu
+/// (contract 142 revision): the dispatcher entries (name + description)
+/// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
+/// on a name collision (it registered the name first, so its meaning never
 /// changes). One assembly point so the menu, the fuzzy matcher and the
 /// event loop cannot drift apart.
 #[must_use]
@@ -6536,21 +6546,14 @@ fn experimental_route(trimmed: &str) -> Option<SubmitRoute> {
 }
 
 /// Runs one parsed `/experimental` action against the session's flag state
-/// (contract 221). Pure over the collaborators so every output face is
-/// directly testable. `None` flags is the Minimal face (contract 207): the
-/// dispatcher filter answers with the same unknown-command error any
-/// unregistered name gets. Errors are named, never silent.
+/// (contract 221). Pure over the flag state so every output face is
+/// directly testable. The Minimal filter face is NOT here — it lives once,
+/// in the host arm's `render_filtered_dispatch`, ahead of the parse
+/// outcome. Errors are named, never silent.
 fn experimental_output(
-    flags: Option<&shadow_flags::FlagState>,
-    dispatcher: &shadow_commands::CommandDispatcher,
+    state: &shadow_flags::FlagState,
     action: &ExperimentalAction,
 ) -> Result<String, String> {
-    let Some(state) = flags else {
-        return match dispatcher.dispatch("experimental", "") {
-            shadow_commands::CommandResult::Output(text) => Ok(text),
-            shadow_commands::CommandResult::Error(error) => Err(error.to_string()),
-        };
-    };
     let now = chrono::Utc::now();
     match action {
         ExperimentalAction::List => Ok(shadow_flags::ExperimentalCommand::render(state, now)),
@@ -16260,9 +16263,11 @@ mod tests {
         assert!(
             matches!(
                 &route,
-                SubmitRoute::Experimental(Err(message)) if message.contains("usage")
+                SubmitRoute::Experimental(Err(message))
+                    if message.contains("usage")
+                        && message.contains("/experimental [<name> [on|off]]")
             ),
-            "an unparseable value is the usage error: {route:?}"
+            "an unparseable value is the usage error in the canonical spelling: {route:?}"
         );
         assert_ne!(
             route_submit("/experimentalfoo"),
@@ -16273,32 +16278,39 @@ mod tests {
 
     #[test]
     fn test_experimental_output_faces() {
-        use super::{ExperimentalAction, dispatcher_for_profile, experimental_output};
-        // Contract 221: the arm's whole output surface, pure over the flag
-        // state — list (with the wired annotation), flip, explicit set,
-        // unknown name, and the Minimal filter face.
-        let dispatcher = dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        use super::{ExperimentalAction, experimental_output};
+        // Contract 221: the arm's output surface, pure over the flag state
+        // — list (with the wiring annotations), flip, explicit set, and the
+        // unknown name. The Minimal filter face is the host arm's, covered
+        // by test_experimental_minimal_face_covers_every_form.
         let flags = std::sync::Arc::new(shadow_flags::FlagState::from_overrides([(
             "experimental_lua".to_owned(),
             true,
         )]));
-        let listed = experimental_output(Some(&flags), &dispatcher, &ExperimentalAction::List)
-            .expect("list renders");
+        let listed = experimental_output(&flags, &ExperimentalAction::List).expect("list renders");
         assert!(listed.contains("experimental_lua"));
         assert!(listed.contains("not yet wired"), "{listed}");
+        assert!(listed.contains("takes effect next session"), "{listed}");
+        // The footer carries the one canonical usage spelling (contract 221
+        // revision).
+        assert!(
+            listed.contains("/experimental [<name> [on|off]]"),
+            "{listed}"
+        );
         let flipped = experimental_output(
-            Some(&flags),
-            &dispatcher,
+            &flags,
             &ExperimentalAction::Flip {
                 name: "experimental_lua".to_owned(),
             },
         )
         .expect("flip applies");
-        assert!(flipped.contains("experimental_lua: off"), "{flipped}");
+        assert!(
+            flipped.contains("experimental_lua: off (takes effect next session)"),
+            "{flipped}"
+        );
         assert!(!flags.is_enabled("experimental_lua"));
         let set = experimental_output(
-            Some(&flags),
-            &dispatcher,
+            &flags,
             &ExperimentalAction::Set {
                 name: "experimental_lua".to_owned(),
                 value: true,
@@ -16308,8 +16320,7 @@ mod tests {
         assert!(set.contains("experimental_lua: on"), "{set}");
         assert!(flags.is_enabled("experimental_lua"));
         let unknown = experimental_output(
-            Some(&flags),
-            &dispatcher,
+            &flags,
             &ExperimentalAction::Flip {
                 name: "not-a-flag".to_owned(),
             },
@@ -16319,16 +16330,6 @@ mod tests {
                 .as_ref()
                 .is_err_and(|message| message.contains("unknown feature flag")),
             "an unknown name is a named error: {unknown:?}"
-        );
-        // The Minimal face (no flag state): the dispatcher filter answers
-        // with the unknown-command error any unregistered name gets.
-        let minimal = dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
-        let filtered = experimental_output(None, &minimal, &ExperimentalAction::List);
-        assert!(
-            filtered
-                .as_ref()
-                .is_err_and(|message| message.contains("unknown command")),
-            "the Minimal face is the filter's unknown-command shape: {filtered:?}"
         );
     }
 
@@ -16748,10 +16749,11 @@ mod tests {
         );
     }
 
-    /// One `/remember <text>` submission through the route arm with an
-    /// explicit command-face profile and a possibly-disagreeing marker;
-    /// returns the notice texts the arm rendered.
-    async fn submit_remember_with(
+    /// One slash submission through the route arm with an explicit
+    /// command-face profile and a possibly-disagreeing marker; returns the
+    /// notice texts the arm rendered.
+    async fn submit_slash_with(
+        line: &str,
         command_face: shadow_protocol::StartupProfile,
         marker: shadow_protocol::StartupProfile,
     ) -> Vec<String> {
@@ -16789,7 +16791,7 @@ mod tests {
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
         let outcome = super::submit_route(
-            "/remember fix the bug",
+            line,
             &mut agent,
             &mut model,
             &mut terminal,
@@ -16844,7 +16846,8 @@ mod tests {
         // confirmation. Both disagreement directions follow the face:
         // face=Minimal answers unknown; face=Full runs the real arm (the
         // None recaller reports the honest disabled text).
-        let notices = submit_remember_with(
+        let notices = submit_slash_with(
+            "/remember fix the bug",
             shadow_protocol::StartupProfile::Minimal,
             shadow_protocol::StartupProfile::Full,
         )
@@ -16859,7 +16862,8 @@ mod tests {
             "neither a builtin ack nor the disabled face may render on the filtered arm: {rendered}"
         );
 
-        let notices = submit_remember_with(
+        let notices = submit_slash_with(
+            "/remember fix the bug",
             shadow_protocol::StartupProfile::Full,
             shadow_protocol::StartupProfile::Minimal,
         )
@@ -16873,6 +16877,39 @@ mod tests {
             !rendered.contains("unknown command") && !rendered.contains("triggered"),
             "neither the filtered shape nor a fake ack may render on the real arm: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_experimental_minimal_face_covers_every_form() {
+        // Contract 207 revision (221 review): the host arm gates the filter
+        // BEFORE the parse outcome, so under Minimal every form of the line
+        // — bare, a flag name, an explicit set, even an unparseable one —
+        // reads as unregistered, the same unknown-command face /dream and
+        // /remember get. The old shape let the parse error win and leaked
+        // the command's grammar from a profile that claims it has no such
+        // command.
+        for line in [
+            "/experimental",
+            "/experimental experimental_lua",
+            "/experimental experimental_lua on",
+            "/experimental experimental_lua turbo",
+        ] {
+            let notices = submit_slash_with(
+                line,
+                shadow_protocol::StartupProfile::Minimal,
+                shadow_protocol::StartupProfile::Minimal,
+            )
+            .await;
+            let rendered = notices.join("\n");
+            assert!(
+                rendered.contains("unknown command"),
+                "`{line}` reads as unregistered under Minimal: {rendered}"
+            );
+            assert!(
+                !rendered.contains("invalid argument") && !rendered.contains("usage:"),
+                "the filter face never leaks the command's grammar: {rendered}"
+            );
+        }
     }
 
     #[test]

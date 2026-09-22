@@ -270,7 +270,10 @@ impl CommandDispatcher {
             // interactive loop routes `/experimental` lines before dispatch
             // and never reaches this arm.
             Builtin::Experimental => CommandResult::Output(
-                "experimental: usage `/experimental` to list flags; `/experimental <name> [on|off]` (session only)"
+                // The usage string is the command's one canonical grammar
+                // spelling (contract 221 revision) — the same bytes the
+                // interactive usage error and the render footer carry.
+                "experimental: usage `/experimental [<name> [on|off]]` (session only)"
                     .to_owned(),
             ),
         }
@@ -344,6 +347,9 @@ mod effort_tests {
         let result = dispatcher.dispatch_line("/experimental");
         let text = result.output().expect("the usage face is an output");
         assert!(text.contains("usage"), "{text}");
+        // Contract 221 revision: the canonical grammar spelling — the same
+        // bytes the interactive usage error and the render footer carry.
+        assert!(text.contains("/experimental [<name> [on|off]]"), "{text}");
     }
 
     #[test]
