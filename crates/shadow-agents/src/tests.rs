@@ -273,7 +273,8 @@ fn test_same_layer_override_reported() {
 #[test]
 fn test_body_is_the_identity_prompt() {
     // AG-1: the body IS the system prompt; `initialPrompt` wins when both
-    // are present; neither means no identity layer.
+    // are present; neither means no identity layer. A PRESENT-but-empty
+    // key counts as absent — the body stays the identity layer.
     let path = std::path::Path::new("/tmp/a.md");
     let body_only = parse_agent(
         path,
@@ -292,4 +293,51 @@ fn test_body_is_the_identity_prompt() {
     assert_eq!(both.identity_prompt().as_deref(), Some("key wins"));
     let neither = parse_agent(path, "---\nname: a\ndescription: d\n---").expect("parses");
     assert_eq!(neither.identity_prompt(), None);
+    let empty_key = parse_agent(
+        path,
+        "---\nname: a\ndescription: d\ninitialPrompt: \n---\nbody prompt",
+    )
+    .expect("parses");
+    assert_eq!(
+        empty_key.identity_prompt().as_deref(),
+        Some("body prompt"),
+        "an empty initialPrompt is absent, not a blank identity layer"
+    );
+}
+
+#[test]
+fn test_lower_layer_ignored_reported() {
+    // AG-5, the loser arm: a definition that LOSES the precedence merge (the
+    // project layer arrived first, the user layer second) is named in the
+    // diagnostics — a silently-unused file must stay distinguishable from a
+    // missing one.
+    let (project, _guard) = temp_root();
+    write(
+        &project,
+        "helper.md",
+        "---\nname: helper\ndescription: project version\n---\n",
+    );
+    let (user, _guard2) = temp_root();
+    write(
+        &user,
+        "helper.md",
+        "---\nname: helper\ndescription: user version\n---\n",
+    );
+    let loader = AgentLoader::new()
+        .with_source(&project, AgentPriority::Project)
+        .with_source(&user, AgentPriority::User);
+    let (registry, diagnostics) = loader.load();
+    assert_eq!(
+        registry.get("helper").expect("winner").description,
+        "project version",
+        "the first-arriving higher layer keeps the name"
+    );
+    assert_eq!(
+        diagnostics,
+        vec![
+            "agent `helper`: the incoming user layer definition was ignored — the project layer definition owns the name"
+                .to_owned()
+        ],
+        "the ignored definition is reported, not silent (AG-5): {diagnostics:?}"
+    );
 }

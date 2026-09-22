@@ -21,18 +21,26 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 - [018 修订 2026-09-22] AG-2 定案=摘除+诊断：`model` / `memory` / `isolation` / `effort` / `skills` / `hooks` 六键声明后从未接线（SubagentSpec 无对应字段、全仓零消费点），从定义格式摘除；解析期对六键报错不再静默，未知键忽略设计不变
 - [018 修订 2026-09-22] AG-3 tools/disallowedTools 名单在 CLI 装配点对最终工具注册表核验，未知名启动警告；AG-4 目录/文件 IO 失败进诊断（目录不存在仍静默）；AG-5 同名覆盖产出层名诊断（lua 工具接管/内建撞名早有警告，agent 覆盖不再例外）；AG-6 AgentRegistry::spawn 死代码删除、按名 spawn 场景改钉生产路径；AG-7 布尔解析单源 shadow-frontmatter（超集含 on/off）；AG-9 Flag 变体文档如实标注 toml 兜底用途；AG-10 断链引用 187 spec 补钉
 - [018 修订 2026-09-22b] toml 兜底承诺摘除（用户定夺）：`shadow.toml` 轻量 agent 定义从未有生产接线（`with_toml` 零调用点）且 toml 装不了正文身份层（AG-1 定案后身份层在 .md 正文）；`AgentLoader::with_toml` 与「冲突以文件为准」场景测试删除；定义唯一入口=分层 `.shadow/agents` 目录；优先级词表五层不动，`flag` 回归 feature-flag 预留位原义（AG-9 的 toml 用途标注随之回退，与 plugin/managed 同为预留层）
+- [018 修订 2026-09-22c] 评审清偿八项：AG-3 交互面时序修正——装配时注册表未含 MCP 后台接线工具（假阳性定谳），改为无 MCP 待接线即时核验、有待接线延后至 MCP 落地臂走 timeline 面（specs 骑 McpBackgroundWiring 句柄）；AG-5 补败者臂——低层定义被无视同样出诊断（insert 双臂有报）；AG-4 补目录枚举中途错误诊断；四装配点核验收敛 report_agent_tool_warnings 单点；`initialPrompt` 空键=缺席语义补测试（身份层正文顶上）；identity_prompt 去浪费克隆；边界条目改纯路径行（斜杠短式与行内注记非 glob），prd §14.4/Q34 补登
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-agents/**
-- crates/shadow-core/src/subagent/mod.rs（018 桥接面：spec_from_agent_definition / SubagentSpec 字段文档）
-- crates/shadow-core/src/subagent/tests.rs（018 场景生产路径测试）
-- crates/shadow-cli/src/run.rs / interactive.rs / rpc.rs / serve.rs（AG-3 装配点核验接线）
-- crates/shadow-cli/src/lib.rs、shadow.toml.example（用户面模板）
-- crates/shadow-frontmatter/src/**（AG-7 parse_bool 值语法单源）
-- crates/shadow-skills/src/skill.rs、crates/shadow-config/src/lib.rs 与 Cargo.toml（AG-7 委托）
-- specs/shadow-026、specs/shadow-187、doc/prd.md §8.4（键名措辞与追溯钉）
+- crates/shadow-core/src/subagent/**
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/serve.rs
+- crates/shadow-cli/src/lib.rs
+- shadow.toml.example
+- crates/shadow-frontmatter/**
+- crates/shadow-skills/src/skill.rs
+- crates/shadow-config/src/lib.rs
+- crates/shadow-config/Cargo.toml
+- specs/shadow-026-subagents.spec.md
+- specs/shadow-187-subagent-attribution-observability.spec.md
+- doc/prd.md
 
 ### 禁止做
 - 不引入 `temperature` 字段
@@ -75,6 +83,14 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   假设 同层两个文件定义同名 agent
   当 解析
   那么 后者生效且覆盖事实进入诊断
+
+场景: 低层定义被无视产出诊断
+  测试:
+    过滤: test_lower_layer_ignored_reported
+    层级: 单元
+  假设 project 层先注册而 user 层同名定义后到
+  当 解析
+  那么 project 层保持生效且无视事实进入诊断
 
 场景: 无 temperature 字段
   测试:

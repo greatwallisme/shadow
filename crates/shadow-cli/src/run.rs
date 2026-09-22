@@ -1382,6 +1382,13 @@ pub(crate) struct McpBackgroundWiring {
     /// catalog entry appear — catalog-missing servers land the classic
     /// late-registration way.
     pub reserved: Vec<(String, Vec<shadow_mcp::ReservedHandle>)>,
+    /// The adopted subagent specs (agents audit AG-3): when MCP wiring was
+    /// pending at assembly, the tool registry only becomes FINAL once the
+    /// landing arm has registered the handshake results — the deferred
+    /// definition tool-name verification rides this handle so it runs at
+    /// exactly that point. Empty on every other path (the assembly-time
+    /// check already ran against a final registry).
+    pub agent_specs: Vec<shadow_core::subagent::SubagentSpec>,
 }
 
 impl McpBackgroundWiring {
@@ -1433,6 +1440,7 @@ pub(crate) fn start_mcp_background_wiring(
             outcomes: None,
             layers: None,
             reserved,
+            agent_specs: Vec::new(),
         };
     }
     let handshake_servers = servers.clone();
@@ -1442,6 +1450,7 @@ pub(crate) fn start_mcp_background_wiring(
         outcomes: Some(outcomes),
         layers: None,
         reserved,
+        agent_specs: Vec::new(),
     }
 }
 
@@ -1461,6 +1470,7 @@ pub(crate) fn mcp_background_wiring_for_profile(
             outcomes: None,
             layers: None,
             reserved: Vec::new(),
+            agent_specs: Vec::new(),
         };
     }
     start_mcp_background_wiring(registry, config)
@@ -1871,6 +1881,19 @@ pub(crate) fn agent_tool_warnings(
         }
     }
     warnings
+}
+
+/// Reports the AG-3 tool-name warnings for one assembly point — the three
+/// synchronous faces (run / rpc / serve) where the registry is FINAL at the
+/// call (their MCP wiring is an awaited aggregate before this point). The
+/// interactive face must NOT call this at assembly: its registry only
+/// becomes final once the background MCP handshakes land (contract 186), so
+/// the check there defers to the landing arm and rides the timeline.
+pub(crate) fn report_agent_tool_warnings(
+    specs: &[shadow_core::subagent::SubagentSpec],
+    registry: &shadow_core::tools::ToolRegistry,
+) {
+    report_agent_spec_warnings(&agent_tool_warnings(specs, registry));
 }
 
 /// Returns the first hook-section diagnostic (naming the event and the
@@ -3261,10 +3284,10 @@ pub async fn run(
         Ok(agents) => agents,
         Err(e) => return fail(json, &e, 2),
     };
-    // Agents audit AG-3: the FINAL registry is known here — name every
-    // definition tool entry that matches nothing before the runtime adopts
-    // the specs.
-    report_agent_spec_warnings(&agent_tool_warnings(&custom_specs, &registry));
+    // Agents audit AG-3: the FINAL registry is known here — the interactive
+    // entry defers this check to its MCP landing arm (see
+    // report_agent_tool_warnings).
+    report_agent_tool_warnings(&custom_specs, &registry);
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
         Arc::clone(&provider),
         registry,

@@ -533,13 +533,17 @@ async fn build_agent(
     // provider sink and the bridges share one forwarding path.
     let debug = debug_sink.is_some();
     let context = Arc::new(context);
-    // Agents audit AG-3: the FINAL registry is known here — name every
-    // definition tool entry that matches nothing before the runtime adopts
-    // the specs.
-    crate::run::report_agent_spec_warnings(&crate::run::agent_tool_warnings(
-        &custom_specs,
-        &registry,
-    ));
+    // Agents audit AG-3, the interactive face: with no MCP wiring pending
+    // this registry IS the final one — verify now. With servers pending,
+    // the handshake tools are NOT in the registry yet and a startup-time
+    // check would false-positive every declared MCP tool, so the check
+    // defers to the wiring landing arm (contract 186 split face) via the
+    // specs the handle carries.
+    if mcp_background.servers.is_empty() {
+        crate::run::report_agent_tool_warnings(&custom_specs, &registry);
+    } else {
+        mcp_background.agent_specs.clone_from(&custom_specs);
+    }
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
         Arc::clone(&provider),
         Arc::clone(&registry),
@@ -3228,6 +3232,16 @@ async fn event_loop(
                         "mcp {}: {} ({})",
                         warning.server, warning.kind, warning.message
                     ));
+                }
+                // Agents audit AG-3, the deferred face: the registry is
+                // final NOW (the handshake tools just landed) — the
+                // definition tool-name verification runs here and rides the
+                // same timeline face as the wiring warnings above (never a
+                // raw stderr write inside the alternate screen).
+                for warning in
+                    crate::run::agent_tool_warnings(&mcp_background.agent_specs, agent.registry())
+                {
+                    model.warn_notice(warning);
                 }
                 // Catalog-cache hits were on the wire since T0 (reserved
                 // slots now connected) — no notice, the prefix never moved.
@@ -8370,6 +8384,7 @@ mod tests {
             })),
             layers: None,
             reserved: Vec::new(),
+            agent_specs: Vec::new(),
         };
         assert!(
             !wiring.is_empty(),
@@ -8504,6 +8519,7 @@ mod tests {
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
+                    agent_specs: Vec::new(),
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -8591,6 +8607,7 @@ mod tests {
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
+                    agent_specs: Vec::new(),
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -8665,6 +8682,7 @@ mod tests {
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
+                    agent_specs: Vec::new(),
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -8737,6 +8755,7 @@ mod tests {
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: vec![(hit.name.clone(), hit_handles)],
+                    agent_specs: Vec::new(),
                 };
                 assert!(!wiring.reserved.is_empty(), "the hit server reserved T0");
                 // The wiring arm's decision inputs as the loop computes them.
@@ -8777,6 +8796,7 @@ mod tests {
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: Vec::new(),
+                    agent_specs: Vec::new(),
                 };
                 assert!(
                     wiring_miss.reserved.is_empty(),
@@ -16586,6 +16606,7 @@ mod tests {
             outcomes: None,
             layers: None,
             reserved: Vec::new(),
+            agent_specs: Vec::new(),
         };
         assert_eq!(
             mcp_pending_count(&wiring, &[], &[]),
@@ -16791,6 +16812,7 @@ mod tests {
             outcomes: None,
             layers: None,
             reserved: Vec::new(),
+            agent_specs: Vec::new(),
         };
         let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
         let mcp_failed: Vec<String> = Vec::new();

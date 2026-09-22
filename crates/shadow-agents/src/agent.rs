@@ -132,8 +132,9 @@ impl AgentDefinition {
     #[must_use]
     pub fn identity_prompt(&self) -> Option<String> {
         self.initial_prompt
-            .clone()
+            .as_deref()
             .filter(|prompt| !prompt.trim().is_empty())
+            .map(str::to_owned)
             .or_else(|| (!self.prompt_body.is_empty()).then(|| self.prompt_body.clone()))
     }
 }

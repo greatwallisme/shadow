@@ -232,13 +232,9 @@ async fn assemble_driver(
     // interactive drive): layers are applied to it directly below, then the
     // SDK harness adopts it (`from_assembled` runs no prompt assembly of its
     // own, so the embedder's layers survive verbatim — F1 review fix).
-    // Agents audit AG-3: the FINAL registry is known here — name every
-    // definition tool entry that matches nothing before the runtime adopts
-    // the specs.
-    crate::run::report_agent_spec_warnings(&crate::run::agent_tool_warnings(
-        &custom_specs,
-        &registry,
-    ));
+    // Agents audit AG-3: the final registry is known here (see
+    // report_agent_tool_warnings; interactive defers to its landing arm).
+    crate::run::report_agent_tool_warnings(&custom_specs, &registry);
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
         Arc::clone(&provider),
         Arc::clone(&registry),

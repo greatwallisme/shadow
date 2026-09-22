@@ -42,36 +42,58 @@ impl AgentRegistry {
     }
 
     /// Merges `definition` at `priority`: a higher layer (or a later definition
-    /// at the same layer) replaces the current winner. Returns the precedence
-    /// layer of the REPLACED definition, or `None` when nothing was replaced —
-    /// the loader surfaces a replacement as a diagnostic (agents audit AG-5:
-    /// agent shadowing used to be the workspace's only silent override path,
-    /// while lua tool takeovers and built-in collisions both warn).
-    fn insert(
-        &mut self,
-        definition: AgentDefinition,
-        priority: AgentPriority,
-    ) -> Option<AgentPriority> {
-        let replace = match self.agents.get(&definition.name) {
-            Some((_, existing_priority)) => existing_priority.rank() <= priority.rank(),
-            None => true,
-        };
-        if replace {
-            self.agents
-                .insert(definition.name.clone(), (definition, priority))
-                .map(|(_, previous)| previous)
-        } else {
-            None
+    /// at the same layer) replaces the current winner. Returns which arm fired —
+    /// the loader surfaces BOTH arms as diagnostics (agents audit AG-5: agent
+    /// shadowing used to be the workspace's only silent override path, and the
+    /// ignored-loser arm stayed silent after the winner arm was fixed, so a
+    /// lower layer arriving after a higher one still masqueraded as "no such
+    /// agent").
+    fn insert(&mut self, definition: AgentDefinition, priority: AgentPriority) -> InsertOutcome {
+        match self.agents.get(&definition.name).map(|(_, rank)| *rank) {
+            None => {
+                self.agents
+                    .insert(definition.name.clone(), (definition, priority));
+                InsertOutcome::First
+            }
+            Some(existing) if existing.rank() <= priority.rank() => {
+                self.agents
+                    .insert(definition.name.clone(), (definition, priority));
+                InsertOutcome::Replaced(existing)
+            }
+            Some(existing) => InsertOutcome::Ignored(existing),
         }
     }
 }
 
-/// The name-override diagnostic (agents audit AG-5).
+/// The outcome of one precedence-merge insert: every arm is observable so no
+/// merge decision can stay silent (agents audit AG-5).
+enum InsertOutcome {
+    /// First definition under this name — nothing to report.
+    First,
+    /// The incoming definition won; the payload is the replaced layer.
+    Replaced(AgentPriority),
+    /// The existing winner held; the payload is its layer.
+    Ignored(AgentPriority),
+}
+
+/// The name-override diagnostic (agents audit AG-5, the winner arm).
 fn override_message(name: &str, previous: AgentPriority, current: AgentPriority) -> String {
     format!(
         "agent `{name}`: the {} layer definition replaced the {} layer definition",
         current.label(),
         previous.label()
+    )
+}
+
+/// The name-ignored diagnostic (agents audit AG-5, the loser arm): a
+/// silently-unused definition file must stay distinguishable from a
+/// missing one.
+fn ignored_message(name: &str, kept: AgentPriority, incoming: AgentPriority) -> String {
+    format!(
+        "agent `{name}`: the incoming {} layer definition was ignored — the {} layer \
+         definition owns the name",
+        incoming.label(),
+        kept.label()
     )
 }
 
@@ -101,8 +123,9 @@ impl AgentLoader {
 
     /// Loads and merges every definition, returning the registry plus
     /// diagnostics: parse errors, unreadable directories / files (agents
-    /// audit AG-4) and name-override notices (AG-5). For a duplicated name,
-    /// the highest precedence layer wins.
+    /// audit AG-4) and both precedence-merge arms — the replacement AND the
+    /// ignored-loser notices (AG-5). For a duplicated name, the highest
+    /// precedence layer wins.
     #[must_use]
     pub fn load(&self) -> (AgentRegistry, Vec<String>) {
         let mut registry = AgentRegistry::new();
@@ -137,11 +160,25 @@ fn collect_dir(
             return;
         }
     };
-    let mut files = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "md"))
-        .collect::<Vec<_>>();
+    let mut files = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "md") {
+                    files.push(path);
+                }
+            }
+            // A read_dir ITERATION error (a concurrent mutation, a per-entry
+            // permission failure) used to be swallowed by
+            // `filter_map(Result::ok)` — a partial listing masqueraded as the
+            // complete one (AG-4, the same discipline as the open failure).
+            Err(error) => diagnostics.push(format!(
+                "cannot enumerate agent directory {}: {error}",
+                dir.display()
+            )),
+        }
+    }
     files.sort();
     for path in files {
         // A permission failure or a non-UTF-8 file used to be skipped in
@@ -159,8 +196,14 @@ fn collect_dir(
         match parse_agent(&path, &content) {
             Ok(definition) => {
                 let name = definition.name.clone();
-                if let Some(previous) = registry.insert(definition, priority) {
-                    diagnostics.push(override_message(&name, previous, priority));
+                match registry.insert(definition, priority) {
+                    InsertOutcome::First => {}
+                    InsertOutcome::Replaced(previous) => {
+                        diagnostics.push(override_message(&name, previous, priority));
+                    }
+                    InsertOutcome::Ignored(kept) => {
+                        diagnostics.push(ignored_message(&name, kept, priority));
+                    }
                 }
             }
             Err(error) => diagnostics.push(error.to_string()),

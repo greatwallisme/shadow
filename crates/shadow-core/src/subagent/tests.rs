@@ -2236,19 +2236,22 @@ fn test_spec_099_exhaustion_residue_removed() {
     );
 }
 
-#[test]
-fn test_builtin_agent_spec_wins_conflict() {
-    // Contract 164: a custom definition colliding with the built-in
-    // `general-purpose` spec is skipped with its name reported; every other
-    // definition bridges through.
-    struct Clean(PathBuf);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+/// A temp directory for agent-definition files, removed on drop — the shared
+/// fixture behind the layered-definition tests (the per-test copies had
+/// drifted into duplication).
+struct TempAgentsDir(PathBuf);
+
+impl Drop for TempAgentsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Creates a unique temp directory for agent definition files; the paired
+/// [`TempAgentsDir`] removes it when the binding goes out of scope.
+fn temp_agents_dir(tag: &str) -> (PathBuf, TempAgentsDir) {
     let dir = std::env::temp_dir().join(format!(
-        "shadow-164-agents-{}-{}",
+        "shadow-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2256,7 +2259,16 @@ fn test_builtin_agent_spec_wins_conflict() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).expect("agent dir creates");
-    let _clean = Clean(dir.clone());
+    let watched = TempAgentsDir(dir.clone());
+    (dir, watched)
+}
+
+#[test]
+fn test_builtin_agent_spec_wins_conflict() {
+    // Contract 164: a custom definition colliding with the built-in
+    // `general-purpose` spec is skipped with its name reported; every other
+    // definition bridges through.
+    let (dir, _clean) = temp_agents_dir("164-agents");
     std::fs::write(
         dir.join("hijack.md"),
         format!(
@@ -2331,6 +2343,16 @@ fn test_definition_identity_initial_prompt_beats_body() {
         .expect("definition parses");
     let spec = super::spec_from_agent_definition(&definition);
     assert_eq!(spec.system_prompt, None);
+
+    let empty_key = "---\nname: a\ndescription: d\ninitialPrompt: \n---\nbody prompt";
+    let definition = shadow_agents::parse_agent(std::path::Path::new("a.md"), empty_key)
+        .expect("definition parses");
+    let spec = super::spec_from_agent_definition(&definition);
+    assert_eq!(
+        spec.system_prompt.as_deref(),
+        Some("body prompt"),
+        "an empty initialPrompt is absent through the PRODUCTION bridge too"
+    );
 }
 
 #[test]
@@ -2341,22 +2363,7 @@ fn test_custom_agent_definition_spawns_by_name_restricted() {
     // permission mode rides the spec. This pins the scenario that agents
     // audit AG-6 re-pointed here after the dead `AgentRegistry::spawn`
     // helper (unit-only, never wired, misleading error) was removed.
-    struct Clean(PathBuf);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "shadow-018-spawn-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock is past epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("agent dir creates");
-    let _clean = Clean(dir.clone());
+    let (dir, _clean) = temp_agents_dir("018-spawn");
     std::fs::write(
         dir.join("reviewer.md"),
         "---\nname: reviewer\ndescription: Reviews changes\npermissionMode: never\ntools: [\"read\"]\n---\nReview-only child.",
