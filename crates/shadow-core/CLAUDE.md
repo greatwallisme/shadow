@@ -17,7 +17,10 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
 - `compaction/` — 压缩（027/178）：压缩作为一 turn 处理，压缩前后前缀不可混
 - `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99` 是 CI 硬门禁
-- `memory/` — 记忆召回注入 + 回合末自动提取 + 退出 drain（160）：读写同走 `shadow_memory::MemoryStore`
+- `memory/` — 记忆召回注入 + 回合末自动提取 + 退出 drain（160）：读写同走 `shadow_memory::MemoryStore`；
+  settle 双面共享 `settle_core` 单源——dream 面（180）规范化重写文件，提取面
+  `extraction_settle` 索引单面不重写文件（每 N 回合自动跑，重写即清用户字节，
+  2026-09-23 二次修订钉死）；召回注入体块头 stem 与正文同过卫生（同面同形）
 - `prompt/` — 系统提示基线与 `compose_system_prompt` 单源拼装（158）：所有入口必经，输出字节稳定
 
 ## 已知设计语义：cache break 时 footer 命中率不同步（2026-09-21 定性：有意设计，非 bug）

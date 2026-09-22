@@ -416,13 +416,81 @@ fn test_index_line_single_source() {
         core_production.contains("shadow_memory::index_line("),
         "the dream settle consumes the single source instead of hand-writing the shape"
     );
-    // The template and the dedup key share one coordinate: the `(name.md)`
-    // shape appears in the builder AND in append's dedup search, so the
-    // line can never drift away from its own search key.
-    assert!(
-        production.matches("({name}.md)").count() >= 2,
-        "the line format and the dedup key share the (name.md) coordinate"
+    // The template and the dedup key share one coordinate — now by
+    // CONSTRUCTION and PARSE, not by substring: the `(name.md)` shape exists
+    // exactly once (the builder's template) and append's dedup reads the
+    // line's link slot back through `index_line_target`, so description text
+    // can never forge another topic's key (review round 5dafde2).
+    assert_eq!(
+        production.matches("({name}.md)").count(),
+        1,
+        "the link coordinate exists only in the single template"
     );
+    assert!(
+        production.matches("index_line_target(").count() >= 2,
+        "append's dedup consumes the parsed link slot, not a substring"
+    );
+}
+
+#[test]
+fn test_append_dedup_key_not_forged_by_description() {
+    // Review round 5dafde2: dedup matches the PARSED `(target.md)` link
+    // slot, never a substring of the whole line — a model-written
+    // description naming another topic must not be able to replace that
+    // topic's index line.
+    let store = store();
+    store
+        .append(&entry(
+            "b",
+            "see (a.md) for details",
+            MemoryType::User,
+            "body",
+        ))
+        .expect("append b");
+    store
+        .append(&entry("a", "hook a", MemoryType::User, "body"))
+        .expect("append a");
+    let index = store.read_index();
+    assert_eq!(index.len(), 2, "both topics keep an index line: {index:?}");
+    assert!(
+        index.iter().any(|l| l.starts_with("- [b](b.md)")),
+        "b's line survived a's append: {index:?}"
+    );
+    assert!(
+        index.iter().any(|l| l.starts_with("- [a](a.md)")),
+        "a got its own line: {index:?}"
+    );
+    // Same-name append still replaces its OWN line (the dedup contract).
+    store
+        .append(&entry("a", "hook a v2", MemoryType::User, "body"))
+        .expect("re-append a");
+    let index = store.read_index();
+    assert_eq!(index.len(), 2, "no duplicate line was pushed");
+    assert!(
+        index.iter().any(|l| l.contains("hook a v2")),
+        "a's line was replaced in place: {index:?}"
+    );
+}
+
+#[test]
+fn test_index_line_clips_hook_to_budget() {
+    // Review round 5dafde2: one line can never exceed the whole byte
+    // budget — an oversized hook would evict the entire index including
+    // its own line under the write-time cap. The clip cuts at a char
+    // boundary and always preserves the `(name.md)` link coordinate.
+    let line = index_line("t", &"汉".repeat(20_000));
+    assert!(
+        line.len() <= super::INDEX_LINE_MAX_BYTES,
+        "the line fits the per-line budget: {}",
+        line.len()
+    );
+    let _ = std::str::from_utf8(line.as_bytes()).expect("the clip stays valid UTF-8");
+    assert!(
+        line.starts_with("- [t](t.md) — "),
+        "the link coordinate survives the clip: {line}"
+    );
+    // A plain hook rides verbatim (the cap is a backstop, not a trimmer).
+    assert_eq!(index_line("t", "hook"), "- [t](t.md) — hook");
 }
 
 #[test]

@@ -534,13 +534,20 @@ impl DreamLimits {
 /// The settle's full outcome (contract 180 revision, keep-and-diagnose):
 /// the report counts plus one diagnostic per refused file. Refused files
 /// STAY on disk — the settle's job is making the INDEX legal, not policing
-/// the disk; a refused file is inert (no index line, so recall never picks
-/// it up) and its deletion is the user's call.
+/// the disk, and its deletion is the user's call. Refusal drops the file
+/// from the INDEX layer only: the recall selector and the extraction
+/// manifest scan the topic directory directly (`topic_files`), so refusal
+/// is NOT quarantine and the file's bytes stay one selector reply away
+/// from context — keeping it is a byte-preservation decision, not a safety
+/// claim (review round 5dafde2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DreamSettleReport {
-    /// Topic files that exist after the settle and did not before.
+    /// Topic files that exist after the settle and did not before (the
+    /// dream face's count; the extraction settle does not consume it and
+    /// leaves both counters at zero).
     pub added: usize,
-    /// Topic files rewritten in place by the settle's normalization.
+    /// Topic files rewritten in place by the settle's normalization (the
+    /// dream face's count; zero under the extraction settle).
     pub updated: usize,
     /// Oldest index lines the write-time cap evicted during the rebuild
     /// (surfaced — the write-side counterpart of the read-time WARNING).
@@ -552,37 +559,85 @@ pub struct DreamSettleReport {
     pub diagnostics: Vec<String>,
 }
 
-/// Deterministic settle after the LLM reflection pass / the extraction fork
-/// (contract 180; keep-and-diagnose revision, review MEM-3/MEM-4/MEM-8): the
-/// LLM wrote topic files; the settle makes the store INDEX legal again —
-/// every surviving file parsed through the single frontmatter rules, every
-/// indexed topic name validated through the single sanitizer, the index
-/// rebuilt from the surviving entries (`shadow_memory::index_line` — the
-/// cross-crate single source) under the write-time caps.
-///
-/// Refusal is KEEP-AND-DIAGNOSE: a file that fails to parse, carries an
-/// unsafe topic name, or mismatches its file name stays on disk untouched
-/// and merely gets NO index line (one diagnostic per refusal). The former
-/// remove-on-refusal behavior silently destroyed user-written memories over
-/// a one-line typo (review MEM-3/MEM-4); an unparsable file is inert by
-/// construction — recall reads through the index — so keeping it costs
-/// nothing and preserves the user's bytes. The duplicate-name arm is
-/// defense-in-depth kept from the pre-revision shape: while the name ==
-/// file-stem check is enforced it is unreachable through the public surface
-/// (two distinct files cannot both carry the same stem-matched name), and
-/// it still guarantees one index line per topic name should that invariant
-/// ever loosen. Surviving entries are normalized by a round-trip rewrite
-/// (canonical frontmatter, single-line description) before the index
-/// rebuild — the 103/118 validate-before-write invariant: nothing is
-/// written until every indexed entry validated.
+/// Deterministic settle after the LLM reflection pass (contract 180;
+/// keep-and-diagnose revision, review MEM-3/MEM-4/MEM-8): the reflection
+/// wrote topic files; the settle makes the store INDEX legal again and
+/// NORMALIZES the surviving files (canonical frontmatter, single-line
+/// description) before the index rebuild — the explicit consolidation
+/// pass, where rewriting is the semantics the user asked for. See
+/// [`settle_core`] for the shared mechanics and [`extraction_settle`] for
+/// the automatic, file-preserving face.
 ///
 /// `baseline` is the PRE-PASS file snapshot (taken before the reflection
 /// ran, contract 180 revision): the added/updated split compares the settled
 /// store against it, never against the settle's own read (which would make
 /// `added` permanently zero).
+///
+/// # Errors
+///
+/// Returns an error when the final index write fails.
 pub fn dream_settle(
     store: &MemoryStore,
     baseline: &[(PathBuf, String)],
+) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
+    settle_core(store, Some(baseline), true)
+}
+
+/// Deterministic settle after the extraction fork stops (contract 160
+/// revision, review R-2; round 5dafde2 split it off [`dream_settle`]):
+/// the fork's hand-written index lines are REPLACED by the rebuild (never
+/// trusted) and refused files are kept and diagnosed — but topic files are
+/// NOT rewritten. Normalization is the /dream pass's explicit consolidation
+/// semantics; this face runs automatically every N turns, and a rewrite
+/// here would silently strip unknown frontmatter keys and hand formatting
+/// from the user's bytes. The index rebuild is the whole job: `MEMORY.md`
+/// is a derived projection of the topic files (contract 025/109), and the
+/// rebuild re-derives it from the parsed-and-validated entries only.
+///
+/// `added`/`updated` stay zero — the extraction face never consumes them,
+/// so no pre-pass content snapshot is taken for their sake.
+///
+/// # Errors
+///
+/// Returns an error when the final index write fails (the caller degrades
+/// it into a trail line — the fork's own index lines then survive on disk
+/// until the next settle replaces them).
+pub fn extraction_settle(
+    store: &MemoryStore,
+) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
+    settle_core(store, None, false)
+}
+
+/// The settle's shared mechanics (contract 180; keep-and-diagnose): parse
+/// every scanned file through the single frontmatter rules, validate every
+/// indexed topic name through the single sanitizer, rebuild the index from
+/// the surviving entries (`shadow_memory::index_line` — the cross-crate
+/// single source) under the write-time caps.
+///
+/// Refusal is KEEP-AND-DIAGNOSE: a file that fails to parse, carries an
+/// unsafe topic name, or mismatches its file name stays on disk untouched
+/// and merely gets NO index line (one diagnostic per refusal). The former
+/// remove-on-refusal behavior silently destroyed user-written memories over
+/// a one-line typo (review MEM-3/MEM-4). Refusal drops the file from the
+/// index layer only — recall and the manifest scan the directory — so it
+/// is a byte-preservation decision, never a safety claim. The
+/// duplicate-name arm is defense-in-depth kept from the pre-revision
+/// shape: while the name == file-stem check is enforced it is unreachable
+/// through the public surface (two distinct files cannot both carry the
+/// same stem-matched name), and it still guarantees one index line per
+/// topic name should that invariant ever loosen.
+///
+/// `normalize_files` (the dream face) round-trip rewrites each surviving
+/// file whose on-disk bytes differ from its canonical form — the 103/118
+/// validate-before-write invariant: nothing is written until every indexed
+/// entry validated. A failed rewrite releases the name it had claimed in
+/// the dedup set, so the honest outcome is "no line" for both files rather
+/// than a false "the other file keeps the index line" for the loser
+/// (review round 5dafde2).
+fn settle_core(
+    store: &MemoryStore,
+    baseline: Option<&[(PathBuf, String)]>,
+    normalize_files: bool,
 ) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
     let before: Vec<(PathBuf, String)> = store
         .topic_files()
@@ -631,16 +686,27 @@ pub fn dream_settle(
             ));
             continue;
         }
-        if std::fs::write(path, parsed.to_markdown()).is_err() {
-            report.diagnostics.push(format!(
-                "{label}: normalization rewrite failed (kept as written, not indexed)"
-            ));
-            continue;
+        if normalize_files {
+            let rendered = parsed.to_markdown();
+            // Byte-identical files skip the write (no mtime churn); only a
+            // real divergence is normalized.
+            if content != &rendered && std::fs::write(path, rendered).is_err() {
+                seen.remove(&name);
+                report.diagnostics.push(format!(
+                    "{label}: normalization rewrite failed (kept as written, not indexed)"
+                ));
+                continue;
+            }
         }
-        if seen_before(baseline, path) {
-            report.updated += 1;
-        } else {
-            report.added += 1;
+        // The added/updated split is the dream face's report; the extraction
+        // face has no baseline and never consumes the counts (both stay
+        // zero).
+        if let Some(baseline) = baseline {
+            if seen_before(baseline, path) {
+                report.updated += 1;
+            } else {
+                report.added += 1;
+            }
         }
         entries.push((name, parsed));
     }
@@ -892,7 +958,12 @@ async fn run_dream_unlocked(
         // reflection stopped (never a hardcoded false for an abandonment
         // that actually settled, contract 180 second revision).
         ok: true,
-        summary: summary.trim().to_owned(),
+        // The reflection summary is model-authored text riding the same
+        // timeline/stderr/session faces as the settle diagnostics, whose
+        // labels are sanitized at construction — the summary gets the same
+        // one-pass hygiene at its single capture point (review MEM-2,
+        // round 5dafde2), so every host face inherits the clean form.
+        summary: sanitize_memory_text(summary.trim()),
         skip: abandoned.then_some(DreamSkip::TimedOut),
     })
 }
@@ -1311,11 +1382,15 @@ impl MemoryRecaller {
         // The surfaced filter reads the live context at consume time —
         // whatever injections landed since the prefetch started are caught
         // here too (a belt-and-suspenders pass, CC's redundant-check form).
+        // It compares the RENDERED stem (the sanitized form the injection
+        // block head carries), so the filter and the block head can never
+        // disagree about what has already surfaced.
         let state = scan_surfaced_state(agent.messages());
-        let fresh: Vec<&RecallCandidate> = outcome
+        let fresh: Vec<(&RecallCandidate, String)> = outcome
             .selected
             .iter()
-            .filter(|candidate| !state.surfaced.contains(&candidate.stem))
+            .map(|candidate| (candidate, sanitize_memory_text(&candidate.stem)))
+            .filter(|(_, stem)| !state.surfaced.contains(stem))
             .collect();
         if fresh.is_empty() {
             return None;
@@ -1323,9 +1398,15 @@ impl MemoryRecaller {
         let mut body = String::from(shadow_instructions::REMINDER_OPEN);
         body.push_str("recalled memory:\n\n");
         let mut stems = Vec::new();
-        for candidate in &fresh {
+        for (candidate, stem) in &fresh {
+            // The block head rides the same hygiene face as the body (review
+            // MEM-2, round 5dafde2): the stem is the RAW on-disk file name —
+            // a tag-shaped or control-character name passes the `.md` scan
+            // filter and would forge tag shapes inside the reminder wrapper
+            // unsanitized. The same sanitized form drives the surfaced
+            // filter above and the event payload below.
             body.push_str("- ");
-            body.push_str(&candidate.stem);
+            body.push_str(stem);
             body.push_str("\n---\n");
             let capped = truncate_recall_body(&candidate.body);
             // The topic body is the third memory render face (review MEM-2 /
@@ -1348,7 +1429,7 @@ impl MemoryRecaller {
                 body.push_str("). Use the read tool to view the complete file.");
             }
             body.push_str("\n\n");
-            stems.push(candidate.stem.clone());
+            stems.push(stem.clone());
         }
         body.push_str(shadow_instructions::REMINDER_CLOSE);
         Some(RecallInjection { stems, body })
@@ -1809,9 +1890,6 @@ async fn run_extraction(
     fork: &Fork,
     max_turns: u64,
 ) -> ExtractionOutcome {
-    // The settle's added/updated split needs the PRE-RUN file snapshot —
-    // captured before the fork writes anything (contract 180 revision).
-    let baseline = snapshot_topic_files(store);
     let before: std::collections::BTreeSet<String> = store
         .topic_files()
         .into_iter()
@@ -1863,14 +1941,17 @@ async fn run_extraction(
         .map(|path| file_stem(&path))
         .collect();
     // The fork's writes are settled the moment it stops (contract 160
-    // revision, review R-2): every file parsed through the single frontmatter
-    // rules, the index rebuilt from the surviving entries — the extractor's
-    // hand-written index lines are REPLACED, never trusted — and refused
-    // files kept and diagnosed. Without this, a bad write persisted across
-    // sessions until the next /dream. The extraction contract stays
-    // non-`Result`: a settle IO failure degrades into a diagnostic line, it
-    // never aborts the run's outcome.
-    let (index_pruned, diagnostics) = match dream_settle(store, &baseline) {
+    // revision, review R-2): the index rebuilt from the surviving entries —
+    // the extractor's hand-written index lines are REPLACED, never trusted —
+    // and refused files kept and diagnosed. Without this, a bad write
+    // persisted across sessions until the next /dream. The settle is the
+    // INDEX-ONLY face (`extraction_settle`): topic files are never rewritten
+    // here, so the fork's own file bytes (and any user content around them)
+    // survive untouched. The extraction contract stays non-`Result`: a
+    // settle failure degrades into a trail line — the fork's index lines
+    // then survive on disk until the next settle replaces them — it never
+    // aborts the run's outcome.
+    let (index_pruned, diagnostics) = match extraction_settle(store) {
         Ok(settle) => (settle.index_pruned, settle.diagnostics),
         Err(error) => (0, vec![format!("settle failed: {error}")]),
     };

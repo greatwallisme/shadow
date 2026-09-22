@@ -29,6 +29,16 @@ satisfies: [REQ-SHADOW-014]
 删减而文件堆积时才可能触达）；`truncate_index` 空输入 `line_count` 归 0
 （`"".split` 的 `[""]` 单例是切分伪影，不是行）。
 
+**2026-09-23 二次原地修订（5dafde2 评审清偿）**：去重键与索引行预算两则。
+append 去重从整行子串搜索改为**行内链接槽解析**（`index_line_target` 读
+`- [name](target.md)` 形的链接位）——描述是模型可写文本，子串搜索允许一条
+「see (a.md) for details」描述锻出 a 主题的去重键、顶掉其索引行；`index_line`
+同时把钩子尾部**按单行字节预算裁剪**（字符边界安全）——单行超过整库字节
+预算会在写时裁剪里把整索引连同自己裁空。另修正同日修订两处不实陈述：
+MEM-5 的「rpc 的 append 调用面」（rpc 无生产 append 面，唯一调用面是
+interactive `/remember`）；MEM-6 的「仅手工删减才触达」（append 插入序裁剪
+与扫描字典序截断两套次序错位，纯 append 累积越 200 文件即触达）。
+
 ## 已定决策
 
 - 目录：`<project_root>/.shadow/memory/`（记忆随项目走，用户定夺 2026-09-01）
@@ -66,12 +76,24 @@ satisfies: [REQ-SHADOW-014]
   与 skills / agents 的同族 frontmatter 消费者三方一致；无冒号行仍报
   `MalformedLine`（用户的笔误必须浮现，原注释「与 agents/skills 一致」对
   空行语义的不实陈述随之修正）
-- 写时裁剪可见（2026-09-23 修订，MEM-5）：`write_index_capped` 返回被裁的
-  最旧行数，`append` 原样回传（被裁主题文件留在磁盘，只是索引行没了）；
-  `/remember` 与 rpc 的 append 调用方面向用户呈现该计数，与 180 读时
-  WARNING 构成同构的可见性环
-- 扫描帽文档化（2026-09-23 修订，MEM-6 用户定夺「仅文档写明」）：
-  `topic_files` 超出 200 的静默截断写死在函数文档（签名不动，不设诊断面）
+- 写时裁剪可见（2026-09-23 修订，MEM-5；同日二次修订措辞）：`write_index_capped`
+  返回被裁的最旧行数，`append` 原样回传（被裁主题文件留在磁盘，只是索引行
+  没了）；interactive `/remember` 的 append 调用方面向用户呈现该计数（rpc
+  无生产 append 面，不存在对应呈现义务），与 180 读时 WARNING 构成同构的
+  可见性环
+- 扫描帽文档化（2026-09-23 修订，MEM-6 用户定夺「仅文档写明」；同日二次
+  修订措辞）：`topic_files` 超出 200 的静默截断写死在函数文档（签名不动，
+  不设诊断面）——错位成因如实记为 append 插入序裁剪与扫描字典序截断两套
+  次序不同，纯 append 累积即可触达；越帽文件的索引行会被任何 settle 重建
+  丢弃，不声称「仅手工删减才触达」
+- 去重键是解析槽不是子串（2026-09-23 二次修订）：append 去重经
+  `index_line_target` 读索引行的链接位（`- [name](target.md)` 形），与
+  `index_line` 模板共享 `(name.md)` 坐标但按位置解析——描述文本（模型可写）
+  锻不出他主题的去重键；同名 append 仍原位替换自身行
+- 索引行单行字节预算（2026-09-23 二次修订）：`index_line` 把钩子尾部裁剪到
+  单行预算内（写时字节帽减换行记账；字符边界安全，链接位恒存活）——单行
+  超预算会在写时裁剪里把整索引连同自己裁空；预算是兜底不是修剪，普通钩子
+  原样直通
 - 空索引行数归零（2026-09-23 修订，MEM-7）：`truncate_index` 对空输入报
   `line_count = 0` / `byte_count = 0`
 
@@ -152,6 +174,24 @@ satisfies: [REQ-SHADOW-014]
     层级: 单元
   当 `truncate_index` 收到空串或纯空白内容
   那么 `line_count` 与 `byte_count` 均为 0 且无 WARNING
+
+场景: 去重键不可被描述锻造（2026-09-23 二次修订）
+  测试:
+    过滤: test_append_dedup_key_not_forged_by_description
+    层级: 单元
+  假设 先 append 名为 b 且描述含 `(a.md)` 字样的记忆再 append 名为 a 的记忆
+  当 append 执行去重
+  那么 两条索引行并存（描述锻不出 a 的去重键）
+  并且 同名 append 仍原位替换自身行
+
+场景: 索引行钩子按单行预算裁剪（2026-09-23 二次修订）
+  测试:
+    过滤: test_index_line_clips_hook_to_budget
+    层级: 单元
+  假设 一条 description 超过单行字节预算
+  当 `index_line` 构造索引行
+  那么 行长不越单行预算且裁点落在字符边界
+  并且 链接位坐标恒存活、普通钩子原样直通
 
 ### Rule: memory-recall — 召回
 

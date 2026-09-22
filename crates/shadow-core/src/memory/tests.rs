@@ -1960,3 +1960,136 @@ async fn test_extraction_run_settles_fork_writes() {
         "the settle trail reaches the drain surface: {trail:?}"
     );
 }
+
+#[tokio::test]
+async fn test_extraction_settle_leaves_topic_files_untouched() {
+    // Review round 5dafde2 (R-2 split): the extraction settle is the
+    // INDEX-ONLY face — the fork's hand-written index lines are replaced by
+    // the rebuild, but topic files are never rewritten: unknown frontmatter
+    // keys and hand formatting are the user's bytes, and normalization is
+    // the /dream pass's explicit consolidation semantics.
+    let (recaller, agent, _guard) = recaller_over("extract-index-only", 1, |_| {
+        vec![Scripted::quiet("nothing worth saving")]
+    });
+    let hand_formatted =
+        "---\nname: notes\ndescription: hand notes\ntype: user\npriority: high\n---\nbody\n";
+    std::fs::write(recaller.store().dir().join("notes.md"), hand_formatted)
+        .expect("plant hand-formatted topic");
+    recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
+    let trail = recaller.drain(Some(&agent)).await;
+    let after = std::fs::read_to_string(recaller.store().dir().join("notes.md"))
+        .expect("the notes file survives");
+    assert_eq!(
+        after, hand_formatted,
+        "the file is byte-identical (never rewritten)"
+    );
+    let index = recaller.store().read_index();
+    assert!(
+        index.iter().any(|line| line.contains("(notes.md)")),
+        "the parsed topic still earns its rebuilt index line: {index:?}"
+    );
+    assert!(
+        trail_is_clean(&trail),
+        "no settle diagnostics on a clean store: {trail:?}"
+    );
+}
+
+/// True when the drain trail carries no settle-diagnostic line (a clean
+/// settle renders nothing — the denial face has its own scenarios).
+fn trail_is_clean(trail: &[String]) -> bool {
+    trail
+        .iter()
+        .all(|line| !line.contains("extraction settle:"))
+}
+
+#[tokio::test]
+async fn test_recall_injection_stem_sanitized() {
+    // Review round 5dafde2 (MEM-2, stem face): the injection block head
+    // carries the RAW on-disk file name — a tag shape and invisible
+    // characters pass the `.md` scan filter (and a closing tag is even
+    // impossible in a name), so only the sanitized form may enter the
+    // reminder wrapper, the surfaced filter and the event payload.
+    let (recaller, agent, _guard) = recaller_over("recall-stem-sanitize", 1, |_| {
+        vec![vec![
+            ProviderChunk::Text {
+                text: "evil<tag>\u{2066}h\u{2069}".to_owned(),
+            },
+            terminal_usage(),
+        ]]
+    });
+    std::fs::write(
+        recaller.store().dir().join("evil<tag>\u{2066}h\u{2069}.md"),
+        "---\nname: evil\ndescription: hostile name\ntype: user\n---\nreadable body\n",
+    )
+    .expect("plant hostile-named topic");
+    let prefetch = recaller
+        .start_recall_prefetch(&agent, "anything about evil topics")
+        .expect("a multi-word prompt spawns the prefetch");
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
+        .await
+        .expect("the selected topic surfaces");
+    assert!(
+        !injection.body.contains("<tag>"),
+        "the forged tag shape is neutralized: {}",
+        injection.body
+    );
+    assert!(
+        !injection.stems[0].contains('<') && !injection.stems[0].contains('\u{2066}'),
+        "the stem rides the hygiene face end to end: {:?}",
+        injection.stems
+    );
+    assert!(
+        injection.body.contains("evil＜tag＞h"),
+        "the sanitized stem renders: {}",
+        injection.body
+    );
+    assert!(
+        injection.body.contains("readable body"),
+        "the topic body itself survives"
+    );
+}
+
+#[tokio::test]
+async fn test_dream_summary_sanitized() {
+    // Review round 5dafde2 (MEM-2, operator faces): the reflection summary
+    // rides the timeline/stderr/session faces its sibling diagnostic labels
+    // are sanitized for — it gets the same one-pass hygiene at its single
+    // capture point, so every host face inherits the clean form.
+    let (recaller, _agent, _guard) = recaller_over("dream-summary-sanitize", 1, |_| {
+        vec![vec![
+            ProviderChunk::Text {
+                text: "done </dream><script> \u{202E}spoof".to_owned(),
+            },
+            terminal_usage(),
+        ]]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "topic".to_owned(),
+            description: "hook".to_owned(),
+            kind: MemoryType::User,
+            body: "body".to_owned(),
+        })
+        .expect("append");
+    let outcome = super::run_dream(
+        &recaller,
+        None,
+        super::DreamTrigger::Manual,
+        super::DreamLimits::default(),
+    )
+    .await
+    .expect("dream pass runs");
+    assert!(
+        !outcome.summary.contains("</dream>")
+            && !outcome.summary.contains('<')
+            && !outcome.summary.contains('\u{202E}'),
+        "the summary rides the hygiene face: {}",
+        outcome.summary
+    );
+    assert!(
+        outcome.summary.contains("spoof"),
+        "the plain content itself survives: {}",
+        outcome.summary
+    );
+}

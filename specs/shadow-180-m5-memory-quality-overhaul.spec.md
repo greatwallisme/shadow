@@ -266,6 +266,15 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   那么 裁剪计数与每条拒绝各占一行、干净 settle 渲染空串
   （interactive 与 run 退出臂同面追加同一文本）
 
+场景: 反思摘要过注入卫生（2026-09-23 二次修订新增，MEM-2 操作员面）
+  测试:
+    过滤: test_dream_summary_sanitized
+    层级: 集成
+  假设 反思 LLM 回报含标签形与不可见字符的收口摘要
+  当 `run_dream` 在唯一捕获点装配 `DreamOutcome.summary`
+  那么 摘要经与 settle 诊断标签同款的清洗（角度括号中性化、不可见剔除）
+  并且 纯文本内容原样存活（timeline/stderr/session 三面继承干净形）
+
 场景: 纯代码 pass 退役守卫（critical）
   标签: critical
   测试:

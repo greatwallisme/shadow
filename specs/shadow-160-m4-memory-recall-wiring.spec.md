@@ -196,11 +196,18 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   记忆是内部内容不是外部数据）——原「注入不经 sanitize」的定性修订为
   「不经数据块包裹、但过结构卫生」；不可见字符剔除面同步补齐
   shadow-sanitize 的 bidi isolate 控制符缺口（U+2066..U+2069，SN-4）
-- 提取完成即 settle（2026-09-23 修订，R-2）：提取 fork 停止的瞬间跑
-  `dream_settle`（单源复用）——索引由存活条目重建（fork 手写索引行永不
-  信任）、坏文件保留+诊断、坏行不再跨会话存续到下一次 /dream；settle
-  诊断与门拒绝同进 drain 诊断 trail（原语义下提取写坏的内容会原样
-  存续整个会话间隙）
+- 提取完成即 settle（2026-09-23 修订，R-2；同日二次修订拆面）：提取 fork
+  停止的瞬间跑 `extraction_settle`（与 180 `dream_settle` 共享
+  `settle_core` 校验与重建单源）——索引由存活条目重建（fork 手写索引行
+  永不信任）、坏文件保留+诊断、坏行不再跨会话存续到下一次 /dream；settle
+  诊断与门拒绝同进 drain 诊断 trail（原语义下提取写坏的内容会原样存续
+  整个会话间隙）。**提取面是索引单面（IndexOnly）**：只重建 MEMORY.md，
+  不规范化重写主题文件——重写（含未知 frontmatter 键剥离）是 /dream 显式
+  合并语义，不随每 N 回合自动跑（extract_every_n_turns 默认 1，重写挂上
+  自动路径即静默清除用户字节）；提取面不取内容基线快照（added/updated
+  计数是 dream 面报表，提取面零消费）；settle 自身失败降级为 trail 行，
+  fork 手写索引行存续盘面至下一次 settle（失败面如实入档，不再宣称
+  「恒替换」）
 
 ## 边界
 
@@ -346,12 +353,22 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   那么 索引由存活条目重建（手写行永不信任）、坏文件保留不索引、
   保留诊断进 drain 诊断 trail
 
-场景: 提取 settle 诊断进 drain 面（2026-09-23 修订新增）
+场景: 提取 settle 诊断进 drain 面（2026-09-23 修订新增；同日二次修订重钉选择器）
   测试:
-    过滤: test_drain_surfaces_accumulated_denials
+    过滤: test_extraction_run_settles_fork_writes
     层级: 集成
   当 drain 返回会话累计诊断
-  那么 门拒绝与 settle 保留诊断同面呈现（生产既有场景零回归）
+  那么 settle 保留诊断真实进 trail（本场景的选择器自己产生一条 settle
+  诊断并断言其到达；门拒绝面的呈现由既有 denial 场景单独钉死）
+
+场景: 提取 settle 不重写主题文件（2026-09-23 二次修订新增，IndexOnly）
+  测试:
+    过滤: test_extraction_settle_leaves_topic_files_untouched
+    层级: 集成
+  假设 一主题文件携带未知 frontmatter 键与手写排版
+  当 提取 fork 空手停止并执行 settle
+  那么 文件逐字节不变（不规范化重写）
+  并且 解析成功的主题仍获得重建索引行且无 settle 诊断
 
 ### Rule: config-keys — 配置族与守卫
 
@@ -462,6 +479,16 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   假设 被选主题文件正文含伪造标签形与不可见字符
   当 召回注入体组装（帽后清洗）
   那么 注入体不含敌对标签形与不可见字符、正文可读部分存活
+
+场景: 召回块头 stem 注入清洗（2026-09-23 二次修订新增）
+  测试:
+    过滤: test_recall_injection_stem_sanitized
+    层级: 集成
+  假设 一个文件名含标签形与不可见字符的主题文件（此类名字过 `.md` 扫描
+  过滤器；闭合标签因含路径分隔符在文件名中不可构造，开放标签可）
+  当 选择器按 raw stem 选中它且注入体组装
+  那么 块头 stem、事件 payload 与 surfaced 过滤同用清洗后形态
+  （同一渲染形三处一致，不因清洗引入重复注入）、正文可读部分存活
   （自有 reminder 包裹文本不受影响）
 
 ### Rule: memory-quality — 抽取质量与主代理素养（2026-09-02 修订新增）

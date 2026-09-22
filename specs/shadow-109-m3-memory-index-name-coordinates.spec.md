@@ -20,8 +20,13 @@ estimate: 0.5d
 单源、代码没用」的漂移温床。本修订把单源升级为**跨 crate 单源**：`index_line` 提为
 `pub`（描述在最后一道收口处折叠单行），dream settle 消费它（并把已验证名字随 entry
 携带，二次消毒与 `unwrap_or_default` 空名回退整个退役 = MEM-8），结构守卫改为
-`include_str!` 扫两 crate 生产段断言「全仓恰一处 `- [` 格式模板且 core 侧走
-`shadow_memory::index_line`」。
+`include_str!` 扫两 crate 生产段断言「恰一处 `- [` 格式模板且 core 侧走
+`shadow_memory::index_line`」。**2026-09-23 二次修订（5dafde2 评审清偿）**：
+①去重键从整行子串搜索改为**行内链接槽解析**（`index_line_target`）——描述
+是模型可写文本，子串搜索允许描述锻出他主题的去重键；②守卫扫描范围如实钉
+为两份记忆源文件（`shadow-memory/src/lib.rs` + `shadow-core/src/memory/mod.rs`）
+的生产段，措辞不再自称「全仓」；③`index_line` 增加单行字节预算裁剪（025
+二次修订联动）。
 
 ## 已定决策
 
@@ -30,7 +35,8 @@ estimate: 0.5d
 - **反向实现捕获力**：测试断言同名重复 append 只产生一行索引、trim 名 append 的索引行链接与文件名一致；撤掉修复（回退无 `.md` 行格式或 raw 名索引）测试必须红。
 - **零回归纪律**：103 既有场景原样通过——`test_memory_name_rejects_path_traversal`、`test_memory_legal_name_passthrough`、`test_memory_dream_phase_sanitizes_names_too`、`test_append_and_index`（其断言 `line.contains("alpha-topic")` 兼容新格式）；`write_index_capped` 修剪语义不动。
 - **跨 crate 单源（2026-09-23 修订，MEM-1）**：`index_line` 是两个写者（本 crate `append` 与 shadow-core 的 dream settle）的唯一格式模板，提为 `pub` 并在文档写死「禁止任何调用方手写 `- [name](name.md) — hook` 形」；模板在构造处把描述折叠单行（多行描述永不能伪造第二条索引行，衔接 025 的写侧单行化决策）。
-- **跨 crate 守卫（2026-09-23 修订，MEM-1）**：单源守卫测试以 `include_str!` 同时装入两 crate 生产源码，断言「`format!("- [` 形格式模板全仓恰一处」+「core 生产段存在 `shadow_memory::index_line(` 消费」+「模板与去重键共享 `({name}.md)` 坐标」——旧守卫的两条字面量负断言（与现行内联捕获写法恒不匹配）随之退役。
+- **跨 crate 守卫（2026-09-23 修订，MEM-1；同日二次修订范围与坐标语义）**：单源守卫测试以 `include_str!` 同时装入**两份记忆源文件**（`shadow-memory/src/lib.rs` 与 `shadow-core/src/memory/mod.rs`——扫描范围就钉在这里，不自称全仓；第三个写者出现时应扩此清单而非依赖字面全仓扫描）的生产源码，断言「`format!("- [` 形格式模板恰一处」+「core 生产段存在 `shadow_memory::index_line(` 消费」+「`({name}.md)` 坐标只在模板出现一次、append 去重经 `index_line_target` 解析链接位消费（描述文本锻不出键）」——旧守卫的两条字面量负断言与子串去重形态随之退役。
+- **去重键是解析槽（2026-09-23 二次修订）**：append 去重按行内链接位解析（`index_line_target`）匹配 `({name}.md)`，禁止回退为整行子串搜索——描述是模型可写文本且与去重键同行，子串形态即键可锻造。
 - **已验证名随 entry 携带（2026-09-23 修订，MEM-8）**：settle 侧索引重建使用已通过 `safe_topic_name` 校验的名字本身，不再二次消毒——「静默降级到空名」的形状与 103「拒绝而不改写」纪律相抵，结构性消灭而非修补。
 
 ## 边界
@@ -69,15 +75,16 @@ estimate: 0.5d
   那么 索引全部条目为 `(name.md)` 形
   并且 无 `(name)` 无后缀形条目混存
 
-场景: 索引行格式单源守卫（反向实现捕获，2026-09-23 修订为跨 crate）
+场景: 索引行格式单源守卫（反向实现捕获，2026-09-23 修订为跨 crate；同日二次修订范围与去重形态）
   测试: test_index_line_single_source
-  当 检查 shadow-memory 与 shadow-core 两 crate 生产源码中 safe_topic_name
-  的使用点与索引行构造点
+  当 检查两份记忆源文件生产段中 safe_topic_name 的使用点与索引行构造点
+  （shadow-memory lib.rs 与 shadow-core memory/mod.rs）
   那么 `pub fn index_line` 存在且 append 与 dream settle 均消费之，
   settle 侧索引重建使用已校验的名字本身（二次消毒与空名回退随之退役）
-  并且 全仓恰存在一处 `- [` 形索引行格式模板
+  并且 扫描范围内恰存在一处 `- [` 形索引行格式模板
   并且 core 生产段无第二处手写模板（`shadow_memory::index_line` 是唯一构造点）
-  并且 模板与去重键共享 `({name}.md)` 坐标（撤掉任一侧测试必须红）
+  并且 `({name}.md)` 坐标只在模板出现一次、append 去重经链接槽解析消费
+  （撤掉任一侧测试必须红）
 
 场景: 非法名仍拒绝（零回归）
   测试: test_memory_name_rejects_path_traversal

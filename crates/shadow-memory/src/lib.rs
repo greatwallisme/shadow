@@ -148,19 +148,65 @@ impl MemoryEntry {
     }
 }
 
+/// One index line's byte budget: the write-time byte cap minus the newline
+/// the index join accounts per line. A line at or under this budget always
+/// fits the index alone, so one oversized entry can never evict the ENTIRE
+/// index (including itself) under [`write_index_capped`]'s oldest-first
+/// pruning.
+const INDEX_LINE_MAX_BYTES: usize = INDEX_MAX_BYTES - 1;
+
+/// Clips `text` to at most `max` bytes without splitting a UTF-8 character
+/// (the read-time truncation's boundary discipline, applied on the write
+/// side). Never panics; `max == 0` yields the empty slice.
+fn clip_on_char_boundary(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Extracts the dedup coordinate of one index line: the `(target)` link slot
+/// of the `- [name](target.md) — hook` shape, parsed from its POSITION in the
+/// line — never substring-matched against the whole line. The description is
+/// model-written text riding the line tail, so a description like
+/// `see (a.md) for details` must not be able to forge another topic's key.
+/// Returns `None` for lines without the shape (a hand-written non-entry line
+/// dedups as itself: it can never be found by a topic-name search).
+fn index_line_target(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("- [")?;
+    let open = rest.find("](")?;
+    let after = rest.get(open + 2..)?;
+    let close = after.find(')')?;
+    Some(&after[..close])
+}
+
 /// Builds a topic index line from a VALIDATED name and description (contract
 /// 109): the single format source for BOTH writers — `append` here and the
-/// dream settle in `shadow-core` — so the line format and the dedup key
-/// (`({name}.md)`) can never drift apart. No caller may hand-write the
-/// `- [name](name.md) — hook` shape (the cross-crate structural guard scans
-/// both crates' production source for a second template).
+/// dream settle in `shadow-core` — so the line format and the dedup key (the
+/// `(name.md)` link slot, read back by [`index_line_target`]) can never drift
+/// apart. No caller may hand-write the `- [name](name.md) — hook` shape (the
+/// cross-crate structural guard scans both crates' production source for a
+/// second template).
 #[must_use]
 pub fn index_line(name: &str, description: &str) -> String {
     // The description folds to one line at the LAST choke point before the
     // index: a caller passing raw text (e.g. `append` with a multi-line
     // description) can never forge a second index-like line (review MEM-3).
     let description = description.replace(['\r', '\n'], " ");
-    format!("- [{name}]({name}.md) — {description}")
+    // The hook is clipped so ONE line can never exceed the whole byte
+    // budget: an oversized line would evict the entire index including
+    // itself (pruning is oldest-first, and its own line would be last
+    // out). Only the hook tail is clipped — the link coordinate rides
+    // the line head and always survives, so the dedup parse keeps
+    // working (review round 5dafde2).
+    let head = format!("- [{name}]({name}.md) — ");
+    let budget = INDEX_LINE_MAX_BYTES.saturating_sub(head.len());
+    let description = clip_on_char_boundary(&description, budget);
+    format!("{head}{description}")
 }
 
 /// Validates a memory topic name as a safe single path component, returning it
@@ -254,9 +300,15 @@ impl MemoryStore {
         // (contract 109).
         let line = index_line(&name, &entry.description);
         let mut index = self.read_index();
+        // Dedup matches the PARSED link slot (`index_line_target`), never a
+        // substring of the whole line: the description tail is model-written
+        // text, and a substring search would let a description like
+        // `see (a.md) for details` replace a's line instead of b's own
+        // (review round 5dafde2).
+        let key = format!("{name}.md");
         match index
             .iter()
-            .position(|l| l.contains(&format!("({name}.md)")))
+            .position(|l| index_line_target(l) == Some(key.as_str()))
         {
             Some(pos) => index[pos] = line,
             None => index.push(line),
@@ -310,12 +362,18 @@ impl MemoryStore {
 
     /// Lists topic files up to the scan ceiling.
     ///
-    /// Beyond [`SCAN_MAX_FILES`] (alphabetically after the kept prefixes) the
-    /// listing is TRUNCATED SILENTLY (contract 025's recall scan ceiling,
-    /// review MEM-6 — documented, not diagnosed): such files get no manifest,
-    /// no extraction knowledge and no dream settle pass. The cap aligns with
-    /// the index line cap, so this only bites when the index was hand-pruned
-    /// while topic files accumulated.
+    /// Beyond [`SCAN_MAX_FILES`] the listing is TRUNCATED SILENTLY (contract
+    /// 025's recall scan ceiling, review MEM-6 — documented, not diagnosed):
+    /// such files get no manifest, no extraction knowledge and no settle
+    /// coverage. The cap equals the index line cap, but the TWO ORDERS
+    /// DIFFER — this scan truncates alphabetically while `append`'s eviction
+    /// prunes by insertion order — so plain append accumulation past 200
+    /// files reaches it without any hand-pruning: the newest files (whose
+    /// index lines eviction kept) sort last and drop out of every scan. Any
+    /// settle rebuild then writes index lines for the scanned files only,
+    /// silently dropping the beyond-cap files' lines. Stores are expected to
+    /// stay under the ceiling; growth past it is the operator's signal to
+    /// consolidate (contract 025's `/dream`).
     #[must_use]
     pub fn topic_files(&self) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
