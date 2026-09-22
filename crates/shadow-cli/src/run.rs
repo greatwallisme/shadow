@@ -3687,15 +3687,19 @@ pub(crate) async fn run_exit_dream(
             Some(shadow_core::memory::DreamSkip::TimedOut) => (
                 report.ok,
                 format!(
-                    "warning: dream timed out; settled ({} topics added, {} updated)",
-                    report.topics_added, report.topics_updated
+                    "warning: dream timed out; settled ({} topics added, {} updated){}",
+                    report.topics_added,
+                    report.topics_updated,
+                    report.diagnostics_suffix()
                 ),
             ),
             _ => (
                 report.ok,
                 format!(
-                    "dream consolidated ({} topics added, {} updated)",
-                    report.topics_added, report.topics_updated
+                    "dream consolidated ({} topics added, {} updated){}",
+                    report.topics_added,
+                    report.topics_updated,
+                    report.diagnostics_suffix()
                 ),
             ),
         },

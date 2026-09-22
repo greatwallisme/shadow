@@ -4,10 +4,12 @@
 
 ## 结构与常量
 
-- `MemoryStore::open(project_root)` — 打开存储；`append` 追加主题文件并更新索引；`write_index_capped` 索引硬帽 200 行 / 25 KiB
-- `truncate_index` — 索引读时双帽截断 + WARNING 检测（180-D）；`absolutize_dates` — 相对日期写盘前转绝对日期
+- `MemoryStore::open(project_root)` — 打开存储；`append` 追加主题文件并更新索引，返回被索引帽挤出的最旧行数（写时裁剪可见，2026-09-23 修订）；`write_index_capped` 索引硬帽 200 行 / 25 KiB，同返回裁剪计数
+- `truncate_index` — 索引读时双帽截断 + WARNING 检测（180-D）；空输入报 `line_count = 0`
+- `index_line` — 索引行格式**跨 crate 单源**（109，2026-09-23 修订）：本 crate `append` 与 `shadow-core` 的 dream settle 都调它，禁止任何第二处 `- [name](name.md) — hook` 手写模板（守卫跨 crate 扫两份源码）；描述经它折叠单行
 - `safe_topic_name` — 条目名消毒单源（103）：append 与 dream 拼接前同源拦截路径穿越
-- 召回 / 自动提取 / dream 反思的业务环在 `shadow-core` `memory/`（160/180）——本 crate 只管 store 与文件事实；`DreamPass` / `grep_recall` 已退役删除（防回潮测试钉死），勿复活
+- frontmatter 方言：`to_markdown` 写侧描述折行单行化；`from_markdown` 跳空行（与 skills/agents 同族一致）、无冒号行仍报错
+- 召回 / 自动提取 / dream 反思的业务环在 `shadow-core` `memory/`（160/180）——本 crate 只管 store 与文件事实；`DreamPass` / `grep_recall` / `absolutize_dates` 已退役删除（防回潮测试钉死），勿复活
 
 ## 边界
 

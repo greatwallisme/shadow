@@ -187,8 +187,20 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   截断发生。写时 `write_index_capped` 硬兜底保留。180 的 dream prompt 引用
   帽常量形成 CC 同款反馈环。记忆层装配与截断警告同源单次读取（双读 TOCTOU
   退役）
-- 安全面定性：记忆目录是用户可信本地面，注入不经 sanitize 数据边界标注
-  （033 面向外部数据）；抽取代理写权受目录硬边界约束即安全边界本体
+- 安全面定性（2026-09-23 修订，MEM-2）：记忆目录在**开库时刻**经信任门
+  把关（未受信项目零读零写零注入），但其**内容由外部素材派生**（提取 fork
+  蒸馏网页/文件/工具输出），跨会话以系统级信任回流模型上下文——故每个
+  渲染面（索引层 / 提取清单 / 召回正文）施加与 skills/agents 清单同款的
+  注入卫生：`strip_invisible` + ASCII 角度括号中性化（`neutralize_angle_brackets`
+  提 pub(crate) 单源复用）。**不做数据边界包裹**（033 的数据块语义不适用，
+  记忆是内部内容不是外部数据）——原「注入不经 sanitize」的定性修订为
+  「不经数据块包裹、但过结构卫生」；不可见字符剔除面同步补齐
+  shadow-sanitize 的 bidi isolate 控制符缺口（U+2066..U+2069，SN-4）
+- 提取完成即 settle（2026-09-23 修订，R-2）：提取 fork 停止的瞬间跑
+  `dream_settle`（单源复用）——索引由存活条目重建（fork 手写索引行永不
+  信任）、坏文件保留+诊断、坏行不再跨会话存续到下一次 /dream；settle
+  诊断与门拒绝同进 drain 诊断 trail（原语义下提取写坏的内容会原样
+  存续整个会话间隙）
 
 ## 边界
 
@@ -201,6 +213,7 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-config/src/lib.rs
 - crates/shadow-protocol/src/**
+- crates/shadow-sanitize/src/unicode.rs
 - shadow.toml.example
 - specs/assets/shadow-160-extract-prompt.md
 
@@ -213,6 +226,8 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
 - 会话运行中不得因记忆写入而重排当次系统提示词（快照纪律）
 - 回合返回路径不得同步等待抽取完成（fire-and-forget 纪律）
 - 预取不得阻塞回合返回路径（零等待消费纪律，2026-09-02 修订钉死）
+- 记忆内容不得以未清洗原文进入任何模型上下文注入面（索引层/提取清单/
+  召回正文三面同纪律，2026-09-23 修订钉死）
 - 索引截断不得静默（读时截断必须伴随 WARNING 注入，2026-09-02 修订钉死）
 - 索引读时截断不得在多字节 UTF-8 字符内部切片或截断（评审 finding 1 钉死，
   2026-09-03）
@@ -322,6 +337,22 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   当 抽取未完成时连续两个回合收场随后进程退出
   那么 尾随段被暂存并在退出前 drain 内执行、超时上限生效、零孤儿任务
 
+场景: 提取完成即 settle（2026-09-23 修订新增，R-2）
+  测试:
+    过滤: test_extraction_run_settles_fork_writes
+    层级: 集成
+  假设 提取 fork 手写了敌对索引行与坏 frontmatter 主题文件
+  当 fork 停止
+  那么 索引由存活条目重建（手写行永不信任）、坏文件保留不索引、
+  保留诊断进 drain 诊断 trail
+
+场景: 提取 settle 诊断进 drain 面（2026-09-23 修订新增）
+  测试:
+    过滤: test_drain_surfaces_accumulated_denials
+    层级: 集成
+  当 drain 返回会话累计诊断
+  那么 门拒绝与 settle 保留诊断同面呈现（生产既有场景零回归）
+
 ### Rule: config-keys — 配置族与守卫
 
 场景: 非法周期值启动报错
@@ -405,6 +436,33 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
     层级: 单元
   当 解析预置索引每一行相对路径（以记忆层首行目录为基准）
   那么 全部行命中真实文件（read 消费闭环无死链）
+
+### Rule: injection-hygiene — 注入卫生三面（2026-09-23 修订新增，MEM-2/R-3）
+
+场景: 索引层注入清洗
+  测试:
+    过滤: test_memory_layer_sanitizes_index_injection
+    层级: 单元
+  假设 索引含伪造闭合标签与不可见字符的敌对行
+  当 `memory_layer_with_truncation` 渲染 `<memory>` 层
+  那么 ASCII 角度括号全部中性化、不可见字符剔除、hooks 正文原样存活
+
+场景: 提取清单注入清洗
+  测试:
+    过滤: test_extraction_manifest_sanitized
+    层级: 单元
+  假设 主题文件 frontmatter 描述含敌对标签形
+  当 `manifest` 拼装提取 fork 提示词清单
+  那么 敌对形中性化（文件名与 frontmatter 同块过筛）
+
+场景: 召回正文注入清洗
+  测试:
+    过滤: test_recall_injection_body_sanitized
+    层级: 集成
+  假设 被选主题文件正文含伪造标签形与不可见字符
+  当 召回注入体组装（帽后清洗）
+  那么 注入体不含敌对标签形与不可见字符、正文可读部分存活
+  （自有 reminder 包裹文本不受影响）
 
 ### Rule: memory-quality — 抽取质量与主代理素养（2026-09-02 修订新增）
 

@@ -445,8 +445,10 @@ pub fn agents_listing_layer(agents: &[(&str, &str)]) -> String {
 /// Replaces ASCII angle brackets with their fullwidth lookalikes so
 /// listing text can never assemble a tag-looking sequence inside the
 /// prompt. Only these two characters are rewritten; everything else rides
-/// verbatim.
-fn neutralize_angle_brackets(text: &str) -> String {
+/// verbatim. Crate-internal single source: the skills/agents listings and
+/// the memory channel's render faces (index layer, extraction manifest,
+/// recall body — contract 160 revision) all neutralize through here.
+pub(crate) fn neutralize_angle_brackets(text: &str) -> String {
     text.replace('<', "＜").replace('>', "＞")
 }
 

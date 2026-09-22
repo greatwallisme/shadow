@@ -1029,8 +1029,10 @@ pub(crate) async fn run_dream_command(
             // operator, ok = the inner settle outcome (true when the store
             // was legalized — the counts are real).
             text: format!(
-                "dream: canceled (the pass settled: {} topics added, {} updated)",
-                report.topics_added, report.topics_updated
+                "dream: canceled (the pass settled: {} topics added, {} updated){}",
+                report.topics_added,
+                report.topics_updated,
+                report.diagnostics_suffix()
             ),
             ok: report.ok,
         },
@@ -1042,8 +1044,10 @@ pub(crate) async fn run_dream_command(
             };
             DreamReport {
                 text: format!(
-                    "dream: consolidated ({} topics added, {} updated){summary}",
-                    report.topics_added, report.topics_updated
+                    "dream: consolidated ({} topics added, {} updated){summary}{}",
+                    report.topics_added,
+                    report.topics_updated,
+                    report.diagnostics_suffix()
                 ),
                 ok: true,
             }
@@ -1092,8 +1096,14 @@ pub(crate) fn run_remember_command(
         body: trimmed.to_owned(),
     };
     match recaller.store().append(&entry) {
-        Ok(()) => format!(
+        Ok(0) => format!(
             "remember: saved {} (visible in the next session's memory layer)",
+            entry.name
+        ),
+        // The write-side cap is surfaced, never silent (review MEM-5): the
+        // evicted topic files stay on disk, only their index lines went.
+        Ok(pruned) => format!(
+            "remember: saved {} (index cap reached: {pruned} oldest index line(s) evicted; their topic files remain on disk)",
             entry.name
         ),
         Err(error) => format!("remember: failed ({error})"),

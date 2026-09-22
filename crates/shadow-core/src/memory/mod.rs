@@ -17,12 +17,19 @@
 //! from disk ONCE at assembly; mid-session writes — `/remember`, extractor
 //! output — land on disk and reach the prompt next session.
 //!
-//! Security posture: the store is operator-owned local data (it lives under
-//! the platform global directory), so the injected layer bypasses the 033
-//! external-data boundary. The boundary that matters is the extractor's tool
-//! surface: a dedicated registry (read/grep/glob/write/edit only) plus
-//! [`ExtractionGate`] confining write/edit to the store directory — bash and
-//! everything else never enter the child's tool table.
+//! Security posture: the store is operator-gated at open time (untrusted
+//! projects get zero reads, zero injection, zero extraction writes), but its
+//! CONTENT derives from external material — the extractor distills web
+//! pages, files and tool output into topic files, and that text re-enters
+//! the model context with system-level trust across sessions. Every render
+//! face therefore applies the same injection hygiene the skills/agents
+//! listings get ([`sanitize_memory_text`]: invisible-character strip +
+//! angle-bracket neutralization) — memory is never wrapped as an external
+//! data block, it is internal content kept tag-safe. The other boundary is
+//! the extractor's tool surface: a dedicated registry
+//! (read/grep/glob/write/edit only) plus [`ExtractionGate`] confining
+//! write/edit to the store directory — bash and everything else never enter
+//! the child's tool table.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -101,6 +108,20 @@ const MARKER_MANIFEST: &str = "{{MANIFEST}}";
 // single source (contract 160).
 use crate::prompt::texts::MEMORY_DIR_HEADER;
 
+/// The memory channel's injection hygiene (contract 160 revision, review
+/// MEM-2): memory text derives from external content and re-enters the model
+/// context with system-level trust across sessions, so every render face
+/// strips invisible characters and neutralizes ASCII angle brackets (the
+/// skills/agents listings' exact treatment — `<` can never assemble a
+/// tag-looking sequence). Applied at RENDER time — the index layer, the
+/// extraction manifest and the recall body all funnel through here — not at
+/// any single write path, so model-written and hand-written files are
+/// covered equally. Memory is NOT wrapped as an external data block: it is
+/// internal content kept structurally safe.
+fn sanitize_memory_text(text: &str) -> String {
+    crate::prompt::neutralize_angle_brackets(&shadow_sanitize::strip_invisible(text).clean)
+}
+
 /// Renders the `<memory>` prompt layer from the store (contract 160; 180
 /// revision): first line the absolute store directory, then the `MEMORY.md`
 /// index through the READ-TIME dual-cap truncation with a WARNING line when
@@ -129,7 +150,12 @@ pub fn memory_layer_with_truncation(store: &MemoryStore) -> MemoryLayerAssembly 
     layer.push_str(crate::prompt::texts::MEMORY_LITERACY_SECTION);
     layer.push_str("\n\n");
     let truncation = shadow_memory::truncate_index(&index.join("\n"));
-    layer.push_str(&truncation.content);
+    // Index lines are model/user-written text (the literacy section teaches
+    // the model to write them by hand): they ride the injection hygiene face
+    // before entering the system prompt (review MEM-2). The truncation
+    // counts stay computed from the ORIGINAL — the WARNING reports what the
+    // index on disk looked like, not the sanitized projection.
+    layer.push_str(&sanitize_memory_text(&truncation.content));
     layer.push('\n');
     let warning_text = truncation.warning();
     let warning = (!warning_text.is_empty()).then_some(warning_text.clone());
@@ -173,7 +199,15 @@ pub fn manifest(store: &MemoryStore) -> String {
             continue;
         };
         if let Some((frontmatter, _)) = shadow_frontmatter::split(&content) {
-            lines.push(format!("--- {} ---\n{}", file_stem(&path), frontmatter));
+            // The manifest rides the extraction fork's prompt: same
+            // injection hygiene face as the index layer (review MEM-2) —
+            // the block covers stem + frontmatter so a hostile file NAME is
+            // neutralized together with its content.
+            lines.push(sanitize_memory_text(&format!(
+                "--- {} ---\n{}",
+                file_stem(&path),
+                frontmatter
+            )));
         }
     }
     lines.join("\n")
@@ -337,6 +371,12 @@ pub struct ExtractionOutcome {
     pub written: Vec<String>,
     /// Gate-denied requests, verbatim evaluation texts.
     pub denials: Vec<String>,
+    /// Oldest index lines the post-run settle's rebuild evicted under the
+    /// write-time caps (surfaced, review MEM-5).
+    pub index_pruned: usize,
+    /// One line per store file the post-run settle refused (kept on disk,
+    /// not indexed) — the keep-and-diagnose trail (review MEM-3/MEM-4).
+    pub diagnostics: Vec<String>,
 }
 
 /// The perfect-fork inputs captured off the live loop: owned data, so the
@@ -393,6 +433,14 @@ pub struct DreamOutcome {
     pub topics_added: usize,
     /// Topic files rewritten in place (merged / corrected content).
     pub topics_updated: usize,
+    /// Oldest index lines the settle's rebuild evicted under the write-time
+    /// caps (contract 180 keep-and-diagnose revision, review MEM-5 — the
+    /// eviction is surfaced, not silent).
+    pub index_pruned: usize,
+    /// One line per store file the settle refused (kept on disk, not
+    /// indexed) — the keep-and-diagnose trail the report faces append
+    /// verbatim (review MEM-3/MEM-4).
+    pub diagnostics: Vec<String>,
     /// Settle outcome (contract 180 second revision): `true` when the settle
     /// legalized the store — a full pass OR an internally abandoned pass
     /// that ran its settle; `false` when the pass never ran (locked /
@@ -404,6 +452,30 @@ pub struct DreamOutcome {
     /// still ran the settle — the cause distinguishes the report wording,
     /// never the `ok` face.
     pub skip: Option<DreamSkip>,
+}
+
+impl DreamOutcome {
+    /// The report-tail rendering shared by every host face (single source:
+    /// the interactive `/dream` timeline and the exit-dream stderr trail
+    /// append the same text). Empty when there is nothing to report. The
+    /// list is naturally bounded by the topic-file scan ceiling — every
+    /// refused file is rendered, never tallied away.
+    #[must_use]
+    pub fn diagnostics_suffix(&self) -> String {
+        use std::fmt::Write as _;
+        let mut tail = String::new();
+        if self.index_pruned > 0 {
+            let _ = write!(
+                tail,
+                "; index cap evicted {} oldest line(s) (topic files remain)",
+                self.index_pruned
+            );
+        }
+        for diagnostic in &self.diagnostics {
+            let _ = write!(tail, "\n  dream: {diagnostic}");
+        }
+        tail
+    }
 }
 
 /// Why a dream pass did not run (contract 180 revision, cause typing):
@@ -459,22 +531,59 @@ impl DreamLimits {
     }
 }
 
-/// Deterministic settle after the LLM reflection pass (contract 180): the
-/// LLM wrote topic files; the settle makes the store LEGAL again — every
-/// topic name validated through the single sanitizer, every file parsed
-/// through the single frontmatter rules, then the index rebuilt from the
-/// surviving entries (`index_line` single source) under the write-time caps.
-/// Unparsable / unsafely-named files planted by the pass are REMOVED (the
-/// settle refuses content, never keeps a half-legal store); nothing is
-/// written until every surviving entry validates (the 103/118
-/// validate-before-write invariant). `baseline` is the PRE-PASS file
-/// snapshot (taken before the reflection ran, contract 180 revision): the
-/// added/updated split compares the settled store against it, never against
-/// the settle's own read (which would make `added` permanently zero).
+/// The settle's full outcome (contract 180 revision, keep-and-diagnose):
+/// the report counts plus one diagnostic per refused file. Refused files
+/// STAY on disk — the settle's job is making the INDEX legal, not policing
+/// the disk; a refused file is inert (no index line, so recall never picks
+/// it up) and its deletion is the user's call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamSettleReport {
+    /// Topic files that exist after the settle and did not before.
+    pub added: usize,
+    /// Topic files rewritten in place by the settle's normalization.
+    pub updated: usize,
+    /// Oldest index lines the write-time cap evicted during the rebuild
+    /// (surfaced — the write-side counterpart of the read-time WARNING).
+    pub index_pruned: usize,
+    /// One line per refused file, `<file>: <reason>` — unparsable
+    /// frontmatter, an unsafe topic name, a name/file mismatch, or a
+    /// duplicate topic name (the other file keeps the index line). Empty
+    /// when every file settled.
+    pub diagnostics: Vec<String>,
+}
+
+/// Deterministic settle after the LLM reflection pass / the extraction fork
+/// (contract 180; keep-and-diagnose revision, review MEM-3/MEM-4/MEM-8): the
+/// LLM wrote topic files; the settle makes the store INDEX legal again —
+/// every surviving file parsed through the single frontmatter rules, every
+/// indexed topic name validated through the single sanitizer, the index
+/// rebuilt from the surviving entries (`shadow_memory::index_line` — the
+/// cross-crate single source) under the write-time caps.
+///
+/// Refusal is KEEP-AND-DIAGNOSE: a file that fails to parse, carries an
+/// unsafe topic name, or mismatches its file name stays on disk untouched
+/// and merely gets NO index line (one diagnostic per refusal). The former
+/// remove-on-refusal behavior silently destroyed user-written memories over
+/// a one-line typo (review MEM-3/MEM-4); an unparsable file is inert by
+/// construction — recall reads through the index — so keeping it costs
+/// nothing and preserves the user's bytes. The duplicate-name arm is
+/// defense-in-depth kept from the pre-revision shape: while the name ==
+/// file-stem check is enforced it is unreachable through the public surface
+/// (two distinct files cannot both carry the same stem-matched name), and
+/// it still guarantees one index line per topic name should that invariant
+/// ever loosen. Surviving entries are normalized by a round-trip rewrite
+/// (canonical frontmatter, single-line description) before the index
+/// rebuild — the 103/118 validate-before-write invariant: nothing is
+/// written until every indexed entry validated.
+///
+/// `baseline` is the PRE-PASS file snapshot (taken before the reflection
+/// ran, contract 180 revision): the added/updated split compares the settled
+/// store against it, never against the settle's own read (which would make
+/// `added` permanently zero).
 pub fn dream_settle(
     store: &MemoryStore,
     baseline: &[(PathBuf, String)],
-) -> Result<(usize, usize), shadow_memory::MemoryError> {
+) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
     let before: Vec<(PathBuf, String)> = store
         .topic_files()
         .into_iter()
@@ -484,56 +593,66 @@ pub fn dream_settle(
                 .map(|content| (path.clone(), content))
         })
         .collect();
-    let mut entries: Vec<shadow_memory::MemoryEntry> = Vec::new();
-    let mut added = 0usize;
-    let mut updated = 0usize;
+    let mut report = DreamSettleReport::default();
+    let mut entries: Vec<(String, shadow_memory::MemoryEntry)> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (path, content) in &before {
-        // A malformed file is never legal store content: remove it and
-        // continue (the reflection pass may have left a partial write
-        // behind).
+        let file = file_stem(path);
+        // The diagnostic LABEL rides the hygiene face: a control-character /
+        // tag-bearing file name passes the `.md` scan filter, and the line
+        // reaches the timeline, stderr and the session file. The RAW stem
+        // stays the name-mismatch comparison operand — sanitizing there
+        // could manufacture a false match (review MEM-2, diagnostics face).
+        let label = sanitize_memory_text(&file);
         let Ok(parsed) = shadow_memory::MemoryEntry::from_markdown(content) else {
-            let _ = std::fs::remove_file(path);
+            report.diagnostics.push(format!(
+                "{label}: unparsable frontmatter (kept on disk, not indexed)"
+            ));
             continue;
         };
+        // The name is validated EXACTLY ONCE and the validated value rides
+        // the entry (review MEM-8: no second sanitization pass, no
+        // silent-empty fallback).
         let Some(name) = shadow_memory::safe_topic_name(&parsed.name) else {
-            let _ = std::fs::remove_file(path);
+            report.diagnostics.push(format!(
+                "{label}: topic name is not a safe path component (kept on disk, not indexed)"
+            ));
             continue;
         };
-        if name != file_stem(path) {
-            // A legal name that does not match its file: the pair is
-            // inconsistent, the file is removed (the settle refuses, never
-            // rewrites under a different name — 103's refusal discipline).
-            let _ = std::fs::remove_file(path);
+        if name != file {
+            report
+                .diagnostics
+                .push(format!("{label}: frontmatter name `{name}` does not match the file name (kept on disk, not indexed)"));
             continue;
         }
         if !seen.insert(name.clone()) {
-            // Two files claiming the same topic name: the later (sorted)
-            // file wins the index; the earlier file is removed so exactly
-            // one body backs each line.
-            let _ = std::fs::remove_file(path);
+            report.diagnostics.push(format!(
+                "{label}: duplicate topic name `{name}` (the other file keeps the index line)"
+            ));
             continue;
         }
         if std::fs::write(path, parsed.to_markdown()).is_err() {
+            report.diagnostics.push(format!(
+                "{label}: normalization rewrite failed (kept as written, not indexed)"
+            ));
             continue;
         }
         if seen_before(baseline, path) {
-            updated += 1;
+            report.updated += 1;
         } else {
-            added += 1;
+            report.added += 1;
         }
-        entries.push(parsed);
+        entries.push((name, parsed));
     }
-    // Rebuild the index from the surviving entries under the caps.
+    // Rebuild the index from the surviving entries under the caps — through
+    // the single format source, never a hand-written template (review
+    // MEM-1).
     let lines: Vec<String> = entries
         .iter()
-        .map(|entry| {
-            let name = shadow_memory::safe_topic_name(&entry.name).unwrap_or_default();
-            format!("- [{name}]({name}.md) — {}", entry.description)
-        })
+        .map(|(name, entry)| shadow_memory::index_line(name, &entry.description))
         .collect();
-    store.write_index_capped(&lines)?;
-    Ok((added, updated))
+    report.index_pruned = store.write_index_capped(&lines)?;
+    Ok(report)
 }
 
 /// The pre-pass store snapshot (contract 180 revision): the topic files
@@ -761,11 +880,13 @@ async fn run_dream_unlocked(
             break;
         }
     }
-    let (added, updated) = dream_settle(&store, &baseline)?;
+    let settle = dream_settle(&store, &baseline)?;
     let _ = trigger;
     Ok(DreamOutcome {
-        topics_added: added,
-        topics_updated: updated,
+        topics_added: settle.added,
+        topics_updated: settle.updated,
+        index_pruned: settle.index_pruned,
+        diagnostics: settle.diagnostics,
         // The settle ran on both paths — the full pass and the abandoned
         // pass legalize the store alike; the skip face carries WHY the
         // reflection stopped (never a hardcoded false for an abandonment
@@ -997,10 +1118,10 @@ impl MemoryRecaller {
         state.inflight = Some(tokio::spawn(async move {
             let outcome =
                 run_extraction(provider, registry, context, facts, &store, &fork, max_turns).await;
-            if !outcome.denials.is_empty()
-                && let Ok(mut log) = denials.lock()
-            {
+            if let Ok(mut log) = denials.lock() {
+                let settle_trail = extraction_settle_trail(&outcome);
                 log.extend(outcome.denials);
+                log.extend(settle_trail);
             }
         }));
     }
@@ -1049,7 +1170,9 @@ impl MemoryRecaller {
             if let Ok(outcome) = outcome
                 && let Ok(mut log) = self.denials.lock()
             {
+                let settle_trail = extraction_settle_trail(&outcome);
                 log.extend(outcome.denials);
+                log.extend(settle_trail);
             }
         }
         self.pending.lock().await.clear();
@@ -1205,7 +1328,10 @@ impl MemoryRecaller {
             body.push_str(&candidate.stem);
             body.push_str("\n---\n");
             let capped = truncate_recall_body(&candidate.body);
-            body.push_str(&capped.content);
+            // The topic body is the third memory render face (review MEM-2 /
+            // R-3): sanitized after the caps, so the truncation annotations
+            // below stay our own trusted text.
+            body.push_str(&sanitize_memory_text(&capped.content));
             if let Some(fired) = capped.cap {
                 // The CC `readMemoriesForSurfacing` annotation 分型: the
                 // marker names the cap that fired — byte limit vs first-N
@@ -1653,6 +1779,27 @@ fn segment_wrote_memory(events: &[Event], store_dir: &Path) -> bool {
 /// context (inheriting the parent's sandbox with the store exempted), forks
 /// the parent prefix, and drives up to `max_turns` turns. The outcome diffs
 /// the topic set before/after and collects gate denials.
+/// The settle lines one extraction outcome contributes to the drain trail
+/// (single source for the spawned-run and trailing-run arms): the eviction
+/// count when it fired, then one line per refused file. Empty on a clean
+/// settle.
+fn extraction_settle_trail(outcome: &ExtractionOutcome) -> Vec<String> {
+    let mut trail = Vec::new();
+    if outcome.index_pruned > 0 {
+        trail.push(format!(
+            "extraction settle: index cap evicted {} oldest line(s)",
+            outcome.index_pruned
+        ));
+    }
+    trail.extend(
+        outcome
+            .diagnostics
+            .iter()
+            .map(|line| format!("extraction settle: {line}")),
+    );
+    trail
+}
+
 async fn run_extraction(
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -1662,6 +1809,9 @@ async fn run_extraction(
     fork: &Fork,
     max_turns: u64,
 ) -> ExtractionOutcome {
+    // The settle's added/updated split needs the PRE-RUN file snapshot —
+    // captured before the fork writes anything (contract 180 revision).
+    let baseline = snapshot_topic_files(store);
     let before: std::collections::BTreeSet<String> = store
         .topic_files()
         .into_iter()
@@ -1712,9 +1862,23 @@ async fn run_extraction(
         .into_iter()
         .map(|path| file_stem(&path))
         .collect();
+    // The fork's writes are settled the moment it stops (contract 160
+    // revision, review R-2): every file parsed through the single frontmatter
+    // rules, the index rebuilt from the surviving entries — the extractor's
+    // hand-written index lines are REPLACED, never trusted — and refused
+    // files kept and diagnosed. Without this, a bad write persisted across
+    // sessions until the next /dream. The extraction contract stays
+    // non-`Result`: a settle IO failure degrades into a diagnostic line, it
+    // never aborts the run's outcome.
+    let (index_pruned, diagnostics) = match dream_settle(store, &baseline) {
+        Ok(settle) => (settle.index_pruned, settle.diagnostics),
+        Err(error) => (0, vec![format!("settle failed: {error}")]),
+    };
     ExtractionOutcome {
         written: after.difference(&before).cloned().collect(),
         denials: gate.denials(),
+        index_pruned,
+        diagnostics,
     }
 }
 

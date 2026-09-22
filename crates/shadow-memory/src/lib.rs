@@ -85,12 +85,20 @@ pub struct MemoryEntry {
 
 impl MemoryEntry {
     /// Serializes to a topic file: YAML frontmatter + body.
+    ///
+    /// The description is folded to ONE line (newlines become spaces): the
+    /// frontmatter dialect is line-per-key, so a multi-line description
+    /// would either produce an unparsable file (our own reader rejects it,
+    /// review MEM-3) or — worse — extra index-like lines when the text is
+    /// projected into `MEMORY.md`. Descriptions are one-line hooks by
+    /// definition; the body carries the multi-line detail.
     #[must_use]
     pub fn to_markdown(&self) -> String {
+        let description = self.description.replace(['\r', '\n'], " ");
         format!(
             "---\nname: {}\ndescription: {}\ntype: {}\n---\n{}",
             self.name,
-            self.description,
+            description,
             self.kind.as_str(),
             self.body
         )
@@ -109,9 +117,16 @@ impl MemoryEntry {
         let mut description = None;
         let mut kind = None;
         for line in frontmatter.lines() {
-            // Malformed lines (no `key: value` colon) error instead of being
-            // skipped: a user's typo must surface, not silently drop the
-            // field (matching the agents/skills frontmatter consumers).
+            let line = line.trim();
+            // Blank lines between fields are layout, not content — skipped,
+            // matching the skills/agents frontmatter consumers (a hand-written
+            // blank line must not make the file unparsable, review MEM-4).
+            if line.is_empty() {
+                continue;
+            }
+            // Malformed lines (no `key: value` colon) still error instead of
+            // being skipped: a user's typo must surface, not silently drop
+            // the field (matching the agents/skills frontmatter consumers).
             let Some((key, value)) = line.split_once(':') else {
                 return Err(MemoryError::MalformedLine(line.to_owned()));
             };
@@ -134,9 +149,17 @@ impl MemoryEntry {
 }
 
 /// Builds a topic index line from a VALIDATED name and description (contract
-/// 109): the single format source shared by `append` and the dream settle,
-/// so the line format and the dedup key (`({name}.md)`) can never drift apart.
-fn index_line(name: &str, description: &str) -> String {
+/// 109): the single format source for BOTH writers — `append` here and the
+/// dream settle in `shadow-core` — so the line format and the dedup key
+/// (`({name}.md)`) can never drift apart. No caller may hand-write the
+/// `- [name](name.md) — hook` shape (the cross-crate structural guard scans
+/// both crates' production source for a second template).
+#[must_use]
+pub fn index_line(name: &str, description: &str) -> String {
+    // The description folds to one line at the LAST choke point before the
+    // index: a caller passing raw text (e.g. `append` with a multi-line
+    // description) can never forge a second index-like line (review MEM-3).
+    let description = description.replace(['\r', '\n'], " ");
     format!("- [{name}]({name}.md) — {description}")
 }
 
@@ -208,13 +231,19 @@ impl MemoryStore {
 
     /// Appends (or replaces) one topic file and its index line.
     ///
+    /// Returns the number of OLDEST index lines the write-time cap evicted
+    /// (contract 025 revision, review MEM-5: the eviction itself stays
+    /// silent-free — it is now a returned count the callers surface, the
+    /// read-time WARNING's write-side counterpart). The evicted topic files
+    /// stay on disk; only their index lines are gone.
+    ///
     /// # Errors
     ///
     /// Returns an error when the file IO fails, or [`MemoryError::InvalidName`]
     /// when the topic name is not a safe path component (contract 103: the
     /// name is validated BEFORE the path is joined, so a `../`-style name can
     /// never escape the store directory).
-    pub fn append(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
+    pub fn append(&self, entry: &MemoryEntry) -> Result<usize, MemoryError> {
         let name = safe_topic_name(&entry.name)
             .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
         let topic = self.dir.join(format!("{name}.md"));
@@ -232,8 +261,7 @@ impl MemoryStore {
             Some(pos) => index[pos] = line,
             None => index.push(line),
         }
-        self.write_index_capped(&index)?;
-        Ok(())
+        self.write_index_capped(&index)
     }
 
     /// Reads the index lines (empty when absent).
@@ -252,28 +280,42 @@ impl MemoryStore {
 
     /// Writes the index, pruning when it would exceed the caps.
     ///
+    /// Returns the number of pruned (oldest) lines so the callers can surface
+    /// the eviction — the write-side counterpart of the read-time truncation
+    /// WARNING (contract 025 revision, review MEM-5). The pruned lines'
+    /// topic files stay on disk; only their index lines are gone.
+    ///
     /// # Errors
     ///
     /// Returns an error when the write fails.
-    pub fn write_index_capped(&self, lines: &[String]) -> Result<(), MemoryError> {
+    pub fn write_index_capped(&self, lines: &[String]) -> Result<usize, MemoryError> {
         let mut lines = lines.to_vec();
         let mut bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let mut pruned = 0usize;
         while lines.len() > INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES {
             // Prune the oldest (first) line; its topic file stays on disk.
             if let Some(removed) = lines.first() {
                 bytes = bytes.saturating_sub(removed.len() + 1);
             }
             lines.remove(0);
+            pruned += 1;
         }
         let mut content = lines.join("\n");
         if !content.is_empty() {
             content.push('\n');
         }
         std::fs::write(self.index_path(), content)?;
-        Ok(())
+        Ok(pruned)
     }
 
     /// Lists topic files up to the scan ceiling.
+    ///
+    /// Beyond [`SCAN_MAX_FILES`] (alphabetically after the kept prefixes) the
+    /// listing is TRUNCATED SILENTLY (contract 025's recall scan ceiling,
+    /// review MEM-6 — documented, not diagnosed): such files get no manifest,
+    /// no extraction knowledge and no dream settle pass. The cap aligns with
+    /// the index line cap, so this only bites when the index was hand-pruned
+    /// while topic files accumulated.
     #[must_use]
     pub fn topic_files(&self) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -354,6 +396,17 @@ Keep index entries to one line under ~200 chars; move detail into topic files."
 #[must_use]
 pub fn truncate_index(raw: &str) -> IndexTruncation {
     let trimmed = raw.trim();
+    // An empty index has ZERO lines, not one: the `[""]` singleton of
+    // `"".split('\n')` is a splitting artifact, never a line (review MEM-7).
+    if trimmed.is_empty() {
+        return IndexTruncation {
+            content: String::new(),
+            line_count: 0,
+            byte_count: 0,
+            was_line_truncated: false,
+            was_byte_truncated: false,
+        };
+    }
     let content_lines: Vec<&str> = trimmed.split('\n').collect();
     let line_count = content_lines.len();
     let byte_count = trimmed.len();

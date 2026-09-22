@@ -14,17 +14,32 @@ estimate: 0.5d
 
 **交互推演**：索引行的职责是「topic 文件的链接 + 去重键」——行格式与去重搜索必须同一坐标（同格式字符串单源），文件路径与索引引用必须同一名字坐标（trim 后名或原名二选一，不得混用）。修复触碰的既有机制：`write_index_capped` 修剪、`read_index` 解析、103 的 `safe_topic_name` 语义。
 
+**2026-09-23 原地修订（shadow-memory 审核清偿 MEM-1/MEM-8）**：180 退役 DreamPass 后，
+109 的第二写者换了人——`shadow-core` 的 `dream_settle` 内联手写了同一格式串，而
+`index_line` 是私有 fn（跨 crate 拿不到），单源守卫只扫本 crate 源码，形成「注释声称
+单源、代码没用」的漂移温床。本修订把单源升级为**跨 crate 单源**：`index_line` 提为
+`pub`（描述在最后一道收口处折叠单行），dream settle 消费它（并把已验证名字随 entry
+携带，二次消毒与 `unwrap_or_default` 空名回退整个退役 = MEM-8），结构守卫改为
+`include_str!` 扫两 crate 生产段断言「全仓恰一处 `- [` 格式模板且 core 侧走
+`shadow_memory::index_line`」。
+
 ## 已定决策
 
 - **索引行格式与去重搜索统一单源**：索引行恒为 `- [name](name.md) — desc`（补 `.md` 后缀，与 DreamPass 一致）；去重搜索恒 `({name}.md)`；格式字符串抽为单一 `fn index_line(entry) -> String`（append 与 run_phases 共用，禁止两处手写格式）。
 - **名字坐标统一**：`safe_topic_name` 的 trim 语义保留（103 决策），但 `append` 与 `run_phases` 的**文件路径与索引行/去重键全部使用 sanitized 名**——raw `entry.name` 不再进入任何路径或索引构造；`entry.name` 仅保留在 frontmatter 内容本身。
 - **反向实现捕获力**：测试断言同名重复 append 只产生一行索引、trim 名 append 的索引行链接与文件名一致；撤掉修复（回退无 `.md` 行格式或 raw 名索引）测试必须红。
 - **零回归纪律**：103 既有场景原样通过——`test_memory_name_rejects_path_traversal`、`test_memory_legal_name_passthrough`、`test_memory_dream_phase_sanitizes_names_too`、`test_append_and_index`（其断言 `line.contains("alpha-topic")` 兼容新格式）；`write_index_capped` 修剪语义不动。
+- **跨 crate 单源（2026-09-23 修订，MEM-1）**：`index_line` 是两个写者（本 crate `append` 与 shadow-core 的 dream settle）的唯一格式模板，提为 `pub` 并在文档写死「禁止任何调用方手写 `- [name](name.md) — hook` 形」；模板在构造处把描述折叠单行（多行描述永不能伪造第二条索引行，衔接 025 的写侧单行化决策）。
+- **跨 crate 守卫（2026-09-23 修订，MEM-1）**：单源守卫测试以 `include_str!` 同时装入两 crate 生产源码，断言「`format!("- [` 形格式模板全仓恰一处」+「core 生产段存在 `shadow_memory::index_line(` 消费」+「模板与去重键共享 `({name}.md)` 坐标」——旧守卫的两条字面量负断言（与现行内联捕获写法恒不匹配）随之退役。
+- **已验证名随 entry 携带（2026-09-23 修订，MEM-8）**：settle 侧索引重建使用已通过 `safe_topic_name` 校验的名字本身，不再二次消毒——「静默降级到空名」的形状与 103「拒绝而不改写」纪律相抵，结构性消灭而非修补。
 
 ## 边界
 
 ### 允许修改
-- crates/shadow-memory/src/lib.rs（index_line 单源 + 名字坐标统一 + 测试）
+- crates/shadow-memory/src/lib.rs
+- crates/shadow-memory/src/tests.rs
+- crates/shadow-core/src/memory/mod.rs
+- crates/shadow-core/src/memory/tests.rs
 
 ### 禁止做
 - 不允许索引行格式与去重搜索不一致（坐标分叉即半完成形态）
@@ -54,11 +69,15 @@ estimate: 0.5d
   那么 索引全部条目为 `(name.md)` 形
   并且 无 `(name)` 无后缀形条目混存
 
-场景: 索引行格式单源守卫（反向实现捕获）
+场景: 索引行格式单源守卫（反向实现捕获，2026-09-23 修订为跨 crate）
   测试: test_index_line_single_source
-  当 检查 memory 生产源码
-  那么 `fn index_line` 存在且 append 与 run_phases 均调用之
-  并且 生产源码不存在第二处 `format!("- [{}]({})` 或 `format!("- [{}]({}.md)` 字面量
+  当 检查 shadow-memory 与 shadow-core 两 crate 生产源码中 safe_topic_name
+  的使用点与索引行构造点
+  那么 `pub fn index_line` 存在且 append 与 dream settle 均消费之，
+  settle 侧索引重建使用已校验的名字本身（二次消毒与空名回退随之退役）
+  并且 全仓恰存在一处 `- [` 形索引行格式模板
+  并且 core 生产段无第二处手写模板（`shadow_memory::index_line` 是唯一构造点）
+  并且 模板与去重键共享 `({name}.md)` 坐标（撤掉任一侧测试必须红）
 
 场景: 非法名仍拒绝（零回归）
   测试: test_memory_name_rejects_path_traversal

@@ -14,6 +14,11 @@ satisfies: [REQ-SHADOW-022]
 ## 已定决策
 
 - Unicode 清洗：剥离 Tag（`U+E0000`-U+E007F）、格式控制（U+200B-U+200F）、方向性（U+202A-U+202E）等不可见字符
+- [033 修订 2026-09-23] 方向性类别补齐 bidi isolate 控制符（LRI/RLI/FSI/PDI，
+  U+2066-U+2069）——与 override 族同威胁（不可见重排/重标文本），原类别表
+  的缺口即 shadow-memory 审核 MEM-2 引用的 sanitize SN-4；随 160 记忆注入
+  卫生（渲染面 strip_invisible 消费）一并闭合，bidirectional overrides and
+  isolates 单类别同判
 - 外部内容与内部指令隔离：外部读取文件 / MCP 结果 / 网页内容包装为数据边界并显式标记来源
 - 工具输出防劫持：`bash` / `read` / `grep` 读取不可信来源时以数据块注入，不混入指令
 - 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
@@ -47,13 +52,13 @@ satisfies: [REQ-SHADOW-022]
   当 清洗
   那么 不可见字符被剥离且其余内容保留
 
-场景: 方向性字符剥离
+场景: 方向性字符剥离（2026-09-23 修订补 isolate 控制符）
   测试:
     过滤: test_bidi_characters_stripped
     层级: 单元
-  假设 外部文本含 U+202A-U+202E 方向性字符
+  假设 外部文本含 U+202A-U+202E 方向性字符与 U+2066-U+2069 isolate 控制符
   当 清洗
-  那么 方向性字符被剥离
+  那么 方向性字符与 isolate 控制符同类别剥离（bidi_override 单标签计数）
 
 ### Rule: isolation — 隔离
 

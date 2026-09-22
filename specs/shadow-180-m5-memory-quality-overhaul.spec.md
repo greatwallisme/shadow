@@ -41,6 +41,17 @@ DreamFinished{trigger:"exit"} 落盘、rpc 无会话 store 走 events 返回不�
 （超时测试必须真越 deadline；成因分型测试必须驱动真实路径）。新增
 Rule: dream-shutdown-fixes 五场景。
 
+**2026-09-23 原地修订（shadow-memory 审核清偿 MEM-1/3/4/5/8）**：settle 从
+**删除式拒绝**改为**保留式拒绝（keep-and-diagnose）**——解析失败/不安全名/
+名不匹配的文件留在磁盘不索引、一文件一诊断（原语义下用户手写的一个
+frontmatter 语法小错会在下次 /dream 被静默删除，索引行一并消失）；索引重建改经
+`shadow_memory::index_line` 跨 crate 单源（MEM-1，109 修订联动）、已验证名
+随条目携带（二次消毒与 `unwrap_or_default` 退役 = MEM-8）；写时裁剪计数
+`index_pruned` 与保留诊断 `diagnostics` 进 `DreamOutcome`，经
+`diagnostics_suffix` 单源渲染进 interactive /dream 时间线与 run 退出臂
+stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零部分写场景
+随之改钉为新语义。
+
 ## 已定决策
 
 - **dream 反思 prompt 资产单源**：`specs/assets/shadow-180-dream-prompt.md`
@@ -181,6 +192,12 @@ Rule: dream-shutdown-fixes 五场景。
 - dream 子代理不得获得 store.dir 之外写权；bash 不进其工具表
 - dream 反思 prompt 不得出现 specs/assets 与 crate 副本漂移（两副本守卫）
 - settle 不得在校验通过前写任何主题文件（先校验后写）
+- settle 的拒绝臂不得删除文件（保留式拒绝：2026-09-23 修订钉死——不合法
+  文件留盘不索引+指名诊断，删除是用户的决定；settle 的职责是让**索引**
+  合法，不是替用户清理磁盘）
+- settle 的索引重建不得手写 `- [` 形格式模板（跨 crate 单源
+  `shadow_memory::index_line` 是唯一构造点，109 修订联动；已验证名随条目
+  携带，二次消毒与空名回退退役）
 - settle 的 added/updated 统计不得以 settle 自身读盘结果为基线自比
   （评审 finding 4 钉死，2026-09-03）
 - 超时放弃不得以 drop future 跳过锁释放与 settle 收口（评审 finding 5
@@ -222,14 +239,32 @@ Rule: dream-shutdown-fixes 五场景。
   那么 分叉代理跑四阶段、settle 重建索引压回上限、DreamStarted/DreamFinished
   事件落流、摘要回显时间线
 
-场景: settle 非法名零部分写（critical）
+场景: settle 拒绝保留式——非法名文件留盘不索引（critical，2026-09-23 修订改钉）
   标签: critical
   测试:
-    过滤: test_dream_settle_invalid_name_zero_partial_write
+    过滤: test_dream_settle_refused_file_kept_and_diagnosed
     层级: 单元
-  假设 LLM 产出含一个非法主题名
+  假设 store 含一合法主题与一植名的非法 frontmatter 名文件
   当 settle 执行
-  那么 全量校验中止、合法条目同样零落盘、锁释放、存储状态不变
+  那么 合法文件逐字节不变、非法文件保留在磁盘、恰好一条指名诊断、
+  索引重建只含合法主题、零越界路径
+
+场景: settle 解析失败文件保留+诊断（2026-09-23 修订新增，MEM-3/4）
+  测试:
+    过滤: test_dream_settle_unparsable_file_kept_and_diagnosed
+    层级: 单元
+  假设 一主题文件 description 折行使文件不可被自家解析器解析
+  当 settle 执行
+  那么 文件保留在磁盘、获得一条 unparsable 诊断、索引重建不含它
+  （不合法与该删除从此分离：删除权交还用户）
+
+场景: settle 诊断报告尾单源渲染（2026-09-23 修订新增，MEM-5）
+  测试:
+    过滤: test_dream_outcome_diagnostics_suffix_renders
+    层级: 单元
+  当 `DreamOutcome::diagnostics_suffix` 渲染
+  那么 裁剪计数与每条拒绝各占一行、干净 settle 渲染空串
+  （interactive 与 run 退出臂同面追加同一文本）
 
 场景: 纯代码 pass 退役守卫（critical）
   标签: critical

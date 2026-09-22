@@ -63,7 +63,7 @@ const CLASSES: &[ClassSpec] = &[
     (
         "bidi_override",
         is_bidi_char,
-        "bidirectional overrides (U+202A..U+202E)",
+        "bidirectional overrides and isolates (U+202A..U+202E, U+2066..U+2069)",
     ),
     (
         "variation_selector",
@@ -119,6 +119,10 @@ fn is_format_control(c: char) -> bool {
 
 fn is_bidi_char(c: char) -> bool {
     (BIDI_START..=BIDI_END).contains(&c)
+        // The bidi ISOLATE controls (LRI/RLI/FSI/PDI) ride the same threat as
+        // the overrides — reorder/relabel text invisibly — and were the gap
+        // the shadow-memory audit (review MEM-2, sanitize SN-4) pointed at.
+        || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
 fn is_variation_selector(c: char) -> bool {
@@ -219,6 +223,17 @@ mod tests {
         let bidi = "\u{202E}reversed\u{202C}normal";
         let report = strip_invisible(bidi);
         assert_eq!(report.clean, "reversednormal");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.label == "bidi_override" && f.count == 2)
+        );
+        // The ISOLATE controls (U+2066..U+2069) ride the same class — the
+        // gap the shadow-memory audit (MEM-2 / sanitize SN-4) pointed at.
+        let isolate = "\u{2066}left\u{2069}right";
+        let report = strip_invisible(isolate);
+        assert_eq!(report.clean, "leftright");
         assert!(
             report
                 .findings

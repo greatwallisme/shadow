@@ -18,6 +18,17 @@ satisfies: [REQ-SHADOW-014]
 纯代码 pass 与 `grep_recall`（substring 匹配，非 CC 对应物，生产零调用死面）
 随之退役。`.consolidate-lock`、validate-before-write、索引帽三面不变。
 
+**2026-09-23 原地修订（shadow-memory 审核清偿 MEM-3/4/5/6/7）**：存储层输入卫生
+与可观测性四则。写侧 `to_markdown` 对 description 折行单行化（frontmatter 方言
+是行=键，多行描述要么产生自己解析不回的文件、要么经索引行伪造第二条目），
+`index_line` 在构造处同折（append 直传多行描述也锻不出第二行）；读侧
+`from_markdown` 跳过空行（与 skills/agents 同族解析器对齐，手写空行不再是
+死刑判由，无冒号行仍报错）；写时索引裁剪从静默丢行改为**返回被裁行数**
+（`append`/`write_index_capped` 同返，调用方面向用户呈现，读时 WARNING 的
+写侧对应面）；扫描帽 200 文件的静默截断文档化（与索引帽同值，索引被手工
+删减而文件堆积时才可能触达）；`truncate_index` 空输入 `line_count` 归 0
+（`"".split` 的 `[""]` 单例是切分伪影，不是行）。
+
 ## 已定决策
 
 - 目录：`<project_root>/.shadow/memory/`（记忆随项目走，用户定夺 2026-09-01）
@@ -47,6 +58,22 @@ satisfies: [REQ-SHADOW-014]
 - 退出臂（2026-09-02 用户定夺）：auto_dream_on_exit=true 时 drain(60s) → LLM
   dream，超时键 `[memory] dream_timeout_secs` 默认 120s（非正整数启动报错，
   同族解析纪律）；TUI 状态栏黄色 dreaming... 随起随灭（180 可见性环）
+- 描述单行化（2026-09-23 修订，MEM-3）：description 定义为一行 hook——
+  `to_markdown` 写盘前把换行折叠为空格（自家写出的文件恒能过自家解析器），
+  `index_line` 构造索引行时同折（多行描述永不能伪造第二条索引行）；正文
+  body 不折叠（多行是正文的合法形态）
+- 空行是排版不是内容（2026-09-23 修订，MEM-4）：`from_markdown` 跳过空行，
+  与 skills / agents 的同族 frontmatter 消费者三方一致；无冒号行仍报
+  `MalformedLine`（用户的笔误必须浮现，原注释「与 agents/skills 一致」对
+  空行语义的不实陈述随之修正）
+- 写时裁剪可见（2026-09-23 修订，MEM-5）：`write_index_capped` 返回被裁的
+  最旧行数，`append` 原样回传（被裁主题文件留在磁盘，只是索引行没了）；
+  `/remember` 与 rpc 的 append 调用方面向用户呈现该计数，与 180 读时
+  WARNING 构成同构的可见性环
+- 扫描帽文档化（2026-09-23 修订，MEM-6 用户定夺「仅文档写明」）：
+  `topic_files` 超出 200 的静默截断写死在函数文档（签名不动，不设诊断面）
+- 空索引行数归零（2026-09-23 修订，MEM-7）：`truncate_index` 对空输入报
+  `line_count = 0` / `byte_count = 0`
 
 ## 边界
 
@@ -93,6 +120,38 @@ satisfies: [REQ-SHADOW-014]
   假设 `MEMORY.md` 接近 200 行 / 25KB
   当 追加新记忆
   那么 触发剪枝且索引不越过上限
+
+场景: 描述折行单行化（2026-09-23 修订，MEM-3）
+  测试:
+    过滤: test_description_multiline_folded_single_line
+    层级: 单元
+  假设 一条 description 含换行的记忆
+  当 `to_markdown` 写盘并经 `index_line` 构造索引行
+  那么 主题文件能被 `from_markdown` 原样解析回
+  并且 索引行恒为单行（无换行无回车）
+
+场景: frontmatter 空行跳过（2026-09-23 修订，MEM-4）
+  测试:
+    过滤: test_frontmatter_blank_lines_skipped
+    层级: 单元
+  假设 手写 frontmatter 字段间含空行
+  当 `from_markdown` 解析
+  那么 解析成功且字段齐全（空行是排版不是内容；无冒号行仍报 MalformedLine）
+
+场景: 写时裁剪返回计数（2026-09-23 修订，MEM-5）
+  测试:
+    过滤: test_write_index_capped_returns_pruned_count
+    层级: 单元
+  假设 索引写入越帽
+  当 `write_index_capped` / `append` 执行
+  那么 返回被裁的最旧行数（干净写返回 0；被裁主题文件留在磁盘）
+
+场景: 空索引行数归零（2026-09-23 修订，MEM-7）
+  测试:
+    过滤: test_truncate_index_empty_input_zero_lines
+    层级: 单元
+  当 `truncate_index` 收到空串或纯空白内容
+  那么 `line_count` 与 `byte_count` 均为 0 且无 WARNING
 
 ### Rule: memory-recall — 召回
 

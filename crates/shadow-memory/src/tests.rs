@@ -2,7 +2,7 @@
 
 use super::{
     INDEX_MAX_BYTES, INDEX_MAX_LINES, MemoryEntry, MemoryError, MemoryStore, MemoryType,
-    truncate_index,
+    index_line, truncate_index,
 };
 
 fn temp_base() -> std::path::PathBuf {
@@ -389,20 +389,120 @@ fn test_index_file_lines_uniform_format() {
 
 #[test]
 fn test_index_line_single_source() {
-    // Structural guard: the index line format is built by ONE `index_line`
-    // function used by both write paths — a second hand-written format string
-    // would let the line and the dedup key drift again (contract 109
-    // reverse-implementation capture).
+    // Structural guard (contract 109, cross-crate revision, review MEM-1):
+    // the index line format is built by ONE `index_line` function — the
+    // second writer (the dream settle in shadow-core) must CONSUME it, and
+    // no hand-written template may exist in either crate's production
+    // source. The scan reaches across the crate boundary the way the CLI's
+    // structural guards do (`include_str!` of the sibling source).
     let source = include_str!("lib.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
-    assert!(
-        production.contains("fn index_line("),
-        "the single index-line builder exists"
+    let core_source = include_str!("../../shadow-core/src/memory/mod.rs");
+    let core_production = core_source
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(core_source);
+    let templates = production.matches("format!(\"- [").count()
+        + core_production.matches("format!(\"- [").count();
+    assert_eq!(
+        templates, 1,
+        "exactly one index-line template exists across both writers"
     );
     assert!(
-        !production.contains("format!(\"- [{}]({}) — {}\"")
-            && !production.contains("format!(\"- [{}]({}.md) — {}\""),
-        "no second hand-written index-line format string"
+        production.contains("pub fn index_line("),
+        "the single index-line builder exists and is callable cross-crate"
+    );
+    assert!(
+        core_production.contains("shadow_memory::index_line("),
+        "the dream settle consumes the single source instead of hand-writing the shape"
+    );
+    // The template and the dedup key share one coordinate: the `(name.md)`
+    // shape appears in the builder AND in append's dedup search, so the
+    // line can never drift away from its own search key.
+    assert!(
+        production.matches("({name}.md)").count() >= 2,
+        "the line format and the dedup key share the (name.md) coordinate"
+    );
+}
+
+#[test]
+fn test_description_multiline_folded_single_line() {
+    // Review MEM-3: our own writes can never produce a multi-line
+    // description — the topic file folds newlines to spaces (so the file
+    // always round-trips through the single parser) and the index line
+    // folds too (so a direct `append` with a multi-line description can
+    // never forge a second index-like line).
+    let e = entry(
+        "t",
+        "line one\nline two\r\nline three",
+        MemoryType::User,
+        "body",
+    );
+    let parsed = MemoryEntry::from_markdown(&e.to_markdown()).expect("own writes always parse");
+    assert_eq!(parsed.description, "line one line two  line three");
+    let line = index_line("t", "hook one\nhook two");
+    assert_eq!(line.lines().count(), 1, "the index line stays one line");
+    assert!(!line.contains('\n') && !line.contains('\r'));
+}
+
+#[test]
+fn test_frontmatter_blank_lines_skipped() {
+    // Review MEM-4: blank lines between fields are layout, not content —
+    // skipped, matching the skills/agents frontmatter consumers, so a
+    // hand-written blank line can never make a file unparsable.
+    let markdown = "---\nname: t\n\ndescription: d\n\ntype: user\n---\nbody";
+    let parsed = MemoryEntry::from_markdown(markdown).expect("blank lines are layout");
+    assert_eq!(parsed.name, "t");
+    assert_eq!(parsed.description, "d");
+    assert_eq!(parsed.kind, MemoryType::User);
+}
+
+#[test]
+fn test_truncate_index_empty_input_zero_lines() {
+    // Review MEM-7: an empty index has ZERO lines — the `[""]` singleton of
+    // `"".split('\n')` is a splitting artifact, never a line.
+    let t = truncate_index("");
+    assert_eq!(t.line_count, 0);
+    assert_eq!(t.byte_count, 0);
+    assert_eq!(t.content, "");
+    assert!(!t.was_line_truncated && !t.was_byte_truncated);
+    assert!(t.warning().is_empty());
+    let whitespace = truncate_index("  \n \n");
+    assert_eq!(whitespace.line_count, 0);
+}
+
+#[test]
+fn test_write_index_capped_returns_pruned_count() {
+    // Review MEM-5: the write-time eviction is a RETURNED count, never a
+    // silent loss — `append` surfaces it to the caller the same way.
+    let store = store();
+    let lines: Vec<String> = (0..INDEX_MAX_LINES + 3)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+        .collect();
+    let pruned = store.write_index_capped(&lines).expect("write");
+    assert_eq!(pruned, 3, "the three oldest lines were evicted");
+    assert_eq!(store.read_index().len(), INDEX_MAX_LINES);
+    // A clean write prunes nothing.
+    let pruned = store
+        .write_index_capped(&lines[..INDEX_MAX_LINES])
+        .expect("write");
+    assert_eq!(pruned, 0);
+    // `append` past the cap returns the eviction count of its own write.
+    let pruned = store
+        .append(&entry(
+            "fresh-topic",
+            "fresh hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append");
+    assert_eq!(pruned, 1, "the oldest line made room for the append");
+    assert!(
+        !store
+            .read_index()
+            .iter()
+            .any(|line| line.contains("(topic-0.md)")),
+        "the evicted line is gone from the index (its topic file stays)"
     );
 }
 
