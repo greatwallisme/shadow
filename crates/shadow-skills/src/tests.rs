@@ -60,6 +60,42 @@ fn test_project_skill_discovery() {
 }
 
 #[test]
+fn test_when_to_use_kebab_alias() {
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        "SKILL.md",
+        "---\nname: hint\ndescription: d\nwhen-to-use: Kebab form\n---\nbody\n",
+    );
+    let content = std::fs::read_to_string(root.join("SKILL.md")).expect("fixture reads");
+    let skill = parse_skill(&root.join("SKILL.md"), &content).expect("skill parses");
+    assert_eq!(skill.when_to_use.as_deref(), Some("Kebab form"));
+}
+
+#[test]
+fn test_when_to_use_first_occurrence_wins() {
+    let (root, _guard) = temp_root();
+    // Both spellings present: document order decides, in both directions.
+    write(
+        &root,
+        "SKILL.md",
+        "---\nname: hint\ndescription: d\nwhen-to-use: Kebab first\nwhen_to_use: Snake second\n---\nbody\n",
+    );
+    let content = std::fs::read_to_string(root.join("SKILL.md")).expect("fixture reads");
+    let skill = parse_skill(&root.join("SKILL.md"), &content).expect("skill parses");
+    assert_eq!(skill.when_to_use.as_deref(), Some("Kebab first"));
+
+    write(
+        &root,
+        "other.md",
+        "---\nname: hint\ndescription: d\nwhen_to_use: Snake first\nwhen-to-use: Kebab second\n---\nbody\n",
+    );
+    let content = std::fs::read_to_string(root.join("other.md")).expect("fixture reads");
+    let skill = parse_skill(&root.join("other.md"), &content).expect("skill parses");
+    assert_eq!(skill.when_to_use.as_deref(), Some("Snake first"));
+}
+
+#[test]
 fn test_conditional_skill_paths() {
     let (root, _guard) = temp_root();
     write(

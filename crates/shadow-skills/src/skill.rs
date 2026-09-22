@@ -29,8 +29,10 @@ pub struct Skill {
     pub name: String,
     /// Frontmatter `description` (required).
     pub description: String,
-    /// `when_to_use` hint, rendered into the listing row (171 revision
-    /// 2026-09-21) as the model-facing trigger hint.
+    /// `when_to_use` hint (the `when-to-use` spelling is accepted as an
+    /// alias), rendered into the listing row (171 revision 2026-09-21) as
+    /// the model-facing trigger hint. When both spellings appear in one
+    /// frontmatter block, the first line in document order wins.
     pub when_to_use: Option<String>,
     /// `version`, rendered into the listing row (metadata for the model and
     /// the operator; no runtime behavior reads it).
@@ -237,7 +239,15 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
         match key {
             "name" => meta.name = Some(value.to_owned()),
             "description" => meta.description = Some(value.to_owned()),
-            "when_to_use" => meta.when_to_use = Some(value.to_owned()),
+            "when-to-use" | "when_to_use" => {
+                // Unlike the other optional keys (last assignment wins), this
+                // field locks on first occurrence in document order regardless
+                // of spelling: a file carrying both forms resolves predictably
+                // instead of whichever line happens to come last.
+                if meta.when_to_use.is_none() {
+                    meta.when_to_use = Some(value.to_owned());
+                }
+            }
             "version" => meta.version = Some(value.to_owned()),
             "allowed-tools" | "allowed_tools" => {
                 meta.allowed_tools = shadow_frontmatter::parse_list(value);

@@ -22,7 +22,9 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
 
 - 格式：`.shadow/skills/<name>/SKILL.md`，frontmatter 字段封闭集 `name` /
   `description` / `when_to_use` / `version` / `allowed-tools` / `paths` /
-  `user-invocable` / `disable-model-invocation`（未知键静默忽略）
+  `user-invocable` / `disable-model-invocation`（未知键静默忽略；
+  2026-09-22 修订：多词键均收中横线/下划线双拼写，`when_to_use` 双拼写并存
+  按文档序首现胜出，其余键维持后写覆盖）
 - 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.shadow/skills/`
 - git root 探测单源（2026-09-03 评审定夺）：`.git` 向上链探测统一经
   shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
@@ -189,6 +191,22 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   假设 SKILL.md 的 `paths` 含 glob 编译器拒绝的 pattern
   当 解析
   那么 返回 InvalidValue 错误点名 pattern，不静默失活
+
+场景: when-to-use 中横线别名识别（2026-09-22 修订）
+  测试:
+    过滤: test_when_to_use_kebab_alias
+    层级: 单元
+  假设 SKILL.md 以 `when-to-use` 拼写声明触发提示
+  当 解析
+  那么 该值进 `when_to_use` 字段，与下划线拼写等效
+
+场景: when_to_use 双拼写并存首现胜出（2026-09-22 修订）
+  测试:
+    过滤: test_when_to_use_first_occurrence_wins
+    层级: 单元
+  假设 同一 SKILL.md 中 `when-to-use` 与 `when_to_use` 并存
+  当 解析
+  那么 按文档序首现胜出，两种先后方向皆然
 
 场景: 单 `*` 锁单目录分量（2026-09-21 复审）
   测试:
