@@ -2313,11 +2313,12 @@ mod tests {
             );
         }
 
-        // Default semantics are frozen too: the shipped policy is ASK (never
-        // silent auto-approval), the override starts inactive, and the
-        // `--no-approve` interception denies would-ask operations instead of
-        // auto-approving them (contract 032).
-        assert_eq!(gate().policy(), ApprovalPolicy::Ask);
+        // Default semantics are frozen too: the enum's default IS the
+        // shipped ask-by-default policy (the production mode mapping that
+        // wires it is `shadow-cli`'s `approval_policy_for_mode`, pinned in
+        // that crate), the override starts inactive, and the
+        // `--no-approve` interception denies would-ask operations instead
+        // of auto-approving them (contract 032).
         assert_eq!(ApprovalPolicy::default(), ApprovalPolicy::Ask);
         assert!(!NoApprove::default().0);
         let ask = PermissionVerdict {
@@ -2345,9 +2346,5 @@ mod tests {
             kind,
         };
         verdict.permission_kind()
-    }
-
-    fn gate() -> PermissionModel {
-        PermissionModel::new(ApprovalPolicy::default(), RuleFile::default())
     }
 }

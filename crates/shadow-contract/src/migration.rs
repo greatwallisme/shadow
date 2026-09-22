@@ -5,12 +5,17 @@
 //! automatically through the single transform in this module ([`migrate_session`]);
 //! a file newer than the current version is rejected with an explicit
 //! error (versions that do not even fit `u32` are rejected too, never
-//! truncated). Every shipped step is a header-identity: event lines ride
-//! verbatim, and blank lines — which are not events — are not preserved.
-//! The production read path (`shadow-rollout`'s `read_session`) routes ALL
-//! lines through [`migrate_session`], so there is no direct-read bypass:
-//! a [`StepKind::EventRewrite`] step may only ship together with its event
-//! transform in `apply_step`, which the read path then applies by construction.
+//! truncated, and a PRESENT non-integer version is a malformed header). Every
+//! shipped step is a header-identity: event lines ride verbatim, and blank
+//! lines — which are not events — are not preserved.
+//! The production read paths (`shadow-rollout`'s `read_session` AND its
+//! `read_list_facts` scan — every consumer that parses session event lines)
+//! route ALL lines through [`migrate_session`], so there is no direct-read
+//! bypass: a [`StepKind::EventRewrite`] step may only ship together with its
+//! event transform in `apply_step`, which those read paths then apply by
+//! construction.
+
+use std::borrow::Cow;
 
 use serde_json::Value;
 use shadow_protocol::CURRENT_SESSION_VERSION;
@@ -28,7 +33,7 @@ pub enum StepKind {
     /// ride verbatim and the read path may continue to copy them through.
     HeaderIdentity,
     /// The step rewrites event lines. Shipping one requires the matching
-    /// event transform in `apply_step`; the rollout read path routes every
+    /// event transform in `apply_step`; the rollout read paths route every
     /// line through [`migrate_session`], so the transform takes effect on
     /// load by construction.
     EventRewrite,
@@ -293,8 +298,10 @@ pub struct HeaderMigration {
 /// # Errors
 ///
 /// Returns [`MigrationError::UnknownVersion`] when the header version is
-/// newer than the current supported version, or
-/// [`MigrationError::BadHeader`] when the line is not a JSON object.
+/// newer than the current supported version (including versions that do
+/// not fit `u32`, reported at full width), or [`MigrationError::BadHeader`]
+/// when the line is not a JSON object or its `version` is present but not
+/// a non-negative integer.
 pub fn migrate_header(line: &str) -> Result<HeaderMigration, MigrationError> {
     let mut header: Value =
         serde_json::from_str(line).map_err(|e| MigrationError::BadHeader(e.to_string()))?;
@@ -304,11 +311,19 @@ pub fn migrate_header(line: &str) -> Result<HeaderMigration, MigrationError> {
     let obj = header
         .as_object_mut()
         .ok_or_else(|| MigrationError::BadHeader("not a JSON object".to_owned()))?;
-    // Reject, never truncate: an `as u32` cast would fold a corrupt or
-    // forged `version >= 2^32` into a small historical number and silently
-    // run it through migration — exactly the future-format load the guard
-    // exists to refuse.
-    let raw = obj.get("version").and_then(Value::as_u64).unwrap_or(0);
+    // Reject, never fold and never truncate. A MISSING (or null) `version`
+    // reads as the v0 legacy — the field predates the schema's own
+    // bookkeeping. A PRESENT non-integer version (negative, float, string,
+    // bool) is a malformed header, and an `unwrap_or(0)` fold would migrate
+    // it from the oldest schema; symmetrically, an `as u32` cast would fold
+    // a `version >= 2^32` into a small historical number. Both silently run
+    // formats the guard exists to refuse through the migration chain.
+    let raw = match obj.get("version") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            MigrationError::BadHeader("version is not a non-negative integer".to_owned())
+        })?,
+    };
     let Some(from) = u32::try_from(raw).ok() else {
         return Err(MigrationError::UnknownVersion {
             found: raw,
@@ -366,8 +381,8 @@ fn apply_step(header: &mut Value, step: &MigrationStep) {
         }
         // No shipped step rewrites event lines yet. The first one ships its
         // event transform HERE (keyed on `step.change.version`); the rollout
-        // read path passes event lines through `migrate_session`, so the
-        // transform reaches every load path without further wiring.
+        // read paths pass event lines through `migrate_session`, so the
+        // transform reaches every load and list path without further wiring.
         StepKind::EventRewrite => {}
     }
 }
@@ -375,9 +390,12 @@ fn apply_step(header: &mut Value, step: &MigrationStep) {
 /// The full migration output for one session file: the migrated lines
 /// (header first, event lines after) plus the schema versions applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionMigration {
-    /// Migrated lines, header first (event lines verbatim today).
-    pub lines: Vec<String>,
+pub struct SessionMigration<'a> {
+    /// Migrated lines, header first. The header line is the transformed
+    /// line (owned); every event line borrows the caller's bytes verbatim
+    /// today, so routing a read path through the transform never copies
+    /// the file body.
+    pub lines: Vec<Cow<'a, str>>,
     /// Schema versions applied, oldest first.
     pub applied: Vec<u32>,
 }
@@ -394,19 +412,21 @@ pub struct SessionMigration {
 ///
 /// Returns [`MigrationError::UnknownVersion`] / [`MigrationError::BadHeader`]
 /// from the header migration.
-pub fn migrate_session(lines: &[&str]) -> Result<SessionMigration, MigrationError> {
+pub fn migrate_session<'a>(lines: &[&'a str]) -> Result<SessionMigration<'a>, MigrationError> {
     let header_line = lines.first().ok_or_else(|| {
         MigrationError::BadHeader("empty session file: no header line".to_owned())
     })?;
     let migrated = migrate_header(header_line)?;
-    let mut out = vec![
+    let mut out = Vec::with_capacity(lines.len());
+    out.push(Cow::Owned(
         serde_json::to_string(&migrated.header)
             .map_err(|e| MigrationError::BadHeader(e.to_string()))?,
-    ];
-    // Events are copied verbatim: append-only, never dropped.
+    ));
+    // Events ride borrowed and verbatim: append-only, never dropped, never
+    // copied unless a step rewrites them.
     for line in lines.iter().skip(1) {
         if !line.trim().is_empty() {
-            out.push((*line).to_owned());
+            out.push(Cow::Borrowed(*line));
         }
     }
     Ok(SessionMigration {
@@ -423,7 +443,7 @@ pub fn migrate_session(lines: &[&str]) -> Result<SessionMigration, MigrationErro
 /// Returns [`MigrationError::UnknownVersion`] / [`MigrationError::BadHeader`]
 /// from the header migration.
 pub fn migrate_session_lines(lines: &[&str]) -> Result<Vec<String>, MigrationError> {
-    migrate_session(lines).map(|migrated| migrated.lines)
+    migrate_session(lines).map(|migrated| migrated.lines.into_iter().map(Cow::into_owned).collect())
 }
 
 /// Errors from session migration.

@@ -25,15 +25,22 @@ satisfies: [REQ-SHADOW-023]
   `EventRewrite`），读路径全行过单变换 `migrate_session`——「不绕过迁移直读」
   由机器强制：事件级步必须随 `apply_step` 穷尽臂落变换，rollout `read_session`
   接线后按构造生效
+- 评审清偿修订注（2026-09-22 当日复审）：`read_list_facts` 与 `read_session`
+  双面写实为全部事件行消费者，rollout 接线 `migrate_session` 且事件行借入
+  零拷贝；列表面对单变换拒绝的文件（未来版本/畸形头）走 degraded 行映射
 - SC 清偿修订注：六冻结面各注守卫落位——permission 冻结流快照（`shadow-execpolicy`
-  无通配穷尽 match + 默认策略/`--no-approve` 拦截语义钉）、MCP 配置词表快照
+  无通配穷尽 match + 默认策略/`--no-approve` 拦截语义钉，生产装配面由
+  `shadow-cli` 模式映射测试钉）、MCP 配置词表快照
   （`shadow-config` 键表/方案集/默认值/声明形态钉）、SDK 由 022 conformance
   套件守（本 crate 只登记）；SDK/permission/MCP 变更同样须登记台账
 - SC 清偿修订注：`excluded` 有意忽略判定——排除区域取条目首个冒号前缀，
   变更 detail 提及该区域即报 `ignored` 且不影响 `passed`
-- SC 清偿修订注：台账版本语义钉死——版本号=该面目标 schema 版本（v1=冻结基线，各面一致），会话双台账 `changelog` 与迁移表以集合相等守卫防静默分叉
+- SC 清偿修订注：台账版本语义钉死——版本号=该面目标 schema 版本（v1=冻结基线，各面一致），会话双台账 `changelog` 与迁移表以 `(version, kind)` 对相等守卫防静默分叉（`register` 记录常量 `HeaderIdentity`，首个 `EventRewrite` 步落地须同步扩登记面，守卫即镜像强制）
 - SC 清偿修订注：版本越界拒绝不截断——`u32::try_from` 失败即 `UnknownVersion`
-  （`found` 为 u64 全宽），杜绝 2^32 截断绕过未来版本拒绝
+  （`found` 为 u64 全宽），杜绝 2^32 截断绕过未来版本拒绝；生产读路径
+  `VersionTooNew` 错误载荷同宽（u64），错误文案不再折叠
+- 评审清偿修订注：畸形 version 拒绝——version 字段存在但非非负整数（负数/
+  浮点/字符串/布尔）报 `BadHeader`，不静默折叠为 v0；缺失或 null 仍为 v0 legacy
 - SC 清偿修订注：`doctor` 打印冻结面版本与上游基线（只读可见面，退出码仍绑
   config/凭据健康）
 
@@ -107,6 +114,15 @@ satisfies: [REQ-SHADOW-023]
   那么 报 `UnknownVersion` 且 `found` 等于原始全宽版本号
   并且 不执行任何迁移步
 
+场景: 畸形版本拒绝不折叠
+  测试:
+    过滤: test_header_malformed_version_rejected
+    层级: 单元
+  假设 会话头行 version 字段存在但非非负整数（负数/浮点/字符串/布尔）
+  当 `migrate_header` 加载该头行
+  那么 报 `BadHeader` 且不静默折叠为 v0
+  并且 version 缺失或 null 仍按 v0 legacy 走迁移链
+
 场景: 读路径全行过单变换
   测试:
     过滤: test_read_path_routes_lines_through_contract_migration
@@ -116,6 +132,24 @@ satisfies: [REQ-SHADOW-023]
   那么 应用的迁移步集合与 `migrate_session` 对同字节输出一致
   并且 事件行逐字保留
   并且 迁移表当前无 `StepKind::EventRewrite` 步（绊线钉）
+
+场景: 列表事实同走单变换
+  测试:
+    过滤: test_list_face_routes_lines_through_contract_migration
+    层级: 单元
+  假设 磁盘上存在 v0 会话文件含头行与事件行
+  当 rollout `read_list_facts` 扫描同一文件
+  那么 事实字段与 `migrate_session` 迁移行派生的事实一致
+  并且 事件计数与首条 prompt 来自迁移后事件行
+
+场景: 列表面对未来版本文件降级
+  测试:
+    过滤: test_list_face_refuses_future_version_file
+    层级: 单元
+  假设 磁盘上存在版本号超出当前支持的会话文件
+  当 rollout `read_list_facts` 扫描该文件
+  那么 返回 `Corrupt` 词汇错误由调用方映射 degraded 行
+  并且 不在迁移纪律之外派生事实
 
 ### Rule: upstream — 上游
 
@@ -167,8 +201,9 @@ satisfies: [REQ-SHADOW-023]
     过滤: test_shipped_changelog_matches_migration_registry
     层级: 单元
   假设 changelog 与迁移表各持一份会话版本历史
-  当 守卫测试比对两侧版本集合
-  那么 集合相等且钉满 1 到当前版本全链
+  当 守卫测试比对两侧 `(version, kind)` 序列
+  那么 版本集合相等钉满 1 到当前版本全链
+  并且 两侧 `StepKind` 逐条相等（首个 `EventRewrite` 步落地即红）
 
 ## 排除范围
 

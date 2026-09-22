@@ -1204,8 +1204,8 @@ fn write_reload_baseline(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG, fold_startup_profile,
-        reject_unsupported_flags,
+        Cli, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG, approval_policy_for_mode,
+        fold_startup_profile, reject_unsupported_flags,
     };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
@@ -1444,5 +1444,20 @@ mod tests {
             fold_startup_profile(cli.minimal, None),
             StartupProfile::Full
         );
+    }
+
+    #[test]
+    fn test_approval_policy_mode_mapping_asks_by_default() {
+        // Contract 034 production wiring pin: the ask-by-default policy the
+        // execpolicy freeze test pins at the enum level is wired here —
+        // the catch-all mode arm and `never` both ship `Ask` (only the
+        // explicit `allow` mode auto-approves), so a reworded arm cannot
+        // silently change the shipped default.
+        let (policy, never) = approval_policy_for_mode("anything-else");
+        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
+        assert!(!never);
+        let (policy, never) = approval_policy_for_mode("never");
+        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
+        assert!(never, "never mode carries the no-approve override");
     }
 }

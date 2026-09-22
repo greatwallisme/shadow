@@ -1,7 +1,7 @@
 # shadow-rollout — 会话持久化（003）
 
 - `store.rs` — append-only JSONL 事件日志，位于 `<project>/.shadow/sessions/`（HLD §2）。首行 `shadow_protocol::SessionHeader`，其后每行一个 `shadow_protocol::Event`。**文件即状态，零数据库依赖（禁 SQLite/嵌入式库）**。含会话树与 resume
-- 旧 `version` → 当前的迁移在 `shadow-contract` `migration` 模块：加载时迁移（事件保全），未知未来版本拒绝
+- 旧 `version` → 当前的迁移在 `shadow-contract` `migration` 模块：加载时迁移（事件保全，事件行借入零拷贝），未知未来版本拒绝；`read_session` 与列表事实扫描 `read_list_facts` 双面全行过同一单变换（034 纪律，两个事件行消费者仅此二者）
 
 ## 边界
 

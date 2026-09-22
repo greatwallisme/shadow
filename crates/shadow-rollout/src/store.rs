@@ -36,7 +36,11 @@ pub enum SessionError {
     #[error("session {session_id} has version {version}, newer than supported {current}")]
     VersionTooNew {
         session_id: String,
-        version: u32,
+        /// The raw header version at full width: the gate reads the file's
+        /// `version` as `u64`, and a corrupt or forged number past `u32`'s
+        /// range must be REPORTED as itself, never truncated into a small
+        /// one by the error face (contract 034/046).
+        version: u64,
         current: u32,
     },
     #[error("cannot fork from an unknown parent: {parent_id}")]
@@ -968,7 +972,7 @@ impl SessionStore {
         if raw_version > u64::from(CURRENT_SESSION_VERSION) {
             return Err(SessionError::VersionTooNew {
                 session_id: session_id.to_owned(),
-                version: raw_version as u32,
+                version: raw_version,
                 current: CURRENT_SESSION_VERSION,
             });
         }
@@ -999,14 +1003,16 @@ impl SessionStore {
                 path: path.clone(),
                 detail: e.to_string(),
             })?;
-        let migrated_line: &String =
-            migrated
-                .lines
-                .first()
-                .ok_or_else(|| SessionError::Corrupt {
-                    path: path.clone(),
-                    detail: "migration produced no header line".to_owned(),
-                })?;
+        // The header line is the one owned (transformed) line; event lines
+        // borrow the caller's bytes, so the single transform never copies
+        // the file body.
+        let migrated_line = migrated
+            .lines
+            .first()
+            .ok_or_else(|| SessionError::Corrupt {
+                path: path.clone(),
+                detail: "migration produced no header line".to_owned(),
+            })?;
         let header = parse_header(migrated_line).map_err(|detail| SessionError::Corrupt {
             path: path.clone(),
             detail,
@@ -1014,11 +1020,10 @@ impl SessionStore {
 
         let mut events = Vec::new();
         for line in migrated.lines.iter().skip(1) {
-            let event: Event =
-                serde_json::from_str(line.as_str()).map_err(|e| SessionError::Corrupt {
-                    path: path.clone(),
-                    detail: format!("invalid event line: {e}"),
-                })?;
+            let event: Event = serde_json::from_str(line).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: format!("invalid event line: {e}"),
+            })?;
             events.push(event);
         }
         Ok((header, events, migrated.applied, raw_version as u32))
@@ -1654,6 +1659,7 @@ fn parse_header(line: &str) -> Result<SessionHeader, String> {
 /// event count, the resolved title, the first user prompt and the
 /// clean-close flag — everything [`SessionSummary`] needs beyond the
 /// header line, in ONE pass instead of four.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionFacts {
     event_count: u64,
     title: Option<SessionTitle>,
@@ -1796,11 +1802,13 @@ fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
 ///
 /// The same read-side discipline as `read_session`: the size gate first, a
 /// torn trailing line (no closing newline, invalid JSON) is trimmed, and a
-/// mid-file invalid line is a genuine [`SessionError::Corrupt`]. Since
+/// mid-file invalid line is a genuine [`SessionError::Corrupt`]. Header AND
+/// event lines route through the contract's single migration transform
+/// ([`shadow_contract::migrate_session`], contract 034), so the list face
+/// and the load face can never disagree about an old file's lines. Since
 /// contract 194 the list face no longer hides a corrupt FILE — it lists it
 /// as a degraded row — but the scan still refuses to derive facts past the
-/// failing line, and mapping the error to the degraded row is the
-/// caller's.
+/// failing line, and mapping the error to the degraded row is the caller's.
 ///
 /// # Errors
 ///
@@ -1826,31 +1834,50 @@ fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
     })?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
     let ends_with_newline = content.ends_with('\n');
-    let mut lines: Vec<&str> = content
-        .lines()
-        .skip(1)
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let (header_line, event_raw) =
+        raw_lines
+            .split_first()
+            .ok_or_else(|| SessionError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "empty session file: no header line".to_owned(),
+            })?;
+    let mut event_lines: Vec<&str> = event_raw
+        .iter()
+        .copied()
         .filter(|line| !line.trim().is_empty())
         .collect();
     if !ends_with_newline
-        && lines
+        && event_lines
             .last()
             .is_some_and(|line| serde_json::from_str::<Event>(line).is_err())
     {
-        lines.pop();
+        event_lines.pop();
     }
     // The raw header version rides the SAME scan (the value the unclean
-    // check gates on): one extra first-line parse, no second file read.
-    let raw_version = if let Some(first) = content.lines().next() {
-        u32::try_from(
-            serde_json::from_str::<Value>(first)
-                .ok()
-                .and_then(|value| value.get("version").and_then(Value::as_u64))
-                .unwrap_or_default(),
-        )
-        .unwrap_or(u32::MAX)
-    } else {
-        0
-    };
+    // check gates on): one extra first-line parse, no second file read. A
+    // header number past `u32`'s range clamps to `u32::MAX` — every gate on
+    // this value is a `>=` against a historical bound, so the clamp reads
+    // as "newer than known" without a second error face.
+    let raw_version = u32::try_from(
+        serde_json::from_str::<Value>(header_line)
+            .ok()
+            .and_then(|value| value.get("version").and_then(Value::as_u64))
+            .unwrap_or_default(),
+    )
+    .unwrap_or(u32::MAX);
+    // Migrate before parsing — the same single transform `read_session`
+    // routes through, so an `EventRewrite` migration step applies to the
+    // list face by construction too. A file the transform refuses (unknown
+    // version, malformed header) is a row that cannot be loaded, so the
+    // degraded-row mapping below is the honest display.
+    let mut lines: Vec<&str> = Vec::with_capacity(event_lines.len() + 1);
+    lines.push(*header_line);
+    lines.extend(event_lines.iter().copied());
+    let migrated = shadow_contract::migrate_session(&lines).map_err(|e| SessionError::Corrupt {
+        path: path.to_path_buf(),
+        detail: e.to_string(),
+    })?;
     let facts = SessionFacts {
         event_count: 0,
         title: None,
@@ -1858,8 +1885,8 @@ fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
         closed: false,
         raw_version,
     };
-    let mut events = Vec::with_capacity(lines.len());
-    for line in lines {
+    let mut events = Vec::with_capacity(migrated.lines.len().saturating_sub(1));
+    for line in migrated.lines.iter().skip(1) {
         let Ok(event) = serde_json::from_str::<Event>(line) else {
             return Err(SessionError::Corrupt {
                 path: path.to_path_buf(),
@@ -3679,8 +3706,7 @@ mod tests {
             "one event line rides the transform"
         );
         for (event, line) in loaded.events.iter().zip(direct.lines.iter().skip(1)) {
-            let round: shadow_protocol::Event =
-                serde_json::from_str(line.as_str()).expect("line parses");
+            let round: shadow_protocol::Event = serde_json::from_str(line).expect("line parses");
             assert_eq!(
                 *event, round,
                 "event lines ride the single transform verbatim"
@@ -3689,15 +3715,90 @@ mod tests {
         // Tripwire pin: the migration table carries no `EventRewrite` step
         // today, so verbatim rides are the correct current behavior. The
         // first one MUST ship its event transform in `apply_step` (the
-        // exhaustive arm) and re-verify this test — the read path already
-        // routes every line through the transform, so nothing else needs
-        // wiring.
+        // exhaustive arm) and re-verify BOTH reader tripwires — this test
+        // and `test_list_face_routes_lines_through_contract_migration` —
+        // the load and list read paths already route every line through
+        // the transform, and they are the only two event-line consumers.
         assert!(
             !shadow_contract::migration::session_migrations()
                 .iter()
                 .any(|step| step.kind == shadow_contract::StepKind::EventRewrite),
-            "an EventRewrite step shipped: verify its apply_step transform lands on load"
+            "an EventRewrite step shipped: verify its apply_step transform lands on load AND list"
         );
+    }
+
+    #[test]
+    fn test_list_face_routes_lines_through_contract_migration() {
+        // Contract 034 wiring discipline, list face: `read_list_facts`
+        // derives its facts from the SAME migrated lines `migrate_session`
+        // produces for the same bytes — not from raw on-disk lines — so an
+        // `EventRewrite` migration step reaches the picker by construction
+        // too and the list face can never disagree with the load face
+        // about an old file's events.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-000000000003";
+        let path = store.session_path(id).expect("session path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let v0_header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":0,\"session_id\":\"{id}\",\
+             \"created_at\":\"2026-08-15T00:00:00Z\",\"parent_id\":null}}"
+        );
+        let event_line = r#"{"seq":1,"ts":"2026-08-15T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hi"}}"#;
+        std::fs::write(&path, format!("{v0_header}\n{event_line}\n")).expect("writes v0 file");
+
+        let scanned = super::read_list_facts(&path).expect("the list face scans the v0 file");
+        let direct = shadow_contract::migrate_session(&[v0_header.as_str(), event_line])
+            .expect("the single transform migrates the same bytes");
+        let migrated_events: Vec<Event> = direct
+            .lines
+            .iter()
+            .skip(1)
+            .map(|line| serde_json::from_str::<Event>(line).expect("line parses"))
+            .collect();
+        let expected = super::facts_from_events(
+            super::SessionFacts {
+                event_count: 0,
+                title: None,
+                first_prompt: None,
+                closed: false,
+                raw_version: 0,
+            },
+            &migrated_events,
+        );
+        assert_eq!(scanned, expected, "list facts come from the migrated lines");
+        assert_eq!(
+            scanned.event_count, 1,
+            "the one event line rides the transform into the list face"
+        );
+        assert_eq!(
+            scanned.first_prompt.as_deref(),
+            Some("hi"),
+            "the first prompt survives the single transform"
+        );
+    }
+
+    #[test]
+    fn test_list_face_refuses_future_version_file() {
+        // The single transform refuses a file newer than the supported
+        // schema; the list face maps that to the same `Corrupt` vocabulary
+        // `read_session` uses, so the row degrades instead of presenting
+        // facts derived outside the migration discipline.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-000000000004";
+        let path = store.session_path(id).expect("session path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let future_header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":{},\"session_id\":\"{id}\",\
+             \"created_at\":\"2026-08-15T00:00:00Z\",\"parent_id\":null}}",
+            u64::from(shadow_protocol::CURRENT_SESSION_VERSION) + 1
+        );
+        std::fs::write(&path, format!("{future_header}\n{{\"seq\":1}}\n"))
+            .expect("writes future file");
+        let err =
+            super::read_list_facts(&path).expect_err("a future-version file is not scannable");
+        assert!(matches!(err, super::SessionError::Corrupt { .. }));
     }
 
     #[test]

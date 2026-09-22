@@ -773,27 +773,80 @@ fn test_header_version_truncation_rejected() {
 }
 
 #[test]
+fn test_header_malformed_version_rejected() {
+    // A PRESENT non-integer version (negative, float, string, bool) is a
+    // malformed header, never a silent v0 fold: `unwrap_or(0)` would run
+    // the whole migration chain on a file whose version the build cannot
+    // even read (contract 034: no fold, no truncate). A MISSING (or null)
+    // version stays the v0 legacy and still migrates.
+    for version in [
+        serde_json::Value::from(-1),
+        serde_json::Value::from(1.5),
+        serde_json::Value::from("23"),
+        serde_json::Value::from(true),
+    ] {
+        let header = json!({
+            "format": "shadow-session",
+            "version": version,
+            "session_id": "s",
+            "created_at": "2026-01-01T00:00:00Z",
+            "parent_id": null,
+            "model": "m"
+        })
+        .to_string();
+        let refused = migrate_header(&header)
+            .expect_err("a malformed version must be refused, not folded to v0");
+        assert!(
+            matches!(
+                &refused,
+                shadow_contract::migration::MigrationError::BadHeader(_)
+            ),
+            "the malformed version is a BadHeader: {refused:?}"
+        );
+    }
+    let legacy = json!({
+        "format": "shadow-session",
+        "session_id": "s",
+        "created_at": "2026-01-01T00:00:00Z",
+        "parent_id": null
+    })
+    .to_string();
+    let migrated = migrate_header(&legacy).expect("a MISSING version is the v0 legacy");
+    assert!(
+        !migrated.applied.is_empty(),
+        "the v0 legacy still rides the migration chain"
+    );
+}
+
+#[test]
 fn test_shipped_changelog_matches_migration_registry() {
     // The two session ledgers — the user-facing changelog and the
-    // migration table — must carry the SAME version set. One ledger
-    // dropping a version (or gaining one the other lacks) is silent
-    // divergence, so the sets are compared wholesale and pinned to the
-    // full 1..=current range, not just the latest entry.
-    let changelog: Vec<u32> = shadow_contract::shipped_changelog()
+    // migration table — must carry the SAME version set AND the SAME step
+    // kinds. `ChangeLog::register` records the `HeaderIdentity` constant,
+    // so a `StepKind::EventRewrite` step shipping in the migration table
+    // WITHOUT growing the registration face turns THIS assertion red —
+    // the (version, kind) pair comparison is the mirror's enforcement,
+    // not just a version-set check.
+    let changelog: Vec<(u32, shadow_contract::StepKind)> = shadow_contract::shipped_changelog()
         .steps()
         .iter()
         .filter(|step| step.change.surface == Surface::Session)
-        .map(|step| step.change.version)
+        .map(|step| (step.change.version, step.kind))
         .collect();
-    let registry: Vec<u32> = shadow_contract::migration::session_migrations()
-        .iter()
-        .map(|step| step.change.version)
-        .collect();
+    let registry: Vec<(u32, shadow_contract::StepKind)> =
+        shadow_contract::migration::session_migrations()
+            .iter()
+            .map(|step| (step.change.version, step.kind))
+            .collect();
     let expected: Vec<u32> = (1..=CURRENT_SESSION_VERSION).collect();
-    assert_eq!(registry, expected, "the migration table is the full chain");
+    let registry_versions: Vec<u32> = registry.iter().map(|(version, _)| *version).collect();
+    assert_eq!(
+        registry_versions, expected,
+        "the migration table is the full chain"
+    );
     assert_eq!(
         changelog, registry,
-        "the two session ledgers must not diverge"
+        "the two session ledgers must not diverge (versions and step kinds alike)"
     );
 }
 

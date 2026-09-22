@@ -116,7 +116,10 @@ pub fn regression(
 /// `/v1/responses added`). No exclusion areas means no verdict.
 fn excluded_reason(entry: &UpstreamBaseline, detail: &str) -> Option<String> {
     entry.excluded.iter().find_map(|excluded| {
-        let area = excluded.split(':').next().unwrap_or_default().trim();
+        let area = excluded
+            .split_once(':')
+            .map_or(excluded.as_str(), |(area, _)| area)
+            .trim();
         (!area.is_empty() && detail.contains(area)).then(|| excluded.clone())
     })
 }

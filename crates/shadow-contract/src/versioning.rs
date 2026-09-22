@@ -128,11 +128,13 @@ impl ChangeLog {
         self.steps.push(MigrationStep {
             change,
             automatic: automatic.to_owned(),
-            // The registry mirrors the shipped migration table, whose steps
-            // are header-identities today; an event-level session step is
-            // constructed explicitly in `migration` (the single transform)
-            // and mirrored here — the registration face never invents a
-            // different kind than the table ships.
+            // Every shipped step is a header-identity today, so the
+            // registration face records that constant. The mirror is
+            // enforced by the GUARD, not by this signature:
+            // `test_shipped_changelog_matches_migration_registry` compares
+            // the two session ledgers' `(version, kind)` pairs, so the
+            // first `StepKind::EventRewrite` step in the migration table
+            // turns that test red until registration grows the kind too.
             kind: crate::migration::StepKind::HeaderIdentity,
         });
         Ok(())
