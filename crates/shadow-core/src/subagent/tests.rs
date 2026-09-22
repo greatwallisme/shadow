@@ -244,6 +244,49 @@ fn test_lsp_diagnostics_absent_in_subagent_turns() {
 }
 
 #[test]
+fn test_subagent_does_not_inherit_activation() {
+    // Contract 217: the parent's skill activation whitelist is a MAIN-LOOP
+    // face — the child context builder deliberately skips `skill_gate`, so
+    // a spawned subagent neither inherits the whitelist nor can activate a
+    // skill of its own (its tool surface is the SubagentSpec's, 018). With
+    // the field structurally absent, the orchestrator's single filter point
+    // reads `None` and every SubagentSpec-admitted call passes.
+    let gate: crate::tools::SharedSkillGate = Arc::new(std::sync::Mutex::new(
+        crate::tools::SkillGateState::new(vec![crate::tools::SkillGateEntry {
+            name: "refactor".to_owned(),
+            source_path: std::env::temp_dir().join("never").join("SKILL.md"),
+            allowed_tools: vec!["read".to_owned()],
+            model_activatable: true,
+            user_activatable: true,
+        }]),
+    ));
+    gate.lock()
+        .expect("gate locks")
+        .activate_by_model_read(
+            &std::env::temp_dir()
+                .join("never")
+                .join("SKILL.md")
+                .display()
+                .to_string(),
+            &std::env::temp_dir(),
+        )
+        .expect("the parent slot engages");
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-skill"),
+        std::env::temp_dir(),
+    )
+    .with_skill_gate(gate);
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runtime.child_context_for(&spec, 1);
+    assert!(
+        child.skill_gate.get().is_none(),
+        "the child context never carries the skill gate"
+    );
+}
+
+#[test]
 fn test_lsp_tool_absent_in_subagent_registry() {
     // Contract 204 (D6 定夺): the lsp tool declares `main_agent_only` — the
     // definition-attribute filter (contract 189) keeps it out of every

@@ -2838,11 +2838,17 @@ impl Model {
             // Contract 193 rides the same group: a file checkpoint is
             // recoverability bookkeeping — the rewind picker reads the
             // mapping through the store, the timeline never renders it.
+            // Contract 217: a whitelist refusal renders through its paired
+            // tool_result card (the error text names the skill and the
+            // whitelist) — a second timeline block would duplicate the card.
+            // The event itself persists the structured enforcement fact
+            // (audit-in).
             EventKind::PermissionGranted { .. }
             | EventKind::TodoReminderInjected { .. }
             | EventKind::SessionTitleSet { .. }
             | EventKind::SessionClosed { .. }
-            | EventKind::FileCheckpoint { .. } => {
+            | EventKind::FileCheckpoint { .. }
+            | EventKind::SkillToolDenied { .. } => {
                 // Harness/audit surfaces with no render-side fold.
             }
             EventKind::PermissionDenied {
@@ -2850,6 +2856,24 @@ impl Model {
                 ref tool,
                 ref reason,
             } => self.apply_permission_denied(permission_kind, tool, reason),
+            // Contract 217: the activation boundary is operator-visible state
+            // — the notice names the skill, the entry face, and the whitelist
+            // now in force (an empty whitelist narrows nothing, and the
+            // notice says so instead of implying a constraint).
+            EventKind::SkillActivated {
+                ref skill,
+                ref source,
+                ref allowed_tools,
+            } => {
+                let constraint = if allowed_tools.is_empty() {
+                    "no tool whitelist (advisory activation)".to_owned()
+                } else {
+                    format!("tool whitelist: {}", allowed_tools.join(", "))
+                };
+                self.push_notice(Notice::info(format!(
+                    "skill '{skill}' activated via {source} — {constraint}"
+                )));
+            }
             EventKind::UserPrompt { text, images } => {
                 // Contract 181: an upload lands as text plus one summary
                 // notice per image (the timeline never renders pixels).
@@ -9295,6 +9319,52 @@ mod tests {
         assert!(
             partial < notice && notice < fresh,
             "notice separates the stalled attempt from the regenerated stream: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_skill_activation_events_on_wire() {
+        // Contract 217: the activation boundary renders from the WIRE form —
+        // the notice names the skill, the entry face, and the whitelist now
+        // in force; an empty whitelist renders as advisory instead of
+        // implying a constraint. A whitelist denial rides its paired
+        // tool_result card (the error text names the constraint), so the
+        // denial kind adds no second timeline block.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(
+            9,
+            r#"{"type":"skill_activated","skill":"refactor","source":"read","allowed_tools":["read","grep"]}"#,
+        ));
+        let lines = render_lines(&mut model, 120, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("skill 'refactor' activated via read")
+                    && l.contains("tool whitelist: read, grep")),
+            "activation notice renders skill, face and whitelist: {lines:?}"
+        );
+        model.apply(event(
+            10,
+            r#"{"type":"skill_activated","skill":"advisory","source":"slash","allowed_tools":[]}"#,
+        ));
+        model.apply(event(
+            11,
+            r#"{"type":"skill_tool_denied","call_id":"c1","tool_name":"bash","skill":"advisory"}"#,
+        ));
+        let lines = render_lines(&mut model, 120, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("'advisory' activated via slash")
+                    && l.contains("no tool whitelist (advisory activation)")),
+            "empty whitelist renders as advisory: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("skill_tool_denied") || l.contains("denied")),
+            "the denial renders only through its tool_result card: {lines:?}"
         );
     }
 

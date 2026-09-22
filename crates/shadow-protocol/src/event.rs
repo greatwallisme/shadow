@@ -245,6 +245,41 @@ pub enum EventKind {
         #[serde(default)]
         text: String,
     },
+    /// A skill activation boundary engaged (contract 217): the model read a
+    /// discovered skill's `SKILL.md` path (normalized byte equality), or the
+    /// operator submitted the skill's slash form — from this point the
+    /// orchestrator narrows tool calls to the skill's `allowed-tools`
+    /// whitelist (an empty or missing whitelist narrows nothing, and the
+    /// activation is still recorded). `source` is `read` (model-initiated)
+    /// or `slash` (operator-initiated, the only entry a
+    /// `disable-model-invocation` skill has). Session-memory state: the
+    /// activation never survives a resume — a rebuilt session re-activates
+    /// by re-reading or re-submitting.
+    SkillActivated {
+        /// The activated skill's frontmatter name.
+        skill: String,
+        /// How the activation happened: `read` or `slash`.
+        source: String,
+        /// The whitelist now in force, verbatim frontmatter order. Entries
+        /// match runtime registry tool names exactly; pattern-shaped entries
+        /// (`Bash(git:*)`) never match anything. Empty = no narrowing.
+        allowed_tools: Vec<String>,
+    },
+    /// A tool call was refused by the active skill's `allowed-tools`
+    /// whitelist (contract 217): the orchestrator denied the call before any
+    /// execution, the call's tool result is an error naming the constraint,
+    /// and this record persists the enforcement fact. Audit-in — the same
+    /// operator-facing face as [`EventKind::PermissionDenied`]: a harness
+    /// boundary refused an execution and the model was told.
+    SkillToolDenied {
+        /// The refused call's correlation id (pairs with its error
+        /// `tool_result` line).
+        call_id: String,
+        /// The tool name that was refused.
+        tool_name: String,
+        /// The skill whose activation narrowed the toolset.
+        skill: String,
+    },
     /// A permission request was granted by the operator (contract 153):
     /// emitted when an ask-gated call is approved and proceeds.
     PermissionGranted {
@@ -717,6 +752,8 @@ impl EventKind {
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::ToolCallStarted { .. } => "tool_call_started",
+            Self::SkillActivated { .. } => "skill_activated",
+            Self::SkillToolDenied { .. } => "skill_tool_denied",
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
             Self::PermissionGranted { .. } => "permission_granted",
@@ -892,6 +929,14 @@ impl EventKind {
             // version — a v21 reader deserializes the line with the field
             // defaulting to absent.
             Self::ToolCallStarted { .. } => 22,
+            // Skill activation and whitelist-refusal records are v23
+            // vocabulary (contract 217): the kinds appear only when a skill
+            // activation boundary engaged or the orchestrator refused a call
+            // under it. Writing into a pre-v23 header file OMITS the line
+            // (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::SkillActivated { .. } | Self::SkillToolDenied { .. } => 23,
             _ => 1,
         }
     }
@@ -1032,6 +1077,14 @@ impl EventKind {
                 // MemoryRecallInjected covers.
                 | Self::DreamStarted { .. }
                 | Self::DreamFinished { .. }
+                // A skill-whitelist refusal is an operator-facing
+                // enforcement fact (contract 217): a harness boundary
+                // refused an execution under the active skill's
+                // `allowed-tools` and the model was told — the same face as
+                // a permission denial. The activation record itself is a
+                // state transition, not an enforcement action, and rides
+                // the permission-granted side (absent here).
+                | Self::SkillToolDenied { .. }
                 // A hook runtime failure is an operator-facing execution fact
                 // outside the permission gate and the sandbox: which hook
                 // failed and why is audit-relevant (contract 184 F4).
@@ -2480,13 +2533,15 @@ mod tests {
         // contract 187's 2026-09-18 fan-out attribution revision to 20
         // (the additive parent_call_id field on EventOrigin), contract
         // 216 to 21 (the `stream_retried` mid-stream retry face) and
-        // contract 219 to 22 (the `tool_call_started` per-call start face).
+        // contract 219 to 22 (the `tool_call_started` per-call start face)
+        // and contract 217 to 23 (the `skill_activated` / `skill_tool_denied`
+        // activation-boundary faces).
         // Whole-block
         // kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 22);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 23);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.

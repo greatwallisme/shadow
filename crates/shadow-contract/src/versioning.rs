@@ -477,6 +477,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind and additive field only — header identity, no data migration",
     )
     .expect("shipped session v22 migration registers");
+    // Contract 217: the `skill_activated` / `skill_tool_denied` event kinds
+    // join the vocabulary — the skill activation boundary and its whitelist
+    // refusal face. Additive on EVENT lines only, header identity, no data
+    // migration (older files never contain the kinds).
+    log.register(
+        BreakingChange {
+            version: 23,
+            surface: Surface::Session,
+            description: "event vocabulary gains skill_activated + skill_tool_denied (skill activation boundary)"
+                .to_owned(),
+        },
+        "session: additive event kinds only — header identity, no data migration",
+    )
+    .expect("shipped session v23 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

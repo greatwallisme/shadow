@@ -41,6 +41,38 @@ impl Default for ResultLimits {
     }
 }
 
+/// The contract-217 refusal outcome for one call (the SINGLE filter point's
+/// verdict): `Some` when the active skill's whitelist refuses the tool — an
+/// error outcome whose text names the skill and the whitelist, `denied_by_skill`
+/// set so the turn loop emits the refusal record. `None` when the context has
+/// no skills face, nothing is activated, or the whitelist admits the tool.
+/// Every admitted call in every batch passes through here; no tool ever
+/// inspects the whitelist itself.
+fn skill_refusal_outcome(ctx: &ToolContext, call: &ToolCallRequest) -> Option<ToolCallOutcome> {
+    let gate = ctx.skill_gate.get()?;
+    let state = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active = state.active()?;
+    if active.allows(&call.tool_name) {
+        return None;
+    }
+    let allowed = active.allowed_tools.join(", ");
+    Some(ToolCallOutcome {
+        call_id: call.call_id.clone(),
+        ok: false,
+        reference: ToolResultRef::Inline(format!(
+            "tool `{}` denied: skill `{}` is active and narrows allowed tools to [{allowed}]",
+            call.tool_name, active.name
+        )),
+        budget_kind: "error".to_owned(),
+        result_chars: None,
+        refused_by_gate: false,
+        duration: None,
+        denied_by_skill: Some(active.name.clone()),
+    })
+}
+
 /// Orchestrates tool execution with concurrency admission and result budgets.
 #[derive(Debug)]
 pub struct ToolOrchestrator {
@@ -119,6 +151,19 @@ impl ToolOrchestrator {
         let mut resolved = Vec::new();
         for call in calls {
             let original_order = call.original_order;
+            // Contract 217: the skill-whitelist admission check — the SINGLE
+            // filter point for the whole orchestration (no tool inspects the
+            // whitelist itself). A refused call dies here exactly like an
+            // unknown tool: an error outcome names the constraint, no start
+            // record, no duration. Note the detection ordering: the turn
+            // loop has already run this batch's read-face activations
+            // through the gate, so a read that activates a skill applies its
+            // whitelist to every LATER call in the same batch.
+            if let Some(outcome) = skill_refusal_outcome(&ctx, &call) {
+                witness_push(witness, &outcome);
+                outcomes[original_order] = Some(outcome);
+                continue;
+            }
             match self.registry.get(&call.tool_name) {
                 None => {
                     let outcome = ToolCallOutcome {
@@ -132,6 +177,7 @@ impl ToolOrchestrator {
                         result_chars: None,
                         refused_by_gate: false,
                         duration: None,
+                        denied_by_skill: None,
                     };
                     witness_push(witness, &outcome);
                     outcomes[original_order] = Some(outcome);
@@ -305,6 +351,7 @@ fn panicked_outcome(call_id: String) -> ToolCallOutcome {
         result_chars: None,
         refused_by_gate: false,
         duration: None,
+        denied_by_skill: None,
     }
 }
 
@@ -393,6 +440,7 @@ async fn run_one(
                 result_chars: None,
                 refused_by_gate: false,
                 duration: None,
+                denied_by_skill: None,
             },
         }
     };
@@ -468,6 +516,7 @@ fn finish_outcome(
                         result_chars: None,
                         refused_by_gate: false,
                         duration: None,
+                        denied_by_skill: None,
                     };
                 }
             }
@@ -503,6 +552,7 @@ fn finish_outcome(
                         result_chars: Some(result_chars),
                         refused_by_gate: false,
                         duration: None,
+                        denied_by_skill: None,
                     }
                 }
                 Err(e) => ToolCallOutcome {
@@ -513,6 +563,7 @@ fn finish_outcome(
                     result_chars: None,
                     refused_by_gate: false,
                     duration: None,
+                    denied_by_skill: None,
                 },
             }
         }
@@ -538,6 +589,7 @@ fn finish_outcome(
                 budget_kind: "error".to_owned(),
                 result_chars: None,
                 duration: None,
+                denied_by_skill: None,
             }
         }
     }
@@ -1137,6 +1189,7 @@ mod tests {
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         // A 30K cap is under the ~50K spill: the carried count meters the
         // spill from memory (the encoded path no longer needs decoding) and
@@ -1165,6 +1218,7 @@ mod tests {
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -1177,6 +1231,7 @@ mod tests {
             result_chars: Some(text.chars().count()),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1215,6 +1270,7 @@ mod tests {
             result_chars: None,
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         let result = super::apply_aggregate_budget(vec![image], 200_000);
         assert_eq!(result[0].budget_kind, "image", "the image stays intact");
@@ -1242,6 +1298,7 @@ mod tests {
             result_chars: None,
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         let text = ToolCallOutcome {
             call_id: "txt".to_owned(),
@@ -1251,6 +1308,7 @@ mod tests {
             result_chars: Some(5),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         let result = super::apply_aggregate_budget(vec![image, text], 200_000);
         assert_eq!(result[1].budget_kind, "inline", "text after a huge image");
@@ -1266,6 +1324,7 @@ mod tests {
             result_chars: Some(250_000),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         let result = super::apply_aggregate_budget(vec![big_text], 200_000);
         assert_eq!(
@@ -1802,6 +1861,7 @@ mod tests {
             result_chars: Some(big.chars().count()),
             refused_by_gate: false,
             duration: None,
+            denied_by_skill: None,
         };
         // A 10K cap is far under the ~50K spill: the carried count meters the
         // spill even though its file is already gone (contract 068).

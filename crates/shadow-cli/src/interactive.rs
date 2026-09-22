@@ -4288,6 +4288,19 @@ async fn submit_route(
             if let Some(expanded) =
                 skill_line_override(&line, dispatcher_names.iter().copied(), sources)
             {
+                // Contract 217: the operator's explicit submit activates the
+                // skill — the transition persists (session v23 vocabulary)
+                // and renders before the expansion drives the turn. A
+                // `disable-model-invocation` skill is reachable ONLY here.
+                if let Some(event) = skill_slash_activation_event(agent, &line) {
+                    if let (Some(store), Some(sid)) = (store, session_id.as_deref())
+                        && let Err(e) = store.append_batch(sid, std::slice::from_ref(&event))
+                    {
+                        model.warn_notice(format!("persist failed: {e}"));
+                    }
+                    model.apply(event);
+                    model.flush_text();
+                }
                 return RouteOutcome::Turn(expanded);
             }
             // Contract 183 revision: a host-only command submitted WITH
@@ -6769,6 +6782,36 @@ pub fn bash_exec_event(
         },
         origin: None,
     }
+}
+
+/// The contract-217 slash activation: the operator's explicit `/skill-name`
+/// submit is the activation face every skill shares (the ONLY face a
+/// `disable-model-invocation` skill has — its model read face is closed).
+/// Resolves the line's command token against the assembly-time gate
+/// snapshot; returns the transition event to persist and render, `None`
+/// when the line carries no slash token, the session has no skills face,
+/// or the slot did not change (re-submitting the active skill, an unknown
+/// or opted-out name). `seq` is a placeholder — the store assigns the real
+/// append order on persist.
+#[must_use]
+fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
+    let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    let gate = agent.tool_context().skill_gate.get()?;
+    let mut state = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active = state.activate_by_slash(name)?;
+    Some(shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "skill".to_owned(),
+        kind: shadow_protocol::EventKind::SkillActivated {
+            skill: active.name.clone(),
+            source: "slash".to_owned(),
+            allowed_tools: active.allowed_tools.clone(),
+        },
+        origin: None,
+    })
 }
 
 /// The captured output of one terminal-state BashExec event (the driver's
@@ -17357,5 +17400,72 @@ mod tests {
             },
             origin: None,
         }
+    }
+
+    #[test]
+    fn test_skill_activation_on_slash_submit() {
+        // Contract 217: the operator's explicit submit is the activation
+        // face every skill shares — the ONLY face a
+        // `disable-model-invocation` skill has. A re-submit of the already
+        // active skill is not a new transition; an unknown name and an
+        // opted-out (`user-invocable: false`) name activate nothing.
+        use shadow_core::tools::{SkillGateEntry, SkillGateState};
+        fn entry(name: &str, tools: &[&str], model_ok: bool, user_ok: bool) -> SkillGateEntry {
+            SkillGateEntry {
+                name: name.to_owned(),
+                source_path: std::env::temp_dir()
+                    .join("no-such-skills")
+                    .join(name)
+                    .join("SKILL.md"),
+                allowed_tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+                model_activatable: model_ok,
+                user_activatable: user_ok,
+            }
+        }
+        let gate: shadow_core::tools::SharedSkillGate =
+            Arc::new(std::sync::Mutex::new(SkillGateState::new(vec![
+                entry("deploy", &["read", "grep"], true, true),
+                entry("locked", &[], false, true),
+                entry("hidden", &[], true, false),
+            ])));
+        let provider = Arc::new(ScriptedProvider::new("skill-slash", vec![vec![]]));
+        let context = Arc::new(
+            ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+                .with_skill_gate(Arc::clone(&gate)),
+        );
+        let agent = AgentLoop::new(provider, Arc::new(builtin_registry()), context);
+        let event =
+            super::skill_slash_activation_event(&agent, "/deploy").expect("the submit transitions");
+        match event.kind {
+            shadow_protocol::EventKind::SkillActivated {
+                ref skill,
+                ref source,
+                ref allowed_tools,
+            } => {
+                assert_eq!(skill, "deploy");
+                assert_eq!(source, "slash");
+                assert_eq!(allowed_tools, &vec!["read".to_owned(), "grep".to_owned()]);
+            }
+            other => panic!("wrong event kind: {other:?}"),
+        }
+        assert!(
+            super::skill_slash_activation_event(&agent, "/deploy").is_none(),
+            "re-submitting the active skill is not a transition"
+        );
+        let locked = super::skill_slash_activation_event(&agent, "/locked")
+            .expect("a disable-model-invocation skill activates via slash");
+        assert!(matches!(
+            locked.kind,
+            shadow_protocol::EventKind::SkillActivated { ref skill, ref source, .. }
+                if skill == "locked" && source == "slash"
+        ));
+        assert!(
+            super::skill_slash_activation_event(&agent, "/hidden").is_none(),
+            "a user-invocable: false skill is unreachable via slash"
+        );
+        assert!(
+            super::skill_slash_activation_event(&agent, "/nope").is_none(),
+            "an unknown name activates nothing"
+        );
     }
 }

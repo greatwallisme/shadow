@@ -248,6 +248,12 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // faces fire once at the turn terminal, which already classifies a
         // re-dispatch-exhausted failure correctly.
         | EventKind::StreamRetried { .. }
+        // Skill activation and whitelist refusal (contract 217) are harness
+        // boundary records: the activation is a state transition, and a
+        // refusal is an enforcement OUTCOME whose tool_result already rides
+        // the post_tool_use_failure face — neither dispatches hooks again.
+        | EventKind::SkillActivated { .. }
+        | EventKind::SkillToolDenied { .. }
         | EventKind::FileCheckpoint { .. } => None,
     }
 }

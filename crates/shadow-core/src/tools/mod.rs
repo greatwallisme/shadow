@@ -3,6 +3,7 @@
 pub mod ask;
 pub mod orchestrator;
 pub mod park;
+pub mod skillgate;
 
 pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
@@ -10,6 +11,7 @@ pub use ask::{
 };
 pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
 pub use park::{ParkResolve, ParkSlot};
+pub use skillgate::{ActiveSkill, SharedSkillGate, SkillGateEntry, SkillGateState};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -552,6 +554,16 @@ pub struct ToolContext {
     /// (`child_context_for`) deliberately never carries it, so diagnostics
     /// inject at main-loop turn boundaries only.
     pub lsp_diagnostics: Option<Arc<dyn LspDiagnosticsSource>>,
+    /// The skill activation boundary (contract 217): the discovered-skills
+    /// snapshot plus the single activation slot, shared with the turn loop
+    /// (activation detection) and the orchestrator (whitelist enforcement —
+    /// the single filter point). Set ONCE by the host at assembly time (the
+    /// same late-attach discipline as `cancel`) and never on a subagent
+    /// child context (a child neither inherits the whitelist nor can
+    /// activate — its tool surface is the `SubagentSpec`'s, 018); unset on
+    /// headless embedders and bare test contexts, which simply have no
+    /// skills face.
+    pub skill_gate: std::sync::OnceLock<crate::tools::skillgate::SharedSkillGate>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -608,6 +620,7 @@ impl ToolContext {
             file_history: None,
             lsp_edit: None,
             lsp_diagnostics: None,
+            skill_gate: std::sync::OnceLock::new(),
         }
     }
 
@@ -687,6 +700,16 @@ impl ToolContext {
     #[must_use]
     pub fn with_sandbox(mut self, gate: Arc<dyn SandboxGate>) -> Self {
         self.sandbox = Some(gate);
+        self
+    }
+
+    /// Attaches the skill activation boundary (contract 217): the host
+    /// bridges its discovered skills into [`SkillGateEntry`] records at
+    /// assembly time (the 171 snapshot discipline — mid-session disk
+    /// changes reach the next session, never this gate).
+    #[must_use]
+    pub fn with_skill_gate(self, gate: crate::tools::skillgate::SharedSkillGate) -> Self {
+        let _unused = self.skill_gate.set(gate);
         self
     }
 
@@ -1067,6 +1090,13 @@ pub struct ToolCallOutcome {
     /// permission refusal carries the (near-zero) elapsed time of the
     /// refused attempt — the call did start, the gate just ended it.
     pub duration: Option<std::time::Duration>,
+    /// The call was refused by the active skill's `allowed-tools`
+    /// whitelist (contract 217): the named skill's activation narrowed the
+    /// toolset and the orchestrator denied the call BEFORE any execution —
+    /// no start record, no duration. Structured (like `refused_by_gate`)
+    /// so the turn loop can emit the `skill_tool_denied` record without
+    /// sniffing error text.
+    pub denied_by_skill: Option<String>,
 }
 
 /// Default single-result spill threshold (contract 006).

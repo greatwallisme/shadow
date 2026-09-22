@@ -498,6 +498,14 @@ impl SubagentRuntime {
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.
         child_context.accepts_images = self.context.accepts_images;
+        // Contract 217: `skill_gate` is deliberately NOT cloned — the
+        // subagent neither inherits the parent's skill activation whitelist
+        // nor can activate one (its tool surface is the SubagentSpec's, 018;
+        // the parent's skill boundary is a main-loop face). A fresh
+        // context's `OnceLock` is unset, so the orchestrator's filter point
+        // reads no gate at all — the same structural absence as
+        // `lsp_diagnostics` above.
+        debug_assert!(child_context.skill_gate.get().is_none());
         child_context.timeout = self.context.timeout;
         // Real nesting (review fix 188-F5 / 187-F4): the child's `task` tool
         // reaches a live runner — the SAME runtime one generation deeper

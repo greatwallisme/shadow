@@ -60,6 +60,7 @@ fn interrupted_outcomes(
                     result_chars: None,
                     refused_by_gate: false,
                     duration: None,
+                    denied_by_skill: None,
                 })
         })
         .collect()
@@ -1299,6 +1300,45 @@ impl AgentLoop {
             if self.emit_permission_events(turn_id, events, call).await {
                 asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
             }
+            // Contract 217: skill activation detection — a call that will
+            // actually run, targeting a discovered skill's SKILL.md source
+            // path (normalized byte equality, content-free), engages the
+            // gate. Detection rides this admission loop so a same-batch read
+            // has its whitelist in force at the orchestrator's single filter
+            // point for every LATER admission. A hook-vetoed call never
+            // reaches here: the model did not read anything.
+            if call.tool_name == "read"
+                && let Some(path) = call
+                    .arguments
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+            {
+                // The guard stays inside this expression: the owned slot
+                // comes out, the borrow does not cross the emission await.
+                let activated = self.context.skill_gate.get().and_then(|gate| {
+                    let mut state = gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.activate_by_model_read(path, &self.context.cwd)
+                });
+                if let Some(active) = activated {
+                    self.emit_event(
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::SkillActivated {
+                                skill: active.name.clone(),
+                                source: "read".to_owned(),
+                                allowed_tools: active.allowed_tools.clone(),
+                            },
+                            origin: None,
+                        },
+                    )
+                    .await;
+                }
+            }
         }
         self.backfill_hook_denials(&mut hook_denials, &tool_calls, turn_id, events)
             .await;
@@ -1591,6 +1631,7 @@ impl AgentLoop {
                 .iter()
                 .find(|call| call.call_id == outcome.call_id)
                 .map(|call| call.tool_name.clone());
+            let denied_by_skill = outcome.denied_by_skill.clone();
             self.emit_event(
                 events,
                 Event {
@@ -1613,6 +1654,31 @@ impl AgentLoop {
             .await;
             self.backfill_ask_decision(asked_calls, outcome, turn_id, events)
                 .await;
+            // Contract 217: the whitelist-refusal record rides its error
+            // tool_result — the model reads the named constraint from the
+            // result text, and the session carries the structured
+            // enforcement fact (audit-in, the permission-denied face).
+            if let Some(skill) = &denied_by_skill {
+                self.emit_event(
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::SkillToolDenied {
+                            call_id: outcome.call_id.clone(),
+                            tool_name: tool_calls
+                                .iter()
+                                .find(|call| call.call_id == outcome.call_id)
+                                .map(|call| call.tool_name.clone())
+                                .unwrap_or_default(),
+                            skill: skill.clone(),
+                        },
+                        origin: None,
+                    },
+                )
+                .await;
+            }
             // Spilled results carry their file:// path so the model can follow
             // up; image results become a structured tool message whose parts
             // face carries the meta text AND the base64 (contract 181

@@ -41,9 +41,9 @@ fn test_session_version22_registration_and_roundtrip() {
     // Contract 219: the v22 additive step is registered (identity on the
     // header) and the changelog names it; a `tool_call_started` line and a
     // duration-bearing `tool_result` line ride migration VERBATIM (no data
-    // transform), and a synthetic v23 header is refused with
+    // transform), and a synthetic v24 header is refused with
     // UnknownVersion.
-    assert_eq!(CURRENT_SESSION_VERSION, 22);
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
     let migrations = shadow_contract::migration::session_migrations();
     let step = migrations
         .iter()
@@ -54,17 +54,13 @@ fn test_session_version22_registration_and_roundtrip() {
         "the step describes the additive kind: {}",
         step.automatic
     );
-    assert_eq!(
-        shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        22
-    );
     let lines = [
         r#"{"format":"shadow-session","version":22,"session_id":"s","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#.to_owned(),
         r#"{"seq":1,"ts":"2026-01-01T00:00:01Z","turn_id":"t1","kind":{"type":"tool_call_started","call_id":"c1","tool_name":"bash"}}"#.to_owned(),
         r#"{"seq":2,"ts":"2026-01-01T00:00:02Z","turn_id":"t1","kind":{"type":"tool_result","call_id":"c1","ok":true,"reference":"ok","duration_ms":1500}}"#.to_owned(),
     ];
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let migrated = migrate_session_lines(&refs).expect("a v22 file loads at v22");
+    let migrated = migrate_session_lines(&refs).expect("a v22 file loads");
     assert_eq!(migrated.len(), 3, "header + two events, nothing dropped");
     assert_eq!(migrated[1], lines[1], "the started line survives verbatim");
     assert_eq!(migrated[2], lines[2], "the duration line survives verbatim");
@@ -75,16 +71,74 @@ fn test_session_version22_registration_and_roundtrip() {
         22,
         "the start family is v22 vocabulary"
     );
-    let v23 = json!({
+    let v24 = json!({
         "format": "shadow-session",
-        "version": 23,
+        "version": 24,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v23).expect_err("v23 must be refused with UnknownVersion");
+    let refused = migrate_header(&v24).expect_err("v24 must be refused with UnknownVersion");
+    assert!(matches!(
+        &refused,
+        shadow_contract::migration::MigrationError::UnknownVersion { .. }
+    ));
+}
+
+#[test]
+fn test_session_version23_registration_and_roundtrip() {
+    // Contract 217: the v23 additive step is registered (identity on the
+    // header) and the changelog names it; a `skill_activated` line and a
+    // `skill_tool_denied` line ride migration VERBATIM (no data
+    // transform), and a synthetic v24 header is refused with
+    // UnknownVersion.
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
+    let migrations = shadow_contract::migration::session_migrations();
+    let step = migrations
+        .iter()
+        .find(|step| step.change.version == 23)
+        .expect("the v23 step is registered");
+    assert!(
+        step.automatic.contains("skill_activated") && step.automatic.contains("skill_tool_denied"),
+        "the step describes the additive kinds: {}",
+        step.automatic
+    );
+    assert_eq!(
+        shadow_contract::shipped_changelog().latest_version(Surface::Session),
+        23
+    );
+    let lines = [
+        r#"{"format":"shadow-session","version":23,"session_id":"s","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#.to_owned(),
+        r#"{"seq":1,"ts":"2026-01-01T00:00:01Z","turn_id":"t1","kind":{"type":"skill_activated","skill":"refactor","source":"read","allowed_tools":["read","grep"]}}"#.to_owned(),
+        r#"{"seq":2,"ts":"2026-01-01T00:00:02Z","turn_id":"t1","kind":{"type":"skill_tool_denied","call_id":"c1","tool_name":"bash","skill":"refactor"}}"#.to_owned(),
+    ];
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let migrated = migrate_session_lines(&refs).expect("a v23 file loads at v23");
+    assert_eq!(migrated.len(), 3, "header + two events, nothing dropped");
+    assert_eq!(
+        migrated[1], lines[1],
+        "the activation line survives verbatim"
+    );
+    assert_eq!(migrated[2], lines[2], "the denial line survives verbatim");
+    let event: shadow_protocol::Event =
+        serde_json::from_str(&migrated[1]).expect("the activation line deserializes");
+    assert_eq!(
+        event.kind.min_session_version(),
+        23,
+        "the skill family is v23 vocabulary"
+    );
+    let v24 = json!({
+        "format": "shadow-session",
+        "version": 24,
+        "session_id": "s",
+        "created_at": "2026-01-01T00:00:00Z",
+        "parent_id": null,
+        "model": "m"
+    })
+    .to_string();
+    let refused = migrate_header(&v24).expect_err("v24 must be refused with UnknownVersion");
     assert!(matches!(
         &refused,
         shadow_contract::migration::MigrationError::UnknownVersion { .. }
@@ -105,7 +159,7 @@ fn test_v21_file_loads_under_v22() {
     let migrated = migrate_session_lines(&refs).expect("a v21 file loads");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 22, "header rides to the current version");
+    assert_eq!(header["version"], 23, "header rides to the current version");
     assert_eq!(migrated[1], lines[1], "event line preserved verbatim");
     let event: shadow_protocol::Event =
         serde_json::from_str(&migrated[1]).expect("the legacy result reads");
@@ -372,10 +426,10 @@ fn test_session_version_three_registered_and_v2_loads() {
     // still loads and migrates through the identity steps, and the
     // changelog registers the shipped extensions. Versions are pinned to
     // literals: these ARE the v2->..->v22 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 22);
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        22
+        23
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -390,11 +444,11 @@ fn test_session_version_three_registered_and_v2_loads() {
     assert_eq!(
         migrated.applied,
         vec![
-            3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
         ],
-        "the v2->..->v22 identity steps apply"
+        "the v2->..->v23 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 22);
+    assert_eq!(migrated.header["version"], 23);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
@@ -405,6 +459,16 @@ fn versioned_kinds() -> Vec<shadow_protocol::EventKind> {
         shadow_protocol::EventKind::StreamRetried {
             attempt: 1,
             max_retries: 3,
+        },
+        shadow_protocol::EventKind::SkillActivated {
+            skill: "refactor".to_owned(),
+            source: "read".to_owned(),
+            allowed_tools: vec!["read".to_owned(), "grep".to_owned()],
+        },
+        shadow_protocol::EventKind::SkillToolDenied {
+            call_id: "c1".to_owned(),
+            tool_name: "bash".to_owned(),
+            skill: "refactor".to_owned(),
         },
         shadow_protocol::EventKind::ReasoningText {
             text: "thought".to_owned(),
@@ -452,9 +516,9 @@ fn test_session_version6_registration_and_roundtrip() {
     // ... v19->v20 steps) and the v21 stream-retry step in BOTH registries
     // (pinned to literals — these ARE the v5->v6
     // ... v19->v20->v21->v22 steps); the kinds roundtrip through serde snake_case
-    // tagging; a synthetic v23 header is refused with VersionTooNew
+    // tagging; a synthetic v24 header is refused with VersionTooNew
     // (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 22);
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
@@ -524,10 +588,14 @@ fn test_session_version6_registration_and_roundtrip() {
         migrations.iter().any(|step| step.change.version == 22),
         "migration registry carries the v22 tool_call_started step"
     );
+    assert!(
+        migrations.iter().any(|step| step.change.version == 23),
+        "migration registry carries the v23 skill-boundary step"
+    );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        22,
-        "changelog latest session version is the literal 22"
+        23,
+        "changelog latest session version is the literal 23"
     );
     for kind in versioned_kinds() {
         let event = shadow_protocol::Event {
@@ -544,23 +612,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v23 = json!({
+    let v24 = json!({
         "format": "shadow-session",
-        "version": 23,
+        "version": 24,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v23)
-        .expect_err("v23 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&v24)
+        .expect_err("v24 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 23,
-                current: 22
+                found: 24,
+                current: 23
             }
         ),
         "wrong refusal shape: {refused:?}"
@@ -583,7 +651,7 @@ fn test_session_version_v13() {
     // header field rides v19, the origin field rides v20, the 216
     // stream-retry face rides v21, the 219 start-observability face
     // rides v22).
-    assert_eq!(CURRENT_SESSION_VERSION, 22);
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 13),
@@ -601,10 +669,10 @@ fn test_session_version_v13() {
     let migrated = migrate_header(&v12).expect("v12 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
-        "exactly the v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 identity steps apply"
+        vec![13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+        "exactly the v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 22);
+    assert_eq!(migrated.header["version"], 23);
 }
 
 #[test]
@@ -614,7 +682,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     // version through the registered identity steps — every event
     // preserved verbatim, the additive forms deserializing cleanly when
     // absent (the additive default).
-    assert_eq!(CURRENT_SESSION_VERSION, 22);
+    assert_eq!(CURRENT_SESSION_VERSION, 23);
     let v7_header = json!({
         "format": "shadow-session",
         "version": 7,
@@ -631,7 +699,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
     assert_eq!(
-        header["version"], 22,
+        header["version"], 23,
         "header bumped to the current version"
     );
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
@@ -667,7 +735,7 @@ fn test_v10_session_reads_unchanged() {
     assert_eq!(migrated.len(), 2, "header + event, nothing dropped");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 22, "header rides to the current version");
+    assert_eq!(header["version"], 23, "header rides to the current version");
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
     // The zero-migration read face: the line parses with origin absent.
     let event: shadow_protocol::Event = serde_json::from_str(event_line).expect("event reads");

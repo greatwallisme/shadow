@@ -2748,11 +2748,33 @@ pub(crate) fn apply_project_instructions_with_globals(
     }
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
-    let (skills, skill_warnings) =
+    let (skills, skill_warnings, discovered) =
         skills_layer_with_diagnostics(&agent.tool_context().cwd, skills_global_dir, trusted);
     for warning in &skill_warnings {
         err_out(warning);
     }
+    // Contract 217: the SAME single discovery snapshot bridges into the
+    // skill activation gate — listing and gate can never disagree about
+    // what exists (the trust semantics ride the loader: an untrusted
+    // project tree contributes no entries, so its SKILL.md paths produce
+    // no activation evidence). Attached once per session; a late prompt
+    // recompose (background MCP landing) keeps the assembly-time snapshot.
+    let gate_entries: Vec<shadow_core::tools::SkillGateEntry> = discovered
+        .iter()
+        .map(|skill| shadow_core::tools::SkillGateEntry {
+            name: skill.name.clone(),
+            source_path: skill.source_path.clone(),
+            allowed_tools: skill.allowed_tools.clone(),
+            model_activatable: skill.model_invocable(),
+            user_activatable: skill.user_invocable,
+        })
+        .collect();
+    let _unused = agent
+        .tool_context()
+        .skill_gate
+        .set(Arc::new(std::sync::Mutex::new(
+            shadow_core::tools::SkillGateState::new(gate_entries),
+        )));
     let agents = agents_listing_layer(agent);
     let prompt = compose_session_prompt(
         agent,
@@ -2821,9 +2843,9 @@ fn skills_layer_with_diagnostics(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, Vec<shadow_skills::Skill>) {
     let loader = shadow_skills::SkillLoader::new(cwd, global_dir, trusted);
-    let (skills, errors) = loader.discover();
+    let (discovered, errors) = loader.discover();
     let mut diagnostics: Vec<String> = errors
         .iter()
         .map(|error| format!("shadow: warning: skill skipped: {error}"))
@@ -2834,7 +2856,7 @@ fn skills_layer_with_diagnostics(
     if let Some(hint) = loader.untrusted_skip_diagnostic() {
         diagnostics.push(format!("shadow: warning: {hint}"));
     }
-    let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = skills
+    let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = discovered
         .iter()
         .filter(|skill| skill.model_invocable())
         .map(|skill| shadow_core::prompt::SkillListingEntry {
@@ -2848,6 +2870,7 @@ fn skills_layer_with_diagnostics(
     (
         shadow_core::prompt::skill_listing_layer(&entries),
         diagnostics,
+        discovered,
     )
 }
 
@@ -8152,6 +8175,58 @@ mod tests {
     }
 
     #[test]
+    fn test_untrusted_project_no_skill_activation() {
+        // Contract 217 (the 017 trust family): the untrusted PROJECT tree
+        // produces no activation evidence — its skills never enter the gate
+        // snapshot, so reading its SKILL.md path cannot activate anything.
+        // The operator's GLOBAL tier still loads and stays activatable, the
+        // same exemption the listing layer grants.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        write_global_skill(&dir.join("global-skills"), "global-one", "Global skill");
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads untrusted config");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&untrusted),
+            None,
+            "",
+            Some(dir.join("global-skills")),
+            shadow_protocol::StartupProfile::Full,
+        );
+        let gate = agent
+            .tool_context()
+            .skill_gate
+            .get()
+            .expect("the assembly seeded the gate");
+        let mut state = gate.lock().expect("gate locks");
+        let project_skill_path = dir
+            .join(".shadow")
+            .join("skills")
+            .join("alpha")
+            .join("SKILL.md");
+        assert!(
+            state
+                .activate_by_model_read(&project_skill_path.display().to_string(), &dir)
+                .is_none(),
+            "the untrusted project skill produces no activation evidence"
+        );
+        let global_skill_path = dir
+            .join("global-skills")
+            .join("global-one")
+            .join("SKILL.md");
+        let activated = state
+            .activate_by_model_read(&global_skill_path.display().to_string(), &dir)
+            .expect("the operator's global tier stays activatable");
+        assert_eq!(activated.name, "global-one");
+    }
+
+    #[test]
     fn test_none_global_dir_still_loads_project_skills() {
         // `None` means "no global directory configured", NOT "skip the
         // skills layer": the trusted project's own skills still load
@@ -8294,7 +8369,7 @@ mod tests {
             ".shadow/skills/corrupt/SKILL.md",
             "no frontmatter at all\n",
         );
-        let (layer, warnings) =
+        let (layer, warnings, _) =
             super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global-skills")), true);
         assert!(
             layer.contains("- healthy: Healthy skill"),
@@ -8327,7 +8402,7 @@ mod tests {
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
         write_skill(&dir, "alpha", "Alpha skill", "");
-        let (layer, warnings) =
+        let (layer, warnings, _) =
             super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global")), false);
         assert!(
             layer.is_empty(),
@@ -8342,7 +8417,7 @@ mod tests {
             warnings[0]
         );
         // Trusted: the same tree produces no hint (nothing was skipped).
-        let (_, warnings) =
+        let (_, warnings, _) =
             super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global")), true);
         assert!(warnings.is_empty(), "trusted: no diagnostics: {warnings:?}");
     }

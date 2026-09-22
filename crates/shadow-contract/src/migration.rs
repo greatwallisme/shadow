@@ -241,6 +241,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "tool start observability: tool_call_started kind + duration_ms field (contract 219)",
             "header unchanged; event lines gain the additive tool_call_started kind and tool_result gains an additive duration_ms field",
         ),
+        // v22 -> v23 is purely additive (contract 217): the
+        // `skill_activated` / `skill_tool_denied` EVENT kinds join the
+        // vocabulary (the skill activation boundary and its whitelist
+        // refusal face). The HEADER shape is unchanged, and older files
+        // never contain the kinds — the step is an identity on the header.
+        step(
+            23,
+            "skill activation boundary: skill_activated + skill_tool_denied kinds (contract 217)",
+            "header unchanged; event lines gain the additive skill_activated and skill_tool_denied kinds",
+        ),
     ]
 }
 

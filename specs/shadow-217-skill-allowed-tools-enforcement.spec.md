@@ -12,8 +12,24 @@ satisfies: [REQ-SHADOW-012]
 2026-09-21 立项、后续单轮实现）。017 修订后 shadow 保留该字段解析但明确「咨询性
 文本非安全属性」——本合约补上缺失的 skill 激活运行时边界：模型（或用户斜杠）
 装载某 skill 时记录激活态，core 工具编排在其后的工具调用按白名单过滤，白名单外
-拒绝并回报。状态：**立项草案（未实现）**，场景选择器指向实现轮要新建的测试。
+拒绝并回报。状态：**已实现（2026-09-22，11 场景测试全数落地）**。
 
+> 2026-09-22 实现轮修订（原地）：状态由立项草案转已实现。实现期落定的补充决策——
+> ①事件词汇定名 `skill_activated`（skill/source/allowed_tools，source ∈ read|slash）与
+> `skill_tool_denied`（call_id/tool_name/skill），wire v22→v23（纯加性，header 不变）；
+> ②批内顺序语义：激活检测在回合入批循环逐 call 执行、白名单过滤在编排批准入单点执行，
+> 故同一批中先出现的 read 激活即约束其后所有准入（hook 否决的 call 不产生激活——模型
+> 未读到）；③过滤点实现为编排批首循环的 `skill_refusal_outcome` 判定（拒绝 outcome 带
+> `denied_by_skill` 标记，错误文本点名 skill 与白名单，无 started 记录无耗时），拒绝
+> 记录由回合层在配对 `tool_result` 旁补发；④激活态载体 `ToolContext.skill_gate`
+> （OnceLock 单次装配，子代理上下文构建器不克隆=结构性不继承）；gate 条目由 CLI 装配期
+> 把 `skills_layer_with_diagnostics` 的同一次发现快照桥接为 `SkillGateEntry`（listing 与
+> gate 永不分歧，信任语义由 loader 承担）；⑤斜杠激活在 CLI 提交路由的 skill 展开位触发，
+> 事件走 store.append_batch + model.apply 带外面（141 BashExec 同法）；⑥TUI 呈现=激活
+> notice 行（点名 skill、入口、生效白名单；空白名单明示 advisory），拒绝不加渲染第二块
+> （配对工具卡已承载）。场景 `test_skill_activation_events_on_wire` 落 shadow-tui
+> （wire 形态直喂渲染面）。
+>
 ## 已定决策
 
 - 激活判定：模型以 read 工具读取某已发现 skill 的 `source_path`（路径规范化后
