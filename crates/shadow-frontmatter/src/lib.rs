@@ -7,10 +7,13 @@
 //! closing `---` on the final line without a trailing newline — live here
 //! once so the same file parses identically everywhere. Field parsing stays
 //! with each crate: the field
-//! sets differ by domain. The one shared VALUE syntax is the bracket list
-//! ([`parse_list`]): the same `[a, b]` / `[a b]` shape appears in skills
-//! (`paths`, `allowed-tools`) and agents (`tools`), and both crates must
-//! read it identically (skills audit SK-7 / agents audit AG-3 convergence).
+//! sets differ by domain. The shared VALUE syntaxes are the bracket list
+//! ([`parse_list`]) and the textual boolean ([`parse_bool`]): the same
+//! `[a, b]` / `[a b]` shape appears in skills (`paths`, `allowed-tools`) and
+//! agents (`tools`), and both crates must read it identically (skills audit
+//! SK-7 / agents audit AG-3 convergence); the boolean literal set used to be
+//! hand-rolled three times with two different vocabularies (agents audit
+//! AG-7) and is single-sourced here as the superset.
 
 /// The byte length of the frontmatter opening line: an optional UTF-8 BOM,
 /// the `---` delimiter, ignored trailing spaces/tabs, and its terminator
@@ -111,9 +114,25 @@ pub fn parse_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parses a boolean VALUE literal — the shared textual boolean syntax
+/// (agents audit AG-7). Accepts `true` / `yes` / `on` / `1` and
+/// `false` / `no` / `off` / `0`, case-insensitive, surrounding whitespace
+/// tolerated. The set is the former `shadow.toml` superset: the three
+/// hand-rolled parsers agreed on `true|yes|1` and disagreed on `on|off`,
+/// which made `memory: on` legal in toml and a parse error in an agent
+/// file. Field membership stays with each consuming crate.
+#[must_use]
+pub fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_list, split};
+    use super::{parse_bool, parse_list, split};
 
     #[test]
     fn test_split_unix() {
@@ -251,5 +270,27 @@ mod tests {
         assert_eq!(parse_list(""), Vec::<String>::new());
         // Empty entries between separators are dropped.
         assert_eq!(parse_list("[a,,b]"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_parse_bool_superset_literal_set() {
+        // The single-sourced set is the former toml superset (AG-7): `on`/
+        // `off` used to be legal only in shadow.toml and a parse error in
+        // agent and skill files.
+        for truthy in ["true", "TRUE", "yes", "Yes", "on", "ON", "1"] {
+            assert_eq!(parse_bool(truthy), Some(true), "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "no", "No", "off", "OFF", "0"] {
+            assert_eq!(parse_bool(falsy), Some(false), "{falsy}");
+        }
+    }
+
+    #[test]
+    fn test_parse_bool_whitespace_and_junk() {
+        assert_eq!(parse_bool(" on "), Some(true));
+        assert_eq!(parse_bool("\toff\n"), Some(false));
+        for junk in ["", "   ", "2", "maybe", "enabled", "trueish"] {
+            assert_eq!(parse_bool(junk), None, "{junk}");
+        }
     }
 }

@@ -255,18 +255,22 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
             "paths" => meta.paths = parse_paths(path, value)?,
             "user-invocable" | "user_invocable" => {
                 meta.user_invocable =
-                    Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
-                        path: path.to_path_buf(),
-                        field: key.to_owned(),
-                        detail: format!("expected a boolean, got `{value}`"),
+                    Some(shadow_frontmatter::parse_bool(value).ok_or_else(|| {
+                        SkillError::InvalidValue {
+                            path: path.to_path_buf(),
+                            field: key.to_owned(),
+                            detail: format!("expected a boolean, got `{value}`"),
+                        }
                     })?);
             }
             "disable-model-invocation" | "disable_model_invocation" => {
                 meta.disable_model_invocation =
-                    Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
-                        path: path.to_path_buf(),
-                        field: key.to_owned(),
-                        detail: format!("expected a boolean, got `{value}`"),
+                    Some(shadow_frontmatter::parse_bool(value).ok_or_else(|| {
+                        SkillError::InvalidValue {
+                            path: path.to_path_buf(),
+                            field: key.to_owned(),
+                            detail: format!("expected a boolean, got `{value}`"),
+                        }
                     })?);
             }
             _ => {}
@@ -295,14 +299,4 @@ fn parse_paths(path: &Path, value: &str) -> Result<Vec<String>, SkillError> {
         }
     }
     Ok(patterns)
-}
-
-/// Parses a boolean literal.
-#[must_use]
-fn parse_bool(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" => Some(true),
-        "false" | "no" | "0" => Some(false),
-        _ => None,
-    }
 }

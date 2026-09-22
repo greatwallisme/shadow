@@ -2,12 +2,22 @@
 //!
 //! `.shadow/agents/*.md` frontmatter defines agents with a fixed precedence
 //! (`built-in > plugin > project > user > flag > managed`; the same name in a
-//! higher layer wins). There is deliberately no `temperature` field — the
-//! model does not expose that parameter.
+//! higher layer wins). The markdown body below the frontmatter block is the
+//! agent's system prompt; the `initialPrompt` key, when present, takes
+//! precedence over the body (agents audit AG-1). There is deliberately no
+//! `temperature` field — the model does not expose that parameter.
 
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+/// Frontmatter keys that were once part of the declared format but never had
+/// a consumer anywhere in the workspace (agents audit AG-2). Writing one is
+/// rejected at parse time instead of being silently ignored — the same
+/// fail-loudly discipline as an invalid `permissionMode` — because "unknown
+/// keys are ignored" would otherwise make a retired key and a typo behave
+/// identically.
+const RETIRED_KEYS: [&str; 6] = ["model", "memory", "isolation", "effort", "skills", "hooks"];
 
 /// Errors produced while parsing an agent definition.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -30,7 +40,10 @@ pub enum AgentError {
 /// Precedence layer of an agent definition (contract 018).
 ///
 /// The priority order is `built-in > plugin > project > user > flag > managed`;
-/// when two definitions share a name, the higher layer wins.
+/// when two definitions share a name, the higher layer wins. The DECLARATION
+/// order of the variants is not the precedence — [`AgentPriority::rank`] is
+/// the single authority, so a variant added here must state its rank
+/// explicitly instead of relying on its position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentPriority {
     /// Built into the binary.
@@ -41,7 +54,10 @@ pub enum AgentPriority {
     User,
     /// The current project.
     Project,
-    /// A feature-flag-gated definition.
+    /// The `shadow.toml` lightweight-definition fallback (agents audit AG-9:
+    /// the tag keeps the frozen `flag` vocabulary of the priority order — it
+    /// is NOT feature-flag gated; [`crate::AgentLoader::with_toml`] feeds
+    /// here and a definition file wins on a name conflict).
     Flag,
     /// A managed / policy-provided definition.
     Managed,
@@ -60,6 +76,19 @@ impl AgentPriority {
             Self::Managed => 1,
         }
     }
+
+    /// The lower-case layer label used in override diagnostics (AG-5).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "built-in",
+            Self::Plugin => "plugin",
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Flag => "shadow.toml",
+            Self::Managed => "managed",
+        }
+    }
 }
 
 /// A resolved custom agent definition (contract 018).
@@ -73,26 +102,18 @@ pub struct AgentDefinition {
     pub tools: Vec<String>,
     /// `disallowedTools`: tools the agent may never call.
     pub disallowed_tools: Vec<String>,
-    /// `model`: a concrete model, or `inherit` to use the session default.
-    pub model: String,
-    /// `memory`: whether the agent persists memory.
-    pub memory: bool,
-    /// `isolation`: optional sandbox/worktree isolation name.
-    pub isolation: Option<String>,
-    /// `effort`: optional reasoning effort override.
-    pub effort: Option<String>,
     /// `permissionMode`: `allow` / `ask` / `never`.
     pub permission_mode: String,
     /// `maxTurns`: optional turn cap.
     pub max_turns: Option<u32>,
-    /// `skills`: skills attached to the agent.
-    pub skills: Vec<String>,
-    /// `initialPrompt`: the agent's system prompt.
+    /// `initialPrompt`: the agent's system prompt; takes precedence over the
+    /// body when both are present (AG-1).
     pub initial_prompt: Option<String>,
     /// `mcpServers`: MCP servers the agent may reach.
     pub mcp_servers: Vec<String>,
-    /// `hooks`: hook names attached to the agent.
-    pub hooks: Vec<String>,
+    /// The markdown body below the frontmatter block — contract 018: the
+    /// body IS the system prompt. Trimmed; empty when the file has no body.
+    pub prompt_body: String,
 }
 
 impl AgentDefinition {
@@ -106,22 +127,30 @@ impl AgentDefinition {
             _ => "ask",
         }
     }
+
+    /// The identity layer the bridge hands to the child (AG-1):
+    /// `initialPrompt` when present and non-empty, else the markdown body.
+    #[must_use]
+    pub fn identity_prompt(&self) -> Option<String> {
+        self.initial_prompt
+            .clone()
+            .filter(|prompt| !prompt.trim().is_empty())
+            .or_else(|| (!self.prompt_body.is_empty()).then(|| self.prompt_body.clone()))
+    }
 }
 
 /// Parses a `.shadow/agents/<name>.md` definition.
 ///
 /// Unknown frontmatter keys — including `temperature`, which the model does
-/// not expose — are ignored.
+/// not expose — are ignored; the six retired keys in [`RETIRED_KEYS`] are the
+/// one exception and fail loudly (AG-2).
 ///
 /// # Errors
 ///
-/// Returns an error when frontmatter is missing or a required field is absent.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one coherent frontmatter-to-definition mapping with many optional fields"
-)]
+/// Returns an error when frontmatter is missing, a required field is absent,
+/// a retired key is used, or a validated field holds an invalid value.
 pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentError> {
-    let Some((frontmatter, _body)) = shadow_frontmatter::split(content) else {
+    let Some((frontmatter, body)) = shadow_frontmatter::split(content) else {
         return Err(AgentError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
@@ -141,6 +170,17 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
         };
         fields.insert(key.trim().to_owned(), value.trim().to_owned());
     }
+    for key in RETIRED_KEYS {
+        if fields.contains_key(key) {
+            return Err(AgentError::InvalidValue {
+                path: path.to_path_buf(),
+                field: key.to_owned(),
+                detail: "retired — it was declared before wiring and never had any effect \
+                         (agents audit AG-2); remove the key"
+                    .to_owned(),
+            });
+        }
+    }
     let name = fields
         .get("name")
         .filter(|v| !v.is_empty())
@@ -157,10 +197,6 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
             path: path.to_path_buf(),
             field: "description".to_owned(),
         })?;
-    let model = fields
-        .get("model")
-        .cloned()
-        .unwrap_or_else(|| "inherit".to_owned());
     let permission_mode = match fields
         .get("permissionMode")
         .or_else(|| fields.get("permission_mode"))
@@ -178,20 +214,6 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
             value.clone()
         }
         None => "ask".to_owned(),
-    };
-    let memory = match fields.get("memory") {
-        Some(value) => match value.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => true,
-            "false" | "0" | "no" => false,
-            other => {
-                return Err(AgentError::InvalidValue {
-                    path: path.to_path_buf(),
-                    field: "memory".to_owned(),
-                    detail: format!("expected a boolean, got `{other}`"),
-                });
-            }
-        },
-        None => false,
     };
     let max_turns = match fields.get("maxTurns").or_else(|| fields.get("max_turns")) {
         Some(value) => Some(
@@ -214,20 +236,15 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
                 .get("disallowedTools")
                 .or_else(|| fields.get("disallowed_tools")),
         ),
-        model,
-        memory,
-        isolation: fields.get("isolation").cloned(),
-        effort: fields.get("effort").cloned(),
         permission_mode,
         max_turns,
-        skills: list(fields.get("skills")),
         initial_prompt: fields.get("initialPrompt").cloned(),
         mcp_servers: list(
             fields
                 .get("mcpServers")
                 .or_else(|| fields.get("mcp_servers")),
         ),
-        hooks: list(fields.get("hooks")),
+        prompt_body: body.trim().to_owned(),
     })
 }
 

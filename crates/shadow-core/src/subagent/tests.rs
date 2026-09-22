@@ -1147,7 +1147,6 @@ fn tool_spec() -> SubagentSpec {
         allowed_tools: vec!["static".to_owned()],
         disallowed_tools: Vec::new(),
         permission_mode: "ask".to_owned(),
-        effort: None,
         required_mcp_servers: Vec::new(),
         max_turns: Some(2),
         system_prompt: None,
@@ -2288,9 +2287,11 @@ fn test_builtin_agent_spec_wins_conflict() {
 fn test_agent_definition_bridges_to_subagent_spec() {
     // Contract 164: the field mapping carries every operator-facing key
     // (tools -> allowed, disallowedTools -> disallowed, permissionMode,
-    // effort, maxTurns, mcpServers -> required_mcp_servers) plus the
-    // description, and the built-in default spec keeps an empty one.
-    let raw = "---\nname: deploy-check\ndescription: Verifies deploys\ntools: [\"read\", \"grep\"]\ndisallowedTools: [\"bash\"]\npermissionMode: never\neffort: high\nmaxTurns: 4\nmcpServers: [\"docs\"]\n---\nbody\n";
+    // maxTurns, mcpServers -> required_mcp_servers) plus the description,
+    // and the built-in default spec keeps an empty one. The `effort` key is
+    // retired (agents audit AG-2: it never had a consumer), so it no longer
+    // rides the bridge.
+    let raw = "---\nname: deploy-check\ndescription: Verifies deploys\ntools: [\"read\", \"grep\"]\ndisallowedTools: [\"bash\"]\npermissionMode: never\nmaxTurns: 4\nmcpServers: [\"docs\"]\n---\nbody\n";
     let definition =
         shadow_agents::parse_agent(std::path::Path::new("deploy-check.md"), raw).expect("parses");
     let spec = super::spec_from_agent_definition(&definition);
@@ -2302,10 +2303,98 @@ fn test_agent_definition_bridges_to_subagent_spec() {
     );
     assert_eq!(spec.disallowed_tools, vec!["bash".to_owned()]);
     assert_eq!(spec.permission_mode, "never");
-    assert_eq!(spec.effort.as_deref(), Some("high"));
     assert_eq!(spec.max_turns, Some(4));
     assert_eq!(spec.required_mcp_servers, vec!["docs".to_owned()]);
     assert_eq!(SubagentSpec::new("x").description, "");
+}
+
+#[test]
+fn test_definition_identity_initial_prompt_beats_body() {
+    // Agents audit AG-1: the body IS the system prompt; the `initialPrompt`
+    // key wins when both are present; neither means no identity layer. The
+    // assertion runs through the PRODUCTION bridge so the promise and the
+    // runtime view cannot drift.
+    let both = "---\nname: a\ndescription: d\ninitialPrompt: from the key\n---\nbody prompt";
+    let definition =
+        shadow_agents::parse_agent(std::path::Path::new("a.md"), both).expect("definition parses");
+    let spec = super::spec_from_agent_definition(&definition);
+    assert_eq!(spec.system_prompt.as_deref(), Some("from the key"));
+
+    let body_only = "---\nname: a\ndescription: d\n---\nBody is the prompt.";
+    let definition = shadow_agents::parse_agent(std::path::Path::new("a.md"), body_only)
+        .expect("definition parses");
+    let spec = super::spec_from_agent_definition(&definition);
+    assert_eq!(spec.system_prompt.as_deref(), Some("Body is the prompt."));
+
+    let neither = "---\nname: a\ndescription: d\n---";
+    let definition = shadow_agents::parse_agent(std::path::Path::new("a.md"), neither)
+        .expect("definition parses");
+    let spec = super::spec_from_agent_definition(&definition);
+    assert_eq!(spec.system_prompt, None);
+}
+
+#[test]
+fn test_custom_agent_definition_spawns_by_name_restricted() {
+    // Contract 018 (按名 spawn, the PRODUCTION path): a layered definition
+    // bridges into a spawnable spec — the name resolves through the merged
+    // spec set, the allowlist filters the child registry, and the restricted
+    // permission mode rides the spec. This pins the scenario that agents
+    // audit AG-6 re-pointed here after the dead `AgentRegistry::spawn`
+    // helper (unit-only, never wired, misleading error) was removed.
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-018-spawn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is past epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("agent dir creates");
+    let _clean = Clean(dir.clone());
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews changes\npermissionMode: never\ntools: [\"read\"]\n---\nReview-only child.",
+    )
+    .expect("definition writes");
+
+    let loader =
+        shadow_agents::AgentLoader::new().with_source(&dir, shadow_agents::AgentPriority::Project);
+    let (registry, errors) = loader.load();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let mut specs = vec![SubagentSpec::new(super::DEFAULT_SUBAGENT_NAME)];
+    let skipped = super::merge_agent_specs(&mut specs, &registry, &[super::DEFAULT_SUBAGENT_NAME]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let tools = ToolRegistry::new();
+    tools.register(Arc::new(StaticTool::new("read")));
+    tools.register(Arc::new(StaticTool::new("bash")));
+    let runtime = super::SubagentRuntime::new(provider, Arc::new(tools), temp_context());
+
+    let spec = specs
+        .iter()
+        .find(|spec| spec.name == "reviewer")
+        .expect("the definition bridges by name");
+    assert_eq!(
+        spec.permission_mode, "never",
+        "the restricted mode rides the spec"
+    );
+    assert_eq!(spec.system_prompt.as_deref(), Some("Review-only child."));
+    let child = runtime.child_registry(spec);
+    let owned = child.names();
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        vec!["read"],
+        "only the allowlisted tool enters the child registry"
+    );
 }
 
 // ---- Contract 187: attribution / depth guard / usage / fingerprint ----

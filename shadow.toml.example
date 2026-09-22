@@ -296,9 +296,12 @@ enabled = false
 
 # ---- 自定义子代理（合约 164：默认常开，无开关）----
 # 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
-# ~/.shadow/agents/；同名时项目层胜出——与 018 优先级序一致，项目
-# 定义覆盖全局），frontmatter 里 name 与 description 必填，可选 tools
-# / disallowedTools / permissionMode / effort / maxTurns / mcpServers。合法
-# 的自定义代理会进系统提示词的 <available_agents> 清单，模型的 task 工具
-# 按 name 派发；与内建 general-purpose 同名的定义被忽略并启动警告（内建
-# 永远优先）。项目目录只在项目受信时读取（同 AGENTS.md 的信任门控）。
+# ~/.shadow/agents/；同名时项目层胜出——与 018 优先级序一致，项目定义
+# 覆盖全局，覆盖发生时会启动警告），frontmatter 里 name 与 description
+# 必填，可选 tools / disallowedTools / permissionMode / maxTurns /
+# mcpServers / initialPrompt；frontmatter 以下的正文即子代理的 system
+# prompt（同时写了 initialPrompt 时以它为准）。合法的自定义代理会进系统
+# 提示词的 <available_agents> 清单，模型的 task 工具按 name 派发；与内建
+# general-purpose 同名的定义被忽略并启动警告（内建永远优先）；tools /
+# disallowedTools 里写了注册表中不存在的工具名也会启动警告。项目目录只在
+# 项目受信时读取（同 AGENTS.md 的信任门控）。

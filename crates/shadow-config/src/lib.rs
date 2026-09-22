@@ -800,14 +800,12 @@ fn get_path<'a>(table: &'a Table, parts: &[&str]) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Parses a boolean from common textual representations.
+/// Parses a boolean from common textual representations — delegated to the
+/// shared frontmatter value syntax (agents audit AG-7: the three hand-rolled
+/// parsers disagreed on `on`/`off`; the superset there is the single source).
 #[must_use]
 fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+    shadow_frontmatter::parse_bool(value)
 }
 
 /// Reads a TOML file, distinguishing I/O errors from parse errors.

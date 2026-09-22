@@ -7,6 +7,7 @@
   消费，不落 body）；空 frontmatter 双形态历史行为冻结（`---\n---` 拒、`---\n\n---` 空块），
   块切分语义由 shadow-220 合约冻结
 - 列表值语法：`parse_list`（2026-09-21 SK-7/AG-3 收敛）——方括号包裹可选，逗号或空白切分、引号剥离；skills `paths`/`allowed-tools` 与 agents `tools` 同源，禁止消费 crate 自写列表切分
+- 布尔值语法：`parse_bool`（2026-09-22 AG-7 收敛）——`true/yes/on/1` / `false/no/off/0`（大小写不敏感、容忍首尾空白，toml 超集）；skills/config 共用，禁止消费 crate 自写布尔解析
 
 **领域字段集留在各消费 crate**——字段叫什么、必不必备、值域如何，按领域不同。
 

@@ -1837,6 +1837,42 @@ pub(crate) fn report_agent_spec_warnings(warnings: &[String]) {
     }
 }
 
+/// Names every definition tool entry that matches no registered tool
+/// (agents audit AG-3): the child's admission check is pure string
+/// equality, so a typo in `tools` used to leave the child with zero tools
+/// and a typo in `disallowedTools` silently un-denied a tool — nothing on
+/// the startup or spawn face said so. Runs at the assembly point where the
+/// FINAL registry (built-ins, lua, MCP) is known, so dynamically registered
+/// tools never false-positive.
+pub(crate) fn agent_tool_warnings(
+    specs: &[shadow_core::subagent::SubagentSpec],
+    registry: &shadow_core::tools::ToolRegistry,
+) -> Vec<String> {
+    let registered: std::collections::BTreeSet<String> = registry.names().into_iter().collect();
+    let mut warnings = Vec::new();
+    for spec in specs {
+        for tool in &spec.allowed_tools {
+            if !registered.contains(tool) {
+                warnings.push(format!(
+                    "agent `{}`: tools entry `{tool}` matches no registered tool — the child \
+                     would have no such tool",
+                    spec.name
+                ));
+            }
+        }
+        for tool in &spec.disallowed_tools {
+            if !registered.contains(tool) {
+                warnings.push(format!(
+                    "agent `{}`: disallowedTools entry `{tool}` matches no registered tool — \
+                     nothing is denied by it",
+                    spec.name
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// Returns the first hook-section diagnostic (naming the event and the
 pub(crate) fn apply_hooks(
     agent: &mut shadow_core::agent::AgentLoop,
@@ -3225,6 +3261,10 @@ pub async fn run(
         Ok(agents) => agents,
         Err(e) => return fail(json, &e, 2),
     };
+    // Agents audit AG-3: the FINAL registry is known here — name every
+    // definition tool entry that matches nothing before the runtime adopts
+    // the specs.
+    report_agent_spec_warnings(&agent_tool_warnings(&custom_specs, &registry));
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
         Arc::clone(&provider),
         registry,

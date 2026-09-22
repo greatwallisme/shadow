@@ -99,17 +99,16 @@ pub struct SubagentSpec {
     pub disallowed_tools: Vec<String>,
     /// `allow` / `ask` / `never`; `never` denies every gated operation.
     pub permission_mode: String,
-    /// Optional reasoning-effort override carried for the spawn record.
-    pub effort: Option<String>,
     /// MCP servers the child may reach (filtered from the parent context).
     pub required_mcp_servers: Vec<String>,
     /// Optional turn cap for the child.
     pub max_turns: Option<u32>,
-    /// The agent definition's body (`initialPrompt`, contract 018): the
-    /// identity layer the child's composed prefix is built over. `None`
-    /// spawns a child whose system prompt face is empty beyond the baseline
-    /// composition. Review fix 187-F11: this rides the fingerprint material,
-    /// so a changed definition body composes a changed prefix.
+    /// The agent definition's identity layer (contract 018, agents audit
+    /// AG-1): the `initialPrompt` key when present, else the definition's
+    /// markdown body — the body IS the system prompt. `None` spawns a child
+    /// whose system prompt face is empty beyond the baseline composition.
+    /// Review fix 187-F11: this rides the fingerprint material, so a changed
+    /// definition body composes a changed prefix.
     pub system_prompt: Option<String>,
 }
 
@@ -178,7 +177,6 @@ impl SubagentSpec {
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             permission_mode: "ask".to_owned(),
-            effort: None,
             required_mcp_servers: Vec::new(),
             max_turns: None,
             system_prompt: None,
@@ -1699,9 +1697,10 @@ pub const DEFAULT_SUBAGENT_NAME: &str = "general-purpose";
 /// [`SubagentSpec`] (contract 164): the runtime view of the layered
 /// registry. Field mapping — `tools` → `allowed_tools`,
 /// `disallowedTools` → `disallowed_tools`, `permissionMode` →
-/// `permission_mode`, `effort` → `effort`, `maxTurns` → `max_turns`,
-/// `mcpServers` → `required_mcp_servers`, `description` carried for
-/// observability.
+/// `permission_mode`, `maxTurns` → `max_turns`, `mcpServers` →
+/// `required_mcp_servers`, `description` carried for observability. The
+/// identity layer is `initialPrompt` when present, else the definition's
+/// markdown body (agents audit AG-1: the body IS the system prompt).
 #[must_use]
 pub fn spec_from_agent_definition(definition: &shadow_agents::AgentDefinition) -> SubagentSpec {
     SubagentSpec {
@@ -1710,14 +1709,13 @@ pub fn spec_from_agent_definition(definition: &shadow_agents::AgentDefinition) -
         allowed_tools: definition.tools.clone(),
         disallowed_tools: definition.disallowed_tools.clone(),
         permission_mode: definition.permission_mode().to_owned(),
-        effort: definition.effort.clone(),
         required_mcp_servers: definition.mcp_servers.clone(),
         max_turns: definition.max_turns,
-        // Review fix 187-F11 (spec-promise completion): the definition's
-        // body becomes the child's identity layer — it rides the composed
-        // prefix AND the fingerprint material, so a hot-edited definition
-        // composes a drifted fingerprint exactly as the spec promises.
-        system_prompt: definition.initial_prompt.clone(),
+        // The definition's identity layer rides the composed prefix AND the
+        // fingerprint material (review fix 187-F11), so a hot-edited
+        // definition composes a drifted fingerprint exactly as the spec
+        // promises.
+        system_prompt: definition.identity_prompt(),
     }
 }
 

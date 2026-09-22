@@ -39,14 +39,14 @@ fn test_agent_file_parsed() {
     let path = PathBuf::from("researcher.md");
     let definition = parse_agent(
         &path,
-        "---\nname: researcher\ndescription: Digs into codebases\nmodel: inherit\npermissionMode: never\nmaxTurns: 8\n---\nprompt\n",
+        "---\nname: researcher\ndescription: Digs into codebases\npermissionMode: never\nmaxTurns: 8\n---\nprompt body\n",
     )
     .expect("agent parses");
     assert_eq!(definition.name, "researcher");
     assert_eq!(definition.description, "Digs into codebases");
     assert_eq!(definition.permission_mode(), "never");
     assert_eq!(definition.max_turns, Some(8));
-    assert_eq!(definition.model, "inherit");
+    assert_eq!(definition.prompt_body, "prompt body");
 }
 
 #[test]
@@ -67,12 +67,19 @@ fn test_agent_priority_override() {
     let loader = AgentLoader::new()
         .with_source(&user, AgentPriority::User)
         .with_source(&project, AgentPriority::Project);
-    let (registry, errors) = loader.load();
-    assert!(errors.is_empty(), "{errors:?}");
+    let (registry, diagnostics) = loader.load();
     let helper = registry.get("helper").expect("helper registered");
     assert_eq!(
         helper.description, "project version",
         "project layer beats user layer (built-in > plugin > project > user > flag > managed)"
+    );
+    assert_eq!(
+        diagnostics,
+        vec![
+            "agent `helper`: the project layer definition replaced the user layer definition"
+                .to_owned()
+        ],
+        "the cross-layer override is reported, not silent (AG-5): {diagnostics:?}"
     );
 }
 
@@ -89,6 +96,20 @@ fn test_no_temperature_field() {
         value.get("temperature").is_none(),
         "no temperature field exists: {value}"
     );
+}
+
+#[test]
+fn test_retired_keys_rejected_loudly() {
+    // AG-2: `model` / `memory` / `isolation` / `effort` / `skills` / `hooks`
+    // were declared in the format but never had a consumer. Writing one must
+    // fail loudly — with unknown keys ignored by design, silence would make
+    // a retired key indistinguishable from a typo.
+    for key in ["model", "memory", "isolation", "effort", "skills", "hooks"] {
+        let content = format!("---\nname: a\ndescription: d\n{key}: x\n---\nbody");
+        let error = parse_agent(std::path::Path::new("/tmp/a.md"), &content).expect_err("rejected");
+        assert!(error.to_string().contains(key), "names the key: {error}");
+        assert!(error.to_string().contains("retired"), "names why: {error}");
+    }
 }
 
 #[test]
@@ -112,27 +133,6 @@ fn test_missing_name_rejected() {
 }
 
 #[test]
-fn test_task_tool_spawns_agent() {
-    let (root, _guard) = temp_root();
-    write(
-        &root,
-        "guard.md",
-        "---\nname: guard\ndescription: Restricted reviewer\npermissionMode: never\nmaxTurns: 3\n---\n",
-    );
-    let loader = AgentLoader::new().with_source(&root, AgentPriority::Project);
-    let (registry, errors) = loader.load();
-    assert!(errors.is_empty(), "{errors:?}");
-    // The Task tool spawns by name; the agent starts with its definition and
-    // the permission restriction applied.
-    let spawned = registry.spawn("guard").expect("spawns by name");
-    assert_eq!(spawned.name, "guard");
-    assert_eq!(spawned.permission_mode(), "never");
-    assert_eq!(spawned.max_turns, Some(3));
-    let missing = registry.spawn("nope").expect_err("unknown agent");
-    assert!(format!("{missing}").contains("nope"));
-}
-
-#[test]
 fn test_file_wins_over_toml() {
     let (root, _guard) = temp_root();
     write(
@@ -148,11 +148,19 @@ fn test_file_wins_over_toml() {
     let loader = AgentLoader::new()
         .with_toml(vec![toml_agent])
         .with_source(&root, AgentPriority::Project);
-    let (registry, _errors) = loader.load();
+    let (registry, diagnostics) = loader.load();
     let worker = registry.get("worker").expect("worker registered");
     assert_eq!(
         worker.description, "from file",
         "the .md file wins over the shadow.toml fallback"
+    );
+    assert_eq!(
+        diagnostics,
+        vec![
+            "agent `worker`: the project layer definition replaced the shadow.toml layer definition"
+                .to_owned()
+        ],
+        "the takeover is reported too (AG-5): {diagnostics:?}"
     );
 }
 
@@ -218,4 +226,102 @@ fn test_space_separated_tool_list_parses() {
         vec!["bash".to_owned(), "edit".to_owned()],
         "the comma shape keeps working"
     );
+}
+
+#[test]
+fn test_missing_directory_stays_quiet() {
+    // The normal default — no agents configured — must not produce noise;
+    // only an UNEXPECTED directory read failure is reported (AG-4).
+    let (root, _guard) = temp_root();
+    let loader = AgentLoader::new().with_source(root.join("nope"), AgentPriority::Project);
+    let (registry, diagnostics) = loader.load();
+    assert!(registry.is_empty());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn test_unreadable_directory_reported() {
+    // AG-4: a directory path that cannot be read (here: a regular file in
+    // the directory's place) used to masquerade as "no agents defined".
+    let (root, _guard) = temp_root();
+    let blocker = root.join("agents");
+    std::fs::write(&blocker, "not a directory").expect("blocker writes");
+    let loader = AgentLoader::new().with_source(&blocker, AgentPriority::Project);
+    let (registry, diagnostics) = loader.load();
+    assert!(registry.is_empty());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("cannot read agent directory"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn test_unreadable_file_reported() {
+    // AG-4: a non-UTF-8 agent file (an editor's "Unicode" save) used to be
+    // skipped in silence — indistinguishable from the file not existing.
+    let (root, _guard) = temp_root();
+    std::fs::write(root.join("broken.md"), b"---\nname: x\n---\n\xff\xfe").expect("bytes write");
+    let loader = AgentLoader::new().with_source(&root, AgentPriority::Project);
+    let (_registry, diagnostics) = loader.load();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("cannot read agent definition"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn test_same_layer_override_reported() {
+    // AG-5: `a.md` and `z.md` at the same layer — the later file wins, and
+    // the takeover is named instead of silent.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        "a.md",
+        "---\nname: reviewer\ndescription: first\n---\n",
+    );
+    write(
+        &root,
+        "z.md",
+        "---\nname: reviewer\ndescription: second\n---\n",
+    );
+    let loader = AgentLoader::new().with_source(&root, AgentPriority::Project);
+    let (registry, diagnostics) = loader.load();
+    assert_eq!(
+        registry.get("reviewer").expect("winner").description,
+        "second"
+    );
+    assert_eq!(
+        diagnostics,
+        vec![
+            "agent `reviewer`: the project layer definition replaced the project layer definition"
+                .to_owned()
+        ],
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn test_body_is_the_identity_prompt() {
+    // AG-1: the body IS the system prompt; `initialPrompt` wins when both
+    // are present; neither means no identity layer.
+    let path = std::path::Path::new("/tmp/a.md");
+    let body_only = parse_agent(
+        path,
+        "---\nname: a\ndescription: d\n---\nYou are a reviewer.\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        body_only.identity_prompt().as_deref(),
+        Some("You are a reviewer.")
+    );
+    let both = parse_agent(
+        path,
+        "---\nname: a\ndescription: d\ninitialPrompt: key wins\n---\nbody",
+    )
+    .expect("parses");
+    assert_eq!(both.identity_prompt().as_deref(), Some("key wins"));
+    let neither = parse_agent(path, "---\nname: a\ndescription: d\n---").expect("parses");
+    assert_eq!(neither.identity_prompt(), None);
 }

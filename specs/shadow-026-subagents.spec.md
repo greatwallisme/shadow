@@ -13,7 +13,7 @@ satisfies: [REQ-SHADOW-015]
 
 ## 已定决策
 
-- `Task` 工具按名 spawn 子代理，过滤 `requiredMcpServers`
+- `Task` 工具按名 spawn 子代理，过滤 `mcpServers`
 - 子代理独立上下文、受限权限、可指定 agent 定义
 - 结果以 user 角色消息注入主线并 cap `1000` tokens（含 100 预留）
 - 生命周期事件：`subagent_start` / `subagent_stop`

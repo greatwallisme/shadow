@@ -27,6 +27,7 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 - `SubagentUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens, rounds, duration_ms }` 新事件 kind，min_session_version = 12（187-F23 修订：归因字段删除，统一走 origin；原 v11 形态含 kind 内 subagent_id/agent_name 与 origin 重复编码，两份可不一致且无守卫）
 - 深度守卫：`SubagentSpec.max_depth` 默认 2（用户定夺，允许一层孙代）；`depth+1 > max_depth` 时子注册表过滤 `task` 工具（结构性过滤，非报错；CC 公开版为结构性深度 1，codex 为显式报错）
 - 前缀指纹：同名 agent 的子**实际组合前缀**（baseline + agent 定义正文经 `compose_system_prompt` 单源组装 + 声明序 allow/deny 交集工具表）FNV-1a 哈希（shadow-protocol hashing 单源），写入 `SubagentStart.fingerprint`；指纹材料与子首回合前缀字节同源（cannot-disagree 由组装单源结构成立）；会话内同名 agent 指纹漂移发新 wire kind `SubagentCacheGuard`（min_session_version=11，警告性记录不阻断；基线锚定=首个同名 spawn，后续同名与基线比较，非最后写者赢）
+- [187 追溯钉 2026-09-22，agents 审计 AG-10] 187-F11=子代理身份层入指纹材料与前缀组合（review fix 时未在 spec 侧留钉，代码注释 8 处引用该编号成断链，本行补钉）；agents 审计 AG-1 定案后身份层语义=contract 018 的 `initialPrompt`，缺省时用定义正文顶上（018 修订 2026-09-22），指纹骑乘不变
 - TUI live 行：`task` 工具块运行期为每 agent 一行 `agent_name (desc) · elapsed · 最近动作 · tokens`；完成折叠 `Done · duration · N tools · tokens · ok`；live 事件使该块 BlockHeight invalidate（复用 185 缓存失效机制）
 - `SubagentStart` 字段扩展：增 `depth`、`fingerprint`（旧字段 agent_name/subagent_id 不变，additive）
 - 取消传播：父回合中断 abort 全部子任务；子 Cancelled → `SubagentStop{ok:false}`；中断时 `drain_events` 兜底收割已产出事件

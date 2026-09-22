@@ -1,9 +1,9 @@
-//! Agent discovery, precedence merge and by-name spawn (contract 018).
+//! Agent discovery, layered precedence merge and diagnostics (contract 018).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::agent::{AgentDefinition, AgentError, AgentPriority, parse_agent};
+use crate::agent::{AgentDefinition, AgentPriority, parse_agent};
 
 /// A registry of resolved agent definitions, one winner per name.
 #[derive(Debug, Clone, Default)]
@@ -41,31 +41,38 @@ impl AgentRegistry {
         self.agents.is_empty()
     }
 
-    /// Resolves `name` for a `Task` spawn, applying the definition's
-    /// permission restriction.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no definition with `name` is registered.
-    pub fn spawn(&self, name: &str) -> Result<&AgentDefinition, AgentError> {
-        self.get(name).ok_or_else(|| AgentError::MissingField {
-            path: PathBuf::from(name),
-            field: "name".to_owned(),
-        })
-    }
-
     /// Merges `definition` at `priority`: a higher layer (or a later definition
-    /// at the same layer) replaces the current winner.
-    fn insert(&mut self, definition: AgentDefinition, priority: AgentPriority) {
+    /// at the same layer) replaces the current winner. Returns the precedence
+    /// layer of the REPLACED definition, or `None` when nothing was replaced —
+    /// the loader surfaces a replacement as a diagnostic (agents audit AG-5:
+    /// agent shadowing used to be the workspace's only silent override path,
+    /// while lua tool takeovers and built-in collisions both warn).
+    fn insert(
+        &mut self,
+        definition: AgentDefinition,
+        priority: AgentPriority,
+    ) -> Option<AgentPriority> {
         let replace = match self.agents.get(&definition.name) {
             Some((_, existing_priority)) => existing_priority.rank() <= priority.rank(),
             None => true,
         };
         if replace {
             self.agents
-                .insert(definition.name.clone(), (definition, priority));
+                .insert(definition.name.clone(), (definition, priority))
+                .map(|(_, previous)| previous)
+        } else {
+            None
         }
     }
+}
+
+/// The name-override diagnostic (agents audit AG-5).
+fn override_message(name: &str, previous: AgentPriority, current: AgentPriority) -> String {
+    format!(
+        "agent `{name}`: the {} layer definition replaced the {} layer definition",
+        current.label(),
+        previous.label()
+    )
 }
 
 /// Discovers and merges agent definitions from layered sources.
@@ -90,8 +97,8 @@ impl AgentLoader {
     }
 
     /// Adds lightweight agents defined in `shadow.toml`. Files win over toml
-    /// on a name conflict (`project > flag > managed`), so toml feeds at a
-    /// lower layer.
+    /// on a name conflict (`project > flag > managed`), so toml feeds at the
+    /// `flag` layer (see [`AgentPriority::Flag`] for the label's history).
     #[must_use]
     pub fn with_toml(mut self, definitions: Vec<AgentDefinition>) -> Self {
         for definition in definitions {
@@ -100,19 +107,24 @@ impl AgentLoader {
         self
     }
 
-    /// Loads and merges every definition, returning the registry plus any
-    /// parse errors. For a duplicated name, the highest precedence layer wins.
+    /// Loads and merges every definition, returning the registry plus
+    /// diagnostics: parse errors, unreadable directories / files (agents
+    /// audit AG-4) and name-override notices (AG-5). For a duplicated name,
+    /// the highest precedence layer wins.
     #[must_use]
     pub fn load(&self) -> (AgentRegistry, Vec<String>) {
         let mut registry = AgentRegistry::new();
-        let mut errors = Vec::new();
+        let mut diagnostics = Vec::new();
         for (definition, priority) in &self.toml {
-            registry.insert(definition.clone(), *priority);
+            let name = definition.name.clone();
+            if let Some(previous) = registry.insert(definition.clone(), *priority) {
+                diagnostics.push(override_message(&name, previous, *priority));
+            }
         }
         for (dir, priority) in &self.sources {
-            collect_dir(dir, *priority, &mut registry, &mut errors);
+            collect_dir(dir, *priority, &mut registry, &mut diagnostics);
         }
-        (registry, errors)
+        (registry, diagnostics)
     }
 }
 
@@ -121,10 +133,23 @@ fn collect_dir(
     dir: &Path,
     priority: AgentPriority,
     registry: &mut AgentRegistry,
-    errors: &mut Vec<String>,
+    diagnostics: &mut Vec<String>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    // A missing directory is the normal default (no agents configured) and
+    // stays quiet; any OTHER read failure is reported instead of masquerading
+    // as "no agents defined" (agents audit AG-4, the skills-discovery
+    // discipline).
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                diagnostics.push(format!(
+                    "cannot read agent directory {}: {error}",
+                    dir.display()
+                ));
+            }
+            return;
+        }
     };
     let mut files = entries
         .filter_map(Result::ok)
@@ -133,12 +158,26 @@ fn collect_dir(
         .collect::<Vec<_>>();
     files.sort();
     for path in files {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
+        // A permission failure or a non-UTF-8 file used to be skipped in
+        // silence — indistinguishable from the file not existing (AG-4).
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                diagnostics.push(format!(
+                    "cannot read agent definition {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         match parse_agent(&path, &content) {
-            Ok(definition) => registry.insert(definition, priority),
-            Err(error) => errors.push(error.to_string()),
+            Ok(definition) => {
+                let name = definition.name.clone();
+                if let Some(previous) = registry.insert(definition, priority) {
+                    diagnostics.push(override_message(&name, previous, priority));
+                }
+            }
+            Err(error) => diagnostics.push(error.to_string()),
         }
     }
 }

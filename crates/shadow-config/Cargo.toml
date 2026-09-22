@@ -19,6 +19,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 notify = { workspace = true }
 shadow-skills = { path = "../shadow-skills" }
+shadow-frontmatter = { path = "../shadow-frontmatter" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 # The hook-event vocabulary single source: `[hooks.<event>]` section names

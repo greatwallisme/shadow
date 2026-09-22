@@ -3212,6 +3212,7 @@ dependencies = [
  "shadow-audit",
  "shadow-execpolicy",
  "shadow-flags",
+ "shadow-frontmatter",
  "shadow-hooks",
  "shadow-protocol",
  "shadow-skills",

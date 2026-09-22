@@ -13,17 +13,25 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 
 ## 已定决策
 
-- 格式：`.shadow/agents/*.md`，frontmatter 含 `name`（必填）/ `description`（必填，兼作 whenToUse）/ `tools` / `disallowedTools` / `model`（允许 `inherit`）/ `memory` / `isolation` / `effort` / `permissionMode` / `maxTurns` / `skills` / `initialPrompt` / `mcpServers` / `hooks`
+- 格式：`.shadow/agents/*.md`，frontmatter 含 `name`（必填）/ `description`（必填，兼作 whenToUse）/ `tools` / `disallowedTools` / `permissionMode` / `maxTurns` / `initialPrompt` / `mcpServers`；frontmatter 以下的正文为身份层提示词（写了 `initialPrompt` 时以其为准）
 - 无 `temperature` 字段（模型不暴露该参数）
 - 优先级：`built-in > plugin > project > user > flag > managed`（同名后者生效）
 - [018 修订 2026-09-12] 层序定案=项目级优先于全局（Project(4) > User(3)，用户定夺；与 skills/lua/config 合并序同向）——起草时决策写 user > project 而场景文本写「project 层覆盖 user 层」自相矛盾，本轮按用户定夺收敛到场景一侧
-- 兜底：`shadow.toml` 可定义轻量 agent；文件与 toml 冲突以文件为准
-- spawn：`Task` 工具按名 spawn，过滤 `requiredMcpServers`
+- [018 修订 2026-09-22] AG-1 定案=认 PRD 正文接线：正文进定义（prompt_body），桥接时 initialPrompt 优先、缺省正文顶上；core 桥接注释与 SubagentSpec 文档同步写实
+- [018 修订 2026-09-22] AG-2 定案=摘除+诊断：`model` / `memory` / `isolation` / `effort` / `skills` / `hooks` 六键声明后从未接线（SubagentSpec 无对应字段、全仓零消费点），从定义格式摘除；解析期对六键报错不再静默，未知键忽略设计不变
+- [018 修订 2026-09-22] AG-3 tools/disallowedTools 名单在 CLI 装配点对最终工具注册表核验，未知名启动警告；AG-4 目录/文件 IO 失败进诊断（目录不存在仍静默）；AG-5 同名覆盖产出层名诊断（lua 工具接管/内建撞名早有警告，agent 覆盖不再例外）；AG-6 AgentRegistry::spawn 死代码删除、按名 spawn 场景改钉生产路径；AG-7 布尔解析单源 shadow-frontmatter（超集含 on/off）；AG-9 Flag 变体文档如实标注 toml 兜底用途；AG-10 断链引用 187 spec 补钉
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-agents/**
+- crates/shadow-core/src/subagent/mod.rs（018 桥接面：spec_from_agent_definition / SubagentSpec 字段文档）
+- crates/shadow-core/src/subagent/tests.rs（018 场景生产路径测试）
+- crates/shadow-cli/src/run.rs / interactive.rs / rpc.rs / serve.rs（AG-3 装配点核验接线）
+- crates/shadow-cli/src/lib.rs、shadow.toml.example（用户面模板）
+- crates/shadow-frontmatter/src/**（AG-7 parse_bool 值语法单源）
+- crates/shadow-skills/src/skill.rs、crates/shadow-config/src/lib.rs 与 Cargo.toml（AG-7 委托）
+- specs/shadow-026、specs/shadow-187、doc/prd.md §8.4（键名措辞与追溯钉）
 
 ### 禁止做
 - 不引入 `temperature` 字段
@@ -43,6 +51,14 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   当 解析
   那么 生成 agent 定义且 `name` / `description` 必填通过
 
+场景: 正文为身份层
+  测试:
+    过滤: test_definition_identity_initial_prompt_beats_body
+    层级: 集成
+  假设 定义文件有正文且未写 `initialPrompt`
+  当 桥接为子代理 spec
+  那么 正文成为 system 层身份，写了 `initialPrompt` 时以其为准
+
 场景: 优先级覆盖
   测试:
     过滤: test_agent_priority_override
@@ -51,6 +67,14 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   当 解析
   那么 project 层覆盖 user 层（built-in > plugin > project > user > flag > managed）
 
+场景: 覆盖产出诊断
+  测试:
+    过滤: test_same_layer_override_reported
+    层级: 单元
+  假设 同层两个文件定义同名 agent
+  当 解析
+  那么 后者生效且覆盖事实进入诊断
+
 场景: 无 temperature 字段
   测试:
     过滤: test_no_temperature_field
@@ -58,6 +82,14 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   假设 agent frontmatter 声明 `temperature`
   当 解析
   那么 该字段被忽略且不存在对应配置
+
+场景: 已摘除键被拒绝
+  测试:
+    过滤: test_retired_keys_rejected_loudly
+    层级: 单元
+  假设 frontmatter 写 `model` / `memory` / `isolation` / `effort` / `skills` / `hooks` 之一
+  当 解析
+  那么 报错拒绝且不静默
 
 场景: 缺失 name 被拒绝
   测试:
@@ -71,7 +103,7 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 
 场景: 按名 spawn
   测试:
-    过滤: test_task_tool_spawns_agent
+    过滤: test_custom_agent_definition_spawns_by_name_restricted
     层级: 集成
   假设 已注册的 agent 定义
   当 `Task` 工具按名 spawn
