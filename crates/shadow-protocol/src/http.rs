@@ -231,9 +231,10 @@ fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
         .skip(1)
         .any(|line| header_value_contains(line, "transfer-encoding", "chunked"))
     {
-        // A chunked terminator is the CRLFCRLF that ends the `0\r\n` block;
-        // its absence means the body was cut before the final chunk.
-        if find_subslice(&raw[head_end + 4..], b"0\r\n\r\n").is_none() {
+        // A chunked body is complete only when the frame walk reaches the
+        // zero-size terminating chunk; its absence means the body was cut
+        // before the final chunk.
+        if !chunked_body_terminated(&raw[head_end + 4..]) {
             return Err(format!(
                 "{url}: chunked body truncated (no terminating chunk before the connection closed)"
             ));
@@ -245,6 +246,41 @@ fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// True when a chunk-size walk over a chunked body reaches the zero-size
+/// terminating chunk with its closing CRLF: frame by frame, so a payload
+/// that merely contains the `0\r\n\r\n` byte sequence cannot pass for the
+/// terminator (the substring form could). `;`-suffixed chunk extensions are
+/// tolerated on size lines; anything that is not a well-formed frame
+/// sequence — including EOF before the terminator — reads as incomplete.
+fn chunked_body_terminated(body: &[u8]) -> bool {
+    let mut rest = body;
+    loop {
+        let Some(line_end) = find_subslice(rest, b"\r\n") else {
+            return false;
+        };
+        let Some(size) = std::str::from_utf8(&rest[..line_end])
+            .ok()
+            .and_then(|line| {
+                let size = line.split_once(';').map_or(line, |(head, _)| head);
+                usize::from_str_radix(size.trim(), 16).ok()
+            })
+        else {
+            return false;
+        };
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return find_subslice(rest, b"\r\n").is_some();
+        }
+        let Some(after_payload) = rest.get(size..) else {
+            return false;
+        };
+        let Some(after_crlf) = after_payload.strip_prefix(b"\r\n") else {
+            return false;
+        };
+        rest = after_crlf;
+    }
 }
 
 /// A rustls client session over a connected TCP stream (pure-Rust TLS: the
@@ -661,6 +697,39 @@ mod tests {
             std::time::Duration::from_secs(10),
         )
         .expect_err("a chunked body without its terminator is a truncation");
+        assert!(
+            error.contains("chunked body truncated"),
+            "names the missing terminator: {error}"
+        );
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_chunked_terminator_in_data_lookalike_rejected() {
+        // The frame-walk upgrade (2026-09-22 review cleanup): a data chunk
+        // whose payload contains the `0\r\n\r\n` byte sequence must not pass
+        // for the terminating chunk — the substring form accepted exactly
+        // this shape and delivered a truncated body as complete. The wire
+        // carries `6\r\n` + payload "0\r\n\r\n0" + the chunk's own `\r\n`,
+        // then the connection closes with no real terminator.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n0\r\n\r\n0\r\n",
+            );
+        });
+        let error = request(
+            "GET",
+            &format!("http://{addr}/x"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect_err("a payload lookalike of the terminator is not the terminator");
         assert!(
             error.contains("chunked body truncated"),
             "names the missing terminator: {error}"

@@ -160,15 +160,13 @@ pub fn classify_scope(kind: ReloadKind, key: &str) -> ReloadScope {
 }
 
 /// True when a settings key can only take effect after a restart: provider
-/// credentials (the protocol single source `PROVIDER_CREDENTIAL_LEAVES` —
-/// the credential-class vocabulary execpolicy's security-key whitelist
-/// consumes too) and sandbox initialization (contract 019/052).
+/// credentials (the protocol single-source predicate
+/// `shadow_protocol::is_provider_credential_key` — the credential-class
+/// match execpolicy's security-key whitelist consumes too) and sandbox
+/// initialization (contract 019/052).
 fn requires_restart(key: &str) -> bool {
     let key = key.trim();
-    key.starts_with("provider.")
-        && shadow_protocol::PROVIDER_CREDENTIAL_LEAVES
-            .iter()
-            .any(|suffix| key.ends_with(&format!(".{suffix}")))
+    shadow_protocol::is_provider_credential_key(key)
         || key == "sandbox"
         || key.starts_with("sandbox.")
 }

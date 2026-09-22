@@ -249,3 +249,16 @@ pub const SENSITIVE_KEYS: [&str; 18] = [
 /// other.
 pub const PROVIDER_CREDENTIAL_LEAVES: [&str; 4] =
     ["api_key", "api_key_env", "auth_file", "keyring"];
+
+/// True when a settings key names a provider credential leaf under a
+/// `provider.*` prefix — the single match predicate over
+/// [`PROVIDER_CREDENTIAL_LEAVES`]: execpolicy's security-key classification
+/// and config's reload-scope restart gate both call THIS instead of
+/// re-deriving the suffix match, so the vocabulary and its matching
+/// semantics (last `.`-segment equality) cannot drift apart between the two
+/// consumers.
+#[must_use]
+pub fn is_provider_credential_key(key: &str) -> bool {
+    key.starts_with("provider.")
+        && PROVIDER_CREDENTIAL_LEAVES.contains(&key.rsplit('.').next().unwrap_or_default())
+}

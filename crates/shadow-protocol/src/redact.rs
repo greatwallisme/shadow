@@ -174,11 +174,13 @@ mod tests {
 
     #[test]
     fn test_provider_credential_leaves_single_source() {
-        // The provider credential-class leaf vocabulary lives HERE (the
-        // 2026-09-22 review fix, contracts 052/019): execpolicy's
-        // security-key classification and config's reload-scope restart gate
-        // both consume the protocol array instead of a private literal list,
-        // so a credential class cannot join one face and miss the other.
+        // The provider credential-class leaf vocabulary and its match
+        // predicate live HERE (the 2026-09-22 review fix, contracts
+        // 052/019): execpolicy's security-key classification and config's
+        // reload-scope restart gate both call the protocol predicate
+        // instead of a private literal list or a re-derived suffix match,
+        // so a credential class cannot join one face and miss the other —
+        // in vocabulary OR in matching semantics.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -190,13 +192,21 @@ mod tests {
             let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
             let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
             assert!(
-                non_test.contains("PROVIDER_CREDENTIAL_LEAVES"),
-                "{rel} must consume the protocol credential-leaf single source"
+                non_test.contains("is_provider_credential_key"),
+                "{rel} must call the protocol credential-leaf single-source predicate"
             );
-            assert!(
-                !non_test.contains("\"keyring\""),
-                "{rel} must not carry a private credential-leaf literal list"
-            );
+            // Only the provider-family-unique leaves can be blanket-banned:
+            // `api_key`/`api_key_env` legitimately appear as quoted literals
+            // in the `web.search.*` family list (contract 156 — a separate
+            // prefix family with its own `base_url` leaf), so a private
+            // provider list made only of those two is caught by the
+            // positive predicate assertion above, not here.
+            for leaf in ["auth_file", "keyring"] {
+                assert!(
+                    !non_test.contains(&format!("\"{leaf}\"")),
+                    "{rel} must not carry a private credential-leaf literal ({leaf})"
+                );
+            }
         }
     }
 

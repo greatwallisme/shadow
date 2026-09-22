@@ -123,16 +123,12 @@ impl SecurityKeyPolicy {
         if k.starts_with("audit.") {
             return Some(SecurityKey::Audit);
         }
-        // Every provider credential class — the protocol single source
-        // `PROVIDER_CREDENTIAL_LEAVES` (`api_key`, `api_key_env`,
+        // Every provider credential class — the protocol single-source
+        // predicate `is_provider_credential_key` (vocabulary
+        // `PROVIDER_CREDENTIAL_LEAVES`: `api_key`, `api_key_env`,
         // `auth_file`, `keyring`) — is security-sensitive; a project layer
         // can set none of them (contract 052).
-        if k == "provider.api_key"
-            || (k.starts_with("provider.")
-                && shadow_protocol::PROVIDER_CREDENTIAL_LEAVES
-                    .iter()
-                    .any(|suffix| k.ends_with(&format!(".{suffix}"))))
-        {
+        if shadow_protocol::is_provider_credential_key(&k) {
             return Some(SecurityKey::ProviderApiKey);
         }
         // A universally sensitive leaf name (single source

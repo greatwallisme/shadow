@@ -45,6 +45,11 @@ body）；`Host` 头丢弃非默认端口（`http://127.0.0.1:8080` 发出 `Host
   不再静默返回 Ok（截断 body 被当完整响应交给消费方；mcp/hooks/lua 三面走明文）；
   「无 CL 无 chunked 读到关」家族不声明帧，判 Ok 不误伤。`decode_chunked` 纯函数
   对部分缓冲的宽容定位不变——网络路径已知流已结束，必须在交付前校验。
+- 2026-09-22 收尾修订：chunked 终止块校验从子串搜索升级为逐帧游走
+  （`chunked_body_terminated`）——数据块负载恰含 `0\r\n\r\n` 字节序列时旧判把它
+  当终止块（截断 body 被当完整交付）；游走按尺寸行跳过负载、再要求 trailer 节
+  以 CRLF 收尾，数据块同形字节串不再能假充终止块。既有两截断场景与完整往返
+  零回归。
 
 ## 边界
 
@@ -131,6 +136,15 @@ body）；`Host` 头丢弃非默认端口（`http://127.0.0.1:8080` 发出 `Host
   当 单源 request 读取
   那么 `validate_response_framing` 返回 Err 点名 chunked 截断
   并且 read-to-close 家族（无 CL 无 chunked）与完整响应零回归（既有往返场景仍过）
+
+场景: chunked 数据块内同形字节串不充当终止块（2026-09-22 收尾修订）
+  测试:
+    过滤: test_chunked_terminator_in_data_lookalike_rejected
+    层级: 单元
+  假设 明文 server 发出负载恰含 `0\r\n\r\n` 的数据块后无真终止块即关流
+  当 单源 request 读取
+  那么 `chunked_body_terminated` 逐帧游走判不完整并返回 Err 点名 chunked 截断
+    （子串搜索的假通过面封死）
 
 ### Rule: host-header-authority — Host 头携带 authority 原样形式
 

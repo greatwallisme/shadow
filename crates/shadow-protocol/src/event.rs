@@ -943,12 +943,14 @@ impl EventKind {
             // reader would reject.
             Self::SkillActivated { .. } | Self::SkillToolDenied { .. } => 23,
             // Everything that has been in the vocabulary since the first
-            // versioned file. The two composite fallbacks below stand AFTER
-            // their pattern-guarded specific arms: a non-image tool result
-            // and a summary-less, mode-less Compaction round both serialize
+            // versioned file. The composite arm stands AFTER the
+            // pattern-guarded specific arms above: a non-image tool result
+            // and a summary-less, mode-less Compaction round serialize
             // exactly like the v1..=6 shapes.
-            Self::ToolCall { .. } | Self::ToolResult { .. } | Self::Compaction { .. } => 1,
-            Self::TurnStarted { .. }
+            Self::ToolCall { .. }
+            | Self::ToolResult { .. }
+            | Self::Compaction { .. }
+            | Self::TurnStarted { .. }
             | Self::TextDelta { .. }
             | Self::ReasoningDelta { .. }
             | Self::PermissionRequest { .. }

@@ -35,6 +35,14 @@ estimate: 2d
   execpolicy 安全键分类与 config reload restart 门共同消费同一数组，凭据类加面
   不再允许单侧漂移（「协议单源边界之外的同类第二份清单」形态封死，
   场景 凭据叶词表单源结构守卫 钉住）
+- [2026-09-22 收尾修订] 词表单源升级为**谓词单源**：`is_provider_credential_key`
+  落位 protocol 与词表同居——匹配语义（末 `.` 段相等）与词表同源，两侧不再各自
+  手抄 `ends_with` 后缀匹配（report.rs 先 trim / security.rs 不 trim 的既有漂移点
+  一并消除）；security.rs 的冗余首臂 `k == "provider.api_key"`（被末段匹配完全
+  覆盖）同步退役。守卫正向断言改钉谓词调用，负向断言从单一 `keyring` 扩为
+  provider 族独有叶词（`auth_file`/`keyring`）——`api_key`/`api_key_env` 的带引号
+  字面量在 156 的 `web.search.*` 族清单里合法存在（另一前缀族、自带 `base_url`
+  叶），不可全禁，仅含这两词的私有 provider 清单由谓词正向断言兜住
 
 ## 边界
 
@@ -43,9 +51,9 @@ estimate: 2d
 - crates/shadow-execpolicy/src/security.rs
 - crates/shadow-execpolicy/src/rules.rs
 - crates/shadow-protocol/src/lib.rs（2026-09-22 评审修订：PROVIDER_CREDENTIAL_LEAVES
-  词表单源落位）
+  词表单源落位；2026-09-22 收尾修订：is_provider_credential_key 谓词单源落位）
 - crates/shadow-config/src/reload/report.rs（2026-09-22 评审修订：restart 门消费
-  同一词表单源）
+  同一词表单源；2026-09-22 收尾修订：改消费同一谓词单源）
 
 ### 禁止做
 - 不引入任意命令的执行判定（不出现新的 `env` 式白名单入口）
@@ -56,12 +64,14 @@ estimate: 2d
 
 ### Rule: no-arbitrary-executor-safe — 任意命令执行器不得 Safe
 
-场景: 凭据叶词表单源结构守卫（2026-09-22 评审修订）
+场景: 凭据叶词表单源结构守卫（2026-09-22 收尾修订）
   测试:
     过滤: test_provider_credential_leaves_single_source
     层级: 守卫
   当 守卫扫描 execpolicy security.rs 与 config reload report.rs 生产段
-  那么 两处均消费 shadow_protocol::PROVIDER_CREDENTIAL_LEAVES 且无私有字面清单
+  那么 两处均调用 `is_provider_credential_key` 单源谓词
+    （词表 `PROVIDER_CREDENTIAL_LEAVES` 与匹配语义同居 protocol）
+  并且 生产段不含 provider 族独有叶词的字面清单（`auth_file`/`keyring` 全禁）
     （provider 凭据类语义在安全分类与 restart 门两侧永不漂移）
 
 场景: env 包裹破坏命令被拦截（critical）
