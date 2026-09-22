@@ -80,8 +80,11 @@ pub const DEBUG_CATEGORY_CONFIG_RELOAD: &str = "config_reload";
 /// persisted [`EventKind::TurnUsage`] (dim timeline row under `--debug`).
 pub const DEBUG_CATEGORY_CACHE_USAGE: &str = "cache_usage";
 
-/// Every DebugTrace category, declaration order (contract 191): tests and
-/// consumers enumerate the vocabulary HERE, never a local literal list.
+/// Every DebugTrace category, declaration order (contract 191): the
+/// declaration-order face the crate's own guard test enumerates HERE, never a
+/// local literal list. No runtime consumer matches on this array today (the
+/// debug face filters by category value); a new category joins it in lockstep
+/// with the `DEBUG_CATEGORY_*` constant.
 pub const DEBUG_CATEGORIES: [&str; 5] = [
     DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE,
@@ -110,9 +113,6 @@ pub const CLOSE_REASON_QUIT: &str = "quit";
 /// (contract 192): the process is still alive long enough to append the
 /// line, so a hangup is a clean close, not a crash.
 pub const CLOSE_REASON_HANGUP: &str = "hangup";
-
-/// Every `SessionClosed` reason, declaration order (contract 192).
-pub const CLOSE_REASONS: [&str; 2] = [CLOSE_REASON_QUIT, CLOSE_REASON_HANGUP];
 
 /// The `FileCheckpoint` source for the per-turn snapshot (contract 193):
 /// appended immediately before each turn's `UserPrompt` line, capturing the
@@ -846,7 +846,12 @@ impl EventKind {
     /// only from v6 on (a `Compaction` carrying a summary body only from v7
     /// on — contract 027 revision), everything else has been in the
     /// vocabulary since the first versioned file. The store consults this
-    /// before writing a kind into a file whose header predates it.
+    /// before writing a kind into a file whose header predates it. The match
+    /// is exhaustive — no `_` fallback
+    /// (`test_min_session_version_exhaustive_arms` pins it, the 2026-09-22
+    /// review fix): a new variant fails to compile until its vocabulary
+    /// version is declared here, instead of silently counting as v1 and
+    /// being written into any old-header file.
     #[must_use]
     pub fn min_session_version(&self) -> u32 {
         match self {
@@ -937,7 +942,35 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::SkillActivated { .. } | Self::SkillToolDenied { .. } => 23,
-            _ => 1,
+            // Everything that has been in the vocabulary since the first
+            // versioned file. The two composite fallbacks below stand AFTER
+            // their pattern-guarded specific arms: a non-image tool result
+            // and a summary-less, mode-less Compaction round both serialize
+            // exactly like the v1..=6 shapes.
+            Self::ToolCall { .. } | Self::ToolResult { .. } | Self::Compaction { .. } => 1,
+            Self::TurnStarted { .. }
+            | Self::TextDelta { .. }
+            | Self::ReasoningDelta { .. }
+            | Self::PermissionRequest { .. }
+            | Self::PermissionDenied { .. }
+            | Self::PermissionGranted { .. }
+            | Self::TurnUsage { .. }
+            | Self::UserPrompt { .. }
+            | Self::Steer { .. }
+            | Self::BashExec { .. }
+            | Self::MemoryUpdated { .. }
+            | Self::SubagentStart { .. }
+            | Self::SubagentStop { .. }
+            | Self::SuspiciousContent { .. }
+            | Self::Error { .. }
+            | Self::LazyInstructionInjected { .. }
+            | Self::LazyInstructionSkipped { .. }
+            | Self::TodoReminderInjected { .. }
+            | Self::TurnCompleted { .. }
+            | Self::DreamStarted { .. }
+            | Self::DreamFinished { .. }
+            | Self::MemoryRecallInjected { .. }
+            | Self::DebugTrace { .. } => 1,
         }
     }
 
@@ -1584,7 +1617,10 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
 /// message store only ever holds the regenerated text. The run reaches back
 /// to the first event that is not a streamed fragment of the same turn, so
 /// a completed phase's segments (anchored by a tool-call announcement or a
-/// tool result) stay retained. The whole-block forms (`AssistantText` /
+/// tool result) stay retained. Only the retry's OWN turn's run is abandoned:
+/// a FOREIGN turn's open run (a live interleave, contract 187 appendix A #1)
+/// anchors as retained instead — dropping it would discard live text while
+/// keeping this turn's superseded partial. The whole-block forms (`AssistantText` /
 /// `ReasoningText`, the consolidated file face) judge identically, so a
 /// slice read from a persisted session gets the same verdict as the live
 /// delta stream. Every face folding `streamed_text` / `streamed_reasoning`
@@ -1613,7 +1649,17 @@ pub fn abandoned_stream_indices(events: &[Event]) -> std::collections::HashSet<u
             continue;
         }
         if matches!(event.kind, EventKind::StreamRetried { .. }) {
-            if let Some((_, run)) = open.take() {
+            // A retry supersedes only its OWN turn's open run (the declared
+            // face). A live interleave can leave a FOREIGN turn's run open
+            // when the retry lands — a subagent fragment between this turn's
+            // fragments and the retry (contract 187 appendix A #1) — and
+            // abandoning it would drop the foreign turn's LIVE text while
+            // keeping this turn's superseded partial, exactly backwards. The
+            // foreign run therefore anchors as retained, the same treatment
+            // any other event gives the run it closes.
+            if let Some((turn_id, run)) = open.take()
+                && turn_id == event.turn_id
+            {
                 abandoned.extend(run);
             }
             continue;
@@ -1678,6 +1724,51 @@ mod tests {
             kind,
             origin: None,
         }
+    }
+
+    #[test]
+    fn test_abandoned_stream_indices_cross_turn_retry_keeps_foreign_run() {
+        // The 2026-09-22 review fix: a StreamRetried supersedes only its OWN
+        // turn's open run. In a live interleave (contract 187 appendix A #1)
+        // a foreign turn's fragment run can sit open when the retry lands —
+        // abandoning it would drop the foreign turn's LIVE text while
+        // keeping this turn's superseded partial, exactly backwards. The
+        // foreign run anchors as retained and nothing is abandoned.
+        let fragment = |seq: u64, turn: &str, text: &str| Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: turn.to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: text.to_owned(),
+            },
+            origin: None,
+        };
+        let events = vec![
+            fragment(1, "turn-1", "parent-partial"),
+            fragment(2, "sub-1", "child-live"),
+            Event {
+                seq: 3,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::StreamRetried {
+                    attempt: 1,
+                    max_retries: 3,
+                },
+                origin: None,
+            },
+        ];
+        let abandoned = abandoned_stream_indices(&events);
+        assert!(
+            abandoned.is_empty(),
+            "a cross-turn retry abandons nothing: {abandoned:?}"
+        );
+        // The foreign turn's live text survives the projection (the defect
+        // dropped it while keeping the superseded parent partial).
+        assert_eq!(
+            retained_streamed_text(&events),
+            vec!["parent-partial", "child-live"]
+        );
     }
 
     #[test]
@@ -2419,6 +2510,29 @@ mod tests {
         assert_eq!(
             kinds(&v10),
             vec!["hook_failed", "hook_context_injected", "turn_usage"]
+        );
+    }
+
+    #[test]
+    fn test_min_session_version_exhaustive_arms() {
+        // The 2026-09-22 review fix: the `_ => 1` fallback is banned. A new
+        // EventKind variant without an arm would silently count as v1
+        // vocabulary and be written into any old-header file — the exact
+        // Corrupt-on-old-reader face the omission pass (contract 184 F9)
+        // exists to prevent. `type_name` gets its exhaustiveness from the
+        // compiler; this face is pinned by source structure.
+        let source = include_str!("event.rs");
+        let start = source
+            .find("pub fn min_session_version")
+            .expect("min_session_version lives in event.rs");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    ///")
+            .expect("the next item's doc comment ends the function");
+        let body = &rest[..end];
+        assert!(
+            !body.contains("_ =>"),
+            "min_session_version must stay an exhaustive match (no `_` fallback)"
         );
     }
 

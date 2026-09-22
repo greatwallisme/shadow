@@ -126,13 +126,19 @@ pub fn request(
     for (name, value) in headers {
         // Framing headers are derived from the actual request; a caller
         // repeating them would emit duplicate/conflicting values on the wire.
-        // Control characters would corrupt the framing or smuggle a second
-        // request — rejected, never escaped.
-        if is_managed_header(name)
-            || name.chars().any(is_ctl_char)
-            || value.chars().any(is_ctl_char)
-        {
+        // The silent drop is the single-source contract (081): the framing
+        // face belongs to this module alone.
+        if is_managed_header(name) {
             continue;
+        }
+        // Control characters would corrupt the framing or smuggle a second
+        // request — a caller bug, so named-rejected rather than silently
+        // dropped and never escaped (the 2026-09-22 review fix; the lua
+        // face's named-refusal discipline, enforced at the source).
+        if name.chars().any(is_ctl_char) || value.chars().any(is_ctl_char) {
+            return Err(format!(
+                "{url}: header `{name}` contains a control character; refused"
+            ));
         }
         let _ = write!(head, "{name}: {value}\r\n");
     }
@@ -168,22 +174,23 @@ impl ReadWrite for TcpStream {}
 impl ReadWrite for TlsStream {}
 
 /// Reads the response to EOF, failing once the buffer exceeds
-/// [`MAX_BODY_BYTES`] (an untrusted server must not OOM the client).
+/// [`MAX_BODY_BYTES`] (an untrusted server must not OOM the client), then
+/// validates the declared framing on BOTH close forms.
 ///
 /// On the TLS path a peer that closes without `close_notify` surfaces as
 /// `UnexpectedEof` — rustls' strict-clean-close stance. Real-world servers
 /// (CDN fronts especially) do this routinely AFTER a complete response, and
 /// curl/reqwest tolerate it, so an `UnexpectedEof` with bytes already read
-/// is treated as end-of-stream here. Tolerance is NOT blindness: the raw
-/// bytes then go through the same framing validation as a clean close, so a
-/// stream truncated mid-body (declared Content-Length not reached, or the
-/// chunked terminator missing) still fails — in
-/// [`validate_response_framing`] right after the read, before any consumer
-/// sees a byte.
+/// is treated as end-of-stream here. A plaintext close surfaces as a plain
+/// EOF instead. Tolerance is NOT blindness on either path: the raw bytes go
+/// through the same framing validation before any consumer sees a byte, so
+/// a stream truncated mid-body (declared Content-Length not reached, or the
+/// chunked terminator missing) fails in [`validate_response_framing`] — the
+/// 2026-09-22 review fix moved the check off the TLS-only exit, where a
+/// plaintext truncation came back as `Ok` with a silently short body.
 fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut buf = [0_u8; 4096];
-    let mut saw_unexpected_eof = false;
     loop {
         match stream.read(&mut buf) {
             Ok(read) => {
@@ -193,7 +200,6 @@ fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, Strin
                 raw.extend_from_slice(&buf[..read]);
             }
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
-                saw_unexpected_eof = true;
                 break;
             }
             Err(error) => return Err(format!("{url}: read failed: {error}")),
@@ -202,16 +208,16 @@ fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, Strin
             return Err(format!("{url}: response exceeded {MAX_BODY_BYTES} bytes"));
         }
     }
-    if saw_unexpected_eof {
-        validate_response_framing(&raw, url)?;
-    }
+    validate_response_framing(&raw, url)?;
     Ok(raw)
 }
 
 /// Rejects a raw response whose declared framing is not satisfied by the
-/// bytes actually read. Runs ONLY on the tolerant UnexpectedEof close: a
-/// clean EOF close means the server framed the response by closing, which is
-/// the legitimate "no Content-Length, no chunked" read-to-close family.
+/// bytes actually read. Runs on every [`read_bounded`] exit, both close
+/// forms: a clean EOF close is the legitimate "no Content-Length, no
+/// chunked" read-to-close family only when nothing was DECLARED — a
+/// declared Content-Length or chunked framing cut short by a clean close is
+/// still a truncation.
 fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
     let Some(head_end) = find_subslice(raw, b"\r\n\r\n") else {
         return Err(format!(
@@ -600,6 +606,106 @@ mod tests {
         )
         .expect_err("the endless body hits the cap");
         assert!(error.contains("exceeded"), "names the byte cap: {error}");
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_plaintext_truncation_rejected_on_clean_close() {
+        // The 2026-09-22 review fix: a plaintext server that declares
+        // Content-Length and closes early is a truncation, not a
+        // read-to-close body — the declared-framing validation runs on the
+        // clean-close path too (the mcp/hooks/lua consumers ride plaintext).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort");
+        });
+        let error = request(
+            "GET",
+            &format!("http://{addr}/x"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect_err("a declared 1000-byte body cut to 5 bytes is a truncation");
+        assert!(
+            error.contains("of 1000 declared body bytes"),
+            "names the shortfall: {error}"
+        );
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_plaintext_truncated_chunked_rejected_on_clean_close() {
+        // Same face for chunked: a clean close without the terminating `0`
+        // chunk is a truncated body, never a complete one (the pure
+        // `decode_chunked` tolerance for partial buffers is for callers that
+        // feed fragments — the network path KNOWS the stream ended).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+        });
+        let error = request(
+            "GET",
+            &format!("http://{addr}/x"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect_err("a chunked body without its terminator is a truncation");
+        assert!(
+            error.contains("chunked body truncated"),
+            "names the missing terminator: {error}"
+        );
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_request_header_control_chars_named_rejected() {
+        // The 2026-09-22 review fix: a caller header carrying a control
+        // character is a caller bug — named-rejected, never silently dropped
+        // and never escaped onto the wire. Managed framing keys stay
+        // silently derived (the single-source contract), so a repeated
+        // `Connection` header rides a normal request without error.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut seen = [0_u8; 1024];
+                let _ = stream.read(&mut seen);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let smuggle = request(
+            "GET",
+            &format!("http://{addr}/x"),
+            &[("X-Bad", "value\r\nX-Smuggled: 1")],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect_err("a CRLF in a header value is refused by name");
+        assert!(
+            smuggle.contains("control character"),
+            "names the refusal: {smuggle}"
+        );
+        let silent = request(
+            "GET",
+            &format!("http://{addr}/y"),
+            &[("Connection", "keep-alive")],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect("a repeated managed key stays silently derived");
+        assert_eq!(silent.status, 200);
         server.join().expect("server finishes");
     }
 

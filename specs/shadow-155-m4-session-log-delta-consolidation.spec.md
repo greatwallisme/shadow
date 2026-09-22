@@ -164,6 +164,12 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 - 216 修订（2026-09-21）：重建面（`reconstruct_messages`）按重试边界跳过
   `stream_retried` 废弃的流片段——重建前缀与活会话消息存储字节一致；双形式
   收敛语义与合并落盘边界不变（判定单源在 protocol，场景见 216）
+- 2026-09-22 评审修订（PT-4）：`min_session_version` 的 `_ => 1` 兜底退役——
+  match 展开为穷尽臂（v1 家族合并分组，Compaction/ToolResult 的模式守卫臂保持
+  在其复合兜底臂之前），新增变体缺臂即编译失败（与 `type_name` 同级护栏）；否则
+  新词汇静默按 v1 计并被写进任意旧头文件——omission pass 门被兜底架空的失效形态。
+  既有全部行为零变化（值表由 词汇-版本门单源 场景钉住），穷尽性由
+  test_min_session_version_exhaustive_arms 结构守卫钉住
 
 ## 边界
 
@@ -335,6 +341,13 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
     层级: 单元
   当 读取各事件种类的 min_session_version
   那么 whole-block 两种类为 6、delta 两种类为 1（投影降级判定的知识单源）
+
+场景: 词汇-版本门穷尽臂结构守卫（2026-09-22 评审修订）
+  测试:
+    过滤: test_min_session_version_exhaustive_arms
+    层级: 守卫
+  当 扫描 min_session_version 函数源码
+  那么 不含 `_ =>` 通配臂（新增变体缺臂即编译失败，词汇-版本门无法被静默降为 v1）
 
 场景: live 流保持 delta 形态守卫
   测试:

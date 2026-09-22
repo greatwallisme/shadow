@@ -144,8 +144,7 @@ mod tests {
         });
         let redacted = redact_tree(&value, &|path| {
             let leaf = path.rsplit('.').next().unwrap_or(path);
-            path.starts_with("provider.")
-                && matches!(leaf, "api_key" | "api_key_env" | "auth_file" | "keyring")
+            path.starts_with("provider.") && crate::PROVIDER_CREDENTIAL_LEAVES.contains(&leaf)
         });
         assert_eq!(redacted["provider"]["openai"]["api_key_env"], REDACTED);
         assert_eq!(redacted["other"]["api_key_env"], "KEEP");
@@ -169,6 +168,34 @@ mod tests {
             assert!(
                 non_test.contains("shadow_protocol::redact_tree"),
                 "{rel} must delegate to the shared traversal"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_credential_leaves_single_source() {
+        // The provider credential-class leaf vocabulary lives HERE (the
+        // 2026-09-22 review fix, contracts 052/019): execpolicy's
+        // security-key classification and config's reload-scope restart gate
+        // both consume the protocol array instead of a private literal list,
+        // so a credential class cannot join one face and miss the other.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        for rel in [
+            "crates/shadow-execpolicy/src/security.rs",
+            "crates/shadow-config/src/reload/report.rs",
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                non_test.contains("PROVIDER_CREDENTIAL_LEAVES"),
+                "{rel} must consume the protocol credential-leaf single source"
+            );
+            assert!(
+                !non_test.contains("\"keyring\""),
+                "{rel} must not carry a private credential-leaf literal list"
             );
         }
     }

@@ -73,6 +73,10 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   纪律（场景 `test_sse_reader_accepts_plain_and_tls_streams`）。
 - 既有行为零变化（`test_hook_http_kind_label` / `test_streamable_http_connect` /
   `test_all_stdlib_modules_available`）：hooks、mcp、lua stdlib 三面既有测试不回归。
+- [2026-09-22 评审修订] 请求头静默面收窄（PT-6）：自管帧键（Host/Content-Length/
+  Connection）维持**静默派生**并在单源文档钉死为契约——帧面属本模块；头名或值含
+  控制字符由静默丢弃改**具名 Err**（调用方 bug 不静默吞，对齐 lua 面具名拒绝精神；
+  控制符永不上线的红线语义不变，仅拒绝方式从无声变点名）
 
 ### 单源模块 API 形状（意图落点，实现按此对齐）
 
@@ -242,6 +246,15 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
     层级: 单元
   当 headers 表含 Host / Content-Length / Connection 任一键
   那么 调用即报错点名该键（不落到线上冲突）
+
+场景: 调用方头控制字符具名拒绝而自管键静默派生（2026-09-22 评审修订）
+  测试:
+    过滤: test_request_header_control_chars_named_rejected
+    层级: 单元
+  假设 回环 server 与值含 CRLF 的调用方头
+  当 单源 request 以该头发起
+  那么 返回具名 Err 点名控制字符（不上线、不静默吞、不转义）
+  并且 携带重复 Connection 头的请求正常完成（自管帧键静默派生契约不变）
 
 ### Rule: sse-tls-dial — SSE 传输的 TLS 拨号（第四轮修订，第五轮修订收紧）
 

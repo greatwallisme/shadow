@@ -39,6 +39,12 @@ body）；`Host` 头丢弃非默认端口（`http://127.0.0.1:8080` 发出 `Host
   `test_minimal_http_delimiting_precedence` / `test_minimal_http_body_bounded` /
   `test_minimal_http_request_round_trip` / `test_single_http_client_source` /
   `test_http_consumers_no_new_dependencies` 全部不回归。
+- [2026-09-22 评审修订] 定界校验上提双退出路径（PT-2）：`validate_response_framing`
+  从「仅 UnexpectedEof 容错关流时运行」改为 `read_bounded` 两条退出路径（干净 EOF
+  与 UnexpectedEof）共用——明文路径的声明 Content-Length 不足与 chunked 无终止块
+  不再静默返回 Ok（截断 body 被当完整响应交给消费方；mcp/hooks/lua 三面走明文）；
+  「无 CL 无 chunked 读到关」家族不声明帧，判 Ok 不误伤。`decode_chunked` 纯函数
+  对部分缓冲的宽容定位不变——网络路径已知流已结束，必须在交付前校验。
 
 ## 边界
 
@@ -103,6 +109,28 @@ body）；`Host` 头丢弃非默认端口（`http://127.0.0.1:8080` 发出 `Host
     层级: 单元
   当 结构守卫扫描 http.rs 非测试源码
   那么 不含 `starts_with(` + 头名字面量的大小写敏感头匹配（头部判定一律走不敏感匹配）
+
+### Rule: declared-framing-validated-on-both-close-forms — 声明帧在两种关流形态下都校验（2026-09-22 评审修订）
+
+场景: 明文声明长度截断被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_plaintext_truncation_rejected_on_clean_close
+    层级: 单元
+  假设 明文 server 声明 Content-Length 1000 实发 5 字节后干净关流
+  当 单源 request 读取
+  那么 `validate_response_framing` 返回 Err 点名实读与声明的差额
+    （截断 body 不再以 Ok 静默放行）
+
+场景: 明文 chunked 无终止块被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_plaintext_truncated_chunked_rejected_on_clean_close
+    层级: 单元
+  假设 明文 server 发出 `5\r\nhello\r\n` 后无 `0\r\n\r\n` 终止块即关流
+  当 单源 request 读取
+  那么 `validate_response_framing` 返回 Err 点名 chunked 截断
+  并且 read-to-close 家族（无 CL 无 chunked）与完整响应零回归（既有往返场景仍过）
 
 ### Rule: host-header-authority — Host 头携带 authority 原样形式
 

@@ -12,7 +12,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use shadow_protocol::{Event, SubagentLogHeader};
+use shadow_protocol::{Event, SUBAGENT_LOG_FORMAT_ID, SubagentLogHeader};
 
 use super::store::SessionError;
 
@@ -70,8 +70,12 @@ pub struct SubagentRunLog {
 /// the completeness source for any view over a child's work. Returns
 /// `None` when the child has no log on disk: the write face is
 /// best-effort, so an absent file is a normal state, not an error.
-/// Corrupt event lines are skipped (the header line must parse, or the
-/// file is treated as absent).
+/// Corrupt event lines are skipped. The header line must parse AND
+/// self-declare [`SUBAGENT_LOG_FORMAT_ID`] (the 2026-09-22 review fix —
+/// the "never readable as a forked session" invariant is enforced by the
+/// format id, not just by field shapes), or the file is treated as
+/// absent; the `version` stays a diagnostic label, the header shape's
+/// parse errors are the schema gate.
 pub fn read_run_log(
     sessions_dir: &Path,
     session_id: &str,
@@ -83,9 +87,9 @@ pub fn read_run_log(
     };
     let mut lines = std::io::BufReader::new(file).lines();
     let header = match lines.next() {
-        Some(Ok(line)) => match serde_json::from_str(&line) {
-            Ok(header) => header,
-            Err(_) => return Ok(None),
+        Some(Ok(line)) => match serde_json::from_str::<SubagentLogHeader>(&line) {
+            Ok(header) if header.format == SUBAGENT_LOG_FORMAT_ID => header,
+            _ => return Ok(None),
         },
         _ => return Ok(None),
     };
@@ -199,6 +203,34 @@ mod tests {
                 .expect("reads")
                 .is_none(),
             "a header-less file is treated as absent"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_read_run_log_rejects_foreign_format_id() {
+        // The 2026-09-22 review fix: the "never readable as a forked
+        // session" invariant is ENFORCED by the format id, not just by field
+        // shapes — a header carrying every required field but a foreign
+        // format id reads as absent.
+        let dir =
+            std::env::temp_dir().join(format!("shadow-read-log-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sess").join(SUBAGENTS_DIR)).expect("mkdir");
+        let path = log_path(&dir, "sess", "child-1");
+        let mut header = SubagentLogHeader::new(
+            "sess".to_owned(),
+            "child-1".to_owned(),
+            "worker".to_owned(),
+            None,
+            chrono::Utc::now(),
+        );
+        header.format = "shadow-session".to_owned();
+        super::write_batch(&path, Some(&header), &[child_event(1)], 1).expect("writes");
+        assert!(
+            read_run_log(&dir, "sess", "child-1")
+                .expect("reads")
+                .is_none(),
+            "a foreign format id is not a child run log"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

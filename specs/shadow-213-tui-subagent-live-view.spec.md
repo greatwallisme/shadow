@@ -24,6 +24,11 @@ subagent 运行时 TUI 只有一行折叠摘要（最近工具名 + tokens），
   211 运行日志全量装载；进程内事件流只补实时增量。修订原因：重任务（审核类）产生
   事件洪水，TUI 消费端 lag 重同步（`live view lagged`，复刻实证 2358 事件被丢弃）
   使纯进程内缓冲天然残缺；211 日志由 core 生产端直写、不经过消费通道，永不丢事件
+- 读面 format id 校验（2026-09-22 评审修订）：`read_run_log` 的头行除解析外必须
+  自声明 `SUBAGENT_LOG_FORMAT_ID`——「子日志永不被当 forked 会话读」的不变量由
+  format id **强制执行**而非仅靠字段形状（211 模块文档的原声明由读侧兑现）；
+  `version` 保持诊断标签，头形状解析错误仍是 schema 门。211 写面与既有读返回
+  形态（缺文件=None、坏行跳过）零变化
 - 视图=modal overlay 家族成员（`Esc` 关闭证）：纳入 editor_suspended 集合、
   draw_modal_overlays 分发、键在 key_router 之前分类（模态独占焦点）
 - 视图内交互（面板家族既有语言）：Esc 或再次 Ctrl-R 关闭；↑/↓ 与 PageUp/PageDown
@@ -74,6 +79,15 @@ subagent 运行时 TUI 只有一行折叠摘要（最近工具名 + tokens），
   假设 最新 task 卡的子代理已缓冲文本、tool_call、tool_result 三类事件
   当 按下 Ctrl-R
   那么 视图打开且三类事件行全部可见、视图标题含 agent 名
+
+场景: 异 format id 头读为不存在（2026-09-22 评审修订，critical）
+  标签: critical
+  测试:
+    过滤: test_read_run_log_rejects_foreign_format_id
+    层级: 单元
+  假设 头行携带全部必填字段但 format 为 shadow-session
+  当 read_run_log 读取
+  那么 返回 None（异家族头不是子代理运行日志，format id 由读侧强制）
 
 场景: 视图打开时新事件实时到达并自动跟随
   测试: test_subagent_view_live_arrival_follows_bottom

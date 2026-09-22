@@ -23,8 +23,8 @@ pub mod text;
 pub mod uri;
 
 pub use event::{
-    CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CLOSE_REASONS, DEBUG_CATEGORIES,
-    DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
+    CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, DEBUG_CATEGORIES, DEBUG_CATEGORY_CACHE_USAGE,
+    DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
     FileCheckpointEntry, FileCheckpointSource, ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER,
     TITLE_SOURCES, TRUNCATION_MARKER, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
@@ -238,3 +238,14 @@ pub const SENSITIVE_KEYS: [&str; 18] = [
     "cookie",
     "bearer",
 ];
+
+/// The provider credential-class leaf names (the 2026-09-22 review fix,
+/// contracts 052/019): a config key whose last segment is one of these under
+/// a `provider.*` prefix is a credential — a project layer may set none of
+/// them, and every one of them takes effect only after a restart. This is
+/// the single source: execpolicy's security-key classification and config's
+/// reload-scope restart gate both consume THIS array instead of private
+/// literal lists, so a credential class cannot join one face and miss the
+/// other.
+pub const PROVIDER_CREDENTIAL_LEAVES: [&str; 4] =
+    ["api_key", "api_key_env", "auth_file", "keyring"];

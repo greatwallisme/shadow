@@ -160,28 +160,26 @@ pub fn classify_scope(kind: ReloadKind, key: &str) -> ReloadScope {
 }
 
 /// True when a settings key can only take effect after a restart: provider
-/// credentials (every real credential class) and sandbox initialization
-/// (contract 019/052). There is no `.api_key_file` class — the actual classes
-/// are `api_key`, `api_key_env`, `auth_file` and `keyring`.
+/// credentials (the protocol single source `PROVIDER_CREDENTIAL_LEAVES` —
+/// the credential-class vocabulary execpolicy's security-key whitelist
+/// consumes too) and sandbox initialization (contract 019/052).
 fn requires_restart(key: &str) -> bool {
     let key = key.trim();
     key.starts_with("provider.")
-        && ["api_key", "api_key_env", "auth_file", "keyring"]
+        && shadow_protocol::PROVIDER_CREDENTIAL_LEAVES
             .iter()
             .any(|suffix| key.ends_with(&format!(".{suffix}")))
         || key == "sandbox"
         || key.starts_with("sandbox.")
 }
 
-/// The FNV-1a 64-bit hash used as an entry content fingerprint.
+/// The entry content fingerprint: the `shadow_protocol::fnv1a` single source
+/// (contract 041) under this crate's entry-fingerprint name. The hash lives
+/// in exactly one workspace implementation, so persisted fingerprints cannot
+/// drift between copies.
 #[must_use]
 pub fn fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    shadow_protocol::fnv1a(bytes)
 }
 
 /// Validates and reloads skills from candidate SKILL.md files.

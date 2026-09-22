@@ -30,6 +30,11 @@ estimate: 2d
 - `FIND_DESTRUCTIVE_FLAGS` 增加 `-fprint`、`-fprintf`、`-fprint0`、`-fls`（find 写文件参数降级）
 - `git_write_flag` 同时匹配粘连形 `--output=` 与空格形 `--output <file>`（两参数都降级）
 - `contains_control_operator` 识别引号状态：单/双引号内的 `;` `|` `&` 不视为链式操作符
+- [2026-09-22 评审修订] provider 凭据叶词表单源：`["api_key","api_key_env",
+  "auth_file","keyring"]` 下沉为 `shadow_protocol::PROVIDER_CREDENTIAL_LEAVES`——
+  execpolicy 安全键分类与 config reload restart 门共同消费同一数组，凭据类加面
+  不再允许单侧漂移（「协议单源边界之外的同类第二份清单」形态封死，
+  场景 凭据叶词表单源结构守卫 钉住）
 
 ## 边界
 
@@ -37,6 +42,10 @@ estimate: 2d
 - crates/shadow-execpolicy/src/model.rs
 - crates/shadow-execpolicy/src/security.rs
 - crates/shadow-execpolicy/src/rules.rs
+- crates/shadow-protocol/src/lib.rs（2026-09-22 评审修订：PROVIDER_CREDENTIAL_LEAVES
+  词表单源落位）
+- crates/shadow-config/src/reload/report.rs（2026-09-22 评审修订：restart 门消费
+  同一词表单源）
 
 ### 禁止做
 - 不引入任意命令的执行判定（不出现新的 `env` 式白名单入口）
@@ -46,6 +55,14 @@ estimate: 2d
 ## 完成条件
 
 ### Rule: no-arbitrary-executor-safe — 任意命令执行器不得 Safe
+
+场景: 凭据叶词表单源结构守卫（2026-09-22 评审修订）
+  测试:
+    过滤: test_provider_credential_leaves_single_source
+    层级: 守卫
+  当 守卫扫描 execpolicy security.rs 与 config reload report.rs 生产段
+  那么 两处均消费 shadow_protocol::PROVIDER_CREDENTIAL_LEAVES 且无私有字面清单
+    （provider 凭据类语义在安全分类与 restart 门两侧永不漂移）
 
 场景: env 包裹破坏命令被拦截（critical）
   标签: critical

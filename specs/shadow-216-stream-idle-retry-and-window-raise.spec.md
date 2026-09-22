@@ -65,6 +65,11 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
   `shadow run` stdout 与 --json 文本面、子代理注入报告、memory dream 摘要与 recall
   选择器——废弃片段不进任何重建前缀（与活会话消息存储字节一致，缓存前缀第一法则），
   报告/预算也不为幻影字节计费。
+- **跨 turn 防护（2026-09-22 评审修订）**：`StreamRetried` 的抛弃分支比对其自身
+  `turn_id`——仅废弃同 turn 的开放游程；live 交错（187 附录 A #1）下异 turn 开放
+  游程按相位边界锚定保留（旧行为丢弃异 turn 活文本、保留本 turn 已废弃半截，
+  与声明的「of its own turn_id」恰好相反）。不匹配不回溯：游程被异 turn 片段
+  打断后不再「紧邻前导」，保守保留是窗口语义的诚实读法
 - **干净 EOF 显式排除（2026-09-21 裁定）**：零 chunk 干净关流（`EmptyResponse`）不入
   瞬态族——空流可能是语义性拒答，重发只会重复；家族与 codex `is_retryable` 严格对齐。
   <!-- lint-ack: decision-coverage — 排除面无用户可见行为可断言；禁止做条款与 in-band 拒绝场景承载相邻语义 -->
@@ -255,6 +260,15 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
   假设 同回合已完成相位的文本后随工具消息再加失败相位片段加 `StreamRetried`
   当 `abandoned_stream_indices` 扫描
   那么 仅失败相位片段废弃（已完成相位文本被工具消息锚定为保留）
+
+场景: 跨 turn 重试不废弃异 turn 开放游程（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_cross_turn_retry_keeps_foreign_run
+    层级: 单元
+  假设 父回合片段游程后随子代理回合片段再加父回合 `StreamRetried`（live 交错）
+  当 `abandoned_stream_indices` 扫描
+  那么 零废弃且两段文本均保留（异 turn 游程锚定保留，不丢活文本不留废弃半截）
 
 场景: 整块形式同判与连续重试链
   测试:
