@@ -46,17 +46,24 @@ fn find_close(rest: &str) -> Option<(usize, usize)> {
             continue;
         };
         let after_ws = after_delim.trim_start_matches([' ', '\t']);
-        let sep_len = if after_ws.is_empty() {
-            rest.len() - start
-        } else if after_ws.starts_with('\n') {
-            rest.len() - after_ws.len() + 1 - start
-        } else if after_ws.starts_with("\r\n") {
-            rest.len() - after_ws.len() + 2 - start
-        } else if after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
-            rest.len() - start
-        } else {
-            continue;
-        };
+        let ws = after_delim.len() - after_ws.len();
+        // The consumed length spells out its parts — the newline preceding the
+        // delimiter, the `---` itself, the ignored trailing spaces/tabs, then
+        // the close line's own terminator — instead of deriving it from a
+        // suffix-offset identity that reads like algebra (audit FM-1 lived in
+        // this function). An EOF close consumes everything left in `rest`;
+        // any form holding a `\n` fails the `all` arm, so the LF/CRLF arms
+        // below are never swallowed by it.
+        let sep_len =
+            if after_ws.is_empty() || after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
+                rest.len() - start
+            } else if after_ws.starts_with('\n') {
+                1 + 3 + ws + 1
+            } else if after_ws.starts_with("\r\n") {
+                1 + 3 + ws + 2
+            } else {
+                continue;
+            };
         return Some((start, sep_len));
     }
     None
