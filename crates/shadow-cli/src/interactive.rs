@@ -6801,14 +6801,20 @@ fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let active = state.activate_by_slash(name)?;
+    // The slot destructures by value: the event takes the fields without a
+    // second copy of each.
+    let shadow_core::tools::ActiveSkill {
+        name: skill,
+        allowed_tools,
+    } = active;
     Some(shadow_protocol::Event {
         seq: 0,
         ts: shadow_core::agent::session_clock().now(),
         turn_id: "skill".to_owned(),
         kind: shadow_protocol::EventKind::SkillActivated {
-            skill: active.name.clone(),
+            skill,
             source: "slash".to_owned(),
-            allowed_tools: active.allowed_tools.clone(),
+            allowed_tools,
         },
         origin: None,
     })

@@ -156,9 +156,11 @@ impl ToolOrchestrator {
             // whitelist itself). A refused call dies here exactly like an
             // unknown tool: an error outcome names the constraint, no start
             // record, no duration. Note the detection ordering: the turn
-            // loop has already run this batch's read-face activations
-            // through the gate, so a read that activates a skill applies its
-            // whitelist to every LATER call in the same batch.
+            // loop has ALREADY run this batch's read-face activations
+            // through the gate before this filter point executes, so a read
+            // ANYWHERE in the batch applies its whitelist to EVERY call
+            // here — including calls positioned before it (fail-closed;
+            // same-batch position cannot bypass a same-batch activation).
             if let Some(outcome) = skill_refusal_outcome(&ctx, &call) {
                 witness_push(witness, &outcome);
                 outcomes[original_order] = Some(outcome);

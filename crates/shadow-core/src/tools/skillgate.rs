@@ -90,7 +90,7 @@ impl SkillGateState {
     pub fn activate_by_model_read(&mut self, requested: &str, cwd: &Path) -> Option<ActiveSkill> {
         let wanted = normalize_path(Path::new(requested), cwd);
         let entry = self.entries.iter().find(|entry| {
-            entry.model_activatable && normalize_path(&entry.source_path, cwd) == wanted
+            entry.model_activatable && same_path(&normalize_path(&entry.source_path, cwd), &wanted)
         })?;
         self.engage(ActiveSkill {
             name: entry.name.clone(),
@@ -117,13 +117,17 @@ impl SkillGateState {
     /// Single-slot engage: overwrite whatever was active, but report a
     /// transition only when the slot actually changed (a re-read or a
     /// re-submit of the already-active skill is a no-op, not a fresh
-    /// activation event).
+    /// activation event). The single clone below is the irreducible
+    /// state-vs-caller copy — the caller needs the slot OUT of the mutex
+    /// guard (the turn loop must not hold it across its emission await),
+    /// so both sides need their own value.
     fn engage(&mut self, slot: ActiveSkill) -> Option<ActiveSkill> {
         if self.active.as_ref() == Some(&slot) {
             return None;
         }
+        let caller = slot.clone();
         self.active = Some(slot);
-        self.active.clone()
+        Some(caller)
     }
 
     /// Clears the activation (resume surfaces start here; also the escape
@@ -173,6 +177,27 @@ pub fn normalize_path(path: &Path, cwd: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The activation comparison for two lexically normalized paths: byte
+/// equality on unix; case-folded on windows, where the filesystem itself
+/// resolves `C:\Users` and `c:\users` to the same file — a casing-variant
+/// read of a skill's source path must still activate instead of silently
+/// failing the whitelist open (contract 217 multi-platform). Non-UTF-8
+/// paths compare lossily, the same degradation the tools' path handling
+/// already accepts.
+#[cfg(windows)]
+#[must_use]
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// The [`same_path`] unix face: byte equality, no case folding (unix
+/// filesystems are case-sensitive, so distinct case is a distinct file).
+#[cfg(not(windows))]
+#[must_use]
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// The shared, mutex-guarded handle a `ToolContext` carries. `None` on
@@ -339,5 +364,30 @@ mod tests {
         gate.clear();
         assert!(gate.active().is_none());
         assert!(gate.allows("bash"), "cleared gate narrows nothing");
+    }
+
+    // Each platform pins its own matching semantic (review fix): the
+    // case-variant read activates exactly where the filesystem would treat
+    // it as the same file.
+    #[cfg(windows)]
+    #[test]
+    fn test_case_variant_read_activates_on_windows() {
+        let mut gate = state(vec![entry("a", "C:/work/s/a/SKILL.md", &[])]);
+        assert!(
+            gate.activate_by_model_read("C:/WORK/S/A/skill.md", Path::new("C:/work"))
+                .is_some(),
+            "windows matching case-folds: the same file under other case activates"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_case_variant_read_is_a_miss_on_unix() {
+        let mut gate = state(vec![entry("a", "/work/s/a/SKILL.md", &[])]);
+        assert!(
+            gate.activate_by_model_read("/work/S/A/SKILL.md", Path::new("/work"))
+                .is_none(),
+            "unix matching stays byte exact: another case is another file"
+        );
     }
 }

@@ -102,6 +102,16 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             "permission_denied {permission_kind} {tool}: {}",
             sanitize_text(reason)
         ),
+        // Contract 217: the whitelist-refusal fact projects like its
+        // permission-denied family — the three fields are identifiers
+        // (frontmatter skill name, registry tool name, correlation id), so
+        // no free-text sanitization applies. Omitting the arm would drop
+        // them into the catch-all and land an EMPTY summary in the export.
+        EventKind::SkillToolDenied {
+            call_id,
+            tool_name,
+            skill,
+        } => format!("skill_tool_denied {skill}: refused {tool_name} (call {call_id})"),
         EventKind::UserPrompt { text, .. } => {
             // The `images` carrier is intentionally ignored here (contract
             // 181 audit red line): the audit face never lands image bytes.

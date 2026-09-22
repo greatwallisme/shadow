@@ -66,7 +66,7 @@ fn interrupted_outcomes(
         .collect()
 }
 
-use crate::tools::ToolCallRequest;
+use crate::tools::{ActiveSkill, ToolCallRequest};
 use shadow_execpolicy::Decision;
 use shadow_protocol::{Event, EventKind, TurnUsageReport};
 use shadow_provider::{
@@ -1300,18 +1300,20 @@ impl AgentLoop {
             if self.emit_permission_events(turn_id, events, call).await {
                 asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
             }
-            // Contract 217: skill activation detection — a call that will
-            // actually run, targeting a discovered skill's SKILL.md source
-            // path (normalized byte equality, content-free), engages the
-            // gate. Detection rides this admission loop so a same-batch read
-            // has its whitelist in force at the orchestrator's single filter
-            // point for every LATER admission. A hook-vetoed call never
-            // reaches here: the model did not read anything.
+            // Contract 217: skill activation detection — the input that will
+            // actually execute (a hook rewrite wins over the announced
+            // arguments, so activation tracks the EXECUTED read, both ways)
+            // targeting a discovered skill's SKILL.md source path engages the
+            // gate. Detection rides this admission loop and completes for the
+            // WHOLE batch before the orchestrator's single filter point runs,
+            // so a same-batch read narrows EVERY call that filter sees —
+            // including calls positioned before it (fail-closed: batch
+            // position cannot slip a call past a same-batch activation). A
+            // hook-vetoed call never reaches here: the model did not read
+            // anything.
+            let executed = hook_rewrites.get(&call.call_id).unwrap_or(&call.arguments);
             if call.tool_name == "read"
-                && let Some(path) = call
-                    .arguments
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
+                && let Some(path) = executed.get("path").and_then(serde_json::Value::as_str)
             {
                 // The guard stays inside this expression: the owned slot
                 // comes out, the borrow does not cross the emission await.
@@ -1321,7 +1323,13 @@ impl AgentLoop {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.activate_by_model_read(path, &self.context.cwd)
                 });
-                if let Some(active) = activated {
+                // The slot destructures by value: the event takes the fields
+                // without a second copy of each.
+                if let Some(ActiveSkill {
+                    name,
+                    allowed_tools,
+                }) = activated
+                {
                     self.emit_event(
                         events,
                         Event {
@@ -1329,9 +1337,9 @@ impl AgentLoop {
                             ts: self.clock.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::SkillActivated {
-                                skill: active.name.clone(),
+                                skill: name,
                                 source: "read".to_owned(),
-                                allowed_tools: active.allowed_tools.clone(),
+                                allowed_tools,
                             },
                             origin: None,
                         },

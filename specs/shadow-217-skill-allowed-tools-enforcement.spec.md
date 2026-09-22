@@ -18,8 +18,9 @@ satisfies: [REQ-SHADOW-012]
 > ①事件词汇定名 `skill_activated`（skill/source/allowed_tools，source ∈ read|slash）与
 > `skill_tool_denied`（call_id/tool_name/skill），wire v22→v23（纯加性，header 不变）；
 > ②批内顺序语义：激活检测在回合入批循环逐 call 执行、白名单过滤在编排批准入单点执行，
-> 故同一批中先出现的 read 激活即约束其后所有准入（hook 否决的 call 不产生激活——模型
-> 未读到）；③过滤点实现为编排批首循环的 `skill_refusal_outcome` 判定（拒绝 outcome 带
+> 过滤点在整批激活检测完成之后运行，故同一批中的 read 激活约束该批全部准入（含该 read
+> 之前位置的 call——fail-closed，批内位置不可绕过同批激活）；激活按实际执行的输入判定
+> （hook Rewrite 后以改写参为准）；hook 否决的 call 不产生激活（模型未读到）；③过滤点实现为编排批首循环的 `skill_refusal_outcome` 判定（拒绝 outcome 带
 > `denied_by_skill` 标记，错误文本点名 skill 与白名单，无 started 记录无耗时），拒绝
 > 记录由回合层在配对 `tool_result` 旁补发；④激活态载体 `ToolContext.skill_gate`
 > （OnceLock 单次装配，子代理上下文构建器不克隆=结构性不继承）；gate 条目由 CLI 装配期

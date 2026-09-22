@@ -13941,6 +13941,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_same_batch_activation_narrows_whole_batch() {
+        // Contract 217 (review fix, fail-closed ordering): the admission
+        // loop finishes EVERY read-face detection before the orchestrator's
+        // single filter point runs, so a read anywhere in the batch narrows
+        // every call that filter sees — including one positioned BEFORE the
+        // read. Batch position can never slip a call past a same-batch
+        // activation.
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        let entry = skill_entry(&cwd, "refactor", &["read"], true);
+        let (mut loop_, _gate) = skill_gate_loop(
+            &cwd,
+            vec![entry],
+            vec![
+                vec![
+                    bash_id_call("c1", "echo hi"),
+                    read_path_call(
+                        "c2",
+                        &cwd.join(".shadow")
+                            .join("skills")
+                            .join("refactor")
+                            .join("SKILL.md")
+                            .display()
+                            .to_string(),
+                    ),
+                ],
+                vec![text_chunk("done")],
+            ],
+        );
+        loop_.inject("work under the skill").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::SkillActivated { skill, source, .. }
+                    if skill == "refactor" && source == "read"
+            )),
+            "the read activates"
+        );
+        let denied = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::SkillToolDenied {
+                    call_id,
+                    tool_name,
+                    skill,
+                } if call_id == "c1" => Some((tool_name.as_str(), skill.as_str())),
+                _ => None,
+            })
+            .expect("the earlier-positioned call is still refused");
+        assert_eq!(denied.0, "bash");
+        assert_eq!(denied.1, "refactor");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c1")),
+            "the refused bash never reports success"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, ok: true, .. } if call_id == "c2")),
+            "the activating read itself still completes"
+        );
+    }
+
+    #[tokio::test]
     async fn test_allowed_tools_empty_is_unconstrained() {
         let guard = super::testutil::TempDirGuard::new();
         let cwd = guard.path().to_path_buf();
