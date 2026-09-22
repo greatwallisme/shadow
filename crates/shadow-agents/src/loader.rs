@@ -75,11 +75,14 @@ fn override_message(name: &str, previous: AgentPriority, current: AgentPriority)
     )
 }
 
-/// Discovers and merges agent definitions from layered sources.
+/// Discovers and merges agent definitions from layered `.shadow/agents`
+/// directories — the SINGLE definition surface (the former `shadow.toml`
+/// lightweight fallback was removed unwired on 2026-09-22: no production
+/// call site ever existed, and a toml value cannot carry the body that is
+/// the agent's identity layer).
 #[derive(Debug, Default)]
 pub struct AgentLoader {
     sources: Vec<(PathBuf, AgentPriority)>,
-    toml: Vec<(AgentDefinition, AgentPriority)>,
 }
 
 impl AgentLoader {
@@ -96,17 +99,6 @@ impl AgentLoader {
         self
     }
 
-    /// Adds lightweight agents defined in `shadow.toml`. Files win over toml
-    /// on a name conflict (`project > flag > managed`), so toml feeds at the
-    /// `flag` layer (see [`AgentPriority::Flag`] for the label's history).
-    #[must_use]
-    pub fn with_toml(mut self, definitions: Vec<AgentDefinition>) -> Self {
-        for definition in definitions {
-            self.toml.push((definition, AgentPriority::Flag));
-        }
-        self
-    }
-
     /// Loads and merges every definition, returning the registry plus
     /// diagnostics: parse errors, unreadable directories / files (agents
     /// audit AG-4) and name-override notices (AG-5). For a duplicated name,
@@ -115,12 +107,6 @@ impl AgentLoader {
     pub fn load(&self) -> (AgentRegistry, Vec<String>) {
         let mut registry = AgentRegistry::new();
         let mut diagnostics = Vec::new();
-        for (definition, priority) in &self.toml {
-            let name = definition.name.clone();
-            if let Some(previous) = registry.insert(definition.clone(), *priority) {
-                diagnostics.push(override_message(&name, previous, *priority));
-            }
-        }
         for (dir, priority) in &self.sources {
             collect_dir(dir, *priority, &mut registry, &mut diagnostics);
         }

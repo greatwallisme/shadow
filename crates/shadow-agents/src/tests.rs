@@ -133,38 +133,6 @@ fn test_missing_name_rejected() {
 }
 
 #[test]
-fn test_file_wins_over_toml() {
-    let (root, _guard) = temp_root();
-    write(
-        &root,
-        "agent.md",
-        "---\nname: worker\ndescription: from file\npermissionMode: ask\n---\n",
-    );
-    let toml_agent = crate::parse_agent(
-        &PathBuf::from("toml"),
-        "---\nname: worker\ndescription: from toml\npermissionMode: never\n---\n",
-    )
-    .expect("toml agent parses");
-    let loader = AgentLoader::new()
-        .with_toml(vec![toml_agent])
-        .with_source(&root, AgentPriority::Project);
-    let (registry, diagnostics) = loader.load();
-    let worker = registry.get("worker").expect("worker registered");
-    assert_eq!(
-        worker.description, "from file",
-        "the .md file wins over the shadow.toml fallback"
-    );
-    assert_eq!(
-        diagnostics,
-        vec![
-            "agent `worker`: the project layer definition replaced the shadow.toml layer definition"
-                .to_owned()
-        ],
-        "the takeover is reported too (AG-5): {diagnostics:?}"
-    );
-}
-
-#[test]
 fn test_crlf_frontmatter_parses() {
     // A Windows-checked-out agent.md (CRLF line endings) parses identically.
     let path = PathBuf::from("win/agent.md");

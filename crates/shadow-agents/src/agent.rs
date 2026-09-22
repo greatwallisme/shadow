@@ -54,10 +54,9 @@ pub enum AgentPriority {
     User,
     /// The current project.
     Project,
-    /// The `shadow.toml` lightweight-definition fallback (agents audit AG-9:
-    /// the tag keeps the frozen `flag` vocabulary of the priority order — it
-    /// is NOT feature-flag gated; [`crate::AgentLoader::with_toml`] feeds
-    /// here and a definition file wins on a name conflict).
+    /// A feature-flag-gated definition. A reserved layer — like `Plugin`
+    /// and `Managed`, no production source feeds it today (the former toml
+    /// fallback that fed here was removed unwired on 2026-09-22).
     Flag,
     /// A managed / policy-provided definition.
     Managed,
@@ -85,7 +84,7 @@ impl AgentPriority {
             Self::Plugin => "plugin",
             Self::User => "user",
             Self::Project => "project",
-            Self::Flag => "shadow.toml",
+            Self::Flag => "flag",
             Self::Managed => "managed",
         }
     }

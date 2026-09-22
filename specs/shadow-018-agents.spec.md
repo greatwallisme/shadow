@@ -9,7 +9,7 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 ## 意图
 
 实现自定义 agent（子代理 / 角色）定义：`.shadow/agents/*.md` frontmatter + 优先级解析 + 按名 spawn。
-文件优先于 toml 兜底，对齐 claude-code 事实（无 temperature 字段）。
+对齐 claude-code 事实（无 temperature 字段）。
 
 ## 已定决策
 
@@ -20,6 +20,7 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 - [018 修订 2026-09-22] AG-1 定案=认 PRD 正文接线：正文进定义（prompt_body），桥接时 initialPrompt 优先、缺省正文顶上；core 桥接注释与 SubagentSpec 文档同步写实
 - [018 修订 2026-09-22] AG-2 定案=摘除+诊断：`model` / `memory` / `isolation` / `effort` / `skills` / `hooks` 六键声明后从未接线（SubagentSpec 无对应字段、全仓零消费点），从定义格式摘除；解析期对六键报错不再静默，未知键忽略设计不变
 - [018 修订 2026-09-22] AG-3 tools/disallowedTools 名单在 CLI 装配点对最终工具注册表核验，未知名启动警告；AG-4 目录/文件 IO 失败进诊断（目录不存在仍静默）；AG-5 同名覆盖产出层名诊断（lua 工具接管/内建撞名早有警告，agent 覆盖不再例外）；AG-6 AgentRegistry::spawn 死代码删除、按名 spawn 场景改钉生产路径；AG-7 布尔解析单源 shadow-frontmatter（超集含 on/off）；AG-9 Flag 变体文档如实标注 toml 兜底用途；AG-10 断链引用 187 spec 补钉
+- [018 修订 2026-09-22b] toml 兜底承诺摘除（用户定夺）：`shadow.toml` 轻量 agent 定义从未有生产接线（`with_toml` 零调用点）且 toml 装不了正文身份层（AG-1 定案后身份层在 .md 正文）；`AgentLoader::with_toml` 与「冲突以文件为准」场景测试删除；定义唯一入口=分层 `.shadow/agents` 目录；优先级词表五层不动，`flag` 回归 feature-flag 预留位原义（AG-9 的 toml 用途标注随之回退，与 plugin/managed 同为预留层）
 
 ## 边界
 
@@ -108,14 +109,6 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   假设 已注册的 agent 定义
   当 `Task` 工具按名 spawn
   那么 子代理以该定义启动且权限受限
-
-场景: 冲突以文件为准
-  测试:
-    过滤: test_file_wins_over_toml
-    层级: 单元
-  假设 `shadow.toml` 与 `.md` 文件均定义同名 agent
-  当 解析
-  那么 生效定义来自文件
 
 ## 排除范围
 

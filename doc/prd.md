@@ -681,7 +681,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **格式**：`.shadow/agents/*.md`，frontmatter：`name`（必填）/ `description`（必填，兼作 whenToUse）/ `tools` / `disallowedTools` / `permissionMode` / `maxTurns` / `initialPrompt` / `mcpServers`；正文为 system prompt（同时写 `initialPrompt` 时以其为准；2026-09-22 接线定案——`model`/`memory`/`isolation`/`effort`/`skills`/`hooks` 六键声明后从未接线，已从格式摘除，解析期报错不再静默）。
   - 注意：**无 `temperature` 字段**（对齐 claude-code 事实，模型不暴露该参数）。
 - **优先级**：`built-in > plugin > project > user > flag > managed`（同名后者生效；2026-09-12 层序定案=项目级优先于全局，与 skills/lua/config 合并序同向）。
-- **兜底**：同时支持在 `shadow.toml` 定义轻量 agent（同名字段）；文件与 toml 冲突**以文件为准**。
+- **兜底**：无——2026-09-22 定案摘除 `shadow.toml` 轻量定义承诺（从未有生产接线，且 toml 装不了正文身份层）；定义唯一入口为分层 `.shadow/agents/` 目录（全局 `~/.shadow/agents/` + 项目 `.shadow/agents/`）。
 - **spawn**：`Task` 工具按名 spawn，过滤 `mcpServers`。
 
 ### 8.5 跨会话记忆（对齐 claude-code auto-memory / auto-dream）
@@ -924,7 +924,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - Lua stdlib 三平台一致性：三平台跑同一测试集。
 - 热加载：改 skill/agent/插件文件 → 断言增量宣告与沙箱重建、进行中工作不打断、缓存重建触发。
 - hooks：四类命令触发、`pre_tool_use` 阻断/改写、`continueOnBlock`、`config_change` veto、`async`/`asyncRewake`、失败语义（FailedContinue / FailedAbort）。
-- skills/agents 解析：frontmatter 边界、优先级、冲突以文件为准。
+- skills/agents 解析：frontmatter 边界、优先级、同名覆盖诊断。
 
 ### 14.5 质量红线
 
@@ -1029,7 +1029,7 @@ invalidationCauses: [...]                 # 归因诊断用
 | Q31 | 上下文/缓存 | §7 全章（>99% 硬性；三厂商；pi/claude-code 对齐） |
 | Q32 | Lua stdlib | 14 模块（§8.2，待最终确认） |
 | Q33 | Skills | Agent Skills 规范（SKILL.md + frontmatter + 增量注入） |
-| Q34 | Agents | `.md` 文件优先 + toml 兜底 |
+| Q34 | Agents | `.md` 文件唯一入口（2026-09-22 定案摘除 toml 兜底：从未接线且装不了正文身份层） |
 | Q35 | 热加载 | watch + `/reload` 双触发 + 作用域（§9.3） |
 | Q36 | 配置层级 | 5 层 + 安全键白名单 |
 | — | 新增 | **移除向量记忆召回**（产品范围外，含 roadmap） |
