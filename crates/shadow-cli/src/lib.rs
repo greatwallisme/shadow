@@ -1061,6 +1061,24 @@ fn doctor_cmd() -> ExitCode {
             ok = false;
         }
     }
+    // Contract 034 face: the frozen surfaces and their registered versions,
+    // plus the pinned upstream baseline — read-only, so a user can check
+    // the contract state before upgrading. Informational only: the exit
+    // code stays bound to the config/credential health above.
+    let changelog = shadow_contract::shipped_changelog();
+    out(format!(
+        "contract: cli v{}, config v{}, session v{} (sdk guarded by the sdk \
+         conformance suite; permission/mcp vocabularies frozen in their crates)",
+        changelog.latest_version(shadow_contract::Surface::Cli),
+        changelog.latest_version(shadow_contract::Surface::Config),
+        changelog.latest_version(shadow_contract::Surface::Session),
+    ));
+    for entry in shadow_contract::baseline() {
+        out(format!(
+            "upstream baseline: {} pinned `{}` -> {}",
+            entry.provider, entry.pinned, entry.owner
+        ));
+    }
     if ok {
         ExitCode::SUCCESS
     } else {

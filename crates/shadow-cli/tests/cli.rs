@@ -469,6 +469,33 @@ fn test_doctor_detects_env_credential() {
 }
 
 #[test]
+fn test_doctor_reports_contract_status() {
+    // Contract 034 user-visible face: `doctor` prints the frozen surfaces'
+    // registered versions and the pinned upstream baseline, so a user can
+    // check contract state before upgrading without reading source.
+    let (dir, _guard) = temp_root();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"deepseek\"\n",
+    )
+    .expect("writes project config");
+    let output = doctor_in(&dir).output().expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains(&format!(
+            "contract: cli v4, config v2, session v{CURRENT_SESSION_VERSION}"
+        )),
+        "the frozen-surface versions are reported: {stdout}"
+    );
+    for provider in ["deepseek", "openai", "anthropic"] {
+        assert!(
+            stdout.contains(&format!("upstream baseline: {provider} ")),
+            "the upstream baseline is reported for {provider}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn test_doctor_detects_auth_file_credential() {
     // A credential supplied via an auth file is reported present (contract
     // 048). `auth_file` is a security key, so it must come from a trusted

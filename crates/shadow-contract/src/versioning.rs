@@ -3,7 +3,9 @@
 //! Every breaking change to a frozen external surface must be registered
 //! here with the version that introduced it and an automatic migration
 //! step. Silent replacement is a contract violation by construction: the
-//! [`ChangeLog`] rejects an entry without a migration.
+//! [`ChangeLog`] rejects an entry without a migration. Version numbers are
+//! the surface's TARGET schema version (v1 = the frozen v1 baseline), the
+//! same semantics on every surface, so `latest_version` reads uniformly.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,17 +13,25 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
-    /// CLI flags / command semantics.
+    /// CLI flags / command semantics. Guard: the live-vs-frozen clap gate
+    /// in `shadow-cli` (`test_cli_contract_stable`).
     Cli,
-    /// SDK type surface.
+    /// SDK type surface. Guard: the SDK conformance suite (contract 022,
+    /// `shadow-sdk`); this crate only registers changes.
     Sdk,
-    /// Session JSONL format.
+    /// Session JSONL format. Guard: the migration chain + the pinned
+    /// version assertions (this crate).
     Session,
-    /// Configuration schema.
+    /// Configuration schema. Guard: the features catalogue's unknown-key
+    /// hard error (`shadow-config`) plus registration here.
     Config,
-    /// Permission flow semantics.
+    /// Permission flow semantics. Guard: the frozen-flow snapshot in
+    /// `shadow-execpolicy`'s tests (exhaustive variant matches + pinned
+    /// default semantics).
     Permission,
-    /// MCP configuration format.
+    /// MCP configuration format. Guard: the frozen-vocabulary snapshot in
+    /// `shadow-config`'s tests (the `[mcp.servers.<name>]` key table and
+    /// declaration shapes).
     Mcp,
 }
 
@@ -43,7 +53,9 @@ impl Surface {
 /// One registered breaking change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreakingChange {
-    /// The version that introduced the change (monotonic per surface).
+    /// The surface's target schema version after this change (monotonic
+    /// per surface; v1 is the frozen v1 baseline, and every surface's
+    /// ledger starts there — one semantics on all surfaces).
     pub version: u32,
     /// Which frozen surface changed.
     pub surface: Surface,
@@ -59,6 +71,10 @@ pub struct MigrationStep {
     /// Machine-checkable description of the automatic migration applied on
     /// load (e.g. `session: v1 header gains model field; default ""`).
     pub automatic: String,
+    /// What the step transforms (header only vs event lines) — the
+    /// machine-checkable marker the read-path wiring discipline keys on
+    /// (contract 034).
+    pub kind: crate::migration::StepKind,
 }
 
 /// Registry of all breaking changes with their migrations (contract 034).
@@ -112,6 +128,12 @@ impl ChangeLog {
         self.steps.push(MigrationStep {
             change,
             automatic: automatic.to_owned(),
+            // The registry mirrors the shipped migration table, whose steps
+            // are header-identities today; an event-level session step is
+            // constructed explicitly in `migration` (the single transform)
+            // and mirrored here — the registration face never invents a
+            // different kind than the table ships.
+            kind: crate::migration::StepKind::HeaderIdentity,
         });
         Ok(())
     }
@@ -157,6 +179,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: v0 files migrate forward on load (header defaults model to empty)",
     )
     .expect("shipped session migration registers");
+    // The v1 frozen CLI baseline really shipped (contract 009): version
+    // numbers are the surface's target schema versions, so the ledger
+    // starts at v1 = the frozen baseline — the same reading as the session
+    // ledger's first entry.
+    log.register(
+        BreakingChange {
+            version: 1,
+            surface: Surface::Cli,
+            description: "v1 frozen CLI baseline (contract 009)".to_owned(),
+        },
+        "cli: frozen v1 baseline — no data migration",
+    )
+    .expect("shipped cli v1 baseline registers");
     // The v1→v2 CLI surface extension really shipped (contract 134):
     // `config` gains `--init`. Additive flag only — no data migration.
     log.register(
@@ -503,6 +538,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v4 registration registers");
+    // The v1 frozen configuration schema baseline really shipped (contract
+    // 008): the ledger starts at v1 = the frozen baseline, the same target-
+    // schema-version reading as the session and cli ledgers.
+    log.register(
+        BreakingChange {
+            version: 1,
+            surface: Surface::Config,
+            description: "v1 frozen configuration schema baseline (contract 008)".to_owned(),
+        },
+        "config: frozen v1 baseline — no data migration",
+    )
+    .expect("shipped config v1 baseline registers");
     // Contract 193: the configuration surface — the `[features]` section
     // with the single `checkpointing` key (the file-checkpoint
     // recoverability switch, security-classified). Additive schema on

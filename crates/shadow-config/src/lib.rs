@@ -4551,6 +4551,94 @@ mod tests {
     }
 
     #[test]
+    fn test_mcp_config_vocabulary_frozen() {
+        // Contract 034: the MCP configuration FORMAT is a frozen surface.
+        // The frozen `[mcp.servers.<name>]` vocabulary is two key sets —
+        // stdio {command, args, env, trusted, connect_timeout_secs} and
+        // remote {url, trusted, connect_timeout_secs} — plus the transport
+        // scheme set and the defaults below. A new key or scheme ships
+        // through the versioned ledger (contract 034) and updates these
+        // literals deliberately; unknown keys are tolerated (ignored) on
+        // both forms today, except the cross-form strays rejected below.
+        let stdio = mcp_config(
+            "[mcp.servers.s]\ncommand = \"/bin/echo\"\nargs = [\"--x\"]\n\
+             env = [\"MOCK_FLAG=t\"]\ntrusted = true\nconnect_timeout_secs = 7\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&stdio)).expect("full stdio resolves");
+        assert_eq!(servers.len(), 1);
+        assert!(servers[0].trusted, "trusted is a stdio key");
+        assert_eq!(servers[0].connect_timeout_secs, 7);
+
+        let remote = mcp_config(
+            "[mcp.servers.r]\nurl = \"https://h/mcp\"\ntrusted = false\n\
+             connect_timeout_secs = 9\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&remote)).expect("full remote resolves");
+        assert_eq!(servers.len(), 1);
+        assert!(!servers[0].trusted);
+        assert_eq!(servers[0].connect_timeout_secs, 9);
+
+        // The stdio/remote key split is behavioral, not just a table: each
+        // stdio-only key on a remote section is a classified error.
+        for stray in [
+            "command = \"x\"\n",
+            "args = [\"--x\"]\n",
+            "env = [\"K=V\"]\n",
+        ] {
+            let src = format!("[mcp.servers.x]\nurl = \"http://h/\"\n{stray}");
+            let config = mcp_config(&src);
+            let error =
+                super::mcp_servers_from_config(Some(&config)).expect_err("stdio stray rejects");
+            assert!(error.contains('x'), "the error names the server: {error}");
+        }
+
+        // The scheme set is frozen: streamable-HTTP and the two SSE forms
+        // resolve; anything else is a classified error.
+        for scheme in ["http://h/", "https://h/", "sse://h/", "sse+tls://h/"] {
+            let src = format!("[mcp.servers.t]\nurl = \"{scheme}\"");
+            let config = mcp_config(&src);
+            assert!(
+                super::mcp_servers_from_config(Some(&config)).is_ok(),
+                "frozen scheme resolves: {scheme}"
+            );
+        }
+        let config = mcp_config("[mcp.servers.t]\nurl = \"ftp://h/\"");
+        let error = super::mcp_servers_from_config(Some(&config)).expect_err("scheme set frozen");
+        assert!(
+            error.contains("scheme"),
+            "the error names the scheme: {error}"
+        );
+
+        // Defaults are frozen: trusted off (the contract-033 boundary),
+        // handshake timeout 10s.
+        let bare = mcp_config("[mcp.servers.b]\ncommand = \"/bin/echo\"\n");
+        let servers = super::mcp_servers_from_config(Some(&bare)).expect("bare stdio resolves");
+        assert!(!servers[0].trusted, "trusted defaults off");
+        assert_eq!(
+            servers[0].connect_timeout_secs,
+            super::MCP_DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+
+        // The declaration labels are frozen (`kind()` itself matches the two
+        // forms with no wildcard arm, so a new form is a compile error at
+        // the declaration site — the freeze lives there, the labels here).
+        let forms: Vec<super::McpServerDeclaration> = vec![
+            super::McpServerDeclaration::Stdio {
+                argv: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            super::McpServerDeclaration::Remote {
+                url: "http://h/".to_owned(),
+            },
+        ];
+        let labels: Vec<&'static str> = forms
+            .iter()
+            .map(super::McpServerDeclaration::kind)
+            .collect();
+        assert_eq!(labels, vec!["stdio", "remote"]);
+    }
+
+    #[test]
     fn test_mcp_server_config_error_paths() {
         // A malformed env element is a classified error.
         for src in ["env = [\"NO_EQUALS\"]\n", "env = [\"=\"]\n", "env = 3\n"] {

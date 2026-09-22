@@ -741,3 +741,96 @@ fn test_v10_session_reads_unchanged() {
     let event: shadow_protocol::Event = serde_json::from_str(event_line).expect("event reads");
     assert_eq!(event.origin, None, "absent origin reads as None");
 }
+
+#[test]
+fn test_header_version_truncation_rejected() {
+    // A corrupt or forged version that does not fit u32 must be REJECTED,
+    // never truncated: `4294967296 as u32` folds to 0 and would run the
+    // whole v0->current migration chain on a file the guard exists to
+    // refuse (contract 034: a version the build does not understand is
+    // refused with UnknownVersion — and 2^32 is as unknown as any other).
+    for version in [u64::from(u32::MAX) + 1, u64::from(u32::MAX) + 2] {
+        let header = json!({
+            "format": "shadow-session",
+            "version": version,
+            "session_id": "s",
+            "created_at": "2026-01-01T00:00:00Z",
+            "parent_id": null,
+            "model": "m"
+        })
+        .to_string();
+        let refused = migrate_header(&header)
+            .expect_err("an out-of-u32-range version must be refused, not truncated");
+        assert!(
+            matches!(
+                &refused,
+                shadow_contract::migration::MigrationError::UnknownVersion { found, .. }
+                    if *found == version
+            ),
+            "the raw out-of-range version is reported: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn test_shipped_changelog_matches_migration_registry() {
+    // The two session ledgers — the user-facing changelog and the
+    // migration table — must carry the SAME version set. One ledger
+    // dropping a version (or gaining one the other lacks) is silent
+    // divergence, so the sets are compared wholesale and pinned to the
+    // full 1..=current range, not just the latest entry.
+    let changelog: Vec<u32> = shadow_contract::shipped_changelog()
+        .steps()
+        .iter()
+        .filter(|step| step.change.surface == Surface::Session)
+        .map(|step| step.change.version)
+        .collect();
+    let registry: Vec<u32> = shadow_contract::migration::session_migrations()
+        .iter()
+        .map(|step| step.change.version)
+        .collect();
+    let expected: Vec<u32> = (1..=CURRENT_SESSION_VERSION).collect();
+    assert_eq!(registry, expected, "the migration table is the full chain");
+    assert_eq!(
+        changelog, registry,
+        "the two session ledgers must not diverge"
+    );
+}
+
+#[test]
+fn test_upstream_excluded_area_reported_ignored() {
+    // A change inside an excluded area is intentionally ignored (and does
+    // not fail the gate), per the regression doc — `/v1/responses` is the
+    // openai baseline's PRD §1.3 exclusion.
+    let entries = baseline();
+    let change = UpstreamChange {
+        provider: "openai".to_owned(),
+        detail: "/v1/responses endpoint appeared upstream".to_owned(),
+    };
+    let report = upstream_regression(&entries, &[change]);
+    assert!(report.passed);
+    assert!(
+        report
+            .dispositions
+            .iter()
+            .any(|d| d.contains("intentionally ignored") && d.contains("/v1/responses")),
+        "the excluded-area change is ignored: {:?}",
+        report.dispositions
+    );
+
+    // A change OUTSIDE the exclusion still maps to the owner.
+    let tracked = UpstreamChange {
+        provider: "openai".to_owned(),
+        detail: "field renamed: finish_reason -> stop_reason".to_owned(),
+    };
+    let report = upstream_regression(&entries, &[tracked]);
+    assert!(report.passed);
+    assert!(
+        report
+            .dispositions
+            .iter()
+            .any(|d| d.contains("mapped") && d.contains("shadow-provider/src/openai")),
+        "the tracked change maps: {:?}",
+        report.dispositions
+    );
+}

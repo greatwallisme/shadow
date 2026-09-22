@@ -70,9 +70,11 @@ pub struct UpstreamRegression {
 /// Maps observed upstream changes against the baseline.
 ///
 /// Every change on a tracked provider must resolve to the owner module of
-/// that provider's baseline entry. Changes on excluded areas are reported
-/// as intentionally ignored; changes on untracked providers are unmapped
-/// drift and fail the gate.
+/// that provider's baseline entry. A change describing an EXCLUDED area is
+/// reported as intentionally ignored (and does not affect the gate): the
+/// exclusion area is the excluded entry's text before its first `:`, and a
+/// change matches when its detail mentions that area. Changes on untracked
+/// providers are unmapped drift and fail the gate.
 #[must_use]
 pub fn regression(
     baselines: &[UpstreamBaseline],
@@ -82,10 +84,17 @@ pub fn regression(
     let mut passed = true;
     for change in changes {
         if let Some(entry) = baselines.iter().find(|b| b.provider == change.provider) {
-            dispositions.push(format!(
-                "mapped: {} -> {} ({})",
-                change.detail, entry.owner, change.provider
-            ));
+            if let Some(reason) = excluded_reason(entry, &change.detail) {
+                dispositions.push(format!(
+                    "intentionally ignored: {} on {} (excluded: {reason})",
+                    change.detail, change.provider
+                ));
+            } else {
+                dispositions.push(format!(
+                    "mapped: {} -> {} ({})",
+                    change.detail, entry.owner, change.provider
+                ));
+            }
         } else {
             passed = false;
             dispositions.push(format!(
@@ -98,4 +107,16 @@ pub fn regression(
         passed,
         dispositions,
     }
+}
+
+/// The exclusion verdict for one change against one baseline entry: `Some`
+/// carries the excluded entry's full text when the change's detail mentions
+/// the entry's exclusion area (the text before its first `:`, so
+/// `/v1/responses: non-goal per PRD §1.3` matches a detail of
+/// `/v1/responses added`). No exclusion areas means no verdict.
+fn excluded_reason(entry: &UpstreamBaseline, detail: &str) -> Option<String> {
+    entry.excluded.iter().find_map(|excluded| {
+        let area = excluded.split(':').next().unwrap_or_default().trim();
+        (!area.is_empty() && detail.contains(area)).then(|| excluded.clone())
+    })
 }

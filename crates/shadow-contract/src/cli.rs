@@ -24,7 +24,10 @@ pub struct CliContract {
     pub snapshot_version: u32,
     /// Global flags accepted by every command.
     pub global_flags: Vec<String>,
-    /// Commands in stable registration order.
+    /// The frozen commands, in registration order for readability. The
+    /// regression comparison is ORDER-INSENSITIVE: it matches commands by
+    /// name (and each command's flags as a sorted set), so a reorder is
+    /// not drift — only added/removed names and flag-set changes are.
     pub commands: Vec<CliCommand>,
 }
 

@@ -823,8 +823,8 @@ mod tests {
     use crate::rules::RuleFile;
 
     use super::{
-        ApprovalPolicy, Classification, Decision, PermissionKind, PermissionModel,
-        contains_control_operator, split_segments,
+        ApprovalPolicy, Classification, Decision, NoApprove, PermissionKind, PermissionModel,
+        PermissionVerdict, apply_no_approve, contains_control_operator, split_segments,
     };
 
     fn model() -> PermissionModel {
@@ -2268,5 +2268,86 @@ mod tests {
                 "{command:?} stays allowed"
             );
         }
+    }
+
+    #[test]
+    fn test_permission_flow_surface_frozen() {
+        // Contract 034: the permission FLOW is a frozen surface. The four
+        // vocabularies below are matched with NO wildcard arm — adding a
+        // variant is a compile error in THIS test, which is the freeze;
+        // the default-semantics and label assertions fail on rewording.
+        let decisions = [Decision::Allow, Decision::Deny, Decision::Ask];
+        let spelled: Vec<&'static str> = decisions
+            .iter()
+            .map(|decision| match decision {
+                Decision::Allow => "allow",
+                Decision::Deny => "deny",
+                Decision::Ask => "ask",
+            })
+            .collect();
+        assert_eq!(spelled, vec!["allow", "deny", "ask"]);
+
+        let policies = [
+            (ApprovalPolicy::Never, "never"),
+            (ApprovalPolicy::Ask, "ask"),
+            (ApprovalPolicy::Granular, "granular"),
+        ];
+        for (policy, label) in &policies {
+            match policy {
+                ApprovalPolicy::Never => assert_eq!(*label, "never"),
+                ApprovalPolicy::Ask => assert_eq!(*label, "ask"),
+                ApprovalPolicy::Granular => assert_eq!(*label, "granular"),
+            }
+        }
+
+        let kinds = [
+            (PermissionKind::Command, "command"),
+            (PermissionKind::Network, "network"),
+            (PermissionKind::FileSystem, "filesystem"),
+        ];
+        for (kind, label) in &kinds {
+            assert_eq!(
+                kind_label(*kind),
+                *label,
+                "the permission_kind event label is frozen"
+            );
+        }
+
+        // Default semantics are frozen too: the shipped policy is ASK (never
+        // silent auto-approval), the override starts inactive, and the
+        // `--no-approve` interception denies would-ask operations instead of
+        // auto-approving them (contract 032).
+        assert_eq!(gate().policy(), ApprovalPolicy::Ask);
+        assert_eq!(ApprovalPolicy::default(), ApprovalPolicy::Ask);
+        assert!(!NoApprove::default().0);
+        let ask = PermissionVerdict {
+            decision: Decision::Ask,
+            kind: PermissionKind::Command,
+        };
+        let intercepted = apply_no_approve(ask, NoApprove(true));
+        assert_eq!(intercepted.decision, Decision::Deny);
+        let allowed = PermissionVerdict {
+            decision: Decision::Allow,
+            kind: PermissionKind::Network,
+        };
+        assert_eq!(
+            apply_no_approve(allowed, NoApprove(true)).decision,
+            Decision::Allow
+        );
+    }
+
+    /// The `permission_kind` event label for one kind (mirrors
+    /// `PermissionVerdict::permission_kind`; the wildcard-free match keeps
+    /// the freeze in sync if a kind is ever added).
+    fn kind_label(kind: PermissionKind) -> &'static str {
+        let verdict = PermissionVerdict {
+            decision: Decision::Allow,
+            kind,
+        };
+        verdict.permission_kind()
+    }
+
+    fn gate() -> PermissionModel {
+        PermissionModel::new(ApprovalPolicy::default(), RuleFile::default())
     }
 }

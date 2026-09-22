@@ -909,12 +909,13 @@ impl SessionStore {
         })
     }
 
-    /// Reads a single session file (no parent walk), running the header
-    /// through the contract migration so every read path (`load`, `resume`,
-    /// fork-prefix walks) normalizes v0 files identically (contract 034).
-    /// The header's ORIGINAL on-disk version rides along as the fourth tuple
-    /// element (contract 190): migration rewrites it in place, so it must be
-    /// captured before [`shadow_contract::migrate_header`] runs.
+    /// Reads a single session file (no parent walk), running the header AND
+    /// the event lines through the contract's single migration transform so
+    /// every read path (`load`, `resume`, fork-prefix walks) normalizes old
+    /// files identically (contract 034). The header's ORIGINAL on-disk
+    /// version rides along as the fourth tuple element (contract 190):
+    /// migration rewrites it in place, so it must be captured before
+    /// [`shadow_contract::migrate_session`] runs.
     fn read_session(
         &self,
         session_id: &str,
@@ -971,30 +972,13 @@ impl SessionStore {
                 current: CURRENT_SESSION_VERSION,
             });
         }
-        // Migrate before parsing: a v0 header (missing `model`) normalizes
-        // to the current schema here, so `load` and `resume` share one
-        // path instead of two parsers drifting apart.
-        let migrated =
-            shadow_contract::migrate_header(&header_line).map_err(|e| SessionError::Corrupt {
-                path: path.clone(),
-                detail: e.to_string(),
-            })?;
-        let migrated_line =
-            serde_json::to_string(&migrated.header).map_err(|e| SessionError::Corrupt {
-                path: path.clone(),
-                detail: e.to_string(),
-            })?;
-        let header = parse_header(&migrated_line).map_err(|detail| SessionError::Corrupt {
-            path: path.clone(),
-            detail,
-        })?;
-
-        let mut events = Vec::new();
         // A torn trailing line (crash mid-append leaves a partial JSON tail
         // WITHOUT a closing newline) is trimmed instead of corrupting the whole
         // session (contract 046). A final line that is invalid but terminated
         // by a newline is genuine corruption, not a torn tail, and still
-        // errors.
+        // errors. The trim runs on the RAW lines before migration: event
+        // lines ride the migration verbatim, so trimming first sees exactly
+        // the bytes a direct read would.
         if !ends_with_newline
             && event_lines
                 .last()
@@ -1002,11 +986,39 @@ impl SessionStore {
         {
             event_lines.pop();
         }
-        for line in event_lines {
-            let event: Event = serde_json::from_str(line).map_err(|e| SessionError::Corrupt {
+        // Migrate before parsing — header AND event lines route through the
+        // contract's single transform (contract 034), so `load` and
+        // `resume` share one path and an `EventRewrite` migration step
+        // applies on load by construction instead of being skipped by a
+        // header-only read path.
+        let mut lines: Vec<&str> = Vec::with_capacity(event_lines.len() + 1);
+        lines.push(header_line.as_str());
+        lines.extend(event_lines.iter().copied());
+        let migrated =
+            shadow_contract::migrate_session(&lines).map_err(|e| SessionError::Corrupt {
                 path: path.clone(),
-                detail: format!("invalid event line: {e}"),
+                detail: e.to_string(),
             })?;
+        let migrated_line: &String =
+            migrated
+                .lines
+                .first()
+                .ok_or_else(|| SessionError::Corrupt {
+                    path: path.clone(),
+                    detail: "migration produced no header line".to_owned(),
+                })?;
+        let header = parse_header(migrated_line).map_err(|detail| SessionError::Corrupt {
+            path: path.clone(),
+            detail,
+        })?;
+
+        let mut events = Vec::new();
+        for line in migrated.lines.iter().skip(1) {
+            let event: Event =
+                serde_json::from_str(line.as_str()).map_err(|e| SessionError::Corrupt {
+                    path: path.clone(),
+                    detail: format!("invalid event line: {e}"),
+                })?;
             events.push(event);
         }
         Ok((header, events, migrated.applied, raw_version as u32))
@@ -3632,6 +3644,60 @@ mod tests {
         assert_eq!(loaded.header.model, "", "v0 model defaults to empty");
         assert!(!loaded.migrated.is_empty(), "migration steps recorded");
         assert_eq!(loaded.events.len(), 1, "events preserved verbatim");
+    }
+
+    #[test]
+    fn test_read_path_routes_lines_through_contract_migration() {
+        // Contract 034 wiring discipline: the read path routes header AND
+        // event lines through the contract's single transform — an
+        // `EventRewrite` migration step must reach every load by
+        // construction, so the store's load output must match
+        // `migrate_session`'s output on the same bytes (applied versions
+        // and verbatim events alike), not a header-only bypass.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-000000000002";
+        let path = store.session_path(id).expect("session path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let v0_header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":0,\"session_id\":\"{id}\",\
+             \"created_at\":\"2026-08-15T00:00:00Z\",\"parent_id\":null}}"
+        );
+        let event_line = r#"{"seq":1,"ts":"2026-08-15T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hi"}}"#;
+        std::fs::write(&path, format!("{v0_header}\n{event_line}\n")).expect("writes v0 file");
+
+        let loaded = store.load(id).expect("v0 file loads");
+        let direct = shadow_contract::migrate_session(&[v0_header.as_str(), event_line])
+            .expect("the single transform migrates the same bytes");
+        assert_eq!(
+            loaded.migrated, direct.applied,
+            "the read path applies the same steps as the single transform"
+        );
+        assert_eq!(
+            loaded.events.len(),
+            direct.lines.len() - 1,
+            "one event line rides the transform"
+        );
+        for (event, line) in loaded.events.iter().zip(direct.lines.iter().skip(1)) {
+            let round: shadow_protocol::Event =
+                serde_json::from_str(line.as_str()).expect("line parses");
+            assert_eq!(
+                *event, round,
+                "event lines ride the single transform verbatim"
+            );
+        }
+        // Tripwire pin: the migration table carries no `EventRewrite` step
+        // today, so verbatim rides are the correct current behavior. The
+        // first one MUST ship its event transform in `apply_step` (the
+        // exhaustive arm) and re-verify this test — the read path already
+        // routes every line through the transform, so nothing else needs
+        // wiring.
+        assert!(
+            !shadow_contract::migration::session_migrations()
+                .iter()
+                .any(|step| step.kind == shadow_contract::StepKind::EventRewrite),
+            "an EventRewrite step shipped: verify its apply_step transform lands on load"
+        );
     }
 
     #[test]

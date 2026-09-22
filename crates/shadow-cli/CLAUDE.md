@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `run.rs` — `shadow run` 一次性 headless 执行
 - `rpc.rs` — `shadow rpc`：JSON-RPC 2.0 over stdio（协议实现与 fixture 在 `shadow-sdk`）
 - `serve.rs` — `shadow serve`：远程服务器（`shadow-server` + `shadow-webui`）
-- 另有三个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查）、
+- 另有三个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查 + 034 冻结面版本/上游基线可见面）、
   `reload`（从磁盘重载配置）；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
 
 ## 接线责任

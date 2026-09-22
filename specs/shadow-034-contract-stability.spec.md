@@ -21,11 +21,31 @@ satisfies: [REQ-SHADOW-023]
   header 恒等
 - 上游兼容性基线：固定 provider SDK / API 版本，映射到 owner 模块，port 行为并测试；有意排除项记录
 - 契约回归：协议 conformance 扩展为「外部契约回归」（`contract_regression`），变更前跑兼容快照
+- SC 清偿修订注（2026-09-22 审计）：迁移步携带 `StepKind` 标记（`HeaderIdentity` |
+  `EventRewrite`），读路径全行过单变换 `migrate_session`——「不绕过迁移直读」
+  由机器强制：事件级步必须随 `apply_step` 穷尽臂落变换，rollout `read_session`
+  接线后按构造生效
+- SC 清偿修订注：六冻结面各注守卫落位——permission 冻结流快照（`shadow-execpolicy`
+  无通配穷尽 match + 默认策略/`--no-approve` 拦截语义钉）、MCP 配置词表快照
+  （`shadow-config` 键表/方案集/默认值/声明形态钉）、SDK 由 022 conformance
+  套件守（本 crate 只登记）；SDK/permission/MCP 变更同样须登记台账
+- SC 清偿修订注：`excluded` 有意忽略判定——排除区域取条目首个冒号前缀，
+  变更 detail 提及该区域即报 `ignored` 且不影响 `passed`
+- SC 清偿修订注：台账版本语义钉死——版本号=该面目标 schema 版本（v1=冻结基线，各面一致），会话双台账 `changelog` 与迁移表以集合相等守卫防静默分叉
+- SC 清偿修订注：版本越界拒绝不截断——`u32::try_from` 失败即 `UnknownVersion`
+  （`found` 为 u64 全宽），杜绝 2^32 截断绕过未来版本拒绝
+- SC 清偿修订注：`doctor` 打印冻结面版本与上游基线（只读可见面，退出码仍绑
+  config/凭据健康）
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-contract/**
+- crates/shadow-rollout/src/store.rs
+- crates/shadow-cli/src/lib.rs
+- crates/shadow-cli/tests/cli.rs
+- crates/shadow-execpolicy/src/model.rs
+- crates/shadow-config/src/lib.rs
 
 ### 禁止做
 - 不静默替换破坏性契约
@@ -52,6 +72,14 @@ satisfies: [REQ-SHADOW-023]
   当 发布
   那么 变更带 `versioned` 版本号且旧版本自动迁移
 
+场景: doctor 契约可见面
+  测试:
+    过滤: test_doctor_reports_contract_status
+    层级: 集成
+  假设 仓库携带冻结面台账与上游基线
+  当 运行 `doctor`
+  那么 打印各冻结面已登记版本与三个上游基线条目
+
 ### Rule: migration — 迁移
 
 场景: 会话格式自动迁移
@@ -70,6 +98,25 @@ satisfies: [REQ-SHADOW-023]
   当 加载
   那么 返回明确错误且拒绝加载
 
+场景: 越界版本拒绝不截断
+  测试:
+    过滤: test_header_version_truncation_rejected
+    层级: 单元
+  假设 会话文件版本号超出 u32 表示范围
+  当 `migrate_header` 加载该头行
+  那么 报 `UnknownVersion` 且 `found` 等于原始全宽版本号
+  并且 不执行任何迁移步
+
+场景: 读路径全行过单变换
+  测试:
+    过滤: test_read_path_routes_lines_through_contract_migration
+    层级: 单元
+  假设 磁盘上存在 v0 会话文件含头行与事件行
+  当 rollout `read_session` 加载
+  那么 应用的迁移步集合与 `migrate_session` 对同字节输出一致
+  并且 事件行逐字保留
+  并且 迁移表当前无 `StepKind::EventRewrite` 步（绊线钉）
+
 ### Rule: upstream — 上游
 
 场景: 上游变更映射 owner
@@ -87,6 +134,41 @@ satisfies: [REQ-SHADOW-023]
   假设 provider API 行为漂移
   当 运行上游兼容回归
   那么 测试失败且退出码非 0
+
+场景: 排除区变更报有意忽略
+  测试:
+    过滤: test_upstream_excluded_area_reported_ignored
+    层级: 单元
+  假设 基线条目 `excluded` 声明排除区域
+  当 变更 detail 提及该区域时运行基线回归
+  那么 处置报 `intentionally ignored` 且 `passed` 保持为真
+  并且 排除区外的变更仍映射到 owner 模块
+
+### Rule: frozen-guards — 冻结面守卫
+
+场景: permission 流词表冻结
+  测试:
+    过滤: test_permission_flow_surface_frozen
+    层级: 单元
+  假设 permission 面为冻结表面
+  当 快照测试在 `shadow-execpolicy` 对 Decision/ApprovalPolicy/PermissionKind 词表穷尽匹配
+  那么 加变体即编译失败且默认策略与 `--no-approve` 拦截语义被钉死
+
+场景: MCP 配置词表冻结
+  测试:
+    过滤: test_mcp_config_vocabulary_frozen
+    层级: 单元
+  假设 MCP 配置格式为冻结表面
+  当 快照测试钉 `[mcp.servers]` 键表/方案集/默认值/声明形态
+  那么 跨形态杂键与越界方案报分类错误且默认 trusted 关闭超时 10s
+
+场景: 双会话台账一致
+  测试:
+    过滤: test_shipped_changelog_matches_migration_registry
+    层级: 单元
+  假设 changelog 与迁移表各持一份会话版本历史
+  当 守卫测试比对两侧版本集合
+  那么 集合相等且钉满 1 到当前版本全链
 
 ## 排除范围
 

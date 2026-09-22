@@ -1,13 +1,20 @@
 //! `shadow-contract` — external contract stability (contract 034).
 //!
 //! After v1 the following surfaces are frozen and may only change through a
-//! versioned migration (never silently):
-//! - CLI flags and command semantics
-//! - SDK type surface
-//! - session JSONL format
-//! - configuration schema
-//! - permission flow semantics
-//! - MCP configuration format
+//! versioned migration (never silently). Each frozen surface carries a
+//! named guard — the enforcement point a drift test fails at:
+//! - CLI flags and command semantics — the live-vs-frozen clap gate in
+//!   `shadow-cli` (`test_cli_contract_stable`)
+//! - SDK type surface — the SDK conformance suite (contract 022,
+//!   `shadow-sdk`); this crate only registers changes
+//! - session JSONL format — the migration chain and the pinned version
+//!   assertions in this crate
+//! - configuration schema — the features catalogue's unknown-key hard
+//!   error (`shadow-config`) plus registration here
+//! - permission flow semantics — the frozen-flow snapshot in
+//!   `shadow-execpolicy`'s tests
+//! - MCP configuration format — the frozen-vocabulary snapshot in
+//!   `shadow-config`'s tests
 //!
 //! This crate provides:
 //! - [`cli`] — the frozen CLI surface snapshot and the
@@ -27,7 +34,10 @@ pub mod upstream;
 pub mod versioning;
 
 pub use cli::{CliCommand, CliContract, cli_surface, regression_report};
-pub use migration::{migrate_header, migrate_session_lines};
+pub use migration::{
+    HeaderMigration, MigrationError, SessionMigration, StepKind, migrate_header, migrate_session,
+    migrate_session_lines,
+};
 pub use upstream::{UpstreamBaseline, UpstreamChange, baseline, regression as upstream_regression};
 pub use versioning::{
     BreakingChange, ChangeLog, MigrationStep, Surface, VersioningError, shipped_changelog,

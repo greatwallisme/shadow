@@ -1,13 +1,13 @@
 # shadow-contract — 外部契约稳定性（034）
 
-v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默破坏）：CLI flags 与子命令语义、SDK 类型表面、session JSONL 格式、配置 schema、权限流语义、MCP 配置格式。
+v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默破坏）：CLI flags 与子命令语义、SDK 类型表面、session JSONL 格式、配置 schema、权限流语义、MCP 配置格式。每面有具名守卫：CLI=shadow-cli 活表面门、SDK=022 conformance 套件、session=本 crate 迁移链钉、config=features 目录未知键硬报错、permission=shadow-execpolicy 冻结流快照、MCP=shadow-config 配置词表快照。
 
 ## 模块
 
-- `cli.rs` — 冻结 CLI 表面快照 + `contract_regression` 比对（活表面漂移即失败）；`shadow-cli` 改 flags/子命令必须同步这里
-- `versioning.rs` — 破坏性变更登记：每个变更带版本号与迁移路径
-- `migration.rs` — session JSONL 加载时迁移（事件保全；未知未来版本拒绝）；`shadow-rollout` resume 接线调用
-- `upstream.rs` — provider 上游兼容基线：钉住的 API 版本 → owner 模块映射，漂移即回归失败；`shadow-provider` 适配器改动必须同步
+- `cli.rs` — 冻结 CLI 表面快照 + `contract_regression` 比对（活表面漂移即失败，按名字集合比对）；`shadow-cli` 改 flags/子命令必须同步这里
+- `versioning.rs` — 破坏性变更登记：每个变更带版本号与迁移路径；版本号=该面目标 schema 版本（v1=冻结基线，各面一致）
+- `migration.rs` — session JSONL 加载时迁移（`migrate_session` 单变换，头行+事件行全过；事件级步由 `StepKind::EventRewrite` 标记，`apply_step` 穷尽臂强制落变换；越界版本号不截断直接拒绝）；`shadow-rollout` `read_session` 已接线
+- `upstream.rs` — provider 上游兼容基线：钉住的 API 版本 → owner 模块映射，`excluded` 排除区变更报有意忽略，漂移即回归失败；`shadow-provider` 适配器改动必须同步
 
 ## 验证
 
