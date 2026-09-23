@@ -1969,13 +1969,21 @@ pub(crate) fn resume_into_session(
     // profile after a switch).
     model.startup_profile = loaded.startup_profile;
     model.clear_timeline();
+    // The counter reset precedes the replay (178 revision 2026-09-23
+    // review): the loaded stream carries the target session's own
+    // TurnStarted / TurnUsage rows — provider truth (contract 150) — and
+    // the replay rebuilds the turn count and the ↑↓ flow from them. Reset
+    // AFTER the replay would wipe exactly those just-restored totals and
+    // the footer would show zero for a session that already spent tokens,
+    // while skipping the reset would leak the previous session's flow into
+    // the switched-to display when the target has no usage rows yet.
+    model.reset_session_counters();
     for event in loaded.events.iter().cloned() {
         model.apply(event);
     }
     model.flush_text();
     model.archive_unstopped_subagent_rows();
     model.clear_live_tool_cards();
-    model.reset_session_counters();
     let id8: String = target.chars().take(8).collect();
     let title_note = store
         .session_title(target)
@@ -7099,19 +7107,18 @@ fn refresh_stats(agent: &AgentLoop, model: &mut Model, branch: &str) {
     // sub-percent steps, so an integer percent readout swallowed the
     // movement.
     let cache_hit = agent.hit_rate_snapshot().get();
-    // Token flow stays whatever the TurnUsage events accumulated in the
-    // model (contract 150): provider truth is the only source — the loop
-    // never rewrites it from diagnostics polling or text estimates.
-    let tokens_in = model.stats.tokens_in;
-    let tokens_out = model.stats.tokens_out;
+    // The token flow is NOT rebuilt here (178 revision 2026-09-23 review):
+    // the footer reads the model's TurnUsage accumulator directly via
+    // `usage_flow` (contract 150, provider truth — the loop never rewrites
+    // it from diagnostics polling or text estimates). The stats snapshot
+    // therefore carries no tokens mirror, and no reset can leave a stale
+    // flow riding every refresh.
     model.stats = shadow_tui::render::UiStats {
         ctx_used: used,
         ctx_window: window,
         // Tenths of a percent (0..=1000): the display layer renders the
         // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,
-        tokens_in,
-        tokens_out,
         branch: branch.to_owned(),
     };
 }
@@ -11481,8 +11488,11 @@ mod tests {
         // needed for the assertion).
         let usage = turn_usage_event(99, 700, 300, 120);
         model.apply(usage);
-        assert_eq!(model.stats.tokens_in, 1000, "live in-flight update");
-        assert_eq!(model.stats.tokens_out, 120, "live in-flight output");
+        assert_eq!(
+            model.usage_flow(),
+            (1000, 120),
+            "live in-flight update reaches the flow the footer reads"
+        );
         notify.notify_one();
         let _events = run.await.expect("turn completes");
     }
@@ -16853,6 +16863,43 @@ mod tests {
             shadow_protocol::StartupProfile::Minimal,
             "the marker folds to the target session's header profile"
         );
+    }
+
+    #[test]
+    fn test_resume_switch_replays_usage_into_counters() {
+        // 178 revision 2026-09-23 review: the counter reset precedes the
+        // replay. The target session's persisted TurnUsage rows are provider
+        // truth (contract 150) and the replay rebuilds the ↑↓ flow from
+        // them — a reset AFTER the replay wiped exactly those totals and
+        // the footer showed zero for a session that had already spent
+        // tokens, while no reset would leak the previous session's flow.
+        let (store, _dir) = temp_store();
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(
+                &id,
+                &[
+                    prompt_event("priced work"),
+                    turn_usage_event(2, 700, 300, 120),
+                    turn_usage_event(3, 99, 1, 80),
+                ],
+            )
+            .expect("appends");
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        // The previous session's flow must not leak through the switch.
+        model.apply(turn_usage_event(1, 4_100, 900, 900));
+        let mut session_id: Option<String> = None;
+        super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &id)
+            .expect("resumes");
+        assert_eq!(
+            model.usage_flow(),
+            (1_100, 200),
+            "the replayed usage replaces the previous session's flow"
+        );
+        assert_eq!(model.turn_count, 0, "no TurnStarted rows, no turns shown");
     }
 
     /// One slash submission through the route arm with an explicit

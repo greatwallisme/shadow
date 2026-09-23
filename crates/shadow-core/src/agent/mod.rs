@@ -3158,6 +3158,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_restore_messages_replaces_conversation_and_drops_anchor() {
+        // The restore face is a conversation SWAP, not an append (178
+        // revision 2026-09-23 review): the mid-session switch (192) and the
+        // rewind conversation arm (193) seed a LIVE loop whose store, usage
+        // anchor and collapse spans still belong to the previous session.
+        // Replacing the conversation therefore drops every
+        // conversation-derived surface — the same rule clear_session and the
+        // compaction rebuilds apply — or the wire prefix doubles (the loaded
+        // history appends to the old one) and the ctx snapshot stays pinned
+        // at the previous session's anchored total.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let old: Vec<shadow_provider::ChatMessage> = (0..6)
+            .map(|i| shadow_provider::ChatMessage::text("user", format!("old {i}")))
+            .collect();
+        loop_.restore_messages(old);
+        // A usage anchor left by the previous session's last provider report:
+        // its covered prefix is not part of the loaded conversation.
+        loop_.usage_anchor = Some((4_000, 1_000, 200, 6));
+        let fresh: Vec<shadow_provider::ChatMessage> = (0..3)
+            .map(|i| shadow_provider::ChatMessage::text("user", format!("new {i}")))
+            .collect();
+        loop_.restore_messages(fresh);
+        assert_eq!(
+            loop_.messages().len(),
+            3,
+            "the loaded history replaces the previous conversation, not appends"
+        );
+        assert!(
+            loop_.usage_anchor.is_none(),
+            "the anchor priced the replaced conversation and drops with it"
+        );
+        let (used, _window) = loop_.ctx_snapshot().get();
+        assert!(used > 0, "the loaded conversation meters on its own");
+    }
+
     #[tokio::test]
     async fn test_clear_session_then_turn_runs_fresh() {
         // After a clear, the next turn runs against an empty conversation:

@@ -386,7 +386,29 @@ impl AgentLoop {
     /// prefix, so it is frozen immediately: the 005 immutability boundary must
     /// hold after resume, or a resumed message could be mutated and break the
     /// stable prefix (contract 044).
+    ///
+    /// The restore is a conversation SWAP, not an append (178 revision
+    /// 2026-09-23 review): the mid-session switch (192) and the rewind
+    /// conversation arm (193) funnel a LIVE loop through here with the
+    /// previous session's store, usage anchor, collapse spans and request
+    /// memo still armed, so every conversation-derived surface drops with
+    /// the replaced store — the same rule `clear_session` and the compaction
+    /// rebuilds apply. On a fresh loop (boot resume, the memory/dream child
+    /// loops) each drop is a no-op.
     pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.messages = crate::context::MessageStore::new();
+        // Stale collapse spans are store INDICES of the replaced conversation
+        // (contract 200): kept, they would slice the loaded history on the
+        // very next metering.
+        self.collapse_store.clear();
+        self.request_cache = None;
+        self.rebuild_head_len = None;
+        // The loaded conversation is not the one the last provider report
+        // priced (178 revision 2026-09-23): a surviving anchor would pin the
+        // ctx snapshot at the previous session's charged total until the
+        // next turn re-anchors — the same rule the compaction restores
+        // already apply.
+        self.usage_anchor = None;
         for message in messages {
             self.messages.push(message);
         }

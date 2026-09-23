@@ -1084,14 +1084,13 @@ pub struct UiStats {
     /// round-half-up at the display layer), when the session has recorded
     /// provider usage.
     pub cache_hit: Option<u32>,
-    /// Input tokens (prompt = cache hit + miss, accumulated from TurnUsage
-    /// provider truth — contract 150).
-    pub tokens_in: u64,
-    /// Output tokens (provider completion counts, accumulated from TurnUsage
-    /// provider truth — contract 150).
-    pub tokens_out: u64,
     /// Git branch short name, or the cwd short name outside a repo.
     pub branch: String,
+    // The ↑↓ token flow is NOT carried here (178 revision 2026-09-23
+    // review): it lives only in the model's TurnUsage accumulator, read
+    // through [`Model::usage_flow`]. A second copy on the stats snapshot
+    // had to be hand-synced at every write site and served stale totals
+    // whenever a reset missed one.
 }
 
 /// The full view state of the TUI, projected from [`Event`]s.
@@ -2659,12 +2658,13 @@ impl Model {
 
     /// Folds a TurnUsage event into the session-cumulative token flow
     /// (contract 150): provider truth only — the footer's numbers come from
-    /// these events alone, never from a local text estimate.
+    /// these events alone, never from a local text estimate. The
+    /// accumulator is the single source: the footer and `refresh_stats`
+    /// read it through [`Self::usage_flow`], so there is no display mirror
+    /// to re-sync here.
     fn apply_turn_usage(&mut self, hit: u64, miss: u64, completion: u64) {
         self.usage_in = self.usage_in.saturating_add(hit).saturating_add(miss);
         self.usage_out = self.usage_out.saturating_add(completion);
-        self.stats.tokens_in = self.usage_in;
-        self.stats.tokens_out = self.usage_out;
     }
 
     fn apply_reasoning_delta(&mut self, text: &str) {
@@ -3887,17 +3887,24 @@ impl Model {
         self.reset_usage_flow();
     }
 
-    /// Zeroes the token flow (`↑↓`) — the accumulator AND the footer mirror
-    /// together (`/compact` restart, 178 revision 2026-09-23). The mirror
-    /// must never be left behind: `refresh_stats` preserves
-    /// `stats.tokens_*` (contract 150, provider truth) and only
-    /// [`Self::apply_turn_usage`] re-syncs it, so a stale mirror would ride
-    /// every refresh until the next conversation's first usage event.
+    /// The token flow (`↑↓`) as `(input, output)` — the TurnUsage
+    /// accumulator read directly (contract 150, provider truth). The former
+    /// `stats.tokens_*` display mirror is retired (178 revision 2026-09-23
+    /// review): it duplicated the accumulator and had to be hand-synced at
+    /// every write site, which is exactly how a stale flow rode every
+    /// footer refresh.
+    #[must_use]
+    pub fn usage_flow(&self) -> (u64, u64) {
+        (self.usage_in, self.usage_out)
+    }
+
+    /// Zeroes the token flow (`↑↓`) accumulator (`/compact` restart, 178
+    /// revision 2026-09-23). The footer and `refresh_stats` read the
+    /// accumulator through [`Self::usage_flow`], so zeroing it here is the
+    /// whole reset — no second surface to keep in lockstep.
     pub fn reset_usage_flow(&mut self) {
         self.usage_in = 0;
         self.usage_out = 0;
-        self.stats.tokens_in = 0;
-        self.stats.tokens_out = 0;
     }
 
     /// Pushes an operator-facing warning notice. Mid-session diagnostics that
@@ -4149,10 +4156,10 @@ fn preview_scene_stats() -> Model {
         ctx_used: 55_000,
         ctx_window: 100_000,
         cache_hit: Some(990),
-        tokens_in: 12_000,
-        tokens_out: 3_400,
         branch: "main".to_owned(),
     };
+    model.usage_in = 12_000;
+    model.usage_out = 3_400;
     model
 }
 
@@ -6184,12 +6191,9 @@ impl Renderer {
                 Some(self.palette.ok),
             ));
         }
+        let (flow_in, flow_out) = model.usage_flow();
         segments.push((
-            format!(
-                "↑{} ↓{}",
-                fmt_tokens(model.stats.tokens_in),
-                fmt_tokens(model.stats.tokens_out)
-            ),
+            format!("↑{} ↓{}", fmt_tokens(flow_in), fmt_tokens(flow_out)),
             None,
         ));
         if !model.stats.branch.is_empty() {
@@ -6402,10 +6406,10 @@ mod tests {
             ctx_used: 50_000,
             ctx_window: 100_000,
             cache_hit: Some(990),
-            tokens_in: 12_000,
-            tokens_out: 3_400,
             branch: "main".to_owned(),
         };
+        model.usage_in = 12_000;
+        model.usage_out = 3_400;
         model
     }
 
@@ -9163,49 +9167,28 @@ mod tests {
         assert!(model.text.content().trim().is_empty(), "archive cleared");
         assert_eq!(model.turn_count, 4, "turn count survives a fold");
         assert_eq!(model.usage_in, 900, "usage survives a fold");
-        // /clear path: fold + counters (mirror included).
-        model.stats.tokens_in = 900;
-        model.stats.tokens_out = 120;
+        // /clear path: fold + counters.
         model.reset_session_counters();
         assert_eq!(model.turn_count, 0);
         assert_eq!(model.usage_in, 0);
         assert_eq!(model.usage_out, 0);
-        assert_eq!(
-            model.stats.tokens_in, 0,
-            "mirror zeroed with the accumulator"
-        );
-        assert_eq!(
-            model.stats.tokens_out, 0,
-            "mirror zeroed with the accumulator"
-        );
         // The wrapped-height cache is invalidated: a fresh measure works.
         let _ = model.wrapped_height();
     }
 
     #[test]
-    fn test_reset_usage_flow_zeroes_accumulator_and_mirror() {
+    fn test_reset_usage_flow_zeroes_accumulator() {
         // /compact restarts the token flow (178 revision 2026-09-23) while
-        // the turn count and the ctx display survive: the mirror MUST be
-        // zeroed with the accumulator, or refresh_stats (which preserves
-        // stats.tokens_*) keeps serving the stale footer until the next
-        // conversation's first usage event.
+        // the turn count and the ctx display survive. The accumulator is
+        // the single flow source — the footer and refresh_stats read it
+        // through usage_flow (the former stats.tokens_* display mirror is
+        // retired), so zeroing it here is the whole reset.
         let mut model = Model::new();
         model.turn_count = 4;
         model.usage_in = 900;
         model.usage_out = 120;
-        model.stats.tokens_in = 900;
-        model.stats.tokens_out = 120;
         model.reset_usage_flow();
-        assert_eq!(model.usage_in, 0, "accumulator zeroed");
-        assert_eq!(model.usage_out, 0, "accumulator zeroed");
-        assert_eq!(
-            model.stats.tokens_in, 0,
-            "mirror zeroed with the accumulator"
-        );
-        assert_eq!(
-            model.stats.tokens_out, 0,
-            "mirror zeroed with the accumulator"
-        );
+        assert_eq!(model.usage_flow(), (0, 0), "flow accumulator zeroed");
         assert_eq!(model.turn_count, 4, "turn count survives a flow reset");
     }
 
@@ -11177,10 +11160,10 @@ mod tests {
             ctx_used: 50_000,
             ctx_window: 100_000,
             cache_hit: Some(990),
-            tokens_in: 12_000,
-            tokens_out: 3_400,
             branch: "main".to_owned(),
         };
+        model.usage_in = 12_000;
+        model.usage_out = 3_400;
         let footer = footer_joined(&mut model, 120);
         assert!(footer.contains("deepseek"), "model always visible");
         assert!(footer.contains("ctx 50.0%"), "ctx% always visible");
@@ -11725,10 +11708,10 @@ mod tests {
             ctx_used: 50_000,
             ctx_window: 100_000,
             cache_hit: Some(990),
-            tokens_in: 12_000,
-            tokens_out: 3_400,
             branch: "main".to_owned(),
         };
+        model.usage_in = 12_000;
+        model.usage_out = 3_400;
         let footer = footer_joined(&mut model, 60);
         assert!(footer.contains("hit 99.0%"), "hit rate visible: {footer:?}");
         assert!(
@@ -12063,10 +12046,10 @@ mod tests {
             ctx_used: 50_000,
             ctx_window: 100_000,
             cache_hit: Some(970),
-            tokens_in: 9_000,
-            tokens_out: 1_200,
             branch: "main".to_owned(),
         };
+        model.usage_in = 9_000;
+        model.usage_out = 1_200;
         model.prompt = "继续".to_owned();
         let lines = render_lines(&mut model, 100, 24);
         let joined = lines.join("\n");
