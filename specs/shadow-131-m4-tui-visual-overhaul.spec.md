@@ -49,13 +49,18 @@ TUI（pi、claude-code、codex）观感差距大。
   （按工具名提取：bash→command 参数、read/grep/glob→path、edit/write→path、ssh→action，fallback 单行
   JSON）+ 输出 `⎿` 缩进（dim）+ diff 双色保留。
 - **通知分级**：`·`(信息) / `⚠`(警告·黄) / `✖`(错误·红) / `ⓘ`(安全提示·青)。
-- **header 1 行**：`shadow · run|idle`（`{model} ({provider})` 身份段已由 151 迁往 footer）。
+- **header 1 行**：纯品牌行 `shadow`（`{model} ({provider})` 身份段已由 151 迁往 footer；
+  **2026-09-23 修订（用户 findings）**：`run|idle` 状态词迁往活动行——旧实现以
+  `model.turn` 判状态，而它是 footer 身份段字段（首个回合后永为 `Some`），
+  状态词自首回合起永久卡 `run`、`idle` 从不可见，状态源唯一改归 `activity.running`）。
   活动指示（`●⇄◌` working 闪烁 / `●` streaming + 时长；2026-09-10 修订）
   **2026-09-21 迁移（用户 findings，人机功效：注视点在内容区底部而非顶部）**：
-  自 header 右侧迁出为独立**活动行**，驻内容区底部、输入栏上缘线之上——仅回合
-  活动时占 1 行（idle 零行，布局带与滚动算术零漂移）；极矮终端（高度<8）随输入带
+  自 header 右侧迁出为独立**活动行**，驻内容区底部、输入栏上缘线之上；极矮终端（高度<8）随输入带
   一并丢弃；glyph、分级时长、30s 超限告警升级与 compacting 专文案整体随迁
   （151 工具卡 blink marker 与活动行仍同 `running_card_marker` 单源同相位）。
+  **2026-09-23 常驻化（用户定夺）**：活动行恒占 1 行——运行显 `● run {分级时长}`
+  （compacting 时状态词换专文案 `● compacting {分级时长}`），idle 显暗色 `idle`
+  字样；布局带与滚动算术按恒 1 行计。
   时长分级格式（2026-08-30 原地修订，用户 findings）：`<60s → Ns`；`<1h → Nm Ns`
   （如 `2m 5s`，整分显 `2m 0s`）；`>=1h → Nh Nm Ns`（如 `1h 2m 3s`）——纯
   `activity_label(elapsed_secs)` 函数职责，空格分隔、达到的档位各段恒显
@@ -254,11 +259,19 @@ TUI（pi、claude-code、codex）观感差距大。
   那么 活动行恰为输入栏上缘线之上的一行，含闪烁 glyph 与分级时长，
       且 header 行无指示器残留
 
-场景: idle 帧无活动行
-  测试: test_idle_frame_drops_activity_row
+场景: header 纯品牌行且状态词驻活动行（2026-09-23 修订）
+  测试: test_header_drops_model_footer_keeps
+  假设 已有回合的模型渲染一帧
+  当 读取完整帧行
+  那么 header 行仅含品牌 `shadow`、无 run/idle 状态词与模型身份段，
+      footer 仍携带模型段
+
+场景: idle 帧活动行显 idle（2026-09-23 常驻化）
+  测试: test_idle_frame_activity_row_shows_idle
   假设 idle 模型渲染一帧
   当 读取完整帧行
-  那么 无活动行占位（布局带收敛，帧形与迁移前 idle 帧一致）
+  那么 输入栏上缘线之上的常驻活动行显暗色 `idle` 字样，
+      且全程无指示器 glyph（闪烁专属运行态）
 
 场景: 极矮终端丢弃活动行
   测试: test_short_terminal_drops_activity_row

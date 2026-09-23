@@ -4241,13 +4241,13 @@ impl Renderer {
         // absorbs the difference (its `.max(1)` floor unchanged).
         let footer_lines = self.footer_lines(model, area.width);
         let footer_height = u16::try_from(footer_lines.len()).unwrap_or(u16::MAX);
-        // The activity row (contract 131 2026-09-21 migration) exists only
-        // while a turn runs: idle frames collapse the band to zero rows, so
-        // the layout — and every height the scroll arithmetic derives from —
-        // keeps the pre-migration idle shape. Extremely short terminals drop
-        // it together with the input band.
+        // The activity row (contract 131 2026-09-23 revision) is a
+        // permanent band: running shows the glyph + state word + elapsed,
+        // idle shows the dim `idle` word — the run state is visible in both
+        // regimes. Extremely short terminals drop it together with the
+        // input band.
         let activity_line = self.activity_line(model);
-        let activity_height = u16::from(activity_line.is_some() && !short);
+        let activity_height = u16::from(!short);
         let chrome = 2
             + input_rule
             + input_height
@@ -4299,7 +4299,7 @@ impl Renderer {
         let measured = Self::measured_content_height(model, content_area.width);
         model.set_measured_height(measured);
 
-        frame.render_widget(Paragraph::new(self.header_line(model)), header);
+        frame.render_widget(Paragraph::new(self.header_line()), header);
         frame.render_widget(
             Paragraph::new(Line::from(Span::raw("─".repeat(area.width as usize)))),
             sep,
@@ -4312,10 +4312,8 @@ impl Renderer {
         // The activity row sits between the timeline and the input band's top
         // rule (contract 131 2026-09-21 migration): the run state renders at
         // the operator's fixation point, right above the editor.
-        if activity_height > 0
-            && let Some(line) = activity_line
-        {
-            frame.render_widget(Paragraph::new(line), activity);
+        if activity_height > 0 {
+            frame.render_widget(Paragraph::new(activity_line), activity);
         }
         // The input band rules render with the input's presence (contract 131
         // revision): a full-width solid line above and below the editor.
@@ -5424,45 +5422,52 @@ impl Renderer {
         frame.render_widget(Paragraph::new(lines), rect);
     }
 
-    /// One-line header: brand + run state (contract 131). The animated
-    /// activity indicator no longer lives here — the 2026-09-21 migration
-    /// moved it to the band directly above the input rule (see
-    /// [`Self::activity_line`]), the operator's fixation point.
-    fn header_line<'a>(&self, model: &Model) -> Line<'a> {
-        // Model identity lives ONLY in the footer stats (contract 151): the
-        // header carries the product mark and run state, no duplicate.
-        let mut spans = vec![self.span("shadow", Some(self.palette.accent))];
-        match &model.turn {
-            Some(_) => spans.push(Span::raw(" · run")),
-            None => spans.push(Span::raw(" · idle")),
-        }
-        Line::from(spans)
+    /// One-line header: the brand mark only (contract 131 2026-09-23
+    /// revision). The `run|idle` state word moved to the activity band next
+    /// to the elapsed label: the header's old source (`model.turn`) is the
+    /// footer's sticky model-identity field — `Some` forever after the
+    /// first turn — so the word it rendered was wedged on `run` from the
+    /// first turn on, while [`Self::activity_line`]'s `activity.running` is
+    /// the one true run-state source.
+    fn header_line<'a>(&self) -> Line<'a> {
+        Line::from(vec![self.span("shadow", Some(self.palette.accent))])
     }
 
-    /// The activity row (contract 131 2026-09-21 migration): the animated
-    /// glyph plus the tiered elapsed label — or the dedicated compacting
-    /// label (contract 027) — rendered in the band directly above the input
-    /// rule. `None` when no turn runs, which collapses the layout band to
-    /// zero rows so idle frames keep their pre-migration shape.
-    fn activity_line<'a>(&self, model: &Model) -> Option<Line<'a>> {
+    /// The activity row (contract 131 2026-09-23 revision): a PERMANENT
+    /// one-row band directly above the input rule — the operator's fixation
+    /// point. A running turn renders the animated glyph, the state word and
+    /// the tiered elapsed label; idle renders the dim `idle` word, so the
+    /// run state is visible in both regimes (the old `Option` shape
+    /// collapsed the band to zero rows on idle frames).
+    fn activity_line<'a>(&self, model: &Model) -> Line<'a> {
         // The activity indicator and the pending tool-card markers share
         // one source: `running_card_marker` supplies the glyph, the blink
         // color AND the 30s warn escalation (2026-09-14 review fix), so
         // the two surfaces cannot drift.
-        let (glyph, color) =
-            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error)?;
+        let Some((glyph, color)) =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error)
+        else {
+            // Idle renders the dim `idle` word (2026-09-23 revision): the
+            // band is permanent, so the run state is visible in both
+            // regimes instead of the retired collapse-to-zero-rows shape.
+            return Line::from(self.span("idle", Some(self.palette.dim)));
+        };
         // The compacting phase (contract 027 revision, claude-code parity)
-        // replaces the elapsed label with the dedicated spinner text — a
+        // replaces the state word with the dedicated spinner text — a
         // compaction is one LLM request with no intermediate progress to
         // report, so the spinner + elapsed seconds ARE the whole feedback
         // surface.
-        let label = if model.activity.compacting {
-            format!("compacting {}", activity_label(model.activity.elapsed_secs))
+        let state = if model.activity.compacting {
+            "compacting"
         } else {
-            activity_label(model.activity.elapsed_secs)
+            "run"
         };
-        Some(Line::from(
-            self.span(format!("{glyph} {label}"), Some(color)),
+        Line::from(self.span(
+            format!(
+                "{glyph} {state} {}",
+                activity_label(model.activity.elapsed_secs)
+            ),
+            Some(color),
         ))
     }
 
@@ -6352,15 +6357,14 @@ mod tests {
     /// The footer region as rendered rows (contract 212): the footer is no
     /// longer a single row — the LAST n rows of the frame are its packed
     /// lines, with n from the same single-source packing. The frame is
-    /// rendered tall enough (`rows + 7`, plus the activity row while a turn
-    /// runs — contract 131 2026-09-21 migration) that the layout never has
+    /// rendered tall enough (`rows + 8` — the permanent activity row rides
+    /// in chrome since the 2026-09-23 revision) that the layout never has
     /// to compress the footer (chrome = header+sep+activity+2 rules+input+
     /// footer rows, content pane keeps 2 rows).
     fn footer_rows(model: &mut Model, width: u16) -> Vec<String> {
         let counter = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let rows = counter.footer_lines(model, width).len();
-        let height =
-            u16::try_from(rows + 7 + usize::from(model.activity.running)).unwrap_or(u16::MAX);
+        let height = u16::try_from(rows + 8).unwrap_or(u16::MAX);
         let lines = render_lines(model, width, height);
         let rows = rows.min(lines.len());
         lines[lines.len() - rows..].to_vec()
@@ -7355,12 +7359,13 @@ mod tests {
 
     #[test]
     fn test_golden_frame_render() {
-        // Contract 131 frame (contract 212 revision): one-line header
-        // (brand + model + provider), a separator, the markdown timeline
-        // (`• ` bullet), the rule-bounded input band and the stats footer
-        // (`ask · default` state + stats) — at 40 columns the footer packs
-        // onto TWO rows (model identity, then the remaining stats) and the
-        // content pane yields one row for it.
+        // Contract 131 frame (contract 212 + 2026-09-23 revisions): one-line
+        // brand header, a separator, the markdown timeline (`• ` bullet),
+        // the permanent activity band (`idle` on a turnless frame), the
+        // rule-bounded input band and the stats footer (`ask · default`
+        // state + stats) — at 40 columns the footer packs onto TWO rows
+        // (model identity, then the remaining stats) and the content pane
+        // yields one row for it.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
@@ -7369,11 +7374,11 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "shadow · run                            ",
+                "shadow                                  ",
                 "────────────────────────────────────────",
                 "• Hello, world!                         ",
                 "Second line.                            ",
-                "                                        ",
+                "idle                                    ",
                 "────────────────────────────────────────",
                 "❯                                       ",
                 "────────────────────────────────────────",
@@ -8552,8 +8557,12 @@ mod tests {
 
     #[test]
     fn test_header_drops_model_footer_keeps() {
-        // Model identity lives only in the footer (contract 151): the header
-        // shows the run state, the footer carries the model segment.
+        // Model identity lives only in the footer (contract 151) and the
+        // header is the bare brand line (contract 131 2026-09-23 revision):
+        // the run-state word lives in the permanent activity band, sourced
+        // from activity.running — never from model.turn, the footer's
+        // sticky identity field that wedged the old header on `run` from
+        // the first turn on.
         let mut model = Model::new();
         model.apply(turn_started());
         let lines = render_lines(&mut model, 60, 8);
@@ -8563,7 +8572,11 @@ mod tests {
             !header.contains("deepseek"),
             "header drops model: {header:?}"
         );
-        assert!(header.contains("run"), "run state present");
+        assert!(
+            !header.contains("run") && !header.contains("idle"),
+            "header drops the state word: {header:?}"
+        );
+        assert!(header.contains("shadow"), "brand present: {header:?}");
         assert!(
             footer.contains("deepseek"),
             "footer keeps model: {footer:?}"
@@ -9069,11 +9082,11 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_frame_drops_activity_row() {
-        // Contract 131 2026-09-21 migration: an idle frame collapses the
-        // activity band to zero rows — the frame shape is exactly the
-        // pre-migration idle layout (content flows into the rule-bounded
-        // input band with nothing in between).
+    fn test_idle_frame_activity_row_shows_idle() {
+        // Contract 131 2026-09-23 revision: the activity band is permanent —
+        // an idle frame shows the dim `idle` word on the row above the input
+        // top rule, so the run state stays visible in both regimes (the old
+        // shape collapsed the band to zero rows on idle).
         let mut model = Model::new();
         let lines = render_lines(&mut model, 40, 10);
         let input_row = lines
@@ -9087,8 +9100,8 @@ mod tests {
         );
         assert_eq!(
             lines[input_row - 2].trim(),
-            "",
-            "no activity band above the rule when idle"
+            "idle",
+            "the permanent band shows the idle word when no turn runs"
         );
         assert!(
             lines
@@ -9778,9 +9791,11 @@ mod tests {
         // structural assertion is exact equality with the renderer's actual
         // content rows: scan the content pane (rows 2.. until the first
         // fully blank row followed by the input band) and compare counts.
-        // The pane is 306 - header(1) - sep(1) - band(3) - footer(1) = 300;
-        // content must fit.
-        let content: Vec<&str> = rows.iter().take(302).skip(2).map(String::as_str).collect();
+        // The pane is 306 - header(1) - sep(1) - input band(3) - permanent
+        // activity row(1, 2026-09-23) - footer(1) = 299; content must fit.
+        // The scan window stops BEFORE the activity row — the `idle` word
+        // is chrome, not content, and would read as a phantom last row.
+        let content: Vec<&str> = rows.iter().take(301).skip(2).map(String::as_str).collect();
         // Walk from the end: the trailing blank filler rows belong to the
         // pane, not the content. The content row count = index of the last
         // non-blank row + 1 (blank interior rows are preserved rows, so the
@@ -9802,7 +9817,7 @@ mod tests {
         );
         // And the bound is tight: scrolling to max reaches the last row.
         assert!(
-            model.max_scroll() as usize + 300 >= bound,
+            model.max_scroll() as usize + 299 >= bound,
             "max scroll reaches the content end"
         );
     }
@@ -10071,9 +10086,7 @@ mod tests {
             elapsed_secs: super::ACTIVITY_WARN_SECS + 1,
             ..Activity::idle()
         };
-        let wedged = renderer
-            .activity_line(&model)
-            .expect("the running turn renders the activity row");
+        let wedged = renderer.activity_line(&model);
         assert_eq!(
             wedged.spans.last().and_then(|span| span.style.fg),
             Some(warn),
@@ -10089,9 +10102,7 @@ mod tests {
             streaming: false,
             ..Activity::idle()
         };
-        let fresh = renderer
-            .activity_line(&model)
-            .expect("the running turn renders the activity row");
+        let fresh = renderer.activity_line(&model);
         assert_eq!(
             fresh.spans.last().and_then(|span| span.style.fg),
             Some(Color::Cyan),
@@ -11811,7 +11822,9 @@ mod tests {
         // prompt become row breaks — the box grows instead of clipping.
         let mut model = Model::new();
         model.prompt = "列出目录里的文件\n第二行".to_owned();
-        let lines = render_lines(&mut model, 60, 8);
+        // Nine rows (one over the pre-2026-09-23 shape): the permanent
+        // activity band takes one chrome row, so both input rows fit.
+        let lines = render_lines(&mut model, 60, 9);
         // Wide glyphs occupy two cells in the TestBackend projection, so the
         // rows read with a continuation space after each CJK character. The
         // first row carries the `❯ ` prefix; the second row has none.
@@ -11936,7 +11949,10 @@ mod tests {
         // double-Ctrl-C exit, and the slash commands are all listed.
         let mut model = Model::new();
         model.help = true;
-        let lines = render_lines(&mut model, 60, 12);
+        // One row taller than the pre-2026-09-23 shape: the permanent
+        // activity band takes one chrome row, and the overlay's last line
+        // (`?  close`) must stay on screen for the assertion.
+        let lines = render_lines(&mut model, 60, 13);
         let joined = lines.join("\n");
         for needle in ["↑/↓", "Ctrl+C", "/quit", "/exit", "?  close"] {
             assert!(joined.contains(needle), "help lists {needle}: {joined}");

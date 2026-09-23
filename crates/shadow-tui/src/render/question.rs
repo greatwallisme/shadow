@@ -306,6 +306,25 @@ impl QuestionView {
         self.pages[self.page].other_text.pop();
     }
 
+    /// Appends a pasted / IME-committed text chunk to the Other input under
+    /// the same targeting rule as typed characters. With bracketed paste on,
+    /// a clipboard paste and a whole-phrase IME commit both arrive as ONE
+    /// `Paste` event (the main input's contract 181 path), so Other typing
+    /// must accept the bulk form too or IME input silently never lands
+    /// (2026-09-23 fix). The answer box is single-line: newlines fold to
+    /// spaces (they are whitespace at commit-trim time only at the edges;
+    /// interior breaks would render as control noise inside one span).
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.cursor_on_other() {
+            return;
+        }
+        let folded: String = text
+            .chars()
+            .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+            .collect();
+        self.pages[self.page].other_text.push_str(&folded);
+    }
+
     /// Digit-key direct select (shadow's additive key): 1..=options picks
     /// that option, the Other row's number focuses it, and the footer
     /// item's number activates it. With the cursor ON the Other row the
@@ -896,6 +915,29 @@ mod tests {
         let action = view.enter();
         assert_eq!(action, QuestionAction::Submit);
         assert_eq!(view.answered_entries()[0].answer, "a, xz");
+    }
+
+    #[test]
+    fn test_other_row_captures_paste_text() {
+        // A clipboard paste or a whole-phrase IME commit arrives as ONE
+        // Paste event (bracketed paste, contract 181's main-input shape):
+        // with the cursor on the Other row the whole chunk lands in the
+        // box, interior newlines folded to spaces (single-line answer);
+        // with the cursor anywhere else nothing is typed.
+        let mut view = QuestionView::new(single_payload());
+        view.pages[0].cursor = view.payload.questions[0].options.len();
+        view.paste_text("列出目录里的文件\n第二个短语");
+        assert_eq!(
+            view.pages[0].other_text, "列出目录里的文件 第二个短语",
+            "paste lands wholesale with newlines folded"
+        );
+
+        let mut elsewhere = QuestionView::new(single_payload());
+        elsewhere.paste_text("misdirected");
+        assert!(
+            elsewhere.pages[0].other_text.is_empty(),
+            "paste off the Other row types nothing"
+        );
     }
 
     #[test]

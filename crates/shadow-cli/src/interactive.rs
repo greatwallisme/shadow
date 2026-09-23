@@ -6063,20 +6063,33 @@ fn apply_question_key(
 /// Routes one event while the question dialog owns the keyboard (contract
 /// 189 review fix): the ONE routing path shared by the idle and mid-turn
 /// sites — behavior identical in both, the caller decides repainting.
-/// Returns `true` when the event was consumed.
+/// Returns `true` when the event was consumed. A `Paste` event (clipboard
+/// paste or a whole-phrase IME commit — bracketed paste is on, and the
+/// main input's own test proves IME commits arrive as one Paste) is
+/// captured by the Other input when the cursor sits there and swallowed
+/// otherwise: the dialog keeps exclusive keyboard ownership, the text
+/// never leaks into the suspended editor (2026-09-23 fix — the unhandled
+/// Paste used to fall through to `key_router` and land in the hidden
+/// prompt line, which is why Other looked untypable for IME input).
 fn route_question_key(
     question_gate: &shadow_core::tools::ParkQuestionGate,
     model: &mut Model,
     event: &Event,
 ) -> bool {
-    if model.question.is_some()
-        && let Some(key) = question_view_key(event, true)
-    {
-        apply_question_key(question_gate, model, key);
-        true
-    } else {
-        false
+    if model.question.is_none() {
+        return false;
     }
+    if let Event::Paste(text) = event {
+        if let Some(view) = model.question.as_mut() {
+            view.paste_text(text);
+        }
+        return true;
+    }
+    if let Some(key) = question_view_key(event, true) {
+        apply_question_key(question_gate, model, key);
+        return true;
+    }
+    false
 }
 
 /// The option count of the approval view (contract 169 revision).
@@ -7184,8 +7197,8 @@ mod tests {
         bang_busy_rejection, bash_exec_event, classify_submit, cli_effort_to_display,
         cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c, key_router,
         mcp_panel_from, open_compact_pivot_picker, question_gate_with, question_view_key,
-        render_policy, route_submit, run_bang_command, run_partial_compact_command,
-        skill_line_override, start_bang_guard,
+        render_policy, route_question_key, route_submit, run_bang_command,
+        run_partial_compact_command, skill_line_override, start_bang_guard,
     };
 
     /// The question payload the interactive tests park with (one
@@ -7259,6 +7272,54 @@ mod tests {
         let _parked = gate2.resolve(shadow_protocol::QuestionOutcome::Declined);
         apply_question_key(&gate2, &mut model, QuestionKey::Escape);
         assert!(model.question.is_none(), "Esc closes the dialog");
+    }
+
+    #[test]
+    fn test_route_question_paste_captured_by_other_row() {
+        // Contract 189 2026-09-23 revision: a Paste event (a clipboard paste
+        // or a whole-phrase IME commit) with the cursor on the Other row
+        // lands in the box wholesale; off the Other row it is still
+        // CONSUMED and dropped — the dialog keeps exclusive keyboard
+        // ownership, so pasted text can never leak into the suspended
+        // prompt editor (the leak that made Other look untypable for IME
+        // input).
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = question_gate_with(tx);
+        let paste = Event::Paste("列出目录里的文件\n第二段".to_owned());
+
+        let mut model = Model::new();
+        let mut view = shadow_tui::render::QuestionView::new(test_question_payload());
+        view.pages[0].cursor = view.payload.questions[0].options.len();
+        model.question = Some(view);
+        assert!(
+            route_question_key(&gate, &mut model, &paste),
+            "the open dialog consumes the paste"
+        );
+        let view = model.question.as_ref().expect("dialog still open");
+        assert_eq!(
+            view.pages[0].other_text, "列出目录里的文件 第二段",
+            "paste lands wholesale with newlines folded"
+        );
+
+        let mut model = Model::new();
+        model.question = Some(shadow_tui::render::QuestionView::new(
+            test_question_payload(),
+        ));
+        assert!(
+            route_question_key(&gate, &mut model, &paste),
+            "the paste is swallowed even off the Other row"
+        );
+        let view = model.question.as_ref().expect("dialog still open");
+        assert!(
+            view.pages[0].other_text.is_empty(),
+            "nothing typed off the Other row"
+        );
+
+        let mut model = Model::new();
+        assert!(
+            !route_question_key(&gate, &mut model, &paste),
+            "a closed dialog never captures"
+        );
     }
 
     #[test]
