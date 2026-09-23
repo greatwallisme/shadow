@@ -253,9 +253,11 @@ const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 /// family plus the free read family plus bash (the 2026-09-23 revision's
 /// read-only pipeline / store-confined rm surface, gated at the
 /// [`ExtractionGate`]) — everything else never enters ANY forked child's
-/// tool table (the extraction child, the dream reflection child and the
-/// recall selector all narrow through this one builder, and the boundary
-/// stays registry-level by construction).
+/// tool table (the extraction child and the dream reflection child both
+/// narrow through this one builder; the recall selector narrows
+/// separately — it never sees bash or the write family at all, so
+/// `run_recall_selector` builds its own read/grep/glob table — and the
+/// boundary stays registry-level by construction).
 fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
     let child_registry = ToolRegistry::new();
     for name in EXTRACTION_TOOLS {
@@ -675,15 +677,10 @@ fn settle_core(
     baseline: Option<&[(PathBuf, String)]>,
     normalize_files: bool,
 ) -> Result<DreamSettleReport, shadow_memory::MemoryError> {
-    let before: Vec<(PathBuf, String)> = store
-        .topic_files()
-        .into_iter()
-        .filter_map(|path| {
-            std::fs::read_to_string(&path)
-                .ok()
-                .map(|content| (path.clone(), content))
-        })
-        .collect();
+    // The pre-settle store read — the same single source the dream pass's
+    // baseline uses (97afaf5 review F19: the scan loop existed here as a
+    // byte-identical second copy that drifts the moment one side changes).
+    let before = snapshot_topic_files(store);
     let mut report = DreamSettleReport::default();
     let mut entries: Vec<(String, shadow_memory::MemoryEntry)> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -827,7 +824,18 @@ pub async fn run_dream(
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
     let inputs = recaller.dream_inputs();
     let fork = agent.map(MemoryRecaller::fork_of);
-    dream_with_lock(inputs, fork, trigger, limits).await
+    let outcome = dream_with_lock(inputs, fork, trigger, limits).await;
+    // The model face covers the manual and exit arms too (97afaf5 review
+    // F13): a pass that rewrote topic files mid-session leaves the model's
+    // loaded copies stale exactly like the turn-end arm does — park the
+    // notice so the next turn head carries it. The exit arm's park is
+    // harmless: the process leaves before any drain reads the queue.
+    if let Ok(report) = &outcome
+        && !report.topics.is_empty()
+    {
+        park_stale_notice(&recaller.pending_stale, report.topics.clone());
+    }
+    outcome
 }
 
 /// Owned inputs for one dream pass (contract 180 2026-09-23 revision): the
@@ -859,23 +867,27 @@ impl MemoryRecaller {
     }
 }
 
-/// The turn-end dream task body (contract 180 2026-09-23 revision): the
-/// cooperative deadline comes from `dream_timeout_secs`, the outer backstop
-/// adds the same settle grace the exit arm uses, and the lifecycle pair
-/// rides the wired sink (faces without a session store skip persistence —
-/// the pass still runs; the manual/exit arms keep their own stderr faces).
-/// The turn-end dream task body (contract 180 2026-09-23 revision): the
-/// lifecycle pair is emitted in TRUE order — DreamStarted before the pass
-/// (the TUI status bar arms the moment dreaming begins, the CC spinner
-/// face), DreamFinished after it (clears the bar and carries the typed
-/// report) — with the CC `memory_saved` banner (`Improved N memories`,
-/// decoded 5236.js) and the stale notice parked for the next turn head in
-/// between when the reflection actually wrote topic files.
+/// The turn-end dream task body (contract 180 2026-09-23 revision; the
+/// 2026-09-24 revision arbitrates the lock BEFORE the pair — a locked-busy
+/// attempt stays silent, spec 180's zero-events pin, where the pair used
+/// to straddle the arbitration and land on every busy skip — and writes
+/// the consolidation stamp on every completed attempt). The cooperative
+/// deadline comes from `dream_timeout_secs`, the outer backstop adds the
+/// same settle grace the exit arm uses, and the lifecycle pair rides the
+/// wired sink (faces without a session store skip persistence — the pass
+/// still runs; the manual/exit arms keep their own stderr faces). The pair
+/// is emitted in TRUE order — DreamStarted after the lock is acquired but
+/// before the pass (the TUI status bar arms the moment dreaming begins,
+/// the CC spinner face), DreamFinished after it (clears the bar and
+/// carries the typed report) — with the CC `memory_saved` banner
+/// (`Improved N memories`, decoded 5236.js) and the stale notice parked
+/// for the next turn head in between when the reflection actually wrote
+/// topic files.
 async fn run_turn_end_dream(
     inputs: DreamInputs,
     fork: Option<Fork>,
     sink: Option<MemoryEventSink>,
-    notices: Arc<std::sync::Mutex<Option<MemoryStaleNotice>>>,
+    notices: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
     trace: Option<DebugTraceTx>,
 ) {
     let probe = |message: String| {
@@ -883,7 +895,26 @@ async fn run_turn_end_dream(
             trace.send("memory", message);
         }
     };
+    let store = inputs.store.clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(inputs.timeout_secs);
+    // The lock arbitrates BEFORE the lifecycle pair (spec 180, the
+    // locked-busy scenario): a busy lock means another pass is already
+    // running — the skip is silent (zero events) and the operator sees the
+    // live pass's own pair instead. An IO error on the lock file is the
+    // same shape: no attempt ran, so no pair and no stamp.
+    let lock = match acquire_consolidate_lock(&store) {
+        Ok(LockAcquisition::Acquired(lock)) => lock,
+        Ok(LockAcquisition::Busy | LockAcquisition::Race) => {
+            probe("turn-end dream: lock busy; silent skip (zero events)".to_owned());
+            return;
+        }
+        Err(error) => {
+            probe(format!(
+                "turn-end dream: lock io error {error}; silent skip"
+            ));
+            return;
+        }
+    };
     let started_ts = crate::agent::session_clock().now();
     if let Some(sink) = sink.as_ref() {
         sink(&[dream_started_event(
@@ -894,7 +925,7 @@ async fn run_turn_end_dream(
     probe("turn-end dream: pass started".to_owned());
     let outcome = tokio::time::timeout_at(
         deadline + Duration::from_secs(DREAM_SETTLE_GRACE_SECS),
-        dream_with_lock(
+        dream_pass(
             inputs,
             fork,
             DreamTrigger::TurnEnd,
@@ -905,6 +936,8 @@ async fn run_turn_end_dream(
         ),
     )
     .await;
+    write_consolidation_stamp(&store);
+    drop(lock);
     let (ok, text) = dream_report_text(&outcome);
     let topics = outcome
         .iter()
@@ -935,36 +968,32 @@ async fn run_turn_end_dream(
         // next turn head drains it through the tail-reminder channel
         // (tail-append growth, cache-prefix law intact). No sink emission:
         // the turn-head face is the event's single persistence point.
-        let inner = format!(
-            "Background memory consolidation updated your memory directory: improved {n} \
-             memories.\nFiles changed: {list}\nYour loaded copy of {list} is now stale \
-             relative to disk — read a file again if you need current contents.",
-            n = topics.len(),
-            list = topics.join(", ")
-        );
-        match notices.lock() {
-            Ok(mut slot) => *slot = Some(MemoryStaleNotice { topics, inner }),
-            Err(poisoned) => {
-                *poisoned.into_inner() = Some(MemoryStaleNotice { topics, inner });
-            }
-        }
+        park_stale_notice(&notices, topics);
     }
     if let Some(sink) = sink.as_ref() {
         sink(&[dream_finished_event(ok, &text)]);
     }
 }
 
-/// The dream pass under the consolidate lock — the shared body of the
-/// manual / exit / turn-end arms (the lock dance exactly as `run_dream`
-/// has always run it; the 2026-09-23 revision only makes the callee
-/// spawnable by taking owned inputs).
-async fn dream_with_lock(
-    inputs: DreamInputs,
-    fork: Option<Fork>,
-    trigger: DreamTrigger,
-    limits: DreamLimits,
-) -> Result<DreamOutcome, shadow_memory::MemoryError> {
-    let store = inputs.store.clone();
+/// The outcome of one consolidate-lock acquisition attempt (contract 180):
+/// `Acquired` carries the RAII guard; `Busy` is a fresh lock held
+/// elsewhere; `Race` is a stale lock that was broken but lost the
+/// re-create. Both busy shapes mean no attempt ran — neither may move the
+/// consolidation stamp or emit lifecycle events.
+enum LockAcquisition {
+    Acquired(ConsolidateLock),
+    Busy,
+    Race,
+}
+
+/// The consolidate-lock dance, factored out of [`dream_with_lock`] so the
+/// turn-end arm can arbitrate BEFORE its lifecycle pair (spec 180, the
+/// locked-busy scenario: the skip must be silent — zero events — and the
+/// pair used to straddle this arbitration, landing on every busy skip;
+/// 97afaf5 review F5): create-new, treat a fresh existing lock as busy,
+/// break and re-create a stale one. IO errors other than the
+/// `AlreadyExists` race surface to the caller.
+fn acquire_consolidate_lock(store: &MemoryStore) -> std::io::Result<LockAcquisition> {
     let now = Utc::now();
     let lock_path = store.lock_path();
     let create_exclusive = || {
@@ -975,36 +1004,100 @@ async fn dream_with_lock(
             .and_then(|mut file| file.write_all(now.to_rfc3339().as_bytes()))
     };
     match create_exclusive() {
-        Ok(()) => {}
+        Ok(()) => Ok(LockAcquisition::Acquired(ConsolidateLock {
+            path: lock_path,
+        })),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let fresh = std::fs::read_to_string(&lock_path)
                 .ok()
                 .and_then(|content| chrono::DateTime::parse_from_rfc3339(&content).ok())
                 .is_some_and(|acquired| now.timestamp() - acquired.timestamp() < LOCK_STALE_SECS);
             if fresh {
-                return Ok(DreamOutcome {
-                    ok: false,
-                    summary: String::new(),
-                    skip: Some(DreamSkip::Locked),
-                    ..DreamOutcome::default()
-                });
+                return Ok(LockAcquisition::Busy);
             }
             // Breaking a STALE lock is an intentional removal, not a release:
             // the recreate below re-acquires it before the guard exists.
             std::fs::remove_file(&lock_path)?;
             if create_exclusive().is_err() {
-                return Ok(DreamOutcome {
-                    ok: false,
-                    summary: String::new(),
-                    skip: Some(DreamSkip::LockRace),
-                    ..DreamOutcome::default()
-                });
+                return Ok(LockAcquisition::Race);
             }
+            Ok(LockAcquisition::Acquired(ConsolidateLock {
+                path: lock_path,
+            }))
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => Err(e),
     }
-    let _lock = ConsolidateLock { path: lock_path };
-    dream_pass(inputs, fork, trigger, limits).await
+}
+
+/// The consolidation stamp write — the hours gate's persistent anchor,
+/// shared by the manual/exit body and the turn-end arm so the anchor
+/// cannot grow a second shape. Written on every COMPLETED attempt
+/// (success, typed skip, cooperative timeout) while the lock is still
+/// held: a finished pass IS a consolidation attempt, and the stamp is
+/// what spaces attempts `dream_min_hours` apart even when the reflection
+/// keeps failing. The transient lock cannot carry this anchor — its RAII
+/// drop (the leak fix) deletes it on every exit, so an mtime read off the
+/// lock was None in the steady state and the hours gate never blocked
+/// (97afaf5 review F1). Busy and race acquisitions never reach this: no
+/// attempt ran, so no anchor move.
+fn write_consolidation_stamp(store: &MemoryStore) {
+    let _ = std::fs::write(store.consolidation_stamp_path(), Utc::now().to_rfc3339());
+}
+
+/// Parks one stale notice for the next turn head (the model face, CC
+/// `memory_update`) — a queue, not a slot: two passes completing between
+/// two drains must both reach the model (97afaf5 review F12). Shared by
+/// the turn-end arm and the manual/exit body so the notice shape cannot
+/// fork (97afaf5 review F13: the manual `/dream` rewrites left the model's
+/// loaded copies stale with no reminder at all).
+fn park_stale_notice(queue: &Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>, topics: Vec<String>) {
+    let inner = format!(
+        "Background memory consolidation updated your memory directory: improved {n} \
+         memories.\nFiles changed: {list}\nYour loaded copy of {list} is now stale \
+         relative to disk — read a file again if you need current contents.",
+        n = topics.len(),
+        list = topics.join(", ")
+    );
+    let notice = MemoryStaleNotice { topics, inner };
+    match queue.lock() {
+        Ok(mut queue) => queue.push(notice),
+        Err(poisoned) => poisoned.into_inner().push(notice),
+    }
+}
+
+/// The dream pass under the consolidate lock — the shared body of the
+/// manual / exit arms (the turn-end arm arbitrates the lock itself, before
+/// its lifecycle pair; see [`acquire_consolidate_lock`]).
+async fn dream_with_lock(
+    inputs: DreamInputs,
+    fork: Option<Fork>,
+    trigger: DreamTrigger,
+    limits: DreamLimits,
+) -> Result<DreamOutcome, shadow_memory::MemoryError> {
+    let store = inputs.store.clone();
+    let lock = match acquire_consolidate_lock(&store)? {
+        LockAcquisition::Acquired(lock) => lock,
+        LockAcquisition::Busy => {
+            return Ok(DreamOutcome {
+                ok: false,
+                summary: String::new(),
+                skip: Some(DreamSkip::Locked),
+                ..DreamOutcome::default()
+            });
+        }
+        LockAcquisition::Race => {
+            return Ok(DreamOutcome {
+                ok: false,
+                summary: String::new(),
+                skip: Some(DreamSkip::LockRace),
+                ..DreamOutcome::default()
+            });
+        }
+    };
+    let outcome = dream_pass(inputs, fork, trigger, limits).await;
+    write_consolidation_stamp(&store);
+    drop(lock);
+    outcome
 }
 
 /// The dream pass without the lock (internal to [`dream_with_lock`]).
@@ -1255,12 +1348,11 @@ pub fn report_lifecycle_pair(
     trigger: &str,
     ok: bool,
     summary: &str,
-) -> Option<[Event; 2]> {
-    let summary = summary.to_owned();
-    Some([
+) -> [Event; 2] {
+    [
         dream_started_event(started_ts, trigger),
-        dream_finished_event(ok, &summary),
-    ])
+        dream_finished_event(ok, summary),
+    ]
 }
 
 /// The DreamStarted event (single constructor for the manual / exit /
@@ -1295,10 +1387,11 @@ pub fn dream_finished_event(ok: bool, summary: &str) -> Event {
     }
 }
 
-/// The consolidate lock's mtime in Unix seconds — the last consolidation
-/// time (CC `.consolidate-lock`); `None` when no lock exists (never
-/// consolidated).
-fn lock_mtime_secs(path: &Path) -> Option<i64> {
+/// A file's mtime in Unix seconds — the consolidation stamp's read form
+/// (the hours gate's anchor; CC `.consolidate-lock`'s persistent
+/// counterpart, see [`MemoryStore::consolidation_stamp_path`]); `None`
+/// when the file does not exist (never consolidated).
+fn file_mtime_secs(path: &Path) -> Option<i64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     modified
         .duration_since(std::time::UNIX_EPOCH)
@@ -1338,7 +1431,7 @@ fn count_recent_sessions(dir: &Path, since: Option<i64>, exclude_session: Option
             continue;
         }
         if let Some(exclude) = exclude_session
-            && name == format!("{exclude}.jsonl")
+            && name == shadow_rollout::session_file_name(exclude)
         {
             continue;
         }
@@ -1397,10 +1490,29 @@ pub struct MemoryRecaller {
     session_sources: std::sync::Mutex<Option<(PathBuf, String)>>,
     /// The turn-end memory arms' event sink (see [`MemoryEventSink`]).
     memory_sink: std::sync::Mutex<Option<MemoryEventSink>>,
-    /// The post-dream stale notice slot (see [`MemoryStaleNotice`]): the
-    /// spawned dream task parks here; observe drains it into the agent's
-    /// turn-head queue.
-    pending_stale: Arc<std::sync::Mutex<Option<MemoryStaleNotice>>>,
+    /// The post-dream stale notice queue (see [`MemoryStaleNotice`]): the
+    /// spawned dream tasks park here; observe drains every parked notice
+    /// into the agent's turn-head queue. A queue, not a slot — two passes
+    /// completing between two drains must both reach the model (97afaf5
+    /// review F12: the slot overwrite dropped the earlier notice).
+    pending_stale: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
+    /// The last turn-end dream attempt (the scan throttle's clock, CC
+    /// `SCAN_THROTTLE_MS` analog): a window that already scanned does not
+    /// re-list the sessions directory every turn. Its own lock, not the
+    /// recall state's — the arm's gate scan is synchronous filesystem work
+    /// (stamp mtime + a sessions-directory listing) and the state mutex is
+    /// on the prompt-submit path via `note_user_prompt`; holding state
+    /// across the scan turned background memory work into input latency
+    /// (97afaf5 review F15).
+    last_dream_attempt: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The turn-end dream task (97afaf5 review F4): tracked so `drain` can
+    /// await it at exit — an untracked task dies with the runtime mid-pass,
+    /// stranding a DreamStarted without its DreamFinished in the session
+    /// file (the resume projection then shows a dreaming state nothing
+    /// will clear) and, on a hard-exit path, leaving the consolidate lock
+    /// to its full stale window. Its own lock for the same reason as the
+    /// throttle clock above.
+    dream_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Manual `Debug` for the recaller: the sink holds an opaque closure that
@@ -1413,7 +1525,14 @@ impl std::fmt::Debug for MemoryRecaller {
             .field("settings", &self.settings)
             .field("facts", &self.facts)
             .field("interactive", &self.interactive)
-            .field("session_sources", &self.session_sources.lock().is_ok())
+            .field(
+                "session_sources",
+                &self
+                    .session_sources
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone()),
+            )
             .field("memory_sink", &self.memory_sink.lock().map(|_| "wired"))
             .finish_non_exhaustive()
     }
@@ -1439,10 +1558,6 @@ struct RecallState {
     /// last derivation (CC `hasUserProseAfter`): without fresh prose the
     /// derivation skips — pure tool noise never burns an extraction fork.
     prose_seen: bool,
-    /// The last turn-end dream attempt (the scan throttle's clock, CC
-    /// `SCAN_THROTTLE_MS` analog): a window that already scanned does not
-    /// re-list the sessions directory every turn.
-    last_dream_attempt: Option<std::time::Instant>,
     inflight: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1521,7 +1636,9 @@ impl MemoryRecaller {
             interactive: false,
             session_sources: std::sync::Mutex::new(None),
             memory_sink: std::sync::Mutex::new(None),
-            pending_stale: Arc::new(std::sync::Mutex::new(None)),
+            pending_stale: Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_dream_attempt: std::sync::Mutex::new(None),
+            dream_task: std::sync::Mutex::new(None),
         }
     }
 
@@ -1578,10 +1695,15 @@ impl MemoryRecaller {
         if !self.interactive && !self.settings.auto_extract_noninteractive {
             return;
         }
-        // The stale-notice drain (contract 180 2026-09-23): a completed
-        // background dream parked its notice — hand it to the agent's
-        // turn-head queue so the next turn injects it (tail-append face).
-        if let Ok(Some(notice)) = self.pending_stale.lock().map(|mut slot| slot.take()) {
+        // The stale-notice drain (contract 180 2026-09-23): completed
+        // background dreams parked their notices — hand ALL of them to the
+        // agent's turn-head queue so the next turn injects each
+        // (tail-append face).
+        let parked = match self.pending_stale.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for notice in parked {
             agent.queue_memory_notice(notice);
         }
         let mut state = self.state.lock().await;
@@ -1589,15 +1711,17 @@ impl MemoryRecaller {
             state.main_wrote = true;
         }
         let coalesce_marker = self.extraction_arm(agent, &mut state, events);
+        // Release the state lock BEFORE the dream arm: its gate scan is
+        // synchronous filesystem work (stamp mtime + a sessions-directory
+        // listing), and the state mutex sits on the prompt-submit path via
+        // `note_user_prompt` — holding it across the scan turns background
+        // memory work into input latency (97afaf5 review F15). The arm
+        // keeps its own throttle clock and task slot, so it needs no state.
+        drop(state);
         // The dream arm is independent of the extraction arm's outcome (CC
-        // fires the two as separate calls); it borrows state for its
-        // throttle stamp before the guard is released for the pending-slot
-        // await below.
-        self.dream_arm(agent, &mut state);
+        // fires the two as separate calls).
+        self.dream_arm(agent);
         if let Some(marker) = coalesce_marker {
-            // Release the state lock before the pending-slot await — the
-            // same ordering the original inline shape had.
-            drop(state);
             self.pending.lock().await.push(marker);
         }
     }
@@ -1709,10 +1833,12 @@ impl MemoryRecaller {
 
     /// The turn-end dream attempt arm (contract 180 2026-09-23 revision,
     /// user decision: default on; the CC onyx_plover gate chain — decoded
-    /// 3719.js — reordered as: arm switch → scan throttle → hours gate →
-    /// session-count gate → spawn). Every gate exit costs zero LLM calls;
-    /// the consolidate lock inside the pass arbitrates concurrent fires.
-    fn dream_arm(&self, agent: &AgentLoop, state: &mut RecallState) {
+    /// 3719.js — ordered as the spec pins it: arm switch → hours gate →
+    /// scan throttle → session-count gate → spawn; the 2026-09-24 revision
+    /// moved the hours gate ahead of the throttle stamp). Every gate exit
+    /// costs zero LLM calls; the consolidate lock arbitrates concurrent
+    /// fires.
+    fn dream_arm(&self, agent: &AgentLoop) {
         // The 2C probe face (contract 191): every gate exit is visible
         // under `--debug`, each with its reason (user decision 2026-09-23).
         let trace = agent.debug_trace_tx();
@@ -1722,17 +1848,17 @@ impl MemoryRecaller {
             return;
         }
         let now = std::time::Instant::now();
-        if state.last_dream_attempt.is_some_and(|last| {
-            now.duration_since(last) < Duration::from_secs(self.settings.dream_scan_throttle_secs)
-        }) {
-            probe("dream arm: scan throttle window holds".to_owned());
-            return;
-        }
-        state.last_dream_attempt = Some(now);
-        // Hours gate: the consolidate lock's mtime is the last consolidation
-        // time; a missing lock means never consolidated (every session
-        // counts, the gate passes).
-        let last_consolidated = lock_mtime_secs(&self.store.lock_path());
+        // Hours gate: the consolidation stamp's mtime is the last finished
+        // attempt (contract 180, 2026-09-24 revision — the transient lock's
+        // mtime died with its RAII drop on every pass, leaving the gate
+        // permanently open); a missing stamp means never consolidated
+        // (every session counts, the gate passes). FIRST in the chain per
+        // the spec's pinned order: the throttle stamp below must only burn
+        // on an attempt the hours gate already allowed through (97afaf5
+        // review F11 — the stamp used to precede this gate, so a window
+        // burned while hours-blocked delayed the first eligible dream by up
+        // to dream_scan_throttle_secs).
+        let last_consolidated = file_mtime_secs(&self.store.consolidation_stamp_path());
         if let Some(secs) = last_consolidated {
             let age = unix_now_secs().saturating_sub(secs);
             if age
@@ -1745,6 +1871,23 @@ impl MemoryRecaller {
                 ));
                 return;
             }
+        }
+        let throttle_hit = {
+            let mut last = match self.last_dream_attempt.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let hit = last.is_some_and(|at| {
+                now.duration_since(at) < Duration::from_secs(self.settings.dream_scan_throttle_secs)
+            });
+            if !hit {
+                *last = Some(now);
+            }
+            hit
+        };
+        if throttle_hit {
+            probe("dream arm: scan throttle window holds".to_owned());
+            return;
         }
         // Session-count gate: top-level session files touched since the last
         // consolidation, current session excluded (CC `getRecentSessions`).
@@ -1775,9 +1918,16 @@ impl MemoryRecaller {
         let fork = Self::fork_of(agent);
         let sink = self.memory_sink.lock().ok().and_then(|slot| slot.clone());
         let notices = Arc::clone(&self.pending_stale);
-        tokio::spawn(async move {
+        // The handle rides its own slot (97afaf5 review F4): drain awaits
+        // it at exit, so the pass outlives the last turn instead of dying
+        // with the runtime.
+        let spawned = tokio::spawn(async move {
             run_turn_end_dream(inputs, Some(fork), sink, notices, Some(trace)).await;
         });
+        match self.dream_task.lock() {
+            Ok(mut slot) => *slot = Some(spawned),
+            Err(poisoned) => *poisoned.into_inner() = Some(spawned),
+        }
     }
 
     /// Records a user prompt for the prose gate (contract 160 2026-09-23,
@@ -1815,14 +1965,10 @@ impl MemoryRecaller {
         sessions_dir: Option<PathBuf>,
         current_session: Option<String>,
     ) -> Self {
-        match self.session_sources.lock() {
-            Ok(mut slot) => {
-                *slot = sessions_dir.zip(current_session);
-            }
-            Err(poisoned) => {
-                *poisoned.into_inner() = sessions_dir.zip(current_session);
-            }
-        }
+        // The builder form delegates to the post-construction form — one
+        // write path for the slot (97afaf5 review F18: the two bodies were
+        // byte-identical and drifted apart exactly when one changed).
+        self.set_session_sources(sessions_dir, current_session);
         self
     }
 
@@ -1876,6 +2022,22 @@ impl MemoryRecaller {
                 handle.abort();
             } else {
                 let _ = tokio::time::timeout_at(deadline, handle).await;
+            }
+        }
+        // The turn-end dream task, same discipline (97afaf5 review F4):
+        // awaited under the same deadline, aborted past it — its writes are
+        // atomic file writes, so a killed pass leaves no half state, and
+        // the session file is never left with a DreamStarted whose
+        // DreamFinished died with the runtime.
+        let dream = match self.dream_task.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(dream) = dream {
+            if tokio::time::Instant::now() >= deadline {
+                dream.abort();
+            } else {
+                let _ = tokio::time::timeout_at(deadline, dream).await;
             }
         }
         let has_pending = !self.pending.lock().await.is_empty();

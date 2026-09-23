@@ -49,8 +49,16 @@ impl DebugTraceTx {
 
     /// Places one redacted trace row on the live bus. A missing subscriber
     /// is fine (a headless window between subscribers), so the send result
-    /// is discarded like the anchor's broadcast.
+    /// is discarded like the anchor's broadcast. ZERO subscribers skips
+    /// the work entirely — the row is live-only (broadcast, no replay), so
+    /// nobody can ever read it and the Event construction plus the seq
+    /// advance are pure waste (97afaf5 review F16: the memory arms' gate
+    /// probes allocated on every turn end even with no `--debug`
+    /// subscriber).
     pub fn send(&self, category: &str, message: String) {
+        if self.bus.receiver_count() == 0 {
+            return;
+        }
         let event = Event {
             seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
             ts: self.clock.now(),

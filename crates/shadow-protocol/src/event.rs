@@ -1161,6 +1161,13 @@ impl EventKind {
                 // MemoryRecallInjected covers.
                 | Self::DreamStarted { .. }
                 | Self::DreamFinished { .. }
+                // The saved/improved banner is the same memory-store
+                // mutation fact as the lifecycle pair: which files the
+                // settle wrote is an operator-auditable face (contract 180,
+                // 2026-09-24 revision — the audit projection always had the
+                // arm; the audit-in set was missing it, leaving the arm
+                // unreachable behind this filter).
+                | Self::MemorySaved { .. }
                 // A skill-whitelist refusal is an operator-facing
                 // enforcement fact (contract 217): a harness boundary
                 // refused an execution under the active skill's
@@ -3850,11 +3857,13 @@ mod tests {
     }
     #[test]
     fn test_wire_v24_additive_kinds_roundtrip() {
-        // Contract 180 (2026-09-23 revision): the memory banner and stale
+        // Contract 180 (2026-09-23 revision; the 2026-09-24 revision moved
+        // the banner INTO the audit-in set — the audit projection always
+        // had the arm, the set was missing it): the memory banner and stale
         // notice kinds are v24 vocabulary — serde roundtrip through the
         // snake_case tag, both are v1-readable per min_session_version's
         // additive rule, the stale notice rides the injected family (audit
-        // + reminder text), and the banner is display-only (no audit face).
+        // + reminder text), and both carry the audit face.
         let saved = EventKind::MemorySaved {
             verb: "improved".to_owned(),
             topics: vec!["user-role".to_owned(), "api-gateway".to_owned()],
@@ -3885,8 +3894,8 @@ mod tests {
             "the stale notice rides the injected family's single accessor"
         );
         assert!(
-            !saved.is_audit_event(),
-            "the banner is display-only: the writes themselves audit via the dream lifecycle"
+            saved.is_audit_event(),
+            "the banner is the same memory-store mutation fact as the dream lifecycle"
         );
     }
 }

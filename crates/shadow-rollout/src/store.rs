@@ -236,6 +236,15 @@ impl Default for FileStamp {
 /// 213 revision). `None` for session rows and on any cache miss.
 type CountEntry = (u64, FileStamp, Option<(chrono::DateTime<chrono::Utc>, u64)>);
 
+/// The `<session_id>.jsonl` session file name — the single naming source
+/// (97afaf5 review F17: `shadow-core`'s dream session-count gate kept a
+/// hand-written copy of this format and would silently miscount if the
+/// store ever changed the shape).
+#[must_use]
+pub fn session_file_name(session_id: &str) -> String {
+    format!("{session_id}.jsonl")
+}
+
 impl SessionStore {
     /// Creates a store rooted at `<project>/.shadow`.
     #[must_use]
@@ -295,7 +304,7 @@ impl SessionStore {
 
     fn session_path(&self, session_id: &str) -> Result<PathBuf, SessionError> {
         validate_session_id(session_id)?;
-        Ok(self.sessions_dir().join(format!("{session_id}.jsonl")))
+        Ok(self.sessions_dir().join(session_file_name(session_id)))
     }
 
     /// The mtime + size stamp of a session file, or `None` when it does not
@@ -2341,6 +2350,18 @@ fn redact_event(event: &Event) -> Event {
             // 2026-09-03 audit-in decision).
             summary: shadow_audit::sanitize_text(summary),
         },
+        EventKind::MemoryStaleReminder { topics, content } => {
+            EventKind::MemoryStaleReminder {
+                topics: topics.clone(),
+                // The stale notice rides the injection family's export edge
+                // like every sibling carrier (contract 180, 2026-09-24
+                // revision): the body is harness-template text plus topic
+                // names today, but the edge must not depend on that staying
+                // true (97afaf5 review F14 — the arm's absence let the new
+                // audit-in kind bypass redaction entirely).
+                content: shadow_audit::sanitize_text(content),
+            }
+        }
         other => other.clone(),
     };
     redacted

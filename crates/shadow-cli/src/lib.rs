@@ -25,6 +25,36 @@ use clap::{Parser, Subcommand};
 
 use shadow_protocol::StartupProfile;
 
+/// Wires the turn-end memory arms to one session face (contract 160/180,
+/// 97afaf5 review F6): the dream arm's gate inputs (sessions directory +
+/// current session id) and the lifecycle sink in ONE call, so no entry
+/// point can half-wire the face — `serve` skipped both setters and its
+/// arm stayed permanently inert ("no sessions dir wired") with the spawned
+/// arms' events never persisting. The sink appends the arms' events into
+/// the session file and, when `live` is present, forwards them to the
+/// running loop (the interactive banner face). `run` passes `None`
+/// (headless), `interactive` its mpsc feed, `serve` `None` (the Web UI's
+/// live face is the transport stream; persistence is this sink).
+pub(crate) fn wire_memory_session(
+    recaller: &shadow_core::memory::MemoryRecaller,
+    store: &shadow_rollout::SessionStore,
+    session_id: Option<String>,
+    live: Option<tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
+) {
+    recaller.set_session_sources(Some(store.sessions_dir()), session_id.clone());
+    if let Some(session_id) = session_id {
+        let sink_store = store.clone();
+        recaller.set_memory_event_sink(Arc::new(move |events| {
+            if let Some(live) = live.as_ref() {
+                for event in events {
+                    let _ = live.send(event.clone());
+                }
+            }
+            let _ = sink_store.append_batch(&session_id, events);
+        }));
+    }
+}
+
 /// shadow — a lightweight agent harness.
 #[expect(
     clippy::struct_excessive_bools,

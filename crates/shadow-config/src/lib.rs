@@ -1291,6 +1291,32 @@ pub struct MemorySettings {
     pub enabled: bool,
 }
 
+impl Default for MemorySettings {
+    /// The documented defaults (contract 160/180): the single source the
+    /// resolver's absent-config arm, every absent-key fallback and the
+    /// test fixtures (`..Default::default()`) derive from — 97afaf5 review
+    /// F21: the 13-field literal existed ~13 times across config / core /
+    /// cli, so each added key forced a multi-file sync and a miss drifted
+    /// a fixture from the production default silently.
+    fn default() -> Self {
+        Self {
+            auto_extract: true,
+            extract_every_n_turns: 1,
+            extract_max_turns: 5,
+            extract_drain_timeout_secs: 60,
+            auto_dream_on_exit: false,
+            dream_max_turns: 30,
+            dream_timeout_secs: 120,
+            auto_extract_noninteractive: false,
+            auto_dream_on_turn_end: true,
+            dream_min_hours: 4,
+            dream_min_sessions: 2,
+            dream_scan_throttle_secs: 600,
+            enabled: true,
+        }
+    }
+}
+
 /// Resolves the `[memory]` section into the typed auto-memory settings
 /// (contract 160; 180 revision adds the two dream keys; the 2026-09-23
 /// revision adds the non-interactive arm switch and the three turn-end
@@ -1316,54 +1342,52 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
         }
     }
     let Some(config) = config else {
-        return Ok(MemorySettings {
-            auto_extract: true,
-            extract_every_n_turns: 1,
-            extract_max_turns: 5,
-            extract_drain_timeout_secs: 60,
-            auto_dream_on_exit: false,
-            dream_max_turns: 30,
-            dream_timeout_secs: 120,
-            auto_extract_noninteractive: false,
-            auto_dream_on_turn_end: true,
-            dream_min_hours: 4,
-            dream_min_sessions: 2,
-            dream_scan_throttle_secs: 600,
-            enabled: true,
-        });
+        return Ok(MemorySettings::default());
     };
-    Ok(MemorySettings {
-        enabled: config.get_bool("memory.enabled").unwrap_or(true),
-        auto_extract: config.get_bool("memory.auto_extract").unwrap_or(true),
-        extract_every_n_turns: read_strictly_positive(config, "memory.extract_every_n_turns")?
-            .unwrap_or(1),
-        extract_max_turns: read_strictly_positive(config, "memory.extract_max_turns")?.unwrap_or(5),
-        extract_drain_timeout_secs: read_strictly_positive(
-            config,
-            "memory.extract_drain_timeout_secs",
-        )?
-        .unwrap_or(60),
-        auto_dream_on_exit: config
-            .get_bool("memory.auto_dream_on_exit")
-            .unwrap_or(false),
-        dream_max_turns: read_strictly_positive(config, "memory.dream_max_turns")?.unwrap_or(30),
-        dream_timeout_secs: read_strictly_positive(config, "memory.dream_timeout_secs")?
-            .unwrap_or(120),
-        auto_extract_noninteractive: config
-            .get_bool("memory.auto_extract_noninteractive")
-            .unwrap_or(false),
-        auto_dream_on_turn_end: config
-            .get_bool("memory.auto_dream_on_turn_end")
-            .unwrap_or(true),
-        dream_min_hours: read_strictly_positive(config, "memory.dream_min_hours")?.unwrap_or(4),
-        dream_min_sessions: read_strictly_positive(config, "memory.dream_min_sessions")?
-            .unwrap_or(2),
-        dream_scan_throttle_secs: read_strictly_positive(
-            config,
-            "memory.dream_scan_throttle_secs",
-        )?
-        .unwrap_or(600),
-    })
+    // Start from the documented defaults and override only the keys
+    // present — the defaults exist in exactly one place
+    // ([`MemorySettings::default`], 97afaf5 review F21).
+    let mut settings = MemorySettings::default();
+    if let Some(value) = config.get_bool("memory.enabled") {
+        settings.enabled = value;
+    }
+    if let Some(value) = config.get_bool("memory.auto_extract") {
+        settings.auto_extract = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.extract_every_n_turns")? {
+        settings.extract_every_n_turns = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.extract_max_turns")? {
+        settings.extract_max_turns = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.extract_drain_timeout_secs")? {
+        settings.extract_drain_timeout_secs = value;
+    }
+    if let Some(value) = config.get_bool("memory.auto_dream_on_exit") {
+        settings.auto_dream_on_exit = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.dream_max_turns")? {
+        settings.dream_max_turns = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.dream_timeout_secs")? {
+        settings.dream_timeout_secs = value;
+    }
+    if let Some(value) = config.get_bool("memory.auto_extract_noninteractive") {
+        settings.auto_extract_noninteractive = value;
+    }
+    if let Some(value) = config.get_bool("memory.auto_dream_on_turn_end") {
+        settings.auto_dream_on_turn_end = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.dream_min_hours")? {
+        settings.dream_min_hours = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.dream_min_sessions")? {
+        settings.dream_min_sessions = value;
+    }
+    if let Some(value) = read_strictly_positive(config, "memory.dream_scan_throttle_secs")? {
+        settings.dream_scan_throttle_secs = value;
+    }
+    Ok(settings)
 }
 
 /// Resolves the session limits from the active provider section plus the
@@ -4998,17 +5022,7 @@ mod tests {
         let defaults = super::MemorySettings {
             auto_extract: true,
             extract_every_n_turns: 1,
-            extract_max_turns: 5,
-            extract_drain_timeout_secs: 60,
-            auto_dream_on_exit: false,
-            dream_max_turns: 30,
-            dream_timeout_secs: 120,
-            auto_extract_noninteractive: false,
-            auto_dream_on_turn_end: true,
-            dream_min_hours: 4,
-            dream_min_sessions: 2,
-            dream_scan_throttle_secs: 600,
-            enabled: true,
+            ..super::MemorySettings::default()
         };
         assert_eq!(
             super::resolve_memory_settings(None).expect("no config resolves"),

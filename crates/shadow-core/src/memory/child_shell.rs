@@ -13,18 +13,23 @@
 //!   stat, wc, head, tail, and similar".
 //! - **`rm` confined to the store**: CC's `isRmCommand` port — exactly one
 //!   simple command, no redirections or environment assignments, no
-//!   recursion flags, no wildcards, every target an absolute path ending in
-//!   `.md` inside the store directory. The PowerShell `Remove-Item` family
-//!   rides the same rule so the Windows face is symmetric.
+//!   recursion flags, no wildcards, every target an absolute path
+//!   ([`Path::is_absolute`], the platform's own predicate) ending in `.md`
+//!   inside the store directory. The PowerShell `Remove-Item` family rides
+//!   the same rule so the Windows face is symmetric.
 
 use std::path::Path;
 
 /// Commands whose every use is read-only (subject to the per-command
 /// argument blacklist below). Deliberately small: the children's job is
 /// orienting over the store and transcripts, not general shell work.
-const READONLY_COMMANDS: [&str; 15] = [
+/// `sort` rides the whitelist with its `-o` write escape stripped below —
+/// plain `sort` only reads its input (97afaf5 review F9: the escape strip
+/// existed while the command itself did not, an unreachable arm the
+/// whitelist rejection always short-circuited).
+const READONLY_COMMANDS: [&str; 16] = [
     "ls", "find", "grep", "rg", "cat", "stat", "wc", "head", "tail", "file", "du", "diff", "which",
-    "tree", "md5sum",
+    "tree", "md5sum", "sort",
 ];
 
 /// `find` predicates that execute or write — a read-only `find` never gets
@@ -115,9 +120,12 @@ fn is_rm_command(command: &str, store_dir: &Path) -> bool {
 
 /// CC `isRemoveItemCommand` (decoded 3714.js:83-102) port for the Windows
 /// face: the `Remove-Item` family with every path an `.md` file inside the
-/// store. Stricter than CC's original on one point: targets must be
-/// absolute — the child's working directory is the session cwd, not the
-/// store, so a relative token could not resolve into the store anyway.
+/// store. Stricter than CC's original on two points: targets must be
+/// absolute (the child's working directory is the session cwd, not the
+/// store, so a relative token could not resolve into the store anyway),
+/// and the directory deleters CC also lists (`rd` / `rmdir`) are absent —
+/// every target here must be an `.md` FILE, so a directory deleter could
+/// never legitimately pass (97afaf5 review F7).
 fn is_remove_item_command(command: &str, store_dir: &Path) -> bool {
     if command.chars().any(|c| SHELL_METACHARACTERS.contains(&c)) {
         return false;
@@ -128,7 +136,7 @@ fn is_remove_item_command(command: &str, store_dir: &Path) -> bool {
     };
     if !matches!(
         head.to_ascii_lowercase().as_str(),
-        "remove-item" | "ri" | "del" | "erase" | "rd" | "rm" | "rmdir"
+        "remove-item" | "ri" | "del" | "erase" | "rm"
     ) {
         return false;
     }
@@ -151,15 +159,21 @@ fn is_remove_item_command(command: &str, store_dir: &Path) -> bool {
 /// One deletable target: absolute path, `.md` suffix, inside the store
 /// (canonicalized containment — the same discipline the write/edit arm
 /// uses, so a `..` detour or symlink escape resolves before the check).
+/// Absoluteness is [`Path::is_absolute`], the platform's own predicate
+/// (97afaf5 review F7: a `starts_with('/')` check accepted only
+/// POSIX-shaped paths, so on Windows a `C:\...` target — the shape the
+/// store path itself takes — could never pass and the whole deletion face
+/// was dead on the platform it exists for).
 fn is_store_md_target(token: &str, store_dir: &Path) -> bool {
     let token = token.trim_matches('"').trim_matches('\'');
     if token.contains(['*', '?', '[']) {
         return false;
     }
-    let is_md = Path::new(token)
+    let path = Path::new(token);
+    let is_md = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-    if !is_md || !token.starts_with('/') {
+    if !is_md || !path.is_absolute() {
         return false;
     }
     super::path_within(token, store_dir)

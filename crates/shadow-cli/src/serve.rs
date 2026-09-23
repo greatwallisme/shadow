@@ -300,11 +300,27 @@ async fn assemble_driver(
     let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;
     let serve_harness = ServeHarness::new(
         harness,
-        store,
-        recaller,
+        Arc::clone(&store),
+        recaller.clone(),
         audit_enabled,
         &cwd,
         startup_profile,
     )?;
+    // The turn-end dream arm's gate inputs and lifecycle sink ride the one
+    // serve session through the shared wiring point (97afaf5 review F6:
+    // neither setter was reached on this face, so the arm stayed
+    // permanently inert — "no sessions dir wired" — and the spawned arms'
+    // events never persisted). Live-feed forwarding stays `None`: the Web
+    // UI's live face is the transport stream, persistence is this sink.
+    // The exit-drain arm remains the spec-162 excluded non-goal — this is
+    // per-session wiring, not an exit boundary.
+    if let Some(recaller) = recaller.as_ref() {
+        crate::wire_memory_session(
+            recaller,
+            &store,
+            Some(serve_harness.session_id().to_owned()),
+            None,
+        );
+    }
     Ok((ServeRunner::new(Box::new(serve_harness)), questions))
 }

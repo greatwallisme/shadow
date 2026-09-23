@@ -815,42 +815,20 @@ pub(crate) fn reconstruct_messages_stamped(
                     format!("[system instruction] {instruction}"),
                 ));
             }
-            EventKind::LazyInstructionInjected { content, .. } => {
-                // The reminder replays verbatim (contract 172 review fix
-                // F3): the event carries the exact body the live loop
-                // pushed, so the resumed prefix stays byte-identical.
-                state.push_injected_user(content);
-            }
-            EventKind::TodoReminderInjected { content } => {
-                // The task-list reminder replays verbatim (contract 174):
-                // the same previously-sent prefix face as the lazy channel
-                // — a resume that drops it changes bytes the provider
-                // already saw.
-                state.push_injected_user(content);
-            }
-            EventKind::HookContextInjected { content, .. } => {
-                // The hook additional-context body replays verbatim
-                // (contract 184 F6 revision): the same previously-sent
-                // prefix face as the lazy/reminder/recall channel — a
-                // resume that drops it changes bytes the provider already
-                // saw, and the live turn DID receive the context.
-                state.push_injected_user(content);
-            }
-            EventKind::MemoryRecallInjected { content, .. } => {
-                // The recalled-memory reminder replays verbatim (contract
-                // 160 revision): the same previously-sent prefix face — a
-                // resume that drops it changes bytes the provider already
-                // saw.
-                state.push_injected_user(content);
-            }
-            EventKind::LspDiagnosticsInjected { content, .. } => {
-                // The injected diagnostics block replays verbatim (contract
-                // 204, review round D1): the live turn's provider prefix
-                // already contained this user message — the same
-                // previously-sent face as the lazy/reminder/hook/recall
-                // channels, and a resume that drops it breaks the cache
-                // prefix and loses context the model actually received.
-                state.push_injected_user(content);
+            // The injected reminder family replays verbatim through the
+            // protocol's single dual-side accessor (the lazy 172 / todo 174 /
+            // hook 184 / recall 160 / diagnostics 204 channels plus the 180
+            // stale channel): the live turn's provider prefix already carried
+            // each body as a user message, so a resume that drops one changes
+            // bytes the provider already saw. Routing through the accessor —
+            // never a hand enumeration — is itself the drift guard: the
+            // 97afaf5 review caught `MemoryStaleReminder` (a family member
+            // not named `*Injected`) falling into `_ => {}` here, and the
+            // accessor's own doc forbids re-enumerating the family by hand.
+            kind if kind.injected_reminder_text().is_some() => {
+                if let Some(content) = kind.injected_reminder_text() {
+                    state.push_injected_user(content);
+                }
             }
             EventKind::BashExec {
                 command,
@@ -2978,6 +2956,13 @@ async fn fail_turn(
     ExitCode::from(1)
 }
 
+/// The one `debug <category> <message>` stderr line shape — single source
+/// for the turn drain and the interactive idle drain (97afaf5 review F8:
+/// the idle arm kept a second copy of the format string).
+pub(crate) fn debug_trace_line(category: &str, message: &str) -> String {
+    format!("debug {category} {message}")
+}
+
 /// Drains the live debug rows a turn produced onto stderr (contract 191):
 /// one `debug <category> <message>` line per row, stdout untouched.
 /// Returns the rows forwarded. A lagged receiver keeps draining (review
@@ -2993,7 +2978,7 @@ pub(crate) fn drain_debug_traces_to_stderr(
         match rx.try_recv() {
             Ok(event) => {
                 if let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind {
-                    err_out(format!("debug {category} {message}"));
+                    err_out(debug_trace_line(&category, &message));
                     forwarded += 1;
                 }
             }
@@ -3376,13 +3361,7 @@ pub async fn run(
     // non-interactive gate keeps both arms off unless
     // auto_extract_noninteractive is set — user decision).
     if let Some(recaller) = &recaller {
-        recaller.set_session_sources(Some(store.sessions_dir()), session_id.clone());
-        if let Some(sid) = session_id.clone() {
-            let sink_store = store.clone();
-            recaller.set_memory_event_sink(Arc::new(move |events| {
-                let _ = sink_store.append_batch(&sid, events);
-            }));
-        }
+        crate::wire_memory_session(recaller, &store, session_id.clone(), None);
     }
     attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
@@ -3681,14 +3660,13 @@ pub(crate) async fn run_exit_dream(
     // append) — the started event keeps its pre-pass timestamp so the
     // record reflects when the exit dream actually began. The pair is the
     // core single source the turn-end arm consumes too.
-    if let Some((store, session_id)) = session
-        && let Some(pair) = shadow_core::memory::report_lifecycle_pair(
+    if let Some((store, session_id)) = session {
+        let pair = shadow_core::memory::report_lifecycle_pair(
             shadow_core::agent::session_clock().now(),
             shadow_core::memory::DreamTrigger::Exit.as_str(),
             ok,
             &text,
-        )
-    {
+        );
         let _ = store.append_batch(session_id, &pair);
     }
 }
@@ -4311,17 +4289,7 @@ mod tests {
             shadow_config::MemorySettings {
                 auto_extract: false,
                 extract_every_n_turns: 1,
-                extract_max_turns: 5,
-                extract_drain_timeout_secs: 60,
-                auto_dream_on_exit: false,
-                dream_max_turns: 30,
-                dream_timeout_secs: 120,
-                auto_extract_noninteractive: false,
-                auto_dream_on_turn_end: true,
-                dream_min_hours: 4,
-                dream_min_sessions: 2,
-                dream_scan_throttle_secs: 600,
-                enabled: true,
+                ..shadow_config::MemorySettings::default()
             },
             Arc::clone(&provider),
             &agent,
@@ -9971,23 +9939,32 @@ mod tests {
         );
     }
 
-    /// The `*Injected` variant names in the protocol's event enum, scanned
-    /// from the source (the structural half of the replay guard). Only
-    /// bare-identifier declaration lines count: construction sites carry a
-    /// `Self::`/`EventKind::`/`let` prefix and are not variant names.
+    /// The injected-family variant names in the protocol's single dual-side
+    /// accessor (`injected_reminder_text`), scanned from its match arms
+    /// (the structural half of the replay guard). Scanning the ACCESSOR —
+    /// not the enum through a naming heuristic — is the fix itself: the
+    /// 97afaf5 review caught `MemoryStaleReminder`, a family member not
+    /// named `*Injected`, slipping past the old ends-with-`Injected` scan
+    /// in both this guard and the reconstruct match it policed.
     fn injected_variant_names(source: &str) -> Vec<String> {
+        let accessor = source
+            .find("pub fn injected_reminder_text")
+            .expect("the protocol's injected accessor is present");
+        let body = &source[accessor..];
+        let catch_all = body
+            .find("_ => None")
+            .expect("the accessor's catch-all arm is present");
         let mut names = Vec::new();
-        for line in source.lines() {
+        for line in body[..catch_all].lines() {
+            // Or-pattern arms continue with a leading `|` on their own
+            // lines — strip it before the variant prefix.
             let trimmed = line.trim();
-            if !trimmed.ends_with("Injected {") {
+            let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed).trim_start();
+            let Some(name) = trimmed.strip_prefix("Self::") else {
                 continue;
-            }
-            let name = trimmed.trim_end_matches('{').trim();
-            if name.ends_with("Injected")
-                && !name.contains(':')
-                && !name.contains(' ')
-                && !name.contains('=')
-            {
+            };
+            let name = name.split('{').next().unwrap_or(name).trim();
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
                 names.push(name.to_owned());
             }
         }
@@ -9996,17 +9973,20 @@ mod tests {
 
     #[test]
     fn test_resume_replays_every_injected_channel() {
-        // Structural guard (review round D1): EVERY `*Injected` event kind
-        // in the protocol must carry a verbatim-replay arm inside
-        // reconstruct_messages_stamped. The source scan fails at test time
-        // the moment a future injected variant is added without its replay
-        // arm (the fifth-brother class), and the behavioral half proves
-        // each current channel actually replays.
+        // Structural guard (review round D1; the 97afaf5 revision): every
+        // event kind the protocol's injected_reminder_text accessor names
+        // must replay inside reconstruct_messages_stamped — through the
+        // accessor itself, never a re-enumeration (the accessor's doc
+        // forbids hand-enumerating the family: the 97afaf5 review caught
+        // MemoryStaleReminder dropped into `_ => {}` exactly that way).
+        // The behavioral half proves each family member actually replays
+        // and pins the case count to the scanned family so a future member
+        // without a behavioral case fails here.
         let event_source = include_str!("../../shadow-protocol/src/event.rs");
         let run_source = include_str!("run.rs");
         let names = injected_variant_names(event_source);
         assert!(
-            names.len() >= 5,
+            names.len() >= 6,
             "the scan sees every injected channel: {names:?}"
         );
         let reconstruct_start = run_source
@@ -10022,13 +10002,13 @@ mod tests {
             .find("\n}")
             .expect("a top-level fn ends at its column-0 closing brace");
         let reconstruct_body = &run_source[reconstruct_start..reconstruct_start + body_end + 2];
-        for name in &names {
-            let arm = format!("EventKind::{name}");
-            assert!(
-                reconstruct_body.contains(&arm),
-                "reconstruct_messages_stamped must replay `{name}` verbatim"
-            );
-        }
+        // The single-source replay: the body routes the family through the
+        // protocol accessor instead of per-variant arms (a hand enumeration
+        // is what stranded MemoryStaleReminder in `_ => {}`).
+        assert!(
+            reconstruct_body.contains("injected_reminder_text()"),
+            "reconstruct_messages_stamped must replay the injected family through the protocol accessor"
+        );
 
         // Behavioral half: every current channel's content lands as a user
         // message in the rebuilt conversation.
@@ -10075,7 +10055,23 @@ mod tests {
                     preview: Vec::new(),
                 },
             ),
+            event(
+                6,
+                "turn-1",
+                EventKind::MemoryStaleReminder {
+                    topics: vec!["topic-b".to_owned()],
+                    content: "MARKER-stale".to_owned(),
+                },
+            ),
         ];
+        // One behavioral case per scanned family member: a kind added to
+        // the accessor without a case here (or a case orphaned by a
+        // removal) breaks the count, so the halves cannot drift apart.
+        assert_eq!(
+            events.len(),
+            names.len(),
+            "one behavioral replay case per injected family member: {names:?}"
+        );
         let (messages, _) = reconstruct_messages_stamped(&events);
         for marker in [
             "MARKER-lazy",
@@ -10083,6 +10079,7 @@ mod tests {
             "MARKER-hook",
             "MARKER-recall",
             "MARKER-diagnostics",
+            "MARKER-stale",
         ] {
             assert!(
                 messages.iter().any(|message| message.role == "user"

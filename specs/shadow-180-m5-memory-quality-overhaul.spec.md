@@ -55,9 +55,17 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
 **2026-09-23 二次原地修订（CC 记忆 8-flag 全量取证定夺，
 doc/reference/cc-autodream-memory-mechanisms.md；用户两轮定夺）**：
 **回合末 dream 尝试臂**入约（CC onyx_plover 门体系同构：`DreamTrigger`
-增 `turn_end` 相；门链=非交互门 → 开关 → 锁 mtime 时长门 → 扫描节流门 →
+增 `turn_end` 相；门链=非交互门 → 开关 → 时长门 → 扫描节流门 →
 新会话数门 → run_dream；三门键 `dream_min_hours=4` / `dream_min_sessions=2`
-/ `dream_scan_throttle_secs=600` 均为用户给定，臂默认开）；**子代理工具面
+/ `dream_scan_throttle_secs=600` 均为用户给定，臂默认开）。
+**2026-09-24 三次原地修订（97afaf5 评审清偿）**：时长门锚自 transient
+consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
+每 pass 删锁，mtime 稳态恒 None，锚死不可用；戳=pass 完成时写于持锁窗口
+内，成功/类型化 skip/协作超时均计次）；回合末臂生命周期对改**锁仲裁后**
+发（锁忙静默 skip 零事件，与下方场景钉死一致）；子代理删除目标绝对路径
+判定改 `Path::is_absolute` 平台化（Windows 盘符路径放行）并剔除永不可
+匹配 .md 目标的 rd/rmdir；只读白名单补 `sort`（plain 放行、`-o` 仍剔）。
+**子代理工具面
 对齐 CC**——bash 入表（只读命令管线 + `rm` 限 store.dir 内 `.md`，逐参
 校验同 CC isRmCommand；原「bash 零注册——用户定夺」的归因经用户否认
 失实，如实纠正为本次定夺），dream prompt 转录检索恢复 CC 管道模板形
@@ -122,10 +130,14 @@ doc/reference/cc-autodream-memory-mechanisms.md；用户两轮定夺）**：
   主会话每成功 run_turn 后与提取臂同点尝试（fire-and-forget spawn，回合
   返回路径零阻塞），门链顺序：非交互门（run/rpc/serve 缺省
   auto_extract_noninteractive=false 时零尝试，与提取臂同门对称）→
-  `auto_dream_on_turn_end` 开关 → **时长门**（consolidate-lock mtime 距今
-  ≥ dream_min_hours，锁不存在视作从未整并=放行）→ **扫描节流门**（距上次
+  `auto_dream_on_turn_end` 开关 → **时长门**（持久整并戳
+  `.consolidation-stamp` 的 mtime 距今 ≥ dream_min_hours，戳不存在视作
+  从未整并=放行；2026-09-24 评审修订：原锚 consolidate-lock 的 RAII drop
+  每 pass 删锁、mtime 稳态恒 None；戳在 pass 完成时写于持锁窗口内，
+  成功/类型化 skip/协作超时均计次，锁忙/锁竞争 skip 未开跑不计）→
+  **扫描节流门**（距上次
   尝试 ≥ dream_scan_throttle_secs，内存态即可）→ **新会话数门**（sessions
-  目录顶层 `<uuid>.jsonl` 中 mtime 晚于锁 mtime 的数量 ≥
+  目录顶层 `<uuid>.jsonl` 中 mtime 晚于整并戳 mtime 的数量 ≥
   dream_min_sessions，剔除当前会话文件——CC getRecentSessions 同构，不
   计 subagents 日志与 .facts.json 旁录）→ `run_dream`（锁被占静默 skip：
   零事件零损，与手动臂忙提示不同——自动臂无操作者等待回报）。门不过即
@@ -390,9 +402,10 @@ doc/reference/cc-autodream-memory-mechanisms.md；用户两轮定夺）**：
   测试:
     过滤: test_turn_end_dream_respects_min_hours
     层级: 单元
-  假设 consolidate-lock 存在且 mtime 距今小于 dream_min_hours
+  假设 整并戳 .consolidation-stamp 存在且 mtime 距今小于 dream_min_hours
   当 回合完成到达尝试点
-  那么 零 dream 零事件；锁不存在（从未整并）时门放行
+  那么 零 dream 零事件；戳不存在（从未整并）时门放行；pass 完成后戳
+  在而锁已释放（回归钉：锚不随 RAII drop 消失）
 
 场景: 会话数门——新会话不足 dream_min_sessions 零触发
   测试:

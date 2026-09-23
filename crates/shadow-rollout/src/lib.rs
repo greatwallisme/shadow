@@ -12,6 +12,6 @@ pub(crate) mod subagent_log;
 pub use history::{HISTORY_MAX_ENTRIES, HistoryEntry, HistoryLog};
 pub use store::{
     CheckpointFact, ExportFormat, LoadedSession, SessionDegraded, SessionError, SessionStore,
-    SessionSummary, SessionTitle,
+    SessionSummary, SessionTitle, session_file_name,
 };
 pub use subagent_log::{SubagentRunLog, read_run_log};

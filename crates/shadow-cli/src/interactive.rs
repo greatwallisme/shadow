@@ -851,20 +851,10 @@ async fn run_tui(
     // and lifecycle sink ride the now-final session identity — the arm's
     // DreamStarted/DreamFinished pair lands in the session file exactly
     // like the manual and exit arms' pairs.
-    if let Some(recaller) = recaller.as_ref() {
-        recaller.set_session_sources(
-            Some(crate::run::session_store().sessions_dir()),
-            session_id.clone(),
-        );
-        if let Some((sink_store, sid)) = exit_dream_session.clone() {
-            let memory_tx = memory_tx.clone();
-            recaller.set_memory_event_sink(Arc::new(move |events| {
-                for event in events {
-                    let _ = memory_tx.send(event.clone());
-                }
-                let _ = sink_store.append_batch(&sid, events);
-            }));
-        }
+    if let Some(recaller) = recaller.as_ref()
+        && let Some(store) = store.as_ref()
+    {
+        crate::wire_memory_session(recaller, store, session_id.clone(), Some(memory_tx.clone()));
     }
     let (skills, skill_errors) = discover_skills(startup_profile);
     for error in skill_errors {
@@ -3253,17 +3243,30 @@ async fn event_loop(
             // The 191 stderr drain arm (2026-09-23 face): forward every
             // retained live-only trace row to stderr — the memory arms' gate
             // decisions reach the redirected --debug log even while idle.
+            // The `if` precondition is load-bearing (the same shape as the
+            // mcp arm below): without `--debug` the receiver is None and an
+            // ungated arm future would resolve instantly, winning every
+            // select and spinning the idle loop hot (97afaf5 review F2).
             debug_row = async {
                 match debug_rx.as_mut() {
                     Some(rx) => Some(rx.recv().await),
                     None => None,
                 }
-            } => {
+            }, if debug_rx.is_some() => {
+                // Forward the row that woke the arm through the one line
+                // shape, then drain everything still retained through the
+                // run side's shared helper — its loop is Lagged-tolerant
+                // (the review fix its doc pins), which this arm's old
+                // single-recv inline shape silently wasn't (97afaf5
+                // review F8).
                 if let Some(Ok(event)) = debug_row
                     && let shadow_protocol::EventKind::DebugTrace { category, message } =
                         event.kind
                 {
-                    crate::err_out(format!("debug {category} {message}"));
+                    crate::err_out(crate::run::debug_trace_line(&category, &message));
+                }
+                if let Some(rx) = debug_rx.as_mut() {
+                    crate::run::drain_debug_traces_to_stderr(rx);
                 }
                 IdleWake::Debounce
             }
@@ -7657,6 +7660,26 @@ mod tests {
         assert!(
             source.contains(concat!("fn", " try_dup")) && source.matches(spawn_needle).count() == 1,
             "watchdog must receive an owned duplicate of the shared probe"
+        );
+    }
+
+    #[test]
+    fn test_debug_idle_arm_gated_structural() {
+        // 97afaf5 review F2 regression guard: the idle select's debug drain
+        // arm must carry the `if debug_rx.is_some()` precondition. Without
+        // --debug the receiver is None; an ungated arm future resolves
+        // instantly, wins every select and spins the idle loop hot (a full
+        // redraw per iteration) — invisible under --debug, which is why the
+        // tmux smoke missed it. Source-scanned because the defect is the
+        // select's static shape, not a runtime state a unit test reaches.
+        let source = include_str!("interactive.rs");
+        let arm = source
+            .find("debug_row = async {")
+            .expect("the debug drain arm is present");
+        let gate = &source[arm..arm + 400];
+        assert!(
+            gate.contains("if debug_rx.is_some()"),
+            "the debug arm must be precondition-gated on the receiver: {gate}"
         );
     }
 
@@ -14798,17 +14821,7 @@ mod tests {
             shadow_config::MemorySettings {
                 auto_extract: true,
                 extract_every_n_turns: 1,
-                extract_max_turns: 5,
-                extract_drain_timeout_secs: 60,
-                auto_dream_on_exit: false,
-                dream_max_turns: 30,
-                dream_timeout_secs: 120,
-                auto_extract_noninteractive: false,
-                auto_dream_on_turn_end: true,
-                dream_min_hours: 4,
-                dream_min_sessions: 2,
-                dream_scan_throttle_secs: 600,
-                enabled: true,
+                ..shadow_config::MemorySettings::default()
             },
             provider,
             &agent,

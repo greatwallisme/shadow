@@ -275,6 +275,18 @@ impl MemoryStore {
         self.dir.join(".consolidate-lock")
     }
 
+    /// The consolidation-stamp path: the persistent record of the last
+    /// dream pass COMPLETION — the auto-dream hours gate's time anchor
+    /// (contract 180, 2026-09-24 revision). Unlike the transient
+    /// `.consolidate-lock` — whose RAII guard deletes it on every pass
+    /// exit, so an mtime read off it was `None` in the steady state — this
+    /// file survives the pass, and its mtime is "last consolidation
+    /// attempt finished".
+    #[must_use]
+    pub fn consolidation_stamp_path(&self) -> PathBuf {
+        self.dir.join(".consolidation-stamp")
+    }
+
     /// Appends (or replaces) one topic file and its index line.
     ///
     /// Returns the number of OLDEST index lines the write-time cap evicted

@@ -155,19 +155,8 @@ fn guarded_store(tag: &str) -> (MemoryStore, TempGuard) {
 
 fn settings(every_n: u64) -> MemorySettings {
     MemorySettings {
-        auto_extract: true,
         extract_every_n_turns: every_n,
-        extract_max_turns: 5,
-        extract_drain_timeout_secs: 60,
-        auto_dream_on_exit: false,
-        dream_max_turns: 30,
-        dream_timeout_secs: 120,
-        auto_extract_noninteractive: false,
-        auto_dream_on_turn_end: true,
-        dream_min_hours: 4,
-        dream_min_sessions: 2,
-        dream_scan_throttle_secs: 600,
-        enabled: true,
+        ..MemorySettings::default()
     }
 }
 
@@ -1304,6 +1293,16 @@ async fn test_dream_four_phases() {
         index.iter().any(|line| line.contains("(dup.md)")),
         "the rebuilt index keeps the surviving topic"
     );
+    // The park is keyed on the CONTENT diff, not the settle counts
+    // (97afaf5 review F13): a pass that rewrote nothing announces nothing.
+    assert!(
+        recaller
+            .pending_stale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a normalized-identical store parks no stale notice"
+    );
     assert!(
         !recaller.store().lock_path().exists(),
         "the lock is released after the pass"
@@ -2395,20 +2394,36 @@ async fn test_turn_end_dream_default_enabled_and_fires() {
             .any(|event| matches!(event.kind, EventKind::DreamFinished { .. })),
         "the finished half lands too"
     );
+    // The consolidation anchor survives the pass (97afaf5 review F1): the
+    // transient lock is released by the RAII drop, and the stamp — written
+    // while the lock was still held, strictly before the DreamFinished
+    // emission — is what a later attempt's hours gate reads.
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the transient lock is released with the pass"
+    );
+    assert!(
+        recaller.store().consolidation_stamp_path().exists(),
+        "the consolidation stamp persists as the hours gate's anchor"
+    );
 }
 
 #[tokio::test]
 async fn test_turn_end_dream_respects_min_hours() {
-    // A fresh lock (mtime now) blocks the hours gate: no spawn, no events.
+    // A fresh consolidation stamp (mtime now) blocks the hours gate: no
+    // spawn, no events. The stamp — not the transient lock — is the gate's
+    // anchor (97afaf5 review F1: the lock's RAII drop deletes it after
+    // every pass, so an anchor read off the lock was None in the steady
+    // state and the gate never blocked).
     let sessions = temp_base("dream-hours-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-hours", &sessions);
     std::fs::write(
-        recaller.store().lock_path(),
+        recaller.store().consolidation_stamp_path(),
         chrono::Utc::now().to_rfc3339(),
     )
-    .expect("fresh lock");
+    .expect("fresh stamp");
     recaller
         .note_user_prompt("please remember this lesson")
         .await;
@@ -2495,6 +2510,38 @@ async fn test_turn_end_dream_skip_under_lock() {
     assert!(
         !outcome.ok,
         "a skipped pass never reports a successful settle"
+    );
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_lock_busy_emits_nothing() {
+    // spec 180's locked-busy scenario through the arm's ACTUAL body
+    // (97afaf5 review F5: the lifecycle pair used to straddle the lock
+    // arbitration and land on every busy skip): a held lock → silent
+    // skip, zero events, zero anchor move, held lock untouched.
+    let sessions = temp_base("dream-busy-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-busy", &sessions);
+    let held = chrono::Utc::now().to_rfc3339();
+    std::fs::write(recaller.store().lock_path(), &held).expect("hold the lock");
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "the busy skip is silent: zero events through the arm"
+    );
+    assert!(
+        !recaller.store().consolidation_stamp_path().exists(),
+        "a busy skip ran no attempt, so the anchor never moved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(recaller.store().lock_path()).expect("lock intact"),
+        held,
+        "the held lock is untouched by the skip"
     );
 }
 
@@ -2587,10 +2634,11 @@ async fn test_stale_notice_injected_at_next_turn_head() {
                 now stale relative to disk — read a file again if you need current contents."
             .to_owned(),
     };
-    *recaller
+    recaller
         .pending_stale
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notice);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(notice);
     recaller
         .note_user_prompt("please remember this lesson")
         .await;
@@ -2619,6 +2667,91 @@ async fn test_stale_notice_injected_at_next_turn_head() {
             && reminder.contains("Files changed: user-role.md")
             && reminder.contains("stale relative to disk"),
         "the body carries the CC three-line shape: {reminder}"
+    );
+}
+
+#[tokio::test]
+async fn test_manual_dream_parks_stale_notice_on_real_rewrite() {
+    // 97afaf5 review F13: the manual/exit body parks the model face when
+    // the pass actually REWROTE topic files — keyed on the pre-pass /
+    // post-pass content diff, never the settle counts.
+    let (recaller, _agent, _guard) = recaller_over("dream-park", 1, |_| {
+        vec![super::tests::Scripted::quiet("consolidated")]
+    });
+    // A topic file whose bytes diverge from the canonical rendering (the
+    // frontmatter key order is parseable but non-canonical): the settle
+    // normalizes it, the content diff names it, the park fires.
+    std::fs::write(
+        recaller.store().dir().join("rough.md"),
+        "---\ntype: reference\nname: rough\ndescription: rough hook\n---\nrough body\n",
+    )
+    .expect("write rough topic");
+    let outcome = super::run_dream(
+        &recaller,
+        None,
+        super::DreamTrigger::Manual,
+        super::DreamLimits::default(),
+    )
+    .await
+    .expect("dream pass runs");
+    assert_eq!(
+        outcome.topics,
+        vec!["rough".to_owned()],
+        "the content diff names the normalized file: {outcome:?}"
+    );
+    let parked = recaller
+        .pending_stale
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        parked.len(),
+        1,
+        "the manual pass parks one stale notice: {parked:?}"
+    );
+    assert_eq!(
+        parked[0].topics,
+        vec!["rough".to_owned()],
+        "the notice names the rewritten topic: {parked:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_notices_queue_not_slot() {
+    // 97afaf5 review F12: the park is a queue — two passes completing
+    // between two drains must BOTH reach the next turn head, where the old
+    // slot overwrite dropped the earlier notice.
+    let (store, _guard) = guarded_store("stale-queue");
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
+    let (mut agent, registry, _context) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut cfg = settings(1);
+    cfg.auto_extract = false;
+    let recaller = MemoryRecaller::new(
+        store,
+        cfg,
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    )
+    .with_interactive(true);
+    super::park_stale_notice(&recaller.pending_stale, vec!["topic-a".to_owned()]);
+    super::park_stale_notice(&recaller.pending_stale, vec!["topic-b".to_owned()]);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    recaller
+        .note_user_prompt("second prompt with enough words")
+        .await;
+    let events = agent.run_turn().await.expect("the next turn runs");
+    let injected = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::MemoryStaleReminder { .. }))
+        .count();
+    assert_eq!(
+        injected, 2,
+        "both parked notices reach the turn head: {events:?}"
     );
 }
 

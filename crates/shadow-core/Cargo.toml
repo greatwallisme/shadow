@@ -43,6 +43,7 @@ shadow-sanitize = { path = "../shadow-sanitize" }
 shadow-ssh = { path = "../shadow-ssh" }
 shadow-config = { path = "../shadow-config" }
 shadow-memory = { path = "../shadow-memory" }
+shadow-rollout = { path = "../shadow-rollout" }
 shadow-frontmatter = { path = "../shadow-frontmatter" }
 shadow-instructions = { path = "../shadow-instructions" }
 # The custom-agent discovery single source: `task` spawnable specs are
@@ -61,7 +62,6 @@ windows-sys = { workspace = true }
 # actual persistence boundary (the summary-persistence predicate is enforced
 # at SessionStore::append_batch); test-only, so the dependency direction
 # core → rollout stays one-way for production builds.
-shadow-rollout = { path = "../shadow-rollout" }
 tempfile = "3"
 
 [lints]
