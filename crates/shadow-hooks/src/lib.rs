@@ -5,10 +5,12 @@
 //! of the four [`HookCommand`] kinds (`command` / `prompt` / `http` / `agent`).
 //!
 //! Decision semantics: a `pre_tool_use` hook may `block` a tool or `rewrite`
-//! its input; a `config_change` hook that exits 2 vetoes the change; a
-//! `blocked` decision is softened to `continue` when the hook sets
-//! `continue_on_block`. Failure semantics: `FailedAbort` stops the operation
-//! and later hooks, `FailedContinue` keeps going.
+//! its input, and a `blocked` decision is softened to `continue` when the
+//! hook sets `continue_on_block`. A decision announcement must be the WHOLE
+//! stdout — one JSON object; any other output goes to stderr. Failure
+//! semantics: `FailedAbort` stops the operation and later hooks,
+//! `FailedContinue` keeps going. (The `config_change` exit-2 veto is
+//! retired: the event has no dispatch face in v1.)
 //!
 //! Hooks run `sync` (awaited) or `async`/`asyncRewake` (background), support a
 //! `once` quota and a per-hook `timeout`, and only ever see the environment
@@ -27,7 +29,7 @@ pub use event::{
 pub use registry::{Hook, HookRegistry, HookSpec};
 pub use runner::{
     AgentHookRunner, EnvSource, HookDecision, HookError, HookExecution, HookRunSummary, HookRunner,
-    HookStatus, RewakeRecord, Rewakes, SystemEnv,
+    HookStatus, REWAKE_RECORD_CAP, RewakeRecord, Rewakes, SystemEnv,
 };
 
 #[cfg(test)]

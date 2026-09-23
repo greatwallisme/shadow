@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 /// the TUI status row that annotates it (contract 141) — so they cannot drift.
 pub const TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
 
+/// Byte cap on one child-process output collection (contracts 122/127): past
+/// it the stream is truncated with [`TRUNCATION_MARKER`] while the drain keeps
+/// running to EOF, so truncation never turns a successful run into a failure.
+/// The single source for every collection face — core's combined face
+/// (stdout + stderr share one budget) and the hooks / lua per-stream faces
+/// re-export or import it; no face declares its own twin.
+pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
 /// A single event in the session stream.
 ///
 /// One JSON object per line in a `.jsonl` session file; also the unit streamed

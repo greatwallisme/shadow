@@ -157,3 +157,4 @@ hint 全文放不下降级为 `!` 甚至消失（131/154/182/205 四代契约叠
   当 footer 折行完成
   那么 "dreaming..." 段完整可见且颜色为黄色
 <!-- lint-ack: error-path — 折行正确性场景（原子性/无悬挂分隔/行宽上限/空分段/退化面）即本合约的异常路径主体，2 个 happy path 对 14 个边界场景已失衡于异常侧 -->
+<!-- lint-ack: decision-coverage — 贪心折行/降档废除/布局动态高度/退化面/禁字符级折行五条决策的可观测场景实际存在（原子=test_footer_wrap_keeps_segments_atomic、降档=mode/full_format/stats/hint/minimal 五条 below-floor 场景、布局=test_footer_extra_rows_shrink_content_pane、退化=test_footer_extreme_short_frame_no_panic、单源=折行正确性硬规则场景组），匹配器只扫决策首行 backtick 与场景步骤文本，这五条决策头为中文陈述句无反引号锚词故未命中 -->

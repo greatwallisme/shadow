@@ -768,49 +768,11 @@ fn test_child_output_collection_guard() {
         !lua_source.contains(".read_to_end(&mut"),
         "lua process collection must go through the capped chunked reader"
     );
-    // Cap constant single source: the declarations in core, hooks and lua
-    // must stay textually identical (none can depend on core's, contract
-    // 127 R8), and the truncation marker lines must match too.
-    let core_source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
-        .expect("core source");
-    let hooks_source = std::fs::read_to_string(root.join("crates/shadow-hooks/src/runner.rs"))
-        .expect("hooks source");
-    let decl_line = |source: &str, needle: &str| {
-        source
-            .lines()
-            .find(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("declaration missing: {needle}"))
-            // Compare the declaration shape, not the visibility prefix:
-            // lua's twin is module-private (`const`), core/hooks are
-            // `pub const` — only the value expression must not drift.
-            .trim()
-            .trim_start_matches("pub ")
-            .to_owned()
-    };
-    let cap_needle = "CHILD_OUTPUT_CAP_BYTES: usize =";
-    let core_cap = decl_line(&core_source, cap_needle);
-    assert_eq!(
-        core_cap,
-        decl_line(&hooks_source, cap_needle),
-        "CHILD_OUTPUT_CAP_BYTES must not drift between core and hooks"
-    );
-    assert_eq!(
-        core_cap,
-        decl_line(&lua_source, cap_needle),
-        "CHILD_OUTPUT_CAP_BYTES must not drift between core and lua"
-    );
-    let marker_needle = "CHILD_OUTPUT_TRUNCATION_MARKER: &str =";
-    let core_marker = decl_line(&core_source, marker_needle);
-    assert_eq!(
-        core_marker,
-        decl_line(&hooks_source, marker_needle),
-        "the truncation marker must not drift between core and hooks"
-    );
-    assert_eq!(
-        core_marker,
-        decl_line(&lua_source, marker_needle),
-        "the truncation marker must not drift between core and lua"
-    );
+    // The cap constant and the truncation marker are single-sourced in
+    // `shadow-protocol` (`CHILD_OUTPUT_CAP_BYTES` / `TRUNCATION_MARKER`);
+    // core, hooks and lua re-export or import them, so no textual-equality
+    // guard is needed here — a face cannot drift from a value it does not
+    // own (contract 127 R8 revision).
 }
 
 #[test]

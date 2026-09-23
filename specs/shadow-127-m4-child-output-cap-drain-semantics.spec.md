@@ -61,15 +61,15 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   **分离面**（hooks `collect_hook_output`：两流分别返回，stdout 是 JSON 公告通道不可被 stderr
   挤占）用**每流独立 64KiB cap**。两形状是按面定形的既定语义，非漂移。
 - **hooks 入家族**：shadow-hooks `run_process` 的收集为分离面 cap 收集（每流 64KiB + 截断
-  marker），hooks 不依赖 core（依赖方向），故实现为同构本地函数；cap 常量一致性由守卫断言
-  （见下）。
+  marker），hooks 不依赖 core（依赖方向）。[2026-09-23 审核修订] cap 常量下沉
+  `shadow-protocol` 单源（`CHILD_OUTPUT_CAP_BYTES`，与 `TRUNCATION_MARKER` 同处），三面
+  re-export/import 同一常量——文本孪生与三向文本相等守卫退役。
 - **lua 入家族（R8 新增，处置家族缺口）**：shadow-lua `shadow.process` 的 `spawn_reader`
-  读缓冲加每流 64KiB cap（cap 后继续排空到 EOF 丢弃数据，marker 标注截断）；lua 不依赖 core，
-  与 hooks 同为文本孪生常量，纳入守卫三向断言。
-- **防漂移守卫三向四面（R8 修订）**：既有 `test_child_output_collection_guard` 扫描面从
-  core+sandbox+hooks 扩展到 shadow-lua 生产源码（四面）；常量断言从两向扩为三向——core 与
-  hooks 与 lua 三处 `CHILD_OUTPUT_CAP_BYTES` 声明行文本相等，且截断 marker 声明行文本相等
-  （marker 漂移也必红）。
+  读缓冲加每流 64KiB cap（cap 后继续排空到 EOF 丢弃数据，marker 标注截断）；[2026-09-23
+  审核修订] lua 同样 import protocol 单源常量，不再持有本地孪生。
+- **防漂移守卫四面扫描面（2026-09-23 审核修订，原「三向四面」）**：`test_child_output_collection_guard`
+  的**扫描面保留**（四面生产源码无裸 `wait_with_output` / 无 cap 收集面，缺 cap 必红）；
+  常量文本相等断言退役——常量已在 protocol 单源，消费面不可能漂移出一个自己不拥有的值。
 - **零回归纪律（R8 修订）**：122 既有场景原样通过——`test_local_shell_output_capped`、
   `test_shell_infinite_output_truncated`、`test_sandbox_unbounded_output_capped` 有界返回与
   死亡断言不变；043 的 `test_bash_timeout_kills_child` 断言期望从 Inline "tool timed out"
@@ -180,13 +180,13 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   那么 成功返回（截断不是失败）且输出 ≤ 64KiB + marker 长度
   并且 输出含截断 marker
 
-### Rule: family-guard — 家族守卫四面三向
-场景: 家族守卫扫描面与常量一致性
+### Rule: family-guard — 家族守卫四面扫描（常量单源）
+场景: 家族守卫扫描面与常量单源
   测试: test_child_output_collection_guard
   当 检查 core/sandbox/hooks/lua 四面生产源码
   那么 无裸 `wait_with_output` / 无 cap 的收集面（四面同族必红规则）
-  并且 `CHILD_OUTPUT_CAP_BYTES` 声明行在 core 与 hooks 与 lua 三处文本一致
-  并且 截断 marker 声明行在 core 与 hooks 与 lua 三处文本一致
+  并且 cap 常量与截断 marker 单源于 `shadow-protocol`（`CHILD_OUTPUT_CAP_BYTES` /
+  `TRUNCATION_MARKER`），core 与 hooks 与 lua 均消费同一常量、不再持有文本孪生
 
 ### Rule: zero-regression — 122/043 行为不变（目标行为更新除外）
 场景: 122 既有场景原样通过
@@ -203,6 +203,6 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 <!-- lint-ack: verification-metadata-suggestion — 输出长度/标记/退出码/耗时由命令夹具与 Instant 计算验证 -->
 <!-- lint-ack: bdd-rule-grouping — 场景按机制规则（有限成功/期限权威/gate 接线/流式超时/家族/回归）分组 -->
-<!-- lint-ack: decision-coverage — cap 两形状与守卫三向两决策的场景实际存在（hook capped 场景明示分离面每流 cap、family-guard 场景覆盖四面三向），匹配器只扫决策首行 backtick 与场景步骤文本故未命中 -->
-<!-- lint-ack: observable-decision-coverage — 同上：family-guard 场景即该决策的可观测验证（守卫扫描面+常量断言红绿） -->
+<!-- lint-ack: decision-coverage — cap 两形状与家族守卫两决策的场景实际存在（hook capped 场景明示分离面每流 cap、family-guard 场景覆盖四面扫描面与常量单源），匹配器只扫决策首行 backtick 与场景步骤文本故未命中 -->
+<!-- lint-ack: observable-decision-coverage — 同上：family-guard 场景即该决策的可观测验证（守卫扫描面红绿+常量单源消费面核对） -->
 <!-- lint-ack: external-io-error-strength — gate 期限注入场景用真实 LocalDirect 沙箱执行 sleep 5 并以耗时断言验证，非 mock -->

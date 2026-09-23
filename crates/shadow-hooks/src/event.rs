@@ -259,37 +259,29 @@ pub struct DecisionSet {
     pub can_block: bool,
     /// A `pre_tool_use` hook may rewrite the tool input.
     pub can_rewrite: bool,
-    /// A `config_change` hook vetoes via exit code 2.
-    pub exit_two_veto: bool,
 }
 
 /// The decision semantics for `event`: the single source consumed by both
 /// `interpret` and `apply_decision` (contract 079).
 ///
 /// - `pre_tool_use` may block or rewrite.
-/// - `config_change` vetoes through exit code 2 (its announcement stdout is
-///   recorded but carries no decision leverage).
 /// - `stop` / `stop_failure` are never vetoable: contract 013 pins them to
 ///   always-continue, so a `blocked` announcement is recorded as `Ran` and
 ///   changes nothing.
-/// - Every other event records announcements but cannot block or rewrite.
+/// - Every other event records announcements but cannot block or rewrite —
+///   `config_change` included: its exit-2 veto lever is retired (2026-09-23
+///   audit fix). The event has no dispatch face in v1 (contract 184 F2
+///   rejects its config section), so the lever was test-only.
 #[must_use]
 pub fn allowed_decisions(event: HookEvent) -> DecisionSet {
     match event {
         HookEvent::PreToolUse => DecisionSet {
             can_block: true,
             can_rewrite: true,
-            exit_two_veto: false,
-        },
-        HookEvent::ConfigChange => DecisionSet {
-            can_block: false,
-            can_rewrite: false,
-            exit_two_veto: true,
         },
         _ => DecisionSet {
             can_block: false,
             can_rewrite: false,
-            exit_two_veto: false,
         },
     }
 }

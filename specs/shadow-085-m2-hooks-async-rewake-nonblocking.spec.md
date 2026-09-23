@@ -38,6 +38,9 @@ summary——「后台」钩子被串行化为事实上的同步阻塞，违背 
   summary」——断言目标仍是 rewakes 含该记录，等待方式属测试实现细节）。
 - **超时与失败语义不回归**：后台失败/超时仍走 tracing::warn + `outcome` 措辞家族
   （`failed:` / `timeout after`），不上浮为决策（async 不阻塞决策，013 语义）。
+- **rewake 记录存储有帽（2026-09-23 审核修订）**：共享存储过 `REWAKE_RECORD_CAP`（256）
+  丢最旧——每次 asyncRewake 钩子完成恰好追加一条，长会话不无界增长、快照保持廉价
+  （与 core 钩子诊断留痕 `HOOK_DIAGNOSTIC_CAP` 同一有界纪律）；对外字段形状不变。
 
 ## 边界
 
@@ -102,3 +105,11 @@ summary——「后台」钩子被串行化为事实上的同步阻塞，违背 
     层级: 单元
   当 守卫读 runner.rs 的 dispatch_async 文档注释
   那么 不含「never blocks the flow」类与代码矛盾的绝对化表述（注释描述读时快照语义）
+
+场景: rewake 记录存储有帽
+  测试:
+    过滤: test_rewake_store_caps_at_limit
+    层级: 单元
+  假设 共享存储已有 `REWAKE_RECORD_CAP` 条记录
+  当 再追加新记录
+  那么 存储长度保持 `REWAKE_RECORD_CAP` 且最旧记录先被丢弃（有界纪律，长会话不无界增长）

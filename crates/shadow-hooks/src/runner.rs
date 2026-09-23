@@ -155,10 +155,30 @@ pub struct HookRunSummary {
 /// Spawned `asyncRewake` tasks append their record on completion; the host's
 /// `run` never blocks on them. A clone shares the same underlying store, so a
 /// summary handed off before a background hook finishes still observes the
-/// record later.
+/// record later. The store is bounded: past [`REWAKE_RECORD_CAP`] the oldest
+/// record drops, so a long session cannot grow it without bound.
 #[derive(Debug, Clone, Default)]
 pub struct Rewakes {
     records: Arc<Mutex<Vec<RewakeRecord>>>,
+}
+
+/// The cap on the shared rewake record store: past it the oldest record is
+/// dropped (the same bounded-trail discipline as the core hook diagnostic
+/// trail). Each completed `asyncRewake` hook appends exactly one record, so
+/// the store grows by one per background-hook completion and the cap keeps
+/// snapshots cheap (2026-09-23 audit fix).
+pub const REWAKE_RECORD_CAP: usize = 256;
+
+/// Appends `record` to the shared store, dropping the oldest entries past
+/// [`REWAKE_RECORD_CAP`].
+pub(crate) fn push_rewake_record(store: &Mutex<Vec<RewakeRecord>>, record: RewakeRecord) {
+    if let Ok(mut records) = store.lock() {
+        if records.len() >= REWAKE_RECORD_CAP {
+            let overflow = records.len() + 1 - REWAKE_RECORD_CAP;
+            records.drain(..overflow);
+        }
+        records.push(record);
+    }
 }
 
 impl Rewakes {
@@ -180,7 +200,7 @@ impl Rewakes {
     /// Number of records completed as of this read.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.snapshot().len()
+        self.records.lock().map_or(0, |records| records.len())
     }
 
     /// True when no record has completed as of this read.
@@ -350,7 +370,7 @@ impl HookRunner {
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context).await {
                     Ok(execution) => {
-                        apply_decision(hook, &execution.status, &mut summary.decision, context);
+                        apply_decision(hook, &execution.status, &mut summary.decision);
                         execution
                     }
                     Err(error) => {
@@ -475,35 +495,33 @@ impl HookRunner {
             if let Ok(mut slot) = done.lock() {
                 *slot = Some(outcome.clone());
             }
-            if let Some(sink) = rewake_sink
-                && let Ok(mut records) = sink.lock()
-            {
-                records.push(RewakeRecord {
-                    event,
-                    matcher,
-                    outcome,
-                });
+            if let Some(sink) = rewake_sink {
+                push_rewake_record(
+                    &sink,
+                    RewakeRecord {
+                        event,
+                        matcher,
+                        outcome,
+                    },
+                );
             }
         });
     }
 
     /// The exit reaper (contract 184 F4 revision, claude-code
-    /// `finalizePendingAsyncHooks` parity): removes every COMPLETED
-    /// dispatch — returning its classified reason — and cancels the ones
-    /// still running (their slot reads `cancelled`; the task itself dies
-    /// with the runtime). Never blocks on an in-flight hook, so the exit
-    /// path stays bounded. Not part of the turn flow: contract 013's
-    /// fire-and-forget discipline is untouched.
+    /// `finalizePendingAsyncHooks` parity): removes every dispatch,
+    /// returning its classified reason — real for COMPLETED dispatches, a
+    /// loud `cancelled` for ones still running (their slot is stamped; the
+    /// task itself dies with the runtime). EXIT-PATH ONLY: nothing here
+    /// aborts a running task, so outside process exit the `cancelled` reason
+    /// would lie — no caller on any other path may exist. Never blocks on an
+    /// in-flight hook, so the exit path stays bounded. Not part of the turn
+    /// flow: contract 013's fire-and-forget discipline is untouched.
     #[must_use]
-    pub fn reap_in_flight_public(&self) -> Vec<(String, HookEvent, String)> {
-        self.reap_in_flight()
-    }
-
-    /// The reaper proper (test-facing; see [`Self::reap_in_flight_public`]).
-    fn reap_in_flight(&self) -> Vec<(String, HookEvent, String)> {
+    pub fn reap_at_exit(&self) -> Vec<(String, HookEvent, String)> {
         let mut reaped = Vec::new();
         if let Ok(mut flights) = self.in_flight.lock() {
-            flights.retain(|flight| {
+            reaped.extend(flights.drain(..).map(|flight| {
                 let reason = flight.reason().unwrap_or_else(|| {
                     // Still running: cancel loudly and reap the marker.
                     if let Ok(mut slot) = flight.done.lock() {
@@ -511,9 +529,8 @@ impl HookRunner {
                     }
                     "cancelled".to_owned()
                 });
-                reaped.push((flight.label.clone(), flight.event, reason));
-                false
-            });
+                (flight.label, flight.event, reason)
+            }));
         }
         reaped
     }
@@ -614,22 +631,19 @@ fn exit_failure_message(exit_code: Option<i32>, stderr: &str) -> String {
     }
 }
 
-/// Interprets a hook's exit code and stdout into a status, honouring the veto
-/// exit code 2 for `config_change` and the stdout decision contract. Stderr is
-/// never mixed into the stdout announcement (mixing would corrupt the JSON
-/// decision parse); it is surfaced only in the failure message.
+/// Interprets a hook's exit code and stdout into a status, honouring the
+/// stdout decision contract. Stderr is never mixed into the stdout
+/// announcement (mixing would corrupt the JSON decision parse); it is
+/// surfaced only in the failure message.
 ///
 /// A missing exit code means the hook process died to a signal (SIGSEGV /
 /// SIGKILL / SIGABRT) on unix, or was lost on windows: that is a failure, not
 /// a successful run, so `FailedAbort` semantics can actually fire.
 fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &str) -> HookStatus {
     // The decision matrix is the single source of event×decision semantics:
-    // which events may block on an announcement, and which veto via exit 2.
-    // No event-name special cases live here (contract 079).
+    // which events may block on an announcement. No event-name special cases
+    // live here (contract 079).
     let decisions = allowed_decisions(event);
-    if exit_code == Some(2) && decisions.exit_two_veto {
-        return HookStatus::Blocked;
-    }
     if let Some(announcement) = parse_announcement(&stdout)
         && decisions.can_block
         // A `blocked` announcement vetoes REGARDLESS of the exit code; a
@@ -646,12 +660,42 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
             _ => {}
         }
     }
+    // A decision-carrying face whose stdout could have held a decision but
+    // does not parse as one is the silent-veto hazard: the run classifies by
+    // exit code and any `blocked` buried in the noise is lost. The run stays
+    // a plain run (the parse contract is strict), but the diagnosis must
+    // surface — a silent no-op is an audit defect (2026-09-23 fix).
+    if announcement_diagnosis_needed(event, exit_code, &stdout) {
+        tracing::warn!(
+            event = event.as_str(),
+            "hook stdout is not a parseable decision announcement; the decision contract \
+             requires the WHOLE stdout to be one JSON object — other output goes to stderr"
+        );
+    }
     match exit_code {
         Some(0) => HookStatus::Ran { exit_code, stdout },
         None | Some(_) => HookStatus::Failed {
             message: exit_failure_message(exit_code, stderr),
         },
     }
+}
+
+/// True when a hook's stdout must be diagnosed as "not a decision
+/// announcement": only the decision-carrying face matters (the only event
+/// whose stdout can veto), only a zero exit (a failing run is already
+/// diagnosed by its failure classification), and only non-empty stdout that
+/// fails the strict parse. Other faces' stdout has its own consumer or none
+/// (the `prompt` form's stdout IS the payload), so diagnosing them would be
+/// noise.
+pub(crate) fn announcement_diagnosis_needed(
+    event: HookEvent,
+    exit_code: Option<i32>,
+    stdout: &str,
+) -> bool {
+    allowed_decisions(event).can_block
+        && exit_code == Some(0)
+        && !stdout.trim().is_empty()
+        && parse_announcement(stdout).is_none()
 }
 
 /// Parses a hook's stdout JSON announcement, if any.
@@ -667,12 +711,7 @@ fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
 /// Turns a hook status into the aggregated decision, honoring
 /// `continue_on_block`. Event×decision leverage comes from the single-source
 /// matrix (`allowed_decisions`), not event-name special cases (contract 079).
-fn apply_decision(
-    hook: &Hook,
-    status: &HookStatus,
-    decision: &mut HookDecision,
-    context: &HookContext,
-) {
+fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision) {
     let decisions = allowed_decisions(hook.spec.event);
     match status {
         HookStatus::Blocked if hook.spec.continue_on_block => {
@@ -686,7 +725,7 @@ fn apply_decision(
             *decision = HookDecision::Block;
         }
         HookStatus::Ran { stdout, .. } if decisions.can_rewrite => {
-            if let Some(input) = parse_rewrite(stdout, context) {
+            if let Some(input) = parse_rewrite(stdout) {
                 *decision = HookDecision::Rewrite(input);
             }
         }
@@ -698,13 +737,19 @@ fn apply_decision(
 // case exists in either function.
 
 /// Parses a `pre_tool_use` rewrite announcement into the rewritten input.
+///
+/// A `rewrite` decision WITHOUT an `input` payload is not a rewrite: no
+/// rewrite is recorded and the original input proceeds unchanged. (Falling
+/// back to the original input here used to record a rewrite that changed
+/// nothing — indistinguishable from a hook demanding the original; retired
+/// in the 2026-09-23 audit fix.)
 #[must_use]
-fn parse_rewrite(stdout: &str, context: &HookContext) -> Option<serde_json::Value> {
+fn parse_rewrite(stdout: &str) -> Option<serde_json::Value> {
     let announcement = parse_announcement(stdout)?;
     if announcement.decision.as_deref() != Some("rewrite") {
         return None;
     }
-    announcement.input.or_else(|| context.tool_input.clone())
+    announcement.input
 }
 
 /// Runs a command hook with the env whitelist applied. The hook context is
@@ -746,7 +791,14 @@ async fn run_process(
             command.env(name, value);
         }
     }
-    // Inject the shadow-provided context variables (never secrets).
+    // Inject the shadow-provided context variables. These carry the SAME
+    // cleartext payload as the stdin JSON — tool input, user prompt and
+    // audited command originals. The whitelist constrains the INHERITED
+    // environment only (spec 013's "no secrets" rule); the hook's own payload
+    // is intentionally unsanitized — a permission hook must see the real
+    // command to judge it — and is the same content the audit surface
+    // records (sanitized there, cleartext here, by design; 2026-09-23
+    // audit fix pins this boundary in the docs).
     command.env("SHADOW_EVENT", event.as_str());
     if let Some(tool) = &context.tool_name {
         command.env("SHADOW_TOOL_NAME", tool);
@@ -812,11 +864,11 @@ async fn run_process(
 /// contract 127 R8): past it the stream is truncated with an explicit
 /// marker and the rest is discarded, but collection keeps draining to EOF
 /// so the hook's real exit code survives — truncation never turns a
-/// successful hook into a failure. Textually identical to `shadow-core`'s
-/// combined-face `CHILD_OUTPUT_CAP_BYTES`; the family guard
-/// (`test_child_output_collection_guard`) asserts the declarations stay
-/// equal, because hooks cannot depend on core.
-pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+/// successful hook into a failure. Single-sourced in `shadow-protocol`
+/// alongside [`CHILD_OUTPUT_TRUNCATION_MARKER`] (the old textual twins and
+/// their scan guard are retired — a face cannot drift from a value it does
+/// not own).
+pub use shadow_protocol::CHILD_OUTPUT_CAP_BYTES;
 
 /// The truncation marker stamped into a capped hook stream (contract 127).
 pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MARKER;
@@ -906,7 +958,14 @@ const fn operational_env_seeds() -> &'static [&'static str; 3] {
 fn kill_process_tree(pgid: u32) {
     #[cfg(unix)]
     {
-        let pgid = i32::try_from(pgid).unwrap_or(-1);
+        // Fail closed: a group id that does not convert kills NOTHING. The
+        // old minus-one sentinel turned a failed conversion into
+        // `kill(-(-1)) == kill(1)` — PID 1 — a catastrophic target when
+        // running as root. Unreachable under Linux's default `pid_max`, but
+        // the fail-open shape must not survive (2026-09-23 audit fix).
+        let Ok(pgid) = i32::try_from(pgid) else {
+            return;
+        };
         // SAFETY: `libc::kill` only inspects the integer process-group id;
         // the group belongs to a child this runner spawned, so the id can
         // only designate our tree while the guard alive.

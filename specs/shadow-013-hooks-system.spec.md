@@ -15,7 +15,8 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 
 - 事件分类（v1 核心）：`session_start` / `session_end` / `user_prompt_submit` / `user_prompt_expansion` / `pre_tool_use` / `post_tool_use` / `post_tool_use_failure` / `permission_request` / `permission_denied` / `pre_compact` / `post_compact` / `subagent_start` / `subagent_stop` / `stop` / `stop_failure` / `config_change`
 - 四类命令：`command` / `prompt` / `http` / `agent`
-- 决策语义：`pre_tool_use` 返回 `blocked` 阻断或 `continue` 放行（可改写输入）；`config_change` 返回 `exit 2` 则 veto；`stop` 总是 continue；`continueOnBlock` soft-fail
+- 决策语义：`pre_tool_use` 返回 `blocked` 阻断或 `continue` 放行（`rewrite` 须携带 `input`，缺 `input` 不算改写、按原输入继续）；`stop` 总是 continue；`continueOnBlock` soft-fail
+- 公告前提：决策公告必须占据 stdout 全部内容（一个 JSON 对象），其余输出一律走 stderr；stdout 前置其他输出时决策被静默丢弃，`pre_tool_use` 的此类杂音 stdout 记警告诊断（2026-09-23 审核修订：`config_change` exit 2 veto 退役——该事件 v1 无派发面，配置侧拒绝，见合约 184 F2）
 - 失败语义：`FailedContinue`（继续）/ `FailedAbort`（中止）
 - 执行方式：同步 / `async` / `asyncRewake`；`once` 运行一次后移除；per-hook `timeout`
 - 环境变量白名单 `allowedEnvVars`，不暴露 secrets
@@ -28,7 +29,7 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 - crates/shadow-hooks/**
 
 ### 禁止做
-- 不暴露 secrets 给 hook 命令
+- 不暴露 secrets 给 hook 命令（该约束的边界：`env_clear` + 白名单管的是**继承环境**；钩子自身载荷——stdin JSON 与 `SHADOW_*` 环境变量——与被审计内容同源，含操作原文明文，权限钩子必须见到真实命令才能裁决，属既定语义边界而非泄漏）
 - 不绕过 `disable_all_hooks` / `allow_managed_hooks_only` 管控
 - 不把 hooks 逻辑写入 core 主循环
 
@@ -55,13 +56,45 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 
 ### Rule: hook-decision — 决策语义
 
-场景: config_change veto
+场景: rewrite 携带 input 改写输入
   测试:
-    过滤: test_config_change_veto
+    过滤: test_rewrite_announcement_with_input_rewrites
+    层级: 单元
+  假设 一个 `pre_tool_use` hook 输出携带 `input` 的 `rewrite` 公告
+  当 agent 调用工具
+  那么 工具输入被替换为公告 `input`
+
+场景: rewrite 缺 input 不算改写
+  测试:
+    过滤: test_rewrite_without_input_is_not_a_rewrite
+    层级: 单元
+  假设 一个 `pre_tool_use` hook 输出不含 `input` 的 `rewrite` 公告
+  当 agent 调用工具
+  那么 不产生改写记录，按原输入继续
+
+场景: config_change exit 2 是普通失败（veto 退役）
+  测试:
+    过滤: test_config_change_exit_two_is_plain_failure
     层级: 单元
   假设 `config_change` hook 返回 `exit 2`
-  当 配置变更触发
-  那么 变更不生效
+  当 钩子被派发
+  那么 记普通失败且汇总决策不变（veto 杠杆已退役，事件无派发面）
+
+场景: stdout 杂音丢弃公告并诊断
+  测试:
+    过滤: test_pre_tool_use_stdout_noise_stays_ran_and_diagnosed
+    层级: 单元
+  假设 一个 `pre_tool_use` hook 在 JSON 公告之前输出了其他内容
+  当 钩子以退出码 0 结束
+  那么 按退出码记普通运行且公告被丢弃（stdout 须为纯公告，此类杂音触发诊断谓词）
+
+场景: stderr 流量不污染 stdout 公告
+  测试:
+    过滤: test_stderr_does_not_corrupt_announcement
+    层级: 单元
+  假设 一个 `pre_tool_use` hook 向 stderr 写警告行、向 stdout 写 `blocked` 公告
+  当 钩子执行
+  那么 stderr 不混入 stdout，公告照常解析并阻断（非决策输出走 stderr 通道）
 
 场景: continueOnBlock soft-fail
   测试:

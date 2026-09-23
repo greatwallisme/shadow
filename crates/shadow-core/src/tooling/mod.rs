@@ -210,11 +210,11 @@ fn sanitize_external(text: &str) -> String {
 /// exit code survives (contract 127); only the caller's run deadline
 /// terminates an immortal producer. Aligned with the single-result budget
 /// (`SINGLE_RESULT_LIMIT_CHARS`): collecting more than the result pipeline
-/// can inline anyway only burns memory. This is the combined-face cap
-/// (stdout + stderr share one budget here); the per-stream faces (hooks,
-/// lua) declare textually identical twins that the family guard
-/// (`test_child_output_collection_guard`) keeps from drifting.
-pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+/// can inline anyway only burns memory. This is the combined-face name
+/// (stdout + stderr share one budget here); the value is single-sourced in
+/// `shadow-protocol` alongside [`CHILD_OUTPUT_TRUNCATION_MARKER`] — the
+/// per-stream faces (hooks, lua) consume the same constant.
+pub use shadow_protocol::CHILD_OUTPUT_CAP_BYTES;
 
 /// The truncation marker stamped into the combined output when
 /// [`CHILD_OUTPUT_CAP_BYTES`] latches (contract 122/127).

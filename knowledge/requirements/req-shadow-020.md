@@ -17,7 +17,7 @@ Hooks 是对外开放的生命周期钩子。必须提供 28 事件分类（v1 �
 
 [REQ-SHADOW-020] hooks 命令 MUST 支持四类形态：command / prompt / http / agent。
 
-[REQ-SHADOW-020] hooks 决策 MUST 支持阻断 / 改写 / config_change veto / continueOnBlock。
+[REQ-SHADOW-020] hooks 决策 MUST 支持阻断 / 改写 / continueOnBlock（config_change veto 已退役——该事件 v1 无派发面，钩子配置段被拒绝）。
 
 [REQ-SHADOW-020] hook 失败语义 MUST 区分 FailedContinue / FailedAbort。
 
@@ -33,10 +33,10 @@ Scenario: pre_tool_use 阻断
   When agent 调用匹配工具
   Then 返回错误且工具被阻断
 
-Scenario: config_change veto
-  Given 一个 config_change hook
-  When 配置变更触发 hook 且返回 exit 2
-  Then 变更不生效（返回 veto 结果）
+Scenario: config_change 钩子段被拒绝（veto 退役）
+  Given 词汇表中的 config_change 事件在 v1 没有生产者
+  When 配置 [hooks.config_change] 段
+  Then 启动报错并拒绝该段（输出拒绝诊断与可达事件全集；合约 184 F2，exit 2 veto 已退役）
 
 Scenario: 失败语义
   Given 一个抛错的 hook

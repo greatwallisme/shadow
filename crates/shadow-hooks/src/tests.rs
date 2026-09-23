@@ -12,7 +12,7 @@ use crate::event::{
     FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, HttpHook, TimeoutPolicy,
 };
 use crate::registry::{Hook, HookRegistry, HookSpec};
-use crate::runner::{EnvSource, HookDecision, HookRunner, HookStatus};
+use crate::runner::{EnvSource, HookDecision, HookRunner, HookStatus, RewakeRecord};
 
 /// A map-backed environment source for hermetic tests.
 #[derive(Debug)]
@@ -72,7 +72,11 @@ async fn test_pre_tool_use_blocked() {
 }
 
 #[tokio::test]
-async fn test_config_change_veto() {
+async fn test_config_change_exit_two_is_plain_failure() {
+    // The exit-2 veto is RETIRED (2026-09-23 audit fix): `config_change` has
+    // no dispatch face in v1 — contract 184 F2 rejects its config section —
+    // so the veto lever was test-only. An exit-2 run is a plain failed hook,
+    // never a Block decision.
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(HookSpec::new(
         HookEvent::ConfigChange,
@@ -83,7 +87,185 @@ async fn test_config_change_veto() {
         .run(HookEvent::ConfigChange, &ctx(), None)
         .await
         .expect("runs");
-    assert_eq!(summary.decision, HookDecision::Block);
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "no veto lever exists for config_change"
+    );
+    assert!(
+        matches!(&summary.executions[0].status, HookStatus::Failed { message } if message.contains("status 2")),
+        "exit 2 classifies as a plain failure: {:?}",
+        summary.executions[0].status
+    );
+}
+
+#[tokio::test]
+async fn test_rewrite_announcement_with_input_rewrites() {
+    // A `rewrite` decision WITH an `input` payload replaces the tool input.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"rewrite\",\"input\":{\"path\":\"rewritten\"}}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Rewrite(serde_json::json!({ "path": "rewritten" })),
+        "a rewrite with input replaces the tool input"
+    );
+}
+
+#[tokio::test]
+async fn test_rewrite_without_input_is_not_a_rewrite() {
+    // `{"decision":"rewrite"}` without `input` used to fall back to the
+    // ORIGINAL input — recording a rewrite that changed nothing,
+    // indistinguishable from a hook demanding the original (2026-09-23
+    // audit fix). It is now simply not a rewrite.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv("echo '{\"decision\":\"rewrite\"}'")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "a rewrite without input is not a rewrite"
+    );
+    assert!(
+        matches!(&summary.executions[0].status, HookStatus::Ran { .. }),
+        "the hook itself still ran cleanly"
+    );
+}
+
+#[test]
+fn test_stdout_noise_diagnosis_predicate() {
+    use crate::runner::announcement_diagnosis_needed;
+    // Decision face + zero exit + non-empty stdout that fails the strict
+    // parse — including a block announcement buried after leading noise.
+    assert!(announcement_diagnosis_needed(
+        HookEvent::PreToolUse,
+        Some(0),
+        "checking…"
+    ));
+    assert!(announcement_diagnosis_needed(
+        HookEvent::PreToolUse,
+        Some(0),
+        "checking…\n{\"decision\":\"blocked\"}"
+    ));
+    // Empty stdout is nothing to diagnose.
+    assert!(!announcement_diagnosis_needed(
+        HookEvent::PreToolUse,
+        Some(0),
+        "   \n"
+    ));
+    // A parseable announcement is fine.
+    assert!(!announcement_diagnosis_needed(
+        HookEvent::PreToolUse,
+        Some(0),
+        "{\"decision\":\"blocked\"}\n"
+    ));
+    // A failing run is already diagnosed by its failure classification.
+    assert!(!announcement_diagnosis_needed(
+        HookEvent::PreToolUse,
+        Some(1),
+        "checking…"
+    ));
+    // Non-decision faces' stdout has its own consumer (the `prompt` form) or
+    // none — diagnosing them would be noise.
+    assert!(!announcement_diagnosis_needed(
+        HookEvent::UserPromptSubmit,
+        Some(0),
+        "checking…"
+    ));
+}
+
+#[tokio::test]
+async fn test_pre_tool_use_stdout_noise_stays_ran_and_diagnosed() {
+    // Leading stdout output before the JSON silently disables the decision
+    // (the strict parse drops it; 2026-09-23 audit fix): the run classifies
+    // by exit code, the block in the noise is LOST, and the diagnosis fires.
+    // This pins the reality so the documented pure-stdout rule has a
+    // behavioral anchor.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "echo checking; echo '{\"decision\":\"blocked\"}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "the noisy block is lost — stdout must be the pure announcement"
+    );
+    assert!(matches!(
+        &summary.executions[0].status,
+        HookStatus::Ran { .. }
+    ));
+}
+
+#[test]
+fn test_kill_tree_conversion_is_fail_closed() {
+    // Structural guard (2026-09-23 audit fix): the unix tree-kill must not
+    // fall back to the `-1` sentinel on a failed `u32 -> i32` conversion —
+    // `-(-1) == 1` targets PID 1. Conversion failure must kill NOTHING.
+    let source = include_str!("runner.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("unwrap_or(-1)"),
+        "kill_process_tree must fail closed: no `-1` sentinel"
+    );
+    assert!(
+        non_test.contains("let Ok(pgid) = i32::try_from(pgid) else"),
+        "kill_process_tree must bail out on an unconvertible group id"
+    );
+}
+
+#[test]
+fn test_rewake_store_caps_at_limit() {
+    // The shared rewake store is bounded (2026-09-23 audit fix): past
+    // `REWAKE_RECORD_CAP` the oldest records drop, so a long session cannot
+    // grow it without bound and snapshots stay cheap.
+    let store = std::sync::Mutex::new(Vec::new());
+    let pushed = crate::runner::REWAKE_RECORD_CAP + 24;
+    for i in 0..pushed {
+        crate::runner::push_rewake_record(
+            &store,
+            RewakeRecord {
+                event: HookEvent::PostToolUse,
+                matcher: None,
+                outcome: format!("ok {i}"),
+            },
+        );
+    }
+    let records = store.lock().expect("store lock");
+    assert_eq!(records.len(), crate::runner::REWAKE_RECORD_CAP);
+    assert_eq!(
+        records.first().map(|record| record.outcome.as_str()),
+        Some("ok 24"),
+        "the oldest records dropped first"
+    );
+    assert_eq!(
+        records.last().map(|record| record.outcome.as_str()),
+        Some(format!("ok {}", pushed - 1).as_str()),
+        "the newest record survived"
+    );
 }
 
 #[tokio::test]

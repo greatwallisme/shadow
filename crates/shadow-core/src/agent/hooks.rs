@@ -721,7 +721,7 @@ impl AgentLoop {
         let Some(runner) = self.hooks.as_ref() else {
             return;
         };
-        let reaped = runner.reap_in_flight_public();
+        let reaped = runner.reap_at_exit();
         for (label, event, reason) in reaped {
             self.hook_engine.queue_event(EventKind::HookFailed {
                 hook: label,

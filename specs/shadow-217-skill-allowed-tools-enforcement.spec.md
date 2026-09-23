@@ -2,7 +2,7 @@ spec: task
 name: "shadow-217-skill-allowed-tools-enforcement"
 inherits: project
 tags: [skills, allowed-tools, orchestration, protocol, security]
-depends: [shadow-017-skills, shadow-006-tool-orchestration, shadow-002-core-loop]
+depends: [shadow-017-skills, shadow-006-tool-system, shadow-002-core-loop]
 estimate: 2d
 satisfies: [REQ-SHADOW-012]
 ---

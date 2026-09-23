@@ -862,8 +862,11 @@ enabled = false
 #         failure_policy = "continue"（默认）或 "block"（钩子失败即否决操作）；
 #         on_timeout = "pass"（默认）或 "block"（钩子超时即否决操作）
 # 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 否决该工具调用，
-#       输出 {"decision":"rewrite","input":{...}} 以改写后的参数执行该调用，
-#       拒绝/改写原因含钩子名；其余事件只执行与留痕，不产生否决。
+#       输出 {"decision":"rewrite","input":{...}} 以改写后的参数执行该调用
+#       （缺 input 不算改写，按原参数执行），拒绝/改写原因含钩子名；其余事件
+#       只执行与留痕，不产生否决。公告前提：决策 JSON 必须占据 stdout 全部
+#       内容（一个 JSON 对象），其余输出一律走 stderr——stdout 前置了任何
+#       其他输出，决策即被静默丢弃并记录警告。
 # 安全：hooks.<event>.command 与 hooks.<event>.prompt 同为宿主执行的 shell
 #       行（同走平台 shell），都属安全键，项目层 shadow.toml 不可设置——只能
 #       写在全局配置或受信 .shadow.local 层；其余键项目层可配。

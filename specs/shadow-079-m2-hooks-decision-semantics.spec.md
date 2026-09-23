@@ -42,9 +42,10 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
 - **决策语义表驱动单源（`allowed_decisions` 表）**：新增事件×决策矩阵的
   单源判定函数 `allowed_decisions(event) -> &DecisionSet`（哪些事件可 block /
   可 rewrite / 恒 continue）：`stop`/`stop_failure` 恒 continue（公告 blocked 也按
-  Ran 记录、决策不变）；`pre_tool_use` 可 block/rewrite；`config_change` 走 exit 2
-  veto 既有语义。`interpret`/`apply_decision` 消费 `allowed_decisions` 表，
-  禁止事件名散落的 if 特判。
+  Ran 记录、决策不变）；`pre_tool_use` 可 block/rewrite。[2026-09-23 审核修订]
+  `config_change` exit 2 veto 杠杆退役（该事件 v1 无派发面、配置侧拒绝，杠杆系
+  测试专用——见 013 与 184 F2），`DecisionSet` 不再携带该字段。`interpret`/
+  `apply_decision` 消费 `allowed_decisions` 表，禁止事件名散落的 if 特判。
 - **http 公告与传输元数据分离**：http hook 的 `HttpResponse.status` 不再拼进 stdout；
   stdout 恒为响应 body 本身（2xx 时 body 可为 JSON 公告，`parse_announcement` 可达）；
   非 2xx 映射 `Failed`（消息携带状态码）。命令四类对公告的解析**同一函数**。
@@ -58,10 +59,11 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
 - **进程组 kill 对齐**：`run_process` 的平台分支对齐 shadow-lua process 模式——
   unix `process_group(0)` + 超时时 `kill(-pgid, SIGKILL)` 组杀；windows
   `taskkill /F /T /PID`。kill_on_drop 保留兜底。
-- 既有行为零变化：`test_pre_tool_use_blocked`、`test_config_change_veto`、
+- 既有行为零变化：`test_pre_tool_use_blocked`、
   `test_continue_on_block_soft_fail`、`test_four_command_kinds_trigger`、
   `test_hook_timeout_policy`、`test_allowed_env_vars_whitelist`（除 PATH 种子新增外
-  断言不削弱）均不回归。
+  断言不削弱）均不回归。[2026-09-23 审核修订] `test_config_change_veto` 随 veto
+  退役删除，由 `test_config_change_exit_two_is_plain_failure` 接替钉新语义。
 
 ## 边界
 
@@ -75,7 +77,8 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
 
 ### 禁止做
 - 不改 16 事件集与 4 命令类的枚举面（013 冻结）
-- 不改 `config_change` exit 2 veto 语义与 `continue_on_block` 软失败语义
+- 不改 `continue_on_block` 软失败语义（[2026-09-23 审核修订] `config_change`
+  exit 2 veto 已随 013 退役——该事件无派发面，原条款不再适用）
 - 不改 allowed_env_vars 白名单的防泄漏目的（不整表复制环境；只种子 PATH/SYSTEMROOT）
 - 不在 runner 内引入后台任务重排队执行（rewake v1 = 记录上浮，不做调度）
 - 不动 `HookStatus` 既有变体的公开形状（新增字段可以，改名/删变体不可以）
@@ -179,5 +182,5 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
     层级: 集成
   当 既有四类命令触发用例运行
   那么 `test_four_command_kinds_trigger` 与 `test_pre_tool_use_blocked`、
-  `test_config_change_veto`、`test_continue_on_block_soft_fail`、
-  `test_hook_timeout_policy` 均通过（stdout 公告语义与既有决策行为零变化）
+  `test_continue_on_block_soft_fail`、`test_hook_timeout_policy` 均通过
+  （stdout 公告语义与既有决策行为零变化；veto 退役见 013 修订）

@@ -446,7 +446,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 | `pre_compact` / `post_compact` | 上下文压缩（§7.6） | v1 |
 | `subagent_start` / `subagent_stop` | 子代理生命周期 | v1 |
 | `stop` / `stop_failure` | 回合停止 | v1 |
-| `config_change` | 配置变更（可 veto） | v1 |
+| `config_change` | 配置变更（v1 无派发面，钩子配置段被拒绝，veto 已退役） | v1 |
 | `notification` / `task_created` / `task_completed` / `cwd_changed` / `file_changed` | 通知与工作区 | M2+ |
 | `worktree_create` / `worktree_remove` / `setup` / `teammate_idle` / `elicitation` / `elicitation_result` / `instructions_loaded` | 对齐 claude-code 扩展事件 | roadmap |
 
@@ -467,10 +467,10 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 
 #### 6.9.4 决策语义
 
-- **`pre_tool_use`**：`blocked`（阻断工具）/ `continue`（放行，可改写工具输入）。
+- **`pre_tool_use`**：`blocked`（阻断工具）/ `continue`（放行，可改写工具输入；`rewrite` 须携带 `input`，缺 `input` 不算改写）。
 - **`post_tool_use`**：可改写模型可见的工具输出（feedback text）。
 - **`stop` / `subagent_stop`**：可阻断回合完成并追加 continuation；**总是 continue**（loop 语义，对齐 claude-code）。
-- **`config_change`**：veto——hook 返回 exit 2 → 变更不生效（§9.1）。
+- **`config_change`**：v1 无派发面，钩子配置段被拒绝（合约 184 F2）；原「hook 返回 exit 2 → 变更不生效」veto 语义已退役（2026-09-23 审核清偿：该杠杆此前只有测试可驱动）。
 - **失败语义**（对齐 codex `HookResult`）：`Success` / `FailedContinue`（其他 hook 继续、操作继续）/ `FailedAbort`（中止操作）。
 - **超时**：per-hook timeout，超时按配置视为放行或阻断。
 
@@ -494,7 +494,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 #### 6.9.8 热加载与验收
 
 - hooks 配置变更**即时生效**（§9.3 已含）。
-- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation；`config_change` veto；`async`/`asyncRewake`；失败语义（FailedContinue / FailedAbort）。
+- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation；`async`/`asyncRewake`；失败语义（FailedContinue / FailedAbort）。
 
 ### 6.10 推理控制（Effort / Fast Mode / Thinking）
 
@@ -923,7 +923,7 @@ invalidationCauses: [...]                 # 归因诊断用
 
 - Lua stdlib 三平台一致性：三平台跑同一测试集。
 - 热加载：改 skill/agent/插件文件 → 断言增量宣告与沙箱重建、进行中工作不打断、缓存重建触发。
-- hooks：四类命令触发、`pre_tool_use` 阻断/改写、`continueOnBlock`、`config_change` veto、`async`/`asyncRewake`、失败语义（FailedContinue / FailedAbort）。
+- hooks：四类命令触发、`pre_tool_use` 阻断/改写、`continueOnBlock`、`async`/`asyncRewake`、失败语义（FailedContinue / FailedAbort）。
 - skills/agents 解析：frontmatter 边界、优先级、同名覆盖诊断。
 
 ### 14.5 质量红线
@@ -1413,14 +1413,13 @@ entities:
     - id: REQ-SHADOW-020
       class: functional
       title: Hooks 系统
-      statement: 提供生命周期 hooks（28 事件分类，v1 核心 16 类），四类命令（command / prompt / http / agent），决策语义（阻断 / 改写 / config_change veto / continueOnBlock），失败语义（FailedContinue / FailedAbort），支持热加载。
+      statement: 提供生命周期 hooks（28 事件分类，v1 核心 16 类），四类命令（command / prompt / http / agent），决策语义（阻断 / 改写 / continueOnBlock），失败语义（FailedContinue / FailedAbort），支持热加载。
       priority: P1
       status: proposed
       scope: in
       acceptance_criteria:
         - 四类命令可在关键事件触发
         - pre_tool_use 可阻断/改写工具输入
-        - config_change veto（exit 2）生效
         - hook 失败语义（FailedContinue / FailedAbort）正确
       dependencies:
         - REQ-SHADOW-012

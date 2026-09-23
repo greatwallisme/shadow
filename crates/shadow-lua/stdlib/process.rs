@@ -99,14 +99,13 @@ fn run(command: &str, timeout: Duration) -> Result<String, mlua::Error> {
     }
 }
 
-/// Byte cap on one collected process stream (contract 127 R8): past it
-/// buffering stops and the truncation marker is stamped, while the drain
-/// keeps reading to EOF (discarding) so the process's real exit code
-/// survives — truncation is not a failure. Textually identical to the
-/// declarations in `shadow-core` and `shadow-hooks`; the family guard
-/// (`test_child_output_collection_guard`) asserts the three stay equal,
-/// because lua cannot depend on core.
-const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+// Byte cap on one collected process stream (contract 127 R8): past it
+// buffering stops and the truncation marker is stamped, while the drain
+// keeps reading to EOF (discarding) so the process's real exit code
+// survives — truncation is not a failure. Single-sourced in
+// `shadow-protocol` (`CHILD_OUTPUT_CAP_BYTES`, imported below) — the same
+// constant core and hooks consume, so the family cannot drift.
+use shadow_protocol::CHILD_OUTPUT_CAP_BYTES;
 
 /// The truncation marker stamped into a capped process stream (contract
 /// 127 R8). Textually identical to the core/hooks declarations; the family
