@@ -3371,6 +3371,19 @@ pub async fn run(
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(1);
     }
+    // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
+    // and lifecycle sink ride the session identity resolved above (the
+    // non-interactive gate keeps both arms off unless
+    // auto_extract_noninteractive is set — user decision).
+    if let Some(recaller) = &recaller {
+        recaller.set_session_sources(Some(store.sessions_dir()), session_id.clone());
+        if let Some(sid) = session_id.clone() {
+            let sink_store = store.clone();
+            recaller.set_memory_event_sink(Arc::new(move |events| {
+                let _ = sink_store.append_batch(&sid, events);
+            }));
+        }
+    }
     attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
     // UserPrompt event in one call (contract 076). Contract 160 revision:
@@ -3383,6 +3396,11 @@ pub async fn run(
         Ok(event) => event,
         Err(e) => return fail(json, &e.to_string(), 2),
     };
+    // Contract 160 (2026-09-23 revision): the prose gate arms on real user
+    // input — a prompt of >=3 words enables the next due derivation.
+    if let Some(recaller) = &recaller {
+        recaller.note_user_prompt(&prompt).await;
+    }
     // Record the prompt in the session so a later --resume can restore it and
     // the audit projection includes the user's input. Contract 193: the
     // turn checkpoint rides the SAME batch immediately before the prompt —
@@ -3655,82 +3673,23 @@ pub(crate) async fn run_exit_dream(
         ),
     )
     .await;
-    // The typed ok face decides the event's `ok` — never a hardcoded false
-    // (contract 180 second revision, review finding 8): an abandonment that
-    // settled reports ok=true with the real counts.
-    let (ok, text) = match outcome {
-        Ok(Ok(report)) if !report.ok => {
-            // Cause-typed reporting (contract 180 revision): a held lock is
-            // busy; a rejected prompt or a lost lock race is a failure —
-            // never fold both into "another pass holds the lock".
-            match report.skip {
-                Some(
-                    shadow_core::memory::DreamSkip::Locked
-                    | shadow_core::memory::DreamSkip::LockRace,
-                ) => (
-                    false,
-                    "dream skipped (another pass holds the lock)".to_owned(),
-                ),
-                // An ok=false TimedOut is unreachable by construction (the
-                // TimedOut path always runs the settle); the arm exists for
-                // exhaustiveness and stays truthful if it ever fires.
-                Some(shadow_core::memory::DreamSkip::TimedOut) => (
-                    false,
-                    "warning: dream failed (abandoned without a settle)".to_owned(),
-                ),
-                Some(shadow_core::memory::DreamSkip::InjectRejected) | None => {
-                    (false, "warning: dream failed (prompt rejected)".to_owned())
-                }
-            }
-        }
-        Ok(Ok(report)) => match report.skip {
-            Some(shadow_core::memory::DreamSkip::TimedOut) => (
-                report.ok,
-                format!(
-                    "warning: dream timed out; settled ({} topics added, {} updated){}",
-                    report.topics_added,
-                    report.topics_updated,
-                    report.diagnostics_suffix()
-                ),
-            ),
-            _ => (
-                report.ok,
-                format!(
-                    "dream consolidated ({} topics added, {} updated){}",
-                    report.topics_added,
-                    report.topics_updated,
-                    report.diagnostics_suffix()
-                ),
-            ),
-        },
-        Ok(Err(error)) => (false, format!("warning: dream failed ({error})")),
-        Err(_) => (
-            false,
-            "warning: dream abandoned (dream_timeout_secs elapsed)".to_owned(),
-        ),
-    };
+    // The typed report text is the core single source (the 2026-09-23
+    // revision) — the turn-end arm's lifecycle summary shares it verbatim.
+    let (ok, text) = shadow_core::memory::dream_report_text(&outcome);
     err_out(format!("shadow: {text}"));
     // The lifecycle pair rides the session file (seq renumbered by the
     // append) — the started event keeps its pre-pass timestamp so the
-    // record reflects when the exit dream actually began.
-    let started = shadow_protocol::Event {
-        seq: 0,
-        ts: shadow_core::agent::session_clock().now(),
-        turn_id: "dream".to_owned(),
-        kind: shadow_protocol::EventKind::DreamStarted {
-            trigger: "exit".to_owned(),
-        },
-        origin: None,
-    };
-    let finished = shadow_protocol::Event {
-        seq: 0,
-        ts: shadow_core::agent::session_clock().now(),
-        turn_id: "dream".to_owned(),
-        kind: shadow_protocol::EventKind::DreamFinished { ok, summary: text },
-        origin: None,
-    };
-    if let Some((store, session_id)) = session {
-        let _ = store.append_batch(session_id, &[started, finished]);
+    // record reflects when the exit dream actually began. The pair is the
+    // core single source the turn-end arm consumes too.
+    if let Some((store, session_id)) = session
+        && let Some(pair) = shadow_core::memory::report_lifecycle_pair(
+            shadow_core::agent::session_clock().now(),
+            shadow_core::memory::DreamTrigger::Exit.as_str(),
+            ok,
+            &text,
+        )
+    {
+        let _ = store.append_batch(session_id, &pair);
     }
 }
 
@@ -4357,6 +4316,11 @@ mod tests {
                 auto_dream_on_exit: false,
                 dream_max_turns: 30,
                 dream_timeout_secs: 120,
+                auto_extract_noninteractive: false,
+                auto_dream_on_turn_end: true,
+                dream_min_hours: 4,
+                dream_min_sessions: 2,
+                dream_scan_throttle_secs: 600,
                 enabled: true,
             },
             Arc::clone(&provider),

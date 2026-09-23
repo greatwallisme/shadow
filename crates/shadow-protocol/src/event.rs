@@ -530,6 +530,37 @@ pub enum EventKind {
         /// The injected reminder body (the full `<system-reminder>` form).
         content: String,
     },
+    /// The memory subsystem's content-area banner (contract 180
+    /// 2026-09-23 revision; the CC `memory_saved` system message face,
+    /// decoded 5236.js `renderMemorySaved`): the extraction fork or the
+    /// dream reflection wrote topic files and the operator's timeline
+    /// renders the one-line banner ("saved N memories" / "improved N
+    /// memories"). Display face only — the model-facing stale notice is
+    /// [`EventKind::MemoryStaleReminder`], and the dream lifecycle rides
+    /// [`EventKind::DreamStarted`] / [`EventKind::DreamFinished`].
+    MemorySaved {
+        /// The banner verb: `saved` (turn-end extraction) or `improved`
+        /// (dream consolidation) — the CC verb pair.
+        verb: String,
+        /// The written topic file stems.
+        topics: Vec<String>,
+    },
+    /// A background dream rewrote memory topic files and the notice entered
+    /// the conversation as a tail-appended `<system-reminder>` user message
+    /// (contract 180 2026-09-23 revision; the CC `memory_update` attachment's
+    /// model face, decoded 4524.js:2760): the already-injected copies in the
+    /// live context are stale relative to disk — read them again if current
+    /// contents matter. Tail-append growth preserves the cache-prefix law at
+    /// every assembly point (the 204 discipline); recorded at injection so a
+    /// resumed session reconstructs the message byte-for-byte — the same
+    /// face [`EventKind::MemoryRecallInjected`] covers (audit-visible:
+    /// harness-injected content the model actually received).
+    MemoryStaleReminder {
+        /// The rewritten topic file stems.
+        topics: Vec<String>,
+        /// The injected reminder body (the full `<system-reminder>` form).
+        content: String,
+    },
     /// Freshly pushed LSP diagnostics entered the conversation as a
     /// tail-appended `<new-diagnostics>` user message (contract 204, D2 定夺
     /// 默认开; 2026-09-17 修订: drained before EVERY provider request
@@ -783,6 +814,8 @@ impl EventKind {
             Self::DreamStarted { .. } => "dream_started",
             Self::DreamFinished { .. } => "dream_finished",
             Self::MemoryRecallInjected { .. } => "memory_recall_injected",
+            Self::MemorySaved { .. } => "memory_saved",
+            Self::MemoryStaleReminder { .. } => "memory_stale_reminder",
             Self::LspDiagnosticsInjected { .. } => "lsp_diagnostics_injected",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
@@ -980,6 +1013,8 @@ impl EventKind {
             | Self::DreamStarted { .. }
             | Self::DreamFinished { .. }
             | Self::MemoryRecallInjected { .. }
+            | Self::MemorySaved { .. }
+            | Self::MemoryStaleReminder { .. }
             | Self::DebugTrace { .. } => 1,
         }
     }
@@ -998,6 +1033,7 @@ impl EventKind {
             Self::LazyInstructionInjected { content, .. }
             | Self::TodoReminderInjected { content }
             | Self::MemoryRecallInjected { content, .. }
+            | Self::MemoryStaleReminder { content, .. }
             | Self::LspDiagnosticsInjected { content, .. }
             | Self::HookContextInjected { content, .. } => Some(content),
             _ => None,
@@ -1101,6 +1137,11 @@ impl EventKind {
                 // conversation content the model actually receives: the
                 // same audit face (contract 160 revision, 2026-09-02).
                 | Self::MemoryRecallInjected { .. }
+                // The post-dream stale notice is harness-injected content
+                // the model actually receives (the CC `memory_update`
+                // model face): the same audit face as the recall channel
+                // (contract 180 2026-09-23 revision).
+                | Self::MemoryStaleReminder { .. }
                 // Turn-boundary LSP diagnostics blocks are server-produced
                 // conversation content the model actually receives: the same
                 // audit face as the reminder channel (contract 204; the body
@@ -2665,7 +2706,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 23);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 24);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -3806,5 +3847,46 @@ mod tests {
                 "{rel} keeps the contract-155 kind sequence"
             );
         }
+    }
+    #[test]
+    fn test_wire_v24_additive_kinds_roundtrip() {
+        // Contract 180 (2026-09-23 revision): the memory banner and stale
+        // notice kinds are v24 vocabulary — serde roundtrip through the
+        // snake_case tag, both are v1-readable per min_session_version's
+        // additive rule, the stale notice rides the injected family (audit
+        // + reminder text), and the banner is display-only (no audit face).
+        let saved = EventKind::MemorySaved {
+            verb: "improved".to_owned(),
+            topics: vec!["user-role".to_owned(), "api-gateway".to_owned()],
+        };
+        let json = serde_json::to_string(&saved).expect("serializes");
+        assert!(json.contains(r#""type":"memory_saved""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, saved);
+        let stale = EventKind::MemoryStaleReminder {
+            topics: vec!["user-role".to_owned()],
+            content: "<system-reminder>stale</system-reminder>".to_owned(),
+        };
+        let json = serde_json::to_string(&stale).expect("serializes");
+        assert!(json.contains(r#""type":"memory_stale_reminder""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, stale);
+        assert!(
+            stale.is_audit_event(),
+            "the stale notice is model-received content"
+        );
+        assert_eq!(
+            stale.min_session_version(),
+            1,
+            "additive vocabulary reads at v1"
+        );
+        assert!(
+            stale.injected_reminder_text().is_some(),
+            "the stale notice rides the injected family's single accessor"
+        );
+        assert!(
+            !saved.is_audit_event(),
+            "the banner is display-only: the writes themselves audit via the dream lifecycle"
+        );
     }
 }

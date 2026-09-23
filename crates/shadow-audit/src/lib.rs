@@ -135,6 +135,17 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // and never enter the summary (contract 160 revision).
             format!("memory_recall_injected: {}", topics.join(", "))
         }
+        EventKind::MemorySaved { verb, topics } => {
+            // The banner verb and the written-file list are the auditable
+            // facts; there is no body to redact (contract 180 2026-09-23).
+            format!("memory_{verb}: {}", topics.join(", "))
+        }
+        EventKind::MemoryStaleReminder { topics, .. } => {
+            // The stale notice rides the 172/174 audit face: the fact is
+            // WHICH rewritten files were announced; the reminder body never
+            // enters the summary (contract 180 2026-09-23 导出边 redaction).
+            format!("memory_stale_reminder: {}", topics.join(", "))
+        }
         EventKind::LspDiagnosticsInjected { server, .. } => {
             // The 172/174 audit face again: the fact is WHICH servers pushed
             // the injected block; the diagnostics body itself never enters

@@ -44,6 +44,20 @@ CC readMemoriesForSurfacing）；计数源扫描补块头锚定（正文 bullet 
 inject 失败零 recall 事件 push——全部先入约再改码；既有场景全部原地
 扩写，无新 Rule。
 
+**2026-09-23 三次原地修订（CC 记忆 8-flag 全量取证定夺，
+doc/reference/cc-autodream-memory-mechanisms.md；用户两轮定夺）**：
+取证定谳原实现触发形状与 CC 不符（原代码注释自称「the CC stop-hook
+trigger shape」，CC 真形是每个用户请求完成即触发、与是否使用工具无关，
+3731.js:157-163 实证）。本合约原地修订四项：**触发形状对齐 CC**——每
+成功 run_turn（一次用户请求完整收场）计节奏，安静回合限制退役；补
+**≥3 词用户 prose 门**（CC 3714.js hasUserProseAfter 同值同构，门不过
+不累计节奏）；**非交互面（run/rpc/serve）自动臂默认关**，`[memory]
+auto_extract_noninteractive` 配置可开（CC passport_quail 非交互需
+slate_thimble 再开门同位）；**回合末 dream 尝试臂**入约（CC onyx_plover
+门体系同构，细节见 180 同日修订）。同步：子代理工具面对齐 CC 只读
+shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手契约行
+（CC 3713.js 同句）。
+
 ## 已定决策
 
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
@@ -58,15 +72,29 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   项目 cwd，缺此行索引相对路径不可达；索引原文逐字注入零改写
 <!-- lint-ack: observable-decision-coverage — 由索引注入与空目录两场景覆盖 -->
 <!-- lint-ack: decision-coverage — 由索引注入与文件可达两场景覆盖 -->
-- 自动抽取触发点：run_turn 纯文本终局臂之后 fire-and-forget（tokio::spawn），
-  run / interactive / rpc 三入口同点；仅主会话挂触发点，子代理 child loop
-  不派生抽取（对齐 CC agentId 判空）；回合返回路径绝不被抽取阻塞
+- 自动抽取触发点（2026-09-23 修订对齐 CC 真形）：每成功 run_turn（=一次
+  用户请求的完整代理运行收场，含工具回合——CC Stop 处理同位，3731.js:157-163
+  实证：触发与该回合是否使用工具无关）之后 fire-and-forget（tokio::spawn），
+  run / interactive / rpc / serve 四入口同点；仅主会话挂触发点，子代理
+  child loop 不派生抽取（对齐 CC agentId 判空）；回合返回路径绝不被抽取
+  阻塞。**prose 门（同日修订新增）**：距上次派生以来没有任何 ≥3 词的用户
+  prose（CC MIN_WORD_COUNT=3 同值，hasUserProseAfter 同构）则跳过本次派生
+  ——纯工具噪声或空转回合不烧提取 fork；门不过不累计节奏（CC-exact：节流
+  计数器只对通过 prose 门与直写门的回合前进）
 - 周期可配置不硬编码（用户硬性要求）：[memory] extract_every_n_turns 默认 1
   （严格正整数，0 或负数启动报错）——第 N 个合格回合才派生一次；总开关
   [memory] auto_extract 默认 true；抽取子代理回合帽 [memory] extract_max_turns
   默认 5；退出 drain 上限 [memory] extract_drain_timeout_secs 默认 60；
-  退出自动收敛开关 [memory] auto_dream_on_exit 默认 false。六键全部经
-  shadow-config 单源解析进 shadow.toml.example 样例（134 镜像守卫随迁）
+  退出自动收敛开关 [memory] auto_dream_on_exit 默认 false。
+  **2026-09-23 修订新增五键**：非交互自动臂开关 [memory]
+  auto_extract_noninteractive 默认 false（run/rpc/serve 的回合末提取与
+  dream 尝试两臂同受此门——交互面不受影响；CC 非交互需再开门同位）；
+  回合末 dream 尝试臂开关 [memory] auto_dream_on_turn_end 默认 true
+  （用户定夺 2026-09-23）；[memory] dream_min_hours 默认 4、[memory]
+  dream_min_sessions 默认 2、[memory] dream_scan_throttle_secs 默认 600
+  （三值均为用户给定，CC onyx_plover minHours/minSessions/SCAN_THROTTLE_MS
+  门体系同构）。十一键全部经 shadow-config 单源解析进 shadow.toml.example
+  样例（134 镜像守卫随迁）
 <!-- lint-ack: observable-decision-coverage — 由周期生效与配置键守卫场景覆盖 -->
 - 执行体=既有 TaskTool 子代理机制（148 边界继承）：同 provider 同窗口派生
   完美分叉式抽取代理，提示词为定稿资产 specs/assets/shadow-160-extract-prompt.md
@@ -79,7 +107,10 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   debugging-fix-recipes / CLAUDE.md-documented 两类与 **explicit-save gate**
   （用户显式要求保存列表类内容时，先问其中 surprising / non-obvious 之处才
   值得保存——H2 eval 0/2→3/3 的 CC 实证）。TYPE 学与正文风格约束同源
-  memory-extract.md 编译副本
+  memory-extract.md 编译副本。**2026-09-23 修订补空手契约行**（CC 3713.js
+  同句）：提示词含「If nothing is worth saving, output only 'Nothing to
+  save.' Do not explain why.」——空手而归时子代理输出有明确契约、装配面
+  可识别零产出回合
 <!-- lint-ack: observable-decision-coverage — 由提示词资产一致守卫覆盖 -->
 - **主代理记忆素养段（2026-09-02 修订新增）**：主代理系统提示新增 auto memory
   指令段（CC buildMemoryLines 同构，文本进 prompt 单源）：记忆系统位置与两步
@@ -88,10 +119,18 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   并更新源）、plan/task/memory 分工（非平凡实现的方案对齐用 plan、当前会话
   步进用 task、跨会话才用 memory）。主代理因此能在会话内主动保存记忆，不再
   全靠回合末抽取代理。注入仍只经 compose 记忆层参数一条通道（守卫延续）
-- 受限工具面：抽取代理经专用 PermissionGate 包装——read/grep/glob 放行；
-  write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；bash 整体拒绝。
-  越界请求一律拒绝并留诊断记录
-<!-- lint-ack: decision-coverage — 由越界写拒绝场景覆盖 -->
+- 受限工具面（2026-09-23 修订对齐 CC 3714.js tool filter，用户定夺）：
+  抽取/dream 子代理经专用 PermissionGate 包装——read/grep/glob 放行；
+  write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；**bash 按双
+  校验器放行**：只读命令管线（逐段校验：命令在只读白名单、无输出重定向、
+  无命令替换/后台/状态变更，find 的 -exec/-delete 等写谓词与 sort -o 等
+  写旗标剔除——CC 「ls, find, grep, cat, stat, wc, head, tail, and
+  similar」白名单精神同构）+ `rm` 限 store.dir 内 `.md`（逐参校验：恰一
+  条简单命令、无重定向/无环境变量前缀/无递归旗标/无通配符、每个目标绝对
+  路径 `.md` 结尾且在 store 内——CC isRmCommand 逐项同构；PowerShell
+  Remove-Item 形态同规则，Windows 面同源）。其余一切（写重定向、越界
+  rm、MCP、task 等）拒绝并留诊断记录
+<!-- lint-ack: decision-coverage — 由越界写拒绝场景与 bash 工具面场景覆盖 -->
 - 诊断上浮：抽取门拒绝记录由 fire-and-forget 任务末尾推入会话级累积日志，
   drain 返回该日志、三入口退出臂经 err_out 逐条上浮（截帽 10 条+溢出计数）
   ——「拒绝留痕」在操作者可见面兑现，非仅内存字段
@@ -99,11 +138,12 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   sandbox——父沙箱经 StoreExemptSandbox 包装，store.dir 内路径豁免（写记忆
   是抽取器的本职），其余路径全部委托父边界；父无沙箱则子亦无。抽取代理的
   读面与主会话同界，不因 fork 受限工具面而获得比父会话更宽的文件可达性
-- 游标语义（评审修复定案）：事件 seq 按回合本地 Vec 从 1 重编（next_seq），
-  跨回合必然重叠，seq 游标不成立；改为 main_wrote 跨回合旗标——任一回合事件
-  含写目标命中 store.dir 即立旗（该回合必非 quiet，含 ToolCall），下一个
-  安静回合消费旗标跳过派生并清零周期，再下一个安静回合恢复派生（CC
-  hasMemoryWritesSince 的会话内等价物）
+- 游标语义（评审修复定案；2026-09-23 修订随触发形状同步）：事件 seq 按
+  回合本地 Vec 从 1 重编（next_seq），跨回合必然重叠，seq 游标不成立；改为
+  main_wrote 跨回合旗标——任一回合事件含写目标命中 store.dir 即立旗，下一个
+  到期回合消费旗标跳过派生并清零节奏（CC hasMemoryWritesSince 的会话内
+  等价物）。原「安静回合计节奏」语义退役：节奏对**每个成功回合**计数
+  （2026-09-23 触发形状修订，CC 真形），prose 门与直写旗标是唯二跳过门
 <!-- lint-ack: observable-decision-coverage — 由主对话已写跳过场景覆盖 -->
 - 进行中合并与退出 drain：抽取已在跑时新到终局暂存为尾随标记（到期回合
   turn_id，不丢段——drain 的尾随运行本就 fork 活会话，标记只需证明「有到期
@@ -218,6 +258,9 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/serve.rs（2026-09-23 修订：四入口同点接线既有事实入约）
+- crates/shadow-server/src/driver.rs（2026-09-23 修订：serve 会话的 prose 门
+  接线点——submit 后 note_user_prompt，observe 既有事实同约）
 - crates/shadow-config/src/lib.rs
 - crates/shadow-protocol/src/**
 - crates/shadow-sanitize/src/unicode.rs
@@ -225,9 +268,11 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
 - specs/assets/shadow-160-extract-prompt.md
 
 ### 禁止做
-- 自动记忆周期/回合帽/drain 超时不得出现生产字面量——唯一来源是 [memory]
-  配置键解析（结构守卫钉死，用户硬性要求）
-- 抽取代理不得获得 store.dir 之外任何写权或 bash 执行权
+- 自动记忆周期/回合帽/drain 超时/dream 门参数不得出现生产字面量——唯一
+  来源是 [memory] 配置键解析（结构守卫钉死，用户硬性要求）
+- 抽取/dream 子代理不得获得 store.dir 之外任何写权；bash 仅限只读命令
+  管线与 `rm` 限 store.dir 内 `.md`（2026-09-23 用户定夺对齐 CC，原
+  「bash 整体拒绝」条款同日退役）
 - 不引入向量/embedding/语义检索（红线）
 - 不绕过 compose 记忆层参数旁路拼串进系统提示词
 - 会话运行中不得因记忆写入而重排当次系统提示词（快照纪律）
@@ -270,13 +315,37 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
 
 ### Rule: auto-extract — 回合末自动沉淀
 
-场景: 安静回合结束自动产出记忆（critical）
+场景: 回合完成自动产出记忆（critical；2026-09-23 修订改钉 CC 真形）
   标签: critical
   测试:
     过滤: test_quiet_turn_end_auto_extracts_memory
     层级: 集成
   当 脚本化驱动一回合含用户纠错内容并以纯文本收场
   那么 抽取代理被派生并在记忆目录产出主题文件且 MEMORY.md 追加索引行
+
+场景: 工具回合完成同样计入节奏（2026-09-23 修订新增，CC 3731.js:157-163 真形）
+  测试:
+    过滤: test_tool_turn_counts_toward_extraction
+    层级: 集成
+  当 驱动一个含工具调用的回合正常收场（用户 prose 在场）
+  那么 该回合计入节奏并照常派生抽取（安静回合限制退役——重度工具会话
+  中途即沉淀，非只在退出 drain）
+
+场景: 无 prose 回合跳过派生（2026-09-23 修订新增，CC prose 门）
+  测试:
+    过滤: test_no_prose_turn_skips_extraction
+    层级: 集成
+  当 距上次派生以来没有任何 ≥3 词的用户 prose 时到达派生点
+  那么 本次跳过且节奏不前进（CC-exact：门不过不累计）、后续 prose 回合
+  恢复正常派生
+
+场景: 非交互面自动臂默认关（2026-09-23 修订新增，用户定夺）
+  测试:
+    过滤: test_noninteractive_auto_extract_off_by_default
+    层级: 集成
+  当 run / rpc / serve 面驱动合格回合且 auto_extract_noninteractive 缺省
+  那么 回合末提取与 dream 尝试两臂均零派生；配置置 true 后同形回合照常
+  派生（交互面不受该键影响）
 
 场景: 周期键生效（critical）
   标签: critical
@@ -304,16 +373,41 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   测试:
     过滤: test_main_agent_memory_write_skips_extraction
     层级: 单元
-  当 写目标命中 store.dir 的回合之后紧跟一个纯文本收场回合
-  那么 该安静回合消费旗标跳过派生、再下一个安静回合恢复派生
-  并且 三步各自断言（写回合立旗/跳过回合零派生/恢复回合派生）
+  当 写目标命中 store.dir 的回合到达自身派生点
+  那么 该回合消费旗标跳过自身派生并清零节奏（CC 游标语义：跳过发生在
+  写回合自己的尝试点，不推迟到后续回合）、下一个合格回合照常派生
+  并且 两步各自断言（写回合跳过零派生/下一回合派生落盘）
 
 场景: 抽取代理越界写被拒绝
   测试:
     过滤: test_extractor_out_of_dir_write_denied
     层级: 单元
   当 抽取代理请求写项目源码文件
-  那么 请求被直接拒绝且诊断留痕、bash 请求同样全拒
+  那么 请求被直接拒绝且诊断留痕、bash 写形请求（输出重定向/越界 rm）
+  同样全拒
+
+场景: bash 只读管线放行（2026-09-23 修订新增，CC tool filter 同构）
+  测试:
+    过滤: test_child_shell_readonly_pipeline_allowed
+    层级: 单元
+  当 子代理 bash 请求 `ls`、`grep -rn x dir/ | tail -50` 等只读管线
+  那么 门判定 Allow（逐段白名单、管道分段校验）
+
+场景: bash 写形与写旗标拒绝（2026-09-23 修订新增）
+  测试:
+    过滤: test_child_shell_write_shapes_denied
+    层级: 单元
+  当 子代理 bash 请求输出重定向、`rm` 越界或非 .md 目标、递归删除、
+  find -exec/-delete、sort -o、命令替换等形态
+  那么 门判定 Deny 且诊断留痕
+
+场景: bash rm 限 store 内 .md 放行（2026-09-23 修订新增，CC isRmCommand 同构）
+  测试:
+    过滤: test_child_bash_rm_store_md_allowed
+    层级: 单元
+  当 子代理 bash 请求删除 store 目录内 `.md` 文件（绝对路径、无通配、
+  无递归旗标）
+  那么 门判定 Allow；PowerShell Remove-Item 合法形态同判（Windows 同源）
 
 场景: 抽取子代理继承父沙箱且 store 豁免
   测试:
@@ -385,7 +479,8 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
     过滤: test_no_hardcoded_cadence_constants_structural
     层级: 守卫
   假设 shadow-core 与 shadow-cli 生产段源码
-  当 扫描抽取周期/回合帽/超时的数值来源
+  当 扫描抽取周期/回合帽/超时/dream 门参数（min_hours/min_sessions/
+  scan_throttle）的数值来源
   那么 全部经 [memory] 键解析单点取得，无生产字面量（用户硬性要求钉死）
 
 场景: 提示词资产与编译副本一致守卫
@@ -401,7 +496,9 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
     层级: 守卫
   假设 shadow.toml.example 全文
   当 扫描 [memory] 段
-  那么 六键样例与注释在场且与解析器键位一一对应
+  那么 十一键样例与注释在场且与解析器键位一一对应（2026-09-23 修订：
+  原六键 + auto_extract_noninteractive / auto_dream_on_turn_end /
+  dream_min_hours / dream_min_sessions / dream_scan_throttle_secs）
 
 ### Rule: index-recall — 索引常驻与消费
 
@@ -510,6 +607,22 @@ inject 失败零 recall 事件 push——全部先入约再改码；既有场景
   当 装配受信项目会话
   那么 系统提示词含记忆素养段（两步保存、explicit-save gate、drift caveat、
   plan/task/memory 分工）
+
+场景: 提取提示词空手契约行（2026-09-23 修订新增，CC 3713.js 同句）
+  测试:
+    过滤: test_extract_prompt_nothing_to_save_line
+    层级: 守卫
+  当 扫描编译副本提取提示词
+  那么 含「Nothing to save」空手契约句（两副本守卫随迁覆盖）
+
+场景: 提取产物横幅事件（2026-09-23 修订新增，CC memory_saved 同构）
+  测试:
+    过滤: test_extraction_saved_banner_emitted
+    层级: 集成
+  假设 sink 已接线且提取 fork 写了主题文件
+  当 fork 停止
+  那么 sink 收到 MemorySaved { verb: "saved", topics } 事件（主题名与
+  落盘一致）；零产出时零横幅事件
 
 ### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
 <!-- lint-ack: bdd-implementation-detail-step — 「选择器」指召回选择器子代理（recall selector subagent）领域术语，非 UI 操作步骤 -->

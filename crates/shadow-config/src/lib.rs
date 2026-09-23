@@ -1237,10 +1237,14 @@ fn read_non_negative_u64(config: &Config, key: &str) -> Result<Option<u64>, Stri
 /// production code builds this struct from literals (the user's hard rule:
 /// the cadence family never appears as hardcoded constants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the [memory] surface is a flat operator-facing switch board: every bool is one documented shadow.toml key (auto_extract / auto_dream_on_exit / auto_extract_noninteractive / auto_dream_on_turn_end / enabled), not a state encoding a type could carry"
+)]
 pub struct MemorySettings {
     /// Master switch for turn-end auto extraction (`auto_extract`).
     pub auto_extract: bool,
-    /// Derive one extraction per N qualifying quiet turns
+    /// Derive one extraction per N qualifying turns
     /// (`extract_every_n_turns`; strictly positive).
     pub extract_every_n_turns: u64,
     /// Turn cap for the forked extraction agent (`extract_max_turns`;
@@ -1249,7 +1253,7 @@ pub struct MemorySettings {
     /// Exit-drain deadline for in-flight extractions, seconds
     /// (`extract_drain_timeout_secs`; strictly positive).
     pub extract_drain_timeout_secs: u64,
-    /// Run one mechanical dream consolidation on session exit
+    /// Run one dream consolidation on session exit
     /// (`auto_dream_on_exit`).
     pub auto_dream_on_exit: bool,
     /// Turn cap for the forked dream reflection agent (`dream_max_turns`;
@@ -1258,16 +1262,41 @@ pub struct MemorySettings {
     /// Exit-arm dream deadline for the LLM reflection pass, seconds
     /// (`dream_timeout_secs`; strictly positive — contract 180).
     pub dream_timeout_secs: u64,
+    /// Turn-end auto-extraction arm on the non-interactive faces
+    /// (`auto_extract_noninteractive`; contract 160 2026-09-23 revision,
+    /// user decision): run / rpc / serve run the extraction and turn-end
+    /// dream arms only when this is set — the interactive face is
+    /// unaffected. CC parity: passport_quail needs the slate_thimble gate
+    /// to fire outside the REPL.
+    pub auto_extract_noninteractive: bool,
+    /// Attempt one dream consolidation at every main-session turn end,
+    /// behind the three gate keys below (`auto_dream_on_turn_end`;
+    /// contract 180 2026-09-23 revision, user decision: default on).
+    pub auto_dream_on_turn_end: bool,
+    /// Minimum hours since the last consolidation before the turn-end arm
+    /// may fire (`dream_min_hours`; strictly positive — user-set default
+    /// 4, CC onyx_plover `minHours` analog).
+    pub dream_min_hours: u64,
+    /// Minimum number of new session files (mtime after the last
+    /// consolidation, current session excluded) before the turn-end arm may
+    /// fire (`dream_min_sessions`; strictly positive — user-set default 2,
+    /// CC `minSessions` analog).
+    pub dream_min_sessions: u64,
+    /// Minimum seconds between turn-end arm scan attempts
+    /// (`dream_scan_throttle_secs`; strictly positive — user-set default
+    /// 600, CC `SCAN_THROTTLE_MS` analog).
+    pub dream_scan_throttle_secs: u64,
     /// `[memory] enabled`: the memory layer resident in the system prompt and
     /// the `/remember` command (v1 covers recall; extraction follows it).
     pub enabled: bool,
 }
 
 /// Resolves the `[memory]` section into the typed auto-memory settings
-/// (contract 160; 180 revision adds the two dream keys). The eight keys
-/// are the single source for every cadence /
-/// turn-cap / drain value — production code must not carry literals for
-/// them (user's hard rule, pinned by the contract's structural guard).
+/// (contract 160; 180 revision adds the two dream keys; the 2026-09-23
+/// revision adds the non-interactive arm switch and the three turn-end
+/// dream gate keys). The keys are the single source for every cadence /
+/// turn-cap / drain / gate value — production code must not carry literals
+/// for them (user's hard rule, pinned by the contract's structural guard).
 ///
 /// # Errors
 ///
@@ -1295,6 +1324,11 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
             auto_dream_on_exit: false,
             dream_max_turns: 30,
             dream_timeout_secs: 120,
+            auto_extract_noninteractive: false,
+            auto_dream_on_turn_end: true,
+            dream_min_hours: 4,
+            dream_min_sessions: 2,
+            dream_scan_throttle_secs: 600,
             enabled: true,
         });
     };
@@ -1315,6 +1349,20 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
         dream_max_turns: read_strictly_positive(config, "memory.dream_max_turns")?.unwrap_or(30),
         dream_timeout_secs: read_strictly_positive(config, "memory.dream_timeout_secs")?
             .unwrap_or(120),
+        auto_extract_noninteractive: config
+            .get_bool("memory.auto_extract_noninteractive")
+            .unwrap_or(false),
+        auto_dream_on_turn_end: config
+            .get_bool("memory.auto_dream_on_turn_end")
+            .unwrap_or(true),
+        dream_min_hours: read_strictly_positive(config, "memory.dream_min_hours")?.unwrap_or(4),
+        dream_min_sessions: read_strictly_positive(config, "memory.dream_min_sessions")?
+            .unwrap_or(2),
+        dream_scan_throttle_secs: read_strictly_positive(
+            config,
+            "memory.dream_scan_throttle_secs",
+        )?
+        .unwrap_or(600),
     })
 }
 
@@ -4944,8 +4992,8 @@ mod tests {
 
     #[test]
     fn test_memory_settings_defaults_and_overrides() {
-        // Contract 160 (180 revision: eight keys): the resolution single
-        // point. No config and an
+        // Contract 160 (180 revision + the 2026-09-23 revision: thirteen
+        // keys): the resolution single point. No config and an
         // empty config both yield the documented defaults.
         let defaults = super::MemorySettings {
             auto_extract: true,
@@ -4955,6 +5003,11 @@ mod tests {
             auto_dream_on_exit: false,
             dream_max_turns: 30,
             dream_timeout_secs: 120,
+            auto_extract_noninteractive: false,
+            auto_dream_on_turn_end: true,
+            dream_min_hours: 4,
+            dream_min_sessions: 2,
+            dream_scan_throttle_secs: 600,
             enabled: true,
         };
         assert_eq!(
@@ -4973,7 +5026,9 @@ mod tests {
         let config = web_config(
             "[memory]\nenabled = false\nauto_extract = false\nextract_every_n_turns = 3\n\
              extract_max_turns = 2\nextract_drain_timeout_secs = 30\nauto_dream_on_exit = true\n\
-             dream_max_turns = 40\ndream_timeout_secs = 90\n",
+             dream_max_turns = 40\ndream_timeout_secs = 90\n\
+             auto_extract_noninteractive = true\nauto_dream_on_turn_end = false\n\
+             dream_min_hours = 6\ndream_min_sessions = 3\ndream_scan_throttle_secs = 300\n",
             BTreeMap::new(),
         );
         let resolved = super::resolve_memory_settings(Some(&config)).expect("resolves");
@@ -4988,6 +5043,11 @@ mod tests {
                 auto_dream_on_exit: true,
                 dream_max_turns: 40,
                 dream_timeout_secs: 90,
+                auto_extract_noninteractive: true,
+                auto_dream_on_turn_end: false,
+                dream_min_hours: 6,
+                dream_min_sessions: 3,
+                dream_scan_throttle_secs: 300,
             }
         );
     }
@@ -5030,10 +5090,65 @@ mod tests {
             ("dream_timeout_secs = \"x\"", "memory.dream_timeout_secs"),
             ("dream_max_turns = 0", "memory.dream_max_turns"),
             ("dream_max_turns = -1", "memory.dream_max_turns"),
+            ("dream_min_hours = 0", "memory.dream_min_hours"),
+            ("dream_min_hours = -1", "memory.dream_min_hours"),
+            ("dream_min_sessions = 0", "memory.dream_min_sessions"),
+            ("dream_min_sessions = -2", "memory.dream_min_sessions"),
+            (
+                "dream_scan_throttle_secs = 0",
+                "memory.dream_scan_throttle_secs",
+            ),
+            (
+                "dream_scan_throttle_secs = -9",
+                "memory.dream_scan_throttle_secs",
+            ),
         ] {
             let config = web_config(&format!("[memory]\n{body}\n"), BTreeMap::new());
             let error = super::resolve_memory_settings(Some(&config))
                 .expect_err("non-positive dream key must fail startup");
+            assert!(
+                error.contains(key) && error.contains("positive"),
+                "error names key {key} and the rule: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dream_gate_keys_resolve_and_reject_invalid() {
+        // Contract 180 (2026-09-23 revision, user-set values): the three
+        // turn-end arm gate keys default to 4 hours / 2 sessions / 600
+        // seconds, each overrides independently, and 0 / negative / wrong
+        // type fail startup naming the key (the single-source discipline
+        // the structural guard pins).
+        let defaults = super::resolve_memory_settings(None).expect("no config resolves");
+        assert_eq!(defaults.dream_min_hours, 4);
+        assert_eq!(defaults.dream_min_sessions, 2);
+        assert_eq!(defaults.dream_scan_throttle_secs, 600);
+        assert!(defaults.auto_dream_on_turn_end, "the arm defaults on");
+        assert!(
+            !defaults.auto_extract_noninteractive,
+            "non-interactive faces default off"
+        );
+        let config = web_config(
+            "[memory]\ndream_min_hours = 6\ndream_min_sessions = 3\n\
+             dream_scan_throttle_secs = 300\n",
+            BTreeMap::new(),
+        );
+        let resolved = super::resolve_memory_settings(Some(&config)).expect("resolves");
+        assert_eq!(resolved.dream_min_hours, 6);
+        assert_eq!(resolved.dream_min_sessions, 3);
+        assert_eq!(resolved.dream_scan_throttle_secs, 300);
+        for (body, key) in [
+            ("dream_min_hours = 0", "memory.dream_min_hours"),
+            ("dream_min_sessions = \"2\"", "memory.dream_min_sessions"),
+            (
+                "dream_scan_throttle_secs = -1",
+                "memory.dream_scan_throttle_secs",
+            ),
+        ] {
+            let config = web_config(&format!("[memory]\n{body}\n"), BTreeMap::new());
+            let error = super::resolve_memory_settings(Some(&config))
+                .expect_err("invalid gate key must fail startup");
             assert!(
                 error.contains(key) && error.contains("positive"),
                 "error names key {key} and the rule: {error}"

@@ -8,6 +8,8 @@ This directory already exists — write to it directly with the write tool (do n
 
 Session transcripts: `{{TRANSCRIPT_DIR}}` (large JSONL files — grep narrowly, don't read whole files)
 
+Tool constraints for this run: shell access is restricted to read-only commands (`ls`, `find`, `grep`, `cat`, `stat`, `wc`, `head`, `tail`, and similar) plus deleting `.md` paths inside the memory directory. Anything else that writes, redirects to a file, or modifies state will be denied. Plan your exploration with this in mind — no need to probe.
+
 ---
 
 ## Phase 1 — Orient
@@ -22,7 +24,7 @@ Look for new information worth persisting. Sources in rough priority order:
 
 1. **Session transcripts** (`.jsonl` files under the transcripts directory) — the append-only activity stream, one file per session. Read the most recent 1–3 days of sessions; each line is a JSON event prefixed-coded by `type` (`user_prompt` user, `assistant_text` assistant, `tool_call` tool calls).
 2. **Existing memories that drifted** — facts that contradict something you see in the codebase now
-3. **Transcript search** — if you need specific context (e.g., "what was the error message from yesterday's build failure?"), use the grep tool over the JSONL transcripts with a narrow term and a `*.jsonl` glob, listing matches under the transcripts directory `{{TRANSCRIPT_DIR}}`; read at most the matching lines' surrounding events (no shell, no pipes — your tool table has the grep tool, not a terminal).
+3. **Transcript search** — if you need specific context (e.g., "what was the error message from yesterday's build failure?"), grep the JSONL transcripts for narrow terms: `grep -rn "<narrow term>" {{TRANSCRIPT_DIR}}/ --include="*.jsonl" | tail -50`
 
 Don't exhaustively read transcripts. Look only for things you already suspect matter.
 

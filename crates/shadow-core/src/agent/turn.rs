@@ -317,6 +317,29 @@ impl AgentLoop {
             }
         }
         let now = self.clock.now();
+        // Contract 180 (2026-09-23 revision): the post-dream stale notices
+        // the background dream task parked drain at the turn head — each
+        // rides the tail-reminder channel (system-reminder wrap, the
+        // 174/204 append face: tail-append growth keeps the cache-prefix
+        // law intact) with its persisted announcement event.
+        let notices = match self.pending_memory_notices.lock() {
+            Ok(mut slot) => std::mem::take(&mut *slot),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for notice in notices {
+            let body = format!(
+                "{open}{inner}{close}",
+                open = shadow_instructions::REMINDER_OPEN,
+                inner = notice.inner,
+                close = shadow_instructions::REMINDER_CLOSE
+            );
+            let kind = EventKind::MemoryStaleReminder {
+                topics: notice.topics,
+                content: body.clone(),
+            };
+            self.emit_tail_injection(&mut events, &turn_id, body, kind)
+                .await;
+        }
         let started = Event {
             seq: next_seq(&events),
             ts: now,

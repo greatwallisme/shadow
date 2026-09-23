@@ -281,6 +281,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "skill activation boundary: skill_activated + skill_tool_denied kinds (contract 217)",
             "header unchanged; event lines gain the additive skill_activated and skill_tool_denied kinds",
         ),
+        // v23 -> v24 is purely additive (contract 180, the 2026-09-23
+        // revision): the `memory_saved` / `memory_stale_reminder` EVENT
+        // kinds join the vocabulary (the memory banner and the post-dream
+        // stale notice the model actually receives), and the
+        // `dream_started` trigger vocabulary gains the `turn_end` value (a
+        // String field). The HEADER shape is unchanged, and older files
+        // never contain the kinds — the step is an identity on the header.
+        step(
+            24,
+            "memory banner + stale notice: memory_saved + memory_stale_reminder kinds (contract 180)",
+            "header unchanged; event lines gain the additive memory_saved and memory_stale_reminder kinds",
+        ),
     ]
 }
 

@@ -397,6 +397,13 @@ impl ServeDriver for ServeHarness {
             let harness = Arc::clone(&self.harness);
             let store = Arc::clone(&self.store);
             let recaller = self.recaller.clone();
+            // Contract 160 (2026-09-23 revision): the prose gate arms on the
+            // submitted user text — >=3 words enables the next due
+            // derivation (the non-interactive gate keeps the automatic arms
+            // off unless auto_extract_noninteractive is set).
+            if let Some(recaller) = recaller.as_ref() {
+                recaller.note_user_prompt(text).await;
+            }
             let audit = self.audit.clone();
             let session_id = self.session_id.clone();
             let (tx, rx) = mpsc::channel::<Event>(64);

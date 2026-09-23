@@ -527,6 +527,10 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
                     && let Some(recaller) = &shared.recaller
                 {
                     recaller.park_recall_prefetch(&agent, message);
+                    // Contract 160 (2026-09-23 revision): the prose gate
+                    // arms on the injected user message — >=3 words enables
+                    // the next due derivation.
+                    recaller.note_user_prompt(message).await;
                 }
                 injected.map_err(|e| e.to_string())
             }
@@ -1194,6 +1198,11 @@ mod tests {
                 auto_dream_on_exit: false,
                 dream_max_turns: 30,
                 dream_timeout_secs: 120,
+                auto_extract_noninteractive: false,
+                auto_dream_on_turn_end: true,
+                dream_min_hours: 4,
+                dream_min_sessions: 2,
+                dream_scan_throttle_secs: 600,
                 enabled: true,
             },
             provider,
@@ -1279,6 +1288,11 @@ mod tests {
                 auto_dream_on_exit: false,
                 dream_max_turns: 30,
                 dream_timeout_secs: 120,
+                auto_extract_noninteractive: false,
+                auto_dream_on_turn_end: true,
+                dream_min_hours: 4,
+                dream_min_sessions: 2,
+                dream_scan_throttle_secs: 600,
                 enabled: true,
             },
             Arc::clone(&provider),

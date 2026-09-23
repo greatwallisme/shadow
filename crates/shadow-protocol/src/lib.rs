@@ -167,13 +167,16 @@ pub use uri::{file_path, file_url};
 /// `duration_ms` field (serde default, absent on v21-era lines). The
 /// HEADER is untouched and every v1..=21 file reads unchanged.
 ///
-/// v22 -> v23 (contract 217) is purely additive: the `skill_activated` and
-/// `skill_tool_denied` EVENT kinds join the vocabulary — the skill
-/// activation boundary engaging (model read or operator slash) and the
-/// orchestrator refusing a call under the active `allowed-tools`
-/// whitelist. The HEADER is untouched and every v1..=22 file reads
-/// unchanged (older files simply never contain the kinds).
-pub const CURRENT_SESSION_VERSION: u32 = 23;
+/// v23 -> v24 (contract 180, the 2026-09-23 revision) is purely additive:
+/// the `memory_saved` and `memory_stale_reminder` EVENT kinds join the
+/// vocabulary — the memory subsystem's operator banner (extraction "saved"
+/// / dream "improved") and the post-dream stale notice injected as a
+/// tail-appended reminder the model actually receives. The HEADER is
+/// untouched and every v1..=23 file reads unchanged (older files simply
+/// never contain the kinds). The `dream_started` trigger vocabulary also
+/// gains the `turn_end` value in the same revision (a String field, no
+/// vintage gate).
+pub const CURRENT_SESSION_VERSION: u32 = 24;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

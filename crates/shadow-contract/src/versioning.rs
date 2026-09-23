@@ -528,6 +528,23 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kinds only — header identity, no data migration",
     )
     .expect("shipped session v23 migration registers");
+    // Contract 180 (2026-09-23 revision): the `memory_saved` /
+    // `memory_stale_reminder` event kinds join the vocabulary — the memory
+    // subsystem's operator banner and the post-dream stale notice the model
+    // actually receives; the `dream_started` trigger vocabulary gains the
+    // `turn_end` value (a String field). Additive on EVENT lines only,
+    // header identity, no data migration (older files never contain the
+    // kinds).
+    log.register(
+        BreakingChange {
+            version: 24,
+            surface: Surface::Session,
+            description: "event vocabulary gains memory_saved + memory_stale_reminder (memory banner + post-dream stale notice)"
+                .to_owned(),
+        },
+        "session: additive event kinds only — header identity, no data migration",
+    )
+    .expect("shipped session v24 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

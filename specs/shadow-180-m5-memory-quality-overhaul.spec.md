@@ -52,6 +52,18 @@ frontmatter 语法小错会在下次 /dream 被静默删除，索引行一并消
 stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零部分写场景
 随之改钉为新语义。
 
+**2026-09-23 二次原地修订（CC 记忆 8-flag 全量取证定夺，
+doc/reference/cc-autodream-memory-mechanisms.md；用户两轮定夺）**：
+**回合末 dream 尝试臂**入约（CC onyx_plover 门体系同构：`DreamTrigger`
+增 `turn_end` 相；门链=非交互门 → 开关 → 锁 mtime 时长门 → 扫描节流门 →
+新会话数门 → run_dream；三门键 `dream_min_hours=4` / `dream_min_sessions=2`
+/ `dream_scan_throttle_secs=600` 均为用户给定，臂默认开）；**子代理工具面
+对齐 CC**——bash 入表（只读命令管线 + `rm` 限 store.dir 内 `.md`，逐参
+校验同 CC isRmCommand；原「bash 零注册——用户定夺」的归因经用户否认
+失实，如实纠正为本次定夺），dream prompt 转录检索恢复 CC 管道模板形
+（原「零 shell 管道」守卫随工具面退役，改钉「prompt 指令不得超出子代理
+工具面」新守卫）。
+
 ## 已定决策
 
 - **dream 反思 prompt 资产单源**：`specs/assets/shadow-180-dream-prompt.md`
@@ -66,10 +78,14 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   主题文件、行缩短 + 删 stale/superseded 指针 + 解决矛盾；附 Reconcile
   AGENTS.md/CLAUDE.md 段（memory stale → 删或改写记忆；指令文件疑似 stale →
   不改文件、标注矛盾列出交用户）。
-  **工具语义一致（2026-09-03 评审修订，finding 3 落点）**：prompt 内不得出现
-  shell 管道语法（`grep -rn "..." dir/ | tail`）——dream 子代理工具表 bash
-  零注册（本合约已定决策），转录检索指令必须以受限 grep 工具可执行的语义
-  表述（grep 工具 + 单文件/模式约束），指令面与能力面一致
+  **工具语义一致（2026-09-03 评审修订，finding 3 落点；2026-09-23 二次修订
+  随工具面反转）**：bash 入表后 prompt 恢复 CC 同款可执行形态——转录检索
+  给出 shell 管道模板（`grep -rn "<narrow term>" <dir>/ --include="*.jsonl"
+  | tail -50`，CC 3717.js 同构）与 CC 同款工具约束句（只读命令 + rm 限
+  记忆目录 .md，写/重定向/状态变更将被拒绝）。指令面与能力面一致纪律
+  原样延续：prompt 不得包含**超出子代理工具面**的指令（输出重定向、
+  越界 rm、写旗标、状态变更命令不得出现——原「零管道」条款随 bash 入表
+  退役）
 <!-- lint-ack: observable-decision-coverage — 由 dream 四阶段与 prompt 守卫场景覆盖 -->
 - **纯代码 DreamPass 退役（用户定夺 2026-09-02）**：`DreamPass::run`/
   `run_phases`/`absolutize_dates`/`replace_case_insensitive` 及其测试面整体
@@ -88,13 +104,59 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   产出质量交给 prompt，落盘合法性与索引一致性交给 settle——LLM 不写索引
 <!-- lint-ack: observable-decision-coverage — 由 settle 校验中止与统计真实两场景覆盖 -->
 - **dream 子代理装配**：完美分叉（同 provider 同 system prompt 同消息前缀，
-  160 抽取代理同族）；工具面 read/grep/glob + write/edit 限 store.dir
-  （ExtractionGate 同族，bash 零注册——用户定夺）；父沙箱继承 + store 豁免
-  （StoreExemptSandbox 同构）；回合帽 `[memory] dream_max_turns` 默认 30
-  （反思面大于抽取面）；超时键 `[memory] dream_timeout_secs` 默认 120s
-  （非正整数启动报错，同族解析纪律）；两键经 shadow-config 单源解析进
+  160 抽取代理同族）；工具面 read/grep/glob + write/edit 限 store.dir +
+  **bash（2026-09-23 二次修订，用户定夺对齐 CC 3714.js tool filter）**：
+  只读命令管线（逐段白名单校验）+ `rm` 限 store.dir 内 `.md`（逐参校验）；
+  原「bash 零注册——用户定夺」归因经用户否认失实，如实纠正为本次定夺；
+  父沙箱继承 + store 豁免（StoreExemptSandbox 同构）；回合帽
+  `[memory] dream_max_turns` 默认 30（反思面大于抽取面）；超时键
+  `[memory] dream_timeout_secs` 默认 120s（非正整数启动报错，同族解析
+  纪律）；**回合末臂三键（同日修订）**`[memory] dream_min_hours` 默认 4 /
+  `[memory] dream_min_sessions` 默认 2 / `[memory] dream_scan_throttle_secs`
+  默认 600（用户给定；CC onyx_plover DEFAULT_CONFIG minHours/minSessions 与
+  SCAN_THROTTLE_MS 门体系同构）——各键经 shadow-config 单源解析进
   shadow.toml.example（134 镜像守卫随迁）
-<!-- lint-ack: observable-decision-coverage — 由退出臂超时键场景覆盖 -->
+<!-- lint-ack: observable-decision-coverage — 由退出臂超时键场景与回合末臂门场景覆盖 -->
+- **回合末 dream 尝试臂（2026-09-23 二次修订新增，用户定夺：默认开）**：
+  `DreamTrigger` 增 `turn_end` 相（wire 值 `turn_end`，词汇表 additive）；
+  主会话每成功 run_turn 后与提取臂同点尝试（fire-and-forget spawn，回合
+  返回路径零阻塞），门链顺序：非交互门（run/rpc/serve 缺省
+  auto_extract_noninteractive=false 时零尝试，与提取臂同门对称）→
+  `auto_dream_on_turn_end` 开关 → **时长门**（consolidate-lock mtime 距今
+  ≥ dream_min_hours，锁不存在视作从未整并=放行）→ **扫描节流门**（距上次
+  尝试 ≥ dream_scan_throttle_secs，内存态即可）→ **新会话数门**（sessions
+  目录顶层 `<uuid>.jsonl` 中 mtime 晚于锁 mtime 的数量 ≥
+  dream_min_sessions，剔除当前会话文件——CC getRecentSessions 同构，不
+  计 subagents 日志与 .facts.json 旁录）→ `run_dream`（锁被占静默 skip：
+  零事件零损，与手动臂忙提示不同——自动臂无操作者等待回报）。门不过即
+  返回，全程零 LLM 成本；三门与开关全部经 [memory] 键解析（无生产字面量，
+  160 结构守卫随迁）
+- **可见性三面（2026-09-23 三次修订，用户定夺 1A+2C+横幅双做+stale 对齐）**：
+  1) **事件时序拆分**：回合末臂 DreamStarted 在 pass 启动**前**经 sink 发
+  出（状态栏随起）、DreamFinished 在 pass 结束后发出（随灭+报告）——
+  手动/退出臂持久化形态不变（退出臂保持单批对，进程即退无需实时面）；
+  2) **交互面实时驱动**：interactive 以 unbounded 信号通道（contract 189
+  question 通道同构）把 sink 事件送进空闲 select，逐事件 model.apply——
+  状态栏 `dreaming...` 在回合末 dream 运行全程实时显示，Saved/Improved
+  横幅即时落时间线；sink 同时照旧落盘（一事件双消费：TUI + store）；
+  3) **内容区横幅**：新 additive 事件 `EventKind::MemorySaved { verb,
+  topics }`（verb ∈ saved/improved，CC `memory_saved` system message /
+  `renderMemorySaved` banner 同构，decoded 5236.js）——提取 fork 写了主题
+  发 verb=saved、dream 整并写了主题发 verb=improved，TUI 渲染
+  「Saved/Improved N memories — 文件清单」时间线通知；
+  4) **stale 提醒（模型面）**：dream 动了主题文件后，stale 文本经
+  recaller 槽位 → observe 排空 → `AgentLoop::queue_memory_notice` 暂存 →
+  **下回合头**走 172/174 tail-reminder 通道注入 `<system-reminder>`
+  user 消息（内容对齐 CC `memory_update` 三段式：目录被后台更新/Files
+  changed 清单/已加载副本过期需重读）并落盘
+  `EventKind::MemoryStaleReminder { topics, content }`（与
+  MemoryRecallInjected 同族 audit/redaction/恢复重建面）。**缓存纪律**：
+  注入只发生在回合头尾追加，前缀字节不动，KV-cache 命中不受损（用户硬性
+  要求）；wire bump v23→v24（纯 additive，shadow-contract 迁移步骤随迁）；
+  5) **2C 探针**：dream 臂每个门出口（开关/节流/时长/会话数/fire）与提取
+  臂派生点/产物经 `DebugTraceTx` 发 live-only trace（category `memory`，
+  文本携带判定依据如 `hours gate blocks (age 7200s < 14400s)`），`--debug`
+  stderr 面可见、TUI 零噪声（contract 191 既有面，用户定夺 2C）
 - **退出臂时序（用户定夺 2026-09-02；2026-09-03 评审修订超时孤儿根治）**：
   auto_dream_on_exit=true 时 drain(extract_drain_timeout_secs) → LLM dream
   （dream_timeout_secs 上限）；false 时零行为变化（默认）。/dream 手动臂同样
@@ -105,7 +167,8 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   /dream 臂的 shutdown 弃跑同纪律（零孤儿锁零孤儿任务钉死，禁止做段已钉）
 - **可见性事件（protocol additive 纪律，用户定夺类型化事件）**：
   `EventKind::DreamStarted { trigger }` / `DreamFinished { ok, summary }`
-  两变体（trigger ∈ manual / exit；summary 为 LLM 反思回报的收口摘要）；
+  两变体（trigger ∈ manual / exit / turn_end，2026-09-23 二次修订增
+  turn_end 相；summary 为 LLM 反思回报的收口摘要）；
   `EventKind::MemoryRecallInjected { topics: Vec<String> }`（160 修订的预取
   注入事件）；三者与 LazyInstructionInjected / TodoReminderInjected 同族
   additive——旧会话文件零该事件照常反序列化。**审计面（2026-09-03 用户定夺：
@@ -182,6 +245,7 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/serve.rs（2026-09-23 二次修订：四入口接线既有事实入约）
 - crates/shadow-cli/src/tui（状态栏与时间线渲染）
 - crates/shadow-config/src/lib.rs
 - shadow.toml.example
@@ -189,8 +253,13 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
 
 ### 禁止做
 - 纯代码 DreamPass 与 absolutize_dates 不得保留（零双轨，用户定夺钉死）
-- dream 子代理不得获得 store.dir 之外写权；bash 不进其工具表
+- dream 子代理不得获得 store.dir 之外写权；bash 仅限只读命令管线与
+  `rm` 限 store.dir 内 `.md`（2026-09-23 二次修订用户定夺对齐 CC，原
+  「bash 不进其工具表」条款同日退役）
 - dream 反思 prompt 不得出现 specs/assets 与 crate 副本漂移（两副本守卫）
+- dream 反思 prompt 不得包含超出子代理工具面的 shell 指令（输出重定向、
+  越界 rm、写旗标、状态变更命令；原「零 shell 管道」条款随 bash 入表
+  退役——2026-09-23 二次修订改钉）
 - settle 不得在校验通过前写任何主题文件（先校验后写）
 - settle 的拒绝臂不得删除文件（保留式拒绝：2026-09-23 修订钉死——不合法
   文件留盘不索引+指名诊断，删除是用户的决定；settle 的职责是让**索引**
@@ -206,8 +275,6 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   37f1737 只改注释未改代码的形态禁止复发）
 - dream 反思循环必须在每个子回合检查协作截止（剩余预算）与 stop 标记，
   不得依赖外部 timeout 兜底作为唯一终止路径（2026-09-03 二次修订钉死）
-- dream 反思 prompt 不得包含受限工具表不可执行的 shell 管道指令（评审
-  finding 3 钉死，2026-09-03）
 - DreamFinished.ok 判定不得从报告文案字符串反推（评审 finding 16 钉死，
   2026-09-03）
 - dreaming 状态不得由 TUI 自行推断（必须来自事件投影，core 不注入 UI）
@@ -293,11 +360,12 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
 
 场景: dream 子代理工具面受限
   测试:
-    过滤: test_dream_agent_registry_excludes_bash
+    过滤: test_dream_agent_registry_bash_readonly_surface
     层级: 单元
-  当 构造 dream 子代理注册表
-  那么 read/grep/glob 在表、write/edit 经门限 store.dir、bash 零注册、
-  越界写被拒并留诊断
+  当 构造 dream 子代理注册表并评估 bash 请求
+  那么 read/grep/glob/bash 在表、write/edit 经门限 store.dir、只读管线
+  与 store 内 .md 的 rm 放行、越界写与写形 bash 被拒并留诊断
+  （2026-09-23 二次修订：bash 入表，原 excludes_bash 守卫随工具面改钉）
 
 场景: 退出臂 LLM dream 超时与零孤儿
   测试:
@@ -305,6 +373,100 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
     层级: 集成
   当 auto_dream_on_exit=true 且 dream 超过 dream_timeout_secs
   那么 退出路径不等待超出上限、放弃不留孤儿任务；false 时零执行
+
+### Rule: turn-end-dream — 回合末尝试臂（2026-09-23 二次修订新增）
+
+场景: 回合末臂默认开且门通过即触发（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_end_dream_default_enabled_and_fires
+    层级: 集成
+  当 主会话回合完成且时长门/会话数门/节流门全部通过（auto_dream_on_turn_end
+  缺省=true）
+  那么 回合末 spawn dream 反思、DreamStarted{trigger:"turn_end"} 事件在流、
+  回合返回路径零阻塞
+
+场景: 时长门——距上次整并不足 dream_min_hours 零触发
+  测试:
+    过滤: test_turn_end_dream_respects_min_hours
+    层级: 单元
+  假设 consolidate-lock 存在且 mtime 距今小于 dream_min_hours
+  当 回合完成到达尝试点
+  那么 零 dream 零事件；锁不存在（从未整并）时门放行
+
+场景: 会话数门——新会话不足 dream_min_sessions 零触发
+  测试:
+    过滤: test_turn_end_dream_respects_min_sessions
+    层级: 单元
+  假设 sessions 目录 mtime 晚于锁 mtime 的顶层会话文件数（剔除当前会话）
+  小于 dream_min_sessions
+  当 回合完成到达尝试点
+  那么 零 dream 零事件；计数不含 subagents 日志与 .facts.json 旁录
+
+场景: 扫描节流门——窗口内零重复尝试
+  测试:
+    过滤: test_turn_end_dream_scan_throttle
+    层级: 单元
+  当 dream_scan_throttle_secs 窗口内连续两个回合到达尝试点
+  那么 仅第一次真正扫描会话清单、第二次零尝试（时长门复用同一次读锁面）
+
+场景: 锁忙静默跳过
+  测试:
+    过滤: test_turn_end_dream_skip_under_lock
+    层级: 单元
+  当 回合末尝试时 consolidate-lock 被占用
+  那么 静默 skip（零 DreamStarted/DreamFinished 事件、零存储损伤、
+  零孤儿任务）、后续门计时不受损
+
+场景: dream 门三键配置解析与非法值报错
+  测试:
+    过滤: test_dream_gate_keys_resolve_and_reject_invalid
+    层级: 单元
+  当 解析缺省配置与 dream_min_hours / dream_min_sessions /
+  dream_scan_throttle_secs 配置为 0 或负数的配置
+  那么 缺省得 4 / 2 / 600（用户给定），非法值启动以分类错误拒绝而非回落
+
+场景: 事件时序拆分——Started 先于 pass 落流（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_turn_end_dream_started_precedes_finish
+    层级: 集成
+  当 回合末臂触发一次真实 dream（sink 捕获事件序）
+  那么 DreamStarted 在 DreamFinished 之前到达（真实时序，非结束同批）、
+  DreamFinished 携带类型化报告文本
+
+场景: 内容区 Saved/Improved 横幅（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_memory_saved_banner_rendered
+    层级: 单元
+  当 TUI 收到 MemorySaved { verb: "saved"|"improved", topics } 事件
+  那么 时间线渲染「Saved N memories / Improved N memories — 文件清单」
+  通知（CC renderMemorySaved banner 同构）
+
+场景: stale 提醒下回合头注入（2026-09-23 三次修订新增，缓存纪律）
+  测试:
+    过滤: test_stale_notice_injected_at_next_turn_head
+    层级: 集成
+  假设 回合末 dream 写了主题文件（stale 文本已 park）
+  当 下一回合开始
+  那么 回合头注入 system-reminder 包裹的 user 尾消息（目录更新/Files
+  changed/已加载副本过期三段式）且 MemoryStaleReminder 事件随该回合流
+  落盘——注入只发生在回合头尾追加、前缀字节不动（KV-cache 命中不受损）
+
+场景: wire v24 纯 additive 注册（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_wire_v24_additive_kinds_roundtrip
+    层级: 单元
+  当 序列化/反序列化 memory_saved 与 memory_stale_reminder 事件并查迁移注册
+  那么 v24 步注册为 header-identity、两变体 serde roundtrip、审计面含
+  MemoryStaleReminder（模型实收内容可追）而 MemorySaved 不进审计
+
+场景: 门链 2C 探针（2026-09-23 三次修订新增，用户定夺带依据）
+  测试:
+    过滤: test_dream_arm_gate_probes_emit_debug_traces
+    层级: 集成
+  当 捕获 debug trace 并驱动各门出口（off/节流/时长/会话数/fire）
+  那么 每个出口都有一条 category=memory 的 trace 且文本携带判定依据
+  （如 `hours gate blocks (age …s < …s)`）——`--debug` 面可见、TUI 零噪声
 
 ### Rule: visibility — dreaming 状态与注入渲染
 
@@ -369,13 +531,14 @@ stderr 文面（MEM-5 可见性环闭合）。原「settle 拒绝即删」的零
   当 settle 执行
   那么 topics_added=2、topics_updated=1（自摄快照恒真形态退役）
 
-场景: 反思 prompt 零 shell 管道
+场景: 反思 prompt 指令面与工具面一致（2026-09-23 二次修订改钉）
   测试:
-    过滤: test_dream_prompt_no_shell_pipeline_structural
+    过滤: test_dream_prompt_shell_surface_matches_child_structural
     层级: 守卫
   当 扫描 prompt 资产与编译副本
-  那么 不含 shell 管道语法（`| tail` 等），转录检索指令以受限 grep 工具
-  语义表述，两副本守卫同步改写
+  那么 转录检索为可执行管道模板形（`grep -rn ... | tail`，CC 同构）且含
+  工具约束句（只读 + rm 限记忆目录）；不含输出重定向、越界 rm、写旗标、
+  状态变更指令形态（原「零管道」守卫随 bash 入表退役，两副本守卫同步）
 
 场景: 超时零孤儿锁（critical）
   标签: critical

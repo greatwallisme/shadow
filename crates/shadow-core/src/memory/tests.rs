@@ -162,6 +162,11 @@ fn settings(every_n: u64) -> MemorySettings {
         auto_dream_on_exit: false,
         dream_max_turns: 30,
         dream_timeout_secs: 120,
+        auto_extract_noninteractive: false,
+        auto_dream_on_turn_end: true,
+        dream_min_hours: 4,
+        dream_min_sessions: 2,
+        dream_scan_throttle_secs: 600,
         enabled: true,
     }
 }
@@ -192,7 +197,8 @@ fn recaller_over(
         &agent,
         registry,
         ChildBoundary::default(),
-    );
+    )
+    .with_interactive(true);
     (recaller, agent, guard)
 }
 
@@ -240,9 +246,14 @@ fn write_call_event(seq: u64, path: &Path, contents: &str) -> Event {
 
 #[tokio::test]
 async fn test_quiet_turn_end_auto_extracts_memory() {
-    // Contract 160 critical path: a quiet text ending spawns the restricted
-    // extractor, which writes one topic file and its index line.
+    // Contract 160 critical path: a turn ending spawns the restricted
+    // extractor, which writes one topic file and its index line. The prose
+    // gate (2026-09-23 revision) arms the derivation — the prompt arrives
+    // through note_user_prompt exactly like the entry points deliver it.
     let (recaller, agent, _guard) = recaller_over("auto", 1, Scripted::writing);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
     recaller.drain(Some(&agent)).await;
     let index = recaller.store().read_index();
@@ -269,9 +280,12 @@ const MEMORY_TOPIC_MARKDOWN: &str =
 
 #[tokio::test]
 async fn test_extract_every_n_turns_respected() {
-    // Cadence 3: two quiet turns spawn nothing; the third spawns exactly one
-    // extraction (the provider's call count pins the spawn count).
+    // Cadence 3: two post-prose turns spawn nothing; the third spawns
+    // exactly one extraction (the provider's call count pins the spawn).
     let (recaller, agent, _guard) = recaller_over("cadence", 3, Scripted::writing);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller.observe(&agent, &quiet_turn_events(1, "one")).await;
     recaller.observe(&agent, &quiet_turn_events(3, "two")).await;
     assert!(!recaller.is_inflight().await, "turn 1 and 2 spawn nothing");
@@ -302,7 +316,8 @@ async fn test_auto_extract_disabled_zero_writes() {
         &agent,
         registry,
         ChildBoundary::default(),
-    );
+    )
+    .with_interactive(true);
     for seq in [1u64, 3, 5] {
         recaller
             .observe(&agent, &quiet_turn_events(seq, "quiet"))
@@ -317,17 +332,49 @@ async fn test_auto_extract_disabled_zero_writes() {
 }
 
 #[tokio::test]
+async fn test_tool_turn_counts_toward_extraction() {
+    // The 2026-09-23 shape (CC 3731.js:157-163): a turn WITH tool calls
+    // counts toward the cadence and spawns the extraction — the old
+    // quiet-turn requirement (and its wrong "CC stop-hook shape" comment)
+    // is retired. The tool call writes OUTSIDE the store, so the
+    // direct-write flag stays clear and only the cadence is exercised.
+    let (recaller, agent, _guard) = recaller_over("tool-turn", 1, Scripted::writing);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    let mut worked = quiet_turn_events(1, "working");
+    worked.push(write_call_event(
+        3,
+        Path::new("/tmp/outside-target.md"),
+        "x",
+    ));
+    recaller.observe(&agent, &worked).await;
+    assert!(
+        recaller.is_inflight().await,
+        "a tool turn spawns the derivation"
+    );
+    recaller.drain(Some(&agent)).await;
+    assert_eq!(
+        recaller.store().read_index().len(),
+        1,
+        "the tool-turn derivation wrote the memory"
+    );
+}
+
+#[tokio::test]
 async fn test_main_agent_memory_write_skips_extraction() {
-    // The main-wrote skip reaches its branch for real: a turn whose tool
-    // calls wrote INSIDE the store (necessarily non-quiet — it has a
-    // ToolCall) sets the flag; the NEXT quiet turn consumes the flag and
-    // skips its derivation; the quiet turn after that extracts. The
-    // pre-fix version passed vacuously through the `!quiet` early return.
+    // The main-wrote skip (CC hasDirectMemoryWrite window semantics): the
+    // turn whose tool calls wrote INSIDE the store consumes the flag at its
+    // OWN derivation point and skips; the next turn (window clean, prose
+    // armed) derives normally — CC advances the cursor at the skipped
+    // attempt, it does not defer the skip to a later turn.
     let (recaller, agent, _guard) = recaller_over("skip", 1, Scripted::writing);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     // Turn 1: a write INSIDE the store from the MAIN loop's event stream.
-    // The turn's events include the ToolCall, so it is NOT quiet — the flag
-    // is the cross-turn carrier the seq cursor could never be (per-turn seq
-    // restarts at 1).
+    // The turn's events include the ToolCall, so the flag is the cross-turn
+    // carrier the seq cursor could never be (per-turn seq restarts at 1).
     let mut wrote = quiet_turn_events(1, "working");
     wrote.push(write_call_event(
         3,
@@ -335,22 +382,15 @@ async fn test_main_agent_memory_write_skips_extraction() {
         "x",
     ));
     recaller.observe(&agent, &wrote).await;
-    // Turn 2 (quiet): consumes the main-wrote flag — no derivation spawns.
-    recaller
-        .observe(&agent, &quiet_turn_events(2, "done saving"))
-        .await;
     assert!(
         !recaller.is_inflight().await,
-        "the quiet turn after a main-agent store write skips the derivation"
+        "the store-writing turn skips its own derivation"
     );
-    // Turn 3 (quiet, flag now clear): extraction resumes.
+    // Turn 2: window clean, prose armed — the derivation runs.
     recaller
-        .observe(&agent, &quiet_turn_events(3, "resume"))
+        .observe(&agent, &quiet_turn_events(2, "resume"))
         .await;
-    assert!(
-        recaller.is_inflight().await,
-        "the next quiet turn after the skip extracts again"
-    );
+    assert!(recaller.is_inflight().await, "the next turn derives again");
     recaller.drain(Some(&agent)).await;
     assert_eq!(
         recaller.store().read_index().len(),
@@ -415,8 +455,12 @@ async fn test_inflight_coalesce_and_exit_drain() {
         &agent,
         registry,
         ChildBoundary::default(),
-    );
+    )
+    .with_interactive(true);
     // Turn 1 spawns the busy extraction.
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller.observe(&agent, &quiet_turn_events(1, "one")).await;
     assert!(recaller.is_inflight().await, "extraction is in flight");
     // Turn 2 (due again) stashes as the trailing segment.
@@ -675,20 +719,10 @@ fn test_dream_prompt_asset_matches_compiled_structural() {
     }
 }
 
-#[test]
-fn test_dream_prompt_no_shell_pipeline_structural() {
-    // Contract 180 revision (review fix): the reflection child has NO bash
-    // tool, so the prompt must not instruct shell pipelines — the
-    // transcript-search guidance names the grep tool's semantics instead.
-    for source in [super::DREAM_PROMPT_TEMPLATE] {
-        for banned in ["| tail", "| head", "| grep", "grep -rn", "| wc"] {
-            assert!(
-                !source.contains(banned),
-                "the dream prompt must not instruct a shell pipeline ({banned})"
-            );
-        }
-    }
-}
+// The 2026-09-23 revision retired the "no shell pipeline" guard (the bash
+// surface is now IN the child's table, spec 180) — its replacement, the
+// prompt-surface-matches-child guard, lives with the other 2026-09-23
+// revision tests at the bottom of this file.
 
 #[test]
 fn test_dream_settle_added_updated_reflect_pre_pass_snapshot() {
@@ -825,7 +859,11 @@ async fn test_drain_surfaces_accumulated_denials() {
         &agent,
         registry,
         ChildBoundary::default(),
-    );
+    )
+    .with_interactive(true);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller
         .observe(&agent, &quiet_turn_events(1, "try to write"))
         .await;
@@ -1041,10 +1079,11 @@ fn test_dream_prompt_references_index_caps() {
 }
 
 #[test]
-fn test_dream_agent_registry_excludes_bash() {
-    // The dream child's registry: read/grep/glob in, write/edit gated to
-    // the store, and bash NEVER registered (the 032 registry-level
-    // boundary — the user's 2026-09-02 decision).
+fn test_dream_agent_registry_bash_readonly_surface() {
+    // The dream child's registry (2026-09-23 revision — user decision
+    // aligning with CC's tool filter): read/grep/glob/bash in,
+    // write/edit gated to the store, and the bash surface confined to
+    // read-only pipelines plus store-internal `.md` rm at the gate.
     let (recaller, _agent, _guard) = recaller_over("dream-tools", 1, |_| {
         vec![vec![ProviderChunk::Text {
             text: "done".to_owned(),
@@ -1052,17 +1091,22 @@ fn test_dream_agent_registry_excludes_bash() {
     });
     let registry = recaller.registry_handle();
     let child = super::restricted_child_registry(&registry);
-    for name in ["read", "grep", "glob", "write", "edit"] {
+    for name in ["read", "grep", "glob", "write", "edit", "bash"] {
         assert!(child.get(name).is_some(), "the dream table includes {name}");
     }
-    assert!(
-        child.get("bash").is_none(),
-        "bash is not in the dream child's table"
-    );
     assert!(
         child.get("task").is_none(),
         "task is not in the dream child's table"
     );
+    // The bash surface rides the gate: a read-only pipeline passes, an
+    // out-of-store rm is denied with a diagnostic.
+    let (store, _guard) = guarded_store("dream-tools-gate");
+    let gate = ExtractionGate::new(&store);
+    let pipeline = "grep -rn term . | tail -5".to_owned();
+    let escape = format!("rm {}/../escaped.md", store.dir().display());
+    assert_eq!(gate.evaluate(&pipeline).decision, Decision::Allow);
+    assert_eq!(gate.evaluate(&escape).decision, Decision::Deny);
+    assert!(gate.denials().contains(&escape), "denial recorded");
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,6 +1982,9 @@ async fn test_extraction_run_settles_fork_writes() {
             Scripted::quiet("saved"),
         ]
     });
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
     let trail = recaller.drain(Some(&agent)).await;
     let index = recaller.store().read_index();
@@ -1975,6 +2022,9 @@ async fn test_extraction_settle_leaves_topic_files_untouched() {
         "---\nname: notes\ndescription: hand notes\ntype: user\npriority: high\n---\nbody\n";
     std::fs::write(recaller.store().dir().join("notes.md"), hand_formatted)
         .expect("plant hand-formatted topic");
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
     recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
     let trail = recaller.drain(Some(&agent)).await;
     let after = std::fs::read_to_string(recaller.store().dir().join("notes.md"))
@@ -2091,5 +2141,542 @@ async fn test_dream_summary_sanitized() {
         outcome.summary.contains("spoof"),
         "the plain content itself survives: {}",
         outcome.summary
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 160/180, the 2026-09-23 revision: the CC Stop trigger shape,
+// the prose gate, the non-interactive gate, the turn-end dream arm gates
+// and the child bash surface.
+// ---------------------------------------------------------------------------
+
+/// Writes one fake session transcript (mtime = now, the shape the
+/// session-count gate reads).
+fn write_session_file(sessions_dir: &Path, id: &str) {
+    std::fs::write(sessions_dir.join(format!("{id}.jsonl")), "{}\n").expect("session file");
+}
+
+/// A capture sink for the turn-end dream lifecycle pair.
+fn captured_sink() -> (Arc<std::sync::Mutex<Vec<Event>>>, super::MemoryEventSink) {
+    let seen: Arc<std::sync::Mutex<Vec<Event>>> = Arc::default();
+    let handle = Arc::clone(&seen);
+    let sink: super::MemoryEventSink = Arc::new(move |events| {
+        if let Ok(mut log) = handle.lock() {
+            log.extend_from_slice(events);
+        }
+    });
+    (seen, sink)
+}
+
+/// Waits briefly for the spawned dream task to report through the sink.
+async fn wait_for_events(seen: &Arc<std::sync::Mutex<Vec<Event>>>) -> Vec<Event> {
+    for _ in 0..100 {
+        if let Ok(log) = seen.lock()
+            && !log.is_empty()
+        {
+            return log.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Vec::new()
+}
+
+#[tokio::test]
+async fn test_no_prose_turn_skips_extraction() {
+    // The prose gate (CC hasUserProseAfter): without a >=3-word user prompt
+    // since the last derivation the arm skips WITHOUT advancing the
+    // cadence; a short prompt does not arm either; a real prompt does.
+    let (recaller, agent, _guard) = recaller_over("no-prose", 1, Scripted::writing);
+    recaller
+        .observe(&agent, &quiet_turn_events(1, "noise"))
+        .await;
+    assert!(!recaller.is_inflight().await, "no prose, no derivation");
+    recaller.note_user_prompt("run tests").await;
+    recaller
+        .observe(&agent, &quiet_turn_events(2, "still noise"))
+        .await;
+    assert!(
+        !recaller.is_inflight().await,
+        "a two-word prompt is not prose"
+    );
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller
+        .observe(&agent, &quiet_turn_events(3, "fine"))
+        .await;
+    assert!(recaller.is_inflight().await, "prose arms the derivation");
+    recaller.drain(Some(&agent)).await;
+    assert_eq!(recaller.store().read_index().len(), 1);
+}
+
+#[tokio::test]
+async fn test_noninteractive_auto_extract_off_by_default() {
+    // The 2026-09-23 gate (user decision): the non-interactive faces (the
+    // recaller's default interactive=false) run neither arm unless
+    // auto_extract_noninteractive is set — even with prose armed and the
+    // cadence due. With the flag on, the same shape derives.
+    let build = |tag: &str, noninteractive: bool| {
+        let (store, guard) = guarded_store(tag);
+        let provider = Arc::new(Scripted::new(Scripted::writing(store.dir())));
+        let (agent, registry, _context) =
+            assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+        let mut cfg = settings(1);
+        cfg.auto_extract_noninteractive = noninteractive;
+        let recaller = MemoryRecaller::new(
+            store,
+            cfg,
+            provider,
+            &agent,
+            registry,
+            ChildBoundary::default(),
+        );
+        (recaller, agent, guard)
+    };
+    let (recaller, agent, _guard) = build("noninteractive-off", false);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    assert!(
+        !recaller.is_inflight().await,
+        "non-interactive default: zero derivation"
+    );
+    let (recaller, agent, _guard) = build("noninteractive-on", true);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    assert!(
+        recaller.is_inflight().await,
+        "the flag re-enables the automatic arm"
+    );
+    recaller.drain(Some(&agent)).await;
+}
+
+#[test]
+fn test_child_shell_readonly_pipeline_allowed() {
+    // The gate's bash arm: read-only commands and pipelines pass (CC
+    // "ls, find, grep, cat, stat, wc, head, tail, and similar").
+    let (store, _guard) = guarded_store("shell-allow");
+    for command in [
+        "ls",
+        "grep -rn term . | tail -50",
+        "cat MEMORY.md",
+        "find . -name '*.md'",
+        "wc -l MEMORY.md",
+    ] {
+        assert_eq!(
+            super::ExtractionGate::new(&store)
+                .evaluate(command)
+                .decision,
+            Decision::Allow,
+            "read-only pipeline passes the gate: {command}"
+        );
+    }
+}
+
+#[test]
+fn test_child_shell_write_shapes_denied() {
+    // Every write shape stays denied: redirection, wildcards, recursive
+    // deletion, find predicates that execute or write, sort's -o escape,
+    // command substitution, sequencing, and out-of-store rm.
+    let (store, _guard) = guarded_store("shell-deny");
+    let gate = ExtractionGate::new(&store);
+    for command in [
+        "echo x > out.md",
+        "find . -name '*.md' -delete",
+        "find . -exec rm {} ;",
+        "sort -o MEMORY.md MEMORY.md",
+        "cat $(ls)",
+        "ls; rm x.md",
+        "rm -rf /",
+        "rm x.md",
+    ] {
+        assert_eq!(
+            gate.evaluate(command).decision,
+            Decision::Deny,
+            "write shape denied: {command}"
+        );
+    }
+}
+
+#[test]
+fn test_child_bash_rm_store_md_allowed() {
+    // The rm arm: absolute .md targets inside the store — POSIX rm and the
+    // PowerShell Remove-Item family alike.
+    let (store, _guard) = guarded_store("shell-rm");
+    let gate = ExtractionGate::new(&store);
+    let inside = store.dir().join("stale.md");
+    for command in [
+        format!("rm {}", inside.display()),
+        format!("rm -- {}", inside.display()),
+        format!("Remove-Item {}", inside.display()),
+    ] {
+        assert_eq!(
+            gate.evaluate(&command).decision,
+            Decision::Allow,
+            "store-internal .md removal passes: {command}"
+        );
+    }
+    assert!(
+        gate.denials().is_empty(),
+        "allowed commands are not denials"
+    );
+}
+
+#[test]
+fn test_extract_prompt_nothing_to_save_line() {
+    // The 2026-09-23 empty-handed contract (CC 3713.js same sentence).
+    assert!(
+        EXTRACT_PROMPT_TEMPLATE.contains("Nothing to save."),
+        "the extraction prompt carries the nothing-to-save contract"
+    );
+}
+
+/// Builds a recaller wired for the turn-end dream arm: extraction off (the
+/// dream arm is exercised in isolation), the arm on, the sessions
+/// directory and current session wired, and a capture sink attached.
+fn dream_arm_over(
+    tag: &str,
+    sessions_dir: &Path,
+) -> (
+    MemoryRecaller,
+    AgentLoop,
+    Arc<std::sync::Mutex<Vec<Event>>>,
+    TempGuard,
+) {
+    let (store, guard) = guarded_store(tag);
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("dream report")]));
+    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut cfg = settings(1);
+    cfg.auto_extract = false;
+    let recaller = MemoryRecaller::new(
+        store,
+        cfg,
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    )
+    .with_interactive(true)
+    .with_session_sources(Some(sessions_dir.to_path_buf()), Some("current".to_owned()));
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    (recaller, agent, seen, guard)
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_default_enabled_and_fires() {
+    // The 2026-09-23 arm (user decision: default on): with every gate open
+    // (no lock yet = never consolidated, two fresh sessions) the turn-end
+    // attempt spawns the reflection and the lifecycle pair reports through
+    // the wired sink with the turn_end trigger.
+    let sessions = temp_base("dream-fire-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    write_session_file(&sessions, "current");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-fire", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let events = wait_for_events(&seen).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::DreamStarted { trigger } if trigger == "turn_end"
+        )),
+        "the turn-end dream fired with its trigger: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamFinished { .. })),
+        "the finished half lands too"
+    );
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_respects_min_hours() {
+    // A fresh lock (mtime now) blocks the hours gate: no spawn, no events.
+    let sessions = temp_base("dream-hours-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-hours", &sessions);
+    std::fs::write(
+        recaller.store().lock_path(),
+        chrono::Utc::now().to_rfc3339(),
+    )
+    .expect("fresh lock");
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "the hours gate blocks the arm"
+    );
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_respects_min_sessions() {
+    // One fresh session under a min_sessions of 2 blocks the gate.
+    let sessions = temp_base("dream-count-sessions");
+    write_session_file(&sessions, "s1");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-count", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "the session-count gate blocks the arm"
+    );
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_scan_throttle() {
+    // The scan throttle stamps even a gate-blocked attempt: once the
+    // sessions gate would pass on a later turn (files added), the throttle
+    // window still blocks the re-scan — no fire until the window elapses.
+    let sessions = temp_base("dream-throttle-sessions");
+    write_session_file(&sessions, "s1");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-throttle", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // The gate would pass now, but the throttle window holds.
+    write_session_file(&sessions, "s2");
+    recaller.observe(&agent, &quiet_turn_events(2, "y")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "the throttle blocks the re-scan inside its window"
+    );
+}
+
+#[tokio::test]
+async fn test_turn_end_dream_skip_under_lock() {
+    // The locked path of the shared body (the arms' only fire path): a held
+    // lock yields the typed Locked skip, the lock file is untouched and
+    // the store settles nothing.
+    let (store, _guard) = guarded_store("dream-locked");
+    // A FRESH lock (valid RFC 3339, mtime now): the stale-break path must
+    // not trigger — the held-lock skip is what the arm's fire path meets.
+    std::fs::write(store.lock_path(), chrono::Utc::now().to_rfc3339()).expect("hold the lock");
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("never reached")]));
+    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    );
+    let outcome = super::run_dream(
+        &recaller,
+        None,
+        super::DreamTrigger::TurnEnd,
+        super::DreamLimits::default(),
+    )
+    .await
+    .expect("the locked path returns, not errors");
+    assert_eq!(
+        outcome.skip,
+        Some(super::DreamSkip::Locked),
+        "the held lock reports the typed skip"
+    );
+    assert!(
+        !outcome.ok,
+        "a skipped pass never reports a successful settle"
+    );
+}
+
+#[test]
+fn test_dream_prompt_shell_surface_matches_child_structural() {
+    // The 2026-09-23 revision (spec 180): the prompt's shell instructions
+    // must be exactly the surface the child's gate allows — the CC pipe
+    // template and the tool-constraints sentence are present, and no
+    // write-redirect / escalation form appears anywhere.
+    let prompt = DREAM_PROMPT_TEMPLATE;
+    assert!(
+        prompt.contains("| tail -50"),
+        "the transcript-search template is the executable pipe form"
+    );
+    assert!(
+        prompt.contains("read-only commands")
+            && prompt.contains("deleting `.md` paths inside the memory directory"),
+        "the tool-constraints sentence names the allowed surface"
+    );
+    for forbidden in ["> /", ">> ", "sudo", "chmod", "mv "] {
+        assert!(
+            !prompt.contains(forbidden),
+            "no write/escalation instruction in the prompt: {forbidden}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contract 180, the 2026-09-23 visibility triple (user decisions: 1A live
+// status, saved/improved banners, stale notice aligned with CC) plus the
+// 2C gate probes.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_turn_end_dream_started_precedes_finish() {
+    // The 2026-09-23 split-emission face: DreamStarted reaches the sink
+    // BEFORE the pass begins and DreamFinished after it — the status bar
+    // arms while the reflection is still running, never both-at-once at
+    // completion.
+    let sessions = temp_base("dream-order-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = dream_arm_over("dream-order", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let events = wait_for_events(&seen).await;
+    let started = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamStarted { .. }))
+        .expect("DreamStarted arrives");
+    let finished = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamFinished { .. }))
+        .expect("DreamFinished arrives");
+    assert!(
+        started < finished,
+        "the started event precedes the finish event: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_notice_injected_at_next_turn_head() {
+    // The stale notice's model face (CC `memory_update`): a dream that
+    // wrote topic files parks the notice; the NEXT turn head injects the
+    // system-reminder-wrapped user message and persists the
+    // MemoryStaleReminder event in that turn's stream — tail-append only,
+    // the cache-prefix law intact.
+    let (store, _guard) = guarded_store("stale-notice");
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
+    let (mut agent, registry, _context) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut cfg = settings(1);
+    cfg.auto_extract = false;
+    let recaller = MemoryRecaller::new(
+        store,
+        cfg,
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    )
+    .with_interactive(true);
+    // Simulate the dream task's park: observe hands it to the agent queue.
+    let notice = super::MemoryStaleNotice {
+        topics: vec!["user-role".to_owned()],
+        inner: "Background memory consolidation updated your memory directory: improved 1 \
+                memories.\nFiles changed: user-role.md\nYour loaded copy of user-role.md is \
+                now stale relative to disk — read a file again if you need current contents."
+            .to_owned(),
+    };
+    *recaller
+        .pending_stale
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notice);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    // The next turn head drains the queue: run the turn and inspect the
+    // events.
+    recaller
+        .note_user_prompt("second prompt with enough words")
+        .await;
+    let events = agent.run_turn().await.expect("the next turn runs");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::MemoryStaleReminder { .. })),
+        "the stale reminder event rides the next turn's stream: {events:?}"
+    );
+    let reminder = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::MemoryStaleReminder { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the reminder body");
+    assert!(
+        reminder.contains("Background memory consolidation")
+            && reminder.contains("Files changed: user-role.md")
+            && reminder.contains("stale relative to disk"),
+        "the body carries the CC three-line shape: {reminder}"
+    );
+}
+
+#[tokio::test]
+async fn test_dream_arm_gate_probes_emit_debug_traces() {
+    // The 2C probe face: every gate exit emits a live-only debug trace with
+    // its reason (visible under --debug, invisible on the TUI).
+    let (recaller, agent, _guard) = recaller_over("dream-probes", 1, |_| {
+        vec![vec![ProviderChunk::Text {
+            text: "quiet".to_owned(),
+        }]]
+    });
+    // The sessions dir is unwired on this recaller, so the dream arm
+    // reaches the inert-gate probe: the exact 2C face the smoke reads.
+    let mut rx = agent.subscribe();
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let mut saw_inert = false;
+    for _ in 0..20 {
+        match rx.try_recv() {
+            Ok(event) => {
+                if let EventKind::DebugTrace { category, message } = &event.kind
+                    && category == "memory"
+                    && message.contains("dream arm")
+                {
+                    saw_inert = true;
+                }
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    assert!(
+        saw_inert,
+        "the dream arm emits a memory-category debug trace at its gate exit"
+    );
+}
+
+#[tokio::test]
+async fn test_extraction_saved_banner_emitted() {
+    // The extraction arm's banner face (CC memory_saved, verb "saved"):
+    // a fork that wrote topic files sends MemorySaved through the wired
+    // sink; an empty-handed fork sends none.
+    let (recaller, agent, _guard) = recaller_over("saved-banner", 1, Scripted::writing);
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
+    recaller.drain(Some(&agent)).await;
+    let events = wait_for_events(&seen).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::MemorySaved { verb, .. } if verb == "saved"
+        )),
+        "the saved banner event lands: {events:?}"
     );
 }

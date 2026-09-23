@@ -17,10 +17,17 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
 - `compaction/` — 压缩（027/178）：压缩作为一 turn 处理，压缩前后前缀不可混
 - `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99` 是 CI 硬门禁
-- `memory/` — 记忆召回注入 + 回合末自动提取 + 退出 drain（160）：读写同走 `shadow_memory::MemoryStore`；
-  settle 双面共享 `settle_core` 单源——dream 面（180）规范化重写文件，提取面
-  `extraction_settle` 索引单面不重写文件（每 N 回合自动跑，重写即清用户字节，
-  2026-09-23 二次修订钉死）；召回注入体块头 stem 与正文同过卫生（同面同形）
+- `memory/` — 记忆召回注入 + 回合末自动提取/自动 dream + 退出 drain（160/180，
+  2026-09-23 修订）：读写同走 `shadow_memory::MemoryStore`；触发形状=每用户请求
+  完成（CC Stop 真形，含工具回合）+ ≥3 词 prose 门 + 直写跳过门；回合末 dream
+  尝试臂（默认开；门=4h/2 会话/10min 节流，`DreamTrigger::turn_end`）与提取臂
+  同点 fire-and-forget；子代理工具面=read/grep/glob/只读 bash 管线/rm 限
+  store .md（`child_shell.rs` 校验器）+ write/edit 限 store；事件面=事件时序
+  拆分（DreamStarted 先发）+ MemorySaved 横幅（saved/improved）+
+  MemoryStaleReminder 下回合头 tail 注入（缓存前缀不变，wire v24）；门链
+  DebugTrace 探针（2C，--debug 可见）；settle 双面共享 `settle_core` 单源——
+  dream 面（180）规范化重写文件，提取面 `extraction_settle` 索引单面不重写
+  文件（重写即清用户字节，钉死）；召回注入体块头 stem 与正文同过卫生
 - `prompt/` — 系统提示基线与 `compose_system_prompt` 单源拼装（158）：所有入口必经，输出字节稳定
 
 ## 已知设计语义：cache break 时 footer 命中率不同步（2026-09-21 定性：有意设计，非 bug）

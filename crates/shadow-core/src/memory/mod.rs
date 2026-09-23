@@ -1,17 +1,21 @@
 //! Cross-session memory recall: index injection layer, turn-end auto
-//! extraction, and the exit drain (contract 160).
+//! extraction and the turn-end dream attempt, plus the exit drain
+//! (contract 160 / 180, the 2026-09-23 revision).
 //!
 //! The full automatic loop this module wires: at session assembly
 //! [`memory_layer`] renders the `MEMORY.md` index into the system prompt's
 //! `<memory>` layer (first line = the absolute store directory, so the model
 //! can resolve the index's relative links with `read`); after every main
-//! session turn the entry points call [`MemoryRecaller::observe`], which — on
-//! a quiet text ending, every N qualifying turns — fire-and-forgets a
-//! PERFECT-FORK extraction agent over the same provider/system-prompt/message
-//! prefix (provider prompt cache shared); on exit the entry points `await`
-//! [`MemoryRecaller::drain`] under a configurable deadline so no extraction
-//! task is orphaned. `/dream` and `/remember` (the interactive host commands)
-//! write through the same [`shadow_memory::MemoryStore`] the layer reads.
+//! session turn the entry points call [`MemoryRecaller::observe`], which —
+//! per completed turn (the CC Stop shape: once per user request, tool usage
+//! or not) — fire-and-forgets a PERFECT-FORK extraction agent over the same
+//! provider/system-prompt/message prefix (provider prompt cache shared)
+//! behind the prose and direct-write gates, and attempts the turn-end dream
+//! behind its hours / throttle / session-count gates; on exit the entry
+//! points `await` [`MemoryRecaller::drain`] under a configurable deadline so
+//! no extraction task is orphaned. `/dream` and `/remember` (the interactive
+//! host commands) write through the same [`shadow_memory::MemoryStore`] the
+//! layer reads.
 //!
 //! Snapshot discipline (the 158/159/160 shared invariant): the index is read
 //! from disk ONCE at assembly; mid-session writes — `/remember`, extractor
@@ -43,7 +47,7 @@ use shadow_protocol::{Event, EventKind};
 use shadow_provider::Provider;
 use tokio::sync::Mutex;
 
-use crate::agent::AgentLoop;
+use crate::agent::{AgentLoop, DebugTraceTx};
 use crate::subagent::ChildBoundary;
 use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 
@@ -238,7 +242,7 @@ pub fn extraction_prompt(message_count: usize, store: &MemoryStore) -> String {
 /// bash command string that begins like `write /store/dir/x` from a real
 /// write target, so registry-level exclusion is the boundary, never gate
 /// classification.
-const EXTRACTION_TOOLS: [&str; 5] = ["read", "grep", "glob", "write", "edit"];
+const EXTRACTION_TOOLS: [&str; 6] = ["read", "grep", "glob", "write", "edit", "bash"];
 
 /// The gate texts the write/edit family produces: `gate_permission` evaluates
 /// `"<tool> <path>"` — anything not matching this shape is denied outright.
@@ -246,10 +250,12 @@ const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 
 /// Builds the restricted child table from the session registry (contract
 /// 160/180 single source): exactly [`EXTRACTION_TOOLS`] — the write/edit
-/// family plus the free read family — so bash and everything else never
-/// enter ANY forked child's tool table (the extraction child, the dream
-/// reflection child and the recall selector all narrow through this one
-/// builder, and the boundary stays registry-level by construction).
+/// family plus the free read family plus bash (the 2026-09-23 revision's
+/// read-only pipeline / store-confined rm surface, gated at the
+/// [`ExtractionGate`]) — everything else never enters ANY forked child's
+/// tool table (the extraction child, the dream reflection child and the
+/// recall selector all narrow through this one builder, and the boundary
+/// stays registry-level by construction).
 fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
     let child_registry = ToolRegistry::new();
     for name in EXTRACTION_TOOLS {
@@ -305,25 +311,47 @@ impl ExtractionGate {
 
 impl PermissionGate for ExtractionGate {
     fn evaluate(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
-        // Only `"<writing-tool> <path>"` texts can pass; bash command strings
-        // and anything else are denied before any path parsing. Note
-        // `split_once(' ')` hands the FULL remainder (spaces included) as the
-        // target, so a store directory containing spaces evaluates correctly —
-        // the gate never over-denies a legitimate in-store write.
-        let Some((tool, target)) = command.split_once(' ') else {
-            return self.deny(command);
-        };
-        if !WRITING_TOOLS.contains(&tool) {
-            return self.deny(command);
+        // Arm 1 — `"<writing-tool> <path>"` texts (the write/edit family's
+        // evaluation convention): the target must resolve inside the store.
+        // `split_once(' ')` hands the FULL remainder (spaces included) as
+        // the target, so a store directory containing spaces evaluates
+        // correctly — the gate never over-denies a legitimate in-store
+        // write. Arm 2 — raw bash commands against the child shell surface
+        // (read-only pipelines + store-confined `.md` rm, the 2026-09-23
+        // user decision; a bash line whose first word collides with a
+        // writing tool's name cannot take arm 1's shape with an in-store
+        // target and execute meaningfully, so the order is safe). Anything
+        // else is denied with a diagnostic.
+        if let Some((tool, target)) = command.split_once(' ')
+            && WRITING_TOOLS.contains(&tool)
+            && path_within(target, &self.root)
+        {
+            return shadow_execpolicy::PermissionVerdict {
+                decision: shadow_execpolicy::Decision::Allow,
+                kind: shadow_execpolicy::PermissionKind::FileSystem,
+            };
         }
-        if !path_within(target, &self.root) {
-            return self.deny(command);
+        if child_shell::is_allowed_child_shell(command, &self.root) {
+            return shadow_execpolicy::PermissionVerdict {
+                decision: shadow_execpolicy::Decision::Allow,
+                kind: shadow_execpolicy::PermissionKind::Command,
+            };
         }
-        shadow_execpolicy::PermissionVerdict {
-            decision: shadow_execpolicy::Decision::Allow,
-            kind: shadow_execpolicy::PermissionKind::FileSystem,
-        }
+        self.deny(command)
     }
+}
+
+/// The children's sandbox: the parent boundary wrapped so the store
+/// directory itself stays reachable (writing the store is the children's
+/// whole job) — free-standing so the spawned dream pass can build it from
+/// owned inputs.
+fn child_sandbox_for(facts: &ExtractionFacts) -> Option<Arc<dyn SandboxGate>> {
+    facts.sandbox.clone().map(|sandbox| {
+        Arc::new(StoreExemptSandbox {
+            inner: sandbox,
+            store_dir: facts.store_dir.clone(),
+        }) as Arc<dyn SandboxGate>
+    })
 }
 
 /// True when `path` resolves inside `root` (contract 159's containment
@@ -409,6 +437,9 @@ pub enum DreamTrigger {
     Manual,
     /// The session-exit arm fired (`auto_dream_on_exit`).
     Exit,
+    /// The turn-end arm fired (`auto_dream_on_turn_end`, contract 180
+    /// 2026-09-23 revision — the CC onyx_plover gate chain analog).
+    TurnEnd,
 }
 
 impl DreamTrigger {
@@ -418,6 +449,7 @@ impl DreamTrigger {
         match self {
             Self::Manual => "manual",
             Self::Exit => "exit",
+            Self::TurnEnd => "turn_end",
         }
     }
 }
@@ -452,6 +484,10 @@ pub struct DreamOutcome {
     /// still ran the settle — the cause distinguishes the report wording,
     /// never the `ok` face.
     pub skip: Option<DreamSkip>,
+    /// The written topic file stems (added or content-updated against the
+    /// pre-pass snapshot) — the banner and stale-notice faces consume the
+    /// names, never a recount (contract 180 2026-09-23).
+    pub topics: Vec<String>,
 }
 
 impl DreamOutcome {
@@ -789,9 +825,146 @@ pub async fn run_dream(
     trigger: DreamTrigger,
     limits: DreamLimits,
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
-    let store = recaller.store().clone();
-    // Acquire the consolidate lock (exclusive creation, stale-lock break —
-    // the 025 discipline the retired pass pinned; the LLM pass inherits it).
+    let inputs = recaller.dream_inputs();
+    let fork = agent.map(MemoryRecaller::fork_of);
+    dream_with_lock(inputs, fork, trigger, limits).await
+}
+
+/// Owned inputs for one dream pass (contract 180 2026-09-23 revision): the
+/// turn-end arm fires from `tokio::spawn`, so nothing may borrow the
+/// recaller or the live agent across the await — everything the pass reads
+/// is cloned once at arm time, and the fork (the live agent's prefix) is
+/// captured on the caller's side of the spawn.
+#[derive(Clone)]
+pub(crate) struct DreamInputs {
+    store: MemoryStore,
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    facts: ExtractionFacts,
+    max_turns: u64,
+    timeout_secs: u64,
+}
+
+impl MemoryRecaller {
+    /// Snapshots the dream pass inputs off the recaller.
+    fn dream_inputs(&self) -> DreamInputs {
+        DreamInputs {
+            store: self.store.clone(),
+            provider: Arc::clone(&self.provider),
+            registry: Arc::clone(&self.registry),
+            facts: self.facts.clone(),
+            max_turns: self.settings.dream_max_turns,
+            timeout_secs: self.settings.dream_timeout_secs,
+        }
+    }
+}
+
+/// The turn-end dream task body (contract 180 2026-09-23 revision): the
+/// cooperative deadline comes from `dream_timeout_secs`, the outer backstop
+/// adds the same settle grace the exit arm uses, and the lifecycle pair
+/// rides the wired sink (faces without a session store skip persistence —
+/// the pass still runs; the manual/exit arms keep their own stderr faces).
+/// The turn-end dream task body (contract 180 2026-09-23 revision): the
+/// lifecycle pair is emitted in TRUE order — DreamStarted before the pass
+/// (the TUI status bar arms the moment dreaming begins, the CC spinner
+/// face), DreamFinished after it (clears the bar and carries the typed
+/// report) — with the CC `memory_saved` banner (`Improved N memories`,
+/// decoded 5236.js) and the stale notice parked for the next turn head in
+/// between when the reflection actually wrote topic files.
+async fn run_turn_end_dream(
+    inputs: DreamInputs,
+    fork: Option<Fork>,
+    sink: Option<MemoryEventSink>,
+    notices: Arc<std::sync::Mutex<Option<MemoryStaleNotice>>>,
+    trace: Option<DebugTraceTx>,
+) {
+    let probe = |message: String| {
+        if let Some(trace) = trace.as_ref() {
+            trace.send("memory", message);
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(inputs.timeout_secs);
+    let started_ts = crate::agent::session_clock().now();
+    if let Some(sink) = sink.as_ref() {
+        sink(&[dream_started_event(
+            started_ts,
+            DreamTrigger::TurnEnd.as_str(),
+        )]);
+    }
+    probe("turn-end dream: pass started".to_owned());
+    let outcome = tokio::time::timeout_at(
+        deadline + Duration::from_secs(DREAM_SETTLE_GRACE_SECS),
+        dream_with_lock(
+            inputs,
+            fork,
+            DreamTrigger::TurnEnd,
+            DreamLimits {
+                deadline: Some(deadline),
+                ..DreamLimits::default()
+            },
+        ),
+    )
+    .await;
+    let (ok, text) = dream_report_text(&outcome);
+    let topics = outcome
+        .iter()
+        .flat_map(Result::iter)
+        .flat_map(|report| report.topics.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    if topics.is_empty() {
+        probe(format!("turn-end dream: nothing written ({text})"));
+    } else {
+        probe(format!(
+            "turn-end dream: {} topic(s) written ({text})",
+            topics.len()
+        ));
+        if let Some(sink) = sink.as_ref() {
+            sink(&[Event {
+                seq: 0,
+                ts: crate::agent::session_clock().now(),
+                turn_id: "memory".to_owned(),
+                kind: EventKind::MemorySaved {
+                    verb: "improved".to_owned(),
+                    topics: topics.clone(),
+                },
+                origin: None,
+            }]);
+        }
+        // The model face (CC `memory_update`): park the stale notice — the
+        // next turn head drains it through the tail-reminder channel
+        // (tail-append growth, cache-prefix law intact). No sink emission:
+        // the turn-head face is the event's single persistence point.
+        let inner = format!(
+            "Background memory consolidation updated your memory directory: improved {n} \
+             memories.\nFiles changed: {list}\nYour loaded copy of {list} is now stale \
+             relative to disk — read a file again if you need current contents.",
+            n = topics.len(),
+            list = topics.join(", ")
+        );
+        match notices.lock() {
+            Ok(mut slot) => *slot = Some(MemoryStaleNotice { topics, inner }),
+            Err(poisoned) => {
+                *poisoned.into_inner() = Some(MemoryStaleNotice { topics, inner });
+            }
+        }
+    }
+    if let Some(sink) = sink.as_ref() {
+        sink(&[dream_finished_event(ok, &text)]);
+    }
+}
+
+/// The dream pass under the consolidate lock — the shared body of the
+/// manual / exit / turn-end arms (the lock dance exactly as `run_dream`
+/// has always run it; the 2026-09-23 revision only makes the callee
+/// spawnable by taking owned inputs).
+async fn dream_with_lock(
+    inputs: DreamInputs,
+    fork: Option<Fork>,
+    trigger: DreamTrigger,
+    limits: DreamLimits,
+) -> Result<DreamOutcome, shadow_memory::MemoryError> {
+    let store = inputs.store.clone();
     let now = Utc::now();
     let lock_path = store.lock_path();
     let create_exclusive = || {
@@ -830,32 +1003,33 @@ pub async fn run_dream(
         }
         Err(e) => return Err(e.into()),
     }
-    // From here the lock is OURS: the guard's drop is the ONLY release point
-    // (normal / error / abandonment / unwind / outer-timeout drop all pass
-    // through it — no tail remove_file survives).
     let _lock = ConsolidateLock { path: lock_path };
-    run_dream_unlocked(recaller, agent, trigger, limits).await
+    dream_pass(inputs, fork, trigger, limits).await
 }
 
-/// The dream pass without the lock (internal to [`run_dream`]).
-async fn run_dream_unlocked(
-    recaller: &MemoryRecaller,
-    agent: Option<&AgentLoop>,
+/// The dream pass without the lock (internal to [`dream_with_lock`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pass reads as one boundary-ordered script (lock, boot, reflection loop, settle, report); splitting arms would hide the ordering the contract pins"
+)]
+async fn dream_pass(
+    inputs: DreamInputs,
+    fork: Option<Fork>,
     trigger: DreamTrigger,
     limits: DreamLimits,
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
-    let store = recaller.store().clone();
+    let store = inputs.store.clone();
     // The settle baseline: the store as it stands BEFORE the reflection
     // writes anything (contract 180 revision — the added/updated split
     // compares against this, never against the settle's own read).
     let baseline = snapshot_topic_files(&store);
-    let provider = recaller.provider_handle();
-    let registry = recaller.registry_handle();
-    let mut base = ToolContext::new(recaller.facts.cwd.clone(), recaller.facts.spill_dir.clone());
-    base.timeout = recaller.facts.timeout;
-    base.sandbox = recaller.child_sandbox();
-    base.accepts_images = recaller.facts.accepts_images;
-    let max_turns = recaller.settings.dream_max_turns;
+    let provider = Arc::clone(&inputs.provider);
+    let registry = Arc::clone(&inputs.registry);
+    let mut base = ToolContext::new(inputs.facts.cwd.clone(), inputs.facts.spill_dir.clone());
+    base.timeout = inputs.facts.timeout;
+    base.sandbox = child_sandbox_for(&inputs.facts);
+    base.accepts_images = inputs.facts.accepts_images;
+    let max_turns = inputs.max_turns;
     // The transcript directory: the session store directory (.shadow/) —
     // the grep target the dream prompt names (narrow grep, never a whole
     // read).
@@ -864,23 +1038,18 @@ async fn run_dream_unlocked(
         .parent()
         .map_or_else(|| store.dir().to_path_buf(), Path::to_path_buf);
     let prompt = dream_prompt(&store, &transcript_dir);
-    // Fork inputs: the live session when available (the manual arm), the
-    // store-only boot otherwise (the exit arm after the agent is gone — the
-    // reflection still runs, seeded with the prompt alone).
-    let system_prompt: String;
-    let messages: Vec<shadow_provider::ChatMessage>;
-    if let Some(agent) = agent {
-        let fork = MemoryRecaller::fork_of(agent);
-        system_prompt = fork.system_prompt;
-        messages = fork.messages;
-    } else {
-        system_prompt = String::new();
-        messages = Vec::new();
-    }
+    // Fork inputs: the live session when available (the manual and turn-end
+    // arms), the store-only boot otherwise (the exit arm after the agent is
+    // gone — the reflection still runs, seeded with the prompt alone).
+    let system_prompt = fork
+        .as_ref()
+        .map(|fork| fork.system_prompt.clone())
+        .unwrap_or_default();
+    let messages = fork.map(|fork| fork.messages).unwrap_or_default();
     let gate = Arc::new(ExtractionGate::new(&store));
     let child_registry = restricted_child_registry(&registry);
     base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
-    let window = recaller
+    let window = inputs
         .facts
         .boundary
         .context_window
@@ -891,13 +1060,13 @@ async fn run_dream_unlocked(
             crate::compaction::FileState::default(),
             None,
         );
-    if recaller.facts.boundary.context_window.is_some() {
+    if inputs.facts.boundary.context_window.is_some() {
         child = child.with_context_window(window);
     }
-    if let Some(max_output_tokens) = recaller.facts.boundary.max_output_tokens {
+    if let Some(max_output_tokens) = inputs.facts.boundary.max_output_tokens {
         child = child.with_max_output_tokens(Some(max_output_tokens));
     }
-    if let Some(turn_timeout) = recaller.facts.boundary.turn_timeout {
+    if let Some(turn_timeout) = inputs.facts.boundary.turn_timeout {
         child = child.with_turn_timeout(turn_timeout);
     }
     if !system_prompt.is_empty() {
@@ -948,6 +1117,23 @@ async fn run_dream_unlocked(
     }
     let settle = dream_settle(&store, &baseline)?;
     let _ = trigger;
+    // The written names (added or content-changed against the pre-pass
+    // snapshot) — the banner and stale-notice faces consume these, never a
+    // recount (contract 180 2026-09-23).
+    let after = snapshot_topic_files(&store);
+    let before: std::collections::HashMap<&Path, &str> = baseline
+        .iter()
+        .map(|(path, content)| (path.as_path(), content.as_str()))
+        .collect();
+    let topics = after
+        .iter()
+        .filter(|(path, content)| {
+            before
+                .get(path.as_path())
+                .is_none_or(|old| *old != *content)
+        })
+        .map(|(path, _)| file_stem(path))
+        .collect();
     Ok(DreamOutcome {
         topics_added: settle.added,
         topics_updated: settle.updated,
@@ -965,6 +1151,7 @@ async fn run_dream_unlocked(
         // round 5dafde2), so every host face inherits the clean form.
         summary: sanitize_memory_text(summary.trim()),
         skip: abandoned.then_some(DreamSkip::TimedOut),
+        topics,
     })
 }
 
@@ -973,12 +1160,208 @@ async fn run_dream_unlocked(
 /// never an hour).
 const LOCK_STALE_SECS: i64 = 3600;
 
+/// The settle grace the turn-end arm's outer backstop adds (the exit arm's
+/// run.rs constant mirrored in core: the cooperative pass returns at its
+/// internal deadline plus a real settle; the backstop may only fire when
+/// the future failed to return at a cooperative point at all).
+const DREAM_SETTLE_GRACE_SECS: u64 = 30;
+
+/// Minimum words for a user prompt to arm the prose gate (contract 160
+/// 2026-09-23; CC `MIN_WORD_COUNT` same value).
+const MIN_PROSE_WORDS: usize = 3;
+
+/// The turn-end memory arms' event face (contract 180 2026-09-23): entry
+/// points wire persistence (session-store `append_batch`) and — on the
+/// interactive face — the live TUI feed here, so the spawned arms'
+/// DreamStarted/DreamFinished/MemorySaved events reach the session file and
+/// the operator's screen the same way on every face; faces without a store
+/// (rpc) leave it unset — the arms run, nothing persists.
+pub type MemoryEventSink = Arc<dyn Fn(&[Event]) + Send + Sync>;
+
+/// The post-dream stale notice parked for the next turn head (contract
+/// 180 2026-09-23): the background dream task cannot touch the live
+/// conversation, so it parks the composed reminder here and the NEXT turn
+/// head drains it through the tail-reminder channel (the 174/204 append
+/// face — tail-append growth keeps the cache-prefix law intact at every
+/// assembly point; the CC `memory_update` model face, decoded 4524.js).
+#[derive(Debug, Clone)]
+pub struct MemoryStaleNotice {
+    /// The rewritten topic file stems.
+    pub topics: Vec<String>,
+    /// The reminder body WITHOUT the system-reminder wrap (the wrap is
+    /// applied at the drain face, the same two-part shape 174/204 use).
+    pub inner: String,
+}
+
+/// The typed report text for a finished dream pass — the single source the
+/// exit arm's stderr face and the turn-end arm's lifecycle summary both
+/// consume (cause typing from the contract 180 review, strings preserved).
+#[must_use]
+pub fn dream_report_text(
+    outcome: &Result<Result<DreamOutcome, shadow_memory::MemoryError>, tokio::time::error::Elapsed>,
+) -> (bool, String) {
+    match outcome {
+        Ok(Ok(report)) if !report.ok => match report.skip {
+            Some(DreamSkip::Locked | DreamSkip::LockRace) => (
+                false,
+                "dream skipped (another pass holds the lock)".to_owned(),
+            ),
+            // An ok=false TimedOut is unreachable by construction (the
+            // TimedOut path always runs the settle); the arm exists for
+            // exhaustiveness and stays truthful if it ever fires.
+            Some(DreamSkip::TimedOut) => (
+                false,
+                "warning: dream failed (abandoned without a settle)".to_owned(),
+            ),
+            Some(DreamSkip::InjectRejected) | None => {
+                (false, "warning: dream failed (prompt rejected)".to_owned())
+            }
+        },
+        Ok(Ok(report)) => match report.skip {
+            Some(DreamSkip::TimedOut) => (
+                report.ok,
+                format!(
+                    "warning: dream timed out; settled ({} topics added, {} updated){}",
+                    report.topics_added,
+                    report.topics_updated,
+                    report.diagnostics_suffix()
+                ),
+            ),
+            _ => (
+                report.ok,
+                format!(
+                    "dream consolidated ({} topics added, {} updated){}",
+                    report.topics_added,
+                    report.topics_updated,
+                    report.diagnostics_suffix()
+                ),
+            ),
+        },
+        Ok(Err(error)) => (false, format!("warning: dream failed ({error})")),
+        Err(_) => (
+            false,
+            "warning: dream abandoned (dream_timeout_secs elapsed)".to_owned(),
+        ),
+    }
+}
+
+/// The DreamStarted/DreamFinished pair (single source for the manual / exit
+/// / turn-end arms' persistence face — the append renumbers seq; the
+/// started event keeps its pre-pass timestamp so the record reflects when
+/// the pass actually began).
+#[must_use]
+pub fn report_lifecycle_pair(
+    started_ts: chrono::DateTime<Utc>,
+    trigger: &str,
+    ok: bool,
+    summary: &str,
+) -> Option<[Event; 2]> {
+    let summary = summary.to_owned();
+    Some([
+        dream_started_event(started_ts, trigger),
+        dream_finished_event(ok, &summary),
+    ])
+}
+
+/// The DreamStarted event (single constructor for the manual / exit /
+/// turn-end arms — the append renumbers seq; the started event keeps its
+/// pre-pass timestamp so the record reflects when the pass actually began).
+#[must_use]
+pub fn dream_started_event(started_ts: chrono::DateTime<Utc>, trigger: &str) -> Event {
+    Event {
+        seq: 0,
+        ts: started_ts,
+        turn_id: "dream".to_owned(),
+        kind: EventKind::DreamStarted {
+            trigger: trigger.to_owned(),
+        },
+        origin: None,
+    }
+}
+
+/// The DreamFinished event (single constructor, same discipline as
+/// [`dream_started_event`]).
+#[must_use]
+pub fn dream_finished_event(ok: bool, summary: &str) -> Event {
+    Event {
+        seq: 0,
+        ts: crate::agent::session_clock().now(),
+        turn_id: "dream".to_owned(),
+        kind: EventKind::DreamFinished {
+            ok,
+            summary: summary.to_owned(),
+        },
+        origin: None,
+    }
+}
+
+/// The consolidate lock's mtime in Unix seconds — the last consolidation
+/// time (CC `.consolidate-lock`); `None` when no lock exists (never
+/// consolidated).
+fn lock_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
+/// Now in Unix seconds (the hours gate's clock).
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Counts top-level session files with mtime after `since` (CC
+/// `getRecentSessions`: transcripts touched since the last consolidation).
+/// Only `<id>.jsonl` regular files count — subagent run logs, `.facts.json`
+/// side files and dot files never do; the current session is excluded by
+/// name so a live session cannot satisfy its own gate.
+fn count_recent_sessions(dir: &Path, since: Option<i64>, exclude_session: Option<&str>) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let is_session_file = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        if !is_session_file || name.starts_with('.') {
+            continue;
+        }
+        if let Some(exclude) = exclude_session
+            && name == format!("{exclude}.jsonl")
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let mtime = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        // A missing lock (never consolidated) counts every session — CC's
+        // zero `since` behaves the same way.
+        if since.is_none_or(|since| mtime > since) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// The per-session auto-memory recaller (contract 160). The three entry
 /// points (run / interactive / rpc) construct one after assembly and call
 /// [`MemoryRecaller::observe`] after every MAIN-loop turn; child (task-tool)
 /// loops never reach it, which is the "main session only" rule by
 /// construction.
-#[derive(Debug)]
 pub struct MemoryRecaller {
     store: MemoryStore,
     settings: MemorySettings,
@@ -1001,19 +1384,65 @@ pub struct MemoryRecaller {
     /// inject-then-run pair parks the handle at inject and takes it at the
     /// run's completion arm).
     parked: std::sync::Mutex<Option<RecallPrefetch>>,
+    /// The interactive-face bit (contract 160 2026-09-23): the automatic
+    /// arms run here by default; the non-interactive faces need
+    /// `auto_extract_noninteractive`.
+    interactive: bool,
+    /// The sessions directory + current session id (contract 180
+    /// 2026-09-23): the dream arm's session-count gate inputs. Settable
+    /// after construction because the entry points resolve session identity
+    /// after the recaller is built (run creates the session at the first
+    /// prompt, interactive at the loop start). Unset on storeless faces
+    /// (rpc) — the arm stays inert rather than counting dishonestly.
+    session_sources: std::sync::Mutex<Option<(PathBuf, String)>>,
+    /// The turn-end memory arms' event sink (see [`MemoryEventSink`]).
+    memory_sink: std::sync::Mutex<Option<MemoryEventSink>>,
+    /// The post-dream stale notice slot (see [`MemoryStaleNotice`]): the
+    /// spawned dream task parks here; observe drains it into the agent's
+    /// turn-head queue.
+    pending_stale: Arc<std::sync::Mutex<Option<MemoryStaleNotice>>>,
+}
+
+/// Manual `Debug` for the recaller: the sink holds an opaque closure that
+/// neither implements `Debug` nor has anything secret to hide — the derived
+/// shape for every other field, a placeholder arm for the sink.
+impl std::fmt::Debug for MemoryRecaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryRecaller")
+            .field("store", &self.store)
+            .field("settings", &self.settings)
+            .field("facts", &self.facts)
+            .field("interactive", &self.interactive)
+            .field("session_sources", &self.session_sources.lock().is_ok())
+            .field("memory_sink", &self.memory_sink.lock().map(|_| "wired"))
+            .finish_non_exhaustive()
+    }
 }
 
 /// The mutable recall state.
 #[derive(Debug, Default)]
 struct RecallState {
-    /// Set by any turn whose events wrote inside the store, cleared by the
-    /// next quiet turn (which then skips its derivation — the main agent
+    /// Set by any turn whose events wrote inside the store, consumed by the
+    /// next due turn (which then skips its derivation — the main agent
     /// already did the remembering). Event `seq` numbers restart per turn
     /// (`next_seq` numbers a turn-local Vec), so a seq cursor can never be a
     /// cross-turn "since" marker; this flag is the CC
     /// `hasMemoryWritesSince` equivalent that actually works here.
     main_wrote: bool,
-    quiet_turns: u64,
+    /// Turns toward the next derivation. Every completed main-session turn
+    /// counts (contract 160 2026-09-23 revision — the CC Stop shape, where
+    /// the trigger fires per user request regardless of tool usage); the
+    /// counter only ADVANCES for turns that pass the prose and direct-write
+    /// gates (CC-exact: the bramble_lintel counter sits after both gates).
+    turns: u64,
+    /// A user prompt of at least [`MIN_PROSE_WORDS`] words arrived since the
+    /// last derivation (CC `hasUserProseAfter`): without fresh prose the
+    /// derivation skips — pure tool noise never burns an extraction fork.
+    prose_seen: bool,
+    /// The last turn-end dream attempt (the scan throttle's clock, CC
+    /// `SCAN_THROTTLE_MS` analog): a window that already scanned does not
+    /// re-list the sessions directory every turn.
+    last_dream_attempt: Option<std::time::Instant>,
     inflight: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1089,6 +1518,10 @@ impl MemoryRecaller {
             pending: Mutex::new(Vec::new()),
             parked: std::sync::Mutex::new(None),
             denials: Arc::new(std::sync::Mutex::new(Vec::new())),
+            interactive: false,
+            session_sources: std::sync::Mutex::new(None),
+            memory_sink: std::sync::Mutex::new(None),
+            pending_stale: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1119,44 +1552,90 @@ impl MemoryRecaller {
         Arc::clone(&self.registry)
     }
 
-    /// Observes one completed MAIN-session turn (contract 160). Called by the
-    /// entry points right after a successful `run_turn`; never blocks the
-    /// return path — the derivation itself is `tokio::spawn`ed and its join
-    /// handle stored for the exit drain.
+    /// Observes one completed MAIN-session turn (contract 160; 2026-09-23
+    /// revision — the CC Stop shape). Called by the entry points right after
+    /// a successful `run_turn`; never blocks the return path — both arms
+    /// spawn fire-and-forget tasks.
     ///
-    /// Decision sequence: a turn whose tool calls wrote inside the store sets
-    /// the main-wrote flag (such a turn is never quiet — it had tool calls —
-    /// so the flag is the cross-turn "wrote since" marker a seq cursor
-    /// cannot be, since `next_seq` numbers each turn's events from 1); a
-    /// quiet turn counts toward the cadence and skips its derivation when
-    /// the flag is set (the main agent already did the remembering — CC's
-    /// `hasMemoryWritesSince`); and when a derivation is due but one is
-    /// already in flight the turn is stashed as the trailing run.
+    /// Two independent arms run per turn, CC's stop-handler sequence
+    /// (decoded 3731.js:157-163 — extraction then dream, both attempted per
+    /// user request regardless of tool usage):
+    ///
+    /// - **extraction arm** ([`Self::extraction_arm`]): every turn counts
+    ///   toward the cadence, but the counter only advances past the two
+    ///   gates (direct-write flag, user prose) — CC-exact gate placement.
+    /// - **dream arm** ([`Self::dream_arm`]): the turn-end attempt behind
+    ///   the hours / throttle / session-count gates (contract 180
+    ///   2026-09-23 revision).
+    ///
+    /// Non-interactive faces run neither arm unless
+    /// `auto_extract_noninteractive` is set (the flag covers both arms
+    /// symmetrically — user decision 2026-09-23).
     pub async fn observe(&self, agent: &AgentLoop, events: &[Event]) {
         if !self.settings.enabled || events.is_empty() {
             return;
         }
-        let quiet = is_quiet_turn(events);
+        if !self.interactive && !self.settings.auto_extract_noninteractive {
+            return;
+        }
+        // The stale-notice drain (contract 180 2026-09-23): a completed
+        // background dream parked its notice — hand it to the agent's
+        // turn-head queue so the next turn injects it (tail-append face).
+        if let Ok(Some(notice)) = self.pending_stale.lock().map(|mut slot| slot.take()) {
+            agent.queue_memory_notice(notice);
+        }
         let mut state = self.state.lock().await;
         if segment_wrote_memory(events, self.store.dir()) {
             state.main_wrote = true;
         }
-        if !quiet || !self.settings.auto_extract {
-            return;
+        let coalesce_marker = self.extraction_arm(agent, &mut state, events);
+        // The dream arm is independent of the extraction arm's outcome (CC
+        // fires the two as separate calls); it borrows state for its
+        // throttle stamp before the guard is released for the pending-slot
+        // await below.
+        self.dream_arm(agent, &mut state);
+        if let Some(marker) = coalesce_marker {
+            // Release the state lock before the pending-slot await — the
+            // same ordering the original inline shape had.
+            drop(state);
+            self.pending.lock().await.push(marker);
         }
-        let main_wrote = std::mem::take(&mut state.main_wrote);
-        state.quiet_turns = state.quiet_turns.saturating_add(1);
-        if main_wrote {
+    }
+
+    /// The turn-end extraction arm (the observe tail through the 2026-09-22
+    /// shape, with the quiet-turn requirement retired and the prose gate
+    /// added — CC-exact gate placement: the cadence counter sits AFTER the
+    /// direct-write and prose gates, so gate-blocked turns never advance it).
+    /// Returns the coalesce marker when the due turn was stashed as a
+    /// trailing run (the caller releases the state lock before parking it).
+    fn extraction_arm(
+        &self,
+        agent: &AgentLoop,
+        state: &mut RecallState,
+        events: &[Event],
+    ) -> Option<String> {
+        if !self.settings.auto_extract {
+            return None;
+        }
+        if state.main_wrote {
             // The main agent already wrote the store since the last
             // derivation: skip this one AND reset the cadence (the turns
             // since were productive).
-            state.quiet_turns = 0;
-            return;
+            state.main_wrote = false;
+            state.turns = 0;
+            return None;
         }
-        if state.quiet_turns < self.settings.extract_every_n_turns {
-            return;
+        if !state.prose_seen {
+            // No fresh user prose: nothing to distill. Skips without
+            // advancing the cadence (CC bramble_lintel placement).
+            return None;
         }
-        state.quiet_turns = 0;
+        state.turns = state.turns.saturating_add(1);
+        if state.turns < self.settings.extract_every_n_turns {
+            return None;
+        }
+        state.turns = 0;
+        state.prose_seen = false;
         // A finished-but-uncollected handle must not block the next spawn:
         // only a genuinely running extraction stashes the trailing run. The
         // stashed marker is the turn's last event id — the drain's trailing
@@ -1167,13 +1646,11 @@ impl MemoryRecaller {
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
         {
-            drop(state);
             let marker = events
                 .last()
                 .map(|event| event.turn_id.clone())
                 .unwrap_or_default();
-            self.pending.lock().await.push(marker);
-            return;
+            return Some(marker);
         }
         let fork = Self::fork_of(agent);
         let store = self.store.clone();
@@ -1186,15 +1663,196 @@ impl MemoryRecaller {
         let facts = self.facts.clone();
         let max_turns = self.settings.extract_max_turns;
         let denials = Arc::clone(&self.denials);
+        let sink = self.memory_sink.lock().ok().and_then(|slot| slot.clone());
+        let trace = agent.debug_trace_tx();
+        trace.send(
+            "memory",
+            format!(
+                "extraction arm: derivation due (cadence {})",
+                self.settings.extract_every_n_turns
+            ),
+        );
+        let probe = move |message: String| trace.send("memory", message);
         state.inflight = Some(tokio::spawn(async move {
             let outcome =
                 run_extraction(provider, registry, context, facts, &store, &fork, max_turns).await;
+            if outcome.written.is_empty() {
+                probe("extraction: nothing to save".to_owned());
+            } else {
+                probe(format!(
+                    "extraction: {} topic file(s) written",
+                    outcome.written.len()
+                ));
+                // The CC `memory_saved` banner face (contract 180
+                // 2026-09-23, verb "saved" for the extraction arm).
+                if let Some(sink) = sink.as_ref() {
+                    sink(&[Event {
+                        seq: 0,
+                        ts: crate::agent::session_clock().now(),
+                        turn_id: "memory".to_owned(),
+                        kind: EventKind::MemorySaved {
+                            verb: "saved".to_owned(),
+                            topics: outcome.written.clone(),
+                        },
+                        origin: None,
+                    }]);
+                }
+            }
             if let Ok(mut log) = denials.lock() {
                 let settle_trail = extraction_settle_trail(&outcome);
                 log.extend(outcome.denials);
                 log.extend(settle_trail);
             }
         }));
+        None
+    }
+
+    /// The turn-end dream attempt arm (contract 180 2026-09-23 revision,
+    /// user decision: default on; the CC onyx_plover gate chain — decoded
+    /// 3719.js — reordered as: arm switch → scan throttle → hours gate →
+    /// session-count gate → spawn). Every gate exit costs zero LLM calls;
+    /// the consolidate lock inside the pass arbitrates concurrent fires.
+    fn dream_arm(&self, agent: &AgentLoop, state: &mut RecallState) {
+        // The 2C probe face (contract 191): every gate exit is visible
+        // under `--debug`, each with its reason (user decision 2026-09-23).
+        let trace = agent.debug_trace_tx();
+        let probe = |message: String| trace.send("memory", message);
+        if !self.settings.auto_dream_on_turn_end {
+            probe("dream arm: off (auto_dream_on_turn_end=false)".to_owned());
+            return;
+        }
+        let now = std::time::Instant::now();
+        if state.last_dream_attempt.is_some_and(|last| {
+            now.duration_since(last) < Duration::from_secs(self.settings.dream_scan_throttle_secs)
+        }) {
+            probe("dream arm: scan throttle window holds".to_owned());
+            return;
+        }
+        state.last_dream_attempt = Some(now);
+        // Hours gate: the consolidate lock's mtime is the last consolidation
+        // time; a missing lock means never consolidated (every session
+        // counts, the gate passes).
+        let last_consolidated = lock_mtime_secs(&self.store.lock_path());
+        if let Some(secs) = last_consolidated {
+            let age = unix_now_secs().saturating_sub(secs);
+            if age
+                < i64::try_from(self.settings.dream_min_hours.saturating_mul(3600))
+                    .unwrap_or(i64::MAX)
+            {
+                probe(format!(
+                    "dream arm: hours gate blocks (age {age}s < {}s)",
+                    self.settings.dream_min_hours.saturating_mul(3600)
+                ));
+                return;
+            }
+        }
+        // Session-count gate: top-level session files touched since the last
+        // consolidation, current session excluded (CC `getRecentSessions`).
+        // Without a wired sessions directory the arm stays inert — the gate
+        // would have nothing honest to count.
+        let Some((sessions_dir, current_session)) = self
+            .session_sources
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        else {
+            probe("dream arm: no sessions dir wired; arm inert".to_owned());
+            return;
+        };
+        let recent =
+            count_recent_sessions(&sessions_dir, last_consolidated, Some(&current_session));
+        if recent < self.settings.dream_min_sessions {
+            probe(format!(
+                "dream arm: sessions gate blocks ({recent} < {})",
+                self.settings.dream_min_sessions
+            ));
+            return;
+        }
+        probe(format!(
+            "dream arm: all gates passed ({recent} new sessions) — spawning reflection"
+        ));
+        let inputs = self.dream_inputs();
+        let fork = Self::fork_of(agent);
+        let sink = self.memory_sink.lock().ok().and_then(|slot| slot.clone());
+        let notices = Arc::clone(&self.pending_stale);
+        tokio::spawn(async move {
+            run_turn_end_dream(inputs, Some(fork), sink, notices, Some(trace)).await;
+        });
+    }
+
+    /// Records a user prompt for the prose gate (contract 160 2026-09-23,
+    /// CC `hasUserProseAfter`): a prompt carrying at least
+    /// [`MIN_PROSE_WORDS`] words arms the next due derivation. Entry points
+    /// call this right where they submit a prompt — the one channel real
+    /// user input reaches the recaller through.
+    pub async fn note_user_prompt(&self, text: &str) {
+        if !self.settings.enabled {
+            return;
+        }
+        if text.split_whitespace().count() < MIN_PROSE_WORDS {
+            return;
+        }
+        self.state.lock().await.prose_seen = true;
+    }
+
+    /// Marks the recaller as driving an interactive session (contract 160
+    /// 2026-09-23): the interactive face runs both automatic arms by
+    /// default; run / rpc / serve need `auto_extract_noninteractive`.
+    #[must_use]
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// Wires the sessions directory and the current session id (contract
+    /// 180 2026-09-23): the dream arm's session-count gate reads the
+    /// directory; the id keeps the live session from counting itself. Faces
+    /// without a session store (rpc) leave both unset — the arm stays inert
+    /// rather than counting dishonestly.
+    #[must_use]
+    pub fn with_session_sources(
+        self,
+        sessions_dir: Option<PathBuf>,
+        current_session: Option<String>,
+    ) -> Self {
+        match self.session_sources.lock() {
+            Ok(mut slot) => {
+                *slot = sessions_dir.zip(current_session);
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = sessions_dir.zip(current_session);
+            }
+        }
+        self
+    }
+
+    /// Post-construction form of [`Self::with_session_sources`] — the entry
+    /// points resolve session identity only after the recaller is built
+    /// (run creates the session at the first prompt, interactive at the
+    /// loop start).
+    pub fn set_session_sources(
+        &self,
+        sessions_dir: Option<PathBuf>,
+        current_session: Option<String>,
+    ) {
+        match self.session_sources.lock() {
+            Ok(mut slot) => {
+                *slot = sessions_dir.zip(current_session);
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = sessions_dir.zip(current_session);
+            }
+        }
+    }
+
+    /// Wires the turn-end memory arms' event sink (see [`MemoryEventSink`]):
+    /// faces holding a session store persist the spawned arms' lifecycle
+    /// and banner events the same way the manual and exit arms do.
+    pub fn set_memory_event_sink(&self, sink: MemoryEventSink) {
+        match self.memory_sink.lock() {
+            Ok(mut slot) => *slot = Some(sink),
+            Err(poisoned) => *poisoned.into_inner() = Some(sink),
+        }
     }
 
     /// Drains every in-flight / trailing extraction at exit (contract 160):
@@ -1258,12 +1916,7 @@ impl MemoryRecaller {
     /// — the `ExtractionGate` confines them — and it must be able to read
     /// back what it wrote). `None` when the parent runs unsandboxed.
     fn child_sandbox(&self) -> Option<Arc<dyn SandboxGate>> {
-        self.facts.sandbox.clone().map(|sandbox| {
-            Arc::new(StoreExemptSandbox {
-                inner: sandbox,
-                store_dir: self.facts.store_dir.clone(),
-            }) as Arc<dyn SandboxGate>
-        })
+        child_sandbox_for(&self.facts)
     }
 
     /// Whether an extraction is currently in flight (tests).
@@ -1827,9 +2480,12 @@ impl SandboxGate for StoreExemptSandbox {
     }
 }
 
-/// True when the turn ended without any tool call — the model finished with
-/// plain text (the CC stop-hook trigger shape). Cancelled / failed turns
-/// never reach `observe` (the entry points only call it on `Ok(events)`).
+/// True when the turn ended without any tool call. Since the 2026-09-23
+/// revision this is ONLY the dream reflection loop's report-turn detector
+/// — the extraction cadence keys on every completed turn (the CC Stop
+/// shape); the old "quiet turn" trigger reading of CC was wrong (the Stop
+/// handler fires per user request, tool usage or not, decoded
+/// 3731.js:157-163). Cancelled / failed turns never reach `observe`.
 fn is_quiet_turn(events: &[Event]) -> bool {
     !events
         .iter()
@@ -1962,6 +2618,8 @@ async fn run_extraction(
         diagnostics,
     }
 }
+
+mod child_shell;
 
 #[cfg(test)]
 mod tests;

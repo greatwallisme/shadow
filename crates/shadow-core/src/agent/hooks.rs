@@ -205,9 +205,12 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::TodoReminderInjected { .. }
         // Dream lifecycle and per-turn memory recall have no hook face:
         // they are harness-internal memory bookkeeping, not lifecycle
-        // boundaries (contract 180).
+        // boundaries (contract 180); the 2026-09-23 banner and stale-notice
+        // kinds ride the same family.
         | EventKind::DreamStarted { .. }
         | EventKind::DreamFinished { .. }
+        | EventKind::MemorySaved { .. }
+        | EventKind::MemoryStaleReminder { .. }
         | EventKind::MemoryRecallInjected { .. }
         // Turn-boundary LSP diagnostics are harness-internal injection like
         // the reminder channel: no hook face (contract 204).

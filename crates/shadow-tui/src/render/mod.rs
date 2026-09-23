@@ -3033,6 +3033,33 @@ impl Model {
                     topics.join(", ")
                 )));
             }
+            // Contract 180 (2026-09-23 revision): the CC `memory_saved`
+            // banner (decoded 5236.js `renderMemorySaved`) — one dim line,
+            // "Saved N memories" for the turn-end extraction and "Improved
+            // N memories" for the dream reflection, with the file list for
+            // the operator.
+            EventKind::MemorySaved { ref verb, ref topics } => {
+                let verb = match verb.as_str() {
+                    "improved" => "Improved",
+                    _ => "Saved",
+                };
+                self.push_notice(Notice::info(format!(
+                    "{verb} {} memor{} — {}",
+                    topics.len(),
+                    if topics.len() == 1 { "y" } else { "ies" },
+                    topics.join(", ")
+                )));
+            }
+            // The stale notice's model face is the tail reminder message;
+            // the operator sees the same fact as an info notice (the CC
+            // `memory_update` attachment's operator lines, decoded
+            // 4524.js:2760).
+            EventKind::MemoryStaleReminder { ref topics, .. } => {
+                self.push_notice(Notice::info(format!(
+                    "Memory updated in the background — your loaded copy of {} is stale",
+                    topics.join(", ")
+                )));
+            }
             // Contract 204 (2026-09-17 修订): the injected diagnostics block
             // surfaces as an info notice with its detail preview — the body
             // itself is conversation content the model received (persisted +
@@ -13530,6 +13557,46 @@ mod dream_tests {
             level,
             NoticeLevel::Debug,
             "the row carries the Debug level (dim palette in the draw mapping)"
+        );
+    }
+
+    #[test]
+    fn test_memory_saved_banner_rendered() {
+        // Contract 180 (2026-09-23 revision): the MemorySaved event renders
+        // the CC banner — verb "saved" reads "Saved", verb "improved" reads
+        // "Improved", the count and the file list ride the same line.
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"memory_saved","verb":"saved","topics":["user-role"]}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "Saved 1 memory")
+                && last_notice_contains(&model, "user-role"),
+            "the saved banner names the count and the file"
+        );
+        model.apply(event(
+            2,
+            r#"{"type":"memory_saved","verb":"improved","topics":["user-role","api-gateway"]}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "Improved 2 memories"),
+            "the improved banner names the count"
+        );
+    }
+
+    #[test]
+    fn test_memory_stale_reminder_renders_as_notice() {
+        // The operator face of the stale notice: an info notice naming the
+        // rewritten files (the model face is the tail reminder itself).
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"memory_stale_reminder","topics":["user-role"],"content":"<system-reminder>stale</system-reminder>"}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "user-role") && last_notice_contains(&model, "stale"),
+            "the stale notice names the rewritten file"
         );
     }
 

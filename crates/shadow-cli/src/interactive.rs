@@ -221,6 +221,11 @@ pub async fn run(
     // gate here, receiver owned by the loop task alone.
     let (question_tx, question_rx) = tokio::sync::mpsc::unbounded_channel();
     let question_gate = question_gate_with(question_tx);
+    // The turn-end memory arms' live face (contract 180 2026-09-23): the
+    // spawned extraction/dream tasks send their banner and lifecycle events
+    // here; the idle loop applies them straight onto the model so the
+    // status bar arms/clears and the banner lands even while idle.
+    let (memory_tx, memory_rx) = tokio::sync::mpsc::unbounded_channel();
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
@@ -271,6 +276,8 @@ pub async fn run(
                 notify_rx,
                 question_gate,
                 question_rx,
+                memory_tx,
+                memory_rx,
                 session_id,
                 assembled,
             )
@@ -586,6 +593,10 @@ async fn build_agent(
         shadow_core::memory::MemoryRecaller::new(
             store, settings, provider, &agent, registry, boundary,
         )
+        // Contract 160 (2026-09-23 revision): the interactive face runs
+        // both automatic arms by default — run / rpc / serve need
+        // auto_extract_noninteractive.
+        .with_interactive(true)
     });
     let debug_tx = debug.then(|| agent.debug_trace_tx());
     // The resume seed runs AFTER the prompt assembly armed the
@@ -695,12 +706,18 @@ fn bridge_cache_usage(
     clippy::too_many_lines,
     reason = "one session assembly: terminal setup, signal wiring, the loop call and the exit dream each belong here; the pieces share no contract with the rest of the file"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the TUI session wires every loop collaborator explicitly (the same face event_loop documents); a struct would hide which collaborators the loop owns"
+)]
 async fn run_tui(
     context: TermContext,
     approval_gate: Arc<DialogApprovalGate>,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
     question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
+    memory_tx: tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>,
+    memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
     session_id: Option<String>,
     assembled: TuiAssembly,
 ) -> ExitCode {
@@ -830,6 +847,25 @@ async fn run_tui(
         .as_ref()
         .zip(session_id.as_deref())
         .map(|(store, sid)| (store.clone(), sid.to_owned()));
+    // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
+    // and lifecycle sink ride the now-final session identity — the arm's
+    // DreamStarted/DreamFinished pair lands in the session file exactly
+    // like the manual and exit arms' pairs.
+    if let Some(recaller) = recaller.as_ref() {
+        recaller.set_session_sources(
+            Some(crate::run::session_store().sessions_dir()),
+            session_id.clone(),
+        );
+        if let Some((sink_store, sid)) = exit_dream_session.clone() {
+            let memory_tx = memory_tx.clone();
+            recaller.set_memory_event_sink(Arc::new(move |events| {
+                for event in events {
+                    let _ = memory_tx.send(event.clone());
+                }
+                let _ = sink_store.append_batch(&sid, events);
+            }));
+        }
+    }
     let (skills, skill_errors) = discover_skills(startup_profile);
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
@@ -845,6 +881,7 @@ async fn run_tui(
             notify_rx,
             question_gate: &question_gate,
             question_rx,
+            memory_rx,
             tool_context: &tool_context,
             shutdown_rx,
             hangup_tx,
@@ -2795,6 +2832,10 @@ enum IdleWake {
     /// A question dialog signal arrived with no turn to own it (contract
     /// 189): the same stale-window discipline as [`IdleWake::Approval`].
     Question,
+    /// The turn-end memory arms sent banner/lifecycle events (contract 180
+    /// 2026-09-23): the idle arm drains the channel onto the model — the
+    /// status bar arms/clears and the banner lands even while idle.
+    Memory,
     /// A key / resize / paste event, or the receive timeout.
     Event(Result<Option<Event>, tokio::time::error::Elapsed>),
     /// The completion debounce deadline elapsed.
@@ -2828,6 +2869,7 @@ struct TuiLoop<'a> {
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
     question_gate: &'a shadow_core::tools::ParkQuestionGate,
     question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
+    memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
     tool_context: &'a shadow_core::ToolContext,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
@@ -2885,6 +2927,7 @@ async fn event_loop(
         mut notify_rx,
         question_gate,
         mut question_rx,
+        mut memory_rx,
         tool_context,
         mut shutdown_rx,
         hangup_tx,
@@ -2902,6 +2945,11 @@ async fn event_loop(
         mut title_pending,
         flags,
     } = ctx;
+    // Contract 191 (2026-09-23 face): the stderr drain of the memory arms'
+    // live-only traces — subscribed HERE so probes sent while a turn or the
+    // idle window runs are retained by the broadcast and drained on the next
+    // idle wake. Armed only under --debug (the debug_tx handle present).
+    let mut debug_rx = debug_tx.as_ref().map(|_| agent.subscribe());
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
@@ -3184,6 +3232,41 @@ async fn event_loop(
                 signal.expect("question gate sender outlives the session");
                 IdleWake::Question
             }
+            // The turn-end memory arms' live arm (contract 180 2026-09-23):
+            // drain every queued banner/lifecycle event onto the model —
+            // the dream status and the Saved/Improved banner render even
+            // while idle.
+            memory_event = memory_rx.recv() => {
+                match memory_event {
+                    Some(event) => {
+                        model.apply(event);
+                        while let Ok(more) = memory_rx.try_recv() {
+                            model.apply(more);
+                        }
+                    }
+                    // The sink sender lives in the recaller wiring, which
+                    // outlives the loop; a None means teardown already won.
+                    None => return Ok(()),
+                }
+                IdleWake::Memory
+            }
+            // The 191 stderr drain arm (2026-09-23 face): forward every
+            // retained live-only trace row to stderr — the memory arms' gate
+            // decisions reach the redirected --debug log even while idle.
+            debug_row = async {
+                match debug_rx.as_mut() {
+                    Some(rx) => Some(rx.recv().await),
+                    None => None,
+                }
+            } => {
+                if let Some(Ok(event)) = debug_row
+                    && let shadow_protocol::EventKind::DebugTrace { category, message } =
+                        event.kind
+                {
+                    crate::err_out(format!("debug {category} {message}"));
+                }
+                IdleWake::Debounce
+            }
             // The arm future must CONSTRUCT safely even after the task was
             // consumed (tokio::select! builds every arm expression before
             // the preconditions gate polling): a taken handle rides
@@ -3206,6 +3289,11 @@ async fn event_loop(
         };
         let event = match idle {
             IdleWake::Debounce => {
+                continue;
+            }
+            IdleWake::Memory => {
+                // Applied in the select arm above; the head-of-loop draw
+                // renders the new state.
                 continue;
             }
             IdleWake::Approval => {
@@ -4828,6 +4916,11 @@ async fn drive_turn(
     // the turn and is consumed after it (zero-wait: the turn
     // never blocks on the selection).
     let prefetch = recaller.and_then(|r| r.start_recall_prefetch(agent, line));
+    // Contract 160 (2026-09-23 revision): the prose gate arms on real user
+    // input — a prompt of >=3 words enables the next due derivation.
+    if let Some(r) = recaller {
+        r.note_user_prompt(line).await;
+    }
     let prompt_event = match agent.submit_prompt(line) {
         Ok(event) => event,
         Err(e) => {
@@ -14710,6 +14803,11 @@ mod tests {
                 auto_dream_on_exit: false,
                 dream_max_turns: 30,
                 dream_timeout_secs: 120,
+                auto_extract_noninteractive: false,
+                auto_dream_on_turn_end: true,
+                dream_min_hours: 4,
+                dream_min_sessions: 2,
+                dream_scan_throttle_secs: 600,
                 enabled: true,
             },
             provider,

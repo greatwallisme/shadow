@@ -329,6 +329,13 @@ pub struct AgentLoop {
     /// drained into the next turn's stream, so they are persisted and resumed
     /// (contract 044).
     pending_events: Vec<Event>,
+    /// Queued post-dream stale notices (contract 180 2026-09-23): the
+    /// background dream task cannot touch the live conversation, so it
+    /// parks the composed notice here (through the recaller's observe) and
+    /// the NEXT turn head drains it through the tail-reminder channel —
+    /// tail-append growth, the cache-prefix law intact at every assembly
+    /// point. Interior-mutable: the parking side holds only `&AgentLoop`.
+    pending_memory_notices: std::sync::Mutex<Vec<crate::memory::MemoryStaleNotice>>,
     /// Cancellation plane (contracts 048/153): flag + generation, owned by
     /// the [`CancelFlag`] component — the consistency protocol (epoch-guarded
     /// reset) lives there, and the loop reaches it only through its methods.
@@ -643,6 +650,7 @@ impl AgentLoop {
             last_events: Vec::new(),
             events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
             pending_events: Vec::new(),
+            pending_memory_notices: std::sync::Mutex::new(Vec::new()),
             cancel,
             turn_timeout: None,
             max_output_tokens: None,
@@ -934,6 +942,19 @@ impl AgentLoop {
     /// caller decided to clear, that newer cancel stands.
     pub fn reset(&self) {
         self.cancel.reset();
+    }
+
+    /// Parks one post-dream stale notice (contract 180 2026-09-23): the
+    /// NEXT turn head drains it through the tail-reminder channel (the
+    /// 174/204 append face — tail-append growth, the cache-prefix law
+    /// intact). Interior-mutable so the parking side (the memory
+    /// recaller's observe, holding only `&AgentLoop`) needs no mutable
+    /// access to the loop.
+    pub fn queue_memory_notice(&self, notice: crate::memory::MemoryStaleNotice) {
+        match self.pending_memory_notices.lock() {
+            Ok(mut slot) => slot.push(notice),
+            Err(poisoned) => poisoned.into_inner().push(notice),
+        }
     }
 
     /// Applies a steering instruction to the conversation.
@@ -9501,8 +9522,9 @@ mod tests {
         // contract 187's 2026-09-18 revision, and the stream_retried kind
         // at v21 / contract 216, the tool_call_started kind at v22 /
         // contract 219, and the skill activation / refusal kinds at v23 /
-        // contract 217).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 23);
+        // contract 217, and the memory banner / stale-notice kinds at v24 /
+        // contract 180's 2026-09-23 revision).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 24);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -9674,7 +9696,7 @@ mod tests {
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 23);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 24);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
