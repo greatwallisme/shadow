@@ -992,6 +992,12 @@ impl AgentLoop {
         self.collapse_store.clear();
         self.request_cache = None;
         self.rebuild_head_len = None;
+        // The cleared conversation is not the one the last provider report
+        // priced (178 revision 2026-09-23): a surviving usage anchor would
+        // pin the ctx snapshot at the pre-clear usage until the next turn
+        // re-anchors, so the footer kept showing the stale ctx% after
+        // /clear — the same rule the compaction restores already apply.
+        self.usage_anchor = None;
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.
@@ -3134,6 +3140,10 @@ mod tests {
         loop_.restore_messages(history);
         loop_.set_turn_counter(7);
         loop_.set_compact_counter(2);
+        // A usage anchor left by the last provider report (178 revision
+        // 2026-09-23): the ctx republish must not stay pinned at the
+        // pre-clear anchored total once the conversation is gone.
+        loop_.usage_anchor = Some((4_000, 1_000, 200, 3));
         assert!(!loop_.messages().is_empty());
         let (used, _window) = loop_.ctx_snapshot().get();
         assert!(used > 0, "pre-clear context is non-empty");

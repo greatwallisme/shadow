@@ -29,13 +29,17 @@ doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——�
 - core 语义：`AgentLoop::clear_session()` = 清空 MessageStore + `request_cache = None`
   + `rebuild_head_len = None` + `end_session_compact(true)`（clear_latches=true 即
   005/062 早已定义的 /clear 语义：latch 重置 + lazy 注入集合清空 + post-compact 标记）
-  + turn/compact 计数归零 + `publish_ctx_snapshot()`
+  + turn/compact 计数归零 + usage 锚点清除（[178 修订 2026-09-23] ctx 快照重发不得
+  锚在清空前的用量上，否则 footer ctx% 钉死到下一回合首个 usage 帧才跳水——与压缩
+  路径既有规则同形）+ `publish_ctx_snapshot()`
 - 协议零扩展：不新增事件 variant（173 词汇表红线继续成立）；/clear 的可见反馈是
   CLI 层 timeline notice（与 /dream、/remember 同形态），不产生任何协议事件
 - TUI 形态：`Model::clear_timeline()`（块流/文本归档/pending 流缓冲清空、scroll 复位、
-  follow 重挂、高度缓存失效）+ `Model::reset_session_counters()`（turn 计数与
-  usage 流量归零——清空会话=新会话，claude-code 清 session metadata 对齐）；
-  /compact 只折叠不清计数（claude-code 保留进程内遥测的对策，两入口分治）
+  follow 重挂、高度缓存失效；折叠本身不动任何计数器）+ `Model::reset_session_counters()`
+  （turn 计数与 usage 流量归零——清空会话=新会话，claude-code 清 session metadata 对齐；
+  流量归零含 footer 显示镜像 `stats.tokens_in/out`，[178 修订 2026-09-23]）；
+  /compact 折叠 + `reset_usage_flow()` 只归零 usage 流量（[178 修订 2026-09-23]
+  用户定夺：compact 后输入输出归零重来，ctx% 保持真实压缩后水位），turn 计数保留
 - 无 store 场景（rpc 等）：仅清内存上下文，不产生会话文件副作用
 - 失败语义：fork 失败时指针保持旧会话、显式 error notice（「Error clearing context:」），
   绝无半切换状态（073 纪律）
@@ -112,9 +116,25 @@ doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——�
 <!-- lint-ack: external-io-error-strength — fork 失败经 store seam 注入（未知会话 id 即磁盘失败触发的同一 Err 臂），073 纪律钉的是指针与清空次序而非 I/O 本身，无真实磁盘注入必要 -->
 <!-- lint-ack: verification-metadata-suggestion — 层级/替身已声明（store seam 单元面），matcher 未识别中文元数据键 -->
     层级: 单元
-  假设 Model 有块流、归档与累计计数
+  假设 Model 有块流、归档、累计计数与显示镜像
   当 /compact 路径调 clear_timeline、/clear 路径再调 reset_session_counters
-  那么 折叠清块流与归档且高度缓存失效；计数仅被 /clear 归零
+  那么 折叠清块流与归档且高度缓存失效；turn 计数与 usage 流量（含显示镜像）仅被 /clear 归零
+
+场景: /compact 后 usage 流量归零而 ctx 保持真实水位（178 修订 2026-09-23）
+  测试:
+    过滤: test_reset_usage_flow_zeroes_accumulator_and_mirror
+    层级: 单元
+  假设 Model 带有累计 usage 流量与非零显示镜像
+  当 /compact 臂调 reset_usage_flow
+  那么 累计与镜像同步归零且 turn 计数保留（ctx% 由压缩路径的重锚与快照重发保持真实水位）
+
+场景: 清空后 ctx 快照不锚在清空前的用量上（178 修订 2026-09-23）
+  测试:
+    过滤: test_clear_session_resets_conversation_state
+    层级: 单元
+  假设 AgentLoop 带有上一回合遗留的 usage 锚点与在途对话
+  当 clear_session 复位
+  那么 usage 锚点一并清除、ctx 快照归零、turn 计数重启
 
 ## 排除范围
 

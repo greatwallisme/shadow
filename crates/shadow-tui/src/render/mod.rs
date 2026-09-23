@@ -3862,10 +3862,12 @@ impl Model {
     /// a compaction round or a `/clear` rebuilt the conversation, so the
     /// rendered history collapses with it. Clears the block stream, the
     /// plain-text archive and any pending stream buffer, resets the scroll
-    /// to the (now empty) tail and re-arms follow. Per-session counters
-    /// (`turn_count` / usage flow) are intentionally untouched — `/compact`
-    /// keeps the process-lifetime telemetry (the claude-code compact
-    /// behavior); `/clear` additionally calls [`Self::reset_session_counters`].
+    /// to the (now empty) tail and re-arms follow. The fold itself touches
+    /// NO counter: `/clear` additionally calls [`Self::reset_session_counters`]
+    /// (turn count and flow restart), `/compact` calls
+    /// [`Self::reset_usage_flow`] at its arm (178 revision 2026-09-23, user
+    /// decision: the flow restarts while `ctx%` keeps reporting the real
+    /// post-compaction size) — only the turn count survives a compact.
     pub fn clear_timeline(&mut self) {
         self.blocks.clear();
         self.text.clear();
@@ -3882,8 +3884,20 @@ impl Model {
     /// and the usage flow restart from zero.
     pub fn reset_session_counters(&mut self) {
         self.turn_count = 0;
+        self.reset_usage_flow();
+    }
+
+    /// Zeroes the token flow (`↑↓`) — the accumulator AND the footer mirror
+    /// together (`/compact` restart, 178 revision 2026-09-23). The mirror
+    /// must never be left behind: `refresh_stats` preserves
+    /// `stats.tokens_*` (contract 150, provider truth) and only
+    /// [`Self::apply_turn_usage`] re-syncs it, so a stale mirror would ride
+    /// every refresh until the next conversation's first usage event.
+    pub fn reset_usage_flow(&mut self) {
         self.usage_in = 0;
         self.usage_out = 0;
+        self.stats.tokens_in = 0;
+        self.stats.tokens_out = 0;
     }
 
     /// Pushes an operator-facing warning notice. Mid-session diagnostics that
@@ -9134,7 +9148,8 @@ mod tests {
     #[test]
     fn test_clear_timeline_and_reset_counters() {
         // /clear folds the timeline AND zeroes the session counters; /compact
-        // folds only (counters survive, claude-code telemetry parity).
+        // folds only (the fold itself touches no counter — its arm resets the
+        // flow via reset_usage_flow, 178 revision 2026-09-23).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, &"content ".repeat(30)));
@@ -9148,13 +9163,50 @@ mod tests {
         assert!(model.text.content().trim().is_empty(), "archive cleared");
         assert_eq!(model.turn_count, 4, "turn count survives a fold");
         assert_eq!(model.usage_in, 900, "usage survives a fold");
-        // /clear path: fold + counters.
+        // /clear path: fold + counters (mirror included).
+        model.stats.tokens_in = 900;
+        model.stats.tokens_out = 120;
         model.reset_session_counters();
         assert_eq!(model.turn_count, 0);
         assert_eq!(model.usage_in, 0);
         assert_eq!(model.usage_out, 0);
+        assert_eq!(
+            model.stats.tokens_in, 0,
+            "mirror zeroed with the accumulator"
+        );
+        assert_eq!(
+            model.stats.tokens_out, 0,
+            "mirror zeroed with the accumulator"
+        );
         // The wrapped-height cache is invalidated: a fresh measure works.
         let _ = model.wrapped_height();
+    }
+
+    #[test]
+    fn test_reset_usage_flow_zeroes_accumulator_and_mirror() {
+        // /compact restarts the token flow (178 revision 2026-09-23) while
+        // the turn count and the ctx display survive: the mirror MUST be
+        // zeroed with the accumulator, or refresh_stats (which preserves
+        // stats.tokens_*) keeps serving the stale footer until the next
+        // conversation's first usage event.
+        let mut model = Model::new();
+        model.turn_count = 4;
+        model.usage_in = 900;
+        model.usage_out = 120;
+        model.stats.tokens_in = 900;
+        model.stats.tokens_out = 120;
+        model.reset_usage_flow();
+        assert_eq!(model.usage_in, 0, "accumulator zeroed");
+        assert_eq!(model.usage_out, 0, "accumulator zeroed");
+        assert_eq!(
+            model.stats.tokens_in, 0,
+            "mirror zeroed with the accumulator"
+        );
+        assert_eq!(
+            model.stats.tokens_out, 0,
+            "mirror zeroed with the accumulator"
+        );
+        assert_eq!(model.turn_count, 4, "turn count survives a flow reset");
     }
 
     #[test]

@@ -4173,6 +4173,13 @@ async fn submit_route(
                         model.apply(event);
                     }
                     model.flush_text();
+                    // The token flow restarts at the compacted continuation
+                    // (178 revision 2026-09-23, user decision): the mirror is
+                    // zeroed with the accumulator, or refresh_stats would keep
+                    // serving the pre-compact totals until the next usage
+                    // event. ctx% stays on the real post-compaction size —
+                    // the round already dropped the anchor and republished.
+                    model.reset_usage_flow();
                 }
                 Err(e) => {
                     model.error_notice(format!("Error compacting conversation: {e}"));
