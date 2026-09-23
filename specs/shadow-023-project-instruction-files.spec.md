@@ -23,13 +23,18 @@ satisfies: [REQ-SHADOW-024]
 - 路径范围限定 2026-09-23 修订（替代「仅作用于匹配路径的工具调用」原措辞）：
   装配时定去留（与 017 条件 skill 同款语义）——受信装配时对项目树一次走树取证据，
   `paths` 与树内任何文件都不匹配的指令文档不进合并集；未受信项目零树读取，
-  带 `paths` 的文档不激活；列表值走 shadow-frontmatter `parse_list` 共享语法（空白+逗号双切分）
+  带 `paths` 的文档不激活；列表值走 shadow-frontmatter `parse_list` 共享语法（空白+逗号双切分）。
+  2026-09-23 评审修订：证据仅取文件条目（空目录不作裸 scope 证据）；VCS 忽略
+  `require_git(false)` 显式关闭仓库门（无仓库 cwd 子树同样尊重 `.gitignore`，
+  `.ignore` 本就不受仓库门限制）
 - 空 `topic:` 视同未声明（2026-09-23 修订）：空白值不作 topic 合并键，
   两份空白 `topic:` 文档互不吞并、各自存活
 - 注入：作为稳定前缀注入系统提示（`prefix_inject`）；变更视为系统提示变化触发缓存重建
-- 注入块定界符逃逸 2026-09-23 修订（033 纪律参数化）：渲染面将内容中命中的自身层级
-  `<{tier}.md from ` 前缀与 `</{tier}.md>` 改写为 `ESCAPED_BEGIN_TAG` / `ESCAPED_END_TAG`
-  固定拼写（单源 `shadow_sanitize::escape_delimiter_pairs`）；逃逸仅呈现面——
+- 注入块定界符逃逸 2026-09-23 修订（033 纪律参数化）：渲染面将内容中命中的
+  全部层级 `<{tier}.md from ` 前缀与 `</{tier}.md>` 改写为 `ESCAPED_BEGIN_TAG` /
+  `ESCAPED_END_TAG` 固定拼写（单源 `shadow_sanitize::escape_delimiter_pairs`；
+  2026-09-23 评审修订：global/project/workspace 三拼写对每份文档全量改写——
+  跨层级伪造块头同样中性化，非仅自身层级）；逃逸仅呈现面——
   指纹与变更归因仍哈希原始字节
 - root 单算（2026-09-23 修订）：walk 边界与包含性检查根自同一次 `git_repository_root`
   派生（先词法后 canonicalize）；无仓库时 scope 证据根取 cwd 子树（文件系统根不可走）
@@ -158,9 +163,25 @@ satisfies: [REQ-SHADOW-024]
   测试:
     过滤: test_prefix_content_cannot_forge_block_delimiters
     层级: 单元
-  假设 正文含与块标记同形的行
+  假设 正文含自身层级与他层级同形行
   当 渲染前缀
-  那么 注入块定界符逃逸生效：命中内容改写为逃逸拼写且真实标记各恰一处
+  那么 注入块定界符逃逸生效：命中内容改写为逃逸拼写且真实标记各恰一处（跨层级同形行同样改写）
+
+场景: 空目录不作裸范围证据
+  测试:
+    过滤: test_scoped_bare_scope_empty_directory_dropped
+    层级: 单元
+  假设 文档声明裸 `paths` 且树内同名目录存在但其中无文件
+  当 受信装配
+  那么 该文档不进合并集；目录内出现文件后文档激活
+
+场景: 非仓库尊重 gitignore
+  测试:
+    过滤: test_gitignore_respected_without_repository
+    层级: 单元
+  假设 无仓库子树内 `.gitignore` 排除的生成物存在
+  当 受信装配
+  那么 被忽略条目不作证据，scoped 文档不激活
 
 ### Rule: trust — 信任
 

@@ -184,27 +184,40 @@ impl InstructionSet {
     /// toward the working directory (contract 159 injection order).
     ///
     /// Render-face boundary discipline (contract 023 revision, the 033
-    /// scheme): content occurrences of the block's own delimiters are
-    /// escaped, so a pasted lookalike line (`</workspace.md>` from web
-    /// content, say) cannot close the block early. The escape is
+    /// scheme): content occurrences of ANY block's delimiters are escaped —
+    /// all three tier spellings, not just the rendered document's own tier —
+    /// so a pasted lookalike line (`</workspace.md>` from web content, say)
+    /// can neither close a block early nor forge another tier's opening
+    /// (review: the own-tier-only escape let a project-tier doc render a
+    /// verbatim `<workspace.md from /fake>` opener). The escape is
     /// presentation only — `content`, the fingerprint and `changed_vs`
     /// still carry the file's true bytes.
     #[must_use]
     pub fn prefix_inject(&self) -> Vec<u8> {
         let mut prefix = Vec::new();
+        let tiers = [
+            InstructionTier::Global,
+            InstructionTier::Project,
+            InstructionTier::Workspace,
+        ];
         for doc in &self.docs {
             prefix.extend_from_slice(
                 format!("<{}.md from {}>\n", doc.tier, doc.source_path.display()).as_bytes(),
             );
-            let opening = format!("<{}.md from ", doc.tier);
-            let closing = format!("</{}.md>", doc.tier);
-            let safe = shadow_sanitize::escape_delimiter_pairs(
-                &doc.content,
-                &[
-                    (opening.as_str(), shadow_sanitize::ESCAPED_BEGIN_TAG),
-                    (closing.as_str(), shadow_sanitize::ESCAPED_END_TAG),
-                ],
-            );
+            let mut delimiters: Vec<(String, &'static str)> = Vec::with_capacity(tiers.len() * 2);
+            for tier in tiers {
+                let label = tier.label();
+                delimiters.push((
+                    format!("<{label}.md from "),
+                    shadow_sanitize::ESCAPED_BEGIN_TAG,
+                ));
+                delimiters.push((format!("</{label}.md>"), shadow_sanitize::ESCAPED_END_TAG));
+            }
+            let pairs: Vec<(&str, &str)> = delimiters
+                .iter()
+                .map(|(delimiter, product)| (delimiter.as_str(), *product))
+                .collect();
+            let safe = shadow_sanitize::escape_delimiter_pairs(&doc.content, &pairs);
             prefix.extend_from_slice(safe.as_bytes());
             if !doc.content.ends_with('\n') {
                 prefix.push(b'\n');
@@ -422,16 +435,25 @@ fn retain_in_scope(docs: &mut Vec<InstructionDoc>, scope_root: Option<&Path>) {
 /// evidence, mirroring `shadow-skills::collect_tree_files`: hidden entries
 /// are included (gitignore semantics match dotfiles), the only pruning is
 /// the git metadata dir, and ignore files are respected — a generated or
-/// ignored artifact deliberately does not count as evidence.
+/// ignored artifact deliberately does not count as evidence. VCS ignores
+/// are explicitly ungated from repository presence (`require_git(false)`):
+/// the scope root IS the cwd subtree exactly when no repository exists, and
+/// the crate's default would switch `.gitignore` off precisely there. Only
+/// file entries count — the gate's premise is a matching FILE in the tree,
+/// so an empty directory cannot answer a bare scope by itself.
 fn collect_scope_evidence(scope_root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(scope_root)
         .hidden(false)
+        .require_git(false)
         .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
         .build();
     for entry in walker.flatten() {
         if files.len() >= MAX_SCOPE_EVIDENCE_ENTRIES {
             break;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            continue;
         }
         let Ok(relative) = entry.path().strip_prefix(scope_root) else {
             continue;

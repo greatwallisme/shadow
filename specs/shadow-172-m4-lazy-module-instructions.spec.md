@@ -67,11 +67,15 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   `if trusted` 块内、生产段无 `LazyTracker::default()`」
 <!-- lint-ack: observable-decision-coverage — 由默认构造惰性与 cli 装配守卫场景覆盖 -->
 - 写入断链（2026-09-23 修订，023 审计 IN-7 清偿）：`write`/`edit` 成功落盘的
-  文件，其所在目录会话级记入 written 集——该目录的指令文件永不注入
+  文件，其所在目录会话级记入 written 集——指令文件按其**所在目录**判定永不注入
   （外部内容不得借模型落盘后以高信任 system-reminder 框架回流，与 160 的
-  MEM-2 同族防御）；跳过上浮为 `LazyInstructionSkipped` 事件（denial 注明
-  规则）；操作者手写文件不受影响（本面只见工具调用）；压缩清 injected 不清
-  written（摘要不含尾部内容不等于文件被「反写」）；跨会话不持久
+  MEM-2 同族防御）。2026-09-23 评审修订：判定逐文件所在目录而非链级目录——
+  `dir/.shadow/AGENTS.md` 的判定目录是 `dir/.shadow`，模型写入该指令文件自身即被
+  抑制，而模型写 `dir` 不吞操作者的 `.shadow` 旁文件；跳过 denial 会话级一次
+  （抑制随目录内后续读取反复再触发，同一条 skip 逐回合重发是噪声非可观测）。
+  跳过上浮为 `LazyInstructionSkipped` 事件（denial 注明规则）；操作者手写文件
+  不受影响（本面只见工具调用）；压缩清 injected 不清 written 与 denied
+  （摘要不含尾部内容不等于文件被「反写」）；跨会话不持久
   （新会话可重新注入既有文件，待需求实证再收紧）
 <!-- lint-ack: decision-coverage — 由写入断链集成与单元场景覆盖 -->
 - 头部显示面清洗（2026-09-23 修订）：reminder 头部的绝对路径为显示面——
@@ -267,6 +271,22 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   假设 written 集含 mod 目录而触发链含其与未落盘的上级
   当 收集执行
   那么 仅未落盘层级注入且 denial 记录被跳文件
+
+场景: shadow 子目录断链
+  测试:
+    过滤: test_model_written_shadow_subdir_instruction_suppressed
+    层级: 单元
+  假设 模型写入 mod/.shadow/AGENTS.md 后读取 mod 内文件
+  当 收集执行
+  那么 该指令文件不注入且 denial 注明规则（判定目录是 mod/.shadow 而非链级 mod）
+
+场景: 断链 denial 会话一次
+  测试:
+    过滤: test_model_written_denial_surfaces_once_per_session
+    层级: 单元
+  假设 written 目录内两次读取分属两回合
+  当 各回合收集执行
+  那么 仅首次上发 denial，次回合不再重发同一条 skip
 
 场景: 默认构造结构性惰性
   测试:

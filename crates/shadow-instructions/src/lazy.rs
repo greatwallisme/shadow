@@ -94,13 +94,20 @@ pub struct LazyTracker {
     /// regression).
     injected: HashSet<PathBuf>,
     /// Canonical directories the model wrote this session (contract 172
-    /// revision, the break-the-chain rule): an instruction file in one of
-    /// them never injects. External content must not re-enter the
-    /// conversation through the high-trust reminder frame after the model
-    /// itself was talked into writing it; files the OPERATOR writes are
-    /// unaffected (only tool writes are recorded). The set persists across
-    /// compaction — a summary dropping reminders does not un-write files.
+    /// revision, the break-the-chain rule): an instruction file whose
+    /// CONTAINING directory is one of them never injects. External content
+    /// must not re-enter the conversation through the high-trust reminder
+    /// frame after the model itself was talked into writing it; files the
+    /// OPERATOR writes are unaffected (only tool writes are recorded). The
+    /// set persists across compaction — a summary dropping reminders does
+    /// not un-write files.
     written: HashSet<PathBuf>,
+    /// Instruction files whose skip denial already surfaced this session:
+    /// the model-written suppression re-arms on every later read in that
+    /// directory, and re-emitting the identical skip turn after turn is
+    /// noise, not observability. Never cleared — like `written`, the rule
+    /// it reports stays true for the session's whole life.
+    denied: HashSet<PathBuf>,
     /// Skip diagnostics: unreadable or over-cap files, newest last.
     denials: Vec<String>,
 }
@@ -200,16 +207,29 @@ impl LazyTracker {
             }
             levels.reverse();
             for dir in levels {
-                // Break-the-chain rule (contract 172 revision): a directory
-                // the model wrote this session stops contributing — its
-                // instruction files never inject, and the skip surfaces as
-                // a denial (a skip the operator never sees is a skip the
-                // contract did not pin). Only model-written directories
-                // land here; operator-written files are unaffected.
-                let model_written = self.written.contains(dir);
                 for path in directory_docs(dir) {
+                    // Break-the-chain rule (contract 172 revision): an
+                    // instruction file whose CONTAINING directory the model
+                    // wrote this session never injects, and the skip
+                    // surfaces as a denial (a skip the operator never sees
+                    // is a skip the contract did not pin). The judgment is
+                    // per FILE, not per chain level: `directory_docs` also
+                    // returns `dir/.shadow/AGENTS.md`, whose containing
+                    // directory is `dir/.shadow` — so a model write to the
+                    // instruction file itself (or anything beside it in
+                    // `.shadow`) suppresses it even though the chain level
+                    // `dir` was never written, while a write in `dir` does
+                    // not silence the operator's `dir/.shadow` file.
+                    let model_written = path
+                        .parent()
+                        .is_some_and(|parent| self.written.contains(parent));
                     if model_written {
-                        if !self.injected.contains(&path) {
+                        // The denial surfaces ONCE per session: the
+                        // suppression re-triggers on every later read in the
+                        // directory, and a repeated identical skip would
+                        // flood the event stream (`denied` never clears —
+                        // the rule it reports persists).
+                        if !self.injected.contains(&path) && self.denied.insert(path.clone()) {
                             self.denials.push(format!(
                                 "lazy instruction skipped (directory was written by the model this session): {}",
                                 path.display()

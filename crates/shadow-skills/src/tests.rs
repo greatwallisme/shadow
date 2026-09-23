@@ -641,8 +641,9 @@ fn test_conditional_twin_inactive_leaves_global_twin_listed() {
         "the name survives via the global twin: {names:?}"
     );
     assert_eq!(skills[0].description, "global deploy");
-    // Once the evidence appears, the project twin wins wholesale.
-    std::fs::create_dir_all(project_dir.join("docs")).expect("docs dir");
+    // Once the evidence appears (a matching FILE — an empty directory is
+    // not tree evidence), the project twin wins wholesale.
+    write(&project_dir, "docs/runbook.md", "runbook\n");
     let (skills, _) = SkillLoader::new(&project_dir, Some(global_dir), true).discover();
     assert_eq!(skills.len(), 1, "one deploy, not two: {skills:?}");
     assert_eq!(
@@ -673,5 +674,50 @@ fn test_untrusted_scoped_global_skill_reports_inactivity() {
             .iter()
             .any(|error| error.contains("scoped") && error.contains("SHADOW_TRUST_PROJECT=1")),
         "the inactivity is named with the escape hatch: {errors:?}"
+    );
+}
+
+#[test]
+fn test_activation_evidence_requires_files_under_the_scope() {
+    // Evidence is FILE entries (review: the walker used to feed directory
+    // entries too, so a bare scope was answered by an empty directory
+    // alone); a file inside re-activates the skill. The scope name is
+    // chosen to not collide with the skill's own directory: a bare scope
+    // matches a path component at any depth, and the manifest's own
+    // `.shadow/skills/<name>/` chain must not be its own evidence.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/gen/SKILL.md",
+        "---\nname: gen\ndescription: d\npaths: [reports]\n---\nbody",
+    );
+    std::fs::create_dir_all(root.join("reports")).expect("empty reports dir");
+    let (skills, _) = SkillLoader::new(&root, None, true).discover();
+    assert!(
+        skills.is_empty(),
+        "an empty reports/ dir is no evidence: {skills:?}"
+    );
+    write(&root, "reports/summary.md", "content\n");
+    let (skills, _) = SkillLoader::new(&root, None, true).discover();
+    assert_eq!(skills.len(), 1, "a file inside activates: {skills:?}");
+}
+
+#[test]
+fn test_activation_gitignore_respected_without_repository() {
+    // VCS ignores must not switch off exactly in the no-repository case
+    // (the walk root IS the cwd subtree there): a .gitignore'd generated
+    // tree is no activation evidence even outside any repository.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/gen/SKILL.md",
+        "---\nname: gen\ndescription: d\npaths: [generated/**]\n---\nbody",
+    );
+    write(&root, ".gitignore", "generated/\n");
+    write(&root, "generated/out.txt", "artifact\n");
+    let (skills, _) = SkillLoader::new(&root, None, true).discover();
+    assert!(
+        skills.is_empty(),
+        "a gitignored artifact is no evidence outside a repo: {skills:?}"
     );
 }

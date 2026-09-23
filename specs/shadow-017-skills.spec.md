@@ -36,9 +36,12 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   `disable-model-invocation: true` 锁住全局同名 skill
   （评审 SK-1：原同名解析只存在于零消费者的 SkillManager）
 - 条件 skill（2026-09-21 接线；同日复审补语义）：`paths` 非空的 skill 仅当受信
-  项目树扫描存在匹配条目才进清单——装配时一次走树（上限
+  项目树扫描存在匹配文件才进清单——装配时一次走树（上限
   `MAX_ACTIVATION_SCAN_ENTRIES` 命名常量；hidden 点路径不作证据盲区、`.git`
-  元数据剪枝、gitignore 忽略文件不作证据）；glob 匹配单 `*` 锁单目录分量、
+  元数据剪枝、gitignore 忽略文件不作证据）。2026-09-23 评审修订：证据仅取
+  文件条目（空目录不作裸 scope 证据），且 VCS 忽略 `require_git(false)`
+  显式关闭仓库门（无仓库 cwd 子树同样尊重 `.gitignore`）；
+  glob 匹配单 `*` 锁单目录分量、
   `**` 递归跨分量、平台分隔符归一；无效 glob 拒绝于解析；未受信项目不读树、
   scoped skill 不激活且逐个点名诊断；斜杠菜单与模型清单同过 `discover()` 产出，
   条件语义两 face 一致
@@ -108,6 +111,22 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   假设 受信项目含声明 `paths` 的 skill 与一个无条件 skill
   当 树内无匹配条目时装配
   那么 scoped skill 不进清单且无条件 skill 照常；树内出现匹配条目后激活
+
+场景: 激活证据仅文件条目（2026-09-23 评审修订）
+  测试:
+    过滤: test_activation_evidence_requires_files_under_the_scope
+    层级: 单元
+  假设 受信项目含声明裸 `paths` 的 skill 且树内同名目录存在但其中无文件
+  当 装配执行
+  那么 空目录不作证据、skill 不进清单；目录内出现文件后激活
+
+场景: 非仓库尊重 gitignore（2026-09-23 评审修订）
+  测试:
+    过滤: test_activation_gitignore_respected_without_repository
+    层级: 单元
+  假设 无仓库子树内 `.gitignore` 排除的生成物存在
+  当 装配执行
+  那么 被忽略条目不作证据、scoped skill 不进清单
 
 场景: 点路径证据可激活（2026-09-21 复审）
   测试:

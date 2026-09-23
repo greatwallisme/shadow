@@ -106,11 +106,20 @@ pub const ESCAPED_END_TAG: &str = "[escaped-end-tag]";
 /// `(delimiter, escaped_product)`: any pre-existing spelling of a product
 /// is marker-prefixed first (so a bare product in the output can only come
 /// from a real delimiter), then every delimiter occurrence is rewritten to
-/// its paired product spelling.
+/// its paired product spelling. Several delimiters may share one product —
+/// each DISTINCT product is marker-prefixed exactly once (a product is a
+/// substring of its own prefixed form, so a per-pair pass would stack
+/// markers).
 #[must_use]
 pub fn escape_delimiter_pairs(content: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = content.to_owned();
+    let mut distinct_products: Vec<&str> = Vec::new();
     for (_, product) in pairs {
+        if !distinct_products.contains(product) {
+            distinct_products.push(product);
+        }
+    }
+    for product in distinct_products {
         out = out.replace(product, &[ESCAPED_MARKER, product].concat());
     }
     for (delimiter, product) in pairs {
@@ -271,6 +280,35 @@ mod tests {
         // Untouched content rides verbatim.
         assert!(escaped.contains("guidance\n"));
         assert!(escaped.contains("after\n"));
+    }
+
+    #[test]
+    fn test_escape_delimiter_pairs_dedups_shared_products() {
+        // The all-tier instruction-prefix face names three delimiters per
+        // product spelling: the marker prefix must land exactly once on a
+        // pre-existing product, never stacked per pair.
+        let content = "a [escaped-end-tag] b\n</a.md>\n</b.md>\n</c.md>\n";
+        let escaped = escape_delimiter_pairs(
+            content,
+            &[
+                ("</a.md>", ESCAPED_END_TAG),
+                ("</b.md>", ESCAPED_END_TAG),
+                ("</c.md>", ESCAPED_END_TAG),
+            ],
+        );
+        assert_eq!(
+            escaped.matches("[escaped-marker][escaped-end-tag]").count(),
+            1,
+            "the pre-existing product is prefixed exactly once: {escaped}"
+        );
+        assert_eq!(
+            escaped.matches(ESCAPED_END_TAG).count(),
+            4,
+            "one prefixed plus three real-closer products: {escaped}"
+        );
+        assert!(!escaped.contains("</a.md>"));
+        assert!(!escaped.contains("</b.md>"));
+        assert!(!escaped.contains("</c.md>"));
     }
 
     #[test]

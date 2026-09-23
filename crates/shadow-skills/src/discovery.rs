@@ -205,16 +205,25 @@ fn dedup_by_name(skills: &mut Vec<Skill>) {
 /// pruning beyond that is the git metadata dir itself, repository
 /// bookkeeping rather than project content. Gitignore/`.ignore` files are
 /// still respected: an ignored file (a generated artifact, `target/`)
-/// deliberately does not count as activation evidence.
+/// deliberately does not count as activation evidence. VCS ignores are
+/// explicitly ungated from repository presence (`require_git(false)`) — the
+/// crate default switches `.gitignore` off precisely when no `.git` exists,
+/// which is when the walk root is a bare non-repo checkout's subtree. Only
+/// file entries count as evidence: the activation premise is a matching
+/// FILE in the tree, so an empty directory cannot answer a bare scope.
 fn collect_tree_files(cwd: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(false)
+        .require_git(false)
         .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
         .build();
     for entry in walker.flatten() {
         if files.len() >= MAX_ACTIVATION_SCAN_ENTRIES {
             break;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            continue;
         }
         let Ok(relative) = entry.path().strip_prefix(cwd) else {
             continue;

@@ -4,7 +4,9 @@
 
 - `discovery.rs` — `SkillLoader`：发现（cwd→git root 项目层 + 全局层）、条件激活
   （`paths` 非空时受信项目树一次走树：hidden 点路径不作证据盲区、`.git` 剪枝、
-  gitignore 忽略文件不作证据、上限命名常量，评审 SK-3 接线 + 1c1f8d7 复审修复）、
+  gitignore 忽略文件不作证据——`require_git(false)` 使非仓库 cwd 子树同样尊重
+  `.gitignore`、证据仅文件条目（空目录不作裸 scope 证据）、上限命名常量，
+  评审 SK-3 接线 + 1c1f8d7 复审修复 + 2026-09-23 评审修订）、
   同名解析（keep-first，在激活过滤之后——未激活条件影子不锁全局同名；项目胜出
   含门控锁全局双胞胎，评审 SK-1）、未受信双观测（`untrusted_skip_diagnostic`
   项目层跳过提示单源 + scoped skill 未激活逐个点名诊断，086）、目录/manifest 级
