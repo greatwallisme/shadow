@@ -108,8 +108,8 @@ fn run(command: &str, timeout: Duration) -> Result<String, mlua::Error> {
 use shadow_protocol::CHILD_OUTPUT_CAP_BYTES;
 
 /// The truncation marker stamped into a capped process stream (contract
-/// 127 R8). Textually identical to the core/hooks declarations; the family
-/// guard asserts the marker lines stay equal too.
+/// 127 R8). Single-sourced in `shadow-protocol` (`TRUNCATION_MARKER`) —
+/// the same constant core and hooks consume, so the family cannot drift.
 const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MARKER;
 
 /// Drains one pipe on a reader thread, reporting the capped buffer over a

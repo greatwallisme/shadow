@@ -151,41 +151,32 @@ async fn test_rewrite_without_input_is_not_a_rewrite() {
 #[test]
 fn test_stdout_noise_diagnosis_predicate() {
     use crate::runner::announcement_diagnosis_needed;
-    // Decision face + zero exit + non-empty stdout that fails the strict
-    // parse — including a block announcement buried after leading noise.
+    // Decision face + non-empty stdout that fails the strict parse —
+    // including a block announcement buried after leading noise. The exit
+    // code does NOT gate the diagnosis: a parseable `blocked` vetoes
+    // regardless of it, so the predicate takes no exit argument at all.
     assert!(announcement_diagnosis_needed(
         HookEvent::PreToolUse,
-        Some(0),
         "checking…"
     ));
     assert!(announcement_diagnosis_needed(
         HookEvent::PreToolUse,
-        Some(0),
         "checking…\n{\"decision\":\"blocked\"}"
     ));
     // Empty stdout is nothing to diagnose.
     assert!(!announcement_diagnosis_needed(
         HookEvent::PreToolUse,
-        Some(0),
         "   \n"
     ));
     // A parseable announcement is fine.
     assert!(!announcement_diagnosis_needed(
         HookEvent::PreToolUse,
-        Some(0),
         "{\"decision\":\"blocked\"}\n"
-    ));
-    // A failing run is already diagnosed by its failure classification.
-    assert!(!announcement_diagnosis_needed(
-        HookEvent::PreToolUse,
-        Some(1),
-        "checking…"
     ));
     // Non-decision faces' stdout has its own consumer (the `prompt` form) or
     // none — diagnosing them would be noise.
     assert!(!announcement_diagnosis_needed(
         HookEvent::UserPromptSubmit,
-        Some(0),
         "checking…"
     ));
 }
@@ -220,13 +211,51 @@ async fn test_pre_tool_use_stdout_noise_stays_ran_and_diagnosed() {
     ));
 }
 
+#[tokio::test]
+async fn test_pre_tool_use_stdout_noise_on_failure_stays_plain_failure() {
+    // The same noise-buried block on a FAILING run: the parseable `blocked`
+    // would have vetoed regardless of the exit code, so the classification
+    // is a plain failure with the veto LOST — and the diagnosis fires here
+    // too (the failure message reports the exit status, never the
+    // decision-contract violation; 2026-09-23 review fix).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "echo checking; echo '{\"decision\":\"blocked\"}'; exit 1",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "the noisy block is lost on the failure path too"
+    );
+    assert!(
+        matches!(&summary.executions[0].status, HookStatus::Failed { .. }),
+        "the run classifies as a plain failure: {:?}",
+        summary.executions[0].status
+    );
+}
+
 #[test]
 fn test_kill_tree_conversion_is_fail_closed() {
     // Structural guard (2026-09-23 audit fix): the unix tree-kill must not
     // fall back to the `-1` sentinel on a failed `u32 -> i32` conversion —
     // `-(-1) == 1` targets PID 1. Conversion failure must kill NOTHING.
     let source = include_str!("runner.rs");
-    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    // The boundary is the LAST `#[cfg(test)]` (a trailing inline test
+    // module), NOT the first — a test seam embedded in the production
+    // region above `kill_process_tree` would truncate the scan and
+    // silently disarm both assertions (the same discipline as sandbox's
+    // family guard, contract 128 R9 F3).
+    let non_test = source
+        .rfind("#[cfg(test)]")
+        .map_or(source, |pos| &source[..pos]);
     assert!(
         !non_test.contains("unwrap_or(-1)"),
         "kill_process_tree must fail closed: no `-1` sentinel"
@@ -1132,7 +1161,12 @@ fn test_async_classification_single_source() {
     // success), and the sync/async classification must share one truth —
     // both paths consume `exit_failure_message`.
     let source = include_str!("runner.rs");
-    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    // Same LAST-`#[cfg(test)]` boundary discipline as the kill-tree guard
+    // above: a first-boundary split would truncate the scan on any test
+    // seam embedded in the production region.
+    let non_test = source
+        .rfind("#[cfg(test)]")
+        .map_or(source, |pos| &source[..pos]);
     assert!(
         !non_test.contains("Some(0) | None"),
         "AsyncTask::run must classify a missing exit code (signal death) as a failure, not Ok — the `Some(0) | None` pattern is forbidden"

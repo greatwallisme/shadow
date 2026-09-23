@@ -662,10 +662,12 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     }
     // A decision-carrying face whose stdout could have held a decision but
     // does not parse as one is the silent-veto hazard: the run classifies by
-    // exit code and any `blocked` buried in the noise is lost. The run stays
-    // a plain run (the parse contract is strict), but the diagnosis must
-    // surface — a silent no-op is an audit defect (2026-09-23 fix).
-    if announcement_diagnosis_needed(event, exit_code, &stdout) {
+    // exit code and any `blocked` buried in the noise is lost. The run keeps
+    // its exit-code classification (the parse contract is strict), but the
+    // diagnosis must surface on EVERY classification — a parseable `blocked`
+    // vetoes regardless of the exit code, so a plain failure may bury a lost
+    // veto attempt the failure message never reports (2026-09-23 review fix).
+    if announcement_diagnosis_needed(event, &stdout) {
         tracing::warn!(
             event = event.as_str(),
             "hook stdout is not a parseable decision announcement; the decision contract \
@@ -682,18 +684,16 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
 
 /// True when a hook's stdout must be diagnosed as "not a decision
 /// announcement": only the decision-carrying face matters (the only event
-/// whose stdout can veto), only a zero exit (a failing run is already
-/// diagnosed by its failure classification), and only non-empty stdout that
-/// fails the strict parse. Other faces' stdout has its own consumer or none
-/// (the `prompt` form's stdout IS the payload), so diagnosing them would be
-/// noise.
-pub(crate) fn announcement_diagnosis_needed(
-    event: HookEvent,
-    exit_code: Option<i32>,
-    stdout: &str,
-) -> bool {
+/// whose stdout can veto) and only non-empty stdout that fails the strict
+/// parse. Other faces' stdout has its own consumer or none (the `prompt`
+/// form's stdout IS the payload), so diagnosing them would be noise.
+///
+/// The exit code does NOT gate the diagnosis: a parseable `blocked` vetoes
+/// REGARDLESS of the exit code, so a run classified as a plain failure (or
+/// a signal death) may still have buried a lost veto attempt — the failure
+/// message reports the exit status, never the decision-contract violation.
+pub(crate) fn announcement_diagnosis_needed(event: HookEvent, stdout: &str) -> bool {
     allowed_decisions(event).can_block
-        && exit_code == Some(0)
         && !stdout.trim().is_empty()
         && parse_announcement(stdout).is_none()
 }
