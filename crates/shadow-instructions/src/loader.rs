@@ -3,9 +3,17 @@
 //! Discovers `AGENTS.md` / `CLAUDE.md` instruction files from the current
 //! working directory up to the git root, plus one global file, and builds a
 //! stable system-prompt prefix. Precedence is `global < project < workspace`
-//! (the closer to the working directory, the higher). `@import` references are
-//! expanded transitively, and untrusted projects never have their instruction
-//! files read.
+//! (the closer to the working directory, the higher). `@import` references
+//! are expanded transitively (an imported file contributes its body only —
+//! its frontmatter is stripped and its keys not honored), and untrusted
+//! projects never have their instruction files read.
+//!
+//! `paths` frontmatter scopes gate at ASSEMBLY time (the shadow-skills
+//! activation shape): a document whose scopes match no file in the project
+//! tree contributes nothing, and an untrusted project — which performs zero
+//! tree reads — never activates a scoped document. The injected block
+//! delimiters cannot be forged from within: content occurrences of a
+//! block's own tags are escaped at the render face (the 033 discipline).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -174,6 +182,13 @@ impl InstructionSet {
     /// The stable system-prompt prefix: one marked block per document,
     /// tiers global-first / workspace-last and, within a tier, repo root
     /// toward the working directory (contract 159 injection order).
+    ///
+    /// Render-face boundary discipline (contract 023 revision, the 033
+    /// scheme): content occurrences of the block's own delimiters are
+    /// escaped, so a pasted lookalike line (`</workspace.md>` from web
+    /// content, say) cannot close the block early. The escape is
+    /// presentation only — `content`, the fingerprint and `changed_vs`
+    /// still carry the file's true bytes.
     #[must_use]
     pub fn prefix_inject(&self) -> Vec<u8> {
         let mut prefix = Vec::new();
@@ -181,7 +196,16 @@ impl InstructionSet {
             prefix.extend_from_slice(
                 format!("<{}.md from {}>\n", doc.tier, doc.source_path.display()).as_bytes(),
             );
-            prefix.extend_from_slice(doc.content.as_bytes());
+            let opening = format!("<{}.md from ", doc.tier);
+            let closing = format!("</{}.md>", doc.tier);
+            let safe = shadow_sanitize::escape_delimiter_pairs(
+                &doc.content,
+                &[
+                    (opening.as_str(), shadow_sanitize::ESCAPED_BEGIN_TAG),
+                    (closing.as_str(), shadow_sanitize::ESCAPED_END_TAG),
+                ],
+            );
+            prefix.extend_from_slice(safe.as_bytes());
             if !doc.content.ends_with('\n') {
                 prefix.push(b'\n');
             }
@@ -301,10 +325,28 @@ impl InstructionLoader {
             collect_global(&mut docs, global_dir, &global_root)?;
         }
         if self.trusted {
-            let project_root =
-                git_repository_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
-            let project_root = std::fs::canonicalize(&project_root).unwrap_or(project_root);
-            self.collect_project(&mut docs, &project_root)?;
+            // Single root computation (contract 023 revision): the lexical
+            // walk boundary and its canonicalized containment form derive
+            // from ONE `git_repository_root` call. Recomputing the boundary
+            // per collection let a `.git` appearing between the two calls
+            // split the containment root and the walk root across different
+            // trees. Without a repository the "project tree" for scope
+            // evidence is the working subtree (the walk root degenerates to
+            // the filesystem root, which is not a walkable project).
+            let repo_root = git_repository_root(&self.cwd);
+            let walk_root = repo_root
+                .clone()
+                .unwrap_or_else(|| filesystem_root(&self.cwd));
+            let evidence_root = repo_root.unwrap_or_else(|| self.cwd.clone());
+            let containment =
+                std::fs::canonicalize(&walk_root).unwrap_or_else(|_| walk_root.clone());
+            self.collect_project(&mut docs, &walk_root, &containment)?;
+            retain_in_scope(&mut docs, Some(&evidence_root));
+        } else {
+            // Zero tree reads for an untrusted project, so a scoped document
+            // can never be validated there and does not activate (the same
+            // trust asymmetry the skills activation gate pins).
+            retain_in_scope(&mut docs, None);
         }
         let set = build_set(docs);
         // Aggregate budget check after precedence resolution: the cap binds
@@ -321,14 +363,15 @@ impl InstructionLoader {
     }
 
     /// Collects instruction files from the working directory up to the git
-    /// root (inclusive).
+    /// root (inclusive). `walk_root` bounds the walk; `root` is the
+    /// canonical containment root for the escape checks — both derived
+    /// from the same discovery computation (contract 023 revision).
     fn collect_project(
         &self,
         docs: &mut Vec<InstructionDoc>,
+        walk_root: &Path,
         root: &Path,
     ) -> Result<(), InstructionError> {
-        let walk_root =
-            git_repository_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
         let mut dir = Some(self.cwd.as_path());
         while let Some(current) = dir {
             let tier = if current == self.cwd {
@@ -346,6 +389,59 @@ impl InstructionLoader {
         }
         Ok(())
     }
+}
+
+/// Maximum project-tree entries scanned for `paths` scope evidence — the
+/// shadow-skills activation-walk cap (`MAX_ACTIVATION_SCAN_ENTRIES`), kept
+/// at the same value so neither layer's evidence can be exhausted into
+/// silently different semantics. The walk is a bounded best-effort, not an
+/// unbounded traversal.
+const MAX_SCOPE_EVIDENCE_ENTRIES: usize = 50_000;
+
+/// The assembly-time `paths` gate (contract 023 revision, the shadow-skills
+/// SK-3 shape): a document whose scopes match no file in the project tree
+/// contributes nothing to the merged set. `scope_root` is `None` exactly
+/// when the project is untrusted — zero tree reads, so scoped documents
+/// never activate there. Unscoped documents always pass, and the walk only
+/// happens when at least one scoped document exists.
+fn retain_in_scope(docs: &mut Vec<InstructionDoc>, scope_root: Option<&Path>) {
+    if docs.iter().all(|doc| doc.paths.is_empty()) {
+        return;
+    }
+    let evidence = scope_root.map_or_else(Vec::new, collect_scope_evidence);
+    docs.retain(|doc| {
+        doc.paths.is_empty()
+            || doc
+                .paths
+                .iter()
+                .any(|scope| evidence.iter().any(|file| path_matches(scope, file)))
+    });
+}
+
+/// Collects project-tree entries (relative to `scope_root`) for scope
+/// evidence, mirroring `shadow-skills::collect_tree_files`: hidden entries
+/// are included (gitignore semantics match dotfiles), the only pruning is
+/// the git metadata dir, and ignore files are respected — a generated or
+/// ignored artifact deliberately does not count as evidence.
+fn collect_scope_evidence(scope_root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let walker = ignore::WalkBuilder::new(scope_root)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+        .build();
+    for entry in walker.flatten() {
+        if files.len() >= MAX_SCOPE_EVIDENCE_ENTRIES {
+            break;
+        }
+        let Ok(relative) = entry.path().strip_prefix(scope_root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        files.push(relative.to_path_buf());
+    }
+    files
 }
 
 /// Collects the global instruction file, if any.
@@ -529,17 +625,20 @@ fn parse_frontmatter(content: &str) -> (Option<String>, Vec<String>, String) {
     let mut paths = Vec::new();
     for line in frontmatter.lines() {
         if let Some(value) = line.strip_prefix("topic:") {
-            topic = Some(value.trim().to_owned());
+            // An empty or blank value is an ABSENT topic, not the topic ""
+            // (contract 023 revision): two blank-topic documents shared ""
+            // as a merge key and the topic resolution silently dropped one
+            // of them.
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                topic = Some(trimmed.to_owned());
+            }
         } else if let Some(value) = line.strip_prefix("paths:") {
-            paths = value
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim_matches('"').trim_matches('\'').to_owned())
-                .collect();
+            // The shared bracket-list syntax (shadow-frontmatter):
+            // `paths: [src lib]` is two scopes — the hand-rolled
+            // comma-only split turned it into one never-matching entry
+            // (the agents-audit AG-3 failure shape).
+            paths = shadow_frontmatter::parse_list(value);
         }
     }
     (topic, paths, body.to_owned())
@@ -611,8 +710,17 @@ fn expand_imports(
                 }
             };
             chain.push(target.clone());
+            // Imported files contribute their BODY only (contract 023
+            // revision): the frontmatter block is loader metadata, not
+            // prompt content, and its topic/paths keys are deliberately
+            // not honored — only the importing document's own frontmatter
+            // governs topic and scope resolution.
+            let body = match shadow_frontmatter::split(&text) {
+                Some((_, body)) => body.to_owned(),
+                None => text,
+            };
             let expanded = expand_imports(
-                &text,
+                &body,
                 target.parent().unwrap_or(base_dir),
                 root,
                 depth + 1,

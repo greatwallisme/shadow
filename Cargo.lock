@@ -3315,8 +3315,10 @@ name = "shadow-instructions"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "ignore",
  "shadow-frontmatter",
  "shadow-protocol",
+ "shadow-sanitize",
  "thiserror 1.0.69",
 ]
 

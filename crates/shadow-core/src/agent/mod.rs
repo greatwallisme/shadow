@@ -9945,6 +9945,17 @@ mod tests {
         }
     }
 
+    /// One successful `write` tool call round (the break-the-chain test
+    /// face): the write outcome marks the containing directory as
+    /// model-written for the session.
+    fn lazy_write_call(call_id: &str, path: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: call_id.to_owned(),
+            tool_name: "write".to_owned(),
+            arguments: serde_json::json!({ "path": path, "content": "model-written\n" }),
+        }
+    }
+
     /// One `<system-reminder>` tail message body for a collected instruction
     /// file, as the lazy channel injects it (contract 172 form).
     fn reminder_body(path: &std::path::Path) -> String {
@@ -9966,7 +9977,7 @@ mod tests {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let tracker = Arc::new(std::sync::Mutex::new(
-            shadow_instructions::LazyTracker::default(),
+            shadow_instructions::LazyTracker::trusted(),
         ));
         (
             AgentLoop::new(
@@ -10546,6 +10557,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_model_written_directory_never_injects() {
+        // Contract 172 revision, end to end: a successful `write` marks its
+        // containing directory as model-written for the session, so the read
+        // of a SIBLING file in that directory arms the trigger but the
+        // directory's instruction file never injects — the skip surfaces as
+        // a `LazyInstructionSkipped` event instead. External content must
+        // not re-enter through the high-trust reminder frame after the
+        // model itself was talked into writing it.
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("mod")).expect("dirs create");
+        std::fs::write(cwd.join("mod/AGENTS.md"), "model-written must not inject\n")
+            .expect("agents writes");
+        std::fs::write(cwd.join("mod/main.rs"), "existing sibling\n").expect("sibling writes");
+        let (mut loop_, provider, tracker) = lazy_loop(
+            cwd.clone(),
+            vec![
+                vec![lazy_write_call("w-1", "mod/other.rs")],
+                vec![text_chunk("wrote")],
+                vec![lazy_read_call("r-1", "mod/main.rs")],
+                vec![text_chunk("read")],
+                vec![text_chunk("done")],
+            ],
+        );
+        loop_.inject("write first").expect("injects");
+        let _ = loop_.run_turn().await.expect("write turn runs");
+        loop_.inject("read next").expect("injects");
+        let _ = loop_.run_turn().await.expect("read turn runs");
+        loop_.inject("finish").expect("injects");
+        let events = loop_.run_turn().await.expect("injection turn runs");
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            0,
+            "the model-written directory never injects"
+        );
+        for request in provider.requests() {
+            for message in request {
+                assert!(
+                    !message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("<system-reminder>")),
+                    "no reminder from a model-written directory: {message:?}"
+                );
+            }
+        }
+        let skips: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::LazyInstructionSkipped { .. }))
+            .collect();
+        assert_eq!(skips.len(), 1, "the skip surfaces: {events:?}");
+        let EventKind::LazyInstructionSkipped { path, .. } = &skips[0].kind else {
+            unreachable!("filtered above");
+        };
+        assert!(
+            path.contains("written by the model") && path.contains("AGENTS.md"),
+            "the denial names the rule and the file: {path}"
+        );
     }
 
     #[tokio::test]

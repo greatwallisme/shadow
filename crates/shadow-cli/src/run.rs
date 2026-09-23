@@ -2802,7 +2802,7 @@ pub(crate) fn apply_project_instructions_with_globals(
     // same trust gate the eager chain rides).
     if trusted {
         agent.enable_lazy_instructions(Arc::new(std::sync::Mutex::new(
-            shadow_instructions::LazyTracker::default(),
+            shadow_instructions::LazyTracker::trusted(),
         )));
     }
     let project_context =
@@ -8101,6 +8101,45 @@ mod tests {
         assert!(
             production.contains(".discover()"),
             "the single production discovery call sits in the shared helper"
+        );
+    }
+
+    #[test]
+    fn test_lazy_channel_armed_only_inside_trust_gate() {
+        // Structural guard (contract 023 revision): the production section
+        // of run.rs arms the lazy channel ONLY inside the `if trusted`
+        // block. LazyTracker now carries the trust bit itself (Default is
+        // structurally inert), but a second, unconditional arming site here
+        // would still break the 172 absolute rule's visible shape.
+        let run_rs = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("run.rs");
+        let run_source = std::fs::read_to_string(&run_rs).expect("run.rs readable");
+        let production = run_source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&run_source);
+        let lines: Vec<&str> = production.lines().collect();
+        let mut hits = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains("enable_lazy_instructions") {
+                continue;
+            }
+            hits += 1;
+            let gated = lines[..index]
+                .iter()
+                .rev()
+                .take(6)
+                .any(|context| context.contains("if trusted {"));
+            assert!(
+                gated,
+                "enable_lazy_instructions must sit inside the `if trusted` arming block: {line}"
+            );
+        }
+        assert!(hits > 0, "the trust-gated arming site must exist");
+        assert!(
+            !production.contains("LazyTracker::default()"),
+            "production arms via LazyTracker::trusted() — Default is untrusted by construction"
         );
     }
 

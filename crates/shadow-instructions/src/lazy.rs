@@ -30,6 +30,16 @@
 //! clears it (the summary does not carry injected tails, so one re-injection
 //! after compaction is the price of correct state). A resumed session
 //! re-seeds it from the persisted injection events (review fix F3).
+//!
+//! Break-the-chain rule (contract 172 revision): a directory the model
+//! wrote this session (`write`/`edit` tool face) stops contributing —
+//! external content must not re-enter through the high-trust reminder
+//! frame after the model itself was talked into writing it. The reminder
+//! header path is a flattened display face (control/invisible characters
+//! dropped, angle brackets neutralized), so a hostile directory name
+//! cannot forge header lines. Trust is structural: an unarmed
+//! ([`Default`]) tracker collects nothing — production arms via
+//! [`LazyTracker::trusted`] after the 008/042 gate.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -60,11 +70,22 @@ pub const REMINDER_CLOSE: &str = "\n</system-reminder>";
 
 /// Session state for the lazy instruction channel (contract 172): the
 /// per-turn trigger set (consumed-and-cleared by the next turn's
-/// collection) and the non-evicting injected dedup set keyed by absolute
-/// path. Failures are never fatal: unreadable or over-cap files are skipped
-/// and recorded in the diagnostics log.
+/// collection), the non-evicting injected dedup set keyed by absolute
+/// path, and the model-written directories whose instruction files never
+/// inject. Failures are never fatal: unreadable or over-cap files are
+/// skipped and recorded in the diagnostics log.
+///
+/// Trust is carried BY the tracker (contract 023 revision): the 172
+/// absolute rule — an untrusted project never reads or injects through
+/// this channel — lives structurally in [`LazyTracker::collect`], not only
+/// at the CLI arming site. [`Default`] is untrusted and collects nothing;
+/// production arms via [`LazyTracker::trusted`].
 #[derive(Debug, Default)]
 pub struct LazyTracker {
+    /// Armed only after the caller verified project trust (the 008/042
+    /// gate); `false` (the derived default) makes `collect` structurally
+    /// empty.
+    trusted: bool,
     /// Read-tool hits awaiting the next turn's collection.
     triggers: Vec<PathBuf>,
     /// Absolute paths already injected this session. Deliberately a plain
@@ -72,11 +93,38 @@ pub struct LazyTracker {
     /// semantic — an evicting dedup re-injects duplicates, the CC
     /// regression).
     injected: HashSet<PathBuf>,
+    /// Canonical directories the model wrote this session (contract 172
+    /// revision, the break-the-chain rule): an instruction file in one of
+    /// them never injects. External content must not re-enter the
+    /// conversation through the high-trust reminder frame after the model
+    /// itself was talked into writing it; files the OPERATOR writes are
+    /// unaffected (only tool writes are recorded). The set persists across
+    /// compaction — a summary dropping reminders does not un-write files.
+    written: HashSet<PathBuf>,
     /// Skip diagnostics: unreadable or over-cap files, newest last.
     denials: Vec<String>,
 }
 
 impl LazyTracker {
+    /// The production constructor: the caller has verified project trust
+    /// (the 008/042 gate) before arming the channel.
+    #[must_use]
+    pub fn trusted() -> Self {
+        Self {
+            trusted: true,
+            ..Default::default()
+        }
+    }
+
+    /// Records one CANONICALIZED file path the model wrote this session
+    /// (the `write`/`edit` tool face): its containing directory stops
+    /// contributing lazy injections for the rest of the session.
+    pub fn note_written(&mut self, canonical_path: &Path) {
+        if let Some(parent) = canonical_path.parent() {
+            self.written.insert(parent.to_path_buf());
+        }
+    }
+
     /// Records a `read` trigger for `path` (the caller has already verified
     /// the read succeeded and the path sits in a strict subdirectory of the
     /// cwd). The path must be the CANONICALIZED absolute form (review fix
@@ -115,6 +163,12 @@ impl LazyTracker {
     /// skipped with a denial naming the cap — the per-turn tail growth is
     /// structurally bounded no matter how deep the chains run.
     pub fn collect(&mut self, cwd: &Path) -> Vec<LazyDoc> {
+        // The 172 absolute rule, carried structurally (contract 023
+        // revision): a tracker not armed as trusted collects nothing — the
+        // CLI trust gate is no longer the only line of defense.
+        if !self.trusted {
+            return Vec::new();
+        }
         let triggers = std::mem::take(&mut self.triggers);
         let mut docs = Vec::new();
         let mut total = 0usize;
@@ -146,7 +200,23 @@ impl LazyTracker {
             }
             levels.reverse();
             for dir in levels {
+                // Break-the-chain rule (contract 172 revision): a directory
+                // the model wrote this session stops contributing — its
+                // instruction files never inject, and the skip surfaces as
+                // a denial (a skip the operator never sees is a skip the
+                // contract did not pin). Only model-written directories
+                // land here; operator-written files are unaffected.
+                let model_written = self.written.contains(dir);
                 for path in directory_docs(dir) {
+                    if model_written {
+                        if !self.injected.contains(&path) {
+                            self.denials.push(format!(
+                                "lazy instruction skipped (directory was written by the model this session): {}",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
                     if self.injected.contains(&path) {
                         continue;
                     }
@@ -173,12 +243,17 @@ impl LazyTracker {
     }
 
     /// Renders one collected document as the tail-append user message body
-    /// (the `<system-reminder>` form, contract 172).
+    /// (the `<system-reminder>` form, contract 172). The header path is the
+    /// DISPLAY face: control characters (a newline inside a directory name
+    /// could forge header lines), invisible/bidi characters, and angle
+    /// brackets (tag forgery) are flattened first — the same render-face
+    /// shape the memory channel pinned (contract 160 revision). The dedup
+    /// set and the event payload keep the raw path.
     #[must_use]
     pub fn reminder_message(doc: &LazyDoc) -> String {
         format!(
             "{REMINDER_OPEN}{}{REMINDER_MIDDLE}{}{REMINDER_CLOSE}",
-            doc.path.display(),
+            display_safe_path(&doc.path),
             doc.content
         )
     }
@@ -221,6 +296,19 @@ impl LazyTracker {
     pub fn injected_len(&self) -> usize {
         self.injected.len()
     }
+}
+
+/// Flattens a path for the reminder header display face (contract 172
+/// revision): control characters are dropped (a newline in a directory name
+/// could forge header lines), invisible/bidi characters are stripped, and
+/// angle brackets are neutralized so the header can never assemble a
+/// tag-looking sequence — the same render-face shape the memory channel
+/// pinned (contract 160 revision). Dedup and event payloads stay raw.
+#[must_use]
+fn display_safe_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let flat: String = raw.chars().filter(|c| !c.is_control()).collect();
+    shadow_sanitize::neutralize_angle_brackets(&shadow_sanitize::strip_invisible(&flat).clean)
 }
 
 /// Reads one lazy instruction document: full text, capped at

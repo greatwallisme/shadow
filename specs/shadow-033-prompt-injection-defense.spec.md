@@ -24,6 +24,12 @@ satisfies: [REQ-SHADOW-022]
 - 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
 - 可观测：可疑内容（隐藏字符、指令模式）进会话事件流，`--debug` 可见
 - MCP 信任分级：不可信 server 返回内容强制清洗
+- [033 修订 2026-09-23] 参数化定界符逃逸与尖括号中性化单源：`escape_delimiter_pairs`
+  以 `(定界符, 逃逸拼写)` 对把调用方命名的定界符串在内容中改写为固定逃逸拼写
+  （`ESCAPED_BEGIN_TAG` / `ESCAPED_END_TAG`，先中性化预存逃逸拼写再替换——
+  prefix-free：产物拼写只能来自真实定界符），供 023 指令前缀渲染面消费；
+  `neutralize_angle_brackets` 收敛为全仓单源（ASCII 尖括号→全角形），
+  skills/agents 清单、memory 渲染面、172 reminder 头部、023 前缀共用
 - [033 修订 2026-09-12] 边界包裹幂等：管线对已规范包裹的文本（首尾行均为 `EXTERNAL_DATA_BOUNDARY`；头行为 findings 前缀族行，canonical `stripped:` 与不可信 MCP 归因 `from mcp:` 两拼写共用词干 `SUSPICIOUS_CONTENT_PREFIX`）不再叠加标记，工具内包裹与编排器咽喉点二次应用叠加后仍为单层（双层 4 marker 缺陷根治，MCP findings 形态经同日评审补守卫族识别后纳入）；以 已包裹文本再清洗不叠加边界 与 咽喉点二次应用保持单层形态 两场景钉住
 
 ## 边界

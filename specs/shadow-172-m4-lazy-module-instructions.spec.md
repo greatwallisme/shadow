@@ -60,6 +60,25 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   `mod/a.rs` 与 `./mod/a.rs` 不产生双键；collect 侧每链级再锚定 canonical
   cwd，cwd 之上层级零贡献（防御纵深）
 <!-- lint-ack: decision-coverage — 由 dotslash 规范化单键与逃逸路径端到端两场景覆盖 -->
+- 信任结构承载（2026-09-23 修订，023 审计 IN-8 清偿）：信任位由 `LazyTracker`
+  自身携带——`Default` 构造即未武装、`collect` 结构性恒空（绝对规则下沉进
+  crate，装配门不再是唯一防线），生产装配经 `LazyTracker::trusted()`；
+  cli 侧另有文本结构守卫测试钉「`enable_lazy_instructions` 只出现在
+  `if trusted` 块内、生产段无 `LazyTracker::default()`」
+<!-- lint-ack: observable-decision-coverage — 由默认构造惰性与 cli 装配守卫场景覆盖 -->
+- 写入断链（2026-09-23 修订，023 审计 IN-7 清偿）：`write`/`edit` 成功落盘的
+  文件，其所在目录会话级记入 written 集——该目录的指令文件永不注入
+  （外部内容不得借模型落盘后以高信任 system-reminder 框架回流，与 160 的
+  MEM-2 同族防御）；跳过上浮为 `LazyInstructionSkipped` 事件（denial 注明
+  规则）；操作者手写文件不受影响（本面只见工具调用）；压缩清 injected 不清
+  written（摘要不含尾部内容不等于文件被「反写」）；跨会话不持久
+  （新会话可重新注入既有文件，待需求实证再收紧）
+<!-- lint-ack: decision-coverage — 由写入断链集成与单元场景覆盖 -->
+- 头部显示面清洗（2026-09-23 修订）：reminder 头部的绝对路径为显示面——
+  控制字符剥除、不可见/bidi 剥除、尖括号中性化（160 渲染面同形，
+  单源 `shadow_sanitize`），怪目录名不得伪造头部行或标签形态；
+  dedup 集键与事件 payload 保持原路径不变
+<!-- lint-ack: observable-decision-coverage — 由头部路径清洗场景覆盖 -->
 - wire 交替合规（评审修复定案）：尾部注入合法产生相邻 plain user 消息，
   anthropic 适配器 map_messages 将连续 plain user 消息合并为单 user 多
   text 块（消息序与内容逐字保留）——Messages API `roles must alternate`
@@ -230,6 +249,48 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   当 收集执行
   那么 已消失文件跳过、其余文件照常注入、回合不失败
   （真实文件系统边界：tempdir unlink 制造消失，非 mock 拦截）
+
+### Rule: revision-2026-09-23 — 断链、信任结构承载与头部显示面
+
+场景: 模型落盘目录断链（集成）
+  测试:
+    过滤: test_model_written_directory_never_injects
+    层级: 集成
+  假设 `write` 落盘 mod/other.rs 后 `read` 同目录另一文件
+  当 驱动多回合
+  那么 mod/AGENTS.md 永不注入且 `LazyInstructionSkipped` 事件上浮（denial 注明规则）
+
+场景: 写入目录跳过带诊断（单元）
+  测试:
+    过滤: test_model_written_directory_skips_injection
+    层级: 单元
+  假设 written 集含 mod 目录而触发链含其与未落盘的上级
+  当 收集执行
+  那么 仅未落盘层级注入且 denial 记录被跳文件
+
+场景: 默认构造结构性惰性
+  测试:
+    过滤: test_default_tracker_is_structurally_inert
+    层级: 单元
+  假设 `LazyTracker` 以 `Default` 构造且存在活跃 trigger
+  当 收集执行
+  那么 恒空（信任位未武装即零读取）
+
+场景: 头部路径显示面清洗
+  测试:
+    过滤: test_reminder_header_path_flattened
+    层级: 单元
+  假设 指令文件路径含控制字符与尖括号
+  当 渲染 reminder 头部
+  那么 显示面被扁平化中性化而 dedup 键保持原路径
+
+场景: cli 装配结构守卫
+  测试:
+    过滤: test_lazy_channel_armed_only_inside_trust_gate
+    层级: 集成
+  假设 审查 run.rs 生产段文本
+  当 结构守卫执行
+  那么 `enable_lazy_instructions` 只在 `if trusted` 块内且无 `Default` 装配
 
 ### Rule: review-fixes — 评审修复定案（2026-08-27 七 findings 处置）
 

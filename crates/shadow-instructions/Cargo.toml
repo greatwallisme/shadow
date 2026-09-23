@@ -17,7 +17,11 @@ workspace = true
 
 [dependencies]
 shadow-frontmatter = { path = "../shadow-frontmatter" }
+shadow-sanitize = { path = "../shadow-sanitize" }
 thiserror = { workspace = true }
 # Gitignore-style path-scope matching, shared semantics with shadow-skills.
 glob = "0.3"
+# Bounded project-tree walk for `paths` scope evidence (the same walker and
+# evidence rules as shadow-skills' activation gate).
+ignore = "0.4"
 shadow-protocol = { path = "../shadow-protocol" }

@@ -264,7 +264,7 @@ shadow 将 pi 的前缀纪律、claude-code 的缓存工程与配置热加载、
 > 对齐 ZhangHanDong《驾驭工程：从 Claude Code 源码到 AI 编码最佳实践》ch19（本地 `/root/project/reference/harness-engineering-from-cc-to-ai-coding`；CLAUDE.md 指令注入系统）与 pi resource-loader（AGENTS.md/CLAUDE.md/SYSTEM.md）。用户的指令**覆盖模型的默认行为**。
 
 - **发现**：项目级 `.shadow/AGENTS.md`（从 cwd 到 git root 逐级）+ 全局 `~/.shadow/AGENTS.md`；兼容读取 `CLAUDE.md`/`AGENTS.md` 既有约定。
-- **优先级**：`全局 < 项目 < 工作区`（越靠近 cwd 越高）；支持传递性文件包含（`@import`）与路径范围限定（仅作用于匹配路径的工具调用）。
+- **优先级**：`全局 < 项目 < 工作区`（越靠近 cwd 越高）；支持传递性文件包含（`@import`）与路径范围限定（2026-09-23 修订：装配时定去留——受信装配时一次走树，`paths` 与项目树无匹配的指令文档不进上下文；未受信零树读取不激活；与 §8.3 条件 skill 同款语义）。
 - **注入**：作为稳定前缀注入系统提示（§7.1 前缀纪律），变更视为系统提示变化 → 触发缓存重建（§9.3 缓存联动）。
 - **信任门控**：项目指令文件在项目未信任前不加载（对齐 §12.5 projectTrust 语义）。
 

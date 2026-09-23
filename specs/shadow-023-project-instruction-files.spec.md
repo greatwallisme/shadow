@@ -18,8 +18,21 @@ satisfies: [REQ-SHADOW-024]
   shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
   本 crate 私有 walk-up 副本收敛删除
 - 优先级：全局 < 项目 < 工作区（越靠近 cwd 越高）
-- 传递包含：`@import` 引用文件递归展开；路径范围限定仅作用于匹配路径的工具调用
+- 传递包含：`@import` 引用文件递归展开；导入文件仅贡献正文（2026-09-23 修订）——
+  其 frontmatter 剥离不内联，`topic` / `paths` 键不生效，只有导入方自身 frontmatter 治理合并
+- 路径范围限定 2026-09-23 修订（替代「仅作用于匹配路径的工具调用」原措辞）：
+  装配时定去留（与 017 条件 skill 同款语义）——受信装配时对项目树一次走树取证据，
+  `paths` 与树内任何文件都不匹配的指令文档不进合并集；未受信项目零树读取，
+  带 `paths` 的文档不激活；列表值走 shadow-frontmatter `parse_list` 共享语法（空白+逗号双切分）
+- 空 `topic:` 视同未声明（2026-09-23 修订）：空白值不作 topic 合并键，
+  两份空白 `topic:` 文档互不吞并、各自存活
 - 注入：作为稳定前缀注入系统提示（`prefix_inject`）；变更视为系统提示变化触发缓存重建
+- 注入块定界符逃逸 2026-09-23 修订（033 纪律参数化）：渲染面将内容中命中的自身层级
+  `<{tier}.md from ` 前缀与 `</{tier}.md>` 改写为 `ESCAPED_BEGIN_TAG` / `ESCAPED_END_TAG`
+  固定拼写（单源 `shadow_sanitize::escape_delimiter_pairs`）；逃逸仅呈现面——
+  指纹与变更归因仍哈希原始字节
+- root 单算（2026-09-23 修订）：walk 边界与包含性检查根自同一次 `git_repository_root`
+  派生（先词法后 canonicalize）；无仓库时 scope 证据根取 cwd 子树（文件系统根不可走）
 - 信任门控：项目未信任前不加载项目指令文件（`projectTrust`）
 
 ## 边界
@@ -81,6 +94,40 @@ satisfies: [REQ-SHADOW-024]
   当 解析
   那么 返回明确错误且不部分注入
 
+场景: 导入文件 frontmatter 剥离
+  测试:
+    过滤: test_imported_frontmatter_stripped_not_inlined
+    层级: 单元
+  假设 被导入文件头部带 frontmatter 块
+  当 展开导入
+  那么 只有正文内联，frontmatter 不进提示词且其键不生效
+
+### Rule: scope — 路径范围限定装配时定去留
+
+场景: 无证据的范围限定文档不注入
+  测试:
+    过滤: test_scoped_doc_without_tree_evidence_dropped
+    层级: 单元
+  假设 指令文档声明 `paths` 且项目树内无匹配文件
+  当 受信装配
+  那么 路径范围限定生效：该文档不进合并集
+
+场景: 共享列表语法与证据激活
+  测试:
+    过滤: test_scoped_doc_with_whitespace_list_evidence_stays
+    层级: 单元
+  假设 `paths` 用空白切分的方括号列表且树内存在匹配文件
+  当 受信装配
+  那么 条目按共享语法切分且文档激活
+
+场景: 未受信不激活范围限定文档
+  测试:
+    过滤: test_untrusted_scoped_doc_never_activates
+    层级: 单元
+  假设 项目未受信且带 `paths` 文档的匹配证据在盘上存在
+  当 会话装配
+  那么 零树读取，该文档不激活
+
 ### Rule: injection — 注入
 
 场景: 稳定前缀注入
@@ -98,6 +145,22 @@ satisfies: [REQ-SHADOW-024]
   假设 指令文件内容变更
   当 下一轮请求
   那么 前缀重建且变更归因可诊断
+
+场景: 空 topic 视同未声明
+  测试:
+    过滤: test_blank_topic_treated_as_undeclared
+    层级: 单元
+  假设 两份文档的 `topic` 值均为空白
+  当 合并
+  那么 两份各自存活互不吞并
+
+场景: 注入块定界符逃逸不可由内容伪造
+  测试:
+    过滤: test_prefix_content_cannot_forge_block_delimiters
+    层级: 单元
+  假设 正文含与块标记同形的行
+  当 渲染前缀
+  那么 注入块定界符逃逸生效：命中内容改写为逃逸拼写且真实标记各恰一处
 
 ### Rule: trust — 信任
 

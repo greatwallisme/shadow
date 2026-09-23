@@ -1550,7 +1550,7 @@ impl AgentLoop {
         // turn's tail injection. Recorded here — after the outcome knows
         // `ok` — so a failed read never arms anything. Only the `read` tool
         // triggers (v1 narrowing; grep/glob/edit do not).
-        self.record_lazy_read_triggers(&tool_calls, &outcomes);
+        self.record_lazy_channel_activity(&tool_calls, &outcomes);
         // Todo touch (contract 174): any successful todo action resets the
         // reminder's idle counter. A failed action (usage error / corrupt
         // file) never counts — the model did not actually reach its list.
@@ -1722,16 +1722,20 @@ impl AgentLoop {
         }
     }
 
-    /// Arms lazy instruction triggers from one tool round's outcomes
-    /// (contract 172): a SUCCESSFUL `read` whose resolved path sits in a
-    /// strict subdirectory of the cwd. Both the session cwd and the read
-    /// target are canonicalized before the strict-subdirectory judgment
-    /// (review fix F2): a `..`-laden or symlinked path resolves to its
-    /// OS-truth before `starts_with` runs, so the trigger gate can never be
+    /// Arms lazy channel inputs from one tool round's outcomes (contract
+    /// 172): a SUCCESSFUL `read` whose resolved path sits in a strict
+    /// subdirectory of the cwd triggers the next turn's collection, and a
+    /// successful `write`/`edit` marks its containing directory as
+    /// model-written for the session — instruction files there never
+    /// inject (the break-the-chain rule: external content must not
+    /// re-enter through the high-trust reminder frame after the model
+    /// itself was talked into writing it). Both faces canonicalize before
+    /// judgment (review fix F2): a `..`-laden or symlinked path resolves
+    /// to its OS-truth before `starts_with` runs, so neither gate can be
     /// fooled lexically. A target that fails to canonicalize is skipped
-    /// (vanished mid-turn): no trigger, no injection. The trigger set is
+    /// (vanished mid-turn): no trigger, no note. The trigger set is
     /// consumed by the NEXT turn's [`Self::inject_lazy_instructions`].
-    fn record_lazy_read_triggers(
+    fn record_lazy_channel_activity(
         &self,
         calls: &[ToolCallRequest],
         outcomes: &[crate::tools::ToolCallOutcome],
@@ -1776,6 +1780,29 @@ impl AgentLoop {
             if shadow_instructions::LazyTracker::should_trigger(&cwd, &canonical) {
                 tracker.trigger(canonical);
             }
+        }
+        for call in calls {
+            if call.tool_name != "write" && call.tool_name != "edit" {
+                continue;
+            }
+            let Some(ok) = outcomes
+                .iter()
+                .find(|outcome| outcome.call_id == call.call_id)
+                .map(|outcome| outcome.ok)
+            else {
+                continue;
+            };
+            if !ok {
+                continue;
+            }
+            let Some(raw) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let resolved = resolve_tool_path(&cwd, raw);
+            let Ok(canonical) = std::fs::canonicalize(&resolved) else {
+                continue;
+            };
+            tracker.note_written(&canonical);
         }
     }
 
@@ -1825,7 +1852,7 @@ impl AgentLoop {
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::LazyInstructionSkipped {
                         path: denial.clone(),
-                        reason: "over-cap / unreadable / non-regular".to_owned(),
+                        reason: "over-cap / unreadable / non-regular / model-written".to_owned(),
                     },
                     origin: None,
                 },
