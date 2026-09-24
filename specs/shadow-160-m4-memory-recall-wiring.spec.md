@@ -5,6 +5,7 @@ tags: [m4, feature, memory, commands, cli]
 depends:
   - shadow-158-m4-default-system-prompt-baseline
   - shadow-025-auto-memory
+  - shadow-032-linux-sandbox
 estimate: 2.5d
 ---
 
@@ -81,6 +82,13 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   prose（CC MIN_WORD_COUNT=3 同值，hasUserProseAfter 同构）则跳过本次派生
   ——纯工具噪声或空转回合不烧提取 fork；门不过不累计节奏（CC-exact：节流
   计数器只对通过 prose 门与直写门的回合前进）
+- **记忆面接线与会话切换（2026-09-24 评审修订新增）**：接线非一次性——
+  启动面 `wire_memory_session` 之外，/clear、/compact fork、/resume 三个
+  会话切换点必须经单一收口重接 `set_session_sources` 与
+  `set_memory_event_sink`；切换后回合末记忆臂的生命周期/横幅事件落当前
+  会话文件（旧会话零追加），会话计数门排除当前会话（「当前会话不得满足
+  自身门」不变量在切换后仍成立）
+- 周期可配置不硬编码（用户硬性要求）：[memory] extract_every_n_turns 默认 1
 - 周期可配置不硬编码（用户硬性要求）：[memory] extract_every_n_turns 默认 1
   （严格正整数，0 或负数启动报错）——第 N 个合格回合才派生一次；总开关
   [memory] auto_extract 默认 true；抽取子代理回合帽 [memory] extract_max_turns
@@ -129,7 +137,13 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   条简单命令、无重定向/无环境变量前缀/无递归旗标/无通配符、每个目标绝对
   路径 `.md` 结尾且在 store 内——CC isRmCommand 逐项同构；PowerShell
   Remove-Item 形态同规则，Windows 面同源）。其余一切（写重定向、越界
-  rm、MCP、task 等）拒绝并留诊断记录
+  rm、MCP、task 等）拒绝并留诊断记录。
+  **2026-09-24 评审修订：只读白名单升级参数级否定清单**——白名单命令自身
+  的写/执行参数与命令同层过滤：`rg` 剔 `--pre`/`--pre-glob`（预处理器
+  任意执行）、`sort` 剥离臂覆盖 `-o`/`-oFILE`（粘连短选项）/
+  `--output=`/`--compress-program=` 全形、`find` 写谓词清单补
+  `-fls`/`-fprint0`（覆盖 GNU find 全部落盘谓词）、`tree` 剔 `-o`；
+  参数命中与命令白名单一样直接 Deny
 <!-- lint-ack: decision-coverage — 由越界写拒绝场景与 bash 工具面场景覆盖 -->
 - 诊断上浮：抽取门拒绝记录由 fire-and-forget 任务末尾推入会话级累积日志，
   drain 返回该日志、三入口退出臂经 err_out 逐条上浮（截帽 10 条+溢出计数）
@@ -137,7 +151,11 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
 - 沙箱继承（032 纪律同构 child_context_for）：抽取子代理 context 继承父会话
   sandbox——父沙箱经 StoreExemptSandbox 包装，store.dir 内路径豁免（写记忆
   是抽取器的本职），其余路径全部委托父边界；父无沙箱则子亦无。抽取代理的
-  读面与主会话同界，不因 fork 受限工具面而获得比父会话更宽的文件可达性
+  读面与主会话同界，不因 fork 受限工具面而获得比父会话更宽的文件可达性。
+  **2026-09-24 评审修订：exec 面同享豁免**——bash 入表（2026-09-23）后，
+  包装以 032 的 `exec_with_mounts` 注入 store(rw) + 转写目录(ro)，沙箱开启
+  时 gate 放行的 bash 面与直连面同形可达；原「exec 因子代理无 bash 而不可
+  达故不豁免」的前提退役（同目标 write 工具与 bash 命令不得一通一拒）
 - 游标语义（评审修复定案；2026-09-23 修订随触发形状同步）：事件 seq 按
   回合本地 Vec 从 1 重编（next_seq），跨回合必然重叠，seq 游标不成立；改为
   main_wrote 跨回合旗标——任一回合事件含写目标命中 store.dir 即立旗，下一个
@@ -409,6 +427,23 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   无递归旗标）
   那么 门判定 Allow；PowerShell Remove-Item 合法形态同判（Windows 同源）
 
+场景: bash 白名单参数逃逸拒绝（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_child_shell_escape_args_denied
+    层级: 单元
+  当 子代理 bash 请求携带写/执行参数的白名单命令（`rg --pre`、
+  `sort -oFILE`、`sort --output=`、`sort --compress-program=`、
+  `find -fls`、`find -fprint0`、`tree -o` 等形态）
+  那么 门判定 Deny 且诊断留痕（参数过滤与命令白名单同层）
+
+场景: 会话切换重接记忆面（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_memory_rewire_on_session_switch
+    层级: 单元
+  当 /clear、/compact fork 或 /resume 切换会话后回合末记忆臂触发
+  那么 生命周期/横幅事件落新会话文件、旧会话零追加，会话计数门排除
+  新会话（切换点 rewire 收口生效）
+
 场景: 抽取子代理继承父沙箱且 store 豁免
   测试:
     过滤: test_extraction_child_inherits_parent_sandbox_with_store_exempt
@@ -621,8 +656,8 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
     层级: 集成
   假设 sink 已接线且提取 fork 写了主题文件
   当 fork 停止
-  那么 sink 收到 MemorySaved { verb: "saved", topics } 事件（主题名与
-  落盘一致）；零产出时零横幅事件
+  那么 sink 收到 MemorySaved 事件（verb=saved、topics 与落盘一致）；
+  零产出时零横幅事件
 
 ### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
 <!-- lint-ack: bdd-implementation-detail-step — 「选择器」指召回选择器子代理（recall selector subagent）领域术语，非 UI 操作步骤 -->

@@ -12,6 +12,7 @@ estimate: 2d
 ## 意图
 
 兑现 2026-09-02 用户对 shadow auto-memory 与 CC 2.1.212 的质量差距定夺
+<!-- lint-ack: output-mode-coverage — 盘面由 sink 落盘场景钉死（test_turn_end_dream_default_enabled_and_fires 断言整并戳与生命周期对落盘）、stderr 面由 dream_report_text 单源测试覆盖，本合约无 CLI 输出旗标组合面 -->
 （doc/reference/memory-mechanisms-comparison.md 全量取证）：CC 的记忆质量 =
 写得好 × 存得对 × 取得准 × 看得见四环闭环，shadow 抄对了常量（200 行/25KiB）
 却没抄到常量周围的信息回路。160/025 原地修订已覆盖第一环（提取提示词四件套）、
@@ -134,7 +135,11 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   `.consolidation-stamp` 的 mtime 距今 ≥ dream_min_hours，戳不存在视作
   从未整并=放行；2026-09-24 评审修订：原锚 consolidate-lock 的 RAII drop
   每 pass 删锁、mtime 稳态恒 None；戳在 pass 完成时写于持锁窗口内，
-  成功/类型化 skip/协作超时均计次，锁忙/锁竞争 skip 未开跑不计）→
+  成功/类型化 skip/协作超时均计次，锁忙/锁竞争 skip 未开跑不计；
+  **2026-09-24 二次评审修订：外层兜底 Elapsed（pass 被丢弃、settle 未跑）
+  与 Err 路径同样不动锚**——戳只随已收场 attempt 前移，对齐 CC fork 失败
+  updateMtime 回滚语义（锚未动即无需回滚），杜绝一次彻底失败把下次整并
+  推迟整个 dream_min_hours）→
   **扫描节流门**（距上次
   尝试 ≥ dream_scan_throttle_secs，内存态即可）→ **新会话数门**（sessions
   目录顶层 `<uuid>.jsonl` 中 mtime 晚于整并戳 mtime 的数量 ≥
@@ -147,6 +152,13 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   1) **事件时序拆分**：回合末臂 DreamStarted 在 pass 启动**前**经 sink 发
   出（状态栏随起）、DreamFinished 在 pass 结束后发出（随灭+报告）——
   手动/退出臂持久化形态不变（退出臂保持单批对，进程即退无需实时面）；
+  **2026-09-24 评审修订：成对不变量覆盖全部终止形态**——drain 的 abort/
+  超时终止与 dream_task 槽位被覆盖脱管两态也必须收尾成对（终止时经 sink
+  补 `DreamFinished{ok:false}` abandoned 定性，会话文件零悬挂
+  DreamStarted）；drain 对 dream 段的时限独立于 extract_drain_timeout_secs、
+  取 `dream_timeout_secs` + settle grace（对齐被等任务的自身上界）；
+  dream_task 槽位在飞时新尝试静默跳过不覆盖（与 extract 臂 is_finished
+  守卫同纪律）；
   2) **交互面实时驱动**：interactive 以 unbounded 信号通道（contract 189
   question 通道同构）把 sink 事件送进空闲 select，逐事件 model.apply——
   状态栏 `dreaming...` 在回合末 dream 运行全程实时显示，Saved/Improved
@@ -430,6 +442,29 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   当 回合末尝试时 consolidate-lock 被占用
   那么 静默 skip（零 DreamStarted/DreamFinished 事件、零存储损伤、
   零孤儿任务）、后续门计时不受损
+
+场景: drain 终止后生命周期对完整（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_dream_pair_completed_on_drain_deadline
+    层级: 单元
+  当 退出 drain 的 dream 段时限到而 pass 仍在飞
+  那么 任务被终止且经 sink 补写 DreamFinished{ok:false}（abandoned 定性）
+  收尾——会话文件零悬挂 DreamStarted（resume 投影不卡 dreaming）
+
+场景: 在飞 dream 槽位不被覆盖（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_dream_task_slot_inflight_skip
+    层级: 单元
+  当 上一 dream 仍在跑而回合末再次通过全部门
+  那么 新尝试静默跳过（probe 可见）、在飞任务保持被 drain 跟踪
+  （与 extract 臂 is_finished 守卫同纪律）
+
+场景: 失败/被弃 attempt 不动整并锚（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_consolidation_stamp_untouched_on_abandon
+    层级: 单元
+  当 外层兜底 Elapsed（pass 被丢弃、settle 未跑）或 pass 返回 Err
+  那么 整并戳 mtime 不变——下次尝试不被本次失败推迟 dream_min_hours
 
 场景: dream 门三键配置解析与非法值报错
   测试:

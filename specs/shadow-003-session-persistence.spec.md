@@ -19,6 +19,13 @@ satisfies: [REQ-SHADOW-011]
 - 版本迁移：文件头带 `version` 字段，加载时按迁移链自动升到当前版本
 - `--resume <session_id>` 加载已有事件流并续接上下文
 - `session_id` 采用 uuidv7 格式，可跨 `--resume` 复用为缓存锚点
+- **append 进程内互斥（2026-09-24 评审修订新增）**：append_batch 临界区
+  「cached_count 读 → seq 编号 → 落盘 → 计数缓存更新」整体套进程内 Mutex，
+  所有平台统一——同一 store 实例的并发写方（后台记忆任务 sink 与回合
+  主循环，合约 160 的 2026-09-23 接线引入的第二写方）串行通过；unix 面
+  flock 跨进程语义不变，Windows 无 flock 面由进程内 Mutex 保证同进程
+  seq 单调（跨进程并发写同一文件仍属未定义，如实记录不夸大）
+<!-- lint-ack: decision-coverage — 由 append 进程内互斥并发 seq 单调场景覆盖 -->
 
 ## 边界
 
@@ -92,3 +99,11 @@ satisfies: [REQ-SHADOW-011]
   假设 含多条事件的会话
   当 导出事件流
   那么 输出每条事件记录且可被审计复用
+
+场景: append 进程内互斥——并发 append seq 严格单调（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_append_batch_concurrent_seq_monotonic
+    层级: 单元
+  当 两个任务对同一 store 的同一会话并发 `append_batch`
+  那么 落盘 seq 无重复且严格递增，计数缓存与磁盘行数一致
+  （进程内互斥生效——第二写方不再复算同一 start_seq）

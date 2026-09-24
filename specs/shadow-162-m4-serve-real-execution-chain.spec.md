@@ -5,6 +5,7 @@ tags: [m4, review-fix, server, sdk]
 depends:
   - shadow-029-m4-remote-control
   - shadow-158-m4-default-system-prompt-baseline
+  - shadow-160-m4-memory-recall-wiring
 estimate: 2d
 ---
 
@@ -70,6 +71,13 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
   忙判定不经 driver 锁——第二连接拿忙应答零竞争）；162 评审修正：实现
   持 tokio Mutex 跨整回合 await（yield-now 让步不存在，初版 spec 该句
   失实），忙判定正确性由 guard 外置保证而非锁让步
+- **优雅停机边界（2026-09-24 评审修订新增，用户定夺 D-2=a：原 exit-drain
+  排除退役）**：serve 进程从 kill_on_drop 无漏斗形态升级为受控停机——
+  SIGINT/SIGTERM 停机臂按「拒绝新回合 → 对 recaller 执行 drain → 退出」
+  次序收场；drain 预算沿用 [memory] extract_drain_timeout_secs 单源
+  （零新增配置键），drain 单源复用 CLI 退出臂既有 helper；在飞
+  extract/dream 臂在预算内收尾落盘（生命周期/横幅事件成对）后进程退出；
+  SDK 宿主（AgentHarness 持 recaller 的嵌入进程）同责复用同一点
 - 配置零新增键：监听地址/token/审计全部沿用既有键族（由鉴权门保持场景与
   wire 协议禁令共同钉住）
 <!-- lint-ack: decision-coverage — 排除性声明 -->
@@ -87,6 +95,8 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
   扩展，174 事件扩展同构先例）、crates/shadow-core/src/agent/mod.rs
   （TurnCompleted 生产点 + classify_loop_error 单源 + last_turn_usage
   捕获）、crates/shadow-tui/src/render/mod.rs（事件收敛臂）
+- [2026-09-24 评审修订] crates/shadow-cli/src/run.rs（退出臂 drain helper
+  抽取为可复用单源，serve 停机臂与 SDK 宿主消费；既有 run 语义零变更）
 - Cargo.toml
 
 ### 禁止做
@@ -109,9 +119,11 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
 - WebUI 页面功能扩展（资源托管不变）
 - 多会话并发与连接池
 - serve 侧 MCP/hooks 管理（163 面）
-- [162 评审修订] serve 侧 exit-drain 与 dream 面卡：serve 进程长驻无退出
-  边界，recaller 的 drain/auto_dream_on_exit 臂不接线（160 的退出面卡是
-  CLI 一次性进程语义）
+- [2026-09-24 评审修订：原排除退役] 原「serve 侧 exit-drain 与 dream 面卡：
+  serve 进程长驻无退出边界」条款由优雅停机边界取代（见已定决策）——
+  serve 现有受控停机面，recaller 的 drain 在停机臂接线；auto_dream_on_exit
+  （退出自动 dream）仍属 CLI 一次性进程语义、serve 不接（drain ≠ 退出
+  dream，只等在飞臂收尾）
 
 ## 完成条件
 
@@ -153,6 +165,14 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
     层级: 集成
   当 一回合完成后读取会话 JSONL
   那么 prompt 事件与回合事件批次均在盘上且事件数与推送帧数一致
+
+场景: serve 优雅停机 drain 在飞记忆臂（2026-09-24 修订新增）
+  测试:
+    过滤: test_serve_graceful_shutdown_drains_memory
+    层级: 集成
+  当 回合末 extract/dream 臂在飞时向 serve 进程递送 SIGTERM
+  那么 进程先等待在飞臂在 drain 预算内收尾（生命周期/横幅事件成对落盘）
+  再退出，会话文件零悬挂 DreamStarted
 
 场景: 并发请求返回忙帧
   测试:
@@ -239,5 +259,6 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
 - serve 侧交互审批 UI 与多客户端广播
 - WebUI 前端改造
 - 横向扩容与连接池
-- serve 侧 exit-drain 与 dream 面卡（160 退出面卡为 CLI 一次性进程语义，
-  serve 进程长驻无退出边界）
+- [2026-09-24 评审修订：原排除退役] serve 侧 exit-drain 由优雅停机边界
+  取代（drain 接线，见已定决策）；auto_dream_on_exit 退出自动 dream 仍
+  排除（CLI 一次性进程语义，serve 停机只等在飞臂收尾不新开 dream）

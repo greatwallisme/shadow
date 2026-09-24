@@ -55,6 +55,44 @@ pub(crate) fn wire_memory_session(
     }
 }
 
+/// Re-points the memory wiring at the session the loop just switched to
+/// (contract 160 revision, the H-2 fix): `/clear`, `/compact` and
+/// `/resume` move the active pointer, and the recaller's session-count
+/// inputs and lifecycle-event sink must follow it — the boot wiring alone
+/// left both captured on the startup session, so turn-end lifecycle events
+/// kept landing in the switched-away file (invisible to resume replay)
+/// while the count gate treated the LIVE session as new input. `live` is
+/// the SAME sender the boot sink forwards to — the TUI feed stays one
+/// channel across switches. A missing store or recaller is a no-op; a
+/// missing session id disarms the sink (a stale closure would keep
+/// writing the switched-away file).
+pub(crate) fn rewire_memory_session(
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    live: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
+) {
+    let (Some(recaller), Some(store)) = (recaller, store) else {
+        return;
+    };
+    recaller.set_session_sources(Some(store.sessions_dir()), session_id.map(str::to_owned));
+    let Some(session_id) = session_id else {
+        recaller.set_memory_event_sink(Arc::new(|_: &[shadow_protocol::Event]| {}));
+        return;
+    };
+    let sink_store = store.clone();
+    let live = live.cloned();
+    let session_id = session_id.to_owned();
+    recaller.set_memory_event_sink(Arc::new(move |events| {
+        if let Some(live) = live.as_ref() {
+            for event in events {
+                let _ = live.send(event.clone());
+            }
+        }
+        let _ = sink_store.append_batch(&session_id, events);
+    }));
+}
+
 /// shadow — a lightweight agent harness.
 #[expect(
     clippy::struct_excessive_bools,

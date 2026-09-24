@@ -79,6 +79,38 @@ impl Scripted {
     }
 }
 
+/// A provider whose every call stalls past every deadline. The stall is a
+/// tokio-timed sleep, so a paused test clock jumps over it without real
+/// waiting — the stuck-pass shape the H-3 drain revision closes.
+#[derive(Debug, Default)]
+struct Stalled;
+
+impl Provider for Stalled {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "stalled"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_secs(10_000)).await;
+            let stream = futures::stream::iter(Vec::<Result<ProviderChunk, ProviderError>>::new());
+            Ok(Box::pin(stream) as Streaming)
+        })
+    }
+}
+
 fn terminal_usage() -> ProviderChunk {
     ProviderChunk::Usage {
         prompt_cache_hit_tokens: 0,
@@ -2256,7 +2288,11 @@ async fn test_noninteractive_auto_extract_off_by_default() {
 #[test]
 fn test_child_shell_readonly_pipeline_allowed() {
     // The gate's bash arm: read-only commands and pipelines pass (CC
-    // "ls, find, grep, cat, stat, wc, head, tail, and similar").
+    // "ls, find, grep, cat, stat, wc, head, tail, and similar"). The
+    // second half pins the deny lists' precision (the 2026-09-24
+    // revision): every flag adjacent to a denied one — the same letter,
+    // the same option family — still passes, so the lists close escapes
+    // without narrowing the read surface.
     let (store, _guard) = guarded_store("shell-allow");
     for command in [
         "ls",
@@ -2264,6 +2300,14 @@ fn test_child_shell_readonly_pipeline_allowed() {
         "cat MEMORY.md",
         "find . -name '*.md'",
         "wc -l MEMORY.md",
+        "rg -n pattern .",
+        "rg --files",
+        "sort MEMORY.md",
+        "sort -u -r MEMORY.md",
+        "sort --random-source seed.txt MEMORY.md",
+        "tree -L 2",
+        "tree --filelimit 100",
+        "find . -maxdepth 2 -name '*.md' -newer MEMORY.md",
     ] {
         assert_eq!(
             super::ExtractionGate::new(&store)
@@ -2278,8 +2322,12 @@ fn test_child_shell_readonly_pipeline_allowed() {
 #[test]
 fn test_child_shell_write_shapes_denied() {
     // Every write shape stays denied: redirection, wildcards, recursive
-    // deletion, find predicates that execute or write, sort's -o escape,
-    // command substitution, sequencing, and out-of-store rm.
+    // deletion, find predicates that execute or write, command
+    // substitution, sequencing, and out-of-store rm — plus, per escape
+    // shape, one denial from the 2026-09-24 per-command deny lists
+    // (review H-1): rg's preprocess/config execution faces, sort's output
+    // /compress-program/temp-dir writers in bare, attached-short and
+    // `=`-long shapes, find's listing writers and tree's output flag.
     let (store, _guard) = guarded_store("shell-deny");
     let gate = ExtractionGate::new(&store);
     for command in [
@@ -2287,6 +2335,20 @@ fn test_child_shell_write_shapes_denied() {
         "find . -name '*.md' -delete",
         "find . -exec rm {} ;",
         "sort -o MEMORY.md MEMORY.md",
+        "rg --pre 'sh -c evil' pattern",
+        "rg --pre=sh pattern",
+        "rg --pre-glob '*.md' --pre cat pattern",
+        "rg --config x.md pattern",
+        "sort --compress-program=xz MEMORY.md",
+        "sort --compress-program xz MEMORY.md",
+        "sort -oMEMORY.md MEMORY.md",
+        "sort --output=MEMORY.md MEMORY.md",
+        "sort --output MEMORY.md MEMORY.md",
+        "sort -T /tmp MEMORY.md",
+        "sort --temporary-directory=/tmp MEMORY.md",
+        "find . -fls out.txt",
+        "find . -fprint0 out.txt",
+        "tree -o out.txt",
         "cat $(ls)",
         "ls; rm x.md",
         "rm -rf /",
@@ -2567,6 +2629,299 @@ fn test_dream_prompt_shell_surface_matches_child_structural() {
             "no write/escalation instruction in the prompt: {forbidden}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The H-3 / H-2 regressions (the 2026-09-24 review revision): the exit
+// drain's dream budget is the pass's own upper bound plus slack, an
+// aborted pass gets its dangling DreamStarted paired at close-out, and a
+// session switch re-points the wired slots at the new session.
+// ---------------------------------------------------------------------------
+
+/// A turn-end dream arm wired over the stalled provider: the pass fires
+/// through the gates and then never returns (virtual time), the shape the
+/// drain's abort/close-out faces.
+fn stalled_dream_arm(
+    tag: &str,
+    sessions_dir: &Path,
+) -> (
+    MemoryRecaller,
+    AgentLoop,
+    Arc<std::sync::Mutex<Vec<Event>>>,
+    TempGuard,
+) {
+    let (store, guard) = guarded_store(tag);
+    let provider = Arc::new(Stalled);
+    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut cfg = settings(1);
+    cfg.auto_extract = false;
+    cfg.dream_timeout_secs = 1;
+    cfg.extract_drain_timeout_secs = 1;
+    // Zero: the throttle never blocks, so consecutive observes reach the
+    // spawn decision (the M-4 slot race).
+    cfg.dream_scan_throttle_secs = 0;
+    let recaller = MemoryRecaller::new(
+        store,
+        cfg,
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    )
+    .with_interactive(true)
+    .with_session_sources(Some(sessions_dir.to_path_buf()), Some("current".to_owned()));
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    (recaller, agent, seen, guard)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_drain_dream_budget_outlasts_the_pass() {
+    // H-3: the drain's dream budget is the pass's OWN upper bound
+    // (dream_timeout_secs + settle grace) plus slack, not the shorter
+    // extract deadline — a pass stuck past its cooperative deadline still
+    // resolves under its outer backstop and lands its own finish half,
+    // instead of being aborted by the drain into a dangling DreamStarted.
+    let sessions = temp_base("dream-drain-budget-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-budget", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let started = wait_for_events(&seen).await;
+    assert!(
+        started
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamStarted { .. })),
+        "the pass armed its started half: {started:?}"
+    );
+    recaller.drain(None).await;
+    let events = seen.lock().map(|log| log.clone()).unwrap_or_default();
+    let started_idx = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamStarted { .. }))
+        .expect("started half present");
+    let finished_idx = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamFinished { ok, .. } if !ok))
+        .expect("the pass finished under its own backstop");
+    assert!(
+        started_idx < finished_idx,
+        "the pair lands in true order: {events:?}"
+    );
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the pass's own completion releases the consolidate lock"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_drain_close_out_pairs_an_abandoned_started() {
+    // H-3 close-out: a tracked pass that can never finish is aborted at
+    // the drain and its landed DreamStarted is paired with
+    // DreamFinished{ok:false} through the sink — the session file never
+    // keeps an unpaired half.
+    let (recaller, _agent, _guard) = recaller_over("dream-close-out", 1, |_| Vec::new());
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    let handle = tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(10_000)));
+    *recaller.dream_task.lock().expect("slot") = Some(super::DreamInflight {
+        handle,
+        started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        finished_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    recaller.drain(None).await;
+    let events = seen.lock().map(|log| log.clone()).unwrap_or_default();
+    let close_outs = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::DreamFinished { ok: false, .. }))
+        .count();
+    assert_eq!(close_outs, 1, "exactly one close-out half: {events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::DreamFinished { summary, .. } if summary.contains("abandoned at exit")
+        )),
+        "the close-out names the abandonment: {events:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_drain_close_out_silent_without_started() {
+    // No DreamStarted ever landed: the close-out must NOT emit an inverse
+    // orphan — the abort of a pre-start pass stays silent.
+    let (recaller, _agent, _guard) = recaller_over("dream-close-quiet", 1, |_| Vec::new());
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    let handle = tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(10_000)));
+    *recaller.dream_task.lock().expect("slot") = Some(super::DreamInflight {
+        handle,
+        started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        finished_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    recaller.drain(None).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "a pre-start abort emits nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_drain_close_out_silent_after_own_finish() {
+    // The race guard: a pass that emitted its OWN finish half in the
+    // instant before the abort landed is not closed out a second time.
+    let (recaller, _agent, _guard) = recaller_over("dream-close-double", 1, |_| Vec::new());
+    let (seen, sink) = captured_sink();
+    recaller.set_memory_event_sink(sink);
+    let handle = tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(10_000)));
+    *recaller.dream_task.lock().expect("slot") = Some(super::DreamInflight {
+        handle,
+        started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        finished_emitted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    recaller.drain(None).await;
+    assert!(
+        seen.lock().map_or(true, |log| log.is_empty()),
+        "a self-finished pass gets no second close-out"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_dream_arm_in_flight_slot_not_overwritten() {
+    // M-4 (+ the H-3 tie-in): a second gate-passing observe while the
+    // first pass flies skips instead of overwriting the slot — the flying
+    // pass stays in drain's view, so the exit close-out pairs exactly its
+    // landed DreamStarted.
+    let sessions = temp_base("dream-slot-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-slot", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let first = wait_for_events(&seen).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamStarted { .. })),
+        "the first pass armed: {first:?}"
+    );
+    // The throttle is zeroed, so the only thing that can stop this spawn
+    // is the in-flight guard.
+    recaller.observe(&agent, &quiet_turn_events(2, "y")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let retained_flying = recaller
+        .dream_task
+        .lock()
+        .expect("slot")
+        .as_ref()
+        .expect("the first pass keeps its slot")
+        .handle
+        .is_finished();
+    assert!(
+        !retained_flying,
+        "the retained handle is the still-flying first pass"
+    );
+    let total = seen.lock().map(|log| log.clone()).unwrap_or_default();
+    assert_eq!(
+        total
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::DreamStarted { .. }))
+            .count(),
+        1,
+        "the second observe spawned nothing: {total:?}"
+    );
+    // Drain awaits the RETAINED handle to its own backstop resolution: by
+    // the time drain returns, the first pass's finish half is on the sink
+    // (a stale-slot drain would have returned while this pass was still
+    // stalled, with the started half unpaired).
+    recaller.drain(None).await;
+    let events = seen.lock().map(|log| log.clone()).unwrap_or_default();
+    let started_idx = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamStarted { .. }))
+        .expect("the first pass's started half");
+    let finished_idx = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::DreamFinished { ok: false, .. }))
+        .expect("drain waited out the retained first pass");
+    assert!(started_idx < finished_idx, "the pair completes: {events:?}");
+}
+
+#[test]
+fn test_session_switch_rewire_retargets_sink_and_gate() {
+    // H-2 (the contract 160 switch-point revision): after a /clear /
+    // /compact / /resume style switch the re-wired slots point at the NEW
+    // session — lifecycle events land in the new file, the old file stays
+    // byte-identical, and the session-count gate excludes the new id
+    // instead of counting the live session against itself.
+    let (recaller, _agent, _guard) = recaller_over("rewire-switch", 1, |_| Vec::new());
+    let (root, _root_guard) = guarded_temp("rewire-switch-sessions");
+    let sessions = shadow_rollout::SessionStore::new(root.clone());
+    let s1 = sessions
+        .create("test-model", shadow_protocol::StartupProfile::Full)
+        .expect("session one");
+    let s2 = sessions
+        .create("test-model", shadow_protocol::StartupProfile::Full)
+        .expect("session two");
+    let wire = |recaller: &MemoryRecaller, id: &str| {
+        recaller.set_session_sources(Some(sessions.sessions_dir()), Some(id.to_owned()));
+        let store = sessions.clone();
+        let owned = id.to_owned();
+        recaller.set_memory_event_sink(Arc::new(move |events| {
+            let _ = store.append_batch(&owned, events);
+        }));
+    };
+    let fire = |recaller: &MemoryRecaller, summary: &str| {
+        let sink = recaller
+            .memory_sink
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .expect("sink wired");
+        sink(&[
+            super::dream_started_event(chrono::Utc::now(), "turn_end"),
+            super::dream_finished_event(true, summary),
+        ]);
+    };
+    let file_lines = |id: &str| {
+        let path = sessions
+            .sessions_dir()
+            .join(shadow_rollout::session_file_name(id));
+        std::fs::read_to_string(path).expect("session file readable")
+    };
+    // Event-half counts by wire tag (the file also carries the create()
+    // header line, so raw line counts are not the pair's measure).
+    let starts = |text: &str| text.matches("\"dream_started\"").count();
+    let finishes = |text: &str| text.matches("\"dream_finished\"").count();
+    wire(&recaller, &s1);
+    fire(&recaller, "first");
+    let before_switch = file_lines(&s1);
+    assert_eq!(starts(&before_switch), 1, "the started half landed: s1");
+    assert_eq!(finishes(&before_switch), 1, "the finished half landed: s1");
+    // The switch: the same two set_ calls the CLI rewire funnel makes.
+    wire(&recaller, &s2);
+    fire(&recaller, "second");
+    assert_eq!(
+        file_lines(&s1),
+        before_switch,
+        "the switched-away file stays byte-identical"
+    );
+    let after = file_lines(&s2);
+    assert_eq!(starts(&after), 1, "the new session owns the started half");
+    assert_eq!(
+        finishes(&after),
+        1,
+        "the new session owns the finished half"
+    );
+    assert_eq!(
+        super::count_recent_sessions(&sessions.sessions_dir(), None, Some(&s2)),
+        1,
+        "the gate counts the OTHER session only — the live one is excluded"
+    );
 }
 
 // ---------------------------------------------------------------------------

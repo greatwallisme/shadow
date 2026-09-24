@@ -872,6 +872,7 @@ async fn run_tui(
             question_gate: &question_gate,
             question_rx,
             memory_rx,
+            memory_tx: Some(memory_tx.clone()),
             tool_context: &tool_context,
             shutdown_rx,
             hangup_tx,
@@ -1433,12 +1434,16 @@ pub(crate) async fn run_partial_compact_command(
 /// when a session store is present — the active pointer moves to a fresh
 /// fork-at-zero child, so everything submitted afterwards lands in a new
 /// session file while the old file stays byte-identical and resumable (the
-/// claude-code /clear semantics). On failure the pointer is untouched — no
-/// half-switched state (the 073 discipline).
+/// claude-code /clear semantics). The memory wiring follows the pointer
+/// (contract 160 revision): the child receives the subsequent turn-end
+/// lifecycle persistence and is the id the count gate excludes. On failure
+/// the pointer is untouched — no half-switched state (the 073 discipline).
 pub(crate) fn run_clear_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: &mut Option<String>,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
 ) -> Result<(), String> {
     let mut child_session = session_id.clone();
     if let (Some(store), Some(sid)) = (store, session_id.as_deref()) {
@@ -1451,6 +1456,7 @@ pub(crate) fn run_clear_command(
     }
     agent.clear_session();
     *session_id = child_session;
+    crate::rewire_memory_session(recaller, store, session_id.as_deref(), memory_tx);
     Ok(())
 }
 
@@ -1851,6 +1857,10 @@ fn rewind_mode(label: &str) -> RewindMode {
 /// at the checkpoint seq and resumes the child; the original prompt
 /// comes back to the editor. Returns the refill text when the
 /// conversation half ran and a prompt followed the checkpoint.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the rewind consumes the loop's distinct collaborators and the memory rewire rides the same funnel as /clear and /resume — a facade struct would hide which arm touches what"
+)]
 fn execute_rewind(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
@@ -1859,6 +1869,8 @@ fn execute_rewind(
     checkpoints: &[shadow_rollout::CheckpointFact],
     target_seq: u64,
     mode: RewindMode,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
 ) -> Option<String> {
     let want_code = matches!(mode, RewindMode::Code | RewindMode::CodeAndConversation);
     let want_conversation = matches!(
@@ -1930,7 +1942,9 @@ fn execute_rewind(
         let forked = store
             .fork(&sid, agent.model(), Some(target_seq))
             .map_err(|e| e.to_string())
-            .and_then(|child| resume_into_session(agent, store, session_id, model, &child));
+            .and_then(|child| {
+                resume_into_session(agent, store, session_id, model, &child, recaller, memory_tx)
+            });
         match forked {
             Ok(_) => {
                 conversation_note.push_str(" · conversation rewound");
@@ -1986,9 +2000,16 @@ pub(crate) fn resume_into_session(
     session_id: &mut Option<String>,
     model: &mut Model,
     target: &str,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
     *session_id = Some(target.to_owned());
+    // The memory wiring follows the switch (contract 160 revision): the
+    // resumed session owns the subsequent turn-end lifecycle persistence
+    // and is the id the count gate excludes — the boot wiring alone left
+    // both on the startup session (the H-2 failure).
+    crate::rewire_memory_session(recaller, Some(store), Some(target), memory_tx);
     // Contract 205: the session header is the profile's resume-time single
     // source on EVERY resume face — the mid-session switch re-points the
     // status-bar marker at the target session's own header (205 review F4:
@@ -2860,6 +2881,11 @@ struct TuiLoop<'a> {
     question_gate: &'a shadow_core::tools::ParkQuestionGate,
     question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     memory_rx: tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,
+    /// The live face the memory sink forwards to (the boot
+    /// `wire_memory_session` sender): a clone rides every switch-point
+    /// rewire so `/clear`, `/compact` and `/resume` keep ONE feed channel
+    /// (contract 160 revision, the H-2 fix).
+    memory_tx: Option<tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
     tool_context: &'a shadow_core::ToolContext,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
@@ -2918,6 +2944,7 @@ async fn event_loop(
         question_gate,
         mut question_rx,
         mut memory_rx,
+        memory_tx,
         tool_context,
         mut shutdown_rx,
         hangup_tx,
@@ -3479,6 +3506,17 @@ async fn event_loop(
                             if let Some(child) = outcome.session_id {
                                 *session_id = Some(child);
                             }
+                            // The memory wiring follows the fork (contract
+                            // 160 revision, the H-2 fix): the compacted
+                            // continuation owns the subsequent lifecycle
+                            // persistence and is the id the count gate
+                            // excludes.
+                            crate::rewire_memory_session(
+                                recaller,
+                                store.as_ref(),
+                                session_id.as_deref(),
+                                memory_tx.as_ref(),
+                            );
                             shadow_tui::render::insert_pivot_notice(
                                 &mut model.blocks,
                                 pivot,
@@ -3566,6 +3604,8 @@ async fn event_loop(
                             &checkpoints,
                             seq,
                             mode,
+                            recaller,
+                            memory_tx.as_ref(),
                         );
                         if let Some(text) = refill {
                             prompt.clear();
@@ -3715,12 +3755,19 @@ async fn event_loop(
                                     .map_err(|e| e.to_string())
                             })
                             .and_then(|child| {
-                                resume_into_session(agent, store, session_id, model, &child).map(
-                                    |notice| {
-                                        let parent8: String = parent_id.chars().take(8).collect();
-                                        format!("Forked from {parent8} · {notice}")
-                                    },
+                                resume_into_session(
+                                    agent,
+                                    store,
+                                    session_id,
+                                    model,
+                                    &child,
+                                    recaller,
+                                    memory_tx.as_ref(),
                                 )
+                                .map(|notice| {
+                                    let parent8: String = parent_id.chars().take(8).collect();
+                                    format!("Forked from {parent8} · {notice}")
+                                })
                             });
                         match forked {
                             Ok(notice) => model.info_notice(notice),
@@ -3741,7 +3788,15 @@ async fn event_loop(
                         model.resume_picker = None;
                         resume_all.clear();
                         if let (Some(store), Some(id)) = (store.as_ref(), selected) {
-                            match resume_into_session(agent, store, session_id, model, &id) {
+                            match resume_into_session(
+                                agent,
+                                store,
+                                session_id,
+                                model,
+                                &id,
+                                recaller,
+                                memory_tx.as_ref(),
+                            ) {
                                 Ok(notice) => model.info_notice(notice),
                                 Err(e) => model.error_notice(format!("Error resuming: {e}")),
                             }
@@ -4001,6 +4056,7 @@ async fn event_loop(
                     shutdown_rx.clone(),
                     tool_context,
                     recaller,
+                    memory_tx.as_ref(),
                     &dispatcher,
                     flags,
                     command_profile,
@@ -4137,6 +4193,7 @@ async fn submit_route(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
     dispatcher: &shadow_commands::CommandDispatcher,
     flags: Option<&shadow_flags::FlagState>,
     command_profile: shadow_protocol::StartupProfile,
@@ -4268,6 +4325,11 @@ async fn submit_route(
                     if let Some(child) = outcome.session_id {
                         *session_id = Some(child);
                     }
+                    // The memory wiring follows the fork (contract 160
+                    // revision, the H-2 fix): the compacted continuation
+                    // owns the subsequent lifecycle persistence and is the
+                    // id the count gate excludes.
+                    crate::rewire_memory_session(recaller, store, session_id.as_deref(), memory_tx);
                     for event in outcome.events {
                         model.apply(event);
                     }
@@ -4291,7 +4353,7 @@ async fn submit_route(
         // file stays resumable), a cleared message store and a
         // folded timeline either way.
         SubmitRoute::Clear => {
-            match run_clear_command(agent, store, session_id) {
+            match run_clear_command(agent, store, session_id, recaller, memory_tx) {
                 Ok(()) => {
                     model.clear_timeline();
                     model.reset_session_counters();
@@ -4529,7 +4591,9 @@ async fn submit_route(
                     *resume_all = open_resume_picker(store, model, None);
                 }
                 Some((_, ResumeMatch::Exact(id))) => {
-                    match resume_into_session(agent, store, session_id, model, &id) {
+                    match resume_into_session(
+                        agent, store, session_id, model, &id, recaller, memory_tx,
+                    ) {
                         Ok(notice) => model.info_notice(notice),
                         Err(e) => model.error_notice(format!("Error resuming: {e}")),
                     }
@@ -9988,6 +10052,8 @@ mod tests {
             &checkpoints,
             checkpoint_seq,
             super::RewindMode::Code,
+            None,
+            None,
         );
         assert!(refill.is_none(), "no prompt refill on the code-only arm");
         assert_eq!(
@@ -10056,6 +10122,8 @@ mod tests {
             &checkpoints,
             checkpoint_seq,
             super::RewindMode::Code,
+            None,
+            None,
         );
         assert!(refill.is_none(), "the code arm never refills");
         assert_eq!(
@@ -10106,6 +10174,8 @@ mod tests {
             &checkpoints,
             checkpoint_seq,
             super::RewindMode::Conversation,
+            None,
+            None,
         );
         assert_eq!(
             refill.as_deref(),
@@ -10175,6 +10245,8 @@ mod tests {
             &checkpoints,
             checkpoint_seq,
             super::RewindMode::CodeAndConversation,
+            None,
+            None,
         );
         assert_eq!(refill.as_deref(), Some("tweak src/lib.rs again"));
         let child = session_id.expect("active session switched");
@@ -10217,6 +10289,8 @@ mod tests {
             &checkpoints,
             checkpoint_seq,
             super::RewindMode::Code,
+            None,
+            None,
         );
         // The parent stream gained the restore-safety line.
         let parent = store.resume(&id).expect("resumes");
@@ -14702,7 +14776,8 @@ mod tests {
         let mut agent = compactable_agent(20);
         agent.inject("pre-clear context").expect("injects");
         let mut active = Some(parent.clone());
-        super::run_clear_command(&mut agent, Some(&store), &mut active).expect("clear succeeds");
+        super::run_clear_command(&mut agent, Some(&store), &mut active, None, None)
+            .expect("clear succeeds");
         let child = active.expect("pointer switched to the child");
         assert_ne!(child, parent, "the active session is a NEW session");
         assert!(
@@ -14733,7 +14808,7 @@ mod tests {
         let mut agent = compactable_agent(20);
         agent.inject("pre-clear context").expect("injects");
         let mut active = Some("missing-parent".to_owned());
-        let err = super::run_clear_command(&mut agent, Some(&store), &mut active)
+        let err = super::run_clear_command(&mut agent, Some(&store), &mut active, None, None)
             .expect_err("fork of an unknown session fails");
         assert!(
             err.contains("session fork failed") && err.contains("missing-parent"),
@@ -16939,9 +17014,16 @@ mod tests {
         let mut agent = resume_test_agent();
         let mut model = Model::new();
         let mut session_id: Option<String> = None;
-        let notice =
-            super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &id)
-                .expect("resumes");
+        let notice = super::resume_into_session(
+            &mut agent,
+            &store,
+            &mut session_id,
+            &mut model,
+            &id,
+            None,
+            None,
+        )
+        .expect("resumes");
         assert_eq!(session_id.as_deref(), Some(id.as_str()), "same id in place");
         assert!(
             notice.contains(&id.chars().take(8).collect::<String>() as &str),
@@ -16967,8 +17049,16 @@ mod tests {
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Full;
         let mut session_id: Option<String> = None;
-        super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &minimal_id)
-            .expect("resumes");
+        super::resume_into_session(
+            &mut agent,
+            &store,
+            &mut session_id,
+            &mut model,
+            &minimal_id,
+            None,
+            None,
+        )
+        .expect("resumes");
         assert_eq!(
             model.startup_profile,
             shadow_protocol::StartupProfile::Minimal,
@@ -17003,8 +17093,16 @@ mod tests {
         // The previous session's flow must not leak through the switch.
         model.apply(turn_usage_event(1, 4_100, 900, 900));
         let mut session_id: Option<String> = None;
-        super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &id)
-            .expect("resumes");
+        super::resume_into_session(
+            &mut agent,
+            &store,
+            &mut session_id,
+            &mut model,
+            &id,
+            None,
+            None,
+        )
+        .expect("resumes");
         assert_eq!(
             model.usage_flow(),
             (1_100, 200),
@@ -17070,6 +17168,7 @@ mod tests {
             &mut rx,
             shutdown_rx,
             &tool_context,
+            None,
             None,
             &dispatcher,
             None,
@@ -18047,6 +18146,61 @@ mod tests {
         assert!(
             super::skill_slash_activation_event(&agent, "/nope").is_none(),
             "an unknown name activates nothing"
+        );
+    }
+
+    #[test]
+    fn test_rewire_memory_session_retargets_sources() {
+        // The H-2 funnel's CLI face: `rewire_memory_session` re-points the
+        // recaller's session-count inputs at the switched-to session and
+        // the startup id leaves the slot entirely (the sink/file semantics
+        // are pinned in shadow-core's
+        // test_session_switch_rewire_retargets_sink_and_gate).
+        let guard = TempDirGuard::new("rewire-memory-switch");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let s1 = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("session one");
+        let s2 = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("session two");
+        let provider = std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
+            "test-model",
+            Vec::new(),
+        ));
+        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let spill = guard.path.join("spill");
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(spill.clone(), spill));
+        let agent = std::sync::Arc::new(shadow_core::agent::AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn shadow_provider::Provider>,
+            std::sync::Arc::clone(&registry),
+            std::sync::Arc::clone(&context),
+        ));
+        let mem_dir = guard.path.join("mem");
+        let mem_store = shadow_memory::MemoryStore::open(&mem_dir).expect("memory store");
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            mem_store,
+            shadow_config::MemorySettings::default(),
+            provider,
+            &agent,
+            registry,
+            shadow_core::subagent::ChildBoundary::default(),
+        );
+        crate::wire_memory_session(&recaller, &store, Some(s1.clone()), None);
+        let wired = format!("{recaller:?}");
+        assert!(
+            wired.contains(&s1),
+            "the boot wiring points at the startup session: {wired}"
+        );
+        crate::rewire_memory_session(Some(&recaller), Some(&store), Some(&s2), None);
+        let switched = format!("{recaller:?}");
+        assert!(
+            switched.contains(&s2),
+            "the switch re-points the sources at the new session: {switched}"
+        );
+        assert!(
+            !switched.contains(&s1),
+            "the startup id is gone from the slot: {switched}"
         );
     }
 }

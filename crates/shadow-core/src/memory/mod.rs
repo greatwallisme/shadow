@@ -889,6 +889,8 @@ async fn run_turn_end_dream(
     sink: Option<MemoryEventSink>,
     notices: Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>,
     trace: Option<DebugTraceTx>,
+    started_emitted: &Arc<std::sync::atomic::AtomicBool>,
+    finished_emitted: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let probe = |message: String| {
         if let Some(trace) = trace.as_ref() {
@@ -921,6 +923,11 @@ async fn run_turn_end_dream(
             started_ts,
             DreamTrigger::TurnEnd.as_str(),
         )]);
+        // The exit drain's close-out pairs the started half only when one
+        // is on disk: the flag rises strictly after the append, and the
+        // two writes are adjacent sync code (no await between them), so an
+        // abort can never split this pair of statements.
+        started_emitted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     probe("turn-end dream: pass started".to_owned());
     let outcome = tokio::time::timeout_at(
@@ -972,6 +979,7 @@ async fn run_turn_end_dream(
     }
     if let Some(sink) = sink.as_ref() {
         sink(&[dream_finished_event(ok, &text)]);
+        finished_emitted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1259,6 +1267,29 @@ const LOCK_STALE_SECS: i64 = 3600;
 /// the future failed to return at a cooperative point at all).
 const DREAM_SETTLE_GRACE_SECS: u64 = 30;
 
+/// Slack the exit drain adds on top of the dream pass's own upper bound
+/// (`dream_timeout_secs` + [`DREAM_SETTLE_GRACE_SECS`]): the drain's wait
+/// is measured from ITS start, so it must be strictly longer than the
+/// pass's own backstop for a cooperative finish to always win the race —
+/// the close-out pairing below may only fire for a pass that truly could
+/// not finish (review H-3: the old single extract deadline was shorter
+/// than the pass's bound and aborted healthy passes into dangling
+/// DreamStarted halves).
+const DRAIN_DREAM_SLACK_SECS: u64 = 5;
+
+/// One tracked turn-end dream task: the handle the exit drain awaits,
+/// plus the two lifecycle flags the pass raises as its halves land in the
+/// session file. Drain's abort/timeout close-out pairs the started half
+/// only when it exists and the pass did not emit its own finished half —
+/// an aborted pre-start attempt stays silent (no inverse orphan), and a
+/// pass aborted in the instant after its own close-out is not paired
+/// twice.
+struct DreamInflight {
+    handle: tokio::task::JoinHandle<()>,
+    started_emitted: Arc<std::sync::atomic::AtomicBool>,
+    finished_emitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Minimum words for a user prompt to arm the prose gate (contract 160
 /// 2026-09-23; CC `MIN_WORD_COUNT` same value).
 const MIN_PROSE_WORDS: usize = 3;
@@ -1510,9 +1541,10 @@ pub struct MemoryRecaller {
     /// stranding a DreamStarted without its DreamFinished in the session
     /// file (the resume projection then shows a dreaming state nothing
     /// will clear) and, on a hard-exit path, leaving the consolidate lock
-    /// to its full stale window. Its own lock for the same reason as the
-    /// throttle clock above.
-    dream_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// to its full stale window. The in-flight flags ride the entry (the
+    /// H-3 revision) so drain's close-out pairs exactly the dangling half.
+    /// Its own lock for the same reason as the throttle clock above.
+    dream_task: std::sync::Mutex<Option<DreamInflight>>,
 }
 
 /// Manual `Debug` for the recaller: the sink holds an opaque closure that
@@ -1847,6 +1879,23 @@ impl MemoryRecaller {
             probe("dream arm: off (auto_dream_on_turn_end=false)".to_owned());
             return;
         }
+        // A live occupant holds the slot (the H-3+M-4 revision): a pass
+        // with dream_max_turns of reflection can outrun the scan throttle,
+        // and overwriting the slot would drop the flying pass out of
+        // drain's view — an orphaned DreamStarted at exit plus a stale
+        // lock window. The skip comes FIRST because it is not an attempt:
+        // no throttle stamp may burn on it.
+        let in_flight = match self.dream_task.lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|task| !task.handle.is_finished()),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_ref()
+                .is_some_and(|task| !task.handle.is_finished()),
+        };
+        if in_flight {
+            probe("dream arm: previous pass still in flight; skipping".to_owned());
+            return;
+        }
         let now = std::time::Instant::now();
         // Hours gate: the consolidation stamp's mtime is the last finished
         // attempt (contract 180, 2026-09-24 revision — the transient lock's
@@ -1920,13 +1969,34 @@ impl MemoryRecaller {
         let notices = Arc::clone(&self.pending_stale);
         // The handle rides its own slot (97afaf5 review F4): drain awaits
         // it at exit, so the pass outlives the last turn instead of dying
-        // with the runtime.
-        let spawned = tokio::spawn(async move {
-            run_turn_end_dream(inputs, Some(fork), sink, notices, Some(trace)).await;
-        });
+        // with the runtime. The lifecycle flags ride beside it (the H-3
+        // revision): drain's close-out pairs exactly the halves the pass
+        // left dangling.
+        let started_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned = {
+            let (started, finished) = (Arc::clone(&started_emitted), Arc::clone(&finished_emitted));
+            tokio::spawn(async move {
+                run_turn_end_dream(
+                    inputs,
+                    Some(fork),
+                    sink,
+                    notices,
+                    Some(trace),
+                    &started,
+                    &finished,
+                )
+                .await;
+            })
+        };
+        let tracked = DreamInflight {
+            handle: spawned,
+            started_emitted,
+            finished_emitted,
+        };
         match self.dream_task.lock() {
-            Ok(mut slot) => *slot = Some(spawned),
-            Err(poisoned) => *poisoned.into_inner() = Some(spawned),
+            Ok(mut slot) => *slot = Some(tracked),
+            Err(poisoned) => *poisoned.into_inner() = Some(tracked),
         }
     }
 
@@ -2004,12 +2074,18 @@ impl MemoryRecaller {
     /// Drains every in-flight / trailing extraction at exit (contract 160):
     /// awaits the current run, then executes the stashed trailing markers as
     /// one merged run over a FRESH fork of the still-alive session (the entry
-    /// points drain before dropping the agent), all under the configured
-    /// deadline — past it the remaining task is aborted (its writes are
-    /// atomic file writes, so a killed run leaves no half state) and no
-    /// orphan task outlives the process. Returns the session's accumulated
-    /// gate-denial diagnostics (the contract's diagnostic trail — the entry
-    /// points surface them on stderr).
+    /// points drain before dropping the agent). The extraction side runs
+    /// under the configured extract deadline; the turn-end dream pass gets
+    /// its own budget — its own upper bound (dream timeout + settle grace)
+    /// plus slack — because the pass's bound is longer than the extract
+    /// deadline and a healthy pass must never be aborted by the shorter
+    /// wait (the H-3 revision). Past either budget the task is aborted —
+    /// including the timeout race, where the handle would otherwise be
+    /// dropped detached and outlive the drain — and the dream close-out
+    /// pairs a dangling DreamStarted with `DreamFinished{ok:false}` so the
+    /// session file never keeps an unpaired half. Returns the session's
+    /// accumulated gate-denial diagnostics (the contract's diagnostic
+    /// trail — the entry points surface them on stderr).
     pub async fn drain(&self, agent: Option<&AgentLoop>) -> Vec<String> {
         if !self.settings.enabled {
             return Vec::new();
@@ -2017,27 +2093,64 @@ impl MemoryRecaller {
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(self.settings.extract_drain_timeout_secs);
         let handle = self.state.lock().await.inflight.take();
-        if let Some(handle) = handle {
-            if tokio::time::Instant::now() >= deadline {
+        if let Some(mut handle) = handle {
+            // Abort on the timeout path too: a timed-out wait drops the
+            // handle into `Timeout`, whose drop detaches the task — the
+            // "no orphan task outlives the process" promise needs the
+            // explicit abort (the H-3 drain rewrite). Past the deadline
+            // there is no wait at all: the abort is immediate.
+            let settled = tokio::time::Instant::now() < deadline
+                && tokio::time::timeout_at(deadline, &mut handle).await.is_ok();
+            if !settled {
                 handle.abort();
-            } else {
-                let _ = tokio::time::timeout_at(deadline, handle).await;
             }
         }
-        // The turn-end dream task, same discipline (97afaf5 review F4):
-        // awaited under the same deadline, aborted past it — its writes are
-        // atomic file writes, so a killed pass leaves no half state, and
-        // the session file is never left with a DreamStarted whose
-        // DreamFinished died with the runtime.
+        // The turn-end dream task under its OWN budget (97afaf5 review F4;
+        // the H-3 revision): the pass's upper bound is its cooperative
+        // dream timeout plus the settle grace, so the drain waits that
+        // span plus slack — a stuck pass resolves under its own backstop
+        // with its own pair, and only a pass that could not finish at all
+        // reaches the close-out, which pairs the started half it left in
+        // the session file (the resume projection would otherwise dream
+        // forever: only DreamFinished clears the status).
         let dream = match self.dream_task.lock() {
             Ok(mut slot) => slot.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
-        if let Some(dream) = dream {
-            if tokio::time::Instant::now() >= deadline {
-                dream.abort();
+        if let Some(DreamInflight {
+            mut handle,
+            started_emitted,
+            finished_emitted,
+        }) = dream
+        {
+            let dream_deadline = tokio::time::Instant::now()
+                + Duration::from_secs(
+                    self.settings.dream_timeout_secs
+                        + DREAM_SETTLE_GRACE_SECS
+                        + DRAIN_DREAM_SLACK_SECS,
+                );
+            let completed = if tokio::time::Instant::now() >= dream_deadline {
+                handle.abort();
+                false
             } else {
-                let _ = tokio::time::timeout_at(deadline, dream).await;
+                match tokio::time::timeout_at(dream_deadline, &mut handle).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(_)) => false,
+                    Err(_elapsed) => {
+                        handle.abort();
+                        false
+                    }
+                }
+            };
+            if !completed
+                && started_emitted.load(std::sync::atomic::Ordering::SeqCst)
+                && !finished_emitted.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(sink) = self.memory_sink.lock().ok().and_then(|slot| slot.clone())
+            {
+                sink(&[dream_finished_event(
+                    false,
+                    "warning: dream abandoned at exit",
+                )]);
             }
         }
         let has_pending = !self.pending.lock().await.is_empty();

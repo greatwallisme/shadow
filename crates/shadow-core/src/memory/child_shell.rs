@@ -7,10 +7,13 @@
 //!
 //! - **read-only pipelines**: every `|` segment must be a bare command from
 //!   the read-only set with no redirection, command substitution, background
-//!   or sequencing metacharacters — and the per-command write escapes
-//!   (`find -exec/-delete`, `sort -o`, …) are stripped from the argument
-//!   space. CC's deny text names the same family: "ls, find, grep, cat,
-//!   stat, wc, head, tail, and similar".
+//!   or sequencing metacharacters — and each command's write/execute
+//!   arguments are denied by name (the 2026-09-24 revision: the old strip
+//!   arms matched single token shapes, so `rg --pre`, `sort -oFILE` /
+//!   `--output=` / `--compress-program`, `find -fls/-fprint0` and
+//!   `tree -o` all slipped past as the first escape of their kind). CC's
+//!   deny text names the same family: "ls, find, grep, cat, stat, wc,
+//!   head, tail, and similar".
 //! - **`rm` confined to the store**: CC's `isRmCommand` port — exactly one
 //!   simple command, no redirections or environment assignments, no
 //!   recursion flags, no wildcards, every target an absolute path
@@ -21,21 +24,51 @@
 use std::path::Path;
 
 /// Commands whose every use is read-only (subject to the per-command
-/// argument blacklist below). Deliberately small: the children's job is
+/// argument deny lists below). Deliberately small: the children's job is
 /// orienting over the store and transcripts, not general shell work.
-/// `sort` rides the whitelist with its `-o` write escape stripped below —
-/// plain `sort` only reads its input (97afaf5 review F9: the escape strip
-/// existed while the command itself did not, an unreachable arm the
-/// whitelist rejection always short-circuited).
+/// `sort` rides the whitelist with its write/execute flags denied below —
+/// plain `sort` only reads its input (97afaf5 review F9: the escape
+/// handling existed while the command itself did not, an unreachable arm
+/// the whitelist rejection always short-circuited).
 const READONLY_COMMANDS: [&str; 16] = [
     "ls", "find", "grep", "rg", "cat", "stat", "wc", "head", "tail", "file", "du", "diff", "which",
     "tree", "md5sum", "sort",
 ];
 
-/// `find` predicates that execute or write — a read-only `find` never gets
-/// these (CC's read-only shell has the same escape hatch closed).
-const FIND_WRITE_FLAGS: [&str; 7] = [
-    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf",
+/// `rg` flags that execute or smuggle execution: `--pre` runs a command
+/// over every input file and `--pre-glob` scopes that face; `--config`
+/// reads flags from a file the child can write (the store's own `.md`
+/// files), so it can carry `--pre` in from disk. Both the bare flag (value
+/// in the next token) and the `=`-attached shape deny through the prefix
+/// match.
+const RG_EXEC_FLAGS: [&str; 3] = ["--pre", "--pre-glob", "--config"];
+
+/// `sort`'s write/execute flags: `-o`/`--output` redirect the sorted
+/// output to an arbitrary path, `--compress-program` executes a program on
+/// the temp files, `-T`/`--temporary-directory` points its scratch writes.
+/// Short options attach their value (`-oFILE`, `-TDIR`) and long options
+/// take the `=` form (`--output=FILE`), so every entry denies by prefix —
+/// the 2026-09-24 revision: the old arm matched only the bare `-o` token.
+const SORT_WRITE_FLAGS: [&str; 5] = [
+    "-o",
+    "--output",
+    "--compress-program",
+    "-T",
+    "--temporary-directory",
+];
+
+/// `tree`'s output-file flag (`tree -o FILE` writes the listing to an
+/// arbitrary path), the same attached-shape prefix as sort's `-o`.
+const TREE_WRITE_FLAGS: [&str; 1] = ["-o"];
+
+/// `find` primaries that execute or write — a read-only `find` never gets
+/// these (CC's read-only shell has the same escape hatch closed). The full
+/// writer list, not just the execution face: `-fprint`/`-fprint0`/
+/// `-fprintf`/`-fls` each write their listing to an arbitrary path (the
+/// 2026-09-24 revision added `-fls`/`-fprint0`, which slipped the old
+/// list).
+const FIND_WRITE_FLAGS: [&str; 9] = [
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
 /// Metacharacters that take a segment out of the read-only space: any
@@ -69,13 +102,24 @@ fn is_readonly_simple(segment: &str) -> bool {
         return false;
     }
     match head.as_str() {
-        "find" => !tokens
-            .iter()
-            .any(|token| FIND_WRITE_FLAGS.contains(&token.as_str())),
-        // `sort -o FILE` writes; plain `sort` only reads its input.
-        "sort" => !tokens.iter().any(|token| token == "-o"),
+        "find" => !has_denied_argument(&tokens, &FIND_WRITE_FLAGS),
+        "rg" => !has_denied_argument(&tokens, &RG_EXEC_FLAGS),
+        "sort" => !has_denied_argument(&tokens, &SORT_WRITE_FLAGS),
+        "tree" => !has_denied_argument(&tokens, &TREE_WRITE_FLAGS),
         _ => true,
     }
+}
+
+/// True when one of `flags` occurs among `tokens`. Matching is by prefix:
+/// a bare flag (value in the next token) matches exactly, while the
+/// attached short form (`sort -oFILE`) and the long option's `=` form
+/// (`sort --output=FILE`) deny through the same entry — one rule for the
+/// whole argument space, so a new attachment shape cannot reopen an
+/// escape.
+fn has_denied_argument(tokens: &[String], flags: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|token| flags.iter().any(|flag| token.starts_with(flag)))
 }
 
 /// CC `isRmCommand` (decoded 3714.js:103-133) port: exactly one simple

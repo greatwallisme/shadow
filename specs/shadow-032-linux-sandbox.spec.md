@@ -19,6 +19,16 @@ satisfies: [REQ-SHADOW-010]
 - 沙箱即边界立场（`sandbox_boundary`）：不提供依赖宿主的部分沙箱
 - `--approve` / `--no-approve` 一次性信任覆盖标志
 - 沙箱初始化失败必须显式报错（`init_error`），不静默降级为不安全模式
+- **exec 挂载注入面（2026-09-24 评审修订新增，用户定夺 D-1=a）**：SandboxGate
+  增按次声明额外挂载的执行入口（`exec_with_mounts`：调用方传入额外 rw/ro
+  目录清单），三实现统一支持——`local_direct` 直通 no-op、`bwrap` 追加
+  `--bind`/`--ro-bind`、容器模式追加对应挂载参数；路径必须绝对（沿用既有
+  校验）。消费者 = core 的记忆子代理沙箱包装（StoreExemptSandbox）：以该
+  入口注入 store(rw) + 转写目录(ro)，使 gate 放行的 bash 面（只读管线 +
+  store 内 `.md` rm，合约 160）在沙箱开启时与直连面同形可达——原「exec
+  因子代理无 bash 而不可达故不豁免」的前提随 160 的 2026-09-23 bash 入表
+  修订退役
+<!-- lint-ack: decision-coverage — 由 exec 挂载注入面三场景（按次注入/无额外挂载不变/相对路径拒绝）覆盖 -->
 
 ## 边界
 
@@ -40,8 +50,8 @@ satisfies: [REQ-SHADOW-010]
     过滤: test_sandbox_escape_rejected
     层级: 集成
   假设 沙箱已启用
-  当 工具进程尝试访问沙箱外路径
-  那么 访问被拒绝且不越界（`sandbox_boundary` 立场）
+  当 工具进程尝试读写沙箱外路径
+  那么 调用被拒绝且不越界（`sandbox_boundary` 立场）
 
 场景: 默认本地直连
   测试:
@@ -58,6 +68,28 @@ satisfies: [REQ-SHADOW-010]
   假设 启用工具路由隔离
   当 工具执行
   那么 执行发生在隔离环境（容器 / micro-VM）
+
+场景: exec 挂载注入面——按次声明额外挂载（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_sandbox_exec_with_extra_mounts
+    层级: 单元
+  当 以 `exec_with_mounts` 声明额外 rw 与 ro 目录后执行命令
+  那么 生效命令参数包含对应挂载项（bwrap --bind/--ro-bind、容器挂载参数
+  同形），声明目录在沙箱内按声明读写性可达
+
+场景: 无额外挂载时执行形状不变（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_sandbox_exec_without_extra_mounts_unchanged
+    层级: 单元
+  当 不声明任何额外目录调用 exec_with_mounts
+  那么 生效命令参数与既有 exec 完全一致（no-op 语义，三实现同判）
+
+场景: 相对路径额外挂载被拒绝（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_sandbox_extra_mount_rejects_relative_path
+    层级: 单元
+  当 exec_with_mounts 声明含相对路径的额外目录
+  那么 返回显式错误且不执行命令（绝对性校验与构造期同规）
 
 ### Rule: sandbox-config — 配置
 

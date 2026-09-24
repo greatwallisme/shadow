@@ -63,6 +63,11 @@ windows-sys = { workspace = true }
 # at SessionStore::append_batch); test-only, so the dependency direction
 # core → rollout stays one-way for production builds.
 tempfile = "3"
+# The H-3 drain-budget scenarios drive tokio's paused test clock (virtual
+# time: a stuck dream pass resolves instantly instead of after real
+# seconds); test-only, so production builds never compile the
+# time-control APIs.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
