@@ -1420,10 +1420,12 @@ pub fn dream_report_text(
     }
 }
 
-/// The DreamStarted/DreamFinished pair (single source for the manual / exit
-/// / turn-end arms' persistence face — the append renumbers seq; the
-/// started event keeps its pre-pass timestamp so the record reflects when
-/// the pass actually began).
+/// The DreamStarted/DreamFinished pair (the exit arm's persistence
+/// convenience, delegating to the two single-source constructors — the
+/// append renumbers seq; the started event keeps its pre-pass timestamp so
+/// the record reflects when the pass actually began. The turn-end and
+/// manual arms compose [`dream_started_event`] / [`dream_finished_event`]
+/// directly across their live pass).
 #[must_use]
 pub fn report_lifecycle_pair(
     started_ts: chrono::DateTime<Utc>,
@@ -1616,7 +1618,18 @@ impl std::fmt::Debug for MemoryRecaller {
                     .ok()
                     .and_then(|slot| slot.clone()),
             )
-            .field("memory_sink", &self.memory_sink.lock().map(|_| "wired"))
+            // The same inner-value shape as `session_sources` above (2026-09-24
+            // review L-5): `lock().map(|_| "wired")` handed the Debug
+            // formatter the Result shell, printing `Ok("wired")` whether or
+            // not a sink is wired at all.
+            .field(
+                "memory_sink",
+                &self
+                    .memory_sink
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|_| "wired")),
+            )
             .finish_non_exhaustive()
     }
 }

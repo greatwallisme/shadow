@@ -30,8 +30,11 @@ use std::sync::atomic::AtomicU64;
 
 use shadow_server::ServeState;
 use shadow_server::auth::{TokenAuth, TokenSource};
-use shadow_server::driver::{ServeHarness, ServeRunner};
+use shadow_server::driver::{ServeHarness, ServeRunner, TurnGuard};
 use shadow_webui::WebAssets;
+
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::err_out;
 use crate::out;
@@ -55,13 +58,17 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions) = match assemble_driver(startup_profile).await {
+    let (driver, questions, recaller) = match assemble_driver(startup_profile).await {
         Ok(assembled) => assembled,
         Err(e) => {
             err_out(format!("shadow: {e}"));
             return ExitCode::from(2);
         }
     };
+    // The single-flight guard is cloned out BEFORE the runner moves into
+    // the server state: the shutdown arm reads the already-admitted turn's
+    // occupancy after the server future (and the runner with it) is gone.
+    let turn_guard = driver.turn_guard();
     let state = ServeState {
         auth,
         assets: WebAssets::embedded(),
@@ -84,13 +91,77 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
             state.auth.display_token()
         )),
     }
-    match shadow_server::serve(addr, state).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            ExitCode::from(2)
+    // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
+    // server and the shutdown signal race. When the signal wins, the server
+    // future DROPS — the listener and every WS session close at once, so no
+    // new turn can be submitted — then the drain sequence waits out the
+    // already-admitted turn, drains the in-flight memory arms under their
+    // configured budgets, and the process exits with a complete session
+    // file (the drain's close-out pairs an abandoned DreamStarted, the H-3
+    // revision).
+    tokio::select! {
+        result = shadow_server::serve(addr, state) => match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                err_out(format!("shadow: {e}"));
+                ExitCode::from(2)
+            }
+        },
+        () = shutdown_signal() => {
+            shutdown_drain(recaller.as_deref(), &turn_guard).await;
+            ExitCode::SUCCESS
         }
     }
+}
+
+/// Resolves when the operator asks the serve process to stop: Ctrl-C
+/// (SIGINT) on every platform, SIGTERM additionally on Unix (contract 162
+/// graceful-shutdown arm). A failed SIGTERM registration (an
+/// effectively-unreachable OS error) degrades LOUDLY to the Ctrl-C-only
+/// arm — never a silent regression to the kill_on_drop shape.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                return;
+            }
+            Err(e) => err_out(format!(
+                "shadow: SIGTERM listener unavailable ({e}); Ctrl-C remains the shutdown path"
+            )),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// The signal arm's drain sequence (contract 162, decision D-2=a): the
+/// server future is already dropped (no new turn can be submitted), so the
+/// only live producer left is the already-admitted turn — a detached task
+/// whose end-of-turn `observe` spawns exactly the arms the drain awaits.
+/// Waiting out the single-flight slot first (bounded by the same
+/// `extract_drain_timeout_secs` budget — zero new configuration keys) means
+/// the drain sees every arm the final turn spawned; a turn still running
+/// past the budget hands its arms to the accepted-residual class the
+/// boundary records for kill -9 / crash. Without a recaller there is
+/// nothing to drain and the exit is immediate (the pre-existing turn-loss
+/// semantics).
+async fn shutdown_drain(
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    turn_guard: &TurnGuard,
+) {
+    let Some(recaller) = recaller else {
+        return;
+    };
+    let settle_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(recaller.settings().extract_drain_timeout_secs);
+    while turn_guard.is_in_flight() && tokio::time::Instant::now() < settle_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    crate::run::exit_drain_memory(recaller, None).await;
 }
 
 /// Assembles the real serve driver (contract 162, review-fixed): provider →
@@ -110,7 +181,14 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
 )]
 async fn assemble_driver(
     startup_profile: shadow_protocol::StartupProfile,
-) -> Result<(ServeRunner, Arc<shadow_core::tools::ParkQuestionGate>), String> {
+) -> Result<
+    (
+        ServeRunner,
+        Arc<shadow_core::tools::ParkQuestionGate>,
+        Option<Arc<shadow_core::memory::MemoryRecaller>>,
+    ),
+    String,
+> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     let config = match crate::run::precheck_hooks() {
@@ -269,9 +347,10 @@ async fn assemble_driver(
         startup_profile,
     )?;
     // The turn-end recaller (contract 160): serve sessions observe completed
-    // turns exactly like `shadow run` does. The exit-drain arm (`drain` /
-    // dream) is a long-lived-server non-goal: the process has no exit
-    // boundary to drain at — recorded in spec 162's excluded scope.
+    // turns exactly like `shadow run` does. The recaller is returned beside
+    // the runner so the shutdown arm (contract 162 graceful shutdown, the
+    // 2026-09-24 decision replacing the former excluded-scope note) can
+    // drain the in-flight arms on SIGINT / SIGTERM.
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         Arc::new(shadow_core::memory::MemoryRecaller::new(
             store,
@@ -312,8 +391,8 @@ async fn assemble_driver(
     // permanently inert — "no sessions dir wired" — and the spawned arms'
     // events never persisted). Live-feed forwarding stays `None`: the Web
     // UI's live face is the transport stream, persistence is this sink.
-    // The exit-drain arm remains the spec-162 excluded non-goal — this is
-    // per-session wiring, not an exit boundary.
+    // The exit boundary is the shutdown arm's drain (contract 162 graceful
+    // shutdown) — this is per-session wiring.
     if let Some(recaller) = recaller.as_ref() {
         crate::wire_memory_session(
             recaller,
@@ -322,5 +401,166 @@ async fn assemble_driver(
             None,
         );
     }
-    Ok((ServeRunner::new(Box::new(serve_harness)), questions))
+    Ok((
+        ServeRunner::new(Box::new(serve_harness)),
+        questions,
+        recaller,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shutdown_drain;
+
+    /// Temp project root removed on drop (the interactive tests' guard
+    /// shape, local to this module).
+    struct ServeTestDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ServeTestDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "shadow-serve-{tag}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_subsec_nanos()
+            ));
+            std::fs::create_dir_all(&path).expect("dir creates");
+            Self { path }
+        }
+    }
+
+    impl Drop for ServeTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// One quiet completed turn (the dream arm's observe input — two
+    /// events suffice; the arm reads the turn boundary, not the content).
+    fn quiet_turn() -> Vec<shadow_protocol::Event> {
+        vec![
+            shadow_protocol::Event {
+                seq: 1,
+                ts: chrono::Utc::now(),
+                turn_id: "t1".to_owned(),
+                kind: shadow_protocol::EventKind::TurnStarted {
+                    model: "test-model".to_owned(),
+                    provider: "scripted".to_owned(),
+                },
+                origin: None,
+            },
+            shadow_protocol::Event {
+                seq: 2,
+                ts: chrono::Utc::now(),
+                turn_id: "t1".to_owned(),
+                kind: shadow_protocol::EventKind::TextDelta {
+                    index: 0,
+                    text: "x".to_owned(),
+                },
+                origin: None,
+            },
+        ]
+    }
+
+    /// Spec 162 graceful-shutdown scenario (`test_serve_graceful_shutdown_
+    /// drains_memory`): the turn-end dream arm is IN FLIGHT when the
+    /// shutdown sequence runs. The drain waits the pass out under its own
+    /// budget, and the session file ends with the lifecycle pair complete —
+    /// zero dangling `DreamStarted` for the resume projection to trip on.
+    #[tokio::test]
+    async fn test_serve_graceful_shutdown_drains_memory() {
+        let guard = ServeTestDir::new("shutdown-drain");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        // Two prior sessions satisfy the count gate (default min 2, current
+        // excluded); the live session is created last and wired as `current`.
+        let _prior_a = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("prior session a");
+        let _prior_b = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("prior session b");
+        let session_id = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("live session");
+
+        let mem_store = shadow_memory::MemoryStore::open(&guard.path.join("mem")).expect("store");
+        // The 250 ms provider delay parks the pass mid-flight across the
+        // drain call — the exact "arm in flight" shape the scenario arms.
+        let provider = std::sync::Arc::new(
+            shadow_core::agent::ScriptedProvider::new(
+                "test-model",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "dream report".to_owned(),
+                }]],
+            )
+            .with_delay(std::time::Duration::from_millis(250)),
+        );
+        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let spill = guard.path.join("spill");
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(spill.clone(), spill));
+        let agent = shadow_core::agent::AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn shadow_provider::Provider>,
+            std::sync::Arc::clone(&registry),
+            context,
+        );
+        let settings = shadow_config::MemorySettings {
+            auto_extract: false,
+            // serve is a non-interactive face: the arms arm only under this
+            // flag (the same opt-in production serve requires).
+            auto_extract_noninteractive: true,
+            ..shadow_config::MemorySettings::default()
+        };
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            mem_store,
+            settings,
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn shadow_provider::Provider>,
+            &agent,
+            std::sync::Arc::clone(&registry),
+            shadow_core::subagent::ChildBoundary::default(),
+        );
+        // The production wiring point (97afaf5 review F6): the sink appends
+        // the arms' lifecycle events into THIS session file.
+        crate::wire_memory_session(&recaller, &store, Some(session_id.clone()), None);
+
+        // The turn completes; the turn-end dream spawns and stays in flight.
+        recaller
+            .note_user_prompt("please remember this lesson")
+            .await;
+        recaller.observe(&agent, &quiet_turn()).await;
+
+        // SIGTERM lands while the pass runs. The idle turn slot skips the
+        // settle wait; the drain awaits the dream task itself.
+        let turn_guard = std::sync::Arc::new(shadow_server::driver::TurnGuard::default());
+        shutdown_drain(Some(&recaller), &turn_guard).await;
+
+        let path = store
+            .sessions_dir()
+            .join(shadow_rollout::session_file_name(&session_id));
+        let raw = std::fs::read_to_string(&path).expect("session file reads");
+        let events: Vec<shadow_protocol::Event> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let started: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::DreamStarted { .. }))
+            .collect();
+        let finished: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::DreamFinished { .. }))
+            .collect();
+        assert_eq!(started.len(), 1, "exactly one started half: {events:?}");
+        assert_eq!(
+            finished.len(),
+            1,
+            "the finished half landed — the session file never keeps a dangling DreamStarted"
+        );
+        assert!(
+            started[0].ts < finished[0].ts,
+            "the pair reads began-then-ended: {:?} vs {:?}",
+            started[0].ts,
+            finished[0].ts
+        );
+    }
 }

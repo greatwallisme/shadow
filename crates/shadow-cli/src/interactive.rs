@@ -4393,15 +4393,15 @@ async fn submit_route(
                 render_filtered_dispatch(dispatcher, "dream", model);
                 return RouteOutcome::Handled;
             }
-            let started = shadow_protocol::Event {
-                seq: 0,
-                ts: shadow_core::agent::session_clock().now(),
-                turn_id: "dream".to_owned(),
-                kind: shadow_protocol::EventKind::DreamStarted {
-                    trigger: "manual".to_owned(),
-                },
-                origin: None,
-            };
+            // The lifecycle halves ride the core single-source constructors
+            // (2026-09-24 review L-4): the doc's "manual / exit / turn-end"
+            // claim is now literal, and the hand-built Event — the exact
+            // copy face the constructor review retired everywhere else — is
+            // gone. Same turn_id ("dream"), same trigger ("manual").
+            let started = shadow_core::memory::dream_started_event(
+                shadow_core::agent::session_clock().now(),
+                "manual",
+            );
             model.apply(started.clone());
             model.flush_text();
             // The pass runs under the compact arm's local
@@ -4444,22 +4444,15 @@ async fn submit_route(
                     }
                 }
             }
-            let finished = shadow_protocol::Event {
-                seq: 0,
-                ts: shadow_core::agent::session_clock().now(),
-                turn_id: "dream".to_owned(),
-                kind: shadow_protocol::EventKind::DreamFinished {
-                    // The ok face comes from the TYPED outcome,
-                    // never a string-prefix guess over the human
-                    // report (contract 180 revision, typed-ok
-                    // fix) — the canceled face inherits the inner
-                    // settle truth through `run_dream_command`
-                    // (hardcoded false retired, review finding 8).
-                    ok: report.ok,
-                    summary: report.text.clone(),
-                },
-                origin: None,
-            };
+            let finished = shadow_core::memory::dream_finished_event(
+                // The ok face comes from the TYPED outcome, never a
+                // string-prefix guess over the human report (contract 180
+                // revision, typed-ok fix) — the canceled face inherits the
+                // inner settle truth through `run_dream_command` (hardcoded
+                // false retired, review finding 8).
+                report.ok,
+                &report.text,
+            );
             model.apply(finished.clone());
             model.flush_text();
             // Both events ride the session file, seq renumbered
@@ -16031,6 +16024,49 @@ mod tests {
         assert!(!recaller.store().lock_path().exists(), "zero held lock");
     }
 
+    #[tokio::test]
+    async fn test_exit_dream_pair_stamps_started_before_pass() {
+        // Review L-3: the started half is stamped BEFORE the pass (the
+        // turn-end and manual arms' discipline) — the delayed provider makes
+        // the old post-pass evaluation observable as a misordered pair.
+        let guard = TempDirGuard::new("exit-dream-ts");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let session_id = store
+            .create("test-model", shadow_protocol::StartupProfile::Full)
+            .expect("session");
+        let provider = ScriptedProvider::new(
+            "test-model",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "dream report".to_owned(),
+            }]],
+        )
+        .with_delay(std::time::Duration::from_millis(120));
+        let (recaller, _mem_guard) = memory_recaller_with_provider("exit-ts", provider);
+        crate::run::run_exit_dream(&recaller, None, Some((&store, &session_id))).await;
+        let path = store
+            .sessions_dir()
+            .join(shadow_rollout::session_file_name(&session_id));
+        let raw = std::fs::read_to_string(&path).expect("session file reads");
+        let events: Vec<shadow_protocol::Event> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let started = events
+            .iter()
+            .rfind(|event| matches!(event.kind, shadow_protocol::EventKind::DreamStarted { .. }))
+            .expect("started half persisted");
+        let finished = events
+            .iter()
+            .rfind(|event| matches!(event.kind, shadow_protocol::EventKind::DreamFinished { .. }))
+            .expect("finished half persisted");
+        assert!(
+            started.ts < finished.ts,
+            "the pair reads began-then-ended (L-3): started {} vs finished {}",
+            started.ts,
+            finished.ts
+        );
+    }
+
     #[test]
     fn test_dream_shutdown_arm_sets_stop_and_redraws_structural() {
         // Contract 180 second revision (review finding 3/8): the interactive
@@ -16071,8 +16107,9 @@ mod tests {
             "the manual event pair lands in the session store"
         );
         assert!(
-            arm.contains("ok: report.ok"),
-            "the DreamFinished ok face rides the typed report"
+            arm.contains("dream_finished_event(") && arm.contains("report.ok,"),
+            "the DreamFinished ok face rides the typed report through the core \
+             single-source constructor (the L-4 retire of the hand-built Event)"
         );
     }
 

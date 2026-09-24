@@ -216,6 +216,15 @@ impl ServeRunner {
     pub fn is_in_flight(&self) -> bool {
         self.guard.is_in_flight()
     }
+
+    /// The shared single-flight guard (contract 162 shutdown face): the
+    /// CLI's shutdown arm clones it BEFORE the runner moves into the server
+    /// state, so the already-admitted turn's occupancy stays observable
+    /// after the server future — and the runner with it — is dropped.
+    #[must_use]
+    pub fn turn_guard(&self) -> Arc<TurnGuard> {
+        Arc::clone(&self.guard)
+    }
 }
 
 /// The single-flight lease passed through the driver face: the winner's

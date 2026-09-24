@@ -3509,8 +3509,7 @@ pub async fn run(
     // opted in, under its own `dream_timeout_secs` deadline. Both ride AFTER
     // the report — a memory write must never delay the answer's visibility.
     if let Some(recaller) = &recaller {
-        let denials = recaller.drain(Some(&agent)).await;
-        report_extraction_denials(&denials);
+        exit_drain_memory(recaller, Some(&agent)).await;
         if recaller.settings().auto_dream_on_exit {
             // The exit dream rides the session store when a session exists:
             // the audit export sees the DreamStarted{trigger:"exit"} /
@@ -3613,6 +3612,25 @@ pub(crate) fn report_extraction_denials(denials: &[String]) {
     }
 }
 
+/// The exit-face memory drain, single-sourced (contract 162 graceful-
+/// shutdown revision, review L-1): awaits the in-flight extraction and
+/// dream arms under their own configured budgets — `extract_drain_timeout_secs`
+/// for extraction, the pass's own `dream_timeout_secs` + settle grace for
+/// the dream — then surfaces the session's gate-denial diagnostics on
+/// stderr. The `run` exit arm passes the live loop (a pending-marker
+/// trailing run forks its prompt cache); the serve shutdown arm passes
+/// `None` (no live handle survives the assembly there — markers that never
+/// started left no events, so nothing can dangle); an embedded SDK host
+/// drives the same point through
+/// [`shadow_core::memory::MemoryRecaller::drain`] directly.
+pub(crate) async fn exit_drain_memory(
+    recaller: &shadow_core::memory::MemoryRecaller,
+    agent: Option<&shadow_core::agent::AgentLoop>,
+) {
+    let denials = recaller.drain(agent).await;
+    report_extraction_denials(&denials);
+}
+
 /// The exit-time dream consolidation (contract 160; 180 second revision):
 /// the LLM reflection pass under the consolidate lock, bounded by the
 /// operator's `dream_timeout_secs` (a slow reflection never wedges the exit
@@ -3634,6 +3652,9 @@ pub(crate) async fn run_exit_dream(
     agent: Option<&shadow_core::agent::AgentLoop>,
     session: Option<(&shadow_rollout::SessionStore, &str)>,
 ) {
+    // The started half is stamped BEFORE the pass (the turn-end and manual
+    // arms' discipline, review L-3): the pair then reads as began-then-ended.
+    let started_ts = shadow_core::agent::session_clock().now();
     // The cooperative deadline (the pass observes it internally); the outer
     // backstop adds one settle grace so the cooperative return — deadline
     // plus a real settle — always lands before the backstop drops anything.
@@ -3657,12 +3678,13 @@ pub(crate) async fn run_exit_dream(
     let (ok, text) = shadow_core::memory::dream_report_text(&outcome);
     err_out(format!("shadow: {text}"));
     // The lifecycle pair rides the session file (seq renumbered by the
-    // append) — the started event keeps its pre-pass timestamp so the
-    // record reflects when the exit dream actually began. The pair is the
-    // core single source the turn-end arm consumes too.
+    // append); `started_ts` was captured before the pass began, so the
+    // record reflects when the exit dream actually started, not when it
+    // ended (review L-3: the old post-pass evaluation stamped both halves
+    // at the end, contradicting the pair's own semantics).
     if let Some((store, session_id)) = session {
         let pair = shadow_core::memory::report_lifecycle_pair(
-            shadow_core::agent::session_clock().now(),
+            started_ts,
             shadow_core::memory::DreamTrigger::Exit.as_str(),
             ok,
             &text,
