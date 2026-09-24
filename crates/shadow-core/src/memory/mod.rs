@@ -1312,11 +1312,13 @@ async fn dream_pass(
 /// never an hour).
 const LOCK_STALE_SECS: i64 = 3600;
 
-/// The settle grace the turn-end arm's outer backstop adds (the exit arm's
-/// run.rs constant mirrored in core: the cooperative pass returns at its
-/// internal deadline plus a real settle; the backstop may only fire when
-/// the future failed to return at a cooperative point at all).
-const DREAM_SETTLE_GRACE_SECS: u64 = 30;
+/// The settle grace the turn-end and exit arms' outer backstops add (the
+/// single source for both arms — the exit arm consumes this constant and
+/// its former run.rs mirror is retired, review C-3): the cooperative pass
+/// returns at its internal deadline plus a real settle; the backstop may
+/// only fire when the future failed to return at a cooperative point at
+/// all.
+pub const DREAM_SETTLE_GRACE_SECS: u64 = 30;
 
 /// Slack the exit drain adds on top of the dream pass's own upper bound
 /// (`dream_timeout_secs` + [`DREAM_SETTLE_GRACE_SECS`]): the drain's wait

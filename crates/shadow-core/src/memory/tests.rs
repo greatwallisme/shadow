@@ -2637,7 +2637,7 @@ async fn test_turn_end_dream_default_enabled_and_fires() {
     // (no lock yet = never consolidated, two fresh sessions) the turn-end
     // attempt spawns the reflection and the lifecycle pair reports through
     // the wired sink with the turn_end trigger.
-    let sessions = temp_base("dream-fire-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-fire-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     write_session_file(&sessions, "current");
@@ -2681,7 +2681,7 @@ async fn test_turn_end_dream_respects_min_hours() {
     // anchor (97afaf5 review F1: the lock's RAII drop deletes it after
     // every pass, so an anchor read off the lock was None in the steady
     // state and the gate never blocked).
-    let sessions = temp_base("dream-hours-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-hours-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-hours", &sessions);
@@ -2704,7 +2704,7 @@ async fn test_turn_end_dream_respects_min_hours() {
 #[tokio::test]
 async fn test_turn_end_dream_respects_min_sessions() {
     // One fresh session under a min_sessions of 2 blocks the gate.
-    let sessions = temp_base("dream-count-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-count-sessions");
     write_session_file(&sessions, "s1");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-count", &sessions);
     recaller
@@ -2723,7 +2723,7 @@ async fn test_turn_end_dream_scan_throttle() {
     // The scan throttle stamps even a gate-blocked attempt: once the
     // sessions gate would pass on a later turn (files added), the throttle
     // window still blocks the re-scan — no fire until the window elapses.
-    let sessions = temp_base("dream-throttle-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-throttle-sessions");
     write_session_file(&sessions, "s1");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-throttle", &sessions);
     recaller
@@ -2785,7 +2785,7 @@ async fn test_turn_end_dream_lock_busy_emits_nothing() {
     // (97afaf5 review F5: the lifecycle pair used to straddle the lock
     // arbitration and land on every busy skip): a held lock → silent
     // skip, zero events, zero anchor move, held lock untouched.
-    let sessions = temp_base("dream-busy-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-busy-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-busy", &sessions);
@@ -2983,7 +2983,7 @@ async fn test_drain_dream_budget_outlasts_the_pass() {
     // extract deadline — a pass stuck past its cooperative deadline still
     // resolves under its outer backstop and lands its own finish half,
     // instead of being aborted by the drain into a dangling DreamStarted.
-    let sessions = temp_base("dream-drain-budget-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-drain-budget-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-budget", &sessions);
@@ -3095,7 +3095,7 @@ async fn test_dream_arm_in_flight_slot_not_overwritten() {
     // first pass flies skips instead of overwriting the slot — the flying
     // pass stays in drain's view, so the exit close-out pairs exactly its
     // landed DreamStarted.
-    let sessions = temp_base("dream-slot-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-slot-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-slot", &sessions);
@@ -3237,7 +3237,7 @@ async fn test_turn_end_dream_started_precedes_finish() {
     // BEFORE the pass begins and DreamFinished after it — the status bar
     // arms while the reflection is still running, never both-at-once at
     // completion.
-    let sessions = temp_base("dream-order-sessions");
+    let (sessions, _sessions_guard) = guarded_temp("dream-order-sessions");
     write_session_file(&sessions, "s1");
     write_session_file(&sessions, "s2");
     let (recaller, agent, seen, _guard) = dream_arm_over("dream-order", &sessions);

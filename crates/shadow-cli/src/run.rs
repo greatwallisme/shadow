@@ -825,10 +825,8 @@ pub(crate) fn reconstruct_messages_stamped(
             // 97afaf5 review caught `MemoryStaleReminder` (a family member
             // not named `*Injected`) falling into `_ => {}` here, and the
             // accessor's own doc forbids re-enumerating the family by hand.
-            kind if kind.injected_reminder_text().is_some() => {
-                if let Some(content) = kind.injected_reminder_text() {
-                    state.push_injected_user(content);
-                }
+            kind if let Some(content) = kind.injected_reminder_text() => {
+                state.push_injected_user(content);
             }
             EventKind::BashExec {
                 command,
@@ -3661,7 +3659,7 @@ pub(crate) async fn run_exit_dream(
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(recaller.settings().dream_timeout_secs);
     let outcome = tokio::time::timeout_at(
-        deadline + std::time::Duration::from_secs(EXIT_DREAM_SETTLE_GRACE_SECS),
+        deadline + std::time::Duration::from_secs(shadow_core::memory::DREAM_SETTLE_GRACE_SECS),
         shadow_core::memory::run_dream(
             recaller,
             agent,
@@ -3692,12 +3690,6 @@ pub(crate) async fn run_exit_dream(
         let _ = store.append_batch(session_id, &pair);
     }
 }
-
-/// The settle grace added to the exit arm's outer backstop (contract 180
-/// second revision): the cooperative pass returns at its internal deadline
-/// plus a real settle; the backstop may only fire when the future failed to
-/// return at a cooperative point at all.
-const EXIT_DREAM_SETTLE_GRACE_SECS: u64 = 30;
 
 #[cfg(test)]
 mod tests {
