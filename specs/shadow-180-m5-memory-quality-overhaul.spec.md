@@ -319,17 +319,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
 ## 完成条件
 
 ### Rule: dream-reflect — LLM 反思 dream
-
-场景: /dream 触发 LLM 反思四阶段（critical）
-  标签: critical
-  测试:
-    过滤: test_dream_command_runs_reflection_and_reports
-    层级: 集成
-  假设 记忆目录含冗余与矛盾条目且 provider 脚本化返回反思回合
-  当 执行 /dream
-  那么 分叉代理跑四阶段、settle 重建索引压回上限、DreamStarted/DreamFinished
-  事件落流、摘要回显时间线
-
 场景: settle 拒绝保留式——非法名文件留盘不索引（critical，2026-09-23 修订改钉）
   标签: critical
   测试:
@@ -366,15 +355,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   那么 摘要经与 settle 诊断标签同款的清洗（角度括号中性化、不可见剔除）
   并且 纯文本内容原样存活（timeline/stderr/session 三面继承干净形）
 
-场景: 纯代码 pass 退役守卫（critical）
-  标签: critical
-  测试:
-    过滤: test_legacy_dream_pass_removed_structural
-    层级: 守卫
-  当 扫描 shadow-memory 与消费面生产段
-  那么 DreamPass::run / absolutize_dates / replace_case_insensitive 定义
-  与调用不存在（零双轨）
-
 场景: dream 反思 prompt 两副本一致
   测试:
     过滤: test_dream_prompt_asset_matches_compiled_structural
@@ -391,15 +371,7 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   与 store 内 .md 的 rm 放行、越界写与写形 bash 被拒并留诊断
   （2026-09-23 二次修订：bash 入表，原 excludes_bash 守卫随工具面改钉）
 
-场景: 退出臂 LLM dream 超时与零孤儿
-  测试:
-    过滤: test_exit_dream_respects_timeout_no_orphan
-    层级: 集成
-  当 auto_dream_on_exit=true 且 dream 超过 dream_timeout_secs
-  那么 退出路径不等待超出上限、放弃不留孤儿任务；false 时零执行
-
 ### Rule: turn-end-dream — 回合末尝试臂（2026-09-23 二次修订新增）
-
 场景: 回合末臂默认开且门通过即触发（critical）
   标签: critical
   测试:
@@ -445,7 +417,7 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
 
 场景: drain 终止后生命周期对完整（2026-09-24 评审修订新增）
   测试:
-    过滤: test_dream_pair_completed_on_drain_deadline
+    过滤: test_drain_close_out_pairs_an_abandoned_started
     层级: 单元
   当 退出 drain 的 dream 段时限到而 pass 仍在飞
   那么 任务被终止且经 sink 补写 DreamFinished{ok:false}（abandoned 定性）
@@ -453,7 +425,7 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
 
 场景: 在飞 dream 槽位不被覆盖（2026-09-24 评审修订新增）
   测试:
-    过滤: test_dream_task_slot_inflight_skip
+    过滤: test_dream_arm_in_flight_slot_not_overwritten
     层级: 单元
   当 上一 dream 仍在跑而回合末再次通过全部门
   那么 新尝试静默跳过（probe 可见）、在飞任务保持被 drain 跟踪
@@ -466,14 +438,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   当 外层兜底 Elapsed（pass 被丢弃、settle 未跑）或 pass 返回 Err
   那么 整并戳 mtime 不变——下次尝试不被本次失败推迟 dream_min_hours
 
-场景: dream 门三键配置解析与非法值报错
-  测试:
-    过滤: test_dream_gate_keys_resolve_and_reject_invalid
-    层级: 单元
-  当 解析缺省配置与 dream_min_hours / dream_min_sessions /
-  dream_scan_throttle_secs 配置为 0 或负数的配置
-  那么 缺省得 4 / 2 / 600（用户给定），非法值启动以分类错误拒绝而非回落
-
 场景: 事件时序拆分——Started 先于 pass 落流（2026-09-23 三次修订新增）
   测试:
     过滤: test_turn_end_dream_started_precedes_finish
@@ -481,14 +445,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   当 回合末臂触发一次真实 dream（sink 捕获事件序）
   那么 DreamStarted 在 DreamFinished 之前到达（真实时序，非结束同批）、
   DreamFinished 携带类型化报告文本
-
-场景: 内容区 Saved/Improved 横幅（2026-09-23 三次修订新增）
-  测试:
-    过滤: test_memory_saved_banner_rendered
-    层级: 单元
-  当 TUI 收到 MemorySaved { verb: "saved"|"improved", topics } 事件
-  那么 时间线渲染「Saved N memories / Improved N memories — 文件清单」
-  通知（CC renderMemorySaved banner 同构）
 
 场景: stale 提醒下回合头注入（2026-09-23 三次修订新增，缓存纪律）
   测试:
@@ -500,14 +456,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   changed/已加载副本过期三段式）且 MemoryStaleReminder 事件随该回合流
   落盘——注入只发生在回合头尾追加、前缀字节不动（KV-cache 命中不受损）
 
-场景: wire v24 纯 additive 注册（2026-09-23 三次修订新增）
-  测试:
-    过滤: test_wire_v24_additive_kinds_roundtrip
-    层级: 单元
-  当 序列化/反序列化 memory_saved 与 memory_stale_reminder 事件并查迁移注册
-  那么 v24 步注册为 header-identity、两变体 serde roundtrip、审计面含
-  MemoryStaleReminder（模型实收内容可追）而 MemorySaved 不进审计
-
 场景: 门链 2C 探针（2026-09-23 三次修订新增，用户定夺带依据）
   测试:
     过滤: test_dream_arm_gate_probes_emit_debug_traces
@@ -516,60 +464,7 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   那么 每个出口都有一条 category=memory 的 trace 且文本携带判定依据
   （如 `hours gate blocks (age …s < …s)`）——`--debug` 面可见、TUI 零噪声
 
-### Rule: visibility — dreaming 状态与注入渲染
-
-场景: 状态栏黄色 dreaming... 随起随灭（critical）
-  标签: critical
-  测试:
-    过滤: test_status_bar_yellow_dreaming_starts_and_clears
-    层级: 集成
-  当 DreamStarted 事件到达 TUI
-  那么 状态栏显示黄色 dreaming...；DreamFinished 事件到达即消失
-  并且 手动 /dream 与退出臂两面均覆盖（事件驱动，TUI 零自行推断）
-
-场景: 记忆注入渲染为 reminder 样式块
-  测试:
-    过滤: test_memory_recall_injected_renders_as_notice
-    层级: 单元
-  当 MemoryRecallInjected 事件到达 TUI
-  那么 渲染为 system-reminder 样式时间线块并列出注入主题名
-
-场景: 截断 WARNING 时间线可见
-  测试:
-    过滤: test_index_truncation_notice_on_timeline
-    层级: 单元
-  当 装配期发生索引读时截断
-  那么 时间线落一条截断 notice（帽别 + 丢弃量）
-
-### Rule: config-and-guards — 配置键与守卫族
-
-场景: dream 两键样例镜像守卫
-  测试:
-    过滤: test_example_template_documents_dream_keys_structural
-    层级: 守卫
-  假设 shadow.toml.example 全文
-  当 扫描 [memory] 段
-  那么 dream_max_turns / dream_timeout_secs 样例与注释在场且与解析器键位
-  一一对应
-
-场景: dream 超时键非正整数启动报错
-  测试:
-    过滤: test_invalid_dream_timeout_rejected_at_startup
-    层级: 单元
-  当 dream_timeout_secs 配置为 0 或负数
-  那么 启动以分类错误拒绝而非回落默认
-
 ### Rule: dream-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
-
-场景: dream 生命周期进审计投影（critical）
-  标签: critical
-  测试:
-    过滤: test_dream_events_in_audit_projection
-    层级: 单元
-  当 对 DreamStarted / DreamFinished 事件跑 is_audit_event 与 audit project
-  那么 两变体均过门控且产出审计记录（trigger 与 ok/summary 摘要可见），
-  summary 经导出脱敏 sanitize（credential 形态清洗）
-
 场景: settle 统计真实（critical）
   标签: critical
   测试:
@@ -588,40 +483,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   工具约束句（只读 + rm 限记忆目录）；不含输出重定向、越界 rm、写旗标、
   状态变更指令形态（原「零管道」守卫随 bash 入表退役，两副本守卫同步）
 
-场景: 超时零孤儿锁（critical）
-  标签: critical
-  测试:
-    过滤: test_dream_timeout_releases_lock_no_orphan
-    层级: 单元
-  假设 反思回合持续超过 dream_timeout_secs（2006-09-03 二次修订：
-  测试必须以受控时钟或可阻塞 provider 真实越过 deadline——瞬时完成的
-  pass 恒真断言形态退役）
-  当 反思循环超支自行收口（协作截止触发，非外部 drop future）
-  那么 锁文件即刻释放（RAII guard Drop，不残留至 stale 窗口）、settle
-  已执行（存储合法态）、返回 DreamSkip::TimedOut 成因、后续 /dream
-  立即可用
-
-场景: 超时成因分型回报
-  测试:
-    过滤: test_dream_outcome_reports_distinct_causes
-    层级: 单元
-  当 锁被占、prompt 注入被拒、stale 锁竞争失败、超支自行收口四种成因
-  分别发生（二次修订：测试必须驱动真实路径产生各成因——同义反复断言
-  形态退役；注入被拒系防御臂——反思注入 prompt 恒非空故生产路径不可达，
-  其类型化回报经消费面文案穷尽与编译期枚举穷尽钉死；锁竞争经真实并发
-  持锁面驱动竞争家族判定）
-  那么 四种成因以可区分的类型化形态回报，文案不再统一折叠为
-  busy/锁占用误导（DreamOutcome::default() 当失败用法的形态退役）
-<!-- lint-ack: external-io-error-strength — 锁文件即被测行为面：Locked/竞争成因经真实临时 store 的锁文件与 fixture 边界驱动（fixture filesystem 系本地真实文件），无外部网络/真实服务依赖 -->
-
-场景: interactive ok 类型化直传
-  测试:
-    过滤: test_interactive_dream_ok_from_typed_outcome
-    层级: 单元
-  当 /dream 完成并构造 DreamFinished 事件
-  那么 ok 从类型化 DreamOutcome 直传、文案仅作展示（starts_with 前缀
-  反推退役）
-
 场景: 记忆层装配单次读取同源
   测试:
     过滤: test_memory_layer_single_read_with_truncation
@@ -631,18 +492,6 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   退役），两次查询间索引变化不产生警告与内容不一致
 
 ### Rule: dream-shutdown-fixes — 37f1737 轮复审修复（2026-09-03 二次修订新增）
-
-场景: TUI /dream shutdown 臂置停标记回渲染循环（critical）
-  标签: critical
-  测试:
-    过滤: test_dream_shutdown_arm_sets_stop_and_redraws_structural
-    层级: 守卫
-  当 扫描 interactive 生产区 /dream 路由段
-  那么 shutdown 臂置 stop 标记后即回渲染 select（段内无裸
-  `(&mut dream_fut).await`、无立即 break 弃跑构造报告形态）、draw 臂在场
-  持续绘制、DreamFinished 只由 future 自身的报告驱动上屏（复审 finding
-  3/8：屏面冻结与硬编码 ok:false 形态退役）
-
 场景: stop 标记协作收口——settle 与锁释放
   测试:
     过滤: test_dream_stop_marker_settles_and_releases_lock
@@ -652,31 +501,3 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   那么 停止子回合、跑 settle 收口、锁随 RAII guard 释放（零残留）、
   以 TimedOut 成因返回且 ok 反映 settle 真值（硬编码 false 退役）
 
-场景: interactive 手动臂 dream 两事件落盘
-  测试:
-    过滤: test_interactive_dream_events_persisted_to_store
-    层级: 集成
-  当 interactive /dream 手动臂完成一次收敛
-  那么 DreamStarted{trigger:"manual"} 与 DreamFinished{ok:直传, summary}
-  在 model.apply 之外同批 append 进会话 store（审计导出可达），文件内
-  两事件按 started → finished 序、seq 随批重编号连续
-<!-- lint-ack: implicit-dep — trigger 词汇 manual / exit 由本合约已定决策「可见性事件」EventKind::DreamStarted.trigger 词汇表单源定义，场景内重复 Given 即漂移 -->
-
-场景: run / interactive 退出臂事件落盘 trigger=exit
-  测试:
-    过滤: test_run_exit_dream_persists_events_trigger_exit
-    层级: 单元
-  当 run（headless）或 interactive 退出面以 auto_dream_on_exit 跑退出梦
-  （会话 store 在场）
-  那么 DreamStarted{trigger:"exit"} 与 DreamFinished{ok,summary} 落进会话
-  文件（stderr 文案照旧）；超支自行收口时 DreamFinished.ok 携带内层
-  settle 真值、summary 描述收口结果
-<!-- lint-ack: implicit-dep — trigger 词汇 manual / exit 由已定决策「可见性事件」词汇表单源定义（同上场景 ack） -->
-
-场景: 无会话 store 面零落盘
-  测试:
-    过滤: test_run_exit_dream_without_store_skips_persist
-    层级: 单元
-  当 rpc（065 豁免）或无会话 run 以退出梦收尾
-  那么 stderr 文案照旧、会话文件零新增（零落盘、零事件推送）、锁照常
-  释放

@@ -174,9 +174,31 @@ impl Sandbox {
     /// Builds the launch command for `argv0` in the active mode.
     ///
     /// Local direct runs the command as-is; bwrap wraps it in namespace
-    /// flags; container routes it through the runtime.
+    /// flags; container routes it through the runtime. Declares no extra
+    /// mounts — the per-call injection face is
+    /// [`Self::wrap_command_with_mounts`], which this method delegates to
+    /// with empty lists, so the no-extra-mounts face is identical by
+    /// CONSTRUCTION (contract 032, the 2026-09-24 review revision).
     #[must_use]
     pub fn wrap_command(&self, argv0: &str) -> Vec<String> {
+        self.wrap_command_with_mounts(argv0, &[], &[])
+    }
+
+    /// Builds the launch command for `argv0` with per-call extra mounts
+    /// (contract 032 exec-mount injection face, the 2026-09-24 review
+    /// revision): `extra_writable`/`extra_readonly` are appended AFTER the
+    /// configured mounts with the SAME per-mode shapes (bwrap
+    /// `--bind`/`--ro-bind`, container `--volume`), so a declared directory
+    /// is reachable inside this execution's jail exactly as a configured
+    /// one is. `local_direct` has no jail — the extras are a no-op there
+    /// (the direct subprocess already reaches every path).
+    #[must_use]
+    pub fn wrap_command_with_mounts(
+        &self,
+        argv0: &str,
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> Vec<String> {
         match self.config.mode {
             Mode::LocalDirect => vec![argv0.to_owned()],
             Mode::Bubblewrap => {
@@ -201,6 +223,16 @@ impl Sandbox {
                     cmd.push(render(path));
                     cmd.push(render(path));
                 }
+                for path in extra_writable {
+                    cmd.push("--bind".to_owned());
+                    cmd.push(render(path));
+                    cmd.push(render(path));
+                }
+                for path in extra_readonly {
+                    cmd.push("--ro-bind".to_owned());
+                    cmd.push(render(path));
+                    cmd.push(render(path));
+                }
                 cmd.push(argv0.to_owned());
                 cmd
             }
@@ -217,6 +249,16 @@ impl Sandbox {
                     cmd.push(format!("{target}:{target}:Z"));
                 }
                 for path in &self.config.readonly {
+                    let target = render(path);
+                    cmd.push("--volume".to_owned());
+                    cmd.push(format!("{target}:{target}:ro"));
+                }
+                for path in extra_writable {
+                    let target = render(path);
+                    cmd.push("--volume".to_owned());
+                    cmd.push(format!("{target}:{target}:Z"));
+                }
+                for path in extra_readonly {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
                     cmd.push(format!("{target}:{target}:ro"));
@@ -317,6 +359,66 @@ impl Sandbox {
     ) -> Result<ExecOutcome, Error> {
         let mut wrapped = self.wrap_command(&argv[0]);
         wrapped.extend(argv[1..].iter().cloned());
+        self.run_wrapped(&wrapped, run_timeout, cwd).await
+    }
+
+    /// Runs a command inside the sandbox with per-call extra mounts
+    /// (contract 032 exec-mount injection face, the 2026-09-24 review
+    /// revision): the jail for THIS execution additionally bind-mounts
+    /// `extra_writable` read-write and `extra_readonly` read-only. Relative
+    /// paths are refused before any command runs, on every mode — the same
+    /// absolute rule the init-time mount validation applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Boundary`] for a relative extra mount (nothing is
+    /// executed), and [`Error::Exec`] under the same faces as
+    /// [`Self::run_with_timeout`].
+    pub async fn exec_with_mounts(
+        &self,
+        argv: &[String],
+        run_timeout: Duration,
+        cwd: &Path,
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> Result<ExecOutcome, Error> {
+        Self::validate_extra_mounts(extra_writable, extra_readonly)?;
+        let mut wrapped = self.wrap_command_with_mounts(&argv[0], extra_writable, extra_readonly);
+        wrapped.extend(argv[1..].iter().cloned());
+        self.run_wrapped(&wrapped, run_timeout, cwd).await
+    }
+
+    /// The absolute-path rule the exec-mount face shares with the init-time
+    /// mount validation (contract 032): a relative extra mount would
+    /// resolve against an arbitrary process cwd — a boundary defect, not a
+    /// per-call detail — so it is refused before anything runs.
+    fn validate_extra_mounts(
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> Result<(), Error> {
+        for path in extra_writable.iter().chain(extra_readonly) {
+            if !path.is_absolute() {
+                return Err(Error::Boundary(format!(
+                    "extra mount paths must be absolute: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs an already-wrapped command vector — the shared launch body of
+    /// [`Self::run_with_timeout`] and [`Self::exec_with_mounts`].
+    ///
+    /// # Errors
+    ///
+    /// The same faces [`Self::run_with_timeout`] documents.
+    async fn run_wrapped(
+        &self,
+        wrapped: &[String],
+        run_timeout: Duration,
+        cwd: &Path,
+    ) -> Result<ExecOutcome, Error> {
         let mut builder = Command::new(&wrapped[0]);
         builder.args(&wrapped[1..]);
         // The command runs at the caller's working directory (contract 128
@@ -591,6 +693,35 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
             let outcome = self
                 .sandbox
                 .run_with_timeout(&argv, timeout, &owned_cwd)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(shadow_core::tools::SandboxedOutput {
+                output: outcome.output,
+                success: outcome.exit_code == Some(0),
+            })
+        })
+    }
+
+    fn exec_with_mounts(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: Duration,
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
+        // Same routing and ownership discipline as `exec` above: the
+        // command AND every borrowed list are owned before the future so
+        // nothing outlives the borrow; the mounts ride into
+        // `Sandbox::exec_with_mounts` (contract 032 exec-mount injection).
+        let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
+        let owned_cwd = cwd.to_owned();
+        let owned_writable = extra_writable.to_vec();
+        let owned_readonly = extra_readonly.to_vec();
+        Box::pin(async move {
+            let outcome = self
+                .sandbox
+                .exec_with_mounts(&argv, timeout, &owned_cwd, &owned_writable, &owned_readonly)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(shadow_core::tools::SandboxedOutput {

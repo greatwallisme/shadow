@@ -140,6 +140,31 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
   当 检查配置文件与会话日志
   那么 key 明文不存在且凭据经 keyring 存储
 
+
+### Rule: memory-gate-config-keys — 记忆门配置键族（2026-09-24 自 160/180 迁入）
+场景: 非法周期值启动报错
+  测试:
+    过滤: test_invalid_every_n_turns_rejected_at_startup
+    层级: 单元
+  当 extract_every_n_turns 配置为 0 或负数
+  那么 启动以分类错误拒绝而非回落默认
+
+场景: dream 门三键配置解析与非法值报错
+  测试:
+    过滤: test_dream_gate_keys_resolve_and_reject_invalid
+    层级: 单元
+  当 解析缺省配置与 dream_min_hours / dream_min_sessions /
+  dream_scan_throttle_secs 配置为 0 或负数的配置
+  那么 缺省得 4 / 2 / 600（用户给定），非法值启动以分类错误拒绝而非回落
+
+场景: dream 超时键非正整数启动报错
+  测试:
+    过滤: test_invalid_dream_timeout_rejected_at_startup
+    层级: 单元
+  当 dream_timeout_secs 配置为 0 或负数
+  那么 启动以分类错误拒绝而非回落默认
+
+
 ## 排除范围
 
 - 热加载语义（合约 019）

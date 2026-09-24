@@ -92,6 +92,17 @@ satisfies: [REQ-SHADOW-016]
   当 会话继续
   那么 主会话不中断且错误进入事件流
 
+### Rule: dream-audit-projection — dream 生命周期审计投影（2026-09-24 自 180 迁入）
+
+场景: dream 生命周期进审计投影（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_events_in_audit_projection
+    层级: 单元
+  当 对 DreamStarted / DreamFinished 事件跑 is_audit_event 与 audit project
+  那么 两变体均过门控且产出审计记录（trigger 与 ok/summary 摘要可见），
+  summary 经导出脱敏 sanitize（credential 形态清洗）
+
 ## 排除范围
 
 - SSO / RBAC / 集中策略 / 审计 dashboard（roadmap）

@@ -451,3 +451,29 @@ TUI（pi、claude-code、codex）观感差距大。
       再由 `vt100` 解析回 cell 矩阵）
   那么 两 cell 矩阵逐 cell 相等（字符+fg/bg/modifier）——真实终端后端所见与测试 golden 数学化一致，
       杜绝「测试通过但实际运行与设计不符」
+
+### Rule: memory-render-faces — 记忆呈现面（2026-09-24 自 180 迁入）
+场景: 内容区 Saved/Improved 横幅（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_memory_saved_banner_rendered
+    层级: 单元
+  当 TUI 收到 MemorySaved { verb: "saved"|"improved", topics } 事件
+  那么 时间线渲染「Saved N memories / Improved N memories — 文件清单」
+  通知（CC renderMemorySaved banner 同构）
+
+场景: 状态栏黄色 dreaming... 随起随灭（critical）
+  标签: critical
+  测试:
+    过滤: test_status_bar_yellow_dreaming_starts_and_clears
+    层级: 集成
+  当 DreamStarted 事件到达 TUI
+  那么 状态栏显示黄色 dreaming...；DreamFinished 事件到达即消失
+  并且 手动 /dream 与退出臂两面均覆盖（事件驱动，TUI 零自行推断）
+
+场景: 记忆注入渲染为 reminder 样式块
+  测试:
+    过滤: test_memory_recall_injected_renders_as_notice
+    层级: 单元
+  当 MemoryRecallInjected 事件到达 TUI
+  那么 渲染为 system-reminder 样式时间线块并列出注入主题名
+

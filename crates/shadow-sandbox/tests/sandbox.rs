@@ -359,6 +359,204 @@ fn test_no_approve_flag() {
     assert!(!apply_no_approve(false, false));
 }
 
+// --- Contract 032 exec-mount injection face (2026-09-24 review revision) ---
+
+#[tokio::test]
+async fn test_sandbox_exec_with_extra_mounts() {
+    // local_direct: the extras are a no-op (there is no jail to extend) and
+    // the command really runs.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let outcome = sandbox
+        .exec_with_mounts(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "echo mounts-ok".to_owned(),
+            ],
+            std::time::Duration::from_secs(5),
+            &std::env::temp_dir(),
+            &[PathBuf::from("/tmp/never-mounted-rw")],
+            &[PathBuf::from("/etc")],
+        )
+        .await
+        .expect("local exec with declared mounts");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(outcome.output.contains("mounts-ok"));
+
+    // Bubblewrap: the per-call extras ride the jail with the SAME shapes as
+    // the configured mounts, and they are REACHABLE — the extra rw target
+    // accepts writes from inside, the extra ro source reads through.
+    let temp = tempfile::tempdir().expect("temp workspace");
+    let extra_rw = tempfile::tempdir().expect("extra rw dir");
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![temp.path().to_path_buf()],
+        readonly: system_readonly_mounts(),
+        image: None,
+        no_approve: false,
+    };
+    match Sandbox::init(config).await {
+        Ok(sandbox) => {
+            let wrapped = sandbox.wrap_command_with_mounts(
+                "sh",
+                &[extra_rw.path().to_path_buf()],
+                &[PathBuf::from("/etc")],
+            );
+            let bind_pos = wrapped
+                .windows(3)
+                .position(|w| w[0] == "--bind" && w[1] == extra_rw.path().to_string_lossy())
+                .expect("extra rw mount declared");
+            let ro_pos = wrapped
+                .windows(3)
+                .position(|w| w[0] == "--ro-bind" && w[1] == "/etc")
+                .expect("extra ro mount declared");
+            let argv0_pos = wrapped.iter().position(|a| a == "sh").expect("tool argv");
+            assert!(
+                bind_pos < argv0_pos && ro_pos < argv0_pos,
+                "the declared mounts precede the tool argv: {wrapped:?}"
+            );
+            let probe = sandbox
+                .exec_with_mounts(
+                    &[
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        format!(
+                            "echo jail-write > {rw}/probe.md && cat /etc/hostname",
+                            rw = extra_rw.path().display()
+                        ),
+                    ],
+                    std::time::Duration::from_secs(10),
+                    &std::env::temp_dir(),
+                    &[extra_rw.path().to_path_buf()],
+                    &[PathBuf::from("/etc")],
+                )
+                .await
+                .expect("jailed exec with extra mounts");
+            assert_eq!(
+                probe.exit_code,
+                Some(0),
+                "both extras reachable inside the jail: {}",
+                probe.output
+            );
+            let landed = std::fs::read_to_string(extra_rw.path().join("probe.md"))
+                .expect("the jailed write landed on the host through the extra mount");
+            assert!(landed.contains("jail-write"));
+        }
+        Err(Error::Init(_)) => {
+            // Host without bwrap: init fails explicitly (contract 032) —
+            // the local_direct arm above still pins the entry's shape.
+        }
+        Err(other) => {
+            assert!(matches!(other, Error::Init(_)), "unexpected init failure");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_exec_without_extra_mounts_unchanged() {
+    // The no-op invariant (contract 032): exec_with_mounts with empty
+    // declarations produces the EXACT command face plain exec produces —
+    // structurally, because wrap_command itself delegates to
+    // wrap_command_with_mounts with empty lists.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    assert_eq!(
+        sandbox.wrap_command("cargo"),
+        sandbox.wrap_command_with_mounts("cargo", &[], &[]),
+        "local_direct argv identical with no extra mounts"
+    );
+    let plain = sandbox
+        .run(&["sh".to_owned(), "-c".to_owned(), "echo same".to_owned()])
+        .await
+        .expect("plain run");
+    let declared = sandbox
+        .exec_with_mounts(
+            &["sh".to_owned(), "-c".to_owned(), "echo same".to_owned()],
+            std::time::Duration::from_secs(5),
+            &std::env::temp_dir(),
+            &[],
+            &[],
+        )
+        .await
+        .expect("run with no extra mounts");
+    assert_eq!(plain.exit_code, declared.exit_code);
+    assert_eq!(plain.output, declared.output);
+
+    // The isolated modes keep the same identity when the backend exists.
+    for mode in [Mode::Bubblewrap, Mode::Container] {
+        let config = SandboxConfig {
+            mode,
+            writable: vec![workspace()],
+            readonly: vec![],
+            image: Some("alpine:3".to_owned()),
+            no_approve: false,
+        };
+        match Sandbox::init(config).await {
+            Ok(sandbox) => assert_eq!(
+                sandbox.wrap_command("ls"),
+                sandbox.wrap_command_with_mounts("ls", &[], &[]),
+                "{mode:?} argv identical with no extra mounts"
+            ),
+            // Backend absent on this host: explicit init failure, no
+            // downgrade (contract 032) — nothing to compare against.
+            Err(Error::Init(_)) => {}
+            Err(other) => {
+                assert!(matches!(other, Error::Init(_)), "unexpected init failure");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_extra_mount_rejects_relative_path() {
+    // The absolute rule (contract 032): a relative extra mount is refused
+    // BEFORE any command runs, on every mode — proven on local_direct with
+    // a marker file the refused command would have created.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let marker = std::env::temp_dir().join("shadow-032-relative-mount-marker");
+    let _ = std::fs::remove_file(&marker);
+    let result = sandbox
+        .exec_with_mounts(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("touch {}", marker.display()),
+            ],
+            std::time::Duration::from_secs(5),
+            &std::env::temp_dir(),
+            &[PathBuf::from("relative/store")],
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Boundary(msg)) if msg.contains("absolute")),
+        "a relative extra mount must be an explicit boundary error, got {result:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the refused command must not have executed"
+    );
+    // The rule covers the read-only list with the same verdict.
+    let result = sandbox
+        .exec_with_mounts(
+            &["sh".to_owned(), "-c".to_owned(), "echo no".to_owned()],
+            std::time::Duration::from_secs(5),
+            &std::env::temp_dir(),
+            &[],
+            &[PathBuf::from("relative/ro")],
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Boundary(msg)) if msg.contains("relative/ro")),
+        "a relative ro mount is refused with the same verdict, got {result:?}"
+    );
+}
+
 // --- Contract 122/127: capped child-output collection ---
 
 #[tokio::test]

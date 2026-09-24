@@ -210,6 +210,16 @@ pub struct SessionStore {
     root: PathBuf,
     counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, CountEntry>>>,
     fork_points: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Option<u64>>>>,
+    /// Serializes the append critical section (count read → seq numbering →
+    /// write → count-cache update) across the SAME store instance's writers,
+    /// uniformly on every platform (contract 003, the 2026-09-24 review
+    /// revision). The memory-task sink and the turn loop append to one
+    /// session file concurrently; on unix the `flock` below already orders
+    /// them, but the non-unix guard is a no-op, so without this mutex two
+    /// writers could read the same cached count and allocate the same
+    /// `start_seq`. On unix this is the same-process equivalent of the
+    /// `flock`; cross-process ordering stays the `flock`'s job.
+    append_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 /// The mtime + size of a session file at the time its count was cached, used
@@ -255,6 +265,7 @@ impl SessionStore {
             fork_points: std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            append_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -445,6 +456,15 @@ impl SessionStore {
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id)?;
+        // The append critical section is one unit (contract 003, the
+        // 2026-09-24 review revision): the count read, the seq allocation,
+        // the write and the count-cache bump must not interleave with the
+        // same store's other writer (the memory sink vs the turn loop), or
+        // both allocate the same start_seq on platforms without flock.
+        let _append_lock = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _lock = lock_file(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -567,6 +587,16 @@ impl SessionStore {
         // therefore never leave a pre-v6 file holding lines that file's
         // schema never defined (which would surface as Corrupt, not
         // VersionTooNew, on an older reader).
+        // The append critical section is one unit (contract 003, the
+        // 2026-09-24 review revision): everything from the count read to the
+        // count-cache update holds the in-process mutex, so the second
+        // writer (the memory sink racing the turn loop) cannot recompute the
+        // same start_seq on platforms without flock. Acquired after the
+        // all-live-only divert above — that path never touches a parent seq.
+        let _append_lock = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _lock = lock_file(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -2170,8 +2200,11 @@ fn lock_file(path: &Path) -> std::io::Result<FileLock> {
     Ok(FileLock(file))
 }
 
-/// A no-op lock guard on platforms without flock (Windows): the append is
-/// still atomic per fd; the advisory lock is a unix cross-process guard.
+/// A no-op lock guard on platforms without flock (Windows): same-process
+/// writers are serialized by `SessionStore`'s in-process append mutex
+/// (contract 003, the 2026-09-24 review revision) — atomic-per-fd writes do
+/// not order two read-modify-write critical sections. Cross-process writers
+/// to one session file remain unordered there (recorded, not overstated).
 #[cfg(not(unix))]
 struct FileLock;
 
@@ -2470,6 +2503,64 @@ mod tests {
             .expect("reads")
             .expect("log exists");
         assert_eq!(log.events.len(), 3, "new events are not swallowed");
+    }
+
+    #[test]
+    fn test_append_batch_concurrent_seq_monotonic() {
+        // Contract 003 (the 2026-09-24 review revision): two same-store
+        // writers (the memory-task sink and the turn loop's shape) appending
+        // concurrently serialize on the in-process append mutex — the second
+        // writer never recomputes the first one's start_seq, so the file
+        // reads as one strictly increasing run with no duplicate seq, and
+        // the count cache agrees with the disk rows afterwards.
+        let (root, _guard) = temp_root();
+        let store = std::sync::Arc::new(SessionStore::new(&root));
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let event = |n: u64| Event {
+            seq: 0,
+            ts: Utc::now(),
+            turn_id: format!("t{n}"),
+            kind: EventKind::UserPrompt {
+                text: format!("concurrent {n}"),
+                images: Vec::new(),
+            },
+            origin: None,
+        };
+        std::thread::scope(|scope| {
+            for writer in 0u64..2 {
+                let store = std::sync::Arc::clone(&store);
+                let id = id.clone();
+                scope.spawn(move || {
+                    for n in 0u64..25 {
+                        let batch = vec![event(writer * 25 + n)];
+                        store.append_batch(&id, &batch).expect("concurrent append");
+                    }
+                });
+            }
+        });
+        let path = store.session_path(&id).expect("session path");
+        let landed = count_events(&path).expect("counts");
+        assert_eq!(landed, 50, "every batch landed exactly one row");
+        let text = std::fs::read_to_string(&path).expect("reads");
+        let seqs: Vec<u64> = text
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<Event>(line).expect("parses").seq)
+            .collect();
+        assert_eq!(seqs.len(), 50, "one row per landed event");
+        assert_eq!(seqs[0], 1, "numbering starts at 1");
+        for (index, pair) in seqs.windows(2).enumerate() {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "seqs must be strictly increasing without gaps at {index}: {seqs:?}"
+            );
+        }
+        let counts = store.counts.read().expect("counts lock");
+        let (cached, _, _) = counts.get(&id).expect("cache entry");
+        assert_eq!(*cached, 50, "the count cache matches the disk rows");
     }
 
     #[test]

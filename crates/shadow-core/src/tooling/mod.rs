@@ -4878,6 +4878,16 @@ mod tests {
                 })
             })
         }
+        fn exec_with_mounts(
+            &self,
+            command: &str,
+            cwd: &std::path::Path,
+            timeout: std::time::Duration,
+            _extra_writable: &[std::path::PathBuf],
+            _extra_readonly: &[std::path::PathBuf],
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+            self.exec(command, cwd, timeout)
+        }
         fn check_path(&self, path: &std::path::Path) -> Result<(), String> {
             if path
                 .components()
@@ -5599,6 +5609,17 @@ mod tests {
             ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
             {
                 Box::pin(async { Err("not used".to_owned()) })
+            }
+            fn exec_with_mounts(
+                &self,
+                command: &str,
+                cwd: &Path,
+                timeout: std::time::Duration,
+                _extra_writable: &[std::path::PathBuf],
+                _extra_readonly: &[std::path::PathBuf],
+            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            {
+                self.exec(command, cwd, timeout)
             }
             fn check_path(&self, path: &Path) -> Result<(), String> {
                 if path.starts_with(&self.0) {
@@ -7383,6 +7404,19 @@ mod tests {
                     success: true,
                 })
             })
+        }
+        // The double models the boundary the bash tool crosses, not the
+        // mount engine: the recorded face is the command string, identical
+        // for both entries.
+        fn exec_with_mounts(
+            &self,
+            command: &str,
+            cwd: &std::path::Path,
+            timeout: std::time::Duration,
+            _extra_writable: &[std::path::PathBuf],
+            _extra_readonly: &[std::path::PathBuf],
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+            self.exec(command, cwd, timeout)
         }
         fn check_path(&self, _path: &std::path::Path) -> Result<(), String> {
             Ok(())

@@ -332,7 +332,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
 ## 完成条件
 
 ### Rule: auto-extract — 回合末自动沉淀
-
 场景: 回合完成自动产出记忆（critical；2026-09-23 修订改钉 CC 真形）
   标签: critical
   测试:
@@ -429,7 +428,7 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
 
 场景: bash 白名单参数逃逸拒绝（2026-09-24 评审修订新增）
   测试:
-    过滤: test_child_shell_escape_args_denied
+    过滤: test_child_shell_write_shapes_denied
     层级: 单元
   当 子代理 bash 请求携带写/执行参数的白名单命令（`rg --pre`、
   `sort -oFILE`、`sort --output=`、`sort --compress-program=`、
@@ -438,7 +437,7 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
 
 场景: 会话切换重接记忆面（2026-09-24 评审修订新增）
   测试:
-    过滤: test_memory_rewire_on_session_switch
+    过滤: test_session_switch_rewire_retargets_sink_and_gate
     层级: 单元
   当 /clear、/compact fork 或 /resume 切换会话后回合末记忆臂触发
   那么 生命周期/横幅事件落新会话文件、旧会话零追加，会话计数门排除
@@ -500,24 +499,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   并且 解析成功的主题仍获得重建索引行且无 settle 诊断
 
 ### Rule: config-keys — 配置族与守卫
-
-场景: 非法周期值启动报错
-  测试:
-    过滤: test_invalid_every_n_turns_rejected_at_startup
-    层级: 单元
-  当 extract_every_n_turns 配置为 0 或负数
-  那么 启动以分类错误拒绝而非回落默认
-
-场景: 周期字面量结构守卫（critical）
-  标签: critical
-  测试:
-    过滤: test_no_hardcoded_cadence_constants_structural
-    层级: 守卫
-  假设 shadow-core 与 shadow-cli 生产段源码
-  当 扫描抽取周期/回合帽/超时/dream 门参数（min_hours/min_sessions/
-  scan_throttle）的数值来源
-  那么 全部经 [memory] 键解析单点取得，无生产字面量（用户硬性要求钉死）
-
 场景: 提示词资产与编译副本一致守卫
   测试:
     过滤: test_extract_prompt_asset_matches_compiled_structural
@@ -525,18 +506,7 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   当 对比 specs/assets 与 crate 内两份抽取提示词字节
   那么 完全一致且含三类占位符标记（防资产漂移）
 
-场景: 样例模板镜像守卫
-  测试:
-    过滤: test_example_template_documents_memory_section
-    层级: 守卫
-  假设 shadow.toml.example 全文
-  当 扫描 [memory] 段
-  那么 十一键样例与注释在场且与解析器键位一一对应（2026-09-23 修订：
-  原六键 + auto_extract_noninteractive / auto_dream_on_turn_end /
-  dream_min_hours / dream_min_sessions / dream_scan_throttle_secs）
-
 ### Rule: index-recall — 索引常驻与消费
-
 场景: 记忆索引进入系统提示词（critical）
   标签: critical
   测试:
@@ -545,32 +515,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   假设 预置记忆目录含 MEMORY.md 两行索引与对应两个主题文件
   当 装配会话
   那么 系统提示词记忆层含该两行索引与首行绝对目录路径
-
-场景: 未受信项目记忆 store 零开启（评审修订 2026-09-01）
-  测试:
-    过滤: test_untrusted_project_memory_store_not_opened
-    层级: 集成
-  假设 项目预置 `.shadow/memory/MEMORY.md` 与主题文件但 `projectTrust` 为 false
-  当 解析会话记忆 store（`open_memory_store` 单点）
-  那么 返回 None（零读、零注入、零写入），记忆层为空——仓库预置索引
-  不进系统提示词；`[memory]` 开关保持 enabled 证明门是信任门非总开关
-
-场景: 受信项目记忆 store 落项目内（评审修订 2026-09-01）
-  测试:
-    过滤: test_trusted_project_memory_store_opens_in_project
-    层级: 集成
-  假设 项目受信
-  当 解析会话记忆 store 并种入一条记忆
-  那么 store 目录为 `<项目根>/.shadow/memory` 且索引行渲染进记忆层
-  （信任门不吞受信项目的记忆面）
-
-场景: 无配置装配信任门关闭（评审修订 2026-09-01）
-  测试:
-    过滤: test_memory_gate_missing_config_is_closed
-    层级: 单元
-  假设 `config: None` 装配形态
-  当 解析会话记忆 store
-  那么 返回 None（无配置视同未受信，绝不默认信任）
 
 场景: 空目录缺省零段落与会话内快照稳定
   测试:
@@ -587,7 +531,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   那么 全部行命中真实文件（read 消费闭环无死链）
 
 ### Rule: injection-hygiene — 注入卫生三面（2026-09-23 修订新增，MEM-2/R-3）
-
 场景: 索引层注入清洗
   测试:
     过滤: test_memory_layer_sanitizes_index_injection
@@ -624,7 +567,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   （自有 reminder 包裹文本不受影响）
 
 ### Rule: memory-quality — 抽取质量与主代理素养（2026-09-02 修订新增）
-
 场景: 抽取提示词四件套对齐 CC（critical）
   标签: critical
   测试:
@@ -660,8 +602,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   零产出时零横幅事件
 
 ### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
-<!-- lint-ack: bdd-implementation-detail-step — 「选择器」指召回选择器子代理（recall selector subagent）领域术语，非 UI 操作步骤 -->
-
 场景: 多词查询触发预取并注入命中主题
   测试:
     过滤: test_multiword_query_prefetch_injects_relevant_topics
@@ -698,7 +638,6 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   那么 零注入发生
 
 ### Rule: index-truncation-warning — 读时截断检测（2026-09-02 修订新增）
-
 场景: 超行帽读时截断并注入 WARNING（critical）
   标签: critical
   测试:
@@ -714,69 +653,7 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   当 MEMORY.md 超 25KiB（长行形态）时装配记忆层
   那么 注入内容在最后一个换行处截断且 WARNING 行指明字节帽触发
 
-### Rule: dream-and-manual — 收敛与手动补位
-
-场景: /dream 触发四阶段收敛并回显（critical）
-  标签: critical
-  测试:
-    过滤: test_dream_command_runs_consolidation_and_reports
-    层级: 集成
-  假设 记忆目录含超帽索引与重复条目夹具
-  当 执行 dream 命令
-  那么 DreamPass 四阶段执行、报告回显时间线、索引被压缩重写
-
-场景: 退出自动收敛按开关生效
-  测试:
-    过滤: test_auto_dream_on_exit_runs_passive_consolidation
-    层级: 集成
-  当 auto_dream_on_exit=true 时会话退出
-  那么 DreamPass 经同一入口执行且不阻塞退出路径；false 时零执行
-
-场景: 持锁二次执行返回忙
-  测试:
-    过滤: test_dream_busy_under_lock
-    层级: 单元
-  当 在锁已被占用的情况下执行 dream 命令
-  那么 返回忙提示且存储状态不受损、锁释放后可正常执行
-
-场景: /remember 写入并在下会话可见
-  测试:
-    过滤: test_remember_command_writes_and_next_session_injects
-    层级: 集成
-  当 执行带正文的 remember 命令后重新装配新会话
-  那么 新增主题文件、索引多一行、新会话系统提示词含该索引行
-
-场景: remember 缺参数返回用法错误
-  测试:
-    过滤: test_remember_without_text_fails_usage
-    层级: 单元
-  当 执行无正文的 remember 命令
-  那么 返回用法类错误且存储零写入
-
-场景: 纯 CJK 正文各占独立主题不互相覆盖
-  测试:
-    过滤: test_remember_cjk_text_gets_distinct_topics
-    层级: 集成
-  当 连续执行两条无安全字符集词的 /remember（纯中文正文）
-  那么 两条各落 manual-N 主题文件与两行索引、前一条正文不被后一条覆盖
-
-场景: dream 路由词边界
-  测试:
-    过滤: test_dream_route_requires_word_boundary
-    层级: 单元
-  当 提交 /dream、尾随空白的 /dream、/dreamxyz、/dreamscape reset
-  那么 前两者路由 Dream、后两者落入通用斜杠命令臂不被劫持
-
-场景: 注入旁路结构守卫
-  测试:
-    过滤: test_memory_only_via_compose_layer_structural
-    层级: 守卫
-  假设 shadow-cli 与 shadow-core 生产段源码文本
-  当 扫描记忆内容进入系统提示词的通道
-  那么 仅存在 compose 记忆层参数一条通道
-
 ### Rule: recall-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
-
 场景: 单文件 200 行 / 4KiB 截断与分型标注（critical）
   标签: critical
   测试:
@@ -835,40 +712,3 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   facts.timeout——卡住的工具调用按 per-call 超时收场而非挂满会话整回合
   墙钟（2026-09-03 二次修订超时分层）
 
-场景: run 面 recall 落盘序与对话序一致（critical）
-  标签: critical
-  测试:
-    过滤: test_run_recall_event_persisted_in_conversation_order
-    层级: 集成
-  当 一次性 run 触发召回并持久化
-  那么 会话文件行序为 prompt → turn events → recall（resume 的
-  reconstruct_messages 重建序与真实对话序逐字节一致）；--json 报告的
-  events 数组含 recall 事件（三传输面一致）。测试必须驱动生产消费臂
-  （真实 recaller + 真实 prefetch 结算 + 真实 inject + 真实会话 store
-  append 后读文件断言）——手推事件序自证形态退役（2026-09-03 二次修订）
-
-场景: rpc 面 park 时序
-  测试:
-    过滤: test_rpc_park_only_after_inject_validation
-    层级: 单元
-  当 agent.inject 校验失败（空消息等）
-  那么 预取未 park（零残留）、后续 run 不消费错配选择
-
-场景: rpc 面 parked 消费同权与清槽
-  测试:
-    过滤: test_rpc_run_paths_consume_parked_or_clear_on_reset
-    层级: 单元
-  当 可取消 run（单请求流，SDK 主路径）成功完成且 parked 槽有已结算选择
-  那么 与普通 run 面同权消费（take → collect → inject → 事件 push——
-  吞错零 push，三传输一致）
-  并且 agent.cancel 后 agent.reset 必须清空 parked 槽（reset 前选择不得
-  被 reset 后 run 消费，陈旧注入错配零残留）
-
-场景: 读时截断字节安全
-  测试:
-    过滤: test_truncate_index_multibyte_safe
-    层级: 单元
-  假设 MEMORY.md 含多字节 UTF-8 字符（中文索引行）且超 25KiB
-  当 truncate_index 执行且帽偏移落在字符内部
-  那么 回退到最后合法字符边界再找换行、零 panic、注入内容始终合法 UTF-8；
-  记忆层装配与截断警告单次读取同源

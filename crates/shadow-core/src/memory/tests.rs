@@ -808,6 +808,17 @@ impl crate::tools::SandboxGate for RecordingSandbox {
         })
     }
 
+    fn exec_with_mounts(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+        _extra_writable: &[std::path::PathBuf],
+        _extra_readonly: &[std::path::PathBuf],
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        self.exec(command, cwd, timeout)
+    }
+
     fn check_path(&self, path: &Path) -> Result<(), String> {
         if let Ok(mut log) = self.checked.lock() {
             log.push(path.display().to_string());
@@ -825,9 +836,14 @@ async fn test_extraction_child_inherits_parent_sandbox_with_store_exempt() {
     // parent gate at all.
     let (store, _guard) = guarded_store("sandbox");
     let sandbox = Arc::new(RecordingSandbox::default());
+    let store_dir = store.dir().to_path_buf();
+    let transcript_dir = store_dir
+        .parent()
+        .map_or_else(|| store_dir.clone(), Path::to_path_buf);
     let wrapper = super::StoreExemptSandbox {
         inner: Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>,
-        store_dir: store.dir().to_path_buf(),
+        store_dir: store_dir.clone(),
+        transcript_dir,
     };
     // Inside the store: exempt (the gate is never consulted — no check
     // recorded).
@@ -849,6 +865,194 @@ async fn test_extraction_child_inherits_parent_sandbox_with_store_exempt() {
         vec!["/etc/passwd".to_owned()],
         "only the out-of-store path reached the parent gate"
     );
+}
+
+/// A gate that records the per-call mounts an execution declared (the 032
+/// exec-mount face) instead of running anything.
+#[derive(Debug, Default)]
+struct MountRecordingGate {
+    mounts: std::sync::Mutex<Vec<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>>,
+}
+
+impl crate::tools::SandboxGate for MountRecordingGate {
+    fn exec(
+        &self,
+        _command: &str,
+        _cwd: &Path,
+        _timeout: std::time::Duration,
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        Box::pin(async { Err("exec must route through exec_with_mounts".to_owned()) })
+    }
+
+    fn exec_with_mounts(
+        &self,
+        _command: &str,
+        _cwd: &Path,
+        _timeout: std::time::Duration,
+        extra_writable: &[std::path::PathBuf],
+        extra_readonly: &[std::path::PathBuf],
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        if let Ok(mut log) = self.mounts.lock() {
+            log.push((extra_writable.to_vec(), extra_readonly.to_vec()));
+        }
+        Box::pin(async {
+            Ok(crate::tools::SandboxedOutput {
+                output: String::new(),
+                success: true,
+            })
+        })
+    }
+
+    fn check_path(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_store_exempt_sandbox_exec_declares_store_and_transcript_mounts() {
+    // Contract 032 exec-mount injection (the 2026-09-24 review revision):
+    // the wrapper's exec face declares the store read-write and the
+    // transcript directory read-only on EVERY execution, and forwards any
+    // caller-declared mounts concatenated — the gate-approved bash surface
+    // stays reachable inside a jailed deployment.
+    let (store, _guard) = guarded_store("sandbox-mounts");
+    let store_dir = store.dir().to_path_buf();
+    let transcript_dir = store_dir
+        .parent()
+        .map_or_else(|| store_dir.clone(), Path::to_path_buf);
+    let inner = Arc::new(MountRecordingGate::default());
+    let wrapper = super::StoreExemptSandbox {
+        inner: Arc::clone(&inner) as Arc<dyn crate::tools::SandboxGate>,
+        store_dir: store_dir.clone(),
+        transcript_dir: transcript_dir.clone(),
+    };
+    wrapper
+        .exec(
+            "rm stale.md",
+            Path::new("."),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("exec routes through the mount face");
+    // A caller's declared mounts ride BESIDE the exemption, never dropped.
+    let extra = std::path::PathBuf::from("/tmp/extra-ro");
+    wrapper
+        .exec_with_mounts(
+            "grep -r needle .",
+            Path::new("."),
+            std::time::Duration::from_secs(1),
+            &[],
+            std::slice::from_ref(&extra),
+        )
+        .await
+        .expect("the mount-carrying face routes");
+    let forwarded = {
+        let mut ro = vec![transcript_dir.clone()];
+        ro.push(extra);
+        (vec![store_dir.clone()], ro)
+    };
+    let log = inner
+        .mounts
+        .lock()
+        .map(|log| log.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        log,
+        vec![
+            (vec![store_dir.clone()], vec![transcript_dir.clone()]),
+            forwarded
+        ],
+        "every execution carries store(rw) + transcript(ro); caller mounts are forwarded"
+    );
+}
+
+/// A gate that REALLY executes the command as a local subprocess while
+/// keeping the exec-mount face mandatory — the local_direct semantics the
+/// production adapter gives. A dev-dependency on the sandbox crate would
+/// close the cycle (cargo would compile core twice and split the trait),
+/// so the production adapter's mount faces live in shadow-sandbox's own
+/// integration tests; this double carries the wrapper-routing end to end.
+#[derive(Debug, Default)]
+struct LocalExecGate;
+
+impl crate::tools::SandboxGate for LocalExecGate {
+    fn exec(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        self.exec_with_mounts(command, cwd, timeout, &[], &[])
+    }
+
+    fn exec_with_mounts(
+        &self,
+        command: &str,
+        cwd: &Path,
+        _timeout: std::time::Duration,
+        extra_writable: &[std::path::PathBuf],
+        extra_readonly: &[std::path::PathBuf],
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        // The 032 absolute rule applies exactly as in the production
+        // adapter: a relative mount is refused before anything runs.
+        for path in extra_writable.iter().chain(extra_readonly) {
+            if !path.is_absolute() {
+                let message = format!("extra mount paths must be absolute: {}", path.display());
+                return Box::pin(async move { Err(message) });
+            }
+        }
+        let spawned = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .output();
+        Box::pin(async move {
+            let out = spawned.map_err(|e| e.to_string())?;
+            Ok(crate::tools::SandboxedOutput {
+                output: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                success: out.status.success(),
+            })
+        })
+    }
+
+    fn check_path(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_sandboxed_store_rm_reaches_the_real_sandbox() {
+    // The 032 scenario end to end: through the wrapper's exec face, a
+    // gate-approved `rm` of a store `.md` path really EXECUTES as a
+    // subprocess (local_direct semantics) instead of dying on a boundary
+    // the wrapper never opened — and the declared mounts satisfy the
+    // absolute rule the sandbox face enforces.
+    let (store, _guard) = guarded_store("sandbox-rm-e2e");
+    let store_dir = store.dir().to_path_buf();
+    let transcript_dir = store_dir
+        .parent()
+        .map_or_else(|| store_dir.clone(), Path::to_path_buf);
+    let wrapper = super::StoreExemptSandbox {
+        inner: Arc::new(LocalExecGate),
+        store_dir: store_dir.clone(),
+        transcript_dir,
+    };
+    let target = store_dir.join("stale.md");
+    std::fs::write(&target, "stale\n").expect("writes the stale topic file");
+    let outcome = wrapper
+        .exec(
+            &format!("rm {}", target.display()),
+            &store_dir,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("the rm runs through the sandbox face");
+    assert!(outcome.success, "rm exits 0: {}", outcome.output);
+    assert!(!target.exists(), "the store .md is really gone");
 }
 
 #[tokio::test]
@@ -2673,6 +2877,103 @@ fn stalled_dream_arm(
     let (seen, sink) = captured_sink();
     recaller.set_memory_event_sink(sink);
     (recaller, agent, seen, guard)
+}
+
+#[tokio::test]
+async fn test_should_write_stamp_decides_completed_attempts_only() {
+    // Contract 180 (the 2026-09-24 second review revision): the stamp
+    // decision is a pure function. Completed attempts (success, typed skip,
+    // cooperative timeout) advance the hours-gate anchor; an errored pass,
+    // a busy/race lock skip and an outer-backstop discard never do — one
+    // thoroughly failed dream must not push the next attempt a whole
+    // dream_min_hours away.
+    let success = Ok(super::DreamOutcome {
+        ok: true,
+        ..Default::default()
+    });
+    let timed_out = Ok(super::DreamOutcome {
+        skip: Some(super::DreamSkip::TimedOut),
+        ..Default::default()
+    });
+    let inject_rejected = Ok(super::DreamOutcome {
+        skip: Some(super::DreamSkip::InjectRejected),
+        ..Default::default()
+    });
+    let locked = Ok(super::DreamOutcome {
+        skip: Some(super::DreamSkip::Locked),
+        ..Default::default()
+    });
+    let raced = Ok(super::DreamOutcome {
+        skip: Some(super::DreamSkip::LockRace),
+        ..Default::default()
+    });
+    let errored = Err(shadow_memory::MemoryError::Locked);
+    assert!(super::should_write_stamp(&success));
+    assert!(super::should_write_stamp(&timed_out));
+    assert!(super::should_write_stamp(&inject_rejected));
+    assert!(!super::should_write_stamp(&locked), "no attempt ran");
+    assert!(!super::should_write_stamp(&raced), "no attempt ran");
+    assert!(!super::should_write_stamp(&errored), "no settle ever ran");
+    // The backstop face: a real Elapsed (zero deadline against a pending
+    // future) must never write; a completed pass behind the backstop does.
+    let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+        .await
+        .expect_err("the zero deadline elapses");
+    assert!(!super::should_write_stamp_after_backstop(&Err(elapsed)));
+    assert!(super::should_write_stamp_after_backstop(&Ok(Ok(
+        super::DreamOutcome {
+            ok: true,
+            ..Default::default()
+        }
+    ))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_consolidation_stamp_untouched_on_abandon() {
+    // Contract 180 (the 2026-09-24 second review revision scenario): a pass
+    // discarded past its outer backstop (the hung provider outruns
+    // dream_timeout_secs + settle grace) leaves the consolidation stamp
+    // untouched — the attempt produced nothing and its settle never ran, so
+    // the next attempt must not be deferred by this one's failure.
+    let (sessions, _sessions_guard) = guarded_temp("dream-abandon-stamp-sessions");
+    write_session_file(&sessions, "s1");
+    write_session_file(&sessions, "s2");
+    let (recaller, agent, seen, _guard) = stalled_dream_arm("dream-abandon-stamp", &sessions);
+    recaller
+        .note_user_prompt("please remember this lesson")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let started = wait_for_events(&seen).await;
+    assert!(
+        started
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamStarted { .. })),
+        "the pass armed its started half: {started:?}"
+    );
+    assert!(
+        !recaller.store().consolidation_stamp_path().exists(),
+        "no stamp exists before any completed attempt"
+    );
+    // Drain with the default budget: the pass's own outer backstop (1s
+    // timeout + 30s settle grace) fires inside it, so the hung pass is
+    // DISCARDED (Elapsed — its settle never ran) rather than cooperatively
+    // finished, exactly the abandoned shape the scenario pins.
+    recaller.drain(None).await;
+    let events = wait_for_events(&seen).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DreamFinished { ok: false, .. })),
+        "the discarded pass still lands its finish half: {events:?}"
+    );
+    assert!(
+        !recaller.store().consolidation_stamp_path().exists(),
+        "an abandoned attempt must not move the consolidation stamp"
+    );
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the discarded pass releases the consolidate lock"
+    );
 }
 
 #[tokio::test(start_paused = true)]

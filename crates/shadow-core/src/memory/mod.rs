@@ -349,9 +349,17 @@ impl PermissionGate for ExtractionGate {
 /// owned inputs.
 fn child_sandbox_for(facts: &ExtractionFacts) -> Option<Arc<dyn SandboxGate>> {
     facts.sandbox.clone().map(|sandbox| {
+        let store_dir = facts.store_dir.clone();
+        // The transcript directory is the store's parent (`.shadow/`) — the
+        // same derivation the dream pass uses for its prompt's grep target;
+        // a store mounted directly under a root falls back to itself.
+        let transcript_dir = store_dir
+            .parent()
+            .map_or_else(|| store_dir.clone(), Path::to_path_buf);
         Arc::new(StoreExemptSandbox {
             inner: sandbox,
-            store_dir: facts.store_dir.clone(),
+            store_dir,
+            transcript_dir,
         }) as Arc<dyn SandboxGate>
     })
 }
@@ -871,7 +879,9 @@ impl MemoryRecaller {
 /// 2026-09-24 revision arbitrates the lock BEFORE the pair — a locked-busy
 /// attempt stays silent, spec 180's zero-events pin, where the pair used
 /// to straddle the arbitration and land on every busy skip — and writes
-/// the consolidation stamp on every completed attempt). The cooperative
+/// the consolidation stamp on every completed attempt, never on a pass the
+/// outer backstop discarded or one that errored before its settle — the
+/// 2026-09-24 second review revision). The cooperative
 /// deadline comes from `dream_timeout_secs`, the outer backstop adds the
 /// same settle grace the exit arm uses, and the lifecycle pair rides the
 /// wired sink (faces without a session store skip persistence — the pass
@@ -943,7 +953,13 @@ async fn run_turn_end_dream(
         ),
     )
     .await;
-    write_consolidation_stamp(&store);
+    // Only a completed attempt moves the anchor (contract 180, the
+    // 2026-09-24 second review revision): an Elapsed backstop discarded the
+    // pass before its settle — stamping it would push every attempt inside
+    // the next dream_min_hours away for one hung provider.
+    if should_write_stamp_after_backstop(&outcome) {
+        write_consolidation_stamp(&store);
+    }
     drop(lock);
     let (ok, text) = dream_report_text(&outcome);
     let topics = outcome
@@ -1047,9 +1063,40 @@ fn acquire_consolidate_lock(store: &MemoryStore) -> std::io::Result<LockAcquisit
 /// drop (the leak fix) deletes it on every exit, so an mtime read off the
 /// lock was None in the steady state and the hours gate never blocked
 /// (97afaf5 review F1). Busy and race acquisitions never reach this: no
-/// attempt ran, so no anchor move.
+/// attempt ran, so no anchor move. Whether an attempt completed is
+/// [`should_write_stamp`]'s decision (the 2026-09-24 second review
+/// revision): a pass discarded by the outer backstop or errored before
+/// its settle never moves the anchor — no rollback needed, the anchor was
+/// never touched.
 fn write_consolidation_stamp(store: &MemoryStore) {
     let _ = std::fs::write(store.consolidation_stamp_path(), Utc::now().to_rfc3339());
+}
+
+/// Whether one settled dream attempt may move the consolidation stamp
+/// (contract 180, the 2026-09-24 second review revision): only a COMPLETED
+/// attempt counts — success, a typed skip the pass finished under, or the
+/// cooperative timeout whose settle still ran. An `Err` pass produced zero
+/// output and never reached the settle, so it is not an attempt. A
+/// busy/race lock skip is likewise not an attempt (no pass ran); the two
+/// early-return arms keep that shape unreachable at both call sites today,
+/// and this predicate keeps the invariant by construction rather than by
+/// caller discipline.
+fn should_write_stamp(outcome: &Result<DreamOutcome, shadow_memory::MemoryError>) -> bool {
+    match outcome {
+        Ok(outcome) => !matches!(outcome.skip, Some(DreamSkip::Locked | DreamSkip::LockRace)),
+        Err(_) => false,
+    }
+}
+
+/// [`should_write_stamp`] behind the turn-end arm's outer backstop: an
+/// `Elapsed` means the backstop fired, the pass was discarded mid-flight
+/// and its settle never ran — the anchor must not move, or one thoroughly
+/// failed dream would push every attempt inside the next `dream_min_hours`
+/// away (CC fork-failure updateMtime parity, doc/reference §2.3).
+fn should_write_stamp_after_backstop(
+    outcome: &Result<Result<DreamOutcome, shadow_memory::MemoryError>, tokio::time::error::Elapsed>,
+) -> bool {
+    outcome.as_ref().is_ok_and(should_write_stamp)
 }
 
 /// Parks one stale notice for the next turn head (the model face, CC
@@ -1103,7 +1150,11 @@ async fn dream_with_lock(
         }
     };
     let outcome = dream_pass(inputs, fork, trigger, limits).await;
-    write_consolidation_stamp(&store);
+    // Same decision as the turn-end arm: only a completed attempt moves the
+    // anchor (contract 180, the 2026-09-24 second review revision).
+    if should_write_stamp(&outcome) {
+        write_consolidation_stamp(&store);
+    }
     drop(lock);
     outcome
 }
@@ -2729,12 +2780,21 @@ const RECALL_SELECTOR_MAX_TURNS: usize = 2;
 /// under the SAME isolation the main session opted into — contract 032
 /// inheritance), except a path inside the store directory, which the
 /// extractor must reach to write memories and read its own manifest back.
-/// `exec` is unreachable by construction: the extraction registry excludes
-/// bash, so the sandbox never runs a command through this wrapper.
+/// `exec` rides the contract-032 exec-mount injection face (the 2026-09-24
+/// review revision): bash IS in the restricted registry since the 160
+/// 2026-09-23 revision, so the wrapper forwards every execution through
+/// `exec_with_mounts`, declaring the store read-write (the gate-confined
+/// `rm <store>/*.md` face) and the transcript directory read-only (the
+/// narrow grep target the prompts name) — a jailed deployment reaches the
+/// same bash surface the direct one does, instead of failing with
+/// permission denied on gate-approved commands.
 #[derive(Debug)]
 struct StoreExemptSandbox {
     inner: Arc<dyn SandboxGate>,
     store_dir: PathBuf,
+    /// The session store's parent (`.shadow/`): the transcript directory
+    /// the dream/extraction prompts grep, declared read-only per execution.
+    transcript_dir: PathBuf,
 }
 
 impl SandboxGate for StoreExemptSandbox {
@@ -2744,7 +2804,35 @@ impl SandboxGate for StoreExemptSandbox {
         cwd: &Path,
         timeout: std::time::Duration,
     ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
-        self.inner.exec(command, cwd, timeout)
+        self.exec_with_mounts(command, cwd, timeout, &[], &[])
+    }
+
+    fn exec_with_mounts(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        // The exemption is a mount declaration, never a dropped check: the
+        // store and transcript directories ride EVERY execution, and a
+        // caller's own declared mounts are forwarded concatenated — the
+        // 032 discipline that an implementor never silently narrows the
+        // caller's face. Owned before the future (the trait's returned
+        // future is tied to `&self` alone) so nothing borrowed outlives it.
+        let mut writable = vec![self.store_dir.clone()];
+        writable.extend(extra_writable.iter().cloned());
+        let mut readonly = vec![self.transcript_dir.clone()];
+        readonly.extend(extra_readonly.iter().cloned());
+        let command = command.to_owned();
+        let cwd = cwd.to_owned();
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner
+                .exec_with_mounts(&command, &cwd, timeout, &writable, &readonly)
+                .await
+        })
     }
 
     fn check_path(&self, path: &Path) -> Result<(), String> {

@@ -270,6 +270,26 @@ interactive `/remember`）；MEM-6 的「仅手工删减才触达」（append �
   那么 drain 后执行 LLM dream、超时上限生效、TUI 黄色 dreaming... 随起随灭；
   false 时零执行
 
+
+### Rule: crate-guards — 记忆 crate 守卫（2026-09-24 自 160/180 迁入）
+场景: 读时截断字节安全
+  测试:
+    过滤: test_truncate_index_multibyte_safe
+    层级: 单元
+  假设 MEMORY.md 含多字节 UTF-8 字符（中文索引行）且超 25KiB
+  当 truncate_index 执行且帽偏移落在字符内部
+  那么 回退到最后合法字符边界再找换行、零 panic、注入内容始终合法 UTF-8；
+  记忆层装配与截断警告单次读取同源
+场景: 纯代码 pass 退役守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_legacy_dream_pass_removed_structural
+    层级: 守卫
+  当 扫描 shadow-memory 与消费面生产段
+  那么 DreamPass::run / absolutize_dates / replace_case_insensitive 定义
+  与调用不存在（零双轨）
+
+
 ## 排除范围
 
 - 嵌套子代理运行时（合约 026）

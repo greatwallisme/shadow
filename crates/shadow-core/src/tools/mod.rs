@@ -339,6 +339,24 @@ pub trait SandboxGate: Send + Sync + std::fmt::Debug {
         timeout: std::time::Duration,
     ) -> BoxFuture<'_, Result<SandboxedOutput, String>>;
 
+    /// Runs `command` inside the sandbox boundary with per-call extra
+    /// mounts (contract 032 exec-mount injection face, the 2026-09-24
+    /// review revision): `extra_writable`/`extra_readonly` are bind-mounted
+    /// into THIS execution only — `local_direct` passes through unchanged,
+    /// the isolated modes append their mount arguments after the configured
+    /// ones. Paths must be absolute (the init-time mount rule); an
+    /// implementor must never drop a caller's declared mounts silently —
+    /// a wrapper that narrows the face forwards its own mounts alongside
+    /// the caller's (the store-exempt wrapper's discipline).
+    fn exec_with_mounts(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+        extra_writable: &[PathBuf],
+        extra_readonly: &[PathBuf],
+    ) -> BoxFuture<'_, Result<SandboxedOutput, String>>;
+
     /// Resolves a path a tool wants to touch against the sandbox boundary.
     /// `Err` carries the boundary-violation description.
     fn check_path(&self, path: &Path) -> Result<(), String>;
