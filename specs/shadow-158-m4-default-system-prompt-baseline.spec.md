@@ -120,7 +120,9 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 
 - 基线全文定稿资产：specs/assets/shadow-158-baseline.md（与本合约同评审、
   同变更提交；实现经 include_str! 引入 crate 内副本，两处内容逐字节一致，
-  守卫场景钉一致性）。密度对标 codex default.md 的章节化纪律体系，适配
+  守卫场景钉一致性）。**[2026-09-24 质询修订]** 工具清单行与多步任务句随
+  174 任务工具族修订同步改写（todo 单工具 → TaskCreate/TaskUpdate/TaskGet/
+  TaskList），双资产同提交改写，174 场景承载行为断言。密度对标 codex default.md 的章节化纪律体系，适配
   shadow 工具集展开为九节——身份与能力 / Harness 运行语义（CC getHarnessSection
   同型：markdown 终端渲染、denied-call 语义、system-reminder 与 hooks 归属、
   file:line 引用）/ 动态工具占位（含 CC 并行工具纪律句）/ 工作原则六小节

@@ -203,6 +203,9 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::LazyInstructionInjected { .. }
         | EventKind::LazyInstructionSkipped { .. }
         | EventKind::TodoReminderInjected { .. }
+        // The task-snapshot event is projection-only display state (contract
+        // 174 revision, 2026-09-24): a panel fold, not a lifecycle boundary.
+        | EventKind::TodoUpdated { .. }
         // Dream lifecycle and per-turn memory recall have no hook face:
         // they are harness-internal memory bookkeeping, not lifecycle
         // boundaries (contract 180); the 2026-09-23 banner and stale-notice

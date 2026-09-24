@@ -25,13 +25,13 @@
 /// `messages.ts:3750` reminder-attachment wording verbatim (the tool name
 /// adapted to shadow's task-list tool), naming WHY the list reappears so
 /// the model reads the tail message as a nudge, not user content.
-pub const TODO_REMINDER_LEAD_SENTENCE: &str = "The todo tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the todo tool to track progress. Also consider cleaning up the todo list if it has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - please ignore if not applicable. Make sure that you NEVER mention this reminder to the user";
+pub const TASK_REMINDER_LEAD_SENTENCE: &str = "The task tools haven't been used recently. If you're working on tasks that would benefit from tracking progress, consider using TaskCreate to add new tasks and TaskUpdate to update task status (set to in_progress when starting, completed when done). Also consider cleaning up the task list if it has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - please ignore if not applicable. Make sure that you NEVER mention this reminder to the user";
 
 /// The lead-in naming the list that follows the task-list reminder
 /// (contract 174): the claude-code `messages.ts:3752` wording verbatim
 /// (the tool name adapted), bridging the reminder sentence and the
 /// rendered entries.
-pub const TODO_LIST_LEAD_IN: &str = "Here are the existing contents of your todo list:";
+pub const TASK_LIST_LEAD_IN: &str = "Here are the existing contents of your task list:";
 
 /// The leading sentence a rebuilt summary message opens with (contract
 /// 173): the claude-code `prompt.ts:345` compaction summary lead verbatim
@@ -371,7 +371,7 @@ mod tests {
         // Every constant in this module is English-only model-facing text.
         use super::*;
         for (name, text) in [
-            ("TODO_REMINDER_LEAD_SENTENCE", TODO_REMINDER_LEAD_SENTENCE),
+            ("TASK_REMINDER_LEAD_SENTENCE", TASK_REMINDER_LEAD_SENTENCE),
             ("SUMMARY_LEAD_SENTENCE", SUMMARY_LEAD_SENTENCE),
             ("COMPACT_SUMMARY_PROMPT", COMPACT_SUMMARY_PROMPT),
             (

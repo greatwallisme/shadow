@@ -21,7 +21,7 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
 
 ## 已定决策
 
-- 注册面：两工具追加在内建表尾（todo 之后），既有 11 工具插入序零变动（006
+- 注册面：两工具追加在内建表尾（任务工具族 TaskList 之后），既有 11 工具插入序零变动（006
   字节稳定纪律）；`is_concurrency_safe=true`、`external_output=true`（走既有
   spill/预算管线）、InterruptBehavior::Cancel、默认免审批（PRD 表列）
 - 门控语义：shadow-config 新增单源解析器 `web_search_from_config ->
@@ -323,7 +323,7 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
     过滤: test_registry_appends_web_tools_order_stable
     层级: 单元
   当 构建完整注册表并两次序列化工具表
-  那么 既有 11 工具顺序与字节形态不变，web_search/web_fetch 紧随 todo 之后，
+  那么 既有内建工具顺序与字节形态不变，web_search/web_fetch 紧随 TaskList（任务工具族末位）之后，
   会话内重复构建完全相等
 
 场景: 边界语义四臂

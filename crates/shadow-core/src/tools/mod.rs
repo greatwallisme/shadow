@@ -582,6 +582,15 @@ pub struct ToolContext {
     /// headless embedders and bare test contexts, which simply have no
     /// skills face.
     pub skill_gate: std::sync::OnceLock<crate::tools::skillgate::SharedSkillGate>,
+    /// The live session identity (contract 174 revision, 2026-09-24):
+    /// addresses the session task store. A shared cell, not a plain field,
+    /// because shadow re-points the live session id at the harness fork
+    /// sites (`/clear` / `/compact` / `/rewind` / `/resume` all fork) — the
+    /// fork handler updates this cell and the task tools plus the reminder
+    /// boundary read the CURRENT value at call time. `None` means the
+    /// caller never wired an identity: the task tools answer with a
+    /// classified error and the reminder boundary skips silently.
+    pub session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -639,6 +648,18 @@ impl ToolContext {
             lsp_edit: None,
             lsp_diagnostics: None,
             skill_gate: std::sync::OnceLock::new(),
+            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Re-points the live session identity (contract 174 revision): the
+    /// harness fork sites (`/clear` / `/compact` / `/rewind` / `/resume`)
+    /// call this alongside their session-id swap so the task tools and the
+    /// reminder boundary address the current session's store.
+    pub fn set_session_id(&self, session_id: Option<String>) {
+        match self.session_id.write() {
+            Ok(mut guard) => *guard = session_id,
+            Err(poisoned) => *poisoned.into_inner() = session_id,
         }
     }
 

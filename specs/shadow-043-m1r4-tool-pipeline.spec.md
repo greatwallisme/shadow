@@ -26,7 +26,7 @@ TodoTool 原地截断写 + 损坏即永久锁死。修复后沙箱边界与权�
 - 混合批次保持 `original_order` 语义：状态变更工具按原序串行，其依赖读在同一批内可见新写入
 - 串行路径加 panic 保护：状态变更工具 panic 被捕获并回填 `tool panicked`，不终止整轮
 - 聚合预算计入 spill 结果大小（spill 文件长度计入 aggregate 累计）
-- TodoTool 写改原子写（temp 文件 + rename），崩溃不截断；损坏文件可被写侧重建
+- TaskStore 写改原子写（temp 文件 + rename），崩溃不截断；损坏文件可被写侧重建
 
 ## 边界
 
@@ -144,22 +144,22 @@ TodoTool 原地截断写 + 损坏即永久锁死。修复后沙箱边界与权�
   当 执行该批并应用聚合预算
   那么 聚合累计计入 spill 大小且超出 200K 时降级
 
-### Rule: todo-atomic-write — TodoTool 原子写
+### Rule: task-store-atomic-write — 会话任务库原子写（[2026-09-24 质询修订] 原 TodoTool 原子写规则随 174 工具族修订迁移到 TaskStore）
 
-场景: 损坏 todo.json 可被写侧重建
+场景: 损坏任务库可被写侧重建
   测试:
-    过滤: test_todo_rebuilds_corrupt_file
+    过滤: test_task_store_rebuilds_corrupt_file
     层级: 单元
-  假设 todo.json 内容为非法 JSON
-  当 调用 todo add
-  那么 文件被原子重建为含新条目的合法 JSON 且旧条目不丢失（若可解析）
+  假设 会话伴生库文件内容为非法 JSON
+  当 调用 TaskCreate
+  那么 文件被原子重建为含新任务的合法 JSON（腐损内容按空库起步，不保留坏数据）
 
 场景: 崩溃不残留截断文件
   测试:
-    过滤: test_todo_write_is_atomic
+    过滤: test_task_store_write_is_atomic
     层级: 单元
-  当 写入 todo 列表
-  那么 目标路径要么是旧完整内容要么是新完整内容（无中间截断态）
+  当 写入任务库
+  那么 目标路径要么是旧完整内容要么是新完整内容（无中间截断态）且无 .tmp 残留
 
 ## 排除范围
 

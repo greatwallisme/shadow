@@ -23,8 +23,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 
 use super::{
-    ApplyPatchTool, BashTool, EditTool, GlobTool, GrepTool, LsTool, ReadTool, SshTool, TaskTool,
-    TodoTool, WebFetchTool, WebSearchTool, WriteTool,
+    ApplyPatchTool, BashTool, EditTool, GlobTool, GrepTool, LsTool, ReadTool, SshTool,
+    TaskCreateTool, TaskGetTool, TaskListTool, TaskTool, TaskUpdateTool, WebFetchTool,
+    WebSearchTool, WriteTool,
 };
 use crate::tools::ask::AskUserQuestionTool;
 use crate::tools::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry};
@@ -97,9 +98,27 @@ impl SearchHint for TaskTool {
     }
 }
 
-impl SearchHint for TodoTool {
+impl SearchHint for TaskCreateTool {
     fn search_hint(&self) -> &'static str {
-        "List or update the session todo list (add, remove, list, start, complete)."
+        "Create a task in the session task list (subject, description, active_form)."
+    }
+}
+
+impl SearchHint for TaskUpdateTool {
+    fn search_hint(&self) -> &'static str {
+        "Update a task by id (fields or status incl. deleted)."
+    }
+}
+
+impl SearchHint for TaskGetTool {
+    fn search_hint(&self) -> &'static str {
+        "Get one task by id with its full description."
+    }
+}
+
+impl SearchHint for TaskListTool {
+    fn search_hint(&self) -> &'static str {
+        "List every task as id/status/subject rows."
     }
 }
 
@@ -203,7 +222,10 @@ mod tests {
             ("bash", BashTool.search_hint()),
             ("ssh", SshTool.search_hint()),
             ("task", TaskTool.search_hint()),
-            ("todo", TodoTool.search_hint()),
+            ("TaskCreate", TaskCreateTool.search_hint()),
+            ("TaskUpdate", TaskUpdateTool.search_hint()),
+            ("TaskGet", TaskGetTool.search_hint()),
+            ("TaskList", TaskListTool.search_hint()),
             ("AskUserQuestion", AskUserQuestionTool.search_hint()),
         ]
     }
@@ -276,7 +298,7 @@ mod tests {
             "ls",
             "apply_patch",
             "ssh",
-            "todo",
+            "TaskCreate",
             "web_search",
             "web_fetch",
             "AskUserQuestion",

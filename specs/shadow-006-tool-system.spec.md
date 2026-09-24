@@ -13,7 +13,7 @@ satisfies: [REQ-SHADOW-019]
 
 ## 已定决策
 
-- 内建工具集与固定插入序：`read` / `ls` / `grep` / `glob` / `edit` / `write` / `apply_patch` / `bash` / `task` / `todo`，尾部追加 `web_search` / `web_fetch`（合约 156：web_search 仅在配置了搜索密钥时进表，web_fetch 恒注册；既有十一工具前缀字节不变）
+- 内建工具集与固定插入序：`read` / `ls` / `grep` / `glob` / `edit` / `write` / `apply_patch` / `bash` / `task` / `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskList`，尾部追加 `web_search` / `web_fetch`（合约 156：web_search 仅在配置了搜索密钥时进表，web_fetch 恒注册；任务工具族系 [2026-09-24 质询修订] 174 四工具接替原 `todo` 位）
 - 注册顺序：内建 → 扩展 → MCP，会话内固定，不随轮次变化
 - 编排四层：`registry` → `router` → `orchestrator` → 执行器
 - 并行准入门控：`isConcurrencySafe` 为真才并行；写/状态改变工具串行

@@ -12,7 +12,7 @@ estimate: 4d
 
 <!-- lint-ack: flag-combination-coverage — 本合约非 CLI 旗标面；启发式命中的 call_id/answers 为事件与载荷字段名非命令行旗标，组合语义由三面场景族（TUI 键位组合、rpc 通知加作答、serve 帧往返）实质承担 -->
 
-- 工具名保持 CC 原名 `AskUserQuestion`（PascalCase；模型习惯迁移优先于 shadow 小写内建惯例），注册进 `builtin_registry` 固定插入序末位（todo 之后），由 `test_registry_registers_askuserquestion` 验证
+- 工具名保持 CC 原名 `AskUserQuestion`（PascalCase；模型习惯迁移优先于 shadow 小写内建惯例），注册进 `builtin_registry` 固定插入序末位（任务工具族 TaskList 之后），由 `test_registry_registers_askuserquestion` 验证
 - 输入 schema 对齐 CC strictObject 的 Rust 等价：questions 1..4 项，每项含 question（完整问句）/header（chip 标签，最长 12 字符）/options 2..4 项（label/description/preview 可选）/multiSelect（默认 false）；问题文本全局唯一、每题内 label 唯一；模型面输入仅 questions（拒绝未知字段）——answers/annotations/原始作答是宿主回填的 Rust 结构不走模型 JSON；wire 校验声明精确化：结构体层 deny_unknown_fields、内标签枚举（QuestionOutcome）serde 不支持该属性，模块头注释如实表述不超 claim（由 `test_answer_wire_unknown_fields_rejected` 验证）
 - 协议零增量：不新增 `EventKind` 变体、不升 wire 版本；问题载荷即 ToolCall 事件的 arguments（单源，CC 同型），答案经 ToolResult 文本落会话 JSONL；共享类型 QuestionSpec/QuestionOption/QuestionOutcome 与原始作答类型定义在 shadow-protocol，供 rpc 通知参数、serve 作答帧、TUI 渲染共用
 - 新增 `QuestionGate` trait（shadow-core/src/tools）：`ask(payload)` 返回 QuestionOutcome::{Answered{answers, annotations}, Declined, Clarify{feedback}}；不扩展 ApprovalGate——Allow/Deny 二值装不下结构化答案（CC 同型为 permission updatedInput 回填）
@@ -407,7 +407,7 @@ estimate: 4d
   层级: 单元
   测试: test_registry_registers_askuserquestion
   当 展开 builtin_registry 的工具名序列
-  那么 AskUserQuestion 出现且位于 todo 之后
+  那么 AskUserQuestion 出现且位于任务工具族（TaskList）之后
 
 场景: 子代理受限面不含 AskUserQuestion
   层级: 单元

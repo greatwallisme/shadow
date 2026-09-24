@@ -13,7 +13,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
-use shadow_protocol::{Event, EventKind, EventOrigin, ToolResultRef};
+use shadow_protocol::{Event, EventKind, EventOrigin, TaskSnapshot, ToolResultRef};
 
 use crate::env::ColorMode;
 
@@ -1867,6 +1867,17 @@ pub struct Model {
     /// keyboard while it is open, the editor suspends, the timeline is
     /// untouched underneath.
     pub subagent_view: Option<SubagentViewPanel>,
+    /// The session task snapshot (contract 174 revision, 2026-09-24):
+    /// folded from `TodoUpdated` events — display-only state that never
+    /// renders as tool cards (the CC parity: the task family's
+    /// renderToolUseMessage is empty; the panel IS the face).
+    pub tasks: Vec<TaskSnapshot>,
+    /// Whether the task panel is open (Ctrl+T; auto-collapsed when a fold
+    /// delivers an empty snapshot).
+    pub tasks_panel_open: bool,
+    /// When each task was last seen completed — the recent-completion
+    /// ordering anchor inside the completed band (newest first).
+    pub tasks_completed_seen: Vec<(String, std::time::Instant)>,
     /// The per-subagent live-view streams (contract 213): filled from the
     /// apply path's own origin-bearing events, bounded per child
     /// (`SUBAGENT_STREAM_CAP`) and in child count (`SUBAGENT_STREAM_MAP_CAP`,
@@ -2084,7 +2095,10 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         "bash" => pick("command").map(command_digest),
         "read" | "grep" | "glob" | "edit" | "write" => pick("path").map(str::to_owned),
         "ssh" => pick("action").map(str::to_owned),
-        "task" | "todo" => pick("description").map(str::to_owned),
+        "task" => pick("prompt").map(str::to_owned),
+        "TaskCreate" => pick("subject").map(str::to_owned),
+        "TaskUpdate" => pick("subject").or(pick("task_id")).map(str::to_owned),
+        "TaskGet" | "TaskList" => pick("task_id").map(str::to_owned),
         _ => None,
     };
     summary.unwrap_or_else(|| {
@@ -2513,6 +2527,9 @@ impl Model {
             tool_index: std::collections::HashSet::new(),
             measured_height: std::cell::Cell::new(None),
             wrapped_height_cache: std::cell::Cell::new(None),
+            tasks: Vec::new(),
+            tasks_panel_open: false,
+            tasks_completed_seen: Vec::new(),
         }
     }
 
@@ -2843,6 +2860,9 @@ impl Model {
             // whitelist) — a second timeline block would duplicate the card.
             // The event itself persists the structured enforcement fact
             // (audit-in).
+            EventKind::TodoUpdated { ref tasks } => {
+                self.apply_task_snapshot(tasks);
+            }
             EventKind::PermissionGranted { .. }
             | EventKind::TodoReminderInjected { .. }
             | EventKind::SessionTitleSet { .. }
@@ -3895,6 +3915,49 @@ impl Model {
     /// [`Self::reset_usage_flow`] at its arm (178 revision 2026-09-23, user
     /// decision: the flow restarts while `ctx%` keeps reporting the real
     /// post-compaction size) — only the turn count survives a compact.
+    /// Folds one task snapshot into the panel state (contract 174
+    /// revision): the full list replaces the previous one, the
+    /// recent-completion anchors update, and an empty snapshot
+    /// auto-collapses the panel.
+    pub fn apply_task_snapshot(&mut self, tasks: &[TaskSnapshot]) {
+        let now = std::time::Instant::now();
+        let mut seen = std::mem::take(&mut self.tasks_completed_seen);
+        for task in tasks {
+            if task.status == "completed" && !seen.iter().any(|(id, _)| id == &task.id) {
+                seen.push((task.id.clone(), now));
+            }
+        }
+        seen.retain(|(id, _)| tasks.iter().any(|t| &t.id == id && t.status == "completed"));
+        self.tasks_completed_seen = seen;
+        self.tasks = tasks.to_vec();
+        if tasks.is_empty() {
+            self.tasks_panel_open = false;
+        }
+    }
+
+    /// Toggles the task panel (Ctrl+T, contract 174 revision). An empty
+    /// snapshot never opens the panel — there is nothing to show.
+    pub fn toggle_tasks_panel(&mut self) {
+        if self.tasks.is_empty() {
+            self.tasks_panel_open = false;
+            return;
+        }
+        self.tasks_panel_open = !self.tasks_panel_open;
+    }
+
+    /// The active task's display form: the first in-progress task (id
+    /// ascending) renders its `active_form`, falling back to the subject
+    /// (contract 174 revision activity-row rule). `None` when no task is
+    /// in progress.
+    #[must_use]
+    pub fn task_active_form(&self) -> Option<String> {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == "in_progress")
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|t| t.active_form.clone().unwrap_or_else(|| t.subject.clone()))
+    }
+
     pub fn clear_timeline(&mut self) {
         self.blocks.clear();
         self.text.clear();
@@ -4445,6 +4508,9 @@ impl Renderer {
         if let Some(panel) = &model.status_panel {
             self.draw_status_panel_overlay(frame, panel, area);
         }
+        if model.tasks_panel_open {
+            self.draw_tasks_panel_overlay(frame, model, area);
+        }
         if let Some(picker) = &model.resume_picker {
             self.draw_resume_picker_overlay(frame, picker, area);
         }
@@ -4785,6 +4851,99 @@ impl Renderer {
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
         self.draw_bottom_pane(frame, area, rows, " status ".to_owned(), None);
+    }
+
+    /// Builds the panel rows under the terminal-height budget (contract
+    /// 174 revision): `terminal height <= 10` rows means no panel, else
+    /// `min(5, max(3, height - 14))` task rows, the visible set ordered
+    /// recently-completed → in-progress → pending (each band id-ascending),
+    /// and the overflow folded into a `… +N pending, N in progress` tail
+    /// note. An empty result means the panel draws nothing.
+    fn task_panel_rows(&self, model: &Model, height: u16) -> Vec<Line<'static>> {
+        if !model.tasks_panel_open || model.tasks.is_empty() {
+            return Vec::new();
+        }
+        if height <= 10 {
+            return Vec::new();
+        }
+        let budget = (height.saturating_sub(14)).clamp(3, 5) as usize;
+        let completed_rank = |id: &str| -> Option<std::time::Instant> {
+            model
+                .tasks_completed_seen
+                .iter()
+                .find(|(seen_id, _)| seen_id == id)
+                .map(|(_, at)| *at)
+        };
+        let mut completed: Vec<&TaskSnapshot> = model
+            .tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .collect();
+        completed.sort_by(|a, b| {
+            completed_rank(&b.id)
+                .cmp(&completed_rank(&a.id))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut in_progress: Vec<&TaskSnapshot> = model
+            .tasks
+            .iter()
+            .filter(|t| t.status == "in_progress")
+            .collect();
+        in_progress.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut pending: Vec<&TaskSnapshot> = model
+            .tasks
+            .iter()
+            .filter(|t| t.status == "pending")
+            .collect();
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let visible: Vec<&&TaskSnapshot> = completed
+            .iter()
+            .chain(in_progress.iter())
+            .chain(pending.iter())
+            .take(budget)
+            .collect();
+        let mut rows = Vec::with_capacity(visible.len() + 1);
+        for task in &visible {
+            let style = if task.status == "completed" {
+                ratatui::style::Style::default()
+                    .add_modifier(ratatui::style::Modifier::DIM)
+                    .add_modifier(ratatui::style::Modifier::CROSSED_OUT)
+            } else if task.status == "in_progress" {
+                ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD)
+            } else {
+                ratatui::style::Style::default()
+            };
+            rows.push(Line::from(ratatui::text::Span::styled(
+                format!("- {}", task.subject),
+                style,
+            )));
+        }
+        let hidden_pending =
+            pending.len() - visible.iter().filter(|t| t.status == "pending").count();
+        let hidden_active =
+            in_progress.len() - visible.iter().filter(|t| t.status == "in_progress").count();
+        if hidden_pending > 0 || hidden_active > 0 {
+            rows.push(Line::from(self.span(
+                format!("… +{hidden_pending} pending, {hidden_active} in progress"),
+                Some(self.palette.dim),
+            )));
+        }
+        rows
+    }
+
+    /// The task panel (contract 174 revision, 2026-09-24): the same
+    /// bottom-pane mode replacement — the session task snapshot as styled
+    /// rows (completed struck out + dim, in-progress bold, pending plain),
+    /// the row budget from the terminal height, and the overflow tail
+    /// note. No navigation state (the StatusPanel shape).
+    fn draw_tasks_panel_overlay(&self, frame: &mut Frame, model: &Model, area: Rect) {
+        let rows = self.task_panel_rows(model, area.height);
+        if rows.is_empty() {
+            return;
+        }
+        let title = format!(" tasks ({}) ", model.tasks.len());
+        self.draw_bottom_pane(frame, area, rows, title, None);
     }
 
     /// The `/resume` picker (contract 192): a full-screen mode replacement
@@ -5505,10 +5664,15 @@ impl Renderer {
         // compaction is one LLM request with no intermediate progress to
         // report, so the spinner + elapsed seconds ARE the whole feedback
         // surface.
-        let state = if model.activity.compacting {
-            "compacting"
+        // The in-progress task's active form rides the run band (contract
+        // 174 revision): "fixing the bug 12s" replaces the bare state word
+        // while a task is in flight.
+        let state = if let Some(form) = model.task_active_form() {
+            form
+        } else if model.activity.compacting {
+            "compacting".to_owned()
         } else {
-            "run"
+            "run".to_owned()
         };
         Line::from(self.span(
             format!(
@@ -6305,7 +6469,7 @@ mod tests {
     use ratatui::style::Color;
     use ratatui::style::Modifier;
     use ratatui::text::{Line, Span};
-    use shadow_protocol::Event;
+    use shadow_protocol::{Event, TaskSnapshot};
 
     use super::{
         Activity, ApprovalDialog, Model, Palette, QuestionView, Renderer, TimelineBlock,
@@ -9052,6 +9216,171 @@ mod tests {
     }
 
     #[test]
+    fn test_ctrl_t_toggles_task_panel() {
+        // Contract 174 revision: Ctrl+T toggles the panel (the UiAction face
+        // in the interactive router calls toggle_tasks_panel), and an empty
+        // snapshot auto-collapses a panel that was open.
+        let mut model = Model::new();
+        model.tasks = vec![TaskSnapshot {
+            id: "1".to_owned(),
+            subject: "ship it".to_owned(),
+            status: "pending".to_owned(),
+            active_form: None,
+        }];
+        model.toggle_tasks_panel();
+        assert!(model.tasks_panel_open, "first toggle opens");
+        model.toggle_tasks_panel();
+        assert!(!model.tasks_panel_open, "second toggle closes");
+        model.toggle_tasks_panel();
+        assert!(model.tasks_panel_open);
+        // An empty snapshot arrives (the sweep cleared the store): the panel
+        // collapses on its own.
+        model.apply_task_snapshot(&[]);
+        assert!(!model.tasks_panel_open, "empty snapshot auto-collapses");
+    }
+
+    #[test]
+    fn test_task_panel_row_styles() {
+        // Contract 174 revision: completed = strikethrough + dim,
+        // in_progress = bold, pending = plain; no emoji anywhere.
+        use ratatui::style::Modifier;
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        model.tasks = vec![
+            TaskSnapshot {
+                id: "1".into(),
+                subject: "done".into(),
+                status: "completed".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "2".into(),
+                subject: "doing".into(),
+                status: "in_progress".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "3".into(),
+                subject: "queued".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+        ];
+        let rows = renderer.task_panel_rows(&model, 40);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let mods: Vec<_> = rows
+            .iter()
+            .map(|line| {
+                line.spans
+                    .first()
+                    .map(|span| span.style.add_modifier)
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(mods[0].contains(Modifier::CROSSED_OUT) && mods[0].contains(Modifier::DIM));
+        assert!(mods[1].contains(Modifier::BOLD) && !mods[1].contains(Modifier::CROSSED_OUT));
+        assert!(mods[2].is_empty(), "pending rows stay plain");
+        let text: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
+            .collect();
+        assert!(
+            text.iter().all(|t| !t.contains('✔') && !t.contains('▢')),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn test_task_panel_budget_and_overflow() {
+        // Contract 174 revision: six tasks under a three-row budget keep the
+        // ordering (recently-completed → in-progress → pending, id ascending
+        // per band) and fold the overflow into the tail note.
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        let one_sec_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before now is representable");
+        model.tasks_completed_seen = vec![("6".to_owned(), one_sec_ago)];
+        model.tasks = vec![
+            TaskSnapshot {
+                id: "1".into(),
+                subject: "p1".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "2".into(),
+                subject: "p2".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "3".into(),
+                subject: "p3".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "4".into(),
+                subject: "active".into(),
+                status: "in_progress".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "5".into(),
+                subject: "done-old".into(),
+                status: "completed".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "6".into(),
+                subject: "done-new".into(),
+                status: "completed".into(),
+                active_form: None,
+            },
+        ];
+        let rows = renderer.task_panel_rows(&model, 17);
+        // height 17 → budget = clamp(17-14, 3, 5) = 3 visible rows + tail.
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
+            .collect();
+        assert_eq!(texts[0], "- done-new", "newest completion first");
+        assert_eq!(texts[1], "- done-old", "then the in-progress band");
+        assert_eq!(texts[3], "… +3 pending, 0 in progress", "{}", texts[3]);
+    }
+
+    #[test]
+    fn test_activity_row_shows_in_progress_task() {
+        // Contract 174 revision: the run band shows the in-progress task's
+        // active_form (subject fallback, default word when none).
+        let mut model = Model::new();
+        assert_eq!(model.task_active_form(), None);
+        model.tasks = vec![TaskSnapshot {
+            id: "1".into(),
+            subject: "ship".into(),
+            status: "in_progress".into(),
+            active_form: Some("shipping it".into()),
+        }];
+        assert_eq!(model.task_active_form().as_deref(), Some("shipping it"));
+        model.tasks[0].active_form = None;
+        assert_eq!(
+            model.task_active_form().as_deref(),
+            Some("ship"),
+            "subject fallback"
+        );
+        model.tasks[0].status = "pending".into();
+        assert_eq!(
+            model.task_active_form(),
+            None,
+            "no in-progress task, no form"
+        );
+    }
+
+    #[test]
     fn test_activity_compacting_label_in_activity_row() {
         // The compacting phase replaces the elapsed label with the dedicated
         // spinner text (claude-code "Compacting conversation" parity); since
@@ -10713,8 +11042,21 @@ mod tests {
             "exec"
         );
         assert_eq!(
-            super::tool_arg_summary("task", &serde_json::json!({ "description": "review" })),
+            super::tool_arg_summary("task", &serde_json::json!({ "prompt": "review" })),
             "review"
+        );
+        assert_eq!(
+            super::tool_arg_summary("TaskList", &serde_json::json!({})),
+            "{}",
+            "TaskList carries no arguments: the JSON fallback shows the empty call"
+        );
+        assert_eq!(
+            super::tool_arg_summary("TaskCreate", &serde_json::json!({ "subject": "review" })),
+            "review"
+        );
+        assert_eq!(
+            super::tool_arg_summary("TaskUpdate", &serde_json::json!({ "task_id": "7" })),
+            "7"
         );
         // Unknown tools fall back to a single-line JSON.
         let fallback = super::tool_arg_summary("custom", &serde_json::json!({ "a": 1 }));

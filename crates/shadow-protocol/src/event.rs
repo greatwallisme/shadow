@@ -480,6 +480,18 @@ pub enum EventKind {
         /// The injected reminder body (the full `<system-reminder>` form).
         content: String,
     },
+    /// A session task-list mutation landed (contract 174 revision,
+    /// 2026-09-24; wire v25 additive vocabulary). Emitted after every
+    /// successful `TaskCreate` / `TaskUpdate` with the FULL task snapshot,
+    /// so display surfaces fold state rather than diffing tool outputs.
+    /// Projection-only: the snapshot never enters the model context (the
+    /// tool result text already carries the state to the model), the event
+    /// is not audit-projected, and a resumed session rebuilds the task
+    /// panel by replaying this event from the session stream.
+    TodoUpdated {
+        /// The full task snapshot after the mutation, id-ascending.
+        tasks: Vec<TaskSnapshot>,
+    },
     /// A turn reached its terminal state (shadow-162 review fix): emitted
     /// once at the very end of every turn the agent loop completes —
     /// successful or failed — as the wire-visible turn boundary. Streaming
@@ -756,6 +768,25 @@ pub struct TurnUsageReport {
     pub completion_tokens: u64,
 }
 
+/// One display row of the session task-list snapshot (contract 174
+/// revision, 2026-09-24; wire v25): the fields a task panel renders. The
+/// full `description` deliberately stays off the wire here — only the
+/// `TaskGet` tool result carries it to the model, so the snapshot must not
+/// become a second, unredacted copy of task bodies in every session line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    /// The task's stable id (monotonic, never reused within the list).
+    pub id: String,
+    /// The brief imperative subject.
+    pub subject: String,
+    /// The lifecycle state verbatim (`pending` / `in_progress` /
+    /// `completed`).
+    pub status: String,
+    /// The present-continuous form shown while the task is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+}
+
 /// The prefix fingerprint of one turn's request (contract 190): the four
 /// FNV-1a section hashes plus the model name — the wire mirror of core's
 /// diagnostics fingerprint, shared by the [`EventKind::TurnUsage`] event
@@ -810,6 +841,7 @@ impl EventKind {
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
             Self::TodoReminderInjected { .. } => "todo_reminder_injected",
+            Self::TodoUpdated { .. } => "todo_updated",
             Self::TurnCompleted { .. } => "turn_completed",
             Self::DreamStarted { .. } => "dream_started",
             Self::DreamFinished { .. } => "dream_finished",
@@ -1009,6 +1041,7 @@ impl EventKind {
             | Self::LazyInstructionInjected { .. }
             | Self::LazyInstructionSkipped { .. }
             | Self::TodoReminderInjected { .. }
+            | Self::TodoUpdated { .. }
             | Self::TurnCompleted { .. }
             | Self::DreamStarted { .. }
             | Self::DreamFinished { .. }
@@ -3897,5 +3930,35 @@ mod tests {
             saved.is_audit_event(),
             "the banner is the same memory-store mutation fact as the dream lifecycle"
         );
+    }
+
+    #[test]
+    fn test_wire_v25_todo_updated_roundtrip() {
+        // Contract 174 revision (2026-09-24): the task-snapshot event is v25
+        // vocabulary — serde roundtrip through the snake_case tag, a v24-era
+        // line without the variant still deserializes (additive rule), the
+        // snapshot never carries a description field, and the event is
+        // projection-only (no audit face, no injected reminder text).
+        let snap = TaskSnapshot {
+            id: "1".to_owned(),
+            subject: "ship it".to_owned(),
+            status: "in_progress".to_owned(),
+            active_form: Some("shipping it".to_owned()),
+        };
+        let updated = EventKind::TodoUpdated {
+            tasks: vec![snap.clone()],
+        };
+        let json = serde_json::to_string(&updated).expect("serializes");
+        assert!(json.contains(r#""type":"todo_updated""#), "{json}");
+        assert!(!json.contains("description"), "{json}");
+        let back: EventKind = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, updated);
+        let v24_line = r#"{"type":"memory_saved","verb":"saved","topics":["t"]}"#;
+        let legacy: EventKind = serde_json::from_str(v24_line).expect("v24 line reads");
+        assert!(matches!(legacy, EventKind::MemorySaved { .. }));
+        assert!(!updated.is_audit_event());
+        assert!(updated.injected_reminder_text().is_none());
+        assert_eq!(updated.min_session_version(), 1, "additive reads at v1");
+        assert_eq!(snap.active_form.as_deref(), Some("shipping it"));
     }
 }

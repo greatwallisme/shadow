@@ -2256,6 +2256,26 @@ fn is_audit_event(kind: &EventKind) -> bool {
     kind.is_audit_event()
 }
 
+/// Redacts the display strings of one task snapshot (contract 174
+/// revision, 2026-09-24): subjects and active forms are model-authored
+/// wire strings, so the export redaction scrubs them like any other
+/// user-shaped payload text.
+fn redact_task_snapshots(
+    tasks: &[shadow_protocol::TaskSnapshot],
+) -> Vec<shadow_protocol::TaskSnapshot> {
+    tasks
+        .iter()
+        .map(|task| {
+            let mut task = task.clone();
+            task.subject = shadow_audit::sanitize_text(&task.subject);
+            if let Some(active) = task.active_form.as_deref() {
+                task.active_form = Some(shadow_audit::sanitize_text(active));
+            }
+            task
+        })
+        .collect()
+}
+
 /// Redacts sensitive fields in an event's payload (HLD §2.4).
 fn redact_event(event: &Event) -> Event {
     let mut redacted = event.clone();
@@ -2298,6 +2318,13 @@ fn redact_event(event: &Event) -> Event {
             // as UserPrompt scrubs credential-shaped lines before export
             // (contract 174/049).
             content: shadow_audit::sanitize_text(content),
+        },
+        EventKind::TodoUpdated { tasks } => EventKind::TodoUpdated {
+            // Task subjects are model-authored strings riding the wire:
+            // the same export redaction scrubs credential-shaped lines
+            // before the snapshot reaches an export (contract 174
+            // revision, 2026-09-24).
+            tasks: redact_task_snapshots(tasks),
         },
         EventKind::PermissionDenied {
             permission_kind,

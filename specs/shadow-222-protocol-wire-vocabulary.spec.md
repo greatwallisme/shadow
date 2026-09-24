@@ -16,7 +16,9 @@ shadow-180 迁回宿主 crate，本合约自此成为 protocol crate 的 lifecyc
 ## 已定决策
 
 - wire 词汇演进纯 additive：新事件只增不改语义；`v24` 步注册为
-  header-identity 迁移（无变换）
+  header-identity 迁移（无变换）；`v25` 步注册为 `todo_updated`
+  （[2026-09-24 质询修订] 174 任务变更快照事件，serde roundtrip 场景由
+  174 `test_wire_v25_todo_updated_roundtrip` 承载，本合约不重复断言）
 - `memory_saved` 不进审计投影；`memory_stale_reminder` 进审计投影
   （模型实收内容可追）
 <!-- lint-ack: error-path — 单面词汇注册合约；词汇拒绝/破坏性变更面由 034 契约冻结与迁移线拥有，此处不重复宣告 -->

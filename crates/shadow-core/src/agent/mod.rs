@@ -425,6 +425,16 @@ pub struct AgentLoop {
     /// the idle counter so a list the model is actively updating never earns a
     /// reminder. Drained at the turn boundary — an in-turn read, not state.
     todo_touched: bool,
+    /// Turns since the last fired task reminder (contract 174 revision,
+    /// 2026-09-24): the CC `TURNS_BETWEEN_REMINDERS` floor — a second
+    /// reminder cannot fire until this window crosses its threshold, no
+    /// matter how stale the touch window is. Restarted on every fired
+    /// reminder; session-memory like its sibling counter.
+    turns_since_task_reminder: u32,
+    /// Whether the turn-boundary task reminder is enabled (contract 174
+    /// revision: the `todo.reminder_enabled` config switch, read once at
+    /// assembly by the CLI). Default on.
+    task_reminder_enabled: bool,
     /// Turns since the last successful todo-tool action (contract 174). The
     /// session-memory counter behind the tail reminder; never persisted (the
     /// resume path starts at zero, the v1 decision).
@@ -670,6 +680,8 @@ impl AgentLoop {
             lazy_instructions: None,
             todo_touched: false,
             turns_since_todo_touch: 0,
+            turns_since_task_reminder: 0,
+            task_reminder_enabled: true,
             auto_compact_failures: 0,
             auto_compact_breaker_notice_sent: false,
             reactive_recovery_enabled: false,
@@ -892,6 +904,24 @@ impl AgentLoop {
     /// the prompt is latched.
     pub fn set_system_prompt(&self, prompt: String) {
         self.context_manager.set_system_prompt(prompt);
+    }
+
+    /// Enables or disables the turn-boundary task reminder (contract 174
+    /// revision): the CLI assembly reads `todo.reminder_enabled` once and
+    /// installs it here. Default on.
+    pub fn set_task_reminder_enabled(&mut self, enabled: bool) {
+        self.task_reminder_enabled = enabled;
+    }
+
+    /// The live session id snapshot (contract 174 revision): the current
+    /// value of the shared identity cell, read by the task reminder
+    /// boundary and the snapshot emitter at call time — fork sites re-point
+    /// the cell mid-session.
+    fn session_id_snapshot(&self) -> Option<String> {
+        match self.context.session_id.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// Latches a mutable session flag (contract 005 / 062). First write wins
@@ -6576,11 +6606,13 @@ mod tests {
         )
     }
 
-    // --- contract 174: todo status + tail reminder -------------------------
+    // --- contract 174 revision: session task store + tail reminder ---------
 
-    /// Builds a loop over `responses` on a guarded temp cwd. Responses run
-    /// dry at the array end — script exactly as many turns as the test drives.
-    fn todo_loop(
+    /// Builds a loop over `responses` on a guarded temp cwd with the session
+    /// identity wired, so the task tools and the reminder boundary address
+    /// the session companion store. Responses run dry at the array end —
+    /// script exactly as many turns as the test drives.
+    fn task_loop(
         responses: Vec<Vec<ProviderChunk>>,
     ) -> (
         AgentLoop,
@@ -6591,37 +6623,68 @@ mod tests {
         let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", responses));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("session-under-test".to_owned()));
         let loop_ = AgentLoop::new(provider, registry, context);
         (loop_, cwd, guard)
     }
 
-    /// Seeds one pending entry through the production atomic writer.
-    fn seed_pending_todo(cwd: &std::path::Path, content: &str) {
-        let path = crate::tooling::TodoTool::todo_path(cwd);
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        crate::tooling::TodoTool::write_todos_atomic(
+    /// Twelve text-only scripted turns — enough for the 10-turn threshold,
+    /// the interval floor and the re-fire window.
+    fn twelve_turns() -> Vec<Vec<ProviderChunk>> {
+        (0..12)
+            .map(|index| vec![text_chunk(&format!("r{index}"))])
+            .collect()
+    }
+
+    /// Seeds one pending entry through the production store writer.
+    fn seed_session_task(cwd: &std::path::Path, subject: &str) {
+        let path = crate::tooling::TaskStore::path(cwd, "session-under-test");
+        crate::tooling::TaskStore::store(
             &path,
-            &[crate::tooling::TodoItem {
-                content: content.to_owned(),
-                status: crate::tooling::TodoStatus::Pending,
-            }],
+            &crate::tooling::TaskStoreFile {
+                next_id: 2,
+                completed_since: None,
+                tasks: vec![crate::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: subject.to_owned(),
+                    description: String::new(),
+                    status: crate::tooling::TaskStatus::Pending,
+                    active_form: None,
+                }],
+            },
         )
         .expect("seeds");
     }
 
-    fn todo_tool_call(id: &str, action: &str, item: &str) -> ProviderChunk {
+    fn task_create_call(id: &str) -> ProviderChunk {
         ProviderChunk::ToolCall {
             call_id: id.to_owned(),
-            tool_name: "todo".to_owned(),
-            arguments: serde_json::json!({ "action": action, "item": item }),
+            tool_name: "TaskCreate".to_owned(),
+            arguments: serde_json::json!({ "subject": "fresh", "description": "d" }),
         }
     }
 
-    fn is_todo_reminder(text: &str) -> bool {
+    fn task_update_call(id: &str, task_id: &str, status: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: id.to_owned(),
+            tool_name: "TaskUpdate".to_owned(),
+            arguments: serde_json::json!({ "task_id": task_id, "status": status }),
+        }
+    }
+
+    fn is_task_reminder(text: &str) -> bool {
         let Some(body) = text.strip_prefix(shadow_instructions::REMINDER_OPEN) else {
             return false;
         };
-        body.starts_with("todo:") && body.ends_with(shadow_instructions::REMINDER_CLOSE)
+        body.starts_with("tasks:") && body.ends_with(shadow_instructions::REMINDER_CLOSE)
+    }
+
+    fn reminder_count(loop_: &AgentLoop) -> usize {
+        loop_
+            .messages()
+            .iter()
+            .filter(|m| m.content.as_deref().is_some_and(is_task_reminder))
+            .count()
     }
 
     #[test]
@@ -6641,119 +6704,153 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reminder_after_three_idle_turns() {
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("r1")],
-            vec![text_chunk("r2")],
-            vec![text_chunk("r3")],
-            vec![text_chunk("r4")],
-        ]);
-        seed_pending_todo(&cwd, "ship it");
-        loop_.inject("t1").expect("injects");
-        loop_.run_turn().await.expect("turn 1");
-        loop_.inject("t2").expect("injects");
-        loop_.run_turn().await.expect("turn 2");
-        loop_.inject("t3").expect("injects");
-        loop_.run_turn().await.expect("turn 3");
-        assert!(
-            !loop_
-                .messages()
-                .iter()
-                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
-            "no reminder before the threshold"
-        );
-        loop_.inject("t4").expect("injects");
-        loop_.run_turn().await.expect("turn 4");
-        let reminders: Vec<_> = loop_
+    async fn test_reminder_after_ten_idle_turns() {
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        seed_session_task(&cwd, "ship it");
+        for turn in 1..=9 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+            assert_eq!(
+                reminder_count(&loop_),
+                0,
+                "turn {turn}: no reminder before the threshold"
+            );
+        }
+        loop_.inject("t10").expect("injects");
+        loop_.run_turn().await.expect("turn 10 runs");
+        assert_eq!(reminder_count(&loop_), 1, "the tenth idle boundary fires");
+        let reminder = loop_
             .messages()
             .iter()
-            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
-            .collect();
-        assert_eq!(
-            reminders.len(),
-            1,
-            "exactly one reminder fires at the third idle boundary"
-        );
-        assert!(
-            reminders[0]
-                .content
-                .as_deref()
-                .is_some_and(|c| c.contains("- [pending] ship it")),
-            "the reminder carries the current list with statuses"
-        );
-        assert!(
-            reminders[0]
-                .content
-                .as_deref()
-                .is_some_and(|c| c.contains("The todo tool hasn't been used recently")),
-            "the lead sentence names why the list reappears (contract 174)"
-        );
-        assert_eq!(reminders[0].role, "user", "tail channel rides user role");
+            .find(|m| m.content.as_deref().is_some_and(is_task_reminder))
+            .and_then(|m| m.content.clone())
+            .expect("reminder body");
+        assert!(reminder.contains("#1. [pending] ship it"), "{reminder}");
     }
 
     #[tokio::test]
     async fn test_todo_touch_resets_counter() {
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("one")],
-            vec![text_chunk("two")],
-            // The third turn runs a todo action: a successful touch resets
-            // the idle counter exactly here.
-            vec![todo_tool_call("td-1", "list", ""), text_chunk("after list")],
-            vec![text_chunk("four")],
-            vec![text_chunk("five")],
-            vec![text_chunk("six")],
-            vec![text_chunk("seven")],
-        ]);
-        seed_pending_todo(&cwd, "open task");
+        // The reminder evaluates the PRE-turn state at each boundary, so the
+        // touch must land before the threshold boundary: 4 idle turns, a
+        // successful TaskUpdate in turn 5, then the window restarts — nine
+        // idle boundaries stay silent, the tenth fires.
+        let mut responses = Vec::new();
+        for index in 0..=16 {
+            if index == 4 {
+                responses.push(vec![
+                    task_update_call("tu-1", "1", "in_progress"),
+                    text_chunk("r4"),
+                ]);
+            } else {
+                responses.push(vec![text_chunk(&format!("r{index}"))]);
+            }
+        }
+        let (mut loop_, cwd, _guard) = task_loop(responses);
+        seed_session_task(&cwd, "ship it");
         for turn in 1..=4 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
+            loop_.inject(&format!("t{turn}")).expect("injects");
             loop_.run_turn().await.expect("turn runs");
         }
-        assert!(
-            !loop_
-                .messages()
-                .iter()
-                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
-            "a touch inside the window suppresses reminders for 3 more turns"
-        );
+        loop_.inject("t5").expect("injects");
+        loop_.run_turn().await.expect("the touching turn runs");
+        assert_eq!(reminder_count(&loop_), 0, "the threshold was not reached");
+        for turn in 6..=15 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+            assert_eq!(
+                reminder_count(&loop_),
+                0,
+                "turn {turn}: the touch inside the window suppresses reminders"
+            );
+        }
+        loop_.inject("t16").expect("injects");
+        loop_.run_turn().await.expect("turn 16 runs");
+        assert_eq!(reminder_count(&loop_), 1, "the window eventually fires");
     }
 
     #[tokio::test]
     async fn test_all_completed_no_reminder() {
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("r1")],
-            vec![text_chunk("r2")],
-            vec![text_chunk("r3")],
-            vec![text_chunk("r4")],
-            vec![text_chunk("r5")],
-            vec![text_chunk("r6")],
-        ]);
-        let path = crate::tooling::TodoTool::todo_path(&cwd);
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        crate::tooling::TodoTool::write_todos_atomic(
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
+        crate::tooling::TaskStore::store(
             &path,
-            &[crate::tooling::TodoItem {
-                content: "finished".to_owned(),
-                status: crate::tooling::TodoStatus::Completed,
-            }],
+            &crate::tooling::TaskStoreFile {
+                next_id: 2,
+                completed_since: None,
+                tasks: vec![crate::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: "finished".to_owned(),
+                    description: String::new(),
+                    status: crate::tooling::TaskStatus::Completed,
+                    active_form: None,
+                }],
+            },
         )
         .expect("seeds all-completed");
-        for turn in 1..=5 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
+        for turn in 1..=11 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
             loop_.run_turn().await.expect("turn runs");
         }
-        // Also cover the empty-list face: same silence.
-        crate::tooling::TodoTool::write_todos_atomic(&path, &[]).expect("clears list");
-        loop_.inject("t6").expect("injects");
+        // Also cover the empty-store face: same silence.
+        crate::tooling::TaskStore::store(&path, &crate::tooling::TaskStoreFile::default())
+            .expect("clears store");
+        loop_.inject("t12").expect("injects");
         loop_.run_turn().await.expect("turn runs");
-        assert!(
-            !loop_
-                .messages()
-                .iter()
-                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
-            "empty or fully completed lists never earn a reminder"
+        assert_eq!(
+            reminder_count(&loop_),
+            0,
+            "empty or fully completed stores never earn a reminder"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reminder_interval_floor_suppresses() {
+        let (mut loop_, cwd, _guard) = task_loop({
+            let mut turns = Vec::new();
+            for index in 0..22 {
+                turns.push(vec![text_chunk(&format!("r{index}"))]);
+            }
+            turns
+        });
+        seed_session_task(&cwd, "ship it");
+        // The first reminder fires at the tenth idle boundary.
+        for turn in 1..=10 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        assert_eq!(reminder_count(&loop_), 1);
+        // Both windows restarted: none of the next nine boundaries refires.
+        for turn in 11..=19 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        assert_eq!(
+            reminder_count(&loop_),
+            1,
+            "the reminder interval floor holds for ten turns after a firing"
+        );
+        loop_.inject("t20").expect("injects");
+        loop_.run_turn().await.expect("turn 20 runs");
+        assert_eq!(
+            reminder_count(&loop_),
+            2,
+            "the second window eventually fires"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reminder_disabled_by_config() {
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        loop_.set_task_reminder_enabled(false);
+        seed_session_task(&cwd, "ship it");
+        for turn in 1..=11 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        assert_eq!(
+            reminder_count(&loop_),
+            0,
+            "the configured switch silences the reminder entirely"
         );
     }
 
@@ -6771,23 +6868,17 @@ mod tests {
                 },
             ]
         };
-        let (mut loop_, cwd, _guard) = todo_loop(vec![usage(), usage(), usage(), usage()]);
-        seed_pending_todo(&cwd, "task");
+        let (mut loop_, cwd, _guard) = task_loop((0..11).map(|_| usage()).collect());
+        seed_session_task(&cwd, "task");
         // Turn 1 establishes a baseline fingerprint without any reminder.
         loop_.inject("baseline").expect("injects");
         loop_.run_turn().await.expect("turn runs");
         let baseline_fingerprint = loop_.cache_diagnostics().records()[0].prefix.system_prompt;
-        assert!(
-            loop_
-                .messages()
-                .iter()
-                .all(|m| !m.content.as_deref().is_some_and(is_todo_reminder))
-        );
-        // Three idle turns later the reminder fires exactly once, appended at
+        assert_eq!(reminder_count(&loop_), 0);
+        // Ten idle turns later the reminder fires exactly once, appended at
         // the tail only — the system prefix bytes are identical.
-        for turn in 2..=4 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
+        for turn in 2..=10 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
             loop_.run_turn().await.expect("turn runs");
         }
         let records = loop_.cache_diagnostics().records();
@@ -6796,86 +6887,142 @@ mod tests {
             baseline_fingerprint,
             "system fingerprint unchanged across a reminder boundary"
         );
-        let reminders: Vec<_> = loop_
-            .messages()
-            .iter()
-            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
-            .collect();
-        assert_eq!(reminders.len(), 1, "at most one reminder per session run");
+        assert_eq!(reminder_count(&loop_), 1, "one reminder, not a stack");
     }
 
     #[tokio::test]
-    async fn test_at_most_one_reminder_per_turn() {
-        // Firing resets the idle window: even a re-entered boundary in the
-        // same turn fails the threshold again, so reminders never stack
-        // (contract 174). Driven through real turns — the fired boundary is
-        // followed by another immediately-eligible evaluation via the tool
-        // touch inside one turn's execution segment.
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("r1")],
-            vec![text_chunk("r2")],
-            vec![text_chunk("r3")],
-            // A tool round consumes two scripted phases: the tool call then
-            // the follow-up text after the result lands.
-            vec![todo_tool_call("td-1", "list", ""), text_chunk("after list")],
-            vec![text_chunk("r5")],
-            vec![text_chunk("r6")],
-            vec![text_chunk("r7")],
-            vec![text_chunk("r8")],
-        ]);
-        seed_pending_todo(&cwd, "always open");
-        for turn in 1..=7 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
-            loop_.run_turn().await.expect("turn runs");
+    async fn test_failed_task_call_does_not_touch_counter() {
+        // Turn 3 attempts an unknown-id update (classified failure) — no
+        // touch, no snapshot event. A tool-call turn consumes a second
+        // scripted response (the post-tool continuation), so the script
+        // carries twelve entries for ten turns.
+        let mut responses = Vec::new();
+        for index in 0..12 {
+            if index == 2 {
+                responses.push(vec![
+                    task_update_call("tu-1", "99", "completed"),
+                    text_chunk("r2"),
+                ]);
+            } else {
+                responses.push(vec![text_chunk(&format!("r{index}"))]);
+            }
         }
-        let reminders = loop_
-            .messages()
-            .iter()
-            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
-            .count();
-        assert!(
-            reminders <= 1,
-            "no stacking beyond one reminder across the boundary sequence"
+        let (mut loop_, cwd, _guard) = task_loop(responses);
+        seed_session_task(&cwd, "still open");
+        for turn in 1..=10 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            let events = loop_.run_turn().await.expect("turn runs");
+            if turn == 3 {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::TodoUpdated { .. })),
+                    "a failed task call emits nothing"
+                );
+            }
+        }
+        assert_eq!(
+            reminder_count(&loop_),
+            1,
+            "the failed task call never reset the window: the reminder fires once at the threshold"
         );
     }
 
     #[tokio::test]
-    async fn test_failed_todo_call_does_not_touch_counter() {
-        // The touch pairing is per-call (contract 174 review): a todo action
-        // that FAILS while an unrelated tool in the same round succeeds must
-        // NOT reset the idle window — the any/any shape would have let the
-        // read's success launder the failed todo call into a touch.
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("r1")],
-            vec![text_chunk("r2")],
-            // Turn 3 phase 1: a failed todo call (unknown entry) alongside a
-            // successful read of an existing file.
-            vec![
-                todo_tool_call("td-x", "start", "missing-entry"),
-                ProviderChunk::ToolCall {
-                    call_id: "call-r".to_owned(),
-                    tool_name: "read".to_owned(),
-                    arguments: serde_json::json!({ "path": "notes.txt" }),
-                },
-            ],
-            // Turn 3 phase 2: the follow-up after both results land.
-            vec![text_chunk("after tools")],
-            vec![text_chunk("r4")],
+    async fn test_task_call_emits_todo_updated() {
+        let (mut loop_, cwd, _guard) = task_loop(vec![
+            vec![task_create_call("tc-1"), text_chunk("created")],
+            vec![text_chunk("after")],
         ]);
-        seed_pending_todo(&cwd, "still open");
-        std::fs::write(cwd.join("notes.txt"), "hello").expect("seeds read target");
-        for turn in 1..=4 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
+        loop_.inject("make a task").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let snapshots: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::TodoUpdated { tasks } => Some(tasks.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 1, "one snapshot event per mutating turn");
+        assert_eq!(snapshots[0].len(), 1);
+        assert_eq!(snapshots[0][0].id, "1");
+        assert_eq!(snapshots[0][0].subject, "fresh");
+        assert_eq!(snapshots[0][0].status, "pending");
+        let store = crate::tooling::TaskStore::load(&crate::tooling::TaskStore::path(
+            &cwd,
+            "session-under-test",
+        ))
+        .expect("reads");
+        assert_eq!(store.tasks.len(), 1, "the store holds the created row");
+    }
+
+    #[tokio::test]
+    async fn test_reminder_boundary_read_never_writes() {
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        std::fs::write(&path, "{ not json").expect("corrupts");
+        let before = std::fs::read_to_string(&path).expect("reads");
+        for turn in 1..=11 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
             loop_.run_turn().await.expect("turn runs");
         }
+        assert_eq!(
+            reminder_count(&loop_),
+            0,
+            "a corrupt store reads as empty: no reminder, no crash"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads"),
+            before,
+            "the boundary never rewrote the corrupt bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_task_call_emits_nothing() {
+        // Contract 174 revision: an unknown-id TaskUpdate fails as a
+        // classified argument error — no snapshot event, no touch.
+        let (mut loop_, cwd, _guard) = task_loop(vec![
+            vec![task_update_call("tu-bad", "404", "completed")],
+            vec![text_chunk("after")],
+        ]);
+        seed_session_task(&cwd, "real");
+        loop_.inject("try").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
         assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TodoUpdated { .. })),
+            "a failed mutation never publishes a snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_at_most_one_reminder_per_turn() {
+        // Contract 174 revision: even with the condition long-satisfied, ONE
+        // boundary injects at most one reminder message and one event.
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        seed_session_task(&cwd, "ship it");
+        for turn in 1..=9 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        loop_.inject("t10").expect("injects");
+        let events = loop_.run_turn().await.expect("turn 10 runs");
+        let fired = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TodoReminderInjected { .. }))
+            .count();
+        assert_eq!(fired, 1, "exactly one announcement event in the turn");
+        assert_eq!(
             loop_
                 .messages()
                 .iter()
-                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
-            "the failed todo call never reset the window: the reminder fires"
+                .filter(|m| m.content.as_deref().is_some_and(is_task_reminder))
+                .count(),
+            1,
+            "exactly one reminder message in the conversation"
         );
     }
 
@@ -6884,18 +7031,12 @@ mod tests {
         // The reminder is announced (contract 174 review): the injection
         // event enters the turn stream with the exact body the loop pushed,
         // so a resume can replay the previously-sent bytes (the 172 face).
-        let (mut loop_, cwd, _guard) = todo_loop(vec![
-            vec![text_chunk("r1")],
-            vec![text_chunk("r2")],
-            vec![text_chunk("r3")],
-            vec![text_chunk("r4")],
-        ]);
-        seed_pending_todo(&cwd, "ship it");
-        for turn in 1..=4 {
-            let prompt = format!("t{turn}");
-            loop_.inject(&prompt).expect("injects");
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        seed_session_task(&cwd, "ship it");
+        for turn in 1..=10 {
+            loop_.inject(&format!("t{turn}")).expect("injects");
             let events = loop_.run_turn().await.expect("turn runs");
-            if turn == 4 {
+            if turn == 10 {
                 let fired: Vec<_> = events
                     .iter()
                     .filter_map(|e| match &e.kind {
@@ -6908,18 +7049,10 @@ mod tests {
                     loop_
                         .messages()
                         .iter()
-                        .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
-                        .count(),
-                    1
-                );
-                assert_eq!(
-                    fired[0],
-                    loop_
-                        .messages()
-                        .iter()
-                        .find(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+                        .find(|m| m.content.as_deref().is_some_and(is_task_reminder))
                         .and_then(|m| m.content.clone())
                         .expect("reminder message"),
+                    fired[0],
                     "the event carries the exact pushed body byte-for-byte"
                 );
                 assert!(

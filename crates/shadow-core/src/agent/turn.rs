@@ -78,8 +78,10 @@ use super::{
 };
 use crate::context::MessageStore;
 use crate::diagnostics::TurnUsage;
-use crate::prompt::texts::TODO_REMINDER_LEAD_SENTENCE;
-use crate::tooling::{TodoItem, TodoTool};
+use chrono::Utc;
+
+use crate::prompt::texts::TASK_REMINDER_LEAD_SENTENCE;
+use crate::tooling::tasks::{TaskStore, task_snapshots};
 
 /// The todo idle-counter transition (contract 174): a successful touch
 /// resets to zero; an untouched turn advances the count. Free function so
@@ -365,20 +367,21 @@ impl AgentLoop {
         // reminders ride the tail of the message flow the request builds.
         self.inject_lazy_instructions(&turn_id, &mut events).await;
 
-        // Todo tail reminder (contract 174): after a run of turns with no
-        // successful todo action and open work on the list, one
-        // `<system-reminder>` user message rides the conversation tail so the
-        // list re-enters attention (CC's turn-boundary reminder; same append
-        // channel as contract 172 — the prefix never changes). Emitted BEFORE
-        // `drive_turn`: the appended user message joins THIS turn's request.
-        // Contract 206: the reminder rides the BUILT-IN todo face — name
-        // presence alone would let an extension tool named "todo" arm the
-        // boundary (extension registration only skips on collision, and
-        // under Minimal there is no built-in to collide), while its idle
-        // turns never touch the built-in's state file, so the reminder
-        // would fire with no tool to act on.
-        if self.registry.is_builtin("todo") {
-            self.todo_reminder_boundary(&turn_id, &mut events).await;
+        // Task tail reminder (contract 174 revision, 2026-09-24): after a
+        // run of turns with no successful task mutation and open work on the
+        // session list, one `<system-reminder>` user message rides the
+        // conversation tail so the list re-enters attention (CC's turn-
+        // boundary reminder; same append channel as contract 172 — the
+        // prefix never changes). Emitted BEFORE `drive_turn`: the appended
+        // user message joins THIS turn's request. Contract 206: the reminder
+        // rides the BUILT-IN task-tool face — name presence alone would let
+        // an extension tool named TaskCreate arm the boundary (extension
+        // registration only skips on collision, and under Minimal there is
+        // no built-in to collide), while its idle turns never touch the
+        // built-in's store file, so the reminder would fire with no tool to
+        // act on.
+        if self.registry.is_builtin("TaskCreate") {
+            self.task_reminder_boundary(&turn_id, &mut events).await;
         }
 
         let outcome = match self.turn_timeout {
@@ -1574,15 +1577,22 @@ impl AgentLoop {
         // `ok` — so a failed read never arms anything. Only the `read` tool
         // triggers (v1 narrowing; grep/glob/edit do not).
         self.record_lazy_channel_activity(&tool_calls, &outcomes);
-        // Todo touch (contract 174): any successful todo action resets the
-        // reminder's idle counter. A failed action (usage error / corrupt
-        // file) never counts — the model did not actually reach its list.
-        if tool_calls
-            .iter()
-            .zip(outcomes.iter())
-            .any(|(call, outcome)| call.tool_name == "todo" && outcome.ok)
-        {
-            self.record_todo_touch();
+        // Task touch (contract 174 revision): any successful TaskCreate /
+        // TaskUpdate resets the reminder's idle counter and publishes the
+        // full snapshot for the display fold. A failed action (usage error /
+        // unknown id) never counts nor emits — the model did not actually
+        // reach its list. Read-only faces (TaskList / TaskGet) touch
+        // nothing. Multiple mutations in one turn collapse to ONE snapshot
+        // event carrying the final state.
+        let mut task_mutation = false;
+        for (call, outcome) in tool_calls.iter().zip(outcomes.iter()) {
+            if (call.tool_name == "TaskCreate" || call.tool_name == "TaskUpdate") && outcome.ok {
+                task_mutation = true;
+                self.record_todo_touch();
+            }
+        }
+        if task_mutation {
+            self.emit_todo_updated(turn_id, events).await;
         }
         // A `task` tool invocation completed a nested spawn: surface the
         // child's lifecycle events (subagent_start / subagent_stop / child
@@ -1908,70 +1918,130 @@ impl AgentLoop {
         }
     }
 
-    /// Records successful todo-tool actions this turn (contract 174): any
-    /// touch — read or write — resets the idle counter at the boundary. The
-    /// flag is an in-turn accumulator; [`Self::todo_reminder_boundary`]'s
-    /// drain is its only consumer.
+    /// Records successful task mutations this turn (contract 174
+    /// revision): a successful TaskCreate / TaskUpdate resets the idle
+    /// counter at the boundary. The flag is an in-turn accumulator;
+    /// [`Self::task_reminder_boundary`]'s drain is its only consumer.
     fn record_todo_touch(&mut self) {
         self.todo_touched = true;
     }
 
-    /// Runs the turn-boundary todo reminder (contract 174): touch-drain,
-    /// threshold check and tail injection with its announcement event. The
-    /// filesystem read runs OFF the async worker (contract 052's
-    /// spawn_blocking discipline, the same face as the lazy-instruction
-    /// chain collection above); the counter arithmetic gates first so a
-    /// below-threshold turn never touches disk.
-    async fn todo_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        // The pure-arithmetic gates run before any filesystem access: an
-        // idle turn below the threshold or an actively-touched turn reads
-        // nothing. The touch flag is consumed only when a gate decides.
+    /// Runs the turn-boundary task reminder (contract 174 revision):
+    /// config gate, touch-drain, threshold check, reminder-interval floor
+    /// and tail injection with its announcement event. The filesystem work
+    /// (store read + auto-clear sweep) runs OFF the async worker (contract
+    /// 052's spawn_blocking discipline, the same face as the
+    /// lazy-instruction chain collection above); the counter arithmetic
+    /// gates first so a below-threshold turn never touches disk.
+    async fn task_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        // The counter arithmetic runs before any filesystem access. The
+        // touch flag is consumed only when a gate decides.
         let touched = std::mem::take(&mut self.todo_touched);
         if touched {
             self.turns_since_todo_touch = 0;
-            return;
-        }
-        if self.turns_since_todo_touch < crate::tooling::TODO_REMINDER_AFTER_TURNS {
+        } else {
             self.turns_since_todo_touch =
                 turns_since_todo_touch_next(self.turns_since_todo_touch, false);
-            return;
         }
+        self.turns_since_task_reminder = self.turns_since_task_reminder.saturating_add(1);
+        // The reminder switch and both windows gate ONLY the injection; the
+        // auto-clear sweep below runs unconditionally so a fully-completed
+        // list clears even with reminders switched off (contract 174
+        // revision: two independent faces, one boundary).
+        let reminder_allowed = self.task_reminder_enabled
+            && !touched
+            && self.turns_since_todo_touch >= crate::tooling::TODO_REMINDER_AFTER_TURNS
+            && self.turns_since_task_reminder >= crate::tooling::TODO_REMINDER_INTERVAL_TURNS;
         let cwd = self.context.cwd.clone();
+        let session_id = self.session_id_snapshot();
+        let Some(session_id) = session_id else {
+            return;
+        };
+        // The store read is pure (a corrupt file reads as empty, zero
+        // writes) and the sweep rides the same off-worker hop.
         let items = tokio::task::spawn_blocking(move || {
-            TodoTool::read_todos_pure(&TodoTool::todo_path(&cwd)).unwrap_or_default()
+            let path = TaskStore::path(&cwd, &session_id);
+            let swept = TaskStore::sweep(&path, Utc::now()).unwrap_or(false);
+            let file = TaskStore::load(&path).unwrap_or_default();
+            if swept {
+                Vec::new()
+            } else {
+                task_snapshots(&file)
+            }
         })
         .await
         .unwrap_or_default();
-        self.inject_todo_reminder_with_items(turn_id, &items, events)
-            .await;
+        if reminder_allowed {
+            self.inject_task_reminder_with_items(turn_id, &items, events)
+                .await;
+        }
     }
 
-    /// The item-consuming half of the boundary: applies the list gate and,
-    /// when it holds open work, emits the one reminder (contract 174).
-    async fn inject_todo_reminder_with_items(
+    /// The snapshot-consuming half of the boundary: applies the open-work
+    /// gate and, when it holds, emits the one reminder (contract 174
+    /// revision). Both windows restart after a fired reminder.
+    async fn inject_task_reminder_with_items(
         &mut self,
         turn_id: &str,
-        items: &[TodoItem],
+        items: &[shadow_protocol::TaskSnapshot],
         events: &mut Vec<Event>,
     ) {
-        if !TodoTool::has_open_work(items) {
+        if items.is_empty() || items.iter().all(|t| t.status == "completed") {
             return;
         }
+        let list = items
+            .iter()
+            .map(|t| format!("#{}. [{}] {}", t.id, t.status, t.subject))
+            .collect::<Vec<_>>()
+            .join("\n");
         let body = format!(
             "{open}{heading}{lead}\n\n{list_lead_in}\n\n{list}{close}",
             open = shadow_instructions::REMINDER_OPEN,
-            heading = "todo:\n\n",
-            lead = TODO_REMINDER_LEAD_SENTENCE,
-            list_lead_in = crate::prompt::texts::TODO_LIST_LEAD_IN,
-            list = TodoTool::render_list(items),
+            heading = "tasks:\n\n",
+            lead = TASK_REMINDER_LEAD_SENTENCE,
+            list_lead_in = crate::prompt::texts::TASK_LIST_LEAD_IN,
+            list = list,
             close = shadow_instructions::REMINDER_CLOSE
         );
         let kind = EventKind::TodoReminderInjected {
             content: body.clone(),
         };
         self.emit_tail_injection(events, turn_id, body, kind).await;
-        // The window restarts after a fired reminder (no-stacking rule).
+        // The windows restart after a fired reminder (no-stacking rule and
+        // the CC TURNS_BETWEEN_REMINDERS floor).
         self.turns_since_todo_touch = 0;
+        self.turns_since_task_reminder = 0;
+    }
+
+    /// Publishes the full task snapshot after a successful mutation
+    /// (contract 174 revision, 2026-09-24): a projection-only
+    /// `TodoUpdated` event — display surfaces fold state from it, the
+    /// model context never sees it. No session identity, no event.
+    async fn emit_todo_updated(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        let cwd = self.context.cwd.clone();
+        let Some(session_id) = self.session_id_snapshot() else {
+            return;
+        };
+        let tasks = tokio::task::spawn_blocking(move || {
+            let path = TaskStore::path(&cwd, &session_id);
+            TaskStore::load(&path)
+                .map(|f| task_snapshots(&f))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let seq = next_seq(events);
+        self.emit_event(
+            events,
+            Event {
+                seq,
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind: EventKind::TodoUpdated { tasks },
+                origin: None,
+            },
+        )
+        .await;
     }
 
     /// Runs the pre-request LSP diagnostics injection (contract 204, D2

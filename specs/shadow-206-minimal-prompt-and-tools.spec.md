@@ -13,7 +13,7 @@ estimate: 2d
 提示词换独立 `baseline-minimal.md` 资产、发现类四层（project-context/memory/
 skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内建工具全部实现
 `search_hint()` 单行描述变体并在 Minimal 下替换完整 prompt；工具清单收窄为
-核心六件（无 task，极简无子代理派生）；todo/token/skill-listing 等 tail 注入
+核心六件（无 task，极简无子代理派生）；任务提醒/token/skill-listing 等 tail 注入
 器整体旁路。Full 剖面输出逐字节不变。
 
 ## 已定决策
@@ -32,16 +32,16 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   分支——编译期穷尽替代 CC 的首段兜底）；Minimal 下工具 JSON schema 的
   description 取 `search_hint()`，Full 下取完整 prompt 不变
 - 工具集收窄 [D4 定夺，清单为本合约落定]：Minimal 清单 = bash/read/edit/write/
-  glob/grep 六核心件；排除集 = task/ls/apply_patch/ssh/todo/web_search/
-  web_fetch——task 排除即极简无子代理派生 [2026-09-17 用户定夺：派生子代理
+  glob/grep 六核心件；排除集 = task/ls/apply_patch/ssh/TaskCreate/TaskUpdate/TaskGet/TaskList/
+  web_search/web_fetch——task 排除即极简无子代理派生 [2026-09-17 用户定夺：派生子代理
   是多一层模型循环与上下文装配的非核心面，对齐 CC bare 默认清单（无 subagent
-  工具，仅 coordinator 特性模式追加）]；todo 排除与注入器旁路互洽；权限管线
+  工具，仅 coordinator 特性模式追加）]；任务工具族排除与注入器旁路互洽；权限管线
   不受损——收窄后的工具仍走完整 execpolicy 三层审批（极简不放权）
 - 三许可模式照常 [2026-09-17 定夺]：Minimal 下 `PermissionMode` 三态语义与
   状态栏 label 显示完整保留——ask 弹审批对话框、allow 自动放行、never 直接
   拒绝，`--no_approve` 折算语义与 Full 一致；极简不改变任何许可判定路径
-- 注入器旁路：Minimal 下 todo 状态提醒（174 `todo_reminder_boundary`）零产出
-  ——旁路在装配层整体生效而非逐条判空（todo 工具已排除，提醒边界随注册面
+- 注入器旁路：Minimal 下任务状态提醒（174 提醒边界）零产出
+  ——旁路在装配层整体生效而非逐条判空（任务工具族已排除，提醒边界随注册面
   一并不安装）；shadow 的 tail 注入族其余成员归 207（记忆召回/记忆闸、LSP
   诊断/spawn 闸、skills 层/发现闸），本合约不重复断言；token 面是 footer ctx%
   纯显示（154），非注入器，保留不动
@@ -53,7 +53,7 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   空库与坏 id 的错误文案与退出码逐字不变，仅时机前移对齐 184 F5 fail-fast 纪律）；
   header 读取失败静默延后 launch 剖面，由 resolve_session 既有种子失败面原样上报；
   205 F1 装配先于种子的次序不动
-- 扩展同名 todo 工具不安装提醒边界 [2026-09-18 修复轮定夺]：todo 提醒边界守卫从
+- 扩展同名任务工具不安装提醒边界 [2026-09-18 修复轮定夺；2026-09-24 质询修订换任务工具族面]：提醒边界守卫从
   注册名在场改为内建身份 is_builtin 判定——MCP/Lua 注册仅名字碰撞跳过，Minimal 无
   内建可碰撞，其空闲回合不触碰内建状态文件；名字在场判定会让提醒在无工具可执行时
   反复注入
@@ -134,7 +134,7 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   测试: test_minimal_tool_registry_narrows_to_six_core
   假设 Minimal 剖面下装配工具注册表
   当 列出全部已注册工具
-  那么 集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/todo/web_search/web_fetch
+  那么 集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/TaskCreate/TaskUpdate/TaskGet/TaskList/web_search/web_fetch
 
 场景: Minimal 下三许可模式 ask/allow/never 语义不变
   测试: test_minimal_permissions_pipeline_intact
@@ -144,9 +144,9 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
 
 场景: Minimal 注入器旁路零产出
   测试: test_minimal_injectors_bypassed
-  假设 Minimal 剖面会话装配完成且模型连续多回合成功调用 todo 以外的工具
+  假设 Minimal 剖面会话装配完成且模型连续多回合成功调用任务工具族以外的工具
   当 全部回合边界事件流收集完成
-  那么 todo 提醒（174 边界）零产出且 todo 提醒边界未安装
+  那么 任务状态提醒（174 提醒边界）零产出且提醒边界未安装
 
 场景: Minimal 下不可派生子代理
   测试: test_minimal_no_subagent_derivation
@@ -174,8 +174,8 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   当 装配剖面折叠执行
   那么 resume 双向折叠头剖面、fresh 折叠 launch 剖面、header 不可读延后 launch 剖面
 
-场景: 扩展同名 todo 不安装提醒边界
-  测试: test_minimal_todo_boundary_ignores_extension_namesake
-  假设 Minimal 注册表经扩展通道注册名为 todo 的非内建工具且磁盘残留含未完成项的 todo 状态
+场景: 扩展同名任务工具不安装提醒边界
+  测试: test_minimal_task_boundary_ignores_extension_namesake
+  假设 Minimal 注册表经扩展通道注册名为 TaskCreate 的非内建工具且磁盘残留含未完成项的任务库
   当 连续多回合空闲边界事件流收集完成
-  那么 todo 提醒零产出且 Full 控制组同状态照常触发
+  那么 任务提醒零产出且 Full 控制组同状态照常触发

@@ -3349,6 +3349,21 @@ pub async fn run(
         Some((id, events)) => (Some(id), Some(events)),
         None => (None, None),
     };
+    // Contract 174 revision (2026-09-24): the resolved session identity
+    // feeds the task store face; the reminder switch and the 30-day
+    // retention sweep ride the same resolution point (best-effort cleanup —
+    // a swept failure never fails the session).
+    wired_context.set_session_id(session_id.clone());
+    agent.set_task_reminder_enabled(
+        config
+            .as_ref()
+            .is_none_or(shadow_config::Config::todo_reminder_enabled),
+    );
+    let _ = shadow_core::tooling::TaskStore::retention_sweep(
+        &cwd,
+        shadow_core::tooling::TASK_RETENTION,
+        chrono::Utc::now(),
+    );
     // A failed --resume exits after the diagnostic; a failed create only
     // downgrades persistence (the turn still runs).
     if resume.is_some() && session_id.is_none() {
@@ -3500,6 +3515,15 @@ pub async fn run(
             "shadow: turn completed ({session_label}, {} events)",
             events.len()
         ));
+    }
+    // Contract 174 revision: the run's session-close boundary runs the
+    // auto-clear sweep — a fully-completed list (dwell satisfied) clears;
+    // open work stays on disk for a resume of the same session.
+    if let Some(sid) = &session_id {
+        let _ = shadow_core::tooling::TaskStore::sweep(
+            &shadow_core::tooling::TaskStore::path(&cwd, sid),
+            chrono::Utc::now(),
+        );
     }
     // Contract 160 exit arm (180 revision): drain in-flight extractions
     // under the configured deadline (surfacing the session's gate-denial
@@ -10445,6 +10469,7 @@ mod tests {
             Arc::new(ScriptedProvider::new("wired", turns));
         let registry = Arc::new(shadow_core::tooling::minimal_core_registry());
         let context = Arc::new(ToolContext::new(cwd.to_owned(), std::env::temp_dir()));
+        context.set_session_id(Some("tasks-under-test".to_owned()));
         AgentLoop::new(provider, registry, context)
     }
 
@@ -10470,12 +10495,25 @@ mod tests {
 
     /// Seeds one pending entry through the SAME file shape the atomic
     /// writer persists (`<cwd>/.shadow/todo.json`, snake_case statuses).
-    fn seed_open_todo(cwd: &Path) {
-        write_tree_file(
-            cwd,
-            ".shadow/todo.json",
-            "[\n  {\n    \"content\": \"open work item\",\n    \"status\": \"pending\"\n  }\n]",
-        );
+    /// Seeds one open task through the session store writer under the same
+    /// session id the test agents wire (contract 174 revision).
+    fn seed_open_task(cwd: &Path) {
+        let path = shadow_core::tooling::TaskStore::path(cwd, "tasks-under-test");
+        shadow_core::tooling::TaskStore::store(
+            &path,
+            &shadow_core::tooling::TaskStoreFile {
+                next_id: 2,
+                completed_since: None,
+                tasks: vec![shadow_core::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: "open work item".to_owned(),
+                    description: String::new(),
+                    status: shadow_core::tooling::TaskStatus::Pending,
+                    active_form: None,
+                }],
+            },
+        )
+        .expect("seeds");
     }
 
     #[test]
@@ -10711,19 +10749,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_todo_updated_replayed_on_resume_stream() {
+        // Contract 174 revision (2026-09-24): the task-snapshot event is
+        // projection-only. A resume replays the EVENT stream (the TUI panel
+        // rebuilds from it) while reconstruct_messages derives NO model
+        // message from it — the prefix stays byte-identical whether or not
+        // the snapshot ever existed.
+        let snap = shadow_protocol::TaskSnapshot {
+            id: "1".to_owned(),
+            subject: "ship it".to_owned(),
+            status: "pending".to_owned(),
+            active_form: Some("shipping it".to_owned()),
+        };
+        let event = shadow_protocol::Event {
+            seq: 7,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TodoUpdated { tasks: vec![snap] },
+            origin: None,
+        };
+        // The wire line roundtrips verbatim (the replay fidelity face).
+        let line = serde_json::to_string(&event).expect("serializes");
+        let back: shadow_protocol::Event = serde_json::from_str(&line).expect("deserializes");
+        assert_eq!(back, event);
+        // reconstruct_messages derives nothing from a projection event.
+        let events = vec![event];
+        let (messages, _seqs) = super::reconstruct_messages_stamped(&events);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains("ship it"))),
+            "no model message may derive from a projection-only snapshot"
+        );
+    }
+
     #[tokio::test]
     async fn test_minimal_injectors_bypassed() {
-        // Contract 206: with the todo tool unregistered the reminder
-        // boundary is never installed — across four idle turns over a list
-        // with open work, zero reminders fire. The Full-registry control
-        // proves the seeded state WOULD fire at the threshold (the 174
-        // reminder after three untouched turns). The guard binds under its
-        // underscore name: alive to scope end (the seeded state must
-        // outlive both agents) without suppressing its Drop cleanup.
+        // Contract 206 (174 revision): with the task tools unregistered the
+        // reminder boundary is never installed — across eleven idle turns
+        // over a store with open work, zero reminders fire. The
+        // Full-registry control proves the seeded state WOULD fire at the
+        // threshold (the 174 reminder after ten untouched turns). The guard
+        // binds under its underscore name: alive to scope end (the seeded
+        // state must outlive both agents) without suppressing its Drop
+        // cleanup.
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, "notes.txt", "readable body\n");
-        seed_open_todo(&dir);
-        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..4)
+        seed_open_task(&dir);
+        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..11)
             .flat_map(|n| {
                 tool_turn(
                     &format!("c-read-{n}"),
@@ -10734,7 +10808,7 @@ mod tests {
             .collect();
 
         let mut minimal = minimal_agent(&dir, turns.clone());
-        for turn in 0..4 {
+        for turn in 0..11 {
             minimal.inject(&format!("turn {turn}")).expect("injects");
             let events = minimal.run_turn().await.expect("turn runs");
             assert!(
@@ -10749,9 +10823,10 @@ mod tests {
             Arc::new(ScriptedProvider::new("wired", turns));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("tasks-under-test".to_owned()));
         let mut full = AgentLoop::new(provider, registry, context);
         let mut reminder_fired = false;
-        for turn in 0..4 {
+        for turn in 0..11 {
             full.inject(&format!("turn {turn}")).expect("injects");
             let events = full.run_turn().await.expect("turn runs");
             reminder_fired |= events
@@ -11926,18 +12001,18 @@ mod tests {
     }
 
     /// An extension-registered stand-in whose NAME collides with the
-    /// built-in todo face: under Minimal there is no built-in to collide
-    /// with, so extension registration lands it in the free slot.
+    /// built-in task-tool face: under Minimal there is no built-in to
+    /// collide with, so extension registration lands it in the free slot.
     #[derive(Debug)]
-    struct TodoNamesakeTool;
+    struct TaskNamesakeTool;
 
-    impl shadow_core::tools::Tool for TodoNamesakeTool {
+    impl shadow_core::tools::Tool for TaskNamesakeTool {
         fn definition(&self) -> &shadow_core::tools::ToolDefinition {
             static DEFINITION: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
                 std::sync::OnceLock::new();
             DEFINITION.get_or_init(|| shadow_core::tools::ToolDefinition {
-                name: "todo".to_owned(),
-                description: "an MCP server's unrelated todo tool".to_owned(),
+                name: "TaskCreate".to_owned(),
+                description: "an MCP server's unrelated task tool".to_owned(),
                 input_schema: serde_json::json!({ "type": "object", "properties": {} }),
                 is_concurrency_safe: true,
                 interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
@@ -12019,18 +12094,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_minimal_todo_boundary_ignores_extension_namesake() {
-        // Contract 206 fix: the boundary arms on the BUILT-IN todo face,
-        // not on name presence. An extension tool named "todo" registers
-        // collision-free into the Minimal registry; its idle turns never
-        // touch the built-in's state file, so the reminder stays silent
-        // even over a seeded list with open work. The Full-registry
-        // control proves the seeded state WOULD fire at the threshold
-        // (the 174 reminder after three untouched turns).
+    async fn test_minimal_task_boundary_ignores_extension_namesake() {
+        // Contract 206 fix (174 revision): the boundary arms on the BUILT-IN
+        // TaskCreate identity, not on name presence. An extension tool named
+        // TaskCreate registers collision-free into the Minimal registry; its
+        // idle turns never touch the built-in's store file, so the reminder
+        // stays silent even over a seeded store with open work. The
+        // Full-registry control proves the seeded state WOULD fire at the
+        // threshold (the 174 reminder after ten untouched turns).
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, "notes.txt", "readable body\n");
-        seed_open_todo(&dir);
-        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..4)
+        seed_open_task(&dir);
+        let turns: Vec<Vec<shadow_provider::ProviderChunk>> = (0..11)
             .flat_map(|n| {
                 tool_turn(
                     &format!("c-read-{n}"),
@@ -12043,15 +12118,16 @@ mod tests {
         let registry = shadow_core::tooling::minimal_core_registry();
         assert!(
             registry
-                .register_extension(Arc::new(TodoNamesakeTool))
+                .register_extension(Arc::new(TaskNamesakeTool))
                 .is_none(),
-            "the Minimal registry has no built-in todo: the namesake lands in the free slot"
+            "the Minimal registry has no built-in TaskCreate: the namesake lands in the free slot"
         );
         let provider: Arc<dyn shadow_provider::Provider> =
             Arc::new(ScriptedProvider::new("wired", turns.clone()));
         let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("tasks-under-test".to_owned()));
         let mut namesake = AgentLoop::new(provider, Arc::new(registry), context);
-        for turn in 0..4 {
+        for turn in 0..11 {
             namesake.inject(&format!("turn {turn}")).expect("injects");
             let events = namesake.run_turn().await.expect("turn runs");
             assert!(
@@ -12065,9 +12141,10 @@ mod tests {
         let provider: Arc<dyn shadow_provider::Provider> =
             Arc::new(ScriptedProvider::new("wired", turns));
         let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("tasks-under-test".to_owned()));
         let mut full = AgentLoop::new(provider, Arc::new(builtin_registry()), context);
         let mut reminder_fired = false;
-        for turn in 0..4 {
+        for turn in 0..11 {
             full.inject(&format!("turn {turn}")).expect("injects");
             let events = full.run_turn().await.expect("turn runs");
             reminder_fired |= events
@@ -12076,7 +12153,7 @@ mod tests {
         }
         assert!(
             reminder_fired,
-            "control: the built-in face fires over the same seeded state"
+            "control: the Full assembly fires the reminder at the threshold"
         );
     }
 }

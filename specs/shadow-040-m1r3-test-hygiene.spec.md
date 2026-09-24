@@ -9,9 +9,8 @@ estimate: 0.5d
 
 处置 M1 第三轮评审发现的测试与工具卫生缺陷：`test_task_tool_lifecycle_events_reach_parent_stream`
 的断言 `event.turn_id == event.turn_id` 恒真（同义反复，子代理事件重标验证为空）；测试临时目录
-无 Drop guard 在 panic 时残留（违反「delete temp files immediately」）；TodoTool 对损坏的 todo.json
-静默返回空列表，后续写入覆盖丢失全部原条目。修复后断言真实有效、测试资源自动清理、损坏数据
-可观测不丢失。
+无 Drop guard 在 panic 时残留（违反「delete temp files immediately」）；任务库对损坏数据的静默吞没。修复后断言真实有效、测试资源自动清理、损坏数据
+可观测不丢失。[2026-09-24 质询修订] 原 TodoTool todo.json 韧性面随 174 工具族修订迁移到会话任务库。
 
 ## 已定决策
 
@@ -19,7 +18,7 @@ estimate: 0.5d
   字符串而非事件自身）
 - 临时目录统一 Drop guard：测试用 temp 目录统一经带 Drop 清理的 guard 创建（对照 credential.rs 的
   `TempFileGuard` 模式），panic 路径同样清理
-- TodoTool 数据韧性：`read_todos` 对损坏 JSON 返回错误（写入侧不覆盖），合法文件行为不变
+- 任务库数据韧性 [2026-09-24 质询修订换 TaskStore 面]：边界纯读对损坏 JSON 按空库处理且零写盘（不覆盖不损坏），写路径降级重建，合法文件行为不变
 
 ## 边界
 
@@ -32,7 +31,7 @@ estimate: 0.5d
 ### 禁止做
 - 不删除或弱化现有断言（只修复恒真断言本身）
 - 不新增第三方测试依赖
-- 不改变 todo.json 的文件格式
+- 不改变会话任务库文件的格式稳定性（174 决策为准）
 
 ## 完成条件
 
@@ -65,26 +64,26 @@ estimate: 0.5d
   当 扫描这些调用的清理机制
   那么 每处创建均伴随 Drop guard 或等价清理机制
 
-### Rule: todo-json-resilience — todo.json 数据韧性
+### Rule: task-store-resilience — 会话任务库数据韧性（[2026-09-24 质询修订] 原 todo.json 韧性规则随 174 工具族修订迁移）
 
-场景: 损坏 todo.json 报错不覆盖（critical）
+场景: 损坏任务库边界读不覆盖（critical）
   标签: critical
   测试:
-    过滤: test_todo_corrupt_json_errors_not_wipe
+    过滤: test_task_store_corrupt_read_never_writes
     层级: 单元
-  假设 todo.json 内容为非法 JSON
-  当 调用 `read_todos`
-  那么 返回错误且文件内容保持不变
+  假设 会话伴生库文件内容为非法 JSON
+  当 提醒边界纯读路径读取
+  那么 按空库处理且文件字节零改动
 
-场景: 合法 todo.json 正常读写
+场景: 合法任务库正常读写
   测试:
-    过滤: test_todo_valid_json_roundtrip
+    过滤: test_task_store_valid_json_roundtrip
     层级: 单元
-  假设 todo.json 含两条条目
+  假设 任务库含两条任务
   当 读取后新增一条再写回
-  那么 文件含三条条目且原两条内容不变
+  那么 文件含三条任务且原两条内容不变
 
 ## 排除范围
 
 - 其他测试文件的资源泄漏审计（超出本合约范围，另行评审）
-- todo 文件的并发写语义
+- 任务库文件的并发写语义

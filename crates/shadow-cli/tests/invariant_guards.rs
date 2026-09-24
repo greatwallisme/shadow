@@ -1929,3 +1929,55 @@ fn guard_parent_attributed_envelopes_use_loop_turn_id() {
         );
     }
 }
+
+#[test]
+fn test_fork_sites_classified_for_task_store() {
+    // Contract 174 revision (2026-09-24): EVERY production `store.fork(`
+    // site in the interactive face falls into the task-store migration
+    // discipline — a continuation fork (manual /compact, pivot, /rewind,
+    // /resume picker) carries the store to the child id; the /clear fork
+    // deliberately does NOT (the cleared screen starts empty). A new fork
+    // site without its classification trips this guard.
+    let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"));
+    let production = source
+        .split("\n#[cfg(test)]")
+        .next()
+        .expect("production segment exists");
+    let lines: Vec<&str> = production.lines().collect();
+    let mut classified = 0;
+    let mut clear_forks = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if !line.contains(".fork(") {
+            continue;
+        }
+        let window: String = lines[index..(index + 12).min(lines.len())].join("\n");
+        let is_clear = window.contains("run_clear_command")
+            || lines[..index]
+                .iter()
+                .rev()
+                .take(20)
+                .any(|l| l.contains("fn run_clear_command"));
+        if is_clear {
+            assert!(
+                window.contains("set_session_id"),
+                "the /clear fork re-points the identity cell"
+            );
+            clear_forks += 1;
+        } else {
+            assert!(
+                window.contains("carry_over"),
+                "interactive.rs:{}: a continuation fork must carry the task store (contract 174 revision)",
+                index + 1
+            );
+            classified += 1;
+        }
+    }
+    assert!(
+        classified >= 4,
+        "expected the four continuation forks (compact/pivot/rewind/resume), found {classified}"
+    );
+    assert_eq!(
+        clear_forks, 1,
+        "exactly one /clear fork (no-carry) site is expected"
+    );
+}

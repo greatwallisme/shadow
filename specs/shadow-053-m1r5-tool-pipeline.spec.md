@@ -9,7 +9,7 @@ estimate: 2d
 
 处置 M1 第五轮评审发现的工具管道残余缺陷（9 项，全部 CONFIRMED）。核心问题：EditTool 接受空
 `old_string`（`contains("")` 恒真 + `replace("", new)` 每字符边界插入，静默毁文件）且非唯一 `old_string`
-用 `str::replace` 全量替换（一次意图改全部匹配）；write/edit/apply_patch/todo 四个状态变更工具从不
+用 `str::replace` 全量替换（一次意图改全部匹配）；write/edit/apply_patch/TaskUpdate 四个状态变更工具从不
 consult `ctx.permission`（仅 BashTool 走 gate.evaluate），权限管道只 gate bash；阻塞读超时（FIFO 无写端）
 留下 spawn_blocking 线程永久阻塞，tokio 阻塞池 512 次后耗尽拖垮所有文件工具；`local_shell` 用
 `wait_with_output` 无捕获期字节上限，`dd if=/dev/zero` 在 spill 预算生效前先 OOM；`spilled_bytes` 剥
@@ -21,7 +21,7 @@ consult `ctx.permission`（仅 BashTool 走 gate.evaluate），权限管道只 g
 
 - EditTool 拒绝空 `old_string`（返回工具错误，不做任何替换）；非唯一 `old_string` 返回歧义错误并列出匹配数，
   不执行全量替换
-- write/edit/apply_patch/todo 统一在变更前经 `ctx.permission`（`gate.evaluate` 或等价权限管线）与
+- write/edit/apply_patch/TaskUpdate 统一在变更前经 `ctx.permission`（`gate.evaluate` 或等价权限管线）与
   `ctx.sandbox.check_path` 校验；权限 Ask/Deny 不再只覆盖 bash
 - 阻塞文件读改用可取消路径：`spawn_blocking` 的底层 read 超时后需可中断（如非阻塞读 + 轮询，或
   丢弃时用独立的读线程 + 结果通道），FIFO 无写端时超时释放线程，阻塞池不泄漏
@@ -71,7 +71,7 @@ consult `ctx.permission`（仅 BashTool 走 gate.evaluate），权限管道只 g
     过滤: test_all_state_tools_honor_deny
     层级: 集成
   假设 权限模型配置为对目标路径 Deny，且目标为各工具对应的合法参数
-  当 分别调用 `write`、`edit`、`apply_patch`、`todo`（状态变更工具集）
+  当 分别调用 `write`、`edit`、`apply_patch`、`TaskUpdate`（状态变更工具集）
   那么 每个均返回权限拒绝结果且无文件/状态变更
 
 场景: 权限 Allow 时 write 正常执行

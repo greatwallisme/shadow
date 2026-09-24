@@ -623,7 +623,25 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&restored_events),
             summary_path.exists().then_some(summary_path),
         );
+        // Contract 174 revision: the identity cell follows the resolution
+        // (the shared assembly cloned this Arc — one cell, every view sees
+        // the current id).
+        context.set_session_id(session_id.clone());
     }
+    // Contract 174 revision (2026-09-24): the reminder switch and the
+    // 30-day retention sweep ride the assembly pass (best-effort cleanup —
+    // a swept failure never fails the session). The session-identity cell
+    // is set per-branch AFTER the id resolves.
+    agent.set_task_reminder_enabled(
+        config
+            .as_ref()
+            .is_none_or(shadow_config::Config::todo_reminder_enabled),
+    );
+    let _ = shadow_core::tooling::TaskStore::retention_sweep(
+        &cwd,
+        shadow_core::tooling::TASK_RETENTION,
+        chrono::Utc::now(),
+    );
     if resume.is_some() {
         Ok(TuiAssembly {
             agent,
@@ -645,7 +663,12 @@ async fn build_agent(
     } else {
         let store = crate::run::session_store();
         match store.create(&model, startup_profile) {
-            Ok(id) => *session_id = Some(id),
+            Ok(ref id) => {
+                *session_id = Some(id.clone());
+                // Contract 174 revision: identity cell follows the fresh
+                // session creation.
+                context.set_session_id(Some(id.clone()));
+            }
             Err(e) => {
                 err_out(format!(
                     "shadow: warning: session create failed (running without persistence): {e}"
@@ -1219,7 +1242,15 @@ pub(crate) async fn run_compact_command(
         // The fork header's model comes from the loop's own provider — the
         // same single source `build_agent` used, never a hardcoded name.
         match store.fork(sid, agent.model(), Some(0)) {
-            Ok(child) => child_session = Some(child),
+            Ok(child) => {
+                // Contract 174 revision: a compaction fork CONTINUES the
+                // work — the task store carries to the child id and the
+                // live identity cell re-points.
+                let cwd = agent.tool_context().cwd.clone();
+                let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, sid, &child);
+                agent.tool_context().set_session_id(Some(child.clone()));
+                child_session = Some(child);
+            }
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
     }
@@ -1343,6 +1374,11 @@ pub(crate) async fn run_partial_compact_command(
     // first events ARE the kept-domain replay.
     let fork = store.fork(sid, agent.model(), Some(0));
     let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
+    // Contract 174 revision: a pivot fork CONTINUES the work — the task
+    // store carries to the child id and the identity cell re-points.
+    let cwd = agent.tool_context().cwd.clone();
+    let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, sid, &child);
+    agent.tool_context().set_session_id(Some(child.clone()));
     // The round: engine + hook dispatch through the emit anchor (the
     // manual-compaction face fires post_compact exactly like /compact).
     let window = agent.context_window();
@@ -1438,6 +1474,16 @@ pub(crate) async fn run_partial_compact_command(
 /// (contract 160 revision): the child receives the subsequent turn-end
 /// lifecycle persistence and is the id the count gate excludes. On failure
 /// the pointer is untouched — no half-switched state (the 073 discipline).
+/// The session-close task-store boundary (contract 174 revision): runs the
+/// auto-clear sweep — a fully-completed list whose dwell has elapsed clears;
+/// open work stays for a resume of the same session.
+pub(crate) fn sweep_session_tasks(cwd: &std::path::Path, session_id: &str) {
+    let _ = shadow_core::tooling::TaskStore::sweep(
+        &shadow_core::tooling::TaskStore::path(cwd, session_id),
+        chrono::Utc::now(),
+    );
+}
+
 pub(crate) fn run_clear_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
@@ -1450,7 +1496,13 @@ pub(crate) fn run_clear_command(
         // The model on the fork header comes from the loop's provider, the
         // same single source as the compact fork (never a hardcoded name).
         match store.fork(sid, agent.model(), Some(0)) {
-            Ok(child) => child_session = Some(child),
+            Ok(child) => {
+                // Contract 174 revision: a /clear fork does NOT carry the
+                // task store — the cleared screen starts with an empty
+                // list; the old file waits for the retention sweep.
+                agent.tool_context().set_session_id(Some(child.clone()));
+                child_session = Some(child);
+            }
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
     }
@@ -1943,6 +1995,12 @@ fn execute_rewind(
             .fork(&sid, agent.model(), Some(target_seq))
             .map_err(|e| e.to_string())
             .and_then(|child| {
+                // Contract 174 revision: a rewind CONTINUES the work — the
+                // task store carries to the child id (the list is current
+                // state, not conversation history to rewind).
+                let cwd = agent.tool_context().cwd.clone();
+                let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, &sid, &child);
+                agent.tool_context().set_session_id(Some(child.clone()));
                 resume_into_session(agent, store, session_id, model, &child, recaller, memory_tx)
             });
         match forked {
@@ -2005,6 +2063,9 @@ pub(crate) fn resume_into_session(
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
     *session_id = Some(target.to_owned());
+    // Contract 174 revision: the identity cell follows the switch (same id
+    // continues — no fork, no store carry needed).
+    agent.tool_context().set_session_id(Some(target.to_owned()));
     // The memory wiring follows the switch (contract 160 revision): the
     // resumed session owns the subsequent turn-end lifecycle persistence
     // and is the id the count gate excludes — the boot wiring alone left
@@ -3755,6 +3816,14 @@ async fn event_loop(
                                     .map_err(|e| e.to_string())
                             })
                             .and_then(|child| {
+                                // Contract 174 revision: resuming CONTINUES
+                                // the work — the parent's task store carries
+                                // to the fork child.
+                                let cwd = agent.tool_context().cwd.clone();
+                                let _ = shadow_core::tooling::TaskStore::carry_over(
+                                    &cwd, &parent_id, &child,
+                                );
+                                agent.tool_context().set_session_id(Some(child.clone()));
                                 resume_into_session(
                                     agent,
                                     store,
@@ -3941,6 +4010,18 @@ async fn event_loop(
         if route_question_key(question_gate, model, &event) {
             continue;
         }
+        // Esc closes the open task panel BEFORE the pure router (contract
+        // 174 revision): the panel is a non-modal overlay, so its Esc takes
+        // precedence over the idle prompt-line clear. The router stays pure
+        // (contract 131) — it cannot see model state.
+        if model.tasks_panel_open
+            && let Event::Key(key) = &event
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Esc
+        {
+            model.toggle_tasks_panel();
+            continue;
+        }
         // All key routing goes through the pure reducer (contract 131): the
         // loop is a thin shell that executes the returned action.
         let action = key_router(&event, &mut router, false, prompt.text(), prompt.cursor());
@@ -3949,6 +4030,7 @@ async fn event_loop(
             UiAction::Exit => return Ok(()),
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+            UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
             UiAction::OpenSubagentView => {
                 // Open over the newest card's latest row, inert when nothing
                 // owns rows. Only reachable with the view CLOSED: while it
@@ -4236,6 +4318,14 @@ async fn submit_route(
                 if let Err(e) = store.append_batch(sid, &batch) {
                     model.warn_notice(format!("persist failed: {e}"));
                 }
+            }
+            // Contract 174 revision: the session-close boundary runs the
+            // auto-clear sweep — a fully-completed list (dwell satisfied)
+            // clears; open work stays on disk for a resume of the same
+            // session.
+            if let Some(sid) = session_id.as_deref() {
+                let cwd = agent.tool_context().cwd.clone();
+                sweep_session_tasks(&cwd, sid);
             }
             return RouteOutcome::Exit;
         }
@@ -4829,6 +4919,9 @@ async fn submit_route(
                             UiAction::Scroll(delta) => model.scroll_by(delta),
                             UiAction::ToggleLatestTool => {
                                 model.toggle_latest_tool();
+                            }
+                            UiAction::ToggleTaskPanel => {
+                                model.toggle_tasks_panel();
                             }
                             UiAction::OpenSubagentView => {
                                 // Same open semantics as the idle loop
@@ -5750,6 +5843,8 @@ pub enum UiAction {
     Interrupt,
     /// Toggle the `?` help overlay.
     HelpToggle,
+    /// Toggle the session task panel (contract 174 revision, 2026-09-24).
+    ToggleTaskPanel,
     /// Submit the composed prompt line.
     Submit(String),
     /// Append a character to the prompt.
@@ -5955,6 +6050,15 @@ pub fn key_router(
         {
             state.exit_pending = false;
             UiAction::ToggleLatestTool
+        }
+        // Ctrl-T toggles the session task panel (contract 174 revision,
+        // 2026-09-24; the CC todo-toggle-panel parity — standard key event,
+        // no enhancement-protocol involvement).
+        Event::Key(key)
+            if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::ToggleTaskPanel
         }
         // Ctrl-R opens the live subagent view over the newest task card
         // (contract 213). No idle-only gate: the view exists precisely to

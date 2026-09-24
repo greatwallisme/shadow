@@ -233,6 +233,15 @@ impl Config {
         self.get(key).and_then(Value::as_str)
     }
 
+    /// Whether the turn-boundary task reminder fires (contract 174
+    /// revision): the `todo.reminder_enabled` switch, default on. A plain
+    /// default (no entry in [`default_layer`]) keeps the sample config and
+    /// the trust-gate surface untouched — absent means enabled.
+    #[must_use]
+    pub fn todo_reminder_enabled(&self) -> bool {
+        self.get_bool("todo.reminder_enabled").unwrap_or(true)
+    }
+
     /// Reads a merged boolean at a dotted key path. String values are
     /// accepted (`true`/`yes`/`on`/`1`, `false`/`no`/`off`/`0`).
     #[must_use]
