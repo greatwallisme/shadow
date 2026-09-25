@@ -400,6 +400,10 @@ mod tests {
         // read the breaker fail-CLOSED on a poisoned lock (the DeepSeek
         // `map_or` form) — a `.expect` panic or a fail-open `is_ok_and`
         // breaks the family-unified reliability envelope this guard pins.
+        // The WRITE paths are pinned by the same guard (review 2026-09-25
+        // F-2): both breaker record arms in every adapter keep the no-panic
+        // `if let Ok` form, so a regression to the retired `.expect` record
+        // shape cannot reintroduce the poisoned-lock panic silently.
         let anthropic = include_str!("anthropic/mod.rs");
         for (name, source) in [
             ("deepseek/mod.rs", deepseek),
@@ -413,6 +417,13 @@ mod tests {
             assert!(
                 collapsed.contains("breaker.lock().map_or(true,"),
                 "{name} must read the breaker fail-closed on a poisoned lock"
+            );
+            assert!(
+                collapsed
+                    .matches("ifletOk(mutbreaker)=self.breaker.lock(){")
+                    .count()
+                    >= 2,
+                "{name} must record breaker outcomes with the no-panic `if let Ok` form on BOTH arms"
             );
         }
     }

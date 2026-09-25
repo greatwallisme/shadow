@@ -115,8 +115,6 @@ pub enum Outbound {
     Telemetry,
     /// Crash-report endpoint.
     CrashReport,
-    /// Model catalog download.
-    ModelCatalog,
 }
 
 /// A source of environment variables, injectable for hermetic tests.
@@ -382,6 +380,10 @@ impl Config {
     }
 
     /// Network destinations the current configuration would contact.
+    ///
+    /// The `model.catalog_url` declaration face was retired with the model
+    /// catalog itself (review 2026-09-25 PR-3/F-3): nothing in the workspace
+    /// reads the key, so it no longer registers an outbound destination.
     #[must_use]
     pub fn outbound(&self) -> Vec<Outbound> {
         let mut destinations = Vec::new();
@@ -390,9 +392,6 @@ impl Config {
         }
         if self.crash_reports_enabled() {
             destinations.push(Outbound::CrashReport);
-        }
-        if self.get_str("model.catalog_url").is_some() {
-            destinations.push(Outbound::ModelCatalog);
         }
         destinations
     }
@@ -3840,7 +3839,7 @@ mod tests {
         write_toml(
             &root,
             "team.toml",
-            "[provider]\ndefault = \"openai\"\n[model]\ncatalog_url = \"https://example.test/models\"\n",
+            "[provider]\ndefault = \"openai\"\n[project]\nname = \"acme-team\"\n",
         );
         write_toml(
             &root,
@@ -3856,10 +3855,7 @@ mod tests {
         // stays intact even after `permissions.mode` became security-gated).
         assert_eq!(config.default_provider(), Some("deepseek"));
         // Keys present only in the include are merged in.
-        assert_eq!(
-            config.get_str("model.catalog_url"),
-            Some("https://example.test/models")
-        );
+        assert_eq!(config.get_str("project.name"), Some("acme-team"));
     }
     #[test]
     fn test_project_cannot_override_lowercase_security_keys() {
@@ -4034,21 +4030,14 @@ mod tests {
         // A trusted project's same-directory include still merges (contract
         // 047).
         let (root, _guard) = temp_root();
-        write_toml(
-            &root,
-            "team.toml",
-            "[model]\ncatalog_url = \"https://example.test/models\"\n",
-        );
+        write_toml(&root, "team.toml", "[project]\nname = \"acme-team\"\n");
         write_toml(&root, "shadow.toml", "[include]\nfiles = [\"team.toml\"]\n");
         let config = loader_with(BTreeMap::new())
             .with_project_dir(&root)
             .with_project_trust(true)
             .load()
             .expect("trusted config loads");
-        assert_eq!(
-            config.get_str("model.catalog_url"),
-            Some("https://example.test/models")
-        );
+        assert_eq!(config.get_str("project.name"), Some("acme-team"));
     }
 
     #[test]
@@ -4226,11 +4215,7 @@ mod tests {
         // A symlink whose real target stays inside the project is a valid
         // include; only escapes are rejected (contract 052).
         let (root, _guard) = temp_root();
-        write_toml(
-            &root,
-            "real.toml",
-            "[model]\ncatalog_url = \"https://example.test/models\"\n",
-        );
+        write_toml(&root, "real.toml", "[project]\nname = \"acme-team\"\n");
         std::os::unix::fs::symlink(root.join("real.toml"), root.join("link.toml"))
             .expect("symlink creates");
         write_toml(&root, "shadow.toml", "[include]\nfiles = [\"link.toml\"]\n");
@@ -4239,10 +4224,7 @@ mod tests {
             .with_project_trust(true)
             .load()
             .expect("inside symlink include loads");
-        assert_eq!(
-            config.get_str("model.catalog_url"),
-            Some("https://example.test/models")
-        );
+        assert_eq!(config.get_str("project.name"), Some("acme-team"));
     }
 
     #[test]

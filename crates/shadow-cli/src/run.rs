@@ -344,12 +344,15 @@ pub(crate) fn resolve_provider_key_for_profile(
             // PR-1: the resolver's keyring slot had no production install
             // point). A configured `keyring` source is an explicit assembly
             // error in BOTH profiles — never a silent env fallback that would
-            // mask the stale configuration.
+            // mask the stale configuration. The wording names the retirement
+            // itself (F-13): no build provides the source, so "this build"
+            // would send the user hunting for a build variant that cannot
+            // exist.
             let _ = startup_profile;
             Err(format!(
-                "provider `{provider_name}` configures credential source `keyring`; this build \
-                 does not provide an OS keyring credential source — set an env var or \
-                 `auth_file` instead"
+                "provider `{provider_name}` configures credential source `keyring`; the OS \
+                 keyring credential source is retired (no build provides it) — set an env var \
+                 or `auth_file` instead"
             ))
         }
         None | Some(CredentialSource::None) => {
@@ -11665,7 +11668,7 @@ mod tests {
                 super::resolve_provider_key_for_profile(Some(&config), "shadowtest207c", profile)
                     .expect_err("the keyring source errors");
             assert!(
-                error.contains("does not provide an OS keyring credential source"),
+                error.contains("the OS keyring credential source is retired"),
                 "the error names the retirement: {error}"
             );
         }

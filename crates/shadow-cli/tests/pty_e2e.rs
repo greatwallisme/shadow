@@ -2327,11 +2327,12 @@ fn spawn_shadow_with_args_in(
     tag: &str,
 ) -> (Child, OutputReader, std::path::PathBuf) {
     let root = hermetic_root(tag);
-    // Contract 207: the minimal profile closes the OS-keyring leg of the
-    // credential chain and fails the assembly with an explicit error when
-    // no env / config key exists — this pty fixture carries an inline
-    // global-layer key so the assembly itself stays exercisable (the
-    // operator's own layer is where an inline key belongs).
+    // Contract 207 (review 2026-09-25 PR-1): the OS-keyring credential
+    // source is retired — a configured keyring source fails the assembly in
+    // BOTH profiles — and the Minimal profile fails the assembly with an
+    // explicit error when no env / config key exists. This pty fixture
+    // carries an inline global-layer key so the assembly itself stays
+    // exercisable (the operator's own layer is where an inline key belongs).
     std::fs::create_dir_all(root.join(".shadow")).expect("global config dir creates");
     std::fs::write(
         root.join(".shadow").join("shadow.toml"),

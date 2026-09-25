@@ -41,6 +41,8 @@ estimate: 0.5d
   当 检查 deepseek/mod.rs 与 openai/mod.rs 生产源码
   那么 不存在 `fn is_permanent_client_error` 定义
   并且 两文件调用点引用 `crate::backoff::is_permanent_client_error`
+  并且 三适配器熔断读路径失败关闭（`map_or`）且写路径双臂保持 `if let Ok` 无 panic
+    形态，均受同一守卫钉住（[108 修订 2026-09-25 复审 F-2]）
 
 场景: 零回归——既有熔断器测试原样通过
   测试: test_anthropic_breaker_opens_and_fast_fails

@@ -60,7 +60,7 @@
 | | `src/subagent/` | 026 |
 | | `src/diagnostics/` | 020 |
 | `shadow-provider` | `src/capability.rs`（能力模型，**共享**） | 004 定义，021/028 填充 |
-| | `src/credential.rs`（凭据解析 / keyring，**共享**） | 004 定义，021 复用 |
+| | `src/credential.rs`（凭据解析 env / auth file 两源，**共享**；〔2026-09-25 修订〕keyring 腿随评审 PR-1 退役，配置 keyring 来源在装配层显式报错） | 004 定义，021 复用 |
 | | `src/deepseek/` | 004 |
 | | `src/openai/` | 021 |
 | | `src/anthropic/` | 028 |
@@ -139,11 +139,10 @@ trusted = false              # projectTrust 门控
 [provider]
 default = "deepseek"
 [provider.deepseek]
-api_key_env = "DEEPSEEK_API_KEY"   # 或 auth_file / keyring
+api_key_env = "DEEPSEEK_API_KEY"   # 或 auth_file（〔2026-09-25 修订〕keyring 来源已退役）
 model = "deepseek-v4-flash"
-
-[model]
-catalog_url = "https://..."  # 模型目录，离线缓存
+# 〔2026-09-25 修订〕原 [model] catalog_url（模型目录，离线缓存）随评审 PR-3 退役移除
+# ——该键全仓零消费方，深型目录能力并入 OAuth-roadmap 再议。
 
 [permissions]
 mode = "ask"                 # allow | ask | never

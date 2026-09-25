@@ -123,11 +123,6 @@ enabled = false
 # readonly = ["/opt/datasets"]
 # image = ""                       # 仅 container 模式需要，例如 "docker.io/library/alpine:3"
 
-[model]
-# 模型目录的地址。shadow 承诺默认零对外网络请求；配了这个键等于登记一个出网点，
-# 会出现在对外连接声明里（`shadow config` 命令可查看）。
-# catalog_url = "https://..."
-
 # ---- 网页搜索（安全键，只能放全局配置或 .shadow.local）----
 # 配了密钥才会启用 web_search 工具；不配则模型看不到它。web_fetch 抓网页
 # 不需要密钥、恒可用。两家供应商二选一：Tavily（海外）或博查 Bocha（国内）。

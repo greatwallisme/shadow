@@ -198,8 +198,10 @@ mod tests {
         assert!(SecurityKeyPolicy::is_security_sensitive(
             "features.checkpointing"
         ));
-        // Non-security keys remain project-overridable.
-        assert!(SecurityKeyPolicy::project_can_override("model.catalog_url"));
+        // Non-security keys remain project-overridable (the former
+        // `model.catalog_url` example retired with the model catalog itself,
+        // review 2026-09-25 F-3).
+        assert!(SecurityKeyPolicy::project_can_override("provider.default"));
     }
 
     #[test]

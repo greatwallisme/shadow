@@ -1689,17 +1689,25 @@ fn test_warmup_no_legal_prefix_degrades() {
 
 #[tokio::test]
 async fn test_warmup_degrades_without_legal_prefix_no_panic() {
-    // Driving warm_up with an assistant-only conversation returns Ok (no
-    // panic, no illegal dispatch) and marks the state degraded (Failed).
+    // Driving warm_up with an assistant-only conversation performs no
+    // dispatch and no panic, marks the state degraded (Failed) — and since
+    // the 2026-09-25 review (F-1) the degrade is a TYPED Err whose reason
+    // closes the PR-2 "never silent" guarantee on this zero-dispatch arm
+    // (the stream_chat report face for a warm-up Err is pinned by
+    // `test_warmup_failure_reports_diagnostic`, the same reporting block).
     let provider = provider();
     let req = request(vec![
         ChatMessage::text("system", "You are shadow.\nCore instructions here."),
         ChatMessage::text("assistant", "orphan assistant turn"),
     ]);
-    provider
+    let error = provider
         .warm_up(&req)
         .await
-        .expect("degraded warm-up returns Ok without dispatch");
+        .expect_err("degraded warm-up returns a typed Err without dispatch");
+    assert!(
+        error.to_string().contains("no user message"),
+        "the degrade names its cause: {error}"
+    );
     assert_eq!(
         provider.warmup_status(),
         WarmupStatus::Failed,

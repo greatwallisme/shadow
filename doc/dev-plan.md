@@ -20,11 +20,11 @@
 | 001 | `shadow-001-workspace.spec.md` | M1 | REQ-SHADOW-003, REQ-SHADOW-005 | Rust workspace + crate 划分 + 单二进制骨架（含空闲内存基线） |
 | 002 | `shadow-002-core-loop.spec.md` | M1 | REQ-SHADOW-001, REQ-SHADOW-002 | core 主循环 + 类型化事件流 + 控制面 |
 | 003 | `shadow-003-session-persistence.spec.md` | M1 | REQ-SHADOW-011 | JSONL 事件日志 + 会话树 + resume + 版本迁移 |
-| 004 | `shadow-004-provider-deepseek.spec.md` | M1 | REQ-SHADOW-007, REQ-SHADOW-021 | provider 能力模型 + DeepSeek 适配器（API-key 基线/凭据解析/keyring/模型目录） |
+| 004 | `shadow-004-provider-deepseek.spec.md` | M1 | REQ-SHADOW-007, REQ-SHADOW-021 | provider 能力模型 + DeepSeek 适配器（API-key 基线/凭据解析两源；〔2026-09-25 修订〕keyring 腿/模型目录随评审 PR-1/PR-3 退役） |
 | 005 | `shadow-005-cache-discipline.spec.md` | M1 | REQ-SHADOW-008, REQ-SHADOW-006 | 前缀稳定纪律 + 上下文预算 |
 | 006 | `shadow-006-tool-system.spec.md` | M1 | REQ-SHADOW-019 | 内建工具集 + schema + 编排 + 并行准入 + 结果预算 |
 | 007 | `shadow-007-permission-model.spec.md` | M1 | REQ-SHADOW-010 | 三层权限 + 危险命令启发式 + 审批 |
-| 008 | `shadow-008-config-layer.spec.md` | M1 | REQ-SHADOW-010, REQ-SHADOW-018 | shadow.toml + 5 层配置 + 安全键白名单（含零遥测/keyring） |
+| 008 | `shadow-008-config-layer.spec.md` | M1 | REQ-SHADOW-010, REQ-SHADOW-018 | shadow.toml + 5 层配置 + 安全键白名单（含零遥测；〔2026-09-25 修订〕keyring 随评审 PR-1 退役） |
 | 009 | `shadow-009-cli-modes.spec.md` | M1 | REQ-SHADOW-002 | CLI 三模式 + headless run --json |
 | 010 | `shadow-010-tui-framework.spec.md` | M1 | REQ-SHADOW-009, REQ-SHADOW-004 | ratatui TUI 框架 + 流式 + 工具卡片 + diff（含冷启动首帧） |
 | 011 | `shadow-011-tui-env-adaptation.spec.md` | M1 | REQ-SHADOW-009 | TUI 环境适配（TTY/TERM/SSH/tmux/退出清理） |
@@ -140,6 +140,8 @@ R8 修复合约全部为**类级约束**（沿 R6/R7 纪律）：073 `/compact` 
 | 渲染/输入收尾 | 2026-08-22/23 | wrapped_height 换行估算与渲染同源（word_wrap_rows 复刻 ratatui WordWrapper）+ bang-shell 执行 + 输入补全 + 样例注释使用者视角重写 + shadow.toml.example 字节镜像入库 | 140–142（**已实现**，140 4/4 零 skip，1207 tests） |
 | 回合边界/模型参数/终端挂断 | 2026-08-23 | 删除工具迭代硬帽机制整体（143）+ 模型上下文窗口/最大输出可设置（144，解析链单源）+ 终端挂断生命周期双根因修复（145，94 孤儿进程，select! 并联 shutdown watch + libc::poll 直查 tty + pty_e2e 进程组 killpg） | 143–145（**已实现**，九 lifecycle 零 skip，1269 tests，HEAD debda5f） |
 | 143–145 评审 | 2026-08-23 | debda5f max 评审（2 finder 分担 B+C/A+D 角度 + 主循环内联其余角度与全部验证，不设问题上限）：14 findings 上报；主题=治理半完成形态——正常退出臂漏翻转 watch（每次 q 退出遗留僵尸进程，tokio drop 死等读取器）/ 解析链单源在 wire_runtime_capabilities 缝隙破裂（auto-compactor 钉死 128K→阈值恒 95K，run/interactive/rpc/sdk 四入口全中招）/ 读取器旁路 crossterm 多 fd 源（resize 永不重绘 + 批量按键队列搁置 + STDIN_FILENO 与 tty_fd 分裂误判挂断）/ 子代理成边界真空（child 裸构造无 compactor 无超时不继承 limits + 软完成丢 break 继续驱动 + 零产物 EmptyResponse 改判成功）；点状项=SDK 三键零接线、share-window 守卫绕过生产装配、守卫扫描面漏 subagent、pty_e2e boot 门被 script 自身 argv 击穿且无平台门控（Windows 编译破坏）、spec 099 决策残留耗尽断言、session_limits 重复 default_provider、.gitignore 忽略已跟踪文件；4 项证伪剔除（SA_RESTART 实证 EINTR 无源等）→ 3 份类级修复合约起草并全部实现闭环（146 9/9 + 147 7/7 + 148 8/8 lifecycle 零 skip，1292+ tests / clippy --workspace 零警告）；用户定夺：anthropic 家族级 max_output_tokens=128K 采纳方案 B（样例注释提示小上限模型须显式设置，随字节镜像同步）；shadow.toml 已 git rm --cached 转本地私有（.gitignore 同步生效） | 146–148 |
+| provider 评审十项 | 2026-09-25 | provider crate 专项评审 PR-1~PR-10 全清偿（keyring 凭据腿退役 + `provider_warmup` 预热诊断面 + `model_catalog` 死面退役 + 三守卫目录扫描化 + 熔断锁中毒三家统一失败关闭 + anthropic idle 常量 re-export + retention 一律发送 + SSE 错误帧单入口 + spec 084 四处 Network→Upstream + `warmup_status()` 生产接线）+ 需求层 A 档收敛（req-018/021 + PRD 八处归真）；门禁 3097 tests 零警告 + lifecycle 八份零 skip | a4aca28（004/021/028/036/084/207 契约修订同车） |
+| a4aca28 复审 | 2026-09-25 | 修复提交复审 16 findings 全处置：F-1 预热零派发降级改携带原因 Err（PR-2「不静默」闭环到无前缀臂）+ F-2 熔断写路径入家族守卫 + F-3 `model.catalog_url` 死键退役（`Outbound::ModelCatalog`+触发臂+样例块+守卫例键）+ F-4~F-12/F-16 文档归真（HLD 三处、dev-plan 两行+本记录、008/056/205/206/047/207 name、028/045/108/116 修订注）+ F-13 keyring 文案去「this build」+ F-14 守卫成员判定引号字面量化 + F-15 pty 注释 | 内联修复（028/045/056/008/047/108/116/205/206/207 文本同车） |
 
 ### M3 R6 修复合约（096–103，沿 M3 R4/R5 类级纪律，已实现）
 

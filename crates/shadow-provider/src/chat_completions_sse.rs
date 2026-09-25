@@ -690,16 +690,25 @@ mod tests {
         // Every chat-completions-family adapter must delegate to the SAME
         // parser function (with a parameterized usage mapper), not carry
         // duplicate copies that can drift (contract 045). Family membership
-        // is derived from content — any adapter whose production source
-        // targets `/chat/completions` — so a future fourth member is guarded
-        // without registering it (review 2026-09-25 PR-4).
+        // is derived from content — the QUOTED endpoint literal
+        // `"{}/chat/completions"` in an `impl Provider for` file — so a
+        // future fourth member is guarded without registering it (review
+        // 2026-09-25 PR-4) while a doc-comment mention of the bare path
+        // cannot sweep a non-member in (review 2026-09-25 F-14: the free
+        // substring probe did).
         let mut checked = Vec::new();
+        let mut missing_sse = Vec::new();
         for (path, production) in crate::test_support::adapter_sources() {
-            if !production.contains("/chat/completions") {
+            if !production.contains("\"{}/chat/completions\"") {
                 continue;
             }
             let sse_path = path.parent().expect("adapter dir").join("sse.rs");
-            let source = std::fs::read_to_string(&sse_path).expect("adapter sse source readable");
+            let Ok(source) = std::fs::read_to_string(&sse_path) else {
+                // A family member without a sibling sse.rs is a guard
+                // failure, not a panic: report it with the family face.
+                missing_sse.push(sse_path.display().to_string());
+                continue;
+            };
             assert!(
                 source.contains("chat_completions_sse"),
                 "{} must delegate to the shared parser",
@@ -720,8 +729,9 @@ mod tests {
             checked.push(sse_path.display().to_string());
         }
         assert!(
-            checked.len() >= 2,
-            "the chat-completions family must be non-empty: {checked:?}"
+            checked.len() >= 2 && missing_sse.is_empty(),
+            "every chat-completions adapter needs a delegating sibling sse.rs \
+             (family: {checked:?}, missing: {missing_sse:?})"
         );
     }
 

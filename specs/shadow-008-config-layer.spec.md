@@ -132,13 +132,16 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
   当 进程崩溃
   那么 不发送崩溃数据（返回禁用状态）
 
-场景: 凭据入 keyring 不落明文
+场景: 凭据不落明文（keyring 引用源同防）
   测试:
     过滤: test_credential_keyring_no_plaintext
     层级: 单元
-  假设 已配置 provider key
+  假设 已配置 provider key（env / auth_file / keyring 引用任一来源）
   当 检查配置文件与会话日志
-  那么 key 明文不存在且凭据经 keyring 存储
+  那么 key 明文不存在且 keyring 引用源不产出明文凭据
+    （[008 修订 2026-09-25 复审 F-10] 原「凭据经 keyring 存储」随评审 PR-1 keyring 腿
+    退役归真——绑定测试断言的是明文不入序列化/审计输出、keyring 引用源 `api_key` 为
+    None，从未断言 keyring 存储）
 
 
 ### Rule: memory-gate-config-keys — 记忆门配置键族（2026-09-24 自 160/180 迁入）

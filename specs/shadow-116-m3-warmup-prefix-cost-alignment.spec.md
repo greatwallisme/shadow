@@ -19,7 +19,7 @@ estimate: 0.5d
 - **成本与命中评估定案**：warm-up 保留到最后一 user 消息的**合法性收益**（tool 对不拆散、无 user 降级）保持；**成本控制**——首次请求为长会话（resume）时，预热请求与真实请求同前缀段命中已覆盖（system+tools+到 user 的前缀），user 之后的尾部段（tool 对）未预热——将该形状的命中局限与成本写入注释（文档化接受），不改变截断语义。
 - **marker 对齐验证**：新增测试断言 tool-first resume 形状下 warm-up body 与真实请求 body 在**到 user 消息为止的前缀字节一致**（含 system/tools marker）——确认该段命中成立；尾部段（tool 消息）不预热属已文档化局限。
 - **长会话成本注释**：`warmup_message_prefix` 文档注明"resume 长会话首轮预热发送全量前缀（一次性成本，换取后续轮命中）"——决策副作用显式记录。
-- **零回归纪律**：100 既有场景原样通过——`test_warmup_tool_first_conversation_not_400`、`test_warmup_preserves_message_marker_prefix`、`test_warmup_no_legal_prefix_degrades`、`test_warmup_degrades_without_legal_prefix_no_panic`。
+- **零回归纪律**：100 既有场景原样通过——`test_warmup_tool_first_conversation_not_400`、`test_warmup_preserves_message_marker_prefix`、`test_warmup_no_legal_prefix_degrades`、`test_warmup_degrades_without_legal_prefix_no_panic`。〔116 修订 2026-09-25 复审 F-1〕降级语义不动（Failed + 零派发 + 回退，「禁止做」继续成立）；`warm_up` 对无 user 形状由 `Ok(())` 改为携带原因的 `InvalidRequest` Err，该测试断言随之归真，`provider_warmup` 诊断面在零派发臂也携带 error 细节（PR-2「不静默」闭环）。
 
 ## 边界
 
@@ -49,4 +49,4 @@ estimate: 0.5d
 场景: 无 user 降级保留（零回归）
   测试: test_warmup_no_legal_prefix_degrades
   当 会话无 user 消息（既有场景 `test_warmup_tool_first_conversation_not_400`、`test_warmup_preserves_message_marker_prefix`、`test_warmup_no_legal_prefix_degrades`、`test_warmup_degrades_without_legal_prefix_no_panic` 原样通过）
-  那么 warm-up 降级（Failed）且不发非法请求
+  那么 warm-up 降级（Failed）且不发非法请求，且降级 Err 携带显式原因（〔116 修订 2026-09-25 复审 F-1〕）

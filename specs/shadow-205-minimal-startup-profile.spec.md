@@ -90,8 +90,9 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
 - specs/shadow-205-minimal-startup-profile.spec.md
 
 ### 禁止做
-- 不在本合约实现任何发现面闸门（指令/记忆/skills/agents/hooks/MCP/LSP/Lua/keyring
-  的关闭行为属 207）
+- 不在本合约实现任何发现面闸门（指令/记忆/skills/agents/hooks/MCP/LSP/Lua 的关闭行为
+  属 207；[205 修订 2026-09-25 复审 F-16] keyring 来源已随评审 PR-1 退役——配置即装配
+  报错，非闸门面，原列举随之移除）
 - 不改 baseline.md、不新建 baseline-minimal.md、不改工具描述（206 职责）
 - 不新增全局 env 扫描点（`SHADOW_MINIMAL` 只在 `dispatch` 收口读取一次）
 - 不新增 CLI 子命令、不新增 shadow.toml 配置键
@@ -101,7 +102,8 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
 ## 排除范围
 
 - prompt 资产与工具面（206）
-- 发现面/预取/keyring/压缩重组沿用闸门（207）
+- 发现面/预取/压缩重组沿用闸门（207；[205 修订 2026-09-25 复审 F-16] keyring 已退役，
+  207 的 keyring 面收敛为「配置该来源显式报错」）
 - 显式放行旗标：`--add-dir`/`--mcp-config`/`--agents` 等价物不新设
   [2026-09-17 D3 用户定夺——shadow 现有 CLI 无任何 CC 式显式放行承载物，
   极简显式输入 = 用户 prompt + 既有旗标（resume/-c/no_approve/debug 照常）]
@@ -221,11 +223,15 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
   当 状态栏渲染完成
   那么 minimal 标记紧邻 permission mode 段显示且 Full 剖面同位置零标记
 
-场景: 状态栏 minimal 标记先于硬地板让位
-  测试: test_minimal_marker_yields_to_hard_floor_at_narrow_width
-  假设 30 列终端与满窗 ctx 的 Minimal 会话（contract-131 最宽紧凑地板 17 列）
+场景: 状态栏 minimal 标记让位阶梯已退役（212 接管）
+  测试: test_footer_minimal_marker_always_visible
+  假设 30 列终端与满窗 ctx 的 Minimal 会话（contract-131 最宽紧凑地板 17 列之下由 212
+    原子换行接管）
   当 状态栏渲染完成
-  那么 minimal 标记让位不渲染且地板逐字节完好，32 列宽标记与地板共存
+  那么 minimal 标记恒显不让位（整段换行、model+ctx 保持完整）
+    （[205 修订 2026-09-25 复审] 原场景「先于硬地板让位」钉的是合约 212 已退役的
+    205 让位阶梯，其选择器 `test_minimal_marker_yields_to_hard_floor_at_narrow_width`
+    从未落地全仓零匹配——归真为 212 的反行为钉定测试；重引入让位即违 212）
 
 场景: 会话中 resume 切换重注入剖面标记
   测试: test_resume_switch_repoints_profile_marker

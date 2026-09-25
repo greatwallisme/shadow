@@ -692,7 +692,11 @@ impl AnthropicProvider {
     ///
     /// # Errors
     ///
-    /// Returns the provider error when the warm-up request fails.
+    /// Returns the provider error when the warm-up request fails, or
+    /// [`ProviderError::InvalidRequest`] when no legal warm-up prefix exists
+    /// (no user message to end on — zero dispatch, state `Failed`; review
+    /// 2026-09-25 F-1: the degrade is a typed failure so the diagnostic face
+    /// carries its cause).
     pub async fn warm_up(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         let snapshot = RequestConfigSnapshot {
             thinking: self.config.thinking,
@@ -741,8 +745,10 @@ impl AnthropicProvider {
         // trailing tool_use/tool_result pairing plus the message-level marker
         // when the layout declares one (contract 100). If no user message
         // exists there is no legal prefix, so the warm-up degrades: no
-        // illegal request is sent and the state is marked failed (fallback
-        // to un-warmed, contract 052).
+        // illegal request is sent, the state is marked failed, and the
+        // returned Err carries the reason (fallback to un-warmed, contract
+        // 052; the Err is the 2026-09-25 F-1 closure — an Ok left the Failed
+        // state unexplained on the diagnostic face).
         let prefix_end = body
             .get("messages")
             .and_then(Value::as_array)
@@ -753,7 +759,12 @@ impl AnthropicProvider {
             }
         } else {
             // No legal non-system prefix (no user message to end on): fall
-            // back without dispatching an illegal request.
+            // back without dispatching an illegal request. The degrade IS a
+            // failure — state `Failed` below and a typed Err — so the
+            // stream_chat diagnostic face reports `status=Failed` WITH the
+            // cause and the tracing warning fires (review 2026-09-25 F-1:
+            // the former `Ok(())` left the PR-2 "never silent" guarantee
+            // unfulfilled on this zero-dispatch arm).
             let mut state = self
                 .state
                 .lock()
@@ -761,7 +772,9 @@ impl AnthropicProvider {
             state.warmup = WarmupState::Failed;
             // Release the latch: no warmed prefix exists.
             state.latch = None;
-            return Ok(());
+            return Err(ProviderError::InvalidRequest(
+                "warm-up skipped: no user message to end a legal cacheable prefix on".to_owned(),
+            ));
         }
         let mut warmup_retry_after: Option<Duration> = None;
         let result = self.attempt_once(&body, &mut warmup_retry_after).await;

@@ -100,6 +100,9 @@ DeepSeek 未传播）；OpenAI SSE 坏帧仍 `Err(_) => Ok(Vec::new())` 静默�
     层级: 单元
   当 检查实现
   那么 DeepSeek 与 OpenAI 解析路径来自同一函数（参数化 usage 映射），无重复副本
+    （[045 修订 2026-09-25 复审 F-14] 家族成员由内容派生：凡生产段含引号端点字面量
+    `"{}/chat/completions"` 的 `impl Provider for` 文件自动纳入并须有同级 sse.rs——
+    第四适配器零登记受约束；引号字面量判定不含自由子串，文档注释提及不误扫非成员）
 
 ### Rule: circuit-breaker-resets — 熔断器 cooldown 重置
 
