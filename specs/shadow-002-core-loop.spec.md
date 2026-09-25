@@ -15,6 +15,10 @@ core 是「无 UI 的状态机」，TUI / headless / 远程 / SDK 都只是它�
 
 - 事件模型：类型化事件流 `turn_started` / `text_delta` / `tool_call` / `tool_result` / `permission_request` / `compaction` / `memory_updated` / `subagent_start` / `subagent_stop`，定义于 `shadow-protocol`
 - 控制面：`start` / `inject` / `cancel` / `steer`
+  （[2026-09-25 评审修订 AG-11] 控制面由方法面承载——`AgentLoop::inject` /
+  `cancel` / `reset` / `steer`，外部经 wire 面（rpc/serve/SDK JSON-RPC 方法）消费；
+  词汇的进程内类型化壳 `ControlCommand` 枚举全仓零消费者，随死面纪律退役删除，
+  `shadow_core::ControlCommand` 公共导出同撤）
 - 确定性测试：`mock provider` 与录制转录（fixture）喂给 core，无网络、可复现
 - 主循环仅依赖 provider 能力抽象与 ToolRegistry 接口，不感知厂商差异
 <!-- lint-ack: decision-coverage — provider 能力抽象的可观察行为由合约 004「能力模型驱动核心」场景验证 -->

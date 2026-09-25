@@ -22,7 +22,21 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   的既有函数），也不包含未收束调用
 - staging 资格：回合边界（回合收束处）估算 token ≥ `collapse_stage_tokens`
   （config 键，缺省=当前 auto 阈值的 70%，经 ContextBudget 单源派生、非散布字面量）
-  且 span 已老化——span 尾之后又有 ≥2 个完成回合组
+  且 span 已老化——span 尾之后又有 ≥2 个完成回合组；候选与已 staged 区间**重叠者不再
+  入资格集**（[2026-09-25 评审修订 AG-4] 原实现每回合边界对同一 span 重复 stage：
+  重复发摘要请求、请求视图多枚 marker、savings 重复计数抬高 `collapse_savings`
+  压低 ctx% 拖后 auto 触发点；savings 按去重后的 span 区间求和）
+- store 形状变更的坐标维护协议（[2026-09-25 评审修订 AG-3/AG-5 单点化]）：
+  **整体替换**（`clear_session` / 手动 `compact_session` / `compact_partial_session` /
+  `apply_compaction_outcome`）的收尾动作收敛单一 helper——清 collapse store、丢
+  `usage_anchor`、丢 `request_cache`、记 `rebuild_head_len`、`mark_sent`、publish，
+  漏清一处即陈旧 span 投影错内容或越界 panic（原手动 `/compact` 漏 clear 即此缺陷）；
+  **原地增删**（`ensure_role_alternation` 插入 filler / `prune_orphaned_tool_calls`
+  删除孤儿）经同一单点上报位移——span 坐标随消息增删整体平移（插入右移 k、删除左移 k、
+  跨变更点 span 裁边），谁改表谁维护坐标
+- 投影对失效 span 的防御：span 坐标越界（起点或终点超过当前 store 长度）时跳过该 span
+  并留一条诊断，不 panic（[2026-09-25 评审修订 AG-3] 原投影直接切片，陈旧 span 使
+  `build_request` 越界 panic 整个回合；坐标失效从 panic 降级为可观测）
 - 摘要生成：staging 在回合边界**同步**执行（单 span 小请求，`fit_tokens` 5k 帽），
   不引入后台任务；模型取 config `compaction.collapse_model`，缺省=当前主模型
   （经 model() 单源注入，零硬编码模型名字面量）；`collapse_model` 与
@@ -89,6 +103,35 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   假设 回合收束时存在资格 span 且估算过 collapse_stage_tokens
   当 回合边界处理
   那么 collapse store 新增该 span 的 summary 且无后台任务创建
+
+场景: 重复边界不重复 stage 同一区间
+  测试: test_repeated_boundaries_stage_span_once
+  假设 同一资格 span 连续经历 3 个回合边界
+  当 每个边界执行 staging 评估
+  那么 store 中该区间仅 1 份 span、摘要请求仅发起 1 次且 savings 按区间计 1 次
+    （[2026-09-25 AG-4] 原实现 3 边界产出 3 份重复 span）
+
+场景: 手动压缩重置 collapse store
+  测试: test_manual_compact_resets_collapse_store
+  假设 store 存在 staged span 且执行手动 `/compact`（`compact_session`）
+  当 会话以压缩结果重建
+  那么 collapse store 清空、派生计量（usage_anchor/request_cache/rebuild_head_len）
+    经单一收尾 helper 丢弃，下一请求视图无陈旧 span（与 `clear_session` 同型；
+    [2026-09-25 AG-3] 原路径漏 clear 致静默丢内容或投影越界 panic）
+
+场景: 原地增删平移 span 坐标
+  测试: test_in_place_mutation_shifts_span_coordinates
+  假设 store 存在 staged span 且回合开头发生角色交替 filler 插入（右移 k）
+    或孤儿 tool_call 删除（左移 k）
+  当 位移经单点上报
+  那么 全部 span 坐标随动平移、跨变更点 span 裁边，投影替换区间与原内容对齐
+    （[2026-09-25 AG-5] 原实现不维护坐标致 marker 错位静默换错内容）
+
+场景: 投影跳过越界 span 并留诊断
+  测试: test_projection_skips_out_of_range_span_with_diagnostic
+  假设 store 存在坐标越过当前消息数的失效 span
+  当 构建请求视图
+  那么 该 span 被跳过且留诊断，请求构建不 panic（[2026-09-25 AG-3 防御臂]）
 
 场景: 投影不改写存储与时间线
   测试: test_collapse_projection_leaves_storage_untouched

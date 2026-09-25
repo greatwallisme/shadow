@@ -19,6 +19,9 @@ estimate: 2d
 
 实测根因（全部在本轮根治或自愈，坐标见 knowledge/context/approval-ui-forensics.md）：
 A）subagent 的 ask 事件发子 loop 自有 event bus，父 TUI 永不可见（"有时弹不出"）；
+   [2026-09-25 评审修订 AG-1 附注] 生产装配曾把子上下文裁成 6 字段致 `approval` gate
+   到不了子代理——共享门可见性当时只在直连构造的测试里成立；base 改父上下文整体副本后
+   生产路径同享（守卫：124 `test_wire_assembly_child_context_carries_inherited_faces`）；
 B1）弹窗渲染领先 park 时闩锁把首按键误判重复丢弃（"按 y 没反应/要按多次"）；
 B3）弹窗滞留跨 ask 边界，补按键排进预决策被下一个 ask 消费（"吃到旧 y"）；
 B5）弹窗开时输入行仍活，普通打字中的 y/n 字符被静默当作审批决策；

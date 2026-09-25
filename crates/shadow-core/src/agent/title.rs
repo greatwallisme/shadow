@@ -32,18 +32,26 @@ const TITLE_MAX_CHARS: usize = 60;
 /// session length.
 #[must_use]
 pub fn conversation_tail_text(messages: &[ChatMessage]) -> String {
-    let mut parts: Vec<String> = messages
+    let parts: Vec<String> = messages
         .iter()
         .map(ChatMessage::content_text)
         .filter(|text| !text.trim().is_empty())
         .collect();
-    parts.reverse();
     let mut joined = parts.join(" ");
     joined = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-    // The join reads newest-first, so the cap KEEPS the newest head of the
-    // string: the newest message survives verbatim, only the older tail of
-    // the conversation is sliced away.
-    joined.chars().take(TITLE_INPUT_TAIL_CHARS).collect()
+    // 2026-09-25 review revision AG-12: the text reads CHRONOLOGICALLY
+    // (oldest first) — the former reverse-then-truncate fed the model a
+    // backwards conversation, which only worked because nothing asserted
+    // readability. The cap now slices from the HEAD (dropping the oldest
+    // prefix) so the newest message still survives verbatim at the end —
+    // the same tail-capped input contract 192 requires, in readable order.
+    let chars = joined.chars().count();
+    if chars > TITLE_INPUT_TAIL_CHARS {
+        let skip = chars - TITLE_INPUT_TAIL_CHARS;
+        joined.chars().skip(skip).collect()
+    } else {
+        joined
+    }
 }
 
 /// Generates one session title with a one-shot request on `provider`
@@ -147,10 +155,11 @@ mod tests {
         ];
         let tail_text = conversation_tail_text(&messages);
         assert_eq!(tail_text.chars().count(), 1000);
-        // Newest-weighted: the newest message survives verbatim; only the
-        // older one is sliced to fit the cap.
-        assert!(tail_text.starts_with(&"y".repeat(900)));
-        assert!(tail_text.ends_with('x'));
+        // Chronological (2026-09-25 AG-12): the text reads oldest-first and
+        // the cap slices the OLDEST head — the newest message survives
+        // verbatim at the end.
+        assert!(tail_text.ends_with(&"y".repeat(900)));
+        assert!(tail_text.starts_with('x'));
         assert!(!tail_text.contains(&"x".repeat(300)), "the old head is cut");
     }
 

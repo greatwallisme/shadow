@@ -140,6 +140,26 @@ pub fn neutralize_angle_brackets(text: &str) -> String {
     text.replace('<', "＜").replace('>', "＞")
 }
 
+/// Content-only cleaning for the TRUSTED/operator injection channels
+/// (contract 033, 2026-09-25 review revision AG-10/D6): strips invisible /
+/// deceptive Unicode and neutralizes angle brackets so the content can
+/// neither smuggle bidi/tag characters nor forge a `</system-reminder>`-
+/// shaped early close of its reminder wrapper — WITHOUT wrapping the result
+/// in the `<external-data>` boundary. The boundary wrap marks UNTRUSTED
+/// external data (tool output and MCP results at the orchestrator
+/// chokepoint); these channels carry operator-authored or trusted-project
+/// content whose exemption from the wrap is a contract classification —
+/// the cleaning itself is not exemptible. The hook-context stdout (contract
+/// 184 F6 — a hook script may echo arbitrary file content, so its output is
+/// not operator text by construction) and the lazy instruction body
+/// (contract 172) inject through this face; the memory channel (contract
+/// 160) already ran the same two transformations through its local
+/// `sanitize_memory_text` composition.
+#[must_use]
+pub fn sanitize_trusted_content(text: &str) -> String {
+    neutralize_angle_brackets(&crate::unicode::strip_invisible(text).clean)
+}
+
 /// Renders the data-block envelope for already-escaped content.
 #[must_use]
 pub fn data_block(source: SourceKind, origin: &str, escaped_content: &str) -> String {

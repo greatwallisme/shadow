@@ -54,9 +54,10 @@ pub struct EventOrigin {
     pub subagent_id: String,
     /// The agent definition name the child spawned from.
     pub agent_name: String,
-    /// Nesting depth of the child: the parent loop spawns at depth 1, its
-    /// children at depth 2 (the depth-2 grandchild is the v1 default ceiling,
-    /// contract 187 depth guard).
+    /// Nesting depth of the child: the parent loop spawns at depth 1. The
+    /// 2026-09-25 default ceiling is 1 (grandchildren default-unreachable,
+    /// contract 187 depth guard revision) — the field stays on the wire for
+    /// the config-raised machinery.
     pub depth: u32,
     /// The spawning `task` tool call's correlation id (wire v20): the exact
     /// key a presentation layer binds the child's lifecycle rows to. A
@@ -67,6 +68,36 @@ pub struct EventOrigin {
     /// fall back to the legacy FIFO binding for those records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call_id: Option<String>,
+}
+
+/// Face-invariant record identity for the parent loop's live-forward dedup
+/// (contract 187, 2026-09-25 review revision AG-2b/AG-7): a 64-bit FNV-1a
+/// fingerprint over the attribution id, emit timestamp and full kind payload.
+/// All three delivery faces — the mid-turn streaming relay, the per-turn
+/// harvest re-offer and the end-of-task drain — carry byte-identical values
+/// for these fields for the same record. The `seq` must NOT ride the key:
+/// the relay sees the child loop's per-turn numbering while the harvest
+/// renumbers into the spawn's series, so a seq key would break the
+/// relay/re-offer match (the reason the former key rode `ts`; a bare ts is
+/// not unique — two distinct records of one child collide when their ts,
+/// kind and payload all match, which is a true duplicate re-offer, exactly
+/// what the dedup exists to swallow). `None` for parent-produced events:
+/// they never enter the dedup ledger.
+#[must_use]
+pub fn subagent_record_key(event: &Event) -> Option<u64> {
+    let origin = event.origin.as_ref()?;
+    let kind = serde_json::to_vec(&event.kind).ok()?;
+    let mut material = Vec::with_capacity(origin.subagent_id.len() + kind.len() + 16);
+    material.extend_from_slice(origin.subagent_id.as_bytes());
+    material.extend_from_slice(
+        &event
+            .ts
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
+            .to_le_bytes(),
+    );
+    material.extend_from_slice(&kind);
+    Some(crate::hashing::fnv1a(&material))
 }
 
 /// The `DebugTrace` category vocabulary (contract 191): the single source

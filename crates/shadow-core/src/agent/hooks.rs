@@ -567,13 +567,26 @@ impl AgentLoop {
                                 let trimmed = stdout.trim();
                                 (!trimmed.is_empty()).then(|| {
                                     let label = execution_label(execution, hook_event);
+                                    // 2026-09-25 review revision AG-10/D6: the
+                                    // body passes the trusted-content cleaner
+                                    // before it enters the reminder wrapper —
+                                    // a hook script's stdout is NOT operator
+                                    // text by construction (it may echo
+                                    // arbitrary file content), so invisible
+                                    // characters are stripped and a forged
+                                    // `</system-reminder>` close is
+                                    // neutralized. The classification stays
+                                    // "trusted": no `<external-data>` wrap
+                                    // (contract 033, 2026-09-25 revision).
+                                    let cleaned =
+                                        shadow_sanitize::sanitize_trusted_content(trimmed);
                                     // The lazy-channel wrapper shape: OPEN
                                     // ends with a newline, CLOSE begins with
                                     // one, so the body sits between them.
                                     let wrapped = format!(
                                         "{}hook context from {label}:{}{}",
                                         shadow_instructions::REMINDER_OPEN,
-                                        trimmed,
+                                        cleaned,
                                         shadow_instructions::REMINDER_CLOSE,
                                     );
                                     EventKind::HookContextInjected {

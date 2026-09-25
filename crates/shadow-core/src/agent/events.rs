@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use shadow_protocol::{Event, EventKind, UserImagePart};
 use shadow_provider::ChatMessage;
 
-use super::session_clock;
 use super::{AgentLoop, Clock, HookVerdict, LoopError, next_seq};
 
 /// The envelope turn id every debug trace carries (contract 191): a
@@ -161,45 +160,42 @@ impl AgentLoop {
     }
 
     /// Live-forwards one child record through the emit anchor (review fix
-    /// 187-F7 / 188-F6): the dedup key rides the emit timestamp — stable
-    /// across BOTH delivery faces (the in-turn streaming relay AND the
-    /// turn-end harvest), unlike the spawn-local seq each face numbers
-    /// differently (contract 213 streaming-granularity revision). A
-    /// cancelled parent that misses some forwardings still receives the
-    /// full record set through the drains, because the un-forwarded keys
-    /// are simply absent from [`Self::live_forwarded`]. The forwarded
-    /// event keeps its origin and child turn_id; only seq is re-assigned
-    /// so the parent stream stays globally ordered (the 187 attribution
-    /// contract).
+    /// 187-F7 / 188-F6; 2026-09-25 review revision AG-2b/AG-7): the dedup
+    /// key is the record-identity fingerprint
+    /// ([`shadow_protocol::subagent_record_key`]) — attribution + timestamp +
+    /// payload, byte-identical across ALL THREE delivery faces (the
+    /// in-turn streaming relay, the per-turn harvest re-offer AND the
+    /// end-of-task drain). The former key rode the bare ts: not unique
+    /// (two distinct same-ts records swallowed each other) and the ledger's
+    /// remove-on-match let the THIRD face re-deliver what the first two had
+    /// already exchanged. The ledger is now insert-on-match — first delivery
+    /// wins and every re-offer, on any face, is consumed — and the set
+    /// clears at each turn start (spawns never outlive the turn that
+    /// spawned them), so keys cannot accumulate across a session.
     pub(super) async fn forward_live_event(&mut self, events: &mut Vec<Event>, event: Event) {
-        if let Some(origin) = event.origin.as_ref() {
-            let key = (origin.subagent_id.clone(), event.ts);
-            // The streaming relay (contract 213 revision) delivers a turn's
-            // records WHILE it runs; the turn-end harvest re-offers the same
-            // records (stable ts, one clock). First delivery wins — the
-            // re-offer is consumed here so the timeline and the session vec
-            // never see a doubled transcript.
-            if self.live_forwarded.remove(&key) {
-                return;
-            }
-            self.live_forwarded.insert(key);
+        if let Some(key) = shadow_protocol::subagent_record_key(&event)
+            && !self.live_forwarded.insert(key)
+        {
+            return;
         }
         let mut event = event;
         event.seq = next_seq(events);
         self.emit_event(events, event).await;
     }
 
-    /// The drain-face dedup check (review fix 187-F7 / 188-F6): whether the
-    /// record was already live-forwarded during a tool segment. Removing the
-    /// matched key keeps the set from growing unboundedly over a session
-    /// (each key is consumed exactly once — a forwarded record is never
-    /// delivered by a second face).
+    /// The drain-face dedup check (review fix 187-F7 / 188-F6; 2026-09-25
+    /// revision AG-2b/AG-7): whether the record was already live-forwarded
+    /// during a tool segment. Insert-on-match, matching
+    /// [`Self::forward_live_event`]: an absent key is claimed AND the record
+    /// delivered, a present key skips the record — a forwarded record is
+    /// never delivered twice, and records the live faces never carried are
+    /// delivered exactly here.
     pub(super) fn already_live_forwarded(
-        forwarded: &mut std::collections::HashSet<(String, chrono::DateTime<chrono::Utc>)>,
+        forwarded: &mut std::collections::HashSet<u64>,
         event: &Event,
     ) -> bool {
-        match event.origin.as_ref() {
-            Some(origin) => forwarded.remove(&(origin.subagent_id.clone(), event.ts)),
+        match shadow_protocol::subagent_record_key(event) {
+            Some(key) => !forwarded.insert(key),
             None => false,
         }
     }
@@ -378,7 +374,14 @@ impl AgentLoop {
     pub fn parent_envelope(&self, seq: u64, kind: EventKind) -> Event {
         Event {
             seq,
-            ts: session_clock().now(),
+            // 2026-09-25 review revision AG-9: stamps from the loop's OWN
+            // injected clock, not a fresh `session_clock()` — the doc
+            // promise "same clock as the loop's own events" only holds when
+            // both ride `self.clock`, and an injected fixed clock would
+            // otherwise see envelope timestamps jump to wall-clock time
+            // (breaking same-turn ts monotonicity for run-log ordering,
+            // attribution and deterministic replay assertions).
+            ts: self.clock.now(),
             turn_id: self.last_turn_id(),
             kind,
             origin: None,

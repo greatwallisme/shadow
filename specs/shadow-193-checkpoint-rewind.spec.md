@@ -35,6 +35,10 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   不落 blob（CC createBackup null 同型）；变更检测恒按内容哈希比较（193 评审修订：stat
   mtime 指纹捷径不健全——cp -p/rsync -a 保旧 mtime 与时钟回拨都会漏检并静默跳过备份；
   内容相同则免落新 blob）；备份挂在 tooling 执行层单点，188 subagent 扇出的编辑同点覆盖
+  （[2026-09-25 评审修订 AG-1 附注] 生产装配曾把子上下文裁成 6 字段致 `file_history`
+  到不了子代理——扇出编辑的备份覆盖当时只在直连构造测试成立；base 改父上下文整体副本后
+  生产路径同覆盖，`/rewind` 可回退子代理写过的文件（守卫：124
+  `test_wire_assembly_child_context_carries_inherited_faces`））
 - 备份失败策略：写前备份 IO 失败时写工具照常执行且该路径保持未跟踪（`fail-open`，CC 与
   codex-rewind 同型尽力而为——备份是安全网不是闸门）；恢复侧 IO 失败按跳过计数
 - 开关：配置键 `features.checkpointing`（bool，默认 true，纳入安全键白名单与 [features] 段文档，

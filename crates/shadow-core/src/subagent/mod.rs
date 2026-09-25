@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use shadow_protocol::event::EventOrigin;
 use shadow_protocol::{Event, EventKind};
-use shadow_provider::{ChatMessage, Provider};
+use shadow_provider::Provider;
 use thiserror::Error;
 
 use crate::agent::next_seq;
@@ -120,8 +120,11 @@ pub struct SubagentSpec {
 pub const TASK_TOOL_NAME: &str = "task";
 
 /// The nesting-depth ceiling (contract 187 depth guard): the parent loop
-/// spawns at depth 1, its children at depth 2 — the default allows exactly
-/// one grandchild generation. A child whose next spawn would exceed the
+/// spawns at depth 1. The 2026-09-25 default is 1 — grandchildren retired to
+/// DEFAULT-UNREACHABLE (review AG-2: the relay's grandchild handling was the
+/// misattribution surface, and single-level delegation covers the existing
+/// consumers) — while the machinery and the `[agents] max_depth` config key
+/// stay resurrectable. A child whose next spawn would exceed the
 /// ceiling gets `task` filtered OUT of its registry (structural, never an
 /// error path: the model simply cannot recurse further, the same shape CC's
 /// tool-list filtering takes). Single source: derived from the config
@@ -1079,7 +1082,10 @@ impl SubagentRuntime {
             // line while the child streamed reasoning and text the entire
             // time. The relay tails the child's producer-side mirror every
             // 100ms and live-forwards each new record, attributed here.
-            // The parent's ts-keyed dedup absorbs the harvest re-offer.
+            // The parent's record-identity dedup absorbs the harvest
+            // re-offer (2026-09-25 review revision AG-2b/AG-7: the ledger
+            // key is the subagent_record_key fingerprint — attribution +
+            // ts + payload, byte-identical on every delivery face).
             //
             // The forwarding cursor is the last forwarded event's TS, never
             // a buffer index (review fix): the mirror resets at every
@@ -1089,10 +1095,11 @@ impl SubagentRuntime {
             // reset and skipped the next turn's first N records — or its
             // whole output when the turn was shorter than N. The emitter
             // stamps ts from one clock in emit order, so a strict ts filter
-            // survives the reset; a same-ts pair straddling a tick is
-            // healed by the harvest re-offer's dedup. A failed `try_send`
-            // (mpsc full) retries the same window next tick instead of
-            // advancing past it.
+            // survives the reset; a same-ts pair inside one window is
+            // forwarded whole (strict `<`), and anything the ledger already
+            // delivered is consumed by the identity key on re-offer. A
+            // failed `try_send` (mpsc full) retries the same window next
+            // tick instead of advancing past it.
             let relay = if let Some(origin) = origin {
                 let mirror = child.events_mirror();
                 let sender = self.live_channel.lock().ok().map(|slot| slot.clone());
@@ -1110,12 +1117,32 @@ impl SubagentRuntime {
                                 continue;
                             };
                             for record in snapshot.iter() {
-                                if last_ts.is_some_and(|ts| record.ts <= ts) {
+                                // 2026-09-25 review revision AG-7: strictly
+                                // less — a same-ts pair inside one window
+                                // forwards BOTH records instead of skipping
+                                // the second (the mirror is emit-ordered on
+                                // one clock, so `ts < last` never skips a
+                                // newer record); any re-offer the ledger has
+                                // already seen is consumed by the record-
+                                // identity key, not by this cursor.
+                                if last_ts.is_some_and(|ts| record.ts < ts) {
                                     continue;
                                 }
                                 let mut event = record.clone();
-                                event.turn_id.clone_from(&subagent_id);
-                                event.origin = Some(origin.clone());
+                                // 2026-09-25 review revision AG-2a: stamp the
+                                // child's identity ONLY onto records that do
+                                // not already carry one — the child's OWN
+                                // records. A nested spawn's records relay
+                                // through this window with their own origin
+                                // and turn id already set, and overwriting
+                                // them collapsed the spawn tree back into the
+                                // misattribution the attribute_tail rule
+                                // explicitly forbids (the grandchild's
+                                // usage/stop surfaced as the child's).
+                                if event.origin.is_none() {
+                                    event.turn_id.clone_from(&subagent_id);
+                                    event.origin = Some(origin.clone());
+                                }
                                 if sender.try_send(event).is_ok() {
                                     last_ts = Some(record.ts);
                                 } else {
@@ -1333,7 +1360,10 @@ impl SubagentRuntime {
     /// (review fix 187-F20): each child turn restarts its seqs at 1, which
     /// collided with the produced vec's own len+1 series (start seq 1,
     /// first payload seq 1, …). The parent loop's live dedup key rides the
-    /// (subagent id, seq) pair, so a collision silently swallowed records.
+    /// record-identity fingerprint (2026-09-25 review revision AG-7 —
+    /// attribution + ts + payload, face-invariant; the seq is deliberately
+    /// NOT keyed because the relay face sees the child's per-turn series
+    /// while this renumbering assigns the spawn's series).
     /// Runs AFTER [`Self::attribute_tail`] and BEFORE the first
     /// `live_send` of the tail, so every face (live forward and drain)
     /// sees the same seq for the same record. The runtime's own lifecycle
@@ -1491,6 +1521,15 @@ impl TaskRunner {
     #[must_use]
     pub fn new(runtime: Arc<SubagentRuntime>) -> Self {
         Self::at_depth(runtime, 1)
+    }
+
+    /// The wrapped runtime handle (2026-09-25 review revision AG-1):
+    /// assembly guards verify what the PRODUCTION base context carries by
+    /// driving `child_context_for` through this handle — the runner alone
+    /// cannot answer field-level inheritance questions.
+    #[must_use]
+    pub fn runtime(&self) -> Arc<SubagentRuntime> {
+        Arc::clone(&self.runtime)
     }
 
     /// Wraps a runtime at an explicit depth (contract 187): a depth-2 child
@@ -1681,12 +1720,14 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
     (hit, miss, completion, rounds)
 }
 
-/// Rebuilds a chat message carrying the capped result into the parent
-/// conversation as a user-role message (contract 026).
-#[must_use]
-pub fn result_message(capped: &str) -> ChatMessage {
-    ChatMessage::text("user", format!("[subagent result] {capped}"))
-}
+// 2026-09-25 review revision AG-6: the former `result_message` helper — a
+// user-role "[subagent result]" chat message — is RETIRED. It was the only
+// carrier of contract 026's original "user-role injection" wording while the
+// production path injects the capped result as a tool-role `tool_result`
+// (the `task` call's paired result; a user message would leave the
+// assistant_tool_calls announcement unpaired). Zero production callers —
+// only tests referenced it — so the dead public API goes and contract 026's
+// wording moves to the tool-result shape it always had.
 
 /// The production default subagent spec name (contract 101). The CLI wires a
 /// single `general-purpose` definition so the `task` tool is callable in
@@ -1910,11 +1951,21 @@ pub fn wire_runtime_capabilities_tuned(
     custom_specs: Vec<SubagentSpec>,
     agents: shadow_config::AgentSettings,
 ) -> (AgentLoop, Arc<ToolContext>) {
-    let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
-    base.permission.clone_from(&context.permission);
-    base.sandbox.clone_from(&context.sandbox);
-    base.accepts_images = context.accepts_images;
-    base.timeout = context.timeout;
+    // 2026-09-25 review revision AG-1: the runner's base context is a FULL
+    // COPY of the parent context, not a hand-picked whitelist. The former
+    // six-field whitelist silently stranded every later-inherited face —
+    // ssh + ssh session slot, web_search, bash_command_prefix, file_history,
+    // lsp_edit and the approval gate never reached a child through any
+    // production entry (the whitelist predated those fields, and nobody
+    // comes back to add a line per new field), while the unit tests that
+    // pin the inheritance construct their runtimes directly with a
+    // full-field parent, so the gap was invisible to the suite. A copy
+    // defaults to "inherit", matching contracts 124 R7 / 156 / 193 / 169.
+    // The intentionally non-inherited faces stay structural:
+    // `child_context_for` clones only its documented field list (question /
+    // skill_gate / lsp_diagnostics remain absent on a child context) and
+    // the `subagent` slot is wired per-depth by `child_runner_for`.
+    let base = (**context).clone();
     let runner = Arc::new(cli_runtime_tuned(
         Arc::clone(&provider),
         Arc::clone(&registry),

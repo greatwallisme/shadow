@@ -63,8 +63,10 @@ prompt 解析缺陷（下述 F13）：`TaskRunner::run`（420 行）对任何**�
   复用 subagent/mod.rs 既有结构。
 - 零回归纪律：026 既有场景原样通过——`test_task_spawns_by_name`、
   `test_task_runner_caps_and_events`、`test_task_runner_error_maps_to_tool_error`、
-  `test_no_parallel_fanout`、`test_result_message_user_role`、
+  `test_no_parallel_fanout`、`test_result_capped_1000`、
   `test_restricted_permission_blocks`。生产接线为新场景。
+  （[2026-09-25 评审修订 AG-6] 原清单中的 `test_result_message_user_role` 随死公共 API
+  `result_message` 退役删除，改列 026 现行场景 `test_result_capped_1000`）
 <!-- lint-ack: decision-coverage — 零回归条引用的测试属 026 合约场景面（本合约本地钉定为「026 运行时零回归」场景），由 026 lifecycle 守护 -->
 
 ## 边界

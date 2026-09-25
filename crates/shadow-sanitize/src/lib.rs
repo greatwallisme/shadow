@@ -21,7 +21,7 @@ pub mod unicode;
 
 pub use boundary::{
     ESCAPED_BEGIN_TAG, ESCAPED_END_TAG, McpTrust, SourceKind, data_block, escape_delimiter_pairs,
-    is_instruction_shaped, neutralize_angle_brackets, wrap_data_block,
+    is_instruction_shaped, neutralize_angle_brackets, sanitize_trusted_content, wrap_data_block,
 };
 pub use unicode::{Finding, Report, invisible_findings, strip_invisible};
 

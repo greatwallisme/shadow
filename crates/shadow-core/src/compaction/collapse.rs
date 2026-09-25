@@ -89,6 +89,46 @@ impl CollapseStore {
     pub fn clear(&mut self) {
         self.spans.clear();
     }
+
+    /// Remaps span coordinates through a store rebuild's orig→new index map
+    /// (2026-09-25 review revision AG-5): staged spans live entirely in the
+    /// sent region (complete, aged rounds only), so every covered message
+    /// survives a role-alternation rebuild — the map relocates each
+    /// boundary past the fillers inserted below it. A span whose start lost
+    /// its mapping (defensive: a rebuild that dropped covered content) is
+    /// dropped entirely rather than left pointing at the wrong range.
+    pub fn remap_after_rebuild(&mut self, orig_to_new: &[Option<usize>]) {
+        self.spans.retain_mut(|span| {
+            let (start, end) = span.seq_range;
+            let Some(new_start) = orig_to_new.get(start).copied().flatten() else {
+                return false;
+            };
+            let last = end.min(orig_to_new.len()).saturating_sub(1);
+            let Some(new_last) = orig_to_new[..=last].iter().rev().find_map(|m| *m) else {
+                return false;
+            };
+            span.seq_range = (new_start, new_last + 1);
+            true
+        });
+    }
+
+    /// Shifts span coordinates after in-place removals (2026-09-25 review
+    /// revision AG-5): `removed` holds the ascending ORIGINAL indices the
+    /// prune deleted; a boundary moves left by the number of removals below
+    /// it. A span lives in the sent region and the prune only drops unsent
+    /// orphans, so no removed index ever falls inside a span — the two
+    /// boundary shifts stay consistent.
+    pub fn shift_after_removals(&mut self, removed: &[usize]) {
+        if removed.is_empty() {
+            return;
+        }
+        for span in &mut self.spans {
+            let (start, end) = span.seq_range;
+            let below_start = removed.partition_point(|&r| r < start);
+            let below_end = removed.partition_point(|&r| r < end);
+            span.seq_range = (start - below_start, end - below_end);
+        }
+    }
 }
 
 /// The complete-turn-group boundaries of a conversation: a group STARTS at
@@ -184,6 +224,23 @@ pub fn project_collapse_view(
             span.seq_range.0.saturating_add(offset),
             span.seq_range.1.saturating_add(offset),
         );
+        // 2026-09-25 review revision AG-3 (defense arm): a stale span whose
+        // coordinates point past the current store is SKIPPED with a
+        // diagnostic instead of panicking on the slice — the coordinate
+        // protocol (remap on in-place mutation, clear on rebuild) makes this
+        // unreachable in normal operation, so hitting it means a missed
+        // mutation report; coordinate invalidation must be observable, never
+        // fatal to the turn.
+        if start >= messages.len() {
+            tracing::warn!(
+                start = span.seq_range.0,
+                end = span.seq_range.1,
+                len = messages.len(),
+                "collapse span coordinates out of range; skipping stale span"
+            );
+            continue;
+        }
+        let end = end.min(messages.len());
         if start > cursor {
             projected.extend_from_slice(&messages[cursor..start]);
         }

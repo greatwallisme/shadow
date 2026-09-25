@@ -1565,7 +1565,14 @@ pub struct AgentSettings {
 pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
 
 /// The default nesting depth (contract 187), single-sourced the same way.
-pub const DEFAULT_MAX_DEPTH: u32 = 2;
+/// 2026-09-25 user decision (contract 187 revision): grandchildren retire to
+/// DEFAULT-UNREACHABLE — the parent spawns children at depth 1 and a child's
+/// own `task` tool is structurally filtered, so no grandchild generation
+/// spawns unless the operator explicitly raises `[agents] max_depth`. The
+/// depth machinery itself stays intact (config-key resurrectable), which is
+/// why the value remains a documented, overridable default rather than a
+/// hardcoded filter.
+pub const DEFAULT_MAX_DEPTH: u32 = 1;
 
 impl Default for AgentSettings {
     /// The documented default face: the SAME two constants the resolver's

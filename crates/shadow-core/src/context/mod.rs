@@ -210,9 +210,16 @@ impl MessageStore {
     /// (provider 400, permanent). A content-less announcement is removed; one
     /// carrying assistant text keeps the text with its calls cleared, so the
     /// reply is preserved and the request stays well-formed (contract 052).
-    pub fn prune_orphaned_tool_calls(&mut self) {
+    pub fn prune_orphaned_tool_calls(&mut self) -> Vec<usize> {
         let mut index = 0usize;
         let mut changed = false;
+        // The ORIGINAL indices of the removed messages, ascending (2026-09-25
+        // review revision AG-5): every removal shifts the remaining tail
+        // left by one, so an element found at scan position `index` originally
+        // sat at `index + removed_so_far`. The caller feeds these to the
+        // collapse store's coordinate shift — spans must track the store's
+        // shape, not silently go stale.
+        let mut removed = Vec::new();
         while index < self.messages.len() {
             let call_ids: Vec<String> = self.messages[index]
                 .tool_calls
@@ -247,6 +254,7 @@ impl MessageStore {
                 index += 1;
             } else {
                 self.messages.remove(index);
+                removed.push(index + removed.len());
                 changed = true;
                 if index < self.sent_count {
                     self.sent_count -= 1;
@@ -256,6 +264,7 @@ impl MessageStore {
         if changed {
             self.revision += 1;
         }
+        removed
     }
 
     /// The stored messages.

@@ -225,6 +225,14 @@ impl AgentLoop {
         if let Ok(mut mirror) = self.events_mirror.write() {
             mirror.clear();
         }
+        // The live-forward dedup ledger restarts with the turn (2026-09-25
+        // review revision AG-2b): every spawn completes within the turn that
+        // owns it, so by the time a new turn begins all three delivery faces
+        // (relay / harvest re-offer / drain) for the previous turn's spawns
+        // are done and their keys are dead weight — insert-on-match plus this
+        // per-turn reset keeps the set bounded without remove-on-match's
+        // third-face re-delivery hole.
+        self.live_forwarded.clear();
         if self.is_cancelled() {
             return Err(LoopError::Cancelled);
         }
@@ -236,7 +244,12 @@ impl AgentLoop {
         // the Anthropic Messages API rejects (`roles must alternate`, 400):
         // re-establish role alternation before anything else reads the store
         // (contract 112).
-        self.messages.prune_orphaned_tool_calls();
+        // 2026-09-25 review revision AG-5: the prune reports its removed
+        // ORIGINAL indices so the staged collapse spans shift with the
+        // store — coordinates are maintained at every mutation, not just
+        // rebuilds (who reshapes the store maintains the coordinates).
+        let pruned = self.messages.prune_orphaned_tool_calls();
+        self.collapse_store.shift_after_removals(&pruned);
         self.ensure_role_alternation();
         self.publish_ctx_snapshot();
         // The request memo is per-turn: a new turn starts from a full build so
@@ -557,6 +570,13 @@ impl AgentLoop {
         // insertions below the old boundary (contract 173 review fix).
         let prior_head = self.rebuild_head_len;
         let original = self.messages.get().to_vec();
+        // 2026-09-25 review revision AG-5: staged collapse spans are message
+        // INDICES, so the rebuild must report where every survivor landed —
+        // the map relocates each span past the fillers/culls below it
+        // (spans live in the sent region and only unsent members are culled,
+        // so every covered message survives). Who reshapes the store
+        // maintains the coordinates.
+        let mut orig_to_new: Vec<Option<usize>> = vec![None; original.len()];
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
         let mut index = 0usize;
@@ -573,6 +593,7 @@ impl AgentLoop {
                 // filler breaks the run, so longer `[user, user, ...]`
                 // chains converge pair by pair.
                 rebuilt.push(original[index].clone());
+                orig_to_new[index] = Some(rebuilt.len() - 1);
                 if index < sent {
                     new_sent += 1;
                 }
@@ -592,6 +613,7 @@ impl AgentLoop {
                 // 112). Members below the sent boundary are frozen and stay
                 // untouched.
                 rebuilt.push(original[index].clone());
+                orig_to_new[index] = Some(rebuilt.len() - 1);
                 if index < sent {
                     new_sent += 1;
                 }
@@ -605,11 +627,16 @@ impl AgentLoop {
                 continue;
             }
             rebuilt.push(original[index].clone());
+            orig_to_new[index] = Some(rebuilt.len() - 1);
             if index < sent {
                 new_sent += 1;
             }
             index += 1;
         }
+        // 2026-09-25 review revision AG-5: relocate the staged spans through
+        // the survivor map BEFORE the rebuilt store is committed, so the
+        // next request view projects the markers over the right messages.
+        self.collapse_store.remap_after_rebuild(&orig_to_new);
         self.messages = MessageStore::new();
         let head_shift = rebuilt.len().saturating_sub(original.len());
         for message in rebuilt {

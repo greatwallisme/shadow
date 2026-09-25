@@ -166,6 +166,17 @@ estimate: 1d
   当 构造 subagent 子上下文
   那么 子上下文 ssh 端点与父相同（`test_subagent_context_carries_ssh` 断言复制纪律）
 
+场景: 生产装配的子上下文携带全部继承面
+  测试: test_wire_assembly_child_context_carries_inherited_faces
+  假设 父上下文经生产装配点（interactive/run/rpc/serve/SDK 共用的
+    `wire_runtime_capabilities_tuned`）完整装配 ssh/ssh_session/web_search/
+    file_history/lsp_edit/approval
+  当 经该装配构造 runtime 并取 `child_context_for`
+  那么 子上下文逐面携带上述继承字段（[2026-09-25 评审修订 AG-1] 原装配把 base 裁成
+    6 字段，继承断言只有直连 `SubagentRuntime::new` 的测试覆盖、生产路径全绿假象；
+    base 改父上下文整体副本形态，本场景走生产装配钉住「字段映射」之外的「装配」层；
+    156 web 继承 / 193 子代理编辑进检查点 / 169 共享审批门 同受益于此守卫）
+
 ### Rule: eval-text-shape — 评估文本形态与单行化
 场景: exec 评估文本带工具前缀
   测试: test_ssh_tool_exec_permission_text

@@ -32,7 +32,10 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   None 则不进表，web_fetch 恒注册）→ context 挂 target（gated_context
   新增 `web_search: Option<WebSearchTarget>` 参数单点 `with_web_search`，
   只接收已解析结果不再读配置）；子代理经 child_context_for 逐字段克隆
-  新增 web target 字段自然继承
+  新增 web target 字段自然继承（[2026-09-25 评审修订 AG-1] 继承的成立面改为
+  装配层整体副本：生产装配点原把 base 裁成 6 字段致 web_search 在子上下文恒
+  None，base 改父上下文副本后克隆成立；生产装配守卫场景见 124
+  `test_wire_assembly_child_context_carries_inherited_faces`）
 <!-- lint-ack: observable-decision-coverage — 由门控规则四场景覆盖 -->
 - 配置键形状：`[web.search.tavily]` 与 `[web.search.bocha]` 两段，各含
   `api_key`（明文，不推荐）/ `api_key_env`（环境变量名，优先）/ `base_url`

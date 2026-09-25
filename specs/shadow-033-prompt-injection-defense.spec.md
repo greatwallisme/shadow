@@ -20,6 +20,16 @@ satisfies: [REQ-SHADOW-022]
   卫生（渲染面 strip_invisible 消费）一并闭合，bidirectional overrides and
   isolates 单类别同判
 - 外部内容与内部指令隔离：外部读取文件 / MCP 结果 / 网页内容包装为数据边界并显式标记来源
+- [033 修订 2026-09-25] 受信/操作者尾部通道 = **清洗但不包裹**（评审 AG-10 显式定夺）：
+  编排层 `<external-data>` 边界包裹适用于**不可信外部数据**（工具输出/MCP 结果）；
+  operator/受信项目的尾部注入通道——184 F6 hook stdout、172 懒文档正文——不打数据
+  边界标记（受信分类），但注入前过受信内容清洗单源 `sanitize_trusted_content`
+  （shadow-sanitize：`strip_invisible` + `neutralize_angle_brackets`，防伪造
+  `</system-reminder>` 提前闭合与不可见字符——hook 脚本可 `cat` 任意文件 echo，
+  其输出不必然是 operator 内容，原全裸面即真实缺口；172 正文原 verbatim 注入仅
+  头部路径有清洗）。信任门维持原状并加守卫钉住：hooks `command` 是安全键
+  （项目层剥离）、懒通道未受信项目零读零注入、160 记忆召回既有本地清洗
+  （`sanitize_memory_text` 同分类：清而不包）不变。豁免的只是**包裹**，不是清洗
 - 工具输出防劫持：`bash` / `read` / `grep` 读取不可信来源时以数据块注入，不混入指令
 - 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
 - 可观测：可疑内容（隐藏字符、指令模式）进会话事件流，`--debug` 可见
@@ -65,6 +75,16 @@ satisfies: [REQ-SHADOW-022]
   假设 外部文本含 U+202A-U+202E 方向性字符与 U+2066-U+2069 isolate 控制符
   当 清洗
   那么 方向性字符与 isolate 控制符同类别剥离（bidi_override 单标签计数）
+
+场景: 受信尾部通道清洗但不包裹（2026-09-25 修订）
+  测试:
+    过滤: test_hook_stdout_sanitized_before_injection
+    层级: 单元
+  假设 hook stdout 含伪造 `</system-reminder>` 与不可见字符（184 F6 通道；
+    172 懒正文同分类，场景绑 172）
+  当 注入 `<system-reminder>` 包裹前过受信内容清洗单源
+  那么 不可见字符被剥离、伪造闭合标签被尖括号中和，且**不**叠加
+    `<external-data>` 数据边界标记（受信分类：清洗不包裹）
 
 ### Rule: isolation — 隔离
 

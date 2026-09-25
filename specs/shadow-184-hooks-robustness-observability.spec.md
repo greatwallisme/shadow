@@ -65,7 +65,12 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   （wire v10，`min_session_version()=10`，入审计投影，摘要只含钩子标签与
   长度、正文脱敏于审计导出边缘）；resume 重建时该上下文随事件重放，
   提交原文是对话面的唯一真源——活动回合、会话记录与 resume 重放三方一致。
-  图片提交（parts 面）与纯文本同语义，无特判、无静默丢弃。stdout 为空时
+  图片提交（parts 面）与纯文本同语义，无特判、无静默丢弃。
+  （[2026-09-25 评审修订 AG-10/D6] stdout 注入前过受信内容清洗单源
+  `sanitize_trusted_content`（strip_invisible + 尖括号中和，不打
+  `<external-data>` 边界包——hook 输出不必然是 operator 内容：脚本可 `cat`
+  任意文件 echo，原全裸面可伪造 `</system-reminder>` 提前闭合；分类见 033
+  2026-09-25 修订）。stdout 为空时
   无注入。其余事件配 prompt 形式为启动错误，该限制在单形式与跨层合并
   优先级两条解析路径上同等生效（检查下沉到形式解析单点）
 - F7 agent 钩子事件回流：`HookSubagentBridge` spawn 后 drain 子代理生命周期事件，
@@ -219,6 +224,13 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   假设 user_prompt_submit 配 prompt 形式输出固定文本
   当 提交任意用户消息
   那么 进入回合的 prompt 保持提交原文且其后紧跟钩子上下文消息
+
+场景: hook stdout 注入前受信清洗（2026-09-25 修订）
+  测试: test_hook_stdout_sanitized_before_injection
+  假设 user_prompt_submit 钩子 stdout 含伪造 `</system-reminder>` 与不可见字符
+  当 附加上下文注入构造
+  那么 包裹体内不可见字符被剥离、伪造闭合标签被中和为不可闭合拼写，且包裹
+    结构本身完整（不叠加数据边界标记，分类见 033 2026-09-25 修订）
 
 场景: 附加上下文落盘 wire v10 且 resume 重放
   测试: test_hook_context_injected_persisted_and_replayed

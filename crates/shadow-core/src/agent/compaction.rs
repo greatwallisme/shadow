@@ -276,13 +276,13 @@ impl AgentLoop {
         // Head length AFTER the restore so the head boundary covers the
         // restored messages too (same rule as apply_compaction_outcome).
         let head_len = self.messages.get().len();
-        // The rebuild REPLACES the conversation the anchor priced (contract
-        // 181 revision) — drop the stale anchor; the next provider report
-        // re-anchors on the rebuilt conversation.
-        self.usage_anchor = None;
-        self.messages.mark_sent();
-        self.rebuild_head_len = Some(head_len);
-        self.request_cache = None;
+        // 2026-09-25 review revision AG-3: the rebuild's finalization runs
+        // through the shared tail — the former hand-rolled copy here omitted
+        // the collapse-store clear, so staged spans survived the `/compact`
+        // rebuild and the next request projected stale coordinates over the
+        // rebuilt store (silently dropped keep segment, or an out-of-range
+        // panic past the shortened store).
+        self.finish_store_replacement(head_len);
         // The round's file state merges into the loop (contract 114): the
         // caller-provided state is what the restore read from — the loop must
         // agree with what the conversation now carries.
@@ -354,8 +354,8 @@ impl AgentLoop {
         // Manual-grade application (compact_session same-weight): replace
         // the store with the rebuild, restore recent files AFTER it, count
         // the head boundary over the whole output. The rebuild invalidates
-        // every staged span's coordinate (contract 200).
-        self.collapse_store.clear();
+        // every staged span's coordinate (contract 200) — finalized through
+        // the shared [`Self::finish_store_replacement`] tail.
         self.messages = crate::context::MessageStore::new();
         for message in &outcome.messages {
             self.messages.push(message.clone());
@@ -366,10 +366,7 @@ impl AgentLoop {
             self.messages.push(message);
         }
         let head_len = self.messages.get().len();
-        self.usage_anchor = None;
-        self.messages.mark_sent();
-        self.rebuild_head_len = Some(head_len);
-        self.request_cache = None;
+        self.finish_store_replacement(head_len);
         self.file_state = file_state.clone();
         self.end_session_compact(false);
         self.publish_ctx_snapshot();
@@ -631,10 +628,24 @@ impl AgentLoop {
         // discipline the trigger path already pins.
         let (start, end, span_tokens) = {
             let messages = self.messages.get();
+            // 2026-09-25 review revision AG-4: a candidate overlapping an
+            // already-staged span is skipped — the store holds ONE span per
+            // range, so a repeated boundary neither re-pays the summary
+            // request for the same body nor double-counts its savings into
+            // `collapse_savings` (which dragged the ctx% estimate and the
+            // auto-compact trigger point). Candidates are ascending and
+            // mutually disjoint, so the first non-overlapping survivor is
+            // the fresh-oldest eligible span.
+            let staged = self.collapse_store.spans();
             let Some((start, end)) =
                 crate::compaction::collapse::collapse_span_candidates(messages)
                     .into_iter()
-                    .next()
+                    .find(|(start, end)| {
+                        !staged.iter().any(|span| {
+                            let (staged_start, staged_end) = span.seq_range;
+                            *start < staged_end && staged_start < *end
+                        })
+                    })
             else {
                 return;
             };
@@ -739,6 +750,19 @@ impl AgentLoop {
         let mut cursor = 0usize;
         for span in &spans {
             let (start, end) = span.seq_range;
+            // 2026-09-25 review revision AG-3 (defense arm): a stale span
+            // pointing past the store is skipped with a diagnostic — same
+            // contract as the request-view projection, never a panic.
+            if start >= old.len() {
+                tracing::warn!(
+                    start,
+                    end,
+                    len = old.len(),
+                    "collapse drain span coordinates out of range; skipping stale span"
+                );
+                continue;
+            }
+            let end = end.min(old.len());
             if start > cursor {
                 messages.extend_from_slice(&old[cursor..start]);
             }
@@ -992,10 +1016,30 @@ impl AgentLoop {
     /// per-turn request memo so the next provider phase rebuilds from the
     /// compacted base (contract 066 / 068). Shared by the auto-compaction and
     /// micro-compaction drivers (contract 102).
+    /// The single finalization every store-rebuilding path runs (2026-09-25
+    /// review revision AG-3): a replaced conversation invalidates every
+    /// staged span's coordinate, the usage anchor's priced boundary, the
+    /// request memo and the recorded head boundary — all at once, from one
+    /// place. The three compaction rebuilds previously carried three
+    /// hand-rolled copies of this tail and the manual `/compact` copy
+    /// omitted the collapse-store clear, so stale spans survived into the
+    /// next request view (silently dropped keep segment, or an out-of-range
+    /// projection panic past the shortened store). One helper, one
+    /// invariant: a replaced store never leaves stale coordinates or stale
+    /// derived metering behind. Publish stays at each call site — the paths
+    /// differ in what runs between the tail and the publication.
+    fn finish_store_replacement(&mut self, head_len: usize) {
+        self.collapse_store.clear();
+        self.usage_anchor = None;
+        self.messages.mark_sent();
+        self.rebuild_head_len = Some(head_len);
+        self.request_cache = None;
+    }
+
     fn apply_compaction_outcome(&mut self, outcome: &crate::compaction::CompactionOutcome) {
         // The rebuild invalidates every staged span's coordinate (contract
-        // 200): the collapse store is memory-only and starts over.
-        self.collapse_store.clear();
+        // 200): the shared [`Self::finish_store_replacement`] tail clears the
+        // memory-only store together with the derived metering.
         self.messages = crate::context::MessageStore::new();
         for message in &outcome.messages {
             self.messages.push(message.clone());
@@ -1021,13 +1065,9 @@ impl AgentLoop {
         // boundary reads this instead of re-guessing it lexically.
         let head_len = self.messages.get().len();
         // The rebuild REPLACES the conversation the anchor priced (contract
-        // 181 revision): the anchor's covered prefix no longer exists, so
-        // it would under-count. Drop it — the rebuilt head estimates
-        // locally until the next provider report re-anchors on the new
-        // conversation.
-        self.usage_anchor = None;
-        self.messages.mark_sent();
-        self.rebuild_head_len = Some(head_len);
+        // 181 revision): the shared finalization tail drops the anchor, the
+        // request memo and the staged-span coordinates together.
+        self.finish_store_replacement(head_len);
         // The round's file state merges back into the loop (contract 114): a
         // round that carried file records (full / session-memory rebuilds)
         // replaces the loop's state; a round without records (micro) leaves

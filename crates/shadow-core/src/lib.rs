@@ -21,7 +21,7 @@ pub mod subagent;
 pub mod tooling;
 pub mod tools;
 
-pub use agent::{AgentLoop, Clock, ControlCommand, LoopError, SystemClock};
+pub use agent::{AgentLoop, Clock, LoopError, SystemClock};
 pub use tools::{
     InterruptBehavior, PermissionGate, PolicyGate, Tool, ToolContext, ToolDefinition, ToolError,
     ToolOutput, ToolRegistry,

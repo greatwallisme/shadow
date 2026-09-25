@@ -11,7 +11,7 @@ use shadow_provider::{
 
 use super::{
     ChildBoundary, DEFAULT_MAX_DEPTH, DEFAULT_SUBAGENT_CONCURRENCY, RestrictedGate,
-    SubagentRuntime, SubagentSpec, TaskRunner, result_message,
+    SubagentRuntime, SubagentSpec, TaskRunner,
 };
 use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
 use crate::tools::{
@@ -110,6 +110,21 @@ fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     let registry = Arc::new(ToolRegistry::new());
     let context = temp_context();
     Arc::new(SubagentRuntime::new(provider, registry, context).with_specs(specs))
+}
+
+/// 2026-09-25 (contract 187 revision): same shape as [`runtime_with`] with
+/// an explicit nesting ceiling — the default is 1 (grandchildren
+/// default-unreachable), so the nesting-machinery tests opt in through the
+/// override the `[agents] max_depth` config key drives.
+fn runtime_with_depth(specs: Vec<SubagentSpec>, max_depth: u32) -> Arc<SubagentRuntime> {
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(ToolRegistry::new());
+    let context = temp_context();
+    Arc::new(
+        SubagentRuntime::new(provider, registry, context)
+            .with_specs(specs)
+            .with_max_depth(max_depth),
+    )
 }
 
 /// Unwraps a delegation outcome into `(records, result)` regardless of
@@ -315,6 +330,22 @@ struct EdgeProbeHook;
 impl crate::tools::LspEditHook for EdgeProbeHook {
     fn file_edited<'a>(&'a self, _path: &'a std::path::Path) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async {})
+    }
+}
+
+/// Edge-probe approval gate: resolves `Allow` immediately; presence on the
+/// child context is what the inheritance tests assert.
+#[derive(Debug)]
+struct EdgeProbeGate;
+
+impl crate::tools::ApprovalGate for EdgeProbeGate {
+    fn approve<'a>(
+        &'a self,
+        _permission_kind: &'a str,
+        _tool: &'a str,
+        _text: &'a str,
+    ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
+        Box::pin(std::future::ready(crate::tools::Approval::Allow))
     }
 }
 
@@ -1002,10 +1033,11 @@ async fn test_tool_only_turn_result_budget_applies() {
         result_tokens <= budget_tokens,
         "the injected text is truncated to the independent budget ({result_tokens} tokens)"
     );
-    // The wrapper + payload combined message stays within the full cap.
-    let combined = result_message(&result);
-    let combined_tokens =
-        crate::compaction::estimate_tokens(combined.content.as_deref().unwrap_or_default());
+    // The wrapper + payload combined message stays within the full cap
+    // (2026-09-25 AG-6: the parent-visible face is the tool_result body —
+    // the same text the former result_message helper wrapped — so the
+    // combined cap applies to the capped report text itself).
+    let combined_tokens = crate::compaction::estimate_tokens(&result);
     assert!(
         combined_tokens <= super::RESULT_TOKEN_CAP as u64,
         "the combined parent-visible message ({combined_tokens}) stays within the cap"
@@ -1358,12 +1390,10 @@ async fn test_child_failure_no_fallback_injection() {
     );
 }
 
-#[test]
-fn test_result_message_user_role() {
-    let message = result_message("hello");
-    assert_eq!(message.role, "user");
-    assert!(message.content.expect("content").contains("hello"));
-}
+// 2026-09-25 review revision AG-6: `test_result_message_user_role` retired
+// with the dead `result_message` helper it pinned — the production injection
+// face is the tool-role tool_result (contract 026 revision), covered by the
+// task-tool result scenarios.
 
 #[tokio::test]
 async fn test_subagent_error_handled() {
@@ -1862,6 +1892,90 @@ fn test_wire_runtime_shares_resolved_window() {
         overridden.compaction_window(),
         Some(250_000),
         "the override resizes BOTH consumers together"
+    );
+}
+
+#[test]
+fn test_wire_assembly_child_context_carries_inherited_faces() {
+    // 2026-09-25 review revision AG-1 (spec 124 R7): the PRODUCTION assembly
+    // constructor must hand every inherited face to the child context. The
+    // former base whitelist (cwd/spill/permission/sandbox/images/timeout)
+    // dropped ssh + session slot / web_search / bash_command_prefix /
+    // file_history / lsp_edit / approval on every production entry
+    // (interactive/run/rpc/serve/SDK), while the unit tests that pinned the
+    // inheritance built their runtimes directly with a full-field parent —
+    // a green suite over a broken wire. This test drives
+    // `child_context_for` through the assembly constructor itself; the
+    // intentionally non-inherited faces (skill gate, LSP diagnostics) stay
+    // structurally absent.
+    let endpoint = crate::tools::SshEndpoint {
+        host: "prod".to_owned(),
+        user: "deploy".to_owned(),
+        port: 22,
+        key_path: None,
+    };
+    let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-wire-assembly-inherit"),
+        std::env::temp_dir(),
+    )
+    .with_ssh(endpoint)
+    .with_bash_command_prefix("export TEAM_ENV=1".to_owned())
+    .with_web_search(crate::tools::WebSearchTarget {
+        provider: "tavily".to_owned(),
+        api_key: "k".to_owned(),
+        base_url: "https://api.tavily.com/search".to_owned(),
+    })
+    .with_file_history(Arc::new(crate::filehistory::FileHistory::new(
+        std::env::temp_dir().join("shadow-wire-assembly-inherit-hist"),
+        std::env::temp_dir().join("shadow-wire-assembly-inherit"),
+    )))
+    .with_lsp_edit_hook(hook)
+    .with_approval(Arc::new(EdgeProbeGate));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runner = super::cli_runtime_tuned(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(parent),
+        ChildBoundary::default(),
+        Vec::new(),
+        shadow_config::AgentSettings::default(),
+    );
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runner.runtime().child_context_for(&spec, 1);
+    assert!(
+        child.ssh.is_some() && child.ssh_session.is_some(),
+        "the assembled child carries the ssh endpoint AND session slot"
+    );
+    assert!(
+        child.web_search.is_some(),
+        "the assembled child carries the resolved web-search target"
+    );
+    assert_eq!(
+        child.bash_command_prefix.as_deref(),
+        Some("export TEAM_ENV=1"),
+        "the assembled child carries the operator bash prefix"
+    );
+    assert!(
+        child.file_history.is_some(),
+        "the assembled child edits land on the checkpoint engine (193)"
+    );
+    assert!(
+        child.lsp_edit.is_some(),
+        "the assembled child syncs edits to the LSP server (204)"
+    );
+    assert!(
+        child.approval.is_some(),
+        "the assembled child shares the operator approval gate (169)"
+    );
+    // The deliberate non-inheritance faces stay structural absences.
+    assert!(
+        child.lsp_diagnostics.is_none(),
+        "the turn-boundary diagnostics face stays main-loop-only (204)"
+    );
+    assert!(
+        child.skill_gate.get().is_none(),
+        "the skill gate stays structurally absent (217)"
     );
 }
 
@@ -2430,8 +2544,13 @@ async fn test_subagent_events_keep_own_turn_id_and_origin() {
 }
 
 #[test]
-fn test_depth_two_registry_filters_task() {
-    // Contract 187 depth guard, behavioral: against a registry that HAS the
+fn test_depth_one_filters_task() {
+    // Contract 187 depth guard, behavioral (2026-09-25 revision): the
+    // DEFAULT ceiling is 1 — grandchildren are default-unreachable, so a
+    // depth-1 child's registry structurally loses `task`. The machinery
+    // stays config-resurrectable: under an explicit `with_max_depth(2)`
+    // override the depth-1 child keeps `task` while the depth-2 child loses
+    // it (the same admission rule both faces apply).
     // task tool, a depth-1 child (below the ceiling of 2) keeps `task`
     // visible while a depth-2 child (whose own spawns would hit depth 3)
     // loses it — structural tool absence, never an error path.
@@ -2477,13 +2596,29 @@ fn test_depth_two_registry_filters_task() {
     let spec = SubagentSpec::new("worker");
     let depth1 = runtime.child_registry_at_depth(&spec, 1);
     assert!(
-        depth1.get("task").is_some(),
-        "a depth-1 child may still spawn (grandchild at depth 2 <= ceiling)"
+        depth1.get("task").is_none(),
+        "under the default ceiling of 1 a depth-1 child loses `task` structurally \
+         (a would-be spawn would be a depth-2 grandchild)"
     );
-    let depth2 = runtime.child_registry_at_depth(&spec, 2);
+    let raised = {
+        let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(TaskStub) as Arc<dyn Tool>);
+        Arc::new(
+            SubagentRuntime::new(provider, Arc::new(registry), temp_context())
+                .with_specs(vec![SubagentSpec::new("worker")])
+                .with_max_depth(2),
+        )
+    };
+    let raised_depth1 = raised.child_registry_at_depth(&spec, 1);
     assert!(
-        depth2.get("task").is_none(),
-        "a depth-2 child loses `task` structurally (would-be depth 3 > ceiling)"
+        raised_depth1.get("task").is_some(),
+        "a raised ceiling resurrects the machinery: the depth-1 child may spawn again"
+    );
+    let raised_depth2 = raised.child_registry_at_depth(&spec, 2);
+    assert!(
+        raised_depth2.get("task").is_none(),
+        "a depth-2 child loses `task` structurally (would-be depth 3 > ceiling 2)"
     );
 }
 
@@ -2837,9 +2972,11 @@ async fn test_depth_two_allows_grandchild() {
     // depth-guard): a child spawned at depth 1 sees a live `task` tool in
     // its own context, and DRIVING that tool through the production
     // SubagentRunner face produces a real grandchild whose origin record
-    // carries depth 2. The depth-1 child's registry keeps `task` under the
-    // default ceiling and the spawn succeeds.
-    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    // carries depth 2. 2026-09-25 (contract 187 revision): the DEFAULT
+    // ceiling is 1 — grandchildren are default-unreachable — so the
+    // machinery is exercised through the explicit `with_max_depth(2)`
+    // override the config key drives.
+    let runtime = runtime_with_depth(vec![SubagentSpec::new("worker")], 2);
     let runner = TaskRunner::new(Arc::clone(&runtime));
     // The child's own execution context (what its `task` tool would see).
     let spec = SubagentSpec::new("worker");
@@ -2869,13 +3006,132 @@ async fn test_depth_two_allows_grandchild() {
     assert!(runner.take_events().is_empty());
 }
 
+#[tokio::test]
+async fn test_relay_preserves_grandchild_origin() {
+    // 2026-09-25 review revision AG-2a (spec 187): the mid-turn streaming
+    // relay stamps the child's identity ONLY onto records that do not
+    // already carry one. A nested delegation's records stream through the
+    // CHILD's relay window; the former unconditional stamp collapsed the
+    // spawn tree — the grandchild's text/usage/stop surfaced as the CHILD's
+    // records, so the same payload rode two identities on the live channel.
+    // The assertion groups every live record by (ts, payload) and requires
+    // ONE origin identity per group.
+    #[derive(Debug)]
+    struct NestedScriptProvider {
+        calls: AtomicUsize,
+    }
+    impl Provider for NestedScriptProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "nested-script"
+        }
+        fn name(&self) -> &'static str {
+            "nested-script"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let chunks: Vec<Result<ProviderChunk, ProviderError>> = match phase {
+                    // The CHILD loop's first round: delegate to a grandchild.
+                    0 => vec![Ok(ProviderChunk::ToolCall {
+                        call_id: "call-gc".to_owned(),
+                        tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
+                        arguments: serde_json::json!({ "agent": "worker", "prompt": "gc" }),
+                    })],
+                    // The GRANDCHILD's turn: a slow-ish text stream so the
+                    // child's relay window observes it mid-flight.
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        vec![Ok(ProviderChunk::Text {
+                            text: "grandchild reply".to_owned(),
+                        })]
+                    }
+                    // The child loop's second round: wrap up.
+                    _ => vec![Ok(ProviderChunk::Text {
+                        text: "child done".to_owned(),
+                    })],
+                };
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+    let mut worker = SubagentSpec::new("worker");
+    worker.permission_mode = "bypassPermissions".to_owned();
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(NestedScriptProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(crate::tooling::builtin_registry()),
+            temp_context(),
+        )
+        .with_specs(vec![worker])
+        .with_max_depth(2),
+    );
+    let runner = TaskRunner::new(Arc::clone(&runtime));
+    let mut live = runner
+        .take_live_receiver()
+        .expect("the root runner serves the live channel");
+    let outcome = runner
+        .run(None, "delegate one level down")
+        .await
+        .expect("the nested delegation succeeds");
+    assert!(
+        outcome.contains("child done"),
+        "the child wraps up after the nested spawn: {outcome}"
+    );
+    let mut live_records = Vec::new();
+    while let Ok(event) = live.try_recv() {
+        live_records.push(event);
+    }
+    // The channel must have carried grandchild records at all (depth 2).
+    assert!(
+        live_records
+            .iter()
+            .any(|e| e.origin.as_ref().is_some_and(|o| o.depth == 2)),
+        "the grandchild's records reached the live channel: {live_records:?}"
+    );
+    // One payload, one identity: no record's (ts, kind) appears under two
+    // different origins — the old stamp produced the child-identity twin.
+    let mut payload_origins: std::collections::HashMap<
+        (String, String),
+        std::collections::BTreeSet<String>,
+    > = std::collections::HashMap::new();
+    for event in &live_records {
+        let origin_ids = payload_origins
+            .entry((event.ts.to_rfc3339(), format!("{:?}", event.kind)))
+            .or_default();
+        origin_ids.insert(
+            event
+                .origin
+                .as_ref()
+                .map(|o| o.subagent_id.clone())
+                .unwrap_or_default(),
+        );
+    }
+    for (payload, origins) in &payload_origins {
+        assert_eq!(
+            origins.len(),
+            1,
+            "the same payload rode two identities ({origins:?}): {payload:?}"
+        );
+    }
+}
+
 #[test]
 fn test_depth_three_filtered() {
     // Depth 2 spawn position: the would-be depth-3 spawn exceeds the
     // ceiling — the structural filter applies to BOTH faces (no error
     // path): the registry drops `task` and the composed context carries no
     // runner at all (the registry/context disagreement the review closed).
-    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    // 2026-09-25: explicit `with_max_depth(2)` override — the default
+    // ceiling is 1.
+    let runtime = runtime_with_depth(vec![SubagentSpec::new("worker")], 2);
     let spec = SubagentSpec::new("worker");
     let registry = runtime.child_registry_at_depth(&spec, 2);
     assert!(registry.get(super::TASK_TOOL_NAME).is_none());
@@ -3028,9 +3284,10 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
 #[test]
 fn test_depth_ceiling_two_registry_lacks_task_at_two() {
     // The production-shaped registry (with the REAL task tool) filtered at
-    // depth 2 under the default ceiling: the depth-2 child's registry has
-    // no `task`, and its composed context carries no runner — the two
-    // faces agree on the same admission rule.
+    // depth 2: the depth-2 child's registry has no `task`, and its composed
+    // context carries no runner — the two faces agree on the same admission
+    // rule. 2026-09-25: under the default ceiling of 1 the depth-2 filter
+    // holds a fortiori (2 > 1); the assertion needs no override.
     let registry = ToolRegistry::new();
     registry.register(
         crate::tooling::builtin_registry()
@@ -3094,8 +3351,9 @@ async fn test_grandchild_records_survive_parent_drain_without_rewind() {
     // back to positional inference the review closed). Driven through the
     // runner face: a depth-2 grandchild drains records whose origin.depth
     // is 2, while the DEPTH-1 sink stays empty (the child runner is a
-    // distinct wrapper).
-    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    // distinct wrapper). 2026-09-25: explicit `with_max_depth(2)` override —
+    // the default ceiling is 1.
+    let runtime = runtime_with_depth(vec![SubagentSpec::new("worker")], 2);
     let parent_runner = TaskRunner::new(Arc::clone(&runtime));
     let spec = SubagentSpec::new("worker");
     let child_context = runtime.child_context_for(&spec, 1);

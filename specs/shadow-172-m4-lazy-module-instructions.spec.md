@@ -35,8 +35,13 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
 - 注入形态（CC messages.ts:3782-3788 原文形态移植）：每个命中文件产生
   一条独立 user 位系统提醒消息，追加在当回合对话流尾部：
   `<system-reminder>\nContents of {绝对路径}:\n\n{文件全文}\n</system-reminder>`
-  ；文件体积帽 256KiB（159 单文档帽同值），超帽文件跳过注入并诊断警告
-<!-- lint-ack: observable-decision-coverage — 由尾部注入消息形态场景覆盖 -->
+  ；文件体积帽 256KiB（159 单文档帽同值），超帽文件跳过注入并诊断警告。
+  （[2026-09-25 评审修订 AG-10/D6] `{文件全文}` 注入前过受信内容清洗单源
+  `sanitize_trusted_content`（strip_invisible + 尖括号中和，不打数据边界包；
+  原正文 verbatim 注入可伪造 `</system-reminder>` 提前闭合——头部路径
+  `display_safe_path` 本就有同款清洗，正文补齐同面；分类见 033 2026-09-25 修订；
+  信任门不变：未受信项目零读零注入照旧）
+<!-- lint-ack: observable-decision-coverage — 由尾部注入消息形态场景与下方正文清洗场景覆盖 -->
 - 去重纪律：会话级非逐出已注入集合（绝对路径键）；已在集合中的文件后续
   trigger 不再注入（CC attachments.ts:1821-1834 亲证曾因 LRU 逐出导致
   重复注入的回归，本合约以结构守卫钉死非逐出语义）；trigger 集合消费
@@ -209,6 +214,15 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
     层级: 集成
   当 lazy 注入发生的回合与未发生的相邻回合对比 wire_prefix
   那么 system 指纹与既有对话前缀字节完全一致（仅消息尾追加）
+
+场景: 指令正文注入前受信清洗（2026-09-25 修订）
+  测试:
+    过滤: test_lazy_doc_body_sanitized_before_injection
+    层级: 单元
+  假设 指令文件全文含伪造 `</system-reminder>` 与不可见字符（受信项目门内）
+  当 reminder 消息构造
+  那么 正文不可见字符被剥离、伪造闭合标签被中和，包裹结构完整且不打数据边界
+    标记（清洗不包裹，分类见 033 2026-09-25 修订；头部路径清洗照旧）
 
 场景: 去重集非逐出结构守卫
   测试:

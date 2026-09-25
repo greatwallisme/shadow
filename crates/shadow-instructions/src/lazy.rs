@@ -274,7 +274,14 @@ impl LazyTracker {
         format!(
             "{REMINDER_OPEN}{}{REMINDER_MIDDLE}{}{REMINDER_CLOSE}",
             display_safe_path(&doc.path),
-            doc.content
+            // 2026-09-25 review revision AG-10/D6: the body used to inject
+            // verbatim (only the header path was cleaned) — a file whose
+            // text forged a `</system-reminder>` close could break out of
+            // the reminder frame. The trusted-content cleaner strips
+            // invisible characters and neutralizes the brackets; the
+            // channel stays wrap-exempt (contract 033, 2026-09-25 revision,
+            // trusted classification).
+            shadow_sanitize::sanitize_trusted_content(&doc.content)
         )
     }
 
