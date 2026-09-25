@@ -787,6 +787,36 @@ pub struct TaskSnapshot {
     pub active_form: Option<String>,
 }
 
+impl TaskSnapshot {
+    /// The wire status words — the SINGLE literal source (contract 174
+    /// revision, 2026-09-25 cleanup: core's `as_str` and the TUI's status
+    /// matching both read these; neither side spells its own copy, so a
+    /// word change cannot silently degrade one display face).
+    pub const STATUS_PENDING: &'static str = "pending";
+    /// See [`Self::STATUS_PENDING`].
+    pub const STATUS_IN_PROGRESS: &'static str = "in_progress";
+    /// See [`Self::STATUS_PENDING`].
+    pub const STATUS_COMPLETED: &'static str = "completed";
+
+    /// True when the row is completed.
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.status == Self::STATUS_COMPLETED
+    }
+
+    /// True when the row is in progress.
+    #[must_use]
+    pub fn is_in_progress(&self) -> bool {
+        self.status == Self::STATUS_IN_PROGRESS
+    }
+
+    /// True when the row is pending.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.status == Self::STATUS_PENDING
+    }
+}
+
 /// The prefix fingerprint of one turn's request (contract 190): the four
 /// FNV-1a section hashes plus the model name — the wire mirror of core's
 /// diagnostics fingerprint, shared by the [`EventKind::TurnUsage`] event
@@ -1015,6 +1045,13 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::SkillActivated { .. } | Self::SkillToolDenied { .. } => 23,
+            // A task-panel snapshot is v25 vocabulary (contract 174, the
+            // 2026-09-24 audit revision): the kind appears only after a
+            // successful task mutation or a dwell clear. Writing into a
+            // pre-v25 header file OMITS the line (the established downgrade
+            // discipline — a bounded display loss) instead of emitting a
+            // shape an older reader would reject.
+            Self::TodoUpdated { .. } => 25,
             // Everything that has been in the vocabulary since the first
             // versioned file. The composite arm stands AFTER the
             // pattern-guarded specific arms above: a non-image tool result
@@ -1041,7 +1078,6 @@ impl EventKind {
             | Self::LazyInstructionInjected { .. }
             | Self::LazyInstructionSkipped { .. }
             | Self::TodoReminderInjected { .. }
-            | Self::TodoUpdated { .. }
             | Self::TurnCompleted { .. }
             | Self::DreamStarted { .. }
             | Self::DreamFinished { .. }
@@ -2746,7 +2782,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 24);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 25);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -3958,7 +3994,7 @@ mod tests {
         assert!(matches!(legacy, EventKind::MemorySaved { .. }));
         assert!(!updated.is_audit_event());
         assert!(updated.injected_reminder_text().is_none());
-        assert_eq!(updated.min_session_version(), 1, "additive reads at v1");
+        assert_eq!(updated.min_session_version(), 25, "v25 vocabulary binding");
         assert_eq!(snap.active_form.as_deref(), Some("shipping it"));
     }
 }

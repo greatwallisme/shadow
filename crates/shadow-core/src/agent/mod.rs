@@ -421,16 +421,10 @@ pub struct AgentLoop {
     /// — the untrusted-project gate (zero reads, zero injections, absolute
     /// rule) and tests that predate the channel.
     lazy_instructions: Option<Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>>,
-    /// Successful todo-tool actions this turn (contract 174): a touch resets
+    /// Successful task-tool actions this turn (contract 174): a touch resets
     /// the idle counter so a list the model is actively updating never earns a
     /// reminder. Drained at the turn boundary — an in-turn read, not state.
     todo_touched: bool,
-    /// Turns since the last fired task reminder (contract 174 revision,
-    /// 2026-09-24): the CC `TURNS_BETWEEN_REMINDERS` floor — a second
-    /// reminder cannot fire until this window crosses its threshold, no
-    /// matter how stale the touch window is. Restarted on every fired
-    /// reminder; session-memory like its sibling counter.
-    turns_since_task_reminder: u32,
     /// Whether the turn-boundary task reminder is enabled (contract 174
     /// revision: the `todo.reminder_enabled` config switch, read once at
     /// assembly by the CLI). Default on.
@@ -680,7 +674,6 @@ impl AgentLoop {
             lazy_instructions: None,
             todo_touched: false,
             turns_since_todo_touch: 0,
-            turns_since_task_reminder: 0,
             task_reminder_enabled: true,
             auto_compact_failures: 0,
             auto_compact_breaker_notice_sent: false,
@@ -916,12 +909,10 @@ impl AgentLoop {
     /// The live session id snapshot (contract 174 revision): the current
     /// value of the shared identity cell, read by the task reminder
     /// boundary and the snapshot emitter at call time — fork sites re-point
-    /// the cell mid-session.
+    /// the cell mid-session. Delegates to the context's single read face
+    /// (the poison semantics live in one place).
     fn session_id_snapshot(&self) -> Option<String> {
-        match self.context.session_id.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.context.session_id_snapshot()
     }
 
     /// Latches a mutable session flag (contract 005 / 062). First write wins
@@ -6725,7 +6716,10 @@ mod tests {
             .find(|m| m.content.as_deref().is_some_and(is_task_reminder))
             .and_then(|m| m.content.clone())
             .expect("reminder body");
-        assert!(reminder.contains("#1. [pending] ship it"), "{reminder}");
+        assert!(
+            reminder.contains("#1 [pending] ship it"),
+            "the reminder row shares the TaskList single-source format: {reminder}"
+        );
     }
 
     #[tokio::test]
@@ -6976,6 +6970,80 @@ mod tests {
             std::fs::read_to_string(&path).expect("reads"),
             before,
             "the boundary never rewrote the corrupt bytes"
+        );
+    }
+
+    #[test]
+    fn test_reminder_boundary_is_pure_read_structural() {
+        // The pure-read rule's second arm (contract 174 reminder-boundary
+        // rule): even a dwell-elapsed store must not be swept from the
+        // boundary face — the drivers are the post-mutation emitter and the
+        // turn-end arm. A structural guard keeps a future edit from
+        // reintroducing the boundary write (the behavioral no-write face is
+        // pinned by the corrupt-bytes arm; the sanctioned turn-end clear is
+        // pinned by the empty-snapshot test above).
+        let source = include_str!("turn.rs");
+        let boundary = source
+            .split("async fn task_reminder_boundary")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split("async fn inject_task_reminder_with_items")
+                    .next()
+            })
+            .expect("the boundary body slice");
+        assert!(
+            !boundary.contains("TaskStore::sweep"),
+            "the reminder boundary must stay pure-read: no sweep call"
+        );
+        assert!(
+            boundary.contains("TaskStore::load"),
+            "the boundary still reads the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dwell_clear_emits_empty_snapshot() {
+        // Contract 174 revision: the turn-end sweep driver clears a list
+        // that has sat completed past the dwell and publishes the EMPTY
+        // snapshot event, so the display folds the clear instead of
+        // rendering a list the store no longer has.
+        let (mut loop_, cwd, _guard) = task_loop(twelve_turns());
+        let path = crate::tooling::TaskStore::path(&cwd, "session-under-test");
+        crate::tooling::TaskStore::store(
+            &path,
+            &crate::tooling::TaskStoreFile {
+                next_id: 2,
+                completed_since: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+                tasks: vec![crate::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: "done".to_owned(),
+                    description: String::new(),
+                    status: crate::tooling::TaskStatus::Completed,
+                    active_form: None,
+                }],
+            },
+        )
+        .expect("seeds");
+        loop_.inject("t1").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let snapshots: Vec<&Vec<shadow_protocol::TaskSnapshot>> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                shadow_protocol::EventKind::TodoUpdated { tasks } => Some(tasks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 1, "the clear rides exactly one snapshot");
+        assert!(
+            snapshots[0].is_empty(),
+            "the published snapshot is the post-clear empty state"
+        );
+        assert!(
+            crate::tooling::TaskStore::load(&path)
+                .expect("reads")
+                .tasks
+                .is_empty(),
+            "the store cleared at turn end"
         );
     }
 
@@ -9657,7 +9725,7 @@ mod tests {
         // contract 219, and the skill activation / refusal kinds at v23 /
         // contract 217, and the memory banner / stale-notice kinds at v24 /
         // contract 180's 2026-09-23 revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 24);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 25);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -9829,7 +9897,7 @@ mod tests {
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 24);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 25);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

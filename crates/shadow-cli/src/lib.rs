@@ -1266,8 +1266,9 @@ fn read_reload_baseline(project: &std::path::Path) -> Vec<(String, u64)> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// Persists the fingerprints atomically (temp file + rename) so a crash never
-/// leaves a torn baseline.
+/// Persists the fingerprints through the shared atomic-write face (temp
+/// sibling + fsync + rename + failure cleanup) so a crash never leaves a
+/// torn baseline — and a failed write never leaves residue beside it.
 fn write_reload_baseline(
     project: &std::path::Path,
     entries: &[(String, u64)],
@@ -1277,9 +1278,7 @@ fn write_reload_baseline(
         std::fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string(entries).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, body.as_bytes())?;
-    std::fs::rename(&temp, &path)
+    shadow_rollout::atomic::write_file(&path, body.as_bytes())
 }
 
 #[cfg(test)]

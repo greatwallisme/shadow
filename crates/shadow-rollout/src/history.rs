@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The recall window: at most this many entries are kept on disk (CC
 /// `MAX_HISTORY_ITEMS`).
@@ -126,44 +126,23 @@ impl HistoryLog {
             .collect()
     }
 
-    /// Atomically rewrites the file (temp + sync + rename, the 194 facts
-    /// shape, `store.rs::write_facts`): pages hit the disk before the
-    /// rename swaps the file in, so a crash never publishes an empty or
-    /// truncated history. A failed write removes its staging file — the
-    /// `.shadow` root never accumulates residue.
+    /// Atomically rewrites the file through the shared atomic-write face
+    /// (temp sibling + fsync + rename + failure cleanup): pages hit the
+    /// disk before the rename swaps the file in, so a crash never publishes
+    /// an empty or truncated history, and the `.shadow` root never
+    /// accumulates staging residue.
     fn write_all(&self, entries: &[HistoryEntry]) -> io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
-        // The staging name is process-unique: two concurrent rewrites (this
-        // or another process) never truncate each other's staging file, so
-        // the rename can only publish a fully written one.
-        let tmp = self
-            .root
-            .join(format!("history.jsonl.tmp.{}", std::process::id()));
-        let write = || -> io::Result<()> {
-            write_entries(&tmp, entries)?;
-            std::fs::rename(&tmp, self.path())
-        };
-        match write() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(error)
-            }
+        // The shared atomic-write face: a process-unique staging sibling +
+        // fsync + rename (two concurrent rewrites never truncate each
+        // other's staging file, and a crash can only land a fully durable
+        // history); a failed write clears its staging file.
+        let mut bytes = Vec::new();
+        for entry in entries {
+            writeln!(bytes, "{}", serde_json::to_string(entry)?)?;
         }
+        crate::atomic::write_file(&self.path(), &bytes)
     }
-}
-
-/// Writes every entry as one JSON line, then flushes and fsyncs before
-/// returning — the rename that follows can only land a fully durable file.
-fn write_entries(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    for entry in entries {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        writeln!(file, "{line}")?;
-    }
-    file.flush()?;
-    file.sync_all()
 }
 
 #[cfg(test)]

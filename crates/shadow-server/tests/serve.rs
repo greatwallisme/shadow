@@ -1267,9 +1267,26 @@ async fn test_serve_try_submit_serializes() {
 
     // Slot reopened: a fresh submit drives the next scripted turn. The
     // scripted provider parks after EVERY first chunk, so release the
-    // second hold once the third submit reaches its stream.
+    // second hold once the third submit reaches its stream. The lease
+    // frees when the winner's task ends — a window that includes the
+    // turn-tail persistence (and, with contract 174 identity wired, the
+    // boundary read + turn-end sweep hops) — so the retry polls until the
+    // slot reclaims instead of racing a single shot.
     let r3 = Arc::clone(&runner);
-    let third = tokio::spawn(async move { r3.try_submit("third", Vec::new()).await });
+    let third = tokio::spawn(async move {
+        for _ in 0..400 {
+            match r3.try_submit("third", Vec::new()).await {
+                Ok(stream) => return Ok(stream),
+                Err(shadow_server::driver::SubmitError::Busy(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(shadow_server::driver::SubmitError::Busy(
+            "the slot never reclaimed".to_owned(),
+        ))
+    });
     let mut reclaimed = false;
     for _ in 0..200 {
         if runner.is_in_flight() {

@@ -293,6 +293,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "memory banner + stale notice: memory_saved + memory_stale_reminder kinds (contract 180)",
             "header unchanged; event lines gain the additive memory_saved and memory_stale_reminder kinds",
         ),
+        // v24 -> v25 is purely additive (contract 174, the 2026-09-24
+        // audit revision): the session task-snapshot EVENT kind joins the
+        // vocabulary (the panel projection the TUI folds). The HEADER
+        // shape is unchanged, and older files never contain the kind —
+        // the step is an identity on the header.
+        step(
+            25,
+            "task panel snapshot: session task-snapshot kind (contract 174)",
+            "header unchanged; event lines gain the additive session task-snapshot kind",
+        ),
     ]
 }
 

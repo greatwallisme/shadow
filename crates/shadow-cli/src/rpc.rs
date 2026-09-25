@@ -121,6 +121,26 @@ fn is_immediate_line(line: &str) -> bool {
         .is_some_and(|method| method == "agent.cancel" || method == "agent.answer")
 }
 
+/// The rpc face's task-store wiring (contract 174 revision, 2026-09-24
+/// review fix): rpc owns no rollout session (contract 065 exemption), but
+/// the task tools run against a SESSION-scoped store — the store keys on a
+/// SYNTHESIZED session id and only the companion file is written (no
+/// session JSONL). The reminder switch and the retention sweep ride the
+/// shared assembly helper; the returned id is what the EOF close-arm
+/// sweeps. Testable single source: the entry body must not grow a second
+/// copy of this wiring.
+pub(crate) async fn wire_task_identity(
+    context: &shadow_core::tools::ToolContext,
+    agent: &mut shadow_core::agent::AgentLoop,
+    config: Option<&shadow_config::Config>,
+    cwd: &std::path::Path,
+) -> String {
+    let rpc_session_id = shadow_rollout::generate_session_id();
+    context.set_session_id(Some(rpc_session_id.clone()));
+    crate::run::apply_task_store_assembly(agent, config, cwd).await;
+    rpc_session_id
+}
+
 /// Spawns the single ordered-queue worker (contract 189 mixed dispatch):
 /// state-method lines arrive on the channel and are processed strictly one
 /// at a time, in arrival order — the FIFO the serial era guaranteed.
@@ -327,6 +347,8 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         agents,
     );
     agent = crate::run::apply_session_limits(agent, &limits);
+    let rpc_session_id =
+        wire_task_identity(&wired_context, &mut agent, config.as_ref(), &cwd).await;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref()) {
@@ -422,6 +444,10 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             crate::run::run_exit_dream(recaller, Some(&agent), None).await;
         }
     }
+    // Contract 174 revision: stdin EOF is the session end — the close-arm
+    // task sweep rides the same exit (a completed list whose dwell elapsed
+    // does not linger past the process).
+    crate::interactive::sweep_session_tasks(&cwd, &rpc_session_id);
     // Contract 204 exit arm (review round D3): stdin EOF is the session
     // end — reap through the single teardown point.
     crate::run::reap_lsp(lsp_manager.as_ref()).await;
@@ -789,6 +815,50 @@ mod tests {
     use shadow_core::tools::ToolContext;
     use shadow_protocol::QuestionPayload;
     use shadow_provider::Provider;
+
+    #[tokio::test]
+    async fn test_rpc_wires_task_identity() {
+        // Contract 174 revision (2026-09-24 review fix): the synthesized
+        // identity makes the task tools usable on this pillar — the write
+        // lands in the companion store and NO session JSONL is created
+        // (contract 065 exemption preserved).
+        use shadow_core::tools::Tool;
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-rpc-task-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock reads")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("m", vec![vec![]]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, Arc::clone(&context));
+        let sid = super::wire_task_identity(&context, &mut agent, None, &dir).await;
+        assert!(!sid.is_empty(), "a synthesized identity is wired");
+        let out: shadow_core::tools::ToolOutput = shadow_core::tooling::TaskCreateTool
+            .run(
+                &context,
+                serde_json::json!({"subject": "over rpc", "description": "d"}),
+            )
+            .await
+            .expect("the synthesized identity answers the task tools");
+        assert!(out.text.contains("#1"), "{}", out.text);
+        let sessions = dir.join(".shadow").join("sessions");
+        assert!(
+            sessions.join(format!("{sid}.todo.json")).exists(),
+            "the companion store is written"
+        );
+        assert!(
+            !sessions
+                .join(shadow_rollout::session_file_name(&sid))
+                .exists(),
+            "no session JSONL for the synthesized id"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     use serde_json::json;
 

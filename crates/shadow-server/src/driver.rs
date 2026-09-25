@@ -307,6 +307,13 @@ impl ServeHarness {
         let session_id = store
             .create(harness.model(), startup_profile)
             .map_err(|e| e.to_string())?;
+        // Contract 174 revision (2026-09-24 review fix): the session-scoped
+        // task store keys on THIS id — run/interactive wire the identity
+        // cell at their resolution point and serve had no counterpart, so
+        // the four task tools answered the classified no-identity error on
+        // every call. The reminder switch stays a CLI-assembly concern; the
+        // identity is what the tools and the boundary both read.
+        harness.context().set_session_id(Some(session_id.clone()));
         let audit = audit_enabled.then(|| {
             let path = audit_log_path(project_root, &session_id);
             let mut log = AuditLog::with_header(&session_id, chrono::Utc::now());

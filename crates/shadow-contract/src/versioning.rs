@@ -545,6 +545,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kinds only — header identity, no data migration",
     )
     .expect("shipped session v24 migration registers");
+    // Contract 174 (the 2026-09-24 audit revision): the session
+    // task-snapshot event kind joins the vocabulary — the panel projection
+    // the TUI folds (display-only, never a model-context message).
+    // Additive on EVENT lines only, header identity, no data migration
+    // (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 25,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains the session task-snapshot kind (task panel projection)"
+                    .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v25 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

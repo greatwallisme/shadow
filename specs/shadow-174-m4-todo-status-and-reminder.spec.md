@@ -31,11 +31,15 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   `completed_since` 记全完成驻留起点（存在非 completed 任务时为 null，供
   5 秒驻留判定，跨重启确定性）；写侧原子性沿 043（temp+fsync+rename），腐损文件
   在写路径降级重建（043 写侧语义同构）；项目级旧 `.shadow/todo.json` 归档
-  退役，迁移读路径删除（归档属部署步骤非运行时路径）
+  退役，迁移读路径删除（归档属部署步骤非运行时路径）；[2026-09-25 清理批
+  修订] 会话根路径与目录创建单源 shadow-rollout（sessions 目录 0700 纪律
+  对伴生库同样生效）
 <!-- lint-ack: observable-decision-coverage — 由落盘形状/单调/腐损/归档场景覆盖 -->
 - **[2026-09-24 质询修订]** 会话身份接线：`ToolContext` 增可选 `session_id`
   （可更新共享单元——shadow 的 /clear、/compact、/rewind、/resume 均 fork 换代
-  会话 id，换代点同步更新该单元，工具与提醒边界读时取当前值）；未接线（None）
+  会话 id，换代点同步更新该单元，工具与提醒边界读时取当前值；
+  [2026-09-24 评审修订] 身份单元更新落在该换代操作全部可失败步骤成功之后——
+  压缩/回溯失败保持 parent 身份，无半切换态，073 同型）；未接线（None）
   时四工具返回分类错误且零写盘，提醒边界静默跳过（无身份即无库，不回退项目级
   文件）
 - **[2026-09-24 质询修订]** 会话换代迁移纪律：延续型 fork——/compact
@@ -62,7 +66,10 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   重名拒绝（name IS the address）」守卫随 id 寻址与工具退役一并撤销
 - **[2026-09-24 质询修订]** 自动清库：库内全部任务 completed 且驻留满 5 秒
   （命名常量单源）即清空文件；sweep 由边界驱动——任务操作后、回合末、会话
-  关闭臂三处执行；存在未完成任务时文件保留（resume 同会话重开即恢复清单；
+  关闭臂三处执行（[2026-09-24 评审修订] 提醒边界不在驱动位——禁止做条款钉死
+  边界纯读，回合末臂在回合收尾发清库空快照）；每次清库即时发布空
+  `TodoUpdated` 快照事件（显示面随清空收起；resume 侧以盘上真态对齐显示）；
+  存在未完成任务时文件保留（resume 同会话重开即恢复清单；
   /clear 为新会话即新空库）
 <!-- lint-ack: observable-decision-coverage — 由清库/驻留/保留/恢复场景覆盖 -->
 - **[2026-09-24 质询修订]** 任务变更事件化：成功 TaskCreate/TaskUpdate 后由
@@ -70,14 +77,30 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   （TaskSnapshot 仅 id/subject/status/active_form 展示字段，不携
   description）；wire 词汇表 additive 扩展（v25），resume reconstruct 回放
   保持前缀零分叉（TodoReminderInjected 同构三面：事件+回放+TUI 折算；
-  不入审计投影）；失败任务调用零事件
+  不入审计投影）；失败任务调用零事件；[2026-09-24 评审修订] v25 为真实注册
+  步——CURRENT_SESSION_VERSION 推进 + shadow-contract 注册表/迁移链/changelog
+  三件套同源（TodoUpdated 的 min_session_version 专臂绑 25，旧 v24 读取器
+  对新文件按版本过新分类拒绝，不落损坏类）
+- **[2026-09-24 评审修订]** 支柱身份接线：任务工具在全部有会话身份的支柱
+  可用——run/interactive 既有解析分支接线；serve 装配以 ServeHarness 实建
+  会话 id 写身份单元（提醒开关与 30 天清扫同点接线，关停臂清库）；rpc 无
+  会话存储（065 豁免），以合成会话身份接线（仅伴生库文件落盘，无会话
+  JSONL，30 天清扫回收）；SDK 内嵌面身份由宿主持有并经
+  `ToolContext::set_session_id` 注入（未注入即决策行既有分类错误面）
+- **[2026-09-24 评审修订]** 任务工具不经执行策略字符串门：gate_permission
+  是「`<tool> <path>`」路径目标形状（edit/write/apply_patch 族），任务工具
+  的 subject/task_id 是模型自拟自由文本，不进 shell 策略评估器（与
+  read/grep/glob/lua/web 同类）；工具仍过 006 权限编排管道（main_agent_only、
+  并发分类、审批编排不受影响）
 - **[2026-09-24 质询修订]** TUI 呈现：Ctrl+T 开合任务面板（输入栏上方内嵌，
   StatusPanel 先例——Esc/Ctrl+C 可关、无导航态）；行渲染三态 completed=
   删除线+暗、in_progress=加粗、pending=常规（TUI 既有符号表 glyph，无
   emoji）；行预算 `min(5, max(3, rows-14))`、终端高 ≤10 行时零行，超预算
   折叠为 `… +N pending, N in progress` 尾注；可见集排序 completed（新近在
   前）→in_progress→pending、段内 id 升序；空列表自动收起面板；活动行显示
-  进行中任务的 active_form（缺省 subject）
+  进行中任务的 active_form（缺省 subject）；[2026-09-25 清理批修订] 状态词
+  字面量单源=shadow-protocol 的 TaskSnapshot 伴生词表与谓词，core 的
+  as_str 与 TUI 的状态匹配同走该源，禁两侧各自拼写
 - **[2026-09-24 质询修订]** 保留清扫：30 天保留清扫删除陈旧
   `<session-id>.todo.json` 伴生文件（只扫 todo 伴生文件，不动会话正文；
   CC cleanupPeriodDays=30 同值）
@@ -89,9 +112,10 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   提醒超过 `TODO_REMINDER_INTERVAL_TURNS = 10` 个回合时，对话尾部追加一条
   user 位系统提醒消息：CC task_reminder 原文型文本（任务工具引导句
   TaskCreate/TaskUpdate + 列表引导句 + 当前列表渲染每条
-  `#<id>. [<status>] <subject>`）；触达计数在任何成功的 TaskCreate/TaskUpdate
-  后归零；提醒每回合至多一条；配置开关 `todo.reminder_enabled`（默认开，
-  `get_bool` 既有合并链）关闭时零提醒
+  `#<id> [<status>] <subject>`（[2026-09-24 评审修订] 与 TaskList 行格式
+  同源渲染，无句点——原「`#<id>.`」句点形状随单源化退役））；触达计数在任何
+  成功的 TaskCreate/TaskUpdate 后归零；提醒每回合至多一条；配置开关
+  `todo.reminder_enabled`（默认开，`get_bool` 既有合并链）关闭时零提醒
 <!-- lint-ack: observable-decision-coverage — 由触发/触达归零/开关/抑制场景覆盖 -->
 - 提醒通道与缓存语义：尾部追加 `<system-reminder>` 包裹消息（172 同通道同
   包裹形态），前缀零破坏；已发送对话流不重写
@@ -101,9 +125,12 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   体），resume 侧 reconstruct_messages 回放该事件使已发送前缀字节逐字保留
   （172 通道 LazyInstructionInjected 的同构三面：注入事件 + 回放 + 审计投影
   is_audit_event 纳入）；rollout 导出 redaction 臂与 TUI 收敛臂同步接线
-- 常量单源：TODO_REMINDER_AFTER_TURNS 与 TODO_REMINDER_INTERVAL_TURNS 命名
-  常量（shadow-core 常量家族），禁生产字面量；提醒渲染复用 list 的行格式
-  单源函数
+- 常量单源：TODO_REMINDER_AFTER_TURNS 命名常量（shadow-core 常量家族），禁
+  生产字面量；提醒渲染复用 list 的行格式单源函数；[2026-09-25 清理批修订]
+  间隔下限由同一触达窗口在等值常数下蕴含——提醒触发即复位窗口，两次提醒间隔
+  ≥阈值自然成立，第二计数器（turns_since_task_reminder 与
+  TODO_REMINDER_INTERVAL_TURNS 常量）退役；未来若需不等值间隔，恢复双窗口
+  再立项
 - 会话作用域：触达计数与提醒状态为会话内存态（不入任务库文件）；resume
   会话计数从零起（不持久化计数）
 - **[2026-09-24 质询修订]** 提示纪律：baseline 工具清单与多步任务句改任务
@@ -119,10 +146,15 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
 - crates/shadow-core/src/prompt/**
 - crates/shadow-core/src/context/**
 - crates/shadow-protocol/src/event.rs（TodoUpdated wire v25 additive）
+- [2026-09-24 评审修订] crates/shadow-protocol/src/lib.rs（v25 版本常量推进）
+- [2026-09-24 评审修订] crates/shadow-contract/src/**（v25 注册表/迁移链/
+  changelog 三件套）
 - crates/shadow-config/src/lib.rs（`todo.reminder_enabled` 访问器+默认层）
 - [174 评审修订] crates/shadow-cli/src/run.rs（resume 回放臂+会话身份接线+
   清扫接线）、crates/shadow-cli/src/interactive.rs（会话身份接线）、
-  crates/shadow-rollout/src/store.rs（导出 redaction 臂）、
+- [2026-09-24 评审修订] crates/shadow-cli/src/serve.rs、
+  crates/shadow-cli/src/rpc.rs（支柱身份/开关/清扫接线）
+- crates/shadow-rollout/src/store.rs（导出 redaction 臂）、
   crates/shadow-audit/src/lib.rs（审计投影臂）、
   crates/shadow-tui/src/**（事件折算+面板+活动行+Ctrl+T）、
   crates/shadow-server/src/**、crates/shadow-sdk/src/**（additive 事件臂）
@@ -393,7 +425,7 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   假设 会话任务库非空且最后触达后已过 10 个无任务工具动作的回合
   当 驱动下一回合
   那么 该回合消息尾部含 system-reminder 包裹的提醒消息且含当前列表渲染
-  （每条 `#<id>. [<status>] <subject>`）
+  （每条 `#<id> [<status>] <subject>`，与 TaskList 行同源）
 
 场景: 间隔下限抑制重复提醒
   测试:
@@ -429,7 +461,7 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
 
 场景: 提醒前缀零破坏
   测试:
-    过滤: test_reminder_prefix_unchanged
+    过滤: test_reminder_prefix_unchanged_and_single_per_turn
     层级: 集成
   当 提醒发生与未发生的相邻回合对比 wire_prefix
   那么 system 指纹与既有对话前缀字节一致（仅尾部追加）
@@ -471,13 +503,102 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
     层级: 单元
   假设 会话伴生库文件为腐损 JSON
   当 提醒边界读取
-  那么 库按空处理且文件字节零改动（未过权限门不落盘）
+  那么 库按空处理且文件字节零改动（未过权限门不落盘；驻留清改由
+  回合末与任务操作后驱动）
+
+场景: [2026-09-24 评审修订] 提醒边界纯读结构守卫
+  测试:
+    过滤: test_reminder_boundary_is_pure_read_structural
+    层级: 守卫
+  假设 turn 源码中提醒边界函数体
+  当 扫描其存储访问
+  那么 无 sweep 调用、仅纯读 load（驻留满亦不写，写臂全部位于
+  任务操作后/回合末/关停臂三位点）
+
+场景: [2026-09-24 评审修订] 驻留清库发空快照事件
+  测试:
+    过滤: test_dwell_clear_emits_empty_snapshot
+    层级: 集成
+  假设 库内全部任务 completed 且驻留已满 5 秒
+  当 回合末驱动执行清库
+  那么 回合流含恰一条空 tasks 的 TodoUpdated、文件清空（显示面随空快照收起）
+
+场景: [2026-09-24 评审修订] 压缩失败身份不切换
+  测试:
+    过滤: test_compact_failure_keeps_parent_identity
+    层级: 单元
+  假设 会话 P 的任务库非空且压缩回合的摘要请求失败
+  当 /compact 返回错误
+  那么 身份单元仍指 P、任务库仍归 P（无半切换态，任务写入不滞留被弃 child）
+
+场景: [2026-09-24 评审修订] 任务工具不经执行策略字符串门
+  测试:
+    过滤: test_task_create_subject_not_policy_gated
+    层级: 单元
+  假设 执行策略配置 deny 前缀 "rm" 且会话身份已接线
+  当 TaskCreate 提交 subject 含 "; rm" 切段敏感词
+  那么 任务照常创建（subject 是自由文本非命令面，不触发 PermissionRequired）
+
+场景: [2026-09-24 评审修订] 全部退出路径过关闭臂清库
+  测试:
+    过滤: test_exit_funnel_sweeps_task_store
+    层级: 单元
+  假设 库内全部 completed 且驻留已满，退出不经 /quit 斜杠臂（键盘 Ctrl+C 等）
+  当 统一收尾漏斗执行
+  那么 任务库清空（与斜杠退出同终态，不留滞留清单）
+
+场景: [2026-09-24 评审修订] /clear 清空任务显示态
+  测试:
+    过滤: test_clear_resets_task_display_state
+    层级: 单元
+  假设 面板持有上一会话任务快照且处于展开态
+  当 /clear 成功
+  那么 任务行/活动行/已见完成集全部复位、面板收起（新会话空起步）
+
+场景: [2026-09-24 评审修订] resume 后显示对齐盘上真态
+  测试:
+    过滤: test_resume_reconciles_task_display_with_store
+    层级: 单元
+  假设 目标会话的伴生库已被关闭臂清空（事件流尾仍是清库前快照）
+  当 resume 回放完成
+  那么 面板快照与盘上库一致为空（不重建幽灵清单）
+
+场景: [2026-09-24 评审修订] serve 装配接线任务身份
+  测试:
+    过滤: test_serve_wires_task_identity
+    层级: 单元
+  当 serve 装配完成
+  那么 ToolContext 身份单元为实建会话 id 且任务工具可建单落盘（提醒开关与
+  清扫在同一装配点接线）
+
+场景: [2026-09-24 评审修订] rpc 合成身份接线任务库
+  测试:
+    过滤: test_rpc_wires_task_identity
+    层级: 单元
+  当 rpc 装配完成
+  那么 身份单元为合成会话 id 且 TaskCreate 落盘伴生库文件（无会话 JSONL）
+
+场景: [2026-09-24 评审修订] 面板段内 id 数值升序
+  测试:
+    过滤: test_task_panel_orders_ids_numerically
+    层级: 单元
+  假设 快照含 id 1..12 且 #2 与 #10 均 in_progress
+  当 渲染面板与活动行
+  那么 段内序为数值升序（2 在 10 前）、活动行取 id 数值最小的进行中任务
+
+场景: [2026-09-24 评审修订] 运行态 Esc 关面板不中断回合
+  测试:
+    过滤: test_busy_esc_closes_panel_without_interrupt
+    层级: 单元
+  假设 回合进行中且任务面板展开
+  当 按 Esc
+  那么 面板收起且取消旗不动（运行态与空闲态同键同义）
 
 场景: 提醒阈值命名常量结构守卫
   测试:
     过滤: test_reminder_threshold_named_constant_structural
     层级: 守卫
   假设 shadow-core 生产段源码
-  当 扫描提醒回合阈值与间隔下限数值来源
-  那么 TODO_REMINDER_AFTER_TURNS 与 TODO_REMINDER_INTERVAL_TURNS 经命名
-  常量单点定义、无生产字面量
+  当 扫描提醒回合阈值数值来源
+  那么 TODO_REMINDER_AFTER_TURNS 经命名常量单点定义、无生产字面量（间隔
+  下限由同窗口蕴含，第二计数器已退役——见常量单源决策行修订）

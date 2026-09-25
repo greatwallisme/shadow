@@ -58,13 +58,14 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions, recaller) = match assemble_driver(startup_profile).await {
-        Ok(assembled) => assembled,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
+    let (driver, questions, recaller, serve_session_id) =
+        match assemble_driver(startup_profile).await {
+            Ok(assembled) => assembled,
+            Err(e) => {
+                err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
     // The single-flight guard is cloned out BEFORE the runner moves into
     // the server state: the shutdown arm reads the already-admitted turn's
     // occupancy after the server future (and the runner with it) is gone.
@@ -99,7 +100,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // configured budgets, and the process exits with a complete session
     // file (the drain's close-out pairs an abandoned DreamStarted, the H-3
     // revision).
-    tokio::select! {
+    let exit_code = tokio::select! {
         result = shadow_server::serve(addr, state) => match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -111,7 +112,15 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
             shutdown_drain(recaller.as_deref(), &turn_guard).await;
             ExitCode::SUCCESS
         }
-    }
+    };
+    // Contract 174 revision (2026-09-24 review fix): the serve session's
+    // close-arm task sweep covers EVERY exit path (server stop and signal
+    // alike) — a completed list whose dwell elapsed does not outlive the
+    // process. The cwd matches the one the assembly resolved (the store
+    // root the session was created under).
+    let serve_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    crate::interactive::sweep_session_tasks(&serve_cwd, &serve_session_id);
+    exit_code
 }
 
 /// Resolves when the operator asks the serve process to stop: Ctrl-C
@@ -186,6 +195,7 @@ async fn assemble_driver(
         ServeRunner,
         Arc<shadow_core::tools::ParkQuestionGate>,
         Option<Arc<shadow_core::memory::MemoryRecaller>>,
+        String,
     ),
     String,
 > {
@@ -322,6 +332,10 @@ async fn assemble_driver(
         agents,
     );
     agent = crate::run::apply_session_limits(agent, &limits);
+    // Contract 174 revision (2026-09-24 review fix): the reminder switch
+    // rides the same assembly point run/interactive use — serve parity, so
+    // a disabled reminder stays silent on this face too.
+    crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     // Contract 207: under Minimal the assembled registry is hard-disabled —
@@ -401,16 +415,74 @@ async fn assemble_driver(
             None,
         );
     }
+    // Contract 174 revision (2026-09-24 review fix): the shutdown arm
+    // sweeps THIS session's task store — the id rides out beside the
+    // runner (the runner itself drops into the server state).
+    let serve_session_id = serve_harness.session_id().to_owned();
     Ok((
         ServeRunner::new(Box::new(serve_harness)),
         questions,
         recaller,
+        serve_session_id,
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ServeHarness;
     use super::shutdown_drain;
+
+    #[tokio::test]
+    async fn test_serve_wires_task_identity() {
+        // Contract 174 revision (2026-09-24 review fix): ServeHarness::new
+        // writes the created session id into the identity cell — the task
+        // tools key the session-scoped store on the REAL serve session
+        // instead of answering the classified no-identity error forever.
+        use shadow_core::tools::Tool;
+        let guard = ServeTestDir::new("task-identity");
+        let provider = std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
+            "test-model",
+            vec![],
+        ));
+        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(
+            guard.path.clone(),
+            std::env::temp_dir(),
+        ));
+        let agent = shadow_core::agent::AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn shadow_provider::Provider>,
+            std::sync::Arc::clone(&registry),
+            std::sync::Arc::clone(&context),
+        );
+        let harness = shadow_sdk::AgentHarness::from_assembled(agent);
+        let store = std::sync::Arc::new(shadow_rollout::SessionStore::new(
+            guard.path.join(".shadow"),
+        ));
+        let serve_harness = ServeHarness::new(
+            harness,
+            std::sync::Arc::clone(&store),
+            None,
+            false,
+            &guard.path,
+            shadow_protocol::StartupProfile::Full,
+        )
+        .expect("builds");
+        let sid = serve_harness.session_id().to_owned();
+        let out = shadow_core::tooling::TaskCreateTool
+            .run(
+                &context,
+                serde_json::json!({"subject": "over serve", "description": "d"}),
+            )
+            .await
+            .expect("the real session identity answers the task tools");
+        assert!(out.text.contains("#1"), "{}", out.text);
+        let companion = guard
+            .path
+            .join(".shadow")
+            .join("sessions")
+            .join(format!("{sid}.todo.json"));
+        assert!(companion.exists(), "the store keys on the serve session id");
+    }
 
     /// Temp project root removed on drop (the interactive tests' guard
     /// shape, local to this module).

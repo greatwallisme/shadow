@@ -1938,36 +1938,57 @@ fn test_fork_sites_classified_for_task_store() {
     // /resume picker) carries the store to the child id; the /clear fork
     // deliberately does NOT (the cleared screen starts empty). A new fork
     // site without its classification trips this guard.
+    //
+    // 2026-09-24 review fix revision: the pairing is FUNCTION-level, not
+    // line-adjacent. The carry_over + identity re-point happen AFTER the
+    // fork's last failable step (contract 073, no half-switched state), so
+    // a fixed line window cannot see them — the guard classifies each fork
+    // by its enclosing function body instead.
     let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"));
     let production = source
         .split("\n#[cfg(test)]")
         .next()
         .expect("production segment exists");
     let lines: Vec<&str> = production.lines().collect();
+    let is_top_level_fn =
+        |l: &str| !l.starts_with(' ') && l.contains("fn ") && !l.trim_start().starts_with("//");
     let mut classified = 0;
     let mut clear_forks = 0;
     for (index, line) in lines.iter().enumerate() {
         if !line.contains(".fork(") {
             continue;
         }
-        let window: String = lines[index..(index + 12).min(lines.len())].join("\n");
-        let is_clear = window.contains("run_clear_command")
-            || lines[..index]
-                .iter()
-                .rev()
-                .take(20)
-                .any(|l| l.contains("fn run_clear_command"));
-        if is_clear {
+        // The enclosing function: the nearest top-level `fn` header at or
+        // above the fork site; the body runs to the next top-level header.
+        let enclosing = lines[..=index]
+            .iter()
+            .rev()
+            .find(|l| is_top_level_fn(l))
+            .map(|l| l.trim().to_owned())
+            .unwrap_or_default();
+        let mut end = lines.len();
+        for (j, l) in lines.iter().enumerate().skip(index + 1) {
+            if is_top_level_fn(l) {
+                end = j;
+                break;
+            }
+        }
+        let body: String = lines[index..end].join("\n");
+        if enclosing.contains("run_clear_command") {
             assert!(
-                window.contains("set_session_id"),
+                body.contains("set_session_id"),
                 "the /clear fork re-points the identity cell"
+            );
+            assert!(
+                !body.contains("carry_over"),
+                "the /clear fork must NOT carry the task store"
             );
             clear_forks += 1;
         } else {
             assert!(
-                window.contains("carry_over"),
-                "interactive.rs:{}: a continuation fork must carry the task store (contract 174 revision)",
-                index + 1
+                body.contains("carry_over"),
+                "a continuation fork inside `{enclosing}` must carry the task store \
+                 (contract 174 revision)"
             );
             classified += 1;
         }

@@ -3351,19 +3351,9 @@ pub async fn run(
     };
     // Contract 174 revision (2026-09-24): the resolved session identity
     // feeds the task store face; the reminder switch and the 30-day
-    // retention sweep ride the same resolution point (best-effort cleanup —
-    // a swept failure never fails the session).
+    // retention sweep ride the shared assembly helper.
     wired_context.set_session_id(session_id.clone());
-    agent.set_task_reminder_enabled(
-        config
-            .as_ref()
-            .is_none_or(shadow_config::Config::todo_reminder_enabled),
-    );
-    let _ = shadow_core::tooling::TaskStore::retention_sweep(
-        &cwd,
-        shadow_core::tooling::TASK_RETENTION,
-        chrono::Utc::now(),
-    );
+    crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
     // A failed --resume exits after the diagnostic; a failed create only
     // downgrades persistence (the turn still runs).
     if resume.is_some() && session_id.is_none() {
@@ -3518,12 +3508,11 @@ pub async fn run(
     }
     // Contract 174 revision: the run's session-close boundary runs the
     // auto-clear sweep — a fully-completed list (dwell satisfied) clears;
-    // open work stays on disk for a resume of the same session.
+    // open work stays on disk for a resume of the same session. The
+    // sweep+path composition is the interactive helper (one close-arm
+    // source for both entries).
     if let Some(sid) = &session_id {
-        let _ = shadow_core::tooling::TaskStore::sweep(
-            &shadow_core::tooling::TaskStore::path(&cwd, sid),
-            chrono::Utc::now(),
-        );
+        crate::interactive::sweep_session_tasks(&cwd, sid);
     }
     // Contract 160 exit arm (180 revision): drain in-flight extractions
     // under the configured deadline (surfacing the session's gate-denial
@@ -3573,6 +3562,30 @@ pub async fn run(
 /// title already exists (the user-wins rule — the check re-reads the file
 /// so a `/rename` racing the spawn still wins), silent on every failure
 /// (a failed title must never surface as a session event or a notice).
+/// The task-store assembly face shared by every entry (contract 174
+/// revision, 2026-09-25 cleanup): the reminder switch and the 30-day
+/// retention sweep ride ONE helper — run, interactive, serve and the rpc
+/// identity wiring all call it, so the two faces cannot drift. The sweep
+/// runs OFF the async worker (contract 052's spawn_blocking discipline);
+/// a swept failure never fails the session.
+pub(crate) async fn apply_task_store_assembly(
+    agent: &mut shadow_core::agent::AgentLoop,
+    config: Option<&shadow_config::Config>,
+    cwd: &std::path::Path,
+) {
+    agent
+        .set_task_reminder_enabled(config.is_none_or(shadow_config::Config::todo_reminder_enabled));
+    let sweep_cwd = cwd.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        shadow_core::tooling::TaskStore::retention_sweep(
+            &sweep_cwd,
+            shadow_core::tooling::TASK_RETENTION,
+            chrono::Utc::now(),
+        )
+    })
+    .await;
+}
+
 pub(crate) async fn maybe_auto_title(
     provider: std::sync::Arc<dyn shadow_provider::Provider>,
     store: shadow_rollout::SessionStore,

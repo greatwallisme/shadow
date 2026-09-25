@@ -19,7 +19,6 @@
 //! store and no cross-writer lock is needed.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -27,8 +26,6 @@ use serde::{Deserialize, Serialize};
 use shadow_protocol::TaskSnapshot;
 
 use crate::tools::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
-
-use super::gate_permission;
 
 /// Dwell time a fully-completed list must sit through before the boundary
 /// sweep clears the store (contract 174 revision). CC parity: the 5 s
@@ -58,26 +55,31 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
-    /// The wire/verbatim word (`pending` / `in_progress` / `completed`) —
-    /// the single render source for `TaskList` output, reminder rows and
-    /// event snapshots.
+    /// The wire/verbatim word — the render source for `TaskList` output,
+    /// reminder rows and event snapshots. The LITERALS live on
+    /// [`shadow_protocol::TaskSnapshot`]'s status constants (the single
+    /// word source, shared with the TUI's matching); this mapping is the
+    /// enum view of the same words.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
+            Self::Pending => shadow_protocol::TaskSnapshot::STATUS_PENDING,
+            Self::InProgress => shadow_protocol::TaskSnapshot::STATUS_IN_PROGRESS,
+            Self::Completed => shadow_protocol::TaskSnapshot::STATUS_COMPLETED,
         }
     }
 
-    /// Parses the wire word; unknown words are a classified argument error.
+    /// Parses the wire word; unknown words are a classified argument error
+    /// (`deleted` is the removal spelling and is handled by the caller
+    /// before this parse — it is not a state).
     fn parse(word: &str) -> Result<Self, String> {
         match word {
-            "pending" => Ok(Self::Pending),
-            "in_progress" => Ok(Self::InProgress),
-            "completed" => Ok(Self::Completed),
+            shadow_protocol::TaskSnapshot::STATUS_PENDING => Ok(Self::Pending),
+            shadow_protocol::TaskSnapshot::STATUS_IN_PROGRESS => Ok(Self::InProgress),
+            shadow_protocol::TaskSnapshot::STATUS_COMPLETED => Ok(Self::Completed),
             other => Err(format!(
-                "unknown status `{other}` (expected pending / in_progress / completed / deleted)"
+                "unknown status `{other}` (expected pending / in_progress / completed; \
+                 `deleted` is the removal spelling, not a state)"
             )),
         }
     }
@@ -182,12 +184,11 @@ pub struct TaskStore;
 impl TaskStore {
     /// The store file path for one session: the sessions directory beside
     /// the transcripts, session-id stem, store suffix (contract 174
-    /// revision shape).
+    /// revision shape). The root is rollout's single path source — this
+    /// side never re-derives the layout.
     #[must_use]
     pub fn path(cwd: &Path, session_id: &str) -> PathBuf {
-        cwd.join(".shadow")
-            .join("sessions")
-            .join(format!("{session_id}.todo.json"))
+        shadow_rollout::sessions_dir_under(cwd).join(format!("{session_id}.todo.json"))
     }
 
     /// Pure read: interprets the file without ever writing. A corrupt file
@@ -215,19 +216,26 @@ impl TaskStore {
 
     /// Persists the full store atomically: temp file + fsync + rename, so
     /// a crash leaves either the old complete content or the new complete
-    /// content — never a truncated file (contract 043).
+    /// content — never a truncated file (contract 043). A failed arm
+    /// removes the temp file: a leftover `.tmp` beside the transcripts is
+    /// exactly the debris the sibling atomic writers (rollout store and
+    /// history) clean up, and this face must not be the one that litters
+    /// the shared sessions directory.
     pub fn store(path: &Path, file: &TaskStoreFile) -> Result<(), TaskStoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| TaskStoreError::Io(e.to_string()))?;
+            // The shared sessions root is created through rollout's 0700
+            // face (contract 046) — a companion store never seeds the
+            // directory with default permissions.
+            shadow_rollout::ensure_sessions_dir(parent)
+                .map_err(|e| TaskStoreError::Io(e.to_string()))?;
         }
         let serialized =
             serde_json::to_string_pretty(file).map_err(|e| TaskStoreError::Io(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&tmp).map_err(|e| TaskStoreError::Io(e.to_string()))?;
-        f.write_all(serialized.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|e| TaskStoreError::Io(e.to_string()))?;
-        std::fs::rename(&tmp, path).map_err(|e| TaskStoreError::Io(e.to_string()))
+        // The shared atomic-write face (temp sibling + fsync + rename +
+        // failure cleanup, contract 043): the single source every durable
+        // small-file writer routes through.
+        shadow_rollout::atomic::write_file(path, serialized.as_bytes())
+            .map_err(|e| TaskStoreError::Io(e.to_string()))
     }
 
     /// Allocates the next id and bumps the watermark.
@@ -239,21 +247,23 @@ impl TaskStore {
 
     /// Auto-clear sweep (contract 174 revision): when the whole list has
     /// been completed for at least [`TASK_CLEAR_DWELL`], the rows clear
-    /// (the watermark survives — ids are never reused). Returns `true`
-    /// when a clear happened. Driven at boundaries: after task mutations,
-    /// at turn end, and at session close.
-    pub fn sweep(path: &Path, now: DateTime<Utc>) -> Result<bool, TaskStoreError> {
+    /// (the watermark survives — ids are never reused). Returns whether a
+    /// clear happened PLUS the post-sweep store contents, so a driver can
+    /// publish its snapshot from the returned state instead of re-reading
+    /// the disk. Driven at the contract's three sites: after task
+    /// mutations, at turn end, and at session close.
+    pub fn sweep(path: &Path, now: DateTime<Utc>) -> Result<(bool, TaskStoreFile), TaskStoreError> {
         let mut file = Self::load_for_write(path)?;
         let dwell_elapsed = file
             .completed_since
             .is_some_and(|since| now - since >= TASK_CLEAR_DWELL);
         if !dwell_elapsed {
-            return Ok(false);
+            return Ok((false, file));
         }
         file.tasks.clear();
         file.completed_since = None;
         Self::store(path, &file)?;
-        Ok(true)
+        Ok((true, file))
     }
 
     /// Carries the task store across a session fork that CONTINUES work
@@ -283,7 +293,7 @@ impl TaskStore {
         max_age: chrono::Duration,
         now: DateTime<Utc>,
     ) -> Result<usize, TaskStoreError> {
-        let dir = cwd.join(".shadow").join("sessions");
+        let dir = shadow_rollout::sessions_dir_under(cwd);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Ok(0);
         };
@@ -350,21 +360,17 @@ struct TaskIdArgs {
 
 /// Reads the session id from the tool context. `None` means the caller
 /// never wired a session identity — the tools answer with a classified
-/// error and touch nothing (contract 174 revision wiring rule). A poisoned
-/// lock still yields the guard: the id cell is a plain string whose
-/// interior state stays valid across a panicking reader.
-fn session_id_of(ctx: &ToolContext) -> Option<String> {
-    match ctx.session_id.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
-}
-
+/// error and touch nothing (contract 174 revision wiring rule). The read
+/// goes through the context's single snapshot face (poison semantics live
+/// there, not here).
 fn require_session(ctx: &ToolContext, tool: &str) -> Result<PathBuf, ToolError> {
-    let session_id = session_id_of(ctx).ok_or_else(|| ToolError::Execution {
-        tool: tool.to_owned(),
-        message: "no session identity: task tools run against a session-scoped store".to_owned(),
-    })?;
+    let session_id = ctx
+        .session_id_snapshot()
+        .ok_or_else(|| ToolError::Execution {
+            tool: tool.to_owned(),
+            message: "no session identity: task tools run against a session-scoped store"
+                .to_owned(),
+        })?;
     Ok(TaskStore::path(&ctx.cwd, &session_id))
 }
 
@@ -386,16 +392,21 @@ fn store_error(tool: &str, error: &TaskStoreError) -> ToolError {
     }
 }
 
-/// Renders the `TaskList` row: `#<id> [<status>] <subject>` (contract 174
-/// revision; completed rows stay listed).
+/// Renders one task row from its display fields: `#<id> [<status>]
+/// <subject>` (contract 174 revision; completed rows stay listed). The
+/// single line-format source — the `TaskList` tool and the tail reminder
+/// both delegate here, so the shapes cannot drift (the reminder side must
+/// never grow its own copy of the format).
+#[must_use]
+pub fn render_task_fields(id: &str, status: &str, subject: &str) -> String {
+    format!("#{id} [{status}] {subject}")
+}
+
+/// Renders the `TaskList` row for one entry (delegates to
+/// [`render_task_fields`]).
 #[must_use]
 pub fn render_task_row(entry: &TaskEntry) -> String {
-    format!(
-        "#{} [{}] {}",
-        entry.id,
-        entry.status.as_str(),
-        entry.subject
-    )
+    render_task_fields(&entry.id, entry.status.as_str(), &entry.subject)
 }
 
 /// Renders the full `TaskGet` body for one task.
@@ -555,7 +566,6 @@ impl Tool for TaskCreateTool {
         Box::pin(async move {
             const TOOL: &str = "TaskCreate";
             let parsed: TaskCreateArgs = args_of(TOOL, &args)?;
-            gate_permission(ctx, TOOL, &parsed.subject)?;
             let path = require_session(ctx, TOOL)?;
             let mut file = TaskStore::load_for_write(&path).map_err(|e| store_error(TOOL, &e))?;
             let id = TaskStore::allocate(&mut file);
@@ -608,18 +618,20 @@ impl Tool for TaskUpdateTool {
         Box::pin(async move {
             const TOOL: &str = "TaskUpdate";
             let mut parsed: TaskUpdateArgs = args_of(TOOL, &args)?;
-            gate_permission(ctx, TOOL, &parsed.task_id)?;
             let path = require_session(ctx, TOOL)?;
-            // Validate the status word before any read/write so a typo is a
-            // pure argument error with zero store side effects.
-            if let Some(word) = &parsed.status
-                && word != "deleted"
-            {
-                TaskStatus::parse(word).map_err(|detail| ToolError::InvalidArguments {
+            // The status word parses ONCE, before any read/write (a typo is
+            // a pure argument error with zero store side effects); `deleted`
+            // is the removal spelling, resolved here into the None arm.
+            let new_status = parsed
+                .status
+                .as_deref()
+                .filter(|word| *word != "deleted")
+                .map(TaskStatus::parse)
+                .transpose()
+                .map_err(|detail| ToolError::InvalidArguments {
                     tool: TOOL.to_owned(),
                     detail,
                 })?;
-            }
             let mut file = TaskStore::load_for_write(&path).map_err(|e| store_error(TOOL, &e))?;
             let Some(position) = file.tasks.iter().position(|t| t.id == parsed.task_id) else {
                 // Zero writes on an unknown id: the store stays byte-stable
@@ -629,7 +641,7 @@ impl Tool for TaskUpdateTool {
                     detail: format!("no task with id `{}`", parsed.task_id),
                 });
             };
-            if parsed.status.as_deref() == Some("deleted") {
+            if new_status.is_none() && parsed.status.is_some() {
                 file.tasks.remove(position);
                 file.refresh_completed_since(Utc::now());
                 TaskStore::store(&path, &file).map_err(|e| store_error(TOOL, &e))?;
@@ -650,16 +662,11 @@ impl Tool for TaskUpdateTool {
                     entry.active_form = Some(active_form);
                     changed.push("active_form");
                 }
-                if let Some(word) = parsed.status.as_deref() {
-                    let status =
-                        TaskStatus::parse(word).map_err(|detail| ToolError::InvalidArguments {
-                            tool: TOOL.to_owned(),
-                            detail,
-                        })?;
-                    if entry.status != status {
-                        entry.status = status;
-                        changed.push("status");
-                    }
+                if let Some(status) = new_status
+                    && entry.status != status
+                {
+                    entry.status = status;
+                    changed.push("status");
                 }
             }
             file.refresh_completed_since(Utc::now());
@@ -706,7 +713,6 @@ impl Tool for TaskGetTool {
         Box::pin(async move {
             const TOOL: &str = "TaskGet";
             let parsed: TaskIdArgs = args_of(TOOL, &args)?;
-            gate_permission(ctx, TOOL, &parsed.task_id)?;
             let path = require_session(ctx, TOOL)?;
             let file = TaskStore::load(&path).map_err(|e| store_error(TOOL, &e))?;
             let found = file
@@ -747,7 +753,6 @@ impl Tool for TaskListTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             const TOOL: &str = "TaskList";
-            gate_permission(ctx, TOOL, "list")?;
             let path = require_session(ctx, TOOL)?;
             let file = TaskStore::load(&path).map_err(|e| store_error(TOOL, &e))?;
             if file.tasks.is_empty() {

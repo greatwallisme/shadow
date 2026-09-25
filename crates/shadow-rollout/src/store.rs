@@ -246,6 +246,16 @@ impl Default for FileStamp {
 /// 213 revision). `None` for session rows and on any cache miss.
 type CountEntry = (u64, FileStamp, Option<(chrono::DateTime<chrono::Utc>, u64)>);
 
+/// Generates a session id in the store's own vocabulary (a uuid v7 — the
+/// same source [`SessionStore::create`] draws from). Exists for
+/// session-scoped consumers that keep no rollout session of their own but
+/// must key a companion store on a valid id (the rpc face, contract 065
+/// exemption).
+#[must_use]
+pub fn generate_session_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
 /// The `<session_id>.jsonl` session file name — the single naming source
 /// (97afaf5 review F17: `shadow-core`'s dream session-count gate kept a
 /// hand-written copy of this format and would silently miscount if the
@@ -339,7 +349,7 @@ impl SessionStore {
         startup_profile: shadow_protocol::StartupProfile,
     ) -> Result<String, SessionError> {
         self.create_session(&SessionHeader::new(
-            Uuid::now_v7().to_string(),
+            generate_session_id(),
             model.to_owned(),
             startup_profile,
         ))
@@ -1517,27 +1527,15 @@ impl SessionStore {
         let Ok(path) = self.facts_path(session_id) else {
             return;
         };
-        let tmp = path.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            let Ok(mut serialized) = serde_json::to_string(facts) else {
-                return Ok(());
-            };
-            serialized.push('\n');
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            Ok(())
+        let Ok(mut serialized) = serde_json::to_string(facts) else {
+            return;
         };
-        if write().is_err() {
-            // A failed write may leave the temp sibling behind; clear it so
-            // the sessions directory never accumulates residue.
-            let _ = fs::remove_file(&tmp);
-        }
+        serialized.push('\n');
+        // The shared atomic-write face (temp sibling + fsync + rename +
+        // failure cleanup): best-effort by design — the jsonl is the source
+        // of truth, a failed write only costs one full-scan rebuild on the
+        // next open, and it must never leak an error into the append path.
+        let _ = crate::atomic::write_file(&path, serialized.as_bytes());
     }
 
     /// Refreshes the sidecar facts after a successful append (contract
@@ -1667,6 +1665,27 @@ fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
             path: dir.to_path_buf(),
             source,
         })
+}
+
+/// The sessions directory under one project root — the SINGLE path source
+/// for `<root>/.shadow/sessions` (contract 174 revision, 2026-09-25
+/// cleanup: the task companion stores share this root instead of
+/// re-deriving the layout).
+#[must_use]
+pub fn sessions_dir_under(project_root: &Path) -> PathBuf {
+    project_root.join(".shadow").join("sessions")
+}
+
+/// Creates one sessions directory (0700 on unix, contract 046) — the
+/// single creation face for the shared root, so every consumer's directory
+/// inherits the private-permission discipline. Takes the directory itself
+/// (pair with [`sessions_dir_under`] for the path).
+///
+/// # Errors
+///
+/// Returns the storage error when the directory cannot be created.
+pub fn ensure_sessions_dir(sessions_dir: &Path) -> Result<(), SessionError> {
+    create_sessions_dir(sessions_dir)
 }
 
 /// Creates the sessions directory recursively (non-unix: umask governs).
@@ -5830,8 +5849,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
-            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 identity steps apply"
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -5870,7 +5889,7 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24],
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25],
             "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
         );
         assert_eq!(
@@ -5921,7 +5940,7 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24],
+            vec![18, 19, 20, 21, 22, 23, 24, 25],
             "exactly the v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
         );
         assert_eq!(
@@ -5998,8 +6017,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
-            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 identity steps apply"
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

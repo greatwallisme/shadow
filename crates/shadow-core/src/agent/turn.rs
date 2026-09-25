@@ -468,6 +468,12 @@ impl AgentLoop {
             };
             self.emit_event(&mut events, timeout_event).await;
         }
+        // Turn-end driver of the auto-clear sweep (contract 174 revision):
+        // the reminder boundary is pure-read, so the dwell clear lives here
+        // at every turn end (success or failure alike); a cleared list
+        // publishes the EMPTY snapshot event, so the display folds the
+        // clear instead of trailing the store.
+        self.turn_end_task_sweep(&turn_id, &mut events).await;
         // last_events is the error-path view only: a failed turn's terminal
         // events (including the error event) are retained for callers to
         // record or audit; a successful turn does not grow it, so the retained
@@ -1928,46 +1934,40 @@ impl AgentLoop {
 
     /// Runs the turn-boundary task reminder (contract 174 revision):
     /// config gate, touch-drain, threshold check, reminder-interval floor
-    /// and tail injection with its announcement event. The filesystem work
-    /// (store read + auto-clear sweep) runs OFF the async worker (contract
-    /// 052's spawn_blocking discipline, the same face as the
-    /// lazy-instruction chain collection above); the counter arithmetic
-    /// gates first so a below-threshold turn never touches disk.
+    /// and tail injection with its announcement event. The store read runs
+    /// OFF the async worker (contract 052's spawn_blocking discipline, the
+    /// same face as the lazy-instruction chain collection above); the
+    /// counter arithmetic gates first so a below-threshold turn never
+    /// touches disk.
+    ///
+    /// This face is PURE READ (contract 174 reminder-boundary rule): the
+    /// harness side here never passed a permission gate, so it must not
+    /// write the session store — the auto-clear sweep lives on the
+    /// contract's other two drivers, the post-mutation emitter and the
+    /// turn-end arm, both of which are write-allowed faces.
     async fn task_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         // The counter arithmetic runs before any filesystem access. The
-        // touch flag is consumed only when a gate decides.
+        // touch flag is consumed only when a gate decides. ONE window gates
+        // the injection (contract 174 revision, 2026-09-25 cleanup): firing
+        // a reminder resets the same window, so two reminders are always
+        // >= threshold apart — the interval floor is implied by the touch
+        // window, and the old second counter was a dead gate.
         let touched = std::mem::take(&mut self.todo_touched);
-        if touched {
-            self.turns_since_todo_touch = 0;
-        } else {
-            self.turns_since_todo_touch =
-                turns_since_todo_touch_next(self.turns_since_todo_touch, false);
-        }
-        self.turns_since_task_reminder = self.turns_since_task_reminder.saturating_add(1);
-        // The reminder switch and both windows gate ONLY the injection; the
-        // auto-clear sweep below runs unconditionally so a fully-completed
-        // list clears even with reminders switched off (contract 174
-        // revision: two independent faces, one boundary).
+        self.turns_since_todo_touch =
+            turns_since_todo_touch_next(self.turns_since_todo_touch, touched);
         let reminder_allowed = self.task_reminder_enabled
             && !touched
-            && self.turns_since_todo_touch >= crate::tooling::TODO_REMINDER_AFTER_TURNS
-            && self.turns_since_task_reminder >= crate::tooling::TODO_REMINDER_INTERVAL_TURNS;
+            && self.turns_since_todo_touch >= crate::tooling::TODO_REMINDER_AFTER_TURNS;
         let cwd = self.context.cwd.clone();
         let session_id = self.session_id_snapshot();
         let Some(session_id) = session_id else {
             return;
         };
-        // The store read is pure (a corrupt file reads as empty, zero
-        // writes) and the sweep rides the same off-worker hop.
+        // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
-            let path = TaskStore::path(&cwd, &session_id);
-            let swept = TaskStore::sweep(&path, Utc::now()).unwrap_or(false);
-            let file = TaskStore::load(&path).unwrap_or_default();
-            if swept {
-                Vec::new()
-            } else {
-                task_snapshots(&file)
-            }
+            TaskStore::load(&TaskStore::path(&cwd, &session_id))
+                .map(|file| task_snapshots(&file))
+                .unwrap_or_default()
         })
         .await
         .unwrap_or_default();
@@ -1991,7 +1991,7 @@ impl AgentLoop {
         }
         let list = items
             .iter()
-            .map(|t| format!("#{}. [{}] {}", t.id, t.status, t.subject))
+            .map(|t| crate::tooling::render_task_fields(&t.id, &t.status, &t.subject))
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
@@ -2007,16 +2007,22 @@ impl AgentLoop {
             content: body.clone(),
         };
         self.emit_tail_injection(events, turn_id, body, kind).await;
-        // The windows restart after a fired reminder (no-stacking rule and
-        // the CC TURNS_BETWEEN_REMINDERS floor).
+        // The window restarts after a fired reminder (no-stacking rule;
+        // this same reset is what keeps two reminders >= threshold apart —
+        // the interval floor rides this window).
         self.turns_since_todo_touch = 0;
-        self.turns_since_task_reminder = 0;
     }
 
     /// Publishes the full task snapshot after a successful mutation
     /// (contract 174 revision, 2026-09-24): a projection-only
     /// `TodoUpdated` event — display surfaces fold state from it, the
-    /// model context never sees it. No session identity, no event.
+    /// model context never sees it. The POST-MUTATION sweep driver rides
+    /// the same disk hop (contract 174: sweep runs after task operations):
+    /// a list all-completed past the dwell clears here, and the published
+    /// snapshot is the cleared one — the display collapses with the store,
+    /// never trailing it. This face is write-allowed: the call passed the
+    /// tool pipeline's permission orchestration. No session identity, no
+    /// event, no write.
     async fn emit_todo_updated(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         let cwd = self.context.cwd.clone();
         let Some(session_id) = self.session_id_snapshot() else {
@@ -2024,8 +2030,8 @@ impl AgentLoop {
         };
         let tasks = tokio::task::spawn_blocking(move || {
             let path = TaskStore::path(&cwd, &session_id);
-            TaskStore::load(&path)
-                .map(|f| task_snapshots(&f))
+            TaskStore::sweep(&path, Utc::now())
+                .map(|(_, file)| task_snapshots(&file))
                 .unwrap_or_default()
         })
         .await
@@ -2038,6 +2044,45 @@ impl AgentLoop {
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::TodoUpdated { tasks },
+                origin: None,
+            },
+        )
+        .await;
+    }
+
+    /// Turn-end driver of the auto-clear sweep (contract 174 revision):
+    /// when the whole list has sat completed past [`TASK_CLEAR_DWELL`],
+    /// the store clears here — a write-allowed harness face (the session
+    /// close/turn-end arms are the contract's sanctioned writers) — and
+    /// the EMPTY `TodoUpdated` snapshot is emitted so display surfaces
+    /// collapse with the store instead of rendering a cleared list.
+    /// Mirrors the boundary's gates: no built-in task tool, no session
+    /// identity — no sweep.
+    async fn turn_end_task_sweep(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        if !self.registry.is_builtin("TaskCreate") {
+            return;
+        }
+        let cwd = self.context.cwd.clone();
+        let Some(session_id) = self.session_id_snapshot() else {
+            return;
+        };
+        let cleared = tokio::task::spawn_blocking(move || {
+            TaskStore::sweep(&TaskStore::path(&cwd, &session_id), Utc::now())
+                .is_ok_and(|(cleared, _)| cleared)
+        })
+        .await
+        .unwrap_or(false);
+        if !cleared {
+            return;
+        }
+        let seq = next_seq(events);
+        self.emit_event(
+            events,
+            Event {
+                seq,
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind: EventKind::TodoUpdated { tasks: Vec::new() },
                 origin: None,
             },
         )

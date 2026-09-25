@@ -3366,6 +3366,7 @@ dependencies = [
  "shadow-core",
  "shadow-execpolicy",
  "shadow-protocol",
+ "shadow-rollout",
  "shadow-sanitize",
  "tempfile",
  "thiserror 1.0.69",

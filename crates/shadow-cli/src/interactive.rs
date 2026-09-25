@@ -629,19 +629,9 @@ async fn build_agent(
         context.set_session_id(session_id.clone());
     }
     // Contract 174 revision (2026-09-24): the reminder switch and the
-    // 30-day retention sweep ride the assembly pass (best-effort cleanup —
-    // a swept failure never fails the session). The session-identity cell
-    // is set per-branch AFTER the id resolves.
-    agent.set_task_reminder_enabled(
-        config
-            .as_ref()
-            .is_none_or(shadow_config::Config::todo_reminder_enabled),
-    );
-    let _ = shadow_core::tooling::TaskStore::retention_sweep(
-        &cwd,
-        shadow_core::tooling::TASK_RETENTION,
-        chrono::Utc::now(),
-    );
+    // 30-day retention sweep ride the shared assembly helper. The
+    // session-identity cell is set per-branch AFTER the id resolves.
+    crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
     if resume.is_some() {
         Ok(TuiAssembly {
             agent,
@@ -949,6 +939,14 @@ async fn run_tui(
             .await;
         }
     }
+    // Contract 174 revision: the session-close boundary runs the auto-clear
+    // sweep in the SAME funnel that covers every event_loop exit path — a
+    // per-arm sweep missed the keyboard and signal exits, and a completed
+    // list quit past the slash arm lingered until the 30-day retention.
+    if let Some(sid) = session_id.as_deref() {
+        let cwd = agent.tool_context().cwd.clone();
+        sweep_session_tasks(&cwd, sid);
+    }
     // The contract-192 clean-close face (the orderly funnel covers every
     // event_loop exit path): the session the loop ACTUALLY ended on (an
     // in-session `/resume` may have swapped it) receives its SessionClosed
@@ -1222,6 +1220,7 @@ pub(crate) async fn run_compact_command(
     let mut summary_path = None;
     let mut file_state = shadow_core::compaction::FileState::default();
     let mut child_session = session_id.map(str::to_owned);
+    let mut forked_child = None;
     if let (Some(store), Some(sid)) = (store, session_id) {
         // A disk summary (session memory) wins over the full strategy; the CLI
         // derives the path from the session directory like `session_summary_path`.
@@ -1243,13 +1242,8 @@ pub(crate) async fn run_compact_command(
         // same single source `build_agent` used, never a hardcoded name.
         match store.fork(sid, agent.model(), Some(0)) {
             Ok(child) => {
-                // Contract 174 revision: a compaction fork CONTINUES the
-                // work — the task store carries to the child id and the
-                // live identity cell re-points.
-                let cwd = agent.tool_context().cwd.clone();
-                let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, sid, &child);
-                agent.tool_context().set_session_id(Some(child.clone()));
-                child_session = Some(child);
+                child_session = Some(child.clone());
+                forked_child = Some(child);
             }
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
@@ -1279,6 +1273,15 @@ pub(crate) async fn run_compact_command(
         return Err(format!(
             "failed to persist compaction events to session {child}: {e}"
         ));
+    }
+    // Contract 174 revision: a compaction fork CONTINUES the work — the
+    // task store carries to the child id and the live identity cell
+    // re-points. Both happen AFTER every failable step succeeded: a failed
+    // round keeps the parent identity with no half-switched state
+    // (contract 073), otherwise task tools would write the abandoned
+    // child's store while persistence stayed on the parent.
+    if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref()) {
+        carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, child);
     }
     Ok(CompactOutcome {
         events,
@@ -1374,11 +1377,6 @@ pub(crate) async fn run_partial_compact_command(
     // first events ARE the kept-domain replay.
     let fork = store.fork(sid, agent.model(), Some(0));
     let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
-    // Contract 174 revision: a pivot fork CONTINUES the work — the task
-    // store carries to the child id and the identity cell re-points.
-    let cwd = agent.tool_context().cwd.clone();
-    let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, sid, &child);
-    agent.tool_context().set_session_id(Some(child.clone()));
     // The round: engine + hook dispatch through the emit anchor (the
     // manual-compaction face fires post_compact exactly like /compact).
     let window = agent.context_window();
@@ -1455,6 +1453,11 @@ pub(crate) async fn run_partial_compact_command(
     store
         .append_batch(&child, &child_events)
         .map_err(|e| format!("failed to persist partial compaction to session {child}: {e}"))?;
+    // Contract 174 revision: a pivot fork CONTINUES the work — the task
+    // store carries to the child id and the identity cell re-points, but
+    // only AFTER the persist succeeded: a failed round keeps the parent
+    // identity with no half-switched state (contract 073).
+    carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child);
     let notice = format!(
         "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation",
         direction.as_str(),
@@ -1464,6 +1467,18 @@ pub(crate) async fn run_partial_compact_command(
         session_id: Some(child),
         notice,
     })
+}
+
+/// The continuation-fork migration face (contract 174 revision, 2026-09-25
+/// cleanup): carries the task store to the child id and re-points the
+/// identity cell — ONE helper for every fork arm, called only after the
+/// arm's last failable step succeeded (contract 073, no half-switched
+/// state). The carry result is best-effort: an I/O failure leaves the list
+/// on the parent file (the retention sweep's problem), never fails the
+/// already-successful fork.
+fn carry_over_and_repoint(agent: &mut AgentLoop, cwd: &std::path::Path, from: &str, to: &str) {
+    let _ = shadow_core::tooling::TaskStore::carry_over(cwd, from, to);
+    agent.tool_context().set_session_id(Some(to.to_owned()));
 }
 
 /// Runs the `/clear` path (contract 178): the live conversation resets and —
@@ -1995,16 +2010,26 @@ fn execute_rewind(
             .fork(&sid, agent.model(), Some(target_seq))
             .map_err(|e| e.to_string())
             .and_then(|child| {
-                // Contract 174 revision: a rewind CONTINUES the work — the
-                // task store carries to the child id (the list is current
-                // state, not conversation history to rewind).
-                let cwd = agent.tool_context().cwd.clone();
-                let _ = shadow_core::tooling::TaskStore::carry_over(&cwd, &sid, &child);
-                agent.tool_context().set_session_id(Some(child.clone()));
                 resume_into_session(agent, store, session_id, model, &child, recaller, memory_tx)
+                    .map(|_notice| {
+                        // Contract 174 revision: a rewind CONTINUES the
+                        // work — the task store carries to the child id
+                        // (the list is current state, not conversation
+                        // history to rewind), but only AFTER the resume
+                        // fully succeeded: the identity cell (written by
+                        // resume_into_session on success) and the store
+                        // both stay on the parent when it fails
+                        // (contract 073, no half-switched state).
+                        carry_over_and_repoint(
+                            agent,
+                            &agent.tool_context().cwd.clone(),
+                            &sid,
+                            &child,
+                        );
+                    })
             });
         match forked {
-            Ok(_) => {
+            Ok(()) => {
                 conversation_note.push_str(" · conversation rewound");
                 refill = original_prompt;
             }
@@ -2093,6 +2118,17 @@ pub(crate) fn resume_into_session(
     model.flush_text();
     model.archive_unstopped_subagent_rows();
     model.clear_live_tool_cards();
+    // Contract 174 revision: the task display reconciles with the store on
+    // disk (a pure read) — a close-arm sweep may have cleared the list
+    // after the last snapshot event landed, and a store-less target must
+    // not inherit the previous session's rows. Applied AFTER the replay so
+    // the disk truth wins over a stale final event.
+    let cwd = agent.tool_context().cwd.clone();
+    let path = shadow_core::tooling::TaskStore::path(&cwd, target);
+    let tasks = shadow_core::tooling::TaskStore::load(&path)
+        .map(|file| shadow_core::tooling::task_snapshots(&file))
+        .unwrap_or_default();
+    model.apply_task_snapshot(&tasks);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
         .session_title(target)
@@ -2327,6 +2363,29 @@ fn dispatch_subagent_view_key(
         shadow_tui::render::SubagentViewKey::Switch => panel.switch_next(),
         shadow_tui::render::SubagentViewKey::Close => model.subagent_view = None,
     }
+    true
+}
+
+/// Esc closes the open task panel BEFORE any router (contract 174
+/// revision, the 213 call-side pattern): the panel is a non-modal overlay
+/// whose close key must mean the same thing in every loop state, while the
+/// running-Esc mapping is Interrupt (and the bang exec's is process
+/// cancel) — without this dispatch an Esc meant to close the panel would
+/// cancel the running turn or command. Consumed keys return `true`.
+fn dispatch_task_panel_key(
+    model: &mut shadow_tui::render::Model,
+    event: &crossterm::event::Event,
+) -> bool {
+    let is_esc_press = matches!(
+        event,
+        crossterm::event::Event::Key(key)
+            if key.kind == crossterm::event::KeyEventKind::Press
+                && key.code == crossterm::event::KeyCode::Esc
+    );
+    if !is_esc_press || !model.tasks_panel_open {
+        return false;
+    }
+    model.toggle_tasks_panel();
     true
 }
 
@@ -3816,14 +3875,6 @@ async fn event_loop(
                                     .map_err(|e| e.to_string())
                             })
                             .and_then(|child| {
-                                // Contract 174 revision: resuming CONTINUES
-                                // the work — the parent's task store carries
-                                // to the fork child.
-                                let cwd = agent.tool_context().cwd.clone();
-                                let _ = shadow_core::tooling::TaskStore::carry_over(
-                                    &cwd, &parent_id, &child,
-                                );
-                                agent.tool_context().set_session_id(Some(child.clone()));
                                 resume_into_session(
                                     agent,
                                     store,
@@ -3834,6 +3885,18 @@ async fn event_loop(
                                     memory_tx.as_ref(),
                                 )
                                 .map(|notice| {
+                                    // Contract 174 revision: resuming
+                                    // CONTINUES the work — the parent's
+                                    // task store carries to the fork
+                                    // child, but only AFTER the resume
+                                    // fully succeeded (contract 073, no
+                                    // half-switched state).
+                                    carry_over_and_repoint(
+                                        agent,
+                                        &agent.tool_context().cwd.clone(),
+                                        &parent_id,
+                                        &child,
+                                    );
                                     let parent8: String = parent_id.chars().take(8).collect();
                                     format!("Forked from {parent8} · {notice}")
                                 })
@@ -4011,15 +4074,11 @@ async fn event_loop(
             continue;
         }
         // Esc closes the open task panel BEFORE the pure router (contract
-        // 174 revision): the panel is a non-modal overlay, so its Esc takes
-        // precedence over the idle prompt-line clear. The router stays pure
-        // (contract 131) — it cannot see model state.
-        if model.tasks_panel_open
-            && let Event::Key(key) = &event
-            && key.kind == KeyEventKind::Press
-            && key.code == KeyCode::Esc
-        {
-            model.toggle_tasks_panel();
+        // 174 revision, the single-source dispatch): the panel is a
+        // non-modal overlay, so its Esc takes precedence over the idle
+        // prompt-line clear. The router stays pure (contract 131) — it
+        // cannot see model state.
+        if dispatch_task_panel_key(model, &event) {
             continue;
         }
         // All key routing goes through the pure reducer (contract 131): the
@@ -4319,14 +4378,6 @@ async fn submit_route(
                     model.warn_notice(format!("persist failed: {e}"));
                 }
             }
-            // Contract 174 revision: the session-close boundary runs the
-            // auto-clear sweep — a fully-completed list (dwell satisfied)
-            // clears; open work stays on disk for a resume of the same
-            // session.
-            if let Some(sid) = session_id.as_deref() {
-                let cwd = agent.tool_context().cwd.clone();
-                sweep_session_tasks(&cwd, sid);
-            }
             return RouteOutcome::Exit;
         }
         SubmitRoute::Prompt => {}
@@ -4447,6 +4498,12 @@ async fn submit_route(
                 Ok(()) => {
                     model.clear_timeline();
                     model.reset_session_counters();
+                    // Contract 174 revision: the cleared fork starts with an
+                    // EMPTY store and emits nothing — fold the empty
+                    // snapshot so the panel, the activity row and the
+                    // completed-seen set drop the previous session's rows
+                    // instead of rendering a cleared list.
+                    model.apply_task_snapshot(&[]);
                     model.info_notice("Context cleared");
                 }
                 Err(e) => model.error_notice(format!("Error clearing context: {e}")),
@@ -4895,6 +4952,14 @@ async fn submit_route(
                         // the command instead of closing the view. The
                         // dispatch is the single-source helper.
                         if dispatch_subagent_view_key(model, &raw) {
+                            continue;
+                        }
+                        // The task panel closes with Esc first (contract
+                        // 174 revision, the single-source dispatch): a
+                        // running Esc is the bang cancel key, so without
+                        // this arm an Esc meant for the panel kills the
+                        // running command.
+                        if dispatch_task_panel_key(model, &raw) {
                             continue;
                         }
                         if is_bang_cancel_key(&raw)
@@ -5757,6 +5822,20 @@ async fn drive_turn(
                 // every other key is swallowed. The dispatch is the
                 // single-source helper.
                 if dispatch_subagent_view_key(model, &event) {
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                    continue;
+                }
+                // The task panel closes with Esc MID-TURN too (contract 174
+                // revision, the single-source dispatch): the router maps a
+                // running Esc to Interrupt, so without this arm closing the
+                // panel would cancel the running turn with it.
+                if dispatch_task_panel_key(model, &event) {
                     frame_dirty = false;
                     if terminal
                         .draw(|frame| renderer.draw(frame, model))
@@ -13265,6 +13344,324 @@ mod tests {
                 .iter()
                 .any(|m| m.content.as_deref() == Some("/compact")),
             "/compact was not treated as a prompt"
+        );
+    }
+
+    /// A summary generator that always fails (the 027 error face): the
+    /// compaction round's provider-shaped failure without a live provider.
+    #[derive(Debug)]
+    struct FailingGenerator;
+
+    impl shadow_core::compaction::SummaryGenerator for FailingGenerator {
+        fn generate_with_instructions(
+            &self,
+            _messages: &[shadow_provider::ChatMessage],
+            _cap_tokens: u64,
+            _instructions: Option<&str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<String, shadow_core::compaction::CompactionError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async move {
+                Err(shadow_core::compaction::CompactionError::SummaryFailed(
+                    "boom".to_owned(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compact_failure_keeps_parent_identity() {
+        // Contract 174 revision (2026-09-24 review fix): the task-store
+        // carry and the identity re-point happen ONLY after every failable
+        // step succeeded — a failed round keeps the parent identity
+        // (contract 073, no half-switched state), so a post-failure task
+        // write lands in the parent's store instead of the abandoned
+        // child's.
+        #[derive(Debug)]
+        struct FailingProvider;
+
+        impl shadow_provider::Provider for FailingProvider {
+            fn capability(&self) -> &shadow_provider::ProviderCapability {
+                static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                    std::sync::OnceLock::new();
+                CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+            }
+
+            fn model(&self) -> &'static str {
+                "failing"
+            }
+
+            fn name(&self) -> &'static str {
+                "failing"
+            }
+
+            fn stream_chat(
+                &self,
+                _request: shadow_provider::ChatRequest,
+            ) -> futures::future::BoxFuture<
+                '_,
+                Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
+            > {
+                Box::pin(async move {
+                    Err(shadow_provider::ProviderError::Upstream {
+                        status: 503,
+                        message: "boom".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let guard = TempDirGuard::new("compact-fail-identity");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("hello"), completion_event()])
+            .expect("appends");
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(FailingProvider);
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(guard.path.clone(), std::env::temp_dir()));
+        context.set_session_id(Some(id.clone()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.restore_messages(
+            (0..8)
+                .map(|i| {
+                    shadow_provider::ChatMessage::text(
+                        "user",
+                        format!("message {i} {}", "filler ".repeat(2_000)),
+                    )
+                })
+                .collect(),
+        );
+        shadow_core::tooling::TaskStore::store(
+            &shadow_core::tooling::TaskStore::path(&guard.path, &id),
+            &shadow_core::tooling::TaskStoreFile {
+                next_id: 2,
+                completed_since: None,
+                tasks: vec![shadow_core::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: "pending work".to_owned(),
+                    description: String::new(),
+                    status: shadow_core::tooling::TaskStatus::Pending,
+                    active_form: None,
+                }],
+            },
+        )
+        .expect("seeds");
+        let compactor = shadow_core::compaction::Compactor::new(
+            shadow_core::context::ContextBudget::new(agent.context_window()),
+            Arc::new(FailingGenerator),
+        );
+        let result =
+            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor).await;
+        assert!(result.is_err(), "the failing generator fails the round");
+        // The identity stayed on the parent: a post-failure task write
+        // appends to the parent's store (id #2, after the seeded #1).
+        let out = shadow_core::tooling::builtin_registry()
+            .get("TaskCreate")
+            .expect("registered")
+            .run(
+                agent.tool_context(),
+                serde_json::json!({"subject": "after failure", "description": "d"}),
+            )
+            .await
+            .expect("the parent identity answers the task tools");
+        assert!(out.text.contains("#2"), "{}", out.text);
+        // Exactly ONE companion store exists — the parent's; the abandoned
+        // child never got a store write.
+        let sessions = guard.path.join(".shadow").join("sessions");
+        let stores: Vec<_> = std::fs::read_dir(&sessions)
+            .expect("dir")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .to_str()
+                    .is_some_and(|p| p.ends_with(".todo.json"))
+            })
+            .collect();
+        assert_eq!(stores.len(), 1, "no child store was written");
+    }
+
+    #[test]
+    fn test_resume_reconciles_task_display_with_store() {
+        // Contract 174 revision (2026-09-24 review fix): after the replay
+        // the display reconciles with the store on disk — a close-arm sweep
+        // may have cleared the list after the last snapshot event landed,
+        // and the cleared store must not resurrect the ghost rows.
+        let guard = TempDirGuard::new("resume-task-reconcile");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("hello"), completion_event()])
+            .expect("appends");
+        // The stream's final task snapshot still carries a row, but the
+        // companion store on disk was cleared (the close-arm sweep face).
+        store
+            .append_batch(
+                &id,
+                &[shadow_protocol::Event {
+                    seq: 3,
+                    ts: chrono::Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: shadow_protocol::EventKind::TodoUpdated {
+                        tasks: vec![shadow_protocol::TaskSnapshot {
+                            id: "1".to_owned(),
+                            subject: "ghost".to_owned(),
+                            status: "completed".to_owned(),
+                            active_form: None,
+                        }],
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("appends");
+        shadow_core::tooling::TaskStore::store(
+            &shadow_core::tooling::TaskStore::path(&guard.path, &id),
+            &shadow_core::tooling::TaskStoreFile::default(),
+        )
+        .expect("clears the companion store");
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(guard.path.clone(), std::env::temp_dir()));
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("m", vec![vec![]]));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        let mut model = Model::new();
+        // The display holds the PREVIOUS session's rows with the panel open:
+        // exactly the leak the reconciliation must remove.
+        model.apply_task_snapshot(&[shadow_protocol::TaskSnapshot {
+            id: "9".to_owned(),
+            subject: "stale".to_owned(),
+            status: "in_progress".to_owned(),
+            active_form: None,
+        }]);
+        model.tasks_panel_open = true;
+        let mut session_id: Option<String> = None;
+        super::resume_into_session(
+            &mut agent,
+            &store,
+            &mut session_id,
+            &mut model,
+            &id,
+            None,
+            None,
+        )
+        .expect("resumes");
+        assert!(
+            model.tasks.is_empty(),
+            "disk truth wins over the stale final event: {:?}",
+            model.tasks
+        );
+        assert!(
+            !model.tasks_panel_open,
+            "the empty snapshot collapses the panel"
+        );
+    }
+
+    #[test]
+    fn test_exit_funnel_sweeps_task_store() {
+        // Contract 174 revision (2026-09-24 review fix): the close-arm task
+        // sweep lives in the ONE funnel that covers every event_loop exit
+        // path — the old per-arm call missed the keyboard and signal exits,
+        // so a completed list quit past the slash arm lingered until the
+        // 30-day retention. Structural: the funnel slice carries the call,
+        // the single definition stays, and no per-arm duplicate exists.
+        let source = include_str!("interactive.rs");
+        // The production section only — the test module's own literals must
+        // not pollute the count.
+        let production = source.split("mod tests").next().expect("pre-test source");
+        assert_eq!(
+            production.matches("fn sweep_session_tasks(").count(),
+            1,
+            "one close-arm helper definition"
+        );
+        assert_eq!(
+            production.matches("sweep_session_tasks(&cwd, sid)").count(),
+            1,
+            "exactly one call site: the funnel"
+        );
+        // Ordering face: the sweep runs INSIDE the exit funnel — after the
+        // memory drain arm, before the SessionClosed record — so every exit
+        // path (keyboard, signal, slash) passes through it.
+        let drain = production
+            .find("drain(Some(&agent))")
+            .expect("the memory drain arm");
+        let sweep = production
+            .find("sweep_session_tasks(&cwd, sid)")
+            .expect("the funnel sweep call");
+        let close = production
+            .find("EventKind::SessionClosed {")
+            .expect("the close record arm");
+        assert!(
+            drain < sweep && sweep < close,
+            "the sweep runs inside the exit funnel, before the close record"
+        );
+    }
+
+    #[test]
+    fn test_busy_esc_closes_panel_without_interrupt() {
+        // Contract 174 revision (2026-09-24 review fix): the single-source
+        // dispatch consumes Esc while the panel is open — one key means one
+        // thing per surface state, so the panel's close NEVER cancels the
+        // running work; with the panel closed the running-Esc mapping stays
+        // Interrupt untouched.
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        let mut model = Model::new();
+        model.apply_task_snapshot(&[shadow_protocol::TaskSnapshot {
+            id: "1".to_owned(),
+            subject: "running".to_owned(),
+            status: "in_progress".to_owned(),
+            active_form: None,
+        }]);
+        model.tasks_panel_open = true;
+        let esc = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert!(
+            super::dispatch_task_panel_key(&mut model, &esc),
+            "open panel: Esc is consumed by the close dispatch"
+        );
+        assert!(!model.tasks_panel_open, "the panel closed");
+        assert!(
+            !super::dispatch_task_panel_key(&mut model, &esc),
+            "closed panel: Esc falls through to the router (Interrupt)"
+        );
+        let unpressed = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        model.tasks_panel_open = true;
+        assert!(
+            !super::dispatch_task_panel_key(&mut model, &unpressed),
+            "only a Press-kind Esc is consumed"
+        );
+        let _ = KeyEventState::NONE;
+    }
+
+    #[test]
+    fn test_clear_resets_task_display_state() {
+        // Contract 174 revision (2026-09-24 review fix): /clear folds an
+        // EMPTY task snapshot — the cleared fork emits nothing, so without
+        // the fold the panel kept rendering the previous session's rows.
+        let source = include_str!("interactive.rs");
+        let clear_arm = source
+            .split("SubmitRoute::Clear =>")
+            .nth(1)
+            .and_then(|rest| rest.split("return RouteOutcome::Handled").next())
+            .expect("the clear route arm");
+        assert!(
+            clear_arm.contains("apply_task_snapshot(&[])"),
+            "the clear arm folds the empty snapshot"
         );
     }
 

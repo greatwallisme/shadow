@@ -698,6 +698,14 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 /// remainder first), so an indented blank row doubled every `\n\n` gap on
 /// screen; an empty row renders one row. Single source for both the styled
 /// renderer and the height estimator so the two cannot drift.
+/// Numeric ordering key for a task id (contract 174 revision): ids are
+/// unpadded decimal strings, so string order would rank "10" before "2" —
+/// the panel bands and the activity row must compare the numeric value
+/// (unparseable ids sort last, matching the TaskList tool's numeric face).
+fn task_id_rank(id: &str) -> u64 {
+    id.parse::<u64>().unwrap_or(u64::MAX)
+}
+
 fn reasoning_row_texts(source: &str) -> Vec<String> {
     source
         .lines()
@@ -1875,6 +1883,17 @@ pub struct Model {
     /// Whether the task panel is open (Ctrl+T; auto-collapsed when a fold
     /// delivers an empty snapshot).
     pub tasks_panel_open: bool,
+    /// Bumped by every snapshot fold — the cache key for the panel rows
+    /// and the activity form, so a quiet stream of frames re-uses the
+    /// built rows instead of re-sorting and re-allocating per draw
+    /// (contract 174 revision, 2026-09-25 cleanup).
+    tasks_generation: u64,
+    /// Cached panel rows keyed on (generation, row budget): the fold path
+    /// rebuilds them only when the snapshot or the terminal-height bucket
+    /// changes.
+    tasks_rows_cache: Option<(u64, u16, Vec<Line<'static>>)>,
+    /// Cached activity form keyed on generation.
+    tasks_active_form_cache: Option<(u64, Option<String>)>,
     /// When each task was last seen completed — the recent-completion
     /// ordering anchor inside the completed band (newest first).
     pub tasks_completed_seen: Vec<(String, std::time::Instant)>,
@@ -2529,6 +2548,9 @@ impl Model {
             wrapped_height_cache: std::cell::Cell::new(None),
             tasks: Vec::new(),
             tasks_panel_open: false,
+            tasks_generation: 0,
+            tasks_rows_cache: None,
+            tasks_active_form_cache: None,
             tasks_completed_seen: Vec::new(),
         }
     }
@@ -3923,13 +3945,17 @@ impl Model {
         let now = std::time::Instant::now();
         let mut seen = std::mem::take(&mut self.tasks_completed_seen);
         for task in tasks {
-            if task.status == "completed" && !seen.iter().any(|(id, _)| id == &task.id) {
+            if task.is_completed() && !seen.iter().any(|(id, _)| id == &task.id) {
                 seen.push((task.id.clone(), now));
             }
         }
-        seen.retain(|(id, _)| tasks.iter().any(|t| &t.id == id && t.status == "completed"));
+        seen.retain(|(id, _)| tasks.iter().any(|t| &t.id == id && t.is_completed()));
         self.tasks_completed_seen = seen;
         self.tasks = tasks.to_vec();
+        // The caches key on this generation: both rebuild on the next read
+        // instead of serving a stale snapshot's rows.
+        self.tasks_generation = self.tasks_generation.wrapping_add(1);
+        self.tasks_active_form_cache = None;
         if tasks.is_empty() {
             self.tasks_panel_open = false;
         }
@@ -3948,14 +3974,27 @@ impl Model {
     /// The active task's display form: the first in-progress task (id
     /// ascending) renders its `active_form`, falling back to the subject
     /// (contract 174 revision activity-row rule). `None` when no task is
-    /// in progress.
+    /// in progress. Generation-cached: a quiet frame stream re-serves the
+    /// cached form instead of re-scanning per draw.
     #[must_use]
-    pub fn task_active_form(&self) -> Option<String> {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == "in_progress")
-            .min_by(|a, b| a.id.cmp(&b.id))
-            .map(|t| t.active_form.clone().unwrap_or_else(|| t.subject.clone()))
+    pub fn task_active_form(&mut self) -> Option<&str> {
+        let generation = self.tasks_generation;
+        if self
+            .tasks_active_form_cache
+            .as_ref()
+            .is_none_or(|(cached_generation, _)| *cached_generation != generation)
+        {
+            let computed = self
+                .tasks
+                .iter()
+                .filter(|t| t.is_in_progress())
+                .min_by_key(|t| task_id_rank(&t.id))
+                .map(|t| t.active_form.clone().unwrap_or_else(|| t.subject.clone()));
+            self.tasks_active_form_cache = Some((generation, computed));
+        }
+        self.tasks_active_form_cache
+            .as_ref()
+            .and_then(|(_, cached)| cached.as_deref())
     }
 
     pub fn clear_timeline(&mut self) {
@@ -4853,20 +4892,30 @@ impl Renderer {
         self.draw_bottom_pane(frame, area, rows, " status ".to_owned(), None);
     }
 
-    /// Builds the panel rows under the terminal-height budget (contract
-    /// 174 revision): `terminal height <= 10` rows means no panel, else
-    /// `min(5, max(3, height - 14))` task rows, the visible set ordered
-    /// recently-completed → in-progress → pending (each band id-ascending),
-    /// and the overflow folded into a `… +N pending, N in progress` tail
-    /// note. An empty result means the panel draws nothing.
-    fn task_panel_rows(&self, model: &Model, height: u16) -> Vec<Line<'static>> {
+    /// Builds (or serves from cache) the panel rows under the
+    /// terminal-height budget (contract 174 revision): `terminal height
+    /// <= 10` rows means no panel, else `min(5, max(3, height - 14))` task
+    /// rows, the visible set ordered recently-completed → in-progress →
+    /// pending (each band id-ascending), and the overflow folded into a
+    /// `… +N pending, N in progress` tail note. An empty result means the
+    /// panel draws nothing. Generation-cached (2026-09-25 cleanup): rows
+    /// rebuild only when the snapshot folds or the height bucket moves —
+    /// a quiet frame stream never re-sorts or re-allocates.
+    fn task_panel_rows<'a>(&self, model: &'a mut Model, height: u16) -> &'a [Line<'static>] {
         if !model.tasks_panel_open || model.tasks.is_empty() {
-            return Vec::new();
+            return &[];
         }
         if height <= 10 {
-            return Vec::new();
+            return &[];
         }
-        let budget = (height.saturating_sub(14)).clamp(3, 5) as usize;
+        let budget = height.saturating_sub(14).clamp(3, 5);
+        let generation = model.tasks_generation;
+        if let Some((cached_generation, cached_budget, _)) = &model.tasks_rows_cache
+            && *cached_generation == generation
+            && *cached_budget == budget
+        {
+            return &model.tasks_rows_cache.as_ref().expect("checked").2;
+        }
         let completed_rank = |id: &str| -> Option<std::time::Instant> {
             model
                 .tasks_completed_seen
@@ -4874,42 +4923,33 @@ impl Renderer {
                 .find(|(seen_id, _)| seen_id == id)
                 .map(|(_, at)| *at)
         };
-        let mut completed: Vec<&TaskSnapshot> = model
-            .tasks
-            .iter()
-            .filter(|t| t.status == "completed")
-            .collect();
+        let mut completed: Vec<&TaskSnapshot> =
+            model.tasks.iter().filter(|t| t.is_completed()).collect();
         completed.sort_by(|a, b| {
             completed_rank(&b.id)
                 .cmp(&completed_rank(&a.id))
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| task_id_rank(&a.id).cmp(&task_id_rank(&b.id)))
         });
-        let mut in_progress: Vec<&TaskSnapshot> = model
-            .tasks
-            .iter()
-            .filter(|t| t.status == "in_progress")
-            .collect();
-        in_progress.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut pending: Vec<&TaskSnapshot> = model
-            .tasks
-            .iter()
-            .filter(|t| t.status == "pending")
-            .collect();
-        pending.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut in_progress: Vec<&TaskSnapshot> =
+            model.tasks.iter().filter(|t| t.is_in_progress()).collect();
+        in_progress.sort_by_key(|t| task_id_rank(&t.id));
+        let mut pending: Vec<&TaskSnapshot> =
+            model.tasks.iter().filter(|t| t.is_pending()).collect();
+        pending.sort_by_key(|t| task_id_rank(&t.id));
 
         let visible: Vec<&&TaskSnapshot> = completed
             .iter()
             .chain(in_progress.iter())
             .chain(pending.iter())
-            .take(budget)
+            .take(usize::from(budget))
             .collect();
         let mut rows = Vec::with_capacity(visible.len() + 1);
         for task in &visible {
-            let style = if task.status == "completed" {
+            let style = if task.is_completed() {
                 ratatui::style::Style::default()
                     .add_modifier(ratatui::style::Modifier::DIM)
                     .add_modifier(ratatui::style::Modifier::CROSSED_OUT)
-            } else if task.status == "in_progress" {
+            } else if task.is_in_progress() {
                 ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD)
             } else {
                 ratatui::style::Style::default()
@@ -4919,17 +4959,17 @@ impl Renderer {
                 style,
             )));
         }
-        let hidden_pending =
-            pending.len() - visible.iter().filter(|t| t.status == "pending").count();
+        let hidden_pending = pending.len() - visible.iter().filter(|t| t.is_pending()).count();
         let hidden_active =
-            in_progress.len() - visible.iter().filter(|t| t.status == "in_progress").count();
+            in_progress.len() - visible.iter().filter(|t| t.is_in_progress()).count();
         if hidden_pending > 0 || hidden_active > 0 {
             rows.push(Line::from(self.span(
                 format!("… +{hidden_pending} pending, {hidden_active} in progress"),
                 Some(self.palette.dim),
             )));
         }
-        rows
+        model.tasks_rows_cache = Some((generation, budget, rows));
+        &model.tasks_rows_cache.as_ref().expect("just cached").2
     }
 
     /// The task panel (contract 174 revision, 2026-09-24): the same
@@ -4937,13 +4977,15 @@ impl Renderer {
     /// rows (completed struck out + dim, in-progress bold, pending plain),
     /// the row budget from the terminal height, and the overflow tail
     /// note. No navigation state (the StatusPanel shape).
-    fn draw_tasks_panel_overlay(&self, frame: &mut Frame, model: &Model, area: Rect) {
+    fn draw_tasks_panel_overlay(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
+        let title = format!(" tasks ({}) ", model.tasks.len());
         let rows = self.task_panel_rows(model, area.height);
         if rows.is_empty() {
             return;
         }
-        let title = format!(" tasks ({}) ", model.tasks.len());
-        self.draw_bottom_pane(frame, area, rows, title, None);
+        // The cached slice clones into the pane (the rows themselves stay
+        // cached — the sort/format work does not rerun per frame).
+        self.draw_bottom_pane(frame, area, rows.to_vec(), title, None);
     }
 
     /// The `/resume` picker (contract 192): a full-screen mode replacement
@@ -5646,7 +5688,7 @@ impl Renderer {
     /// the tiered elapsed label; idle renders the dim `idle` word, so the
     /// run state is visible in both regimes (the old `Option` shape
     /// collapsed the band to zero rows on idle frames).
-    fn activity_line<'a>(&self, model: &Model) -> Line<'a> {
+    fn activity_line<'a>(&self, model: &mut Model) -> Line<'a> {
         // The activity indicator and the pending tool-card markers share
         // one source: `running_card_marker` supplies the glyph, the blink
         // color AND the 30s warn escalation (2026-09-14 review fix), so
@@ -5668,7 +5710,7 @@ impl Renderer {
         // 174 revision): "fixing the bug 12s" replaces the bare state word
         // while a task is in flight.
         let state = if let Some(form) = model.task_active_form() {
-            form
+            form.to_owned()
         } else if model.activity.compacting {
             "compacting".to_owned()
         } else {
@@ -9267,7 +9309,7 @@ mod tests {
                 active_form: None,
             },
         ];
-        let rows = renderer.task_panel_rows(&model, 40);
+        let rows = renderer.task_panel_rows(&mut model, 40);
         assert_eq!(rows.len(), 3, "{rows:?}");
         let mods: Vec<_> = rows
             .iter()
@@ -9341,7 +9383,7 @@ mod tests {
                 active_form: None,
             },
         ];
-        let rows = renderer.task_panel_rows(&model, 17);
+        let rows = renderer.task_panel_rows(&mut model, 17);
         // height 17 → budget = clamp(17-14, 3, 5) = 3 visible rows + tail.
         assert_eq!(rows.len(), 4, "{rows:?}");
         let texts: Vec<String> = rows
@@ -9356,28 +9398,107 @@ mod tests {
     #[test]
     fn test_activity_row_shows_in_progress_task() {
         // Contract 174 revision: the run band shows the in-progress task's
-        // active_form (subject fallback, default word when none).
+        // active_form (subject fallback, default word when none). Every
+        // mutation goes through the fold path — the generation-keyed cache
+        // must rebuild on each fold.
         let mut model = Model::new();
         assert_eq!(model.task_active_form(), None);
-        model.tasks = vec![TaskSnapshot {
+        model.apply_task_snapshot(&[TaskSnapshot {
             id: "1".into(),
             subject: "ship".into(),
             status: "in_progress".into(),
             active_form: Some("shipping it".into()),
-        }];
-        assert_eq!(model.task_active_form().as_deref(), Some("shipping it"));
-        model.tasks[0].active_form = None;
-        assert_eq!(
-            model.task_active_form().as_deref(),
-            Some("ship"),
-            "subject fallback"
-        );
-        model.tasks[0].status = "pending".into();
+        }]);
+        assert_eq!(model.task_active_form(), Some("shipping it"));
+        model.apply_task_snapshot(&[TaskSnapshot {
+            id: "1".into(),
+            subject: "ship".into(),
+            status: "in_progress".into(),
+            active_form: None,
+        }]);
+        assert_eq!(model.task_active_form(), Some("ship"), "subject fallback");
+        model.apply_task_snapshot(&[TaskSnapshot {
+            id: "1".into(),
+            subject: "ship".into(),
+            status: "pending".into(),
+            active_form: None,
+        }]);
         assert_eq!(
             model.task_active_form(),
             None,
             "no in-progress task, no form"
         );
+    }
+
+    #[test]
+    fn test_task_panel_orders_ids_numerically() {
+        // Contract 174 revision (2026-09-24 review fix): ids are unpadded
+        // decimal strings, so the panel bands and the activity row must
+        // order by the NUMERIC value — string order would rank "10" before
+        // "2" both in the pending band and in the active-task pick.
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        let snapshot = |id: &str, subject: &str, status: &str| TaskSnapshot {
+            id: id.into(),
+            subject: subject.into(),
+            status: status.into(),
+            active_form: None,
+        };
+        model.tasks = vec![
+            snapshot("2", "active-two", "in_progress"),
+            snapshot("10", "active-ten", "in_progress"),
+            snapshot("1", "pending-one", "pending"),
+            snapshot("11", "pending-eleven", "pending"),
+            snapshot("12", "pending-twelve", "pending"),
+        ];
+        let rows = renderer.task_panel_rows(&mut model, 40);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
+            .collect();
+        assert_eq!(texts[0], "- active-two", "the numeric-lowest active leads");
+        assert_eq!(texts[1], "- active-ten");
+        assert_eq!(texts[2], "- pending-one", "pending band is numeric too");
+        assert_eq!(model.task_active_form(), Some("active-two"));
+    }
+
+    #[test]
+    fn test_task_panel_rows_rebuild_on_snapshot_fold() {
+        // 2026-09-25 cleanup: the rows are generation-cached — a new fold
+        // MUST rebuild them (a stale cache would render the previous list).
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        model.apply_task_snapshot(&[TaskSnapshot {
+            id: "1".into(),
+            subject: "first".into(),
+            status: "pending".into(),
+            active_form: None,
+        }]);
+        let rows = renderer.task_panel_rows(&mut model, 40);
+        assert_eq!(rows.len(), 1);
+        model.apply_task_snapshot(&[
+            TaskSnapshot {
+                id: "1".into(),
+                subject: "first".into(),
+                status: "completed".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "2".into(),
+                subject: "second".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+        ]);
+        let rows = renderer.task_panel_rows(&mut model, 40);
+        assert_eq!(rows.len(), 2, "the fold invalidates the cached rows");
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
+            .collect();
+        assert_eq!(texts[0], "- first", "completed band leads after rebuild");
     }
 
     #[test]
@@ -10477,7 +10598,7 @@ mod tests {
             elapsed_secs: super::ACTIVITY_WARN_SECS + 1,
             ..Activity::idle()
         };
-        let wedged = renderer.activity_line(&model);
+        let wedged = renderer.activity_line(&mut model);
         assert_eq!(
             wedged.spans.last().and_then(|span| span.style.fg),
             Some(warn),
@@ -10493,7 +10614,7 @@ mod tests {
             streaming: false,
             ..Activity::idle()
         };
-        let fresh = renderer.activity_line(&model);
+        let fresh = renderer.activity_line(&mut model);
         assert_eq!(
             fresh.spans.last().and_then(|span| span.style.fg),
             Some(Color::Cyan),

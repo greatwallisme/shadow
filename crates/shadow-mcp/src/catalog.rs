@@ -140,11 +140,10 @@ pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     let Ok(bytes) = serde_json::to_vec_pretty(&entry) else {
         return;
     };
-    let temp = path.with_extension("json.tmp");
-    if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_ok() {
-        return;
-    }
-    let _ = std::fs::remove_file(&temp);
+    // The shared atomic-write face (temp sibling + fsync + rename +
+    // failure cleanup): best-effort by design — a failed catalog write
+    // costs one refresh on the next start, never an error surface.
+    let _ = shadow_rollout::atomic::write_file(&path, &bytes);
 }
 
 /// Removes one server's catalog entries — every fingerprint-addressed

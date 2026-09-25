@@ -5,6 +5,7 @@
 //! following line is one [`shadow_protocol::Event`]. Zero database
 //! dependencies: the file *is* the state.
 
+pub mod atomic;
 pub mod history;
 pub mod store;
 pub(crate) mod subagent_log;
@@ -12,6 +13,7 @@ pub(crate) mod subagent_log;
 pub use history::{HISTORY_MAX_ENTRIES, HistoryEntry, HistoryLog};
 pub use store::{
     CheckpointFact, ExportFormat, LoadedSession, SessionDegraded, SessionError, SessionStore,
-    SessionSummary, SessionTitle, session_file_name,
+    SessionSummary, SessionTitle, ensure_sessions_dir, generate_session_id, session_file_name,
+    sessions_dir_under,
 };
 pub use subagent_log::{SubagentRunLog, read_run_log};

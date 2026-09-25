@@ -12,5 +12,7 @@ use shadow_cli::Cli;
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    shadow_cli::dispatch(cli).await
+    // Boxed: the dispatch future spans every mode's assembly (and their
+    // task-store/retention hops) — pinning keeps it off the stack frame.
+    Box::pin(shadow_cli::dispatch(cli)).await
 }

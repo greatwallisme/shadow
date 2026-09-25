@@ -22,8 +22,8 @@ pub mod tasks;
 pub use search_hint::minimal_core_registry;
 pub use tasks::{
     TASK_CLEAR_DWELL, TASK_RETENTION, TaskCreateTool, TaskEntry, TaskGetTool, TaskListTool,
-    TaskStatus, TaskStore, TaskStoreError, TaskStoreFile, TaskUpdateTool, render_task_row,
-    task_snapshots,
+    TaskStatus, TaskStore, TaskStoreError, TaskStoreFile, TaskUpdateTool, render_task_fields,
+    render_task_row, task_snapshots,
 };
 
 /// Builds the registry with the built-in tool set in fixed insertion order.
@@ -2526,12 +2526,11 @@ impl Tool for TaskTool {
 /// Turns without any successful todo-tool action after which the turn-end
 /// reminder fires (contract 174; CC's message.ts:3770-3779 shape). Single
 /// source: the production loop reads this constant, never a literal.
+/// (2026-09-25 cleanup revision: the interval floor rides the SAME window —
+/// firing resets it, so two reminders are always >= threshold apart; the
+/// old second counter was a dead gate and retired. A future
+/// unequal-interval requirement restores the pair.)
 pub const TODO_REMINDER_AFTER_TURNS: u32 = 10;
-
-/// Minimum turns between two fired task reminders (contract 174 revision,
-/// 2026-09-24; CC `TURNS_BETWEEN_REMINDERS` same value). Single source: the
-/// production loop reads this constant, never a literal.
-pub const TODO_REMINDER_INTERVAL_TURNS: u32 = 10;
 
 /// The default number of search results requested from either provider
 /// (contract 156): the same value rides `max_results` (tavily) and `count`
@@ -3343,22 +3342,32 @@ mod tests {
                 "{name} module: no production literal substitutes for the thresholds"
             );
         }
-        // The constants are DEFINED in the tooling module and the turn-face
-        // consumer reads both named constants (every assertion must actually
-        // bite — a vacuous disjunct here would leave the agent unguarded).
+        // The threshold is DEFINED in the tooling module and the turn-face
+        // consumer reads the named constant; the retired interval counter
+        // must NOT resurface (2026-09-25 cleanup: one window gates the
+        // reminder — every assertion must actually bite). The retirement
+        // scan cuts at the tests MODULE (the file carries earlier inline
+        // cfg(test) items, and the test's own sentinel literals must not
+        // scan).
         assert!(tooling.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 10"));
-        assert!(tooling.contains("pub const TODO_REMINDER_INTERVAL_TURNS: u32 = 10"));
         assert!(
             agent_sources
                 .iter()
                 .any(|(_, source)| source.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS")),
             "the turn face reads the named threshold constant"
         );
+        let tooling_production = tooling
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(tooling);
         assert!(
-            agent_sources
-                .iter()
-                .any(|(_, source)| source.contains("crate::tooling::TODO_REMINDER_INTERVAL_TURNS")),
-            "the turn face reads the named interval constant"
+            !tooling_production.contains("TODO_REMINDER_INTERVAL_TURNS")
+                && agent_sources.iter().all(|(_, source)| {
+                    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+                    !production.contains("TODO_REMINDER_INTERVAL_TURNS")
+                        && !production.contains("turns_since_task_reminder")
+                }),
+            "the retired interval gate stays retired (single-window reminder)"
         );
     }
 
@@ -5777,16 +5786,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_all_state_tools_honor_deny() {
-        // Every state-changing tool consults the permission gate: an explicit
-        // deny blocks the call before any I/O or state change (contract 052).
+        // Every PATH-TARGETED state-changing tool consults the permission
+        // gate: an explicit deny blocks the call before any I/O or state
+        // change (contract 052). The task tools are deliberately absent —
+        // their targets are model-authored free text, not command or path
+        // faces, so the shell-policy string gate does not apply to them
+        // (contract 174 revision; the approval orchestration still covers
+        // them like every other tool).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("f.txt"), "hello\n").expect("writes");
-        let gate = denying_gate(&["write", "edit", "apply_patch", "TaskUpdate"]);
+        let gate = denying_gate(&["write", "edit", "apply_patch"]);
         let ctx = Arc::new(
             crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
         );
         let registry = builtin_registry();
-        let cases: [(&str, serde_json::Value); 4] = [
+        let cases: [(&str, serde_json::Value); 3] = [
             (
                 "write",
                 serde_json::json!({ "path": "out.txt", "content": "x" }),
@@ -5798,10 +5812,6 @@ mod tests {
             (
                 "apply_patch",
                 serde_json::json!({ "path": "f.txt", "patch": "-hello\n+bye\n" }),
-            ),
-            (
-                "TaskUpdate",
-                serde_json::json!({ "task_id": "1", "status": "completed" }),
             ),
         ];
         for (tool, args) in cases {
@@ -5822,10 +5832,6 @@ mod tests {
             "edit/apply_patch made no change"
         );
         assert!(!dir.join("out.txt").exists(), "write made no change");
-        assert!(
-            !dir.join(".shadow").join("todo.json").exists(),
-            "todo made no state change"
-        );
     }
 
     #[tokio::test]

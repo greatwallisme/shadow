@@ -176,7 +176,17 @@ pub use uri::{file_path, file_url};
 /// never contain the kinds). The `dream_started` trigger vocabulary also
 /// gains the `turn_end` value in the same revision (a String field, no
 /// vintage gate).
-pub const CURRENT_SESSION_VERSION: u32 = 24;
+///
+/// v24 -> v25 (contract 174, the 2026-09-24 audit revision) is purely
+/// additive: the session task-snapshot EVENT kind joins the vocabulary —
+/// the panel projection event (display-only, never a model-context
+/// message; its snake_case serde tag is the wire word). The HEADER is
+/// untouched and every v1..=24 file reads unchanged (older files simply
+/// never contain the kind). The step is registered in shadow-contract's
+/// ledger and migration chain (header identity), so an older reader
+/// refuses a v25 file as version-too-new — a classified rejection, never
+/// a mid-stream deserialize failure.
+pub const CURRENT_SESSION_VERSION: u32 = 25;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

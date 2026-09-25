@@ -663,6 +663,20 @@ impl ToolContext {
         }
     }
 
+    /// Reads the session identity cell (contract 174 revision, 2026-09-25
+    /// cleanup): the single read face for the cell — the agent loop's
+    /// boundary/emitter snapshot and the task store's guard both delegate
+    /// here, so the poison-tolerant semantics (the cell is a plain string;
+    /// its interior state stays valid across a panicking reader) exist in
+    /// exactly one place.
+    #[must_use]
+    pub fn session_id_snapshot(&self) -> Option<String> {
+        match self.session_id.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     /// Attaches a permission gate (contract 032 shared pipeline).
     #[must_use]
     pub fn with_permission(mut self, gate: Arc<dyn PermissionGate>) -> Self {

@@ -3,6 +3,8 @@
 //! autoclear rules lands here; the harness-side faces (sweep-at-close,
 //! carry-over wiring, fork-site guard) live with their drivers.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -150,6 +152,66 @@ async fn test_task_create_pending_with_id() {
     let store = read_store(&path);
     assert_eq!(store.tasks[0].status, TaskStatus::Pending);
     assert_eq!(store.tasks[0].active_form, None);
+}
+
+#[tokio::test]
+async fn test_task_create_subject_not_policy_gated() {
+    // Contract 174 revision (2026-09-24 review fix): the task tools do NOT
+    // feed their model-authored free-text targets into the shell-policy
+    // string gate — the gate's `<tool> <target>` shape is for path and
+    // command faces, and a deny word inside a subject segment must never
+    // block a pure local store write.
+    let (dir, guard) = temp_dir();
+    let rules = shadow_execpolicy::rules::RuleFile {
+        deny: vec!["rm".to_owned()],
+        ..Default::default()
+    };
+    let ctx = ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(Arc::new(
+        crate::tools::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            rules,
+        )),
+    ));
+    ctx.set_session_id(Some("s1".to_owned()));
+    let out = registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({
+                "subject": "port the build to Nix; rm the stale Makefile",
+                "description": "the deny word rides inside the subject"
+            }),
+        )
+        .await
+        .expect("a deny word inside a subject never denies the create");
+    assert!(out.text.contains("#1"), "{}", out.text);
+    assert!(read_store(&TaskStore::path(&dir, "s1")).tasks.len() == 1);
+    drop(guard);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_task_store_sessions_dir_is_private() {
+    // 2026-09-25 cleanup: the companion store seeds the shared sessions
+    // root through rollout's creation face — the directory inherits the
+    // 0700 private-permission discipline (contract 046), never default
+    // permissions.
+    let (ctx, path, _guard) = task_sandbox("s-perm");
+    registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "perm probe", "description": "d"}),
+        )
+        .await
+        .expect("creates");
+    let mode = std::fs::metadata(path.parent().expect("dir has a parent"))
+        .expect("sessions dir exists")
+        .permissions()
+        .mode();
+    assert_eq!(
+        mode & 0o777,
+        0o700,
+        "the sessions root is created private: {mode:o}"
+    );
 }
 
 #[tokio::test]
@@ -397,11 +459,16 @@ async fn test_all_completed_sweep_after_dwell() {
         ],
     };
     TaskStore::store(&path, &file).expect("seeds");
-    let cleared = TaskStore::sweep(&path, now).expect("sweeps");
+    let (cleared, _) = TaskStore::sweep(&path, now).expect("sweeps");
     assert!(!cleared, "inside the dwell window the rows hold");
     assert_eq!(read_store(&path).tasks.len(), 2);
-    let cleared = TaskStore::sweep(&path, now + ChronoDuration::seconds(3)).expect("sweeps");
+    let (cleared, swept) =
+        TaskStore::sweep(&path, now + ChronoDuration::seconds(3)).expect("sweeps");
     assert!(cleared, "past the dwell window the rows clear");
+    assert!(
+        swept.tasks.is_empty() && swept.next_id == 3,
+        "the returned state is the cleared store"
+    );
     let swept = read_store(&path);
     assert!(swept.tasks.is_empty());
     assert_eq!(swept.next_id, 3, "watermark survives the clear");
@@ -664,6 +731,11 @@ async fn test_legacy_todo_json_archived_no_migration() {
     );
 }
 
+/// One day in seconds (the backdating arithmetic unit: a plain product
+/// keeps the day factor legible without reaching for the unstable
+/// `Duration::from_days`).
+const DAY_SECS: u64 = 24 * 3_600;
+
 #[test]
 fn test_retention_sweep_scopes_todo_files() {
     let (dir, _guard) = temp_dir();
@@ -673,8 +745,7 @@ fn test_retention_sweep_scopes_todo_files() {
     std::fs::write(sessions.join("old.jsonl"), "{\"seq\":1}").expect("old transcript");
     std::fs::write(sessions.join("fresh.todo.json"), "{}").expect("fresh store");
     // Every file is brand-new here, so an age floor of zero deletes ONLY the
-    // companion stores (the transcript is never a candidate); the fresh
-    // companion survives the default 30-day floor.
+    // companion stores (the transcript is never a candidate).
     let removed =
         TaskStore::retention_sweep(&dir, ChronoDuration::zero(), Utc::now()).expect("sweeps");
     assert_eq!(
@@ -685,8 +756,36 @@ fn test_retention_sweep_scopes_todo_files() {
         sessions.join("old.jsonl").exists(),
         "session transcripts untouched"
     );
+    // The 30-day floor must DISCRIMINATE: a fresh companion survives it
+    // while a companion whose mtime sits past the retention window goes.
+    // (The previous second pass ran on an empty directory — zero
+    // discriminating power: a reversed age comparison stayed green.)
+    std::fs::write(sessions.join("fresh.todo.json"), "{}").expect("re-seeds fresh");
+    std::fs::write(sessions.join("aged.todo.json"), "{}").expect("aged store");
+    let aged_path = sessions.join("aged.todo.json");
+    let expired_mtime =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(31 * DAY_SECS);
+    let handle = std::fs::File::options()
+        .write(true)
+        .open(&aged_path)
+        .expect("opens for backdating");
+    handle
+        .set_times(std::fs::FileTimes::new().set_modified(expired_mtime))
+        .expect("backdates the mtime past the retention window");
+    drop(handle);
     let removed =
         TaskStore::retention_sweep(&dir, super::TASK_RETENTION, Utc::now()).expect("sweeps");
-    assert_eq!(removed, 0, "nothing left to remove on the second pass");
-    assert!(!sessions.join("old.todo.json").exists());
+    assert_eq!(
+        removed, 1,
+        "exactly the expired companion goes under the 30-day floor"
+    );
+    assert!(!aged_path.exists(), "the aged companion is swept");
+    assert!(
+        sessions.join("fresh.todo.json").exists(),
+        "the fresh companion survives the 30-day floor"
+    );
+    assert!(
+        sessions.join("old.jsonl").exists(),
+        "session transcripts are never sweep candidates"
+    );
 }
