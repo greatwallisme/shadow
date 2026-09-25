@@ -13,7 +13,8 @@ estimate: 2d
 需要发现、扫描、预取、派生子进程的上下文来源在装配层短路——指令发现（159/172）、
 跨会话记忆与 dream（160/180/025）、skills（171）、自定义 agents（018）、
 hooks（013 `disable_all` 硬闸）、MCP（012/186）、LSP（202-204）、Lua 脚本
-（164）、keyring（SecretStore keyring 槽位）、后台预取（title 生成/热重载
+（164）、keyring（OS 钥匙串来源；[207 修订 2026-09-25 评审 PR-1] 该来源已整体退役，原闸门
+收敛为「配置 keyring 来源显式报错」）、后台预取（title 生成/热重载
 watcher）。压缩族（027/198-201/173）完整保留，压缩后重组沿用会话剖面。
 Full 剖面全部装配路径逐字节不变。
 
@@ -42,8 +43,10 @@ Full 剖面全部装配路径逐字节不变。
 - LSP：`attach_lsp_faces` 不调用——零 server 进程 spawn、
   `LspDiagnosticsInjected` 零产出
 - Lua：Minimal 下 `experimental_lua` flag 通道视同关闭，无 Lua 工具注册
-- keyring：`SecretStore` keyring 槽位零调用；provider 凭据链走 env/显式配置键
-  照常（provider 链不受损：env key + 配置 base_url/model 建会话可用）
+- keyring：OS 钥匙串凭据来源已整体退役（[207 修订 2026-09-25 评审 PR-1] 原 Minimal 闸门
+  事实「keyring 槽位零调用」升级为全面收敛——配置 keyring 来源在装配层显式报错，两剖面
+  一致）；provider 凭据链走 env/auth_file/显式配置键照常
+  （provider 链不受损：env key + 配置 base_url/model 建会话可用）
 - 后台预取：Minimal 下 title 生成与配置热重载 watcher（086）不启动——title
   是 side-channel LLM 请求（192），跳过的后果 = 极简会话无 LLM 标题，
   /resume 选择器行与 resume-by-title 按 192 既有降级语义回退（id 优先、
@@ -193,17 +196,17 @@ Full 剖面全部装配路径逐字节不变。
   当 工具注册表装配完成
   那么 无 Lua 工具注册
 
-场景: Minimal keyring 零读取且 provider 链存活
+场景: Minimal 凭据 env 链存活（keyring 已退役）
   测试: test_minimal_skips_keyring_env_chain_works
   假设 Minimal 剖面且 provider 凭据经环境变量提供
   当 会话装配并发起一轮 provider 请求
-  那么 SecretStore keyring 槽位零调用且请求按 env 凭据正常发出
+  那么 请求按 env 凭据正常发出（keyring 来源已退役，无槽位可读取）
 
-场景: Minimal 下仅 keyring 凭据时报显式错误
-  测试: test_minimal_keyring_only_credentials_error
-  假设 Minimal 剖面且环境变量与配置键均无凭据、仅 keyring 存有凭据
+场景: Minimal 缺凭据时启动期显式报错
+  测试: test_minimal_missing_credentials_error_explicit
+  假设 Minimal 剖面且环境变量与配置键均无凭据
   当 会话装配请求 provider 凭据
-  那么 报凭据缺失显式错误且不回落读取 keyring
+  那么 报凭据缺失显式错误（启动期，措辞不含 keyring）且 Full 剖面保持延迟到请求时
 
 场景: Minimal 后台预取不启动
   测试: test_minimal_skips_background_prefetch

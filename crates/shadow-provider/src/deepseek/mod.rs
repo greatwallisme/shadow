@@ -4,7 +4,6 @@
 //! (`/chat/completions`) with automatic server-side caching. The adapter owns
 //! retry/backoff and the circuit breaker; the agent core stays vendor-agnostic.
 
-pub mod model_catalog;
 pub mod sse;
 
 use std::sync::Arc;

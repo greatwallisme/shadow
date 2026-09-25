@@ -102,19 +102,95 @@ where
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    //! Shared structural-scan helpers for the adapter-family guards. Family
+    //! membership is derived from CONTENT (any `src` file whose production
+    //! section carries `impl Provider for`), so a future fourth adapter is
+    //! guarded without registering it anywhere (review 2026-09-25 PR-4).
+
+    use std::path::{Path, PathBuf};
+
+    /// Every `.rs` file under the crate's `src/`, recursively.
+    pub(crate) fn walk_src() -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("dir readable") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            &mut out,
+        );
+        out
+    }
+
+    /// `(path, production source)` for every adapter file: a source file whose
+    /// non-test section contains `impl Provider for`.
+    pub(crate) fn adapter_sources() -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for path in walk_src() {
+            let source = std::fs::read_to_string(&path).expect("source readable");
+            let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            if production.contains("impl Provider for") {
+                out.push((path, production.to_owned()));
+            }
+        }
+        out
+    }
+
+    /// The single Responses-API exclusion scan (contracts 004/021): the
+    /// needle is assembled at runtime so the literal never appears in the
+    /// scanned source.
+    pub(crate) fn assert_no_responses_api() {
+        let needle = ["/v1", "responses"].join("/");
+        let mut hits = Vec::new();
+        for path in walk_src() {
+            let content = std::fs::read_to_string(&path).expect("source readable");
+            if content.contains(&needle) {
+                hits.push(path.display().to_string());
+            }
+        }
+        assert!(hits.is_empty(), "Responses API referenced in {hits:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use crate::provider::Provider;
     use futures::StreamExt;
 
     #[test]
     fn test_openai_stream_idle_timeout_default() {
-        // The new field defaults to the crate-level shared constant: three
-        // adapters, one value (contract 084).
+        // The config default is the crate-level shared constant: three
+        // adapters, one value (contract 084; review 2026-09-25 PR-6 removed
+        // the anthropic second literal so all three re-export this source).
         let config = crate::openai::OpenAIProviderConfig::new("gpt-5");
         assert_eq!(config.stream_idle_timeout, crate::STREAM_IDLE_TIMEOUT);
         assert_eq!(
             crate::deepseek::DeepSeekConfig::new("m").stream_idle_timeout,
             crate::STREAM_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            crate::anthropic::AnthropicConfig::claude_sonnet().stream_idle_timeout,
+            crate::STREAM_IDLE_TIMEOUT
+        );
+        // Structural: anthropic consumes the crate constant via re-export —
+        // a local `pub const STREAM_IDLE_TIMEOUT` would be an untracked copy
+        // that can drift while the family guards stay green.
+        let anthropic_source = include_str!("anthropic/mod.rs");
+        let production = anthropic_source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(anthropic_source);
+        assert!(
+            !production.contains("const STREAM_IDLE_TIMEOUT"),
+            "anthropic must re-export the crate-level constant, not redefine it"
         );
     }
 
@@ -290,20 +366,10 @@ mod tests {
         // wraps its SSE stream in the shared with_idle_timeout — a bare
         // `parse_sse` tail re-opens the "stream never errors, never yields"
         // defect this contract closes.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("workspace root");
         let mut missing = Vec::new();
-        for rel in [
-            "crates/shadow-provider/src/deepseek/mod.rs",
-            "crates/shadow-provider/src/openai/mod.rs",
-            "crates/shadow-provider/src/anthropic/mod.rs",
-        ] {
-            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
-            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            if !non_test.contains("with_idle_timeout") {
-                missing.push(rel.to_owned());
+        for (path, production) in crate::test_support::adapter_sources() {
+            if !production.contains("with_idle_timeout") {
+                missing.push(path.display().to_string());
             }
         }
         assert!(
@@ -321,21 +387,11 @@ mod tests {
         // `read_timeout(config.request_timeout)` re-opens the race where the
         // 60s transport cap and the 60s idle window fire together and the
         // idle authority (contract 091) becomes config-dependent.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("workspace root");
         let derivation = "read_timeout(config.request_timeout + config.stream_idle_timeout)";
         let mut missing = Vec::new();
-        for rel in [
-            "crates/shadow-provider/src/deepseek/mod.rs",
-            "crates/shadow-provider/src/openai/mod.rs",
-            "crates/shadow-provider/src/anthropic/mod.rs",
-        ] {
-            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
-            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            if !non_test.contains(derivation) {
-                missing.push(rel.to_owned());
+        for (path, production) in crate::test_support::adapter_sources() {
+            if !production.contains(derivation) {
+                missing.push(path.display().to_string());
             }
         }
         assert!(
@@ -346,32 +402,10 @@ mod tests {
 
     #[test]
     fn test_no_responses_api() {
-        // The Responses API transport (the vendor `responses` endpoint) is excluded
-        // from shadow (contract 004 / REQ-SHADOW-007).
-        let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-        let mut hits = Vec::new();
-        for entry in walk(src_dir) {
-            let content = std::fs::read_to_string(&entry).expect("source readable");
-            let needle = ["v1", "responses"].join("/");
-            if content.contains(&needle) {
-                hits.push(entry.display().to_string());
-            }
-        }
-        assert!(hits.is_empty(), "Responses API referenced in {hits:?}");
-    }
-
-    fn walk(dir: &str) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("dir readable") {
-            let entry = entry.expect("entry");
-            let path = entry.path();
-            if path.is_dir() {
-                out.extend(walk(&path.to_string_lossy()));
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-        out
+        // The Responses API transport (the vendor `responses` endpoint) is
+        // excluded from shadow (contract 004 / REQ-SHADOW-007); the scan is
+        // the ONE shared implementation (review 2026-09-25 PR-4).
+        crate::test_support::assert_no_responses_api();
     }
 
     #[test]

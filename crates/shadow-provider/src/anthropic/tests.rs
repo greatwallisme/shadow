@@ -516,6 +516,111 @@ fn test_warmup_config_consistency() {
 }
 
 #[tokio::test]
+async fn test_warmup_failure_reports_diagnostic() {
+    // Production-path face of the warm-up fallback (review 2026-09-25 PR-2):
+    // a warm-up rejected INSIDE stream_chat must not be silent — the sink
+    // receives a `provider_warmup` failure report whose status is sourced
+    // through the public `warmup_status()` face (PR-10) — while the real
+    // request still streams un-warmed (contract 028 fallback).
+    let (base_url, thread) = serve_anthropic_warmup_failure(2);
+    let config = AnthropicConfig {
+        base_url: format!("{base_url}/v1"),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let reports: std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>> =
+        std::sync::Arc::default();
+    let sink_reports = std::sync::Arc::clone(&reports);
+    let sink = crate::debug::DebugSink::new(move |report| {
+        sink_reports.lock().expect("sink lock").push(report);
+    });
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    )
+    .with_debug_sink(sink);
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("the real request still streams after the failed warm-up");
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let Ok(crate::provider::ProviderChunk::Text { text: chunk }) = item {
+            text.push_str(&chunk);
+        }
+    }
+    assert_eq!(text, "hi", "the un-warmed fallback serves the turn");
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Failed,
+        "the rejected warm-up is terminal"
+    );
+    let reports = reports.lock().expect("sink lock");
+    assert!(
+        reports.iter().any(|report| {
+            report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_WARMUP
+                && report.message.contains("status=Failed")
+        }),
+        "the warm-up failure reaches the debug face: {reports:?}"
+    );
+    thread.join().expect("server thread joins");
+}
+
+/// Serves an endpoint that REJECTS every warm-up body (`max_tokens == 0`)
+/// with 500 and answers real streaming requests with a minimal SSE body: the
+/// production-path warm-up failure fixture (review 2026-09-25 PR-2).
+fn serve_anthropic_warmup_failure(connections: usize) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(len) = content_length(&buf) {
+                            let header_end = buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map_or(buf.len(), |pos| pos + 4);
+                            if buf.len() >= header_end + len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let body_start = text.find("\r\n\r\n").map_or(text.len(), |pos| pos + 4);
+            let payload = serde_json::from_str::<serde_json::Value>(&text[body_start..])
+                .unwrap_or(serde_json::Value::Null);
+            let response = if payload.get("max_tokens") == Some(&json!(0)) {
+                // The warm-up pre-write is rejected outright: the failure the
+                // diagnostic face must surface (review 2026-09-25 PR-2).
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+                    .to_owned()
+            } else {
+                let sse_body = concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+            };
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
 async fn test_warmup_failure_fallback() {
     // A failed warm-up (unreachable endpoint) leaves the provider usable in
     // fallback mode: not warmed, and the error is surfaced.
@@ -717,9 +822,11 @@ fn test_is_warmed_up_removed() {
 
 #[test]
 fn test_warmup_status_observable() {
-    // The public warm-up observability face survives the dead-surface cleanup:
-    // `warmup_status()` reports the not-yet-warmed state on a fresh provider
-    // (contract 103 — the retained, payload-free API).
+    // The public warm-up observability face survives the dead-surface cleanup
+    // (contract 103): since the 2026-09-25 review (PR-10) it also has a
+    // production consumer — the `provider_warmup` diagnostic report sources
+    // its status through this method. A fresh provider reports the
+    // not-yet-warmed state.
     let provider = provider();
     assert_eq!(provider.warmup_status(), WarmupStatus::NotWarmed);
 }
@@ -1145,10 +1252,17 @@ async fn test_anthropic_warm_up_invoked_production() {
         base_url: format!("{base_url}/v1"),
         ..AnthropicConfig::claude_sonnet()
     };
+    let reports: std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>> =
+        std::sync::Arc::default();
+    let sink_reports = std::sync::Arc::clone(&reports);
+    let sink = crate::debug::DebugSink::new(move |report| {
+        sink_reports.lock().expect("sink lock").push(report);
+    });
     let provider = AnthropicProvider::with_credential(
         config,
         crate::credential::Secret::new("test-key".to_owned()),
-    );
+    )
+    .with_debug_sink(sink);
     assert_ne!(
         provider.warmup_status(),
         WarmupStatus::Warmed,
@@ -1164,6 +1278,16 @@ async fn test_anthropic_warm_up_invoked_production() {
         provider.warmup_status(),
         WarmupStatus::Warmed,
         "the first production request warms the static prefix"
+    );
+    // The warm-up outcome reaches the debug face on the success path too
+    // (review 2026-09-25 PR-2/PR-10 — both outcomes are reported).
+    let reports = reports.lock().expect("sink lock");
+    assert!(
+        reports.iter().any(|report| {
+            report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_WARMUP
+                && report.message.contains("status=Warmed")
+        }),
+        "the successful warm-up reaches the debug face: {reports:?}"
     );
 }
 

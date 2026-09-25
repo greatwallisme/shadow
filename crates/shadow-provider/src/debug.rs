@@ -12,7 +12,8 @@ use std::task::{Context, Poll};
 
 use futures::Stream;
 use shadow_protocol::{
-    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE, strip_sensitive_leaves,
+    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
+    DEBUG_CATEGORY_PROVIDER_WARMUP, strip_sensitive_leaves,
 };
 
 use crate::ProviderError;
@@ -103,6 +104,23 @@ pub fn response_report(
     }
 }
 
+/// The warm-up outcome summary (review 2026-09-25 PR-2/PR-10): the anthropic
+/// pre-write's terminal status — sourced through the public
+/// [`crate::anthropic::AnthropicProvider::warmup_status`] observability face,
+/// which is its production consumer — plus the provider error when the
+/// attempt failed.
+#[must_use]
+pub fn warmup_report(
+    status: crate::anthropic::WarmupStatus,
+    error: Option<&ProviderError>,
+) -> DebugTraceReport {
+    let detail = error.map_or_else(String::new, |e| format!(" error={e}"));
+    DebugTraceReport {
+        category: DEBUG_CATEGORY_PROVIDER_WARMUP,
+        message: format!("warmup status={status:?}{detail}"),
+    }
+}
+
 /// Wraps a provider stream, reporting the terminal usage chunk through the
 /// sink (contract 191). Pass-through otherwise — chunk order and contents
 /// are unchanged, and an unattached sink returns the inner stream verbatim
@@ -152,7 +170,10 @@ impl Stream for ReportingStream {
 
 #[cfg(test)]
 mod tests {
-    use shadow_protocol::{DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE};
+    use shadow_protocol::{
+        DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
+        DEBUG_CATEGORY_PROVIDER_WARMUP,
+    };
 
     use super::{DebugTraceReport, request_report, response_report};
     use crate::provider::{ChatMessage, ChatRequest};
@@ -192,6 +213,24 @@ mod tests {
         let report = response_report(10, 5, 7);
         assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_RESPONSE);
         assert_eq!(report.message, "response hit=10 miss=5 completion=7");
+    }
+
+    #[test]
+    fn test_warmup_report_shape() {
+        // Review 2026-09-25 PR-2/PR-10: the warm-up outcome report names the
+        // status and, on failure, carries the provider error — the diagnostic
+        // face a rejected pre-write reaches the `--debug` panel through.
+        let report = super::warmup_report(crate::anthropic::WarmupStatus::Warmed, None);
+        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_WARMUP);
+        assert_eq!(report.message, "warmup status=Warmed");
+        let failed = super::warmup_report(
+            crate::anthropic::WarmupStatus::Failed,
+            Some(&crate::ProviderError::Auth(
+                "no API key configured".to_owned(),
+            )),
+        );
+        assert!(failed.message.contains("status=Failed"), "{failed:?}");
+        assert!(failed.message.contains("error="), "{failed:?}");
     }
 
     #[test]

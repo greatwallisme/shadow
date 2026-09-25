@@ -3,8 +3,10 @@
 //! Talks the OpenAI Chat Completions streaming API (`/chat/completions`); the
 //! vendor `responses` transport is deliberately excluded (REQ-SHADOW-007).
 //! Cache is controlled explicitly via `prompt_cache_key` (clamped to 64
-//! characters) and `prompt_cache_retention` for 24h-retention models; cache
-//! hits are read from `usage.prompt_tokens_details.cached_tokens`.
+//! characters) and `prompt_cache_retention` — the `24h` value is sent
+//! unconditionally (review 2026-09-25 PR-7: no model-capability gate exists,
+//! spec 021 revised to match); cache hits are read from
+//! `usage.prompt_tokens_details.cached_tokens`.
 //!
 //! Inference control maps shadow's Effort levels (`low`/`medium`/`high`/`max`),
 //! `fast` mode and `thinking` to the provider's reasoning parameters. These are
@@ -108,7 +110,7 @@ pub struct OpenAIProviderConfig {
     pub base_url: String,
     /// The model name.
     pub model: String,
-    /// API key resolved through env → auth file → keyring.
+    /// API key resolved through env → auth file.
     pub api_key: Option<Secret>,
     /// Reasoning effort (session-latched).
     pub effort: EffortLevel,
@@ -268,7 +270,7 @@ impl OpenAIProvider {
         })
     }
 
-    /// Resolves a key through env → auth file → keyring and builds a provider.
+    /// Resolves a key through env → auth file and builds a provider.
     ///
     /// # Errors
     ///
@@ -301,7 +303,9 @@ impl OpenAIProvider {
             body["max_tokens"] = json!(max_tokens);
         }
         // Explicit cache control: exact full-auto cache prefix with a stable
-        // key (clamped to 64 chars) and 24h retention for supporting models.
+        // key (clamped to 64 chars) and 24h retention, sent unconditionally
+        // (review 2026-09-25 PR-7: no model-capability gate exists; spec 021
+        // revised to match).
         body["prompt_cache_key"] = json!(cache_key(&request.model));
         body["prompt_cache_retention"] = json!("24h");
         // Reasoning control (session-latched; flipping it changes request bytes
@@ -326,26 +330,27 @@ impl OpenAIProvider {
 
     /// True when the circuit breaker is open (requests fail fast).
     fn breaker_is_open(&self) -> bool {
+        // Poisoned-lock policy is family-unified on the DeepSeek form
+        // (review 2026-09-25 PR-5): a poisoned lock fails CLOSED — the
+        // breaker reads as tripped and the request is rejected with a
+        // visible `CircuitOpen`, never a panic.
         self.breaker
             .lock()
-            .expect("openai breaker lock not poisoned")
-            .is_open()
+            .map_or(true, |breaker| breaker.is_open())
     }
 
     /// Records a capacity failure toward the breaker threshold.
     fn record_failure(&self) {
-        self.breaker
-            .lock()
-            .expect("openai breaker lock not poisoned")
-            .record_failure();
+        if let Ok(mut breaker) = self.breaker.lock() {
+            breaker.record_failure();
+        }
     }
 
     /// Records a success, resetting the failure streak.
     fn record_success(&self) {
-        self.breaker
-            .lock()
-            .expect("openai breaker lock not poisoned")
-            .record_success();
+        if let Ok(mut breaker) = self.breaker.lock() {
+            breaker.record_success();
+        }
     }
 
     /// Sends one request and maps the HTTP status to a provider error.
@@ -739,32 +744,10 @@ mod tests {
     #[test]
     fn test_openai_no_responses_api() {
         // The Responses API transport is excluded from shadow (contract 021 /
-        // REQ-SHADOW-007). The needle is assembled at runtime so the literal
-        // never appears in the source it scans.
-        let needle = ["/v1", "responses"].join("/");
-        let src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-        let mut hits = Vec::new();
-        for entry in walk(src_dir) {
-            let content = std::fs::read_to_string(&entry).expect("source readable");
-            if content.contains(&needle) {
-                hits.push(entry.display().to_string());
-            }
-        }
-        assert!(hits.is_empty(), "Responses API referenced in {hits:?}");
-    }
-
-    fn walk(dir: &str) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("dir readable") {
-            let entry = entry.expect("entry");
-            let path = entry.path();
-            if path.is_dir() {
-                out.extend(walk(&path.to_string_lossy()));
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-        out
+        // REQ-SHADOW-007). The scan is the ONE shared implementation in the
+        // crate's test_support (review 2026-09-25 PR-4); this binding keeps
+        // the 021 scenario anchor.
+        crate::test_support::assert_no_responses_api();
     }
 
     #[test]
@@ -866,9 +849,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_openai_compat_api_key_auth() {
-        // Credential resolution order: env wins over auth file over keyring.
-        // The resolver consults the injected env reader first and returns the
-        // env value before any file/keyring source.
+        // Credential resolution order: env wins over the auth file (the
+        // OS-keyring leg was retired — review 2026-09-25 PR-1). The resolver
+        // consults the injected env reader first and returns the env value
+        // before any file source.
         let (base_url, thread) = serve_capturing_auth();
         let reader: crate::credential::EnvReader =
             std::sync::Arc::new(|_| Some("sk-env-resolved".to_owned()));

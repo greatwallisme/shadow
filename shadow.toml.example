@@ -70,7 +70,6 @@ model = "deepseek-v4-flash"
 #   一旦写了，该变量就必须已设置，否则启动报错。
 # 方式四：api_key_env 不方便时用 auth_file = "creds.toml"。只有这种凭证文件
 #   才是「一行式」裸键格式——文件内容就一行：api_key = "sk-xxx"
-# 另有 keyring（系统钥匙串），默认构建不带此功能，一般不用。
 
 # 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补 base_url。
 # [provider.openai]

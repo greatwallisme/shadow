@@ -19,8 +19,9 @@ miss；CLI 手写凭据链路与 CredentialResolver 平行维护。修复后配�
   非字符串返回 `AuthFile` 错误；文件不存在仍返回 `Ok(None)`（可回退 env）
 - resume 恢复：`seed_from_session` 除 UserPrompt 外按会话 JSONL 顺序恢复 assistant 文本消息与
   tool_call / tool_result 消息，使续轮的 wire prefix 与原始会话逐字节一致（缓存可命中）
-- 凭据链路单源：CLI 的 `resolve_provider_key` 内部委托 `CredentialResolver`（env → auth file →
-  keyring），不另行实现第三套顺序
+- 凭据链路单源：CLI 的 `resolve_provider_key` 内部委托 `CredentialResolver`（env → auth file；
+  [036 修订 2026-09-25 评审 PR-1] OS 钥匙串腿退役——KeyringStore 槽位零安装点，配置 keyring
+  来源在装配层显式报错），不另行实现第二套顺序
 
 ## 边界
 
@@ -32,7 +33,8 @@ miss；CLI 手写凭据链路与 CredentialResolver 平行维护。修复后配�
 
 ### 禁止做
 - 不在错误信息或事件中暴露明文 key
-- 不改变 env → auth file → keyring 的解析优先级
+- 不改变 env → auth file 的解析优先级（[036 修订 2026-09-25 评审 PR-1] keyring 腿退役后
+  为两源链）
 - 不把 resume 恢复范围扩大到跨会话摘要之外的无关事件
 
 ## 完成条件
@@ -97,11 +99,12 @@ miss；CLI 手写凭据链路与 CredentialResolver 平行维护。修复后配�
   测试:
     过滤: test_cli_credential_chain_delegates_resolver
     层级: 集成
-  假设 env、auth 文件、keyring 三者均有值
+  假设 env 与 auth 文件均有值
   当 调用 CLI 的凭据解析路径
   那么 返回 env 的 key 且解析顺序只由 CredentialResolver 定义
 
 ## 排除范围
 
-- keyring 后端实现差异（feature 门控不变）
+- keyring 后端实现差异（[036 修订 2026-09-25 评审 PR-1] keyring 腿已整体退役，配置该来源
+  显式报错）
 - 跨会话摘要/compaction 后 resume 的语义变化（由合约 027 覆盖）

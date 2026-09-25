@@ -172,7 +172,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 5. **沙箱分级**：`FileSystemSandboxKind` / `WindowsSandboxLevel` / `SandboxTags`，按平台分级——shadow 可配置沙箱（§12.2）参考其**分级**而非单开关。
 6. **压缩是一等公民轮次**：压缩作为带独立 turn_id 的轮次运行，触发 **Pre/PostCompact hooks**；摘要上限 20k tokens；`InitialContextInjection` 区分「压缩前/手动（DoNotInject，下轮全量重建初始上下文）」与「轮中压缩（BeforeLastUserMessage，初始上下文注入到最后一条真实 user 消息之上）」；带完整压缩分析事件（strategy/trigger/reason/phase）——shadow §7.6 吸收其 hooks 与注入语义。
 7. **工具系统四层**：registry + router + orchestrator + **parallel**（并行工具调用）+ dispatch trace（每工具调用追踪）——shadow 工具编排（§5.1 core）对齐。
-8. **配置分层**：`ConfigLayerStack`（defaults → files → CLI）+ agent roles / permission profile catalog / managed requirements / network proxy spec / **keyring 认证存储**——shadow §9.1 与其同构；keyring 纳入安全章节（§12.6）。
+8. **配置分层**：`ConfigLayerStack`（defaults → files → CLI）+ agent roles / permission profile catalog / managed requirements / network proxy spec / **keyring 认证存储**——shadow §9.1 与其同构；keyring 纳入安全章节（§12.6）〔2026-09-25 修订：keyring 随评审 PR-1 退役，见 §7.9/§12.6，保留为 OAuth roadmap 落点〕。
 9. **可观测性头**：`X_CODEX_ROUTING_HINT` / `X_CODEX_INSTALLATION_ID` / `X_CODEX_TURN_METADATA` / timing metrics——shadow 可观测性（§13.3）对齐。
 10. **Memories**：config 门控的 `memories.generate_memories`——shadow 采用结构化记忆方案（§8.5，明确非向量）。
 
@@ -328,7 +328,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 | 记忆（Memory） | 跨会话持久化的事实/偏好 | `MEMORY.md` 索引、主题文件、type |
 | 配置（Config） | 各层配置合并后的生效结果 | 层级来源、安全键、作用域 |
 | 扩展（Extension） | Lua 插件 / skill / agent / hook | 类型、命名空间、来源、热加载状态 |
-| 凭证（Credential） | provider 认证信息 | provider、keyring 引用、作用域 |
+| 凭证（Credential） | provider 认证信息 | provider、凭据来源引用、作用域（keyring 引用为 OAuth roadmap） |
 
 ### 6.7 工具系统（Tool System）
 
@@ -567,7 +567,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **传输 = OpenAI Chat Completions（`/chat/completions`）**；**不支持 Responses API（`/v1/responses`，§1.3）**。缓存参数（`prompt_cache_key` / `prompt_cache_retention`）经 `chat.completions.create` 传入。
 - 全自动缓存，精确前缀；静态内容在前、可变内容在后；tools/images 逐字节一致。
 - 最小可缓存 1024 tok；若前缀不足，把「项目 digest + 项目配置」并入凑足，**绝不为凑数而塞易变内容**。
-- **TTL 处理**：默认内存 5-10min（≤1h）是三厂商中最脆的窗口 → 对支持 24h retention 的模型（gpt-5.x/4.1）显式 `prompt_cache_retention: "24h"`；idle 续命策略（>5min 前置 warm 请求）纳入实现。
+- **TTL 处理**：默认内存 5-10min（≤1h）是三厂商中最脆的窗口 → 显式 `prompt_cache_retention: "24h"` 一律随 OpenAI 兼容请求发送（2026-09-25 评审修订：原「对支持的模型」条件无能力位实现，收口为一律发送，不引入模型族硬编码）；idle 续命策略退役（无实现无测试，随评审 PR-7 撤销）。
 - 路由：`prompt_cache_key`（clamp 到 64 字符，对齐 pi）钉住同一副本，降低溢出 miss；注意命中计 TPM 限流。
 - 度量：`usage.prompt_tokens_details.cached_tokens`。
 
@@ -620,10 +620,10 @@ invalidationCauses: [...]                 # 归因诊断用
 
 > 对齐 pi `providers.md` / `custom-provider.md` 的 provider 生态分析与 codex 的 network proxy spec。v1 以 API-key 为基线；OAuth 订阅、自定义 provider 扩展与网络代理进 roadmap。
 
-- **API-key provider（v1 基线）**：DeepSeek（首要）/ OpenAI 兼容走 API key；凭据三来源——环境变量 / auth 文件 / **keyring**（§12.6）。
+- **API-key provider（v1 基线）**：DeepSeek（首要）/ OpenAI 兼容走 API key；凭据两来源——环境变量 / auth 文件〔2026-09-25 修订：原第三来源 keyring 随评审 PR-1 退役（实现零安装点），OS keyring 保留为下方 OAuth 订阅类（roadmap）的凭据落点〕。
 - **OAuth 订阅类 provider（roadmap）**：Claude Pro/Max、ChatGPT、GitHub Copilot、xAI、OpenRouter 等订阅经 OAuth 登录（对齐 pi `/login` / `/logout`）；token 自动刷新；凭据入 keyring。
 - **自定义 provider 扩展（roadmap，对齐 pi `registerProvider`）**：Lua 注册自定义 provider——代理路由 / 自托管端点 / OAuth-SSO / 自定义流式 API。
-- **Provider 解析顺序**：显式指定 > 环境变量 > 全局配置 > 项目配置 > 默认（对齐 pi resolution order）；模型目录（catalog）可刷新并**离线缓存**。
+- **Provider 解析顺序**：显式指定 > 环境变量 > 全局配置 > 项目配置 > 默认（对齐 pi resolution order）〔2026-09-25 修订：原「模型目录（catalog）可刷新并**离线缓存**」随评审 PR-3 退役——该面在实现中为零入口死面〕。
 - **网络代理**：corporate proxy / API gateway 配置（M2+，对齐 codex network proxy spec）。
 - **上游 API 变更跟踪**：见 §13.5。
 
@@ -841,7 +841,7 @@ invalidationCauses: [...]                 # 归因诊断用
 
 - **默认零遥测**，完全本地，无任何默认网络外发。
 - **opt-in 崩溃报告**：明文脱敏，用户明确同意才发送。
-- 提供商密钥经 **OS 密钥链 / keyring** 存储（对齐 codex `auth_keyring`），不落明文配置文件，不写入会话日志。
+- 提供商密钥不落明文配置文件，不写入会话日志〔2026-09-25 修订：原「经 **OS 密钥链 / keyring** 存储（对齐 codex `auth_keyring`）」随评审 PR-1 退役；keyring 保留为 OAuth 订阅类（roadmap）的凭据落点〕。
 
 ### 12.7 提示注入防御（Prompt Injection Defense）
 
@@ -1373,7 +1373,7 @@ entities:
     - id: REQ-SHADOW-018
       class: non_functional
       title: 隐私与零遥测
-      statement: 默认零遥测（无默认网络外发），opt-in 崩溃报告，凭据经 OS keyring 存储。
+      statement: 默认零遥测（无默认网络外发），opt-in 崩溃报告，凭据不落明文配置与会话日志（来源为环境变量 / auth 文件两源）。
       priority: P0
       status: proposed
       scope: in
@@ -1433,14 +1433,14 @@ entities:
     - id: REQ-SHADOW-021
       class: functional
       title: Provider 生态与认证
-      statement: 支持 API-key provider（v1 基线）+ OAuth 订阅类 provider + 自定义 provider 扩展（Lua）+ 网络代理 + provider 解析顺序与模型目录离线缓存（后四项 roadmap/M2+）。
+      statement: 支持 API-key provider（v1 基线）+ OAuth 订阅类 provider + 自定义 provider 扩展（Lua）+ 网络代理（后三项 roadmap）+ provider 解析顺序。
       priority: P2
       status: proposed
       scope: in
       acceptance_criteria:
         - API-key DeepSeek / OpenAI 兼容 v1 可用
         - OAuth 订阅、自定义 provider、网络代理 进 roadmap
-        - 凭据入 keyring
+        - 凭据经环境变量 / auth 文件解析，不落明文
       dependencies:
         - REQ-SHADOW-007
       source_refs:

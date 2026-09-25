@@ -17,7 +17,8 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
 - DeepSeek 能力：`controlMethod`=automatic、`minCacheableTokens`=64、`warmUpSupported`=false、usage 字段 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
 - 默认模型：`deepseek-v4-flash`（可配 `deepseek-v4-pro`）
 - 传输：Chat Completions 兼容流式；不支持 Responses API
-- 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（按解析顺序）
+- 认证：API key，凭据来源为环境变量 → auth 文件（按解析顺序；[004 修订 2026-09-25 评审 PR-1]
+  OS 钥匙串来源随 keyring 槽位退役而移除，配置 keyring 来源在装配层显式报错）
 - 端点可配置：`provider.deepseek.base_url` 覆盖内置官方默认 `https://api.deepseek.com/v1`（自建网关/兼容代理），CLI 单点接线（用户需求 2026-08-23）
 - 错误处理：`429`/503 指数退避 + 抖动重试；网络错误对幂等请求自动重试
 - [004 修订 2026-09-02] 错误分类增列 `ProviderError::PromptTooLong { used, limit }`：
@@ -96,9 +97,9 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   测试:
     过滤: test_credential_resolution_order
     层级: 单元
-  假设 环境变量、auth 文件、keyring 三处均配置了 API key
+  假设 环境变量与 auth 文件均配置了 API key
   当 解析凭据
-  那么 环境变量优先于 auth 文件优先于 keyring
+  那么 环境变量优先于 auth 文件（[004 修订 2026-09-25 评审 PR-1] keyring 腿已退役）
 
 场景: 凭据不落日志
   测试:
@@ -140,13 +141,9 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   当 错误归约
   那么 产出无数字 `PromptTooLong`（走回退路径）且过程零 panic
 
-场景: 模型目录离线缓存
-  测试:
-    过滤: test_model_catalog_offline_cache
-    层级: 单元
-  假设 模型目录已刷新一次
-  当 离线检查模型目录
-  那么 目录可离线读取且无需网络
+<!-- [004 修订 2026-09-25 评审 PR-3] 「模型目录离线缓存」场景随 deepseek::model_catalog
+     死面退役删除（155 行零生产入口，025 纪律不留零调用 API）；req-021 语料的目录条款
+     偏差另行呈报需求层处置，不在本合约内私改。 -->
 
 ### Rule: base-url-override — 端点地址可配置覆盖默认
 <!-- lint-ack: verification-metadata-suggestion — 场景绑定的测试是纯配置字段断言（单元），无真实外部 I/O；「端点」字样触发启发式误报 -->

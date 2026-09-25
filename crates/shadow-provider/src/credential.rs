@@ -1,7 +1,10 @@
 //! Credential resolution and secret storage (contract 004 / REQ-SHADOW-021).
 //!
-//! Resolution order is fixed: **env var → auth file → keyring**. The resolver
-//! never logs or persists the plaintext key; [`Secret`] redacts on `Debug`/`Display`.
+//! Resolution order is fixed: **env var → auth file**. The OS-keyring leg was
+//! retired (review 2026-09-25 PR-1: the store had no production install
+//! point); configuring a `keyring` credential source is an explicit CLI
+//! assembly error. The resolver never logs or persists the plaintext key;
+//! [`Secret`] redacts on `Debug`/`Display`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -57,12 +60,8 @@ impl fmt::Display for Secret {
 #[derive(Debug, Error)]
 pub enum CredentialError {
     /// No credential found in any configured source.
-    #[error("no credential for {service}::{account} (env {var:?}, auth file, keyring)")]
-    NotFound {
-        service: String,
-        account: String,
-        var: String,
-    },
+    #[error("no credential for {var} (env, auth file or config key)")]
+    NotFound { var: String },
     /// The auth file could not be read or parsed.
     #[error("auth file {path} unreadable: {source}")]
     AuthFile {
@@ -73,12 +72,6 @@ pub enum CredentialError {
     /// The auth file is present but lacks the expected key.
     #[error("auth file {path} lacks `api_key`")]
     AuthFileMissingKey { path: PathBuf },
-    /// A keyring backend reported an error.
-    #[error("keyring error: {0}")]
-    Keyring(String),
-    /// No OS keyring backend is compiled in.
-    #[error("keyring backend not compiled in (enable the `keyring` feature)")]
-    KeyringUnavailable,
     /// The store is read-only: `set` is not supported (env vars and auth files
     /// are user-managed, never written by shadow). Previously this silently
     /// returned `Ok(())`, hiding a no-op write (contract 045).
@@ -86,7 +79,7 @@ pub enum CredentialError {
     Unsupported { store: &'static str },
 }
 
-/// A place that can store and retrieve secrets (env / file / OS keyring).
+/// A place that can store and retrieve secrets (env / file).
 pub trait SecretStore: Send + Sync + fmt::Debug {
     /// Retrieves the secret for `account` under this store, if any.
     fn get(&self, account: &str) -> Result<Option<Secret>, CredentialError>;
@@ -206,47 +199,9 @@ impl SecretStore for AuthFileStore {
     }
 }
 
-/// OS keyring-backed secret storage (feature `keyring`).
-///
-/// Not compiled into the default build; enable with `--features keyring` on
-/// production binaries.
-#[cfg(feature = "keyring")]
-#[derive(Debug, Clone)]
-pub struct KeyringStore {
-    service: String,
-}
-
-#[cfg(feature = "keyring")]
-impl KeyringStore {
-    /// Creates a store bound to the given keyring `service` name.
-    #[must_use]
-    pub fn new(service: impl Into<String>) -> Self {
-        Self {
-            service: service.into(),
-        }
-    }
-}
-
-#[cfg(feature = "keyring")]
-impl SecretStore for KeyringStore {
-    fn get(&self, account: &str) -> Result<Option<Secret>, CredentialError> {
-        let entry = keyring::Entry::new(&self.service, account)
-            .map_err(|e| CredentialError::Keyring(e.to_string()))?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(Secret::new(value))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(CredentialError::Keyring(e.to_string())),
-        }
-    }
-
-    fn set(&self, account: &str, secret: &Secret) -> Result<(), CredentialError> {
-        let entry = keyring::Entry::new(&self.service, account)
-            .map_err(|e| CredentialError::Keyring(e.to_string()))?;
-        entry
-            .set_password(secret.expose())
-            .map_err(|e| CredentialError::Keyring(e.to_string()))
-    }
-}
+/// The single credential account slot both stores serve (the auth file is
+/// read for its top-level `api_key`; the env leg ignores the account name).
+const API_KEY_ACCOUNT: &str = "api-key";
 
 /// Resolves provider credentials through the fixed precedence chain.
 #[derive(Clone)]
@@ -255,12 +210,7 @@ pub struct CredentialResolver {
     pub env_var: String,
     /// Optional auth file consulted after the environment.
     pub auth_file: Option<PathBuf>,
-    /// Keyring service and account names (used when a keyring store is set).
-    pub keyring_service: String,
-    /// Keyring account, e.g. `deepseek-api-key`.
-    pub keyring_account: String,
     env_reader: EnvReader,
-    keyring_store: Option<Arc<dyn SecretStore>>,
 }
 
 impl fmt::Debug for CredentialResolver {
@@ -268,8 +218,6 @@ impl fmt::Debug for CredentialResolver {
         f.debug_struct("CredentialResolver")
             .field("env_var", &self.env_var)
             .field("auth_file", &self.auth_file)
-            .field("keyring_service", &self.keyring_service)
-            .field("keyring_account", &self.keyring_account)
             .finish_non_exhaustive()
     }
 }
@@ -281,10 +229,7 @@ impl CredentialResolver {
         Self {
             env_var: env_var.into(),
             auth_file,
-            keyring_service: "shadow".to_owned(),
-            keyring_account: "api-key".to_owned(),
             env_reader: system_env_reader(),
-            keyring_store: None,
         }
     }
 
@@ -295,15 +240,7 @@ impl CredentialResolver {
         self
     }
 
-    /// Installs an OS-keyring-backed store (used by the CLI when the `keyring`
-    /// feature is enabled).
-    #[must_use]
-    pub fn with_keyring(mut self, store: Arc<dyn SecretStore>) -> Self {
-        self.keyring_store = Some(store);
-        self
-    }
-
-    /// Resolves the API key: env → auth file → keyring.
+    /// Resolves the API key: env → auth file.
     ///
     /// # Errors
     ///
@@ -315,12 +252,7 @@ impl CredentialResolver {
         if let Some(secret) = self.resolve_auth_file()? {
             return Ok(secret);
         }
-        if let Some(secret) = self.resolve_keyring()? {
-            return Ok(secret);
-        }
         Err(CredentialError::NotFound {
-            service: self.keyring_service.clone(),
-            account: self.keyring_account.clone(),
             var: self.env_var.clone(),
         })
     }
@@ -331,29 +263,15 @@ impl CredentialResolver {
             var: self.env_var.clone(),
             reader: Arc::clone(&self.env_reader),
         }
-        .get(&self.keyring_account)
+        .get(API_KEY_ACCOUNT)
     }
 
     /// Resolves from the auth file.
     pub fn resolve_auth_file(&self) -> Result<Option<Secret>, CredentialError> {
         match &self.auth_file {
-            Some(path) => AuthFileStore::new(path).get(&self.keyring_account),
+            Some(path) => AuthFileStore::new(path).get(API_KEY_ACCOUNT),
             None => Ok(None),
         }
-    }
-
-    /// Resolves from the keyring store, if installed.
-    pub fn resolve_keyring(&self) -> Result<Option<Secret>, CredentialError> {
-        match &self.keyring_store {
-            Some(store) => store.get(&self.keyring_account),
-            None => Ok(None),
-        }
-    }
-
-    /// True when a keyring-backed store is installed.
-    #[must_use]
-    pub fn has_keyring(&self) -> bool {
-        self.keyring_store.is_some()
     }
 
     /// The auth file path, if any.
@@ -369,31 +287,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::{AuthFileStore, CredentialResolver, EnvCredential, Secret, SecretStore};
-
-    /// In-memory secret store used to model a keyring slot in hermetic tests.
-    #[derive(Debug, Default)]
-    pub struct MemoryStore {
-        inner: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    }
-
-    impl SecretStore for MemoryStore {
-        fn get(&self, account: &str) -> Result<Option<Secret>, super::CredentialError> {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|e| super::CredentialError::Keyring(e.to_string()))?;
-            Ok(guard.get(account).cloned().map(Secret::new))
-        }
-
-        fn set(&self, account: &str, secret: &Secret) -> Result<(), super::CredentialError> {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| super::CredentialError::Keyring(e.to_string()))?;
-            guard.insert(account.to_owned(), secret.expose().to_owned());
-            Ok(())
-        }
-    }
 
     /// An env reader backed by a static map.
     fn reader_for(entries: &[(&str, &str)]) -> super::EnvReader {
@@ -500,20 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolution_keyring_last() {
-        let store = Arc::new(MemoryStore::default());
-        store
-            .set("api-key", &Secret::new("from-keyring".to_owned()))
-            .expect("memory store sets");
-        let resolver = CredentialResolver::new("SHADOW_TEST_KEYRING_LAST", None)
-            .with_env_reader(reader_for(&[]))
-            .with_keyring(store);
-        assert!(resolver.has_keyring());
-        let key = resolver.resolve().expect("resolves");
-        assert_eq!(key.expose(), "from-keyring");
-    }
-
-    #[test]
     fn test_not_found_error() {
         let resolver =
             CredentialResolver::new("SHADOW_TEST_MISSING", None).with_env_reader(reader_for(&[]));
@@ -522,31 +401,19 @@ mod tests {
     }
     #[test]
     fn test_credential_resolution_order() {
-        // All three sources present: env wins, then file, then keyring.
+        // Both remaining sources present: env wins over the auth file (the
+        // OS-keyring leg was retired — review 2026-09-25 PR-1 — so the chain
+        // is env → auth file).
         let (path, _guard) = temp_auth("api_key = \"from-file\"\n");
-        let store = Arc::new(MemoryStore::default());
-        store
-            .set("api-key", &Secret::new("from-keyring".to_owned()))
-            .expect("memory store sets");
         let resolver = CredentialResolver::new("SHADOW_TEST_ORDER", Some(path.clone()))
-            .with_env_reader(reader_for(&[("SHADOW_TEST_ORDER", "from-env")]))
-            .with_keyring(Arc::clone(&store) as Arc<dyn SecretStore>);
+            .with_env_reader(reader_for(&[("SHADOW_TEST_ORDER", "from-env")]));
         assert_eq!(resolver.resolve().expect("resolves").expose(), "from-env");
 
-        let resolver_no_env = CredentialResolver::new("SHADOW_TEST_ORDER", Some(path.clone()))
-            .with_env_reader(reader_for(&[]))
-            .with_keyring(Arc::clone(&store) as Arc<dyn SecretStore>);
+        let resolver_no_env = CredentialResolver::new("SHADOW_TEST_ORDER", Some(path))
+            .with_env_reader(reader_for(&[]));
         assert_eq!(
             resolver_no_env.resolve().expect("resolves").expose(),
             "from-file"
-        );
-
-        let resolver_file_only = CredentialResolver::new("SHADOW_TEST_ORDER", None)
-            .with_env_reader(reader_for(&[]))
-            .with_keyring(Arc::clone(&store) as Arc<dyn SecretStore>);
-        assert_eq!(
-            resolver_file_only.resolve().expect("resolves").expose(),
-            "from-keyring"
         );
     }
 

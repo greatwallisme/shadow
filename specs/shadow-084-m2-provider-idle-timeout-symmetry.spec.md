@@ -27,16 +27,20 @@ provider 层不变量，并以家族表驱动测试 + 结构守卫封死第四�
 - **OpenAI 配置面补齐**：`OpenAIProviderConfig` 增 `stream_idle_timeout: Duration` 字段
   （default `STREAM_IDLE_TIMEOUT`，常数从 deepseek 同名私有提升为 crate 级共享常数），CLI/SDK
   侧任何构造点按既有 deepseek 字段同构补齐（含 `Default`/builder 链）。
-- **idle 错误家族单源**：超时错误归入 `ProviderError::Network` 家族（与 deepseek 既有
-  `with_idle_timeout` 错误映射一致——idle 断流本质是网络半死，不新增错误变体），错误消息含
-  `idle` 语义词（`stream idle` 家族措辞），三面措辞单源（包装内部一处产生）。
+- **idle 错误家族单源**：超时错误归入 `ProviderError::Upstream { status: 0 }` 家族
+  （[084 修订 2026-09-25 评审 PR-9] 原文误写 `Network`，与本约负例场景、deepseek 既有映射及
+  095 裁定相抵，原地改正——idle 断流不是可合成的 `reqwest::Error`，归 `Upstream`，不新增
+  错误变体），错误消息含 `idle` 语义词（`stream idle` 家族措辞），三面措辞单源（包装内部
+  一处产生）。
 - **`test_idle_timeout_family` 家族表驱动测试**：新增表驱动测试逐适配器
   （deepseek/openai/anthropic）注入「接受请求后挂起不发字节」的本地 stub，断言三面均在
-  `stream_idle_timeout` 内以 `ProviderError::Network` 家族错误结束流（家族级断言，非单
-  适配器例证）。
-- **结构守卫（`test_idle_timeout_family_guard`）**：provider 测试内新增守卫——扫描三个适配器
-  mod.rs 的 `stream_chat` 尾部（`bytes_stream()` 之后）必须经 `with_idle_timeout` 包裹，
+  `stream_idle_timeout` 内以 `ProviderError::Upstream { status: 0 }` 家族错误结束流（家族级
+  断言，非单适配器例证）。
+- **结构守卫（`test_idle_timeout_family_guard`）**：provider 测试内新增守卫——扫描适配器
+  实现源码的 `stream_chat` 尾部（`bytes_stream()` 之后）必须经 `with_idle_timeout` 包裹，
   缺任何一面守卫即失败（对齐 081 守卫写法，扫描源码结构不扫注释）。
+  [084 修订 2026-09-25 评审 PR-4] 扫描形态从固定三文件清单改为目录扫描：凡生产段含
+  `impl Provider for` 的 src 源文件自动纳入，第四适配器零登记即受约束。
 - 既有行为零变化：deepseek 既有 idle 测试（`deepseek/mod.rs` tests）不回归；三适配器既有
   全部测试不回归。
 
@@ -58,7 +62,8 @@ provider 层不变量，并以家族表驱动测试 + 结构守卫封死第四�
 - 不改 `Provider` trait / `Streaming` 形状（idle 包裹是流内部机制，外部形状不变）
 - 不改 deepseek 既有 idle 行为语义（错误变体、超时值、STREAM_IDLE_TIMEOUT 常数值不变；
   216 修订：常数值放宽为 60s 家族同值，错误变体与措辞纪律不变，超时值冻结由 216 承接）
-- 不新增 ProviderError 变体（idle 断流归 Network 家族，沿用 deepseek 映射）
+- 不新增 ProviderError 变体（idle 断流归 `Upstream { status: 0 }` 家族，沿用 deepseek 映射；
+  [084 修订 2026-09-25 评审 PR-9] 原文 `Network` 系过时文本，改正）
 - 不做请求级（非流级）timeout（请求级已有 request_timeout 家族，不重叠）
 - 不引入重试/退避（idle 断流不自动重试；退避属 backoff.rs 既有机制，本合约不扩其语义；
   216 修订：provider 层纪律不变，core 流相位有界重试由 216 另立承接）
@@ -80,7 +85,7 @@ provider 层不变量，并以家族表驱动测试 + 结构守卫封死第四�
     | openai    | stream_idle_timeout      |
     | anthropic | stream_idle_timeout      |
   当 各自 `stream_chat` 后逐 chunk 消费
-  那么 三面均在 2s 内以 `ProviderError::Network` 家族错误结束流
+  那么 三面均在 2s 内以 `ProviderError::Upstream { status: 0 }` 家族错误结束流
   并且 错误消息含 `idle` 语义词（家族措辞单源）
 
 场景: OpenAI 配置字段默认值与 deepseek 同构（critical）

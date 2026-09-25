@@ -149,8 +149,6 @@ enum AnthropicEvent {
     MessageStop,
     #[serde(rename = "ping")]
     Ping,
-    #[serde(rename = "error")]
-    ErrorEvent { error: Option<Value> },
     #[serde(untagged)]
     Unknown(Value),
 }
@@ -243,7 +241,14 @@ fn parse_data(
             )));
         }
     };
-    if value.get("error").is_some() {
+    // Sole error entry (review 2026-09-25 PR-8): both the well-formed
+    // `{"type":"error","error":{...}}` frame and the bare malformed
+    // `{"type":"error"}` shape surface as an Upstream error here — the
+    // former `ErrorEvent` variant was unreachable for well-formed input and
+    // is gone, so there is exactly one error path.
+    let is_error_frame =
+        value.get("error").is_some() || value.get("type").and_then(Value::as_str) == Some("error");
+    if is_error_frame {
         return Err(ProviderError::Upstream {
             status: 200,
             message: value.get("error").map_or_else(
@@ -338,15 +343,6 @@ fn parse_data(
             // a breadcrumb instead of silently, so a degraded stream is
             // diagnosable.
             tracing::debug!(event = %raw, "dropping unknown Anthropic SSE event");
-        }
-        AnthropicEvent::ErrorEvent { error } => {
-            return Err(ProviderError::Upstream {
-                status: 200,
-                message: error.map_or_else(
-                    || "upstream reported an error event".to_owned(),
-                    |value| value.to_string(),
-                ),
-            });
         }
     }
     Ok(out)
@@ -832,6 +828,36 @@ mod tests {
         assert!(
             matches!(anthropic_err, crate::error::ProviderError::BadFrame(_)),
             "anthropic parser: {anthropic_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_error_frame_surfaces_upstream() {
+        // Both error shapes — the well-formed payload and the bare malformed
+        // `type:"error"` — surface as Upstream through the single early-exit
+        // entry (review 2026-09-25 PR-8); no dead event variant remains.
+        let chunks: Vec<_> = parse_sse(stream_from(&[
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
+        ]))
+        .collect()
+        .await;
+        assert!(
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                Err(crate::error::ProviderError::Upstream { status: 200, message })
+                    if message.contains("overloaded")
+            )),
+            "the well-formed error frame surfaces as Upstream: {chunks:?}"
+        );
+        let bare: Vec<_> = parse_sse(stream_from(&[r#"{"type":"error"}"#]))
+            .collect()
+            .await;
+        assert!(
+            bare.iter().any(|chunk| matches!(
+                chunk,
+                Err(crate::error::ProviderError::Upstream { status: 200, .. })
+            )),
+            "the bare malformed error frame still surfaces as Upstream: {bare:?}"
         );
     }
 }

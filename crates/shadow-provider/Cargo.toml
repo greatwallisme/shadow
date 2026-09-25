@@ -26,12 +26,9 @@ chrono = { workspace = true }
 regex = { workspace = true }
 toml = { workspace = true }
 bytes = "1.10"
-keyring = { version = "3.6.1", optional = true }
 
 [features]
 default = []
-# OS keyring-backed secret storage (linux native / macOS / windows).
-keyring = ["dep:keyring"]
 
 [lints]
 workspace = true

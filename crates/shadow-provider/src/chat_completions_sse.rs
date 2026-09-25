@@ -687,34 +687,42 @@ mod tests {
 
     #[test]
     fn test_adapters_share_sse_parser() {
-        // DeepSeek and OpenAI must delegate to the SAME parser function (with
-        // a parameterized usage mapper), not carry duplicate copies that can
-        // drift (contract 045).
-        for rel in ["src/deepseek/sse.rs", "src/openai/sse.rs"] {
-            let path = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), rel);
-            let source = std::fs::read_to_string(&path).expect("adapter sse source readable");
+        // Every chat-completions-family adapter must delegate to the SAME
+        // parser function (with a parameterized usage mapper), not carry
+        // duplicate copies that can drift (contract 045). Family membership
+        // is derived from content — any adapter whose production source
+        // targets `/chat/completions` — so a future fourth member is guarded
+        // without registering it (review 2026-09-25 PR-4).
+        let mut checked = Vec::new();
+        for (path, production) in crate::test_support::adapter_sources() {
+            if !production.contains("/chat/completions") {
+                continue;
+            }
+            let sse_path = path.parent().expect("adapter dir").join("sse.rs");
+            let source = std::fs::read_to_string(&sse_path).expect("adapter sse source readable");
             assert!(
                 source.contains("chat_completions_sse"),
-                "{rel} must delegate to the shared parser"
+                "{} must delegate to the shared parser",
+                sse_path.display()
             );
             assert!(
                 !source.contains("struct SseState")
                     && !source.contains("fn parse_data")
                     && !source.contains("fn flush_tool_fragments"),
-                "{rel} must not carry a duplicate parser copy"
+                "{} must not carry a duplicate parser copy",
+                sse_path.display()
             );
+            assert!(
+                source.contains("shared_parse_sse(bytes, ") && source.contains("_usage, true)"),
+                "{} must reference the shared parse_sse entry point",
+                sse_path.display()
+            );
+            checked.push(sse_path.display().to_string());
         }
-        // Both wrappers reference the shared parse_sse entry point.
-        let deepseek = std::fs::read_to_string(format!(
-            "{}/src/deepseek/sse.rs",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .expect("deepseek sse source");
-        let openai =
-            std::fs::read_to_string(format!("{}/src/openai/sse.rs", env!("CARGO_MANIFEST_DIR")))
-                .expect("openai sse source");
-        assert!(deepseek.contains("shared_parse_sse(bytes, deepseek_usage, true)"));
-        assert!(openai.contains("shared_parse_sse(bytes, openai_usage, true)"));
+        assert!(
+            checked.len() >= 2,
+            "the chat-completions family must be non-empty: {checked:?}"
+        );
     }
 
     #[tokio::test]

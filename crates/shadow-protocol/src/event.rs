@@ -71,8 +71,8 @@ pub struct EventOrigin {
 
 /// The `DebugTrace` category vocabulary (contract 191): the single source
 /// every reporting surface references — provider adapters (request /
-/// response), the backoff retry helper, the config-reload diff and the
-/// TurnUsage bridge. Plain string constants rather than an enum: the wire
+/// response / warm-up), the backoff retry helper, the config-reload diff and
+/// the TurnUsage bridge. Plain string constants rather than an enum: the wire
 /// carries the category as a field and a new surface joins by adding one
 /// constant, not by touching every consumer match. Consumers import THESE,
 /// never a literal (the `test_debug_categories_single_source` structural
@@ -87,18 +87,24 @@ pub const DEBUG_CATEGORY_CONFIG_RELOAD: &str = "config_reload";
 /// The per-turn cache-usage surface: the debug redundancy forward of the
 /// persisted [`EventKind::TurnUsage`] (dim timeline row under `--debug`).
 pub const DEBUG_CATEGORY_CACHE_USAGE: &str = "cache_usage";
+/// The provider warm-up outcome surface (review 2026-09-25 PR-2/PR-10): one
+/// trace per anthropic warm-up attempt, success or failure — a failed
+/// pre-write is a diagnosable degradation (the turn pays an all-miss cache
+/// round), never a silent one.
+pub const DEBUG_CATEGORY_PROVIDER_WARMUP: &str = "provider_warmup";
 
 /// Every DebugTrace category, declaration order (contract 191): the
 /// declaration-order face the crate's own guard test enumerates HERE, never a
 /// local literal list. No runtime consumer matches on this array today (the
 /// debug face filters by category value); a new category joins it in lockstep
 /// with the `DEBUG_CATEGORY_*` constant.
-pub const DEBUG_CATEGORIES: [&str; 5] = [
+pub const DEBUG_CATEGORIES: [&str; 6] = [
     DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE,
     DEBUG_CATEGORY_RETRY_BACKOFF,
     DEBUG_CATEGORY_CONFIG_RELOAD,
     DEBUG_CATEGORY_CACHE_USAGE,
+    DEBUG_CATEGORY_PROVIDER_WARMUP,
 ];
 
 /// The `SessionTitleSet` source written by the `/rename` command
@@ -3578,17 +3584,18 @@ mod tests {
 
     #[test]
     fn test_debug_categories_single_source() {
-        // Contract 191: the five category constants are the single
-        // vocabulary. Traversal face: the array enumerates exactly the five
+        // Contract 191: the six category constants are the single
+        // vocabulary. Traversal face: the array enumerates exactly the six
         // distinct values.
-        assert_eq!(DEBUG_CATEGORIES.len(), 5);
+        assert_eq!(DEBUG_CATEGORIES.len(), 6);
         assert_eq!(DEBUG_CATEGORY_PROVIDER_REQUEST, "provider_request");
         assert_eq!(DEBUG_CATEGORY_PROVIDER_RESPONSE, "provider_response");
         assert_eq!(DEBUG_CATEGORY_RETRY_BACKOFF, "retry_backoff");
         assert_eq!(DEBUG_CATEGORY_CONFIG_RELOAD, "config_reload");
         assert_eq!(DEBUG_CATEGORY_CACHE_USAGE, "cache_usage");
+        assert_eq!(DEBUG_CATEGORY_PROVIDER_WARMUP, "provider_warmup");
         let distinct: std::collections::HashSet<_> = DEBUG_CATEGORIES.iter().collect();
-        assert_eq!(distinct.len(), 5, "no duplicate categories");
+        assert_eq!(distinct.len(), 6, "no duplicate categories");
         // Structural face: no reporting consumer (provider adapters and
         // backoff, the config diff, the core bridge, the CLI assembly)
         // spells a category literal in production sources — they reference

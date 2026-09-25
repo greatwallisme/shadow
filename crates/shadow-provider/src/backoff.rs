@@ -396,6 +396,25 @@ mod tests {
                 "{name} must consult the shared source"
             );
         }
+        // Poisoned-lock policy (review 2026-09-25 PR-5): all three adapters
+        // read the breaker fail-CLOSED on a poisoned lock (the DeepSeek
+        // `map_or` form) — a `.expect` panic or a fail-open `is_ok_and`
+        // breaks the family-unified reliability envelope this guard pins.
+        let anthropic = include_str!("anthropic/mod.rs");
+        for (name, source) in [
+            ("deepseek/mod.rs", deepseek),
+            ("openai/mod.rs", openai),
+            ("anthropic/mod.rs", anthropic),
+        ] {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            // Whitespace-collapsed needle: rustfmt may wrap the method chain,
+            // the call SHAPE is the invariant under guard.
+            let collapsed: String = production.split_whitespace().collect();
+            assert!(
+                collapsed.contains("breaker.lock().map_or(true,"),
+                "{name} must read the breaker fail-closed on a poisoned lock"
+            );
+        }
     }
 
     #[test]

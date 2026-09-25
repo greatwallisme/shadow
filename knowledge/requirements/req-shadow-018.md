@@ -9,7 +9,11 @@ tags: [non_functional, privacy]
 
 ## Problem
 
-默认零遥测、无任何默认网络外发；崩溃报告 opt-in；凭据经 OS keyring 存储，不落明文配置与会话日志。
+默认零遥测、无任何默认网络外发；崩溃报告 opt-in；provider 凭据不落明文配置与会话日志，
+凭据来源为环境变量 / auth 文件两源。
+〔2026-09-25 修订：原「凭据经 OS keyring 存储」随评审 PR-1 移除——keyring 槽位生产零安装点，
+用户定夺退役；OS keyring 保留为未来 OAuth 订阅类凭据的 roadmap 落点（PRD §7.9），
+不再是 v1 API-key 凭据的义务。〕
 
 ## Requirements
 
@@ -17,7 +21,7 @@ tags: [non_functional, privacy]
 
 [REQ-SHADOW-018] 崩溃报告 MUST 仅在用户明确同意后发送。
 
-[REQ-SHADOW-018] provider 凭据 MUST 经 OS keyring 存储，不落明文配置文件，不写入会话日志。
+[REQ-SHADOW-018] provider 凭据 MUST 不落明文配置文件，不写入会话日志，凭据来源为环境变量与 auth 文件两源（原「经 OS keyring 存储」半句随 2026-09-25 评审 PR-1 退役移除）。
 
 ## Scenarios
 
@@ -35,6 +39,11 @@ Scenario: 凭据不落明文
   Given 已配置 provider key
   When 检查配置文件与会话日志
   Then key 明文不存在于两者（文件检索无结果）
+
+Scenario: 凭据缺失显式报错
+  Given 环境变量与 auth 文件均未配置凭据
+  When 发起请求
+  Then 返回显式凭据错误且无任何网络外发
 
 ## Dependencies
 

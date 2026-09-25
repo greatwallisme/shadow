@@ -20,13 +20,14 @@ use crate::error::ProviderError;
 use crate::openai::EffortLevel;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
+/// Default stream idle timeout — re-export of the crate-level single source
+/// (contract 084 family symmetry; review 2026-09-25 PR-6 removed the second
+/// literal so "three adapters, one value" has no untracked copy).
+pub use crate::STREAM_IDLE_TIMEOUT;
 /// Minimum cacheable prefix (shared reliability constant).
 pub use crate::capability::MIN_CACHEABLE_TOKENS;
 /// Default request timeout for the Messages API (shared reliability constant).
 pub use crate::capability::REQUEST_TIMEOUT;
-/// Default stream idle timeout (60s, family-aligned with the crate default
-/// since contract 216; the wrapper itself is the shared crate-level source).
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
 // Requests with no explicit `max_tokens` resolve their output ceiling from
@@ -396,7 +397,13 @@ impl AnthropicProvider {
 
     /// True when the circuit breaker is open and cooling down.
     fn breaker_is_open(&self) -> bool {
-        self.breaker.lock().is_ok_and(|breaker| breaker.is_open())
+        // Poisoned-lock policy is family-unified on the DeepSeek form
+        // (review 2026-09-25 PR-5): a poisoned lock fails CLOSED — the
+        // breaker reads as tripped and the request is rejected with a
+        // visible `CircuitOpen`, never silently allowed through.
+        self.breaker
+            .lock()
+            .map_or(true, |breaker| breaker.is_open())
     }
 
     /// Records a failure on the circuit breaker.
@@ -677,10 +684,11 @@ impl AnthropicProvider {
     /// The warm-up shares the system + tools prefix with subsequent requests
     /// and carries the same thinking/effort configuration; a mismatched
     /// follow-up is rejected by the latch. On failure the provider falls back
-    /// to un-warmed requests, the error enters the event stream, and the
-    /// latch is released — a failed attempt must not pin the configuration
-    /// (the user correcting thinking/effort and retrying is the expected
-    /// recovery, not a cache-breaking flip).
+    /// to un-warmed requests, the failure is diagnosable (a `provider_warmup`
+    /// debug report plus a tracing warning — review 2026-09-25 PR-2, never
+    /// silent), and the latch is released — a failed attempt must not pin the
+    /// configuration (the user correcting thinking/effort and retrying is the
+    /// expected recovery, not a cache-breaking flip).
     ///
     /// # Errors
     ///
@@ -832,7 +840,25 @@ impl Provider for AnthropicProvider {
                 }
             });
             if should_warm {
-                let _ = self.warm_up(&request).await;
+                let warmup_result = self.warm_up(&request).await;
+                // A failed warm-up is a diagnosable degradation (the first
+                // turn pays an all-miss cache round), never a silent one
+                // (review 2026-09-25 PR-2): the outcome goes out through the
+                // debug sink — status sourced via the public `warmup_status()`
+                // observability face, its production consumer (PR-10) — and
+                // the tracing log, while the request proceeds un-warmed per
+                // the contract 028 fallback.
+                let status = self.warmup_status();
+                crate::debug::report(&self.debug_sink, || {
+                    crate::debug::warmup_report(status, warmup_result.as_ref().err())
+                });
+                if let Err(error) = &warmup_result {
+                    tracing::warn!(
+                        provider = "anthropic",
+                        error = %error,
+                        "warm-up failed; falling back to an un-warmed request"
+                    );
+                }
             }
             self.latch_config(&snapshot)?;
             // The circuit breaker rejection happens here, AFTER the warm-up
@@ -877,7 +903,7 @@ impl Provider for AnthropicProvider {
             let mut retry_after: Option<Duration> = None;
             // Contract 191: one redacted request summary per dispatch cycle
             // (the body is fixed across retry attempts; the best-effort
-            // warm-up pre-write is not separately traced).
+            // warm-up pre-write carries its own `provider_warmup` trace).
             crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
             loop {
                 // Re-check the breaker before every dispatch so an open

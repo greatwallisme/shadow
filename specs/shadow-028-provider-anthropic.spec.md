@@ -109,7 +109,18 @@ satisfies: [REQ-SHADOW-007]
     层级: 单元
   假设 预热请求失败
   当 处理
-  那么 回退到无预热请求且错误进入事件流
+  那么 回退到无预热请求且失败经诊断面可见（[028 修订 2026-09-25 评审 PR-2] `provider_warmup`
+    调试报告 + tracing 警告；原「错误进入事件流」在 Provider trait 单 `Result` 出口下不可能
+    成立，文本归真），回合继续
+
+场景: 生产路径预热失败产出诊断信号
+  测试:
+    过滤: test_warmup_failure_reports_diagnostic
+    层级: 单元
+  假设 生产 `stream_chat` 路径上预热请求被真实端点拒绝且已挂接 debug sink
+  当 后续正常请求照常发出并完成
+  那么 流正常返回且 sink 收到 `provider_warmup` 失败报告（状态经公共 `warmup_status()` 取，
+    非静默吞错）
 
 场景: 断点超限降级
   测试:

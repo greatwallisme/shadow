@@ -111,10 +111,11 @@ pub(crate) fn build_provider(
 }
 
 /// [`build_provider`] under an explicit startup profile (contract 207): the
-/// OS-keyring leg of the credential chain is a discovery face the Minimal
-/// profile never consults — the env / auth-file / config-key chain resolves
-/// exactly as before. The entry points without a profile face (rpc) keep
-/// the Full-delegating wrapper unchanged.
+/// OS-keyring leg of the credential chain is retired entirely (review
+/// 2026-09-25 PR-1 — a configured keyring source is an assembly error in
+/// both profiles), and the Minimal profile reports a missing credential at
+/// assembly instead of deferring it to request time. The entry points
+/// without a profile face (rpc) keep the Full-delegating wrapper unchanged.
 pub(crate) fn build_provider_for_profile(
     fixture: Option<&str>,
     config: Option<&shadow_config::Config>,
@@ -288,7 +289,7 @@ fn anthropic_config(
 }
 
 /// Resolves a provider key: config inline/env first, then the documented
-/// env → auth file → keyring chain delegated to [`CredentialResolver`].
+/// env → auth file chain delegated to [`CredentialResolver`].
 ///
 /// Returns `None` when no source holds a key (the provider then fails at
 /// request time), and `Err` when a configured source is misconfigured so the
@@ -304,11 +305,11 @@ pub(crate) fn resolve_provider_key(
 }
 
 /// [`resolve_provider_key`] under an explicit startup profile (contract 207):
-/// the OS-keyring leg is a discovery face the Minimal profile never
-/// consults. The env / auth-file / config-key chain is untouched; a
-/// keyring-only setup fails the Minimal assembly with the explicit
-/// credential error instead of silently deferring to a per-request auth
-/// failure (the same classified-startup discipline as contract 048).
+/// the env / auth-file / config-key chain is untouched; a configured keyring
+/// source errors in both profiles (review 2026-09-25 PR-1 — the leg is
+/// retired), and a missing credential fails the Minimal assembly with the
+/// explicit startup error instead of silently deferring to a per-request
+/// auth failure (the same classified-startup discipline as contract 048).
 pub(crate) fn resolve_provider_key_for_profile(
     config: Option<&shadow_config::Config>,
     provider_name: &str,
@@ -339,28 +340,17 @@ pub(crate) fn resolve_provider_key_for_profile(
             }
         }
         Some(CredentialSource::Keyring(_)) => {
-            // Contract 207: under Minimal the keyring slot is closed before
-            // any resolution is attempted — nothing it could find would
-            // change the outcome (the configured source IS the keyring).
-            if startup_profile.is_minimal() {
-                return Err(format!(
-                    "provider `{provider_name}` configures credential source `keyring`; the \
-                     minimal profile does not read the OS keyring — set an env var or \
-                     `auth_file` instead"
-                ));
-            }
-            // Keyring requires a build with the `keyring` feature; the env
-            // fallback keeps the documented behavior.
-            let resolver = CredentialResolver::new(provider_env_var(provider_name), None);
-            match resolver.resolve() {
-                Ok(secret) => Ok(Some(secret)),
-                Err(CredentialError::NotFound { .. }) => Err(
-                    "credential source `keyring` requires a build with the `keyring` feature; \
-                     set an env var or `auth_file` instead"
-                        .to_owned(),
-                ),
-                Err(e) => Err(format!("credential resolution failed: {e}")),
-            }
+            // The OS-keyring credential source is retired (review 2026-09-25
+            // PR-1: the resolver's keyring slot had no production install
+            // point). A configured `keyring` source is an explicit assembly
+            // error in BOTH profiles — never a silent env fallback that would
+            // mask the stale configuration.
+            let _ = startup_profile;
+            Err(format!(
+                "provider `{provider_name}` configures credential source `keyring`; this build \
+                 does not provide an OS keyring credential source — set an env var or \
+                 `auth_file` instead"
+            ))
         }
         None | Some(CredentialSource::None) => {
             // No credential configured: fall back to the conventional env var.
@@ -369,14 +359,14 @@ pub(crate) fn resolve_provider_key_for_profile(
                 Ok(secret) => Ok(Some(secret)),
                 Err(CredentialError::NotFound { .. }) => {
                     if startup_profile.is_minimal() {
-                        // Contract 207: with env and config key both absent,
-                        // the only remaining leg of the documented chain is
-                        // the OS keyring — the Minimal profile reports the
-                        // missing credential explicitly instead of deferring
-                        // to a per-request auth failure.
+                        // Contract 207: the Minimal profile reports the
+                        // missing credential explicitly at assembly instead
+                        // of deferring to a per-request auth failure. (The
+                        // OS-keyring leg this message used to name was
+                        // retired — review 2026-09-25 PR-1.)
                         Err(format!(
                             "no credential for `{provider_name}` (env {}, auth file or config \
-                             key); the minimal profile does not consult the OS keyring",
+                             key); the minimal profile reports the missing credential at startup",
                             provider_env_var(provider_name)
                         ))
                     } else {
@@ -11611,11 +11601,11 @@ mod tests {
     }
 
     #[test]
-    fn test_minimal_keyring_only_credentials_error() {
-        // Contract 207: with env and config key both absent, the only
-        // remaining leg is the OS keyring — Minimal fails the assembly with
-        // the explicit credential error instead of falling back (Full keeps
-        // its deferred Ok(None), byte-identical to the pre-207 behavior).
+    fn test_minimal_missing_credentials_error_explicit() {
+        // Contract 207 (review 2026-09-25 PR-1 revision): with env and config
+        // key both absent, Minimal fails the assembly with the explicit
+        // credential error at startup (the retired OS-keyring leg is no
+        // longer named), while Full keeps its deferred Ok(None).
         let var = "SHADOWTEST207B_API_KEY";
         // SAFETY: single-threaded test; the unique variable name must not
         // leak into any other test's resolution.
@@ -11625,10 +11615,14 @@ mod tests {
             "shadowtest207b",
             shadow_protocol::StartupProfile::Minimal,
         )
-        .expect_err("the keyring-only setup errors under Minimal");
+        .expect_err("the missing credential errors under Minimal");
         assert!(
-            error.contains("minimal profile does not consult the OS keyring"),
-            "the error names the closed keyring leg: {error}"
+            error.contains("minimal profile reports the missing credential"),
+            "the error names the startup-report face: {error}"
+        );
+        assert!(
+            !error.contains("keyring"),
+            "the retired keyring leg is not referenced: {error}"
         );
         assert!(
             error.contains("SHADOWTEST207B_API_KEY"),
@@ -11641,6 +11635,40 @@ mod tests {
         )
         .expect("full keeps the deferred face");
         assert!(full.is_none(), "control: Full defers to request time");
+    }
+
+    #[test]
+    fn test_keyring_credential_source_errors_in_both_profiles() {
+        // Review 2026-09-25 PR-1: the OS-keyring source is retired — a
+        // configured keyring credential source is an explicit assembly error
+        // under BOTH profiles, never a silent env fallback or a misleading
+        // feature-gate message.
+        let (dir, _guard) = temp_dir();
+        // The keyring source key is a security key, so it must come from a
+        // trusted layer (the project would be stripped); the global layer
+        // sets it here.
+        let global = toml::from_str("[provider.shadowtest207c]\nkeyring = \"shadow/ctx\"\n")
+            .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .with_project_dir(&dir)
+            .load()
+            .expect("loads merged config");
+        // SAFETY: single-threaded test; the unique variable name must not
+        // leak into any other test's resolution.
+        unsafe { std::env::remove_var("SHADOWTEST207C_API_KEY") };
+        for profile in [
+            shadow_protocol::StartupProfile::Minimal,
+            shadow_protocol::StartupProfile::Full,
+        ] {
+            let error =
+                super::resolve_provider_key_for_profile(Some(&config), "shadowtest207c", profile)
+                    .expect_err("the keyring source errors");
+            assert!(
+                error.contains("does not provide an OS keyring credential source"),
+                "the error names the retirement: {error}"
+            );
+        }
     }
 
     #[tokio::test]

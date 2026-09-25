@@ -15,11 +15,15 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
 
 - 传输：OpenAI Chat Completions（`/chat/completions`），不支持 Responses API（`/v1/responses`）
 - 能力模型：`controlMethod`=automatic、`warmUpSupported`=false、usage 映射 `cached_tokens`
-- 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（与合约 004 同一解析链）
+- 认证：API key，凭据来源为环境变量 → auth 文件（与合约 004 同一解析链；
+  [021 修订 2026-09-25 评审 PR-1] OS 钥匙串来源随 keyring 槽位退役而移除，配置 keyring
+  来源在装配层显式报错）
 - 端点可配置：`provider.openai.base_url` 覆盖内置官方默认 `https://api.openai.com/v1`（自建/第三方兼容服务），CLI 单点接线（用户需求 2026-08-23）
 - 缓存参数 `prompt_cache_key` / `prompt_cache_retention` 经 `chat.completions.create` 传入
 - 全自动缓存精确前缀；最小可缓存 `1024` tok；静态内容在前、可变内容在后
-- TTL：对支持 24h retention 的模型显式 `prompt_cache_retention: "24h"`；idle 续命（>5min 前置 warm 请求）
+- TTL：显式 `prompt_cache_retention: "24h"` 一律随请求发送（[021 修订 2026-09-25 评审 PR-7]
+  原文「对支持 24h retention 的模型」无能力位实现，收口为无条件发送——不引入模型族硬编码）；
+  idle 续命（>5min 前置 warm 请求）退役（无实现、无测试、无能力位，死决策随实现撤销）
 - `prompt_cache_key` clamp 到 64 字符
 - 度量：`usage.prompt_tokens_details.cached_tokens`
 - 推理控制：Effort 四档 `low` / `medium` / `high` / `max`、`fast` mode、`thinking`，映射到 provider 推理参数，遵循门闩纪律（§7.1）
@@ -66,7 +70,7 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
     层级: 集成
   假设 OpenAI 兼容 API key 已配置
   当 认证并发起请求
-  那么 返回 200 且凭据解析顺序为环境变量优先于 auth 文件优先于 keyring
+  那么 返回 200 且凭据解析顺序为环境变量优先于 auth 文件
 
 ### Rule: openai-cache — 缓存
 
@@ -74,7 +78,7 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
   测试:
     过滤: test_prompt_cache_key_routing
     层级: 单元
-  假设 模型支持 24h retention
+  假设 任一模型与端点（`prompt_cache_retention` 无条件发送，无能力位门控）
   当 发起请求
   那么 请求携带 `prompt_cache_key`（clamp 到 64 字符）与 `prompt_cache_retention: "24h"`，且前缀为精确全自动缓存（最小可缓存 `1024` tok）
 
