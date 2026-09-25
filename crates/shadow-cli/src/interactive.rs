@@ -801,7 +801,8 @@ async fn run_tui(
     // and disk leave the startup path in lockstep (a corrupt store skips
     // the fold, same face as the mid-session reconcile).
     if let Some(id) = session_id.as_deref() {
-        reconcile_task_display(&agent, &mut model, id);
+        let cwd = agent.tool_context().cwd.clone();
+        reconcile_task_display(&cwd, &mut model, id);
     }
     // Stripped security keys land on the timeline, not stderr: inside the
     // alternate screen the pre-session print never reaches the operator,
@@ -1314,6 +1315,11 @@ pub(crate) async fn run_compact_command(
 pub(crate) struct PartialCompactOutcome {
     pub session_id: Option<String>,
     pub notice: String,
+    /// Set when the task-store carry to the child failed after the pivot
+    /// itself succeeded (the same shape [`CompactOutcome::task_carry_warning`]
+    /// carries for `/compact`): the caller folds the child's on-disk truth
+    /// so display and store leave in lockstep (contract 174 revision).
+    pub task_carry_warning: Option<String>,
 }
 
 /// Opens the `/compact select` pivot picker (contract 199): the active
@@ -1474,12 +1480,18 @@ pub(crate) async fn run_partial_compact_command(
     // Contract 174 revision: a pivot fork CONTINUES the work — the task
     // store carries to the child id and the identity cell re-points, but
     // only AFTER the persist succeeded: a failed round keeps the parent
-    // identity with no half-switched state (contract 073).
-    let carry_note =
+    // identity with no half-switched state (contract 073). A carry failure
+    // rides out structurally so the caller folds the child's on-disk truth
+    // (display and store in lockstep) alongside the operator notice.
+    let task_carry_warning: Option<String> =
         match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child) {
-            Ok(()) => String::new(),
-            Err(e) => format!(" — WARNING: the task list did not move ({e})"),
+            Ok(()) => None,
+            Err(e) => Some(e.to_string()),
         };
+    let carry_note = task_carry_warning
+        .as_deref()
+        .map(|e| format!(" — WARNING: the task list did not move ({e})"))
+        .unwrap_or_default();
     let notice = format!(
         "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation{}",
         direction.as_str(),
@@ -1489,6 +1501,7 @@ pub(crate) async fn run_partial_compact_command(
     Ok(PartialCompactOutcome {
         session_id: Some(child),
         notice,
+        task_carry_warning,
     })
 }
 
@@ -1503,12 +1516,18 @@ pub(crate) async fn run_partial_compact_command(
 /// revision): the disk truth wins over a stale final snapshot event, so a
 /// close-arm sweep or a fork carry is never rendered as a ghost list. Pure
 /// read; a CORRUPT store skips the fold — the replayed event-stream rows
-/// stay up rather than a parse failure wiping the panel.
-fn reconcile_task_display(agent: &AgentLoop, model: &mut Model, session_id: &str) {
-    let cwd = agent.tool_context().cwd.clone();
-    let path = shadow_core::tooling::TaskStore::path(&cwd, session_id);
+/// stay up rather than a parse failure wiping the panel. Every call is a
+/// session switch, so the fold is passive on both counts: the previous
+/// session's linger anchors are cleared first (ids restart from "1" per
+/// store — stale anchors would adjudicate the new list on the old clock),
+/// and the panel stays CLOSED (the auto-open is the mutation fold's job —
+/// the audit's "first create/update" letter and the CC resume parity).
+fn reconcile_task_display(cwd: &std::path::Path, model: &mut Model, session_id: &str) {
+    let path = shadow_core::tooling::TaskStore::path(cwd, session_id);
     if let Ok(file) = shadow_core::tooling::TaskStore::load(&path) {
+        model.reset_task_linger_anchors();
         model.apply_task_snapshot(&shadow_core::tooling::task_snapshots(&file));
+        model.tasks_panel_open = false;
     }
 }
 
@@ -1521,8 +1540,9 @@ fn reconcile_task_display(agent: &AgentLoop, model: &mut Model, session_id: &str
 /// store, an invalid id) surfaces as an operator notice instead of being
 /// swallowed.
 fn carry_then_refold(agent: &mut AgentLoop, model: &mut Model, from: &str, to: &str, label: &str) {
-    match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), from, to) {
-        Ok(()) => reconcile_task_display(agent, model, to),
+    let cwd = agent.tool_context().cwd.clone();
+    match carry_over_and_repoint(agent, &cwd, from, to) {
+        Ok(()) => reconcile_task_display(&cwd, model, to),
         Err(e) => model.error_notice(format!("task list did not move to {label}: {e}")),
     }
 }
@@ -2173,7 +2193,8 @@ pub(crate) fn resume_into_session(
     // the fold (the replayed rows stay) instead of a parse failure wiping
     // the panel. Continuation-fork arms carry the store AFTER this fn
     // returns and re-reconcile there (display and store leave in lockstep).
-    reconcile_task_display(agent, model, target);
+    let cwd = agent.tool_context().cwd.clone();
+    reconcile_task_display(&cwd, model, target);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
         .session_title(target)
@@ -2433,16 +2454,11 @@ fn dispatch_task_panel_key(
             if key.kind == crossterm::event::KeyEventKind::Press
                 && key.code == crossterm::event::KeyCode::Esc
     );
-    let is_ctrl_c_press = close_on_ctrl_c
-        && matches!(
-            event,
-            crossterm::event::Event::Key(key)
-                if key.kind == crossterm::event::KeyEventKind::Press
-                    && key.code == crossterm::event::KeyCode::Char('c')
-                    && key
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL)
-        );
+    // The Ctrl+C half rides the router's single-source predicate: if the
+    // interrupt vocabulary ever evolves (a new chord spelling, an enhanced
+    // protocol shape), the panel's close key and the router's interrupt key
+    // drift together instead of apart (contract 174 revision).
+    let is_ctrl_c_press = close_on_ctrl_c && is_ctrl_c(event);
     if (!is_esc_press && !is_ctrl_c_press) || !model.tasks_panel_open {
         return false;
     }
@@ -3650,30 +3666,36 @@ async fn event_loop(
                     };
                     let started = std::time::Instant::now();
                     let sid = session_id.clone();
-                    let partial_fut = run_partial_compact_command(
-                        agent,
-                        store.as_ref(),
-                        sid.as_deref(),
-                        direction,
-                        pivot,
-                    );
-                    tokio::pin!(partial_fut);
-                    let result = loop {
-                        let elapsed = started.elapsed().as_secs();
-                        tokio::select! {
-                            biased;
-                            result_candidate = &mut partial_fut => {
-                                break result_candidate;
-                            }
-                            _ = shutdown_rx.changed() => {
-                                let _ = shutdown_rx.borrow();
-                                break Err("partial compaction canceled.".to_owned());
-                            }
-                            () = tokio::time::sleep(std::time::Duration::from_millis(
-                                COMPACT_SPINNER_TICK_MS,
-                            )) => {
-                                model.activity = model.activity.advance(elapsed);
-                                let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                    // The future lives in a block so its agent borrow ends
+                    // before the outcome arm: the carry-failure fold there
+                    // reads the store through `agent` again (contract 174
+                    // revision).
+                    let result = {
+                        let partial_fut = run_partial_compact_command(
+                            agent,
+                            store.as_ref(),
+                            sid.as_deref(),
+                            direction,
+                            pivot,
+                        );
+                        tokio::pin!(partial_fut);
+                        loop {
+                            let elapsed = started.elapsed().as_secs();
+                            tokio::select! {
+                                biased;
+                                result_candidate = &mut partial_fut => {
+                                    break result_candidate;
+                                }
+                                _ = shutdown_rx.changed() => {
+                                    let _ = shutdown_rx.borrow();
+                                    break Err("partial compaction canceled.".to_owned());
+                                }
+                                () = tokio::time::sleep(std::time::Duration::from_millis(
+                                    COMPACT_SPINNER_TICK_MS,
+                                )) => {
+                                    model.activity = model.activity.advance(elapsed);
+                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                                }
                             }
                         }
                     };
@@ -3698,6 +3720,18 @@ async fn event_loop(
                                 session_id.as_deref(),
                                 memory_tx.as_ref(),
                             );
+                            // A failed carry switched the identity onto an
+                            // empty child store: fold the child's on-disk
+                            // truth so display and store leave in lockstep —
+                            // the same semantics the rewind / picker refold
+                            // carry (contract 174 revision); the pivot notice
+                            // already reports that the list did not move.
+                            if outcome.task_carry_warning.is_some()
+                                && let Some(active_id) = session_id.as_deref()
+                            {
+                                let cwd = agent.tool_context().cwd.clone();
+                                reconcile_task_display(&cwd, model, active_id);
+                            }
                             shadow_tui::render::insert_pivot_notice(
                                 &mut model.blocks,
                                 pivot,
@@ -4479,34 +4513,39 @@ async fn submit_route(
             // The session id is cloned so the outcome arm can
             // reassign the pointer after the future completes.
             let sid = session_id.clone();
-            let compact_fut = run_compact_command(
-                agent,
-                store,
-                sid.as_deref(),
-                instructions.as_deref(),
-                &compactor,
-            );
-            tokio::pin!(compact_fut);
-            let result = loop {
-                let elapsed = started.elapsed().as_secs();
-                tokio::select! {
-                    biased;
-                    result_candidate = &mut compact_fut => {
-                        break result_candidate;
-                    }
-                    _ = shutdown_rx.changed() => {
-                        // The session is going down: abandon the
-                        // round (the future is dropped here; the
-                        // round persists nothing until it returns,
-                        // so no half-persisted state exists).
-                        let _ = shutdown_rx.borrow();
-                        break Err("compaction canceled.".to_owned());
-                    }
-                    () = tokio::time::sleep(std::time::Duration::from_millis(
-                        COMPACT_SPINNER_TICK_MS,
-                    )) => {
-                        model.activity = model.activity.advance(elapsed);
-                        let _ = terminal.draw(|frame| renderer.draw(frame, model));
+            // The future lives in a block so its agent borrow ends before
+            // the outcome arm: the carry-failure fold there reads the
+            // store through `agent` again (contract 174 revision).
+            let result = {
+                let compact_fut = run_compact_command(
+                    agent,
+                    store,
+                    sid.as_deref(),
+                    instructions.as_deref(),
+                    &compactor,
+                );
+                tokio::pin!(compact_fut);
+                loop {
+                    let elapsed = started.elapsed().as_secs();
+                    tokio::select! {
+                        biased;
+                        result_candidate = &mut compact_fut => {
+                            break result_candidate;
+                        }
+                        _ = shutdown_rx.changed() => {
+                            // The session is going down: abandon the
+                            // round (the future is dropped here; the
+                            // round persists nothing until it returns,
+                            // so no half-persisted state exists).
+                            let _ = shutdown_rx.borrow();
+                            break Err("compaction canceled.".to_owned());
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(
+                            COMPACT_SPINNER_TICK_MS,
+                        )) => {
+                            model.activity = model.activity.advance(elapsed);
+                            let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                        }
                     }
                 }
             };
@@ -4528,6 +4567,16 @@ async fn submit_route(
                         *session_id = Some(child);
                     }
                     if let Some(warning) = &outcome.task_carry_warning {
+                        // A failed carry switched the identity onto an empty
+                        // child store: fold the child's on-disk truth so
+                        // display and store leave in lockstep — the same
+                        // semantics the rewind / picker refold carry
+                        // (contract 174 revision); the notice reports that
+                        // the list did not move.
+                        if let Some(active_id) = session_id.as_deref() {
+                            let cwd = agent.tool_context().cwd.clone();
+                            reconcile_task_display(&cwd, model, active_id);
+                        }
                         model.error_notice(format!(
                             "task list did not move to the compacted session: {warning}"
                         ));
@@ -13756,20 +13805,19 @@ mod tests {
     #[test]
     fn test_busy_ctrl_t_toggles_panel_structural() {
         // Contract 174 revision (2026-09-25 review fix): the router emits
-        // ToggleTaskPanel in every loop state, so the busy match must arm it
-        // like idle — a missing arm swallowed the key with zero feedback.
-        // Two identical arm bodies (idle + busy) plus the bang-loop block
-        // form are the minimum wired shape.
+        // ToggleTaskPanel in every loop state, so all THREE consumption
+        // arms (idle, busy, bang) must stay wired — a missing arm swallowed
+        // the key with zero feedback. The needle is the arm HEAD, not the
+        // body: the bang arm is a brace-form body, so a body-shaped needle
+        // would leave it unpinned.
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
-        let arms = production
-            .matches("UiAction::ToggleTaskPanel => model.toggle_tasks_panel()")
-            .count();
+        let arms = production.matches("UiAction::ToggleTaskPanel").count();
         assert!(
-            arms >= 2,
-            "idle AND busy matches must both arm the toggle, found {arms}"
+            arms >= 3,
+            "idle, busy AND bang matches must all arm the toggle, found {arms}"
         );
     }
 
@@ -13811,7 +13859,7 @@ mod tests {
         }
         assert_eq!(
             production
-                .matches("reconcile_task_display(agent, model, to)")
+                .matches("reconcile_task_display(&cwd, model, to)")
                 .count(),
             1,
             "the helper refolds the display from the moved store"
@@ -13830,18 +13878,80 @@ mod tests {
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
         assert_eq!(
             production
-                .matches("reconcile_task_display(agent, model, target)")
+                .matches("reconcile_task_display(&cwd, model, target)")
                 .count(),
             1,
             "resume_into_session reconciles through the single-source helper"
         );
         assert_eq!(
             production
-                .matches("reconcile_task_display(&agent, &mut model, id)")
+                .matches("reconcile_task_display(&cwd, &mut model, id)")
                 .count(),
             1,
             "the startup resume path reconciles too"
         );
+    }
+
+    #[test]
+    fn test_resume_reconcile_resets_anchors_and_stays_closed() {
+        // Contract 174 revision (2026-09-25 third-campaign fixes): a
+        // session-switch fold is passive — the previous session's linger
+        // anchors are cleared first (ids restart from "1" per store, so a
+        // stale anchor would adjudicate the new list on the old clock) and
+        // the panel stays closed (the auto-open is the mutation fold's job).
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("shadow-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sessions = dir.join(".shadow").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        let file = shadow_core::tooling::TaskStoreFile {
+            next_id: 3,
+            completed_since: None,
+            tasks: vec![
+                shadow_core::tooling::TaskEntry {
+                    id: "1".to_owned(),
+                    subject: "done".to_owned(),
+                    description: String::new(),
+                    status: shadow_core::tooling::TaskStatus::Completed,
+                    active_form: None,
+                },
+                shadow_core::tooling::TaskEntry {
+                    id: "2".to_owned(),
+                    subject: "open".to_owned(),
+                    description: String::new(),
+                    status: shadow_core::tooling::TaskStatus::Pending,
+                    active_form: None,
+                },
+            ],
+        };
+        shadow_core::tooling::TaskStore::store(
+            &shadow_core::tooling::TaskStore::path(&dir, "s1"),
+            &file,
+        )
+        .expect("seeds store");
+        let mut model = shadow_tui::render::Model::new();
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(31))
+            .expect("stale anchor representable");
+        model.tasks_completed_seen = vec![("1".to_owned(), stale)];
+        model.tasks_panel_open = true;
+        super::reconcile_task_display(&dir, &mut model, "s1");
+        assert!(
+            !model.tasks_panel_open,
+            "the resume-family fold stays closed (passive, not auto-open)"
+        );
+        let anchor = model
+            .tasks_completed_seen
+            .iter()
+            .find(|(id, _)| id == "1")
+            .map(|(_, at)| *at)
+            .expect("the completed row re-anchors");
+        assert!(
+            anchor.elapsed() < Duration::from_secs(1),
+            "the stale anchor was reset, not inherited"
+        );
+        assert_eq!(model.tasks.len(), 2, "the on-disk truth folded in");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

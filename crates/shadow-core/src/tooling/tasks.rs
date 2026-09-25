@@ -197,8 +197,11 @@ pub struct TaskStore;
 
 impl TaskStore {
     /// Whether the id may become a store path component (the shared rollout
-    /// charset rule). Write faces refuse an invalid id — it can never name a
-    /// store this session owns; read faces treat it as an empty store.
+    /// charset rule). Write faces (the tool `require_session` gate,
+    /// `carry_over`, the sweep drivers) refuse an invalid id outright; the
+    /// harness reminder read face treats it as no store (zero read, zero
+    /// injection); the tool read faces (`TaskList`/`TaskGet`) reject it as
+    /// a classified argument error. No face reads through a crafted path.
     #[must_use]
     pub fn valid_session_id(session_id: &str) -> bool {
         shadow_rollout::store::validate_session_id(session_id).is_ok()
@@ -321,11 +324,16 @@ impl TaskStore {
     /// Retention sweep (contract 174 revision): deletes expired session
     /// companion store files older than `max_age`. Touches ONLY the
     /// companion files — session transcripts and facts are never
-    /// candidates. Returns the number of files removed.
+    /// candidates. `skip_session` exempts one session's own store (the
+    /// long-lived serve janitor skips the live session's own companion —
+    /// a month of task-idle must not age the store out from under the
+    /// session that owns it); the startup assembly face sweeps all with
+    /// `None`. Returns the number of files removed.
     pub fn retention_sweep(
         cwd: &Path,
         max_age: chrono::Duration,
         now: DateTime<Utc>,
+        skip_session: Option<&str>,
     ) -> Result<usize, TaskStoreError> {
         let dir = shadow_rollout::sessions_dir_under(cwd);
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -334,11 +342,14 @@ impl TaskStore {
         let mut removed = 0;
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_store = path
+            let Some(stem) = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(".todo.json"));
-            if !is_store {
+                .and_then(|name| name.strip_suffix(".todo.json"))
+            else {
+                continue;
+            };
+            if Some(stem) == skip_session {
                 continue;
             }
             let expired = entry
@@ -718,18 +729,30 @@ impl Tool for TaskUpdateTool {
             let mut changed: Vec<&'static str> = Vec::new();
             {
                 let entry = &mut file.tasks[position];
-                if let Some(subject) = parsed.subject.take() {
+                // Every arm compares against the stored value first (contract
+                // 174 revision): a re-submission of identical values is a
+                // no-op — no store rewrite, no mtime refresh. The mtime is
+                // the retention-sweep freshness signal, so a model that
+                // habitually re-sends the same fields must not keep a dead
+                // session's store forever young.
+                if let Some(subject) = parsed.subject.take()
+                    && entry.subject != subject
+                {
                     entry.subject = subject;
                     changed.push("subject");
                 }
-                if let Some(description) = parsed.description.take() {
+                if let Some(description) = parsed.description.take()
+                    && entry.description != description
+                {
                     entry.description = description;
                     changed.push("description");
                 }
-                if clear_active_form {
+                if clear_active_form && entry.active_form.is_some() {
                     entry.active_form = None;
                     changed.push("active_form");
-                } else if let Some(active_form) = parsed.active_form.take() {
+                } else if let Some(active_form) = parsed.active_form.take()
+                    && entry.active_form.as_deref() != Some(active_form.as_str())
+                {
                     entry.active_form = Some(active_form);
                     changed.push("active_form");
                 }

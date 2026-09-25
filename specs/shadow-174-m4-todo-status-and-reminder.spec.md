@@ -55,7 +55,10 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   该分类处置，新增 fork 点漏分类即守卫红；[2026-09-25 评审修订] carry 失败
   （含腐损母库）不再静默——迁移点向操作者呈 notice，压缩/回溯本身不因清单
   搬运失败而失败；延续型 fork 的显示折算在 carry 之后补折（盘上真态对齐
-  与搬库时序锁定，显示与库同步离开换代臂）
+  与搬库时序锁定，显示与库同步离开换代臂）；[2026-09-25 第三战役清偿]
+  carry 失败面四面统一：/compact 与 pivot 的失败消费臂同走子库盘上真态
+  折算（显示与库锁步，notice 报告列表未动），与 /rewind、拾取器 Fork 的
+  refold 同语义
 - **[2026-09-24 质询修订]** 工具族替换（CC 2.1.212 默认形状，
   decoded/3518/3519/3520/3522）：`TaskCreate {subject, description,
   active_form?}` 一次调用一任务、恒 pending、返回分配 id；`TaskUpdate
@@ -66,6 +69,11 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   [2026-09-25 评审修订] `active_form` 显式 null 即清除（缺省不动，presence
   从原始参数判别）；零字段更新的 no-op 不重写库文件（mtime 是保留清扫的
   新鲜度判据）；deleted 臂与字段同发时回包点名被忽略字段；
+  [2026-09-25 第三战役清偿] 同值更新=no-op——与既有值判等后才计变更
+  （subject/description/active_form 同走，status 判等在先），同值重提交
+  零写盘、回包 unchanged，习惯性重提交不再刷新保留清扫的新鲜度判据；
+  触达/快照面按名 is_builtin 门（扩展顶替单名时其结果不武装 harness
+  写面），事件发射臂自带内联 sentinel 门；
   旧 todo 单工具注册退役（action 面整体删除，无兼容期——用户定夺四工具形状）
 <!-- lint-ack: decision-coverage — 由四工具语义场景组覆盖 -->
 - **[2026-09-24 质询修订]** 状态纪律：不强制单进行中互斥（CC 软纪律同型——
@@ -78,7 +86,8 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   边界纯读，回合末臂在回合收尾发清库空快照）；每次清库即时发布空
   `TodoUpdated` 快照事件（显示面随清空收起；resume 侧以盘上真态对齐显示）；
   [2026-09-25 评审修订] sweep 失败不折算为空快照发布（空列表=「工作已消失」
-  的假话）——发布跳过，下次成功 mutation 或回合末 sweep 重发真态；
+  的假话）——发布跳过，下次成功 mutation 重发真态（回合末臂仅在整库清空时
+  发布空快照，不承担重发；[2026-09-25 第三战役清偿] 承诺面与实现对齐）；
   存在未完成任务时文件保留（resume 同会话重开即恢复清单；
   /clear 为新会话即新空库）
 <!-- lint-ack: observable-decision-coverage — 由清库/驻留/保留/恢复场景覆盖 -->
@@ -111,16 +120,24 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   折叠为 `… +N pending, N in progress` 尾注；可见集排序 completed（新近在
   前）→in_progress→pending、段内 id 升序；空列表自动收起面板；
   [2026-09-25 评审修订] 非空快照自动展开面板（CC set_expanded_view 同型，
-  下次折算重判——操作者关闭存活到下一次 mutation）；completed 行驻留
+  下次折算重判——操作者关闭存活到下一次 mutation；[2026-09-25 第三战役
+  清偿] 自动展开仅 mutation 折算面——resume/启动/fork 折算走 passive fold
+  不自动展开，锚定 audit「首次 create/update」字面与 CC resume 重放形状）；
+  completed 行驻留
   30 秒后离开面板（CC RECENTLY_COMPLETED_TIMEOUT 同值，纯显示逐出，
-  锚=首次所见不重盖）；活动行显示进行中任务的 active_form（缺省 subject）；
+  锚=首次所见不重盖；[2026-09-25 第三战役清偿] 锚不跨会话——会话切换
+  折算前清锚重锚定，id 每库从 1 起号，不得以旧会话时钟裁定新列表的
+  逐出与排序；可见集全逐出时面板随最后一行收起——不可见面板不吞键；
+  标题计数=未逐出任务数，与行区一致）；活动行显示进行中任务的 active_form（缺省 subject）；
   [2026-09-25 清理批修订] 状态词
   字面量单源=shadow-protocol 的 TaskSnapshot 伴生词表与谓词，core 的
   as_str 与 TUI 的状态匹配同走该源，禁两侧各自拼写；提醒 open-work 门同走
   谓词（禁状态词字面量）
 - **[2026-09-24 质询修订]** 保留清扫：30 天保留清扫删除陈旧
   `<session-id>.todo.json` 伴生文件（只扫 todo 伴生文件，不动会话正文；
-  CC cleanupPeriodDays=30 同值）
+  CC cleanupPeriodDays=30 同值；[2026-09-25 第三战役清偿] 清扫面可跳过
+  指定会话自身的伴生文件——常驻 serve 的每时 janitor 跳过本会话活库，
+  启动装配面全扫）
 - **[2026-09-24 质询修订]** 子代理隔离：四工具 `main_agent_only=true`，
   子代理工具面不可见（原 todo 共写项目文件面随之消灭）
 - 提醒机制（**[2026-09-24 质询修订]** CC 10/10 同型，
@@ -132,7 +149,9 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   `#<id> [<status>] <subject>`（[2026-09-24 评审修订] 与 TaskList 行格式
   同源渲染，无句点——原「`#<id>.`」句点形状随单源化退役））；触达计数在任何
   成功的 TaskCreate/TaskUpdate 后归零；提醒每回合至多一条；配置开关
-  `todo.reminder_enabled`（默认开，`get_bool` 既有合并链）关闭时零提醒
+  `todo.reminder_enabled`（默认开，`get_bool` 既有合并链）关闭时零提醒；
+  [2026-09-25 第三战役清偿] 提醒读面同走会话身份 charset 守卫（与写面
+  单源同谓）——非法 id 零读盘零注入，穿越路径不进模型上下文不落审计
 <!-- lint-ack: observable-decision-coverage — 由触发/触达归零/开关/抑制场景覆盖 -->
 - 提醒通道与缓存语义：尾部追加 `<system-reminder>` 包裹消息（172 同通道同
   包裹形态），前缀零破坏；已发送对话流不重写
@@ -376,6 +395,14 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   当 TaskUpdate 仅提交 task_id
   那么 回包 unchanged 且库文件字节不变（mtime 判据不被动）
 
+场景: [2026-09-25 第三战役清偿] 同值更新与清除已空值均为 no-op
+  测试:
+    过滤: test_task_update_same_values_is_noop
+    层级: 单元
+  假设 库含任务 #1（subject/description/status 为既有值、无 active_form）
+  当 TaskUpdate 重提交同值字段，再对无 active_form 的任务提交 null 清除
+  那么 两次均回包 unchanged、库文件字节与 mtime 不变（同值重提交不刷新保留清扫判据）
+
 场景: [2026-09-25 评审修订] 任务工具过审批编排不问路径门
   测试:
     过滤: test_task_create_rides_approval_orchestration
@@ -472,6 +499,24 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   当 渲染
   那么 仅 3 行可见并以 `… +N pending, N in progress` 尾注折叠溢出计数
 
+场景: [2026-09-25 第三战役清偿] 可见集全逐出自动收起且标题计数一致
+  测试:
+    过滤: test_task_panel_closes_when_visible_set_drains
+    层级: 单元
+  假设 面板展开、库内全部任务 completed 且驻留锚已过 30 秒窗
+  当 渲染面板
+  那么 可见集为空、面板随最后一行收起（开启位复位，Esc/Ctrl+C 回归既有语义）
+  并且 标题计数=未逐出任务数（与行区一致，不含已逐出的完成行）
+
+场景: [2026-09-25 第三战役清偿] 会话切换折算清锚且不自动展开
+  测试:
+    过滤: test_resume_reconcile_resets_anchors_and_stays_closed
+    层级: 单元
+  假设 上一会话留下同号任务 id 的陈旧完成锚且面板展开
+  当 会话切换折算读入新会话盘上库（resume/启动/fork refold 单源）
+  那么 锚清空重锚定（新列表的逐出/排序以本会话时钟裁定）、面板保持收起
+  （自动展开仅 mutation 折算面，resume 族为 passive fold）
+
 场景: 活动行显示进行中任务
   测试:
     过滤: test_activity_row_shows_in_progress_task
@@ -497,6 +542,14 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   假设 `.shadow/sessions/` 含 31 天前的 `<id>.todo.json`、31 天前的 `<id>.jsonl`、1 天前的 `<id2>.todo.json`
   当 清扫执行
   那么 仅过期的 todo 伴生文件被删除，会话正文与新伴生文件零触碰
+
+场景: [2026-09-25 第三战役清偿] 清扫跳过指定会话自身伴生文件
+  测试:
+    过滤: test_retention_sweep_skips_session
+    层级: 单元
+  假设 `.shadow/sessions/` 含 31 天前的 `<live>.todo.json` 与 31 天前的 `<old>.todo.json`
+  当 清扫执行并携带 skip=<live>
+  那么 `<old>.todo.json` 被删除、`<live>.todo.json` 保留（常驻 serve 的每时 janitor 不删自身活库）
 
 ### Rule: reminder — 尾部提醒
 

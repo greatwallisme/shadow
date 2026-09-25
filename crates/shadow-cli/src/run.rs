@@ -3581,6 +3581,7 @@ pub(crate) async fn apply_task_store_assembly(
             &sweep_cwd,
             shadow_core::tooling::TASK_RETENTION,
             chrono::Utc::now(),
+            None,
         )
     })
     .await;

@@ -1591,17 +1591,27 @@ impl AgentLoop {
         // nothing. Multiple mutations in one turn collapse to ONE snapshot
         // event carrying the final state.
         let mut task_mutation = false;
-        // The same built-in gate the reminder boundary and the turn-end
-        // sweep carry: without the built-in registered (Minimal profile), a
-        // same-named extension tool must not arm the harness's store write
-        // face — its ok outcomes are its own, not task-list mutations.
-        if self.registry.is_builtin("TaskCreate") {
-            for (call, outcome) in tool_calls.iter().zip(outcomes.iter()) {
-                if (call.tool_name == "TaskCreate" || call.tool_name == "TaskUpdate") && outcome.ok
-                {
-                    task_mutation = true;
-                    self.record_todo_touch();
-                }
+        // Per-name built-in gate (contract 174 revision): the family
+        // registers as a unit, but the registry allows an extension to
+        // replace a SINGLE name — a replaced name's ok outcomes are its
+        // own, not task-list mutations, so the gate runs on each call's
+        // own name instead of one family sentinel (the same face the
+        // reminder boundary and the turn-end sweep carry). A no-op update
+        // still touches and sweeps here: the model demonstrably engaged
+        // the list (the reminder window resets) and the turn-end clear
+        // duty rides this emitter.
+        for (call, outcome) in tool_calls.iter().zip(outcomes.iter()) {
+            if !outcome.ok {
+                continue;
+            }
+            let builtin_mutation = match call.tool_name.as_str() {
+                "TaskCreate" => self.registry.is_builtin("TaskCreate"),
+                "TaskUpdate" => self.registry.is_builtin("TaskUpdate"),
+                _ => false,
+            };
+            if builtin_mutation {
+                task_mutation = true;
+                self.record_todo_touch();
             }
         }
         if task_mutation {
@@ -1974,6 +1984,14 @@ impl AgentLoop {
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
+        // The charset guard the write faces carry (contract 174 revision,
+        // same single source): a crafted id never names a store this
+        // session owns, so the pure read refuses it too — zero disk read,
+        // zero injection, nothing rides a traversal path into the model
+        // context or the audit projection.
+        if !TaskStore::valid_session_id(&session_id) {
+            return;
+        }
         let cwd = self.context.cwd.clone();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
@@ -2038,6 +2056,14 @@ impl AgentLoop {
     /// tool pipeline's permission orchestration. No session identity, no
     /// event, no write.
     async fn emit_todo_updated(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        // The built-in sentinel inlined (contract 174 revision): the sole
+        // caller gates today, but a second call site must not arm the
+        // publish face without the family present — the same face the
+        // boundary and turn-end arms carry ("TaskCreate" is the family
+        // anchor: all four register together).
+        if !self.registry.is_builtin("TaskCreate") {
+            return;
+        }
         let cwd = self.context.cwd.clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
@@ -2052,8 +2078,10 @@ impl AgentLoop {
         .await;
         // A failed sweep must not fold into an EMPTY snapshot: an empty list
         // tells the display the work is gone when the store may still hold
-        // open tasks. Skip the publish — the next successful mutation or
-        // turn-end sweep republishes the truth (contract 174 revision).
+        // open tasks. Skip the publish — the next successful mutation
+        // republishes the truth; the turn-end arm only ever publishes the
+        // cleared-empty case, it does not carry a republish duty (contract
+        // 174 revision).
         let Ok(Ok(tasks)) = swept else {
             return;
         };

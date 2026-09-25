@@ -68,21 +68,31 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
         };
     // Contract 174 revision (2026-09-25 review fix F-8): retention is a
     // PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs
-    // for months must still retire expired companion stores (its own and
-    // other sessions'). The janitor ticks hourly on the SAME root the
-    // assembly resolved; the startup assembly already swept, so the first
-    // immediate tick is skipped.
+    // for months must still retire expired companion stores (other
+    // sessions'). The janitor ticks hourly on the SAME root the assembly
+    // resolved; the startup assembly already swept, so the first immediate
+    // tick is skipped. The sweep rides `spawn_blocking` (the same shape
+    // the startup assembly uses — a slow mount must not pin a runtime
+    // worker) and skips THIS session's own live store: a month of task
+    // idleness must not age the serving session's list out from under it.
     let retention_root = serve_cwd.clone();
+    let janitor_session = serve_session_id.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_hours(1));
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            let _ = shadow_core::tooling::TaskStore::retention_sweep(
-                &retention_root,
-                shadow_core::tooling::TASK_RETENTION,
-                chrono::Utc::now(),
-            );
+            let root = retention_root.clone();
+            let own = janitor_session.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                shadow_core::tooling::TaskStore::retention_sweep(
+                    &root,
+                    shadow_core::tooling::TASK_RETENTION,
+                    chrono::Utc::now(),
+                    Some(own.as_str()),
+                )
+            })
+            .await;
         }
     });
     // The single-flight guard is cloned out BEFORE the runner moves into

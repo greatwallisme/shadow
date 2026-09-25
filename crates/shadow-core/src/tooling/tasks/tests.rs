@@ -747,7 +747,7 @@ fn test_retention_sweep_scopes_todo_files() {
     // Every file is brand-new here, so an age floor of zero deletes ONLY the
     // companion stores (the transcript is never a candidate).
     let removed =
-        TaskStore::retention_sweep(&dir, ChronoDuration::zero(), Utc::now()).expect("sweeps");
+        TaskStore::retention_sweep(&dir, ChronoDuration::zero(), Utc::now(), None).expect("sweeps");
     assert_eq!(
         removed, 2,
         "both companion stores expired under a zero floor"
@@ -774,7 +774,7 @@ fn test_retention_sweep_scopes_todo_files() {
         .expect("backdates the mtime past the retention window");
     drop(handle);
     let removed =
-        TaskStore::retention_sweep(&dir, super::TASK_RETENTION, Utc::now()).expect("sweeps");
+        TaskStore::retention_sweep(&dir, super::TASK_RETENTION, Utc::now(), None).expect("sweeps");
     assert_eq!(
         removed, 1,
         "exactly the expired companion goes under the 30-day floor"
@@ -787,6 +787,42 @@ fn test_retention_sweep_scopes_todo_files() {
     assert!(
         sessions.join("old.jsonl").exists(),
         "session transcripts are never sweep candidates"
+    );
+}
+
+#[test]
+fn test_retention_sweep_skips_session() {
+    // Contract 174 revision (2026-09-25 third-campaign fixes): the long-lived
+    // serve janitor skips THIS session's own live store — a month of task
+    // idleness must not age the serving session's list out from under it —
+    // while every other expired companion still goes.
+    let (dir, _guard) = temp_dir();
+    let sessions = dir.join(".shadow").join("sessions");
+    std::fs::create_dir_all(&sessions).expect("dir");
+    std::fs::write(sessions.join("live.todo.json"), "{}").expect("live store");
+    std::fs::write(sessions.join("old.todo.json"), "{}").expect("old store");
+    let expired_mtime =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(31 * DAY_SECS);
+    for name in ["live.todo.json", "old.todo.json"] {
+        let handle = std::fs::File::options()
+            .write(true)
+            .open(sessions.join(name))
+            .expect("opens for backdating");
+        handle
+            .set_times(std::fs::FileTimes::new().set_modified(expired_mtime))
+            .expect("backdates the mtime past the retention window");
+        drop(handle);
+    }
+    let removed = TaskStore::retention_sweep(&dir, super::TASK_RETENTION, Utc::now(), Some("live"))
+        .expect("sweeps");
+    assert_eq!(removed, 1, "only the non-exempt expired companion goes");
+    assert!(
+        sessions.join("live.todo.json").exists(),
+        "the exempted live store survives its own expiry"
+    );
+    assert!(
+        !sessions.join("old.todo.json").exists(),
+        "the other store is swept"
     );
 }
 
@@ -809,7 +845,11 @@ async fn test_task_store_rejects_invalid_session_identity() {
         .await;
     assert!(out.is_err(), "crafted id must be refused: {out:?}");
     let sessions = dir.join(".shadow").join("sessions");
-    let escaped = dir.join("escape.todo.json");
+    // `../escape` under the sessions root normalizes to `.shadow/` — the
+    // traversal target one level ABOVE the sessions dir — so that is the
+    // path the outer pin asserts; the interior is covered by the
+    // zero-files check below.
+    let escaped = dir.join(".shadow").join("escape.todo.json");
     assert!(!escaped.exists(), "no file outside the sessions root");
     if sessions.exists() {
         assert!(
@@ -892,6 +932,10 @@ async fn test_task_update_noop_skips_write() {
         .await
         .expect("creates");
     let before = std::fs::read_to_string(&path).expect("store reads");
+    let before_mtime = std::fs::metadata(&path)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
     let out = registry_tool("TaskUpdate")
         .run(&ctx, serde_json::json!({"task_id": "1"}))
         .await
@@ -903,6 +947,67 @@ async fn test_task_update_noop_skips_write() {
     );
     let after = std::fs::read_to_string(&path).expect("store reads");
     assert_eq!(before, after, "a no-op update never rewrites the store");
+    // The spec pins the mtime, not just the bytes: a same-byte rewrite
+    // would still refresh the retention-sweep freshness signal.
+    assert_eq!(
+        std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime"),
+        before_mtime,
+        "a no-op update never refreshes the retention freshness signal"
+    );
+}
+
+#[tokio::test]
+async fn test_task_update_same_values_is_noop() {
+    // Contract 174 revision (2026-09-25 third-campaign fixes): a
+    // re-submission of identical values is a no-op — same as a field-less
+    // call. The mtime is the retention-sweep freshness signal, so a model
+    // that habitually re-sends the same fields must not keep a dead
+    // session's store forever young; clearing an ABSENT active_form is
+    // equally empty of information.
+    let (ctx, path, _guard) = task_sandbox("s1");
+    registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "same", "description": "d"}),
+        )
+        .await
+        .expect("creates");
+    for args in [
+        serde_json::json!({"task_id": "1", "subject": "same", "description": "d"}),
+        serde_json::json!({"task_id": "1", "status": "pending"}),
+        serde_json::json!({"task_id": "1", "active_form": null}),
+    ] {
+        let before = std::fs::read_to_string(&path).expect("store reads");
+        let before_mtime = std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let out = registry_tool("TaskUpdate")
+            .run(&ctx, args)
+            .await
+            .expect("noop");
+        assert!(
+            out.text.contains("unchanged"),
+            "a same-value update says so: {}",
+            out.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("store reads"),
+            before,
+            "a same-value update never rewrites the store"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+            before_mtime,
+            "a same-value update never refreshes the freshness signal"
+        );
+    }
 }
 
 #[tokio::test]

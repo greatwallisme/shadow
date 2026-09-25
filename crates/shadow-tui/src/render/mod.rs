@@ -2074,7 +2074,30 @@ const ACTIVITY_WARN_SECS: u64 = 30;
 /// leaves the display (the CC RECENTLY_COMPLETED_TIMEOUT parity, audit
 /// S3): the store still owns the row — this is display eviction only,
 /// keeping finished work glanceable without crowding out open rows.
+/// Timed on `Instant` (monotonic) like the activity-row clock: wall-clock
+/// conversion would trade a suspend-semantics divergence across platforms
+/// for a clock-jump divergence, and the window gates display eviction
+/// only.
 const TASK_COMPLETED_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a task still belongs to the panel's visible set (contract 174
+/// revision): open rows always do; a completed row does until its linger
+/// window runs out. Shared by the row filter and the header count so the
+/// two never disagree — it answers the EVICTION question only, never band
+/// membership (the bands keep their own `is_*` checks). An absent anchor
+/// keeps the row visible (fail-open): every fold seeds anchors, so the
+/// branch is defensive only — the display may over-show, never silently
+/// drop work.
+fn task_within_linger(model: &Model, task: &TaskSnapshot, now: std::time::Instant) -> bool {
+    if !task.is_completed() {
+        return true;
+    }
+    model
+        .tasks_completed_seen
+        .iter()
+        .find(|(seen_id, _)| seen_id == &task.id)
+        .is_none_or(|(_, at)| now.duration_since(*at) <= TASK_COMPLETED_LINGER)
+}
 
 /// Whether the activity indicator should surface the warning color.
 #[must_use]
@@ -3974,6 +3997,17 @@ impl Model {
         self.tasks_panel_open = !tasks.is_empty();
     }
 
+    /// Clears the recently-completed anchors (contract 174 revision):
+    /// ids restart from "1" in every store, so anchors surviving a session
+    /// switch would adjudicate the NEW session's rows with the OLD
+    /// session's clock (a stale anchor evicts a just-completed row before
+    /// it ever shows; a fresh one parades an hour-old completion as
+    /// recent). Every session-switch fold calls this before the fold so
+    /// the new list re-anchors on its own clock.
+    pub fn reset_task_linger_anchors(&mut self) {
+        self.tasks_completed_seen.clear();
+    }
+
     /// Toggles the task panel (Ctrl+T, contract 174 revision). An empty
     /// snapshot never opens the panel — there is nothing to show.
     pub fn toggle_tasks_panel(&mut self) {
@@ -4943,15 +4977,13 @@ impl Renderer {
         };
         // The linger window: a completed row shows for the window after it
         // was seen completed, then leaves the panel (the store still owns
-        // it — this is display eviction, not data loss).
+        // it — this is display eviction, not data loss). Band membership
+        // stays the `is_completed` check's job; the helper only decides
+        // whether the row survives eviction.
         let mut completed: Vec<&TaskSnapshot> = model
             .tasks
             .iter()
-            .filter(|t| {
-                t.is_completed()
-                    && completed_rank(&t.id)
-                        .is_none_or(|at| now.duration_since(at) <= TASK_COMPLETED_LINGER)
-            })
+            .filter(|t| t.is_completed() && task_within_linger(model, t, now))
             .collect();
         completed.sort_by(|a, b| {
             completed_rank(&b.id)
@@ -4964,6 +4996,17 @@ impl Renderer {
         let mut pending: Vec<&TaskSnapshot> =
             model.tasks.iter().filter(|t| t.is_pending()).collect();
         pending.sort_by_key(|t| task_id_rank(&t.id));
+        if completed.is_empty() && in_progress.is_empty() && pending.is_empty() {
+            // The visible set has drained: every completed row left the
+            // linger window and nothing open remains. An open panel that
+            // draws nothing would keep eating Esc/Ctrl+C as an invisible
+            // overlay, so the open bit folds with the last visible row
+            // (contract 174 revision). The height-bucket early returns
+            // above deliberately do NOT close — a small terminal hides
+            // rows without ending the list.
+            model.tasks_panel_open = false;
+            return &[];
+        }
 
         let visible: Vec<&&TaskSnapshot> = completed
             .iter()
@@ -5012,7 +5055,19 @@ impl Renderer {
     /// the row budget from the terminal height, and the overflow tail
     /// note. No navigation state (the StatusPanel shape).
     fn draw_tasks_panel_overlay(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
-        let title = format!(" tasks ({}) ", model.tasks.len());
+        // The header counts the tasks the panel currently represents —
+        // visible rows plus the budget-hidden ones the tail note explains —
+        // so the count and the row area never disagree (evicted completed
+        // rows are out of both; contract 174 revision).
+        let retained = {
+            let now = std::time::Instant::now();
+            model
+                .tasks
+                .iter()
+                .filter(|t| task_within_linger(model, t, now))
+                .count()
+        };
+        let title = format!(" tasks ({retained}) ");
         let rows = self.task_panel_rows(model, area.height);
         if rows.is_empty() {
             return;
@@ -6550,7 +6605,7 @@ mod tests {
     use super::{
         Activity, ApprovalDialog, Model, Palette, QuestionView, Renderer, TimelineBlock,
         bash_exec_row_texts, caret_position, completion_popup_width, preview_ts,
-        reasoning_row_texts, wrap_cells_prefix,
+        reasoning_row_texts, task_within_linger, wrap_cells_prefix,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -9362,8 +9417,8 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
         // The state glyph rides the row head (contract 174 audit
-        // conformance): check / runner bar / hollow square — text symbols
-        // from the TUI symbol table, never emoji codepoints.
+        // conformance): check / runner bar / hollow square — plain text
+        // symbols, never emoji codepoints.
         assert_eq!(text[0], "✓ done", "{text:?}");
         assert_eq!(text[1], "▮ doing", "{text:?}");
         assert_eq!(text[2], "▢ queued", "{text:?}");
@@ -9559,6 +9614,43 @@ mod tests {
         assert!(model.tasks_panel_open, "the first mutation opens the panel");
         model.apply_task_snapshot(&[]);
         assert!(!model.tasks_panel_open, "an empty fold collapses it");
+    }
+
+    #[test]
+    fn test_task_panel_closes_when_visible_set_drains() {
+        // Contract 174 revision (2026-09-25 third-campaign fixes): when
+        // every completed row has left the linger window and nothing open
+        // remains, the panel folds with its last visible row — an open
+        // panel drawing nothing would keep eating Esc/Ctrl+C as an
+        // invisible overlay. The header count shares the predicate, so it
+        // reads the same drained set.
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        let stale = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(31))
+            .expect("31s before now is representable");
+        model.tasks_completed_seen = vec![("1".to_owned(), stale)];
+        model.tasks = vec![TaskSnapshot {
+            id: "1".into(),
+            subject: "done".into(),
+            status: "completed".into(),
+            active_form: None,
+        }];
+        let now = std::time::Instant::now();
+        assert!(
+            !model
+                .tasks
+                .iter()
+                .any(|t| task_within_linger(&model, t, now)),
+            "the header count sees the same drained set"
+        );
+        let rows = renderer.task_panel_rows(&mut model, 40);
+        assert!(rows.is_empty(), "the drained set draws no rows");
+        assert!(
+            !model.tasks_panel_open,
+            "the open bit folds with the last visible row"
+        );
     }
 
     #[test]
