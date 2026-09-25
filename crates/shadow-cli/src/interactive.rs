@@ -794,6 +794,15 @@ async fn run_tui(
     // so its live marker must not re-arm on the next turn's clock.
     model.archive_unstopped_subagent_rows();
     model.clear_live_tool_cards();
+    // Contract 174 revision: a STARTUP resume reconciles the task display
+    // with the on-disk store the same way the mid-session /resume does — a
+    // clean exit's close-arm sweep cleared the store WITHOUT a trailing
+    // snapshot event, so the replayed rows must not resurrect it. Display
+    // and disk leave the startup path in lockstep (a corrupt store skips
+    // the fold, same face as the mid-session reconcile).
+    if let Some(id) = session_id.as_deref() {
+        reconcile_task_display(&agent, &mut model, id);
+    }
     // Stripped security keys land on the timeline, not stderr: inside the
     // alternate screen the pre-session print never reaches the operator,
     // which turned every project-layer `permissions.mode` into a silent
@@ -997,6 +1006,11 @@ async fn run_tui(
 pub(crate) struct CompactOutcome {
     pub events: Vec<shadow_protocol::Event>,
     pub session_id: Option<String>,
+    /// Set when the task-store carry to the child failed after the
+    /// compaction itself succeeded: the round is NOT failed over a task
+    /// list, but the operator must hear that the list did not move
+    /// (contract 174 revision).
+    pub task_carry_warning: Option<String>,
 }
 
 /// The typed `/dream` result (contract 180 revision): the human-readable
@@ -1280,12 +1294,16 @@ pub(crate) async fn run_compact_command(
     // round keeps the parent identity with no half-switched state
     // (contract 073), otherwise task tools would write the abandoned
     // child's store while persistence stayed on the parent.
-    if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref()) {
-        carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, child);
+    let mut task_carry_warning = None;
+    if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref())
+        && let Err(e) = carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, child)
+    {
+        task_carry_warning = Some(e.to_string());
     }
     Ok(CompactOutcome {
         events,
         session_id: child_session,
+        task_carry_warning,
     })
 }
 
@@ -1457,11 +1475,16 @@ pub(crate) async fn run_partial_compact_command(
     // store carries to the child id and the identity cell re-points, but
     // only AFTER the persist succeeded: a failed round keeps the parent
     // identity with no half-switched state (contract 073).
-    carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child);
+    let carry_note =
+        match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child) {
+            Ok(()) => String::new(),
+            Err(e) => format!(" — WARNING: the task list did not move ({e})"),
+        };
     let notice = format!(
-        "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation",
+        "partial compact ({}) complete: pivot #{} — the kept side stays verbatim; the summary continues the conversation{}",
         direction.as_str(),
-        pivot_seq
+        pivot_seq,
+        carry_note
     );
     Ok(PartialCompactOutcome {
         session_id: Some(child),
@@ -1476,9 +1499,43 @@ pub(crate) async fn run_partial_compact_command(
 /// state). The carry result is best-effort: an I/O failure leaves the list
 /// on the parent file (the retention sweep's problem), never fails the
 /// already-successful fork.
-fn carry_over_and_repoint(agent: &mut AgentLoop, cwd: &std::path::Path, from: &str, to: &str) {
-    let _ = shadow_core::tooling::TaskStore::carry_over(cwd, from, to);
+/// Folds the session's on-disk task store into the display (contract 174
+/// revision): the disk truth wins over a stale final snapshot event, so a
+/// close-arm sweep or a fork carry is never rendered as a ghost list. Pure
+/// read; a CORRUPT store skips the fold — the replayed event-stream rows
+/// stay up rather than a parse failure wiping the panel.
+fn reconcile_task_display(agent: &AgentLoop, model: &mut Model, session_id: &str) {
+    let cwd = agent.tool_context().cwd.clone();
+    let path = shadow_core::tooling::TaskStore::path(&cwd, session_id);
+    if let Ok(file) = shadow_core::tooling::TaskStore::load(&path) {
+        model.apply_task_snapshot(&shadow_core::tooling::task_snapshots(&file));
+    }
+}
+
+/// The continuation-fork tail (contract 174 revision, 2026-09-25 review
+/// fixes F-1/F-11): carries the task store to the child AFTER the resume
+/// succeeded (contract 073, no half-switched state), then refolds the
+/// display from the moved store — the resume's in-fn reconcile read the
+/// not-yet-carried child store as empty, so the arm refolds here and
+/// display and store leave in lockstep. A carry failure (a corrupt parent
+/// store, an invalid id) surfaces as an operator notice instead of being
+/// swallowed.
+fn carry_then_refold(agent: &mut AgentLoop, model: &mut Model, from: &str, to: &str, label: &str) {
+    match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), from, to) {
+        Ok(()) => reconcile_task_display(agent, model, to),
+        Err(e) => model.error_notice(format!("task list did not move to {label}: {e}")),
+    }
+}
+
+fn carry_over_and_repoint(
+    agent: &mut AgentLoop,
+    cwd: &std::path::Path,
+    from: &str,
+    to: &str,
+) -> Result<(), shadow_core::tooling::TaskStoreError> {
+    let carried = shadow_core::tooling::TaskStore::carry_over(cwd, from, to);
     agent.tool_context().set_session_id(Some(to.to_owned()));
+    carried.map(|_moved| ())
 }
 
 /// Runs the `/clear` path (contract 178): the live conversation resets and —
@@ -1493,6 +1550,9 @@ fn carry_over_and_repoint(agent: &mut AgentLoop, cwd: &std::path::Path, from: &s
 /// auto-clear sweep — a fully-completed list whose dwell has elapsed clears;
 /// open work stays for a resume of the same session.
 pub(crate) fn sweep_session_tasks(cwd: &std::path::Path, session_id: &str) {
+    if !shadow_core::tooling::TaskStore::valid_session_id(session_id) {
+        return;
+    }
     let _ = shadow_core::tooling::TaskStore::sweep(
         &shadow_core::tooling::TaskStore::path(cwd, session_id),
         chrono::Utc::now(),
@@ -2012,20 +2072,7 @@ fn execute_rewind(
             .and_then(|child| {
                 resume_into_session(agent, store, session_id, model, &child, recaller, memory_tx)
                     .map(|_notice| {
-                        // Contract 174 revision: a rewind CONTINUES the
-                        // work — the task store carries to the child id
-                        // (the list is current state, not conversation
-                        // history to rewind), but only AFTER the resume
-                        // fully succeeded: the identity cell (written by
-                        // resume_into_session on success) and the store
-                        // both stay on the parent when it fails
-                        // (contract 073, no half-switched state).
-                        carry_over_and_repoint(
-                            agent,
-                            &agent.tool_context().cwd.clone(),
-                            &sid,
-                            &child,
-                        );
+                        carry_then_refold(agent, model, &sid, &child, "the rewound session");
                     })
             });
         match forked {
@@ -2122,13 +2169,11 @@ pub(crate) fn resume_into_session(
     // disk (a pure read) — a close-arm sweep may have cleared the list
     // after the last snapshot event landed, and a store-less target must
     // not inherit the previous session's rows. Applied AFTER the replay so
-    // the disk truth wins over a stale final event.
-    let cwd = agent.tool_context().cwd.clone();
-    let path = shadow_core::tooling::TaskStore::path(&cwd, target);
-    let tasks = shadow_core::tooling::TaskStore::load(&path)
-        .map(|file| shadow_core::tooling::task_snapshots(&file))
-        .unwrap_or_default();
-    model.apply_task_snapshot(&tasks);
+    // the disk truth wins over a stale final event. A corrupt store skips
+    // the fold (the replayed rows stay) instead of a parse failure wiping
+    // the panel. Continuation-fork arms carry the store AFTER this fn
+    // returns and re-reconcile there (display and store leave in lockstep).
+    reconcile_task_display(agent, model, target);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
         .session_title(target)
@@ -2372,9 +2417,15 @@ fn dispatch_subagent_view_key(
 /// running-Esc mapping is Interrupt (and the bang exec's is process
 /// cancel) — without this dispatch an Esc meant to close the panel would
 /// cancel the running turn or command. Consumed keys return `true`.
+///
+/// `close_on_ctrl_c` extends the close vocabulary to Ctrl+C for IDLE-only
+/// call sites (the StatusPanel shape, contract 174 decision row: both keys
+/// close). Mid-turn and bang call sites pass `false` — there Ctrl+C is the
+/// interrupt/cancel key and must never be swallowed by the panel.
 fn dispatch_task_panel_key(
     model: &mut shadow_tui::render::Model,
     event: &crossterm::event::Event,
+    close_on_ctrl_c: bool,
 ) -> bool {
     let is_esc_press = matches!(
         event,
@@ -2382,7 +2433,17 @@ fn dispatch_task_panel_key(
             if key.kind == crossterm::event::KeyEventKind::Press
                 && key.code == crossterm::event::KeyCode::Esc
     );
-    if !is_esc_press || !model.tasks_panel_open {
+    let is_ctrl_c_press = close_on_ctrl_c
+        && matches!(
+            event,
+            crossterm::event::Event::Key(key)
+                if key.kind == crossterm::event::KeyEventKind::Press
+                    && key.code == crossterm::event::KeyCode::Char('c')
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+        );
+    if (!is_esc_press && !is_ctrl_c_press) || !model.tasks_panel_open {
         return false;
     }
     model.toggle_tasks_panel();
@@ -3886,16 +3947,16 @@ async fn event_loop(
                                 )
                                 .map(|notice| {
                                     // Contract 174 revision: resuming
-                                    // CONTINUES the work — the parent's
-                                    // task store carries to the fork
-                                    // child, but only AFTER the resume
-                                    // fully succeeded (contract 073, no
-                                    // half-switched state).
-                                    carry_over_and_repoint(
+                                    // CONTINUES the work — the carry (and
+                                    // the display refold) lands only AFTER
+                                    // the resume fully succeeded (contract
+                                    // 073, no half-switched state).
+                                    carry_then_refold(
                                         agent,
-                                        &agent.tool_context().cwd.clone(),
+                                        model,
                                         &parent_id,
                                         &child,
+                                        "the forked session",
                                     );
                                     let parent8: String = parent_id.chars().take(8).collect();
                                     format!("Forked from {parent8} · {notice}")
@@ -4078,7 +4139,7 @@ async fn event_loop(
         // non-modal overlay, so its Esc takes precedence over the idle
         // prompt-line clear. The router stays pure (contract 131) — it
         // cannot see model state.
-        if dispatch_task_panel_key(model, &event) {
+        if dispatch_task_panel_key(model, &event, true) {
             continue;
         }
         // All key routing goes through the pure reducer (contract 131): the
@@ -4465,6 +4526,11 @@ async fn submit_route(
                     // parent active with no half-switched state.
                     if let Some(child) = outcome.session_id {
                         *session_id = Some(child);
+                    }
+                    if let Some(warning) = &outcome.task_carry_warning {
+                        model.error_notice(format!(
+                            "task list did not move to the compacted session: {warning}"
+                        ));
                     }
                     // The memory wiring follows the fork (contract 160
                     // revision, the H-2 fix): the compacted continuation
@@ -4959,7 +5025,7 @@ async fn submit_route(
                         // running Esc is the bang cancel key, so without
                         // this arm an Esc meant for the panel kills the
                         // running command.
-                        if dispatch_task_panel_key(model, &raw) {
+                        if dispatch_task_panel_key(model, &raw, false) {
                             continue;
                         }
                         if is_bang_cancel_key(&raw)
@@ -5835,7 +5901,7 @@ async fn drive_turn(
                 // revision, the single-source dispatch): the router maps a
                 // running Esc to Interrupt, so without this arm closing the
                 // panel would cancel the running turn with it.
-                if dispatch_task_panel_key(model, &event) {
+                if dispatch_task_panel_key(model, &event, false) {
                     frame_dirty = false;
                     if terminal
                         .draw(|frame| renderer.draw(frame, model))
@@ -5868,6 +5934,11 @@ async fn drive_turn(
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
                     UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+                    // The task panel opens MID-TURN too (contract 174
+                    // revision): the router emits the action in every loop
+                    // state, so the busy match must arm it like idle/bang —
+                    // a missing arm swallowed the key with zero feedback.
+                    UiAction::ToggleTaskPanel => model.toggle_tasks_panel(),
                     UiAction::OpenSubagentView => {
                         // Mid-turn is exactly when the view matters
                         // (contract 213): watch the delegation run. Only
@@ -13627,12 +13698,12 @@ mod tests {
             KeyEventKind::Press,
         ));
         assert!(
-            super::dispatch_task_panel_key(&mut model, &esc),
+            super::dispatch_task_panel_key(&mut model, &esc, true),
             "open panel: Esc is consumed by the close dispatch"
         );
         assert!(!model.tasks_panel_open, "the panel closed");
         assert!(
-            !super::dispatch_task_panel_key(&mut model, &esc),
+            !super::dispatch_task_panel_key(&mut model, &esc, true),
             "closed panel: Esc falls through to the router (Interrupt)"
         );
         let unpressed = crossterm::event::Event::Key(KeyEvent::new_with_kind(
@@ -13642,10 +13713,135 @@ mod tests {
         ));
         model.tasks_panel_open = true;
         assert!(
-            !super::dispatch_task_panel_key(&mut model, &unpressed),
+            !super::dispatch_task_panel_key(&mut model, &unpressed, true),
             "only a Press-kind Esc is consumed"
         );
         let _ = KeyEventState::NONE;
+    }
+
+    #[test]
+    fn test_idle_ctrl_c_closes_task_panel() {
+        // Contract 174 decision row (the StatusPanel shape): with the panel
+        // open the IDLE Ctrl+C closes it instead of arming the exit confirm;
+        // the busy face passes close_on_ctrl_c=false, so the mid-turn Ctrl+C
+        // is never swallowed by the panel.
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let mut model = Model::new();
+        let task = shadow_protocol::TaskSnapshot {
+            id: "1".to_owned(),
+            subject: "s".to_owned(),
+            status: "pending".to_owned(),
+            active_form: None,
+        };
+        model.apply_task_snapshot(std::slice::from_ref(&task));
+        assert!(model.tasks_panel_open, "the non-empty fold opens the panel");
+        let ctrl_c = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        ));
+        assert!(
+            super::dispatch_task_panel_key(&mut model, &ctrl_c, true),
+            "idle Ctrl+C closes the open panel"
+        );
+        assert!(!model.tasks_panel_open);
+        model.apply_task_snapshot(std::slice::from_ref(&task));
+        assert!(
+            !super::dispatch_task_panel_key(&mut model, &ctrl_c, false),
+            "mid-turn Ctrl+C stays the interrupt key"
+        );
+        assert!(model.tasks_panel_open, "the panel stayed open mid-turn");
+    }
+
+    #[test]
+    fn test_busy_ctrl_t_toggles_panel_structural() {
+        // Contract 174 revision (2026-09-25 review fix): the router emits
+        // ToggleTaskPanel in every loop state, so the busy match must arm it
+        // like idle — a missing arm swallowed the key with zero feedback.
+        // Two identical arm bodies (idle + busy) plus the bang-loop block
+        // form are the minimum wired shape.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let arms = production
+            .matches("UiAction::ToggleTaskPanel => model.toggle_tasks_panel()")
+            .count();
+        assert!(
+            arms >= 2,
+            "idle AND busy matches must both arm the toggle, found {arms}"
+        );
+    }
+
+    #[test]
+    fn test_fork_arms_reconcile_after_carry_structural() {
+        // Contract 174 revision (2026-09-25 review fix): a continuation-fork
+        // arm's display reconciliation runs AFTER the carry — the resume's
+        // in-fn reconcile reads the not-yet-carried child store as empty, so
+        // the arm refolds the moved list once the carry lands. One reconcile
+        // call per fork arm (rewind + picker), always preceded by the carry
+        // in the same arm body.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        // One definition plus exactly two call sites (rewind + picker); the
+        // picker call is rustfmt-wrapped so the bare-name needle covers both
+        // shapes.
+        assert_eq!(
+            production.matches("fn carry_then_refold(").count(),
+            1,
+            "the carry-and-refold tail is one helper"
+        );
+        let marks: Vec<usize> = production
+            .match_indices("carry_then_refold(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            marks.len(),
+            3,
+            "one definition + two fork-arm call sites, found {marks:?}"
+        );
+        for mark in marks.iter().skip(1).copied() {
+            let before = &production[mark.saturating_sub(1500)..mark];
+            assert!(
+                before.contains("resume_into_session("),
+                "the arm carries only after the resume succeeded"
+            );
+        }
+        assert_eq!(
+            production
+                .matches("reconcile_task_display(agent, model, to)")
+                .count(),
+            1,
+            "the helper refolds the display from the moved store"
+        );
+    }
+
+    #[test]
+    fn test_startup_resume_reconciles_task_display_structural() {
+        // Contract 174 revision (2026-09-25 review fix): the mid-session
+        // /resume face (resume_into_session) and the STARTUP --resume face
+        // both reconcile the display with the on-disk store — a clean exit's
+        // close-arm sweep must not resurrect as ghost rows on either path.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert_eq!(
+            production
+                .matches("reconcile_task_display(agent, model, target)")
+                .count(),
+            1,
+            "resume_into_session reconciles through the single-source helper"
+        );
+        assert_eq!(
+            production
+                .matches("reconcile_task_display(&agent, &mut model, id)")
+                .count(),
+            1,
+            "the startup resume path reconciles too"
+        );
     }
 
     #[test]

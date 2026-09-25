@@ -10506,8 +10506,6 @@ mod tests {
         ]
     }
 
-    /// Seeds one pending entry through the SAME file shape the atomic
-    /// writer persists (`<cwd>/.shadow/todo.json`, snake_case statuses).
     /// Seeds one open task through the session store writer under the same
     /// session id the test agents wire (contract 174 revision).
     fn seed_open_task(cwd: &Path) {

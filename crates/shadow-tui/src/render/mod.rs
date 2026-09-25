@@ -1888,10 +1888,11 @@ pub struct Model {
     /// built rows instead of re-sorting and re-allocating per draw
     /// (contract 174 revision, 2026-09-25 cleanup).
     tasks_generation: u64,
-    /// Cached panel rows keyed on (generation, row budget): the fold path
-    /// rebuilds them only when the snapshot or the terminal-height bucket
-    /// changes.
-    tasks_rows_cache: Option<(u64, u16, Vec<Line<'static>>)>,
+    /// Cached panel rows keyed on (generation, row budget) with the build
+    /// time: the fold path rebuilds them when the snapshot or the
+    /// terminal-height bucket changes, and the linger staleness cap (1s)
+    /// re-sorts them when the recently-completed window crosses a row out.
+    tasks_rows_cache: Option<(u64, u16, std::time::Instant, Vec<Line<'static>>)>,
     /// Cached activity form keyed on generation.
     tasks_active_form_cache: Option<(u64, Option<String>)>,
     /// When each task was last seen completed — the recent-completion
@@ -2069,6 +2070,12 @@ pub fn running_card_marker(
 /// hang / dead thread) stays visible (contract 131).
 const ACTIVITY_WARN_SECS: u64 = 30;
 
+/// How long a completed task stays visible in the task panel before it
+/// leaves the display (the CC RECENTLY_COMPLETED_TIMEOUT parity, audit
+/// S3): the store still owns the row — this is display eviction only,
+/// keeping finished work glanceable without crowding out open rows.
+const TASK_COMPLETED_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Whether the activity indicator should surface the warning color.
 #[must_use]
 pub fn activity_over_threshold(elapsed_secs: u64) -> bool {
@@ -2115,6 +2122,10 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         "read" | "grep" | "glob" | "edit" | "write" => pick("path").map(str::to_owned),
         "ssh" => pick("action").map(str::to_owned),
         "task" => pick("prompt").map(str::to_owned),
+        // The retired single-tool face (contract 174 pre-history): old
+        // sessions replay its cards, so the summary degrades to the item
+        // text instead of a raw JSON wall.
+        "todo" => pick("item").or(pick("action")).map(str::to_owned),
         "TaskCreate" => pick("subject").map(str::to_owned),
         "TaskUpdate" => pick("subject").or(pick("task_id")).map(str::to_owned),
         "TaskGet" | "TaskList" => pick("task_id").map(str::to_owned),
@@ -3939,8 +3950,12 @@ impl Model {
     /// post-compaction size) — only the turn count survives a compact.
     /// Folds one task snapshot into the panel state (contract 174
     /// revision): the full list replaces the previous one, the
-    /// recent-completion anchors update, and an empty snapshot
-    /// auto-collapses the panel.
+    /// recent-completion anchors update, an empty snapshot auto-collapses
+    /// the panel, and a NON-EMPTY snapshot auto-opens it — the CC
+    /// set_expanded_view parity (audit S3): the display must surface the
+    /// list it is recording without waiting for the operator to discover
+    /// the toggle key. The next fold always re-decides, so an operator
+    /// close survives exactly until the following mutation.
     pub fn apply_task_snapshot(&mut self, tasks: &[TaskSnapshot]) {
         let now = std::time::Instant::now();
         let mut seen = std::mem::take(&mut self.tasks_completed_seen);
@@ -3956,9 +3971,7 @@ impl Model {
         // instead of serving a stale snapshot's rows.
         self.tasks_generation = self.tasks_generation.wrapping_add(1);
         self.tasks_active_form_cache = None;
-        if tasks.is_empty() {
-            self.tasks_panel_open = false;
-        }
+        self.tasks_panel_open = !tasks.is_empty();
     }
 
     /// Toggles the task panel (Ctrl+T, contract 174 revision). An empty
@@ -4898,9 +4911,12 @@ impl Renderer {
     /// rows, the visible set ordered recently-completed → in-progress →
     /// pending (each band id-ascending), and the overflow folded into a
     /// `… +N pending, N in progress` tail note. An empty result means the
-    /// panel draws nothing. Generation-cached (2026-09-25 cleanup): rows
-    /// rebuild only when the snapshot folds or the height bucket moves —
-    /// a quiet frame stream never re-sorts or re-allocates.
+    /// panel draws nothing. Completed rows leave the panel once their
+    /// recently-completed linger window ([`TASK_COMPLETED_LINGER`]) runs
+    /// out (the CC RECENTLY_COMPLETED_TIMEOUT parity). Generation-cached
+    /// (2026-09-25 cleanup): rows rebuild when the snapshot folds, the
+    /// height bucket moves, or the linger staleness cap (1s) crosses a row
+    /// out — a quiet frame stream never re-sorts or re-allocates.
     fn task_panel_rows<'a>(&self, model: &'a mut Model, height: u16) -> &'a [Line<'static>] {
         if !model.tasks_panel_open || model.tasks.is_empty() {
             return &[];
@@ -4910,11 +4926,13 @@ impl Renderer {
         }
         let budget = height.saturating_sub(14).clamp(3, 5);
         let generation = model.tasks_generation;
-        if let Some((cached_generation, cached_budget, _)) = &model.tasks_rows_cache
+        let now = std::time::Instant::now();
+        if let Some((cached_generation, cached_budget, built_at, _)) = &model.tasks_rows_cache
             && *cached_generation == generation
             && *cached_budget == budget
+            && now.duration_since(*built_at) < std::time::Duration::from_secs(1)
         {
-            return &model.tasks_rows_cache.as_ref().expect("checked").2;
+            return &model.tasks_rows_cache.as_ref().expect("checked").3;
         }
         let completed_rank = |id: &str| -> Option<std::time::Instant> {
             model
@@ -4923,8 +4941,18 @@ impl Renderer {
                 .find(|(seen_id, _)| seen_id == id)
                 .map(|(_, at)| *at)
         };
-        let mut completed: Vec<&TaskSnapshot> =
-            model.tasks.iter().filter(|t| t.is_completed()).collect();
+        // The linger window: a completed row shows for the window after it
+        // was seen completed, then leaves the panel (the store still owns
+        // it — this is display eviction, not data loss).
+        let mut completed: Vec<&TaskSnapshot> = model
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.is_completed()
+                    && completed_rank(&t.id)
+                        .is_none_or(|at| now.duration_since(at) <= TASK_COMPLETED_LINGER)
+            })
+            .collect();
         completed.sort_by(|a, b| {
             completed_rank(&b.id)
                 .cmp(&completed_rank(&a.id))
@@ -4945,17 +4973,23 @@ impl Renderer {
             .collect();
         let mut rows = Vec::with_capacity(visible.len() + 1);
         for task in &visible {
-            let style = if task.is_completed() {
-                ratatui::style::Style::default()
-                    .add_modifier(ratatui::style::Modifier::DIM)
-                    .add_modifier(ratatui::style::Modifier::CROSSED_OUT)
+            let (glyph, style) = if task.is_completed() {
+                (
+                    "✓",
+                    ratatui::style::Style::default()
+                        .add_modifier(ratatui::style::Modifier::DIM)
+                        .add_modifier(ratatui::style::Modifier::CROSSED_OUT),
+                )
             } else if task.is_in_progress() {
-                ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD)
+                (
+                    "▮",
+                    ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD),
+                )
             } else {
-                ratatui::style::Style::default()
+                ("▢", ratatui::style::Style::default())
             };
             rows.push(Line::from(ratatui::text::Span::styled(
-                format!("- {}", task.subject),
+                format!("{glyph} {}", task.subject),
                 style,
             )));
         }
@@ -4968,8 +5002,8 @@ impl Renderer {
                 Some(self.palette.dim),
             )));
         }
-        model.tasks_rows_cache = Some((generation, budget, rows));
-        &model.tasks_rows_cache.as_ref().expect("just cached").2
+        model.tasks_rows_cache = Some((generation, budget, now, rows));
+        &model.tasks_rows_cache.as_ref().expect("just cached").3
     }
 
     /// The task panel (contract 174 revision, 2026-09-24): the same
@@ -9327,9 +9361,16 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
+        // The state glyph rides the row head (contract 174 audit
+        // conformance): check / runner bar / hollow square — text symbols
+        // from the TUI symbol table, never emoji codepoints.
+        assert_eq!(text[0], "✓ done", "{text:?}");
+        assert_eq!(text[1], "▮ doing", "{text:?}");
+        assert_eq!(text[2], "▢ queued", "{text:?}");
         assert!(
-            text.iter().all(|t| !t.contains('✔') && !t.contains('▢')),
-            "{text:?}"
+            text.iter()
+                .all(|t| !t.contains('\u{2705}') && !t.contains('\u{1F532}')),
+            "no emoji codepoints: {text:?}"
         );
     }
 
@@ -9390,8 +9431,8 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
-        assert_eq!(texts[0], "- done-new", "newest completion first");
-        assert_eq!(texts[1], "- done-old", "then the in-progress band");
+        assert_eq!(texts[0], "✓ done-new", "newest completion first");
+        assert_eq!(texts[1], "✓ done-old", "then the in-progress band");
         assert_eq!(texts[3], "… +3 pending, 0 in progress", "{}", texts[3]);
     }
 
@@ -9457,9 +9498,9 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
-        assert_eq!(texts[0], "- active-two", "the numeric-lowest active leads");
-        assert_eq!(texts[1], "- active-ten");
-        assert_eq!(texts[2], "- pending-one", "pending band is numeric too");
+        assert_eq!(texts[0], "▮ active-two", "the numeric-lowest active leads");
+        assert_eq!(texts[1], "▮ active-ten");
+        assert_eq!(texts[2], "▢ pending-one", "pending band is numeric too");
         assert_eq!(model.task_active_form(), Some("active-two"));
     }
 
@@ -9498,7 +9539,82 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.clone()).collect())
             .collect();
-        assert_eq!(texts[0], "- first", "completed band leads after rebuild");
+        assert_eq!(texts[0], "✓ first", "completed band leads after rebuild");
+    }
+
+    #[test]
+    fn test_task_panel_auto_opens_on_nonempty_snapshot() {
+        // Contract 174 audit conformance (the CC set_expanded_view parity):
+        // a non-empty fold opens the panel, an empty fold collapses it —
+        // the display surfaces the list it records without waiting for the
+        // operator to discover the toggle key.
+        let mut model = Model::new();
+        assert!(!model.tasks_panel_open);
+        model.apply_task_snapshot(&[TaskSnapshot {
+            id: "1".into(),
+            subject: "ship".into(),
+            status: "pending".into(),
+            active_form: None,
+        }]);
+        assert!(model.tasks_panel_open, "the first mutation opens the panel");
+        model.apply_task_snapshot(&[]);
+        assert!(!model.tasks_panel_open, "an empty fold collapses it");
+    }
+
+    #[test]
+    fn test_task_panel_completed_rows_leave_after_linger() {
+        // Contract 174 audit conformance: a completed row shows for the
+        // linger window, then leaves the panel — display eviction only,
+        // the store still owns the row.
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut model = Model::new();
+        model.tasks_panel_open = true;
+        let stale = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(31))
+            .expect("31s before now is representable");
+        model.tasks_completed_seen = vec![("1".to_owned(), stale)];
+        model.tasks = vec![
+            TaskSnapshot {
+                id: "1".into(),
+                subject: "done".into(),
+                status: "completed".into(),
+                active_form: None,
+            },
+            TaskSnapshot {
+                id: "2".into(),
+                subject: "next".into(),
+                status: "pending".into(),
+                active_form: None,
+            },
+        ];
+        let join = |rows: &[Line<'static>]| {
+            rows.iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.clone())
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let expired = join(renderer.task_panel_rows(&mut model, 40));
+        assert!(
+            !expired.contains("done"),
+            "the expired completed row left the panel: {expired}"
+        );
+        assert!(expired.contains("next"), "open rows stay: {expired}");
+        // A fresh completion inside the window stays visible: the anchor is
+        // FIRST-seen (it never re-arms, the CC parity), so the fresh face
+        // clears the anchor and refolds — which also busts the rows cache.
+        model.tasks_completed_seen.clear();
+        model.apply_task_snapshot(&model.tasks.clone());
+        let fresh = join(renderer.task_panel_rows(&mut model, 40));
+        assert!(
+            fresh.contains("done"),
+            "a fresh completed row shows: {fresh}"
+        );
     }
 
     #[test]

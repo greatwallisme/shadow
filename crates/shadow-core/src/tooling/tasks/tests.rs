@@ -71,7 +71,7 @@ async fn test_task_store_session_file_shape() {
     assert!(
         siblings
             .iter()
-            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp")),
         "no temp residue: {siblings:?}"
     );
 }
@@ -574,7 +574,7 @@ async fn test_task_store_write_is_atomic() {
     assert!(
         siblings
             .iter()
-            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp")),
         "no temp residue after writes"
     );
 }
@@ -788,4 +788,147 @@ fn test_retention_sweep_scopes_todo_files() {
         sessions.join("old.jsonl").exists(),
         "session transcripts are never sweep candidates"
     );
+}
+
+// --- 2026-09-25 conformance-review fixes (F-12/13/14/15/16/18) ------------
+
+#[tokio::test]
+async fn test_task_store_rejects_invalid_session_identity() {
+    // The id becomes a path component under the sessions root: an id
+    // outside the shared charset is a classified argument error with ZERO
+    // writes — it can neither escape the 0700 root nor dodge the retention
+    // scan (contract 046 rule on the 174 store face).
+    let (dir, guard) = temp_dir();
+    let ctx = ToolContext::new(dir.clone(), std::env::temp_dir());
+    ctx.set_session_id(Some("../escape".to_owned()));
+    let out = registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "sneaky", "description": "x"}),
+        )
+        .await;
+    assert!(out.is_err(), "crafted id must be refused: {out:?}");
+    let sessions = dir.join(".shadow").join("sessions");
+    let escaped = dir.join("escape.todo.json");
+    assert!(!escaped.exists(), "no file outside the sessions root");
+    if sessions.exists() {
+        assert!(
+            std::fs::read_dir(&sessions).expect("dir").count() == 0,
+            "zero files inside the sessions root"
+        );
+    }
+    drop(guard);
+}
+
+#[test]
+fn test_task_store_default_starts_at_one() {
+    // Hand-written Default (not derived): the derived u64 zero would start
+    // id allocation at "0", breaking the from-1 monotonic rule.
+    assert_eq!(TaskStoreFile::default().next_id, 1);
+    assert!(TaskStoreFile::default().tasks.is_empty());
+}
+
+#[tokio::test]
+async fn test_task_update_deleted_reports_ignored_fields() {
+    let (ctx, path, _guard) = task_sandbox("s1");
+    registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "gone", "description": "d"}),
+        )
+        .await
+        .expect("creates");
+    let out = registry_tool("TaskUpdate")
+        .run(
+            &ctx,
+            serde_json::json!({
+                "task_id": "1",
+                "status": "deleted",
+                "subject": "renamed-then-deleted"
+            }),
+        )
+        .await
+        .expect("deletes");
+    assert!(
+        out.text.contains("ignored fields: subject"),
+        "the delete reply names dropped fields: {}",
+        out.text
+    );
+    assert!(read_store(&path).tasks.is_empty());
+}
+
+#[tokio::test]
+async fn test_task_update_active_form_clears_on_null() {
+    let (ctx, path, _guard) = task_sandbox("s1");
+    registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "task", "description": "d", "active_form": "doing it"}),
+        )
+        .await
+        .expect("creates");
+    registry_tool("TaskUpdate")
+        .run(
+            &ctx,
+            serde_json::json!({"task_id": "1", "active_form": null}),
+        )
+        .await
+        .expect("clears");
+    let file = read_store(&path);
+    assert_eq!(
+        file.tasks[0].active_form, None,
+        "explicit null clears the present-continuous copy"
+    );
+}
+
+#[tokio::test]
+async fn test_task_update_noop_skips_write() {
+    let (ctx, path, _guard) = task_sandbox("s1");
+    registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "same", "description": "d"}),
+        )
+        .await
+        .expect("creates");
+    let before = std::fs::read_to_string(&path).expect("store reads");
+    let out = registry_tool("TaskUpdate")
+        .run(&ctx, serde_json::json!({"task_id": "1"}))
+        .await
+        .expect("no-op succeeds");
+    assert!(
+        out.text.contains("unchanged"),
+        "a field-less update says so: {}",
+        out.text
+    );
+    let after = std::fs::read_to_string(&path).expect("store reads");
+    assert_eq!(before, after, "a no-op update never rewrites the store");
+}
+
+#[tokio::test]
+async fn test_task_create_rides_approval_orchestration() {
+    // F7's contract claim, pinned: task tools skip the PATH-STRING gate but
+    // still ride the 006 permission pipeline — an Ask-policy context with
+    // an empty rule file lets the call through (no approval stall, no
+    // PermissionRequired), and the store lands.
+    let (dir, guard) = temp_dir();
+    let gate = Arc::new(crate::tools::PolicyGate::new(
+        shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        ),
+    ));
+    let ctx = ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate);
+    ctx.set_session_id(Some("s-ask".to_owned()));
+    let out = registry_tool("TaskCreate")
+        .run(
+            &ctx,
+            serde_json::json!({"subject": "orchestrated", "description": "d"}),
+        )
+        .await
+        .expect("ask-policy context does not stall a task tool");
+    assert!(out.text.contains("created successfully"));
+    let path = TaskStore::path(&dir, "s-ask");
+    assert_eq!(read_store(&path).tasks[0].subject, "orchestrated");
+    drop(guard);
 }

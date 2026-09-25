@@ -1591,10 +1591,17 @@ impl AgentLoop {
         // nothing. Multiple mutations in one turn collapse to ONE snapshot
         // event carrying the final state.
         let mut task_mutation = false;
-        for (call, outcome) in tool_calls.iter().zip(outcomes.iter()) {
-            if (call.tool_name == "TaskCreate" || call.tool_name == "TaskUpdate") && outcome.ok {
-                task_mutation = true;
-                self.record_todo_touch();
+        // The same built-in gate the reminder boundary and the turn-end
+        // sweep carry: without the built-in registered (Minimal profile), a
+        // same-named extension tool must not arm the harness's store write
+        // face — its ok outcomes are its own, not task-list mutations.
+        if self.registry.is_builtin("TaskCreate") {
+            for (call, outcome) in tool_calls.iter().zip(outcomes.iter()) {
+                if (call.tool_name == "TaskCreate" || call.tool_name == "TaskUpdate") && outcome.ok
+                {
+                    task_mutation = true;
+                    self.record_todo_touch();
+                }
             }
         }
         if task_mutation {
@@ -1946,23 +1953,28 @@ impl AgentLoop {
     /// contract's other two drivers, the post-mutation emitter and the
     /// turn-end arm, both of which are write-allowed faces.
     async fn task_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        // The counter arithmetic runs before any filesystem access. The
-        // touch flag is consumed only when a gate decides. ONE window gates
-        // the injection (contract 174 revision, 2026-09-25 cleanup): firing
-        // a reminder resets the same window, so two reminders are always
-        // >= threshold apart — the interval floor is implied by the touch
-        // window, and the old second counter was a dead gate.
+        // The counter arithmetic runs before any filesystem access, and its
+        // verdict gates the store read too: a disabled switch, a
+        // below-threshold window or a touched turn returns here without
+        // touching the disk — the read below exists only to feed the
+        // injection. ONE window gates the injection (contract 174 revision,
+        // 2026-09-25 cleanup): firing a reminder resets the same window, so
+        // two reminders are always >= threshold apart — the interval floor
+        // is implied by the touch window, and the old second counter was a
+        // dead gate.
         let touched = std::mem::take(&mut self.todo_touched);
         self.turns_since_todo_touch =
             turns_since_todo_touch_next(self.turns_since_todo_touch, touched);
         let reminder_allowed = self.task_reminder_enabled
             && !touched
             && self.turns_since_todo_touch >= crate::tooling::TODO_REMINDER_AFTER_TURNS;
-        let cwd = self.context.cwd.clone();
-        let session_id = self.session_id_snapshot();
-        let Some(session_id) = session_id else {
+        if !reminder_allowed {
+            return;
+        }
+        let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
+        let cwd = self.context.cwd.clone();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
             TaskStore::load(&TaskStore::path(&cwd, &session_id))
@@ -1971,10 +1983,8 @@ impl AgentLoop {
         })
         .await
         .unwrap_or_default();
-        if reminder_allowed {
-            self.inject_task_reminder_with_items(turn_id, &items, events)
-                .await;
-        }
+        self.inject_task_reminder_with_items(turn_id, &items, events)
+            .await;
     }
 
     /// The snapshot-consuming half of the boundary: applies the open-work
@@ -1986,7 +1996,11 @@ impl AgentLoop {
         items: &[shadow_protocol::TaskSnapshot],
         events: &mut Vec<Event>,
     ) {
-        if items.is_empty() || items.iter().all(|t| t.status == "completed") {
+        if items.is_empty()
+            || items
+                .iter()
+                .all(shadow_protocol::TaskSnapshot::is_completed)
+        {
             return;
         }
         let list = items
@@ -2028,14 +2042,21 @@ impl AgentLoop {
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
-        let tasks = tokio::task::spawn_blocking(move || {
-            let path = TaskStore::path(&cwd, &session_id);
-            TaskStore::sweep(&path, Utc::now())
+        if !TaskStore::valid_session_id(&session_id) {
+            return;
+        }
+        let swept = tokio::task::spawn_blocking(move || {
+            TaskStore::sweep(&TaskStore::path(&cwd, &session_id), Utc::now())
                 .map(|(_, file)| task_snapshots(&file))
-                .unwrap_or_default()
         })
-        .await
-        .unwrap_or_default();
+        .await;
+        // A failed sweep must not fold into an EMPTY snapshot: an empty list
+        // tells the display the work is gone when the store may still hold
+        // open tasks. Skip the publish — the next successful mutation or
+        // turn-end sweep republishes the truth (contract 174 revision).
+        let Ok(Ok(tasks)) = swept else {
+            return;
+        };
         let seq = next_seq(events);
         self.emit_event(
             events,
@@ -2066,6 +2087,9 @@ impl AgentLoop {
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
+        if !TaskStore::valid_session_id(&session_id) {
+            return;
+        }
         let cleared = tokio::task::spawn_blocking(move || {
             TaskStore::sweep(&TaskStore::path(&cwd, &session_id), Utc::now())
                 .is_ok_and(|(cleared, _)| cleared)

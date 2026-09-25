@@ -120,7 +120,11 @@ impl TaskEntry {
 }
 
 /// The full-replacement store file shape (contract 174 revision).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// `Default` is hand-written (not derived): the derived `u64` zero for
+/// `next_id` would start id allocation at `"0"`, breaking the "ids start at
+/// 1, monotonic" rule every other construction path follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStoreFile {
     /// Next id to allocate; never decreases (deletion does not free ids).
     #[serde(default = "default_next_id")]
@@ -137,6 +141,12 @@ pub struct TaskStoreFile {
 
 fn default_next_id() -> u64 {
     1
+}
+
+impl Default for TaskStoreFile {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl TaskStoreFile {
@@ -172,6 +182,10 @@ pub enum TaskStoreError {
     /// The file could not be read or written.
     #[error("task store io failed: {0}")]
     Io(String),
+    /// The session id is not a valid store path component (the rollout
+    /// transcript charset rule, shared source).
+    #[error("invalid session id `{0}`: expected [A-Za-z0-9_-]")]
+    InvalidSessionId(String),
 }
 
 /// The session-scoped task store: stateless file operations over the
@@ -182,6 +196,14 @@ pub enum TaskStoreError {
 pub struct TaskStore;
 
 impl TaskStore {
+    /// Whether the id may become a store path component (the shared rollout
+    /// charset rule). Write faces refuse an invalid id — it can never name a
+    /// store this session owns; read faces treat it as an empty store.
+    #[must_use]
+    pub fn valid_session_id(session_id: &str) -> bool {
+        shadow_rollout::store::validate_session_id(session_id).is_ok()
+    }
+
     /// The store file path for one session: the sessions directory beside
     /// the transcripts, session-id stem, store suffix (contract 174
     /// revision shape). The root is rollout's single path source — this
@@ -273,6 +295,18 @@ impl TaskStore {
     /// screen starts with an empty list. The source file stays behind for
     /// the 30-day retention sweep. Returns `true` when a list moved.
     pub fn carry_over(cwd: &Path, from: &str, to: &str) -> Result<bool, TaskStoreError> {
+        // Both ids become path components under the sessions root: an id
+        // outside the shared charset is never a store this session owns, so
+        // the move refuses instead of writing through a crafted path (the
+        // contract-046 rule applied to the 174 companion face).
+        for id in [from, to] {
+            shadow_rollout::store::validate_session_id(id).map_err(|e| match e {
+                shadow_rollout::SessionError::SessionIdInvalid { session_id } => {
+                    TaskStoreError::InvalidSessionId(session_id)
+                }
+                other => TaskStoreError::Io(other.to_string()),
+            })?;
+        }
         let source = Self::path(cwd, from);
         if !source.exists() || from == to {
             return Ok(false);
@@ -371,6 +405,14 @@ fn require_session(ctx: &ToolContext, tool: &str) -> Result<PathBuf, ToolError> 
             message: "no session identity: task tools run against a session-scoped store"
                 .to_owned(),
         })?;
+    // The id becomes a path component under the sessions root, so it passes
+    // the SAME charset the rollout transcript face enforces — a crafted id
+    // (path separators, `..`) can neither escape the 0700 root nor dodge the
+    // retention scan (contract 046 rule, contract 174 store face).
+    shadow_rollout::store::validate_session_id(&session_id).map_err(|e| ToolError::Execution {
+        tool: tool.to_owned(),
+        message: e.to_string(),
+    })?;
     Ok(TaskStore::path(&ctx.cwd, &session_id))
 }
 
@@ -645,8 +687,34 @@ impl Tool for TaskUpdateTool {
                 file.tasks.remove(position);
                 file.refresh_completed_since(Utc::now());
                 TaskStore::store(&path, &file).map_err(|e| store_error(TOOL, &e))?;
-                return Ok(ToolOutput::ok(format!("Task #{} deleted", parsed.task_id)));
+                // A delete consumes the row — same-call field updates would
+                // be silently lost, so the reply names what was dropped and
+                // the model can re-issue them against a fresh task.
+                let ignored: Vec<&str> = [
+                    parsed.subject.is_some().then_some("subject"),
+                    parsed.description.is_some().then_some("description"),
+                    parsed.active_form.is_some().then_some("active_form"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let note = if ignored.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (ignored fields: {})", ignored.join(", "))
+                };
+                return Ok(ToolOutput::ok(format!(
+                    "Task #{} deleted{note}",
+                    parsed.task_id
+                )));
             }
+            // An explicit JSON null clears `active_form`; an absent key
+            // leaves it untouched. Serde collapses both to `None`, so the
+            // distinction is read from the raw arguments (contract 174
+            // revision: present-continuous copy is clearable).
+            let clear_active_form = args
+                .get("active_form")
+                .is_some_and(serde_json::Value::is_null);
             let mut changed: Vec<&'static str> = Vec::new();
             {
                 let entry = &mut file.tasks[position];
@@ -658,7 +726,10 @@ impl Tool for TaskUpdateTool {
                     entry.description = description;
                     changed.push("description");
                 }
-                if let Some(active_form) = parsed.active_form.take() {
+                if clear_active_form {
+                    entry.active_form = None;
+                    changed.push("active_form");
+                } else if let Some(active_form) = parsed.active_form.take() {
                     entry.active_form = Some(active_form);
                     changed.push("active_form");
                 }
@@ -668,6 +739,15 @@ impl Tool for TaskUpdateTool {
                     entry.status = status;
                     changed.push("status");
                 }
+            }
+            if changed.is_empty() {
+                // A no-op update must not rewrite the store: the file mtime
+                // is the retention-sweep freshness signal, and a call that
+                // changed nothing carries no information worth a disk hop.
+                return Ok(ToolOutput::ok(format!(
+                    "Task #{} unchanged",
+                    parsed.task_id
+                )));
             }
             file.refresh_completed_since(Utc::now());
             TaskStore::store(&path, &file).map_err(|e| store_error(TOOL, &e))?;

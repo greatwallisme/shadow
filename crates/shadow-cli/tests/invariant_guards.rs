@@ -1986,9 +1986,9 @@ fn test_fork_sites_classified_for_task_store() {
             clear_forks += 1;
         } else {
             assert!(
-                body.contains("carry_over"),
+                body.contains("carry_over") || body.contains("carry_then_refold("),
                 "a continuation fork inside `{enclosing}` must carry the task store \
-                 (contract 174 revision)"
+                 (contract 174 revision) — directly or through the carry-and-refold tail"
             );
             classified += 1;
         }

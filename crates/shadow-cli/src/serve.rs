@@ -58,7 +58,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions, recaller, serve_session_id) =
+    let (driver, questions, recaller, serve_session_id, serve_cwd) =
         match assemble_driver(startup_profile).await {
             Ok(assembled) => assembled,
             Err(e) => {
@@ -66,6 +66,25 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
                 return ExitCode::from(2);
             }
         };
+    // Contract 174 revision (2026-09-25 review fix F-8): retention is a
+    // PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs
+    // for months must still retire expired companion stores (its own and
+    // other sessions'). The janitor ticks hourly on the SAME root the
+    // assembly resolved; the startup assembly already swept, so the first
+    // immediate tick is skipped.
+    let retention_root = serve_cwd.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_hours(1));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = shadow_core::tooling::TaskStore::retention_sweep(
+                &retention_root,
+                shadow_core::tooling::TASK_RETENTION,
+                chrono::Utc::now(),
+            );
+        }
+    });
     // The single-flight guard is cloned out BEFORE the runner moves into
     // the server state: the shutdown arm reads the already-admitted turn's
     // occupancy after the server future (and the runner with it) is gone.
@@ -116,9 +135,9 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // Contract 174 revision (2026-09-24 review fix): the serve session's
     // close-arm task sweep covers EVERY exit path (server stop and signal
     // alike) — a completed list whose dwell elapsed does not outlive the
-    // process. The cwd matches the one the assembly resolved (the store
-    // root the session was created under).
-    let serve_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    // process. The cwd is the one the assembly resolved and the retention
+    // janitor ticks (2026-09-25 review fix F-8: one root, threaded, not a
+    // re-read of the process cwd).
     crate::interactive::sweep_session_tasks(&serve_cwd, &serve_session_id);
     exit_code
 }
@@ -196,6 +215,7 @@ async fn assemble_driver(
         Arc<shadow_core::tools::ParkQuestionGate>,
         Option<Arc<shadow_core::memory::MemoryRecaller>>,
         String,
+        std::path::PathBuf,
     ),
     String,
 > {
@@ -417,13 +437,17 @@ async fn assemble_driver(
     }
     // Contract 174 revision (2026-09-24 review fix): the shutdown arm
     // sweeps THIS session's task store — the id rides out beside the
-    // runner (the runner itself drops into the server state).
+    // runner (the runner itself drops into the server state). The resolved
+    // cwd rides with it too: the close-arm sweep and the retention janitor
+    // must hit the SAME root the store was created under, not a re-read of
+    // the process cwd (2026-09-25 review fix F-8).
     let serve_session_id = serve_harness.session_id().to_owned();
     Ok((
         ServeRunner::new(Box::new(serve_harness)),
         questions,
         recaller,
         serve_session_id,
+        cwd,
     ))
 }
 

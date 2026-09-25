@@ -2253,7 +2253,16 @@ const MAX_FORK_DEPTH: usize = 32;
 /// `[A-Za-z0-9_-]`. Anything else — path separators, `..` traversal, absolute
 /// paths, control characters — is rejected so a caller-supplied id can never
 /// escape the sessions directory (contract 046).
-fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
+///
+/// Public so the session companion faces (the contract-174 task store)
+/// enforce the SAME charset on the ids they turn into path components —
+/// one source for the escape rule, not two.
+///
+/// # Errors
+///
+/// Returns [`SessionError::SessionIdInvalid`] for an empty id or any byte
+/// outside `[A-Za-z0-9_-]`.
+pub fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
     if !session_id.is_empty()
         && session_id
             .bytes()
@@ -2273,26 +2282,6 @@ fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
 /// the audit surface (contract 049).
 fn is_audit_event(kind: &EventKind) -> bool {
     kind.is_audit_event()
-}
-
-/// Redacts the display strings of one task snapshot (contract 174
-/// revision, 2026-09-24): subjects and active forms are model-authored
-/// wire strings, so the export redaction scrubs them like any other
-/// user-shaped payload text.
-fn redact_task_snapshots(
-    tasks: &[shadow_protocol::TaskSnapshot],
-) -> Vec<shadow_protocol::TaskSnapshot> {
-    tasks
-        .iter()
-        .map(|task| {
-            let mut task = task.clone();
-            task.subject = shadow_audit::sanitize_text(&task.subject);
-            if let Some(active) = task.active_form.as_deref() {
-                task.active_form = Some(shadow_audit::sanitize_text(active));
-            }
-            task
-        })
-        .collect()
 }
 
 /// Redacts sensitive fields in an event's payload (HLD §2.4).
@@ -2338,13 +2327,14 @@ fn redact_event(event: &Event) -> Event {
             // (contract 174/049).
             content: shadow_audit::sanitize_text(content),
         },
-        EventKind::TodoUpdated { tasks } => EventKind::TodoUpdated {
-            // Task subjects are model-authored strings riding the wire:
-            // the same export redaction scrubs credential-shaped lines
-            // before the snapshot reaches an export (contract 174
-            // revision, 2026-09-24).
-            tasks: redact_task_snapshots(tasks),
-        },
+        // `TodoUpdated` deliberately has NO arm here: it is a display-only
+        // projection (is_audit_event = false, contract 174 revision), so the
+        // export filter above already excludes it before redaction runs —
+        // model-authored subjects never reach an export through this face.
+        // A dead per-variant arm here would silently claim a second
+        // protection that the filter alone provides; if the event is ever
+        // promoted into the audit projection, its redaction arm must be
+        // added in the SAME contract revision that flips the filter.
         EventKind::PermissionDenied {
             permission_kind,
             tool,
@@ -6475,7 +6465,7 @@ mod tests {
         let tmp_residue: Vec<_> = std::fs::read_dir(store.sessions_dir())
             .expect("dir")
             .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(tmp_residue.is_empty(), "no temp file survives");
     }
@@ -6495,7 +6485,7 @@ mod tests {
         let tmp_residue: Vec<_> = std::fs::read_dir(store.sessions_dir())
             .expect("dir")
             .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(tmp_residue.is_empty(), "the atomic swap cleans up");
         let facts: Result<FactsFile, _> = serde_json::from_str(

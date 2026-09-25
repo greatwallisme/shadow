@@ -41,16 +41,21 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   [2026-09-24 评审修订] 身份单元更新落在该换代操作全部可失败步骤成功之后——
   压缩/回溯失败保持 parent 身份，无半切换态，073 同型）；未接线（None）
   时四工具返回分类错误且零写盘，提醒边界静默跳过（无身份即无库，不回退项目级
-  文件）
-- **[2026-09-24 质询修订]** 会话换代迁移纪律：延续型 fork——/compact
-  （interactive.rs:1221）、pivot 压缩（:1344，027 修订形）、/rewind（:1943）、
-  /resume 拾取器（:3754）、自动压缩换代臂（:3507/:4326，压缩回合产出
-  child session id 后活跃指针切换）——经单源 `carry_over` 把任务库迁到新
-  会话 id（清单跨压缩与回溯存活）；/clear（:1452）fork 不迁移（空库起步，
-  符合清屏语义）；按 id 续用的 /resume 命令（:2007）无 fork 只重指身份单元；
+  文件）；[2026-09-25 评审修订] 身份 id 落为库路径组件，须过 rollout 转写面同一
+  字符集规则（单源 `validate_session_id`）——工具面分类错误、写面（sweep/carry）
+  拒绝，锻造 id 既逃不出 0700 根也躲不掉保留清扫
+- **[2026-09-24 质询修订]** 会话换代迁移纪律：延续型 fork 四位点——/compact、
+  pivot 压缩（027 修订形）、/rewind、/resume 拾取器 Fork——经单源
+  `carry_over` 把任务库迁到新会话 id（清单跨压缩与回溯存活）；[2026-09-25
+  评审修订] 行文更正：自动压缩为同 id 压缩回合不 fork、无需迁移（原「五点」
+  枚举的行号实指 sweep 臂，系行文精度问题）；/clear fork 不迁移（空库起步，
+  符合清屏语义）；按 id 续用的 /resume 命令无 fork 只重指身份单元；
   run/serve/SDK 生产段无 fork 调用点（rg 实证），任务库自然存活；结构守卫
   沿 invariant_guards R8 既有模式钉死：全部 `store.fork(` 生产位必须落入
-  该分类处置，新增 fork 点漏分类即守卫红
+  该分类处置，新增 fork 点漏分类即守卫红；[2026-09-25 评审修订] carry 失败
+  （含腐损母库）不再静默——迁移点向操作者呈 notice，压缩/回溯本身不因清单
+  搬运失败而失败；延续型 fork 的显示折算在 carry 之后补折（盘上真态对齐
+  与搬库时序锁定，显示与库同步离开换代臂）
 - **[2026-09-24 质询修订]** 工具族替换（CC 2.1.212 默认形状，
   decoded/3518/3519/3520/3522）：`TaskCreate {subject, description,
   active_form?}` 一次调用一任务、恒 pending、返回分配 id；`TaskUpdate
@@ -58,6 +63,9 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   status?(pending/in_progress/completed/deleted)}` 按 id 局部改字段，deleted
   即移除条目；`TaskGet {task_id}` 返回含 description 全量；`TaskList` 零参
   汇总每条 `#<id> [<status>] <subject>` 行；未知 task_id 返回分类错误；
+  [2026-09-25 评审修订] `active_form` 显式 null 即清除（缺省不动，presence
+  从原始参数判别）；零字段更新的 no-op 不重写库文件（mtime 是保留清扫的
+  新鲜度判据）；deleted 臂与字段同发时回包点名被忽略字段；
   旧 todo 单工具注册退役（action 面整体删除，无兼容期——用户定夺四工具形状）
 <!-- lint-ack: decision-coverage — 由四工具语义场景组覆盖 -->
 - **[2026-09-24 质询修订]** 状态纪律：不强制单进行中互斥（CC 软纪律同型——
@@ -69,6 +77,8 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   关闭臂三处执行（[2026-09-24 评审修订] 提醒边界不在驱动位——禁止做条款钉死
   边界纯读，回合末臂在回合收尾发清库空快照）；每次清库即时发布空
   `TodoUpdated` 快照事件（显示面随清空收起；resume 侧以盘上真态对齐显示）；
+  [2026-09-25 评审修订] sweep 失败不折算为空快照发布（空列表=「工作已消失」
+  的假话）——发布跳过，下次成功 mutation 或回合末 sweep 重发真态；
   存在未完成任务时文件保留（resume 同会话重开即恢复清单；
   /clear 为新会话即新空库）
 <!-- lint-ack: observable-decision-coverage — 由清库/驻留/保留/恢复场景覆盖 -->
@@ -93,14 +103,21 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   read/grep/glob/lua/web 同类）；工具仍过 006 权限编排管道（main_agent_only、
   并发分类、审批编排不受影响）
 - **[2026-09-24 质询修订]** TUI 呈现：Ctrl+T 开合任务面板（输入栏上方内嵌，
-  StatusPanel 先例——Esc/Ctrl+C 可关、无导航态）；行渲染三态 completed=
-  删除线+暗、in_progress=加粗、pending=常规（TUI 既有符号表 glyph，无
-  emoji）；行预算 `min(5, max(3, rows-14))`、终端高 ≤10 行时零行，超预算
+  StatusPanel 先例——无导航态；[2026-09-25 评审修订] 关闭键=Esc 全循环态、
+  Ctrl+C 仅空闲态，busy/bang 的 Ctrl+C 保持中断/取消语义）；行渲染三态
+  completed=`✓`+删除线+暗、in_progress=`▮`+加粗、pending=`▢`+常规
+  （[2026-09-25 评审修订] glyph 落实 TUI 既有符号表文本符号，无 emoji 码点）；
+  行预算 `min(5, max(3, rows-14))`、终端高 ≤10 行时零行，超预算
   折叠为 `… +N pending, N in progress` 尾注；可见集排序 completed（新近在
-  前）→in_progress→pending、段内 id 升序；空列表自动收起面板；活动行显示
-  进行中任务的 active_form（缺省 subject）；[2026-09-25 清理批修订] 状态词
+  前）→in_progress→pending、段内 id 升序；空列表自动收起面板；
+  [2026-09-25 评审修订] 非空快照自动展开面板（CC set_expanded_view 同型，
+  下次折算重判——操作者关闭存活到下一次 mutation）；completed 行驻留
+  30 秒后离开面板（CC RECENTLY_COMPLETED_TIMEOUT 同值，纯显示逐出，
+  锚=首次所见不重盖）；活动行显示进行中任务的 active_form（缺省 subject）；
+  [2026-09-25 清理批修订] 状态词
   字面量单源=shadow-protocol 的 TaskSnapshot 伴生词表与谓词，core 的
-  as_str 与 TUI 的状态匹配同走该源，禁两侧各自拼写
+  as_str 与 TUI 的状态匹配同走该源，禁两侧各自拼写；提醒 open-work 门同走
+  谓词（禁状态词字面量）
 - **[2026-09-24 质询修订]** 保留清扫：30 天保留清扫删除陈旧
   `<session-id>.todo.json` 伴生文件（只扫 todo 伴生文件，不动会话正文；
   CC cleanupPeriodDays=30 同值）
@@ -228,6 +245,25 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   当 换代完成
   那么 新会话任务库为空（清屏语义，旧文件由 30 天清扫回收）
 
+场景: [2026-09-25 评审修订] 延续型 fork 后显示折算在搬库之后
+  测试:
+    过滤: test_fork_arms_reconcile_after_carry_structural
+    层级: 守卫
+  假设 interactive 生产段源码
+  当 枚举延续型 fork 臂与 resume 面的显示折算调用
+  那么 rewind/picker 两臂在 carry_over_and_repoint 之后各补一次
+    reconcile_task_display（&child），resume_into_session 与启动 resume
+    面各一次——显示与库同步离开换代臂，无清屏脱钩
+
+场景: [2026-09-25 评审修订] 启动 resume 以盘上真态对齐显示
+  测试:
+    过滤: test_startup_resume_reconciles_task_display_structural
+    层级: 守卫
+  假设 启动 --resume 路径重放 restored 事件后
+  当 会话 id 在场
+  那么 显示折算读盘上库（干净退出的关停清库不复活幽灵行；腐损库保留
+    回放行不清屏）
+
 场景: fork 换代点全分类结构守卫
   测试:
     过滤: test_fork_sites_classified_for_task_store
@@ -300,6 +336,53 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   假设 子代理按 allowed/disallowed 规则自父注册表派生工具面
   当 枚举子代理可见工具与父会话可见工具
   那么 四任务工具在子代理面全部缺席、在父会话面照常在场（main_agent_only=true）
+
+场景: [2026-09-25 评审修订] 身份 id 字符集校验零写盘
+  测试:
+    过滤: test_task_store_rejects_invalid_session_identity
+    层级: 单元
+  假设 ToolContext 携带含路径穿越字符的 session id
+  当 TaskCreate 执行
+  那么 返回分类错误且 sessions 根内外零新增文件
+
+场景: [2026-09-25 评审修订] 默认构造从 1 起步
+  测试:
+    过滤: test_task_store_default_starts_at_one
+    层级: 单元
+  当 TaskStoreFile::default() 构造
+  那么 next_id 为 1（手写 Default，禁派生零值起步）
+
+场景: [2026-09-25 评审修订] deleted 臂点名被忽略字段
+  测试:
+    过滤: test_task_update_deleted_reports_ignored_fields
+    层级: 单元
+  假设 库含任务 #1
+  当 TaskUpdate 同发 status=deleted 与 subject
+  那么 条目删除且回包含「ignored fields: subject」
+
+场景: [2026-09-25 评审修订] active_form 显式 null 清除
+  测试:
+    过滤: test_task_update_active_form_clears_on_null
+    层级: 单元
+  假设 库含任务 #1 带 active_form
+  当 TaskUpdate 提交 active_form=null（缺省不触）
+  那么 active_form 清空
+
+场景: [2026-09-25 评审修订] 零字段更新不重写库
+  测试:
+    过滤: test_task_update_noop_skips_write
+    层级: 单元
+  假设 库含任务 #1
+  当 TaskUpdate 仅提交 task_id
+  那么 回包 unchanged 且库文件字节不变（mtime 判据不被动）
+
+场景: [2026-09-25 评审修订] 任务工具过审批编排不问路径门
+  测试:
+    过滤: test_task_create_rides_approval_orchestration
+    层级: 单元
+  假设 ApprovalPolicy=Ask 且规则文件为空、身份已接线
+  当 TaskCreate 执行
+  那么 照常创建零审批滞留（走 006 管道、不经路径字符串门）
 
 ### Rule: autoclear — 自动清库
 
@@ -593,6 +676,38 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   假设 回合进行中且任务面板展开
   当 按 Esc
   那么 面板收起且取消旗不动（运行态与空闲态同键同义）
+
+场景: [2026-09-25 评审修订] 非空快照自动展开面板
+  测试:
+    过滤: test_task_panel_auto_opens_on_nonempty_snapshot
+    层级: 单元
+  假设 面板收起
+  当 折入非空任务快照、随后折入空快照
+  那么 先自动展开后自动收起（下次折算重判，操作者关闭存活到下一 mutation）
+
+场景: [2026-09-25 评审修订] completed 行驻留 30 秒后离开面板
+  测试:
+    过滤: test_task_panel_completed_rows_leave_after_linger
+    层级: 单元
+  假设 completed 行的首次所见锚已过 30 秒
+  当 渲染面板
+  那么 该行不在可见集（库仍持有，纯显示逐出）；窗口内新近完成行在场
+
+场景: [2026-09-25 评审修订] 空闲态 Ctrl+C 关面板、busy 态不吞
+  测试:
+    过滤: test_idle_ctrl_c_closes_task_panel
+    层级: 单元
+  假设 面板展开
+  当 空闲面按 Ctrl+C（close_on_ctrl_c=true）与 busy 面按 Ctrl+C（false）
+  那么 空闲面收起面板；busy 面键穿透保持中断语义
+
+场景: [2026-09-25 评审修订] busy 循环 Ctrl+T 开面板结构守卫
+  测试:
+    过滤: test_busy_ctrl_t_toggles_panel_structural
+    层级: 守卫
+  假设 interactive 生产段源码
+  当 枚举 `UiAction::ToggleTaskPanel => model.toggle_tasks_panel()` 臂
+  那么 idle 与 busy 两 match 均在场（≥2，bang 走块形臂）——缺臂即键被吞
 
 场景: 提醒阈值命名常量结构守卫
   测试:

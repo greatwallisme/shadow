@@ -6983,13 +6983,14 @@ mod tests {
         // pinned by the corrupt-bytes arm; the sanctioned turn-end clear is
         // pinned by the empty-snapshot test above).
         let source = include_str!("turn.rs");
+        // The slice runs from the boundary's head to the NEXT write-allowed
+        // face (`emit_todo_updated`), so the boundary fn AND the injection
+        // half are both covered — a helper defined between them cannot
+        // carry a sweep out of the scan.
         let boundary = source
             .split("async fn task_reminder_boundary")
             .nth(1)
-            .and_then(|rest| {
-                rest.split("async fn inject_task_reminder_with_items")
-                    .next()
-            })
+            .and_then(|rest| rest.split("async fn emit_todo_updated").next())
             .expect("the boundary body slice");
         assert!(
             !boundary.contains("TaskStore::sweep"),
