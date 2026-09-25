@@ -26,17 +26,26 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   入资格集**（[2026-09-25 评审修订 AG-4] 原实现每回合边界对同一 span 重复 stage：
   重复发摘要请求、请求视图多枚 marker、savings 重复计数抬高 `collapse_savings`
   压低 ctx% 拖后 auto 触发点；savings 按去重后的 span 区间求和）
-- store 形状变更的坐标维护协议（[2026-09-25 评审修订 AG-3/AG-5 单点化]）：
-  **整体替换**（`clear_session` / 手动 `compact_session` / `compact_partial_session` /
-  `apply_compaction_outcome`）的收尾动作收敛单一 helper——清 collapse store、丢
-  `usage_anchor`、丢 `request_cache`、记 `rebuild_head_len`、`mark_sent`、publish，
-  漏清一处即陈旧 span 投影错内容或越界 panic（原手动 `/compact` 漏 clear 即此缺陷）；
-  **原地增删**（`ensure_role_alternation` 插入 filler / `prune_orphaned_tool_calls`
-  删除孤儿）经同一单点上报位移——span 坐标随消息增删整体平移（插入右移 k、删除左移 k、
-  跨变更点 span 裁边），谁改表谁维护坐标
+- store 形状变更的坐标维护协议（[2026-09-25 评审修订 AG-3/AG-5 单点化]；
+  [2026-09-26 评审修复] helper 两臂化收编全量五路径）：
+  **整体替换**的收尾动作收敛单一 helper `finish_store_replacement`——清 collapse
+  store、丢 `usage_anchor`、丢 `request_cache`、publish 恒含；头边界与 sent 边界按
+  两臂取语义：**Some(len) 重建臂**（手动 `compact_session` /
+  `compact_partial_session` / `apply_compaction_outcome`：整份输出即 head，记
+  `rebuild_head_len` 并 `mark_sent`）；**None 清场臂**（`clear_session` /
+  `restore_messages` / `collapse_drain`：替换后的会话无可派生头边界，
+  `rebuild_head_len` 失效为 None，sent 边界由调用方自管）。collapse_drain 原漏失效
+  头边界——陈旧长度若仍 ≤ 收缩后 store 长度会被微压缩 filter 接受、错分 drain 后
+  形状（吞 marker 或留陈旧段），若超长则退化词法游走弃 173 精确保护；锚同理随替换
+  store 丢弃。漏清一处即陈旧 span 投影错内容或越界 panic（原手动 `/compact` 漏
+  clear 即此缺陷）；**原地增删**（`ensure_role_alternation` 插入 filler /
+  `prune_orphaned_tool_calls` 删除孤儿）经同一单点上报位移——span 坐标随消息增删
+  整体平移（插入右移 k、删除左移 k、跨变更点 span 裁边），谁改表谁维护坐标
 - 投影对失效 span 的防御：span 坐标越界（起点或终点超过当前 store 长度）时跳过该 span
   并留一条诊断，不 panic（[2026-09-25 评审修订 AG-3] 原投影直接切片，陈旧 span 使
-  `build_request` 越界 panic 整个回合；坐标失效从 panic 降级为可观测）
+  `build_request` 越界 panic 整个回合；坐标失效从 panic 降级为可观测；
+  [2026-09-26 评审修复] skip+钳制收敛 `clamp_span_range` 单源，drain 面与投影面
+  同一 helper 消费，策略不再两份手写分叉）
 - 摘要生成：staging 在回合边界**同步**执行（单 span 小请求，`fit_tokens` 5k 帽），
   不引入后台任务；模型取 config `compaction.collapse_model`，缺省=当前主模型
   （经 model() 单源注入，零硬编码模型名字面量）；`collapse_model` 与
@@ -118,6 +127,14 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   那么 collapse store 清空、派生计量（usage_anchor/request_cache/rebuild_head_len）
     经单一收尾 helper 丢弃，下一请求视图无陈旧 span（与 `clear_session` 同型；
     [2026-09-25 AG-3] 原路径漏 clear 致静默丢内容或投影越界 panic）
+
+场景: 收缩 drain 失效头边界与锚（2026-09-26 修订）
+  测试: test_collapse_drain_invalidates_rebuild_head_bound
+  假设 `rebuild_head_len` 已记录且 store 存在 staged span
+  当 `collapse_drain` 以 marker 整体替换收缩 store
+  那么 头边界失效为 None、`usage_anchor` 丢弃、store 无陈旧 span（微压缩不再接受
+    陈旧边界错分 drain 后形状；None 清场臂与 `clear_session`/`restore_messages`
+    同型）
 
 场景: 原地增删平移 span 坐标
   测试: test_in_place_mutation_shifts_span_coordinates

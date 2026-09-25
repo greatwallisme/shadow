@@ -79,10 +79,18 @@ pub struct EventOrigin {
 /// the relay sees the child loop's per-turn numbering while the harvest
 /// renumbers into the spawn's series, so a seq key would break the
 /// relay/re-offer match (the reason the former key rode `ts`; a bare ts is
-/// not unique — two distinct records of one child collide when their ts,
-/// kind and payload all match, which is a true duplicate re-offer, exactly
-/// what the dedup exists to swallow). `None` for parent-produced events:
-/// they never enter the dedup ledger.
+/// not unique — two distinct records whose ts, kind and payload all match
+/// are indistinguishable by construction and are treated as one re-offer;
+/// that is an accepted margin, not a proven impossibility (production
+/// stamps come from one `SystemClock` in emit order, so a genuine
+/// same-tick identical-payload pair is rare; an out-of-range timestamp
+/// collapses to the 0 sentinel via `unwrap_or_default`, which only
+/// matters past year 2262). Cost note: the key re-serializes the kind on
+/// every delivery face — 2-3 recomputations per record per turn, bounded
+/// by the payload the record already carries; caching the key on the wire
+/// `Event` would poison the protocol schema and is deliberately not
+/// done). `None` for parent-produced events: they never enter the dedup
+/// ledger.
 #[must_use]
 pub fn subagent_record_key(event: &Event) -> Option<u64> {
     let origin = event.origin.as_ref()?;

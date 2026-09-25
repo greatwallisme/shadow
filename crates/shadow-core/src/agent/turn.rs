@@ -575,8 +575,16 @@ impl AgentLoop {
         // the map relocates each span past the fillers/culls below it
         // (spans live in the sent region and only unsent members are culled,
         // so every covered message survives). Who reshapes the store
-        // maintains the coordinates.
-        let mut orig_to_new: Vec<Option<usize>> = vec![None; original.len()];
+        // maintains the coordinates. 2026-09-26 review fix (AG-5 cost): the
+        // map is only built when the store actually stages spans — the
+        // overwhelmingly common span-free session pays neither the O(n)
+        // allocation nor the per-survivor writes.
+        let need_span_map = self.collapse_store.has_spans();
+        let mut orig_to_new: Vec<Option<usize>> = if need_span_map {
+            vec![None; original.len()]
+        } else {
+            Vec::new()
+        };
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
         let mut index = 0usize;
@@ -593,7 +601,9 @@ impl AgentLoop {
                 // filler breaks the run, so longer `[user, user, ...]`
                 // chains converge pair by pair.
                 rebuilt.push(original[index].clone());
-                orig_to_new[index] = Some(rebuilt.len() - 1);
+                if need_span_map {
+                    orig_to_new[index] = Some(rebuilt.len() - 1);
+                }
                 if index < sent {
                     new_sent += 1;
                 }
@@ -613,7 +623,9 @@ impl AgentLoop {
                 // 112). Members below the sent boundary are frozen and stay
                 // untouched.
                 rebuilt.push(original[index].clone());
-                orig_to_new[index] = Some(rebuilt.len() - 1);
+                if need_span_map {
+                    orig_to_new[index] = Some(rebuilt.len() - 1);
+                }
                 if index < sent {
                     new_sent += 1;
                 }
@@ -627,7 +639,9 @@ impl AgentLoop {
                 continue;
             }
             rebuilt.push(original[index].clone());
-            orig_to_new[index] = Some(rebuilt.len() - 1);
+            if need_span_map {
+                orig_to_new[index] = Some(rebuilt.len() - 1);
+            }
             if index < sent {
                 new_sent += 1;
             }
@@ -636,7 +650,9 @@ impl AgentLoop {
         // 2026-09-25 review revision AG-5: relocate the staged spans through
         // the survivor map BEFORE the rebuilt store is committed, so the
         // next request view projects the markers over the right messages.
-        self.collapse_store.remap_after_rebuild(&orig_to_new);
+        if need_span_map {
+            self.collapse_store.remap_after_rebuild(&orig_to_new);
+        }
         self.messages = MessageStore::new();
         let head_shift = rebuilt.len().saturating_sub(original.len());
         for message in rebuilt {

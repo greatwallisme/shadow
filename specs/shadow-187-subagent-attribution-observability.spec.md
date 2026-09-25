@@ -36,9 +36,14 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
   贴成子身份产生假生命周期）；(b) live 去重账本与 drain 面改**插入即判**语义并按 spawn
   生命周期清理（投递面实为三个：relay / harvest re-offer / drain，原 remove-on-match
   使 drain 重复投递已发记录，父事件流与会话 JSONL 双行）；(c) 去重键 = 记录身份
-  `(subagent_id, renumber 后 seq)`（213 修订曾改 `(subagent_id, ts)`，ts 不唯一——同 ts
-  两记录互吞/误判重放、relay 游标 `ts <=` 同 ts 整批跳过；仅 SystemClock ns 分辨率作保，
-  注入时钟即失效；两处 `(subagent id, seq)` 旧注释随键归真回身份键）
+  指纹 `subagent_record_key`（shadow-protocol 单源：`fnv1a(subagent_id + ts 纳秒 +
+  kind 全量序列化)`；[2026-09-26 评审归真] 原修订文本误写为
+  `(subagent_id, renumber 后 seq)` 与实现互斥——`seq` 不可入键：relay 面见子回合
+  每回合重置序，harvest 面 per-spawn 重编号，两空间不同，seq 键即重蹈 187-F20；
+  213 的裸 ts 键不唯一缺陷由「ts+payload 全量入指纹」收口。已接受余量：同刻度 +
+  同 kind 载荷的两条记录不可分辨、按设计判重吞并（生产打点单时钟 emit 序，
+  realistic 碰撞面见 protocol `subagent_record_key` doc）；relay 游标改严格 `<`
+  并配任务级身份键集合——同 ts 对整批转发、已转发记录不再逐 tick 重发）
 - 前缀指纹：同名 agent 的子**实际组合前缀**（baseline + agent 定义正文经 `compose_system_prompt` 单源组装 + 声明序 allow/deny 交集工具表）FNV-1a 哈希（shadow-protocol hashing 单源），写入 `SubagentStart.fingerprint`；指纹材料与子首回合前缀字节同源（cannot-disagree 由组装单源结构成立）；会话内同名 agent 指纹漂移发新 wire kind `SubagentCacheGuard`（min_session_version=11，警告性记录不阻断；基线锚定=首个同名 spawn，后续同名与基线比较，非最后写者赢）
 - [187 追溯钉 2026-09-22，agents 审计 AG-10] 187-F11=子代理身份层入指纹材料与前缀组合（review fix 时未在 spec 侧留钉，代码注释 8 处引用该编号成断链，本行补钉）；agents 审计 AG-1 定案后身份层语义=contract 018 的 `initialPrompt`，缺省时用定义正文顶上（018 修订 2026-09-22），指纹骑乘不变
 - TUI live 行：`task` 工具块运行期为每 agent 一行 `agent_name (desc) · elapsed · 最近动作 · tokens`；完成折叠 `Done · duration · N tools · tokens · ok`；live 事件使该块 BlockHeight invalidate（复用 185 缓存失效机制）
@@ -157,9 +162,11 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
   假设 live relay、回合末 harvest re-offer 与兜底 drain 三面同持一份子记录
     （含 relay 窗口内外的记录混合）
   当 父 run_turn 事件向量收敛
-  那么 每条子记录按 (origin.subagent_id, seq) 恰投递一次，无重复行
+  那么 每条子记录按 `subagent_record_key` 记录身份指纹恰投递一次，无重复行
     （[2026-09-25 AG-2b/AG-7] 原账本 remove-on-match 使 drain 重发已投递记录，
-    且 ts 键同 ts 互吞；改插入即判+按 spawn 清理+身份键）
+    且 ts 键同 ts 互吞；改插入即判+按 spawn 清理+身份指纹键；
+    [2026-09-26 评审归真] 键表述原误写 `(subagent_id, seq)`，与 protocol 实现
+    互斥，随指纹键归真）
 
 ### Rule: usage — per-subagent 用量
 

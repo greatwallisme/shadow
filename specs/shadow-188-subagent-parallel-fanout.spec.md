@@ -18,7 +18,7 @@ satisfies: [REQ-SHADOW-015]
 - 合约 026 边界「不实现 v1 并行子代理扇出」由用户 2026-09-07 推翻；本合约不修改 026 文件本体，以本合约为准（fanout 并行路径由 `test_fanout_four_concurrent` 验证存在、`test_no_parallel_fanout` 的 026 原断言由本合约场景族取代）
 - `TaskTool` 注册改 `is_concurrency_safe=true`（进入编排器并行分段，由 `test_task_no_longer_barriers_batch` 验证）；子循环内部工具调用仍由子编排器自串行/自分段（每子独立 registry，子层语义不变）
 - 子代理层并发闸：`SUBAGENT_LIMIT` 信号量默认 4（对齐 pi MAX_CONCURRENCY=4 与 186 MCP 限流档）；与编排器 `PARALLEL_LIMIT=8` 两层独立——8 是工具层、4 是子代理层（闸值生效由 `test_concurrency_from_config` 验证）
-- 配置键：`shadow.toml` `[agents] subagent_concurrency`（默认 4）与 `max_depth`（默认 2，187 已立）；经 6 层合并与既有 trust 门控
+- 配置键：`shadow.toml` `[agents] subagent_concurrency`（默认 4）与 `max_depth`（默认 1；[2026-09-25 D9 定夺] 孙代理退役为默认不可达，机制与键保留可复活——187 depth-guard 修订，原「默认 2」随 2026-09-26 评审归真）；经 6 层合并与既有 trust 门控
 - 超额排队：第 5 个并发 spawn 等待信号量而非报错；排队时间计入该委托的 turn_timeout 预算（186 排队计入预算的同型决策）
 - 结果回填序 = `original_order`（父对话顺序确定，与子完成先后解耦；`test_backfill_follows_original_order` 验证慢任务先声明时回填仍按调用序）
 - live 通道每子独立 mpsc；父循环 select 多路转发（seq 仍由父发射点统一分配；seq 全局序由 187 `test_live_events_seq_contiguous` 承接验证）

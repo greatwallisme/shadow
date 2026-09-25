@@ -408,18 +408,11 @@ impl AgentLoop {
     /// loops) each drop is a no-op.
     pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
         self.messages = crate::context::MessageStore::new();
-        // Stale collapse spans are store INDICES of the replaced conversation
-        // (contract 200): kept, they would slice the loaded history on the
-        // very next metering.
-        self.collapse_store.clear();
-        self.request_cache = None;
-        self.rebuild_head_len = None;
-        // The loaded conversation is not the one the last provider report
-        // priced (178 revision 2026-09-23): a surviving anchor would pin the
-        // ctx snapshot at the previous session's charged total until the
-        // next turn re-anchors — the same rule the compaction restores
-        // already apply.
-        self.usage_anchor = None;
+        // Every conversation-derived surface drops with the replaced store
+        // (contract 200 single finalization; 178 anchor rule) — the reset
+        // arm of the shared tail; the loaded history owns its sent
+        // discipline through `mark_sent` below.
+        self.finish_store_replacement(None);
         for message in messages {
             self.messages.push(message);
         }

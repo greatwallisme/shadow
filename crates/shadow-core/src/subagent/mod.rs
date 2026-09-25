@@ -1108,6 +1108,16 @@ impl SubagentRuntime {
                 sender.map(|sender| {
                     tokio::spawn(async move {
                         let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+                        // 2026-09-26 review fix (AG-7 cursor revision): the
+                        // strict-`<` ts cursor alone re-sends the same-ts
+                        // tail records on every tick once the child goes
+                        // quiet — this task-local identity-key set makes
+                        // each record's push exactly-once at the source.
+                        // The parent loop's ledger remains the cross-face
+                        // arbiter; this set only stops the relay's own
+                        // re-scan from crowding the live channel.
+                        let mut forwarded: std::collections::HashSet<u64> =
+                            std::collections::HashSet::new();
                         let mut ticker =
                             tokio::time::interval(std::time::Duration::from_millis(100));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1143,8 +1153,22 @@ impl SubagentRuntime {
                                     event.turn_id.clone_from(&subagent_id);
                                     event.origin = Some(origin.clone());
                                 }
+                                // The cursor only bounds the prefix scan —
+                                // the key set decides the push. A record
+                                // whose identity was already pushed is
+                                // skipped before it can crowd the channel.
+                                let key = shadow_protocol::subagent_record_key(&event);
+                                if key.is_some_and(|k| forwarded.contains(&k)) {
+                                    continue;
+                                }
                                 if sender.try_send(event).is_ok() {
                                     last_ts = Some(record.ts);
+                                    // Claimed only after the push succeeds so
+                                    // a failed `try_send` retries the same
+                                    // window next tick.
+                                    if let Some(k) = key {
+                                        forwarded.insert(k);
+                                    }
                                 } else {
                                     break;
                                 }
@@ -1523,12 +1547,16 @@ impl TaskRunner {
         Self::at_depth(runtime, 1)
     }
 
-    /// The wrapped runtime handle (2026-09-25 review revision AG-1):
-    /// assembly guards verify what the PRODUCTION base context carries by
-    /// driving `child_context_for` through this handle — the runner alone
-    /// cannot answer field-level inheritance questions.
+    /// The wrapped runtime handle (2026-09-25 review revision AG-1;
+    /// 2026-09-26 review fix — test-only face): assembly guards verify what
+    /// the PRODUCTION base context carries by driving `child_context_for`
+    /// through this handle — the runner alone cannot answer field-level
+    /// inheritance questions. `cfg(test)` + `pub(crate)`: the only consumer
+    /// is the in-crate guard test, so the internal handle never joins the
+    /// crate's public contract surface.
+    #[cfg(test)]
     #[must_use]
-    pub fn runtime(&self) -> Arc<SubagentRuntime> {
+    pub(crate) fn runtime(&self) -> Arc<SubagentRuntime> {
         Arc::clone(&self.runtime)
     }
 

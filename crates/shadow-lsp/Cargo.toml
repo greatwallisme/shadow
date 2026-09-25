@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+shadow-sanitize = { path = "../shadow-sanitize" }
 shadow-core = { path = "../shadow-core" }
 
 [dev-dependencies]

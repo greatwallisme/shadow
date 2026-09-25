@@ -335,7 +335,10 @@ impl LazyTracker {
 fn display_safe_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let flat: String = raw.chars().filter(|c| !c.is_control()).collect();
-    shadow_sanitize::neutralize_angle_brackets(&shadow_sanitize::strip_invisible(&flat).clean)
+    // 2026-09-26 review fix (AG-10 single-source completion): the strip +
+    // neutralize tail is the shared trusted-content composition, not a
+    // local spelling — the control-char filter above stays path-specific.
+    shadow_sanitize::sanitize_trusted_content(&flat)
 }
 
 /// Reads one lazy instruction document: full text, capped at

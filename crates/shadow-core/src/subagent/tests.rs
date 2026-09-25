@@ -3123,6 +3123,113 @@ async fn test_relay_preserves_grandchild_origin() {
     }
 }
 
+#[tokio::test]
+async fn test_relay_quiet_window_does_not_resend_tail_record() {
+    // 2026-09-26 review fix (AG-7 cursor revision): once the child goes
+    // quiet mid-stream, the strict-`<` ts cursor alone would re-send the
+    // already-forwarded same-ts tail records on every 100ms tick — the
+    // relay's task-local identity-key set makes each record's push
+    // exactly-once at the source (the parent ledger stays the cross-face
+    // arbiter, this set only stops the relay's own re-scan).
+    #[derive(Debug)]
+    struct MidStreamPauseProvider;
+    impl Provider for MidStreamPauseProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "mid-stream-pause"
+        }
+        fn name(&self) -> &'static str {
+            "mid-stream-pause"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                let stream = futures::stream::unfold(0u8, |state| async move {
+                    match state {
+                        0 => Some((
+                            Ok(ProviderChunk::Text {
+                                text: "early".to_owned(),
+                            }),
+                            1u8,
+                        )),
+                        1 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                            Some((
+                                Ok(ProviderChunk::Text {
+                                    text: "late".to_owned(),
+                                }),
+                                2u8,
+                            ))
+                        }
+                        2 => Some((
+                            Ok(ProviderChunk::Usage {
+                                prompt_cache_hit_tokens: 0,
+                                prompt_cache_miss_tokens: 5,
+                                completion_tokens: 1,
+                            }),
+                            3u8,
+                        )),
+                        _ => None,
+                    }
+                });
+                Ok(Box::pin(stream) as Streaming)
+            })
+        }
+    }
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(MidStreamPauseProvider),
+            Arc::new(crate::tooling::builtin_registry()),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("worker")]),
+    );
+    let runner = TaskRunner::new(Arc::clone(&runtime));
+    let mut live = runner
+        .take_live_receiver()
+        .expect("the root runner serves the live channel");
+    runner
+        .run(None, "stream with a quiet window")
+        .await
+        .expect("the spawn completes");
+    let mut live_records = Vec::new();
+    while let Ok(event) = live.try_recv() {
+        live_records.push(event);
+    }
+    assert!(
+        live_records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TextDelta { .. })),
+        "the stream records reached the live channel: {live_records:?}"
+    );
+    // At most TWO channel copies per identity: the relay's one push plus
+    // the harvest re-offer's one push (the parent ledger absorbs the pair).
+    // With the bare strict-`<` cursor the quiet window's ~8 ticks pushed
+    // the "early" tail record as further duplicates — this bound is the
+    // pin on that regression.
+    let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for event in &live_records {
+        if let Some(key) = shadow_protocol::subagent_record_key(event) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    assert!(
+        !counts.is_empty(),
+        "origin-bearing records were relayed: {live_records:?}"
+    );
+    for (key, count) in &counts {
+        assert!(
+            *count <= 2,
+            "record identity {key} rode the channel {count} times (relay + re-offer is the \
+             ceiling; more means the quiet window re-sent the tail)"
+        );
+    }
+}
+
 #[test]
 fn test_depth_three_filtered() {
     // Depth 2 spawn position: the would-be depth-3 spawn exceeds the

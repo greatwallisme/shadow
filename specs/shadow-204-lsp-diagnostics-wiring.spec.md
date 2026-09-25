@@ -50,6 +50,12 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   时注入块必产出（极端不可整行容纳时交付仅含首尾包装与截断标注的最小块），被跳过
   条目不记已投递集合（server 原样重推可复活）；溢出精确计数扩展到 round-cap 触发
   后未访问文件的每文件超限丢弃
+  [2026-09-26 评审修复轮定夺：条目行受信清洗缝（033 2026-09-26 修订同源）]
+  条目行 `{path}:{L}:{C}: ...` 在 shadow-lsp 渲染缝整行过受信内容清洗单源
+  `sanitize_trusted_content`（server 消息可引用任意源文件内容——不可见字符剥离 +
+  尖括号中和，防伪造 `</system-reminder>` 提前闭合；清洗在行级、预算计数取清洗后
+  长度）；`<new-diagnostics>` 包络为通道自有受信框架，不清洗不包裹——清洗切面在
+  渲染缝而非注入缝，包络完整性由 033 同名场景钉住
   [2026-09-17 修订定夺：TUI 摘要/预览面] 注入事件增 `summary`（发出条目的 severity
   计数文案 + caps 丢弃数，单行）与 `preview`（前 6 条注入行原文）两字段——TUI
   notice 从折叠单行升级为「headline + 预览明细」；字段由 shadow-lsp 块整形单源
@@ -192,6 +198,13 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   假设 诊断块文本超 4000 字符
   当 注入整形
   那么 块在 4000 字符内且带截断标注
+
+场景: 条目行注入前受信清洗且包络完整（2026-09-26 修订）
+  测试: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+  假设 单条诊断 message 含不可见字符、伪造 `</system-reminder>` 与尖括号标签
+  当 drain 块条目行渲染
+  那么 条目行不可见字符被剥离、伪造闭合与尖括号被中和且不打数据边界，
+    `<new-diagnostics>` 包络完整保留（清洗切面在渲染缝，preview 同行同清洗）
 
 场景: 单条超长消息钳制不吞整轮
   测试: test_lsp_diagnostics_oversized_message_does_not_swallow_the_round

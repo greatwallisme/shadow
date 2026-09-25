@@ -123,7 +123,11 @@ use crate::prompt::texts::MEMORY_DIR_HEADER;
 /// covered equally. Memory is NOT wrapped as an external data block: it is
 /// internal content kept structurally safe.
 fn sanitize_memory_text(text: &str) -> String {
-    crate::prompt::neutralize_angle_brackets(&shadow_sanitize::strip_invisible(text).clean)
+    // 2026-09-26 review fix (AG-10 single-source completion): the trusted
+    // channels share ONE composition — this used to hand-roll the same
+    // strip + neutralize pair the helper names, and any future treatment
+    // change would have had to remember this third site.
+    shadow_sanitize::sanitize_trusted_content(text)
 }
 
 /// Renders the `<memory>` prompt layer from the store (contract 160; 180

@@ -27,9 +27,13 @@ satisfies: [REQ-SHADOW-022]
   （shadow-sanitize：`strip_invisible` + `neutralize_angle_brackets`，防伪造
   `</system-reminder>` 提前闭合与不可见字符——hook 脚本可 `cat` 任意文件 echo，
   其输出不必然是 operator 内容，原全裸面即真实缺口；172 正文原 verbatim 注入仅
-  头部路径有清洗）。信任门维持原状并加守卫钉住：hooks `command` 是安全键
-  （项目层剥离）、懒通道未受信项目零读零注入、160 记忆召回既有本地清洗
-  （`sanitize_memory_text` 同分类：清而不包）不变。豁免的只是**包裹**，不是清洗
+  头部路径有清洗）。
+  （[033 修订 2026-09-26] 通道清单补全：204 LSP 诊断**条目行**同分类——server 消息
+  可引用任意源文件内容，在 shadow-lsp 渲染缝按条目级切面过同一清洗单源，
+  `<new-diagnostics>` 包络为通道自有受信框架、不清洗不包裹（204 TUI 折叠键不破）；
+  160 记忆召回 `sanitize_memory_text` 同分类清而不包，2026-09-26 起该本地组合收编
+  调用同一单源）。信任门维持原状并加守卫钉住：hooks `command` 是安全键
+  （项目层剥离）、懒通道未受信项目零读零注入不变。豁免的只是**包裹**，不是清洗
 - 工具输出防劫持：`bash` / `read` / `grep` 读取不可信来源时以数据块注入，不混入指令
 - 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
 - 可观测：可疑内容（隐藏字符、指令模式）进会话事件流，`--debug` 可见
@@ -85,6 +89,14 @@ satisfies: [REQ-SHADOW-022]
   当 注入 `<system-reminder>` 包裹前过受信内容清洗单源
   那么 不可见字符被剥离、伪造闭合标签被尖括号中和，且**不**叠加
     `<external-data>` 数据边界标记（受信分类：清洗不包裹）
+
+场景: LSP 诊断条目行清洗且自有包络完整（2026-09-26 修订）
+  测试: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+  假设 诊断条目（server 消息）含不可见字符、伪造 `</system-reminder>` 与
+    尖括号标签（204 通道）
+  当 shadow-lsp 渲染 drain 块条目行
+  那么 条目行经受信清洗单源中和且不打数据边界，`<new-diagnostics>` 自有包络
+    完整保留（TUI 折叠键不破；清洗切面在渲染缝，包络是框架不是内容）
 
 ### Rule: isolation — 隔离
 

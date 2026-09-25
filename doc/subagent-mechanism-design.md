@@ -47,6 +47,10 @@
 - 结果回填仍按 `original_order`：父对话顺序确定 → 父侧 KV 前缀不受完成先后扰动。
 
 ### D6 深度守卫（稳定性，定案：默认 max_depth=2）
+<!-- 2026-09-25 D9 用户定夺：默认改 1——孙代理退役为默认不可达（relay 覆写孙代身份
+     为误归因面，单层委派已满足现有消费面）；深度机制与 `[agents] max_depth` 键保留
+     为休眠面、显式 override 可复活。现行约定见 specs/shadow-187 depth-guard 修订；
+     本节保留当时定案原文作设计史。2026-09-26 评审归真补注。 -->
 - `SubagentSpec` 增 `max_depth`（**默认 2，toml 可配**）；spawn 记录携带 depth；子注册表在 `depth+1 > max_depth` 时过滤 `task` 工具。
 - 对照事实（2026-09-07 用户纠正，此前报告有误）：CC 公开版即结构性深度 1——子代理工具清单不含 Agent/Task 工具，subagent 下不可能再有 subagent；codex 为显式深度报错。shadow 深度 2 = 允许一层孙代，比 CC 多一层能力，机制同 codex（结构性过滤优于报错——模型侧无错误路径）。
 - 深度 2 的 token 指数风险联动：孙代结果同样受 1000-token 帽约束，且孙代事件计入父回合聚合预算面；audit 面 spawn 记录含 depth 可查树。

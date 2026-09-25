@@ -203,6 +203,30 @@ pub fn collapse_span_candidates(messages: &[ChatMessage]) -> Vec<(usize, usize)>
     candidates
 }
 
+/// The coordinate clamp shared by every span consumer (2026-09-26 review
+/// fix, AG-3 defense arm single-source): a span whose start points past the
+/// current store is stale — skipped with a diagnostic, never a panic — and
+/// a span whose end overhangs a shortened store is clamped to the length.
+/// The coordinate protocol (remap on in-place mutation, clear on rebuild)
+/// makes a stale span unreachable in normal operation, so hitting the skip
+/// means a missed mutation report: coordinate invalidation must be
+/// observable, never fatal to the turn. The request-view projection and
+/// the drain face both consume this one helper so the policy cannot fork
+/// between the two faces again.
+pub(crate) fn clamp_span_range(seq_range: (usize, usize), len: usize) -> Option<(usize, usize)> {
+    let (start, end) = seq_range;
+    if start >= len {
+        tracing::warn!(
+            start,
+            end,
+            len,
+            "collapse span coordinates out of range; skipping stale span"
+        );
+        return None;
+    }
+    Some((start, end.min(len)))
+}
+
 /// The request-view projection of the staged spans over one message vec
 /// (contract 200): every span's range — shifted by `offset` request-level
 /// leading messages such as the system prompt — is replaced by a single
@@ -220,27 +244,14 @@ pub fn project_collapse_view(
     let mut projected = Vec::with_capacity(messages.len());
     let mut cursor = 0usize;
     for span in spans {
-        let (start, end) = (
+        let (offset_start, offset_end) = (
             span.seq_range.0.saturating_add(offset),
             span.seq_range.1.saturating_add(offset),
         );
-        // 2026-09-25 review revision AG-3 (defense arm): a stale span whose
-        // coordinates point past the current store is SKIPPED with a
-        // diagnostic instead of panicking on the slice — the coordinate
-        // protocol (remap on in-place mutation, clear on rebuild) makes this
-        // unreachable in normal operation, so hitting it means a missed
-        // mutation report; coordinate invalidation must be observable, never
-        // fatal to the turn.
-        if start >= messages.len() {
-            tracing::warn!(
-                start = span.seq_range.0,
-                end = span.seq_range.1,
-                len = messages.len(),
-                "collapse span coordinates out of range; skipping stale span"
-            );
+        let Some((start, end)) = clamp_span_range((offset_start, offset_end), messages.len())
+        else {
             continue;
-        }
-        let end = end.min(messages.len());
+        };
         if start > cursor {
             projected.extend_from_slice(&messages[cursor..start]);
         }

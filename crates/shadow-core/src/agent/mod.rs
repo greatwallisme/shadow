@@ -556,14 +556,19 @@ pub struct AgentLoop {
     /// computation source — the snapshot is only its publication channel.
     hit_rate_snapshot: HitRateSnapshot,
     /// Child records already live-forwarded during a tool segment (review
-    /// fix 187-F7 / 188-F6): `(subagent_id, spawn-local seq)` keys recorded
-    /// as the select loop emits each forwarded event. The two drain faces
-    /// (segment tail, turn head) skip exactly these — every child record
-    /// reaches the session stream once no matter which face delivers it,
-    /// and a record the interrupt cut out of the forwarding loop simply
-    /// keeps its key absent, so the drain still lands it (the 188-F1
-    /// harvest guarantee). Cleared never: spawn-local seqs are unique per
-    /// spawn and the set is empty for any session without delegations.
+    /// fix 187-F7 / 188-F6; 2026-09-26 doc revision AG-2b): record-identity
+    /// fingerprints ([`shadow_protocol::subagent_record_key`] — attribution
+    /// id + emit timestamp + kind payload) recorded as the select loop
+    /// emits each forwarded event. Insert-on-match, the same predicate
+    /// every delivery face applies. The two drain faces (segment tail,
+    /// turn head) skip exactly these — every child record reaches the
+    /// session stream once no matter which face delivers it, and a record
+    /// the interrupt cut out of the forwarding loop simply keeps its key
+    /// absent, so the drain still lands it (the 188-F1 harvest guarantee).
+    /// The set clears at each turn start (`run_turn`'s entry tail): spawns
+    /// never outlive the turn that spawned them, so by the time a new turn
+    /// begins every delivery face for the previous turn's spawns has run
+    /// and the keys are dead weight.
     live_forwarded: std::collections::HashSet<u64>,
 }
 
@@ -1028,19 +1033,11 @@ impl AgentLoop {
     /// feedback is the CLI's timeline notice.
     pub fn clear_session(&mut self) {
         self.messages = crate::context::MessageStore::new();
-        // The staged-collapse spans are store INDICES of the cleared
-        // conversation (contract 200): stale coordinates would slice past
-        // the empty store on the very next metering, so the memory-only
-        // store resets together with the messages.
-        self.collapse_store.clear();
-        self.request_cache = None;
-        self.rebuild_head_len = None;
-        // The cleared conversation is not the one the last provider report
-        // priced (178 revision 2026-09-23): a surviving usage anchor would
-        // pin the ctx snapshot at the pre-clear usage until the next turn
-        // re-anchors, so the footer kept showing the stale ctx% after
-        // /clear — the same rule the compaction restores already apply.
-        self.usage_anchor = None;
+        // The cleared conversation drops every derived surface with it
+        // (contract 200 single finalization; 178 anchor rule) — the reset
+        // arm of the shared tail: staged spans, request memo, head boundary
+        // and priced anchor all die with the replaced store.
+        self.finish_store_replacement(None);
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.
@@ -13623,6 +13620,38 @@ mod tests {
         assert!(
             !loop_.collapse_store.has_spans(),
             "the rebuilt store carries no stale span"
+        );
+        assert!(provider.calls() >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_collapse_drain_invalidates_rebuild_head_bound() {
+        // 2026-09-26 review fix (AG-3 single-finalization completion): the
+        // drain is a store replacement — the recorded head boundary and the
+        // priced anchor die with it. A surviving head length would either
+        // sit inside the shortened store and missegment the idle
+        // micro-compaction boundary (contract 173's exact-length face), or
+        // overshoot the store and throw the boundary back onto the lexical
+        // walk with a stale value still on the books; a surviving anchor
+        // would keep pricing a prefix that no longer exists.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
+        stage_seed_conversation(&mut loop_);
+        loop_.rebuild_head_len = Some(loop_.messages.get().len() + 50);
+        loop_.collapse_stage_at_boundary().await;
+        assert!(loop_.collapse_store.has_spans(), "a span is staged");
+        loop_.collapse_drain();
+        assert!(
+            loop_.rebuild_head_len.is_none(),
+            "the stale head boundary dies with the replaced store"
+        );
+        assert!(
+            loop_.usage_anchor.is_none(),
+            "the priced anchor dies with the replaced store"
+        );
+        assert!(
+            !loop_.collapse_store.has_spans(),
+            "the drained store carries no stale span"
         );
         assert!(provider.calls() >= 1);
     }

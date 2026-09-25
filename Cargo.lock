@@ -3321,6 +3321,7 @@ dependencies = [
  "serde_json",
  "shadow-core",
  "shadow-protocol",
+ "shadow-sanitize",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
