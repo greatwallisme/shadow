@@ -655,10 +655,13 @@ impl AgentLoop {
         // The turn's cancel flag reaches the tool layer (contract 153): a
         // parked approval must unwind when the turn is interrupted.
         let _unused = context.cancel.set(cancel.flag());
-        // The window comes from the provider's capability table (the
-        // compiled-in published spec, config-overridable upstream —
-        // shadow-144); core holds no window constant of its own.
-        let capability_window = provider.capability().context_window;
+        // The window/output pair comes from the provider's capability table
+        // (the compiled-in published spec, config-overridable upstream —
+        // shadow-144); core holds no constants of its own. The pair feeds the
+        // budget single-source (CC-true reserve, 144 revision 2026-09-26).
+        let capability = provider.capability();
+        let capability_window = capability.context_window;
+        let capability_max_output = capability.max_output_tokens;
         let loop_ = Self {
             provider,
             registry,
@@ -672,7 +675,10 @@ impl AgentLoop {
             context,
             clock: Arc::new(SystemClock),
             messages: MessageStore::new(),
-            context_manager: Arc::new(ContextManager::new(capability_window)),
+            context_manager: Arc::new(ContextManager::new(
+                capability_window,
+                capability_max_output,
+            )),
             schema_memo: Arc::new(RwLock::new(None)),
             environment_memo: Arc::new(RwLock::new(None)),
             date_memo: Arc::new(RwLock::new(None)),
@@ -789,15 +795,24 @@ impl AgentLoop {
 
     /// Overrides the session context window (the
     /// `[provider.<name>] context_window` config key — shadow-144). Call
-    /// BEFORE seeding the system prompt or any latch state: the manager is
-    /// rebuilt around the resolved window — and so is the installed
+    /// BEFORE seeding the system prompt or any latch state, and AFTER
+    /// [`Self::with_max_output_tokens`]: the manager is rebuilt around the
+    /// resolved (window, output-ceiling) pair — and so is the installed
     /// auto-compaction driver (shadow-147), whose threshold judgements
-    /// would otherwise keep running on the birth-window budget.
+    /// would otherwise keep running on the birth-window budget. The output
+    /// half resolves as the override already set on the loop ?? the
+    /// capability table (CC-true reserve, contract 144 revision 2026-09-26).
     #[must_use]
     pub fn with_context_window(mut self, context_window: u64) -> Self {
-        self.context_manager = Arc::new(ContextManager::new(context_window));
+        let max_output_tokens = match self.max_output_tokens {
+            Some(ceiling) => ceiling,
+            None => self.provider.capability().max_output_tokens,
+        };
+        self.context_manager = Arc::new(ContextManager::new(context_window, max_output_tokens));
         if let Some(compactor) = self.compactor.take() {
-            self.compactor = Some(Arc::new(compactor.resized_for_window(context_window)));
+            self.compactor = Some(Arc::new(
+                compactor.resized_for_window(context_window, max_output_tokens),
+            ));
         }
         self.publish_ctx_snapshot();
         self
@@ -816,6 +831,16 @@ impl AgentLoop {
     #[must_use]
     pub fn context_window(&self) -> u64 {
         self.context_manager.budget().context_window
+    }
+
+    /// The resolved output ceiling backing this session's budget: the config
+    /// override ?? the capability table value (shadow-144). The partial-
+    /// compact face builds its compactor from the resolved pair so every
+    /// budget consumer shares one shape (144 revision 2026-09-26).
+    #[must_use]
+    pub fn resolved_max_output_tokens(&self) -> u64 {
+        self.max_output_tokens
+            .unwrap_or_else(|| self.provider.capability().max_output_tokens)
     }
 
     /// The opt-in whole-turn timeout (`None` when unbounded — shadow-143).
@@ -3309,7 +3334,7 @@ mod tests {
         // turn's `turn-{N+1}` id (contract 075, critical).
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(3); // next real turn would be turn-4.
-        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000, 384_000);
         let events = loop_
             .compact_session(
                 &compactor,
@@ -3340,7 +3365,7 @@ mod tests {
         // turn still use `turn-{N+1}` (contract 075).
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(2);
-        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000, 384_000);
         loop_
             .compact_session(
                 &compactor,
@@ -3467,7 +3492,7 @@ mod tests {
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(0);
         let before: Vec<shadow_provider::ChatMessage> = loop_.messages().to_vec();
-        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000, 384_000);
         let _busy = compactor.lock_for_test();
         let err = loop_
             .compact_session(
@@ -5631,6 +5656,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_wire_requests_prefix_bytes_stable_across_turns() {
+        // Contract 005 critical, rebound to the REAL request face (revision
+        // 2026-09-26): the system message and the tools section every turn
+        // carries must be byte-identical across turns — the evidence lives on
+        // the wire requests, not on the introspection helper.
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![text_chunk("one")],
+            vec![text_chunk("two")],
+            vec![text_chunk("three")],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.set_system_prompt("You are shadow.".to_owned());
+        for prompt in ["one", "two", "three"] {
+            loop_.inject(prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        let requests = capture.requests();
+        assert_eq!(requests.len(), 3, "one request per turn");
+        let first_system = requests[0]
+            .messages
+            .first()
+            .cloned()
+            .expect("the system message opens every request");
+        assert_eq!(first_system.role, "system");
+        let first_tools = serde_json::to_vec(&requests[0].tools).expect("tools serialize");
+        for request in &requests[1..] {
+            assert_eq!(
+                request.messages.first().cloned().as_ref(),
+                Some(&first_system),
+                "system message byte-stable across turns"
+            );
+            assert_eq!(
+                serde_json::to_vec(&request.tools).expect("tools serialize"),
+                first_tools,
+                "tools section byte-stable across turns"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_toolset_change_rebuilds_request_schema() {
+        // Contract 005, rebound to the real request face (revision
+        // 2026-09-26): after `toolset_changed_rebuild` the next captured
+        // request carries the NEW tools section and the rebuilt prompt, and
+        // the fingerprint sections move with them (contract 062/039).
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![
+                text_chunk("one"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 2000,
+                    completion_tokens: 0,
+                },
+            ],
+            vec![
+                text_chunk("two"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 1980,
+                    prompt_cache_miss_tokens: 20,
+                    completion_tokens: 0,
+                },
+            ],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, Arc::clone(&registry), context);
+        loop_.set_system_prompt("tools: builtin".to_owned());
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+
+        // The toolset changes IN the registry (the live MCP/lua shape), then
+        // the rebuild drops the schema memo so the next request re-serializes
+        // the changed table.
+        registry.register(Arc::new(SlowTool));
+        loop_.toolset_changed_rebuild("tools: builtin + slow".to_owned());
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+
+        let requests = capture.requests();
+        assert_eq!(requests.len(), 2);
+        let tools_of =
+            |request: &ChatRequest| serde_json::to_vec(&request.tools).expect("tools serialize");
+        assert_ne!(
+            tools_of(&requests[0]),
+            tools_of(&requests[1]),
+            "the request tools section follows the changed toolset"
+        );
+        let second_tools = String::from_utf8(tools_of(&requests[1])).expect("utf8");
+        assert!(second_tools.contains("slow"), "the new tool is on the wire");
+        assert_eq!(
+            requests[1]
+                .messages
+                .first()
+                .and_then(|message| message.content.clone())
+                .as_deref(),
+            Some("tools: builtin + slow"),
+            "the rebuilt prompt is on the wire"
+        );
+        let records = loop_.cache_diagnostics().records();
+        assert_ne!(
+            records[0].prefix.tool_schema, records[1].prefix.tool_schema,
+            "the fingerprint tool_schema section moves with the rebuild"
+        );
+        assert_ne!(
+            records[0].prefix.system_prompt, records[1].prefix.system_prompt,
+            "the fingerprint system_prompt section moves with the rebuild"
+        );
+    }
+
+    #[tokio::test]
     async fn test_fingerprint_matches_wire_prefix() {
         // The fingerprint is computed from the same wire prefix the request
         // serializes, through the same implementation (contract 039).
@@ -7553,7 +7694,7 @@ mod tests {
     ) -> (AgentLoop, Arc<ToggledGenerator>) {
         let generator = Arc::new(ToggledGenerator::default());
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(window),
+            crate::context::ContextBudget::new(window, 384_000),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
         let provider = Arc::new(super::ScriptedProvider::new(
@@ -7608,7 +7749,7 @@ mod tests {
         // (contract 111 clock-injection-through-composition).
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
-                crate::context::ContextBudget::new(window),
+                crate::context::ContextBudget::new(window, 384_000),
                 Arc::new(crate::compaction::TruncatingGenerator),
             )
             .with_clock(Arc::clone(&clock)),
@@ -7664,7 +7805,7 @@ mod tests {
         // continues to the provider and succeeds (contract 102).
         let (cwd, _guard) = temp_cwd();
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(4_000),
+            crate::context::ContextBudget::new(4_000, 384_000),
             Arc::new(crate::compaction::TruncatingGenerator),
         ));
         let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
@@ -8208,7 +8349,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
-                crate::context::ContextBudget::new(200_000),
+                crate::context::ContextBudget::new(200_000, 384_000),
                 Arc::new(crate::compaction::TruncatingGenerator),
             )
             .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>),
@@ -8328,7 +8469,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
-                crate::context::ContextBudget::new(window),
+                crate::context::ContextBudget::new(window, 384_000),
                 Arc::new(crate::compaction::TruncatingGenerator),
             )
             .with_clock(Arc::clone(&clock)),
@@ -8734,7 +8875,7 @@ mod tests {
         let clock = Arc::new(AdjustableClock::new(base));
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
-                crate::context::ContextBudget::new(25_000),
+                crate::context::ContextBudget::new(25_000, 384_000),
                 Arc::new(crate::compaction::TruncatingGenerator),
             )
             .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>),
@@ -8779,7 +8920,7 @@ mod tests {
         // and the provider turn still runs (contract 104 exception path).
         let (cwd, _guard) = temp_cwd();
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(4_000),
+            crate::context::ContextBudget::new(4_000, 384_000),
             Arc::new(crate::compaction::TruncatingGenerator),
         ));
         let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
@@ -8928,7 +9069,7 @@ mod tests {
         let _ = loop_.run_turn().await.expect("a turn");
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
-                crate::context::ContextBudget::new(200_000),
+                crate::context::ContextBudget::new(200_000, 384_000),
                 Arc::new(crate::compaction::TruncatingGenerator),
             )
             .with_clock(Arc::new(SystemClock)),
@@ -11011,7 +11152,10 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let window = 25_000u64;
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(window),
+            // max_output 20k hits the reserve cap: reserved = 20k, so the
+            // threshold arithmetic lands at zero exactly as the comment
+            // below describes (CC-true reserve, 144 revision 2026-09-26).
+            crate::context::ContextBudget::new(window, 20_000),
             Arc::new(crate::compaction::TruncatingGenerator),
         ));
         let mut loop_ = AgentLoop::new(provider, registry, context).with_compactor(
@@ -11722,7 +11866,7 @@ mod tests {
             ),
             vec![],
         );
-        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000, 384_000);
         let events = agent
             .compact_session(
                 &compactor,
@@ -12862,7 +13006,7 @@ mod tests {
     ) -> (AgentLoop, Arc<ToggledGenerator>, Arc<OverflowProvider>) {
         let generator = Arc::new(ToggledGenerator::default());
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(200_000),
+            crate::context::ContextBudget::new(200_000, 384_000),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
         let provider = Arc::new(OverflowProvider::new(kind, overflow_calls));
@@ -13260,7 +13404,7 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let generator = Arc::new(RecordingGenerator::default());
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(200_000),
+            crate::context::ContextBudget::new(200_000, 384_000),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
         let provider = Arc::new(OverflowProvider::new(OverflowKind::PromptTooLong, 1));
@@ -13302,7 +13446,7 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let generator = Arc::new(ToggledGenerator::default());
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(200_000),
+            crate::context::ContextBudget::new(200_000, 384_000),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
         let provider = Arc::new(OverflowProvider::new(OverflowKind::PromptTooLong, 99));
@@ -13346,7 +13490,7 @@ mod tests {
         std::fs::write(&file, "restored body").expect("writes");
         let generator = Arc::new(ToggledGenerator::default());
         let compactor = Arc::new(crate::compaction::Compactor::new(
-            crate::context::ContextBudget::new(200_000),
+            crate::context::ContextBudget::new(200_000, 384_000),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
         let provider = Arc::new(super::ScriptedProvider::new(
@@ -13659,7 +13803,7 @@ mod tests {
         stage_seed_conversation(&mut loop_);
         loop_.collapse_stage_at_boundary().await;
         assert!(loop_.collapse_store.has_spans(), "a span is staged");
-        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000, 384_000);
         loop_
             .compact_session(
                 &compactor,
@@ -14203,7 +14347,7 @@ mod tests {
         )
         .with_compactor(
             Arc::new(crate::compaction::Compactor::truncating_with_window(
-                200_000,
+                200_000, 384_000,
             )),
             crate::compaction::FileState::default(),
             None,
@@ -14214,7 +14358,7 @@ mod tests {
         // mod.rs:946-949) — fresh loop + its own truncating compactor.
         let mut child = AgentLoop::new(parent_provider, registry, context).with_compactor(
             Arc::new(crate::compaction::Compactor::truncating_with_window(
-                100_000,
+                100_000, 384_000,
             )),
             crate::compaction::FileState::default(),
             None,
@@ -14247,7 +14391,7 @@ mod tests {
         // child loop — the guard reports the assembly site (contract 201).
         let (cwd, _guard) = temp_cwd();
         let shared_compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
-            200_000,
+            200_000, 384_000,
         ));
         let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", vec![]));
         let registry = Arc::new(builtin_registry());

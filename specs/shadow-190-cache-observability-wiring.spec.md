@@ -30,6 +30,13 @@ estimate: 3d
 - [190 修订 2026-09-12 Phase 4 定稿] 表现层三处定稿：(1) 迁移前门控面取态——`read_session` 本已计算 raw_version（VersionTooNew 门控）后丢弃，现随 `LoadedSession` 增 `raw_version` 字段透出（additive 字段；保 resume 单读纪律，CLI 不二次读文件；`loaded.migrated` 步骤表载 target 版本、反推原版本脆弱，弃用该备选）。生产 fork 全为 /clear 的 fork-at-zero（fork_point=0 继承零事件），非零 fork 仅存于 store 测试，故叶会话 raw_version 门控对全部生产形态正确。(2) /status 面板键位词表 = Esc/Ctrl-C 关闭单键（无导航态——纯文本快照无选择目标，McpPanel 的 Up/Down/Toggle 无对应物）；空 lines 防御渲染 n/a 占位行（正常路径 `status_text` 恒发 n/a 行）。(3) 守卫牵连：`status_text` 与 `restore_cache_diagnostics` 两条 allowlist 登记的理由（"pending the status command wiring" / "CLI resume wiring consumes it (190 Phase 4)"）本轮兑现撤下，尺寸钉 40→38；新增 `AgentLoop::restore_cache_diagnostics` 的生产调用在 run.rs `seed_from_store`（resume 装配点），无需登记。既有 `test_enter_applies_slash_and_dispatches` 的 /status→Command 断言随路由变化原地修订（dispatcher 断言保留——非 interactive 面的 dispatcher 回执路径仍活）
 <!-- lint-ack: precedence-fallback-coverage — 修订条目所述 dispatcher 去重优先为合约 142 既有机制（test_completion_sources_include_host_slash_commands 钉住），本轮只改写描述文案、不动优先级机制本身 -->
 - [190 修订 2026-09-12 Phase 4 评审修复轮] 评审 5 findings 全处置（4 修复 + 1 钉残余）：(1) `AgentLoop::restore_cache_diagnostics` 替换诊断窗口后未重发 `hit_rate_snapshot`——`clear_session` 建立的「替换窗口必重发」不变量被新 wrapper 破坏，resume 后 /status 面板显示恢复率而底栏原子快照停留 None 直至首个新回合落账；根治为赋值后随 `publish_hit_rate_snapshot()`，新增 `test_restore_cache_diagnostics_publishes_hit_rate_snapshot` 钉发布语义（resume-window-restore 增场景绑定）；(2) 补全菜单 `/status` 描述滞留 dispatcher 旧文案 "One-line readiness summary"——interactive 面已升级为缓存诊断面板，`completion_slash_entries` 的 dispatcher 优先使 host 表无法覆盖该名；根治为 `Builtin::Status` 菜单描述改写为面板语义（变体文档随 `/effort` 先例补双面记档：host 拦截于 route_submit 渲染面板，builtin 仅服务非 interactive 就绪回执），interactive.rs 补全夹具同步新文案；(3) straddle 会话（v12 创建的头 + v13 二进制续写的尾行）永不恢复窗口——header 仅 create/fork 写入、append 不改版本，文件级 vintage 门控把带全字段的尾行一并排除；保守方向正确（v12 旧行缺字段会 default 出假标志/零指纹污染归因，逐行猜测哪些行属 v13 是启发式脆弱面），钉为接受残余并随常量文档记档；(4) `draw_status_panel_overlay` 与 mcp/approval 的底 pane 框架尾段（height/y/pane/block/Clear/render，含「rows+1=单顶边框」幻影底边框教训）三处手写复制；根治为抽取 `Renderer::draw_bottom_pane` 单源（教训注释集中化），approval/mcp/status 三面板共用，渲染行为逐字节不变；(5) `DIAGNOSTICS_MIN_SESSION_VERSION = 13` 把 wire vintage 知识硬编码在 CLI 层；根治为常量上移 `shadow_protocol::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS`（schema 唯一真源侧、`CURRENT_SESSION_VERSION` 旁，(3) 的接受残余随其文档记档），run.rs 删本地字面量改引用，protocol 版本测试同钉新常量。边界补登记 `crates/shadow-commands/src/commands.rs`（(2) 的实际落点）
+- [190 修订 2026-09-26 context 面复审随车 CTX-2] 门闩重置范围文档漂移清偿：`context/mod.rs`
+  模块头与 `Latch::reset` rustdoc 仍写「/clear or /compact」旧措辞（与本约 :21 决策及
+  2026-09-12 Phase 3 修复轮 (3) 同源的残留），改「/clear 重置；/compact 保留（合约 190）」；
+  `doc/prd.md:153` 同源残留收口（旧句「/clear 与 /compact 才重置」删除、重置范围并入括号
+  更正句）；`invariant_guards.rs` 新增文本守卫扫描 context 模块全文——`/compact` 与 latch
+  重置同句出现即红（防维护者按旧注释把正确代码改错，Phase 3 教训的机械化；由
+  `test_latch_reset_docs_match_contract` 验证，门闩规则增场景绑定）
 
 ## 边界
 
@@ -174,6 +181,14 @@ estimate: 3d
   假设 effort 门闩已写入
   当 /clear 触发 reset_latches
   那么 门闩表为空且指纹回到空集哈希
+
+场景: 门闩重置范围文档守卫
+  测试:
+    过滤: test_latch_reset_docs_match_contract
+    层级: 单元
+  当 扫描 `crates/shadow-core/src/context/mod.rs` 全文
+  那么 不存在 `/compact` 与 latch 重置同句的注释或文档（重置范围措辞与 190 决策一致：
+    仅 /clear 重置、/compact 保留）
 
 ### Rule: resume-window-restore — resume 诊断精确重建
 场景: resume 后命中率一致

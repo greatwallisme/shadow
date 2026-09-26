@@ -150,7 +150,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 
 1. **系统提示按内容分块**：`splitSysPromptPrefix` 产出 3-4 块，身份头不缓存、核心指令缓存，块按内容而非位置识别。
 2. **每请求至多一个消息级 marker**：落在最后一条消息末块，永不落在 thinking 块；`skipCacheWrite` 时不放消息级 marker（一次性调用的前缀自 0 字节与主缓存发散，移位标记从未读命中——彻底不放严格更省）。
-3. **门闩（latch）机制**：一切会话内会翻转且影响缓存键的状态（TTL 资格、beta 头、功能开关）首次确定后锁定，`/clear` 与 `/compact` 才重置——防「中途翻转 → 一次丢 50-70K 缓存」。（shadow 对齐口径 2026-09-12 随 190 修订：门闩范围 = 会话内影响请求字节的可变旗标，TTL 资格改由 provider 能力模型声明、beta 头无实现载体；/compact 保留不清、仅 /clear 重置——见 §7.1 与 specs/shadow-005。）
+3. **门闩（latch）机制**：一切会话内会翻转且影响缓存键的状态（TTL 资格、beta 头、功能开关）首次确定后锁定，防「中途翻转 → 一次丢 50-70K 缓存」。（shadow 对齐口径 2026-09-12 随 190 修订：门闩范围 = 会话内影响请求字节的可变旗标，TTL 资格改由 provider 能力模型声明、beta 头无实现载体；重置范围 = 仅 `/clear` 重置、`/compact` 保留不清——见 §7.1 与 specs/shadow-005、specs/shadow-190。）
 4. **工具 schema 会话内序列化缓存**（`toolSchemaCache`），JSON key 顺序稳定，防序列化抖动破缓存。
 5. **压缩 = 共享前缀的 fork 请求**：摘要由 fork 子代理生成，复用父会话完全相同的 system+tools+前缀 → 摘要调用本身就是缓存命中（false 路径 98% miss）。
 6. **反污染**：一次性内部请求（WebSearch 内部查询等）显式 `enablePromptCaching: false`（否则一次 WebSearch 失效 ~45K 缓存）。

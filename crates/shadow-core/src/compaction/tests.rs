@@ -16,7 +16,10 @@ use crate::context::ContextBudget;
 use crate::diagnostics::{CacheDiagnostics, TurnUsage};
 
 fn compactor() -> Compactor {
-    Compactor::new(ContextBudget::new(200_000), Arc::new(TruncatingGenerator))
+    Compactor::new(
+        ContextBudget::new(200_000, 384_000),
+        Arc::new(TruncatingGenerator),
+    )
 }
 
 fn long_conversation(n: usize) -> Vec<ChatMessage> {
@@ -87,7 +90,7 @@ async fn test_auto_compaction_trigger() {
 }
 
 fn compactor_budget_threshold() -> u64 {
-    ContextBudget::new(200_000).autocompact_threshold
+    ContextBudget::new(200_000, 384_000).autocompact_threshold
 }
 
 #[tokio::test]
@@ -190,7 +193,7 @@ async fn test_fork_shared_prefix_hit() {
     let generator = Arc::new(ForkFlaggedGenerator);
     assert!(generator.shares_parent_prefix());
     assert!(generator.skip_cache_write());
-    let compactor = Compactor::new(ContextBudget::new(200_000), generator);
+    let compactor = Compactor::new(ContextBudget::new(200_000, 384_000), generator);
     let messages = long_conversation(5);
     let outcome = compactor
         .compact(&messages, &FileState::default(), None, None)
@@ -749,7 +752,7 @@ fn test_budget_default_unchanged() {
     // reservation minus the 13K autocompact guard (contract 093 zero-
     // regression on the 005/066 baseline), independent of which window the
     // resolution chain supplies.
-    let budget = ContextBudget::new(128_000);
+    let budget = ContextBudget::new(128_000, 384_000);
     assert_eq!(budget.context_window, 128_000);
     assert_eq!(budget.effective_window, 108_000);
     assert_eq!(budget.autocompact_threshold, 95_000);
@@ -1175,8 +1178,11 @@ fn event_with_turn(turn_id: &str) -> shadow_protocol::Event {
 fn test_fixed_clock_determinism() {
     let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
     let clock = Arc::new(FixedClock::new(base));
-    let compactor = Compactor::new(ContextBudget::new(200_000), Arc::new(TruncatingGenerator))
-        .with_clock(clock);
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000, 384_000),
+        Arc::new(TruncatingGenerator),
+    )
+    .with_clock(clock);
     // Exactly at the idle boundary: not beyond, so no micro-compaction.
     let at_boundary =
         Some(base - chrono::Duration::from_std(super::TIME_BASED_IDLE).expect("duration"));
@@ -2160,7 +2166,7 @@ async fn test_compact_with_instructions_reaches_generator() {
         Arc::clone(&provider) as Arc<dyn Provider>,
         128_000,
     ));
-    let compactor = Compactor::new(ContextBudget::new(200_000), generator);
+    let compactor = Compactor::new(ContextBudget::new(200_000, 384_000), generator);
     let messages = long_conversation(3);
     let outcome = compactor
         .compact(
@@ -2225,7 +2231,7 @@ impl SummaryGenerator for RecordingHeadGenerator {
 async fn test_partial_from_compacts_after_pivot() {
     let generator = Arc::new(RecordingHeadGenerator::default());
     let compactor = Compactor::new(
-        ContextBudget::new(200_000),
+        ContextBudget::new(200_000, 384_000),
         Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
     );
     let messages = long_conversation(4);
@@ -2310,7 +2316,7 @@ async fn test_up_to_strips_stale_boundaries_from_kept() {
 async fn test_from_request_prefix_bytes_unchanged() {
     let generator = Arc::new(RecordingHeadGenerator::default());
     let compactor = Compactor::new(
-        ContextBudget::new(200_000),
+        ContextBudget::new(200_000, 384_000),
         Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
     );
     let messages = long_conversation(4);
@@ -2331,7 +2337,7 @@ async fn test_from_request_prefix_bytes_unchanged() {
 async fn test_up_to_request_sends_only_compacted_segment() {
     let generator = Arc::new(RecordingHeadGenerator::default());
     let compactor = Compactor::new(
-        ContextBudget::new(200_000),
+        ContextBudget::new(200_000, 384_000),
         Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
     );
     let messages = long_conversation(4);

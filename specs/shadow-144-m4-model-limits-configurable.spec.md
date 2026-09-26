@@ -31,6 +31,10 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
 - 解析链单源：resolved 窗口 = config 覆盖 ?? capability 默认；CLI/SDK 装配点经同一解析结果
   注入 `AgentLoop`（ContextManager/ContextBudget）与 `Compactor`；`context/mod.rs` 的
   `DEFAULT_CONTEXT_WINDOW` 常量删除，字面量仅存于 shadow-provider capability 表
+  （[144 修订 2026-09-26 CTX-4] 预算消费精确化：`ContextBudget` 收 resolved 窗与 resolved
+  输出上限两值，reservedForSummary = min(resolvedMaxOutput, 20k)（CC 真语义，005 决策行
+  同步）——deepseek（384k）/anthropic（128k）触发 20k 帽行为不变；openai 兼容（16_384）
+  128k 窗 threshold 95_000→98_616；用户自配小窗口不再被整窗预留吞掉）
 <!-- lint-ack: decision-coverage — 由 single-source 规则两场景覆盖 -->
 - max_tokens 下发策略（对齐 claude-code 先例：默认不钳输出帽）：deepseek/openai 仅当 config
   显式设置 `[provider.<name>] max_output_tokens` 时下发 `request.max_tokens = Some(v)`，
@@ -38,6 +42,11 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
   config ?? capability.max_output_tokens（替换原 `DEFAULT_MAX_TOKENS = 20_000` 兜底，
   thinking budget ladder 以 resolved 值为上界自动联动）
 <!-- lint-ack: decision-coverage — 由 config-override 规则三 wire 场景覆盖 -->
+- 最低窗口硬下限（[144 修订 2026-09-26 CTX-4] 用户定夺）：resolved window ≤
+  min(resolved max_output, 20k) + 13k 的配置启动报错退出，报错含实际配置值与所需下界——
+  下限随模型输出能力浮动（output ≥ 20k 家族即 33k，CC 触发线为正的最小窗口），低于下限即
+  autocompact 触发线落 0 的每轮压缩死配置，不支持；约束 config 覆盖与 capability 默认两
+  来源的 resolved 结果（由 min-window-floor 规则两场景覆盖）
 - 样例同步：`shadow.toml.example` 增两键使用者视角注释，134 字节镜像守卫随再生成保持绿
 
 ## 边界
@@ -127,6 +136,26 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
   假设 配置 `context_window = 0` 或 `max_output_tokens = -5` 或非整数值
   当 启动加载配置
   那么 报错退出且消息含对应键名，不静默忽略
+
+场景: 低于动态下限的窗口启动报错（critical）
+  标签: critical
+  测试:
+    过滤: test_below_minimum_context_window_rejected
+    层级: 单元
+  假设 配置 `[provider.openai] context_window = 10_000`（该家族 max_output 16_384，
+    下限 29_384）
+  当 启动加载配置
+  那么 报错退出且消息含实际配置值与所需下界；capability 默认来源的越界结果同样拒绝
+
+场景: 预算预留随输出上限缩放
+  测试:
+    过滤: test_budget_reserve_follows_max_output
+    层级: 单元
+  假设 分别以 deepseek（384k 输出）与 openai（16_384 输出）的 resolved 值构建
+    ContextBudget
+  当 检查 reservedForSummary 与 autocompact_threshold
+  那么 deepseek 触发 20k 帽（1M 窗 threshold 967_000 不变），openai 128k 窗 threshold
+    为 98_616（reserved = 16_384）
 
 ### Rule: single-source — 解析链单源
 

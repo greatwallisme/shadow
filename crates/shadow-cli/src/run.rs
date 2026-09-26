@@ -1551,9 +1551,12 @@ pub(crate) fn apply_session_limits(
     agent: shadow_core::agent::AgentLoop,
     limits: &shadow_config::SessionLimits,
 ) -> shadow_core::agent::AgentLoop {
+    // Output override FIRST: `with_context_window` resolves the budget's
+    // output half from the override already on the loop ?? the capability
+    // table (CC-true reserve, shadow-144 revision 2026-09-26).
     let agent = agent
-        .with_context_window(limits.context_window)
-        .with_max_output_tokens(limits.max_output_tokens);
+        .with_max_output_tokens(limits.max_output_tokens)
+        .with_context_window(limits.context_window);
     match limits.turn_timeout {
         Some(timeout) => agent.with_turn_timeout(timeout),
         None => agent,
@@ -3268,6 +3271,17 @@ pub async fn run(
         Ok(limits) => limits,
         Err(e) => return fail(json, &e, 2),
     };
+    // Minimum supported window (shadow-144 revision 2026-09-26): below the
+    // floor the auto-compaction threshold lands at zero — every turn would
+    // auto-compact. Loud startup failure, never a silently degenerate session.
+    if let Err(e) = shadow_core::context::ContextBudget::ensure_supported_window(
+        limits.context_window,
+        limits
+            .max_output_tokens
+            .unwrap_or(provider.capability().max_output_tokens),
+    ) {
+        return fail(json, &e.to_string(), 2);
+    }
     // Contract 188: the subagent gate/depth resolve with the same
     // fail-startup discipline as every other limit — a mistyped key never
     // silently falls back.
@@ -5192,13 +5206,70 @@ mod tests {
         )
         .expect("limits resolve");
         assert_eq!(limits.context_window, 500_000);
-        let budget = shadow_core::context::ContextBudget::new(limits.context_window);
+        let budget = shadow_core::context::ContextBudget::new(
+            limits.context_window,
+            limits
+                .max_output_tokens
+                .unwrap_or(shadow_provider::ProviderCapability::deepseek().max_output_tokens),
+        );
         assert_eq!(
             budget.autocompact_threshold,
             500_000
                 - shadow_core::context::RESERVED_FOR_SUMMARY
                 - shadow_core::context::AUTOCOMPACT_GUARD
         );
+    }
+
+    #[test]
+    fn test_below_minimum_context_window_rejected() {
+        // The dynamic floor (shadow-144 revision 2026-09-26): a resolved
+        // window at or below min(max_output, 20k) + 13k lands the
+        // auto-compaction threshold at zero — startup rejects it naming the
+        // actual value and the required minimum, for BOTH the config and the
+        // capability source.
+        let error = shadow_core::context::ContextBudget::ensure_supported_window(
+            10_000,
+            shadow_provider::ProviderCapability::openai().max_output_tokens,
+        )
+        .expect_err("below the openai-family floor");
+        let message = error.to_string();
+        assert!(
+            message.contains("10000"),
+            "actual value in message: {message}"
+        );
+        assert!(
+            message.contains("29384"),
+            "required floor in message: {message}"
+        );
+        // One above the floor is accepted.
+        shadow_core::context::ContextBudget::ensure_supported_window(
+            29_385,
+            shadow_provider::ProviderCapability::openai().max_output_tokens,
+        )
+        .expect("just above the floor");
+        // The config-resolution face feeds the same gate: the active provider
+        // (deepseek default) with a degenerate override is rejected too.
+        let global =
+            toml::from_str::<toml::Table>("[provider.deepseek]\ncontext_window = 10_000\n")
+                .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("config loads");
+        let limits = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
+            Some(&config),
+        )
+        .expect("limits resolve");
+        assert_eq!(limits.context_window, 10_000);
+        let error = shadow_core::context::ContextBudget::ensure_supported_window(
+            limits.context_window,
+            limits
+                .max_output_tokens
+                .unwrap_or(shadow_provider::ProviderCapability::deepseek().max_output_tokens),
+        )
+        .expect_err("the config-resolved degenerate window is rejected");
+        assert_eq!(error.floor, 33_000);
     }
 
     #[test]
@@ -5285,8 +5356,10 @@ mod tests {
         let (wired, _ctx) =
             shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
         let agent = apply_session_limits(wired, &limits);
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         assert_eq!(
             compactor.context_window(),
             agent.context_window(),
@@ -5326,7 +5399,10 @@ mod tests {
         let agent = apply_session_limits(wired, &limits);
         assert_eq!(agent.context_window(), 500_000);
         assert_eq!(agent.compaction_window(), Some(500_000));
-        let budget = shadow_core::context::ContextBudget::new(agent.context_window());
+        let budget = shadow_core::context::ContextBudget::new(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         assert_eq!(
             budget.autocompact_threshold,
             500_000
@@ -11857,7 +11933,8 @@ mod tests {
                 })
                 .collect(),
         );
-        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
         let before_len = agent.messages().len();
         let events = agent
             .compact_session(
@@ -11916,7 +11993,8 @@ mod tests {
                 })
                 .collect(),
         );
-        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
         agent
             .compact_session(
                 &compactor,

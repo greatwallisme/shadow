@@ -1083,18 +1083,26 @@ impl SubagentRuntime {
         let window = boundary
             .context_window
             .unwrap_or_else(|| self.provider.capability().context_window);
+        let max_output = boundary
+            .max_output_tokens
+            .unwrap_or_else(|| self.provider.capability().max_output_tokens);
         let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
             .with_clock(Arc::clone(&self.clock))
             .with_compactor(
-                Arc::new(crate::compaction::Compactor::truncating_with_window(window)),
+                Arc::new(crate::compaction::Compactor::truncating_with_window(
+                    window, max_output,
+                )),
                 crate::compaction::FileState::default(),
                 None,
             );
-        if boundary.context_window.is_some() {
-            child = child.with_context_window(window);
-        }
+        // The output override lands BEFORE the window rebuild: the budget's
+        // output half resolves from the override already on the loop ?? the
+        // capability table (shadow-144 revision 2026-09-26).
         if let Some(max_output_tokens) = boundary.max_output_tokens {
             child = child.with_max_output_tokens(Some(max_output_tokens));
+        }
+        if boundary.context_window.is_some() {
+            child = child.with_context_window(window);
         }
         if let Some(turn_timeout) = boundary.turn_timeout {
             child = child.with_turn_timeout(turn_timeout);
@@ -2149,10 +2157,12 @@ pub fn wire_runtime_capabilities_tuned(
     // through `with_context_window` resizes THIS driver along with the
     // manager, so the two consumers cannot drift.
     let capability_window = provider.capability().context_window;
+    let capability_max_output = provider.capability().max_output_tokens;
     let agent = AgentLoop::new(provider, registry, Arc::clone(&wired))
         .with_compactor(
             Arc::new(crate::compaction::Compactor::truncating_with_window(
                 capability_window,
+                capability_max_output,
             )),
             crate::compaction::FileState::default(),
             None,

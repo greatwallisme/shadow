@@ -528,6 +528,16 @@ async fn build_agent(
         provider.capability().context_window,
         config.as_ref(),
     )?;
+    // Minimum supported window (shadow-144 revision 2026-09-26): below the
+    // floor the auto-compaction threshold lands at zero — every turn would
+    // auto-compact. Loud startup failure, never a silently degenerate session.
+    shadow_core::context::ContextBudget::ensure_supported_window(
+        limits.context_window,
+        limits
+            .max_output_tokens
+            .unwrap_or(provider.capability().max_output_tokens),
+    )
+    .map_err(|e| e.to_string())?;
     // Contract 188: the subagent gate/depth resolve with the same
     // fail-startup discipline as every other limit — a mistyped key never
     // silently falls back. `?` like the sibling resolution above (review
@@ -1403,8 +1413,8 @@ pub(crate) async fn run_partial_compact_command(
     let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
     // The round: engine + hook dispatch through the emit anchor (the
     // manual-compaction face fires post_compact exactly like /compact).
-    let window = agent.context_window();
-    let compactor = shadow_core::compaction::Compactor::truncating_with_window(window);
+    let (window, max_output) = (agent.context_window(), agent.resolved_max_output_tokens());
+    let compactor = shadow_core::compaction::Compactor::truncating_with_window(window, max_output);
     let engine_events = agent
         .compact_partial_session(
             &compactor,
@@ -4495,7 +4505,10 @@ async fn submit_route(
             // agent mutably: one resolution, both consumers
             // (shadow-144 discipline).
             let window = agent.context_window();
-            let compactor = shadow_core::compaction::Compactor::truncating_with_window(window);
+            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+                window,
+                agent.resolved_max_output_tokens(),
+            );
             model.activity = Activity {
                 running: true,
                 compacting: true,
@@ -13367,7 +13380,8 @@ mod tests {
         // as the post-compact re-warm (contract 066).
         let mut agent = compactable_agent(50);
         let before = agent.messages().len();
-        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
         let events = agent
             .compact_session(
                 &compactor,
@@ -13413,7 +13427,8 @@ mod tests {
                 .map(|i| shadow_provider::ChatMessage::text("user", format!("m {i}")))
                 .collect(),
         );
-        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
         usage_agent
             .compact_session(
                 &compactor,
@@ -13440,8 +13455,10 @@ mod tests {
         // store there is no fork, so the outcome carries no session id (the
         // caller's pointer stays unset — contract 073 negative path).
         let mut agent = compactable_agent(40);
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
             .await
             .expect("compacts");
@@ -13574,7 +13591,10 @@ mod tests {
         )
         .expect("seeds");
         let compactor = shadow_core::compaction::Compactor::new(
-            shadow_core::context::ContextBudget::new(agent.context_window()),
+            shadow_core::context::ContextBudget::new(
+                agent.context_window(),
+                agent.resolved_max_output_tokens(),
+            ),
             Arc::new(FailingGenerator),
         );
         let result =
@@ -14002,8 +14022,10 @@ mod tests {
         // The compact command forks and writes the Compaction event into the
         // child; the outcome carries the child id for the caller's pointer
         // switch (contract 073).
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome =
             super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
                 .await
@@ -14145,8 +14167,10 @@ mod tests {
         run_turn_into(&store, &parent, &mut agent, "first prompt").await;
         let parent_len = store.resume(&parent).expect("resumes").events.len();
         // /compact: the pointer switches to the returned child.
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome =
             super::run_compact_command(&mut agent, Some(&store), Some(&parent), None, &compactor)
                 .await
@@ -14222,8 +14246,10 @@ mod tests {
             }]],
             None,
         );
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(ok_agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            ok_agent.context_window(),
+            ok_agent.resolved_max_output_tokens(),
+        );
         let outcome =
             super::run_compact_command(ok_agent, Some(&store), Some(&parent), None, &compactor)
                 .await
@@ -14298,8 +14324,10 @@ mod tests {
         run_turn_into(&store, &parent, &mut agent, "prompt one").await;
         let mut active = Some(parent.clone());
         // First compact: parent -> child1.
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome1 = super::run_compact_command(
             &mut agent,
             Some(&store),
@@ -14313,8 +14341,10 @@ mod tests {
         let child1 = active.clone().expect("switched to child1");
         run_turn_into(&store, &child1, &mut agent, "prompt two").await;
         // Second compact: child1 -> child2 (fork parent is child1).
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome2 = super::run_compact_command(
             &mut agent,
             Some(&store),
@@ -14383,8 +14413,10 @@ mod tests {
         // Corrupt the fork source: a session id with no file makes fork fail
         // with UnknownParent while the active pointer names the real parent.
         let missing = "no-such-session";
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let err =
             super::run_compact_command(&mut agent, Some(&store), Some(missing), None, &compactor)
                 .await
@@ -14509,8 +14541,10 @@ mod tests {
         // operations, no pointer semantics (contract 073 negative).
         let mut agent = compactable_agent(40);
         let before = agent.messages().len();
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
             .await
             .expect("compacts in memory");
@@ -14617,8 +14651,10 @@ mod tests {
         let guard = TempDirGuard::new("fork-err");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let mut agent = compactable_agent(5);
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         let err = super::run_compact_command(
             &mut agent,
             Some(&store),
@@ -14663,8 +14699,10 @@ mod tests {
             .expect("appends");
         let mut agent = compactable_agent_with_model(30, "gpt-4o-mini");
         assert_eq!(agent.model(), "gpt-4o-mini");
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
         super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
             .await
             .expect("compacts with fork");
@@ -14769,7 +14807,8 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(async {
-            let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
+            let compactor =
+                shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
             // Long enough that the joined conversation exceeds the 20K-token
             // (80K-char) summary cap, so truncation genuinely shrinks the
             // result.

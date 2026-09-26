@@ -25,6 +25,10 @@ estimate: 1d
   `flush_assistant` 只把「已解析」的 tool_calls 保留在 assistant 消息上，未解析的调用在该分段末尾**丢弃**
 - 有正文的悬挂段保留正文（纯 assistant text，`tool_calls` 清空），与进程内 prune「有正文孤儿保正文清调用」语义一致；
   无正文悬挂段整体丢弃
+  （[064 修订 2026-09-26 CTX-1 随车] 「一致」的精确化：进程内 prune 经 005 修订后对部分回填
+  形态保留已回填子集，resume「保留已解析调用」与 prune「保留已回填调用」对全部事件形状一致
+  ——原措辞只对零结果形态成立。本合约「不改 prune 的 unsent-only 语义」决策不变：修正仍在
+  unsent 域内，冻结前缀不可触碰）
 - 在**每次** `flush_assistant`（而非仅流末）应用解析过滤：`[ToolCall(A), ToolCall(B), ToolResult(A)]` 重建为
   assistant_tool_calls[A] + tool(A)，B 不入任何消息——B 在流末丢弃
 - 正常 resume（每个 ToolCall 均被 ToolResult 关闭）重建结果与现状逐字节一致（回归不变量）

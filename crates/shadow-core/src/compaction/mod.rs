@@ -372,16 +372,17 @@ impl Compactor {
     }
 
     /// Builds a compactor with the production truncating generator
-    /// ([`TruncatingGenerator`]) over the session's RESOLVED context window —
-    /// the `/compact` production path (contract 066). The caller (CLI/SDK
-    /// assembly point) passes the same resolved value the loop's manager was
-    /// built from: capability default, overridden by the
-    /// `[provider.<name>] context_window` config key (shadow-144). Core holds
-    /// no window constant of its own, so the two consumers cannot drift.
+    /// ([`TruncatingGenerator`]) over the session's RESOLVED (window,
+    /// output-ceiling) pair — the `/compact` production path (contract 066).
+    /// The caller (CLI/SDK assembly point) passes the same resolved pair the
+    /// loop's manager was built from: capability defaults, overridden by the
+    /// `[provider.<name>] context_window` / `max_output_tokens` config keys
+    /// (shadow-144; CC-true reserve, 144 revision 2026-09-26). Core holds no
+    /// constants of its own, so the two consumers cannot drift.
     #[must_use]
-    pub fn truncating_with_window(context_window: u64) -> Self {
+    pub fn truncating_with_window(context_window: u64, max_output_tokens: u64) -> Self {
         Self::new(
-            ContextBudget::new(context_window),
+            ContextBudget::new(context_window, max_output_tokens),
             Arc::new(TruncatingGenerator),
         )
     }
@@ -393,14 +394,15 @@ impl Compactor {
         self.budget.context_window
     }
 
-    /// Rebuilds this compactor around `context_window`, keeping its summary
-    /// generator — the assembly-point resize path (shadow-147): the resolved
-    /// window must reach the AUTO-compaction driver, not only the manager,
-    /// or every threshold judgement keeps running on the old budget.
+    /// Rebuilds this compactor around the resolved (window, output-ceiling)
+    /// pair, keeping its summary generator — the assembly-point resize path
+    /// (shadow-147): the resolved values must reach the AUTO-compaction
+    /// driver, not only the manager, or every threshold judgement keeps
+    /// running on the old budget.
     #[must_use]
-    pub fn resized_for_window(&self, context_window: u64) -> Self {
+    pub fn resized_for_window(&self, context_window: u64, max_output_tokens: u64) -> Self {
         Self::new(
-            ContextBudget::new(context_window),
+            ContextBudget::new(context_window, max_output_tokens),
             Arc::clone(&self.generator),
         )
     }

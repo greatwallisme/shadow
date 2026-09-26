@@ -1,8 +1,10 @@
 //! Context / cache discipline (contract 005).
 //!
 //! Prefix-stability is the first law: the system prompt is frozen per session,
-//! the tool schema is serialized once and cached, sent assistant messages are
-//! immutable, and mutable flags are latched until `/clear` or `/compact`.
+//! the tool schema is serialized once per session (`AgentLoop::schema_memo`)
+//! and byte-cached here, sent assistant messages are immutable, and mutable
+//! flags are latched until `/clear`; `/compact` deliberately retains the latch
+//! table (contract 190).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -34,10 +36,17 @@ pub struct ContextBudget {
 }
 
 impl ContextBudget {
-    /// Builds a budget for a model context window.
+    /// Builds a budget from the RESOLVED session pair (contract 144): the
+    /// context window and the model's resolved output ceiling. The summary
+    /// reserve is `min(max_output_tokens, 20k)` (revision 2026-09-26, CC-true
+    /// semantics per `contextWindowManager.ts:31-34`): a summary can never
+    /// exceed what the model can output, so the reserve shrinks with the
+    /// output cap instead of swallowing a small window whole (the previous
+    /// `min(20k, window)` transcription made a ≤20k-window model reserve its
+    /// entire context). It is capped — never proportional to the window.
     #[must_use]
-    pub fn new(context_window: u64) -> Self {
-        let reserved = RESERVED_FOR_SUMMARY.min(context_window);
+    pub fn new(context_window: u64, max_output_tokens: u64) -> Self {
+        let reserved = RESERVED_FOR_SUMMARY.min(max_output_tokens);
         let effective_window = context_window.saturating_sub(reserved);
         Self {
             context_window,
@@ -47,6 +56,40 @@ impl ContextBudget {
         }
     }
 
+    /// The minimum supported session window for a model whose resolved output
+    /// ceiling is `max_output_tokens` (contract 144 revision 2026-09-26): the
+    /// CC-true reserve plus the autocompact guard. A resolved window at or
+    /// below this drives `autocompact_threshold` to zero — every turn would
+    /// auto-compact — and production assembly rejects it.
+    #[must_use]
+    pub fn minimum_supported_window(max_output_tokens: u64) -> u64 {
+        RESERVED_FOR_SUMMARY.min(max_output_tokens) + AUTOCOMPACT_GUARD
+    }
+
+    /// Rejects a resolved (window, output-ceiling) pair at or below the
+    /// minimum supported window. Enforced at every production assembly point
+    /// after `resolve_session_limits` (contract 144); core constructors stay
+    /// permissive so tests can build degenerate budgets deliberately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedWindowError`] when `context_window` is at or
+    /// below [`Self::minimum_supported_window`].
+    pub fn ensure_supported_window(
+        context_window: u64,
+        max_output_tokens: u64,
+    ) -> Result<(), UnsupportedWindowError> {
+        let floor = Self::minimum_supported_window(max_output_tokens);
+        if context_window <= floor {
+            return Err(UnsupportedWindowError {
+                context_window,
+                max_output_tokens,
+                floor,
+            });
+        }
+        Ok(())
+    }
+
     /// True when the used tokens sit at or above the auto-compaction threshold.
     #[must_use]
     pub fn over_threshold(&self, used_tokens: u64) -> bool {
@@ -54,7 +97,28 @@ impl ContextBudget {
     }
 }
 
-/// A latch: the first value written for a key sticks until reset.
+/// A resolved session window at or below the supported minimum (contract 144
+/// revision 2026-09-26): the threshold arithmetic lands at zero, so every
+/// turn would auto-compact.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error(
+    "context_window {context_window} is at or below the supported minimum {floor} \
+     (min(max_output_tokens {max_output_tokens}, 20000) + 13000 autocompact guard): \
+     every turn would auto-compact; raise context_window or lower max_output_tokens"
+)]
+pub struct UnsupportedWindowError {
+    /// The rejected resolved window.
+    pub context_window: u64,
+    /// The resolved output ceiling the floor was derived from.
+    pub max_output_tokens: u64,
+    /// `min(max_output_tokens, 20000) + 13000` — the required minimum.
+    pub floor: u64,
+}
+
+/// A latch table. Two write shapes share one table and one fingerprint
+/// section: [`Self::lock`] pins the first value written for a key until
+/// reset, and [`Self::set`] (contract 190) overwrites tracked flags that
+/// legitimately flip within a session.
 #[derive(Debug, Default)]
 pub struct Latch {
     values: RwLock<BTreeMap<String, String>>,
@@ -99,11 +163,15 @@ impl Latch {
     #[must_use]
     pub fn values_hash(&self) -> u64 {
         let values = self.values.read().expect("latch lock not poisoned");
-        let bytes = serde_json::to_vec(&*values).unwrap_or_default();
+        // A BTreeMap<String, String> cannot fail to serialize; failing loud
+        // (not into an empty-set hash) keeps every latch flip attributable.
+        let bytes = serde_json::to_vec(&*values).expect("latch table serializes");
         shadow_protocol::fnv1a(&bytes)
     }
 
-    /// Resets all latched flags (`/clear` / `/compact`).
+    /// Resets all latched flags. The production reset point is `/clear`
+    /// ONLY — `/compact` deliberately RETAINS the table (contract 190); see
+    /// [`ContextManager::reset_latches`].
     pub fn reset(&self) {
         self.values
             .write()
@@ -129,9 +197,11 @@ pub struct MessageStore {
     messages: Vec<ChatMessage>,
     /// Messages at indices below this boundary are frozen.
     sent_count: usize,
-    /// Monotonic revision bumped on every structural change (push / mutate /
-    /// prune). Consumers cache derived state keyed on this so they can detect
-    /// a changed conversation without re-deriving it (contract 068).
+    /// Per-store revision bumped on the structural message changes (`push` /
+    /// mutate / `prune`). Boundary freezes (`mark_sent` / `mark_prefix_sent`)
+    /// do not bump it, and a rebuilt store restarts at zero — it detects
+    /// staleness within ONE store instance; it is not monotonic across
+    /// instances (contract 068).
     revision: u64,
 }
 
@@ -153,19 +223,31 @@ impl MessageStore {
         self.sent_count = self.messages.len();
     }
 
-    /// Freezes the first `count` messages (contract 112): an alternation
-    /// gap-filler inserted below the sent boundary joins the frozen prefix
-    /// while the live unsent prompt above it stays unsent — the whole-store
-    /// [`Self::mark_sent`] cannot express that split, and freezing the live
-    /// prompt would let a compaction round fold it into a summary (the
-    /// truncating generator keeps the OLDEST prefix and would cut it).
+    /// Widens the frozen prefix to cover at least `count` messages (contract
+    /// 112): an alternation gap-filler inserted below the sent boundary joins
+    /// the frozen prefix while the live unsent prompt above it stays unsent —
+    /// the whole-store [`Self::mark_sent`] cannot express that split, and
+    /// freezing the live prompt would let a compaction round fold it into a
+    /// summary (the truncating generator keeps the OLDEST prefix and would
+    /// cut it).
+    ///
+    /// Monotonic: the boundary only ever widens. A `count` below the current
+    /// boundary is a no-op (bounded by `debug_assert` in debug builds) — sent
+    /// bytes are immutable, so shrinking the frozen prefix is not a supported
+    /// operation.
     pub fn mark_prefix_sent(&mut self, count: usize) {
+        debug_assert!(
+            count >= self.sent_count,
+            "mark_prefix_sent is monotonic: {} must not sit below the frozen boundary {}",
+            count,
+            self.sent_count
+        );
         self.sent_count = count.max(self.sent_count).min(self.messages.len());
     }
 
-    /// The store revision: bumped on every structural change, so cached
-    /// consumers can tell when a previously-derived view is stale (contract
-    /// 068).
+    /// The store revision: bumped on the structural message changes, so
+    /// cached consumers can tell when a previously-derived view is stale
+    /// (contract 068). Scoped to this store instance — see the field doc.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
@@ -201,15 +283,27 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Removes tool-call announcements that lost their tool results.
+    /// Removes or trims tool-call announcements that lost tool results.
     ///
     /// A whole-turn timeout can drop the tool-execution segment after an
     /// `assistant_tool_calls` message was pushed but before its `tool` results
     /// were backfilled, leaving an unsent announcement with dangling calls. The
     /// next request would send tool calls with no matching tool messages
-    /// (provider 400, permanent). A content-less announcement is removed; one
-    /// carrying assistant text keeps the text with its calls cleared, so the
-    /// reply is preserved and the request stays well-formed (contract 052).
+    /// (provider 400, permanent). Three outcomes, so the store ALWAYS stays
+    /// well-formed (contract 005 revision 2026-09-26):
+    ///
+    /// - fully answered: untouched;
+    /// - zero results backfilled: a content-less announcement is removed, one
+    ///   carrying assistant text keeps the text with its calls cleared
+    ///   (contract 052);
+    /// - PARTIAL backfill (a pre-tool-use hook denial landed, the rest of the
+    ///   batch was lost to the timeout): the announcement's `tool_calls` are
+    ///   REWRITTEN to the backfilled subset — text is kept — so no `tool`
+    ///   message ever loses its assistant carrier. This is the resolution the
+    ///   resume path applies (contract 064: keep the resolved calls), and the
+    ///   064 pairing invariant (every non-empty `tool_calls` announcement is
+    ///   followed by a `tool` run covering all its ids) holds for every store
+    ///   leaving this function.
     pub fn prune_orphaned_tool_calls(&mut self) -> Vec<usize> {
         let mut index = 0usize;
         let mut changed = false;
@@ -221,44 +315,53 @@ impl MessageStore {
         // shape, not silently go stale.
         let mut removed = Vec::new();
         while index < self.messages.len() {
-            let call_ids: Vec<String> = self.messages[index]
-                .tool_calls
-                .as_ref()
-                .map(|calls| calls.iter().map(|c| c.id.clone()).collect())
-                .unwrap_or_default();
-            // An announcement is orphaned when not every call it made has a
-            // matching tool result immediately after it (the contiguous run of
-            // `tool` messages the execution segment backfills).
+            let calls: Vec<shadow_provider::ToolCall> =
+                self.messages[index].tool_calls.clone().unwrap_or_default();
+            let call_ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
+            // The ids the contiguous `tool` run actually backfilled. A count
+            // below the announcement's own call count marks an orphan.
+            let backfilled_ids: Vec<String> = self.messages[index + 1..]
+                .iter()
+                .take_while(|m| m.role == "tool")
+                .filter(|m| {
+                    m.tool_call_id
+                        .as_ref()
+                        .is_some_and(|id| call_ids.contains(id))
+                })
+                .filter_map(|m| m.tool_call_id.clone())
+                .collect();
             let is_orphan = index >= self.sent_count
                 && self.messages[index].role == "assistant"
-                && !call_ids.is_empty()
-                && {
-                    let backfilled = self.messages[index + 1..]
-                        .iter()
-                        .take_while(|m| m.role == "tool")
-                        .filter(|m| {
-                            m.tool_call_id
-                                .as_ref()
-                                .is_some_and(|id| call_ids.contains(id))
-                        })
-                        .count();
-                    backfilled < call_ids.len()
-                };
+                && backfilled_ids.len() < call_ids.len();
             if !is_orphan {
                 index += 1;
                 continue;
             }
-            if self.messages[index].content.is_some() {
-                self.messages[index].tool_calls = None;
+            if backfilled_ids.is_empty() {
+                // Zero results: drop a bare announcement, keep text with the
+                // calls cleared (contract 052). Removals only ever sit at or
+                // above the sent boundary (`is_orphan` requires
+                // `index >= sent_count`), so the boundary never moves.
+                if self.messages[index].content.is_some() {
+                    self.messages[index].tool_calls = None;
+                    changed = true;
+                    index += 1;
+                } else {
+                    self.messages.remove(index);
+                    removed.push(index + removed.len());
+                    changed = true;
+                }
+            } else {
+                // Partial backfill: rewrite the announcement to the matched
+                // subset (original call order) so every surviving `tool`
+                // message keeps its carrier; text, if any, is kept.
+                let matched: Vec<shadow_provider::ToolCall> = calls
+                    .into_iter()
+                    .filter(|c| backfilled_ids.contains(&c.id))
+                    .collect();
+                self.messages[index].tool_calls = Some(matched);
                 changed = true;
                 index += 1;
-            } else {
-                self.messages.remove(index);
-                removed.push(index + removed.len());
-                changed = true;
-                if index < self.sent_count {
-                    self.sent_count -= 1;
-                }
             }
         }
         if changed {
@@ -303,15 +406,17 @@ pub struct ContextManager {
 }
 
 impl ContextManager {
-    /// Creates a manager for a model context window, pinning `current_date`.
+    /// Creates a manager from the RESOLVED session pair (contract 144): the
+    /// context window and the model's resolved output ceiling, both feeding
+    /// [`ContextBudget::new`].
     #[must_use]
-    pub fn new(context_window: u64) -> Self {
+    pub fn new(context_window: u64, max_output_tokens: u64) -> Self {
         Self {
             system_prompt: Arc::new(RwLock::new(None)),
             current_date: Utc::now(),
             schema_cache: Arc::new(RwLock::new(None)),
             latches: Latch::default(),
-            budget: ContextBudget::new(context_window),
+            budget: ContextBudget::new(context_window, max_output_tokens),
         }
     }
 
@@ -350,9 +455,12 @@ impl ContextManager {
         self.current_date
     }
 
-    /// Returns the byte-stable tool schema, computing it once per toolset.
+    /// Byte-equality cache over the caller-serialized tool schema: unchanged
+    /// bytes return the stored copy, a changed toolset replaces the entry.
     ///
-    /// A changed toolset (new `schema` bytes) invalidates the cache.
+    /// Serialization itself happens once per session in
+    /// `AgentLoop::schema_memo` (contract 039; 005 revision 2026-09-26) —
+    /// this layer never serializes, it only compares bytes.
     #[must_use]
     pub fn tool_schema(&self, schema: &[u8]) -> Vec<u8> {
         let mut cache = self.schema_cache.write().expect("schema lock not poisoned");
@@ -365,8 +473,13 @@ impl ContextManager {
         }
     }
 
-    /// The byte-stable request prefix: system prompt + current date + tool
-    /// schema. Identical across turns while nothing changes (contract 005).
+    /// Introspection digest over the frozen prefix sections: system prompt +
+    /// session date + tool schema, concatenated without separators. NOT wire
+    /// request bytes — no production request is built from this (a request
+    /// opens with a system role message and carries `tools` separately; the
+    /// date rides the prompt layer, not the request body). Diagnostics and
+    /// tests hash per-section instead (`AgentLoop::prefix_fingerprint`,
+    /// contract 039/052). Kept for debugging/introspection only.
     #[must_use]
     pub fn wire_prefix(&self, schema: &[u8]) -> Vec<u8> {
         let mut prefix = Vec::new();
@@ -446,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_wire_prefix_bytes_stable_across_turns() {
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema = sample_schema();
         let a = manager.wire_prefix(&schema);
@@ -458,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_system_prompt_frozen_in_session() {
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         manager.set_system_prompt("v1".to_owned());
         // A second set is a no-op.
         manager.set_system_prompt("v2".to_owned());
@@ -471,7 +584,7 @@ mod tests {
 
     #[test]
     fn test_toolset_change_rebuilds_prefix() {
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
         let prefix_a = manager.wire_prefix(&schema_a);
@@ -499,7 +612,7 @@ mod tests {
 
     #[test]
     fn test_tool_schema_serialized_once() {
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         let schema = sample_schema();
         let a = manager.tool_schema(&schema);
         let b = manager.tool_schema(&schema);
@@ -631,7 +744,7 @@ mod tests {
 
     #[test]
     fn test_context_over_threshold_compacts() {
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         let budget = manager.budget();
         // effective = 128k - 20k = 108k; threshold = 108k - 13k = 95k.
         assert_eq!(budget.effective_window, 108_000);
@@ -643,10 +756,124 @@ mod tests {
 
     #[test]
     fn test_budget_constants() {
-        let budget = ContextBudget::new(64_000);
+        let budget = ContextBudget::new(64_000, 384_000);
         assert!(budget.effective_window < 64_000);
         assert!(budget.autocompact_threshold < budget.effective_window);
         assert_eq!(budget.output_reserve, super::OUTPUT_RESERVE);
+    }
+
+    /// The 064 pairing invariant, asserted over a whole store: every
+    /// assistant message carrying non-empty `tool_calls` is followed by a
+    /// contiguous `tool` run covering ALL of its call ids.
+    fn assert_wellformed(store: &MessageStore) {
+        let messages = store.get();
+        for (index, message) in messages.iter().enumerate() {
+            let Some(calls) = message.tool_calls.as_ref() else {
+                continue;
+            };
+            if calls.is_empty() {
+                continue;
+            }
+            let covered: Vec<&str> = messages[index + 1..]
+                .iter()
+                .take_while(|m| m.role == "tool")
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect();
+            for call in calls {
+                assert!(
+                    covered.contains(&call.id.as_str()),
+                    "call {} has no matching tool message",
+                    call.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_prune_partial_backfill_keeps_wellformed() {
+        // Partial backfill (a hook denial landed, the rest of the batch was
+        // lost to a whole-turn timeout): the announcement must be REWRITTEN
+        // to the backfilled subset — a carrier-less tool message must never
+        // survive (contract 005 revision 2026-09-26; resume-path parity,
+        // contract 064).
+        let call = |id: &str| shadow_provider::ToolCall {
+            id: id.to_owned(),
+            r#type: "function".to_owned(),
+            function: shadow_provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+        // Content-less announcement: bare subset kept, tool(a) keeps carrier.
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![call("a"), call("b")],
+        ));
+        store.push(ChatMessage::tool_result("a", "denied: policy"));
+        store.prune_orphaned_tool_calls();
+        assert_wellformed(&store);
+        let calls = store.get()[1].tool_calls.as_ref().expect("subset kept");
+        assert_eq!(calls.len(), 1, "the unmatched call is dropped");
+        assert_eq!(calls[0].id, "a");
+        assert_eq!(store.get()[2].tool_call_id.as_deref(), Some("a"));
+
+        // Text-bearing announcement: BOTH the text and the subset survive.
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage::assistant_tool_calls(
+            Some("partial reply".to_owned()),
+            vec![call("a"), call("b")],
+        ));
+        store.push(ChatMessage::tool_result("a", "denied: policy"));
+        store.prune_orphaned_tool_calls();
+        assert_wellformed(&store);
+        assert_eq!(store.get()[1].content.as_deref(), Some("partial reply"));
+        let calls = store.get()[1].tool_calls.as_ref().expect("subset kept");
+        assert_eq!(
+            calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn test_budget_reserve_follows_max_output() {
+        // CC-true reserve (contract 144 revision 2026-09-26):
+        // min(resolved max output, 20k). Both sides read the capability
+        // table — no local literals.
+        use shadow_provider::ProviderCapability;
+        let deepseek = ContextBudget::new(
+            ProviderCapability::deepseek().context_window,
+            ProviderCapability::deepseek().max_output_tokens,
+        );
+        assert_eq!(deepseek.effective_window, 980_000);
+        assert_eq!(deepseek.autocompact_threshold, 967_000);
+        let openai = ContextBudget::new(
+            ProviderCapability::openai().context_window,
+            ProviderCapability::openai().max_output_tokens,
+        );
+        assert_eq!(openai.effective_window, 111_616);
+        assert_eq!(openai.autocompact_threshold, 98_616);
+    }
+
+    #[test]
+    fn test_minimum_window_floor_rejects_degenerate_budget() {
+        // Below the floor the threshold arithmetic lands at zero: every turn
+        // would auto-compact (contract 144 revision 2026-09-26).
+        let err = ContextBudget::ensure_supported_window(10_000, 16_384)
+            .expect_err("below the openai-family floor");
+        assert_eq!(err.context_window, 10_000);
+        assert_eq!(err.floor, 29_384);
+        let message = err.to_string();
+        assert!(message.contains("10000"), "actual value in message");
+        assert!(message.contains("29384"), "required minimum in message");
+        // The floor rides the output cap: >=20k-output families floor at 33k.
+        assert_eq!(ContextBudget::minimum_supported_window(16_384), 29_384);
+        assert_eq!(ContextBudget::minimum_supported_window(384_000), 33_000);
+        ContextBudget::ensure_supported_window(29_385, 16_384).expect("just above the floor");
+        ContextBudget::ensure_supported_window(128_000, 16_384).expect("openai default window");
+        ContextBudget::ensure_supported_window(1_000_000, 384_000).expect("deepseek defaults");
     }
 
     #[test]
@@ -654,7 +881,7 @@ mod tests {
         // The tool schema is serialized once per session: repeated requests
         // with the same toolset hit the cache and return the stored bytes
         // without recomputation (contract 039).
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         let schema = sample_schema();
         let first = manager.tool_schema(&schema);
         let second = manager.tool_schema(&schema);
@@ -674,7 +901,7 @@ mod tests {
         // A changed toolset produces different schema bytes and therefore a
         // different prefix: the cache entry is replaced, never stale
         // (contract 039).
-        let manager = ContextManager::new(128_000);
+        let manager = ContextManager::new(128_000, 384_000);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
         let prefix_a = manager.wire_prefix(&schema_a);

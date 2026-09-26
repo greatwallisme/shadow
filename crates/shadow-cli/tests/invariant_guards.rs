@@ -2002,3 +2002,32 @@ fn test_fork_sites_classified_for_task_store() {
         "exactly one /clear fork (no-carry) site is expected"
     );
 }
+
+/// Contract 190 (revision 2026-09-26): the latch reset scope is `/clear`
+/// ONLY — `/compact` deliberately retains the table. The module doc and
+/// `Latch::reset` rustdoc once claimed "/clear or /compact" reset; a
+/// maintainer following that comment would reintroduce the post-compaction
+/// `LatchFlipped` misattribution the contract fixes. Poison shape: a sentence
+/// pairing `/compact` with a reset verb — the canonical wording pairs it with
+/// a RETAINS statement, which stays exempt.
+#[test]
+fn test_latch_reset_docs_match_contract() {
+    let source =
+        std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/context/mod.rs"))
+            .expect("context module source reads");
+    for sentence in source.split(". ") {
+        let lowered = sentence.to_lowercase();
+        let pairs_compact_with_reset =
+            lowered.contains("/compact") && (lowered.contains("reset") || lowered.contains("重置"));
+        let states_retention = lowered.contains("retain") || lowered.contains("保留");
+        assert!(
+            !pairs_compact_with_reset || states_retention,
+            "sentence pairs /compact with a latch reset (contract 190: /clear \
+             only, /compact retains): {sentence}"
+        );
+    }
+    assert!(
+        !source.contains("until `/clear` or `/compact`"),
+        "the latch doc must not claim /compact resets the table (contract 190)"
+    );
+}

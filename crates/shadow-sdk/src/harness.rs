@@ -113,6 +113,14 @@ impl AgentHarness {
     /// into the subagent runtime so every child loop inherits it. Without
     /// this constructor a session runs on the capability defaults — exactly
     /// like the CLI without config.
+    /// # Panics
+    ///
+    /// Panics when the resolved limits sit at or below the minimum supported
+    /// window (shadow-144 revision 2026-09-26: the auto-compaction threshold
+    /// would land at zero and every turn would auto-compact). A harness built
+    /// on a degenerate window is a programmer error — the constructor has no
+    /// `Result` channel, so it fails loud carrying the rejected pair and the
+    /// required floor.
     #[must_use]
     pub fn new_with_limits(
         provider: Arc<dyn Provider>,
@@ -120,6 +128,15 @@ impl AgentHarness {
         context: &Arc<ToolContext>,
         limits: shadow_config::SessionLimits,
     ) -> Self {
+        // Minimum supported window (shadow-144 revision 2026-09-26): the
+        // same gate the CLI assembly points run after `resolve_session_limits`.
+        shadow_core::context::ContextBudget::ensure_supported_window(
+            limits.context_window,
+            limits
+                .max_output_tokens
+                .unwrap_or(provider.capability().max_output_tokens),
+        )
+        .expect("session limits at or below the supported minimum window: every turn would auto-compact");
         let (agent, context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
             provider,
             registry,
@@ -145,9 +162,12 @@ impl AgentHarness {
         // default prompt composes LAST — after the window builder replaced
         // the context manager — mirroring the CLI's 143/147 ordering
         // (shadow-158).
+        // Output override FIRST: `with_context_window` resolves the budget's
+        // output half from the override already on the loop ?? the capability
+        // table (CC-true reserve, shadow-144 revision 2026-09-26).
         let mut agent = agent
-            .with_context_window(limits.context_window)
-            .with_max_output_tokens(limits.max_output_tokens);
+            .with_max_output_tokens(limits.max_output_tokens)
+            .with_context_window(limits.context_window);
         if let Some(timeout) = limits.turn_timeout {
             agent = agent.with_turn_timeout(timeout);
         }

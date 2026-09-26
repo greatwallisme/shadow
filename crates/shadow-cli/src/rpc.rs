@@ -721,8 +721,10 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
             let mut agent = shared.agent.lock().await;
             // The compaction round shares the loop's RESOLVED window — the
             // same single source the manager was built from (shadow-144).
-            let compactor =
-                shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+                agent.context_window(),
+                agent.resolved_max_output_tokens(),
+            );
             match agent
                 .compact_session(
                     &compactor,

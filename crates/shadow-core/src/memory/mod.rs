@@ -1209,17 +1209,27 @@ async fn dream_pass(
         .boundary
         .context_window
         .unwrap_or_else(|| provider.capability().context_window);
+    let max_output = inputs
+        .facts
+        .boundary
+        .max_output_tokens
+        .unwrap_or_else(|| provider.capability().max_output_tokens);
     let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(base))
         .with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(window)),
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                window, max_output,
+            )),
             crate::compaction::FileState::default(),
             None,
         );
-    if inputs.facts.boundary.context_window.is_some() {
-        child = child.with_context_window(window);
-    }
+    // The output override lands BEFORE the window rebuild: the budget's
+    // output half resolves from the override already on the loop ?? the
+    // capability table (shadow-144 revision 2026-09-26).
     if let Some(max_output_tokens) = inputs.facts.boundary.max_output_tokens {
         child = child.with_max_output_tokens(Some(max_output_tokens));
+    }
+    if inputs.facts.boundary.context_window.is_some() {
+        child = child.with_context_window(window);
     }
     if let Some(turn_timeout) = inputs.facts.boundary.turn_timeout {
         child = child.with_turn_timeout(turn_timeout);
@@ -2940,17 +2950,26 @@ async fn run_extraction(
         .boundary
         .context_window
         .unwrap_or_else(|| provider.capability().context_window);
+    let max_output = facts
+        .boundary
+        .max_output_tokens
+        .unwrap_or_else(|| provider.capability().max_output_tokens);
     let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(context))
         .with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(window)),
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                window, max_output,
+            )),
             crate::compaction::FileState::default(),
             None,
         );
-    if facts.boundary.context_window.is_some() {
-        child = child.with_context_window(window);
-    }
+    // The output override lands BEFORE the window rebuild: the budget's
+    // output half resolves from the override already on the loop ?? the
+    // capability table (shadow-144 revision 2026-09-26).
     if let Some(max_output_tokens) = facts.boundary.max_output_tokens {
         child = child.with_max_output_tokens(Some(max_output_tokens));
+    }
+    if facts.boundary.context_window.is_some() {
+        child = child.with_context_window(window);
     }
     if let Some(turn_timeout) = facts.boundary.turn_timeout {
         child = child.with_turn_timeout(turn_timeout);
