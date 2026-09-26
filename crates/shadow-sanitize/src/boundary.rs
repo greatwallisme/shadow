@@ -144,6 +144,17 @@ pub fn neutralize_angle_brackets(text: &str) -> String {
     text.replace('<', "＜").replace('>', "＞")
 }
 
+/// Collapses every whitespace run (LF, CR, tabs included) into one space so
+/// a rendered fragment stays a single line. Single source for every
+/// render face that must flatten multi-line external text into one row:
+/// the `{{TOOLS}}` listing (contract 158's single-line revision, 2026-09-26)
+/// and the session-title / session-store display faces consume this one
+/// helper instead of five hand-rolled `split_whitespace` copies.
+#[must_use]
+pub fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Content-only cleaning for the TRUSTED/operator injection channels
 /// (contract 033, 2026-09-25 review revision AG-10/D6): strips invisible /
 /// deceptive Unicode and neutralizes angle brackets so the content can
@@ -214,6 +225,17 @@ pub fn is_instruction_shaped(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_collapse_whitespace_single_line() {
+        // The whitespace-collapse single source: LF/CR/tabs and runs collapse
+        // to one space, so a rendered row stays one line (the {{TOOLS}}
+        // listing face, contract 158's single-line revision).
+        assert_eq!(collapse_whitespace("a\r\nb\t c"), "a b c");
+        assert_eq!(collapse_whitespace("  spaced   out  "), "spaced out");
+        assert_eq!(collapse_whitespace("already one"), "already one");
+        assert_eq!(collapse_whitespace(""), "");
+    }
 
     #[test]
     fn test_data_boundary_injection() {

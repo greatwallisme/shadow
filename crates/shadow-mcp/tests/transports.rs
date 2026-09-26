@@ -462,8 +462,11 @@ async fn test_collision_does_not_overwrite_builtin() {
     );
     assert_eq!(
         skipped,
-        vec!["read".to_owned()],
-        "the collision is reported through the single-source guard"
+        vec![(
+            "read".to_owned(),
+            shadow_mcp::McpToolSkipReason::NameCollision
+        )],
+        "the collision is reported through the single-source guard, with its REAL reason"
     );
     assert_eq!(
         registry.len(),

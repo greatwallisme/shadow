@@ -62,8 +62,12 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   清单渲染面）；清单行数帽 `MAX_TOOL_LISTING_LINES = 50`（skills/agents 帽
   同族），超帽截断并出截断提示行；渲染器签名收敛为单切片 pairs（名字与描述
   成对不可错位）并收私有（唯一消费者 compose_system_prompt，zip 长度不齐
-  静默截断形态禁绝）；首句边界补序号形态——终结符前一字符为数字且构成
-  「数字+.」序号开头时不判句尾（`1. Fetch the URL. 2. Parse it.` 不切成 `1.`）
+  静默截断形态禁绝）；首句边界补序号形态——2026-09-26 复审收敛为**列表模式**：
+  描述以「N.」开头才进入列表模式，模式内 token 首数字句点不作句尾判定
+  （`1. Fetch the URL. 2. Parse it.` 不切成 `1.`）；非列表模式的数字句点
+  照常终结（`Scales to 10.` 照常截断、`step 3.` 照常截断）——无差别豁免
+  曾吞掉句尾数字类，局部 lookahead 无法区分 `step 3. Finish` 与
+  `See chapter 3. It covers`，串首形态是唯一无歧义序号
 - 环境尾注双行：`Current working directory: {cwd}` 与 `Today's date:
   {YYYY-MM-DD}`——日期粒度必须为日期级（不得带时分秒），值在会话装配时冻结；
   日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
@@ -134,6 +138,9 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   可信项目的一份 AGENTS.md 拿走）；组合器标记对唯一性守卫钉死。三面分工
   归真：023 `prefix_inject` 逃逸 tier 标签族（呈现面）、组合器中和全部尖括号
   （咽喉面）、memory/lazy/hook 通道各自过同一清洗单源（033 通道清单）。
+  [2026-09-26 复审修订] 空缺判定改读**卫生变换后**文本：纯空白 producer 层
+  （如仅含空白字符的 AGENTS.md）清洗后为空，连同标记整体缺席——先包裹后
+  trim 会产出「标记包裹的空段」，正是空层规则禁绝的形态。
   同批卫生：`PromptLayers` 的 `Default` 派生退役（epoch 日期/空 cwd 的静默
   默认形态禁绝，构造须全字段显式）
 - 工具占位符：基线 md 内tools 段使用独占一行的 `{{TOOLS}}` 标记，组合器以
@@ -159,8 +166,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   **[2026-09-26 评审修订 PR-8/D6]** Capabilities 能力句去工具名手写枚举——
   枚举与 {{TOOLS}} 双源漂移实证（漏 189 的 AskUserQuestion 与 lsp，golden
   fixture 同脱节，零守卫可证「没漏」）：改指下方 Available tools 清单
-  （the exact set is listed under Available tools below），web_fetch 恒可用
+  （Tools are listed under Available tools below），web_fetch 恒可用
   与 web_search 条件在场的元信息句保留；minimal 资产同句式对照检查。
+  **[2026-09-26 复审修订]** 指引句去「exact」——同批新增的 50 行帽下
+  「exact/完整清单」承诺为假话（超帽工具 wire 可调用但清单不载），句式
+  真值化后与帽族共存：溢出由截断提示行宣布。
   密度对标 codex default.md 的章节化纪律体系，适配
   shadow 工具集展开为九节——身份与能力 / Harness 运行语义（CC getHarnessSection
   同型：markdown 终端渲染、denied-call 语义、system-reminder 与 hooks 归属、
@@ -400,6 +410,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 合成 `\` 续行多行字符串字面量、CJK 位于第 2 行起的样料过提取器
   那么 该 CJK 被标红（in_string 状态跨行延续，不逐行重置——续行逃逸形态禁绝）
 
+场景: CJK 守卫扫 raw string 体且前缀限于标识符边界（2026-09-26 复审新增）
+  测试:
+    过滤: test_cjk_guard_scans_raw_string_bodies_and_prefix_boundary
+    层级: 守卫
+  当 合成 `r#"中文"#` 形态常量与标识符尾字符 `r` 紧邻普通字面量的样料过提取器
+  那么 raw string 体内的 CJK 被标红（体即字面量文本，丢弃即盲区），
+  `xor"…"` 形态不作 raw 前缀处理、其后普通字面量照常扫描
+
 场景: PromptLayers 无 Default 派生（2026-09-26 新增）
   测试:
     过滤: test_prompt_layers_no_default_derive_structural
@@ -414,6 +432,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
     层级: 单元
   当 任一层样料为空字符串时组合
   那么 对应段落整体缺席且无空标题空行残留
+
+场景: 纯空白层连同标记缺席（2026-09-26 复审新增）
+  测试:
+    过滤: test_compose_whitespace_only_layer_omitted
+    层级: 单元
+  当 层样料仅含空白字符（空格/换行/制表）时组合
+  那么 该层连同其标记对整体缺席（空缺判定读卫生变换后文本——
+  标记包裹的空段形态禁绝）
 
 场景: 层内容卫生变换保真（2026-09-26 修订）
   测试:
@@ -605,12 +631,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 描述含 e.g./vs./1.5/.NET 与真终结点（末位或空白+大写次词）多形态样料
   那么 缩写/小数/前导点保持完整、真终结点处截断（朴素首 `.` 切被禁绝）
 
-场景: 首句边界不切序号列表（2026-09-26 新增）
+场景: 首句边界不切序号列表（2026-09-26 新增，同日复审收敛列表模式）
   测试:
     过滤: test_first_sentence_numbered_list_boundary
     层级: 单元
   当 描述为 `1. Fetch the URL. 2. Parse it.` 形态的序号列表样料
-  那么 首句不切成 `1.`（序号「数字+.」形态不作句尾判定），真终结点照常截断
+  那么 首句不切成 `1.`（描述以「N.」开头进入列表模式，模式内序号句点不作
+  句尾判定），非列表模式的数字句点照常终结（`Scales to 10.`、`step 3.`
+  照常截断），真终结点照常截断
 
 场景: 空工具清单拒绝组合
   测试:
@@ -634,6 +662,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   标签形态文本（MCP server payload 常见注入形态）时渲染清单
   那么 每工具恰一行（换行压成空格）、清单全文无 ASCII 尖括号、伪标题不成活
   （`<`/`>` 已中和为全角）
+
+场景: 空白折叠单源（2026-09-26 复审新增）
+  测试:
+    过滤: test_collapse_whitespace_single_line
+    层级: 单元
+  当 清单渲染面折叠外部描述中的换行/回车/制表与连续空白
+  那么 每个空白游程压成单空格（单源 `shadow_sanitize::collapse_whitespace`，
+  工作区不再新增第五份手写折叠副本）
 
 场景: 工具清单 50 行帽（2026-09-26 新增）
   测试:

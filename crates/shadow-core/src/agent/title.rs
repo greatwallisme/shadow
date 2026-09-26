@@ -38,7 +38,7 @@ pub fn conversation_tail_text(messages: &[ChatMessage]) -> String {
         .filter(|text| !text.trim().is_empty())
         .collect();
     let mut joined = parts.join(" ");
-    joined = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined = shadow_sanitize::collapse_whitespace(&joined);
     // 2026-09-25 review revision AG-12: the text reads CHRONOLOGICALLY
     // (oldest first) — the former reverse-then-truncate fed the model a
     // backwards conversation, which only worked because nothing asserted
@@ -122,7 +122,7 @@ pub fn clean_title(raw: &str) -> Option<String> {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| trimmed.to_owned());
-    let collapsed = unwrapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = shadow_sanitize::collapse_whitespace(&unwrapped);
     let mut cleaned: String = collapsed
         .split(' ')
         .take(TITLE_MAX_WORDS)

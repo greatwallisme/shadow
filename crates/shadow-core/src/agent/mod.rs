@@ -285,6 +285,14 @@ impl CancelHandle {
     }
 }
 
+/// The session-frozen LOCAL calendar day slot (review round fix): one
+/// `RwLock<Option<NaiveDate>>` shared by the parent [`AgentLoop`] and the
+/// subagent runtime, so the prompt tail and every child prefix freeze the
+/// SAME single clock read. Empty until the first reader freezes it; the
+/// assembly wires the parent's slot into the runtime
+/// (`SubagentRuntime::install_session_date_slot`).
+pub type SessionDateSlot = Arc<std::sync::RwLock<Option<chrono::NaiveDate>>>;
+
 /// The agent main loop.
 #[derive(Debug)]
 #[expect(
@@ -322,7 +330,10 @@ pub struct AgentLoop {
     /// and this memo directly under the Minimal profile (which skips
     /// environment collection, contract 206). `ContextManager::current_date`
     /// keeps the separate UTC wire-prefix face (contract 005 revision).
-    date_memo: Arc<RwLock<Option<chrono::NaiveDate>>>,
+    /// Production wiring shares this slot with the subagent runtime
+    /// ([`Self::session_date_slot`]), so child prefixes freeze the SAME
+    /// single clock read.
+    date_memo: SessionDateSlot,
     /// The events of the most recent turn, retained after a terminal error so
     /// callers can inspect the error event a failed turn produced.
     last_events: Vec<Event>,
@@ -905,10 +916,16 @@ impl AgentLoop {
             .environment_memo
             .write()
             .expect("environment memo lock");
-        let context =
-            memo.get_or_insert_with(|| crate::prompt::collect_context(self.context.cwd.as_path()));
-        context.date = date;
-        context.clone()
+        memo.get_or_insert_with(|| {
+            let mut context = crate::prompt::collect_context(self.context.cwd.as_path());
+            // The date stamp lives INSIDE the insertion closure (review
+            // round fix): the collect_context clock read is overwritten once
+            // at insert and never again — the memo keeps write-once
+            // semantics for every field instead of a per-call date rewrite.
+            context.date = date;
+            context
+        })
+        .clone()
     }
 
     /// The session-frozen LOCAL calendar day (review fix PR-3): read once
@@ -919,6 +936,18 @@ impl AgentLoop {
     pub fn frozen_session_date(&self) -> chrono::NaiveDate {
         let mut memo = self.date_memo.write().expect("date memo lock");
         *memo.get_or_insert_with(crate::prompt::assembly_local_date)
+    }
+
+    /// The session-date slot itself (review round fix): production wiring
+    /// hands this SAME slot to the subagent runtime
+    /// (`SubagentRuntime::install_session_date_slot`), so the parent prompt
+    /// tail and every child prefix freeze ONE clock read — the "child date
+    /// matches its parent for the whole session" invariant holds
+    /// structurally, not by convention (two independent construction-moment
+    /// reads could still straddle local midnight).
+    #[must_use]
+    pub fn session_date_slot(&self) -> SessionDateSlot {
+        Arc::clone(&self.date_memo)
     }
 
     /// Freezes the session system prompt (contract 005). The CLI wires trusted

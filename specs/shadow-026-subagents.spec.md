@@ -35,10 +35,19 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   诊断（stderr/事件可观测，`unwrap_or` 静默降级退役）；identity
   （`spec.system_prompt`）也为空时以类型化 `SubagentError` 硬失败 spawn——
   无系统提示词且无工具的子代理（158 禁绝形态）禁绝空转；identity 非空的
-  纯推理形态（零工具+自定义提示词）放行
+  纯推理形态（零工具+自定义提示词）放行。
+  [2026-09-26 复审修订] 硬失败臂走 `FailedWithRecords` 携带终末
+  stop(ok:false) 记录集——子身份在组合前已铸造，无记录即从会话树消失
+  （队列过期臂 188-F3 契约同源共用 `failure_stop_records`）
 - [2026-09-26 评审修订 PR-3/D3] 子代理前缀日期同源（`clock.now()` 退役）：
   改用父会话装配快照的本地日历日，与 158「提示词尾行
-  与 wire 前缀两日期源分离」定案一致
+  与 wire 前缀两日期源分离」定案一致。
+  [2026-09-26 复审修订] 同源**结构化**：生产装配单点
+  （`wire_runtime_capabilities_tuned`）把父 `AgentLoop` 的日期槽经
+  `install_session_date_slot` 装进 runtime——父子读同一
+  `RwLock<Option<NaiveDate>>`，一次时钟读喂两面；原「runtime 构造时各自
+  冻结」仍可能跨午夜分歧（`with_session_date` 生产零调用即其证），
+  共享槽使「子日期=父日期」由装配结构保证而非约定
 
 ## 边界
 
@@ -115,14 +124,15 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   `- general-purpose: General-purpose delegate for research, file search,
   and multi-step subtasks.`（无尾随分隔符残留）
 
-场景: identity 与工具全空 spawn 硬失败（2026-09-26 新增）
+场景: identity 与工具全空 spawn 硬失败（2026-09-26 新增，同日复审补记录）
   测试:
     过滤: test_child_spawn_fails_when_identity_and_tools_empty
     层级: 单元
   假设 spec 无自定义 system_prompt 且其工具过滤后子注册表为空
   当 `compose_child_prefix` 组合降级路径遇到空前缀并发起 spawn
-  那么 以类型化 `SubagentError` 失败（无系统提示词无工具的 158 禁绝形态
-  不再静默空转）
+  那么 以类型化 `SubagentError::FailedWithRecords` 失败且携带恰一条终末
+  stop(ok:false) 记录（无系统提示词无工具的 158 禁绝形态不再静默空转，
+  会话树不吞被拒 spawn 的生命周期事实）
 
 场景: 空注册表纯推理形态放行且诊断可观测（2026-09-26 新增）
   测试:
@@ -137,8 +147,16 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   测试:
     过滤: test_child_prefix_date_follows_parent_snapshot
     层级: 单元
-  当 组合子代理前缀时日期取父会话装配快照（本地日历日）而非 `clock.now()`
-  那么 前缀日期行等于快照携带的本地日历日（子代理前缀日期同源，第三日期源退役）
+  当 组合子代理前缀时日期取冻结的会话日期槽（本地日历日）而非 `clock.now()`
+  那么 前缀日期行等于槽携带的本地日历日（子代理前缀日期同源，第三日期源退役）
+
+场景: 子代理消费装配安装的父日期槽（2026-09-26 复审新增）
+  测试:
+    过滤: test_child_prefix_shares_parent_date_slot
+    层级: 单元
+  当 经 `install_session_date_slot` 装入预填已知日期的槽后组合前缀
+  那么 前缀日期行等于槽内冻结值（runtime 消费装配安装的父槽而非自身
+  构造时刻的时钟读——跨午夜装配序不再产生父子日期分歧）
 
 ## 排除范围
 

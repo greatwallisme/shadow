@@ -2700,21 +2700,23 @@ fn compose_session_prompt(
     // session snapshot exactly as before (the 062/159 rebuild path rides
     // the same memo).
     let minimal = startup_profile.is_minimal();
+    // The Full arm BORROWS the snapshot's fields (review round fix): the
+    // frozen context already returns an owned clone of the memo, so cloning
+    // cwd and the environment block again copied every field twice per
+    // composition.
+    let full_snapshot;
+    let minimal_cwd;
     let (cwd, date, environment) = if minimal {
-        (
-            agent.tool_context().cwd.to_string_lossy().into_owned(),
-            agent.frozen_session_date(),
-            None,
-        )
+        minimal_cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+        (minimal_cwd.as_str(), agent.frozen_session_date(), None)
     } else {
-        let context = agent.frozen_prompt_context();
+        full_snapshot = agent.frozen_prompt_context();
         (
-            context.cwd.clone(),
-            context.date,
-            Some(context.environment.clone()),
+            full_snapshot.cwd.as_str(),
+            full_snapshot.date,
+            Some(&full_snapshot.environment),
         )
     };
-    let environment = environment.as_ref();
     let baseline = if minimal {
         shadow_core::prompt::BaselineSource::BundledMinimal
     } else {
@@ -2731,12 +2733,14 @@ fn compose_session_prompt(
         memory,
         skills,
         agents,
-        cwd: &cwd,
+        cwd,
         date,
         environment,
     };
-    shadow_core::prompt::compose_system_prompt(baseline, &layers, &tool_refs)
-        .expect("baseline asset contains the tools marker exactly once")
+    shadow_core::prompt::compose_system_prompt(baseline, &layers, &tool_refs).expect(
+        "the session baseline cannot assemble without tools (tool listing is empty; \
+         the bundled asset's tools marker cannot fail)",
+    )
 }
 
 /// The assembly with the global instruction directory injected: production
@@ -10654,12 +10658,16 @@ mod tests {
 
     #[test]
     fn test_minimal_compose_skips_environment_collection() {
-        // Contract 206 revision (review fix PR-12): the Minimal branch
-        // resolves BEFORE any environment collection — the git walk and the
-        // `which` probes that `frozen_prompt_context` pays for never run
-        // under Minimal (the environment layer is None there regardless),
-        // while the Full arm keeps its session snapshot. The ordering is
-        // pinned structurally inside the composition function.
+        // Contract 206 revision (review fix PR-12, review round honesty):
+        // the Minimal branch resolves BEFORE any environment collection —
+        // the git walk and the `which` probes that `frozen_prompt_context`
+        // pays for never run under Minimal (the environment layer is None
+        // there regardless), while the Full arm keeps its session snapshot.
+        // This is a STRUCTURAL guard: it pins the composition function's
+        // shape (profile first; the Minimal arm's cheap cwd/date facts; the
+        // snapshot call last), which is the strongest assertion a
+        // source-scan can make about an invocation COUNT — the zero-call
+        // claim itself follows from the shape, not from a runtime counter.
         let source = include_str!("run.rs");
         let start = source
             .find("fn compose_session_prompt(")
@@ -10668,12 +10676,22 @@ mod tests {
         let end = tail.find("\n/// ").map_or(tail.len(), |rel| rel);
         let body = &tail[..end];
         let minimal_pos = body.find("is_minimal()").expect("profile check present");
+        let cheap_cwd_pos = body
+            .find("tool_context()")
+            .expect("Minimal arm's cwd straight from the tool context");
+        let cheap_date_pos = body
+            .find("frozen_session_date()")
+            .expect("Minimal arm's date straight from the frozen slot");
         let snapshot_pos = body
             .find("frozen_prompt_context()")
             .expect("Full-arm snapshot call present");
         assert!(
-            minimal_pos < snapshot_pos,
-            "the profile is resolved before any environment collection"
+            minimal_pos < cheap_cwd_pos
+                && cheap_cwd_pos < snapshot_pos
+                && minimal_pos < cheap_date_pos
+                && cheap_date_pos < snapshot_pos,
+            "the profile is resolved first, the Minimal arm renders its cheap \
+             facts, and only the Full arm reaches the environment snapshot"
         );
     }
 

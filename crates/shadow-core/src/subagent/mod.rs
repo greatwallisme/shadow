@@ -264,14 +264,17 @@ pub struct SubagentRuntime {
     /// semaphore, so the last builder call before the runtime enters
     /// service wins — ordinary builder semantics, no hidden ordering rule.
     gate: Arc<tokio::sync::Semaphore>,
-    /// The assembly-frozen LOCAL calendar day (review fix PR-3/D3): the
-    /// child prefix's `Today's date` reads THIS value, frozen once when the
-    /// runtime is built — the same assembly-moment freeze face the parent
-    /// prompt's snapshot date rides. The former `clock.now()` read composed
-    /// a third, drift-capable date source; a child's date now matches its
-    /// parent's for the whole session. `with_session_date` overrides it for
+    /// The child prefix's date slot (review fix PR-3/D3, review round
+    /// hardening): the `Today's date` row reads the slot SHARED with the
+    /// parent `AgentLoop` — one clock read per session feeds both the
+    /// parent tail and every child prefix, so a runtime wired before the
+    /// parent ever composed cannot freeze a different day across local
+    /// midnight. The assembly attaches the parent's slot via
+    /// [`Self::install_session_date_slot`]; an unwired runtime (headless
+    /// embedders, bare tests) freezes its own slot lazily at the first
+    /// spawn. `with_session_date` pre-fills this runtime's own slot for
     /// deterministic tests.
-    session_date: chrono::NaiveDate,
+    session_date_slot: std::sync::OnceLock<crate::agent::SessionDateSlot>,
     /// The parent turn's cancel flag (contract 188 cancel propagation),
     /// shared with the owning `AgentLoop` through the same slot the tool
     /// layer reads (contract 153). `None` in headless tests — those runs
@@ -322,7 +325,7 @@ impl SubagentRuntime {
             boundary: ChildBoundary::default(),
             max_depth: DEFAULT_MAX_DEPTH,
             gate: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SUBAGENT_CONCURRENCY)),
-            session_date: crate::prompt::assembly_local_date(),
+            session_date_slot: std::sync::OnceLock::new(),
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             self_handle: std::sync::OnceLock::new(),
@@ -422,14 +425,37 @@ impl SubagentRuntime {
         self
     }
 
-    /// Overrides the assembly-frozen child-prefix date (review fix PR-3/D3
-    /// test face): production construction already freezes
-    /// [`crate::prompt::assembly_local_date`]; tests pin a known value with
-    /// this builder so the prefix's date row is deterministic.
+    /// Pins the child-prefix date (review fix PR-3/D3 test face): the value
+    /// pre-fills this runtime's OWN slot. Production wiring instead SHARES
+    /// the parent loop's slot through [`Self::install_session_date_slot`] —
+    /// that attachment is what makes the "child date matches its parent for
+    /// the whole session" invariant structural rather than conventional.
     #[must_use]
-    pub fn with_session_date(mut self, date: chrono::NaiveDate) -> Self {
-        self.session_date = date;
+    pub fn with_session_date(self, date: chrono::NaiveDate) -> Self {
+        let slot: crate::agent::SessionDateSlot = Arc::new(std::sync::RwLock::new(Some(date)));
+        let _unused = self.session_date_slot.set(slot);
         self
+    }
+
+    /// Installs the parent loop's date slot (review round fix): the
+    /// assembly (`wire_runtime_capabilities_tuned`) calls this once after
+    /// the loop exists, the same wiring order as the cancel flag. Later
+    /// calls are no-ops — wiring runs before any spawn, so the slot is
+    /// always free when it matters.
+    pub fn install_session_date_slot(&self, slot: crate::agent::SessionDateSlot) {
+        let _unused = self.session_date_slot.set(slot);
+    }
+
+    /// The session-frozen LOCAL calendar day for the child prefix: the
+    /// shared slot's frozen value, or this runtime's own lazy freeze when
+    /// no parent slot was installed (whoever reads first freezes the slot —
+    /// one clock read per session either way).
+    fn frozen_session_date(&self) -> chrono::NaiveDate {
+        let slot = self
+            .session_date_slot
+            .get_or_init(|| Arc::new(std::sync::RwLock::new(None)));
+        let mut guard = slot.write().expect("session date slot lock");
+        *guard.get_or_insert_with(crate::prompt::assembly_local_date)
     }
 
     /// The registered specs.
@@ -673,7 +699,7 @@ impl SubagentRuntime {
                 let subagent_id = uuid::Uuid::now_v7().to_string();
                 let ts = self.clock.now();
                 let records =
-                    Self::queue_timeout_records(&spec.name, subagent_id, depth, parent_call_id, ts);
+                    Self::failure_stop_records(&spec.name, subagent_id, depth, parent_call_id, ts);
                 return Err(SubagentError::FailedWithRecords {
                     records,
                     error: SubagentError::Failed(
@@ -736,7 +762,22 @@ impl SubagentRuntime {
         // through the same composer the parent's prompt rides, then both
         // fingerprinted and installed on the child loop. Material and prefix
         // cannot disagree: they are the same bytes.
-        let composed_prefix = self.compose_child_prefix(spec, depth)?;
+        // Review round fix: the composition-rejection arm completes the
+        // lifecycle record set like every other post-admission failure —
+        // the child identity is already minted above, so without the
+        // terminal stop record the rejected spawn would vanish from the
+        // session tree (the queue-expiry arm's contract, now shared).
+        let composed_prefix = match self.compose_child_prefix(spec, depth) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                let records =
+                    Self::failure_stop_records(&spec.name, subagent_id, depth, parent_call_id, now);
+                return Err(SubagentError::FailedWithRecords {
+                    records,
+                    error: error.to_string(),
+                });
+            }
+        };
         // The prefix fingerprint (contract 187): FNV-1a over the composed
         // prefix, recorded per agent name for the session. A drift from the
         // recorded same-name baseline emits the `subagent_cache_guard`
@@ -898,14 +939,18 @@ impl SubagentRuntime {
         })
     }
 
-    /// The queue-expiry record set (review fix 188-F3): the delegation never
-    /// ran, so there is no start / usage face — the one lifecycle fact the
-    /// session log CAN record is a terminal stop(ok:false) under the
-    /// queue-expiry marker, attributed to the never-admitted spawn's own
-    /// id. Returned through [`SubagentError::FailedWithRecords`] so the
-    /// `task`-tool adapter flushes it into the shared sink together with
-    /// the failure.
-    fn queue_timeout_records(
+    /// The never-ran delegation's record set (review fix 188-F3, review
+    /// round extension): the delegation never started a child loop, so
+    /// there is no start / usage face — the one lifecycle fact the session
+    /// log CAN record is a terminal stop(ok:false) attributed to the
+    /// spawn's own minted id. Both post-admission failure arms flush it
+    /// through [`SubagentError::FailedWithRecords`] so the `task`-tool
+    /// adapter writes it into the shared sink together with the failure:
+    /// the queue-expiry arm (review fix 188-F3) and the composition-rejection
+    /// arm (the review round fix — the identity is minted before the prefix
+    /// composes, so without the record the spawn would vanish from the
+    /// session tree).
+    fn failure_stop_records(
         agent_name: &str,
         subagent_id: String,
         depth: u32,
@@ -942,9 +987,14 @@ impl SubagentRuntime {
     /// The depth rides the tool face (`child_registry_at_depth` filters
     /// `task` by the single admission rule, review fix 187-F12) — same-name
     /// spawns at different depths over a non-default ceiling genuinely hash
-    /// differently. A composition error (the composer's marker/empty-listing
-    /// contract) degrades to the raw identity layer over a marker-free
-    /// fallback: observability stays available, the spawn never fails on it.
+    /// differently. Composition has two failure arms (review fix PR-6/D5β):
+    /// an empty child registry with a custom identity degrades to the raw
+    /// identity layer over a warn diagnostic — the legitimate
+    /// pure-reasoning shape; an empty registry with NO identity fails the
+    /// spawn with a typed error (the 158-forbidden prompt-less tool-less
+    /// child). The composer's marker/empty-listing error degrades to the
+    /// identity layer the same way, so the promised prefix never silently
+    /// vanishes.
     fn compose_child_prefix(
         &self,
         spec: &SubagentSpec,
@@ -990,10 +1040,12 @@ impl SubagentRuntime {
             skills: "",
             agents: "",
             cwd: cwd.as_ref(),
-            // The assembly-frozen local calendar day (review fix PR-3/D3):
-            // no live clock read per spawn — the child's date matches the
-            // parent's snapshot for the whole session.
-            date: self.session_date,
+            // The session-frozen local calendar day (review fix PR-3/D3,
+            // review round hardening): the slot SHARED with the parent loop
+            // — no live clock read per spawn, and the child's date matches
+            // the parent's for the whole session even when the runtime was
+            // wired before the parent composed across midnight.
+            date: self.frozen_session_date(),
             environment: None,
         };
         // With a non-empty listing the bundled baseline always composes;
@@ -1661,6 +1713,13 @@ impl TaskRunner {
     pub fn install_cancel_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
         let _unused = self.runtime.cancel_flag.set(flag);
     }
+
+    /// Installs the parent loop's date slot into the wrapped runtime
+    /// (review round fix): the assembly calls this once after the loop
+    /// exists; see [`SubagentRuntime::install_session_date_slot`].
+    pub fn install_session_date_slot(&self, slot: crate::agent::SessionDateSlot) {
+        self.runtime.install_session_date_slot(slot);
+    }
 }
 
 impl SubagentRunner for TaskRunner {
@@ -2112,6 +2171,12 @@ pub fn wire_runtime_capabilities_tuned(
     if let Some(flag) = wired.cancel.get() {
         runner.install_cancel_flag(Arc::clone(flag));
     }
+    // Review round fix (date single source): the child prefix's
+    // `Today's date` rides the SAME frozen slot the parent tail reads — one
+    // clock read per session feeds both faces, so a runtime wired before
+    // the parent ever composed cannot freeze a different day across
+    // midnight.
+    runner.install_session_date_slot(agent.session_date_slot());
     (agent, wired)
 }
 

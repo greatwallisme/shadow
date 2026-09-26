@@ -459,6 +459,44 @@ fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
 }
 
 #[test]
+fn test_lua_invalid_tool_name_rejected_with_diagnostic() {
+    // Contract 012 revision single source (review round fix): an
+    // out-of-shape script-side name never reaches the registry — the wire
+    // tool table and the prompt listing — and the skip is named in a
+    // per-script diagnostic, same semantics as the MCP faces.
+    let (root, _guard) = temp_root();
+    std::fs::write(
+        root.join("odd_names.lua"),
+        r#"shadow.register_tool("bad.dot", "dot", {}, function() return "x" end)
+shadow.register_tool("good_name", "fine", {}, function() return "y" end)
+"#,
+    )
+    .expect("script writes");
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert_eq!(
+        registry.len(),
+        before + 1,
+        "only the valid-shape tool lands"
+    );
+    assert!(
+        registry.get("good_name").is_some() && registry.get("bad.dot").is_none(),
+        "the invalid name never reaches the registry"
+    );
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("bad.dot") && joined.contains("name violates"),
+        "the diagnostic names the rejected tool and the reason: {warnings:?}"
+    );
+}
+
+#[test]
 fn test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected() {
     // Contract 164 review fixes F3+F9: a script that registers hooks and
     // commands (no consumer in the tools channel) gets a NAMED diagnostic;

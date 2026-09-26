@@ -21,6 +21,15 @@
 //! (a layer BELOW core — re-exporting it here would add a forwarding
 //! seam, not remove one).
 
+/// Test-only shared scan target (crate-internal): the CJK Unified Ideograph
+/// range both prompt-text guards scan (the English-only model-visible
+/// rule). One definition so the asset guard and the texts guard can never
+/// drift apart.
+#[cfg(test)]
+pub(crate) fn has_cjk_char(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
 /// The task-list reminder's lead sentence (contract 174): the claude-code
 /// `messages.ts:3750` reminder-attachment wording verbatim (the tool name
 /// adapted to shadow's task-list tool), naming WHY the list reappears so
@@ -237,11 +246,13 @@ mod tests {
         ),
     ];
 
-    /// True when the byte contains a CJK Unified Ideograph (U+4E00..=U+9FFF).
+    /// True when the text contains a CJK Unified Ideograph (U+4E00..=U+9FFF).
     /// Char-level scan on the UTF-8 text via `chars()` — no byte-range
-    /// heuristics that misfire on multi-byte sequences.
+    /// heuristics that misfire on multi-byte sequences. The char predicate
+    /// is single-sourced in the module-level test support so the sibling
+    /// asset guard scans the same set.
     fn has_cjk(text: &str) -> bool {
-        text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        text.chars().any(super::has_cjk_char)
     }
 
     /// Production (non-test) source of one crate: every `.rs` under `src/`
@@ -288,6 +299,12 @@ mod tests {
         let mut chars = production.chars().peekable();
         let mut in_string = false;
         let mut current = String::new();
+        // The char before the scan position (review round hardening): an
+        // r/b prefix is only a raw-string introducer at an identifier
+        // boundary — the 'r' inside `xor"…"` is an identifier's tail, not a
+        // prefix, and consuming from it would blind the scan to the string
+        // that follows.
+        let mut prev: Option<char> = None;
         while let Some(ch) = chars.next() {
             if in_string {
                 match ch {
@@ -324,7 +341,9 @@ mod tests {
                         break;
                     }
                 }
-            } else if ch == 'r' || ch == 'b' {
+            } else if (ch == 'r' || ch == 'b')
+                && !prev.is_some_and(|p| p.is_alphanumeric() || p == '_')
+            {
                 // Raw / byte string prefixes (r"…", r#"…"#, b"…", br#"…"#):
                 // their quotes are delimiters, not string content — consume
                 // through the terminator so embedded quotes cannot desync
@@ -346,7 +365,7 @@ mod tests {
                         chars.next();
                     }
                     chars.next();
-                    consume_raw_string(&mut chars, hashes);
+                    consume_raw_string(&mut chars, hashes, &mut hits);
                 }
             } else if ch == '\'' {
                 // Char literal — consume it whole so its quote cannot
@@ -377,14 +396,22 @@ mod tests {
                     _ => {}
                 }
             }
+            prev = Some(ch);
         }
         hits
     }
 
     /// Consumes a raw-string body through its closing-quote terminator (a
-    /// `"` followed by `hashes` '#' characters). Bodies never reach the
-    /// CJK scan: their quotes are delimiters, not string state.
-    fn consume_raw_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, hashes: usize) {
+    /// `"` followed by `hashes` '#' characters) and scans the body for CJK
+    /// (review round fix): a raw string carries no escapes, so its body is
+    /// ordinary literal text — discarding it re-created the blind spot the
+    /// former per-line scanner covered for `r#"中文"#` constants.
+    fn consume_raw_string(
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+        hashes: usize,
+        hits: &mut Vec<String>,
+    ) {
+        let mut current = String::new();
         loop {
             match chars.next() {
                 Some('"') => {
@@ -394,11 +421,23 @@ mod tests {
                         closed += 1;
                     }
                     if closed == hashes {
+                        if has_cjk(&current) {
+                            hits.push(current);
+                        }
                         break;
                     }
+                    // A quote that fails the terminator framing is body
+                    // text; the consumed '#' run shapes nothing the CJK
+                    // scan reads.
+                    current.push('"');
                 }
-                None => break,
-                _ => {}
+                None => {
+                    if has_cjk(&current) {
+                        hits.push(current);
+                    }
+                    break;
+                }
+                Some(ch) => current.push(ch),
             }
         }
     }
@@ -517,6 +556,28 @@ mod tests {
                 .first()
                 .is_some_and(|hit| hit == "中文"),
             "a char-literal quote does not desync the pairing"
+        );
+    }
+
+    #[test]
+    fn test_cjk_guard_scans_raw_string_bodies_and_prefix_boundary() {
+        // Review round fix: a raw string's body is ordinary literal text —
+        // consuming through the terminator must still scan it, or an
+        // r#"…"# prompt constant re-creates the blind spot the per-line
+        // scanner covered. The prefix is only an introducer at an
+        // identifier boundary: the 'r' tail of `xor` does not open a raw
+        // string, so the plain literal after it stays scanned.
+        assert!(
+            !cjk_string_literals("pub const X: &str = r#\"中文提示词\"#;").is_empty(),
+            "CJK inside a raw-string body is flagged"
+        );
+        assert!(
+            cjk_string_literals("pub const Y: &str = r#\"ascii only\"#;").is_empty(),
+            "a clean raw string stays out"
+        );
+        assert!(
+            !cjk_string_literals("let tail = xor\"中文内容\";").is_empty(),
+            "an identifier-ending-in-r does not blind the next literal"
         );
     }
 

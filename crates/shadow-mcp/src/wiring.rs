@@ -232,9 +232,10 @@ impl McpWiringServer {
 /// Servers are processed in declaration order; a server that fails to
 /// connect, complete the handshake, or enumerate its tools produces one
 /// warning in the returned list and is skipped — never an abort. A tool the
-/// registration guard skipped by name collision (contract 077) also rides a
-/// warning: the handshake succeeded, so a silent skip here would read as a
-/// fully-wired server.
+/// registration guard skipped — by name collision (contract 077) or for an
+/// out-of-shape name (contract 012 revision) — also rides a warning naming
+/// the REAL reason: the handshake succeeded, so a silent or misattributed
+/// skip here would read as a fully-wired server.
 ///
 /// Returns the per-server warnings (empty when every server wired). See
 /// [`wire_mcp_servers_with_reports`] when the per-server reports are also
@@ -408,13 +409,39 @@ pub fn register_wired(
         let summaries: Vec<McpToolSummary> = tools.iter().map(Into::into).collect();
         let skipped = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
         if !skipped.is_empty() {
+            // The warning names the REAL reason per tool (review round
+            // fix): a shape rejection is not a name collision, and folding
+            // both into one wording told the operator something false.
+            let mut message = String::new();
+            for (reason, wording) in [
+                (
+                    crate::tool::McpToolSkipReason::NameCollision,
+                    "tool(s) skipped by name collision (contract 077)",
+                ),
+                (
+                    crate::tool::McpToolSkipReason::InvalidName,
+                    "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64} (contract 012)",
+                ),
+            ] {
+                let names: Vec<&str> = skipped
+                    .iter()
+                    .filter(|(_, r)| *r == reason)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if names.is_empty() {
+                    continue;
+                }
+                if !message.is_empty() {
+                    message.push_str("; ");
+                }
+                message.push_str(wording);
+                message.push_str(": ");
+                message.push_str(&names.join(", "));
+            }
             warnings.push(McpWiringWarning {
                 server: server.name.clone(),
                 kind: "protocol",
-                message: format!(
-                    "tool(s) skipped by name collision (contract 077): {}",
-                    skipped.join(", ")
-                ),
+                message,
             });
         }
         reports.push(McpServerReport {
@@ -423,7 +450,7 @@ pub fn register_wired(
             trusted: server.trusted,
             tools: summaries
                 .into_iter()
-                .filter(|summary| !skipped.contains(&summary.name))
+                .filter(|summary| !skipped.iter().any(|(name, _)| name == &summary.name))
                 .collect(),
         });
     }
@@ -448,12 +475,10 @@ pub fn register_from_catalog(
         // Name-shape gate (contract 012 revision, review fix PR-2/D2③): an
         // invalid name is rejected with a warn diagnostic before any
         // registration face sees it — same skip semantics as a collision.
-        if !crate::tool::is_valid_tool_name(&info.name) {
-            tracing::warn!(
-                server = %server.name,
-                tool = %info.name,
-                "mcp tool rejected: name violates [A-Za-z0-9_-]{{1,64}}"
-            );
+        // The predicate and the diagnostic wording are the MCP crate's
+        // single source (review round fix): the two faces cannot drift.
+        if !shadow_core::tools::is_valid_extension_tool_name(&info.name) {
+            crate::tool::warn_invalid_tool_name(&server.name, &info.name);
             continue;
         }
         let name = info.name.clone();

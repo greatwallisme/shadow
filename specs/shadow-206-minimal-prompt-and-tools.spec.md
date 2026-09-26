@@ -112,13 +112,14 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   当 会话装配完成
   那么 InstructionLoader、SkillLoader、AgentLoader、memory resolver 零调用且提示词零发现层文本
 
-场景: Minimal 环境收集零调用（2026-09-26 新增）
+场景: Minimal 环境收集零调用（2026-09-26 新增，同日复审诚实化）
   测试: test_minimal_compose_skips_environment_collection
   假设 Minimal 剖面下组合会话系统提示词
   当 组合执行完成
-  那么 环境收集器零调用（`EnvironmentInfo::collect` 的 git 探测与 which 探针
-  不发生、`frozen_prompt_context` 不进入 Minimal 组合路径）且 CWD/Date 尾行
-  照常在场（Full 剖面收集时序不变）
+  那么 组合函数结构钉定为：剖面判定最先、Minimal 臂只取工具上下文 cwd 与
+  冻结日期槽两件廉价事实、`frozen_prompt_context` 快照调用仅在 Full 臂——
+  零调用承诺由该形状承载（源码结构守卫不数运行期调用次数，形状即零调用
+  的成立方式）；CWD/Date 尾行照常在场（Full 剖面收集时序不变）
 
 场景: Minimal 下 LazyTracker 不创建
   测试: test_minimal_does_not_enable_lazy_instructions

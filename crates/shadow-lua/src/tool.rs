@@ -261,6 +261,20 @@ pub fn register_user_tools_ext(
         let sandbox = Arc::new(sandbox);
         for tool in tools {
             let name = tool.name.clone();
+            // Name-shape gate (contract 012 revision single source, review
+            // round fix): an out-of-shape script-side name never reaches the
+            // wire tool table or the prompt listing — the same rejection
+            // semantics as the MCP faces, through the ONE shared predicate
+            // (`is_valid_extension_tool_name`). Rewriting would desync the
+            // call name from the script's expectation; the skip is named in
+            // a per-script diagnostic like every other registration refusal.
+            if !shadow_core::tools::is_valid_extension_tool_name(&name) {
+                warnings.push(format!(
+                    "{}: tool `{name}` not registered (name violates [A-Za-z0-9_-]{{1,64}})",
+                    script.display()
+                ));
+                continue;
+            }
             let outcome = registry.register_extension_replacing(
                 Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)),
                 registry_tier,

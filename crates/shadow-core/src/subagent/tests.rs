@@ -3469,6 +3469,10 @@ async fn test_child_spawn_fails_when_identity_and_tools_empty() {
     // PR-6/D5β: allow-filtering that empties the child registry plus no
     // custom identity is the 158-forbidden prompt-less tool-less child —
     // the spawn is REJECTED with a typed error, and no child loop runs.
+    // Review round fix: the rejection completes the lifecycle record set —
+    // the child identity was minted before the prefix composed, so the
+    // session log records the terminal stop(ok:false) instead of letting
+    // the spawn vanish from the tree (the queue-expiry arm's contract).
     let spec = SubagentSpec {
         allowed_tools: vec!["does_not_exist".to_owned()],
         ..SubagentSpec::new("hollow")
@@ -3476,11 +3480,18 @@ async fn test_child_spawn_fails_when_identity_and_tools_empty() {
     let runtime = runtime_with(vec![spec]);
     let outcome = runtime.run("hollow", "go").await;
     match outcome {
-        Err(super::SubagentError::Failed(message)) => {
+        Err(super::SubagentError::FailedWithRecords { records, error }) => {
             assert!(
-                message.contains("empty tool registry"),
-                "the error names the failure face: {message}"
+                error.contains("empty tool registry"),
+                "the error names the failure face: {error}"
             );
+            assert_eq!(records.len(), 1, "one terminal stop record: {records:?}");
+            match &records[0].kind {
+                EventKind::SubagentStop { ok, .. } => {
+                    assert!(!ok, "the terminal stop records the failure");
+                }
+                other => panic!("expected a subagent_stop record: {other:?}"),
+            }
         }
         other => panic!("expected the rejected-spawn failure: {other:?}"),
     }
@@ -3515,9 +3526,9 @@ async fn test_child_empty_registry_diagnostic_not_silent() {
 
 #[tokio::test]
 async fn test_child_prefix_date_follows_parent_snapshot() {
-    // PR-3/D3: the child prefix's date row reads the assembly-frozen
-    // session date — a known-value override pins the exact bytes and no
-    // live clock is consulted per spawn.
+    // PR-3/D3: the child prefix's date row reads the frozen session-date
+    // slot — a known-value override pins the exact bytes and no live clock
+    // is consulted per spawn.
     let runtime = SubagentRuntime::new(
         Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
         stub_child_registry(),
@@ -3532,6 +3543,35 @@ async fn test_child_prefix_date_follows_parent_snapshot() {
     assert!(
         prefix.contains("Today's date: 2026-09-26\n"),
         "frozen date rides the prefix: {prefix:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_child_prefix_shares_parent_date_slot() {
+    // Review round fix (date single source): the runtime consumes the slot
+    // INSTALLED by the assembly — the parent loop's own `date_memo` — not a
+    // construction-moment clock read of its own. Freezing a value through
+    // the attached slot (exactly what the parent's first composition does)
+    // drives the child prefix's date row; the former two-independent-reads
+    // shape could straddle local midnight and bake the divergent date into
+    // the 187 prefix fingerprint.
+    let runtime = SubagentRuntime::new(
+        Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
+        stub_child_registry(),
+        temp_context(),
+    )
+    .with_specs(vec![SubagentSpec::new("slotdated")]);
+    let slot: crate::agent::SessionDateSlot = Arc::new(std::sync::RwLock::new(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid date"),
+    )));
+    runtime.install_session_date_slot(slot);
+    let spec = runtime.spec("slotdated").expect("registered").clone();
+    let prefix = runtime
+        .compose_child_prefix(&spec, 1)
+        .expect("non-empty registry composes");
+    assert!(
+        prefix.contains("Today's date: 2026-01-01\n"),
+        "child prefix rides the installed parent slot: {prefix:?}"
     );
 }
 

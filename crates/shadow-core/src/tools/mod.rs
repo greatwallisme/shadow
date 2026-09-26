@@ -899,6 +899,24 @@ pub struct ToolRegistry {
     extension_tiers: std::sync::RwLock<std::collections::BTreeMap<String, ExtensionTier>>,
 }
 
+/// The name shape every extension tool (lua / MCP / future plugin sources)
+/// must satisfy (contract 012 revision, review round single source):
+/// `[A-Za-z0-9_-]`, 1..=64 chars. The name rides VERBATIM into the wire
+/// tool table and the prompt's `{{TOOLS}}` listing (no source prefix), so an
+/// out-of-shape name is rejected at registration — rewriting would
+/// desynchronize the call name from the source's expectation, making
+/// rejection with a diagnostic the only self-consistent arm. Every
+/// extension face enforces THIS one predicate: shadow-mcp's two
+/// registration entries and the lua script bridge.
+#[must_use]
+pub fn is_valid_extension_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 impl ToolRegistry {
     /// An empty registry.
     #[must_use]

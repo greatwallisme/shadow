@@ -182,7 +182,7 @@ fn render_tool_listing(pairs: &[(&str, &str)]) -> String {
     for (name, description) in pairs.iter().take(MAX_TOOL_LISTING_LINES) {
         let usage = first_sentence(description);
         let usage = shadow_sanitize::sanitize_trusted_content(&usage);
-        let usage = single_line(&usage);
+        let usage = shadow_sanitize::collapse_whitespace(&usage);
         let usage = truncate_chars(&usage, TOOL_USAGE_MAX_CHARS);
         out.push_str("- ");
         out.push_str(&neutralize_angle_brackets(name));
@@ -190,17 +190,26 @@ fn render_tool_listing(pairs: &[(&str, &str)]) -> String {
         out.push_str(&usage);
         out.push('\n');
     }
-    if pairs.len() > MAX_TOOL_LISTING_LINES {
-        out.push_str(texts::TOOL_LISTING_TRUNCATION_NOTE);
-        out.push('\n');
-    }
+    push_truncation_note(
+        &mut out,
+        pairs.len(),
+        MAX_TOOL_LISTING_LINES,
+        texts::TOOL_LISTING_TRUNCATION_NOTE,
+    );
     out
 }
 
-/// Collapses every whitespace run (LF, CR, tabs — the external-description
-/// carriage faces included) into one space: a listing row stays one line.
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The cap family's shared tail (review round follow-up): when `total` rows
+/// exceed `cap`, announce the cut with the layer's OWN note so a silent
+/// truncation can never masquerade as a full listing. The skills, agents
+/// and tools listings all pin their overflow through this one helper — a
+/// renderer that forgets the note (or borrows another layer's wording, the
+/// PR-4 defect class) goes red here.
+fn push_truncation_note(out: &mut String, total: usize, cap: usize, note: &str) {
+    if total > cap {
+        out.push_str(note);
+        out.push('\n');
+    }
 }
 
 /// Expands `{{TOOLS}}` in the baseline with the registry's paired listing.
@@ -230,15 +239,23 @@ fn expand_tools(baseline: &str, listing: &str) -> Result<String, String> {
 
 /// Composes the full system prompt: baseline with the tool listing expanded,
 /// then the non-empty content layers each wrapped in their markers, then the
-/// two environment tail lines. Layers are separated by single blank lines;
-/// apart from the markers and separators the composer adds and changes
-/// nothing — layer text passes through byte-faithful (CRLF and long lines
-/// included).
+/// two environment tail lines. Layers are separated by single blank lines.
+/// The markers and the composition structure are added byte-exactly, while
+/// the layer CONTENT rides the trusted-content hygiene (review fix PR-1/D1):
+/// ASCII angle brackets neutralize to their fullwidth lookalikes, invisible
+/// characters strip, and a trailing producer newline normalizes away — CRLF
+/// line endings and long lines inside the body are preserved. A layer that
+/// is empty after hygiene (a whitespace-only producer text, for instance)
+/// is omitted together with its markers.
 ///
 /// # Errors
 ///
-/// Returns an error when the baseline does not contain the `{{TOOLS}}`
-/// marker exactly once (nothing would have been expanded).
+/// Returns an error when:
+/// - the baseline does not contain the `{{TOOLS}}` marker exactly once
+///   (nothing would have been expanded), or
+/// - the rendered tool listing is empty (the tools section would collapse
+///   into blank lines and promise nothing — an agent without tools is a
+///   misassembly, not a degenerate case).
 pub fn compose_system_prompt(
     baseline: BaselineSource,
     layers: &PromptLayers<'_>,
@@ -257,9 +274,6 @@ pub fn compose_system_prompt(
         ("available_agents", layers.agents),
     ];
     for (tag, content) in marked {
-        if content.is_empty() {
-            continue;
-        }
         // Choke-point hygiene (contract 033 trusted-channel discipline,
         // review fix PR-1/D1): every content layer passes the ONE
         // trusted-content cleaner before its markers wrap it. Layer text can
@@ -272,6 +286,13 @@ pub fn compose_system_prompt(
         // marker.
         let clean = shadow_sanitize::sanitize_trusted_content(content);
         let clean = clean.trim_end();
+        // The omission gate reads the HYGIENED text (review round follow-up):
+        // a whitespace-only producer layer cleans to nothing, and a
+        // marker-wrapped empty section is exactly the shape the
+        // "empty layer is omitted together with its markers" rule forbids.
+        if clean.is_empty() {
+            continue;
+        }
         out.push_str("\n\n<");
         out.push_str(tag);
         out.push_str(">\n");
@@ -314,15 +335,25 @@ pub fn compose_system_prompt(
 fn first_sentence(text: &str) -> String {
     let trimmed = text.trim();
     let chars: Vec<char> = trimmed.chars().collect();
+    // List mode: the description OPENS with an ordinal marker ("1. " /
+    // "12. ") — such a text is a numbered list, so every later token-start
+    // digit period ("2. Parse") is an item marker, never a sentence end
+    // (review fix PR-13.4). A text that does NOT open with an ordinal keeps
+    // the ordinary rules for its digit periods: a sentence genuinely ending
+    // in a number ("Scales to 10.") must still cut, and "step 3. Finish"
+    // is indistinguishable from "See chapter 3. It covers" locally.
+    let list_mode = {
+        let mut i = 0;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        i > 0 && i < chars.len() && chars[i] == '.'
+    };
     for (idx, ch) in chars.iter().enumerate() {
         if !matches!(ch, '.' | '!' | '?') {
             continue;
         }
-        // An ordinal list marker opens an item, it never closes a sentence
-        // (review fix PR-13.4): "1. Fetch the URL. 2. Parse it." must not
-        // truncate to "1." — the '.' of a digit run at a token start is a
-        // marker, not a terminator.
-        if *ch == '.' && is_ordinal_marker(&chars, idx) {
+        if *ch == '.' && list_mode && is_ordinal_marker(&chars, idx) {
             continue;
         }
         let end = char_end(trimmed, idx, *ch);
@@ -354,7 +385,9 @@ fn char_end(text: &str, char_idx: usize, ch: char) -> usize {
 
 /// True when the '.' at `dot_idx` closes a digit run that starts a token
 /// (string start, or preceded by whitespace): the ordinal-list shape
-/// `1. ` / `12. `.
+/// `1. ` / `12. `. Only consulted while [`first_sentence`] is in list mode
+/// (the text itself opens with an ordinal) — outside it, digit periods fall
+/// to the ordinary terminator rules.
 fn is_ordinal_marker(chars: &[char], dot_idx: usize) -> bool {
     let mut start = dot_idx;
     while start > 0 && chars[start - 1].is_ascii_digit() {
@@ -469,10 +502,12 @@ pub fn skill_listing_layer(skills: &[SkillListingEntry<'_>]) -> String {
         out.push_str(&details.join("; "));
         out.push_str(")\n");
     }
-    if skills.len() > MAX_SKILL_LISTING_LINES {
-        out.push_str(SKILL_LISTING_TRUNCATION_NOTE);
-        out.push('\n');
-    }
+    push_truncation_note(
+        &mut out,
+        skills.len(),
+        MAX_SKILL_LISTING_LINES,
+        SKILL_LISTING_TRUNCATION_NOTE,
+    );
     out.push_str(SKILL_GUIDANCE_READ);
     out.push('\n');
     out.push_str(SKILL_GUIDANCE_PATHS);
@@ -508,12 +543,14 @@ pub fn agents_listing_layer(agents: &[(&str, &str)]) -> String {
             out.push('\n');
         }
     }
-    if agents.len() > MAX_SKILL_LISTING_LINES {
-        // The agents-layer note names AGENTS (review fix PR-4): borrowing
-        // the skills wording announced a truncation that never happened.
-        out.push_str(texts::AGENTS_LISTING_TRUNCATION_NOTE);
-        out.push('\n');
-    }
+    // The agents-layer note names AGENTS (review fix PR-4): borrowing the
+    // skills wording announced a truncation that never happened.
+    push_truncation_note(
+        &mut out,
+        agents.len(),
+        MAX_SKILL_LISTING_LINES,
+        texts::AGENTS_LISTING_TRUNCATION_NOTE,
+    );
     out.push_str(AGENTS_GUIDANCE_INVOKE);
     out.push('\n');
     out
@@ -640,12 +677,10 @@ mod tests {
         )
     }
 
-    /// True when the char is a CJK Unified Ideograph — the same scan target
-    /// the texts.rs workspace guard uses (the English-only model-visible
-    /// rule).
-    fn has_cjk(c: char) -> bool {
-        ('\u{4e00}'..='\u{9fff}').contains(&c)
-    }
+    /// True when the char is a CJK Unified Ideograph — single-sourced from
+    /// the texts module's test support so this asset guard and the texts
+    /// workspace guard can never scan different character sets.
+    use texts::has_cjk_char as has_cjk;
 
     #[test]
     fn test_baseline_capabilities_no_tool_enumeration() {
@@ -853,6 +888,32 @@ mod tests {
         }
         // No double blank lines (empty-section residue).
         assert!(!prompt.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn test_compose_whitespace_only_layer_omitted() {
+        // Review round follow-up: the omission gate reads the HYGIENED text.
+        // A whitespace-only producer layer cleans to nothing, so it must be
+        // omitted together with its markers — not rendered as a
+        // marker-wrapped empty section (the empty-layer rule).
+        let layers = PromptLayers {
+            project_context: " \n\t\n",
+            ..test_layers()
+        };
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(
+            !prompt.contains("<project-context>"),
+            "whitespace-only layer omitted with its markers: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("</project-context>"),
+            "no closing marker residue either: {prompt:?}"
+        );
     }
 
     #[test]
@@ -1256,10 +1317,14 @@ mod tests {
 
     #[test]
     fn test_first_sentence_numbered_list_boundary() {
-        // PR-13.4: an ordinal list marker opens an item, it never closes a
-        // sentence — "1. Fetch the URL. 2. Parse it." used to truncate to
-        // "1.". Real terminators still cut, and decimals stay intact.
-        let cases: [(&str, &str); 5] = [
+        // PR-13.4 (narrowed in the review round): list mode — a description
+        // that OPENS with an ordinal ("1. ") is a numbered list, so its
+        // token-start digit periods never close sentences ("1. Fetch the
+        // URL. 2. Parse it." used to truncate to "1."). A text that does not
+        // open with an ordinal keeps the ordinary rules for digit periods:
+        // digit-final sentences still cut ("Scales to 10.") and decimals
+        // stay intact.
+        let cases: [(&str, &str); 6] = [
             (
                 "1. Fetch the URL. 2. Parse it.",
                 "1. Fetch the URL. 2. Parse it.",
@@ -1267,7 +1332,8 @@ mod tests {
             ("12. Many digits. Next item.", "12. Many digits."),
             ("Do X. Do Y.", "Do X."),
             ("Version 2.0 ships.", "Version 2.0 ships."),
-            ("step 3. Finish the run.", "step 3. Finish the run."),
+            ("step 3. Finish the run.", "step 3."),
+            ("Scales to 10. Retry after failures.", "Scales to 10."),
         ];
         for (input, expected) in cases {
             assert_eq!(first_sentence(input), expected, "input: {input:?}");

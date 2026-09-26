@@ -206,10 +206,10 @@ fn test_sdk_harness_empty_registry_panic_names_empty_listing() {
     // face (the empty tool listing), never the former marker-assertion
     // wording that pointed at a face which cannot fail on the bundled
     // asset.
-    let dir =
-        std::env::temp_dir().join(format!("shadow-sdk-empty-registry-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("fixture dir");
-    let context = Arc::new(gated_context(dir.clone(), dir));
+    // The constructor panics before any filesystem use, so the fixture
+    // needs no directory of its own — passing the shared temp dir (the
+    // sibling tests' shape) leaves nothing behind to clean up.
+    let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("empty", Vec::new()));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         AgentHarness::new(
