@@ -38,6 +38,33 @@ satisfies: [REQ-SHADOW-019]
   声明自身定义，不改编排层
 <!-- lint-ack: decision-coverage — 由 config 四测试（默认/覆盖/误类型/帽）与 bash per-call 三臂测试（延长/遵守/钳制）共同覆盖 -->
 <!-- lint-ack: universal-claim — "两层同源"由 test_bash_per_call_timeout_extends_and_clamps 的延长臂（外层必须放行）与遵守臂（内层必须杀）双向钉死 -->
+- [006 修订 2026-09-27 TL-2] apply_patch 行级保真：按行保留每行原行终止符
+  （CRLF/LF 混合文件未被触及的行零改写），patch 新增行沿用相邻行行尾——
+  与 edit 面 `replace` 逐字节保真语义同族；原 `str::lines()`+`join("\n")`
+  整文件 CRLF→LF 归一形态退役（实证 `alpha\r\nbeta\r\ngamma` 被静默改写
+  为全 LF，CRLF 仓库得到整文件 diff）
+- [006 修订 2026-09-27 TL-3/TL-5] read 面行范围与体积帽：schema 增可选
+  `offset`（1 起始行号）与 `limit`（最大行数）行范围参数（CC Read 同形，
+  Minimal 剖面 search hint「optionally by line range」措辞随之成真）；行范围
+  读取按行流式切片（有界内存）；文本路径增 preflight 体积帽（与图片面
+  同族，超帽元数据层先拒不整读，报错提示用行范围分段）；字符设备（如
+  `/dev/zero`）显式拒绝（原专用线程 `read_to_end` 对其永不返回＝线程泄漏
+  + 无界内存，FIFO 可取消路径保留）
+- [006 修订 2026-09-27 TL-6] ls 输出字典序排序（对齐 218 glob「消除目录序
+  随文件系统漂移」的确定性取向），两个目录列举工具取向一致
+- [006 修订 2026-09-27 TL-8] 文件工具路径 `canonicalize` 沙箱复检推广：
+  read/ls/edit/write/apply_patch 与 grep/glob 对齐——目标存在则
+  canonicalize 后复检 `SandboxGate::check_path`，write/edit 新建目标则
+  canonicalize 父目录后拼接文件名复检（157/218 评审修订同款边界语义，
+  消除「同一边界检查两种语义」不对称；隔离模式 OS 兜底之上的纵深）
+- [006 修订 2026-09-27 TL-9] 状态类文件工具权限面 deny-only 入约背书：
+  `gate_permission` 对 `Decision::Ask` 放行（不 park 到审批门）为合约明文
+  立场——文件操作已被沙箱路径边界约束、显式 Deny 规则是行政兜底；
+  bash/ssh 的 Ask park 面不变。权限判定管线本身仍属合约 007
+- [006 修订 2026-09-27 TL-10] 图片 meta 行入清洗域：read 图片分支 meta
+  文本构造时经 `sanitize_trusted_content` 受信清洗单源（不可见字符剥离 +
+  尖括号中和，不叠加 `<external-data>` 数据边界——Image reference 框架
+  自有载体）；决策与场景详见 shadow-033/181，本合约零重复扫描
 
 ## 边界
 
@@ -154,6 +181,69 @@ satisfies: [REQ-SHADOW-019]
   假设 模型请求一个未注册的工具名
   当 `router` 路由
   那么 返回错误且不执行任何处理器
+
+### Rule: tool-file-faces — 文件工具行尾/行范围/排序/边界语义（2026-09-27 评审修订）
+
+场景: apply_patch 行级保真不抹平整文件行尾
+  测试:
+    过滤: test_apply_line_patch_preserves_crlf_line_endings
+    层级: 单元
+  假设 CRLF 文件含未触及行（含 CRLF/LF 混合行尾形态）
+  当 apply_patch 只改写其中一行
+  那么 未触及行的原行终止符逐字节保留（混合行尾亦不被归一）、
+    patch 新增行沿用相邻行行尾
+
+场景: read 行范围窗口
+  测试:
+    过滤: test_read_line_range_window
+    层级: 单元
+  假设 文件含多行文本
+  当 以 `offset` 与 `limit` 请求行范围
+  那么 返回该行窗口的原始内容（1 起始行号、有界内存流式切片）、
+    全量读取路径行为不变
+
+场景: read 超帽文本 preflight 拒绝
+  测试:
+    过滤: test_read_oversize_text_preflight_rejected
+    层级: 单元
+  假设 文本文件体积超过与图片面同族的 preflight 体积帽
+  当 read 全量请求该文件
+  那么 元数据层先拒（不整读进内存）且报错提示可用行范围分段读取
+
+场景: read 字符设备显式拒绝
+  测试:
+    过滤: test_read_char_device_rejected
+    层级: 单元
+  假设 目标路径是字符设备（/dev/zero 形态）
+  当 read 该路径
+  那么 显式报错拒绝（不进专用读线程——线程泄漏与无界内存形态禁绝）；
+    FIFO 可取消读取路径行为不变
+
+场景: ls 输出字典序排序
+  测试:
+    过滤: test_ls_sorted_lexicographic
+    层级: 单元
+  假设 目录含多个以非字典序创建的条目
+  当 ls 该目录
+  那么 输出按文件名字典序排列（与 read_dir 交付序无关）
+
+场景: 文件工具符号链接目标复检
+  测试:
+    过滤: test_file_tool_symlink_target_sandbox_rechecked
+    层级: 单元
+  假设 沙箱内符号链接指向沙箱外文件
+  当 read 该符号链接（沙箱 gate 仅批准沙箱内前缀）
+  那么 `canonicalize` 后的解析目标被 `SandboxGate::check_path` 复检拒绝
+    （与 grep/glob 根路径边界语义一致）；
+    write 对沙箱内不存在的新建目标行为不变（父目录 canonicalize 复检通过）
+
+场景: 状态工具 Ask 放行入约
+  测试:
+    过滤: test_state_tools_ask_verdict_proceeds
+    层级: 单元
+  假设 权限策略对 edit/write/apply_patch/todo 目标判定为 Ask
+  当 状态类文件工具执行
+  那么 调用放行不 park（deny-only 面合约立场）；bash 同判定仍 park 到审批门
 
 ## 排除范围
 

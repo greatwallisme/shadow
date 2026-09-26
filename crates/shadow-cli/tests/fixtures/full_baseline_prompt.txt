@@ -18,7 +18,7 @@ You are shadow, a fast, lightweight coding agent running in the user's terminal.
 
 ## Available tools
 
-- read: Read the full contents of a file.
+- read: Read the full contents of a file, or a line window via `offset` (1-based first line) and `limit` (max lines).
 - ls: List the entries of a directory.
 - grep: Search a file, or a directory tree recursively, for lines matching a regex pattern.
 - glob: Expand a glob pattern to matching paths.

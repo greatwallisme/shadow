@@ -185,12 +185,51 @@ fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, Too
     Ok(path)
 }
 
+/// [`checked_path`] plus symlink resolution (2026-09-27 contract-006
+/// revision): the lexical check stays the fast path, then the target is
+/// canonicalized — following symlinks — and re-checked, the same boundary
+/// shape the grep/glob walk roots already use (contract 157/218 review
+/// fixes). A symlink whose target lies outside the sandbox is rejected on
+/// the resolved path even though its lexical path is inside. A not-yet-
+/// existing write target canonicalizes its parent directory and rejoins the
+/// file name; an unresolvable path falls back to the lexical form so the
+/// natural I/O error surfaces downstream.
+fn checked_path_resolved(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
+    let path = checked_path(ctx, raw, tool)?;
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(_) => match path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()
+        {
+            Ok(parent) => match path.file_name() {
+                Some(name) => parent.join(name),
+                None => path,
+            },
+            Err(_) => path,
+        },
+    };
+    if let Some(sandbox) = &ctx.sandbox {
+        sandbox
+            .check_path(&resolved)
+            .map_err(|detail| ToolError::Execution {
+                tool: tool.to_owned(),
+                message: detail,
+            })?;
+    }
+    Ok(resolved)
+}
+
 /// Routes a state-changing tool through the shared permission pipeline
 /// (contract 032/052): an explicit deny verdict on the tool's target blocks
 /// the call before any I/O, so write/edit/apply_patch/todo are gated the same
-/// way as bash. Ask verdicts proceed — the operation is bounded to a path that
-/// is already sandbox-checked; explicit deny rules are the administrative
-/// backstop.
+/// way as bash. Ask verdicts proceed — this is the contract-006 deny-only
+/// stance (2026-09-27 revision): a file operation is bounded to a
+/// sandbox-checked path and explicit deny rules are the administrative
+/// backstop, whereas bash/ssh targets are arbitrary commands whose Ask
+/// verdicts park at the approval gate (contract 153). The permission
+/// pipeline itself stays contract-007 territory.
 fn gate_permission(ctx: &ToolContext, tool: &str, target: &str) -> Result<(), ToolError> {
     if let Some(gate) = &ctx.permission {
         let command = format!("{tool} {target}");
@@ -559,6 +598,138 @@ async fn read_bytes_cancellable(path: &Path) -> std::io::Result<Vec<u8>> {
         .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
+/// Preflight byte cap for whole-file text reads (2026-09-27 contract-006
+/// revision). Same value as the image face's [`MAX_SOURCE_FILE_BYTES`] — one
+/// family constant: a multi-gigabyte log is rejected from METADATA before any
+/// read, with the `offset`/`limit` line window as the bounded alternative.
+pub(crate) const MAX_TEXT_READ_BYTES: u64 = image::MAX_SOURCE_FILE_BYTES;
+
+/// Parses an optional 1-based line-number argument (`offset` / `limit`).
+fn optional_line_number(args: &serde_json::Value, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => match value.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(ToolError::InvalidArguments {
+                tool: "read".to_owned(),
+                detail: format!("`{key}` must be a 1-based line number"),
+            }),
+        },
+    }
+}
+
+/// Text read with the 2026-09-27 contract-006 defenses: character devices are
+/// refused outright (`/dev/zero` would pin the dedicated thread forever and
+/// grow memory without bound); FIFOs keep the cancellable dedicated-thread
+/// face (contract 052); regular files carry the [`MAX_TEXT_READ_BYTES`]
+/// metadata preflight for whole-file reads, while a line window streams only
+/// the requested range off disk (bounded memory even past the cap — the
+/// window is the documented alternative for oversized files).
+async fn read_text_bounded(
+    path: &Path,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.file_type().is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if metadata.file_type().is_char_device() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "character device reads are refused (unbounded source)",
+                ));
+            }
+            // FIFO / other special file: cancellable face, then windowed.
+            let raw = read_file_cancellable(path).await?;
+            return Ok(apply_line_window(&raw, offset, limit));
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows has no FIFO/blocking special-file face: the plain
+            // blocking-pool read, then windowed.
+            let raw = read_file_cancellable(path).await?;
+            return Ok(apply_line_window(&raw, offset, limit));
+        }
+    }
+    if metadata.len() > MAX_TEXT_READ_BYTES && offset.is_none() && limit.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file is {} bytes, above the {MAX_TEXT_READ_BYTES}-byte text read cap; \
+                 read a line window with `offset`/`limit` instead",
+                metadata.len()
+            ),
+        ));
+    }
+    if offset.is_none() && limit.is_none() {
+        let path = path.to_path_buf();
+        return tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_line_window_sync(&path, offset, limit))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
+/// Streams the `offset`/`limit` line window off disk, keeping each line's raw
+/// bytes (CRLF terminators survive) and validating UTF-8 with the same
+/// InvalidData semantics as `read_to_string`.
+fn read_line_window_sync(
+    path: &Path,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let skip = offset.unwrap_or(1).saturating_sub(1);
+    let mut out: Vec<u8> = Vec::new();
+    let mut line_no: u64 = 0;
+    let mut taken: u64 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if limit.is_some_and(|l| taken >= l) {
+            break;
+        }
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no <= skip {
+            continue;
+        }
+        out.extend_from_slice(&buf);
+        taken += 1;
+    }
+    String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Slices a line window out of an in-memory string, preserving each line's
+/// raw terminator (the FIFO face reads whole first — bounded by its writer).
+fn apply_line_window(content: &str, offset: Option<u64>, limit: Option<u64>) -> String {
+    let skip = offset.unwrap_or(1).saturating_sub(1);
+    let mut out = String::new();
+    let mut line_no: u64 = 0;
+    let mut taken: u64 = 0;
+    for piece in content.split_inclusive('\n') {
+        if limit.is_some_and(|l| taken >= l) {
+            break;
+        }
+        line_no += 1;
+        if line_no <= skip {
+            continue;
+        }
+        out.push_str(piece);
+        taken += 1;
+    }
+    out
+}
+
 /// `read` — reads a file.
 #[derive(Debug)]
 struct ReadTool;
@@ -569,11 +740,12 @@ impl Tool for ReadTool {
         DEF.get_or_init(|| {
             def(
                 "read",
-                "Read the full contents of a file. Image files (png, jpg, jpeg, \
-                 gif, webp) return the image itself as a visual block alongside a \
-                 meta line; this requires a multimodal model and fails on \
-                 text-only providers.",
-                serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+                "Read the full contents of a file, or a line window via \
+                 `offset` (1-based first line) and `limit` (max lines). Image \
+                 files (png, jpg, jpeg, gif, webp) return the image itself as \
+                 a visual block alongside a meta line; this requires a \
+                 multimodal model and fails on text-only providers.",
+                serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "offset": { "type": "integer", "minimum": 1 }, "limit": { "type": "integer", "minimum": 1 } }, "required": ["path"] }),
                 true,
                 true,
             )
@@ -586,7 +758,9 @@ impl Tool for ReadTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path(ctx, arg(&args, "path")?, "read")?;
+            let path = checked_path_resolved(ctx, arg(&args, "path")?, "read")?;
+            let offset = optional_line_number(&args, "offset")?;
+            let limit = optional_line_number(&args, "limit")?;
             let label = path.display().to_string();
             // The image branch (contract 181): routed by extension, verified
             // by magic bytes, gated on the session's image acceptance —
@@ -634,15 +808,17 @@ impl Tool for ReadTool {
                     }),
                 };
             }
-            // A FIFO read can block forever; the cancellable path yields so a
-            // timeout releases the descriptor without leaking a blocking-pool
-            // thread (contract 052).
-            let content = read_file_cancellable(&path)
-                .await
-                .map_err(|e| ToolError::Execution {
+            // Size-classed text read (2026-09-27 contract-006 revision): the
+            // char-device / FIFO / cap / line-window faces live in one
+            // bounded helper — a FIFO still reads on the cancellable
+            // dedicated-thread face so a timeout releases the descriptor
+            // without leaking it (contract 052).
+            let content = read_text_bounded(&path, offset, limit).await.map_err(|e| {
+                ToolError::Execution {
                     tool: "read".to_owned(),
                     message: format!("{label}: {e}"),
-                })?;
+                }
+            })?;
             // File content is untrusted external input: it enters the model
             // context sanitized and boundary-wrapped (contract 033).
             Ok(ToolOutput::ok(sanitize_external(&content)))
@@ -678,14 +854,22 @@ impl Tool for LsTool {
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(".");
-            let path = checked_path(ctx, p, "ls")?;
+            let path = checked_path_resolved(ctx, p, "ls")?;
             let label = path.display().to_string();
             let out = tokio::task::spawn_blocking(move || {
                 let entries = std::fs::read_dir(&path)?;
-                let mut out = String::new();
+                // Sorted lexicographically (2026-09-27 contract-006
+                // revision): raw read_dir order drifts with the filesystem,
+                // and glob already sorts its hits for the same determinism
+                // reason (contract 218).
+                let mut names: Vec<std::ffi::OsString> = Vec::new();
                 for entry in entries {
-                    let entry = entry?;
-                    out.push_str(&entry.file_name().to_string_lossy());
+                    names.push(entry?.file_name());
+                }
+                names.sort();
+                let mut out = String::new();
+                for name in &names {
+                    out.push_str(&name.to_string_lossy());
                     out.push('\n');
                 }
                 Ok::<_, std::io::Error>(out)
@@ -746,22 +930,28 @@ impl GrepSkipReason {
 struct GrepSink<'a> {
     hits: Vec<GrepHit>,
     cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>,
-    /// Collected output chars against [`SINGLE_RESULT_LIMIT_CHARS`]; the sink
-    /// stops matching once the budget is spent (anti-OOM accumulation stop,
-    /// not a second result pipeline — the orchestrator budget still owns the
-    /// inline/spill decision).
-    budget: usize,
+    /// Collected output chars drawn from the tree-wide [`SINGLE_RESULT_LIMIT_CHARS`]
+    /// pool shared by every file's sink (2026-09-27 contract-157 revision: the
+    /// budget is one whole-tree allowance, not a per-file grant — twenty
+    /// individually-compliant files must not amplify the return past the
+    /// limit). The sink stops matching once the shared pool is spent
+    /// (anti-OOM accumulation stop, not a second result pipeline — the
+    /// orchestrator budget still owns the inline/spill decision).
+    remaining: &'a mut usize,
     cancelled: bool,
     over_budget: bool,
     utf8_broken: bool,
 }
 
 impl<'a> GrepSink<'a> {
-    fn new(cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>) -> Self {
+    fn new(
+        cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>,
+        remaining: &'a mut usize,
+    ) -> Self {
         Self {
             hits: Vec::new(),
             cancel,
-            budget: crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            remaining,
             cancelled: false,
             over_budget: false,
             utf8_broken: false,
@@ -799,8 +989,8 @@ impl grep_searcher::Sink for GrepSink<'_> {
             return Ok(false);
         };
         let line = strip_line_terminator(valid.as_bytes());
-        self.budget = self.budget.saturating_sub(line.chars().count() + 16);
-        if self.budget == 0 {
+        *self.remaining = self.remaining.saturating_sub(line.chars().count() + 16);
+        if *self.remaining == 0 {
             self.over_budget = true;
             return Ok(false);
         }
@@ -863,10 +1053,6 @@ fn adapt_pattern_anchors(pattern: &str) -> String {
     let mut prev_backslash = false;
     for c in chars {
         match c {
-            '\\' if !prev_backslash => {
-                prev_backslash = true;
-                out.push(c);
-            }
             '[' if !prev_backslash && !in_class => {
                 in_class = true;
                 out.push(c);
@@ -882,11 +1068,13 @@ fn adapt_pattern_anchors(pattern: &str) -> String {
                 out.push(c);
             }
         }
-        if c != '\\' {
-            prev_backslash = false;
-        }
-        // A backslash inside a class still escapes the next char ([\]] must
-        // not close the class), so prev_backslash handling is uniform.
+        // Escape state by parity (2026-09-27 contract-157 revision): a
+        // backslash toggles it, any other char clears it, so a `\\` pair
+        // consumes itself and the `$` in `\\$` (literal backslash +
+        // end-of-line anchor) still adapts. A backslash inside a class
+        // still escapes the next char ([\]] must not close the class), so
+        // the handling is uniform.
+        prev_backslash = c == '\\' && !prev_backslash;
     }
     out
 }
@@ -963,8 +1151,10 @@ fn grep_overrides(
 ///
 /// Per-file failures do not abort the search (ripgrep semantics): unreadable
 /// or non-UTF-8 files are skipped and reported in a trailing note. Collection
-/// stops once [`SINGLE_RESULT_LIMIT_CHARS`] chars of hits have accumulated,
-/// so memory stays bounded no matter how wide the tree or pattern is.
+/// stops once [`SINGLE_RESULT_LIMIT_CHARS`] chars of hits have accumulated
+/// across the WHOLE tree (one shared allowance, not a per-file grant — 2026-
+/// 09-27 contract-157 revision), so memory stays bounded no matter how wide
+/// the tree or pattern is.
 fn grep_walk_sync(
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     root: &Path,
@@ -986,6 +1176,7 @@ fn grep_walk_sync(
         over_budget: false,
         skipped: Vec::new(),
     };
+    let mut remaining: usize = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
     let mut saw_entry = false;
     for entry in builder.build() {
         if let Some(flag) = cancel
@@ -1019,17 +1210,19 @@ fn grep_walk_sync(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let mut sink = GrepSink::new(cancel);
+        let mut sink = GrepSink::new(cancel, &mut remaining);
         let search_result = searcher.search_path(&matcher, entry.path(), &mut sink);
         // Per-file search errors never abort the walk (ripgrep semantics,
         // contract 157 review fix): an unreadable file is recorded as
-        // skipped and the remaining files still get searched.
+        // skipped and the remaining files still get searched. The skip
+        // entry carries the error cause (2026-09-27 contract-157 revision,
+        // symmetric with the walker arm above) so EACCES/EIO/ELOOP stay
+        // distinguishable from the trailing note.
         if let Err(err) = search_result {
             outcome.skipped.push((
-                entry.path().to_string_lossy().into_owned(),
+                format!("{}: {err}", entry.path().to_string_lossy()),
                 GrepSkipReason::Unreadable,
             ));
-            let _ = err;
             continue;
         }
         if sink.cancelled {
@@ -1525,7 +1718,7 @@ impl Tool for EditTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path(ctx, arg(&args, "path")?, "edit")?;
+            let path = checked_path_resolved(ctx, arg(&args, "path")?, "edit")?;
             gate_permission(ctx, "edit", &path.display().to_string())?;
             let label = path.display().to_string();
             let display = shadow_sanitize::strip_invisible(&label).clean;
@@ -1633,7 +1826,7 @@ impl Tool for WriteTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path(ctx, arg(&args, "path")?, "write")?;
+            let path = checked_path_resolved(ctx, arg(&args, "path")?, "write")?;
             gate_permission(ctx, "write", &path.display().to_string())?;
             let content = args
                 .get("content")
@@ -1702,7 +1895,7 @@ impl Tool for ApplyPatchTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path(ctx, arg(&args, "path")?, "apply_patch")?;
+            let path = checked_path_resolved(ctx, arg(&args, "path")?, "apply_patch")?;
             gate_permission(ctx, "apply_patch", &path.display().to_string())?;
             let patch_text = arg(&args, "patch")?.to_owned();
             let label = path.display().to_string();
@@ -1740,6 +1933,90 @@ impl Tool for ApplyPatchTool {
     }
 }
 
+/// One file line: text without its terminator, plus that terminator
+/// (`"\r\n"`, `"\n"`, or `""` on an unterminated final line).
+#[derive(Clone, Copy)]
+struct FileLine<'a> {
+    text: &'a str,
+    ending: &'a str,
+}
+
+/// One output line while a patch applies: either carried over from the file
+/// or added by the patch, with the terminator of the line it replaced when
+/// it directly follows a `-` removal — the closest thing to "the file's own
+/// ending at this position".
+enum OutLine<'a> {
+    FromFile(FileLine<'a>),
+    Added(&'a str, Option<&'a str>),
+}
+
+/// Splits file content into [`FileLine`]s, keeping every line's own
+/// terminator (`str::lines` would strip `\r` — the TL-2 defect shape).
+fn split_file_lines(content: &str) -> Vec<FileLine<'_>> {
+    let mut file = Vec::new();
+    let mut rest = content;
+    while let Some(nl) = rest.find('\n') {
+        let (line, tail) = rest.split_at(nl);
+        match line.strip_suffix('\r') {
+            Some(text) => file.push(FileLine {
+                text,
+                ending: "\r\n",
+            }),
+            None => file.push(FileLine {
+                text: line,
+                ending: "\n",
+            }),
+        }
+        rest = &tail[1..];
+    }
+    if !rest.is_empty() {
+        file.push(FileLine {
+            text: rest,
+            ending: "",
+        });
+    }
+    file
+}
+
+/// Resolves each output line's terminator (left to right, inheriting the
+/// RESOLVED ending of the previous line): FromFile lines keep their own
+/// terminator; an Added line inherits the replaced line's, else the
+/// preceding output line's (or, at the top, the first following file line's;
+/// `\n` when neither exists). Two invariants finish the job: every
+/// non-final output line ends with a newline (an unterminated file line
+/// that is no longer last gets a `\n` separator), and the final line is
+/// terminator-free exactly when the original content was — the legacy
+/// trailing-newline flag, now per-line faithful.
+fn resolve_line_endings<'a>(out: &[OutLine<'a>], had_trailing_newline: bool) -> Vec<&'a str> {
+    let total = out.len();
+    let mut endings: Vec<&str> = Vec::with_capacity(total);
+    for (idx, outline) in out.iter().enumerate() {
+        let natural = match outline {
+            OutLine::FromFile(file_line) => file_line.ending,
+            OutLine::Added(_, replaced) => (*replaced)
+                .or_else(|| endings.last().copied().filter(|prev| !prev.is_empty()))
+                .or_else(|| {
+                    out[idx..].iter().find_map(|later| match later {
+                        OutLine::FromFile(file_line) if !file_line.ending.is_empty() => {
+                            Some(file_line.ending)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or("\n"),
+        };
+        let ending = if idx + 1 == total {
+            if had_trailing_newline { natural } else { "" }
+        } else if natural.is_empty() {
+            "\n"
+        } else {
+            natural
+        };
+        endings.push(ending);
+    }
+    endings
+}
+
 /// Applies a line-oriented patch (`-` remove, `+` add) to `content`.
 ///
 /// Patch directives are applied in order against the file: `-line` removes the
@@ -1750,23 +2027,30 @@ impl Tool for ApplyPatchTool {
 /// (keeping the file's own indentation), so a real unified diff applies without
 /// duplicating lines. A malformed line (no `-`/`+`/` ` prefix) errors rather
 /// than silently corrupting the file.
+///
+/// Line endings are preserved per line (2026-09-27 contract-006 revision):
+/// every untouched/context line keeps its original `\r\n` / `\n` terminator,
+/// so patching one line of a CRLF file no longer rewrites the whole file to
+/// LF — byte-faithful like the `edit` face.
 fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
-    let file: Vec<&str> = content.lines().collect();
-    let mut out: Vec<&str> = Vec::new();
+    let file = split_file_lines(content);
+    let mut out: Vec<OutLine<'_>> = Vec::new();
     let mut fi = 0usize;
+    let mut removed_ending: Option<&str> = None;
     for line in patch.lines() {
         if let Some(removed) = line.strip_prefix('-') {
             let pos = file[fi..]
                 .iter()
-                .position(|l| *l == removed)
+                .position(|l| l.text == removed)
                 .ok_or_else(|| ToolError::Execution {
                     tool: "apply_patch".to_owned(),
                     message: format!("line not found: {removed}"),
                 })?;
-            out.extend_from_slice(&file[fi..fi + pos]);
+            out.extend(file[fi..fi + pos].iter().map(|l| OutLine::FromFile(*l)));
+            removed_ending = Some(file[fi + pos].ending);
             fi += pos + 1; // skip the removed line
         } else if let Some(added) = line.strip_prefix('+') {
-            out.push(added);
+            out.push(OutLine::Added(added, removed_ending.take()));
         } else if line.starts_with("@@") || line.is_empty() {
             // Hunk header / blank separator.
         } else if let Some(context) = line.strip_prefix(' ') {
@@ -1774,15 +2058,16 @@ fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
                 tool: "apply_patch".to_owned(),
                 message: format!("context line not found: {context}"),
             })?;
-            if *file_line != context {
+            if file_line.text != context {
                 return Err(ToolError::Execution {
                     tool: "apply_patch".to_owned(),
                     message: format!(
-                        "context mismatch: patch expects {context:?}, file has {file_line:?}"
+                        "context mismatch: patch expects {context:?}, file has {:?}",
+                        file_line.text
                     ),
                 });
             }
-            out.push(file[fi]);
+            out.push(OutLine::FromFile(*file_line));
             fi += 1;
         } else {
             return Err(ToolError::Execution {
@@ -1791,10 +2076,16 @@ fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
             });
         }
     }
-    out.extend_from_slice(&file[fi..]);
-    let mut result = out.join("\n");
-    if content.ends_with('\n') {
-        result.push('\n');
+    out.extend(file[fi..].iter().map(|l| OutLine::FromFile(*l)));
+    let endings = resolve_line_endings(&out, content.ends_with('\n'));
+
+    let mut result = String::with_capacity(content.len() + 32);
+    for (outline, ending) in out.iter().zip(endings) {
+        match outline {
+            OutLine::FromFile(file_line) => result.push_str(file_line.text),
+            OutLine::Added(added, _) => result.push_str(added),
+        }
+        result.push_str(ending);
     }
     Ok(result)
 }
@@ -4186,6 +4477,37 @@ mod tests {
         assert!(malformed.to_string().contains("invalid patch line"));
     }
 
+    #[test]
+    fn test_apply_line_patch_preserves_crlf_line_endings() {
+        // 2026-09-27 contract-006 revision (TL-2): line endings are preserved
+        // per line — patching one line of a CRLF file must not rewrite the
+        // whole file to LF (byte-faithful like the `edit` face).
+        let patched = super::apply_line_patch("alpha\r\nbeta\r\ngamma\r\n", "-beta\n+BETA\n")
+            .expect("applies");
+        assert_eq!(patched, "alpha\r\nBETA\r\ngamma\r\n", "CRLF preserved");
+        // Mixed endings: every untouched line keeps its own terminator.
+        let mixed = super::apply_line_patch("a\r\nb\nc\r\n", "-b\n+B\n").expect("applies");
+        assert_eq!(mixed, "a\r\nB\nc\r\n", "mixed endings preserved");
+        // An added line inherits the REPLACED line's terminator when it
+        // directly follows a removal; an unterminated final line stays
+        // unterminated.
+        let no_trailing =
+            super::apply_line_patch("alpha\r\nbeta", "-beta\n+BETA\n").expect("applies");
+        assert_eq!(
+            no_trailing, "alpha\r\nBETA",
+            "absent trailing newline preserved"
+        );
+        let inserted = super::apply_line_patch("x\r\ny\r\n", "+top\n").expect("applies");
+        assert_eq!(inserted, "top\r\nx\r\ny\r\n", "top insertion inherits CRLF");
+        // Replacing a line with itself leaves the file byte-identical.
+        let self_replace =
+            super::apply_line_patch("alpha\nbeta", "-beta\n+beta\n").expect("applies");
+        assert_eq!(
+            self_replace, "alpha\nbeta",
+            "same-ending replacement is a no-op"
+        );
+    }
+
     #[tokio::test]
     async fn test_bash_tool_reports_unsupported_without_sh() {
         // The local-exec fallback is cfg-split (contract 035): on platforms
@@ -4902,6 +5224,13 @@ mod tests {
             body.contains("[grep skipped:") && body.contains("mem"),
             "skip note names the unreadable entry: {body}"
         );
+        // 2026-09-27 contract-157 revision (TL-7): the skip entry carries the
+        // error cause, symmetric with the walker arm — the label alone would
+        // leave EACCES/EIO/ELOOP indistinguishable.
+        assert!(
+            body.contains("mem: ") && body.contains("(unreadable)"),
+            "skip entry carries the cause beyond the label: {body}"
+        );
         assert!(
             !body.lines().any(|l| l.contains(":1:")),
             "no hit lines leak from the unreadable file: {body}"
@@ -4943,6 +5272,385 @@ mod tests {
             body.chars().count() < 60_000,
             "collected output stays bounded: {} chars",
             body.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_tree_wide_budget_stops_across_files() {
+        // 2026-09-27 contract-157 revision (TL-1): the accumulation budget is
+        // ONE whole-tree allowance. Every file here stays far under the
+        // budget on its own — only the cross-file total trips the stop —
+        // so a wide tree can no longer amplify the tool return ~3x past
+        // SINGLE_RESULT_LIMIT_CHARS without a truncation note.
+        let (dir, _guard) = temp_dir();
+        for i in 0..30 {
+            let mut content = String::new();
+            for n in 0..100 {
+                use std::fmt::Write as _;
+                writeln!(content, "hit {i:02}-{n:03} pad").expect("string writes");
+            }
+            std::fs::write(dir.join(format!("f{i:02}.txt")), content).expect("writes");
+        }
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "hit", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains(crate::tools::TRUNCATION_NOTE),
+            "tree-wide stop is stamped with the note: {} chars",
+            body.chars().count()
+        );
+        assert!(
+            body.chars().count() < 60_000,
+            "whole-tree output stays bounded: {} chars",
+            body.chars().count()
+        );
+        // The stop came from the accumulated total, not any single file:
+        // every file here costs ~3.1K (far under 50K), so the walk only
+        // halts early because the SHARED pool ran out — hits span several
+        // files and the tree tail is never reached (walker visit order is
+        // read_dir order, so name no specific file).
+        let files_with_hits: std::collections::HashSet<&str> = body
+            .lines()
+            .filter_map(|l| l.split(':').next())
+            .filter(|p| {
+                p.starts_with('f')
+                    && std::path::Path::new(p)
+                        .extension()
+                        .is_some_and(|ext| ext == "txt")
+            })
+            .collect();
+        assert!(
+            files_with_hits.len() > 1,
+            "hits accumulated across files before the stop: {} files",
+            files_with_hits.len()
+        );
+        let hit_lines = body.lines().filter(|l| l.contains(".txt:")).count();
+        assert!(
+            hit_lines > 100 && hit_lines < 30 * 100,
+            "the walk stopped mid-tree: {hit_lines} hit lines"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_line_range_window() {
+        // 2026-09-27 contract-006 revision (TL-3/TL-5): read takes a 1-based
+        // `offset`/`limit` line window; full reads are unchanged. The window
+        // keeps each line's raw terminator.
+        let (dir, _guard) = temp_dir();
+        let mut content = String::new();
+        for n in 1..=10 {
+            use std::fmt::Write as _;
+            writeln!(content, "line-{n:02}").expect("string writes");
+        }
+        std::fs::write(dir.join("w.txt"), &content).expect("writes");
+        std::fs::write(dir.join("crlf.txt"), "a\r\nb\r\nc\r\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let read = registry.get("read").expect("read registered");
+        let windowed = read
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "w.txt", "offset": 3, "limit": 2 }),
+            )
+            .await
+            .expect("windowed read succeeds");
+        assert_eq!(unwrap_external(&windowed.text), "line-03\nline-04");
+        let to_eof = read
+            .run(&ctx, serde_json::json!({ "path": "w.txt", "offset": 9 }))
+            .await
+            .expect("offset-only read succeeds");
+        assert_eq!(unwrap_external(&to_eof.text), "line-09\nline-10");
+        let beyond = read
+            .run(&ctx, serde_json::json!({ "path": "w.txt", "offset": 99 }))
+            .await
+            .expect("offset past EOF is an empty success");
+        assert_eq!(unwrap_external(&beyond.text), "");
+        let full = read
+            .run(&ctx, serde_json::json!({ "path": "w.txt" }))
+            .await
+            .expect("full read unchanged");
+        assert_eq!(unwrap_external(&full.text), content.trim_end());
+        let crlf = read
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "crlf.txt", "offset": 2, "limit": 1 }),
+            )
+            .await
+            .expect("windowed CRLF read succeeds");
+        // Assert on the raw wrapped text: the boundary helper trims, which
+        // would eat the very terminator this case pins.
+        assert!(
+            crlf.text.contains("b\r\n"),
+            "raw terminators kept: {:?}",
+            crlf.text
+        );
+        let zero = read
+            .run(&ctx, serde_json::json!({ "path": "w.txt", "offset": 0 }))
+            .await
+            .expect_err("0 is not a 1-based line number");
+        assert!(
+            matches!(zero, crate::tools::ToolError::InvalidArguments { .. }),
+            "{zero}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_oversize_text_preflight_rejected() {
+        // 2026-09-27 contract-006 revision (TL-5): a text file above the
+        // read cap is rejected from METADATA (the image face's preflight
+        // shape, one family constant), naming the line window as the
+        // bounded alternative — which then reads only its range.
+        let (dir, _guard) = temp_dir();
+        let mut big: Vec<u8> =
+            Vec::with_capacity(crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize + 4);
+        while big.len() <= crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize {
+            big.extend_from_slice(b"x\n");
+        }
+        std::fs::write(dir.join("big.log"), &big).expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let read = registry.get("read").expect("read registered");
+        let err = read
+            .run(&ctx, serde_json::json!({ "path": "big.log" }))
+            .await
+            .expect_err("oversize text read is rejected");
+        match err {
+            crate::tools::ToolError::Execution { message, .. } => {
+                assert!(message.contains("read cap"), "{message}");
+                assert!(message.contains("offset"), "{message}");
+            }
+            other => panic!("execution error expected: {other}"),
+        }
+        let head = read
+            .run(&ctx, serde_json::json!({ "path": "big.log", "limit": 2 }))
+            .await
+            .expect("the line window is the documented alternative");
+        assert_eq!(unwrap_external(&head.text), "x\nx");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_read_char_device_rejected() {
+        // 2026-09-27 contract-006 revision (TL-5): a character device is
+        // refused outright — the dedicated-thread face would never return on
+        // an unbounded device (`/dev/zero`), leaking the thread and growing
+        // memory until the timeout drops the future (the detached thread
+        // itself never exits).
+        let (dir, _guard) = temp_dir();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let err = registry
+            .get("read")
+            .expect("read registered")
+            .run(&ctx, serde_json::json!({ "path": "/dev/zero" }))
+            .await
+            .expect_err("character device refused");
+        match err {
+            crate::tools::ToolError::Execution { message, .. } => {
+                assert!(message.contains("character device"), "{message}");
+            }
+            other => panic!("execution error expected: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ls_sorted_lexicographic() {
+        // 2026-09-27 contract-006 revision (TL-6): ls sorts entries
+        // lexicographically — raw read_dir order drifts with the
+        // filesystem, and glob already sorts its hits for the same
+        // determinism reason (contract 218).
+        let (dir, _guard) = temp_dir();
+        for name in ["m.txt", "a.txt", "z.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "x").expect("writes");
+        }
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("ls")
+            .expect("ls registered")
+            .run(&ctx, serde_json::json!({ "path": "." }))
+            .await
+            .expect("ls succeeds");
+        assert_eq!(unwrap_external(&out.text), "a.txt\nb.txt\nm.txt\nz.txt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_tool_symlink_target_sandbox_rechecked() {
+        // 2026-09-27 contract-006 revision (TL-8): the file tools re-check
+        // the canonicalized target through the sandbox like the grep/glob
+        // walk roots (contract 157/218 shape) — a symlink whose target lies
+        // outside the sandbox is rejected even though its lexical path is
+        // inside; a fresh write target canonicalizes its PARENT and passes;
+        // a write through a directory symlink to outside is rejected too.
+        #[derive(Debug)]
+        struct InsideOnly(std::path::PathBuf);
+        impl crate::tools::SandboxGate for InsideOnly {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: std::time::Duration,
+            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            {
+                Box::pin(async { Err("not used".to_owned()) })
+            }
+            fn exec_with_mounts(
+                &self,
+                command: &str,
+                cwd: &Path,
+                timeout: std::time::Duration,
+                _extra_writable: &[std::path::PathBuf],
+                _extra_readonly: &[std::path::PathBuf],
+            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            {
+                self.exec(command, cwd, timeout)
+            }
+            fn check_path(&self, path: &Path) -> Result<(), String> {
+                if path.starts_with(&self.0) {
+                    Ok(())
+                } else {
+                    Err(format!("path outside sandbox: {}", path.display()))
+                }
+            }
+        }
+        let (dir, _guard) = temp_dir();
+        let outside = std::env::temp_dir().join("tooling-tl8-outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("secret.txt"), "top secret\n").expect("writes");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("leak.txt"))
+            .expect("file symlink");
+        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(InsideOnly(dir.clone()));
+        let ctx =
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox);
+        let registry = builtin_registry();
+        let err = registry
+            .get("read")
+            .expect("read registered")
+            .run(&ctx, serde_json::json!({ "path": "leak.txt" }))
+            .await
+            .expect_err("resolved symlink target is re-checked");
+        match err {
+            crate::tools::ToolError::Execution { message, .. } => {
+                assert!(message.contains("outside sandbox"), "{message}");
+            }
+            other => panic!("boundary error expected: {other}"),
+        }
+        registry
+            .get("write")
+            .expect("write registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "fresh.txt", "content": "inside\n" }),
+            )
+            .await
+            .expect("a fresh write target canonicalizes its parent and passes");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("fresh.txt")).expect("reads"),
+            "inside\n"
+        );
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).expect("dir symlink");
+        let err = registry
+            .get("write")
+            .expect("write registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "escape/evil.txt", "content": "x" }),
+            )
+            .await
+            .expect_err("parent canonicalize re-check rejects the outside dir");
+        match err {
+            crate::tools::ToolError::Execution { message, .. } => {
+                assert!(message.contains("outside sandbox"), "{message}");
+            }
+            other => panic!("boundary error expected: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_state_tools_ask_verdict_proceeds() {
+        // 2026-09-27 contract-006 revision (TL-9): the state-changing file
+        // tools are a deny-only face — an Ask verdict proceeds without
+        // parking (the target is a sandbox-checked path; explicit deny
+        // rules are the administrative backstop), while bash under the same
+        // Ask policy still parks at the approval gate (contract 153).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("f.txt"), "hello\n").expect("writes");
+        let gate: Arc<dyn crate::tools::PermissionGate> = Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::new(
+                shadow_execpolicy::ApprovalPolicy::Ask,
+                shadow_execpolicy::rules::RuleFile::default(),
+            ),
+        ));
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+        );
+        let registry = builtin_registry();
+        registry
+            .get("edit")
+            .expect("edit registered")
+            .run(
+                ctx.as_ref(),
+                serde_json::json!({ "path": "f.txt", "old_string": "hello", "new_string": "bye" }),
+            )
+            .await
+            .expect("an Ask verdict proceeds for edit");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).expect("reads"),
+            "bye\n",
+            "the edit landed without parking"
+        );
+        let parked = registry
+            .get("bash")
+            .expect("bash registered")
+            .run(
+                ctx.as_ref(),
+                serde_json::json!({ "command": "rm -rf /tmp/shadow-ask-park-probe" }),
+            )
+            .await
+            .expect_err("bash parks on the same Ask verdict");
+        assert!(
+            matches!(parked, crate::tools::ToolError::PermissionRequired { .. }),
+            "{parked}"
+        );
+    }
+
+    #[test]
+    fn test_image_meta_line_trusted_sanitized() {
+        // 2026-09-27 contract-033 revision (TL-10): the meta line is the one
+        // model-visible string outside the orchestrator chokepoint — it is
+        // cleaned at the construction point through the trusted-content
+        // face: invisible characters stripped, angle brackets neutralized,
+        // NO external-data boundary, `[Image: …]` shape and dimensions
+        // intact.
+        let tricky = std::env::temp_dir().join("im\u{200B}g\u{202E}ery<sys>.png");
+        let meta = crate::tooling::image::image_meta_line(&tricky, 100, 50, 50, 25);
+        assert!(meta.starts_with("[Image: source: "), "shape kept: {meta}");
+        assert!(
+            !meta.contains('\u{200B}') && !meta.contains('\u{202E}'),
+            "invisible characters stripped: {meta}"
+        );
+        assert!(
+            !meta.contains('<') && !meta.contains('>'),
+            "angle brackets neutralized: {meta}"
+        );
+        assert!(
+            !meta.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "no external-data boundary on the Image reference carrier: {meta}"
+        );
+        assert!(
+            meta.contains("original 100x50, displayed at 50x25"),
+            "dimensions survive: {meta}"
         );
     }
 
@@ -5109,6 +5817,12 @@ mod tests {
             ("no anchor", "no anchor"),
             ("^start", "^start"),
             (r"[\]]$", r"[\]]\r?$"),
+            // 2026-09-27 contract-157 revision (TL-4): a `\\` pair consumes
+            // itself, so the anchor after it is unescaped and still adapts —
+            // the natural spelling of "line ends with a backslash" keeps its
+            // CRLF parity.
+            (r"\\$", r"\\\r?$"),
+            (r"a\\b\\", r"a\\b\\"),
         ];
         for (input, expected) in cases {
             assert_eq!(adapt_pattern_anchors(input), expected, "input: {input}");
@@ -5307,11 +6021,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_grep_output_budget_via_existing_pipeline() {
-        // A hit tree beyond the single-result budget flows through the
-        // existing orchestrator spill pipeline — spilled with a budget_kind
-        // marker, no second cap inside the tool (contract 157). Total hits
-        // stay under the 200K aggregate budget so only the single-result
-        // limit (50K) trips.
+        // 2026-09-27 contract-157 revision (TL-1): the tree-wide
+        // accumulation stop bounds grep at the SOURCE — an oversized hit
+        // tree no longer amplifies past SINGLE_RESULT_LIMIT_CHARS, so the
+        // orchestrator keeps the result inline and no spill file lands. The
+        // budget stays one constant family end to end: the tool's stop and
+        // the orchestrator's single-result limit are the same value, never
+        // a second cap.
         use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
         let (dir, _guard) = temp_dir();
         // 30 files × 100 lines × ~20 chars ≈ 60K+ chars of hits: over the
@@ -5354,24 +6070,36 @@ mod tests {
             .await;
         let outcome = outcomes.first().expect("one outcome");
         assert!(outcome.ok, "search succeeded, got: {:?}", outcome.reference);
-        assert_eq!(outcome.budget_kind, "spilled", "oversize result spills");
+        assert_eq!(
+            outcome.budget_kind, "inline",
+            "tree-wide stop keeps the result inline"
+        );
         match &outcome.reference {
-            shadow_protocol::ToolResultRef::Spilled { path } => {
-                assert!(path.starts_with("file://"), "spill path is a file URL");
-                let spilled = std::fs::read_to_string(path.strip_prefix("file://").unwrap_or(path))
-                    .unwrap_or_default();
+            shadow_protocol::ToolResultRef::Inline(inline) => {
                 assert!(
-                    spilled.contains("hit 00-000"),
-                    "spilled text keeps full hit content"
+                    inline.contains(crate::tools::TRUNCATION_NOTE),
+                    "the stop is stamped with the same truncation note family"
+                );
+                assert!(
+                    inline.chars().count() < crate::tools::SINGLE_RESULT_LIMIT_CHARS + 2_000,
+                    "output is bounded at the source: {} chars",
+                    inline.chars().count()
                 );
             }
-            shadow_protocol::ToolResultRef::Image { .. } => {
-                panic!("a bash result is never an image: {:?}", outcome.reference);
+            shadow_protocol::ToolResultRef::Spilled { path } => {
+                panic!("hit amplification must not reach the spill face any more: {path}");
             }
-            shadow_protocol::ToolResultRef::Inline(inline) => {
-                panic!("expected spilled reference, got inline: {inline:?}")
+            shadow_protocol::ToolResultRef::Image { .. } => {
+                panic!("a grep result is never an image: {:?}", outcome.reference);
             }
         }
+        assert!(
+            std::fs::read_dir(&spill_dir)
+                .expect("spill dir reads")
+                .next()
+                .is_none(),
+            "no spill file lands for a source-bounded grep result"
+        );
     }
 
     #[tokio::test]

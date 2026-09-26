@@ -155,6 +155,12 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   `images` 字段，resume 重建臂读取该字段重建 parts 面 user 消息（与
   reconstruct_tool_result 的 Image 臂同纪律）——resume 重建只丢字节即破坏缓存
   前缀第一法则，上传面与工具结果面不得不对称。
+- [181 修订 2026-09-27 TL-10] meta 文本入受信清洗域：meta 行构造时经
+  `sanitize_trusted_content`（不可见字符剥离 + 尖括号中和，**不**叠加
+  `<external-data>` 数据边界——Image reference 框架自有载体，meta 非不可信
+  外部数据）；`[Image: …]` 形状、尺寸语义与 033 chokepoint 豁免面不变
+  （清洗发生在构造点，orchestrator image reference 分支照旧 verbatim 透传
+  已清洗文本）。清洗决策与场景详见 shadow-033
 
 ## 边界
 
@@ -211,6 +217,8 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   那么 工具输出含 image content part（base64 与 media_type）与 meta 文本行
   并且 provider 请求中该 tool 结果消息携带 image content part 与 meta 文本
   并且 图片 tool 消息经完整回合后消息面 meta 行非空（模型可见来源与尺寸）
+  并且 meta 行为受信清洗后文本（2026-09-27 TL-10 修订：不可见字符/尖括号
+    已在构造点中和，无 `<external-data>` 包裹）
 
 场景: read 图片尺寸超帽等比缩放并附 meta 行
   测试:

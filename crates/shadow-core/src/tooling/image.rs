@@ -8,6 +8,7 @@
 
 use base64::Engine as _;
 use shadow_provider::ContentPart;
+use std::path::Path;
 
 /// The image extensions that route a `read` to the image branch
 /// (contract 181 decision: CC's five-extension set).
@@ -136,7 +137,35 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
 
     let (display_w, display_h) = (decoded.width(), decoded.height());
     let data = base64::engine::general_purpose::STANDARD.encode(&encoded);
-    let meta = if (display_w, display_h) == (original_w, original_h) {
+    let meta = image_meta_line(path, original_w, original_h, display_w, display_h);
+    ImageOutcome::Parts(vec![
+        ContentPart::Text { text: meta },
+        ContentPart::Image {
+            media_type,
+            data,
+            width: Some(display_w),
+            height: Some(display_h),
+        },
+    ])
+}
+
+/// Builds the meta line that rides the Image reference (`[Image: source:
+/// <path>, …]`, contract 181). This is the one model-visible string outside
+/// the orchestrator sanitize chokepoint — the Image-reference early return
+/// keeps it verbatim — so it goes through the trusted-content cleaning face
+/// at the construction point instead (2026-09-27 contract-033 revision):
+/// invisible characters stripped, angle brackets neutralized, NO
+/// external-data boundary (the Image reference is its own carrier envelope,
+/// and the source path is a model-authored project path, not untrusted
+/// external content).
+pub(crate) fn image_meta_line(
+    path: &Path,
+    original_w: u32,
+    original_h: u32,
+    display_w: u32,
+    display_h: u32,
+) -> String {
+    let raw = if (display_w, display_h) == (original_w, original_h) {
         format!(
             "[Image: source: {}, {original_w}x{original_h}]",
             path.display()
@@ -147,15 +176,7 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
             path.display()
         )
     };
-    ImageOutcome::Parts(vec![
-        ContentPart::Text { text: meta },
-        ContentPart::Image {
-            media_type,
-            data,
-            width: Some(display_w),
-            height: Some(display_h),
-        },
-    ])
+    shadow_sanitize::sanitize_trusted_content(&raw)
 }
 
 /// The source format implied by magic bytes, for the FIRST encode attempt.

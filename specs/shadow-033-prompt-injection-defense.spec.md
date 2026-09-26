@@ -51,6 +51,22 @@ satisfies: [REQ-SHADOW-022]
   `neutralize_angle_brackets` 收敛为全仓单源（ASCII 尖括号→全角形），
   skills/agents 清单、memory 渲染面、172 reminder 头部、023 前缀共用
 - [033 修订 2026-09-12] 边界包裹幂等：管线对已规范包裹的文本（首尾行均为 `EXTERNAL_DATA_BOUNDARY`；头行为 findings 前缀族行，canonical `stripped:` 与不可信 MCP 归因 `from mcp:` 两拼写共用词干 `SUSPICIOUS_CONTENT_PREFIX`）不再叠加标记，工具内包裹与编排器咽喉点二次应用叠加后仍为单层（双层 4 marker 缺陷根治，MCP findings 形态经同日评审补守卫族识别后纳入）；以 已包裹文本再清洗不叠加边界 与 咽喉点二次应用保持单层形态 两场景钉住
+- [033 修订 2026-09-27 TL-10] 图片 meta 行入清洗域（受信面）：read 图片分支
+  meta 文本（`[Image: source: <path>, …]`，path 为模型自供参数）构造时经
+  `sanitize_trusted_content` 受信清洗单源（不可见字符剥离 + 尖括号中和），
+  **不**叠加 `<external-data>` 数据边界——meta 乘 Image reference 载体，
+  框架自有包络、非不可信外部数据（受信分类同 184/172/158 通道：清洗不包裹）；
+  修订前该面是全工具面唯一未经清洗直达模型的可见串（orchestrator image
+  reference early-return 绕过 033 chokepoint）
+
+## 边界
+
+### 允许修改
+- crates/shadow-sanitize/**
+- crates/shadow-core/src/tools/orchestrator.rs（仅幂等注释修正，随 2026-09-12 修订）
+- crates/shadow-core/src/tooling/mod.rs（仅测试断言，随 2026-09-12 修订）
+- crates/shadow-core/src/tooling/image.rs（仅 meta 行受信清洗，随 2026-09-27 TL-10 修订）
+- crates/shadow-mcp/src/tool.rs（仅 findings 前缀改写为共用词干单源，随 2026-09-12 修订）
 
 ## 边界
 
@@ -113,6 +129,15 @@ satisfies: [REQ-SHADOW-022]
   当 compose 包裹层标记前过受信清洗单源
   那么 伪造标记被中和为全角、层标记对保持唯一、环境段结构不被伪造，且
   不叠加 `<external-data>` 数据边界（受信分类：清洗不包裹）
+
+场景: 图片 meta 行过受信清洗（2026-09-27 TL-10 修订新增）
+  测试:
+    过滤: test_image_meta_line_trusted_sanitized
+    层级: 单元
+  假设 图片源路径携带不可见字符与尖括号标记形态文本
+  当 read 图片分支构造 meta 行
+  那么 不可见字符被剥离、尖括号被中和，且不叠加 `<external-data>`
+    数据边界（Image reference 载体自有包络；`[Image: …]` 形状与尺寸语义不变）
 
 ### Rule: isolation — 隔离
 
