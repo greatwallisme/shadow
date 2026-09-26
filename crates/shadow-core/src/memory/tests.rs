@@ -1979,12 +1979,28 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         source.contains("context.timeout = tool_timeout;"),
         "the selector's per-call timeout is the per-call parameter"
     );
+    // The 2026-09-26 fix round moved the child assembly onto the shared
+    // `build_child_loop` path (shadow-148 revision): the TURN-timeout face
+    // now lives at that single point, so the pin follows it there — the
+    // selector must route through the shared builder, and the builder must
+    // apply the boundary timeout with `with_turn_timeout`.
     let selector_segment = &source[source
         .find("async fn run_recall_selector")
         .expect("the selector function exists")..];
     assert!(
-        selector_segment.contains("with_turn_timeout(turn_timeout)"),
-        "the turn budget rides the selector child as a TURN timeout"
+        selector_segment.contains("SubagentRuntime::build_child_loop("),
+        "the selector child assembles through the single construction path"
+    );
+    let subagent_source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/subagent/mod.rs"))
+            .expect("subagent module source readable");
+    let builder_segment = &subagent_source[subagent_source
+        .find("pub(crate) fn build_child_loop(")
+        .expect("the single construction path exists")..];
+    assert!(
+        builder_segment.contains("with_turn_timeout(turn_timeout)"),
+        "the turn budget rides the child as a TURN timeout at the single \
+         construction point"
     );
     drop(guard);
 }

@@ -2326,7 +2326,7 @@ fn test_subagent_child_bare_construction_guard() {
         "parent wire + single child builder only"
     );
     let start = production
-        .find("fn build_child_loop_with(")
+        .find("pub(crate) fn build_child_loop(")
         .expect("the single inheritance path exists");
     let body = &production[start..];
     for marker in [

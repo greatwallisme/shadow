@@ -46,7 +46,20 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
   min(resolved max_output, 20k) + 13k 的配置启动报错退出，报错含实际配置值与所需下界——
   下限随模型输出能力浮动（output ≥ 20k 家族即 33k，CC 触发线为正的最小窗口），低于下限即
   autocompact 触发线落 0 的每轮压缩死配置，不支持；约束 config 覆盖与 capability 默认两
-  来源的 resolved 结果（由 min-window-floor 规则两场景覆盖）
+  来源的 resolved 结果（下限由 min-window-floor 规则「低于动态下限的窗口启动报错」场景覆盖；
+  预算语义由 config-override 规则「预算预留随输出上限缩放」场景覆盖）
+- [144 修订 2026-09-26 复审随车] 下限门单点漏斗与装配序顺序无关化：`ensure_supported_window`
+  收敛至 `apply_session_limits` 单点（run/interactive/serve/rpc 四 CLI 模式共同漏斗，返回
+  `Result` 携 `UnsupportedWindowError` 启动报错退出——此前 serve/rpc 两面无门、degenerate
+  配置直启每轮压缩死会话而 `run` 拒绝；run/interactive 的独立门位随之删除）；SDK
+  `new_with_limits` 门保留并改消费 `SessionLimits::resolved_max_output_tokens` 单源
+  （`limits.max_output_tokens ?? capability` 解析式 3 处生产复制退役，未来第三回退来源
+  一处改）；`with_context_window`/`with_max_output_tokens` 经 `rebuild_budget` 单一重建点
+  同步重建 manager 与已装 compactor，两 builder 顺序无关（仅设 output 不设 window 时
+  manager 预算不再滞留 capability 半边；子装配构造收编 `SubagentRuntime::build_child_loop`
+  单函数——dream/extraction/recall selector 三面共用，148/160 随车修订）
+  （由 min-window-floor 规则「共同漏斗单点接门」「窗口/输出 builder 顺序无关」两场景覆盖）
+<!-- lint-ack: observable-decision-coverage — 漏斗单点由 min-window-floor 规则「共同漏斗单点接门」与「窗口/输出 builder 顺序无关」两场景覆盖，子装配收编由 148 child-boundary-inheritance 既有四场景覆盖 -->
 - 样例同步：`shadow.toml.example` 增两键使用者视角注释，134 字节镜像守卫随再生成保持绿
 
 ## 边界
@@ -57,7 +70,10 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
 - crates/shadow-core/src/compaction/**（Compactor 显式收窗 + 守卫改写）
 - crates/shadow-core/src/agent/**（解析链注入点 + build_request max_tokens 面）
 - crates/shadow-cli/src/**（装配点单源传参 + SAMPLE_CONFIG 样例）
-- crates/shadow-config/src/**（键读取辅助如需）
+- crates/shadow-config/src/**（键读取辅助如需；2026-09-26 复审随车：
+  `SessionLimits::resolved_max_output_tokens` 单源）
+- crates/shadow-sdk/src/harness.rs（2026-09-26 复审随车：new_with_limits 下限门 +
+  builder 装配序注释收敛）
 - specs/shadow-093-m3-constant-semantics-dead-surface.spec.md
 - specs/shadow-103-m3-memory-hardening-and-dead-surface.spec.md
 - shadow.toml.example
@@ -137,16 +153,6 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
   当 启动加载配置
   那么 报错退出且消息含对应键名，不静默忽略
 
-场景: 低于动态下限的窗口启动报错（critical）
-  标签: critical
-  测试:
-    过滤: test_below_minimum_context_window_rejected
-    层级: 单元
-  假设 配置 `[provider.openai] context_window = 10_000`（该家族 max_output 16_384，
-    下限 29_384）
-  当 启动加载配置
-  那么 报错退出且消息含实际配置值与所需下界；capability 默认来源的越界结果同样拒绝
-
 场景: 预算预留随输出上限缩放
   测试:
     过滤: test_budget_reserve_follows_max_output
@@ -156,6 +162,38 @@ config 键覆盖」的解析链单源方案，与轻量原则一致（无模型�
   当 检查 reservedForSummary 与 autocompact_threshold
   那么 deepseek 触发 20k 帽（1M 窗 threshold 967_000 不变），openai 128k 窗 threshold
     为 98_616（reserved = 16_384）
+
+### Rule: min-window-floor — 最低窗口硬下限
+
+场景: 低于动态下限的窗口启动报错（critical）
+  标签: critical
+  测试:
+    过滤: test_below_minimum_context_window_rejected
+    层级: 单元
+  假设 配置 `[provider.deepseek] context_window = 10_000`（deepseek 输出 384k，
+    下限 min(20k, 384k) + 13k = 33_000）
+  当 启动加载配置
+  那么 报错退出且消息含实际配置值 10000 与所需下界 33000（floor 算术本体由 core
+    test_minimum_window_floor_rejects_degenerate_budget 钉定）
+
+场景: 共同漏斗单点接门
+  测试:
+    过滤: test_apply_session_limits_enforces_window_floor
+    层级: 单元
+  假设 四 CLI 模式共用的 `apply_session_limits` 漏斗收到 degenerate resolved 对
+    （window 10_000，输出取 capability 默认 384k，下限 33_000）
+  当 应用会话 limits
+  那么 返回 `UnsupportedWindowError` 且 floor 为 33_000；healthy 对（128_000）正常
+    应用并落窗
+
+场景: 窗口/输出 builder 顺序无关
+  测试:
+    过滤: test_budget_builders_commute_on_resolved_pair
+    层级: 单元
+  假设 同一 loop 分别以 output-first 与 window-first 两种顺序应用覆盖
+  当 检查 manager 预算与已装 compactor
+  那么 两序终态同为 resolved 对（reserve 随输出覆盖缩、window 一致）；仅设 output
+    不设 window 时 manager 预算仍随覆盖缩（capability 半边残留禁绝）
 
 ### Rule: single-source — 解析链单源
 

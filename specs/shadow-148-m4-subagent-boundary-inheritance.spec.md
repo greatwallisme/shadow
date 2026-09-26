@@ -24,6 +24,14 @@ EmptyResponse 软完成臂丢失旧实现的显式 break，maxTurns>1 时已收�
   opt-in 整轮 timeout / 输出上限），child loop 构造经单一继承路径应用全部参数；生产段
   禁绝未经 limits 应用的裸构造形态；参数集一处定义、表驱动传递，禁止逐字段散落赋值
 <!-- lint-ack: decision-coverage — 由 child-boundary-inheritance 规则四场景覆盖 -->
+- [148 修订 2026-09-26 复审随车] 单一继承路径函数化收编：child loop 构造收敛为
+  `SubagentRuntime::build_child_loop` 关联函数（provider/registry/context/clock/boundary
+  五参，clock 可选——memory 子代理无运行时时钟），`build_child_loop_with` 退化为 runtime
+  自面委托；memory dream / extraction / recall selector 三面手写装配副本（含 recall
+  selector 残留的 window-先-output-后反模式序与 selector 无 compactor 的裸形态）全部改经
+  此单函数——「生产段禁绝裸构造」由结构性单点兑现而不再依赖各面自觉；预算 builder 经
+  `AgentLoop::rebuild_budget` 顺序无关（144 随车），装配序不再是需要各面遵守的约定
+  （由 child-boundary-inheritance 规则既有四场景覆盖）
 - 软完成终止语义：软完成（有产物的 tool-only 安静收工）即终止本轮委派驱动，恢复旧
   break 语义；软完成后不再消耗 max_turns 剩余轮次驱动同一 child
 <!-- lint-ack: decision-coverage — 由 soft-completion-discrimination 规则场景覆盖 -->

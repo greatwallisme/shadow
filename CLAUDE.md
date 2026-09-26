@@ -31,14 +31,14 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   已实现（2026-08-20）；TUI 视觉重构 131、输入修复 132/133、config/effort/reasoning 134–139、
   wrap parity 140、bang-shell/补全 141/142、回合边界与模型参数去硬编码 143/144、终端挂断生命周期
   145 全部闭环（HEAD debda5f，2026-08-23）。
-- 26 crate workspace（`crates/shadow-*`），1269 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 27 crate workspace（`crates/shadow-*`），3141 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
 
 # 常用命令
 
 ```bash
 cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
-cargo test --workspace                           # 全量测试（当前 1269 passed）
+cargo test --workspace                           # 全量测试（当前 3141 passed）
 cargo test -p shadow-core                        # 单 crate 全部测试
 cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
 cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
@@ -57,7 +57,7 @@ agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 145 任务合约；pr
 agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # 改动合约代码后必跑
 ```
 
-# Workspace 架构（26 crate，依赖方向自下而上）
+# Workspace 架构（27 crate，依赖方向自下而上）
 
 ```
 基础层（无内部依赖或最少依赖）
@@ -80,6 +80,7 @@ agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # �
   shadow-commands   斜杠命令系统（014）
   shadow-lua        Lua 5.4 沙箱运行时 + stdlib 14 模块（crate 根 stdlib/，mlua vendored，015/016）
   shadow-mcp        MCP 客户端：stdio / streamable HTTP / SSE 三传输 + 信任分级（012）
+  shadow-lsp        内置 LSP 客户端：rust-analyzer 等语言服务器 stdio 接线 + 诊断流（202-204）
   shadow-sandbox    Linux 沙箱：LocalDirect / bwrap / Container，sandbox-as-boundary（032，v1 仅 Linux）
   shadow-tui        ratatui 块流渲染 + 终端环境适配（010/011），只订阅 Event 不做决策
 

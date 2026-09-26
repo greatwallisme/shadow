@@ -61,6 +61,14 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
 
 ## 已定决策
 
+- [160 修订 2026-09-26 复审随车] 选择器子代理装配归一：`run_recall_selector` 的 child
+  构造从手写 builder 链（`AgentLoop::new` + 条件 `with_context_window`/`with_max_output_tokens`/
+  `with_turn_timeout`，且 window 重建先于 output 覆盖——装配序反模式最后一处残留）改经
+  `SubagentRuntime::build_child_loop` 单函数（shadow-148 随车收编），并补齐同族子代理
+  均有的 auto-compactor（选择器上下文远低于阈值，压缩永不触发，纯形状归一）；既有
+  「选择器子代理继承会话事实与超时分层」场景语义不变，per-call 工具超时仍取
+  recaller facts.timeout
+
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
   `<project_root>/.shadow/memory/`，经 MemoryStore::open(project_root) 得到
   （记忆随项目走，与用户级全局目录解耦）；

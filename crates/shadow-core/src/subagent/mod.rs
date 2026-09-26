@@ -1067,39 +1067,44 @@ impl SubagentRuntime {
         }))
     }
 
-    /// The SINGLE child-loop construction path (shadow-148): every child
-    /// inherits the full boundary set — a matching auto-compactor at the
-    /// resolved window (installed FIRST so `with_context_window`'s resize
-    /// has both consumers in view), the output ceiling override and the
-    /// opt-in whole-turn timeout. A bare `AgentLoop::new` here would leave
-    /// the child without compaction or any wall-clock bound: an unbounded
-    /// loop with the iteration cap deleted (shadow-143).
-    fn build_child_loop_with(
-        &self,
-        child_registry: Arc<ToolRegistry>,
-        child_context: Arc<ToolContext>,
+    /// The SINGLE child-loop construction path (shadow-148; the 2026-09-26
+    /// context-face review consolidated the memory-side copies onto this
+    /// free function — dream, extraction and the recall selector now share
+    /// it): every child inherits the full boundary set — a matching
+    /// auto-compactor at the resolved (window, output) pair, the output
+    /// ceiling override, the window rebuild and the opt-in whole-turn
+    /// timeout (riding the child as a TURN timeout — the contract-160
+    /// layering face — never a per-call one). A bare `AgentLoop::new` at any call site would leave the
+    /// child without compaction or any wall-clock bound: an unbounded loop
+    /// with the iteration cap deleted (shadow-143). The budget builders
+    /// commute (`AgentLoop::rebuild_budget`), so the application order
+    /// below is narrative, not load-bearing.
+    pub(crate) fn build_child_loop(
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        context: Arc<ToolContext>,
+        clock: Option<Arc<dyn Clock>>,
         boundary: &ChildBoundary,
     ) -> AgentLoop {
         let window = boundary
             .context_window
-            .unwrap_or_else(|| self.provider.capability().context_window);
+            .unwrap_or_else(|| provider.capability().context_window);
         let max_output = boundary
             .max_output_tokens
-            .unwrap_or_else(|| self.provider.capability().max_output_tokens);
-        let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
-            .with_clock(Arc::clone(&self.clock))
-            .with_compactor(
-                Arc::new(crate::compaction::Compactor::truncating_with_window(
-                    window, max_output,
-                )),
-                crate::compaction::FileState::default(),
-                None,
-            );
-        // The output override lands BEFORE the window rebuild: the budget's
-        // output half resolves from the override already on the loop ?? the
-        // capability table (shadow-144 revision 2026-09-26).
-        if let Some(max_output_tokens) = boundary.max_output_tokens {
-            child = child.with_max_output_tokens(Some(max_output_tokens));
+            .unwrap_or_else(|| provider.capability().max_output_tokens);
+        let mut child = AgentLoop::new(provider, registry, context);
+        if let Some(clock) = clock {
+            child = child.with_clock(clock);
+        }
+        child = child.with_compactor(
+            Arc::new(crate::compaction::Compactor::truncating_with_window(
+                window, max_output,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        );
+        if boundary.max_output_tokens.is_some() {
+            child = child.with_max_output_tokens(boundary.max_output_tokens);
         }
         if boundary.context_window.is_some() {
             child = child.with_context_window(window);
@@ -1108,6 +1113,23 @@ impl SubagentRuntime {
             child = child.with_turn_timeout(turn_timeout);
         }
         child
+    }
+
+    /// The delegation face of [`Self::build_child_loop`]: the runtime's own
+    /// provider and clock ride every spawned child.
+    fn build_child_loop_with(
+        &self,
+        child_registry: Arc<ToolRegistry>,
+        child_context: Arc<ToolContext>,
+        boundary: &ChildBoundary,
+    ) -> AgentLoop {
+        Self::build_child_loop(
+            Arc::clone(&self.provider),
+            child_registry,
+            child_context,
+            Some(Arc::clone(&self.clock)),
+            boundary,
+        )
     }
 
     /// Drives the child loop under the spec's restrictions. `boundary` is

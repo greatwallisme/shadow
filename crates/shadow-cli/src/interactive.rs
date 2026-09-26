@@ -528,16 +528,6 @@ async fn build_agent(
         provider.capability().context_window,
         config.as_ref(),
     )?;
-    // Minimum supported window (shadow-144 revision 2026-09-26): below the
-    // floor the auto-compaction threshold lands at zero — every turn would
-    // auto-compact. Loud startup failure, never a silently degenerate session.
-    shadow_core::context::ContextBudget::ensure_supported_window(
-        limits.context_window,
-        limits
-            .max_output_tokens
-            .unwrap_or(provider.capability().max_output_tokens),
-    )
-    .map_err(|e| e.to_string())?;
     // Contract 188: the subagent gate/depth resolve with the same
     // fail-startup discipline as every other limit — a mistyped key never
     // silently falls back. `?` like the sibling resolution above (review
@@ -569,7 +559,11 @@ async fn build_agent(
         custom_specs,
         agents,
     );
-    agent = crate::run::apply_session_limits(agent, &limits);
+    // The minimum-window gate rides the shared funnel (shadow-144 revision
+    // 2026-09-26 review fix F1): below the floor the auto-compaction
+    // threshold lands at zero — startup fails loud, never a silently
+    // degenerate session.
+    agent = crate::run::apply_session_limits(agent, &limits).map_err(|e| e.to_string())?;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks_for_profile(
@@ -13380,8 +13374,10 @@ mod tests {
         // as the post-compact re-warm (contract 066).
         let mut agent = compactable_agent(50);
         let before = agent.messages().len();
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            128_000,
+            shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        );
         let events = agent
             .compact_session(
                 &compactor,
@@ -13427,8 +13423,10 @@ mod tests {
                 .map(|i| shadow_provider::ChatMessage::text("user", format!("m {i}")))
                 .collect(),
         );
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            128_000,
+            shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        );
         usage_agent
             .compact_session(
                 &compactor,
@@ -14807,8 +14805,10 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(async {
-            let compactor =
-                shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
+            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+                128_000,
+                shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+            );
             // Long enough that the joined conversation exceeds the 20K-token
             // (80K-char) summary cap, so truncation genuinely shrinks the
             // result.

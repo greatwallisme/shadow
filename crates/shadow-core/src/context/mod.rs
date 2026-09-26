@@ -19,6 +19,14 @@ pub const RESERVED_FOR_SUMMARY: u64 = 20_000;
 pub const AUTOCOMPACT_GUARD: u64 = 13_000;
 /// Output tokens reserved per request.
 pub const OUTPUT_RESERVE: u64 = 4_000;
+
+/// The summary reserve for one resolved output ceiling — the SINGLE
+/// arithmetic behind [`ContextBudget::new`] and
+/// [`ContextBudget::minimum_supported_window`], so the budget and the
+/// startup floor stay the same shape by construction (contract 005/144).
+fn reserve_for_summary(max_output_tokens: u64) -> u64 {
+    RESERVED_FOR_SUMMARY.min(max_output_tokens)
+}
 // There is deliberately NO default context window constant here (shadow-144):
 // the session window resolves from the provider capability table, overridden
 // by the `[provider.<name>] context_window` config key. `AgentLoop::new`
@@ -36,6 +44,13 @@ pub struct ContextBudget {
 }
 
 impl ContextBudget {
+    /// Test-fixture stand-in for the deepseek-family output ceiling: mirrors
+    /// `ProviderCapability::deepseek().max_output_tokens` (a test asserts the
+    /// mirror so the two cannot drift). Production code resolves the (window,
+    /// output) pair from the capability table and NEVER reads this constant
+    /// (shadow-144).
+    pub const TEST_MAX_OUTPUT_TOKENS: u64 = 384_000;
+
     /// Builds a budget from the RESOLVED session pair (contract 144): the
     /// context window and the model's resolved output ceiling. The summary
     /// reserve is `min(max_output_tokens, 20k)` (revision 2026-09-26, CC-true
@@ -46,7 +61,7 @@ impl ContextBudget {
     /// entire context). It is capped — never proportional to the window.
     #[must_use]
     pub fn new(context_window: u64, max_output_tokens: u64) -> Self {
-        let reserved = RESERVED_FOR_SUMMARY.min(max_output_tokens);
+        let reserved = reserve_for_summary(max_output_tokens);
         let effective_window = context_window.saturating_sub(reserved);
         Self {
             context_window,
@@ -63,7 +78,7 @@ impl ContextBudget {
     /// auto-compact — and production assembly rejects it.
     #[must_use]
     pub fn minimum_supported_window(max_output_tokens: u64) -> u64 {
-        RESERVED_FOR_SUMMARY.min(max_output_tokens) + AUTOCOMPACT_GUARD
+        reserve_for_summary(max_output_tokens) + AUTOCOMPACT_GUARD
     }
 
     /// Rejects a resolved (window, output-ceiling) pair at or below the
@@ -103,15 +118,18 @@ impl ContextBudget {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error(
     "context_window {context_window} is at or below the supported minimum {floor} \
-     (min(max_output_tokens {max_output_tokens}, 20000) + 13000 autocompact guard): \
-     every turn would auto-compact; raise context_window or lower max_output_tokens"
+     (min(max_output_tokens {max_output_tokens}, {reserve_cap}) + {guard} autocompact guard): \
+     every turn would auto-compact; raise context_window or lower max_output_tokens",
+    reserve_cap = RESERVED_FOR_SUMMARY,
+    guard = AUTOCOMPACT_GUARD,
 )]
 pub struct UnsupportedWindowError {
     /// The rejected resolved window.
     pub context_window: u64,
     /// The resolved output ceiling the floor was derived from.
     pub max_output_tokens: u64,
-    /// `min(max_output_tokens, 20000) + 13000` — the required minimum.
+    /// `min(max_output_tokens, RESERVED_FOR_SUMMARY) + AUTOCOMPACT_GUARD` —
+    /// the required minimum.
     pub floor: u64,
 }
 
@@ -300,10 +318,15 @@ impl MessageStore {
     ///   batch was lost to the timeout): the announcement's `tool_calls` are
     ///   REWRITTEN to the backfilled subset — text is kept — so no `tool`
     ///   message ever loses its assistant carrier. This is the resolution the
-    ///   resume path applies (contract 064: keep the resolved calls), and the
-    ///   064 pairing invariant (every non-empty `tool_calls` announcement is
-    ///   followed by a `tool` run covering all its ids) holds for every store
-    ///   leaving this function.
+    ///   resume path applies (contract 064: keep the resolved calls). Scope
+    ///   note (2026-09-26 review revision F5): the 064 pairing invariant
+    ///   holds for every store leaving this function ON THE CONTIGUOUS-RUN
+    ///   SHAPES the execution segment produces — the repair reads each
+    ///   announcement's immediately-following `tool` run, and backfilled ids
+    ///   are counted DISTINCTLY (a duplicated result for one call cannot
+    ///   mask another unanswered call). A `tool` result separated from its
+    ///   announcement by a non-tool message is outside this repair's scope;
+    ///   no production push path produces that shape.
     pub fn prune_orphaned_tool_calls(&mut self) -> Vec<usize> {
         let mut index = 0usize;
         let mut changed = false;
@@ -315,21 +338,31 @@ impl MessageStore {
         // shape, not silently go stale.
         let mut removed = Vec::new();
         while index < self.messages.len() {
-            let calls: Vec<shadow_provider::ToolCall> =
-                self.messages[index].tool_calls.clone().unwrap_or_default();
-            let call_ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
-            // The ids the contiguous `tool` run actually backfilled. A count
-            // below the announcement's own call count marks an orphan.
-            let backfilled_ids: Vec<String> = self.messages[index + 1..]
+            // Ids only on the scan path: the full `ToolCall` payloads
+            // (arguments included) are cloned ONLY in the partial-backfill
+            // rewrite arm below — cloning them per scanned message turned
+            // the per-turn preflight into an O(store x payload) copy loop
+            // (2026-09-26 review revision F4).
+            let call_ids: Vec<String> = self.messages[index]
+                .tool_calls
+                .iter()
+                .flatten()
+                .map(|c| c.id.clone())
+                .collect();
+            // The DISTINCT ids the contiguous `tool` run actually backfilled.
+            // A distinct count below the announcement's own call count marks
+            // an orphan — counting messages instead of ids let a duplicated
+            // `tool(a)` result hide a dangling `b` (revision F5).
+            let mut backfilled_ids: Vec<String> = Vec::new();
+            for id in self.messages[index + 1..]
                 .iter()
                 .take_while(|m| m.role == "tool")
-                .filter(|m| {
-                    m.tool_call_id
-                        .as_ref()
-                        .is_some_and(|id| call_ids.contains(id))
-                })
                 .filter_map(|m| m.tool_call_id.clone())
-                .collect();
+            {
+                if call_ids.contains(&id) && !backfilled_ids.contains(&id) {
+                    backfilled_ids.push(id);
+                }
+            }
             let is_orphan = index >= self.sent_count
                 && self.messages[index].role == "assistant"
                 && backfilled_ids.len() < call_ids.len();
@@ -355,9 +388,12 @@ impl MessageStore {
                 // Partial backfill: rewrite the announcement to the matched
                 // subset (original call order) so every surviving `tool`
                 // message keeps its carrier; text, if any, is kept.
-                let matched: Vec<shadow_provider::ToolCall> = calls
-                    .into_iter()
+                let matched: Vec<shadow_provider::ToolCall> = self.messages[index]
+                    .tool_calls
+                    .iter()
+                    .flatten()
                     .filter(|c| backfilled_ids.contains(&c.id))
+                    .cloned()
                     .collect();
                 self.messages[index].tool_calls = Some(matched);
                 changed = true;
@@ -559,7 +595,7 @@ mod tests {
 
     #[test]
     fn test_wire_prefix_bytes_stable_across_turns() {
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema = sample_schema();
         let a = manager.wire_prefix(&schema);
@@ -571,7 +607,7 @@ mod tests {
 
     #[test]
     fn test_system_prompt_frozen_in_session() {
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("v1".to_owned());
         // A second set is a no-op.
         manager.set_system_prompt("v2".to_owned());
@@ -584,7 +620,7 @@ mod tests {
 
     #[test]
     fn test_toolset_change_rebuilds_prefix() {
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
         let prefix_a = manager.wire_prefix(&schema_a);
@@ -612,7 +648,7 @@ mod tests {
 
     #[test]
     fn test_tool_schema_serialized_once() {
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let schema = sample_schema();
         let a = manager.tool_schema(&schema);
         let b = manager.tool_schema(&schema);
@@ -744,7 +780,7 @@ mod tests {
 
     #[test]
     fn test_context_over_threshold_compacts() {
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let budget = manager.budget();
         // effective = 128k - 20k = 108k; threshold = 108k - 13k = 95k.
         assert_eq!(budget.effective_window, 108_000);
@@ -756,7 +792,7 @@ mod tests {
 
     #[test]
     fn test_budget_constants() {
-        let budget = ContextBudget::new(64_000, 384_000);
+        let budget = ContextBudget::new(64_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         assert!(budget.effective_window < 64_000);
         assert!(budget.autocompact_threshold < budget.effective_window);
         assert_eq!(budget.output_reserve, super::OUTPUT_RESERVE);
@@ -835,6 +871,23 @@ mod tests {
             calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["a"]
         );
+
+        // A duplicated result for one call must not mask the other
+        // unanswered call: backfilled ids count DISTINCTLY, so the doubled
+        // `tool(a)` cannot hide the dangling `b` (revision F5).
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![call("a"), call("b")],
+        ));
+        store.push(ChatMessage::tool_result("a", "denied: policy"));
+        store.push(ChatMessage::tool_result("a", "denied: policy"));
+        store.prune_orphaned_tool_calls();
+        assert_wellformed(&store);
+        let calls = store.get()[1].tool_calls.as_ref().expect("subset kept");
+        assert_eq!(calls.len(), 1, "the duplicate did not mask call b");
+        assert_eq!(calls[0].id, "a");
     }
 
     #[test]
@@ -843,6 +896,12 @@ mod tests {
         // min(resolved max output, 20k). Both sides read the capability
         // table — no local literals.
         use shadow_provider::ProviderCapability;
+        // The fixture constant mirrors the capability table — the two cannot
+        // drift silently.
+        assert_eq!(
+            ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+            ProviderCapability::deepseek().max_output_tokens
+        );
         let deepseek = ContextBudget::new(
             ProviderCapability::deepseek().context_window,
             ProviderCapability::deepseek().max_output_tokens,
@@ -870,10 +929,14 @@ mod tests {
         assert!(message.contains("29384"), "required minimum in message");
         // The floor rides the output cap: >=20k-output families floor at 33k.
         assert_eq!(ContextBudget::minimum_supported_window(16_384), 29_384);
-        assert_eq!(ContextBudget::minimum_supported_window(384_000), 33_000);
+        assert_eq!(
+            ContextBudget::minimum_supported_window(ContextBudget::TEST_MAX_OUTPUT_TOKENS),
+            33_000
+        );
         ContextBudget::ensure_supported_window(29_385, 16_384).expect("just above the floor");
         ContextBudget::ensure_supported_window(128_000, 16_384).expect("openai default window");
-        ContextBudget::ensure_supported_window(1_000_000, 384_000).expect("deepseek defaults");
+        ContextBudget::ensure_supported_window(1_000_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS)
+            .expect("deepseek defaults");
     }
 
     #[test]
@@ -881,7 +944,7 @@ mod tests {
         // The tool schema is serialized once per session: repeated requests
         // with the same toolset hit the cache and return the stored bytes
         // without recomputation (contract 039).
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let schema = sample_schema();
         let first = manager.tool_schema(&schema);
         let second = manager.tool_schema(&schema);
@@ -901,7 +964,7 @@ mod tests {
         // A changed toolset produces different schema bytes and therefore a
         // different prefix: the cache entry is replaced, never stale
         // (contract 039).
-        let manager = ContextManager::new(128_000, 384_000);
+        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
         let prefix_a = manager.wire_prefix(&schema_a);

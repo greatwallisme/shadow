@@ -1547,20 +1547,39 @@ pub(crate) fn gated_context(
 /// consumers. Resolution itself lives in `shadow-config`
 /// ([`shadow_config::resolve_session_limits`]): the CLI keeps only this
 /// application glue, never a private parsing copy.
+///
+/// This is the SINGLE assembly gate every CLI mode (run / interactive /
+/// serve / rpc) funnels through: the minimum supported window is enforced
+/// HERE, not per entry (shadow-144 revision 2026-09-26 review fix F1 — the
+/// per-entry gates missed serve and rpc).
+///
+/// # Errors
+///
+/// Returns [`shadow_core::context::UnsupportedWindowError`] when the
+/// resolved (window, output-ceiling) pair sits at or below the supported
+/// minimum — the auto-compaction threshold would land at zero and every
+/// turn would auto-compact. Startup fails loud, never a silently degenerate
+/// session.
 pub(crate) fn apply_session_limits(
     agent: shadow_core::agent::AgentLoop,
     limits: &shadow_config::SessionLimits,
-) -> shadow_core::agent::AgentLoop {
-    // Output override FIRST: `with_context_window` resolves the budget's
-    // output half from the override already on the loop ?? the capability
-    // table (CC-true reserve, shadow-144 revision 2026-09-26).
+) -> Result<shadow_core::agent::AgentLoop, shadow_core::context::UnsupportedWindowError> {
+    // The floor rides the RESOLVED output ceiling: the config override ??
+    // the loop's own resolution (override ?? capability table). The budget
+    // builders commute (`AgentLoop::rebuild_budget`), so applying the
+    // builders after the gate cannot reorder the pair (shadow-144 revision
+    // 2026-09-26).
+    shadow_core::context::ContextBudget::ensure_supported_window(
+        limits.context_window,
+        limits.resolved_max_output_tokens(agent.resolved_max_output_tokens()),
+    )?;
     let agent = agent
         .with_max_output_tokens(limits.max_output_tokens)
         .with_context_window(limits.context_window);
-    match limits.turn_timeout {
+    Ok(match limits.turn_timeout {
         Some(timeout) => agent.with_turn_timeout(timeout),
         None => agent,
-    }
+    })
 }
 
 /// Builds the lifecycle-hook runner from the `[hooks.*]` configuration
@@ -3271,17 +3290,6 @@ pub async fn run(
         Ok(limits) => limits,
         Err(e) => return fail(json, &e, 2),
     };
-    // Minimum supported window (shadow-144 revision 2026-09-26): below the
-    // floor the auto-compaction threshold lands at zero — every turn would
-    // auto-compact. Loud startup failure, never a silently degenerate session.
-    if let Err(e) = shadow_core::context::ContextBudget::ensure_supported_window(
-        limits.context_window,
-        limits
-            .max_output_tokens
-            .unwrap_or(provider.capability().max_output_tokens),
-    ) {
-        return fail(json, &e.to_string(), 2);
-    }
     // Contract 188: the subagent gate/depth resolve with the same
     // fail-startup discipline as every other limit — a mistyped key never
     // silently falls back.
@@ -3304,7 +3312,10 @@ pub async fn run(
     if let Some((slot, _)) = &debug_pair {
         crate::fill_debug_slot(slot, agent.debug_trace_tx());
     }
-    agent = apply_session_limits(agent, &limits);
+    agent = match apply_session_limits(agent, &limits) {
+        Ok(agent) => agent,
+        Err(e) => return fail(json, &e.to_string(), 2),
+    };
     // Contract 163: resolve the hook section and enable the channel on the
     // shared assembly (a misconfigured hook fails the startup here, the
     // same contract-048 discipline the provider credentials apply). The
@@ -5222,33 +5233,13 @@ mod tests {
 
     #[test]
     fn test_below_minimum_context_window_rejected() {
-        // The dynamic floor (shadow-144 revision 2026-09-26): a resolved
-        // window at or below min(max_output, 20k) + 13k lands the
-        // auto-compaction threshold at zero — startup rejects it naming the
-        // actual value and the required minimum, for BOTH the config and the
-        // capability source.
-        let error = shadow_core::context::ContextBudget::ensure_supported_window(
-            10_000,
-            shadow_provider::ProviderCapability::openai().max_output_tokens,
-        )
-        .expect_err("below the openai-family floor");
-        let message = error.to_string();
-        assert!(
-            message.contains("10000"),
-            "actual value in message: {message}"
-        );
-        assert!(
-            message.contains("29384"),
-            "required floor in message: {message}"
-        );
-        // One above the floor is accepted.
-        shadow_core::context::ContextBudget::ensure_supported_window(
-            29_385,
-            shadow_provider::ProviderCapability::openai().max_output_tokens,
-        )
-        .expect("just above the floor");
-        // The config-resolution face feeds the same gate: the active provider
-        // (deepseek default) with a degenerate override is rejected too.
+        // The dynamic floor (shadow-144 revision 2026-09-26): the
+        // config-resolution face feeds the gate and the rejection names the
+        // actual value and the required floor. The floor arithmetic itself
+        // is pinned in shadow-core
+        // (test_minimum_window_floor_rejects_degenerate_budget); the shared
+        // funnel gate is pinned by
+        // test_apply_session_limits_enforces_window_floor.
         let global =
             toml::from_str::<toml::Table>("[provider.deepseek]\ncontext_window = 10_000\n")
                 .expect("parses global");
@@ -5264,12 +5255,49 @@ mod tests {
         assert_eq!(limits.context_window, 10_000);
         let error = shadow_core::context::ContextBudget::ensure_supported_window(
             limits.context_window,
-            limits
-                .max_output_tokens
-                .unwrap_or(shadow_provider::ProviderCapability::deepseek().max_output_tokens),
+            limits.resolved_max_output_tokens(
+                shadow_provider::ProviderCapability::deepseek().max_output_tokens,
+            ),
         )
         .expect_err("the config-resolved degenerate window is rejected");
         assert_eq!(error.floor, 33_000);
+        let message = error.to_string();
+        assert!(
+            message.contains("10000"),
+            "actual value in message: {message}"
+        );
+        assert!(
+            message.contains("33000"),
+            "required floor in message: {message}"
+        );
+    }
+
+    #[test]
+    fn test_apply_session_limits_enforces_window_floor() {
+        // The SINGLE assembly gate (shadow-144 revision 2026-09-26 review
+        // fix F1): apply_session_limits — the funnel run / interactive /
+        // serve / rpc all share — rejects a degenerate resolved pair and
+        // passes a healthy one, so no CLI mode can skip the floor.
+        let limits = shadow_config::SessionLimits {
+            context_window: 10_000,
+            max_output_tokens: None,
+            turn_timeout: None,
+            subagent_turn_timeout: None,
+            accepts_images: false,
+        };
+        let (dir, _guard) = temp_dir();
+        let wired = wired_agent(&dir);
+        let error = apply_session_limits(wired, &limits)
+            .expect_err("the funnel gate rejects the degenerate window");
+        assert_eq!(error.floor, 33_000);
+        let healthy = shadow_config::SessionLimits {
+            context_window: 128_000,
+            ..limits
+        };
+        let (dir, _guard) = temp_dir();
+        let wired = wired_agent(&dir);
+        let agent = apply_session_limits(wired, &healthy).expect("healthy limits apply");
+        assert_eq!(agent.context_window(), 128_000);
     }
 
     #[test]
@@ -5355,7 +5383,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let (wired, _ctx) =
             shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
-        let agent = apply_session_limits(wired, &limits);
+        let agent = apply_session_limits(wired, &limits).expect("limits apply");
         let compactor = shadow_core::compaction::Compactor::truncating_with_window(
             agent.context_window(),
             agent.resolved_max_output_tokens(),
@@ -5396,7 +5424,7 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let (wired, _ctx) =
             shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
-        let agent = apply_session_limits(wired, &limits);
+        let agent = apply_session_limits(wired, &limits).expect("limits apply");
         assert_eq!(agent.context_window(), 500_000);
         assert_eq!(agent.compaction_window(), Some(500_000));
         let budget = shadow_core::context::ContextBudget::new(
@@ -7315,7 +7343,7 @@ mod tests {
             subagent_turn_timeout: None,
             accepts_images: false,
         };
-        let mut agent = apply_session_limits(agent, &limits);
+        let mut agent = apply_session_limits(agent, &limits).expect("limits apply");
         apply_project_instructions(&mut agent, None);
         agent.inject("go").expect("injects");
         tokio::runtime::Builder::new_current_thread()
@@ -11933,8 +11961,10 @@ mod tests {
                 })
                 .collect(),
         );
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            128_000,
+            shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        );
         let before_len = agent.messages().len();
         let events = agent
             .compact_session(
@@ -11993,8 +12023,10 @@ mod tests {
                 })
                 .collect(),
         );
-        let compactor =
-            shadow_core::compaction::Compactor::truncating_with_window(128_000, 384_000);
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            128_000,
+            shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        );
         agent
             .compact_session(
                 &compactor,

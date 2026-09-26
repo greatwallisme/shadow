@@ -361,7 +361,12 @@ async fn assemble_driver(
         custom_specs,
         agents,
     );
-    agent = crate::run::apply_session_limits(agent, &limits);
+    // The minimum-window gate rides the shared funnel (shadow-144 revision
+    // 2026-09-26 review fix F1): serve previously assembled with no floor
+    // check at all — a degenerate config started a every-turn-auto-compact
+    // session here while `run` rejected it. No `shadow:` prefix here: the
+    // caller's `err_out` face adds it.
+    agent = crate::run::apply_session_limits(agent, &limits).map_err(|e| e.to_string())?;
     // Contract 174 revision (2026-09-24 review fix): the reminder switch
     // rides the same assembly point run/interactive use — serve parity, so
     // a disabled reminder stays silent on this face too.

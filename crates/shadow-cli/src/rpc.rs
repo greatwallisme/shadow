@@ -346,7 +346,17 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         custom_specs,
         agents,
     );
-    agent = crate::run::apply_session_limits(agent, &limits);
+    // The minimum-window gate rides the shared funnel (shadow-144 revision
+    // 2026-09-26 review fix F1): rpc previously assembled with no floor
+    // check at all — a degenerate config started a every-turn-auto-compact
+    // session here while `run` rejected it.
+    agent = match crate::run::apply_session_limits(agent, &limits) {
+        Ok(agent) => agent,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let rpc_session_id =
         wire_task_identity(&wired_context, &mut agent, config.as_ref(), &cwd).await;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;

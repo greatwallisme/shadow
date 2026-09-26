@@ -36,7 +36,7 @@ agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # �
 
 ## 架构不变量（读多个文件才能看出的部分）
 
-- 26 crate 单 workspace，依赖自下而上：`shadow-protocol` 是最底层共享真源
+- 27 crate 单 workspace，依赖自下而上：`shadow-protocol` 是最底层共享真源
 - 单源纪律：事件词汇表 / wire schema / 敏感键 redaction / 跨 crate HTTP 在 `shadow-protocol`；frontmatter 切分在 `shadow-frontmatter`；清洗单源 `sanitize_for_model_context`；系统提示单源 `compose_system_prompt`——各面不得旁路自建
 - core 库 crate 不注入 UI；TUI 只渲染不决策；server 只是传输层
 

@@ -36,7 +36,9 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
 
 ### 允许修改
 - crates/shadow-core/src/context/**
-- crates/shadow-core/src/agent/mod.rs（仅测试：跨轮请求捕获守卫——critical 场景改绑真实请求面）
+- crates/shadow-core/src/agent/mod.rs（仅测试：跨轮请求捕获守卫——critical 场景改绑
+  真实请求面；2026-09-26 复审随车：`with_context_window`/`with_max_output_tokens` 经
+  `rebuild_budget` 的预算重建面归合约 144 承载）
 
 ### 禁止做
 - 不在发送后改动已存 assistant 消息
@@ -108,15 +110,21 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
     过滤: test_prune_partial_backfill_keeps_wellformed
     层级: 单元
   假设 unsent 公告 assistant(calls=a,b) 其后仅 tool(a) 已回填（hook 拒绝已落、
-    批量被整轮超时丢掉），公告有正文与无正文两形态
+    批量被整轮超时丢掉），公告有正文与无正文两形态；另 tool(a) 重复落地两份的
+    重复结果形态
   当 `prune_orphaned_tool_calls`
   那么 公告 `tool_calls` 改写为已回填子集 [a]（有正文保正文），不存在任何失去
-    assistant `tool_calls` 承载的 `tool` 消息
+    assistant `tool_calls` 承载的 `tool` 消息；重复结果形态同样改写为 [a]
+    （已回填 id 按 DISTINCT 计数，重复 tool(a) 不得掩盖悬空的 b）
   并且 输出满足配对不变量：任何 `tool_calls` 非空的 assistant 消息，其后紧邻
     `tool` 消息段覆盖其全部 call_id（064 同款类级不变量）
     （[005 修订 2026-09-26 CTX-1] 原实现对部分回填形态只删/清公告、留下失配 `tool`
     消息（wire 非法且 store 不自愈）；仅 backfilled == 0 才维持删消息/清 calls；
-    unsent-only 语义不变）
+    unsent-only 语义不变。
+    [005 修订 2026-09-26 复审随车 F5/F4] 配对不变量承诺限定在执行段产出的连续
+    `tool` 段形状——被非 tool 消息隔开的结果不在此修复域（生产推送路径不产出该
+    形状）；prune 扫描仅克隆 id，完整 `ToolCall` 载荷（含 arguments）只在部分
+    回填改写臂取，消每回合 O(store × payload) 克隆抖动）
 
 场景: 上下文超过阈值压缩无异常
   测试:

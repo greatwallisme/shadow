@@ -1163,10 +1163,6 @@ async fn dream_with_lock(
 }
 
 /// The dream pass without the lock (internal to [`dream_with_lock`]).
-#[expect(
-    clippy::too_many_lines,
-    reason = "the pass reads as one boundary-ordered script (lock, boot, reflection loop, settle, report); splitting arms would hide the ordering the contract pins"
-)]
 async fn dream_pass(
     inputs: DreamInputs,
     fork: Option<Fork>,
@@ -1204,36 +1200,16 @@ async fn dream_pass(
     let gate = Arc::new(ExtractionGate::new(&store));
     let child_registry = restricted_child_registry(&registry);
     base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
-    let window = inputs
-        .facts
-        .boundary
-        .context_window
-        .unwrap_or_else(|| provider.capability().context_window);
-    let max_output = inputs
-        .facts
-        .boundary
-        .max_output_tokens
-        .unwrap_or_else(|| provider.capability().max_output_tokens);
-    let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(base))
-        .with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(
-                window, max_output,
-            )),
-            crate::compaction::FileState::default(),
-            None,
-        );
-    // The output override lands BEFORE the window rebuild: the budget's
-    // output half resolves from the override already on the loop ?? the
-    // capability table (shadow-144 revision 2026-09-26).
-    if let Some(max_output_tokens) = inputs.facts.boundary.max_output_tokens {
-        child = child.with_max_output_tokens(Some(max_output_tokens));
-    }
-    if inputs.facts.boundary.context_window.is_some() {
-        child = child.with_context_window(window);
-    }
-    if let Some(turn_timeout) = inputs.facts.boundary.turn_timeout {
-        child = child.with_turn_timeout(turn_timeout);
-    }
+    // The SINGLE child-loop construction path (shadow-148): the 2026-09-26
+    // context-face review consolidated this assembly off the hand-rolled
+    // copy.
+    let mut child = crate::subagent::SubagentRuntime::build_child_loop(
+        provider,
+        Arc::new(child_registry),
+        Arc::new(base),
+        None,
+        &inputs.facts.boundary,
+    );
     if !system_prompt.is_empty() {
         child.set_system_prompt(system_prompt);
     }
@@ -2672,25 +2648,19 @@ async fn run_recall_selector(
     // nothing (contract 160 second revision, finding 11). The builder is
     // single-sourced in the texts module (review fix PR-10/D7).
     let prompt = crate::prompt::texts::recall_selection_request(query, &manifest);
-    let mut child = AgentLoop::new(
+    // The SINGLE child-loop construction path (shadow-148): the selector was
+    // the one remaining hand-rolled assembly, and the only one still doing
+    // the window rebuild BEFORE the output override — the exact stale-half
+    // shape the 144 revision bans (2026-09-26 review fix F2). The boundary's
+    // timeout rides as a TURN timeout, the contract-160 face, never a
+    // per-call one.
+    let mut child = crate::subagent::SubagentRuntime::build_child_loop(
         Arc::clone(&provider),
         Arc::new(child_registry),
         Arc::new(context),
+        None,
+        boundary,
     );
-    if boundary.context_window.is_some() {
-        let window = boundary
-            .context_window
-            .unwrap_or_else(|| provider.capability().context_window);
-        child = child.with_context_window(window);
-    }
-    if let Some(max_output_tokens) = boundary.max_output_tokens {
-        child = child.with_max_output_tokens(Some(max_output_tokens));
-    }
-    if let Some(turn_timeout) = boundary.turn_timeout {
-        // The turn-level budget rides the child as a TURN timeout — the
-        // boundary face the contract names, never a per-call timeout.
-        child = child.with_turn_timeout(turn_timeout);
-    }
     child.set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
     if child.inject(&prompt).is_err() {
         return RecallSelection::default();
@@ -2946,34 +2916,16 @@ async fn run_extraction(
     base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
     let context = base;
     let prompt = extraction_prompt(fork.messages.len(), store);
-    let window = facts
-        .boundary
-        .context_window
-        .unwrap_or_else(|| provider.capability().context_window);
-    let max_output = facts
-        .boundary
-        .max_output_tokens
-        .unwrap_or_else(|| provider.capability().max_output_tokens);
-    let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(context))
-        .with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(
-                window, max_output,
-            )),
-            crate::compaction::FileState::default(),
-            None,
-        );
-    // The output override lands BEFORE the window rebuild: the budget's
-    // output half resolves from the override already on the loop ?? the
-    // capability table (shadow-144 revision 2026-09-26).
-    if let Some(max_output_tokens) = facts.boundary.max_output_tokens {
-        child = child.with_max_output_tokens(Some(max_output_tokens));
-    }
-    if facts.boundary.context_window.is_some() {
-        child = child.with_context_window(window);
-    }
-    if let Some(turn_timeout) = facts.boundary.turn_timeout {
-        child = child.with_turn_timeout(turn_timeout);
-    }
+    // The SINGLE child-loop construction path (shadow-148): the 2026-09-26
+    // context-face review consolidated this assembly off the hand-rolled
+    // copy.
+    let mut child = crate::subagent::SubagentRuntime::build_child_loop(
+        provider,
+        Arc::new(child_registry),
+        Arc::new(context),
+        None,
+        &facts.boundary,
+    );
     if !fork.system_prompt.is_empty() {
         child.set_system_prompt(fork.system_prompt.clone());
     }

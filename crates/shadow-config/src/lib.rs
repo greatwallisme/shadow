@@ -1219,6 +1219,19 @@ pub struct SessionLimits {
     pub accepts_images: bool,
 }
 
+impl SessionLimits {
+    /// The resolved output ceiling backing this session: the
+    /// `[provider.<active>] max_output_tokens` override ?? the supplied
+    /// capability default (shadow-144). The SINGLE resolution expression
+    /// behind the startup window floor and the SDK assembly — a future
+    /// fallback source (e.g. a model catalog) changes here and nowhere else
+    /// (144 revision 2026-09-26 review fix F7).
+    #[must_use]
+    pub fn resolved_max_output_tokens(&self, capability_default: u64) -> u64 {
+        self.max_output_tokens.unwrap_or(capability_default)
+    }
+}
+
 /// Reads one non-negative-integer config value; `None` when absent.
 ///
 /// # Errors
