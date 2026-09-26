@@ -202,12 +202,30 @@ impl Tool for McpTool {
 /// Registers every advertised tool after the existing (built-in) tools,
 /// preserving registration order (内建 → 扩展 → MCP, contract 012).
 ///
+/// The tool-name shape every advertised MCP tool must satisfy (contract
+/// 012 revision, review fix PR-2/D2③): the name rides VERBATIM into the
+/// wire tool table and the prompt's `{{TOOLS}}` listing (no server
+/// prefix), so an invalid server-side name is rejected at registration —
+/// rewriting would desynchronize the call name from the server's
+/// expectation, making rejection with a diagnostic the only
+/// self-consistent arm.
+#[must_use]
+pub(crate) fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// Registration goes through the single-source extension guard
 /// (`ToolRegistry::register_extension`, contract 077): a tool whose bare name
 /// collides with an already-registered tool (a built-in, an earlier server's
 /// tool, or two tools from one server) is skipped, never silently replacing
 /// the incumbent — a server advertising `read` must never hijack the built-in
-/// file reader for the whole session. Returns the skipped tool names.
+/// file reader for the whole session. Returns the skipped tool names. A tool
+/// whose name violates [`is_valid_tool_name`] is skipped the same way (with a
+/// warn diagnostic naming it, review fix PR-2/D2③).
 pub fn register_mcp_tools(
     registry: &ToolRegistry,
     server_name: &str,
@@ -218,6 +236,14 @@ pub fn register_mcp_tools(
     tools
         .into_iter()
         .filter_map(|info| {
+            if !is_valid_tool_name(&info.name) {
+                tracing::warn!(
+                    server = %server_name,
+                    tool = %info.name,
+                    "mcp tool rejected: name violates [A-Za-z0-9_-]{{1,64}}"
+                );
+                return Some(info.name);
+            }
             registry.register_extension(Arc::new(McpTool::new(
                 server_name,
                 Arc::clone(client),

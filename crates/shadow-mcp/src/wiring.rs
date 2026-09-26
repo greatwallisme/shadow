@@ -445,6 +445,17 @@ pub fn register_from_catalog(
 ) -> Vec<ReservedHandle> {
     let mut handles = Vec::new();
     for info in &entry.tools {
+        // Name-shape gate (contract 012 revision, review fix PR-2/D2③): an
+        // invalid name is rejected with a warn diagnostic before any
+        // registration face sees it — same skip semantics as a collision.
+        if !crate::tool::is_valid_tool_name(&info.name) {
+            tracing::warn!(
+                server = %server.name,
+                tool = %info.name,
+                "mcp tool rejected: name violates [A-Za-z0-9_-]{{1,64}}"
+            );
+            continue;
+        }
         let name = info.name.clone();
         let reserved =
             crate::tool::McpTool::reserved(server.name.clone(), info.clone(), server.trusted);

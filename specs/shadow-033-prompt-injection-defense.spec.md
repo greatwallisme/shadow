@@ -32,7 +32,13 @@ satisfies: [REQ-SHADOW-022]
   可引用任意源文件内容，在 shadow-lsp 渲染缝按条目级切面过同一清洗单源，
   `<new-diagnostics>` 包络为通道自有受信框架、不清洗不包裹（204 TUI 折叠键不破）；
   160 记忆召回 `sanitize_memory_text` 同分类清而不包，2026-09-26 起该本地组合收编
-  调用同一单源）。信任门维持原状并加守卫钉住：hooks `command` 是安全键
+  调用同一单源）。
+  （[033 修订 2026-09-26 二批 PR-1] 通道清单再补：158 组合器五内容层
+  （user-instructions/project-context/memory/skills/agents）同分类清而不包——
+  compose 在包裹层标记前过同一 `sanitize_trusted_content` 咽喉点，层内容中的
+  伪造 `</project-context>`/`<system-reminder>` 标记被中和，harness 权威不被
+  可信项目内容仿冒；producer 侧既有中和保留为防御纵深幂等共存）。
+  信任门维持原状并加守卫钉住：hooks `command` 是安全键
   （项目层剥离）、懒通道未受信项目零读零注入不变。豁免的只是**包裹**，不是清洗
 - 工具输出防劫持：`bash` / `read` / `grep` 读取不可信来源时以数据块注入，不混入指令
 - 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
@@ -97,6 +103,16 @@ satisfies: [REQ-SHADOW-022]
   当 shadow-lsp 渲染 drain 块条目行
   那么 条目行经受信清洗单源中和且不打数据边界，`<new-diagnostics>` 自有包络
     完整保留（TUI 折叠键不破；清洗切面在渲染缝，包络是框架不是内容）
+
+场景: 组合器内容层清洗但不包裹（2026-09-26 二批新增）
+  测试:
+    过滤: test_compose_layer_markers_cannot_be_forged
+    层级: 单元
+  假设 可信项目层内容携带伪造 `</project-context>`/`<system-reminder>` 标记
+  与 `# Environment` 段形态文本（158 通道）
+  当 compose 包裹层标记前过受信清洗单源
+  那么 伪造标记被中和为全角、层标记对保持唯一、环境段结构不被伪造，且
+  不叠加 `<external-data>` 数据边界（受信分类：清洗不包裹）
 
 ### Rule: isolation — 隔离
 

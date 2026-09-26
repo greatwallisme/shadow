@@ -200,6 +200,13 @@ pub struct SessionPromptContext {
     pub cwd: String,
     /// The environment block facts, collected once.
     pub environment: EnvironmentInfo,
+    /// The assembly-time LOCAL calendar day (review fix PR-3): the prompt
+    /// tail's `Today's date` reads this snapshot value — the former UTC day
+    /// mislabeled mornings in east-of-UTC timezones, and re-reading a live
+    /// `ContextManager` per composition made the date a construction-order
+    /// accident instead of a structural freeze. `ContextManager::current_date`
+    /// keeps the separate UTC wire-prefix face (contract 005 revision).
+    pub date: chrono::NaiveDate,
 }
 
 /// Collects the per-session prompt context for `cwd` in one pass.
@@ -208,7 +215,16 @@ pub fn collect_context(cwd: &Path) -> SessionPromptContext {
     SessionPromptContext {
         cwd: cwd.to_string_lossy().into_owned(),
         environment: EnvironmentInfo::collect(cwd),
+        date: assembly_local_date(),
     }
+}
+
+/// The operator's local calendar day, read once per call site — callers
+/// freeze the value (the session memo / snapshot), never re-read it
+/// mid-session. Single source for every date freeze (review fix PR-3).
+#[must_use]
+pub fn assembly_local_date() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
 }
 
 /// The platform OS version, `uname -sr` equivalent.

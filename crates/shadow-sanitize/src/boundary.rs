@@ -133,8 +133,12 @@ pub fn escape_delimiter_pairs(content: &str, pairs: &[(&str, &str)]) -> String {
 /// two characters are rewritten. Single source for every render face that
 /// embeds file-derived text into a framed context: the skills/agents
 /// listings and the memory channel (contract 160), the lazy instruction
-/// reminder header (contract 172), and the eager instruction prefix
-/// (contract 023) all neutralize through here.
+/// reminder header (contract 172), and — since the PR-1 choke point
+/// (2026-09-26) — the composer's five content layers all neutralize
+/// through here. The eager instruction prefix (contract 023) does NOT
+/// ride this function: it escapes its tier-tag family via
+/// [`escape_delimiter_pairs`] (review fix PR-13.6 wording accuracy — the
+/// former claim that 023 neutralizes here was false).
 #[must_use]
 pub fn neutralize_angle_brackets(text: &str) -> String {
     text.replace('<', "＜").replace('>', "＞")

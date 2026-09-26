@@ -19,6 +19,9 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
 - 门闩（`latch`）：会话内影响请求字节的可变旗标首次确定后锁定，/clear 时重置门闩表（[005 修订 2026-09-12 随 190] 范围措辞定稿：TTL 资格不由门闩承载——由 provider 能力模型 `TtlPolicy` 声明，1h TTL 官方已 GA、无 beta 头需求，beta 头全仓无实现载体；门闩生产实例 = effort 追踪旗标（`latch_override` 覆盖写，经 `AgentLoop::set_effort` 每次翻转改写，破缓存归因 LatchFlipped）+ embedder 锁定旗标（`set_latch` 首写锁定）；/compact 保留门闩不清——effort 档位跨压缩续存，`end_session_compact(false)` 若重置则指纹翻回空集、对压缩前基线误归因 LatchFlipped）
 - 预算常量：`effectiveWindow` = model.contextWindow - reservedForSummary(<=20k)；`autocompactThreshold` = effectiveWindow - 13k；输出预留 4k 安全余量
 - 当前日期注入会话内固定，`currentDate` 不随轮次漂移
+  （[005 修订 2026-09-26 PR-3/D3] 两日期源分离定案：wire 前缀指纹面的
+  `current_date`（ContextManager，UTC 语义）不动；158 提示词尾行日期改由装配
+  快照承载**本地日历日**——指纹面与提示词面的日期语义各自成文，不再同词双义）
 
 ## 边界
 

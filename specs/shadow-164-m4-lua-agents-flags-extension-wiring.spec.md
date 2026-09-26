@@ -96,7 +96,12 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   一真源；SubagentSpec.description 为其载荷）；task 工具描述与 schema
   prompt 参数说明均写明 {"agent": name, "prompt": ...} 请求形态，顶层
   {"agent": ...} 参数经 TaskTool 转 envelope——清单、schema、派发三面同
-  源可达
+  源可达。
+  [164 修订 2026-09-26 PR-4/D4] 截断文案独立常量
+  `AGENTS_LISTING_TRUNCATION_NOTE`——原复用 skills 常量致 agents 清单溢出时
+  印出 "[skills listing truncated]" 假话，改点名 agents；描述为空的条目
+  省略 ": " 分隔符（行形态 `- name`，无尾随分隔符），非空时保持
+  `- name: description`（内建 general-purpose 的描述由 026 单源提供）
 - 命名冲突规则：内建工具名与 lua 工具名冲突时 077 守卫拒绝注册留痕（skipped
   清单警告）；agent 同名内建优先（上一条）；内建永远优先
 - 信任门控（同 159/171 语义族）：[lua] enabled 键本身非安全键（项目层可
@@ -233,6 +238,21 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
     层级: 集成
   当 以带 description 的自定义 spec 装配 loop
   那么 清单层同时含内建与自定义条目及派发指引（=可派发表）
+
+场景: agents 清单截断文案点名 agents（2026-09-26 新增）
+  测试:
+    过滤: test_agents_listing_truncation_note_names_agents
+    层级: 单元
+  当 agents 清单超过 50 行帽渲染
+  那么 截断提示为 agents 语义文案（skills 字样的借用文案禁绝）
+
+场景: 空描述条目省略分隔符（2026-09-26 新增）
+  测试:
+    过滤: test_agents_listing_omits_separator_for_empty_description
+    层级: 单元
+  当 清单条目描述为空串渲染
+  那么 该行为裸 `- name` 形态（无尾随 `: ` 分隔符残留），非空条目保持
+  `- name: description` 形态
 
 场景: 不受信项目 agents 定义零加载
   测试:

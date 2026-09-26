@@ -51,6 +51,16 @@ impl AgentHarness {
     /// WIRED context that assembly returns (the clone whose `subagent` slot
     /// the runner fills), so [`Self::context`] reports the execution context,
     /// never the pre-wiring one (contract 118).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `registry` holds no tools: the default baseline cannot
+    /// compose an empty tools section (the composition error names the
+    /// empty listing — review fix PR-6/D5a). An empty registry is an
+    /// embedder misassembly; register at least one tool first. The
+    /// constructor stays infallible in signature (contract 034's frozen
+    /// surface) — the accurate message replaces the former
+    /// wrong-failure-face `expect`.
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,
@@ -168,6 +178,7 @@ impl AgentHarness {
         let context = agent.frozen_prompt_context();
         let cwd = context.cwd;
         let environment = context.environment;
+        let date = context.date;
         let layers = shadow_core::prompt::PromptLayers {
             user_instructions: "",
             project_context: "",
@@ -175,7 +186,7 @@ impl AgentHarness {
             skills: "",
             agents: "",
             cwd: &cwd,
-            date: agent.context_manager().current_date().date_naive(),
+            date,
             environment: Some(&environment),
         };
         let prompt = shadow_core::prompt::compose_system_prompt(
@@ -183,7 +194,11 @@ impl AgentHarness {
             &layers,
             &tool_refs,
         )
-        .expect("baseline asset contains the tools marker exactly once");
+        // The message names the REAL failure face (review fix PR-6/D5a):
+        // the former "baseline asset contains the tools marker exactly
+        // once" asserted a face that never fails on the bundled asset,
+        // while the actual error is an empty tool listing.
+        .expect("the SDK harness cannot assemble a baseline without tools (tool listing is empty)");
         agent.set_system_prompt(prompt);
     }
 

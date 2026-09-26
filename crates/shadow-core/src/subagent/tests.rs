@@ -105,9 +105,19 @@ fn temp_context() -> Arc<ToolContext> {
     Arc::new(ToolContext::new(dir.clone(), dir))
 }
 
+/// A minimal NON-empty registry for child runtimes (review fix PR-6/D5β):
+/// the spawn now rejects the empty-registry + identity-less shape, so a
+/// helper registry always carries one static tool — production registries
+/// are never empty (fifteen built-ins minimum).
+fn stub_child_registry() -> Arc<ToolRegistry> {
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::with_output("echo", "ok")));
+    Arc::new(registry)
+}
+
 fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let registry = Arc::new(ToolRegistry::new());
+    let registry = stub_child_registry();
     let context = temp_context();
     Arc::new(SubagentRuntime::new(provider, registry, context).with_specs(specs))
 }
@@ -118,7 +128,7 @@ fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
 /// override the `[agents] max_depth` config key drives.
 fn runtime_with_depth(specs: Vec<SubagentSpec>, max_depth: u32) -> Arc<SubagentRuntime> {
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let registry = Arc::new(ToolRegistry::new());
+    let registry = stub_child_registry();
     let context = temp_context();
     Arc::new(
         SubagentRuntime::new(provider, registry, context)
@@ -181,7 +191,7 @@ fn test_subagent_context_carries_ssh() {
     )
     .with_ssh(endpoint);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     // The DEFAULT spec (child gate "ask"): the inheritance under test is
     // mode-independent, so the default mode keeps pinning the original
     // guarantee — capability inheritance survives the ask gate.
@@ -217,7 +227,7 @@ fn test_subagent_context_carries_bash_command_prefix() {
     )
     .with_bash_command_prefix("export TEAM_ENV=1".to_owned());
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     // The DEFAULT spec (child gate "ask"): the inheritance under test is
     // mode-independent, so the default mode keeps pinning the original
     // guarantee — capability inheritance survives the ask gate.
@@ -245,7 +255,7 @@ fn test_lsp_diagnostics_absent_in_subagent_turns() {
     .with_lsp_edit_hook(Arc::clone(&hook))
     .with_lsp_diagnostics(Arc::clone(&source));
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
@@ -292,7 +302,7 @@ fn test_subagent_does_not_inherit_activation() {
     )
     .with_skill_gate(gate);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
     let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert!(
@@ -888,8 +898,7 @@ fn runtime_with_provider(
     specs: Vec<SubagentSpec>,
 ) -> Arc<SubagentRuntime> {
     Arc::new(
-        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
-            .with_specs(specs),
+        SubagentRuntime::new(provider, stub_child_registry(), temp_context()).with_specs(specs),
     )
 }
 
@@ -1652,8 +1661,7 @@ impl Provider for PromptEchoProvider {
 fn echo_runtime(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     let provider: Arc<dyn Provider> = Arc::new(PromptEchoProvider);
     Arc::new(
-        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
-            .with_specs(specs),
+        SubagentRuntime::new(provider, stub_child_registry(), temp_context()).with_specs(specs),
     )
 }
 
@@ -2837,7 +2845,7 @@ async fn test_interrupt_harvests_partial_subagent_events() {
             Arc::new(HeldProvider {
                 notify: Arc::clone(&notify),
             }),
-            Arc::new(ToolRegistry::new()),
+            stub_child_registry(),
             temp_context(),
         )
         .with_specs(vec![SubagentSpec::new("worker")])
@@ -3348,7 +3356,9 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
             },
         ]);
     let spec = runtime.spec("auditor").expect("spec registered").clone();
-    let material = runtime.compose_child_prefix(&spec, 1);
+    let material = runtime
+        .compose_child_prefix(&spec, 1)
+        .expect("non-empty registry composes");
     assert!(
         material.contains("You are the release auditor."),
         "the identity layer enters the composed prefix"
@@ -3381,10 +3391,147 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
     // The child's system face IS the composed prefix: re-composing yields
     // the same bytes the child loop latched (set_system_prompt) for its
     // first round.
-    let recomposed = runtime.compose_child_prefix(&spec, 1);
+    let recomposed = runtime
+        .compose_child_prefix(&spec, 1)
+        .expect("non-empty registry composes");
     assert_eq!(
         material, recomposed,
         "the composition is deterministic across spawns"
+    );
+}
+
+/// A minimal tracing subscriber that records warn-event messages, so the
+/// PR-6/D5β empty-registry diagnostic is ASSERTABLE instead of fire-and-
+/// forget (the reviewer-visible face of "静默降级禁绝").
+struct WarnCapture(std::sync::Mutex<Vec<String>>);
+
+/// Collects the event's field values into one string (the message field
+/// dominates; other fields ride along as `name=value`).
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={:?}", field.name(), value);
+    }
+}
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _of: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = MessageVisitor(String::new());
+        event.record(&mut visitor);
+        if let Ok(mut events) = self.0.lock() {
+            events.push(visitor.0);
+        }
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn test_builtin_spec_carries_description() {
+    // PR-5/D4: the built-in general-purpose spec carries a real description
+    // — the delegation menu row renders whole, no name-only residue.
+    let runner = super::cli_runtime_with_boundary(
+        Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
+        stub_child_registry(),
+        temp_context(),
+        super::ChildBoundary::default(),
+    );
+    let runtime = runner.runtime();
+    let spec = runtime
+        .spec(super::DEFAULT_SUBAGENT_NAME)
+        .expect("built-in default registered");
+    assert_eq!(spec.description, super::DEFAULT_SUBAGENT_DESCRIPTION);
+    let layer =
+        crate::prompt::agents_listing_layer(&[(spec.name.as_str(), spec.description.as_str())]);
+    assert!(
+        layer.contains(&format!(
+            "- {}: {}\n",
+            super::DEFAULT_SUBAGENT_NAME,
+            super::DEFAULT_SUBAGENT_DESCRIPTION
+        )),
+        "whole menu row: {layer:?}"
+    );
+    assert!(!layer.contains("- general-purpose: \n"));
+}
+
+#[tokio::test]
+async fn test_child_spawn_fails_when_identity_and_tools_empty() {
+    // PR-6/D5β: allow-filtering that empties the child registry plus no
+    // custom identity is the 158-forbidden prompt-less tool-less child —
+    // the spawn is REJECTED with a typed error, and no child loop runs.
+    let spec = SubagentSpec {
+        allowed_tools: vec!["does_not_exist".to_owned()],
+        ..SubagentSpec::new("hollow")
+    };
+    let runtime = runtime_with(vec![spec]);
+    let outcome = runtime.run("hollow", "go").await;
+    match outcome {
+        Err(super::SubagentError::Failed(message)) => {
+            assert!(
+                message.contains("empty tool registry"),
+                "the error names the failure face: {message}"
+            );
+        }
+        other => panic!("expected the rejected-spawn failure: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_child_empty_registry_diagnostic_not_silent() {
+    // PR-6/D5β: the pure-reasoning shape (zero tools BY DESIGN plus a
+    // custom system prompt) still spawns — and the empty registry emits a
+    // warn diagnostic naming the face; silent degradation is retired.
+    let spec = SubagentSpec {
+        allowed_tools: vec!["does_not_exist".to_owned()],
+        system_prompt: Some("You reason without tools.".to_owned()),
+        ..SubagentSpec::new("thinker")
+    };
+    let runtime = runtime_with(vec![spec]);
+    let capture = std::sync::Arc::new(WarnCapture(std::sync::Mutex::new(Vec::new())));
+    let spec_ref = runtime.spec("thinker").expect("registered").clone();
+    let prefix = tracing::subscriber::with_default(std::sync::Arc::clone(&capture), || {
+        runtime.compose_child_prefix(&spec_ref, 1)
+    });
+    let prefix = prefix.expect("identity-only prefix composes");
+    assert_eq!(prefix, "You reason without tools.");
+    let events = capture.0.lock().expect("capture lock").clone();
+    assert!(
+        events
+            .iter()
+            .any(|message| message.contains("empty tool registry")),
+        "the warn diagnostic names the empty registry: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_child_prefix_date_follows_parent_snapshot() {
+    // PR-3/D3: the child prefix's date row reads the assembly-frozen
+    // session date — a known-value override pins the exact bytes and no
+    // live clock is consulted per spawn.
+    let runtime = SubagentRuntime::new(
+        Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
+        stub_child_registry(),
+        temp_context(),
+    )
+    .with_specs(vec![SubagentSpec::new("dater")])
+    .with_session_date(chrono::NaiveDate::from_ymd_opt(2026, 9, 26).expect("valid date"));
+    let spec = runtime.spec("dater").expect("registered").clone();
+    let prefix = runtime
+        .compose_child_prefix(&spec, 1)
+        .expect("non-empty registry composes");
+    assert!(
+        prefix.contains("Today's date: 2026-09-26\n"),
+        "frozen date rides the prefix: {prefix:?}"
     );
 }
 
@@ -3421,7 +3568,7 @@ async fn test_max_depth_three_composes_runner_at_depth_two() {
         Arc::new(
             SubagentRuntime::new(
                 Arc::new(EchoProvider::default()),
-                Arc::new(ToolRegistry::new()),
+                stub_child_registry(),
                 temp_context(),
             )
             .with_specs(vec![SubagentSpec::new("worker")])
@@ -3536,7 +3683,7 @@ async fn test_subagent_events_forwarded_live() {
             Arc::new(SlowTextProvider {
                 delay: std::time::Duration::from_millis(300),
             }),
-            Arc::new(ToolRegistry::new()),
+            stub_child_registry(),
             temp_context(),
         )
         .with_specs(vec![SubagentSpec::new("worker")]),
@@ -3694,7 +3841,7 @@ fn tuned_runtime(
     specs: Vec<SubagentSpec>,
 ) -> Arc<SubagentRuntime> {
     Arc::new(
-        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
+        SubagentRuntime::new(provider, stub_child_registry(), temp_context())
             .with_specs(specs)
             .with_subagent_concurrency(concurrency)
             .with_max_depth(depth),
@@ -3724,7 +3871,7 @@ async fn test_gate_override_applies_after_first_spawn() {
     // OnceLock shape could never produce this.
     let tuned = SubagentRuntime::new(
         Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
-        Arc::new(ToolRegistry::new()),
+        stub_child_registry(),
         temp_context(),
     )
     .with_subagent_concurrency(7);
@@ -3893,7 +4040,7 @@ async fn test_queue_time_counts_toward_timeout() {
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
-            Arc::new(ToolRegistry::new()),
+            stub_child_registry(),
             context,
         )
         .with_specs(vec![
@@ -3999,7 +4146,7 @@ async fn test_queue_budget_bounded_under_admission_grace() {
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
-            Arc::new(ToolRegistry::new()),
+            stub_child_registry(),
             context,
         )
         .with_specs(vec![
@@ -4101,7 +4248,7 @@ async fn test_subagent_run_unbounded_by_default() {
         )
     };
     let runtime = Arc::new(
-        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), context)
+        SubagentRuntime::new(provider, stub_child_registry(), context)
             .with_specs(vec![SubagentSpec::new("w")]),
     );
     let (events, _) = runtime
@@ -4301,7 +4448,7 @@ async fn test_later_turn_deadline_harvests() {
         calls: AtomicUsize::new(0),
     });
     let runtime = Arc::new(
-        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
+        SubagentRuntime::new(provider, stub_child_registry(), temp_context())
             .with_specs(vec![SubagentSpec {
                 max_turns: Some(2),
                 ..SubagentSpec::new("general-purpose")
@@ -5374,7 +5521,7 @@ async fn test_parent_interrupt_aborts_all_children() {
             Arc::new(HeldProvider {
                 notify: Arc::clone(&notify),
             }),
-            Arc::new(ToolRegistry::new()),
+            stub_child_registry(),
             temp_context(),
         )
         .with_specs(vec![

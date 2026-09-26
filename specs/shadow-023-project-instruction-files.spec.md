@@ -35,7 +35,12 @@ satisfies: [REQ-SHADOW-024]
   `ESCAPED_END_TAG` 固定拼写（单源 `shadow_sanitize::escape_delimiter_pairs`；
   2026-09-23 评审修订：global/project/workspace 三拼写对每份文档全量改写——
   跨层级伪造块头同样中性化，非仅自身层级）；逃逸仅呈现面——
-  指纹与变更归因仍哈希原始字节
+  指纹与变更归因仍哈希原始字节。
+  [2026-09-26 分工归真 PR-1] 本面逃逸的是 **tier 标签族**（`<{tier}.md from `
+  / `</{tier}.md>` 呈现面）；AGENTS.md 内容进入组合器后的**全部尖括号中和**
+  在 158 组合器咽喉点（`sanitize_trusted_content`）承接——两层面互补不重复，
+  eager 链不再被「已经 neutralize」的旧措辞误称（shadow-sanitize 与
+  prompt 模块两处 doc 同步归真）
 - root 单算（2026-09-23 修订）：walk 边界与包含性检查根自同一次 `git_repository_root`
   派生（先词法后 canonicalize）；无仓库时 scope 证据根取 cwd 子树（文件系统根不可走）
 - 信任门控：项目未信任前不加载项目指令文件（`projectTrust`）

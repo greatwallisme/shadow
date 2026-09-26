@@ -26,7 +26,12 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   baseline-minimal + `CWD:`/`Date:` 环境行；project-context/memory/skills/agents
   四层不产文本，且对应发现器（`discover_project_context` 的
   `InstructionLoader`、`SkillLoader::discover`、`AgentLoader`、memory resolver）
-  在 Minimal 下零调用；`enable_lazy_instructions` 不调用（LazyTracker 不创建）
+  在 Minimal 下零调用；`enable_lazy_instructions` 不调用（LazyTracker 不创建）。
+  [2026-09-26 评审修订 PR-12] Minimal 分支先判剖面再收集——环境收集
+  （`EnvironmentInfo::collect` 的 git 向上链探测与 2-4 次 `which` 探针，经
+  `frozen_prompt_context` 进入）在 Minimal 下零调用，cwd 直取工具上下文渲染
+  （环境层本就 None，先收集后丢弃是白付探针成本）；Full 剖面收集时序与
+  快照复用不变
 - 工具描述单行化 [D4 定夺一并做]：`shadow-core` 工具定义面增 `search_hint()`
   单行变体；全部内建工具必须实现且非空单行（守卫测试穷举注册表断言，无兜底
   分支——编译期穷尽替代 CC 的首段兜底）；Minimal 下工具 JSON schema 的
@@ -106,6 +111,14 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   假设 Minimal 剖面且项目夹具含 .shadow 指令/技能/代理/记忆文件
   当 会话装配完成
   那么 InstructionLoader、SkillLoader、AgentLoader、memory resolver 零调用且提示词零发现层文本
+
+场景: Minimal 环境收集零调用（2026-09-26 新增）
+  测试: test_minimal_compose_skips_environment_collection
+  假设 Minimal 剖面下组合会话系统提示词
+  当 组合执行完成
+  那么 环境收集器零调用（`EnvironmentInfo::collect` 的 git 探测与 which 探针
+  不发生、`frozen_prompt_context` 不进入 Minimal 组合路径）且 CWD/Date 尾行
+  照常在场（Full 剖面收集时序不变）
 
 场景: Minimal 下 LazyTracker 不创建
   测试: test_minimal_does_not_enable_lazy_instructions

@@ -64,11 +64,10 @@ pub use shadow_config::MemorySettings;
 /// baseline uses).
 pub const EXTRACT_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/memory-extract.md");
 
-/// The per-turn recall selector's system prompt (contract 160 revision,
-/// 2026-09-02; the CC `SELECT_MEMORIES_SYSTEM_PROMPT` criteria verbatim): the
-/// small model picks at most five clearly-useful topic files from the
-/// manifest — uncertain means excluded, an empty return is fine.
-const SELECT_MEMORIES_SYSTEM_PROMPT: &str = "You are selecting memories that will be useful to the assistant as it processes the user's query. You will be given the user's query and a list of available memory files with their filenames and descriptions.\n\nReturn a list of filenames for the memories that will clearly be useful (up to 5). Only include memories that you are certain will be helpful based on their name and description.\n- If you are unsure if a memory will be useful in processing the user's query, then do not include it in your list. Be selective and discerning.\n- If there are no memories in the list that would clearly be useful, feel free to return an empty list.\n";
+// The recall selector's system prompt and request template live in the
+// texts single source (`crate::prompt::texts`) since review fix PR-10/D7 —
+// this module consumes [`crate::prompt::texts::recall_selection_request`]
+// and the exported selector prompt const.
 
 /// The per-session byte budget for injected recalled memories (contract 160
 /// revision; the CC `MAX_SESSION_BYTES` value verbatim —
@@ -2660,10 +2659,9 @@ async fn run_recall_selector(
     }
     // The example reply keeps the model on the bare-stem format — without
     // it, common free-form shapes ("1. x", backticks, links) silently match
-    // nothing (contract 160 second revision, finding 11).
-    let prompt = format!(
-        "{SELECT_MEMORIES_SYSTEM_PROMPT}\n\n## User query\n\n{query}\n\n## Available memory files\n\n{manifest}\n\nReply with up to five filenames, one per line, nothing else. Reply with nothing when none are clearly useful.\n\nExample reply:\nuser-role\nauth-cache"
-    );
+    // nothing (contract 160 second revision, finding 11). The builder is
+    // single-sourced in the texts module (review fix PR-10/D7).
+    let prompt = crate::prompt::texts::recall_selection_request(query, &manifest);
     let mut child = AgentLoop::new(
         Arc::clone(&provider),
         Arc::new(child_registry),
@@ -2683,7 +2681,7 @@ async fn run_recall_selector(
         // boundary face the contract names, never a per-call timeout.
         child = child.with_turn_timeout(turn_timeout);
     }
-    child.set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
+    child.set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
     if child.inject(&prompt).is_err() {
         return RecallSelection::default();
     }

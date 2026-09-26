@@ -55,12 +55,26 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   （CRLF 描述不把裸回车带进清单）；空注册表=组合错误（tools 段坍缩成空行
   不是退化态是错装配）。基线散文与 156 门控事实一致：web_fetch 恒注册
   credential-free、web_search 仅配置时在场——散文按此表述，不出现
-  「web_search/web_fetch 仅配置时」的合并错误措辞
+  「web_search/web_fetch 仅配置时」的合并错误措辞。
+  2026-09-26 评审修订（PR-2/D2+D8、PR-13.4）：清单行单行化——name/description
+  在渲染面过与内容层同款卫生（尖括号中和、换行与连续空白压成单空格），清单行
+  恒单行且无 ASCII 尖括号（wire 的 tools[].description 不动，变换只在提示词
+  清单渲染面）；清单行数帽 `MAX_TOOL_LISTING_LINES = 50`（skills/agents 帽
+  同族），超帽截断并出截断提示行；渲染器签名收敛为单切片 pairs（名字与描述
+  成对不可错位）并收私有（唯一消费者 compose_system_prompt，zip 长度不齐
+  静默截断形态禁绝）；首句边界补序号形态——终结符前一字符为数字且构成
+  「数字+.」序号开头时不判句尾（`1. Fetch the URL. 2. Parse it.` 不切成 `1.`）
 - 环境尾注双行：`Current working directory: {cwd}` 与 `Today's date:
   {YYYY-MM-DD}`——日期粒度必须为日期级（不得带时分秒），值在会话装配时冻结；
   日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
   模型实际不知道当天日期。git branch 等会话内高频变化信息不进 system 尾注
-  （checkout 即全破前缀）
+  （checkout 即全破前缀）。
+  2026-09-26 评审修订（PR-3/D3）：日期值=装配时的**本地日历日**（原 UTC 日历日
+  现状翻案——UTC+8 时区每天 0-8 点组合出的提示词告知的是昨天）；日期进
+  `SessionPromptContext` 快照（与 cwd/环境块同快照纪律），组合器只读快照、
+  fingerprint 重建复用同快照，日期不再从活着的 `ContextManager` 重取；
+  `ContextManager::current_date` 保持 UTC 语义不动（wire_prefix 指纹面），
+  提示词尾行与 wire 前缀两日期源分离定案
 - 环境块（2026-09-03 措辞质量对照翻案新增）：系统提示词在内容层与尾注之间携带
   `# Environment` 段，四项会话内稳定事实——Primary working directory（cwd 的
   lossy UTF-8 渲染，与尾注同策略）/ Is a git repository（git root 向上链探测
@@ -105,7 +119,23 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   `<project-context>\n…\n</project-context>` 包裹库 prefix_inject 原始字节
   （159 接入）；记忆层以 `<memory>\n…\n</memory>` 包裹（160 接入）；尾注恒为
   单行 `Current working directory: {cwd}`；任一层为空则连标记一起整体缺席；
-  层间以单个空行分隔，除此之外组合器零添零改
+  层间以单个空行分隔，除此之外组合器零添零改。
+  [2026-09-26 修订] 「零添零改」收窄为**标记与组合结构字节零添零改**：层内容
+  经咽喉点卫生变换（见下条），producer 尾随换行在包裹前归一（闭合标记前不再
+  恒有残留空行）
+- 组合器咽喉点卫生变换（2026-09-26 评审修订，PR-1/D1）：compose 对每个非空
+  内容层（user-instructions/project-context/memory/skills/agents）在包裹标记
+  前过受信内容清洗单源 `sanitize_trusted_content`（`strip_invisible` +
+  `neutralize_angle_brackets`，033 纪律）——层内容可经卫生变换，层标记与组合
+  结构字节精确；producer 侧既有中和（memory/skills/agents）保留为防御纵深
+  （幂等不冲突）。伪造面禁绝：层内容中的 `</project-context>`、`<memory>`、
+  `<system-reminder>`、`# Environment` 形文本不再能提前闭合层标记或仿冒
+  harness 权威（基线明言 `<system-reminder>` 为 harness 注入，权威不可被
+  可信项目的一份 AGENTS.md 拿走）；组合器标记对唯一性守卫钉死。三面分工
+  归真：023 `prefix_inject` 逃逸 tier 标签族（呈现面）、组合器中和全部尖括号
+  （咽喉面）、memory/lazy/hook 通道各自过同一清洗单源（033 通道清单）。
+  同批卫生：`PromptLayers` 的 `Default` 派生退役（epoch 日期/空 cwd 的静默
+  默认形态禁绝，构造须全字段显式）
 - 工具占位符：基线 md 内tools 段使用独占一行的 `{{TOOLS}}` 标记，组合器以
   注册表工具名的逗号清单原位替换（pi 动态形态）；标记未被替换即组合错误
 - SDK 面：SDK AgentHarness 装配同源走 compose——new 与 new_with_limits 构造
@@ -114,7 +144,10 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   覆盖优先于基线，唯一覆盖路径 override_system_prompt 经
   toolset_changed_rebuild（前缀指纹正确归因变更；128 先例：CLI 是首个嵌入者，
   SDK 不私接第二套）；空串覆盖=操作错误（空系统提示词正是 158 禁绝的形态）；
-  harness 暴露 system_prompt() 只读访问器供 embedder 与测试观察装配结果
+  harness 暴露 system_prompt() 只读访问器供 embedder 与测试观察装配结果。
+  2026-09-26 评审修订（PR-6/D5a）：空注册表=嵌入方错装配，构造期 panic 保留
+  （`new` 签名不动、034 冻结面不涉），但错因文案必须指对真实失败面——「空工具
+  清单不可组合」，非 marker 断言文案；方法 doc 标注 Panics 段
 - 基线全文（include_str 编译资产定稿内容，英文承载、三家结构综合适配
   shadow 工具集）：
 
@@ -122,7 +155,13 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   同变更提交；实现经 include_str! 引入 crate 内副本，两处内容逐字节一致，
   守卫场景钉一致性）。**[2026-09-24 质询修订]** 工具清单行与多步任务句随
   174 任务工具族修订同步改写（todo 单工具 → TaskCreate/TaskUpdate/TaskGet/
-  TaskList），双资产同提交改写，174 场景承载行为断言。密度对标 codex default.md 的章节化纪律体系，适配
+  TaskList），双资产同提交改写，174 场景承载行为断言。
+  **[2026-09-26 评审修订 PR-8/D6]** Capabilities 能力句去工具名手写枚举——
+  枚举与 {{TOOLS}} 双源漂移实证（漏 189 的 AskUserQuestion 与 lsp，golden
+  fixture 同脱节，零守卫可证「没漏」）：改指下方 Available tools 清单
+  （the exact set is listed under Available tools below），web_fetch 恒可用
+  与 web_search 条件在场的元信息句保留；minimal 资产同句式对照检查。
+  密度对标 codex default.md 的章节化纪律体系，适配
   shadow 工具集展开为九节——身份与能力 / Harness 运行语义（CC getHarnessSection
   同型：markdown 终端渲染、denied-call 语义、system-reminder 与 hooks 归属、
   file:line 引用）/ 动态工具占位（含 CC 并行工具纪律句）/ 工作原则六小节
@@ -272,6 +311,15 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   那么 尾注含 Current working directory 与 Today's date 两行、日期为
   YYYY-MM-DD 粒度（无时分秒）、同会话重复组合日期行逐字节不变
 
+场景: 尾注日期随会话快照为本地日历日（2026-09-26 新增）
+  测试:
+    过滤: test_prompt_date_rides_session_snapshot
+    层级: 单元
+  当 以携带已知日期的 `SessionPromptContext` 快照组合、再以另一日期的快照
+  重建组合
+  那么 尾注日期行逐字节等于快照携带值（组合器只读快照不重取；快照日期=
+  装配时本地日历日，`ContextManager` 的 UTC 时间戳面不动——两日期源分离）
+
 场景: 环境块渲染于内容层与尾注之间
   测试:
     过滤: test_compose_environment_block_between_layers_and_tail
@@ -328,6 +376,38 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   下执行审慎小节（### Executing actions with care），静态断言清单同步
   （新增两节纳入回归保护，运行时拼串形态不存在）
 
+场景: 基线能力句不枚举工具名（2026-09-26 新增）
+  测试:
+    过滤: test_baseline_capabilities_no_tool_enumeration
+    层级: 单元
+  当 解析基线 markdown 资产的 Capabilities 节
+  那么 不含工具名手写枚举（read, ls, grep 形态清单不存在）、含指下方
+  Available tools 清单的指引句、保留 web_fetch 恒可用与 web_search 条件
+  在场句（与 {{TOOLS}} 单源零漂移）
+
+场景: 全部提示资产卫生守卫（2026-09-26 新增）
+  测试:
+    过滤: test_assets_cjk_emoji_free_structural
+    层级: 守卫
+  假设 prompt/assets/ 下全部 markdown 资产（七份）
+  当 逐份扫描 CJK 字符与 emoji 码点
+  那么 全部为零（卫生守卫从 minimal 单份扩到全量，人眼面收编为常驻守卫）
+
+场景: CJK 守卫对多行字面量有牙（2026-09-26 新增）
+  测试:
+    过滤: test_cjk_guard_detects_multiline_literal_violations
+    层级: 守卫
+  当 合成 `\` 续行多行字符串字面量、CJK 位于第 2 行起的样料过提取器
+  那么 该 CJK 被标红（in_string 状态跨行延续，不逐行重置——续行逃逸形态禁绝）
+
+场景: PromptLayers 无 Default 派生（2026-09-26 新增）
+  测试:
+    过滤: test_prompt_layers_no_default_derive_structural
+    层级: 守卫
+  当 扫描 PromptLayers 定义形态
+  那么 无 Default 派生（epoch 日期/空 cwd 的静默默认形态禁绝，构造全字段
+  显式）
+
 场景: 空层缺省不产生空段
   测试:
     过滤: test_compose_empty_layers_omit_sections
@@ -335,12 +415,22 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 任一层样料为空字符串时组合
   那么 对应段落整体缺席且无空标题空行残留
 
-场景: 层文本字节保真
+场景: 层内容卫生变换保真（2026-09-26 修订）
   测试:
-    过滤: test_compose_layer_text_byte_fidelity
+    过滤: test_compose_layer_text_hygiene_fidelity
     层级: 单元
-  当 层样料含 CRLF 换行与超长行时组合
-  那么 该层文本逐字节保真且组合层序不受影响
+  当 层样料含 CRLF 换行、超长行、ASCII 尖括号与不可见字符时组合
+  那么 CRLF 与超长行逐字节保真、尖括号中和为全角、不可见字符剥离、
+  组合层序不受影响（保真语义=结构保真+变换幂等，非逐字节透传）
+
+场景: 层标记不可伪造与层尾归一（2026-09-26 新增）
+  测试:
+    过滤: test_compose_layer_markers_cannot_be_forged
+    层级: 单元
+  当 层样料携带伪造文本 `</project-context>`、`<system-reminder>` 与
+  `# Environment` 段形态内容时组合
+  那么 各层标记对恰出现一对（内容中的仿冒标记被中和为全角）、harness
+  环境段结构不被伪造、闭合标记前无 producer 尾随换行残留空行
 
 场景: 优先级声明在基线内
   测试:
@@ -515,6 +605,13 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 描述含 e.g./vs./1.5/.NET 与真终结点（末位或空白+大写次词）多形态样料
   那么 缩写/小数/前导点保持完整、真终结点处截断（朴素首 `.` 切被禁绝）
 
+场景: 首句边界不切序号列表（2026-09-26 新增）
+  测试:
+    过滤: test_first_sentence_numbered_list_boundary
+    层级: 单元
+  当 描述为 `1. Fetch the URL. 2. Parse it.` 形态的序号列表样料
+  那么 首句不切成 `1.`（序号「数字+.」形态不作句尾判定），真终结点照常截断
+
 场景: 空工具清单拒绝组合
   测试:
     过滤: test_compose_rejects_empty_tool_listing
@@ -528,6 +625,22 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
     层级: 单元
   当 描述含 CRLF 行尾
   那么 清单行内不出现裸 \r 且首句形态保持（外部 CRLF 描述不污染提示词）
+
+场景: 外部工具描述单行化与中和（2026-09-26 新增）
+  测试:
+    过滤: test_listing_external_description_single_line_neutralized
+    层级: 单元
+  当 描述含换行、伪 `## Instruction precedence` 标题与 `<system-reminder>`
+  标签形态文本（MCP server payload 常见注入形态）时渲染清单
+  那么 每工具恰一行（换行压成空格）、清单全文无 ASCII 尖括号、伪标题不成活
+  （`<`/`>` 已中和为全角）
+
+场景: 工具清单 50 行帽（2026-09-26 新增）
+  测试:
+    过滤: test_compose_tool_listing_cap_at_fifty_lines
+    层级: 单元
+  当 注册 51 件工具并组合
+  那么 清单恰 50 行并出截断提示行（与 skills/agents 帽同族，前缀不无界膨胀）
 
 场景: 注册表对收集器同序单源
   测试:
@@ -558,3 +671,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 embedder 以非空提示词调用 override_system_prompt 后再以空串调用
   那么 非空覆盖替换基线（唯一覆盖路径经 toolset_changed_rebuild）、
   空串返回操作错误（空系统提示词是 158 禁绝的形态）
+
+场景: SDK 空注册表 panic 错因指对失败面（2026-09-26 新增）
+  测试:
+    过滤: test_sdk_harness_empty_registry_panic_names_empty_listing
+    层级: 单元
+  当 以空工具注册表构造 AgentHarness
+  那么 构造期 panic 且消息点名空工具清单不可组合（错因文案不再是 marker
+  断言文案——指错失败面的 expect 禁绝；签名不动，doc 标注 Panics）

@@ -264,6 +264,14 @@ pub struct SubagentRuntime {
     /// semaphore, so the last builder call before the runtime enters
     /// service wins — ordinary builder semantics, no hidden ordering rule.
     gate: Arc<tokio::sync::Semaphore>,
+    /// The assembly-frozen LOCAL calendar day (review fix PR-3/D3): the
+    /// child prefix's `Today's date` reads THIS value, frozen once when the
+    /// runtime is built — the same assembly-moment freeze face the parent
+    /// prompt's snapshot date rides. The former `clock.now()` read composed
+    /// a third, drift-capable date source; a child's date now matches its
+    /// parent's for the whole session. `with_session_date` overrides it for
+    /// deterministic tests.
+    session_date: chrono::NaiveDate,
     /// The parent turn's cancel flag (contract 188 cancel propagation),
     /// shared with the owning `AgentLoop` through the same slot the tool
     /// layer reads (contract 153). `None` in headless tests — those runs
@@ -314,6 +322,7 @@ impl SubagentRuntime {
             boundary: ChildBoundary::default(),
             max_depth: DEFAULT_MAX_DEPTH,
             gate: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SUBAGENT_CONCURRENCY)),
+            session_date: crate::prompt::assembly_local_date(),
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             self_handle: std::sync::OnceLock::new(),
@@ -410,6 +419,16 @@ impl SubagentRuntime {
     #[must_use]
     pub fn with_specs(mut self, specs: Vec<SubagentSpec>) -> Self {
         self.specs = specs;
+        self
+    }
+
+    /// Overrides the assembly-frozen child-prefix date (review fix PR-3/D3
+    /// test face): production construction already freezes
+    /// [`crate::prompt::assembly_local_date`]; tests pin a known value with
+    /// this builder so the prefix's date row is deterministic.
+    #[must_use]
+    pub fn with_session_date(mut self, date: chrono::NaiveDate) -> Self {
+        self.session_date = date;
         self
     }
 
@@ -717,7 +736,7 @@ impl SubagentRuntime {
         // through the same composer the parent's prompt rides, then both
         // fingerprinted and installed on the child loop. Material and prefix
         // cannot disagree: they are the same bytes.
-        let composed_prefix = self.compose_child_prefix(spec, depth);
+        let composed_prefix = self.compose_child_prefix(spec, depth)?;
         // The prefix fingerprint (contract 187): FNV-1a over the composed
         // prefix, recorded per agent name for the session. A drift from the
         // recorded same-name baseline emits the `subagent_cache_guard`
@@ -926,10 +945,36 @@ impl SubagentRuntime {
     /// differently. A composition error (the composer's marker/empty-listing
     /// contract) degrades to the raw identity layer over a marker-free
     /// fallback: observability stays available, the spawn never fails on it.
-    fn compose_child_prefix(&self, spec: &SubagentSpec, depth: u32) -> String {
+    fn compose_child_prefix(
+        &self,
+        spec: &SubagentSpec,
+        depth: u32,
+    ) -> Result<String, SubagentError> {
         let child_registry = self.child_registry_at_depth(spec, depth);
         let identity = spec.system_prompt.clone().unwrap_or_default();
         let tool_pairs = crate::prompt::registry_tool_pairs(&child_registry);
+        // Review fix PR-6/D5β: an empty child registry used to degrade
+        // SILENTLY — `unwrap_or(identity)` plus the empty-prefix guard left
+        // an identity-less child with no system prompt and no tools (the
+        // 158-forbidden form), zero events, zero warnings. The shape is now
+        // observable, and when no custom identity exists the spawn FAILS:
+        // a prompt-less tool-less child loop can only idle. A custom
+        // identity keeps the legitimate pure-reasoning shape alive (zero
+        // tools by design, `spec.system_prompt` carrying the face).
+        if tool_pairs.is_empty() {
+            tracing::warn!(
+                agent = %spec.name,
+                "subagent spawn has an empty tool registry (allow/deny filtering left no tools); \
+                 the spawn fails when the spec carries no system prompt"
+            );
+            if identity.is_empty() {
+                return Err(SubagentError::Failed(format!(
+                    "agent `{}` resolved to an empty tool registry and carries no system prompt — \
+                     the spawn is rejected (contract 158 forbids the prompt-less tool-less child)",
+                    spec.name
+                )));
+            }
+        }
         let refs: Vec<(&str, &str)> = tool_pairs
             .iter()
             .map(|(n, d)| (n.as_str(), d.as_str()))
@@ -945,15 +990,29 @@ impl SubagentRuntime {
             skills: "",
             agents: "",
             cwd: cwd.as_ref(),
-            date: self.clock.now().date_naive(),
+            // The assembly-frozen local calendar day (review fix PR-3/D3):
+            // no live clock read per spawn — the child's date matches the
+            // parent's snapshot for the whole session.
+            date: self.session_date,
             environment: None,
         };
-        // An empty child registry is a misassembly for the composer (the
-        // tools section would promise nothing); a bare task-less child at
-        // the depth ceiling is a legitimate shape, so the composition
-        // degrades to the raw identity layer instead of failing the spawn.
-        crate::prompt::compose_system_prompt(crate::prompt::BaselineSource::Bundled, &layers, &refs)
-            .unwrap_or(identity)
+        // With a non-empty listing the bundled baseline always composes;
+        // the degraded arm survives only for the empty-registry +
+        // custom-identity shape above, where the raw identity IS the
+        // promised prefix (observability stays available via the warning).
+        Ok(crate::prompt::compose_system_prompt(
+            crate::prompt::BaselineSource::Bundled,
+            &layers,
+            &refs,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                agent = %spec.name,
+                %error,
+                "child prefix composition degraded to the identity layer"
+            );
+            identity.clone()
+        }))
     }
 
     /// The SINGLE child-loop construction path (shadow-148): every child
@@ -1762,6 +1821,27 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
 /// production; richer custom-agent registration stays with contract 018.
 pub const DEFAULT_SUBAGENT_NAME: &str = "general-purpose";
 
+/// The built-in general-purpose spec's model-facing description (review fix
+/// PR-5/D4): the agents listing is the parent model's delegation menu, and
+/// the former empty description rendered a name-only row (`- general-purpose: `)
+/// that told the model nothing about the delegate it was told to select.
+pub const DEFAULT_SUBAGENT_DESCRIPTION: &str =
+    "General-purpose delegate for research, file search, and multi-step subtasks.";
+
+/// The built-in default spec with its listing description attached (review
+/// fix PR-5/D4): single source for every built-in spec construction site
+/// ([`cli_runtime_with_boundary`] / [`cli_runtime_tuned`] and the SDK
+/// wiring chain) — a third site would resurrect the name-only row.
+/// Crate-private by the 072 zero-production-caller discipline: every
+/// consumer lives in this crate.
+#[must_use]
+pub(crate) fn builtin_default_spec() -> SubagentSpec {
+    SubagentSpec {
+        description: DEFAULT_SUBAGENT_DESCRIPTION.to_owned(),
+        ..SubagentSpec::new(DEFAULT_SUBAGENT_NAME)
+    }
+}
+
 /// Bridges one custom agent definition (contract 018) into a spawnable
 /// [`SubagentSpec`] (contract 164): the runtime view of the layered
 /// registry. Field mapping — `tools` → `allowed_tools`,
@@ -1843,7 +1923,7 @@ pub fn cli_runtime_with_boundary(
     boundary: ChildBoundary,
 ) -> TaskRunner {
     let runtime = SubagentRuntime::new(provider, registry, base_context)
-        .with_specs(vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)])
+        .with_specs(vec![builtin_default_spec()])
         .with_child_boundary(boundary);
     TaskRunner::new(Arc::new(runtime))
 }
@@ -1886,7 +1966,7 @@ pub fn cli_runtime_tuned(
     custom_specs: Vec<SubagentSpec>,
     agents: shadow_config::AgentSettings,
 ) -> TaskRunner {
-    let mut specs = vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)];
+    let mut specs = vec![builtin_default_spec()];
     specs.extend(custom_specs);
     let runtime = SubagentRuntime::new(provider, registry, base_context)
         .with_specs(specs)

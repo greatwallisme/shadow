@@ -197,3 +197,39 @@ fn test_protocol_drift_rejected() {
         report.failures()
     );
 }
+
+#[test]
+fn test_sdk_harness_empty_registry_panic_names_empty_listing() {
+    // PR-6/D5a: an empty embedder registry cannot compose the baseline's
+    // tools section — the constructor panics (infallible signature, the
+    // 034 frozen surface) and the panic message names the REAL failure
+    // face (the empty tool listing), never the former marker-assertion
+    // wording that pointed at a face which cannot fail on the bundled
+    // asset.
+    let dir =
+        std::env::temp_dir().join(format!("shadow-sdk-empty-registry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let context = Arc::new(gated_context(dir.clone(), dir));
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("empty", Vec::new()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        AgentHarness::new(
+            provider,
+            Arc::new(shadow_core::tools::ToolRegistry::new()),
+            &context,
+        )
+    }));
+    let payload = result.expect_err("an empty registry must panic the assembly");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .expect("string panic payload");
+    assert!(
+        message.contains("tool listing is empty"),
+        "the panic names the empty listing: {message}"
+    );
+    assert!(
+        message.contains("without tools"),
+        "the panic names the embedder-side remedy: {message}"
+    );
+}

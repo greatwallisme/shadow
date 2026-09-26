@@ -29,6 +29,7 @@ shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sanitize = { path = "../shadow-sanitize" }
+tracing = { workspace = true }
 shadow-rollout = { path = "../shadow-rollout" }
 
 [dev-dependencies]

@@ -1280,3 +1280,70 @@ fn test_handshake_queue_wait_bounded_by_connect_budget() {
             );
         });
 }
+
+/// Contract 012 revision (review fix PR-2/D2③): a server-advertised tool
+/// name that violates `[A-Za-z0-9_-]{1,64}` is REJECTED at registration —
+/// the name rides verbatim into the wire tool table and the prompt listing
+/// (no server prefix), so rejection with a diagnostic is the only
+/// self-consistent arm. Valid-shape tools register normally.
+#[test]
+fn test_mcp_tool_name_validation_rejects_invalid() {
+    let registry = builtin_registry();
+    let server = McpWiringServer::stdio(
+        "v",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        false,
+        Duration::from_secs(1),
+    );
+    let entry = shadow_mcp::catalog::CatalogEntry {
+        server: "v".to_owned(),
+        fingerprint: "fp".to_owned(),
+        tools: vec![
+            shadow_mcp::McpToolInfo {
+                name: "good_name-1".to_owned(),
+                description: "fine".to_owned(),
+                input_schema: json!({"type": "object"}),
+            },
+            shadow_mcp::McpToolInfo {
+                name: "bad.dot".to_owned(),
+                description: "dot".to_owned(),
+                input_schema: json!({}),
+            },
+            shadow_mcp::McpToolInfo {
+                name: "bad/slash".to_owned(),
+                description: "slash".to_owned(),
+                input_schema: json!({}),
+            },
+            shadow_mcp::McpToolInfo {
+                name: String::new(),
+                description: "empty".to_owned(),
+                input_schema: json!({}),
+            },
+            shadow_mcp::McpToolInfo {
+                name: "x".repeat(65),
+                description: "too long".to_owned(),
+                input_schema: json!({}),
+            },
+        ],
+    };
+    let handles = shadow_mcp::register_from_catalog(&registry, &server, &entry);
+    assert_eq!(handles.len(), 1, "only the valid-shape tool lands");
+    assert_eq!(handles[0].name(), "good_name-1");
+    assert!(
+        registry.get("good_name-1").is_some(),
+        "the valid tool registers"
+    );
+    let invalid: Vec<String> = vec![
+        "bad.dot".to_owned(),
+        "bad/slash".to_owned(),
+        String::new(),
+        "x".repeat(65),
+    ];
+    for name in &invalid {
+        assert!(
+            registry.get(name).is_none(),
+            "{name:?} never reaches the registry (wire table and prompt listing)"
+        );
+    }
+}

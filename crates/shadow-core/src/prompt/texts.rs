@@ -159,6 +159,16 @@ pub const SKILLS_LAYER_INTRO: &str =
 /// The note appended when the skill listing is cut at the cap.
 pub const SKILL_LISTING_TRUNCATION_NOTE: &str = "[skills listing truncated]";
 
+/// The note appended when the agents listing is cut at the cap (review fix
+/// PR-4): the layer formerly borrowed the skills wording, so an overflow
+/// announced a skills truncation that never happened — a definite falsehood
+/// in the model-visible agents catalogue.
+pub const AGENTS_LISTING_TRUNCATION_NOTE: &str = "[agents listing truncated]";
+
+/// The note appended when the `{{TOOLS}}` listing is cut at the cap
+/// (review fix PR-2/D2): same cap family as skills/agents, its own wording.
+pub const TOOL_LISTING_TRUNCATION_NOTE: &str = "[tool listing truncated]";
+
 /// Consumption guidance line 1: how the model loads a matching skill
 /// (pi's wording, skills.ts:342).
 pub const SKILL_GUIDANCE_READ: &str =
@@ -178,6 +188,29 @@ pub const AGENTS_GUIDANCE_INVOKE: &str = "When using the task tool, specify the 
 /// `sessionTitle.ts` shape — short plain-text title, no preamble — so the
 /// reply cleans to a display line without JSON parsing at the consumer.
 pub const SESSION_TITLE_PROMPT: &str = "You name coding-agent sessions. Reply with a 3-7 word title for the conversation excerpt below. Reply with the title only: no quotes, no explanation, no punctuation at the end.";
+
+/// The per-turn recall selector's system prompt (contract 160 revision,
+/// 2026-09-02; the CC `SELECT_MEMORIES_SYSTEM_PROMPT` criteria verbatim):
+/// the small model picks at most five clearly-useful topic files from the
+/// manifest — uncertain means excluded, an empty return is fine. Relocated
+/// verbatim from the memory module (review fix PR-10/D7): this module is
+/// the single source for constant model-facing fragments, and the former
+/// inline const made the module doc's single-source claim false.
+pub const SELECT_MEMORIES_SYSTEM_PROMPT: &str = "You are selecting memories that will be useful to the assistant as it processes the user's query. You will be given the user's query and a list of available memory files with their filenames and descriptions.\n\nReturn a list of filenames for the memories that will clearly be useful (up to 5). Only include memories that you are certain will be helpful based on their name and description.\n- If you are unsure if a memory will be useful in processing the user's query, then do not include it in your list. Be selective and discerning.\n- If there are no memories in the list that would clearly be useful, feel free to return an empty list.\n";
+
+/// Builds the recall selector's request body (contract 160 revision): the
+/// selector prompt, then the query and the manifest, then the reply
+/// contract — the example reply keeps the model on the bare-stem format
+/// (without it, common free-form shapes silently match nothing; contract
+/// 160 second revision, finding 11). Single-sourced here with the selector
+/// prompt (review fix PR-10/D7); bytes identical to the former inline
+/// `format!` at the memory call site.
+#[must_use]
+pub fn recall_selection_request(query: &str, manifest: &str) -> String {
+    format!(
+        "{SELECT_MEMORIES_SYSTEM_PROMPT}\n\n## User query\n\n{query}\n\n## Available memory files\n\n{manifest}\n\nReply with up to five filenames, one per line, nothing else. Reply with nothing when none are clearly useful.\n\nExample reply:\nuser-role\nauth-cache"
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -240,40 +273,134 @@ mod tests {
         }
     }
 
-    /// The single string-literal extraction: one line, inside double quotes,
-    /// not a comment. A line containing CJK anywhere else (identifier-shaped
-    /// doc prose in tests is excluded by the production split; comments are
-    /// filtered here) is not a prompt-text hit.
+    /// The single string-literal extraction: a char-level scan over the
+    /// whole production text (review fix PR-9). The former per-line scan
+    /// reset `in_string` on every line, so continuation lines of a
+    /// multi-line literal (the `"\` continuation form
+    /// `MEMORY_LITERACY_SECTION` itself uses) were scanned as code and
+    /// their CJK slipped through the guard. Line comments and block
+    /// comments are skipped only outside strings (a `//` inside a literal
+    /// is content); `\"` / `\\` escapes keep the pairing honest; char
+    /// literals are consumed so a stray `'` cannot desync the quote state
+    /// (a lifetime like `'a` carries no closing quote and passes through).
     fn cjk_string_literals(production: &str) -> Vec<String> {
         let mut hits = Vec::new();
-        for line in production.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            // Extract every double-quoted span on the line; CJK inside one
-            // is a model-visible CJK literal.
-            let bytes: Vec<char> = trimmed.chars().collect();
-            let mut in_string = false;
-            let mut current = String::new();
-            for ch in bytes {
+        let mut chars = production.chars().peekable();
+        let mut in_string = false;
+        let mut current = String::new();
+        while let Some(ch) = chars.next() {
+            if in_string {
                 match ch {
+                    '\\' => {
+                        if let Some(escaped) = chars.next() {
+                            current.push('\\');
+                            current.push(escaped);
+                        }
+                    }
                     '"' => {
-                        if in_string && has_cjk(&current) {
+                        if has_cjk(&current) {
                             hits.push(current.clone());
                         }
-                        in_string = !in_string;
+                        in_string = false;
                         current.clear();
                     }
-                    _ => {
-                        if in_string {
-                            current.push(ch);
+                    _ => current.push(ch),
+                }
+            } else if ch == '"' {
+                in_string = true;
+                current.clear();
+            } else if ch == '/' && chars.peek() == Some(&'/') {
+                chars.next();
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+            } else if ch == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                while let Some(skipped) = chars.next() {
+                    if skipped == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            } else if ch == 'r' || ch == 'b' {
+                // Raw / byte string prefixes (r"…", r#"…"#, b"…", br#"…"#):
+                // their quotes are delimiters, not string content — consume
+                // through the terminator so embedded quotes cannot desync
+                // the state machine.
+                let mut lookahead = chars.clone();
+                let mut skip = 0usize; // chars between the prefix and the quote
+                let mut hashes = 0usize; // '#' count framing the terminator
+                if ch == 'b' && lookahead.peek() == Some(&'r') {
+                    lookahead.next();
+                    skip += 1;
+                }
+                while lookahead.peek() == Some(&'#') {
+                    lookahead.next();
+                    skip += 1;
+                    hashes += 1;
+                }
+                if lookahead.peek() == Some(&'"') {
+                    for _ in 0..skip {
+                        chars.next();
+                    }
+                    chars.next();
+                    consume_raw_string(&mut chars, hashes);
+                }
+            } else if ch == '\'' {
+                // Char literal — consume it whole so its quote cannot
+                // desync the string state. Shapes: '' (empty), 'x'
+                // (simple), '\x' (escape). A lifetime ('a, 'static) has no
+                // closing quote: when neither a closing quote nor an
+                // escape follows, only the apostrophe was real and it
+                // passes through.
+                let mut lookahead = chars.clone();
+                let a = lookahead.next();
+                let b = lookahead.next();
+                match (a, b) {
+                    (Some('\''), _) => {
+                        chars.next();
+                    }
+                    (Some(escaped), Some('\'')) => {
+                        chars.next();
+                        chars.next();
+                        let _ = escaped;
+                    }
+                    (Some('\\'), _) => {
+                        chars.next();
+                        let escaped = chars.next();
+                        if escaped != Some('\'') && chars.peek() == Some(&'\'') {
+                            chars.next();
                         }
                     }
+                    _ => {}
                 }
             }
         }
         hits
+    }
+
+    /// Consumes a raw-string body through its closing-quote terminator (a
+    /// `"` followed by `hashes` '#' characters). Bodies never reach the
+    /// CJK scan: their quotes are delimiters, not string state.
+    fn consume_raw_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, hashes: usize) {
+        loop {
+            match chars.next() {
+                Some('"') => {
+                    let mut closed = 0usize;
+                    while chars.peek() == Some(&'#') && closed < hashes {
+                        chars.next();
+                        closed += 1;
+                    }
+                    if closed == hashes {
+                        break;
+                    }
+                }
+                None => break,
+                _ => {}
+            }
+        }
     }
 
     #[test]
@@ -367,6 +494,48 @@ mod tests {
     }
 
     #[test]
+    fn test_cjk_guard_detects_multiline_literal_violations() {
+        // The PR-9 fix has teeth for the escape shape the former per-line
+        // scan missed: a `"\` multi-line literal's continuation lines ride
+        // the string state, so CJK there is flagged (the
+        // MEMORY_LITERACY_SECTION shape itself).
+        let literal = "pub const X: &str = \"\\\n第一行提示词\n第二行提示词\";";
+        assert!(
+            !cjk_string_literals(literal).is_empty(),
+            "CJK on a multi-line literal's continuation lines is flagged"
+        );
+        assert!(
+            cjk_string_literals("let x = 1; // 中文注释不触发\nlet y = 2;").is_empty(),
+            "inline comment CJK stays out"
+        );
+        assert!(
+            cjk_string_literals("/* 中文块注释不触发 */ let y = \"ok\";").is_empty(),
+            "block comment CJK stays out"
+        );
+        assert!(
+            cjk_string_literals("let c: char = '\"'; let s = \"中文\";")
+                .first()
+                .is_some_and(|hit| hit == "中文"),
+            "a char-literal quote does not desync the pairing"
+        );
+    }
+
+    #[test]
+    fn test_recall_selection_request_shape() {
+        // The relocated builder (PR-10/D7) keeps the exact bytes the memory
+        // call site used to format inline: selector prompt head, query and
+        // manifest sections, and the bare-stem example reply.
+        let request = super::recall_selection_request("how do I X", "- a.md: A\n- b.md: B");
+        assert!(
+            request.starts_with(super::SELECT_MEMORIES_SYSTEM_PROMPT),
+            "the selector prompt heads the request"
+        );
+        assert!(request.contains("## User query\n\nhow do I X"));
+        assert!(request.contains("## Available memory files\n\n- a.md: A"));
+        assert!(request.contains("Example reply:\nuser-role\nauth-cache"));
+    }
+
+    #[test]
     fn test_texts_are_english_only() {
         // Every constant in this module is English-only model-facing text.
         use super::*;
@@ -386,6 +555,15 @@ mod tests {
             ("SKILL_GUIDANCE_READ", SKILL_GUIDANCE_READ),
             ("SKILL_GUIDANCE_PATHS", SKILL_GUIDANCE_PATHS),
             ("AGENTS_GUIDANCE_INVOKE", AGENTS_GUIDANCE_INVOKE),
+            (
+                "AGENTS_LISTING_TRUNCATION_NOTE",
+                AGENTS_LISTING_TRUNCATION_NOTE,
+            ),
+            ("TOOL_LISTING_TRUNCATION_NOTE", TOOL_LISTING_TRUNCATION_NOTE),
+            (
+                "SELECT_MEMORIES_SYSTEM_PROMPT",
+                SELECT_MEMORIES_SYSTEM_PROMPT,
+            ),
         ] {
             assert!(!has_cjk(text), "{name} is English-only");
         }

@@ -316,6 +316,13 @@ pub struct AgentLoop {
     /// on-disk change like a removed `.git` flip a session-stable field
     /// mid-session and break the frozen prefix).
     environment_memo: Arc<RwLock<Option<crate::prompt::SessionPromptContext>>>,
+    /// The session-frozen LOCAL calendar day (review fix PR-3): read once
+    /// at the first prompt composition and reused verbatim — the prompt
+    /// tail's date rides the environment snapshot under the Full profile
+    /// and this memo directly under the Minimal profile (which skips
+    /// environment collection, contract 206). `ContextManager::current_date`
+    /// keeps the separate UTC wire-prefix face (contract 005 revision).
+    date_memo: Arc<RwLock<Option<chrono::NaiveDate>>>,
     /// The events of the most recent turn, retained after a terminal error so
     /// callers can inspect the error event a failed turn produced.
     last_events: Vec<Event>,
@@ -657,6 +664,7 @@ impl AgentLoop {
             context_manager: Arc::new(ContextManager::new(capability_window)),
             schema_memo: Arc::new(RwLock::new(None)),
             environment_memo: Arc::new(RwLock::new(None)),
+            date_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             events_mirror: Arc::new(std::sync::RwLock::new(Vec::new())),
             pending_events: Vec::new(),
@@ -887,15 +895,30 @@ impl AgentLoop {
     /// on the first call and reused verbatim afterwards. Prompt rebuilds
     /// (062/159 fingerprint path) ride this memo, so a mid-session on-disk
     /// change can never flip a session-stable environment field and break
-    /// the frozen prefix.
+    /// the frozen prefix. The snapshot's date is stamped from
+    /// [`Self::frozen_session_date`] — one clock read per session feeds
+    /// every date face (review fix PR-3).
     #[must_use]
     pub fn frozen_prompt_context(&self) -> crate::prompt::SessionPromptContext {
+        let date = self.frozen_session_date();
         let mut memo = self
             .environment_memo
             .write()
             .expect("environment memo lock");
-        memo.get_or_insert_with(|| crate::prompt::collect_context(self.context.cwd.as_path()))
-            .clone()
+        let context =
+            memo.get_or_insert_with(|| crate::prompt::collect_context(self.context.cwd.as_path()));
+        context.date = date;
+        context.clone()
+    }
+
+    /// The session-frozen LOCAL calendar day (review fix PR-3): read once
+    /// and memoized — the prompt tail composes from this frozen value, and
+    /// the Minimal profile (contract 206, no environment collection) reads
+    /// it directly instead of paying the snapshot's discovery probes.
+    #[must_use]
+    pub fn frozen_session_date(&self) -> chrono::NaiveDate {
+        let mut memo = self.date_memo.write().expect("date memo lock");
+        *memo.get_or_insert_with(crate::prompt::assembly_local_date)
     }
 
     /// Freezes the session system prompt (contract 005). The CLI wires trusted

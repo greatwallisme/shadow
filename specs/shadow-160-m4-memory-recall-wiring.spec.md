@@ -126,7 +126,11 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   MEMORY_DRIFT_CAVEAT（记忆是时点快照，引用前对当前现状验证，冲突以现况为准
   并更新源）、plan/task/memory 分工（非平凡实现的方案对齐用 plan、当前会话
   步进用 task、跨会话才用 memory）。主代理因此能在会话内主动保存记忆，不再
-  全靠回合末抽取代理。注入仍只经 compose 记忆层参数一条通道（守卫延续）
+  全靠回合末抽取代理。注入仍只经 compose 记忆层参数一条通道（守卫延续）。
+  [2026-09-26 评审修订 PR-10/D7] 召回选择器两段常量收编 prompt::texts 单源：
+  `SELECT_MEMORIES_SYSTEM_PROMPT` 与召回选择请求模板原内联于本模块、与
+  texts.rs「模型可见常量提示片段单源」声明相抵——搬家承载（字节不变、判据
+  同 CC 逐字不变），行为面既有场景不动
 - 受限工具面（2026-09-23 修订对齐 CC 3714.js tool filter，用户定夺）：
   抽取/dream 子代理经专用 PermissionGate 包装——read/grep/glob 放行；
   write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；**bash 按双

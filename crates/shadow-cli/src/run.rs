@@ -2693,17 +2693,28 @@ fn compose_session_prompt(
     // facts ride the session-frozen memo: a fingerprint rebuild re-composes
     // the prompt with the SAME snapshot the first assembly took, so no
     // on-disk change can flip a session-stable field mid-session.
-    let context = agent.frozen_prompt_context();
-    let cwd = context.cwd;
-    // Contract 206: Minimal keeps ONLY the CWD/Date tail — no environment
-    // block — and expands the standalone minimal baseline asset. The Full
-    // composition below is byte-identical to the pre-minimal shape.
+    // Contract 206 (review fix PR-12): Minimal resolves BEFORE any
+    // environment collection — its cheap cwd/date facts never pay the git
+    // walk and `which` probes the Full snapshot spends (the environment
+    // layer is None under Minimal regardless). Full collects the frozen
+    // session snapshot exactly as before (the 062/159 rebuild path rides
+    // the same memo).
     let minimal = startup_profile.is_minimal();
-    let environment = if minimal {
-        None
+    let (cwd, date, environment) = if minimal {
+        (
+            agent.tool_context().cwd.to_string_lossy().into_owned(),
+            agent.frozen_session_date(),
+            None,
+        )
     } else {
-        Some(&context.environment)
+        let context = agent.frozen_prompt_context();
+        (
+            context.cwd.clone(),
+            context.date,
+            Some(context.environment.clone()),
+        )
     };
+    let environment = environment.as_ref();
     let baseline = if minimal {
         shadow_core::prompt::BaselineSource::BundledMinimal
     } else {
@@ -2721,7 +2732,7 @@ fn compose_session_prompt(
         skills,
         agents,
         cwd: &cwd,
-        date: agent.context_manager().current_date().date_naive(),
+        date,
         environment,
     };
     shadow_core::prompt::compose_system_prompt(baseline, &layers, &tool_refs)
@@ -7378,6 +7389,13 @@ mod tests {
                                     || call.contains("set_system_prompt(system_prompt)")
                                     || call.contains(
                                         "set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT",
+                                    )
+                                    // PR-10/D7 relocated the selector prompt to
+                                    // the texts module; the call is the same
+                                    // recall-selector seed, now via the
+                                    // texts path.
+                                    || call.contains(
+                                        "set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT",
                                     );
                                 // Contract 187's composed child prefix (review
                                 // fix 187-F11): the subagent runtime installs the
@@ -7579,12 +7597,14 @@ mod tests {
             "feature sentence present: {prompt}"
         );
         assert!(
-            prompt.contains("<project-context>\n<project.md from "),
-            "Project tier marker block opens the layer:\n{prompt}"
+            prompt.contains("<project-context>\n＜project.md from "),
+            "Project tier marker block opens the layer (the choke-point hygiene \
+             renders the tier tags fullwidth, review fix PR-1/D1):\n{prompt}"
         );
         assert!(
-            prompt.contains("</project.md>\n\n</project-context>"),
-            "marker blocks close in order"
+            prompt.contains("＜/project.md＞\n</project-context>"),
+            "marker blocks close in order (no producer blank line before the \
+             layer close, review fix PR-13.1)"
         );
         let baseline_pos = prompt.find("# Shadow").expect("baseline present");
         let context_pos = prompt
@@ -7618,7 +7638,7 @@ mod tests {
                 "global",
             ),
             (
-                prompt.find("<project.md from ").expect("project block"),
+                prompt.find("＜project.md from ").expect("project block"),
                 "project",
             ),
             (
@@ -7660,8 +7680,8 @@ mod tests {
             "subdirectory document loaded: {prompt}"
         );
         assert!(
-            prompt.contains("<workspace.md from "),
-            "Workspace tier marker present"
+            prompt.contains("＜workspace.md from "),
+            "Workspace tier marker present (fullwidth under the PR-1 hygiene)"
         );
     }
 
@@ -10395,11 +10415,7 @@ mod tests {
             .clone();
         // The date placeholder comes from the SAME clock the composition
         // read, not the wall clock — the two can disagree around midnight.
-        let today = agent
-            .context_manager()
-            .current_date()
-            .date_naive()
-            .to_string();
+        let today = agent.frozen_session_date().to_string();
         assert_eq!(
             normalize_full_baseline(&prompt, &dir, &today),
             include_str!("../tests/fixtures/full_baseline_prompt.txt"),
@@ -10557,11 +10573,7 @@ mod tests {
         );
         let cwd_line = format!("Current working directory: {}", dir.display());
         assert!(prompt.contains(&cwd_line), "CWD line present: {prompt}");
-        let today = agent
-            .context_manager()
-            .current_date()
-            .date_naive()
-            .to_string();
+        let today = agent.frozen_session_date().to_string();
         assert!(
             prompt.contains(&format!("Today's date: {today}")),
             "Date line present"
@@ -10638,6 +10650,31 @@ mod tests {
         ] {
             assert!(!prompt.contains(marker), "zero discovery text: {marker}");
         }
+    }
+
+    #[test]
+    fn test_minimal_compose_skips_environment_collection() {
+        // Contract 206 revision (review fix PR-12): the Minimal branch
+        // resolves BEFORE any environment collection — the git walk and the
+        // `which` probes that `frozen_prompt_context` pays for never run
+        // under Minimal (the environment layer is None there regardless),
+        // while the Full arm keeps its session snapshot. The ordering is
+        // pinned structurally inside the composition function.
+        let source = include_str!("run.rs");
+        let start = source
+            .find("fn compose_session_prompt(")
+            .expect("composition fn present");
+        let tail = &source[start..];
+        let end = tail.find("\n/// ").map_or(tail.len(), |rel| rel);
+        let body = &tail[..end];
+        let minimal_pos = body.find("is_minimal()").expect("profile check present");
+        let snapshot_pos = body
+            .find("frozen_prompt_context()")
+            .expect("Full-arm snapshot call present");
+        assert!(
+            minimal_pos < snapshot_pos,
+            "the profile is resolved before any environment collection"
+        );
     }
 
     #[test]
@@ -10950,11 +10987,7 @@ mod tests {
             .system_prompt()
             .expect("prompt set")
             .clone();
-        let today = agent
-            .context_manager()
-            .current_date()
-            .date_naive()
-            .to_string();
+        let today = agent.frozen_session_date().to_string();
         assert_eq!(
             normalize_full_baseline(&prompt, &dir, &today),
             include_str!("../tests/fixtures/full_baseline_prompt.txt"),

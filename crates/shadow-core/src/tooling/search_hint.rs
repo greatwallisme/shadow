@@ -206,10 +206,11 @@ mod tests {
     use super::*;
 
     /// Every built-in tool with its authored hint, in `builtin_registry`
-    /// insertion order (the fixed eleven + contract 189's ask tool). The
-    /// name list doubles as the registry-shape guard: a tool added to
-    /// `builtin_registry` without a line here goes red on the name-set
-    /// assert below.
+    /// insertion order (ten core tools, the four task tools from 174, and
+    /// contract 189's ask tool — fifteen total; the former "fixed eleven"
+    /// comment predated the task-tool family). The name list doubles as the
+    /// registry-shape guard: a tool added to `builtin_registry` without a
+    /// line here goes red on the name-set assert below.
     fn builtin_hint_pairs() -> Vec<(&'static str, &'static str)> {
         vec![
             ("read", ReadTool.search_hint()),
