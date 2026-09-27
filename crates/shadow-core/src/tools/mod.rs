@@ -582,6 +582,19 @@ pub struct ToolContext {
     /// headless embedders and bare test contexts, which simply have no
     /// skills face.
     pub skill_gate: std::sync::OnceLock<crate::tools::skillgate::SharedSkillGate>,
+    /// The session's project-instruction snapshot (contract 023/159;
+    /// 2026-09-27 用户定夺·CC 对齐): the AGENTS.md/CLAUDE.md chain composed
+    /// ONCE at instruction-assembly time, rendered by the subagent runtime's
+    /// `compose_child_prefix` into the child prefix's project_context layer.
+    /// A shared cell, not a plain field: the runner's base context is a
+    /// wire-time clone, so the same shareable-slot shape as `ssh_session` /
+    /// `session_id` lets the loop-side assembly freeze the string and the
+    /// runner read it without a re-read or a post-wire install. First set
+    /// wins (the assembly-time snapshot freeze, 158/171); no tool reads
+    /// this — prompt composition only. Empty until the host sets it:
+    /// headless embedders and the Minimal profile (206 — no project walk)
+    /// keep the layer absent, byte-identical to the pre-decision prefix.
+    pub project_context: std::sync::Arc<std::sync::OnceLock<String>>,
     /// The live session identity (contract 174 revision, 2026-09-24):
     /// addresses the session task store. A shared cell, not a plain field,
     /// because shadow re-points the live session id at the harness fork
@@ -648,6 +661,7 @@ impl ToolContext {
             lsp_edit: None,
             lsp_diagnostics: None,
             skill_gate: std::sync::OnceLock::new(),
+            project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
@@ -787,6 +801,26 @@ impl ToolContext {
     /// loss; the loud assert lives only on the builder face.
     pub fn attach_skill_gate(&self, gate: crate::tools::skillgate::SharedSkillGate) {
         let _ = self.skill_gate.set(gate);
+    }
+
+    /// Freezes the session's project-instruction snapshot for the subagent
+    /// child prefix (contract 023/159; 2026-09-27 用户定夺·CC 对齐). Called
+    /// by the host at instruction-assembly time — the same face that
+    /// discovers the string for the parent prompt — so the parent prompt
+    /// and every child prefix render the SAME composed bytes. First set
+    /// wins: a later assembly on the same loop keeps the original snapshot
+    /// (the 158/171 freeze; the ignored `Err` here is the designed freeze
+    /// outcome, same shape as [`Self::attach_skill_gate`]). Returns whether
+    /// THIS call won the freeze.
+    pub fn set_project_context(&self, project_context: String) -> bool {
+        self.project_context.set(project_context).is_ok()
+    }
+
+    /// The frozen project-instruction snapshot, for prompt composition
+    /// (`compose_child_prefix`); empty until the host freezes one.
+    #[must_use]
+    pub fn project_context(&self) -> &str {
+        self.project_context.get().map_or("", String::as_str)
     }
 
     /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract

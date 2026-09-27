@@ -25,6 +25,13 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 - live 转发：`SubagentRuntime` 每 spawn 持 `mpsc::Sender<Event>`，子循环事件产出即 send；父循环转发 `emit_event` 统一分配 seq；`drain_events` 保留为中断兜底收割
 - 落盘策略=摘要落盘：入盘 `SubagentStart`（含 fingerprint/depth）/ `SubagentStop` / `SubagentUsage`；子 TextDelta/ToolCall/ToolResult 流 **TUI live-only 不入盘**
 - `SubagentUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens, rounds, duration_ms }` 新事件 kind，min_session_version = 12（187-F23 修订：归因字段删除，统一走 origin；原 v11 形态含 kind 内 subagent_id/agent_name 与 origin 重复编码，两份可不一致且无守卫）
+- [2026-09-27 评审备案 Obs2] usage 行不可跨 depth 相加：父回合聚合面（`aggregate_usage`）
+  对子 events 里**所有** `TurnUsage` 帧求和，孙代帧随子 events 一并计入——子的
+  `SubagentUsage` 天然含孙代 token，孙代又自发表一条自己的 `SubagentUsage`。这是
+  设计文档 D6「孙代事件计入父回合聚合预算面」的既定方向，非缺陷；但审计/计费面
+  若按行求和会把同一 token 计到两个 depth 上重复计数。定案：`SubagentUsage` 行的
+  语义是「该 subagent_id 名下完整子树的总消耗」，跨 depth 求和禁绝，只按单一
+  depth（通常 depth 1）取行
 - 深度守卫：`SubagentSpec.max_depth` 默认 1（[2026-09-25 用户定夺] 孙代理退役为**默认不可达**：
   原默认 2 允许一层孙代，评审 AG-2 实证 relay 覆写孙代身份产生假生命周期，且单层委派已满足
   现有消费面；深度机制（穿参/`child_may_spawn`/`with_max_depth`/wire `depth` 字段/TUI 显示）

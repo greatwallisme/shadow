@@ -278,6 +278,7 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         lsp_edit: None,
         lsp_diagnostics: None,
         skill_gate: std::sync::OnceLock::new(),
+        project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
         session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
     };
     let result = tool

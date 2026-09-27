@@ -2813,6 +2813,14 @@ pub(crate) fn apply_project_instructions_with_globals(
     }
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
+    // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): freeze the SAME
+    // composed string into the tool context's shared slot so every
+    // subagent child prefix renders the project instructions the parent
+    // prompt carries — one discovery, one freeze, both faces byte-identical
+    // (first set wins; a late recompose keeps the original snapshot).
+    let _frozen_first = agent
+        .tool_context()
+        .set_project_context(project_context.clone());
     let (skills, skill_warnings, discovered) =
         skills_layer_with_diagnostics(&agent.tool_context().cwd, skills_global_dir, trusted);
     for warning in &skill_warnings {

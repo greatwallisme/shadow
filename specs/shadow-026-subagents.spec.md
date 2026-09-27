@@ -54,6 +54,27 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   `RwLock<Option<NaiveDate>>`，一次时钟读喂两面；原「runtime 构造时各自
   冻结」仍可能跨午夜分歧（`with_session_date` 生产零调用即其证），
   共享槽使「子日期=父日期」由装配结构保证而非约定
+- [2026-09-27 评审修订 S-9] 子代理前缀渲染可派发代理清单：`compose_child_prefix`
+  在该子可再 spawn（`child_may_spawn`）时把运行时已注册 spec 经同一
+  `agents_listing_layer` 单源渲染进 agents 层——task 工具描述与 schema 指向的
+  available_agents listing 在任何可达配置下都真实存在（原 agents 层恒空串，
+  绑定措辞指向子提示词中不存在的清单，模型只能猜名或退回默认 spec；D9 后
+  默认 `max_depth=1` 子代理结构性无 task 工具，缺陷仅 `max_depth>=2` 配置可达）。
+  不可再 spawn 的子代理前缀保持无清单段（无 task 工具即无指引义务；
+  `agents_listing_layer` 对空集返回空串，组合器整段省略语义不变）
+- [2026-09-27 用户定夺·CC 对齐] 子代理继承项目指令（渲染进 `project_context` 层）：
+  项目指令（023/159 AGENTS.md/CLAUDE.md 链的**装配时冻结快照**）经生产装配单点
+  注入 runtime，由 `compose_child_prefix` 渲染——原恒空串使 023/159
+  治理下的会话其子代理看不到项目指令。CC 取证（参考克隆
+  `AgentTool/runAgent.ts`）：子代理 userContext 默认含 claudeMd，仅内建只读
+  Explore/Plan 带 `omitClaudeMd` opt-out；shadow 子代理是会 edit/write 的
+  行动代理（对应 CC 自定义代理=继承），「只读代理不执行规则」的剥离理由
+  不成立。继承面=装配时冻结串（会话中途盘上变化不回灌，158 快照纪律同
+  约束）；未注入的直构 runtime（headless 测试形态）该段缺席，行为不变
+- [2026-09-27 评审备案 Obs3] 嵌入方权限门不对称定案备案（`RestrictedGate` fail-closed）：
+  子代理内 `RestrictedGate` 在父 gate 缺席时一律 Deny，而外层工具面在
+  `ctx.permission` 为 None 时直接放行（无 gate 即无检查面）——SDK 嵌入方若
+  不自带 `with_permission`，子代理比父更严。此为有意的收紧不放松，备案免复评
 
 ## 边界
 
@@ -111,7 +132,7 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
     层级: 单元
   假设 子代理尝试危险操作
   当 权限管线处理
-  那么 操作被阻断
+  那么 操作被阻断（嵌入方权限门不对称评审备案 Obs3：`RestrictedGate` 一律 Deny）
 
 场景: 并行扇出不实现
   测试:
@@ -172,6 +193,23 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   当 构建子代理注册表
   那么 该工具在子注册表 `is_builtin` 为假（层随名携带），内建工具仍为真
     （206 提醒边界不在子代理误触发）
+
+场景: 子代理前缀携带可派发代理清单（2026-09-27 评审新增 S-9）
+  测试:
+    过滤: test_child_prefix_lists_dispatchable_agents
+    层级: 单元
+  假设 max_depth>=2 使深度 1 子代理保留 task 工具且运行时注册多个 spec
+  当 组合该子代理前缀
+  那么 前缀含 available_agents 清单段（与父面同一 agents_listing_layer 单源，
+    同名同描述）；不可再 spawn 的子代理（默认 max_depth=1）前缀无该段
+
+场景: 子代理继承项目指令渲染进子前缀（2026-09-27 用户定夺新增）
+  测试:
+    过滤: test_child_prefix_carries_project_context
+    层级: 单元
+  假设 生产装配单点注入项目指令冻结快照
+  当 组合子代理前缀
+  那么 前缀 project_context 层携带同源冻结串；未注入的直构 runtime 该段缺席
 
 ## 排除范围
 

@@ -30,6 +30,12 @@ satisfies: [REQ-SHADOW-024]
 - 空 `topic:` 视同未声明（2026-09-23 修订）：空白值不作 topic 合并键，
   两份空白 `topic:` 文档互不吞并、各自存活
 - 注入：作为稳定前缀注入系统提示（`prefix_inject`）；变更视为系统提示变化触发缓存重建
+  [2026-09-27 用户定夺·分发面扩展] 项目指令消费面扩展至子代理：装配时冻结的
+  同源合并串经生产装配单点注入 subagent runtime，由 `compose_child_prefix`
+  渲染进子代理前缀 project_context 层（026 同日修订）——023/159 治理下的
+  会话其子代理不再看不到项目指令；CC 对齐（参考克隆 `runAgent.ts`：子代理
+  userContext 默认含 claudeMd，仅内建只读代理 opt-out）。消费的是装配时冻结
+  快照，本面「装配时读盘一次、中途变化不回灌」纪律对子代理前缀同约束
 - 注入块定界符逃逸 2026-09-23 修订（033 纪律参数化）：渲染面将内容中命中的
   全部层级 `<{tier}.md from ` 前缀与 `</{tier}.md>` 改写为 `ESCAPED_BEGIN_TAG` /
   `ESCAPED_END_TAG` 固定拼写（单源 `shadow_sanitize::escape_delimiter_pairs`；

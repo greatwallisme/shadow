@@ -540,6 +540,13 @@ impl SubagentRuntime {
         // 子代理不注入 gate is structural — the field simply does not exist
         // on a child context).
         child_context.lsp_edit.clone_from(&self.context.lsp_edit);
+        // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): the frozen
+        // project-instruction snapshot rides every generation — the shared
+        // slot means a grandchild prefix renders the same session string
+        // the parent composed once at assembly (never a per-spawn re-read).
+        child_context
+            .project_context
+            .clone_from(&self.context.project_context);
         // Contract 181: the image gate is a session capability, not a
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.
@@ -1043,16 +1050,46 @@ impl SubagentRuntime {
             .iter()
             .map(|(n, d)| (n.as_str(), d.as_str()))
             .collect();
+        // Review fix S-9 (contract 026, 2026-09-27): the task tool's
+        // description and schema point at the available_agents listing — a
+        // child that keeps the task tool (this spawn's depth still admits a
+        // deeper generation) must see the SAME listing its parent saw, or
+        // the bound wording points at a section that does not exist in its
+        // only-latched prompt. Rendered from THIS runtime's spec table
+        // through the same `agents_listing_layer` single source the parent
+        // face uses; a child whose registry dropped `task` (the default
+        // max_depth=1 after D9) carries no listing — no task tool, no
+        // listing obligation. The listing is session-stable (the spec table
+        // is fixed at wiring), so the fingerprint material cannot drift
+        // mid-session.
+        let agent_pairs = if child_may_spawn(depth + 1, self.max_depth) {
+            self.spec_pairs_impl()
+        } else {
+            Vec::new()
+        };
+        let agent_refs: Vec<(&str, &str)> = agent_pairs
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        let agents_listing = crate::prompt::agents_listing_layer(&agent_refs);
         let cwd = self.context.cwd.to_string_lossy();
         // The definition body rides the composer's own content-layer slot
         // (the trusted-instructions layer, boundary-wrapped by the markers
         // like any injected text) — no side composition rule is invented.
         let layers = crate::prompt::PromptLayers {
             user_instructions: identity.as_str(),
-            project_context: "",
+            // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): the child
+            // inherits the session's project-instruction snapshot — the
+            // SAME assembly-time frozen string the parent prompt carries,
+            // shared through the context slot (no per-spawn re-read, the
+            // 158 snapshot discipline). CC's own shape: subagent contexts
+            // include the claudeMd hierarchy by default, only read-only
+            // built-ins opt out; a shadow child that edits and writes is
+            // the acting-agent analog, so the drop rationale cannot apply.
+            project_context: self.context.project_context(),
             memory: "",
             skills: "",
-            agents: "",
+            agents: agents_listing.as_str(),
             cwd: cwd.as_ref(),
             // The session-frozen local calendar day (review fix PR-3/D3,
             // review round hardening): the slot SHARED with the parent loop

@@ -627,8 +627,10 @@ struct RequestCache {
 /// vec holds child payloads next to the runtime's own lifecycle records,
 /// so both faces MUST draw from the same counter — the child-local seqs
 /// each child turn restarts from 1 collided with the len+1 series here
-/// (start seq 1, first payload seq 1, …), and the parent loop's live
-/// dedup key rides exactly that pair.
+/// (start seq 1, first payload seq 1, …). The seq feeds ONLY the append
+/// order: the live dedup key is the record-identity fingerprint
+/// (2026-09-25 review revision AG-7 — the seq is deliberately not keyed,
+/// see `renumber_tail`).
 #[must_use]
 pub(crate) fn next_seq(events: &[Event]) -> u64 {
     next_seq_at(events.len())

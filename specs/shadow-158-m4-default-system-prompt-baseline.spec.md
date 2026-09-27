@@ -109,6 +109,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   指令文件后须即时生效，一次可归因的全破换实时性）
 - 子代理独立性：task 子代理系统提示词由其 agent spec 承载，不经主会话基线
   组合叠加（避免双身份冲突；148 边界装配面不动）
+  [2026-09-27 评审修订 Obs4] 措辞归真（187 为权威）：子前缀并非「不经基线」
+  ——实现经同一 `compose_system_prompt` 组合（Bundled baseline + spec 定义
+  正文 + 工具表），原句「不经主会话基线组合叠加」与实现字面冲突；定义正文
+  走 trusted-instructions 内容层（边界包裹同任意注入文本），非主会话
+  user_instructions 叠加，双身份冲突防在意图层面成立。同日再扩充组合公式：
+  + 可派发代理清单段（仅当该子可再 spawn，026 S-9 修订）与 + 项目指令
+  （023/159 链继承，026 同日用户定夺），其余层保持空（memory/skills 不进
+  子代理前缀）
 - 三入口接线：apply_project_instructions 升级为经 compose_system_prompt 装配，
   run / interactive / rpc 同点生效；无任何配置时也携带基线——空系统提示词
   启动形态被结构守卫禁绝；装配时序维持 143/147 既有约束——组合发生在
