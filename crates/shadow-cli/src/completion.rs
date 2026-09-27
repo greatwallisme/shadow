@@ -87,29 +87,16 @@ pub fn build_sources(command_entries: &[(String, String)], skills: &[Skill]) -> 
 /// The global skills directory (contract 142 wiring, 171 Option-fix):
 /// mirrors the global config layer's platform base (contract 008) so
 /// `~/.shadow/skills` (unix) / `%USERPROFILE%\.shadow\skills` (windows)
-/// is discovered alongside the project tree. `None` when no home base is
+/// is discovered alongside the project tree. The home base resolves from
+/// the `shadow_protocol::platform` single source — no local `HOME` /
+/// `USERPROFILE` read may reappear here. `None` when no home base is
 /// determinable — NEVER a cwd-relative fallback (`shadow/skills` would
 /// resolve against the process CWD, letting a repository-supplied directory
 /// impersonate the operator's global skills; the same defect 159 removed
-/// from the instructions loader). Empty environment values count as unset.
+/// from the instructions loader).
 #[must_use]
 pub fn global_skills_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        global_skills_dir_from(
-            std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-        )
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        global_skills_dir_from(
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-        )
-    }
+    global_skills_dir_from(shadow_protocol::platform::home_dir())
 }
 
 /// The pure core of [`global_skills_dir`]: joins `home/.shadow/skills`,

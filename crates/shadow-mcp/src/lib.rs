@@ -26,8 +26,8 @@ pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
 pub use tool::{McpTool, McpToolSkipReason, register_mcp_tools};
 pub use wiring::{
     HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpServerReport, McpToolSummary, McpWiringServer,
-    McpWiringWarning, ReservedHandle, handshake_all, is_sse_dialect, register_from_catalog,
-    register_wired, wire_mcp_servers, wire_mcp_servers_with_reports,
+    McpWiringWarning, REGISTRATION_WARNING_LABEL, ReservedHandle, handshake_all, is_sse_dialect,
+    register_from_catalog, register_wired, wire_mcp_servers, wire_mcp_servers_with_reports,
 };
 
 #[cfg(test)]

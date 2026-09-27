@@ -35,6 +35,76 @@ mod tests {
     /// catalog HOME-swap integration tests).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Paths allowed to read the platform home variables directly: this
+    /// module (the single source itself) and the contract-120 known_hosts
+    /// face (its own `~/.ssh` base with the pinned `HOME` → `USERPROFILE`
+    /// fallback chain — a documented exception, not a stray copy).
+    fn allowed_local_home_reader(path: &str) -> bool {
+        path.ends_with("shadow-protocol/src/platform.rs") || path.ends_with("shadow-ssh/src/lib.rs")
+    }
+
+    #[test]
+    fn no_local_home_reads_outside_the_single_source() {
+        // Structural guard (contract 186 revision, MC-8 sweep, review
+        // fix): no non-test src file outside the allowlist may read
+        // `HOME` / `USERPROFILE` directly. Every crate consumes this
+        // module instead; a new local read turns the whole-workspace scan
+        // red here, not six months later as a fifth sibling copy.
+        // `<workspace>/crates`: the manifest dir is `<crates>/shadow-protocol`.
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        let mut stack = vec![crates_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let is_src_rs = path
+                    .components()
+                    .any(|component| component.as_os_str() == "src")
+                    && path.extension().is_some_and(|ext| ext == "rs");
+                let is_test_module = path.file_name().is_some_and(|name| name == "tests.rs");
+                if !is_src_rs || is_test_module {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                // Only the non-test region of each file: test modules
+                // legitimately manipulate the environment.
+                let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+                let hits_local_read = non_test.contains("var_os(\"HOME\")")
+                    || non_test.contains("var_os(\"USERPROFILE\")");
+                if hits_local_read && !allowed_local_home_reader(&path.to_string_lossy()) {
+                    offenders.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "local HOME/USERPROFILE reads outside the platform single source \
+             (consume shadow_protocol::platform::home_dir instead): {offenders:?}"
+        );
+        // Guard precondition: the scan actually traversed the workspace
+        // and found the allowlisted faces.
+        let saw_platform = std::fs::read_to_string(
+            crates_dir
+                .join("shadow-protocol")
+                .join("src")
+                .join("platform.rs"),
+        )
+        .is_ok_and(|source| source.contains("var_os(\"HOME\")"));
+        assert!(
+            saw_platform,
+            "guard precondition: the single source is in scan range"
+        );
+    }
+
     #[test]
     fn home_dir_reads_platform_variable_and_filters_empty() {
         let _guard = HOME_LOCK

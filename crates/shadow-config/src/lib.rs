@@ -1142,16 +1142,9 @@ fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
 /// private env-source twin applies (an empty home would resolve against
 /// the process CWD and let a repository-planted file impersonate the
 /// trusted global layer). Home resolution consumes the
-/// `shadow_protocol::platform` single source (review finding MC-8): no
-/// local env read may reappear here.
-#[cfg(not(target_os = "windows"))]
-#[must_use]
-pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
-    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("shadow.toml"))
-}
-
-/// The windows twin (`<USERPROFILE>\.shadow\shadow.toml`).
-#[cfg(target_os = "windows")]
+/// `shadow_protocol::platform` single source (review finding MC-8): the
+/// platform split lives THERE, so this face carries no `#[cfg]` twin of
+/// its own and no local env read may reappear here.
 #[must_use]
 pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
     shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("shadow.toml"))
@@ -1161,17 +1154,10 @@ pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
 /// `<HOME>/.shadow/file-history` (`<USERPROFILE>\.shadow\file-history` on
 /// windows) — the same dedicated dot-directory discipline as
 /// [`platform_global_config_path`] (XDG/APPDATA deliberately not
-/// consulted) and the same empty-home unset rule. `None` when the home is
-/// unset or empty: checkpointing then assembles off (no home, no blob
-/// store — the fail-open shape at the assembly face).
-#[cfg(not(target_os = "windows"))]
-#[must_use]
-pub fn file_history_dir() -> Option<std::path::PathBuf> {
-    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("file-history"))
-}
-
-/// The windows twin (`<USERPROFILE>\.shadow\file-history`).
-#[cfg(target_os = "windows")]
+/// consulted) and the same empty-home unset rule, resolved from the same
+/// platform single source. `None` when the home is unset or empty:
+/// checkpointing then assembles off (no home, no blob store — the
+/// fail-open shape at the assembly face).
 #[must_use]
 pub fn file_history_dir() -> Option<std::path::PathBuf> {
     shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("file-history"))

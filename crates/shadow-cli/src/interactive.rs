@@ -3128,6 +3128,28 @@ struct TuiLoop<'a> {
     title_pending: bool,
 }
 
+/// The toolset-correction notice texts, one per `toolset_changed` report
+/// (contract 186 revision, review finding MC-2 + review fix): the single
+/// source the wiring arm emits and the shape test pins — the corrected
+/// server is NAMED, never a silent prefix fix. The texts promise "table
+/// rebuilt", so the wiring arm emits them only after the rebuild actually
+/// ran; the deferred arm (no assembly snapshot) keeps its own truthful
+/// "rebuild skipped" notice instead.
+fn toolset_changed_notices<'a>(
+    reports: impl Iterator<Item = &'a shadow_mcp::McpServerReport>,
+) -> Vec<String> {
+    reports
+        .filter(|report| report.toolset_changed)
+        .map(|report| {
+            format!(
+                "mcp {} toolset changed ({} tools now); table rebuilt",
+                report.name,
+                report.tools.len()
+            )
+        })
+        .collect()
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "terminal select loop: one screen of key handling plus the turn driver"
@@ -3595,18 +3617,6 @@ async fn event_loop(
                         report.tools.len()
                     ));
                 }
-                // Post-handshake verification corrections (contract 186
-                // revision, review finding MC-2): a catalog hit whose fresh
-                // tools/list disagreed with the cached table dropped its
-                // stale reserved slots and re-registered — the operator is
-                // told the toolset moved, never silently corrected.
-                for report in mcp_reports.iter().filter(|report| report.toolset_changed) {
-                    model.warn_notice(format!(
-                        "mcp {} toolset changed ({} tools now); table rebuilt",
-                        report.name,
-                        report.tools.len()
-                    ));
-                }
                 for name in &mcp_failed {
                     model.warn_notice(format!("mcp {name} failed"));
                 }
@@ -3615,10 +3625,7 @@ async fn event_loop(
                 // face the run entry uses (one single source, never a second
                 // mapping) — visible to audit and a later resume.
                 if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_ref()) {
-                    let events = crate::run::wiring_error_events(&wiring_warnings);
-                    if !events.is_empty() {
-                        let _ = store.append_batch(sid, &events);
-                    }
+                    crate::run::append_wiring_error_events(store, sid, &wiring_warnings);
                 }
                 // Only a GENUINE registration (a catalog-miss server whose
                 // tools just landed) — or a verification correction (a
@@ -3627,9 +3634,14 @@ async fn event_loop(
                 // re-connected reserved slots in place — the prefix bytes
                 // are unchanged, so the schema memo stays valid and the
                 // rebuild is skipped (contract 186 zero-rebuild face).
+                let toolset_changed_reports: Vec<&shadow_mcp::McpServerReport> = mcp_reports
+                    .iter()
+                    .filter(|report| report.toolset_changed)
+                    .collect();
                 let landed_new_tools = mcp_reports
                     .iter()
-                    .any(|report| !reserved_names.contains(&report.name) || report.toolset_changed);
+                    .any(|report| !reserved_names.contains(&report.name))
+                    || !toolset_changed_reports.is_empty();
                 if landed_new_tools {
                     // The assembly snapshot must exist by now (build_agent
                     // fills it before the loop starts); a missing snapshot
@@ -3638,6 +3650,20 @@ async fn event_loop(
                     if let Some(layers) = mcp_background.layers.clone() {
                         let rebuilt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
                         agent.toolset_changed_rebuild(rebuilt);
+                        // Post-handshake verification corrections (contract
+                        // 186 revision, review finding MC-2): a catalog hit
+                        // whose fresh tools/list disagreed with the cached
+                        // table dropped its stale reserved slots and
+                        // re-registered — the operator is told the toolset
+                        // moved, never silently corrected. The notice fires
+                        // ONLY where the rebuild actually happened (review
+                        // fix): the defensive deferred arm above already
+                        // says "rebuild skipped", and pairing it with
+                        // "table rebuilt" would contradict itself while the
+                        // stale table stayed.
+                        for notice in toolset_changed_notices(mcp_reports.iter()) {
+                            model.warn_notice(notice);
+                        }
                     } else {
                         model.warn_notice(
                             "mcp wiring landed before prompt assembly; rebuild skipped".to_owned(),
@@ -7684,7 +7710,9 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use super::{completion_slash_entries, host_args_notice, mcp_pending_count};
+    use super::{
+        completion_slash_entries, host_args_notice, mcp_pending_count, toolset_changed_notices,
+    };
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -9727,21 +9755,26 @@ mod tests {
         assert_eq!(notice, "mcp docs-rs ready (2 tools)");
         let failed = "context7";
         assert_eq!(format!("mcp {failed} failed"), "mcp context7 failed");
-        // Contract 186 revision (review finding MC-2): the post-handshake
-        // verification correction names the moved toolset — never a silent
-        // prefix fix.
+        // Contract 186 revision (review finding MC-2, review fix): the
+        // correction notices come from the SAME helper the wiring arm
+        // emits — the moved toolset is NAMED and only the changed server
+        // appears, never a silent prefix fix and never a notice for a
+        // landing that kept the table.
         let changed = shadow_mcp::McpServerReport {
             toolset_changed: true,
             ..report.clone()
         };
-        let correction = format!(
-            "mcp {} toolset changed ({} tools now); table rebuilt",
-            changed.name,
-            changed.tools.len()
+        let notices =
+            toolset_changed_notices([report.clone(), changed.clone(), report.clone()].iter());
+        assert_eq!(
+            notices,
+            vec!["mcp docs-rs toolset changed (2 tools now); table rebuilt".to_owned()],
+            "exactly the toolset_changed server is named"
         );
         assert_eq!(
-            correction,
-            "mcp docs-rs toolset changed (2 tools now); table rebuilt"
+            toolset_changed_notices([report.clone()].iter()),
+            Vec::<String>::new(),
+            "an agreed landing produces no correction notice"
         );
     }
 

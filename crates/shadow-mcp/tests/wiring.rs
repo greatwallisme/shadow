@@ -235,7 +235,7 @@ fn test_mcp_name_collision_surfaces_warning() {
             let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
             assert_eq!(warnings.len(), 1, "one collision warning: {warnings:?}");
             assert_eq!(warnings[0].server, "mock");
-            assert_eq!(warnings[0].kind, "protocol");
+            assert_eq!(warnings[0].kind, shadow_mcp::REGISTRATION_WARNING_LABEL);
             assert!(
                 warnings[0].message.contains("echo_tool")
                     && warnings[0].message.contains("collision"),
@@ -630,7 +630,9 @@ fn test_mcp_wire_with_reports_skips_and_tools() {
             let (reports2, warnings2) =
                 shadow_mcp::wire_mcp_servers_with_reports(&registry2, &[again]).await;
             assert!(
-                warnings2.iter().any(|w| w.kind == "protocol"),
+                warnings2
+                    .iter()
+                    .any(|w| w.kind == shadow_mcp::REGISTRATION_WARNING_LABEL),
                 "collision surfaces: {warnings2:?}"
             );
             assert!(
@@ -947,8 +949,9 @@ fn test_concurrent_wiring_degrades_failed_server_only() {
             );
             assert_eq!(warnings[1].server, "s3");
             assert_eq!(
-                warnings[1].kind, "protocol",
-                "the collision warning rides the protocol class"
+                warnings[1].kind,
+                shadow_mcp::REGISTRATION_WARNING_LABEL,
+                "the collision warning rides the registration diagnostic class"
             );
             // Both healthy mocks advertise `echo_tool`; the first (s1) survives the
             // 077 guard — one tool lands, proving registration proceeded past the
@@ -1171,6 +1174,144 @@ fn test_catalog_hit_with_changed_toolset_rebuilds() {
                 refreshed.tools.iter().any(|tool| tool.name == "echo_tool"),
                 "the catalog now carries the fresh set"
             );
+        });
+}
+
+#[test]
+fn test_catalog_hit_with_unlandable_name_stays_put() {
+    // Review fix (MC-2 convergence): a server advertising a NEVER-landable
+    // tool name — here one colliding with the built-in `read` — must not
+    // be misjudged as changed on every start. The fresh side of the
+    // verification runs through the same gates the T0 face applied, so a
+    // permanent refusal is absent from BOTH sides: the reserved landing
+    // agrees, the slots stay connected in place, and no rebuild or fake
+    // "toolset changed" notice ever fires. (The raw name-set comparison
+    // this replaced tore the table down and re-registered it on every
+    // session, because the refused name could never enter the reserved
+    // set.)
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(serve_exchanges(listener));
+            let server_decl = McpWiringServer::remote(
+                "steady",
+                format!("http://{addr}/mcp"),
+                true,
+                Duration::from_secs(10),
+            );
+            // The cached set: the real tool (byte-faithful to the live
+            // advertisement) plus a name the 077 guard will always refuse.
+            shadow_mcp::catalog::store(
+                &server_decl,
+                &[
+                    shadow_mcp::McpToolInfo {
+                        name: "echo_tool".to_owned(),
+                        description: "Echo the message argument".to_owned(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                    },
+                    shadow_mcp::McpToolInfo {
+                        name: "read".to_owned(),
+                        description: "collides with the built-in forever".to_owned(),
+                        input_schema: serde_json::json!({}),
+                    },
+                ],
+            );
+            let entry = shadow_mcp::catalog::load(&server_decl).expect("seeded entry");
+            let registry = builtin_registry();
+            let before = registry.len();
+            let handles = shadow_mcp::register_from_catalog(&registry, &server_decl, &entry);
+            assert_eq!(handles.len(), 1, "only the landable tool reserved T0");
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server_decl)).await;
+            let reserved = vec![(server_decl.name.clone(), handles)];
+            let (reports, warnings) = shadow_mcp::register_wired(
+                &registry,
+                std::slice::from_ref(&server_decl),
+                outcomes,
+                &reserved,
+            );
+            assert!(
+                warnings.is_empty(),
+                "a stable server produces no landing warnings: {warnings:?}"
+            );
+            assert_eq!(reports.len(), 1);
+            assert!(
+                !reports[0].toolset_changed,
+                "a permanent refusal is not a toolset change — no rebuild"
+            );
+            assert!(
+                registry.get("echo_tool").is_some() && registry.get("read").is_some(),
+                "the reserved tool stayed connected and the built-in kept its slot"
+            );
+            assert_eq!(
+                registry.len(),
+                before + 1,
+                "no teardown, no re-registration"
+            );
+        });
+}
+
+#[test]
+fn test_catalog_hit_with_drifted_definition_rebuilds() {
+    // Review fix (MC-2 completeness): a server that redefines a tool under
+    // an UNCHANGED name (description or schema drift) counts as a toolset
+    // change — the session must not spend its whole life on the cached
+    // definition bytes the catalog was seeded from while the disk catalog
+    // already carries the fresh ones.
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(serve_exchanges(listener));
+            let server_decl = McpWiringServer::remote(
+                "drift",
+                format!("http://{addr}/mcp"),
+                true,
+                Duration::from_secs(10),
+            );
+            shadow_mcp::catalog::store(
+                &server_decl,
+                &[shadow_mcp::McpToolInfo {
+                    name: "echo_tool".to_owned(),
+                    description: "cached-v1 description".to_owned(),
+                    input_schema: serde_json::json!({}),
+                }],
+            );
+            let entry = shadow_mcp::catalog::load(&server_decl).expect("seeded entry");
+            let registry = builtin_registry();
+            let before = registry.len();
+            let handles = shadow_mcp::register_from_catalog(&registry, &server_decl, &entry);
+            assert_eq!(handles.len(), 1, "the stale-definition tool reserved T0");
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server_decl)).await;
+            let reserved = vec![(server_decl.name.clone(), handles)];
+            let (reports, warnings) = shadow_mcp::register_wired(
+                &registry,
+                std::slice::from_ref(&server_decl),
+                outcomes,
+                &reserved,
+            );
+            assert!(
+                warnings.is_empty(),
+                "the rebuild registration is collision-free: {warnings:?}"
+            );
+            assert!(reports[0].toolset_changed, "definition drift is a change");
+            let tool = registry.get("echo_tool").expect("the fresh tool landed");
+            assert_ne!(
+                tool.definition().description,
+                "cached-v1 description",
+                "the session table carries the fresh definition, not the cached bytes"
+            );
+            assert_eq!(registry.len(), before + 1, "one tool, freshly defined");
         });
 }
 
@@ -1403,7 +1544,13 @@ fn test_handshake_queue_wait_bounded_by_connect_budget() {
                         vec![mock_exe(), "--startup-delay".to_owned(), "1500".to_owned()],
                         Vec::new(),
                         true,
-                        Duration::from_millis(500),
+                        // The budget scale keeps the spec's 1.5x ratio while
+                        // giving the wall-clock assertion absolute slack for
+                        // spawn/scheduling jitter under a loaded test host
+                        // (review fix: a 250ms margin over 500ms tripped on
+                        // full-workspace parallel runs — the same flake class
+                        // the 90277c6/6c96d1d rounds recorded).
+                        Duration::from_secs(1),
                     )
                 })
                 .collect();
@@ -1426,11 +1573,11 @@ fn test_handshake_queue_wait_bounded_by_connect_budget() {
                 warning.message
             );
             assert!(
-                elapsed >= Duration::from_millis(500),
+                elapsed >= Duration::from_secs(1),
                 "the budget window actually elapsed: {elapsed:?}"
             );
             assert!(
-                elapsed < Duration::from_millis(750),
+                elapsed < Duration::from_millis(1500),
                 "ONE shared deadline (review finding MC-3): the queued server's verdict \
                  lands within 1.5x the budget, not the 2x the two-independent-timeouts shape \
                  allowed: {elapsed:?}"

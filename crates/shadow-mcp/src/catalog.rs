@@ -11,9 +11,11 @@
 //! holds ≥99% from turn one. When the handshake later completes, the real
 //! client fills the reserved tool slot in place: no registry mutation, no
 //! prefix change, no miss. The reserved landing VERIFIES the catalog
-//! against the fresh `tools/list` (the wiring face compares name sets):
-//! a server that upgraded under an unchanged declaration is dropped from
-//! the reserved face and re-registered from the fresh advertisement — the
+//! against the fresh `tools/list` (the wiring face compares the landing
+//! set: the tools that clear the T0 gates, by name AND definition
+//! bytes): a server that upgraded under an unchanged declaration —
+//! added, removed or redefined tools alike — is dropped from the
+//! reserved face and re-registered from the fresh advertisement — the
 //! stale-cache caveat is a real mechanism, not a paper promise (review
 //! finding MC-2).
 //!
@@ -29,7 +31,6 @@
 //! operator's own domain.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
@@ -59,11 +60,12 @@ pub fn catalog_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn declaration_fingerprint(server: &crate::McpWiringServer) -> String {
     let digest = Sha256::digest(canonical_declaration(server).as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    // The first 8 bytes, big-endian, zero-padded to 16 hex — the same
+    // one-line shape the workspace's other fingerprint faces use; the
+    // golden guard `test_catalog_fingerprint_golden_stable` pins the
+    // exact digest.
+    let prefix: [u8; 8] = digest[..8].try_into().expect("sha256 digest is 32 bytes");
+    format!("{:016x}", u64::from_be_bytes(prefix))
 }
 
 /// The canonical byte form one declaration hashes to: fields in a fixed
@@ -167,6 +169,15 @@ pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     let Ok(bytes) = serde_json::to_vec_pretty(&entry) else {
         return;
     };
+    // The identical-bytes fast face (review fix): the all-hit happy path
+    // re-stores the same advertisement on every start. When the on-disk
+    // entry is already byte-identical, neither the atomic write nor the
+    // same-name orphan sweep can change anything observable — the sweep
+    // matters exactly when the declaration moved, which is when the
+    // bytes differ.
+    if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+        return;
+    }
     // The shared atomic-write face (temp sibling + fsync + rename +
     // failure cleanup): best-effort by design — a failed catalog write
     // costs one refresh on the next start, never an error surface.
@@ -196,19 +207,14 @@ fn collect_orphans(dir: &std::path::Path, server_name: &str, keep: Option<&str>)
 /// entry whose recorded server name matches (the `refresh` failure path
 /// and the user-facing reset). Missing files are fine; a stale entry
 /// captured under an older fingerprint of the same server is collected
-/// too (a name-keyed reset must not leave orphans behind).
+/// too (a name-keyed reset must not leave orphans behind). The loop is
+/// the orphan sweep's own (review fix): one same-name-entry predicate in
+/// this file, two callers.
 pub fn remove(server_name: &str) {
     let Some(dir) = catalog_dir() else {
         return;
     };
-    for path in entry_files(&dir) {
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(entry) = serde_json::from_slice::<CatalogEntry>(&bytes)
-            && entry.server == server_name
-        {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    collect_orphans(&dir, server_name, None);
 }
 
 /// Lists the persisted catalog summaries (the `shadow mcp list` face):

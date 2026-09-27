@@ -192,10 +192,18 @@ impl std::fmt::Debug for SshSession {
 /// The default known_hosts path (`~/.ssh/known_hosts`), resolved
 /// cross-platform: `HOME` first (Unix), `USERPROFILE` fallback (Windows —
 /// no `HOME` there; resolving only `HOME` would silently disable host-key
-/// validation on Windows, contract 120). `None` only when neither is set:
-/// the host-key check then degrades to the warning path instead of failing.
+/// validation on Windows, contract 120). An EMPTY value counts as unset
+/// (review fix): an empty `HOME` used to resolve a CWD-relative
+/// `.ssh/known_hosts`, letting a repository-planted file answer the
+/// host-key check. `None` only when neither variable carries a non-empty
+/// value: the host-key check then degrades to the warning path instead of
+/// failing. This face is the documented platform-home exception (contract
+/// 120 pins the fallback chain and the `~/.ssh` base — not the
+/// `shadow_protocol::platform` `.shadow` domain).
 fn default_known_hosts_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
     Some(Path::new(&home).join(".ssh").join("known_hosts"))
 }
 

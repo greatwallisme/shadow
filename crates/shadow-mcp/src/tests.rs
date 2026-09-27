@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 
 use crate::{McpClient, McpErrorKind, McpServerConfig};
 use shadow_protocol::EventKind;
-use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
+use shadow_sanitize::EXTERNAL_DATA_BOUNDARY;
 
 #[test]
 fn test_untrusted_server_sanitized() {
@@ -16,7 +16,7 @@ fn test_untrusted_server_sanitized() {
     // exactly like the production faces do.
     let cleaned = shadow_sanitize::sanitize_for_model_context(dirty);
     assert!(
-        cleaned.contains(DATA_BOUNDARY),
+        cleaned.contains(EXTERNAL_DATA_BOUNDARY),
         "content is data-boundary wrapped"
     );
     assert!(!cleaned.contains('\u{0007}'), "BEL stripped");
@@ -503,24 +503,66 @@ async fn test_sse_transport_https_round_trip_tls() {
 
 #[test]
 fn test_initialize_notify_error_passthrough_guard() {
-    // Structural guard (contract 089, review finding MC-13): the
-    // `initialize` notification arm must not reclassify the notification
-    // error through `to_string()` into a Transport variant with textual
-    // prefix surgery — `fill_server` (server field rewritten only) is the
-    // single mapping applied, exactly like the SSE error pipe.
+    // Structural guard (contract 089, review finding MC-13, review fix):
+    // the `initialize` notification arm must not reclassify the
+    // notification error through `to_string()` into a Transport variant
+    // with textual prefix surgery — `fill_server` (server field rewritten
+    // only) is the single mapping applied, exactly like the SSE error
+    // pipe. The scan is scoped to the `initialize` arm itself (the spec's
+    // scanned face), the same section discipline as the SSE-pipe guard —
+    // a whole-file substring ban would red on unrelated future
+    // `.to_string()` uses the contract never governed.
     let source = include_str!("client.rs");
+    let start = source
+        .find("pub async fn initialize")
+        .expect("guard precondition: the scanned face exists");
+    let rest = &source[start..];
+    let end = rest.find("pub async fn list_tools").unwrap_or(rest.len());
+    let arm = &rest[..end];
     assert!(
-        source.contains("fn initialize"),
-        "guard precondition: the scanned face exists"
+        !arm.contains(".to_string()"),
+        "the initialize notify arm must pass errors through fill_server — no \
+         to_string() rewrap (contract 089, MC-13)"
     );
     assert!(
-        !source.contains(".to_string()"),
-        "client.rs must pass errors through fill_server — no to_string() rewrap (contract 089, MC-13)"
-    );
-    assert!(
-        source.contains("fill_server(error, &self.server)"),
+        arm.contains("fill_server(error, &self.server)"),
         "the notify arm routes through the fidelity helper"
     );
+}
+
+#[test]
+fn test_registration_diagnostics_map_to_no_session_event() {
+    // Review fix: the registration diagnostics (contract-077 collision
+    // skips, contract-164 takeovers) carry their own warning class — NOT
+    // one of the three `McpErrorKind` failure classes — so they map to
+    // `None` and never enter the session error stream, exactly as
+    // `from_label`'s contract documents. A degraded registration is not a
+    // transport/protocol/handshake failure.
+    let skip = crate::McpWiringWarning {
+        server: "mock".to_owned(),
+        kind: crate::REGISTRATION_WARNING_LABEL,
+        message: "tool(s) skipped by name collision (contract 077): echo_tool".to_owned(),
+    };
+    assert!(
+        crate::error::McpErrorKind::from_label(skip.kind).is_none(),
+        "the registration class is not an error class"
+    );
+    assert!(
+        skip.event_kind().is_none(),
+        "a registration diagnostic never becomes a session error event"
+    );
+    // The three failure classes still map (the negative face must not
+    // over-filter).
+    for kind in [
+        crate::error::McpErrorKind::Transport,
+        crate::error::McpErrorKind::Protocol,
+        crate::error::McpErrorKind::Handshake,
+    ] {
+        assert!(
+            crate::error::McpErrorKind::from_label(kind.label()) == Some(kind),
+            "the failure classes round-trip through the single table"
+        );
+    }
 }
 
 #[test]

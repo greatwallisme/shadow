@@ -59,11 +59,13 @@ pub struct McpServerReport {
     /// The registered tools with their descriptions, registration order.
     pub tools: Vec<McpToolSummary>,
     /// The post-handshake verdict of a catalog-hit landing (review
-    /// finding MC-2): true when the fresh `tools/list` disagreed with the
-    /// cached catalog this session T0-registered from — the stale
-    /// reserved slots were dropped and the table rebuilt from the fresh
-    /// advertisement (a user-visible prefix correction). `false` for
-    /// every other shape (catalog miss, full agreement, failure).
+    /// finding MC-2): true when the fresh advertisement's landing set —
+    /// the tools that would clear the T0 gates, compared by name AND
+    /// definition bytes — disagreed with the reserved handles this
+    /// session T0-registered from; the stale reserved slots were dropped
+    /// and the table rebuilt from the fresh advertisement (a
+    /// user-visible prefix correction). `false` for every other shape
+    /// (catalog miss, full agreement, failure).
     pub toolset_changed: bool,
 }
 
@@ -88,6 +90,15 @@ impl From<&crate::McpToolInfo> for McpToolSummary {
         }
     }
 }
+
+/// The warning class of REGISTRATION diagnostics (review fix): the
+/// contract-077 collision skips and the contract-164 lower-tier takeovers
+/// deliberately sit OUTSIDE [`McpErrorKind`]'s three failure classes — a
+/// degraded registration is not a transport/protocol/handshake failure,
+/// so [`McpWiringWarning::event_kind`] maps it to `None` and the
+/// diagnostic never enters the session error stream. Its operator faces
+/// are the stderr warning line and the interactive timeline notice.
+pub const REGISTRATION_WARNING_LABEL: &str = "registration";
 
 /// Whether a remote-form declaration URL uses the SSE dialect (`sse://` /
 /// `sse+tls://`). The single source both the report's transport label and
@@ -125,9 +136,10 @@ impl McpWiringWarning {
     /// Maps the warning to a session `error` event (contract 012 事件流,
     /// review finding MC-4): the emission point every entry's wiring
     /// landing consumes. The class rides [`McpErrorKind::from_label`] —
-    /// a warning whose label is not one of the three error classes (the
-    /// registration-skip warnings) has no transport error behind it and
-    /// maps to `None` instead of inventing a fourth class.
+    /// only the three failure classes map; the registration diagnostics
+    /// ([`REGISTRATION_WARNING_LABEL`]: contract-077 skips, contract-164
+    /// takeovers) have no transport error behind them and map to `None`,
+    /// never a session error event.
     #[must_use]
     pub fn event_kind(&self) -> Option<shadow_protocol::EventKind> {
         let kind = crate::error::McpErrorKind::from_label(self.kind)?;
@@ -398,6 +410,49 @@ async fn handshake_one(
     Ok((Arc::new(Mutex::new(client)), tools))
 }
 
+/// The post-handshake verification verdict (review finding MC-2, review
+/// fix): does the fresh advertisement's LANDING set — name AND definition
+/// bytes — agree with this server's reserved handles? Both sides run
+/// through the same gates the T0 reserved face applied, because a
+/// never-landable name (invalid shape, built-in or same-tier collision)
+/// is absent from the reserved set on EVERY start: comparing it raw would
+/// misjudge a perfectly stable server as changed and tear its slots down
+/// on every session (the rebuild must fire for real upgrades, never for
+/// permanent refusals). Definitions compare too: a server that redefined
+/// a tool under an unchanged name must not leave this session on the
+/// cached bytes the catalog was seeded from.
+fn reserved_landing_holds(
+    registry: &ToolRegistry,
+    reserved_handles: &[ReservedHandle],
+    tools: &[crate::McpToolInfo],
+) -> bool {
+    let reserved_face: std::collections::BTreeMap<&str, &crate::McpToolInfo> = reserved_handles
+        .iter()
+        .map(|handle| (handle.name.as_str(), &handle.info))
+        .collect();
+    // First-wins on duplicates, mirroring the T0 registration order (the
+    // guard registered the FIRST occurrence).
+    let mut fresh_face: std::collections::BTreeMap<&str, &crate::McpToolInfo> =
+        std::collections::BTreeMap::new();
+    for info in tools {
+        let name = info.name.as_str();
+        if !shadow_core::tools::is_valid_extension_tool_name(name) {
+            continue;
+        }
+        // A name this server already owns over a reserved slot landed at
+        // T0 by definition; anything else must land through the placement
+        // verdict the write face would produce (free slot, or a strictly
+        // lower tier to take over).
+        if !reserved_face.contains_key(name)
+            && !registry.extension_would_land(name, shadow_core::tools::ExtensionTier::Mcp)
+        {
+            continue;
+        }
+        fresh_face.entry(name).or_insert(info);
+    }
+    reserved_face == fresh_face
+}
+
 /// Registers the handshake outcomes in declaration order (contract 186):
 /// the synchronous half of the wiring, callable from the event-loop arm
 /// with the registry the session already shares. A failed outcome becomes
@@ -431,27 +486,13 @@ pub fn register_wired(
         // the landing CONNECTED them before this loop, so re-registering
         // here would trip the 077 guard against THIS server's own tools
         // and fake a collision warning. The report carries the reserved
-        // names instead of re-deriving from the registry.
-        //
-        // The POST-HANDSHAKE VERIFICATION (review finding MC-2): compare
-        // the fresh advertisement's name set with the reserved handles'.
-        // A mismatch — the server upgraded under an unchanged
-        // declaration — means the cached table this session T0-registered
-        // from is stale: the reserved slots are dropped (a same-tier
-        // overwrite would be refused) and the fresh advertisement falls
-        // through to the normal registration path, with the report
-        // flagging the rebuild so the wiring arm corrects the prefix
-        // visibly instead of silently keeping the wrong table.
+        // names instead of re-deriving from the registry. The
+        // post-handshake verification below decides whether that face
+        // still matches reality.
         let mut toolset_changed = false;
         if let Some((_, reserved_handles)) = reserved.iter().find(|(name, _)| *name == server.name)
         {
-            let reserved_names: std::collections::BTreeSet<&str> = reserved_handles
-                .iter()
-                .map(|handle| handle.name.as_str())
-                .collect();
-            let fresh_names: std::collections::BTreeSet<&str> =
-                tools.iter().map(|info| info.name.as_str()).collect();
-            if reserved_names == fresh_names {
+            if reserved_landing_holds(registry, reserved_handles, &tools) {
                 reports.push(McpServerReport {
                     name: server.name.clone(),
                     transport: McpServerReport::transport_label(server),
@@ -506,7 +547,7 @@ pub fn register_wired(
             }
             warnings.push(McpWiringWarning {
                 server: server.name.clone(),
-                kind: "protocol",
+                kind: REGISTRATION_WARNING_LABEL,
                 message,
             });
         }
@@ -521,7 +562,7 @@ pub fn register_wired(
                 .collect();
             warnings.push(McpWiringWarning {
                 server: server.name.clone(),
-                kind: "protocol",
+                kind: REGISTRATION_WARNING_LABEL,
                 message: format!(
                     "tool(s) took over a lower-tier extension tool's name (contract 164): {}",
                     names.join(", ")

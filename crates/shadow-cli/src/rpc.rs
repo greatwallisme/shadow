@@ -294,7 +294,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // Contract 161: declared MCP servers connect here (same order and
     // degradation semantics as `run` / interactive). The reports ride the
     // `mcp.servers` rpc method (contract 183).
-    let (mcp_reports, _mcp_failed, _wiring_error_events) =
+    let (mcp_reports, _mcp_failed, _wiring_warnings) =
         crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
     let lsp_manager = crate::run::wire_lsp_into_registry(&registry, config.as_ref());
     let context = crate::run::attach_lsp_faces(context, lsp_manager.as_ref());

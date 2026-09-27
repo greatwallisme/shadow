@@ -133,6 +133,39 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   config←mcp 禁令不破坏——两者都向下依赖 protocol）；本地重定义由结构
   守卫封死（对齐 086/087 守卫写法）
 
+2026-09-28 评审修复（/code-review 复审 6c96d1d findings，原地修订留痕）：
+
+- 握手后核对基准收严（MC-2 复审）：对比两侧改为「落地集合 + 定义字节」——
+  fresh 侧先过 T0 同门（名形门 + 注册表只读判定面
+  `ToolRegistry::extension_would_land`，镜像 `register_extension_replacing`
+  的写判定序：空槽=落、内建=拒、严格高层=接管、同/低层=拒），恒不可落地名
+  （撞内建/同层撞名/非法名形）不参与对比——否则稳定服务器每次会话被误判
+  changed、白拆白装重建+假 notice，且集合永不收敛；同侧再比
+  description/input_schema 字节，同名重定义（同声明下服务器升级的漏网面）
+  同样判 changed 重建，会话表不吃整场陈旧定义字节；重复名首见者胜（与 T0
+  注册序一致）
+- toolset_changed notice 诚实化：notice 只在重建真实发生的臂内发出
+  （defensive deferred 臂已有「rebuild skipped」，不再同屏出现互相否定的
+  「table rebuilt」而陈旧表原样保留）；notice 文本与点名收敛 interactive
+  单源 helper（shape 测试同源消费，下方 2026-09-27 场景的 timeline notice
+  子句由此获得测试见证）
+- 排队守卫绝对余量去抖（MC-3 守卫）：预算 500ms→1s（1.5× 比率不变，守卫
+  上界 750ms→1.5s），满载 spawn/sched 抖动不再偶发打红（同 90277c6/6c96d1d
+  留档的满载抖动形态；产品单一 deadline 语义零变化）
+- 家目录单源 sweep（MC-8 复审）：instructions `platform_global_dir` 与 cli
+  `global_skills_dir` 同车迁入 `platform::home_dir()`（零行为变化）；
+  shadow-config 两个全局路径面的 `#[cfg]` 双胞胎随单源收敛为单函数（平台
+  分派已在单源内完成）；ssh known_hosts 基座为 contract 120 钉定回退链
+  （`HOME`→`USERPROFILE`）的记档例外（`~/.ssh` 域非 `.shadow` 域），仅补
+  空值过滤（空 `HOME` 曾解析出 CWD 相对路径=仓库可种植面冒答 host-key
+  校验）；跨 crate 结构守卫
+  `no_local_home_reads_outside_the_single_source` 全 workspace src 扫描
+  封口（例外两处显式在白名单）
+- 目录 store identical-bytes 快速面：盘上条目字节一致时跳过原子写与孤儿
+  扫盘（全命中常态路径不再每会话每台白付一次 fsync 写 + 全目录扫盘）；
+  `remove` 与孤儿回收共享同一同名条目谓词循环；指纹 hex 收敛一行
+  `format!` 拼写（golden 值不变）
+
 ## 边界
 
 ### 允许修改
@@ -404,6 +437,37 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 发生 toolset_changed_rebuild（前缀变化=用户可见纠正）
   并且 timeline 出现点名该 server 工具集变化的 notice
   并且 目录条目刷新为 [b, c]
+  [2026-09-28 评审修订] 对比基准=落地集合+定义字节（2026-09-27 决策行的
+  「名字集合对比」由本修订接替）；notice 子句的文本单源与点名见证见
+  下方工具集变化 notice 场景
+
+场景: 不可落地工具名不触发每会话重建（2026-09-28 评审新增）
+  测试:
+    过滤: test_catalog_hit_with_unlandable_name_stays_put
+    层级: 集成
+  假设 目录条目携一个恒被 077 守卫拒绝的名（撞内建）与一个字节忠实的可落地工具
+  当 reserved 落地执行握手后核对
+  那么 判定为一致（toolset_changed=false，零重建零修正 notice）
+  并且 reserved 槽原样保持连接、内建槽原样在位
+  并且 不产生任何落地告警
+
+场景: 同名工具定义漂移触发重建（2026-09-28 评审新增）
+  测试:
+    过滤: test_catalog_hit_with_drifted_definition_rebuilds
+    层级: 集成
+  假设 目录条目与本次广告的工具同名但 description 已漂移
+  当 reserved 落地执行握手后核对
+  那么 判定为 toolset_changed（会话表按新定义重建）
+  并且 会话表内该工具的 description 不再是目录陈旧字节
+
+场景: 工具集变化 notice 点名单源（2026-09-28 评审新增）
+  测试:
+    包: shadow-cli
+    过滤: test_late_registration_notice_text_shape
+    层级: 单元
+  当 wiring 臂对 toolset_changed 报告渲染修正 notice
+  那么 notice 文本由单源 helper 产出且逐台点名
+  并且 仅 toolset_changed 服务器出现（一致落地零修正 notice）
 
 场景: store 回收同名异指纹孤儿条目（2026-09-27 新增）
   测试: test_catalog_store_collects_orphan_fingerprints

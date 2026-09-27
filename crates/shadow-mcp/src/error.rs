@@ -14,6 +14,21 @@ pub enum McpErrorKind {
 }
 
 impl McpErrorKind {
+    /// The single (wiring-warning label, session-event kind) pair per
+    /// class. `label` and `event_name` read their face from this one
+    /// exhaustive arm, and `from_label` reverse-looks-up the SAME table —
+    /// a new variant extends all three faces in one arm, so none of them
+    /// can drift or silently rot (review finding MC-4, review fix: the
+    /// third table was non-exhaustive and a missed arm would have mapped
+    /// the new class's warnings to `None` with no compile error).
+    fn faces(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Transport => ("transport", "mcp_transport"),
+            Self::Protocol => ("protocol", "mcp_protocol"),
+            Self::Handshake => ("handshake", "mcp_handshake"),
+        }
+    }
+
     /// The wiring-warning label for this class (`McpWiringWarning.kind`,
     /// contract 161's `transport` / `protocol` / `handshake` strings).
     /// The single source both the warning constructors and the session
@@ -21,11 +36,7 @@ impl McpErrorKind {
     /// reappear (review finding MC-4).
     #[must_use]
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Transport => "transport",
-            Self::Protocol => "protocol",
-            Self::Handshake => "handshake",
-        }
+        self.faces().0
     }
 
     /// The session-error event `kind` for this class (contract 012
@@ -33,26 +44,21 @@ impl McpErrorKind {
     /// never re-spelled — so a warning and its event can never disagree.
     #[must_use]
     pub fn event_name(self) -> &'static str {
-        match self {
-            Self::Transport => "mcp_transport",
-            Self::Protocol => "mcp_protocol",
-            Self::Handshake => "mcp_handshake",
-        }
+        self.faces().1
     }
 
     /// Recovers the class from a warning label (the reverse of
-    /// [`Self::label`]): `None` for labels that are not one of the three
-    /// error classes (e.g. the registration-skip warnings, which carry
-    /// their own diagnostic class and have no transport error behind
-    /// them).
+    /// [`Self::label`], looked up on the same [`Self::faces`] table):
+    /// `None` for labels that are not one of the three error classes —
+    /// e.g. [`crate::wiring::REGISTRATION_WARNING_LABEL`], whose warnings
+    /// are registration diagnostics (contract-077 skips, contract-164
+    /// takeovers) with no transport error behind them, never session
+    /// error events.
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "transport" => Some(Self::Transport),
-            "protocol" => Some(Self::Protocol),
-            "handshake" => Some(Self::Handshake),
-            _ => None,
-        }
+        [Self::Transport, Self::Protocol, Self::Handshake]
+            .into_iter()
+            .find(|kind| kind.faces().0 == label)
     }
 }
 

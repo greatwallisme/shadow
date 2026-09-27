@@ -1100,6 +1100,31 @@ impl ToolRegistry {
         tools.shift_remove(name).is_some()
     }
 
+    /// The read-only placement verdict of [`Self::register_extension_replacing`]
+    /// (contract 186 revision, review fix): would an extension tool named
+    /// `name` at tier `tier` land in the registry right now — a free slot, or
+    /// a strictly-lower-tier extension to take over? A built-in or an
+    /// equal/higher-tier incumbent refuses exactly as the write face would.
+    /// The post-handshake landing verification consumes it to filter the
+    /// fresh advertisement through the same gates the T0 reserved face
+    /// applied, without performing (or reverting) any registration.
+    #[must_use]
+    pub fn extension_would_land(&self, name: &str, tier: ExtensionTier) -> bool {
+        // Read guards only, tiers → tools — the same order as the write
+        // face, so the verdict can never disagree with what a write would
+        // see.
+        let tiers = self.extension_tiers.read().expect("extension tier lock");
+        let tools = self.tools.read().expect("tool registry lock");
+        match (tools.contains_key(name), tiers.get(name).copied()) {
+            // Free slot: register.
+            (false, _) => true,
+            // A built-in owns the name: refused, same as 077.
+            (true, None) => false,
+            // An extension owns the name: only a strictly higher tier lands.
+            (true, Some(incumbent)) => tier > incumbent,
+        }
+    }
+
     /// Looks up a tool by name. Returns an owned `Arc` clone: the map rides
     /// a lock, so a borrowed tool reference cannot outlive the read guard.
     #[must_use]
@@ -2023,5 +2048,41 @@ mod tests {
         let mut expected = order_before.clone();
         expected.retain(|name| name != "ext_a");
         assert_eq!(registry.names(), expected, "survivors keep their order");
+    }
+
+    #[test]
+    fn test_extension_would_land_mirrors_the_write_verdict() {
+        // Contract 186 revision (review fix): the read-only placement
+        // verdict agrees with `register_extension_replacing` on every
+        // occupancy shape — free slot, built-in incumbent, equal-tier and
+        // lower-tier extension incumbents.
+        let registry = ToolRegistry::new();
+        // A free slot lands.
+        assert!(
+            registry.extension_would_land("fresh", ExtensionTier::Mcp),
+            "free slot lands"
+        );
+        // A built-in incumbent refuses.
+        registry.register(std::sync::Arc::new(StubTool::named("read")));
+        assert!(
+            !registry.extension_would_land("read", ExtensionTier::Mcp),
+            "built-in refuses"
+        );
+        // An equal-tier incumbent refuses; a strictly higher tier takes over.
+        registry.register_extension(
+            std::sync::Arc::new(StubTool::named("lua_a")),
+            ExtensionTier::LuaProject,
+        );
+        assert!(
+            !registry.extension_would_land("lua_a", ExtensionTier::LuaProject),
+            "equal tier refuses"
+        );
+        assert!(
+            registry.extension_would_land("lua_a", ExtensionTier::Mcp),
+            "strictly higher tier takes over"
+        );
+        // The verdict is read-only: nothing moved.
+        assert!(registry.contains("lua_a"));
+        assert_eq!(registry.len(), 2, "no write happened through the verdict");
     }
 }

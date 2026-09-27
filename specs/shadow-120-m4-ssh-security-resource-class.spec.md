@@ -46,6 +46,11 @@ host key 校验静默消失（三平台同源硬约束被破坏）。
   `HOME`→`USERPROFILE` 回退解析 / Path=显式注入（测试面）/ Disabled=禁用校验仍告警）。
   home 目录解析跨平台：优先 `HOME`，回退 `USERPROFILE`（Windows），两者皆无才降级 warning 路径——
   不允许平台差异静默关闭校验（R5 finding）。
+  [2026-09-28 评审修订] 基座解析补空值过滤：空 `HOME` 曾解析出 CWD 相对
+  `.ssh/known_hosts`（仓库可种植该文件冒答 host-key 校验）——回退链语义
+  不变（`HOME`→`USERPROFILE`，两者皆非空才降级 warning 路径）；该面是
+  `shadow_protocol::platform` 家目录单源的记档例外（`~/.ssh` 基座非
+  `.shadow` 域，回退链为本合约钉定决策，单源扫描守卫白名单显式点名）
 - **输出收集字节 cap**：`exec`/`read_file` 输出收集设字节上限 `SSH_OUTPUT_CAP_BYTES = 64 * 1024`（对齐工具
   单结果上限量级）——超限截断并追加 `[truncated]` 标记进输出；截断点必须在 UTF-8 字符边界上回退
   （切点落在多字节字符中间时回退到字符起点再拼标记，杜绝 `String::truncate` 边界 panic，R5 finding）；

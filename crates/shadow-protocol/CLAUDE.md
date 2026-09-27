@@ -13,7 +13,7 @@
   亦从本单源取信任面，**任何消费方不得自建根证书库/ClientConfig**；
   另导出 `is_https_url`（scheme 判定单源）与 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection）
 - `question.rs` — `AskUserQuestion` 共享 wire 类型单源（contract 189）：`QuestionPayload`/`QuestionSpec` 校验（1..4 问/2..4 项/header≤12/双唯一）、宿主回填结构 `QuestionAnswer`/`QuestionAnnotationEntry`/`QuestionOutcome`、serve/WebUI 原始作答上行 `RawQuestionAnswer`；结构体层 deny_unknown_fields（内标签枚举受 serde 限制，模块头如实记档）
-- `platform.rs` — 平台家目录解析单源（contract 186 修订，MC-8）：unix `$HOME` / windows `%USERPROFILE%` + 空值视为未设置；shadow-config 全局路径面与 shadow-mcp 目录缓存共同消费，**任何 crate 不得本地重定义家目录解析**
+- `platform.rs` — 平台家目录解析单源（contract 186 修订，MC-8）：unix `$HOME` / windows `%USERPROFILE%` + 空值视为未设置；消费面=shadow-config 全局路径面、shadow-mcp 目录缓存、shadow-instructions 全局指令目录、shadow-cli 全局 skills 目录，**任何 crate 不得本地重定义家目录解析**（跨 crate 结构守卫 `no_local_home_reads_outside_the_single_source` 封口）；记档例外=shadow-ssh 的 known_hosts 基座（`~/.ssh` 域，contract 120 钉定 `HOME`→`USERPROFILE` 回退链，2026-09-28 复审已补空值过滤）
 - `hashing.rs` / `gitprobe.rs` — 前缀指纹与 git 状态探测
 
 ## 边界（合约硬约束）

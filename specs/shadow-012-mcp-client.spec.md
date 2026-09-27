@@ -34,6 +34,14 @@ satisfies: [REQ-SHADOW-013]
   `McpErrorKind` 单源派生，三入口（run/serve/rpc 与 interactive）共用同一
   helper，不得各写一套映射；工具调用失败维持既有 Failed tool result 面，
   不重复发事件（`event_kind()` 由此获得真实生产消费者）
+  [2026-09-28 评审修订] 注册诊断不入事件流：contract 077 撞名跳过与
+  contract 164 低层接管走 `McpWiringWarning` 的 `registration` 诊断类
+  （`REGISTRATION_WARNING_LABEL`，刻意在 `McpErrorKind` 三失败类之外——
+  原两处手写 `"protocol"` 既是单源旁路又使降级诊断被记成会话协议错误），
+  `event_kind()` 映射 None；诊断保留 stderr/timeline 面。`label` /
+  `event_name` / `from_label` 三表归 `faces()` 单表（from_label 同表反查，
+  新变体不再静默腐烂）；事件落盘条件与空批守卫收敛
+  `append_wiring_error_events` 单面（run + interactive 共同消费）
 
 ## 边界
 
@@ -112,6 +120,15 @@ satisfies: [REQ-SHADOW-013]
   当 接线落地完成
   那么 会话事件流含 EventKind::Error 事件且 kind 为 mcp_transport
   并且 该事件消息含 server 名（事件 kind 与 warning kind 标签同源派生）
+
+场景: 注册诊断不写入会话事件流（2026-09-28 新增）
+  测试:
+    包: shadow-cli
+    过滤: test_registration_diagnostics_produce_no_session_events
+    层级: 单元
+  当 接线产出 registration 类诊断（077 跳过/164 接管）
+  那么 共享事件映射面产出零事件
+  并且 stderr/timeline 告警面不受影响
 
 场景: 非法工具名拒绝注册（2026-09-26 新增）
   测试:

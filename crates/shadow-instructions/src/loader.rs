@@ -290,26 +290,14 @@ impl InstructionLoader {
     /// when no home directory can be determined (callers then construct via
     /// [`InstructionLoader::without_global`] instead of inventing a
     /// cwd-relative store). The directory is the user's own `.shadow`
-    /// directory (user decision, 2026-09-01): `<HOME>/.shadow` (unix) /
-    /// `<USERPROFILE>/.shadow` (windows). XDG/APPDATA are deliberately NOT
-    /// consulted — `<user_root>/.config` must stay free of shadow files.
-    /// An empty variable counts as unset.
+    /// directory (user decision, 2026-09-01), resolved from the
+    /// `shadow_protocol::platform` single source — no local `HOME` /
+    /// `USERPROFILE` read may reappear here. XDG/APPDATA are deliberately
+    /// NOT consulted — `<user_root>/.config` must stay free of shadow
+    /// files.
     #[must_use]
     pub fn platform_global_dir() -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        {
-            std::env::var_os("USERPROFILE")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .map(|home| home.join(".shadow"))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .map(|home| home.join(".shadow"))
-        }
+        shadow_protocol::platform::home_dir().map(|home| home.join(".shadow"))
     }
 
     /// Discovers instruction files from the global directory (when one is
