@@ -65,6 +65,30 @@ satisfies: [REQ-SHADOW-019]
   文本构造时经 `sanitize_trusted_content` 受信清洗单源（不可见字符剥离 +
   尖括号中和，不叠加 `<external-data>` 数据边界——Image reference 框架
   自有载体）；决策与场景详见 shadow-033/181，本合约零重复扫描
+- [006 修订 2026-09-27 F-1] 悬空 symlink 边界追链：`canonicalize` 失败且
+  末段为悬空 symlink 时沿 `read_link` 追链（16 跳帽）至可判定的真实目标
+  再复检——原「父目录 canonicalize 拼回词法名」回退对悬空链接复检的是
+  链接自身的词法名（唯一不暴露落点的路径形态），`File::create` 跟随链接
+  在界外落盘＝TL-8 宣告的边界被回退臂击穿；追链不可判定（链接不可读/
+  环超跳帽）显式拒绝，普通缺失目标的父目录回退与自然 IO 错误面不变
+- [006 修订 2026-09-27 F-2] 行范围窗口字节预算：`offset`/`limit` 窗口与
+  全量读取同受一族体积帽约束（逐次读取 `take` 封顶，未终止超长单行也在
+  帽内）——原帽仅在 offset 与 limit 同时缺席时生效，`offset:1`（读到
+  EOF）即把超帽文件整个读进内存，「窗口=有界替代」宣告为假；超预算报错
+  提示收窄 `offset`/`limit`
+- [006 修订 2026-09-27 F-3/F-4/F-5/F-8] 边界复检不迁移操作拼写：沙箱
+  复检通过后工具继续以模型书写的词法路径执行 I/O——输出标签、权限规则
+  匹配面（`gate_permission` 前缀串）、LSP edit-sync 钩子全部键词法拼写，
+  canonicalize 只作边界判定对象；无沙箱时解析完全不跑（默认模式零成本
+  零行为变化）。原实现把 canonical 路径喂给 I/O 与钩子：deny 规则按词法
+  书写时失配（绕过向）、LSP 文档 LRU 按 URI 失配（didChange 静默丢失）。
+  同批：块设备（`/dev/vda` 形态）与字符设备同列显式拒绝（F-5，无界源
+  拒绝收全）；read 图片分支对 `offset`/`limit` 显式 `InvalidArguments`
+  拒绝（F-8，schema 宣告的参数静默丢弃禁绝）
+- [006 修订 2026-09-27 F-12/F-13/F-14] 清理批：read 特殊文件臂 unix/非
+  unix 重复段收编共享尾；磁盘流式与内存切片两窗口面共用单一
+  `LineWindowCursor`（skip/limit 语义单源）；`MAX_TEXT_READ_BYTES` 与
+  `image_meta_line` 可见性收窄到实际消费面
 
 ## 边界
 
@@ -244,6 +268,43 @@ satisfies: [REQ-SHADOW-019]
   假设 权限策略对 edit/write/apply_patch/todo 目标判定为 Ask
   当 状态类文件工具执行
   那么 调用放行不 park（deny-only 面合约立场）；bash 同判定仍 park 到审批门
+
+场景: 悬空 symlink 目标边界追链
+  测试:
+    过滤: test_write_dangling_symlink_target_boundary
+    层级: 单元
+  假设 沙箱内存在目标在沙箱外的悬空符号链接（目标文件不存在）
+  当 write 该链接路径
+  那么 追链后的真实目标被 `SandboxGate::check_path` 拒绝且界外不落盘；
+    指向沙箱内的悬空链接照常写穿（追链判定目标父目录在界内，create
+    跟随链接落在界内目标）
+
+场景: 边界复检不迁移词法拼写
+  测试:
+    过滤: test_file_tools_keep_lexical_path_for_rules_and_hooks
+    层级: 单元
+  假设 沙箱内目录符号链接 `weblink -> inner`，deny 规则按词法拼写
+    `edit <cwd>/weblink/f.txt` 书写，LSP edit-sync 钩子已装
+  当 edit 以 `weblink/f.txt` 拼写调用（无 deny 时放行）
+  那么 词法 deny 规则命中（canonical 拼写失配＝绕过，禁绝）；
+    放行臂上钩子收到的路径与模型书写拼写逐字一致
+
+场景: read 行范围窗口字节预算
+  测试:
+    过滤: test_read_line_window_byte_budget
+    层级: 单元
+  假设 磁盘流式窗口读取带字节预算（生产面=体积帽同族常量）
+  当 offset 单参（读到 EOF）或单行未终止内容超预算
+  那么 超预算显式报错（提示收窄 `offset`/`limit`），不整读进内存；
+    预算内的窗口内容不变，预算恰好在 EOF 落地不算超支
+
+场景: read 图片分支窗口参数拒绝
+  测试:
+    过滤: test_read_image_rejects_line_window_args
+    层级: 单元
+  假设 目标路径按扩展名路由进图片分支且请求携带 `offset`/`limit`
+  当 read 该图片文件
+  那么 显式 `InvalidArguments` 拒绝（窗口参数不适用于图片），静默丢弃禁绝
 
 ## 排除范围
 

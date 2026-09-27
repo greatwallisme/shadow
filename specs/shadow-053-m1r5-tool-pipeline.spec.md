@@ -29,6 +29,14 @@ consult `ctx.permission`（仅 BashTool 走 gate.evaluate），权限管道只 g
 - `spilled_bytes` 对 `file://` 路径做 percent-decode（`%20`/`%23`/`%25`/`%3F`）后再 `metadata`，编码路径计入
 - 聚合预算统一按字符数计量（内联与 spill 同单位），多字节内容计量一致
 - spill 文件名在 call_id 消毒基础上加去重（空 id 用占位、同批同 id 追加序号），杜绝同文件并发写
+- [053 修订 2026-09-27 F-6] regular 文件读的 blocking-pool 面定案备案：
+  全量与行范围窗口的 regular 文件读取在共享 blocking pool 上执行（快，
+  不占 worker）；FIFO/特殊文件保留专用线程可取消面（`blocking-read-
+  cancellable` 场景不变）。阻塞 `read(2)` 在支持的三平台均不可取消——
+  专用线程面只是隔离泄漏并不消除泄漏，故挂死网络文件系统读钉死池线程
+  为已知残余（工具超时丢弃 future 后池线程滞留），由 OS/挂载层兜底。
+  同批校正：代码注释把可取消读/edit 校验面误引为 contract 052 的历史
+  引用改为本合约（052=permission-security，006 TL-9 落点说明同证）
 
 ## 边界
 

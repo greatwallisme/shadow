@@ -10,12 +10,12 @@ reviews have been fixed:
 [x] shadow-instructions.md
 [x] shadow-hooks.md
 [ ] shadow-ssh.md
-[ ] shadow-provider.md
+[x] shadow-provider.md
 [ ] shadow-execpolicy.md
-[ ] shadow-core-agent.md
-[ ] shadow-core-prompt.md
-[ ] shadow-core-context.md
-[ ] shadow-core-tooling.md
+[x] shadow-core-agent.md
+[x] shadow-core-prompt.md
+[x] shadow-core-context.md
+[x] shadow-core-tooling.md
 [ ] shadow-core-tools.md
 [ ] shadow-core-subagent.md
 [ ] shadow-cli.md

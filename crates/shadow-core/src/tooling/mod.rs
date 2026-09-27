@@ -185,32 +185,102 @@ fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, Too
     Ok(path)
 }
 
-/// [`checked_path`] plus symlink resolution (2026-09-27 contract-006
-/// revision): the lexical check stays the fast path, then the target is
-/// canonicalized — following symlinks — and re-checked, the same boundary
-/// shape the grep/glob walk roots already use (contract 157/218 review
-/// fixes). A symlink whose target lies outside the sandbox is rejected on
-/// the resolved path even though its lexical path is inside. A not-yet-
-/// existing write target canonicalizes its parent directory and rejoins the
-/// file name; an unresolvable path falls back to the lexical form so the
-/// natural I/O error surfaces downstream.
-fn checked_path_resolved(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
-    let path = checked_path(ctx, raw, tool)?;
-    let resolved = match path.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(_) => match path
+/// Hop bound for dangling-symlink chasing. Well under the kernel's ELOOP
+/// limit (40): a legal chain never comes close, a link loop trips the bound
+/// and is refused instead of spinning.
+const SYMLINK_CHASE_HOPS: usize = 16;
+
+/// The deepest destination of `path` the sandbox boundary can judge.
+///
+/// An existing target canonicalizes directly. When canonicalize fails, the
+/// final component is either missing (write-before-create) or a DANGLING
+/// symlink. The missing case keeps the parent-canonicalize fallback so the
+/// natural I/O error still surfaces downstream. The dangling-link case is
+/// chased to its target instead: a dangling link's lexical name never
+/// reveals where a create would land, so a lexical-name re-check would wave
+/// `File::create` through to a destination outside the sandbox
+/// (2026-09-27 contract-006 revision, review fix F-1). A chase that cannot
+/// prove a destination (unreadable link, loop past the hop bound) is
+/// refused outright rather than falling back to the lexical name.
+fn resolve_for_boundary(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(resolved) = path.canonicalize() {
+        return Ok(resolved);
+    }
+    let is_dangling_link =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_dangling_link {
+        // Missing final component (or an unsearchable parent): the deepest
+        // provable ancestor is the canonicalized parent — rejoin the name so
+        // the I/O below surfaces its own natural error.
+        let parent = path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .canonicalize()
-        {
-            Ok(parent) => match path.file_name() {
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(match path.file_name() {
+            Some(name) => parent.join(name),
+            None => path.to_path_buf(),
+        });
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..SYMLINK_CHASE_HOPS {
+        let target = std::fs::read_link(&current).map_err(|e| {
+            format!(
+                "{}: dangling symlink target unreadable: {e}",
+                path.display()
+            )
+        })?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+                .join(target)
+        };
+        if let Ok(resolved) = current.canonicalize() {
+            return Ok(resolved);
+        }
+        let still_a_link =
+            std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !still_a_link {
+            // The chain ends at a plain missing file: judge its parent.
+            let parent = current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", current.display()))?;
+            return Ok(match current.file_name() {
                 Some(name) => parent.join(name),
-                None => path,
-            },
-            Err(_) => path,
-        },
-    };
+                None => current,
+            });
+        }
+    }
+    Err(format!(
+        "{}: symlink chain does not resolve within {SYMLINK_CHASE_HOPS} hops",
+        path.display()
+    ))
+}
+
+/// [`checked_path`] plus the sandbox re-check on the RESOLVED destination
+/// (contract-006 tool-file-faces rule): the lexical check stays the first
+/// gate, then — sandbox mode only — [`resolve_for_boundary`] proves where
+/// the path really lands (through symlinks, dangling ones included) and the
+/// destination is re-checked, the boundary shape the grep/glob walk roots
+/// already use (contract 157/218). The tool keeps operating on the LEXICAL
+/// path: output labels, permission-rule targets, and the LSP edit-sync hook
+/// all key the model-authored spelling, and the I/O below reaches the same
+/// destination the check just proved in-bounds (the same open(2) follows
+/// the same links). Without a sandbox the resolution never runs — the
+/// default mode pays nothing and sees nothing changed.
+fn checked_path_in_bounds(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
+    let path = checked_path(ctx, raw, tool)?;
     if let Some(sandbox) = &ctx.sandbox {
+        let resolved = resolve_for_boundary(&path).map_err(|detail| ToolError::Execution {
+            tool: tool.to_owned(),
+            message: detail,
+        })?;
         sandbox
             .check_path(&resolved)
             .map_err(|detail| ToolError::Execution {
@@ -218,7 +288,7 @@ fn checked_path_resolved(ctx: &ToolContext, raw: &str, tool: &str) -> Result<Pat
                 message: detail,
             })?;
     }
-    Ok(resolved)
+    Ok(path)
 }
 
 /// Routes a state-changing tool through the shared permission pipeline
@@ -510,7 +580,8 @@ pub async fn collect_child_output(
 
 /// Reads a file to a string without leaking a blocking-pool thread when the
 /// target never yields data (a FIFO with no writer) and the tool times out
-/// (contract 052). Regular files read on the blocking pool (fast, off-worker);
+/// (contract 053 `blocking-read-cancellable`). Regular files read on the
+/// blocking pool (fast, off-worker);
 /// special files (FIFO / device) read on a dedicated OS thread that is
 /// unblocked when this future is dropped — the drop guard opens the FIFO for
 /// writing, making the blocked reader see EOF and exit.
@@ -598,11 +669,12 @@ async fn read_bytes_cancellable(path: &Path) -> std::io::Result<Vec<u8>> {
         .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
-/// Preflight byte cap for whole-file text reads (2026-09-27 contract-006
-/// revision). Same value as the image face's [`MAX_SOURCE_FILE_BYTES`] — one
-/// family constant: a multi-gigabyte log is rejected from METADATA before any
-/// read, with the `offset`/`limit` line window as the bounded alternative.
-pub(crate) const MAX_TEXT_READ_BYTES: u64 = image::MAX_SOURCE_FILE_BYTES;
+/// Preflight byte cap for text reads (2026-09-27 contract-006 revision).
+/// Same value as the image face's [`image::MAX_SOURCE_FILE_BYTES`] — one
+/// family constant: a multi-gigabyte log is rejected from METADATA before
+/// any whole-file read, and the `offset`/`limit` line window streams under
+/// the same ceiling (review fix F-2).
+const MAX_TEXT_READ_BYTES: u64 = image::MAX_SOURCE_FILE_BYTES;
 
 /// Parses an optional 1-based line-number argument (`offset` / `limit`).
 fn optional_line_number(args: &serde_json::Value, key: &str) -> Result<Option<u64>, ToolError> {
@@ -618,13 +690,20 @@ fn optional_line_number(args: &serde_json::Value, key: &str) -> Result<Option<u6
     }
 }
 
-/// Text read with the 2026-09-27 contract-006 defenses: character devices are
-/// refused outright (`/dev/zero` would pin the dedicated thread forever and
-/// grow memory without bound); FIFOs keep the cancellable dedicated-thread
-/// face (contract 052); regular files carry the [`MAX_TEXT_READ_BYTES`]
-/// metadata preflight for whole-file reads, while a line window streams only
-/// the requested range off disk (bounded memory even past the cap — the
-/// window is the documented alternative for oversized files).
+/// Text read with the 2026-09-27 contract-006 defenses: character and block
+/// devices are refused outright (`/dev/zero` would pin the dedicated thread
+/// forever and grow memory without bound; a block device is just as
+/// unbounded); FIFOs keep the cancellable dedicated-thread face (contract
+/// 053 `blocking-read-cancellable`); regular files carry the
+/// [`MAX_TEXT_READ_BYTES`] metadata preflight for whole-file reads, while a
+/// line window streams the requested range off disk under the same ceiling —
+/// an `offset`-only window (read to EOF) and an oversized single line hit
+/// the byte budget too, so no read face can grow past the cap (review fix
+/// F-2). Regular files read on the blocking pool: a hung network-FS read
+/// pins that pool thread past the tool timeout — a blocking read(2) is not
+/// cancellable on any supported platform, and the dedicated-thread face only
+/// isolates the leak instead of removing it; recorded as a known residual
+/// (contract 053 boundary note).
 async fn read_text_bounded(
     path: &Path,
     offset: Option<u64>,
@@ -641,17 +720,18 @@ async fn read_text_bounded(
                     "character device reads are refused (unbounded source)",
                 ));
             }
-            // FIFO / other special file: cancellable face, then windowed.
-            let raw = read_file_cancellable(path).await?;
-            return Ok(apply_line_window(&raw, offset, limit));
+            if metadata.file_type().is_block_device() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "block device reads are refused (unbounded source)",
+                ));
+            }
         }
-        #[cfg(not(unix))]
-        {
-            // Windows has no FIFO/blocking special-file face: the plain
-            // blocking-pool read, then windowed.
-            let raw = read_file_cancellable(path).await?;
-            return Ok(apply_line_window(&raw, offset, limit));
-        }
+        // FIFO / other special file: cancellable face, then windowed — the
+        // shared tail; only the unbounded-device refusals above are
+        // unix-specific (review fix F-12).
+        let raw = read_file_cancellable(path).await?;
+        return Ok(apply_line_window(&raw, offset, limit));
     }
     if metadata.len() > MAX_TEXT_READ_BYTES && offset.is_none() && limit.is_none() {
         return Err(std::io::Error::new(
@@ -670,62 +750,121 @@ async fn read_text_bounded(
             .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_line_window_sync(&path, offset, limit))
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        read_line_window_sync(&path, offset, limit, MAX_TEXT_READ_BYTES)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
-/// Streams the `offset`/`limit` line window off disk, keeping each line's raw
-/// bytes (CRLF terminators survive) and validating UTF-8 with the same
-/// InvalidData semantics as `read_to_string`.
+/// The one definition of the 1-based line-window semantics (`offset` first
+/// line, `limit` max lines) shared by the disk-streaming and in-memory
+/// window faces, so the two reads cannot drift (review fix F-13).
+struct LineWindowCursor {
+    skip: u64,
+    taken: u64,
+    limit: Option<u64>,
+}
+
+impl LineWindowCursor {
+    fn new(offset: Option<u64>, limit: Option<u64>) -> Self {
+        Self {
+            skip: offset.unwrap_or(1).saturating_sub(1),
+            taken: 0,
+            limit,
+        }
+    }
+
+    /// True once the window already holds its `limit` lines.
+    fn exhausted(&self) -> bool {
+        self.limit.is_some_and(|l| self.taken >= l)
+    }
+
+    /// Registers the line numbered `line_no` (1-based); true when it belongs
+    /// in the window (advancing `taken`).
+    fn admit(&mut self, line_no: u64) -> bool {
+        if line_no <= self.skip {
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
+}
+
+/// Streams the `offset`/`limit` line window off disk, keeping each line's
+/// raw bytes (CRLF terminators survive) and validating UTF-8 with the same
+/// InvalidData semantics as `read_to_string`. `byte_budget` bounds the
+/// accumulated window: the per-read `take` caps even a single unterminated
+/// line, so an `offset`-only window on an oversized file errors instead of
+/// reading it whole (review fix F-2).
 fn read_line_window_sync(
     path: &Path,
     offset: Option<u64>,
     limit: Option<u64>,
+    byte_budget: u64,
 ) -> std::io::Result<String> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
+    let over_budget = |budget: u64| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "line window exceeds the {budget}-byte text read cap; \
+                 narrow `offset`/`limit`",
+            ),
+        )
+    };
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
-    let skip = offset.unwrap_or(1).saturating_sub(1);
+    let mut cursor = LineWindowCursor::new(offset, limit);
     let mut out: Vec<u8> = Vec::new();
     let mut line_no: u64 = 0;
-    let mut taken: u64 = 0;
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        if limit.is_some_and(|l| taken >= l) {
+        if cursor.exhausted() {
             break;
         }
+        let remaining = byte_budget.saturating_sub(out.len() as u64);
+        if remaining == 0 {
+            return Err(over_budget(byte_budget));
+        }
         buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
+        // The take() keeps even one unterminated giant line inside the
+        // budget (read_until alone would grow the buffer with the line).
+        let read = (&mut reader).take(remaining).read_until(b'\n', &mut buf)?;
+        if read == 0 {
             break;
         }
         line_no += 1;
-        if line_no <= skip {
-            continue;
+        if read == remaining as usize && !buf.ends_with(b"\n") {
+            // The budget landed mid-line: either more source follows (the
+            // window cannot stay in budget) or the byte fell exactly at EOF —
+            // one extra byte disambiguates the two.
+            let mut probe = [0u8; 1];
+            if reader.read(&mut probe)? == 1 {
+                return Err(over_budget(byte_budget));
+            }
         }
-        out.extend_from_slice(&buf);
-        taken += 1;
+        if cursor.admit(line_no) {
+            out.extend_from_slice(&buf);
+        }
     }
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Slices a line window out of an in-memory string, preserving each line's
-/// raw terminator (the FIFO face reads whole first — bounded by its writer).
+/// raw terminator. The FIFO face reads whole first — bounded by its writer —
+/// so no byte budget applies here (the budget lives in
+/// [`read_line_window_sync`]).
 fn apply_line_window(content: &str, offset: Option<u64>, limit: Option<u64>) -> String {
-    let skip = offset.unwrap_or(1).saturating_sub(1);
+    let mut cursor = LineWindowCursor::new(offset, limit);
     let mut out = String::new();
-    let mut line_no: u64 = 0;
-    let mut taken: u64 = 0;
-    for piece in content.split_inclusive('\n') {
-        if limit.is_some_and(|l| taken >= l) {
+    for (idx, piece) in content.split_inclusive('\n').enumerate() {
+        if cursor.exhausted() {
             break;
         }
-        line_no += 1;
-        if line_no <= skip {
-            continue;
+        if cursor.admit(idx as u64 + 1) {
+            out.push_str(piece);
         }
-        out.push_str(piece);
-        taken += 1;
     }
     out
 }
@@ -758,7 +897,7 @@ impl Tool for ReadTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_resolved(ctx, arg(&args, "path")?, "read")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "read")?;
             let offset = optional_line_number(&args, "offset")?;
             let limit = optional_line_number(&args, "limit")?;
             let label = path.display().to_string();
@@ -767,6 +906,18 @@ impl Tool for ReadTool {
             // never on a vendor name. Raw bytes are read off the blocking
             // pool like every other file body.
             if image::has_image_extension(&path) {
+                if offset.is_some() || limit.is_some() {
+                    // The schema declares offset/limit; on an image they are
+                    // rejected outright rather than silently dropped — a
+                    // silent drop would read as a bounded/first-line read the
+                    // model never got (review fix F-8).
+                    return Err(ToolError::InvalidArguments {
+                        tool: "read".to_owned(),
+                        detail: "`offset`/`limit` select a text line window and do not apply to \
+                             image files"
+                            .to_owned(),
+                    });
+                }
                 if !ctx.accepts_images {
                     return Err(ToolError::Execution {
                         tool: "read".to_owned(),
@@ -809,10 +960,11 @@ impl Tool for ReadTool {
                 };
             }
             // Size-classed text read (2026-09-27 contract-006 revision): the
-            // char-device / FIFO / cap / line-window faces live in one
-            // bounded helper — a FIFO still reads on the cancellable
-            // dedicated-thread face so a timeout releases the descriptor
-            // without leaking it (contract 052).
+            // char-device / block-device / FIFO / cap / line-window faces
+            // live in one bounded helper — a FIFO still reads on the
+            // cancellable dedicated-thread face so a timeout releases the
+            // descriptor without leaking it (contract 053
+            // `blocking-read-cancellable`).
             let content = read_text_bounded(&path, offset, limit).await.map_err(|e| {
                 ToolError::Execution {
                     tool: "read".to_owned(),
@@ -854,7 +1006,7 @@ impl Tool for LsTool {
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(".");
-            let path = checked_path_resolved(ctx, p, "ls")?;
+            let path = checked_path_in_bounds(ctx, p, "ls")?;
             let label = path.display().to_string();
             let out = tokio::task::spawn_blocking(move || {
                 let entries = std::fs::read_dir(&path)?;
@@ -1271,6 +1423,16 @@ fn grep_walk_sync(
     Ok(outcome)
 }
 
+/// Truncates `note` in place to at most `max_chars` characters. The plain
+/// `String::truncate` panics on a non-char boundary, and the skip note
+/// embeds raw filesystem error text plus non-ASCII paths — the cut retreats
+/// to the boundary of the character that would be split (review fix F-7).
+fn truncate_at_char_boundary(note: &mut String, max_chars: usize) {
+    if let Some((byte_idx, _)) = note.char_indices().nth(max_chars) {
+        note.truncate(byte_idx);
+    }
+}
+
 impl Tool for GrepTool {
     fn definition(&self) -> &ToolDefinition {
         static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
@@ -1342,10 +1504,14 @@ impl Tool for GrepTool {
                     .map(|(p, r)| format!("{} ({})", p, r.label()))
                     .collect::<Vec<_>>()
                     .join(", ");
-                // Keep the note itself inside the result budget.
+                // Keep the note itself inside the result budget. The cut
+                // retreats to a char boundary: the note embeds raw
+                // filesystem error text and non-ASCII paths, and
+                // String::truncate panics mid multi-byte character
+                // (review fix F-7).
                 let cap = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
                 if note.chars().count() > cap / 4 {
-                    note.truncate(cap / 4);
+                    truncate_at_char_boundary(&mut note, cap / 4);
                     note.push_str(" …");
                 }
                 writeln!(out, "[grep skipped: {note}]").expect("string writes never fail");
@@ -1718,7 +1884,7 @@ impl Tool for EditTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_resolved(ctx, arg(&args, "path")?, "edit")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "edit")?;
             gate_permission(ctx, "edit", &path.display().to_string())?;
             let label = path.display().to_string();
             let display = shadow_sanitize::strip_invisible(&label).clean;
@@ -1759,7 +1925,7 @@ impl Tool for EditTool {
                 if matches > 1 {
                     // An ambiguous old_string is rejected rather than replaced
                     // everywhere: one intended edit must not silently rewrite
-                    // every occurrence (contract 052).
+                    // every occurrence (contract 053 `edit-input-validation`).
                     return Err(ToolError::Execution {
                         tool: "edit".to_owned(),
                         message: format!("old_string is ambiguous: {matches} matches"),
@@ -1826,7 +1992,7 @@ impl Tool for WriteTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_resolved(ctx, arg(&args, "path")?, "write")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "write")?;
             gate_permission(ctx, "write", &path.display().to_string())?;
             let content = args
                 .get("content")
@@ -1895,7 +2061,7 @@ impl Tool for ApplyPatchTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_resolved(ctx, arg(&args, "path")?, "apply_patch")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "apply_patch")?;
             gate_permission(ctx, "apply_patch", &path.display().to_string())?;
             let patch_text = arg(&args, "patch")?.to_owned();
             let label = path.display().to_string();
@@ -3608,6 +3774,66 @@ mod tests {
     fn temp_dir() -> (PathBuf, crate::agent::testutil::TempDirGuard) {
         let guard = crate::agent::testutil::TempDirGuard::new();
         (guard.path().to_path_buf(), guard)
+    }
+
+    /// Sandbox stub admitting only paths under `root` — the same boundary
+    /// shape the symlink-recheck tests use, shared by the dangling-link and
+    /// lexical-spelling pins.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct InsideOnlySandbox(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl crate::tools::SandboxGate for InsideOnlySandbox {
+        fn exec(
+            &self,
+            _command: &str,
+            _cwd: &Path,
+            _timeout: std::time::Duration,
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+            Box::pin(async { Err("not used".to_owned()) })
+        }
+        fn exec_with_mounts(
+            &self,
+            command: &str,
+            cwd: &Path,
+            timeout: std::time::Duration,
+            _extra_writable: &[std::path::PathBuf],
+            _extra_readonly: &[std::path::PathBuf],
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+            self.exec(command, cwd, timeout)
+        }
+        fn check_path(&self, path: &Path) -> Result<(), String> {
+            if path.starts_with(&self.0) {
+                Ok(())
+            } else {
+                Err(format!("path outside sandbox: {}", path.display()))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn inside_only_sandbox(root: PathBuf) -> Arc<InsideOnlySandbox> {
+        Arc::new(InsideOnlySandbox(root))
+    }
+
+    /// Records the paths handed to the LSP edit-sync hook, so a test can pin
+    /// the spelling the tool reports (lexical vs canonical).
+    #[derive(Debug)]
+    struct CaptureEditHook(std::sync::Mutex<Vec<std::path::PathBuf>>);
+
+    impl crate::tools::LspEditHook for CaptureEditHook {
+        fn file_edited<'a>(
+            &'a self,
+            path: &'a std::path::Path,
+        ) -> futures::future::BoxFuture<'a, ()> {
+            Box::pin(async {
+                self.0
+                    .lock()
+                    .expect("capture lock poisoned by a panicked sibling")
+                    .push(path.to_path_buf());
+            })
+        }
     }
 
     #[test]
@@ -5625,6 +5851,230 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_write_dangling_symlink_target_boundary() {
+        // Review fix F-1 (2026-09-27): a dangling symlink whose target lies
+        // outside the sandbox is refused. The old parent-join fallback
+        // re-checked the link's LEXICAL name — the one path that never
+        // reveals where File::create lands — so the write escaped. A
+        // dangling link aimed INSIDE the tree still writes through: the
+        // chase proves the target's parent in-bounds and the create follows
+        // the link.
+        let (dir, _guard) = temp_dir();
+        let outside = std::env::temp_dir().join("tooling-f1-outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::os::unix::fs::symlink(outside.join("missing.txt"), dir.join("dangle"))
+            .expect("file symlink");
+        let sandbox: Arc<dyn crate::tools::SandboxGate> = inside_only_sandbox(dir.clone());
+        let ctx =
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox);
+        let registry = builtin_registry();
+        let err = registry
+            .get("write")
+            .expect("write registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "dangle", "content": "x" }),
+            )
+            .await
+            .expect_err("dangling symlink to outside is refused");
+        match err {
+            crate::tools::ToolError::Execution { message, .. } => {
+                assert!(message.contains("outside sandbox"), "{message}");
+            }
+            other => panic!("boundary error expected: {other}"),
+        }
+        assert!(
+            !outside.join("missing.txt").exists(),
+            "the create must not land outside the sandbox"
+        );
+        std::os::unix::fs::symlink("later.txt", dir.join("soon")).expect("inside symlink");
+        registry
+            .get("write")
+            .expect("write registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "soon", "content": "hi\n" }),
+            )
+            .await
+            .expect("an in-bounds dangling link writes through");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("later.txt")).expect("reads"),
+            "hi\n",
+            "the create landed at the chased in-bounds target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_tools_keep_lexical_path_for_rules_and_hooks() {
+        // Review fixes F-3/F-4 (2026-09-27): the resolved-destination
+        // re-check must not move the tool onto the canonicalized spelling.
+        // A deny rule authored on the lexical symlink spelling still fires
+        // (pre-fix the canonical target missed the prefix — deny bypass),
+        // and the LSP edit-sync hook receives the lexical spelling it keys
+        // its document LRU by (pre-fix the canonical URI missed — silent
+        // didChange loss on the LSP face).
+        let (dir, _guard) = temp_dir();
+        let target = dir.join("inner");
+        std::fs::create_dir_all(&target).expect("inner dir");
+        std::fs::write(target.join("f.txt"), "hello\n").expect("writes");
+        std::os::unix::fs::symlink("inner", dir.join("weblink")).expect("dir symlink");
+        let lexical = dir.join("weblink/f.txt");
+        let rules = shadow_execpolicy::rules::RuleFile {
+            deny: vec![format!("edit {}", lexical.display())],
+            ..Default::default()
+        };
+        let gate: Arc<dyn crate::tools::PermissionGate> = Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
+        ));
+        let sandbox: Arc<dyn crate::tools::SandboxGate> = inside_only_sandbox(dir.clone());
+        let captured: Arc<CaptureEditHook> =
+            Arc::new(CaptureEditHook(std::sync::Mutex::new(Vec::new())));
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_sandbox(sandbox)
+            .with_permission(gate);
+        let err = builtin_registry()
+            .get("edit")
+            .expect("edit registered")
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "path": "weblink/f.txt",
+                    "old_string": "hello",
+                    "new_string": "bye"
+                }),
+            )
+            .await
+            .expect_err("the lexical-spelling deny rule fires");
+        assert!(
+            matches!(err, crate::tools::ToolError::PermissionRequired { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("f.txt")).expect("reads"),
+            "hello\n",
+            "the denied edit made no change"
+        );
+        // The rule-free face: the edit proceeds and the hook sees the same
+        // lexical spelling the lsp tool would have opened the document by.
+        let hook_ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_lsp_edit_hook(Arc::clone(&captured) as Arc<dyn crate::tools::LspEditHook>);
+        builtin_registry()
+            .get("edit")
+            .expect("edit registered")
+            .run(
+                &hook_ctx,
+                serde_json::json!({
+                    "path": "weblink/f.txt",
+                    "old_string": "hello",
+                    "new_string": "bye"
+                }),
+            )
+            .await
+            .expect("the rule-free edit proceeds");
+        let seen = captured.0.lock().expect("capture lock");
+        assert_eq!(
+            seen.last().map(std::path::PathBuf::as_path),
+            Some(lexical.as_path()),
+            "the hook keys the model-authored lexical spelling: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_default_mode_dangling_symlink_write_unchanged() {
+        // Review fix F-4 (2026-09-27): without a sandbox the resolution
+        // never runs — the default mode keeps the pre-TL-8 behavior and
+        // writes through a dangling in-tree link with no boundary face and
+        // no resolution cost.
+        let (dir, _guard) = temp_dir();
+        std::os::unix::fs::symlink("later.txt", dir.join("soon")).expect("symlink");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        builtin_registry()
+            .get("write")
+            .expect("write registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "soon", "content": "hi\n" }),
+            )
+            .await
+            .expect("a dangling link writes through without a sandbox");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("later.txt")).expect("reads"),
+            "hi\n"
+        );
+    }
+
+    #[test]
+    fn test_read_line_window_byte_budget() {
+        // Review fix F-2 (2026-09-27): the window channel is bounded — an
+        // offset-only window (read to EOF) and a single unterminated line
+        // longer than the budget error instead of reading the whole source
+        // into memory; a window within the budget is unchanged, including
+        // the budget landing exactly at EOF.
+        let (dir, _guard) = temp_dir();
+        let many = dir.join("many.txt");
+        std::fs::write(&many, "aa\nbb\ncc\n").expect("writes");
+        let single = dir.join("single.txt");
+        std::fs::write(&single, "x".repeat(64)).expect("writes");
+        let exact = dir.join("exact.txt");
+        std::fs::write(&exact, "abc").expect("writes");
+        let err = super::read_line_window_sync(&many, Some(1), None, 4)
+            .expect_err("offset-only read-to-EOF hits the byte budget");
+        assert!(err.to_string().contains("narrow `offset`"), "{err}");
+        let err = super::read_line_window_sync(&single, Some(1), Some(1), 16)
+            .expect_err("one unterminated line over the budget is refused");
+        assert!(err.to_string().contains("narrow `offset`"), "{err}");
+        let ok = super::read_line_window_sync(&many, Some(2), Some(1), 3).expect("in budget");
+        assert_eq!(ok, "bb\n");
+        let boundary = super::read_line_window_sync(&many, Some(3), Some(1), 3)
+            .expect("the budget landing exactly at EOF is not an overrun");
+        assert_eq!(boundary, "cc\n");
+        let no_newline = super::read_line_window_sync(&exact, Some(1), Some(1), 3)
+            .expect("an unterminated final line exactly at the budget reads");
+        assert_eq!(no_newline, "abc");
+    }
+
+    #[tokio::test]
+    async fn test_read_image_rejects_line_window_args() {
+        // Review fix F-8 (2026-09-27): the schema declares offset/limit on
+        // read; an image file rejects them outright instead of silently
+        // dropping the window the model believes it got.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("pic.png"), b"not really a png").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let err = builtin_registry()
+            .get("read")
+            .expect("read registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "path": "pic.png", "offset": 1, "limit": 1 }),
+            )
+            .await
+            .expect_err("line window args on an image are rejected");
+        assert!(
+            matches!(err, crate::tools::ToolError::InvalidArguments { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_skip_note_truncates_on_char_boundary() {
+        // Review fix F-7 (2026-09-27): the skip-note cut lands on a char
+        // boundary — the note embeds raw filesystem error text and non-ASCII
+        // paths, and String::truncate panics mid multi-byte character (the
+        // old cut at 12_500 splits the third char of this 3-byte text).
+        let mut note = "路径".repeat(10_000);
+        super::truncate_at_char_boundary(&mut note, 12_500);
+        assert_eq!(note.chars().count(), 12_500);
+        let mut short = "ab".to_owned();
+        super::truncate_at_char_boundary(&mut short, 10);
+        assert_eq!(short, "ab", "a note under the cap is untouched");
+    }
+
     #[test]
     fn test_image_meta_line_trusted_sanitized() {
         // 2026-09-27 contract-033 revision (TL-10): the meta line is the one
@@ -6378,7 +6828,7 @@ mod tests {
     #[tokio::test]
     async fn test_edit_rejects_empty_old_string() {
         // An empty old_string is rejected instead of replacing at every
-        // character boundary (contract 052).
+        // character boundary (contract 053 `edit-input-validation`).
         let (dir, _guard) = temp_dir();
         let file = dir.join("f.txt");
         std::fs::write(&file, "abc").expect("writes");
@@ -6476,7 +6926,7 @@ mod tests {
     #[tokio::test]
     async fn test_edit_rejects_ambiguous_old_string() {
         // A non-unique old_string returns an ambiguity error instead of
-        // rewriting every occurrence (contract 052).
+        // rewriting every occurrence (contract 053 `edit-input-validation`).
         let (dir, _guard) = temp_dir();
         let file = dir.join("f.txt");
         std::fs::write(&file, "foo bar foo").expect("writes");
@@ -6516,7 +6966,8 @@ mod tests {
     async fn test_all_state_tools_honor_deny() {
         // Every PATH-TARGETED state-changing tool consults the permission
         // gate: an explicit deny blocks the call before any I/O or state
-        // change (contract 052). The task tools are deliberately absent —
+        // change (contract 052 — the permission-security face). The task
+        // tools are deliberately absent —
         // their targets are model-authored free text, not command or path
         // faces, so the shell-policy string gate does not apply to them
         // (contract 174 revision; the approval orchestration still covers
@@ -6597,7 +7048,7 @@ mod tests {
     async fn test_fifo_read_timeout_releases_thread() {
         // A FIFO read that times out must not leak a blocking-pool thread: a
         // follow-up tool call on a regular file still schedules immediately
-        // (contract 052).
+        // (contract 053 `blocking-read-cancellable`).
         let (dir, _guard) = temp_dir();
         let fifo = dir.join("slow.pipe");
         std::process::Command::new("mkfifo")

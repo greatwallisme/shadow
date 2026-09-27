@@ -157,8 +157,10 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
 /// invisible characters stripped, angle brackets neutralized, NO
 /// external-data boundary (the Image reference is its own carrier envelope,
 /// and the source path is a model-authored project path, not untrusted
-/// external content).
-pub(crate) fn image_meta_line(
+/// external content). Crate-face visibility stays one notch narrow
+/// (`pub(super)`): the only consumers are this module and the sibling
+/// tooling tests (review fix F-14).
+pub(super) fn image_meta_line(
     path: &Path,
     original_w: u32,
     original_h: u32,
