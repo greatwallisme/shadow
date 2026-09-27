@@ -17,7 +17,7 @@ satisfies: [REQ-SHADOW-019]
 - 注册顺序：内建 → 扩展 → MCP，会话内固定，不随轮次变化
 - 编排四层：`registry` → `router` → `orchestrator` → 执行器
 - 并行准入门控：`isConcurrencySafe` 为真才并行；写/状态改变工具串行
-- 保序回填：并行工具结果按原始调用顺序回填（`original_order`；前提=批内唯一且 < 调用数，越界/重复回填具名错误 outcome 不 panic 不丢调用，见 TS-6 修订注）
+- 保序回填：并行工具结果按原始调用顺序回填（`original_order`；前提=批内唯一且 < 调用数，越界/重复回填具名错误 outcome 不 panic 不丢调用，见 TS-6 修订注；hook 拒绝过滤后重编号 0..n——[2026-09-27 复审修订 V-1] 拒一个调用不得把批内后继调用毒化为无效槽位）
 - 结果预算：单结果 ≤ 50K 字符超限落盘 + 路径预览；每个工具段（provider 单 phase 的 `execute*` 批）聚合 ≤ 200K 字符；绝对上限 100K tokens。[2026-09-27 TS-1 修订] 量纲从「每轮」精确化到「每批」——一个 turn 可含多段 provider phase，聚合预算按批施加；中断救援回填同受此帽（见 TS-1 修订注）
 - 中断行为：`interruptBehavior`（`cancel` / `block`）；`cancel` 超时中止并回填错误，`block` 不施加每调用超时、直接 await 到完成（067 定案）。[2026-09-27 TS-3 修订] 原文「超时中止并回填错误」未分层，系 067 修复之前的旧文本
 - 执行超时（2026-09-01 原地修订，CC 对齐，用户定夺）：默认 120 秒
@@ -94,12 +94,16 @@ satisfies: [REQ-SHADOW-019]
   施加（同一帽、同一降级形态）——原救援路径零预算，而 witness 刻意保存
   降级前 outcome，实证 20×45K 批中断把 900K 字符（4.5× 聚合帽）直接注入
   模型，越过「绝对上限」禁止条；197「已完成调用保留真实结果」定案不变
-  （预算施加在组装点：超帽尾部降级、头部保持真实，见 197 修订注）
+  （预算施加在组装点：超帽尾部降级、头部保持真实，见 197 修订注；
+  [2026-09-27 复审修订 V-2] 预算只施加 witness 真实结果——未起跑调用的
+  「interrupted by user」占位不计帽、不降级，197 中断标签保真）
 - [006 修订 2026-09-27 TS-2/TS-4] 扩展注册通道层仲裁单源： `register_extension`
   增 `ExtensionTier` 参数并内部转调 `register_extension_replacing`——
   skip-on-collision 与层仲裁两通道并存形态退役，一切扩展来源（lua / MCP /
   未来插件）同经 `Ord` 裁决，赢家由 DATA 层序而非注册顺序决定（164 第四
-  修订落档）；MCP 两调用点传 `ExtensionTier::Mcp`；同批改写 `ExtensionTier`
+  修订落档）；MCP 两调用点携 `ExtensionTier::Mcp` 经层仲裁（
+  [2026-09-27 复审修订 V-3] 直调 replacing 并把替换上报：连接面接线
+  警告、T0 预留面具名诊断）；同批改写 `ExtensionTier`
   枚举级文档的互斥句为显式三层序（`LuaGlobal < LuaProject < Mcp`）
 - [006 修订 2026-09-27 TS-3] 合约文本对齐实现：内建清单补 `ssh` /
   `AskUserQuestion` 成实注册 15 位、取消超时场景假设改 `cancel` 并补
@@ -226,8 +230,10 @@ satisfies: [REQ-SHADOW-019]
   假设 通用扩展入口 `register_extension` 以 `LuaGlobal` 层注册占名，
     另一 `LuaProject` 层同名工具随后经同一条通道注册（反向序亦然）
   当 层仲裁裁决
-  那么 高层替换低层且被报告、低层撞名被拒并点名在位层——赢家与注册
-    顺序无关（通道即仲裁单源，164 第四修订）
+  那么 高层替换低层且被报告（仲裁结果 `Replaced` 携带被替层标签）、
+    低层撞名被拒并点名在位层——赢家与注册顺序无关（通道即仲裁单源，
+    164 第四修订；[2026-09-27 复审修订 V-3] 报告面精确化：替换经
+    `Replaced` 载荷与 MCP 接线警告/具名诊断上报，不再静默）
 
 场景: original_order 越界与重复具名拒绝
   测试:
@@ -238,14 +244,23 @@ satisfies: [REQ-SHADOW-019]
   那么 每个调用恰有一条具名错误 outcome（不 panic、不静默丢调用），
     `assistant_tool_calls` 与 `tool_result` 保持逐调用配对（044）
 
+场景: hook 拒绝不毒化批内后继调用（2026-09-27 复审新增 V-1）
+  测试:
+    过滤: test_pre_tool_use_hook_deny_keeps_surviving_batch
+    层级: 单元
+  假设 同批两个调用且 PreToolUse hook 只拒绝前一个
+  当 幸存调用提交编排层
+  那么 幸存调用重编号 0..n 照常执行，不被槽位守卫误拒为无效槽位
+
 场景: 中断救援回填受聚合预算
   测试:
     过滤: test_interrupt_salvage_respects_aggregate_budget
     层级: 单元
   假设 一批各返回近单结果帽内容的调用在收束前被中断（witness 持有降级前的真实结果）
   当 救援回填组装注入向量
-  那么 注入总量不越过聚合帽：头部已完成调用保持真实结果、超帽尾部降级
-    （006 绝对上限禁止条对救援面同等生效，197 修订注同车）
+  那么 注入总量不越过聚合帽：头部已完成调用保持真实结果、超帽尾部降级、
+    未起跑调用保持「interrupted by user」标签（不计帽、不降级，V-2 修订；
+    006 绝对上限禁止条对救援面同等生效，197 修订注同车）
 
 场景: 执行超时常量单源无字面量漂移
   测试:

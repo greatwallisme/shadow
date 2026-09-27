@@ -403,12 +403,13 @@ pub fn register_wired(
             continue;
         }
         // The advertised list feeds the guard in advertisement order; the
-        // guard's returns split it into the registered survivors and the
-        // collision skips, so the report's tool list is exactly what
-        // landed in the registry — no post-hoc re-derivation.
+        // guard's returns split it into the registered survivors, the
+        // collision skips, and the lower-tier takeovers, so the report's
+        // tool list is exactly what landed in the registry — no post-hoc
+        // re-derivation.
         let summaries: Vec<McpToolSummary> = tools.iter().map(Into::into).collect();
-        let skipped = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
-        if !skipped.is_empty() {
+        let report = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
+        if !report.skipped.is_empty() {
             // The warning names the REAL reason per tool (review round
             // fix): a shape rejection is not a name collision, and folding
             // both into one wording told the operator something false.
@@ -423,7 +424,8 @@ pub fn register_wired(
                     "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64} (contract 012)",
                 ),
             ] {
-                let names: Vec<&str> = skipped
+                let names: Vec<&str> = report
+                    .skipped
                     .iter()
                     .filter(|(_, r)| *r == reason)
                     .map(|(name, _)| name.as_str())
@@ -444,13 +446,31 @@ pub fn register_wired(
                 message,
             });
         }
+        if !report.replaced.is_empty() {
+            // A takeover is operator-visible (review fix V-3): the script
+            // tool displaced by this server is named with the tier it lost
+            // to — never a silent shadowing.
+            let names: Vec<String> = report
+                .replaced
+                .iter()
+                .map(|(name, incumbent)| format!("{name} (replaced {incumbent})"))
+                .collect();
+            warnings.push(McpWiringWarning {
+                server: server.name.clone(),
+                kind: "protocol",
+                message: format!(
+                    "tool(s) took over a lower-tier extension tool's name (contract 164): {}",
+                    names.join(", ")
+                ),
+            });
+        }
         reports.push(McpServerReport {
             name: server.name.clone(),
             transport: McpServerReport::transport_label(server),
             trusted: server.trusted,
             tools: summaries
                 .into_iter()
-                .filter(|summary| !skipped.iter().any(|(name, _)| name == &summary.name))
+                .filter(|summary| !report.skipped.iter().any(|(name, _)| name == &summary.name))
                 .collect(),
         });
     }
@@ -463,7 +483,10 @@ pub fn register_wired(
 /// connected form, so the session prompt and the wire table are complete
 /// from the first request and never change. Returns the landing handles
 /// (advertisement order); a collision skip (077) takes the tool out of
-/// both the registry and the handle list, exactly like the connected face.
+/// both the registry and the handle list, exactly like the connected face,
+/// while a takeover of a lower-tier extension tool lands AND is reported
+/// through the `warn_replaced_extension` diagnostic (contract 164 fourth
+/// revision / review fix V-3).
 #[must_use]
 pub fn register_from_catalog(
     registry: &ToolRegistry,
@@ -484,14 +507,22 @@ pub fn register_from_catalog(
         let name = info.name.clone();
         let reserved =
             crate::tool::McpTool::reserved(server.name.clone(), info.clone(), server.trusted);
-        // The guard decides placement (077): a skip leaves both faces out.
-        if registry
-            .register_extension(
-                Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>,
-                shadow_core::tools::ExtensionTier::Mcp,
-            )
-            .is_none()
-        {
+        // The guard decides placement (077 + 164 fourth revision): a
+        // refusal leaves both faces out; a takeover lands the reserved slot
+        // AND is reported — a script tool displaced at T0 is never silent
+        // (review fix V-3).
+        let landed = match registry.register_extension_replacing(
+            Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>,
+            shadow_core::tools::ExtensionTier::Mcp,
+        ) {
+            shadow_core::tools::ExtensionRegisterOutcome::Registered => true,
+            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+                crate::tool::warn_replaced_extension(&server.name, &name, incumbent);
+                true
+            }
+            _ => false,
+        };
+        if landed {
             handles.push(ReservedHandle {
                 server: server.name.clone(),
                 name,

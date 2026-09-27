@@ -380,7 +380,12 @@ async fn run_parallel_segment(
     }
     for (order, call_id) in ids {
         if outcomes[order].is_none() {
-            outcomes[order] = Some(panicked_outcome(call_id));
+            // Witnessed like the barrier arm's panic backfill (review fix
+            // V-4): an interrupt after this point must not relabel a call
+            // that ran and crashed as "interrupted by user".
+            let outcome = panicked_outcome(call_id);
+            witness_push(witness, &outcome);
+            outcomes[order] = Some(outcome);
         }
     }
 }
@@ -679,6 +684,15 @@ fn apply_aggregate_budget(
     let mut total = 0usize;
     let mut degraded = false;
     for outcome in &mut outcomes {
+        // A structural refusal (unknown tool / skill whitelist / invalid
+        // slot / panic) carries its identity IN the inline text: it neither
+        // meters against the cap nor degrades into a budget failure that
+        // would overwrite the named error the model must read (review fix
+        // V-11 — a slot refusal at the chain tail kept losing its name to
+        // exactly the over-cap batches TS-6 refused it for).
+        if outcome.budget_kind == "error" {
+            continue;
+        }
         if degraded {
             degrade(outcome);
             continue;
@@ -951,6 +965,109 @@ mod tests {
                 .is_some_and(|t| t.contains("invalid tool call slot")),
             "the duplicate is refused with the named error"
         );
+    }
+
+    #[tokio::test]
+    async fn test_parallel_panic_witnessed() {
+        // Review fix V-4: the parallel segment's panic backfill enters the
+        // completion witness exactly like the barrier arm's — an interrupt
+        // after the segment drains must not relabel a call that ran and
+        // crashed as "interrupted by user" (contract 197's no-mislabel
+        // discipline, applied to the panic face).
+        #[derive(Debug)]
+        struct PanicRead;
+
+        impl Tool for PanicRead {
+            fn definition(&self) -> &ToolDefinition {
+                static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+                DEF.get_or_init(|| ToolDefinition {
+                    name: "panic_read".to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: false,
+                    main_agent_only: false,
+                })
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move { panic!("boom") })
+            }
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(PanicRead));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
+        let witness: Arc<crate::tools::CompletionWitness> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let outcomes = orchestrator
+            .execute_asked_witnessed(
+                ctx,
+                vec![call(0, "c0", "panic_read")],
+                &std::collections::HashSet::new(),
+                Arc::clone(&witness),
+                None,
+            )
+            .await;
+        assert!(!outcomes[0].ok);
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("tool panicked"))
+        );
+        let witnessed = witness.lock().expect("witness locks");
+        assert_eq!(
+            witnessed.len(),
+            1,
+            "the panicked call is witnessed, not left for the interrupt backfill"
+        );
+        assert_eq!(witnessed[0].call_id, "c0");
+        assert!(
+            witnessed[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("tool panicked"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_slot_refusal_survives_aggregate_budget() {
+        // Review fix V-11: a structural refusal is exempt from the aggregate
+        // degradation sweep — a slot refusal sitting at the chain tail keeps
+        // its named error even when the valid results ahead of it exhaust
+        // the cap (the named text IS the payload; TS-6 refused the call so
+        // the model could read exactly this).
+        let counters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = ToolRegistry::new();
+        registry.register(read_tool("t", &"x".repeat(45_000), counters, max));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
+        let mut calls: Vec<ToolCallRequest> =
+            (0..5).map(|n| call(n, &format!("c{n}"), "t")).collect();
+        calls.push(call(7, "bad", "t"));
+        let outcomes = orchestrator.execute(ctx, calls).await;
+        assert_eq!(outcomes.len(), 6, "every announced call keeps its outcome");
+        // 5x45K = 225K crosses the 200K cap: the last valid result degrades.
+        assert_eq!(outcomes[4].budget_kind, "aggregate_degraded");
+        // The tail refusal keeps its named error — not a budget failure.
+        let refusal = outcomes.last().expect("the refusal is present");
+        assert_eq!(refusal.call_id, "bad");
+        let text = refusal.reference.as_inline().expect("inline refusal");
+        assert!(
+            text.contains("invalid tool call slot"),
+            "the named slot error survives the over-cap batch: {text}"
+        );
+        assert!(!text.contains("aggregate budget"));
     }
     /// A state-changing tool that records overlap via an atomic counter.
     #[derive(Debug)]

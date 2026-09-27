@@ -2834,10 +2834,14 @@ pub(crate) fn apply_project_instructions_with_globals(
             user_activatable: skill.user_invocable,
         })
         .collect();
-    let _unused = agent
+    // Attached through the named face (review fix V-7): the raw
+    // `skill_gate.set` became `attach_skill_gate` — idempotent by contract
+    // (a re-run assembly keeps the FIRST snapshot: the 171 freeze), with
+    // the freeze semantics documented at the method instead of buried in
+    // a `let _unused`.
+    agent
         .tool_context()
-        .skill_gate
-        .set(Arc::new(std::sync::Mutex::new(
+        .attach_skill_gate(Arc::new(std::sync::Mutex::new(
             shadow_core::tools::SkillGateState::new(gate_entries),
         )));
     let agents = agents_listing_layer(agent);

@@ -53,7 +53,10 @@ estimate: 2d
   「重名即跳过并返回被跳过名」，内建注册路径保持 `register` 直插；`register_lua_tools` 与
   `register_mcp_tools` **都**改走该守卫面（mcp 的现有 `if registry.get(..).is_some() { continue }`
   内联手写判重迁入此单源），结构守卫保证未来任何扩展工具源（lua/mcp/未来插件）不得再
-  直插替换内建。
+  直插替换内建。[2026-09-27 复审修订 V-6] 本条「重名即跳过并返回被跳过名」的跳过语义
+  已由 164 第四修订（TS-2）接替为层仲裁：内建拒名不变；扩展同名由 `ExtensionTier`
+  层序裁决——高层替换低层且上报（`Replaced` 载荷/MCP 接线警告，V-3），同层或更低
+  拒名并点名在位层；「内建不被替换」与「MCP 不被脚本替换」两个方向保持不变。
 - 三处各带正负例测试；已冻结行为零变化：015 沙箱白名单入口唯一、016 14 模块集不增删、
   process 模块仍 Global-tier 独占、grandchild 进程组 kill（`test_shadow_process_grandchild_killed_on_timeout`）
   语义不变。

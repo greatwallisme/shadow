@@ -53,10 +53,27 @@ fn interrupted_outcomes(
         .into_iter()
         .map(|outcome| (outcome.call_id.clone(), outcome))
         .collect();
-    let outcomes: Vec<crate::tools::ToolCallOutcome> = tool_calls
+    // The budget applies to the WITNESSED results only, in announced order
+    // (review fix TS-1 + V-2): a never-started call's "interrupted by user"
+    // placeholder is a fixed ~20-char string — it neither consumes the
+    // aggregate cap nor may be degraded into a budget failure by the real
+    // results ahead of it. Contract 197 pins that label for uncompleted
+    // calls; degrading it would misreport an operator cancellation as a
+    // tool failure on resume.
+    let budgeted: std::collections::HashMap<String, crate::tools::ToolCallOutcome> = orchestrator
+        .apply_salvage_budget(
+            tool_calls
+                .iter()
+                .filter_map(|call| salvaged.get(&call.call_id).cloned())
+                .collect(),
+        )
+        .into_iter()
+        .map(|outcome| (outcome.call_id.clone(), outcome))
+        .collect();
+    tool_calls
         .iter()
         .map(|call| {
-            salvaged
+            budgeted
                 .get(&call.call_id)
                 .cloned()
                 .unwrap_or_else(|| crate::tools::ToolCallOutcome {
@@ -72,8 +89,7 @@ fn interrupted_outcomes(
                     denied_by_skill: None,
                 })
         })
-        .collect();
-    orchestrator.apply_salvage_budget(outcomes)
+        .collect()
 }
 
 use crate::tools::{ActiveSkill, ToolCallRequest};
@@ -1438,9 +1454,21 @@ impl AgentLoop {
         let mut tool_calls: Vec<ToolCallRequest> = if hook_denials.is_empty() {
             tool_calls
         } else {
+            // The survivors are re-slotted 0..n (review fix V-1):
+            // `original_order` is the orchestrator's outcome-vector slot
+            // (review fix TS-6), and the announced indices of the denied
+            // calls die with them — a kept announced index would make
+            // validate_slots refuse a perfectly valid call as an invalid
+            // slot, turning a hook denial against one call into failures
+            // for every call announced after it.
             tool_calls
                 .into_iter()
                 .filter(|call| !hook_denials.contains_key(&call.call_id))
+                .enumerate()
+                .map(|(original_order, mut call)| {
+                    call.original_order = original_order;
+                    call
+                })
                 .collect()
         };
         if !hook_rewrites.is_empty() {
@@ -2545,5 +2573,49 @@ mod tests {
             outcomes[0].ok && outcomes[0].result_chars == Some(45_000),
             "the head keeps its real (witnessed) result"
         );
+        // Review fix V-2 (mixed shape): never-started calls keep their
+        // honest "interrupted by user" label — the placeholder neither
+        // consumes the cap nor degrades when the real results ahead of it
+        // exhaust it (contract 197 pins that label for uncompleted calls).
+        let calls: Vec<ToolCallRequest> = (0..20)
+            .map(|n| ToolCallRequest {
+                call_id: format!("mixed-{n}"),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::Value::Null,
+                original_order: n,
+            })
+            .collect();
+        let salvaged: Vec<ToolCallOutcome> = (0..5)
+            .map(|n| ToolCallOutcome {
+                call_id: format!("mixed-{n}"),
+                ok: true,
+                reference: ToolResultRef::Inline("x".repeat(45_000)),
+                budget_kind: "inline".to_owned(),
+                result_chars: Some(45_000),
+                refused_by_gate: false,
+                duration: None,
+                denied_by_skill: None,
+            })
+            .collect();
+        let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);
+        assert_eq!(outcomes.len(), 20, "every announced call keeps its outcome");
+        // 4x45K fit the cap; the 5th real result degrades past it.
+        assert!(outcomes[0].ok && outcomes[3].ok, "the head stays real");
+        assert!(
+            outcomes[4].budget_kind == "aggregate_degraded" && !outcomes[4].ok,
+            "the cap still bites the real tail"
+        );
+        for outcome in &outcomes[5..] {
+            assert!(
+                !outcome.ok
+                    && outcome.budget_kind == "inline"
+                    && outcome
+                        .reference
+                        .as_inline()
+                        .is_some_and(|t| t.contains("interrupted by user")),
+                "uncompleted calls keep the 197 label, degraded kind was {}",
+                outcome.budget_kind
+            );
+        }
     }
 }

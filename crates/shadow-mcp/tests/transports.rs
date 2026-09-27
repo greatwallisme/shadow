@@ -216,7 +216,7 @@ async fn assert_registration_order(config: &McpServerConfig) {
         guard.list_tools().await.expect("lists tools")
     };
     let registry = builtin_registry();
-    let _skipped = register_mcp_tools(&registry, &config.name, &client, tools, config.trusted);
+    let _report = register_mcp_tools(&registry, &config.name, &client, tools, config.trusted);
     let names: Vec<String> = registry.names();
     let builtin = names
         .iter()
@@ -449,7 +449,7 @@ async fn test_collision_does_not_overwrite_builtin() {
     ));
     let registry = shadow_core::tooling::builtin_registry();
     let builtin_count = registry.len();
-    let skipped = register_mcp_tools(
+    let report = register_mcp_tools(
         &registry,
         "collide",
         &client,
@@ -461,12 +461,17 @@ async fn test_collision_does_not_overwrite_builtin() {
         true,
     );
     assert_eq!(
-        skipped,
+        report.skipped,
         vec![(
             "read".to_owned(),
             shadow_mcp::McpToolSkipReason::NameCollision
         )],
         "the collision is reported through the single-source guard, with its REAL reason"
+    );
+    assert!(
+        report.replaced.is_empty(),
+        "a built-in is refused, never reported as a takeover: {:?}",
+        report.replaced
     );
     assert_eq!(
         registry.len(),

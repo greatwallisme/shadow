@@ -198,6 +198,21 @@ fn test_child_registry_carries_extension_tier() {
         child.is_builtin("read"),
         "built-ins still read as built-in in the child"
     );
+    // The explicit-allowlist shape the 026 scenario assumption names: the
+    // tier copy runs on the filtered path too (review fix V-9) — the copy
+    // must not silently regress to built-in provenance when a spec names
+    // the tool instead of allowing everything.
+    let mut spec = SubagentSpec::new("general-purpose");
+    spec.allowed_tools = vec!["TaskCreate".to_owned()];
+    let child = runtime.child_registry_at_depth(&spec, 1);
+    assert!(
+        !child.is_builtin("TaskCreate"),
+        "the allowlisted extension namesake keeps its tier in the child"
+    );
+    assert!(
+        !child.contains("read"),
+        "the unlisted built-in is filtered out by the allowlist"
+    );
 }
 
 #[test]

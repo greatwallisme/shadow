@@ -117,7 +117,9 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   LuaProject`**——MCP 接管 project 脚本占用的名字，project 脚本永不接管
   MCP 工具（077「MCP 不被替换」的另一半，原文本只写了「MCP 不被替换」
   未写正向）；通用入口 `register_extension` 增 tier 参数并内部转调
-  replacing（MCP 两调用点传 `ExtensionTier::Mcp`），skip-on-collision 与
+  replacing（MCP 两调用点携 `ExtensionTier::Mcp` 经本仲裁器；
+  [2026-09-27 复审修订 V-3] MCP 两面直调 `register_extension_replacing`
+  并把替换上报为接线警告/具名诊断），skip-on-collision 与
   层仲裁两通道并存形态退役；通道行为场景与守卫绑 006
   `test_extension_channel_arbitrates_by_tier`
 - 信任门控（同 159/171 语义族）：[lua] enabled 键本身非安全键（项目层可

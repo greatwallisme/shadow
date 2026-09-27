@@ -99,12 +99,22 @@ estimate: 1d
   假设 并行段中一个调用已完成、另一个挂住
   当 取消触发工具段收束
   那么 已完成调用保留 ok=true 的真实 ToolResult，仅挂住调用回填 ok=false
+    （[2026-09-27 复审修订 V-2/V-4] 预算只施加 witness 真实结果——挂住
+    调用的「interrupted by user」标签不计帽、不降级；并行段 panic 回填
+    同样入 witness，不因中断被误标）
 
 场景: 救援回填不越过聚合预算
   测试: test_interrupt_salvage_respects_aggregate_budget
   假设 一批各返回近单结果帽内容的调用被中断且 witness 持有全部真实结果
   当 救援回填组装注入向量
-  那么 头部已完成调用保留真实结果、超帽尾部降级，注入总量不越过 006 聚合帽
+  那么 头部已完成调用保留真实结果、超帽尾部降级，注入总量不越过 006 聚合帽；
+    未起跑调用保持「interrupted by user」标签不被降级改写（V-2 修订）
+
+场景: panic 回填与拒绝同样入 witness（2026-09-27 复审新增 V-4）
+  测试: test_parallel_panic_witnessed
+  假设 并行段一个调用 panic
+  当 段收束回填 panicked outcome
+  那么 该调用入完成 witness（中断救援据此不把它误标为 interrupted by user）
 
 场景: 宽限窗内完成的调用不被误标
   测试: test_cancel_within_grace_keeps_real_outcome

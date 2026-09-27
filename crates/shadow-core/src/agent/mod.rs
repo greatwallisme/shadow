@@ -11505,6 +11505,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pre_tool_use_hook_deny_keeps_surviving_batch() {
+        // Review fix V-1: a hook deny must not poison the rest of the
+        // batch. The survivors are re-slotted 0..n before the orchestrator
+        // sees them — with the announced indices kept, the TS-6 slot guard
+        // refused every call announced after the denied one as an
+        // "invalid tool call slot" (the deny of ONE call turned into
+        // failures for every later call).
+        let (mut agent, guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"blocked\"}'",
+                )),
+            )
+            .matching("bash")
+            .labeled("hooks.pre_tool_use"),
+            vec![bash_call(), read_call()],
+        );
+        std::fs::write(guard.path().join("notes.txt"), "abc").expect("writes the fixture file");
+        agent.inject("run both").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        // The bash call is denied with the hook named.
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult { ok: false, reference, .. }
+                    if reference.as_inline().is_some_and(|text| {
+                        text.contains("blocked by pre_tool_use hook hooks.pre_tool_use")
+                    })
+            )),
+            "the bash denial surfaces: {events:?}"
+        );
+        // The read call — announced AFTER the denied one — executes for real.
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult { ok: true, reference, .. }
+                    if reference.as_inline().is_some_and(|text| text.contains("abc"))
+            )),
+            "the surviving call runs instead of being refused as an invalid slot: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult { ok: false, reference, .. }
+                    if reference
+                        .as_inline()
+                        .is_some_and(|text| text.contains("invalid tool call slot"))
+            )),
+            "no surviving call is refused as an invalid slot: {events:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_observability_hook_runs_and_records() {
         // Contract 163: a user_prompt_submit observability hook runs for
         // real and leaves a diagnostic record with the event name, the exit

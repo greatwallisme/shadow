@@ -211,6 +211,33 @@ pub(crate) fn warn_invalid_tool_name(server: &str, tool: &str) {
     );
 }
 
+/// Reports one extension-tool takeover through the MCP face (review fix
+/// V-3): a wired server's tool took a name a LOWER-tier extension tool
+/// held — both sides named, never a silent shadowing (the same principle
+/// the lua channel's `OverriddenTool` report enforces in the other
+/// direction).
+pub(crate) fn warn_replaced_extension(server: &str, tool: &str, incumbent: &str) {
+    tracing::warn!(
+        server = %server,
+        tool = %tool,
+        incumbent = %incumbent,
+        "mcp tool replaced a lower-tier extension tool at the same name"
+    );
+}
+
+/// One server's registration report: the refusals (each with its REAL
+/// reason) and the takeovers (the MCP tool replaced a lower-tier extension
+/// tool — named for the operator, never silent, contract 164 fourth
+/// revision / review fix V-3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpRegistrationReport {
+    /// Refused tools with why they were refused.
+    pub skipped: Vec<(String, McpToolSkipReason)>,
+    /// Tools that landed by REPLACING a lower-tier extension tool, paired
+    /// with the replaced side's tier label.
+    pub replaced: Vec<(String, &'static str)>,
+}
+
 /// Why a server-advertised tool was skipped at registration (review round
 /// fix): the operator-facing wiring warning names the REAL reason instead
 /// of folding every skip into the name-collision wording.
@@ -228,40 +255,53 @@ pub enum McpToolSkipReason {
 /// Registers every advertised tool after the existing (built-in) tools,
 /// preserving registration order (内建 → 扩展 → MCP, contract 012).
 ///
-/// Registration goes through the single-source extension guard
-/// (`ToolRegistry::register_extension`, contract 077): a tool whose bare name
-/// collides with an already-registered tool (a built-in, an earlier server's
-/// tool, or two tools from one server) is skipped, never silently replacing
-/// the incumbent — a server advertising `read` must never hijack the built-in
-/// file reader for the whole session. A tool whose name violates the shared
-/// extension-name shape ([`shadow_core::tools::is_valid_extension_tool_name`],
-/// contract 012 revision, review fix PR-2/D2③) is rejected with a warn
-/// diagnostic: the name rides VERBATIM into the wire tool table and the
-/// prompt listing (no server prefix), so rewriting would desynchronize the
-/// call name from the server's expectation — rejection is the only
-/// self-consistent arm. Returns each skipped tool's name with the REAL
-/// reason, so the wiring warning cannot misreport a shape rejection as a
-/// collision.
+/// Registration goes through the tier-arbitrated extension guard
+/// (`ToolRegistry::register_extension_replacing`, contract 077 + 164 fourth
+/// revision): a name owned by a BUILT-IN is refused — a server advertising
+/// `read` can never hijack the built-in file reader — a name owned by an
+/// equal-or-higher extension tier (an earlier server's tool, or two tools
+/// from one server) is refused, and a name owned by a LOWER-tier extension
+/// tool (a lua script tool) is TAKEN OVER, reported through
+/// [`McpRegistrationReport::replaced`] so the displacement is never silent
+/// (review fix V-3). A tool whose name violates the shared extension-name
+/// shape ([`shadow_core::tools::is_valid_extension_tool_name`], contract
+/// 012 revision, review fix PR-2/D2③) is rejected with a warn diagnostic:
+/// the name rides VERBATIM into the wire tool table and the prompt listing
+/// (no server prefix), so rewriting would desynchronize the call name from
+/// the server's expectation — rejection is the only self-consistent arm.
 pub fn register_mcp_tools(
     registry: &ToolRegistry,
     server_name: &str,
     client: &Arc<tokio::sync::Mutex<McpClient>>,
     tools: Vec<McpToolInfo>,
     trusted: bool,
-) -> Vec<(String, McpToolSkipReason)> {
-    tools
-        .into_iter()
-        .filter_map(|info| {
-            if !shadow_core::tools::is_valid_extension_tool_name(&info.name) {
-                warn_invalid_tool_name(server_name, &info.name);
-                return Some((info.name, McpToolSkipReason::InvalidName));
+) -> McpRegistrationReport {
+    let mut report = McpRegistrationReport::default();
+    for info in tools {
+        if !shadow_core::tools::is_valid_extension_tool_name(&info.name) {
+            warn_invalid_tool_name(server_name, &info.name);
+            report
+                .skipped
+                .push((info.name, McpToolSkipReason::InvalidName));
+            continue;
+        }
+        let name = info.name.clone();
+        match registry.register_extension_replacing(
+            Arc::new(McpTool::new(server_name, Arc::clone(client), info, trusted)),
+            shadow_core::tools::ExtensionTier::Mcp,
+        ) {
+            shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+            shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+                warn_replaced_extension(server_name, &name, incumbent);
+                report.replaced.push((name, incumbent));
             }
-            registry
-                .register_extension(
-                    Arc::new(McpTool::new(server_name, Arc::clone(client), info, trusted)),
-                    shadow_core::tools::ExtensionTier::Mcp,
-                )
-                .map(|name| (name, McpToolSkipReason::NameCollision))
-        })
-        .collect()
+            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
+            | shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(_) => {
+                report
+                    .skipped
+                    .push((name, McpToolSkipReason::NameCollision));
+            }
+        }
+    }
+    report
 }

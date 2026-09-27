@@ -758,17 +758,13 @@ impl ToolContext {
 
     /// Attaches the skill activation boundary (contract 217): the host
     /// bridges its discovered skills into [`SkillGateEntry`] records at
-    /// assembly time (the 171 snapshot discipline — mid-session disk
-    /// changes reach the next session, never this gate).
+    /// construction time (the 171 snapshot discipline — mid-session disk
+    /// changes reach the next session, never this gate). Single-attach by
+    /// discipline: a second call on the same context is builder misuse, so
+    /// debug builds fail loudly (review fix TS-9) instead of the host
+    /// keeping the FIRST snapshot without knowing it.
     #[must_use]
     pub fn with_skill_gate(self, gate: crate::tools::skillgate::SharedSkillGate) -> Self {
-        // Assembly-time single attach (contract 217, the 171 snapshot
-        // discipline). `OnceLock` ignores a second `set`; review fix TS-9
-        // makes that visible instead of silent — a host that re-attaches is
-        // keeping the FIRST snapshot without knowing it, so debug builds
-        // fail loudly at the attach site. (Release keeps the OnceLock
-        // ignore; `cancel`'s late-attach-once shape is a separate, documented
-        // design and stays as is.)
         let attached = self.skill_gate.set(gate);
         debug_assert!(
             attached.is_ok(),
@@ -776,6 +772,21 @@ impl ToolContext {
              must be set exactly once; the second gate was silently discarded"
         );
         self
+    }
+
+    /// Attaches the skill snapshot in place on an already-shared context —
+    /// the face the CLI assembly drives (review fix V-7: the raw
+    /// `skill_gate.set` call became this named, documented method so the
+    /// two attach faces cannot drift).
+    ///
+    /// IDEMPOTENT BY CONTRACT, unlike [`Self::with_skill_gate`]: the
+    /// assembly may re-run (a late prompt recompose, the snapshot-freeze
+    /// tests), and the FIRST snapshot stays — mid-session discovery
+    /// changes never re-flow into the assembled session (contract 171/217).
+    /// The ignored `Err` here is the designed freeze outcome, not a silent
+    /// loss; the loud assert lives only on the builder face.
+    pub fn attach_skill_gate(&self, gate: crate::tools::skillgate::SharedSkillGate) {
+        let _ = self.skill_gate.set(gate);
     }
 
     /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract
@@ -887,8 +898,9 @@ pub enum ExtensionRegisterOutcome {
     /// (077); the payload names the incumbent.
     RefusedByBuiltIn(String),
     /// A higher-tier extension owns the name and does not yield (164 fourth
-    /// revision: MCP tools and global scripts are never replaced by a lower
-    /// tier); the payload names the incumbent's tier.
+    /// revision: under the fixed order `LuaGlobal < LuaProject < Mcp` a
+    /// name is never taken by a LOWER tier, whatever the tier currently
+    /// holding it); the payload names the incumbent's tier.
     RefusedByTier(&'static str),
 }
 
@@ -985,17 +997,18 @@ impl ToolRegistry {
         tier: ExtensionTier,
     ) -> ExtensionRegisterOutcome {
         let name = tool.definition().name.clone();
-        // Both maps are read under ONE critical section and written under
-        // ONE critical section (review fix TS-5): split lock scopes expose
-        // intermediate states to concurrent registrants — a "tier without a
-        // tool" slot (misreporting `Replaced` for a fresh registration) or
-        // a "new tier + old tool" pair. Lock order is tiers → tools on both
-        // the read and the write face, so composed scopes cannot deadlock.
-        let (name_taken, incumbent_tier) = {
-            let tiers = self.extension_tiers.read().expect("extension tier lock");
-            let tools = self.tools.read().expect("tool registry lock");
-            (tools.contains_key(&name), tiers.get(&name).copied())
-        };
+        // The arbitrate-and-write runs under ONE pair of write guards (review
+        // fix TS-5 collapsed each phase, review fix V-5 collapsed the gap
+        // between the phases): a read-then-write split lets two concurrent
+        // registrants both observe a free slot and both write — the second
+        // overwriting the first regardless of tier, the loser vanishing with
+        // BOTH callers reading success. Lock order is tiers → tools, matching
+        // every other composed scope on this registry, so a concurrent plain
+        // `register` (tools write alone) cannot deadlock against this path.
+        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
+        let mut tools = self.tools.write().expect("tool registry lock");
+        let name_taken = tools.contains_key(&name);
+        let incumbent_tier = tiers.get(&name).copied();
         let replaced = match (name_taken, incumbent_tier) {
             // Free slot: register.
             (false, incumbent) => incumbent.is_some(),
@@ -1009,12 +1022,8 @@ impl ToolRegistry {
             }
         };
         // The label is taken BEFORE the map entry is overwritten: the
-        // payload of `Replaced` is the REPLACED side's tier. Both guards
-        // live to the end of the function — the pair-write stays atomic
-        // against concurrent registrants.
+        // payload of `Replaced` is the REPLACED side's tier.
         let incumbent_label = incumbent_tier.map_or("", |t| t.label());
-        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
-        let mut tools = self.tools.write().expect("tool registry lock");
         tiers.insert(name.clone(), tier);
         tools.insert(name.clone(), tool);
         if replaced {
@@ -1194,7 +1203,9 @@ pub struct ToolCallOutcome {
 
 /// Default single-result spill threshold (contract 006).
 pub const SINGLE_RESULT_LIMIT_CHARS: usize = 50_000;
-/// Default per-turn aggregate result budget (contract 006).
+/// Default per-`execute*`-batch aggregate result budget (contract 006; the
+/// TS-1 quantifier: one provider phase's tool segment, never the whole
+/// turn — a turn can carry several batches, each re-budgeted).
 pub const AGGREGATE_LIMIT_CHARS: usize = 200_000;
 
 /// Truncation note stamped when a tool stops collecting its own output at
@@ -1654,29 +1665,33 @@ mod tests {
         }
     }
 
+    /// A named no-op tool for the registration/arbitration fixtures —
+    /// single source for the tier-arbitration, is_builtin and
+    /// convenience-channel tests (review fix V-12: three verbatim local
+    /// copies collapsed to one).
+    fn named_tool(name: &str, description: &str) -> std::sync::Arc<dyn Tool> {
+        std::sync::Arc::new(NamedTool {
+            def: ToolDefinition {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: true,
+                interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            },
+        })
+    }
+
     #[test]
     fn test_extension_tier_arbitration() {
-        use super::{ExtensionRegisterOutcome, ExtensionTier, InterruptBehavior, ToolRegistry};
-        use std::sync::Arc;
+        use super::{ExtensionRegisterOutcome, ExtensionTier, ToolRegistry};
         // Contract 164 fourth revision: same-name arbitration is decided by
         // the recorded tier, not the call order — a project script replaces
         // a global one; MCP tools and same-tier peers never yield.
-        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
-            Arc::new(NamedTool {
-                def: ToolDefinition {
-                    name: name.to_owned(),
-                    description: description.to_owned(),
-                    input_schema: serde_json::json!({}),
-                    is_concurrency_safe: true,
-                    interrupt_behavior: InterruptBehavior::Cancel,
-                    external_output: false,
-                    outer_timeout_arg: None,
-                    parks_on_operator: false,
-                    self_bounded: false,
-                    main_agent_only: false,
-                },
-            })
-        }
         let registry = ToolRegistry::new();
         // A wired MCP server tool never yields to a script tier.
         assert_eq!(
@@ -1750,8 +1765,6 @@ mod tests {
 
     #[test]
     fn test_is_builtin_distinguishes_register_path_from_extension_tiers() {
-        use std::sync::Arc;
-
         use super::{ExtensionRegisterOutcome, ExtensionTier};
 
         // Contract 206: the todo reminder boundary arms on the BUILT-IN
@@ -1759,22 +1772,6 @@ mod tests {
         // or no tool at all, must read as non-built-in; a skipped
         // collision leaves the built-in in place; a replacement makes the
         // name extension-owned.
-        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
-            Arc::new(NamedTool {
-                def: ToolDefinition {
-                    name: name.to_owned(),
-                    description: description.to_owned(),
-                    input_schema: serde_json::json!({}),
-                    is_concurrency_safe: true,
-                    interrupt_behavior: InterruptBehavior::Cancel,
-                    external_output: false,
-                    outer_timeout_arg: None,
-                    parks_on_operator: false,
-                    self_bounded: false,
-                    main_agent_only: false,
-                },
-            })
-        }
         let registry = ToolRegistry::new();
         assert!(!registry.is_builtin("todo"), "no tool, no built-in");
         registry.register(named_tool("todo", "builtin double"));
@@ -1815,23 +1812,6 @@ mod tests {
     }
     #[test]
     fn test_extension_channel_arbitrates_by_tier() {
-        use std::sync::Arc;
-        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
-            Arc::new(NamedTool {
-                def: ToolDefinition {
-                    name: name.to_owned(),
-                    description: description.to_owned(),
-                    input_schema: serde_json::json!({}),
-                    is_concurrency_safe: true,
-                    interrupt_behavior: InterruptBehavior::Cancel,
-                    external_output: false,
-                    outer_timeout_arg: None,
-                    parks_on_operator: false,
-                    self_bounded: false,
-                    main_agent_only: false,
-                },
-            })
-        }
         // Review fix TS-2 (contract 164 fourth revision): the convenience
         // channel arbitrates by TIER, not by call order. A LuaProject tool
         // replaces an earlier LuaGlobal registration, and a LuaGlobal tool
@@ -1870,6 +1850,19 @@ mod tests {
                 .map(|tool| tool.definition().description.clone()),
             Some("project".to_owned()),
             "the refused challenger does not displace the incumbent"
+        );
+        // The arbiter's takeover is REPORTED with the replaced side's tier
+        // (review fix V-3): the `Replaced` payload is the observability face
+        // of a replacement — never a silent shadowing.
+        let registry = ToolRegistry::new();
+        registry.register_extension(named_tool("search", "global"), ExtensionTier::LuaGlobal);
+        assert_eq!(
+            registry.register_extension_replacing(
+                named_tool("search", "project"),
+                ExtensionTier::LuaProject
+            ),
+            super::ExtensionRegisterOutcome::Replaced("a global lua script"),
+            "the takeover names the replaced side's tier"
         );
     }
 
