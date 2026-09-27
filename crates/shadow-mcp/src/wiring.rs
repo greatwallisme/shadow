@@ -50,10 +50,21 @@ pub struct McpServerReport {
     pub name: String,
     /// The transport label: `stdio`, `http` or `sse`.
     pub transport: &'static str,
-    /// Whether tool output passes through unsanitized.
+    /// Whether the server is trusted — trusted tool output skips the
+    /// MCP-local sanitize pass and the attribution prefix (review finding
+    /// MC-5 wording fix); it is NOT a pass-through: every MCP tool result
+    /// still crosses the orchestrator's contract-033 chokepoint and
+    /// arrives boundary-wrapped in the model context.
     pub trusted: bool,
     /// The registered tools with their descriptions, registration order.
     pub tools: Vec<McpToolSummary>,
+    /// The post-handshake verdict of a catalog-hit landing (review
+    /// finding MC-2): true when the fresh `tools/list` disagreed with the
+    /// cached catalog this session T0-registered from — the stale
+    /// reserved slots were dropped and the table rebuilt from the fresh
+    /// advertisement (a user-visible prefix correction). `false` for
+    /// every other shape (catalog miss, full agreement, failure).
+    pub toolset_changed: bool,
 }
 
 /// One wired tool's presentation summary (contract 183 revision): the name
@@ -78,20 +89,26 @@ impl From<&crate::McpToolInfo> for McpToolSummary {
     }
 }
 
+/// Whether a remote-form declaration URL uses the SSE dialect (`sse://` /
+/// `sse+tls://`). The single source both the report's transport label and
+/// the dial's `TransportKind` selection consume (review finding MC-14):
+/// two hand-written prefix lists could drift apart the day a third
+/// dialect appears, splitting the label from the wire.
+#[must_use]
+pub fn is_sse_dialect(url: &str) -> bool {
+    url.starts_with("sse://") || url.starts_with("sse+tls://")
+}
+
 impl McpServerReport {
     /// Derives the transport label from a wiring declaration: the same
-    /// `argv`-vs-`url` split (and the same SSE scheme judgment, plaintext and
-    /// TLS dialects alike) the dial itself uses, so the label can never
-    /// disagree with the wire.
+    /// `argv`-vs-`url` split (and the same SSE scheme judgment via
+    /// [`is_sse_dialect`], plaintext and TLS dialects alike) the dial
+    /// itself uses, so the label can never disagree with the wire.
     #[must_use]
     pub fn transport_label(server: &McpWiringServer) -> &'static str {
         if server.argv.is_some() {
             "stdio"
-        } else if server
-            .url
-            .as_deref()
-            .is_some_and(|url| url.starts_with("sse://") || url.starts_with("sse+tls://"))
-        {
+        } else if server.url.as_deref().is_some_and(is_sse_dialect) {
             "sse"
         } else {
             "http"
@@ -102,6 +119,23 @@ impl McpServerReport {
     // `panel`, `overview`) are retired — the `/mcp` panel is the only
     // server surface and it renders from the shadow-tui snapshot, so the
     // report is pure data again.
+}
+
+impl McpWiringWarning {
+    /// Maps the warning to a session `error` event (contract 012 事件流,
+    /// review finding MC-4): the emission point every entry's wiring
+    /// landing consumes. The class rides [`McpErrorKind::from_label`] —
+    /// a warning whose label is not one of the three error classes (the
+    /// registration-skip warnings) has no transport error behind it and
+    /// maps to `None` instead of inventing a fourth class.
+    #[must_use]
+    pub fn event_kind(&self) -> Option<shadow_protocol::EventKind> {
+        let kind = crate::error::McpErrorKind::from_label(self.kind)?;
+        Some(shadow_protocol::EventKind::Error {
+            kind: kind.event_name().to_owned(),
+            message: format!("mcp {}: {}", self.server, self.message),
+        })
+    }
 }
 
 /// A per-server wiring outcome warning (contract 161 failure semantics):
@@ -197,7 +231,7 @@ impl McpWiringServer {
                 .url
                 .as_deref()
                 .ok_or_else(|| format!("mcp server `{}` declares no url", self.name))?;
-            let kind = if url.starts_with("sse://") || url.starts_with("sse+tls://") {
+            let kind = if is_sse_dialect(url) {
                 TransportKind::Sse
             } else {
                 TransportKind::StreamableHttp
@@ -280,43 +314,49 @@ pub struct HandshakeOutcome {
 /// identical to the serial face. One server's failure degrades that server
 /// only (its outcome carries the warning).
 ///
-/// The queue wait shares the server's `connect_timeout` budget (contract
-/// 186 revision): a server queued behind the limit-4 window waits for a
-/// permit under `tokio::time::timeout`, so its total time-to-verdict is
-/// bounded even when every earlier slot burns the full budget. A pure
-/// handshake timeout still surfaces the inner, more precise message
-/// first; the budget timeout names the queue wait.
+/// The queue wait and the handshake share ONE `connect_timeout` deadline
+/// (contract 186 revision, review finding MC-3): the single
+/// `tokio::time::timeout` wraps permit acquisition AND the handshake
+/// together, started when the server enters the queue — a tail server is
+/// guaranteed a verdict within 1× the budget, not the 2× the previous
+/// two-independent-timeouts shape allowed. A pure handshake timeout still
+/// surfaces the inner, more precise message first whenever the handshake
+/// began early enough (its own deadline fires before the shared one).
 pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome> {
     let semaphore = Arc::new(Semaphore::new(MCP_CONNECT_CONCURRENCY));
     let mut futures = Vec::with_capacity(servers.len());
     for server in servers {
         let permit = Arc::clone(&semaphore);
         futures.push(async move {
-            let wait = tokio::time::timeout(server.connect_timeout, permit.acquire_owned()).await;
-            match wait {
-                // A permit arrived within the budget: run the inner
-                // handshake (its own timeout keeps the precise message).
-                Ok(Ok(permit)) => {
-                    let _permit = permit;
-                    handshake_one(server).await
+            // ONE deadline for the whole verdict (queue wait + handshake):
+            // the shared timeout starts at queue entry, so a server queued
+            // behind the limit-4 window can never spend a queue wait AND a
+            // full handshake budget (the 2× shape MC-3 called out).
+            let verdict = async {
+                match permit.acquire_owned().await {
+                    Ok(_permit) => handshake_one(server).await,
+                    // The semaphore is only closed by process teardown; a
+                    // defensive warning keeps the arm total without a panic.
+                    Err(_closed) => Err(McpWiringWarning {
+                        server: server.name.clone(),
+                        kind: McpErrorKind::Transport.label(),
+                        message: "handshake concurrency semaphore closed".to_owned(),
+                    }),
                 }
-                // The budget expired while queued: the wait itself is the
-                // failure (the contract-186 queue-bounded face).
+            };
+            match tokio::time::timeout(server.connect_timeout, verdict).await {
+                // The inner verdict landed within the shared budget.
+                Ok(outcome) => outcome,
+                // The shared budget expired: the wait itself is the failure
+                // (the contract-186 queue-bounded face).
                 Err(_elapsed) => Err(McpWiringWarning {
                     server: server.name.clone(),
-                    kind: "transport",
+                    kind: McpErrorKind::Transport.label(),
                     message: format!(
                         "queued behind the concurrency limit; connection budget of {:?} \
-                         expired before a handshake slot freed",
+                         expired before a verdict (queue wait and handshake share one deadline)",
                         server.connect_timeout
                     ),
-                }),
-                // The semaphore is only closed by process teardown; a
-                // defensive warning keeps the arm total without a panic.
-                Ok(Err(_closed)) => Err(McpWiringWarning {
-                    server: server.name.clone(),
-                    kind: "transport",
-                    message: "handshake concurrency semaphore closed".to_owned(),
                 }),
             }
         });
@@ -392,15 +432,39 @@ pub fn register_wired(
         // here would trip the 077 guard against THIS server's own tools
         // and fake a collision warning. The report carries the reserved
         // names instead of re-deriving from the registry.
+        //
+        // The POST-HANDSHAKE VERIFICATION (review finding MC-2): compare
+        // the fresh advertisement's name set with the reserved handles'.
+        // A mismatch — the server upgraded under an unchanged
+        // declaration — means the cached table this session T0-registered
+        // from is stale: the reserved slots are dropped (a same-tier
+        // overwrite would be refused) and the fresh advertisement falls
+        // through to the normal registration path, with the report
+        // flagging the rebuild so the wiring arm corrects the prefix
+        // visibly instead of silently keeping the wrong table.
+        let mut toolset_changed = false;
         if let Some((_, reserved_handles)) = reserved.iter().find(|(name, _)| *name == server.name)
         {
-            reports.push(McpServerReport {
-                name: server.name.clone(),
-                transport: McpServerReport::transport_label(server),
-                trusted: server.trusted,
-                tools: reserved_handles.iter().map(|h| (&h.info).into()).collect(),
-            });
-            continue;
+            let reserved_names: std::collections::BTreeSet<&str> = reserved_handles
+                .iter()
+                .map(|handle| handle.name.as_str())
+                .collect();
+            let fresh_names: std::collections::BTreeSet<&str> =
+                tools.iter().map(|info| info.name.as_str()).collect();
+            if reserved_names == fresh_names {
+                reports.push(McpServerReport {
+                    name: server.name.clone(),
+                    transport: McpServerReport::transport_label(server),
+                    trusted: server.trusted,
+                    tools: reserved_handles.iter().map(|h| (&h.info).into()).collect(),
+                    toolset_changed: false,
+                });
+                continue;
+            }
+            for handle in reserved_handles {
+                registry.unregister_extension(&handle.name);
+            }
+            toolset_changed = true;
         }
         // The advertised list feeds the guard in advertisement order; the
         // guard's returns split it into the registered survivors, the
@@ -468,6 +532,7 @@ pub fn register_wired(
             name: server.name.clone(),
             transport: McpServerReport::transport_label(server),
             trusted: server.trusted,
+            toolset_changed,
             tools: summaries
                 .into_iter()
                 .filter(|summary| !report.skipped.iter().any(|(name, _)| name == &summary.name))
@@ -568,7 +633,8 @@ impl ReservedHandle {
 
 /// Dials, handshakes and enumerates one server over a single connection.
 /// `Err` pairs the error with the warning class string of its coarse
-/// classification (contract 012's `McpErrorKind`, single source).
+/// classification (contract 012's `McpErrorKind`, single source — the
+/// label is [`McpErrorKind::label`], never a hand-written string).
 async fn handshake(
     config: &McpServerConfig,
 ) -> Result<(McpClient, Vec<crate::McpToolInfo>), (crate::McpError, &'static str)> {
@@ -576,11 +642,7 @@ async fn handshake(
     // moves into the pair: class-of borrows, the tuple returns by value,
     // so no Clone bound is required on the error enum.
     fn class_of(error: &crate::McpError) -> &'static str {
-        match error.kind() {
-            McpErrorKind::Transport => "transport",
-            McpErrorKind::Protocol => "protocol",
-            McpErrorKind::Handshake => "handshake",
-        }
+        error.kind().label()
     }
     let mut client = match McpClient::connect(config).await {
         Ok(client) => client,

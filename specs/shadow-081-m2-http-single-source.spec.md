@@ -73,6 +73,13 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   纪律（场景 `test_sse_reader_accepts_plain_and_tls_streams`）。
 - 既有行为零变化（`test_hook_http_kind_label` / `test_streamable_http_connect` /
   `test_all_stdlib_modules_available`）：hooks、mcp、lua stdlib 三面既有测试不回归。
+- [2026-09-27 审核修订 MC-6] SSE 绝对 endpoint 明文降级拒绝：「永不降级」纪律从
+  配置重写（`sse+tls://` 方言）与相对 endpoint 解析（跟随 base scheme）扩展到
+  绝对 endpoint——https 会话（base scheme 为 https）的 endpoint 事件回绝对
+  `http://` 端点时以 Transport 错误拒绝（服务器或其控制者回
+  `data: http://evil/message` 不得把 initialize / tools/call 完整参数明文
+  POST 出去）；相对 endpoint 跟随 base scheme 的既有语义不变，绝对 https
+  endpoint 原样采用的既有语义不变
 - [2026-09-22 评审修订] 请求头静默面收窄（PT-6）：自管帧键（Host/Content-Length/
   Connection）维持**静默派生**并在单源文档钉死为契约——帧面属本模块；头名或值含
   控制字符由静默丢弃改**具名 Err**（调用方 bug 不静默吞，对齐 lua 面具名拒绝精神；
@@ -284,6 +291,15 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
     层级: 单元
   当 read_endpoint_event 以泛型 AsyncRead 面被编译
   那么 明文 TcpStream 与 tokio-rustls TlsStream 同样可用（签名不再锁死 TcpStream）
+
+场景: https 会话遇绝对 http endpoint 拒绝明文降级（2026-09-27 新增）
+  测试:
+    过滤: test_sse_absolute_http_endpoint_downgrade_rejected
+    层级: 集成
+  假设 https SSE 会话（TLS fixture）的 endpoint 事件回绝对 `http://` 端点
+  当 客户端连接
+  那么 连接以 Transport 错误拒绝且错误文本点名明文降级
+  并且 不向该端点发出任何 POST
 
 场景: sse:// 与 sse+tls:// 方言改写不破坏端点
   测试:

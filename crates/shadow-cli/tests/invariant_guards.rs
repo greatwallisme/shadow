@@ -1514,7 +1514,9 @@ fn test_mcp_add_handshakes_catalogs_then_writes() {
             let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
             assert!(!entry.tools.is_empty(), "tools recorded");
             assert!(
-                shadow_mcp::catalog::load_by_name("added").is_some(),
+                shadow_mcp::catalog::list()
+                    .iter()
+                    .any(|summary| summary.server == "added"),
                 "the name-keyed list face sees the entry"
             );
         });

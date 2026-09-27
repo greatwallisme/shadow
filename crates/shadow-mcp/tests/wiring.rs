@@ -443,7 +443,9 @@ async fn test_mcp_untrusted_output_sanitized_boundary() {
         .await
         .expect("call succeeds");
     assert!(
-        output.text.contains(shadow_mcp::DATA_BOUNDARY),
+        output
+            .text
+            .contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
         "untrusted output rides the data boundary: {:?}",
         output.text
     );
@@ -568,6 +570,7 @@ fn test_mcp_report_tool_summaries() {
         name: "docs-rs".into(),
         transport: "stdio",
         trusted: false,
+        toolset_changed: false,
         tools: vec![summary],
     };
     assert_eq!(report.tools.len(), 1);
@@ -1022,6 +1025,156 @@ impl Drop for CatalogHome {
 }
 
 #[test]
+fn test_catalog_fingerprint_golden_stable() {
+    // Contract 186 revision (review finding MC-9): the fingerprint is a
+    // STABLE digest — `DefaultHasher`'s algorithm is unspecified across
+    // toolchain releases, so a toolchain bump used to silently invalidate
+    // every entry on disk. This golden pins the SHA-256-derived digest of a
+    // fixed declaration: changing the scheme invalidates every catalog on
+    // disk and must consciously revise the contract-186 decision.
+    let server = McpWiringServer::remote(
+        "golden",
+        "http://127.0.0.1:8765/mcp",
+        false,
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        shadow_mcp::catalog::declaration_fingerprint(&server),
+        "8c0fa75ff35d72f4",
+        "stable golden fingerprint"
+    );
+}
+
+#[test]
+fn test_catalog_store_collects_orphan_fingerprints() {
+    // Contract 186 revision (review finding MC-10): a successful `store`
+    // sweeps same-name entries retired by a declaration edit — the directory
+    // no longer grows monotonically, and the list face cannot see two
+    // same-name rows.
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    let mut server = mock_server("sweep", true);
+    let first_info = shadow_mcp::McpToolInfo {
+        name: "old".to_owned(),
+        description: String::new(),
+        input_schema: serde_json::json!({}),
+    };
+    shadow_mcp::catalog::store(&server, std::slice::from_ref(&first_info));
+    assert!(
+        shadow_mcp::catalog::load(&server).is_some(),
+        "precondition: the v1 entry exists"
+    );
+    // A declaration edit yields a NEW fingerprint; the v1 entry becomes an
+    // orphan of the same server name.
+    server.env = vec![("K".to_owned(), "V".to_owned())];
+    let fresh_info = shadow_mcp::McpToolInfo {
+        name: "fresh".to_owned(),
+        description: String::new(),
+        input_schema: serde_json::json!({}),
+    };
+    shadow_mcp::catalog::store(&server, std::slice::from_ref(&fresh_info));
+    assert!(
+        shadow_mcp::catalog::load(&server).is_some(),
+        "the fresh entry reads back"
+    );
+    let dir = shadow_mcp::catalog::catalog_dir().expect("home is set");
+    let remaining = std::fs::read_dir(&dir).expect("catalog dir exists").count();
+    assert_eq!(remaining, 1, "the orphaned fingerprint entry was collected");
+    assert!(
+        !shadow_mcp::catalog::list()
+            .iter()
+            .any(|summary| summary.server == "sweep" && summary.tools != 1),
+        "one sweep row with exactly one tool"
+    );
+}
+
+#[test]
+fn test_catalog_hit_with_changed_toolset_rebuilds() {
+    // Contract 186 revision (review finding MC-2): the post-handshake
+    // verification. A catalog hit whose fresh tools/list DISAGREES with the
+    // cached table (the server upgraded under an unchanged declaration)
+    // drops the stale reserved slots and re-registers from the fresh
+    // advertisement, flagging the report so the wiring arm forces the
+    // user-visible rebuild. The catalog refreshes to the fresh set either
+    // way.
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            // The live server advertises [echo_tool] (the shared mock).
+            tokio::spawn(serve_exchanges(listener));
+            let server_decl = McpWiringServer::remote(
+                "chg",
+                format!("http://{addr}/mcp"),
+                true,
+                Duration::from_secs(10),
+            );
+            // T0: a STALE catalog (tool [old]) rides the reserved face.
+            shadow_mcp::catalog::store(
+                &server_decl,
+                &[shadow_mcp::McpToolInfo {
+                    name: "old".to_owned(),
+                    description: "cached".to_owned(),
+                    input_schema: serde_json::json!({}),
+                }],
+            );
+            let entry = shadow_mcp::catalog::load(&server_decl).expect("seeded entry");
+            let registry = builtin_registry();
+            let before = registry.len();
+            let handles = shadow_mcp::register_from_catalog(&registry, &server_decl, &entry);
+            assert_eq!(handles.len(), 1, "the stale tool reserved T0");
+            assert!(
+                registry.get("old").is_some() && registry.get("echo_tool").is_none(),
+                "T0 table carries the cached set"
+            );
+            // The handshake lands with a DIFFERENT advertised set.
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server_decl)).await;
+            let reserved = vec![(server_decl.name.clone(), handles)];
+            let (reports, warnings) = shadow_mcp::register_wired(
+                &registry,
+                std::slice::from_ref(&server_decl),
+                outcomes,
+                &reserved,
+            );
+            assert!(
+                warnings.is_empty(),
+                "no fake collision warnings: {warnings:?}"
+            );
+            assert_eq!(reports.len(), 1);
+            assert!(
+                reports[0].toolset_changed,
+                "the changed toolset is flagged for the rebuild"
+            );
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the fresh advertisement landed"
+            );
+            assert!(
+                registry.get("old").is_none(),
+                "the stale reserved slot was dropped"
+            );
+            assert_eq!(
+                registry.len(),
+                before + 1,
+                "the table grew by exactly the fresh tool (stale one replaced)"
+            );
+            // The catalog itself refreshed to the fresh set.
+            let refreshed = shadow_mcp::catalog::load(&server_decl).expect("refreshed entry");
+            assert!(
+                refreshed.tools.iter().any(|tool| tool.name == "echo_tool"),
+                "the catalog now carries the fresh set"
+            );
+        });
+}
+
+#[test]
 fn test_catalog_fingerprint_matches_declaration_shape() {
     let a = mock_server("same", true);
     let b = mock_server("same", true);
@@ -1217,7 +1370,9 @@ fn test_empty_toolset_handshake_removes_stale_catalog() {
         "the empty toolset removed the stale entry"
     );
     assert!(
-        shadow_mcp::catalog::load_by_name("upgraded").is_none(),
+        !shadow_mcp::catalog::list()
+            .iter()
+            .any(|summary| summary.server == "upgraded"),
         "the list face no longer sees the removed entry"
     );
 }
@@ -1275,8 +1430,10 @@ fn test_handshake_queue_wait_bounded_by_connect_budget() {
                 "the budget window actually elapsed: {elapsed:?}"
             );
             assert!(
-                elapsed < Duration::from_secs(4),
-                "the budget bounds the total wall clock (not 2 delay rounds): {elapsed:?}"
+                elapsed < Duration::from_millis(750),
+                "ONE shared deadline (review finding MC-3): the queued server's verdict \
+                 lands within 1.5x the budget, not the 2x the two-independent-timeouts shape \
+                 allowed: {elapsed:?}"
             );
         });
 }

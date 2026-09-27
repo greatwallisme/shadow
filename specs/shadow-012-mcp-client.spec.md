@@ -27,12 +27,21 @@ satisfies: [REQ-SHADOW-013]
   `shadow_core::tools::is_valid_extension_tool_name`（lua 桥接面接同一门，
   双 MCP 注册入口共一拒绝诊断）；接线告警按真实原因分流——形态拒绝与
   contract 077 撞名跳过不再折叠进同一句「name collision」假话
-- 传输层错误（断连/`timeout`）进入会话事件流
+- 传输层错误（断连/`timeout`）进入会话事件流。
+  [2026-09-27 审核修订 MC-4] 生产者落地：接线失败（`McpWiringWarning`）在装配
+  落地面同步写入会话事件流 `EventKind::Error`（kind 取 `mcp_transport` /
+  `mcp_protocol` / `mcp_handshake`）；warning 的 kind 标签与事件 kind 由
+  `McpErrorKind` 单源派生，三入口（run/serve/rpc 与 interactive）共用同一
+  helper，不得各写一套映射；工具调用失败维持既有 Failed tool result 面，
+  不重复发事件（`event_kind()` 由此获得真实生产消费者）
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-mcp/**
+- crates/shadow-cli/src/run.rs（[2026-09-27 修订 MC-4] 接线警告→会话事件发射点）
+- crates/shadow-cli/src/interactive.rs（[2026-09-27 修订 MC-4] 同上，timeline 之外的会话事件面）
+- crates/shadow-cli/tests/**（[2026-09-27 修订 MC-4] 接线失败事件流场景测试）
 
 ### 禁止做
 - 不绕过审批管线直接放行 MCP 工具
@@ -93,6 +102,16 @@ satisfies: [REQ-SHADOW-013]
   假设 MCP server 不可达或断连（`timeout`）
   当 发起连接
   那么 返回明确错误且错误进入会话事件流
+
+场景: 接线失败写入会话事件流（2026-09-27 新增）
+  测试:
+    包: shadow-cli
+    过滤: test_mcp_wiring_failure_emits_session_error_event
+    层级: 集成
+  假设 一个不可达的 MCP server 已声明且会话以 run 入口执行
+  当 接线落地完成
+  那么 会话事件流含 EventKind::Error 事件且 kind 为 mcp_transport
+  并且 该事件消息含 server 名（事件 kind 与 warning kind 标签同源派生）
 
 场景: 非法工具名拒绝注册（2026-09-26 新增）
   测试:

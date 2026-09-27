@@ -304,7 +304,7 @@ async fn assemble_driver(
     // Contract 207: Minimal skips the wiring entirely — zero connections,
     // zero MCP tools, zero prompt recomposition.
     if !startup_profile.is_minimal() {
-        let (_mcp_reports, _mcp_failed) =
+        let (_mcp_reports, _mcp_failed, _wiring_error_events) =
             crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
     }
     // Contract 204 lifecycle note (review round D3): the serve manager's

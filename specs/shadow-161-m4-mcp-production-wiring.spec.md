@@ -42,11 +42,24 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
   shadow-sanitize 边界清洗（033 mcp-data 面，库内 sanitize_for_context 单源）；
   工具并发安全默认 false（串行）、审批随 permissions.mode 既有语义
   （012 McpTool 的 Ask 直拒为库内既有公开语义，接线不重构；153 的
-  park-on-gate 升级属 McpTool 自身后续演进面）
-<!-- lint-ack: observable-decision-coverage — 由不可信输出边界清洗场景覆盖 -->
+  park-on-gate 升级属 McpTool 自身后续演进面）。
+  [2026-09-27 审核修订 MC-5] 信任语义措辞归真：`trusted=true` 并不直通模型——
+  它只跳过 MCP 本地清洗与归因前缀；MCP 工具恒声明 `external_output=true`，
+  输出在 shadow-core 编排器 033 咽喉点仍被 `sanitize_for_model_context`
+  幂等包裹（`<external-data>` 边界）。清洗单源 =
+  `shadow_sanitize::sanitize_for_model_context`（`sanitize_for_context`
+  wrapper 按 MC-12 退役，McpTool::run 与编排器咽喉点消费同一函数）；
+  `McpServerReport.trusted` 文档与 `/mcp` 面板措辞同步为真实语义
+  （trusted：跳过 MCP 归因前缀），`McpTrust` 死枚举退役（033 面随迁）
+<!-- lint-ack: observable-decision-coverage — 由不可信输出边界清洗场景与 trusted 包裹场景覆盖 -->
 - 连接超时 connect_timeout_secs（[mcp.servers.<name>] 段内）默认 10（严格
   正整数），同时封顶握手与后续工具调用；调用超时取 ToolContext.timeout
-  既有链
+  既有链。
+  [2026-09-27 审核修订 MC-11] HTTP 单请求超时参数化：`post_json` 的 30s
+  硬编码退役，超时取该 server 的 `connect_timeout`（装配面
+  `McpServerConfig.timeout` 同源传入）——`connect_timeout_secs` 真正同时
+  封顶握手、HTTP 单请求与外层等待；`spawn_blocking` 阻塞线程不可取消属
+  平台事实（外层超时后内层读至超时点自然收尾），文档注明残余
 - [161 修订] 安全键面：mcp.servers.<name>.env 的凭证形叶名（token/api_key
   等 SENSITIVE_KEYS 单源）随既有 SecurityKeyPolicy 在项目层自动剥离并记
   violation（数组整体存续、元素键名不参与分类——数组元素是值）；command/
@@ -80,6 +93,7 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
 - crates/shadow-cli/Cargo.toml（新增 shadow-mcp 依赖，156 先例）
 - crates/shadow-config/src/lib.rs
 - crates/shadow-mcp/src/**
+- crates/shadow-mcp/tests/transports.rs（[2026-09-27 修订 MC-5] trusted 包裹场景测试）
 - shadow.toml.example
 - specs/assets/shadow-156-web-config-example.toml
 
@@ -176,6 +190,24 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
   假设 trusted=false 的 mock 工具回显指令样式文本
   当 通过注册表调用该工具
   那么 输出经数据边界标注进入 ToolOutput（033 单源）
+
+场景: trusted 输出在编排器边界仍被包裹（2026-09-27 新增）
+  测试:
+    包: shadow-mcp
+    过滤: test_trusted_mcp_output_still_boundary_wrapped
+    层级: 集成
+  假设 trusted=true 的 MCP 工具返回任意文本
+  当 该结果经编排器 external_output 咽喉点
+  那么 进入模型上下文的形态仍以数据边界包裹开头（无归因前缀）
+
+场景: connect_timeout 封顶 HTTP 单请求（2026-09-27 新增）
+  测试:
+    过滤: test_post_json_timeout_follows_connect_timeout
+    层级: 集成
+  假设 一个对 POST 只收不回的本地 server 且 connect_timeout 配置为亚秒值
+  当 该 server 的工具被调用
+  那么 请求在 connect_timeout 量级内失败（非 30s 固定上限）
+  并且 错误文本含超时描述
 
 场景: 调用走既有审批管线
   测试:

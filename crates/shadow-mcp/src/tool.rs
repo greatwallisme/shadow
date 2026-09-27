@@ -12,15 +12,6 @@ use shadow_execpolicy::Decision;
 use crate::client::McpClient;
 use crate::protocol::McpToolInfo;
 
-/// Sanitizes untrusted server content (contracts 012 + 033). Delegates to
-/// the workspace-canonical pipeline in `shadow-sanitize` — the same
-/// function, marker and findings format the built-in tool outputs use, so
-/// the MCP path can never drift from the bash/read/grep path.
-#[must_use]
-pub fn sanitize_for_context(text: &str) -> String {
-    shadow_sanitize::sanitize_for_model_context(text)
-}
-
 /// A tool backed by one MCP server method. Shares the server client across all
 /// of that server's tools so requests serialize on one connection.
 #[derive(Debug)]
@@ -67,8 +58,12 @@ impl McpTool {
 
     /// Wraps one advertised tool over a RESERVED slot (contract 186
     /// revision): the definition rides the catalog cache (identical bytes
-    /// to the eventual connected form, so the wire prefix is stable); the
-    /// handshake swaps the slot through [`McpTool::connect_reserved`].
+    /// to the eventual connected form, so the wire prefix is stable). The
+    /// landing does NOT mutate this tool — the registry holds
+    /// `Arc<dyn Tool>` — the wiring face builds a fresh connected
+    /// [`McpTool::new`] and `ReservedHandle::connect` registers it over
+    /// the same name (contract 186 revision; review finding MC-7 retired
+    /// the unused in-place swap that implied a `&mut` path).
     #[must_use]
     pub fn reserved(server_name: impl Into<String>, info: McpToolInfo, trusted: bool) -> Self {
         Self::with_slot(server_name, ClientSlot::Reserved, info, trusted)
@@ -103,16 +98,6 @@ impl McpTool {
             definition,
             trusted,
         }
-    }
-
-    /// Swaps a reserved slot to its connected client (the landing path).
-    /// The definition is untouched: the wire face never changes.
-    pub fn connect_reserved(&mut self, client: Arc<tokio::sync::Mutex<McpClient>>) {
-        debug_assert!(
-            matches!(self.client, ClientSlot::Reserved),
-            "connect_reserved on an already-connected tool"
-        );
-        self.client = ClientSlot::Connected(client);
     }
 }
 

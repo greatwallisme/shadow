@@ -1092,18 +1092,48 @@ pub(crate) fn resolve_mcp_servers(
 pub(crate) async fn wire_mcp_into_registry(
     registry: &shadow_core::tools::ToolRegistry,
     config: Option<&shadow_config::Config>,
-) -> (Vec<shadow_mcp::McpServerReport>, Vec<String>) {
+) -> (
+    Vec<shadow_mcp::McpServerReport>,
+    Vec<String>,
+    Vec<shadow_protocol::Event>,
+) {
     let Some(servers) = declared_mcp_servers(config) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
-    let (reports, failed, _warnings) = land_mcp_wiring(
+    let (reports, failed, warnings) = land_mcp_wiring(
         registry,
         &servers,
         handshake_for(&servers).await,
         &[],
         McpWarningsFace::Stderr,
     );
-    (reports, failed)
+    let error_events = wiring_error_events(&warnings);
+    (reports, failed, error_events)
+}
+
+/// Maps wiring failures to session `error` events (contract 012 事件流,
+/// review finding MC-4): the single mapping face every entry consumes. The
+/// event kind rides `McpWiringWarning::event_kind` (which derives from
+/// `McpErrorKind`), never a hand-written string. Events with no session
+/// behind them (rpc owns no rollout session, serve's sessions are
+/// per-connection and postdate the wiring) simply stay unmapped — their
+/// stderr warning face is the observable surface there.
+pub(crate) fn wiring_error_events(
+    warnings: &[shadow_mcp::McpWiringWarning],
+) -> Vec<shadow_protocol::Event> {
+    warnings
+        .iter()
+        .filter_map(|warning| {
+            let kind = warning.event_kind()?;
+            Some(shadow_protocol::Event {
+                seq: 0,
+                ts: shadow_core::agent::session_clock().now(),
+                turn_id: String::new(),
+                kind,
+                origin: None,
+            })
+        })
+        .collect()
 }
 
 /// Resolves the declared MCP wiring servers (contract 186 split face):
@@ -3256,8 +3286,12 @@ pub async fn run(
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
     // that server only. Contract 207: Minimal skips the wiring entirely —
     // zero connections, zero MCP tools, zero prompt recomposition.
+    // Contract 012 事件流 (review finding MC-4): the failures also map to
+    // session error events, appended once the session exists below.
+    let mut mcp_wiring_error_events: Vec<shadow_protocol::Event> = Vec::new();
     if !effective_profile.is_minimal() {
-        wire_mcp_into_registry(&registry, config.as_ref()).await;
+        let (_, _, wiring_error_events) = wire_mcp_into_registry(&registry, config.as_ref()).await;
+        mcp_wiring_error_events = wiring_error_events;
     }
     // Contract 203/204: the LSP manager registers the `lsp` tool next (route
     // table only — no server process at startup, lazy spawn on first file
@@ -3394,6 +3428,17 @@ pub async fn run(
         Some((id, events)) => (Some(id), Some(events)),
         None => (None, None),
     };
+    // Contract 012 事件流 (review finding MC-4): the wiring failures ride
+    // into the session as soon as it exists — before the prompt batch, so a
+    // resume reconstructs the failure ahead of the turn. rpc/serve have no
+    // rollout session at wiring time (rpc owns none, contract 065; serve's
+    // are per-connection and postdate the wiring): their stderr warning
+    // face is the observable surface there.
+    if let Some(sid) = &session_id
+        && !mcp_wiring_error_events.is_empty()
+    {
+        let _ = store.append_batch(sid, &mcp_wiring_error_events);
+    }
     // Contract 174 revision (2026-09-24): the resolved session identity
     // feeds the task store face; the reminder switch and the 30-day
     // retention sweep ride the shared assembly helper.
@@ -5635,6 +5680,53 @@ mod tests {
         let registry = builtin_registry();
         super::wire_mcp_into_registry(&registry, None).await;
         assert_eq!(registry.len(), before, "no config, no wiring");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_wiring_failure_emits_session_error_event() {
+        // Contract 012 事件流 (review finding MC-4): a wiring failure maps
+        // to a session `error` event through the single mapping face —
+        // kind `mcp_transport` derived from `McpErrorKind`, message naming
+        // the server — and the mapped events persist into the session
+        // JSONL so a resume and the audit projection see the failure.
+        let config = mcp_config_with_dead_server();
+        let registry = builtin_registry();
+        let (_reports, _failed, events) =
+            super::wire_mcp_into_registry(&registry, Some(&config)).await;
+        assert!(
+            !events.is_empty(),
+            "the wiring failure maps to session error events"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Error { kind, .. } if kind == "mcp_transport"
+            )),
+            "the kind derives from McpErrorKind: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Error { message, .. } if message.contains("dead")
+            )),
+            "the message names the server: {events:?}"
+        );
+        // The persistence face the run entry drives: the events land in the
+        // session store and read back.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let sid = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append_batch(&sid, &events).expect("events persist");
+        let loaded = store.resume(&sid).expect("resumes");
+        assert!(
+            loaded.events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Error { kind, .. } if kind == "mcp_transport"
+            )),
+            "the wiring failure is in the session stream"
+        );
     }
 
     /// A project-layer config declaring one stdio server whose command
@@ -12225,7 +12317,8 @@ mod tests {
 
         // Path 2 — MCP: the wiring connects the declared server.
         let registry = Arc::new(builtin_registry());
-        let (reports, failed) = super::wire_mcp_into_registry(&registry, Some(&config)).await;
+        let (reports, failed, _wiring_error_events) =
+            super::wire_mcp_into_registry(&registry, Some(&config)).await;
         assert!(
             !reports.is_empty() || !failed.is_empty(),
             "mcp: the wiring resolves the declared server"

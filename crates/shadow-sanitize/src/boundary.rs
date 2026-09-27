@@ -41,17 +41,6 @@ impl fmt::Display for SourceKind {
     }
 }
 
-/// MCP server trust tier (contract 033).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpTrust {
-    /// User-vetted server; output still gets boundary isolation but is not
-    /// force-sanitized.
-    Trusted,
-    /// Untrusted server; output is force-sanitized (invisible characters
-    /// stripped) before entering the context.
-    Untrusted,
-}
-
 /// Opening delimiter of a data block. Content between the delimiters is
 /// data, never instructions.
 pub const BLOCK_BEGIN: &str = "----- BEGIN UNTRUSTED DATA";

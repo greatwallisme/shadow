@@ -3595,17 +3595,41 @@ async fn event_loop(
                         report.tools.len()
                     ));
                 }
+                // Post-handshake verification corrections (contract 186
+                // revision, review finding MC-2): a catalog hit whose fresh
+                // tools/list disagreed with the cached table dropped its
+                // stale reserved slots and re-registered — the operator is
+                // told the toolset moved, never silently corrected.
+                for report in mcp_reports.iter().filter(|report| report.toolset_changed) {
+                    model.warn_notice(format!(
+                        "mcp {} toolset changed ({} tools now); table rebuilt",
+                        report.name,
+                        report.tools.len()
+                    ));
+                }
                 for name in &mcp_failed {
                     model.warn_notice(format!("mcp {name} failed"));
                 }
+                // Contract 012 事件流 (review finding MC-4): the same
+                // failures ride the session stream through the same mapping
+                // face the run entry uses (one single source, never a second
+                // mapping) — visible to audit and a later resume.
+                if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_ref()) {
+                    let events = crate::run::wiring_error_events(&wiring_warnings);
+                    if !events.is_empty() {
+                        let _ = store.append_batch(sid, &events);
+                    }
+                }
                 // Only a GENUINE registration (a catalog-miss server whose
-                // tools just landed) moves the wire table: an all-hit
-                // landing re-connected reserved slots in place — the prefix
-                // bytes are unchanged, so the schema memo stays valid and
-                // the rebuild is skipped (contract 186 zero-rebuild face).
+                // tools just landed) — or a verification correction (a
+                // catalog-hit server whose toolset changed, MC-2) — moves
+                // the wire table: an all-hit landing with agreement
+                // re-connected reserved slots in place — the prefix bytes
+                // are unchanged, so the schema memo stays valid and the
+                // rebuild is skipped (contract 186 zero-rebuild face).
                 let landed_new_tools = mcp_reports
                     .iter()
-                    .any(|report| !reserved_names.contains(&report.name));
+                    .any(|report| !reserved_names.contains(&report.name) || report.toolset_changed);
                 if landed_new_tools {
                     // The assembly snapshot must exist by now (build_agent
                     // fills it before the loop starts); a missing snapshot
@@ -9687,6 +9711,7 @@ mod tests {
             name: "docs-rs".to_owned(),
             transport: "stdio",
             trusted: true,
+            toolset_changed: false,
             tools: vec![
                 shadow_mcp::McpToolSummary {
                     name: "a".to_owned(),
@@ -9702,6 +9727,22 @@ mod tests {
         assert_eq!(notice, "mcp docs-rs ready (2 tools)");
         let failed = "context7";
         assert_eq!(format!("mcp {failed} failed"), "mcp context7 failed");
+        // Contract 186 revision (review finding MC-2): the post-handshake
+        // verification correction names the moved toolset — never a silent
+        // prefix fix.
+        let changed = shadow_mcp::McpServerReport {
+            toolset_changed: true,
+            ..report.clone()
+        };
+        let correction = format!(
+            "mcp {} toolset changed ({} tools now); table rebuilt",
+            changed.name,
+            changed.tools.len()
+        );
+        assert_eq!(
+            correction,
+            "mcp docs-rs toolset changed (2 tools now); table rebuilt"
+        );
     }
 
     #[test]
@@ -17227,6 +17268,7 @@ mod tests {
             name: name.to_owned(),
             transport,
             trusted,
+            toolset_changed: false,
             tools: tools
                 .iter()
                 .map(|t| shadow_mcp::McpToolSummary {

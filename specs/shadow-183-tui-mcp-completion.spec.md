@@ -53,6 +53,9 @@ estimate: 1d
 - 面板内容单源 = wiring 产出：per-server 报告（`name / transport / trusted / tools` 含描述，
   按注册顺序、含被 077 冲突跳过的工具剔除后清单），三个入口（interactive/run/rpc）共享，
   rpc 以 `mcp.servers` JSON 增量暴露。
+  [2026-09-27 修订 MC-2 随迁] 报告增 `toolset_changed` 增量字段（bool，186 握手后
+  核对的 wiring 臂判定面：目录命中但服务器工具集已变时为 true）——面板渲染不变，
+  仅数据面扩形；既有字段语义零变化
 - 单源纪律：工具摘要结构 `McpToolSummary` 只在 shadow-mcp 定义；shadow-tui 快照类型自带同形
   结构，CLI 转换单源 `mcp_panel_from`。
 

@@ -105,6 +105,34 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 
 <!-- lint-ack: decision-coverage — 目录测试串行化与结构守卫真实化为测试基建决策，其验证面即守卫测试自身（场景 test_guard_mcp_registration_runs_in_event_loop_arm），不另设产品行为场景 -->
 
+2026-09-27 审核修订（doc/review/shadow-mcp.md MC-2/3/8/9/10，原地修订留痕）：
+
+- 握手后核对落地（MC-2）：「post-handshake verification」由纸面声明变为真实
+  机制——reserved 落地时以名字集合对比本次 `tools/list` 广告面与目录条目；
+  不一致（服务器自身升级，同声明不同工具）= 目录陈旧面，该 server 放弃
+  reserved 语义按迟到注册重建：shadow-core 注册表新增受限扩展层卸载面（仅
+  扩展层可卸载、内建拒动，仅接线落地路径消费），陈旧 reserved 槽卸载后按
+  本次广告面重注册，目录条目照常刷新；wiring 臂对该 server 强制
+  `toolset_changed_rebuild`（前缀变化=用户可见纠正，非静默保留错表）并出
+  timeline notice 点名工具集变化；一致=既有全命中零重建分流不变。
+  报告面携增量标记（`McpServerReport` 增 `toolset_changed` 字段）使 wiring
+  臂可判定，183 报告形状决策随迁修订
+- 声明指纹稳定化（MC-9）：`DefaultHasher` 退役（std 明示算法不保证跨版本
+  稳定，工具链升级会使目录整体失效降级），指纹改稳定哈希（SHA-256 截断
+  16 hex，跨工具链稳定）；golden 指纹守卫钉死固定声明的指纹值——换哈希
+  方案必须自觉破 golden 并修订本决策
+- 目录孤儿回收（MC-10）：`store` 成功写入后回收同一 server 名下异指纹旧
+  条目（声明变更后旧指纹文件不再单调累积）；`remove` 既有手动面不变
+- 排队预算单一 deadline（MC-3 实现归真）：既有决策「Semaphore 许可等待与
+  握手共用 `connect_timeout` 总预算（从排队开始计时）」的实现从两段独立
+  timeout 收敛为单一 deadline 包裹（许可等待+握手同窗），尾部 server 最坏
+  在 1×预算内得到确定结果；守卫上界收紧至能区分 1×与 2×（≤1.5×预算）
+- 家目录解析单源下沉（MC-8）：`shadow-protocol` 新增家目录解析单源
+  （unix `$HOME` / windows `%USERPROFILE%` + 空值过滤），`shadow-mcp` 的
+  `catalog_dir` 与 `shadow-config` 的全局路径单源共同消费（161 的
+  config←mcp 禁令不破坏——两者都向下依赖 protocol）；本地重定义由结构
+  守卫封死（对齐 086/087 守卫写法）
+
 ## 边界
 
 ### 允许修改
@@ -120,8 +148,13 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 - crates/shadow-cli/src/lib.rs（McpAction clap 形态与 dispatch 接线）
 - crates/shadow-cli/tests/invariant_guards.rs、crates/shadow-cli/tests/cli_contract.rs（守卫与冻结面测试随迁）
 - crates/shadow-contract/src/cli.rs（`mcp` 命令冻结面描述随 `--` 形态同步）
-- crates/shadow-mcp/src/catalog.rs（目录缓存：指纹寻址 + 原子写 + 空表收敛）
+- crates/shadow-mcp/src/catalog.rs（目录缓存：指纹寻址 + 原子写 + 空表收敛；
+  [2026-09-27 修订 MC-8/9/10] 家目录单源消费 + 稳定指纹 + 孤儿回收）
 - crates/shadow-mcp/tests/wiring.rs（目录集成测试形态与新增场景）
+- crates/shadow-protocol/src/**（[2026-09-27 修订 MC-8] 家目录解析单源新模块）
+- crates/shadow-mcp/Cargo.toml（[2026-09-27 修订 MC-9] sha2 依赖，workspace root 同步；
+  [2026-09-27 修订 MC-12] webpki-roots 退役）
+- crates/shadow-config/src/lib.rs（[2026-09-27 修订 MC-8] 全局路径单源改消费 protocol 单源）
 - crates/shadow-mcp/src/bin/mock_server.rs（测试替身开关随新增场景扩展）
 <!-- lint-ack: boundary-entry-point — shadow-contract/cli.rs 是冻结面载体非独立可测入口（其验证即 cli_contract 回归），mock_server 是测试替身载体非被测入口 -->
 <!-- lint-ack: verification-metadata-suggestion — 排队预算场景已带 层级:集成 + 替身: mock stdio（限流排队语义由 mock 计算验证）；「预算」措辞触发启发式残留 -->
@@ -190,6 +223,7 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   当 全部握手执行
   那么 第 5 台在 connect_timeout 预算内得到确定结果（成功或超时）
   并且 纯握手超时先行报出时错误文本仍含更精确的握手超时描述
+  并且 第 5 台总耗时不超过 1.5 倍 connect_timeout（单一 deadline，区分 1 倍与 2 倍，2026-09-27 修订）
 
 ### 规则: interactive-first-frame — interactive 首帧不等 MCP
 
@@ -360,6 +394,31 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   那么 旧目录条目被删除
   并且 下次启动不再经目录读到旧工具（降级迟到注册）
 
+场景: 目录命中但服务器工具集已变时重建（2026-09-27 新增）
+  测试:
+    过滤: test_catalog_hit_with_changed_toolset_rebuilds
+    层级: 集成
+  假设 目录条目携工具集 [a, b] 且同声明指纹的服务器本次广告 [b, c]
+  当 reserved 落地执行握手后核对
+  那么 会话工具表为 [b, c]（陈旧 a 卸载、新增 c 注册）
+  并且 发生 toolset_changed_rebuild（前缀变化=用户可见纠正）
+  并且 timeline 出现点名该 server 工具集变化的 notice
+  并且 目录条目刷新为 [b, c]
+
+场景: store 回收同名异指纹孤儿条目（2026-09-27 新增）
+  测试: test_catalog_store_collects_orphan_fingerprints
+  假设 同一 server 的声明编辑前后为两个指纹且旧指纹条目已在盘
+  当 新指纹握手成功并 store
+  那么 盘上仅存新指纹条目（旧指纹孤儿被回收）
+  并且 list 面该 server 只出现一条
+
+场景: 声明指纹 golden 稳定守卫（2026-09-27 新增）
+  测试: test_catalog_fingerprint_golden_stable
+  层级: 单元
+  假设 固定声明（name/argv/env/url/trusted 全字面量）
+  当 计算声明指纹
+  那么 指纹等于 golden 常量（SHA-256 截断 16 hex；换哈希方案必须自觉破此守卫并修订决策）
+
 ### 规则: mcp-cli — 未启动预接线命令面
 
 场景: add 握手成功后写配置与目录
@@ -434,3 +493,11 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   当 扫描后台任务与 wiring 臂
   那么 register_mcp_tools 与 toolset_changed_rebuild 的调用点位于事件循环 wiring 臂内
   并且 后台任务源码不含这两个调用
+
+场景: 家目录解析单源守卫（2026-09-27 新增）
+  测试: test_home_dir_resolution_single_source
+  层级: 守卫
+  假设 生产源码处于当前形态
+  当 守卫扫描 shadow-mcp 非测试源码
+  那么 不存在本地家目录解析（HOME/USERPROFILE 环境读取）
+  并且 catalog_dir 消费 shadow-protocol 单源

@@ -13,14 +13,17 @@
 //! 4. **Observability** — suspicious findings become session events
 //!    (`suspicious_content`) visible under `--debug`.
 //!
-//! MCP trust tiers: untrusted server output is force-sanitized; trusted
-//! output still passes through boundary isolation ([`McpTrust`]).
+//! MCP trust tiers: untrusted server output is force-sanitized and
+//! attributed; trusted output skips only the MCP-local pass — every MCP
+//! result still crosses the orchestrator chokepoint and arrives
+//! boundary-wrapped (the `McpTrust` enum retired 2026-09-27, review
+//! finding MC-5: the real trust face is one `McpTool.trusted` bool).
 
 pub mod boundary;
 pub mod unicode;
 
 pub use boundary::{
-    ESCAPED_BEGIN_TAG, ESCAPED_END_TAG, McpTrust, SourceKind, collapse_whitespace, data_block,
+    ESCAPED_BEGIN_TAG, ESCAPED_END_TAG, SourceKind, collapse_whitespace, data_block,
     escape_delimiter_pairs, is_instruction_shaped, neutralize_angle_brackets,
     sanitize_trusted_content, wrap_data_block,
 };

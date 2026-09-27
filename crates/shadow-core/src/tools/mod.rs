@@ -1074,6 +1074,32 @@ impl ToolRegistry {
         }
     }
 
+    /// Removes an EXTENSION tool by name (contract 186 revision, review
+    /// finding MC-2): the post-handshake verification of a catalog-hit
+    /// landing drops this session's stale reserved slots so the fresh
+    /// advertisement can re-register the names through the tier guard.
+    /// The removal face of the 077 rule: a name with no extension tier —
+    /// a BUILT-IN or an absent name — is refused. The intended consumer
+    /// is shadow-mcp's landing path only; nothing else may mutate the
+    /// table downward.
+    ///
+    /// Returns `true` when the slot was removed, `false` when the name
+    /// was not extension-owned.
+    pub fn unregister_extension(&self, name: &str) -> bool {
+        // One pair of write guards, tiers → tools — the same order and
+        // atomicity as `register_extension_replacing`, so no observer can
+        // see a tier without a tool or the reverse.
+        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
+        let mut tools = self.tools.write().expect("tool registry lock");
+        if tiers.remove(name).is_none() {
+            return false;
+        }
+        // `shift_remove` keeps the remaining tools' relative order (and so
+        // the wire table order) intact — a removal must not reorder the
+        // survivors.
+        tools.shift_remove(name).is_some()
+    }
+
     /// Looks up a tool by name. Returns an owned `Arc` clone: the map rides
     /// a lock, so a borrowed tool reference cannot outlive the read guard.
     #[must_use]
@@ -1927,5 +1953,75 @@ mod tests {
             second.is_err(),
             "a double attach must fail loudly in debug builds"
         );
+    }
+
+    /// A minimal extension tool for the registry-face tests.
+    #[derive(Debug)]
+    struct StubTool {
+        definition: ToolDefinition,
+    }
+    impl StubTool {
+        fn named(name: &'static str) -> Self {
+            Self {
+                definition: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: false,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: false,
+                    main_agent_only: false,
+                },
+            }
+        }
+    }
+    impl Tool for StubTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.definition
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async { Ok(ToolOutput::ok("stub")) })
+        }
+    }
+
+    #[test]
+    fn test_unregister_extension_face() {
+        // Contract 186 revision (review finding MC-2): the removal face the
+        // post-handshake verification consumes. Extension slots come off
+        // (both maps, order-preserving); built-ins and absent names are
+        // refused — the 077 untouchability rule in its removal face.
+        let registry = ToolRegistry::new();
+        registry.register_extension(
+            std::sync::Arc::new(StubTool::named("ext_a")),
+            ExtensionTier::Mcp,
+        );
+        registry.register(std::sync::Arc::new(StubTool::named("read")));
+        let order_before = registry.names();
+        assert!(registry.contains("ext_a"));
+        // A built-in name is refused.
+        assert!(
+            !registry.unregister_extension("read"),
+            "built-ins are untouchable through the removal face"
+        );
+        assert!(registry.contains("read"));
+        // An absent name is refused.
+        assert!(!registry.unregister_extension("never_there"));
+        // The extension slot comes off.
+        assert!(
+            registry.unregister_extension("ext_a"),
+            "the extension slot is removed"
+        );
+        assert!(!registry.contains("ext_a"));
+        // Removal keeps the remaining tools' relative order intact.
+        let mut expected = order_before.clone();
+        expected.retain(|name| name != "ext_a");
+        assert_eq!(registry.names(), expected, "survivors keep their order");
     }
 }

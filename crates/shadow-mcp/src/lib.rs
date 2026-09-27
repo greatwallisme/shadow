@@ -5,9 +5,12 @@
 //! [`shadow_core::Tool`] schema and approval pipeline as built-in tools.
 //!
 //! Trust tiers: an `untrusted` server's returned content is sanitized and
-//! wrapped in a data boundary before it can reach the model context
-//! (contract 012 安全边界). Transport failures surface as typed
-//! [`McpError`]s that map to session error events.
+//! prefixed at the MCP face; every MCP tool result — trusted or not —
+//! crosses the orchestrator's contract-033 chokepoint and reaches the
+//! model context boundary-wrapped (review finding MC-5: trusted skips the
+//! local pass, not the boundary). Wiring failures surface as typed
+//! [`McpError`]s / [`McpWiringWarning`]s that map to session error events
+//! (contract 012 事件流, review finding MC-4).
 
 pub mod catalog;
 pub mod client;
@@ -20,12 +23,11 @@ pub mod wiring;
 pub use client::{McpClient, McpServerConfig, TransportKind};
 pub use error::{McpError, McpErrorKind};
 pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
-pub use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
-pub use tool::{McpTool, McpToolSkipReason, register_mcp_tools, sanitize_for_context};
+pub use tool::{McpTool, McpToolSkipReason, register_mcp_tools};
 pub use wiring::{
     HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpServerReport, McpToolSummary, McpWiringServer,
-    McpWiringWarning, ReservedHandle, handshake_all, register_from_catalog, register_wired,
-    wire_mcp_servers, wire_mcp_servers_with_reports,
+    McpWiringWarning, ReservedHandle, handshake_all, is_sse_dialect, register_from_catalog,
+    register_wired, wire_mcp_servers, wire_mcp_servers_with_reports,
 };
 
 #[cfg(test)]

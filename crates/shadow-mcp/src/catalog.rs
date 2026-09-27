@@ -10,7 +10,12 @@
 //! wire prefix never changes mid-session and the prompt-cache hit rate
 //! holds ≥99% from turn one. When the handshake later completes, the real
 //! client fills the reserved tool slot in place: no registry mutation, no
-//! prefix change, no miss.
+//! prefix change, no miss. The reserved landing VERIFIES the catalog
+//! against the fresh `tools/list` (the wiring face compares name sets):
+//! a server that upgraded under an unchanged declaration is dropped from
+//! the reserved face and re-registered from the fresh advertisement — the
+//! stale-cache caveat is a real mechanism, not a paper promise (review
+//! finding MC-2).
 //!
 //! The catalog is a DERIVED cache: a stale or missing entry degrades to
 //! exactly the pre-revision behavior (tools land late through the wiring
@@ -24,50 +29,79 @@
 //! operator's own domain.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::fmt::Write as _;
 use std::path::PathBuf;
+
+use sha2::{Digest, Sha256};
 
 use crate::protocol::McpToolInfo;
 
 /// The global catalog directory (contract 186 revision): under the
 /// platform global shadow home (the `~/.shadow` domain the 082b5d2 path
 /// overhaul pinned), never `~/.config` and never a project directory.
+/// Home resolution consumes the `shadow_protocol::platform` single source
+/// (review finding MC-8) — no local env read may reappear here.
 #[must_use]
 pub fn catalog_dir() -> Option<PathBuf> {
-    home_dir().map(|home| home.join(".shadow").join("mcp-catalog"))
-}
-
-/// The platform home directory (unix `$HOME`, windows `%USERPROFILE%`).
-#[must_use]
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| !home.as_os_str().is_empty())
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .filter(|home| !home.as_os_str().is_empty())
-    }
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("mcp-catalog"))
 }
 
 /// The catalog fingerprint of one server declaration: a hash over every
 /// field that can change the advertised surface. A config edit invalidates
-/// the entry automatically; the server's own upgrade (same declaration,
-/// different tools) is detected by the post-handshake verification.
+/// the entry automatically. The hash is SHA-256 (review finding MC-9) —
+/// `DefaultHasher`'s algorithm is unspecified across toolchain releases, so
+/// a toolchain bump would have silently invalidated every fingerprint on
+/// disk; the golden guard `test_catalog_fingerprint_golden_stable` pins the
+/// digest of a fixed declaration, and changing the scheme must consciously
+/// break it. The server's own upgrade (same declaration, different tools)
+/// is orthogonal to the fingerprint — the reserved landing's post-handshake
+/// verification catches it (see the module doc).
 #[must_use]
 pub fn declaration_fingerprint(server: &crate::McpWiringServer) -> String {
-    let mut hasher = DefaultHasher::new();
-    server.name.hash(&mut hasher);
-    server.argv.hash(&mut hasher);
-    server.env.hash(&mut hasher);
-    server.url.hash(&mut hasher);
-    server.trusted.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let digest = Sha256::digest(canonical_declaration(server).as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The canonical byte form one declaration hashes to: fields in a fixed
+/// order, elements joined by the unit separator so concatenations cannot
+/// collide (`a=1` + `b=23` vs `a=12` + `b=3`). A pathological declaration
+/// containing the separator itself can only produce a wrong fingerprint,
+/// which degrades to the late-landing path — never to a wrong table.
+fn canonical_declaration(server: &crate::McpWiringServer) -> String {
+    const SEP: char = '\u{1f}';
+    let mut canonical = String::new();
+    canonical.push_str("name=");
+    canonical.push_str(&server.name);
+    canonical.push(SEP);
+    if let Some(argv) = &server.argv {
+        canonical.push_str("argv=");
+        for arg in argv {
+            canonical.push_str(arg);
+            canonical.push(SEP);
+        }
+    }
+    canonical.push_str("env=");
+    for (key, value) in &server.env {
+        canonical.push_str(key);
+        canonical.push('=');
+        canonical.push_str(value);
+        canonical.push(SEP);
+    }
+    if let Some(url) = &server.url {
+        canonical.push_str("url=");
+        canonical.push_str(url);
+        canonical.push(SEP);
+    }
+    canonical.push_str(if server.trusted {
+        "trusted"
+    } else {
+        "untrusted"
+    });
+    canonical
 }
 
 /// One cached server's tool catalog (JSON on disk).
@@ -93,18 +127,6 @@ pub fn load(server: &crate::McpWiringServer) -> Option<CatalogEntry> {
     (entry.fingerprint == fingerprint && !entry.tools.is_empty()).then_some(entry)
 }
 
-/// Reads a cached catalog by SERVER NAME (the `shadow mcp list` face):
-/// the directory is scanned and every entry whose recorded server matches
-/// the name is returned. The name is diagnostic metadata (the entries are
-/// fingerprint-addressed, so a renamed server's old entry lingers under
-/// the old name until `remove`/`refresh` collects it).
-#[must_use]
-pub fn load_by_name(server_name: &str) -> Option<CatalogEntry> {
-    entries()
-        .into_iter()
-        .find(|entry| entry.server == server_name)
-}
-
 /// Persists a server's advertised catalog after a successful handshake.
 ///
 /// The entry file is addressed by the DECLARATION FINGERPRINT (not the
@@ -116,7 +138,11 @@ pub fn load_by_name(server_name: &str) -> Option<CatalogEntry> {
 /// list removes any existing entry instead of short-circuiting: a server
 /// that legitimately upgraded to zero tools must converge the derived
 /// cache (the stale tools must not resurrect through the next session's
-/// T0 face). Best-effort overall: a write failure degrades to no-cache.
+/// T0 face). Either way the write is followed by the same-name orphan
+/// sweep (review finding MC-10): an older-fingerprint entry of THIS
+/// server is collected, so a declaration edit no longer leaves its file
+/// behind forever. Best-effort overall: a write failure degrades to
+/// no-cache.
 pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     let Some(dir) = catalog_dir() else {
         return;
@@ -127,6 +153,7 @@ pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
         // The convergence face: an empty advertised surface is a valid
         // state, and the previous entry must not survive it.
         let _ = std::fs::remove_file(&path);
+        collect_orphans(&dir, &server.name, None);
         return;
     }
     if std::fs::create_dir_all(&dir).is_err() {
@@ -144,6 +171,25 @@ pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     // failure cleanup): best-effort by design — a failed catalog write
     // costs one refresh on the next start, never an error surface.
     let _ = shadow_rollout::atomic::write_file(&path, &bytes);
+    collect_orphans(&dir, &server.name, Some(&fingerprint));
+}
+
+/// Removes every entry whose recorded server matches `server_name` except
+/// the one addressed by `keep` (`None` keeps nothing): the orphan sweep a
+/// successful `store` runs after its own write, so an edited declaration
+/// cannot accumulate same-name files under retired fingerprints.
+fn collect_orphans(dir: &std::path::Path, server_name: &str, keep: Option<&str>) {
+    for path in entry_files(dir) {
+        if keep.is_some_and(|kept| path == entry_path(dir, kept)) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(entry) = serde_json::from_slice::<CatalogEntry>(&bytes)
+            && entry.server == server_name
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Removes one server's catalog entries — every fingerprint-addressed

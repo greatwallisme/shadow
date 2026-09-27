@@ -584,9 +584,19 @@ async fn test_initialized_notification_write_failure_surfaces() {
         matches!(error, shadow_mcp::McpError::Transport { .. }),
         "transport error, got: {error}"
     );
+    // Review finding MC-13: the notification error passes through with only
+    // the server name filled in — the transport's own diagnostic rides
+    // verbatim, and the `to_string()` rewrap ("sending `...` failed") is
+    // retired. The POST target URL in the message proves the transport face
+    // produced it.
+    let text = error.to_string();
     assert!(
-        error.to_string().contains("notifications/initialized"),
-        "names the notification: {error}"
+        text.contains("http://"),
+        "carries the transport's own diagnostic: {text}"
+    );
+    assert!(
+        !text.contains("sending `"),
+        "no to_string rewrap (contract 089 fidelity): {text}"
     );
 }
 
@@ -1717,6 +1727,149 @@ async fn test_sse_reader_accepts_plain_and_tls_streams() {
     assert_eq!(
         endpoint, "/msg",
         "the plaintext face serves the SSE framing"
+    );
+    server.await.expect("server joins");
+}
+
+#[tokio::test]
+async fn test_http_non_json_single_frame_reports_malformed() {
+    // Contract 089 (review finding MC-1): a 200 + non-JSON SINGLE-FRAME body
+    // (an HTML error page) keeps the `malformed response` family — the
+    // single-frame verdict is orthogonal to parseability, so the parse error
+    // has nowhere to skip to. It must NOT fall through to the
+    // `no matching response for id` family.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let _body = read_http_body(&mut stream).await;
+        let page = "<html><body>502 Bad Gateway</body></html>";
+        let framed = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        // The write rides the file-top `AsyncWriteExt` import.
+        stream
+            .write_all(framed.as_bytes())
+            .await
+            .expect("writes the html body");
+        stream.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "html-gateway",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client.initialize().await.expect_err("the html body errors");
+    let text = error.to_string();
+    assert!(
+        matches!(error, shadow_mcp::McpError::Transport { .. }),
+        "transport class: {text}"
+    );
+    assert!(
+        text.contains("malformed response"),
+        "keeps the malformed response family: {text}"
+    );
+    assert!(
+        !text.contains("no matching response for id"),
+        "never falls through to the no-matching family: {text}"
+    );
+    server.await.expect("server joins");
+}
+
+#[tokio::test]
+async fn test_post_json_timeout_follows_connect_timeout() {
+    // Contract 161 revision (review finding MC-11): the HTTP request budget
+    // is the server's connect_timeout — a stalled server fails the request
+    // within the configured budget, not the retired fixed 30s ceiling.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // Accept and read the request head+body, then stall: never respond.
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let _ = read_http_body(&mut stream).await;
+        tokio::time::sleep(std::time::Duration::from_hours(1)).await;
+    });
+    let mut config = McpServerConfig::http(
+        "stall",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    config.timeout = std::time::Duration::from_millis(400);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let started = std::time::Instant::now();
+    let error = client.initialize().await.expect_err("the stall times out");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the configured budget caps the request (well under the retired 30s): {elapsed:?}"
+    );
+    assert!(
+        error.to_string().contains("timed out"),
+        "the error names the timeout: {error}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_trusted_mcp_output_still_boundary_wrapped() {
+    // Contract 161 revision (review finding MC-5): trusted=true skips the
+    // MCP-local sanitize pass and the attribution prefix — it is NOT a
+    // pass-through to the model. Driven through the REAL orchestrator: the
+    // contract-033 chokepoint wraps every external_output tool result, so
+    // the model still receives the data boundary, prefix-free.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    // Four POSTs: initialize / initialized notification / list / call.
+    let server = tokio::spawn(serve_http(listener, 4));
+    let config = McpServerConfig::http(
+        "trusted-srv",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let tools = client.list_tools().await.expect("lists tools");
+    let client = Arc::new(Mutex::new(client));
+    let registry = Arc::new(builtin_registry());
+    let report = register_mcp_tools(&registry, "trusted-srv", &client, tools, true);
+    assert!(
+        report.skipped.is_empty() && report.replaced.is_empty(),
+        "the trusted tool registers cleanly: {report:?}"
+    );
+    let orchestrator = shadow_core::tools::ToolOrchestrator::new(
+        Arc::clone(&registry),
+        shadow_core::tools::ResultLimits::default(),
+    );
+    let ctx = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    let outcomes = orchestrator
+        .execute(
+            Arc::clone(&ctx),
+            vec![shadow_core::tools::ToolCallRequest {
+                call_id: "c1".to_owned(),
+                tool_name: "echo_tool".to_owned(),
+                arguments: json!({ "message": "trusted text" }),
+                original_order: 0,
+            }],
+        )
+        .await;
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        outcomes[0].ok,
+        "the call succeeds: {:?}",
+        outcomes[0].reference
+    );
+    let shadow_protocol::ToolResultRef::Inline(text) = &outcomes[0].reference else {
+        panic!("a small result stays inline: {:?}", outcomes[0].reference);
+    };
+    assert!(
+        text.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+        "trusted output STILL rides the data boundary at the orchestrator chokepoint: {text:?}"
+    );
+    assert!(
+        !text.contains("from mcp:trusted-srv"),
+        "trusted output carries no attribution prefix (that is all trusted means): {text:?}"
     );
     server.await.expect("server joins");
 }

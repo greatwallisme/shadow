@@ -51,6 +51,9 @@ satisfies: [REQ-SHADOW-022]
   `neutralize_angle_brackets` 收敛为全仓单源（ASCII 尖括号→全角形），
   skills/agents 清单、memory 渲染面、172 reminder 头部、023 前缀共用
 - [033 修订 2026-09-12] 边界包裹幂等：管线对已规范包裹的文本（首尾行均为 `EXTERNAL_DATA_BOUNDARY`；头行为 findings 前缀族行，canonical `stripped:` 与不可信 MCP 归因 `from mcp:` 两拼写共用词干 `SUSPICIOUS_CONTENT_PREFIX`）不再叠加标记，工具内包裹与编排器咽喉点二次应用叠加后仍为单层（双层 4 marker 缺陷根治，MCP findings 形态经同日评审补守卫族识别后纳入）；以 已包裹文本再清洗不叠加边界 与 咽喉点二次应用保持单层形态 两场景钉住
+- [033 修订 2026-09-27 MC-5] `McpTrust` 死枚举退役：信任分级的真实语义只剩
+  `McpTool.trusted` 一个 bool（跳过 MCP 本地清洗与归因前缀，161 措辞归真修订），
+  该枚举零生产消费者（仅测试与文档引用）；行为零变化，库文档随迁
 - [033 修订 2026-09-27 TL-10] 图片 meta 行入清洗域（受信面）：read 图片分支
   meta 文本（`[Image: source: <path>, …]`，path 为模型自供参数）构造时经
   `sanitize_trusted_content` 受信清洗单源（不可见字符剥离 + 尖括号中和），

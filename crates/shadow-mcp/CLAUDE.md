@@ -4,20 +4,24 @@
 
 ## 信任分级与安全边界
 
-- `untrusted` 服务器的返回内容强制清洗并包裹数据边界后才能进入模型上下文（`shadow-sanitize`）；`trusted` 输出仍过边界隔离（McpTrust）
-- 传输失败以类型化 `McpError` 浮出，映射为会话 error 事件；SSE 错误保真：`Protocol{code}` 透传，不重包 `Transport`
+- 信任语义（MC-5 措辞归真）：`trusted=true` 只跳过 MCP 本地清洗与归因前缀；**所有** MCP 工具输出（trusted 与否）在编排器 033 咽喉点仍被 `<external-data>` 数据边界幂等包裹——trusted 不是直通
+- 传输失败以类型化 `McpError` / `McpWiringWarning` 浮出；接线失败经 `McpWiringWarning::event_kind()` 写入会话事件流（`mcp_transport`/`mcp_protocol`/`mcp_handshake`，与 warning kind 同由 `McpErrorKind` 单源派生，MC-4）；SSE 错误保真：`Protocol{code}` 透传不重包（`fill_server` 单点，含 `client.rs` initialize notify 臂，MC-13）
+- SSE 绝对 endpoint 纪律（MC-6）：https 会话遇绝对 `http://` 端点直接拒绝（永不降级）
+- HTTP 单请求超时取 server `connect_timeout`（MC-11：30s 硬编码已退役）；阻塞线程不可取消属平台事实
 - MCP 配置格式受 shadow-034 契约冻结
 
-## 传输纪律（012/078/082-089 家族守卫）
+## 传输与目录纪律（012/078/082-089/186 家族守卫）
 
-- stdio 子进程 `kill_on_drop` + Drop 收尸；重连全程单窗口有界（connect + 重投共用 deadline），无上限重连/重投禁止
-- HTTP 解析单源 `shadow-protocol::http`（16MB 封顶）；响应帧按 id 匹配且查 `method` 字段，不可解析帧 skip 不报错（心跳/注释先到不得杀请求）
-- 生产接线在 CLI `gated_context`（161）；`src/bin/mock_server.rs`（bin 名 `shadow-mcp-mock`）供集成测试
+- stdio 子进程 `kill_on_drop` + Drop 收尸；重连全程单窗口有界，POST 已发出不重投；握手排队与握手共用**单一** `connect_timeout` deadline（MC-3）
+- HTTP 解析单源 `shadow-protocol::http`（16MB 封顶）；SSE 方言判定单源 `is_sse_dialect`（MC-14）；响应帧按 id 匹配且查 `method` 字段；单帧体解析失败报 `malformed response`（089，MC-1 归真）
+- 目录缓存（186）：声明指纹 = SHA-256 截断（稳定哈希，golden 守卫钉定，MC-9）；`store` 后回收同名异指纹孤儿（MC-10）；reserved 落地做握手后核对，工具集变化=卸载 stale 槽按迟到注册重建（注册表 `unregister_extension` 受限面，MC-2）；家目录解析消费 `shadow_protocol::platform::home_dir()` 单源（MC-8）
 
 ## 验证
 
 ```bash
-cargo test -p shadow-mcp --test transports
+cargo test -p shadow-mcp                                   # 全量：lib 内联 + transports + wiring
 cargo clippy -p shadow-mcp --all-targets
-agent-spec lifecycle --code crates/shadow-mcp specs/shadow-012-mcp-client.spec.md
+agent-spec lifecycle --code crates/shadow-mcp specs/shadow-012-mcp-client.spec.md specs/shadow-078-m2-mcp-transport-lifecycle.spec.md specs/shadow-081-m2-http-single-source.spec.md specs/shadow-083-m2-mcp-sse-reconnect-bound.spec.md specs/shadow-087-m2-mcp-transport-id-and-bound.spec.md specs/shadow-089-m2-mcp-frame-classification.spec.md specs/shadow-161-m4-mcp-production-wiring.spec.md specs/shadow-183-tui-mcp-completion.spec.md specs/shadow-186-m5-mcp-concurrent-startup.spec.md
 ```
+
+`src/bin/mock_server.rs`（bin 名 `shadow-mcp-mock`）供集成测试。

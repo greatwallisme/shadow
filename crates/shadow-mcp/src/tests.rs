@@ -3,14 +3,18 @@
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
-use crate::{DATA_BOUNDARY, McpClient, McpErrorKind, McpServerConfig, sanitize_for_context};
+use crate::{McpClient, McpErrorKind, McpServerConfig};
 use shadow_protocol::EventKind;
+use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
 
 #[test]
 fn test_untrusted_server_sanitized() {
     // Untrusted content carrying invisible control characters (BEL, ESC, NUL).
     let dirty = "hello\u{0007}\u{001b}[31mworld\u{0000}";
-    let cleaned = sanitize_for_context(dirty);
+    // The sanitize single source is shadow_sanitize itself (review finding
+    // MC-12 retired the crate-local wrapper): the tests consume it directly,
+    // exactly like the production faces do.
+    let cleaned = shadow_sanitize::sanitize_for_model_context(dirty);
     assert!(
         cleaned.contains(DATA_BOUNDARY),
         "content is data-boundary wrapped"
@@ -24,7 +28,7 @@ fn test_untrusted_server_sanitized() {
     // Contract 033 layers: invisible Unicode (tag characters, bidi
     // overrides) is stripped before the boundary wrap.
     let hidden = "safe\u{E_0052}\u{E_004D}\u{202E}text";
-    let cleaned = sanitize_for_context(hidden);
+    let cleaned = shadow_sanitize::sanitize_for_model_context(hidden);
     assert!(!cleaned.contains('\u{E_0052}'), "tag chars stripped");
     assert!(!cleaned.contains('\u{202E}'), "bidi override stripped");
     assert!(cleaned.contains("safetext"), "visible text preserved");
@@ -493,6 +497,122 @@ async fn test_sse_transport_https_round_trip_tls() {
         transport.message_url(),
         format!("https://127.0.0.1:{}/msg", addr.port()),
         "the endpoint resolves to https following the base scheme"
+    );
+    server.await.expect("server joins");
+}
+
+#[test]
+fn test_initialize_notify_error_passthrough_guard() {
+    // Structural guard (contract 089, review finding MC-13): the
+    // `initialize` notification arm must not reclassify the notification
+    // error through `to_string()` into a Transport variant with textual
+    // prefix surgery — `fill_server` (server field rewritten only) is the
+    // single mapping applied, exactly like the SSE error pipe.
+    let source = include_str!("client.rs");
+    assert!(
+        source.contains("fn initialize"),
+        "guard precondition: the scanned face exists"
+    );
+    assert!(
+        !source.contains(".to_string()"),
+        "client.rs must pass errors through fill_server — no to_string() rewrap (contract 089, MC-13)"
+    );
+    assert!(
+        source.contains("fill_server(error, &self.server)"),
+        "the notify arm routes through the fidelity helper"
+    );
+}
+
+#[test]
+fn test_home_dir_resolution_single_source() {
+    // Structural guard (contract 186 revision, review finding MC-8): the
+    // catalog's home resolution consumes the `shadow_protocol::platform`
+    // single source — no local `HOME` / `USERPROFILE` env read may reappear
+    // in this crate's non-test source (the third copy the review retired).
+    let source = include_str!("catalog.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("var_os(\"HOME\")") && !non_test.contains("var_os(\"USERPROFILE\")"),
+        "catalog.rs must not re-define home resolution (shadow_protocol::platform is the single source)"
+    );
+    assert!(
+        non_test.contains("shadow_protocol::platform::home_dir()"),
+        "catalog_dir consumes the protocol single source"
+    );
+}
+
+#[tokio::test]
+async fn test_sse_absolute_http_endpoint_downgrade_rejected() {
+    // Contract 081 revision (review finding MC-6): an https session whose
+    // endpoint event carries an ABSOLUTE `http://` URL is refused outright —
+    // a server (or whoever controls its output) must not be able to pull the
+    // `initialize` / `tools/call` bodies onto a plaintext channel. The
+    // connect fails naming the downgrade, and no POST ever reaches the
+    // demanded endpoint.
+    use crate::transport::SseTransport;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let cert =
+        CertificateDer::from(include_bytes!("../tests/fixtures/test-self-signed.der").to_vec());
+    let key = PrivateKeyDer::Pkcs8(
+        include_bytes!("../tests/fixtures/test-self-signed-key.der")
+            .to_vec()
+            .into(),
+    );
+    let server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server config builds");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    // A second listener plays the demanded plaintext endpoint: it must never
+    // see a connection.
+    let plain = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let plain_addr = plain.local_addr().expect("plain addr");
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accepts");
+        let mut tls = acceptor.accept(sock).await.expect("tls handshake");
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut buf).await.expect("reads GET head");
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        tls.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: http://127.0.0.1:{}/message\n\n",
+                plain_addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("writes the downgrade endpoint event");
+        tls.flush().await.expect("flushes TLS stream");
+    });
+    let error = SseTransport::connect(
+        "downgrade",
+        &format!("https://127.0.0.1:{}/sse", addr.port()),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect_err("the plaintext downgrade endpoint is refused");
+    assert!(
+        matches!(error, crate::McpError::Transport { .. }),
+        "transport error: {error}"
+    );
+    assert!(
+        error.to_string().contains("never downgraded"),
+        "names the downgrade refusal: {error}"
+    );
+    // The demanded plaintext endpoint never receives a connection within the
+    // observation window (the refusal happens client-side, before any POST).
+    let probe = tokio::time::timeout(std::time::Duration::from_millis(150), plain.accept()).await;
+    assert!(
+        probe.is_err(),
+        "no POST reached the demanded plaintext endpoint"
     );
     server.await.expect("server joins");
 }

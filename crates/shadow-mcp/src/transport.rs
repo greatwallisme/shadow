@@ -255,14 +255,23 @@ impl Drop for StdioTransport {
 #[derive(Debug)]
 pub struct HttpTransport {
     url: String,
+    /// The per-request budget (review finding MC-11): bounds the blocking
+    /// HTTP request itself, not just the outer wait — the configured
+    /// `connect_timeout` is the single knob for both.
+    timeout: Duration,
     next_id: u64,
 }
 
 impl HttpTransport {
-    /// Creates a transport bound to a server `url`.
+    /// Creates a transport bound to a server `url` with the request budget
+    /// `timeout`.
     #[must_use]
-    pub fn new(url: String) -> Self {
-        Self { url, next_id: 0 }
+    pub fn new(url: String, timeout: Duration) -> Self {
+        Self {
+            url,
+            timeout,
+            next_id: 0,
+        }
     }
 
     async fn request_once(
@@ -278,7 +287,7 @@ impl HttpTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let text = post_json(server, &self.url, &body).await?;
+        let text = post_json(server, &self.url, &body, self.timeout).await?;
         // Scan every event of the response body for the frame whose id
         // matches this request (contract 087): a server may legitimately push
         // server-to-client notifications (no id) or unrelated responses
@@ -295,9 +304,18 @@ impl HttpTransport {
         // events.
         let trimmed = text.trim();
         let frames: Vec<String> = response_frames(trimmed);
-        let single_json_frame = frames.len() == 1
-            && frames[0] == trimmed
-            && serde_json::from_str::<RpcResponse>(trimmed).is_ok();
+        // Body-mode detection (contract 089, review finding MC-1): the
+        // single-frame verdict is ORTHOGONAL to parseability — "non-SSE
+        // shape" (`frames.len() == 1 && frames[0] == trimmed`) IS the single
+        // JSON body path. A body that shape but fails to parse keeps the
+        // `malformed response` family (its parse error is captured once
+        // here, never re-derived with an `expect`); folding `is_ok()` into
+        // the verdict used to make that branch unreachable, so a 200 +
+        // non-JSON body fell through to the `no matching response` family.
+        let single_frame = frames.len() == 1 && frames[0] == trimmed;
+        let single_frame_malformed = single_frame
+            .then(|| serde_json::from_str::<RpcResponse>(trimmed).err())
+            .flatten();
         for frame in frames {
             if frame.is_empty() {
                 continue;
@@ -309,14 +327,10 @@ impl HttpTransport {
                 // `read_sse_loop` skips unparseable frames the same way. A
                 // single-JSON body has nowhere to skip to and keeps the
                 // `malformed response` family below.
-                if single_json_frame {
+                if let Some(message) = &single_frame_malformed {
                     return Err(McpError::Transport {
                         server: server.to_owned(),
-                        message: format!(
-                            "malformed response: {}",
-                            serde_json::from_str::<RpcResponse>(trimmed)
-                                .expect_err("re-checked above to not parse")
-                        ),
+                        message: format!("malformed response: {message}"),
                     });
                 }
                 continue;
@@ -374,7 +388,9 @@ impl JsonRpcTransport for HttpTransport {
             })?;
             // A notification has no response body to await; the POST itself
             // (and its 2xx status) is the whole exchange.
-            post_json(server, &self.url, &body).await.map(|_| ())
+            post_json(server, &self.url, &body, self.timeout)
+                .await
+                .map(|_| ())
         })
     }
 }
@@ -474,6 +490,9 @@ pub struct SseTransport {
     base_url: String,
     message_url: String,
     responses: mpsc::Receiver<(u64, Result<Value, McpError>)>,
+    /// The per-request budget for the POST face (review finding MC-11):
+    /// the same `connect_timeout` the connect used.
+    timeout: Duration,
     next_id: u64,
 }
 
@@ -501,7 +520,7 @@ impl SseTransport {
         base_url: &str,
         timeout: Duration,
     ) -> Result<Self, McpError> {
-        let connect = Self::connect_unbounded(server, base_url);
+        let connect = Self::connect_unbounded(server, base_url, timeout);
         tokio::time::timeout(timeout, connect)
             .await
             .map_err(|_elapsed| McpError::Transport {
@@ -512,7 +531,11 @@ impl SseTransport {
             })?
     }
 
-    async fn connect_unbounded(server: &str, base_url: &str) -> Result<Self, McpError> {
+    async fn connect_unbounded(
+        server: &str,
+        base_url: &str,
+        timeout: Duration,
+    ) -> Result<Self, McpError> {
         // URL/authority parsing consumes the shadow-protocol single source
         // (contract 087): no local URL splitting may reappear here.
         let (host, port, path, authority) =
@@ -566,21 +589,38 @@ impl SseTransport {
         // Resolve the endpoint path against the base authority — the
         // authority verbatim (port and IPv6 brackets kept), never a bare
         // host:port recombination that mangles `[::1]:8080` into `::1:8080`.
-        // The endpoint scheme follows the BASE url's scheme: a relative
-        // endpoint on an https session resolves to https. The absolute-endpoint
-        // verdict is the protocol single source's scheme predicate, not a
-        // third local prefix list.
-        let absolute = shadow_protocol::http::is_https_url(&endpoint_path).is_ok();
-        let message_url = if absolute {
-            endpoint_path
-        } else {
-            let endpoint = if endpoint_path.starts_with('/') {
-                endpoint_path
-            } else {
-                format!("/{endpoint_path}")
-            };
-            let scheme = if https { "https" } else { "http" };
-            format!("{scheme}://{authority}{endpoint}")
+        // A relative endpoint follows the BASE url's scheme (an https
+        // session resolves to https). An ABSOLUTE endpoint is adopted only
+        // when it cannot downgrade the session: an https session refuses an
+        // absolute `http://` endpoint outright (review finding MC-6) — a
+        // server (or whoever controls its output) must not be able to pull
+        // the `initialize` / `tools/call` bodies onto a plaintext channel.
+        // The verdict is the protocol single source's scheme predicate, not
+        // a third local prefix list.
+        let message_url = match shadow_protocol::http::is_https_url(&endpoint_path) {
+            Ok(false) if https => {
+                return Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!(
+                        "{base_url}: endpoint event demanded a plaintext downgrade to \
+                         {endpoint_path} (https session is never downgraded)"
+                    ),
+                });
+            }
+            // An absolute endpoint that cannot downgrade the session
+            // (https, or any scheme on a plaintext session): adopted.
+            Ok(_) => endpoint_path,
+            // Not an absolute URL at all: resolve against the base
+            // authority with the base scheme.
+            Err(_) => {
+                let endpoint = if endpoint_path.starts_with('/') {
+                    endpoint_path
+                } else {
+                    format!("/{endpoint_path}")
+                };
+                let scheme = if https { "https" } else { "http" };
+                format!("{scheme}://{authority}{endpoint}")
+            }
         };
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(read_sse_loop(reader, tx));
@@ -588,6 +628,7 @@ impl SseTransport {
             base_url: base_url.to_owned(),
             message_url,
             responses: rx,
+            timeout,
             next_id: 0,
         })
     }
@@ -606,7 +647,7 @@ impl SseTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let _ = post_json(server, &self.message_url, &body).await?;
+        let _ = post_json(server, &self.message_url, &body, self.timeout).await?;
         // The POST already went out: the request may have taken effect
         // server-side, so it is NEVER re-POSTed. After a stream drop the
         // reconnected stream is only watched for the matching id (the server
@@ -654,7 +695,7 @@ impl SseTransport {
         budget: u32,
     ) -> Result<Value, McpError> {
         let recovery = async {
-            let reconnected = Self::connect_unbounded(server, &self.base_url)
+            let reconnected = Self::connect_unbounded(server, &self.base_url, self.timeout)
                 .await
                 .map_err(|error| {
                     // Strip the duplicated "`{server}`: " prefix the connect
@@ -743,19 +784,19 @@ impl JsonRpcTransport for SseTransport {
             })?;
             // A notification has no response on the event stream; the POST
             // itself (and its 2xx status) is the whole exchange.
-            post_json(server, &self.message_url, &body)
+            post_json(server, &self.message_url, &body, self.timeout)
                 .await
                 .map(|_| ())
         })
     }
 }
 
-/// Fills in the server name of an error built by `read_sse_loop` (it runs on
-/// a bare spawned task with no server context) without changing the variant
-/// or the JSON-RPC code — the SSE error pipe stays fidelity-preserving
-/// (contract 089): `Protocol { code }` remains `Protocol`, never rewrapped
-/// into a Transport error.
-fn fill_server(error: McpError, server: &str) -> McpError {
+/// Fills in the server name of an error built without server context (the
+/// `read_sse_loop` background task, and `McpClient`'s notification path)
+/// without changing the variant or the JSON-RPC code — the error pipe stays
+/// fidelity-preserving (contract 089, review finding MC-13): `Protocol
+/// { code }` remains `Protocol`, never rewrapped into a Transport error.
+pub(crate) fn fill_server(error: McpError, server: &str) -> McpError {
     match error {
         McpError::Transport { message, .. } => McpError::Transport {
             server: server.to_owned(),
@@ -1035,8 +1076,19 @@ async fn read_sse_loop(
 /// parsing) is the workspace single source `shadow_protocol::http`
 /// (contract 081); this wrapper only carries the MCP error shape and the
 /// JSON content headers. A non-2xx status surfaces with the code and a
-/// truncated body excerpt.
-async fn post_json(server: &str, url: &str, body: &str) -> Result<String, McpError> {
+/// truncated body excerpt. The request budget is the caller's `timeout`
+/// (review finding MC-11): the server's `connect_timeout` reaches the
+/// blocking request itself, so a configured budget above or below the
+/// retired fixed 30s behaves — the configured knob caps connect,
+/// handshake, HTTP request and the outer wait alike. The blocking thread
+/// is not cancellable mid-request (platform fact): after the outer await
+/// gives up, the inner request still runs to its own timeout.
+async fn post_json(
+    server: &str,
+    url: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, McpError> {
     let owned_url = url.to_owned();
     let owned_body = body.to_owned();
     let joined = tokio::task::spawn_blocking(move || {
@@ -1048,7 +1100,7 @@ async fn post_json(server: &str, url: &str, body: &str) -> Result<String, McpErr
                 ("Accept", "application/json, text/event-stream"),
             ],
             Some(&owned_body),
-            std::time::Duration::from_secs(30),
+            timeout,
         )
     })
     .await

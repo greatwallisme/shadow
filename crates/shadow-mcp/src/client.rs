@@ -10,7 +10,7 @@ use crate::protocol::{
     RpcNotification,
 };
 use crate::transport::{
-    HttpTransport, JsonRpcTransport, SseTransport, StdioTransport, initialize_params,
+    HttpTransport, JsonRpcTransport, SseTransport, StdioTransport, fill_server, initialize_params,
 };
 
 /// Which transport a server speaks.
@@ -118,7 +118,7 @@ impl McpClient {
                     server: name.clone(),
                     message: "streamable HTTP config requires a url".to_owned(),
                 })?;
-                Box::new(HttpTransport::new(url))
+                Box::new(HttpTransport::new(url, config.timeout))
             }
             TransportKind::Sse => {
                 let url = config.url.clone().ok_or_else(|| McpError::Transport {
@@ -152,15 +152,13 @@ impl McpClient {
         self.transport
             .notify(&self.server, &notification)
             .await
-            .map_err(|error| McpError::Transport {
-                server: self.server.clone(),
-                message: format!(
-                    "sending `{NOTIFICATION_INITIALIZED}` failed: {}",
-                    error
-                        .to_string()
-                        .replace(&format!("`{}`: ", self.server), "")
-                ),
-            })?;
+            // Error fidelity (contract 089, review finding MC-13): the
+            // notification error passes through with only the server field
+            // rewritten — never rewrapped through `to_string()` into a
+            // Transport variant, and no textual prefix surgery. The
+            // transport's own message already names the failure
+            // ("notification write failed" / the HTTP POST error).
+            .map_err(|error| fill_server(error, &self.server))?;
         Ok(())
     }
 

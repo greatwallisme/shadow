@@ -1141,24 +1141,20 @@ fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
 /// the home directory is unset or empty — the same unset-discipline the
 /// private env-source twin applies (an empty home would resolve against
 /// the process CWD and let a repository-planted file impersonate the
-/// trusted global layer).
+/// trusted global layer). Home resolution consumes the
+/// `shadow_protocol::platform` single source (review finding MC-8): no
+/// local env read may reappear here.
 #[cfg(not(target_os = "windows"))]
 #[must_use]
 pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".shadow").join("shadow.toml"))
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
 /// The windows twin (`<USERPROFILE>\.shadow\shadow.toml`).
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".shadow").join("shadow.toml"))
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
 /// The checkpoint blob store directory (contract 193):
@@ -1171,20 +1167,14 @@ pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
 #[cfg(not(target_os = "windows"))]
 #[must_use]
 pub fn file_history_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".shadow").join("file-history"))
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("file-history"))
 }
 
 /// The windows twin (`<USERPROFILE>\.shadow\file-history`).
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn file_history_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".shadow").join("file-history"))
+    shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("file-history"))
 }
 
 /// The session boundary parameters resolved at ONE assembly point and

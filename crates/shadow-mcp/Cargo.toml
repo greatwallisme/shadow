@@ -23,8 +23,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
-webpki-roots = { workspace = true }
 futures = { workspace = true }
+sha2 = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }

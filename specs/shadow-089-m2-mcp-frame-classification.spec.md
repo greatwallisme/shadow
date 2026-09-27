@@ -19,8 +19,10 @@ estimate: 1d
 
 - **SSE 体检测去首行嗅探**：`HttpTransport::request_once` 不再用 `starts_with("data:")` 判定响应体形态。判定规则：对响应体逐行做 SSE 事件扫描（复用/收敛 `sse_events` 的切分语义），**同时**把「整体是一个 JSON 对象」作为另一分支——两分支的取舍规则必须使以下三类体都进入事件扫描路径并成功取帧：首行为 `data:` 的体现状（零回归）；首行为 `event:` 行、`id:` 行或注释行（`:` 开头）后跟 `data:` 行的体；空行前导的体（`trim()` 后首行即 `data:` 的现状已覆盖，保持）。单 JSON 体（Content-Type 为 JSON 或体本身解析为单个 JSON 对象且不含 SSE 事件结构）仍走单帧路径。实现形态不限（如：先尝试单 JSON 解析、失败或非对象则事件扫描；或逐行检测含 `data:`/`event:` 行即事件扫描），但**四类形态的行为由场景表钉死**。
 - **不可解析帧 skip 家族对齐**：frames 循环中 serde 解析失败的帧**跳过**（`continue`），不报错——与 `read_sse_loop` 的 `if let Ok` 范本一致。仅当全部事件扫描完毕仍无 id 匹配帧时才报 `no matching response for id {id}`（087 既定错误族，不变）。单 JSON 体分支保留 `malformed response` 错误族（单帧体的解析失败无处可跳，087 前语义）。
+  [2026-09-27 审核修订 MC-1] 单帧体判据与可解析性正交：「非 SSE 形态」（`frames.len()==1` 且 `frames[0]==trimmed`）即为单 JSON 体路径——其解析失败报 `malformed response: {serde 错误}`，错误载荷在构造时一次性取得（禁「重解析 + `expect_err`」脆性形态）。此前判据混入 `is_ok()` 使该分支不可达（死代码 + 潜在 panic 隐雷），非 JSON 单帧体（200 + HTML 错误页 / 非 JSON-RPC 形态对象）错误错误落入 `no matching response for id` 族。
 - **method 字段捕获 + 三传输统一 skip**：`RpcResponse` 增加 `#[serde(default)] pub method: Option<String>` 字段（入站帧的 `method` 存在性可判定；serde 忽略未知字段的现状不背锅）。三传输的 id 匹配统一改为：帧带 `method` 字段（server→client 请求或通知）→ skip，无论其 id 为何；帧无 `method` 且 id 匹配 → 返回。落点：`StdioTransport::request_once`、`HttpTransport::request_once`、`read_sse_loop` 三处（read_sse_loop 的 skip 在后台循环内完成，channel 只投递无 `method` 的帧）。
 - **SSE 错误管道保真**：`read_sse_loop` 构造的 `McpError::Protocol{code}` / `Handshake` 分类必须原样到达 `SseTransport::request_once` / `reconnect_and_await` 的调用者——错误经 channel（`mpsc<(u64, Result<Value, McpError>)>`）透传本体，两处消费端删除 `result.map_err(|error| McpError::Transport { message: error.to_string() })` 重包，直接 `return result.map_err(...)` 等价透传（server 字段回填允许：`McpError` 若需携带 server 名，透传时补全 server 字段的映射是允许的，错误变体与 code 不得改变）。`McpError` 当前不 `Clone` 且 channel 单消费者——传错误本体无需 Clone；若实现需要（如 reconnect 路径重复消费），在 `McpError` 上派生 `Clone` 属允许修改。
+  [2026-09-27 审核修订 MC-13] 保真面扩至 `client.rs` 的 `initialize` notify 臂：notify 错误经 `fill_server` 同法只回填 server 字段直传（删除 `to_string().replace` 文本手术重包与对错误文本恰好含 `` `name`: `` 的脆性依赖）；「错误不重包」守卫的扫描面同步扩到 client.rs（原守卫只切 `impl SseTransport` 区段，管不到该重包点）。
 - **mock server 模式开关**：`shadow-mcp-mock` 增加可选 argv 开关（如 `--prefix-server-request`、`--prefix-non-json-line`）：对每个请求先写出一行指定形态的帧再写响应行。**无开关时行为与现状逐字节一致**（既有 stdio 集成测试零改动通过）。
 - 零回归纪律：087 全部既有场景（id 匹配三态 / 重连单窗口 / authority verbatim / 守卫）与 012/078 既有传输测试原样通过（绑定见「既有语义零回归」场景）。
 
@@ -32,6 +34,7 @@ estimate: 1d
 
 ### 允许修改
 - crates/shadow-mcp/src/transport.rs（体检测 / 帧 skip / method-skip / 错误透传 + 守卫测试）
+- crates/shadow-mcp/src/client.rs（[2026-09-27 修订 MC-13] initialize notify 臂错误直传 + 守卫）
 - crates/shadow-mcp/src/protocol.rs（仅 `RpcResponse` 增加 `method` 可选字段；不改 `RpcRequest`/`RpcNotification` 形状）
 - crates/shadow-mcp/src/error.rs（仅当透传需要时为 `McpError` 派生 `Clone`；不改变体形状）
 - crates/shadow-mcp/src/tests.rs、crates/shadow-mcp/tests/transports.rs（新场景 + 守卫）
@@ -79,6 +82,15 @@ estimate: 1d
   假设 服务器以 JSON 内容类型回单个 JSON 对象响应体（非 SSE 形态）
   当 客户端发起该请求
   那么 既有单帧解析行为原样保持（错误分类不变）
+
+场景: 非 JSON 单帧体报 malformed response（2026-09-27 新增）
+  测试:
+    过滤: test_http_non_json_single_frame_reports_malformed
+    层级: 集成
+  假设 服务器对 POST 回 200 与非 JSON 单帧体（HTML 错误页或 JSON-RPC 信封外形态）
+  当 客户端发起该请求
+  那么 错误消息含 malformed response 且分类为 Transport
+  并且 不落入 no matching response for id 错误族
 
 ### Rule: unparseable-frame-skip — 不可解析帧跳过
 
@@ -166,6 +178,12 @@ estimate: 1d
     层级: 单元
   当 守卫扫描 transport.rs 非测试源码的 SseTransport 消费端
   那么 不存在 `error.to_string()` 塞回 `McpError::Transport` 的重包模式（SSE 消费端错误透传，分类保真）
+
+场景: initialize notify 错误透传守卫（2026-09-27 新增）
+  测试: test_initialize_notify_error_passthrough_guard
+  层级: 单元
+  当 守卫扫描 client.rs 非测试源码的 initialize notify 臂
+  那么 不存在 to_string 文本手术重包（notify 错误直传仅回填 server 字段，分类保真）
 
 场景: 既有语义零回归
   测试:

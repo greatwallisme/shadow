@@ -4,18 +4,19 @@
 use shadow_execpolicy::{ApprovalPolicy, Decision, PermissionModel, RuleFile};
 use shadow_protocol::EventKind;
 use shadow_sanitize::{
-    McpTrust, SourceKind, invisible_findings, is_instruction_shaped, strip_invisible,
+    SourceKind, invisible_findings, is_instruction_shaped, strip_invisible,
     suspicious_content_event, wrap_data_block,
 };
 
-/// Sanitize pipeline applied to untrusted MCP output per trust tier.
-fn mcp_intake(trust: McpTrust, raw: &str) -> String {
+/// Sanitize pipeline applied to MCP output per trust tier (the trust face is
+/// one boolean since the `McpTrust` enum retired, review finding MC-5).
+fn mcp_intake(trusted: bool, raw: &str) -> String {
     let report = strip_invisible(raw);
-    let body = if trust == McpTrust::Untrusted {
+    let body = if trusted {
+        raw.to_owned()
+    } else {
         // Untrusted servers are force-sanitized: cleaned text only.
         report.clean.clone()
-    } else {
-        raw.to_owned()
     };
     wrap_data_block(SourceKind::Mcp, "mcp:unvetted", &body)
 }
@@ -70,7 +71,7 @@ fn test_suspicious_content_observable() {
 #[test]
 fn test_untrusted_mcp_force_sanitized() {
     let raw = "\u{200B}hidden\u{E_0000}";
-    let out = mcp_intake(McpTrust::Untrusted, raw);
+    let out = mcp_intake(false, raw);
     // Cleaned body must not retain invisible characters.
     let body = out
         .lines()
@@ -85,7 +86,7 @@ fn test_untrusted_mcp_force_sanitized() {
 #[test]
 fn test_trusted_mcp_still_isolated() {
     let raw = "plain weather data";
-    let out = mcp_intake(McpTrust::Trusted, raw);
+    let out = mcp_intake(true, raw);
     assert!(out.starts_with("----- BEGIN UNTRUSTED DATA"));
     assert!(out.contains(raw));
 }
