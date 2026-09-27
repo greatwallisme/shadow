@@ -109,6 +109,17 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   违反 `[A-Za-z0-9_-]{1,64}` 的脚本名拒绝注册并出 per-script 诊断点名拒绝
   原因——工具名直透 wire 工具表与提示词清单，改写即断调用名，拒绝为唯一
   自洽臂（与 MCP 面同语义同谓词）
+- [164 修订 2026-09-27 TS-2] 扩展注册通道层仲裁单源落档（第四修订）：
+  跨层同名工具的赢家由 `ExtensionTier` 的 `Ord` 决定
+  （`register_extension_replacing`，`LuaGlobal < LuaProject < Mcp`），
+  非注册顺序——第三轮修订文本「后注册者覆盖先注册者」的机制描述自此由
+  层序仲裁接替（项目胜全局的**方向**不变）；显式钉方向：**`Mcp >
+  LuaProject`**——MCP 接管 project 脚本占用的名字，project 脚本永不接管
+  MCP 工具（077「MCP 不被替换」的另一半，原文本只写了「MCP 不被替换」
+  未写正向）；通用入口 `register_extension` 增 tier 参数并内部转调
+  replacing（MCP 两调用点传 `ExtensionTier::Mcp`），skip-on-collision 与
+  层仲裁两通道并存形态退役；通道行为场景与守卫绑 006
+  `test_extension_channel_arbitrates_by_tier`
 - 信任门控（同 159/171 语义族）：[lua] enabled 键本身非安全键（项目层可
   声明），但脚本位于项目树且属可执行内容——不受信项目的 .shadow/lua/ 永不
   加载（与 AGENTS.md 链同一门）；agents 项目层同理（见上条评审修订）

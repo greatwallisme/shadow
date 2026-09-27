@@ -28,7 +28,11 @@ pub const PARALLEL_LIMIT: usize = 8;
 pub struct ResultLimits {
     /// Max chars inlined per result; beyond this the result spills to disk.
     pub single_result_chars: usize,
-    /// Max aggregate chars backfilled per turn.
+    /// Max aggregate chars backfilled per `execute*` batch — one provider
+    /// phase's tool segment, NOT per turn (review fix TS-1 wording: a turn
+    /// can carry several provider phases, each re-budgeted; the interrupt
+    /// salvage path applies the same cap, see
+    /// [`ToolOrchestrator::apply_salvage_budget`]).
     pub aggregate_chars: usize,
 }
 
@@ -80,11 +84,65 @@ pub struct ToolOrchestrator {
     limits: ResultLimits,
 }
 
+/// Splits the announced batch into slot-valid calls and refused ones
+/// (review fix TS-6): `original_order` indexes the outcome vector, so a
+/// position that is out of range or duplicated cannot claim a slot. The
+/// built-in producer assigns `0..n` in request order and always passes; a
+/// pub-face caller that does not keeps every call answered — each refused
+/// call carries its id and one named error outcome (043/044).
+fn validate_slots(
+    calls: Vec<ToolCallRequest>,
+    batch_len: usize,
+) -> (Vec<ToolCallRequest>, Vec<ToolCallOutcome>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut valid = Vec::with_capacity(calls.len());
+    let mut refused = Vec::new();
+    for call in calls {
+        if call.original_order >= batch_len || !seen.insert(call.original_order) {
+            refused.push(ToolCallOutcome {
+                call_id: call.call_id.clone(),
+                ok: false,
+                reference: ToolResultRef::Inline(format!(
+                    "invalid tool call slot: original_order {} is out of range or duplicated \
+                     for a batch of {batch_len} calls",
+                    call.original_order
+                )),
+                budget_kind: "error".to_owned(),
+                result_chars: None,
+                refused_by_gate: false,
+                duration: None,
+                denied_by_skill: None,
+            });
+            continue;
+        }
+        valid.push(call);
+    }
+    (valid, refused)
+}
+
 impl ToolOrchestrator {
     /// Creates an orchestrator over a registry.
     #[must_use]
     pub fn new(registry: Arc<ToolRegistry>, limits: ResultLimits) -> Self {
         Self { registry, limits }
+    }
+
+    /// Applies the aggregate budget to an externally assembled outcome
+    /// vector — the interrupt salvage path's single budget application
+    /// point (review fix TS-1, contracts 006/197). The completion witness
+    /// deliberately stores PRE-degradation outcomes, so the salvage vector
+    /// the turn assembles after an interrupt is unbudgeted until it passes
+    /// through here: entries beyond [`ResultLimits::aggregate_chars`]
+    /// degrade in batch order (head keeps its real result, tail degrades),
+    /// exactly as the regular backfill path does. Without this, a 20×45K
+    /// batch interrupted mid-flight would inject 900K chars — 4.5× the
+    /// aggregate cap — straight into the model, crossing 006's
+    /// absolute-limit red line.
+    pub(crate) fn apply_salvage_budget(
+        &self,
+        outcomes: Vec<ToolCallOutcome>,
+    ) -> Vec<ToolCallOutcome> {
+        apply_aggregate_budget(outcomes, self.limits.aggregate_chars)
     }
 
     /// Executes a batch of tool calls.
@@ -148,6 +206,16 @@ impl ToolOrchestrator {
     ) -> Vec<ToolCallOutcome> {
         let limits = self.limits;
         let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
+        // Review fix TS-6: a call whose slot index cannot claim an outcome
+        // slot is refused with a named error — never a panic (043), never a
+        // silent drop (044 pairing). Each refusal is witnessed at completion
+        // like every synchronous refusal (skill / unknown tool): an
+        // interrupt after this point must not relabel it "interrupted by
+        // user".
+        let (calls, misordered) = validate_slots(calls, outcomes.len());
+        for outcome in &misordered {
+            witness_push(witness, outcome);
+        }
         let mut resolved = Vec::new();
         for call in calls {
             let original_order = call.original_order;
@@ -250,7 +318,7 @@ impl ToolOrchestrator {
         }
 
         apply_aggregate_budget(
-            outcomes.into_iter().flatten().collect(),
+            outcomes.into_iter().flatten().chain(misordered).collect(),
             limits.aggregate_chars,
         )
     }
@@ -838,6 +906,50 @@ mod tests {
                 .reference
                 .as_inline()
                 .is_some_and(|t| t.contains("unknown tool"))
+        );
+    }
+    #[tokio::test]
+    async fn test_execute_invalid_original_order_named_error() {
+        // Review fix TS-6: `original_order` is the outcome-vector slot, so
+        // an out-of-range or duplicated position must produce a NAMED error
+        // outcome — never a panic (the 043 discipline applied to the slot
+        // index) and never a silently dropped call (044 pairing: every
+        // announced call keeps exactly one paired tool_result).
+        let counters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = ToolRegistry::new();
+        registry.register(read_tool("t", "body", counters, max));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
+        // Out of range: one call whose order exceeds the batch length.
+        let outcomes = orchestrator
+            .execute(Arc::clone(&ctx), vec![call(7, "c0", "t")])
+            .await;
+        assert_eq!(outcomes.len(), 1, "no silent drop");
+        assert_eq!(outcomes[0].call_id, "c0", "the offending call keeps its id");
+        assert!(!outcomes[0].ok);
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("invalid tool call slot")),
+            "the refusal names the slot precondition"
+        );
+        // Duplicated: two calls share the same slot; both survive with
+        // distinct outcomes (the second refused, the first executed).
+        let outcomes = orchestrator
+            .execute(ctx, vec![call(0, "c0", "t"), call(0, "c1", "t")])
+            .await;
+        assert_eq!(outcomes.len(), 2, "every call keeps exactly one outcome");
+        let ids: Vec<&str> = outcomes.iter().map(|o| o.call_id.as_str()).collect();
+        assert_eq!(ids, vec!["c0", "c1"]);
+        assert!(outcomes[0].ok, "the first claimant runs normally");
+        assert!(
+            outcomes[1]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("invalid tool call slot")),
+            "the duplicate is refused with the named error"
         );
     }
     /// A state-changing tool that records overlap via an atomic counter.
@@ -1762,16 +1874,24 @@ mod tests {
         // Every ToolDefinition field must be read somewhere on the execution
         // path — a field present but unread is a dead contract surface
         // (contract 067, structural guard). The schema-facing fields are read
-        // in tools/mod.rs; the execution fields are read in this orchestrator.
-        let mod_src =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools/mod.rs"))
-                .expect("tools/mod.rs readable");
-        let orch_src = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/tools/orchestrator.rs"
-        ))
-        .expect("orchestrator readable");
-        let source = format!("{mod_src}\n{orch_src}");
+        // in tools/mod.rs; the execution fields are read in this
+        // orchestrator; `main_agent_only` is read by the subagent face
+        // (review fix TS-8: the scan covers it too, and the table is CLOSED
+        // — its length must equal the struct's field count, so a future
+        // field without a needle fails here instead of silently leaving the
+        // class guard).
+        let read = |rel: &str| {
+            std::fs::read_to_string(format!("{}/src/{rel}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|_| panic!("{rel} readable"))
+        };
+        let mod_src = read("tools/mod.rs");
+        let orch_src = read("tools/orchestrator.rs");
+        let subagent_src = read("subagent/mod.rs");
+        // Whitespace-normalized: a chained read like
+        // `.definition()\n    .outer_timeout_arg` must still match its
+        // `definition().outer_timeout_arg` needle.
+        let flatten = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+        let source = flatten(&format!("{mod_src}\n{orch_src}\n{subagent_src}"));
         for (field, needle) in [
             ("name", "definition().name"),
             ("description", "definition().description"),
@@ -1779,12 +1899,27 @@ mod tests {
             ("is_concurrency_safe", "definition().is_concurrency_safe"),
             ("interrupt_behavior", "definition().interrupt_behavior"),
             ("external_output", "definition().external_output"),
+            ("outer_timeout_arg", "definition().outer_timeout_arg"),
+            ("parks_on_operator", "definition().parks_on_operator"),
+            ("self_bounded", "definition().self_bounded"),
+            ("main_agent_only", "definition().main_agent_only"),
         ] {
             assert!(
                 source.contains(needle),
                 "ToolDefinition.{field} is read on the execution path"
             );
         }
+        let def_start = mod_src
+            .find("pub struct ToolDefinition")
+            .expect("ToolDefinition struct present");
+        let def_body = &mod_src[def_start..];
+        let def_end = def_body.find("\n}").expect("ToolDefinition struct closes");
+        let field_count = def_body[..def_end].matches("\n    pub ").count();
+        assert_eq!(
+            field_count, 10,
+            "ToolDefinition grew a field: extend the guard table above \
+             (contract 067 class guard must stay closed)"
+        );
     }
 
     // --- shadow-068: aggregate budget meters spills from memory ---

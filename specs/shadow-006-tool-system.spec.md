@@ -13,13 +13,13 @@ satisfies: [REQ-SHADOW-019]
 
 ## 已定决策
 
-- 内建工具集与固定插入序：`read` / `ls` / `grep` / `glob` / `edit` / `write` / `apply_patch` / `bash` / `task` / `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskList`，尾部追加 `web_search` / `web_fetch`（合约 156：web_search 仅在配置了搜索密钥时进表，web_fetch 恒注册；任务工具族系 [2026-09-24 质询修订] 174 四工具接替原 `todo` 位）
+- 内建工具集与固定插入序：`read` / `ls` / `grep` / `glob` / `edit` / `write` / `apply_patch` / `bash` / `ssh` / `task` / `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskList`，尾部追加 `AskUserQuestion`（189，append-only），再按条件追加 `web_search`（156：仅在配置了搜索密钥时进表）/ `web_fetch`（恒注册）；任务工具族系 [2026-09-24 质询修订] 174 四工具接替原 `todo` 位。[2026-09-27 TS-3 修订] 清单补齐 `ssh`（121）与 `AskUserQuestion` 两项——原清单漏项且自相矛盾（列 10 名自称「十一工具」，174 后列 13 名），实注册序以 `test_builtin_tools_registered_in_order` 的 15 位为准，本条为权威对照面
 - 注册顺序：内建 → 扩展 → MCP，会话内固定，不随轮次变化
 - 编排四层：`registry` → `router` → `orchestrator` → 执行器
 - 并行准入门控：`isConcurrencySafe` 为真才并行；写/状态改变工具串行
-- 保序回填：并行工具结果按原始调用顺序回填（`original_order`）
-- 结果预算：单结果 ≤ 50K 字符超限落盘 + 路径预览；每轮聚合 ≤ 200K 字符；绝对上限 100K tokens
-- 中断行为：`interruptBehavior`（`cancel` / `block`），超时中止并回填错误
+- 保序回填：并行工具结果按原始调用顺序回填（`original_order`；前提=批内唯一且 < 调用数，越界/重复回填具名错误 outcome 不 panic 不丢调用，见 TS-6 修订注）
+- 结果预算：单结果 ≤ 50K 字符超限落盘 + 路径预览；每个工具段（provider 单 phase 的 `execute*` 批）聚合 ≤ 200K 字符；绝对上限 100K tokens。[2026-09-27 TS-1 修订] 量纲从「每轮」精确化到「每批」——一个 turn 可含多段 provider phase，聚合预算按批施加；中断救援回填同受此帽（见 TS-1 修订注）
+- 中断行为：`interruptBehavior`（`cancel` / `block`）；`cancel` 超时中止并回填错误，`block` 不施加每调用超时、直接 await 到完成（067 定案）。[2026-09-27 TS-3 修订] 原文「超时中止并回填错误」未分层，系 067 修复之前的旧文本
 - 执行超时（2026-09-01 原地修订，CC 对齐，用户定夺）：默认 120 秒
   （`DEFAULT_EXEC_TIMEOUT`，CC `BASH_DEFAULT_TIMEOUT_MS` 同值——原 30 秒
   硬编码会砍掉 find/构建类长命令）；`[tools] exec_timeout_secs` 经
@@ -71,12 +71,12 @@ satisfies: [REQ-SHADOW-019]
   链接自身的词法名（唯一不暴露落点的路径形态），`File::create` 跟随链接
   在界外落盘＝TL-8 宣告的边界被回退臂击穿；追链不可判定（链接不可读/
   环超跳帽）显式拒绝，普通缺失目标的父目录回退与自然 IO 错误面不变
-- [006 修订 2026-09-27 F-2] 行范围窗口字节预算：`offset`/`limit` 窗口与
+- [006 修订 2026-09-27 F-2] 行范围窗口字节预算： `offset`/`limit` 窗口与
   全量读取同受一族体积帽约束（逐次读取 `take` 封顶，未终止超长单行也在
   帽内）——原帽仅在 offset 与 limit 同时缺席时生效，`offset:1`（读到
   EOF）即把超帽文件整个读进内存，「窗口=有界替代」宣告为假；超预算报错
   提示收窄 `offset`/`limit`
-- [006 修订 2026-09-27 F-3/F-4/F-5/F-8] 边界复检不迁移操作拼写：沙箱
+- [006 修订 2026-09-27 F-3/F-4/F-5/F-8] 边界复检不迁移操作拼写 `SandboxGate::check_path` 只作判定对象：沙箱
   复检通过后工具继续以模型书写的词法路径执行 I/O——输出标签、权限规则
   匹配面（`gate_permission` 前缀串）、LSP edit-sync 钩子全部键词法拼写，
   canonicalize 只作边界判定对象；无沙箱时解析完全不跑（默认模式零成本
@@ -85,10 +85,38 @@ satisfies: [REQ-SHADOW-019]
   同批：块设备（`/dev/vda` 形态）与字符设备同列显式拒绝（F-5，无界源
   拒绝收全）；read 图片分支对 `offset`/`limit` 显式 `InvalidArguments`
   拒绝（F-8，schema 宣告的参数静默丢弃禁绝）
-- [006 修订 2026-09-27 F-12/F-13/F-14] 清理批：read 特殊文件臂 unix/非
-  unix 重复段收编共享尾；磁盘流式与内存切片两窗口面共用单一
+- [006 修订 2026-09-27 F-12/F-13/F-14] 清理批：read 特殊文件臂 字符设备
+  unix/非 unix 重复段收编共享尾；磁盘流式与内存切片两窗口面共用单一
   `LineWindowCursor`（skip/limit 语义单源）；`MAX_TEXT_READ_BYTES` 与
   `image_meta_line` 可见性收窄到实际消费面
+- [006 修订 2026-09-27 TS-1] 中断救援回填共用同一聚合预算施加点 witness 同帽：
+  `interrupted_outcomes` 组装的注入向量经编排层同一 `apply_aggregate_budget`
+  施加（同一帽、同一降级形态）——原救援路径零预算，而 witness 刻意保存
+  降级前 outcome，实证 20×45K 批中断把 900K 字符（4.5× 聚合帽）直接注入
+  模型，越过「绝对上限」禁止条；197「已完成调用保留真实结果」定案不变
+  （预算施加在组装点：超帽尾部降级、头部保持真实，见 197 修订注）
+- [006 修订 2026-09-27 TS-2/TS-4] 扩展注册通道层仲裁单源： `register_extension`
+  增 `ExtensionTier` 参数并内部转调 `register_extension_replacing`——
+  skip-on-collision 与层仲裁两通道并存形态退役，一切扩展来源（lua / MCP /
+  未来插件）同经 `Ord` 裁决，赢家由 DATA 层序而非注册顺序决定（164 第四
+  修订落档）；MCP 两调用点传 `ExtensionTier::Mcp`；同批改写 `ExtensionTier`
+  枚举级文档的互斥句为显式三层序（`LuaGlobal < LuaProject < Mcp`）
+- [006 修订 2026-09-27 TS-3] 合约文本对齐实现：内建清单补 `ssh` /
+  `AskUserQuestion` 成实注册 15 位、取消超时场景假设改 `cancel` 并补
+  `block` 不施加每调用超时场景、内建注册 selector 改精确名
+  `test_builtin_tools_registered_in_order`
+- [006 修订 2026-09-27 TS-5~TS-10 卫生批] 注册表两表临界区、original_order
+  具名错误、with_skill_gate 断言、子注册表层携带（tools /
+  extension_tiers 写与读各收进单临界区，锁序 tiers→tools 两面一致），
+  「有 tier 无 tool」中间态与「两表只一起写」假注释一并消除；
+  `original_order` 前提文档化 + 越界/重复回填具名错误 outcome（043 纪律
+  的槽位索引漏网面：原越界 panic、重复静默丢调用破 044 配对）；ask 测试
+  注释与夹具改指 `parks_on_operator`（189 真机制；asked 集生产只由
+  `emit_permission_events` 为 bash/ssh 填充，question id 永不进集）；
+  067 字段类守卫补全 10 字段、扫描面扩 subagent、表长==字段数闭合断言；
+  `with_skill_gate` 二次装配 `debug_assert` 响亮失败（OnceLock 装配一次
+  语义不变，消静默丢弃）；子代理注册表按父表层标分流复制（扩展名走
+  replacing 携层、内建仍 register，026 修订注同车）
 
 ## 边界
 
@@ -108,11 +136,11 @@ satisfies: [REQ-SHADOW-019]
 场景: 内建工具集注册（critical）
   标签: critical
   测试:
-    过滤: test_builtin_tools_registered
+    过滤: test_builtin_tools_registered_in_order
     层级: 单元
   假设 一个新建的 ToolRegistry
   当 完成默认激活集注册
-  那么 注册顺序为 `read`、`grep`、`edit`、`bash` 等在列且插入序固定
+  那么 注册顺序为 15 位固定插入序（`read` 至 `TaskList` 前缀含 `ssh` + 尾部 `AskUserQuestion`，web 两件按 156 条件追加其后）
 
 场景: 注册顺序跨轮稳定
   测试:
@@ -178,9 +206,46 @@ satisfies: [REQ-SHADOW-019]
   测试:
     过滤: test_interrupt_timeout_aborts
     层级: 单元
-  假设 一个超过超时阈值的工具调用且 `interruptBehavior` 为 `block`
+  假设 一个超过超时阈值的工具调用且 `interruptBehavior` 为 `cancel`
   当 超时触发
   那么 调用中止且错误回填事件流
+
+场景: Block 行为不施加每调用超时
+  测试:
+    过滤: test_block_vs_cancel_behavior_difference
+    层级: 单元
+  假设 同一超时阈值下 `interruptBehavior` 为 `block` 与 `cancel` 的两个调用都在执行
+  当 阈值已过
+  那么 `cancel` 臂被中止回填错误，`block` 臂继续执行直到自身完成
+    （067 定案：Block 直接 await，两臂行为差异即本场景断言面）
+
+场景: 扩展通道按层仲裁非注册序
+  测试:
+    过滤: test_extension_channel_arbitrates_by_tier
+    层级: 单元
+  假设 通用扩展入口 `register_extension` 以 `LuaGlobal` 层注册占名，
+    另一 `LuaProject` 层同名工具随后经同一条通道注册（反向序亦然）
+  当 层仲裁裁决
+  那么 高层替换低层且被报告、低层撞名被拒并点名在位层——赢家与注册
+    顺序无关（通道即仲裁单源，164 第四修订）
+
+场景: original_order 越界与重复具名拒绝
+  测试:
+    过滤: test_execute_invalid_original_order_named_error
+    层级: 单元
+  假设 批内一个调用 `original_order` 越界（≥ 调用数）、另一批两调用共用同一槽位
+  当 `execute` 组装返回向量
+  那么 每个调用恰有一条具名错误 outcome（不 panic、不静默丢调用），
+    `assistant_tool_calls` 与 `tool_result` 保持逐调用配对（044）
+
+场景: 中断救援回填受聚合预算
+  测试:
+    过滤: test_interrupt_salvage_respects_aggregate_budget
+    层级: 单元
+  假设 一批各返回近单结果帽内容的调用在收束前被中断（witness 持有降级前的真实结果）
+  当 救援回填组装注入向量
+  那么 注入总量不越过聚合帽：头部已完成调用保持真实结果、超帽尾部降级
+    （006 绝对上限禁止条对救援面同等生效，197 修订注同车）
 
 场景: 执行超时常量单源无字面量漂移
   测试:

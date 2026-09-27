@@ -18,6 +18,12 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
 
 - `Task` 工具按名 spawn 子代理，过滤 `mcpServers`
 - 子代理独立上下文、受限权限、可指定 agent 定义
+- [2026-09-27 评审修订 TS-10] 子注册表复制携带扩展层来源 is_builtin 归真：逐名复制按父
+  注册表层标分流——名在扩展层的工具经 `register_extension_replacing`
+  （层随名携带），内建仍走 `register`；子注册表 `is_builtin` 语义两面为
+  真，206 提醒边界不再可能为「扩展来源占名的任务工具」在子代理误触发
+  （原内建通道复制使子注册表一切工具读起来都是内建；可达性原仅 Minimal
+  剖面 + 自定义 embedder 装配形态，属 pub 面正确性收口非常规路径缺陷）
 - 结果注入主线：`Task` 工具经 `ToolOutput::ok(result)` 返回，由回合编排塑成 **tool 角色
   tool_result**（带 call_id，wire 合法性要求与 assistant_tool_calls 配对）；预算为
   **报告 8000 / 载荷 1000 双预算**（097/105/113/208/215 同源修订）。
@@ -157,6 +163,15 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
   当 经 `install_session_date_slot` 装入预填已知日期的槽后组合前缀
   那么 前缀日期行等于槽内冻结值（runtime 消费装配安装的父槽而非自身
   构造时刻的时钟读——跨午夜装配序不再产生父子日期分歧）
+
+场景: 子注册表复制携带扩展层来源（2026-09-27 评审新增 TS-10）
+  测试:
+    过滤: test_child_registry_carries_extension_tier
+    层级: 单元
+  假设 父注册表存在一个扩展层来源工具且 spec 的 `allowed_tools` 包含其名
+  当 构建子代理注册表
+  那么 该工具在子注册表 `is_builtin` 为假（层随名携带），内建工具仍为真
+    （206 提醒边界不在子代理误触发）
 
 ## 排除范围
 

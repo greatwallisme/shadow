@@ -37,6 +37,7 @@ consult `ctx.permission`（仅 BashTool 走 gate.evaluate），权限管道只 g
   为已知残余（工具超时丢弃 future 后池线程滞留），由 OS/挂载层兜底。
   同批校正：代码注释把可取消读/edit 校验面误引为 contract 052 的历史
   引用改为本合约（052=permission-security，006 TL-9 落点说明同证）
+  <!-- lint-ack: decision-coverage — 定案备案条目无新行为面：blocking-pool 执行面由既有「FIFO 可取消读」「read 超帽」等 blocking-read-cancellable 规则场景承载，引用校正为纯文档收敛，无独立场景可绑 -->
 
 ## 边界
 

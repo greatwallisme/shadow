@@ -33,6 +33,13 @@ estimate: 1d
   "interrupted by user"
   <!-- lint-ack: decision-coverage — 场景「中断保留已完成调用的真实结果」已绑 test_cancel_salvages_completed_tool_outcomes，启发式未识别同名词面 -->
 
+- 救援回填受聚合预算（[197 修订 2026-09-27 TS-1]）：`interrupted_outcomes` 组装的注入向量
+  经编排层同一 `apply_aggregate_budget` 施加点（同一帽、同一降级形态）。「保留真实结果」
+  定案不变——witness 仍克隆降级前 outcome，预算施加在组装点：超帽尾部降级、头部已完成
+  调用保持真实。006 的聚合帽与「绝对上限」禁止条对救援面同等生效；原救援路径零预算
+  （实证 20×45K 批中断注入 900K 字符 = 4.5× 聚合帽）是「保留真实」越过预算纪律的缺口，
+  非豁免依据
+
 - 终止路径不变：回填后 `drive_turn` 循环头观察到取消、经既有 `LoopError::Cancelled` 路径
   收束，`TurnCompleted{failure:"interrupted"}` 由 `run_turn` 既有代码发出——CLI 不合成尾事件
 - Esc 中断：`key_router` 在 running 分支把 `Esc`（Press）映射为 `Interrupt`；idle 分支 Esc 为
@@ -93,6 +100,12 @@ estimate: 1d
   当 取消触发工具段收束
   那么 已完成调用保留 ok=true 的真实 ToolResult，仅挂住调用回填 ok=false
 
+场景: 救援回填不越过聚合预算
+  测试: test_interrupt_salvage_respects_aggregate_budget
+  假设 一批各返回近单结果帽内容的调用被中断且 witness 持有全部真实结果
+  当 救援回填组装注入向量
+  那么 头部已完成调用保留真实结果、超帽尾部降级，注入总量不越过 006 聚合帽
+
 场景: 宽限窗内完成的调用不被误标
   测试: test_cancel_within_grace_keeps_real_outcome
   假设 取消置位时短运行调用仍在执行且能在宽限窗内完成
@@ -137,10 +150,12 @@ estimate: 1d
   那么 提示含 "esc to interrupt" 且不含 "ctrl+c to interrupt"
 
 场景: 窄宽度下提示让位 floor
-  测试: test_footer_hint_yields_to_hard_floor
-  假设 回合运行中且终端宽度 33
+  测试: test_footer_lines_never_exceed_width
+  假设 回合运行中且终端宽度收窄至多档（15/20/30/45/80/120）
   当 渲染 footer
-  那么 model 与 ctx 硬 floor 完整且 esc 提示退化或消失
+  那么 esc 提示随其余 segment 按 212 硬打包规则换行：无行越过终端宽度
+    （孤立超宽 segment 单独成行由终端裁剪），model 与 ctx 硬 floor 完整
+    （原「提示退化或消失」为 212 换行方案之前的旧行为，[2026-09-27 selector 重绑]）
 
 场景: 审批框 Esc 仍为拒绝
   测试: test_approval_esc_still_denies

@@ -257,12 +257,10 @@ pub fn register_mcp_tools(
                 return Some((info.name, McpToolSkipReason::InvalidName));
             }
             registry
-                .register_extension(Arc::new(McpTool::new(
-                    server_name,
-                    Arc::clone(client),
-                    info,
-                    trusted,
-                )))
+                .register_extension(
+                    Arc::new(McpTool::new(server_name, Arc::clone(client), info, trusted)),
+                    shadow_core::tools::ExtensionTier::Mcp,
+                )
                 .map(|name| (name, McpToolSkipReason::NameCollision))
         })
         .collect()

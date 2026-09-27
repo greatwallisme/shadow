@@ -729,9 +729,13 @@ mod tests {
     #[tokio::test]
     async fn test_question_park_exempt_from_exec_timeout() {
         // The per-call exec budget (50ms here) must not kill a parked
-        // question: the call id rides the asked set — the same exemption the
-        // ask-gated approval park uses — and the answer lands long past the
-        // budget without a timeout.
+        // question: the exemption is DEFINITION-declared (`ToolDefinition::
+        // parks_on_operator`, contract 189) — the orchestrator skips the
+        // per-call timeout for the parking tool — so the answer lands long
+        // past the budget without a timeout. The `asked` set is unrelated to
+        // this exemption in production (only `emit_permission_events`
+        // populates it, for bash/ssh), so it stays empty here too
+        // (review fix TS-7).
         use crate::tools::ToolCallRequest;
         use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
 
@@ -816,10 +820,12 @@ mod tests {
                 original_order: 1,
             },
         ];
-        // The asked set mirrors the turn wiring (contract 189): question ids
-        // ride the per-call-timeout exemption, so the parks outlive any
-        // exec budget while the barrier serializes them.
-        let asked = std::collections::HashSet::from(["call-a".to_owned(), "call-b".to_owned()]);
+        // The exemption is definition-declared (`parks_on_operator`,
+        // contract 189) — NOT the asked set, which production fills only
+        // with bash/ssh permission-event ids (review fix TS-7). An empty
+        // asked set keeps the fixture on the shape production actually
+        // drives; the parks still outlive any exec budget.
+        let asked = std::collections::HashSet::new();
         let execute =
             tokio::spawn(async move { orchestrator.execute_asked(ctx, calls, &asked).await });
         // Resolve each ask AS it parks, in park order: the second park can

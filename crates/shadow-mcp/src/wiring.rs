@@ -486,7 +486,10 @@ pub fn register_from_catalog(
             crate::tool::McpTool::reserved(server.name.clone(), info.clone(), server.trusted);
         // The guard decides placement (077): a skip leaves both faces out.
         if registry
-            .register_extension(Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>)
+            .register_extension(
+                Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>,
+                shadow_core::tools::ExtensionTier::Mcp,
+            )
             .is_none()
         {
             handles.push(ReservedHandle {

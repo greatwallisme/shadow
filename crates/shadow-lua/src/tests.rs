@@ -380,10 +380,12 @@ fn test_extension_registration_uses_guard() {
             non_test.contains("register_extension"),
             "{rel} must register via the single-source extension guard"
         );
-        // The lua path must go through the tier-arbitrated variant so
-        // same-name collisions are decided by the registry, not the call
-        // order (contract 164 fourth revision). MCP keeps the skip-guard
-        // variant, so the assertion is per-file.
+        // Both paths must land on tier arbitration (contract 164 fourth
+        // revision; review fix TS-2): the lua path calls
+        // `register_extension_replacing` directly, the MCP path passes
+        // `ExtensionTier::Mcp` through the `register_extension` wrapper
+        // (which delegates to the same arbiter) — same-name collisions are
+        // decided by the recorded tier, never by the call order.
         if rel.ends_with("shadow-lua/src/tool.rs") {
             assert!(
                 non_test.contains("register_extension_replacing("),

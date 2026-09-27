@@ -47,13 +47,16 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(Arc::new(tasks::TaskUpdateTool));
     registry.register(Arc::new(tasks::TaskGetTool));
     registry.register(Arc::new(tasks::TaskListTool));
-    // Contract 189: appended after the fixed eleven (append-only order, the
-    // web-tools precedent) — the main agent's interactive question surface.
+    // Contract 189: appended after the fixed fourteen (append-only order,
+    // the web-tools precedent) — the main agent's interactive question
+    // surface. (Review fix TS-3: the count text tracks the registry, which
+    // grew to fourteen prefix tools once ssh and the 174 task family
+    // landed.)
     registry.register(Arc::new(crate::tools::ask::AskUserQuestionTool));
     registry
 }
 
-/// Appends the contract-156 web tools after the built-in eleven (append-only:
+/// Appends the contract-156 web tools after the built-in fifteen (append-only:
 /// the existing insertion order and serialized tool table stay byte-stable,
 /// contract 006). `web_search` enters the table ONLY when a resolved provider
 /// target is attached — the model never sees an unconfigured tool (the
@@ -8685,9 +8688,9 @@ mod tests {
 
     #[test]
     fn test_registry_appends_web_tools_order_stable() {
-        // The built-in twelve keep their exact order (the fixed eleven plus
-        // AskUserQuestion, contract 189); web tools append after; two builds
-        // serialize identically (006 byte stability).
+        // The built-in fifteen keep their exact order (the fixed fourteen
+        // plus AskUserQuestion, contract 189); web tools append after; two
+        // builds serialize identically (006 byte stability).
         let expected_prefix = [
             "read",
             "ls",

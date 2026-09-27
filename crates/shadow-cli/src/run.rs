@@ -12322,7 +12322,10 @@ mod tests {
         let registry = shadow_core::tooling::minimal_core_registry();
         assert!(
             registry
-                .register_extension(Arc::new(TaskNamesakeTool))
+                .register_extension(
+                    Arc::new(TaskNamesakeTool),
+                    shadow_core::tools::ExtensionTier::Mcp
+                )
                 .is_none(),
             "the Minimal registry has no built-in TaskCreate: the namesake lands in the free slot"
         );

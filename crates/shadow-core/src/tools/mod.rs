@@ -762,7 +762,19 @@ impl ToolContext {
     /// changes reach the next session, never this gate).
     #[must_use]
     pub fn with_skill_gate(self, gate: crate::tools::skillgate::SharedSkillGate) -> Self {
-        let _unused = self.skill_gate.set(gate);
+        // Assembly-time single attach (contract 217, the 171 snapshot
+        // discipline). `OnceLock` ignores a second `set`; review fix TS-9
+        // makes that visible instead of silent — a host that re-attaches is
+        // keeping the FIRST snapshot without knowing it, so debug builds
+        // fail loudly at the attach site. (Release keeps the OnceLock
+        // ignore; `cancel`'s late-attach-once shape is a separate, documented
+        // design and stays as is.)
+        let attached = self.skill_gate.set(gate);
+        debug_assert!(
+            attached.is_ok(),
+            "with_skill_gate attached twice: the assembly-time skill snapshot (contract 217) \
+             must be set exactly once; the second gate was silently discarded"
+        );
         self
     }
 
@@ -831,19 +843,19 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
 
 /// Where an extension tool came from (contract 164 fourth revision): the
 /// registry records the tier per extension slot so same-name arbitration is
-/// decided by DATA, not by call order. The hierarchy is fixed:
-/// `Mcp` and `LuaGlobal` are operator-side peers that never yield to
-/// `LuaProject`; `LuaProject` (the project layer, the direction the skills
-/// discovery order and the config layer merge follow) wins over
-/// `LuaGlobal`; nothing replaces a built-in or an MCP server tool (077).
+/// decided by DATA, not by call order. The hierarchy is a fixed total order
+/// (review fix TS-4: this paragraph IS the hierarchy, stated once):
+/// `LuaGlobal` < `LuaProject` < `Mcp` — a global script yields to a project
+/// script (the project-first direction the skills discovery order and the
+/// config layer merge follow), and both script tiers yield to an MCP server
+/// tool. Nothing replaces a built-in (077).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExtensionTier {
     /// A script from the operator's global lua directory: the lowest
     /// extension authority.
     LuaGlobal,
-    /// A script from the trusted project's lua directory: yields only to
-    /// nothing (the project-first direction skills discovery and the config
-    /// layer merge follow), but never takes over an MCP tool.
+    /// A script from the trusted project's lua directory: beats a global
+    /// script, yields only to an MCP tool.
     LuaProject,
     /// An MCP server tool: the highest authority — refusing to be replaced
     /// keeps a wired server's surface from silently vanishing when a script
@@ -932,33 +944,27 @@ impl ToolRegistry {
             .insert(tool.definition().name.clone(), tool);
     }
 
-    /// Registers an extension tool (lua / MCP / future plugin sources),
-    /// skipping it when its name collides with an already-registered tool
-    /// (contract 077 single-source collision guard).
+    /// Registers an extension tool (lua / MCP / future plugin sources) at
+    /// the caller's [`ExtensionTier`], arbitrating same-name collisions by
+    /// the tier hierarchy (contract 164 fourth revision; review fix TS-2:
+    /// this is a thin convenience wrapper over
+    /// [`Self::register_extension_replacing`] — the single arbiter — not a
+    /// separate skip-on-collision channel).
     ///
     /// `register` keeps its direct-insert semantics for the built-in
-    /// registration path; every extension source MUST go through this guard
-    /// so a Project-tier plugin can never replace a built-in by redeclaring
-    /// its name. Returns the skipped tool's name on collision.
-    pub fn register_extension(&self, tool: Arc<dyn Tool>) -> Option<String> {
+    /// registration path; every extension source MUST go through this tier-
+    /// arbitrated guard so a Project-tier plugin can never replace a
+    /// built-in by redeclaring its name. Returns the refused tool's name
+    /// when a built-in or an equal-or-higher extension tier owns the name;
+    /// a successful registration (free slot OR replacing a strictly lower
+    /// tier) returns `None`.
+    pub fn register_extension(&self, tool: Arc<dyn Tool>, tier: ExtensionTier) -> Option<String> {
         let name = tool.definition().name.clone();
-        if self
-            .tools
-            .write()
-            .expect("tool registry lock")
-            .contains_key(&name)
-        {
-            return Some(name);
+        match self.register_extension_replacing(tool, tier) {
+            ExtensionRegisterOutcome::Registered | ExtensionRegisterOutcome::Replaced(_) => None,
+            ExtensionRegisterOutcome::RefusedByBuiltIn(_)
+            | ExtensionRegisterOutcome::RefusedByTier(_) => Some(name),
         }
-        self.extension_tiers
-            .write()
-            .expect("extension tier lock")
-            .insert(name.clone(), ExtensionTier::Mcp);
-        self.tools
-            .write()
-            .expect("tool registry lock")
-            .insert(name, tool);
-        None
     }
 
     /// Registers an extension tool, arbitrating same-name collisions by the
@@ -979,25 +985,19 @@ impl ToolRegistry {
         tier: ExtensionTier,
     ) -> ExtensionRegisterOutcome {
         let name = tool.definition().name.clone();
-        // A built-in owns the name: refused, same as 077. An extension owns
-        // it: only a STRICTLY higher tier takes it; equal or lower is
-        // refused with the incumbent named.
-        let incumbent_tier = self
-            .extension_tiers
-            .read()
-            .expect("extension tier lock")
-            .get(&name)
-            .copied();
-        let replaced = match (
-            self.tools
-                .read()
-                .expect("tool registry lock")
-                .contains_key(&name),
-            incumbent_tier,
-        ) {
-            // Free slot: register. (A stray tier without a tool cannot occur
-            // — the two maps are only written together — and is treated the
-            // same way.)
+        // Both maps are read under ONE critical section and written under
+        // ONE critical section (review fix TS-5): split lock scopes expose
+        // intermediate states to concurrent registrants — a "tier without a
+        // tool" slot (misreporting `Replaced` for a fresh registration) or
+        // a "new tier + old tool" pair. Lock order is tiers → tools on both
+        // the read and the write face, so composed scopes cannot deadlock.
+        let (name_taken, incumbent_tier) = {
+            let tiers = self.extension_tiers.read().expect("extension tier lock");
+            let tools = self.tools.read().expect("tool registry lock");
+            (tools.contains_key(&name), tiers.get(&name).copied())
+        };
+        let replaced = match (name_taken, incumbent_tier) {
+            // Free slot: register.
             (false, incumbent) => incumbent.is_some(),
             // A built-in owns the name: refused, same as 077.
             (true, None) => return ExtensionRegisterOutcome::RefusedByBuiltIn(name),
@@ -1009,16 +1009,14 @@ impl ToolRegistry {
             }
         };
         // The label is taken BEFORE the map entry is overwritten: the
-        // payload of `Replaced` is the REPLACED side's tier.
+        // payload of `Replaced` is the REPLACED side's tier. Both guards
+        // live to the end of the function — the pair-write stays atomic
+        // against concurrent registrants.
         let incumbent_label = incumbent_tier.map_or("", |t| t.label());
-        self.extension_tiers
-            .write()
-            .expect("extension tier lock")
-            .insert(name.clone(), tier);
-        self.tools
-            .write()
-            .expect("tool registry lock")
-            .insert(name.clone(), tool);
+        let mut tiers = self.extension_tiers.write().expect("extension tier lock");
+        let mut tools = self.tools.write().expect("tool registry lock");
+        tiers.insert(name.clone(), tier);
+        tools.insert(name.clone(), tool);
         if replaced {
             ExtensionRegisterOutcome::Replaced(incumbent_label)
         } else {
@@ -1067,6 +1065,19 @@ impl ToolRegistry {
             return false;
         }
         self.contains(name)
+    }
+
+    /// The extension tier `name` is registered under, or `None` when the
+    /// name is built-in (or absent). Review fix TS-10's copy helper for the
+    /// subagent registry: the child copies an extension-sourced tool through
+    /// the tier-arbitrated channel so `is_builtin` stays truthful there too.
+    #[must_use]
+    pub(crate) fn extension_tier(&self, name: &str) -> Option<ExtensionTier> {
+        self.extension_tiers
+            .read()
+            .expect("extension tier lock")
+            .get(name)
+            .copied()
     }
 
     /// The registered tool names in insertion order. Collected to owned
@@ -1131,6 +1142,17 @@ pub struct ToolCallRequest {
     pub tool_name: String,
     pub arguments: serde_json::Value,
     /// Position in the original request; results backfill in this order.
+    ///
+    /// # Preconditions (review fix TS-6)
+    ///
+    /// Must be UNIQUE within the batch and STRICTLY below `calls.len()` —
+    /// the orchestrator uses it as the slot index of the outcome vector.
+    /// Violations do not panic and do not silently drop the call: the
+    /// orchestrator refuses the offending call up front with a named error
+    /// outcome (the 043 discipline "a defective call must not tear down the
+    /// turn", applied to the slot index). The built-in producer
+    /// (`agent/turn.rs`) assigns `0..n` in request order, which satisfies
+    /// both.
     pub original_order: usize,
 }
 
@@ -1347,8 +1369,8 @@ pub(crate) fn file_url_path(url: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
 
     use super::{
-        InterruptBehavior, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolContext, ToolDefinition, ToolError,
-        ToolOutput, ToolRegistry, materialize_result,
+        ExtensionTier, InterruptBehavior, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolContext,
+        ToolDefinition, ToolError, ToolOutput, ToolRegistry, materialize_result,
     };
     use shadow_protocol::ToolResultRef;
     #[test]
@@ -1473,11 +1495,11 @@ mod tests {
         // a redeclared built-in name is skipped and reported, and the
         // incumbent stays registered.
         let before = registry.len();
-        let skipped = registry.register_extension(static_tool("read"));
+        let skipped = registry.register_extension(static_tool("read"), ExtensionTier::Mcp);
         assert_eq!(skipped.as_deref(), Some("read"));
         assert_eq!(registry.len(), before, "the colliding tool is skipped");
         // A non-colliding extension registers normally.
-        let skipped = registry.register_extension(static_tool("custom"));
+        let skipped = registry.register_extension(static_tool("custom"), ExtensionTier::Mcp);
         assert_eq!(skipped, None);
         assert_eq!(registry.len(), before + 1);
     }
@@ -1531,7 +1553,7 @@ mod tests {
             observer.get("late").is_none(),
             "the late tool is absent before the background write"
         );
-        registry.register_extension(static_tool("late"));
+        registry.register_extension(static_tool("late"), ExtensionTier::Mcp);
         assert!(
             observer.get("late").is_some(),
             "the shared Arc observes the late registration"
@@ -1762,7 +1784,7 @@ mod tests {
         );
         assert!(
             registry
-                .register_extension(named_tool("todo", "mcp namesake"))
+                .register_extension(named_tool("todo", "mcp namesake"), ExtensionTier::Mcp)
                 .is_some(),
             "the collision skips the extension"
         );
@@ -1772,7 +1794,7 @@ mod tests {
         );
         assert!(
             registry
-                .register_extension(named_tool("grep", "mcp grep"))
+                .register_extension(named_tool("grep", "mcp grep"), ExtensionTier::Mcp)
                 .is_none(),
             "a free slot registers the extension"
         );
@@ -1789,6 +1811,87 @@ mod tests {
         assert!(
             registry.is_builtin("todo"),
             "a refused replacement leaves the built-in owning the name"
+        );
+    }
+    #[test]
+    fn test_extension_channel_arbitrates_by_tier() {
+        use std::sync::Arc;
+        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
+            Arc::new(NamedTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    self_bounded: false,
+                    main_agent_only: false,
+                },
+            })
+        }
+        // Review fix TS-2 (contract 164 fourth revision): the convenience
+        // channel arbitrates by TIER, not by call order. A LuaProject tool
+        // replaces an earlier LuaGlobal registration, and a LuaGlobal tool
+        // canNOT take a name a LuaProject tool already owns — the winner
+        // never depends on who registered first (the retired
+        // skip-on-collision channel made MCP-vs-project arbitration
+        // order-dependent).
+        let registry = ToolRegistry::new();
+        assert_eq!(
+            registry.register_extension(named_tool("search", "global"), ExtensionTier::LuaGlobal),
+            None,
+            "a free slot registers"
+        );
+        assert_eq!(
+            registry.register_extension(named_tool("search", "project"), ExtensionTier::LuaProject),
+            None,
+            "the strictly higher tier replaces through the convenience channel"
+        );
+        assert_eq!(
+            registry
+                .get("search")
+                .map(|tool| tool.definition().description.clone()),
+            Some("project".to_owned()),
+            "the higher tier's tool is the incumbent"
+        );
+        let registry = ToolRegistry::new();
+        registry.register_extension(named_tool("search", "project"), ExtensionTier::LuaProject);
+        assert_eq!(
+            registry.register_extension(named_tool("search", "global"), ExtensionTier::LuaGlobal),
+            Some("search".to_owned()),
+            "the lower tier is refused regardless of registration order"
+        );
+        assert_eq!(
+            registry
+                .get("search")
+                .map(|tool| tool.definition().description.clone()),
+            Some("project".to_owned()),
+            "the refused challenger does not displace the incumbent"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn test_with_skill_gate_double_attach_asserts() {
+        // Review fix TS-9: a second `with_skill_gate` used to be silently
+        // discarded (the host would keep the FIRST snapshot unknowingly);
+        // debug builds now fail loudly at the attach site. Release keeps the
+        // OnceLock ignore (this test is cfg'd out there, where the assert
+        // compiles to nothing).
+        let gate: crate::tools::SharedSkillGate = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::tools::skillgate::SkillGateState::default(),
+        ));
+        let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.with_skill_gate(std::sync::Arc::clone(&gate))
+                .with_skill_gate(gate)
+        }));
+        assert!(
+            second.is_err(),
+            "a double attach must fail loudly in debug builds"
         );
     }
 }

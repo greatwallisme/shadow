@@ -36,7 +36,16 @@ const CANCEL_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_milli
 /// assistant_tool_calls message with missing results, the session log
 /// carries the interruption as the uncompleted calls' outcome, and a call
 /// that actually finished keeps its real result (never mislabeled).
+///
+/// Review fix TS-1 (contracts 006/197): the assembled vector passes through
+/// the orchestrator's `apply_salvage_budget` — the witness deliberately
+/// stores PRE-degradation outcomes, so without this the salvage path would
+/// inject the batch's full unbudgeted text (a 20×45K batch = 900K chars,
+/// 4.5× the aggregate cap) across 006's absolute-limit red line. Degrading
+/// the TAIL beyond the cap keeps the head's real results intact: "keep real
+/// outcomes" and the budget discipline hold together, not as alternatives.
 fn interrupted_outcomes(
+    orchestrator: &crate::tools::ToolOrchestrator,
     tool_calls: &[ToolCallRequest],
     salvaged: Vec<crate::tools::ToolCallOutcome>,
 ) -> Vec<crate::tools::ToolCallOutcome> {
@@ -44,7 +53,7 @@ fn interrupted_outcomes(
         .into_iter()
         .map(|outcome| (outcome.call_id.clone(), outcome))
         .collect();
-    tool_calls
+    let outcomes: Vec<crate::tools::ToolCallOutcome> = tool_calls
         .iter()
         .map(|call| {
             salvaged
@@ -63,7 +72,8 @@ fn interrupted_outcomes(
                     denied_by_skill: None,
                 })
         })
-        .collect()
+        .collect();
+    orchestrator.apply_salvage_budget(outcomes)
 }
 
 use crate::tools::{ActiveSkill, ToolCallRequest};
@@ -1613,7 +1623,7 @@ impl AgentLoop {
                 Ok(mut slot) => std::mem::take(&mut *slot),
                 Err(_) => Vec::new(),
             };
-            let outcomes = interrupted_outcomes(&tool_calls, salvaged);
+            let outcomes = interrupted_outcomes(&self.orchestrator, &tool_calls, salvaged);
             self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
                 .await;
             self.messages.mark_sent();
@@ -2467,5 +2477,73 @@ impl AgentLoop {
             Some(last) => shadow_protocol::fnv1a(&serde_json::to_vec(last).unwrap_or_default()),
             None => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interrupted_outcomes;
+    use crate::tools::{ToolCallOutcome, ToolCallRequest, ToolOrchestrator, ToolRegistry};
+    use shadow_protocol::ToolResultRef;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_interrupt_salvage_respects_aggregate_budget() {
+        // Review fix TS-1 (contracts 006/197): the salvage vector the turn
+        // assembles after an interrupt passes the SAME aggregate cap as the
+        // regular backfill. 20 salvaged calls x 45K chars = 900K chars
+        // unbudgeted (4.5x the 200K cap) before the fix; after it, the head
+        // keeps its REAL result and the tail degrades — never mislabeled as
+        // "interrupted", never past the cap.
+        let orchestrator = ToolOrchestrator::new(
+            Arc::new(ToolRegistry::new()),
+            crate::tools::ResultLimits::default(),
+        );
+        let calls: Vec<ToolCallRequest> = (0..20)
+            .map(|n| ToolCallRequest {
+                call_id: format!("call-{n}"),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::Value::Null,
+                original_order: n,
+            })
+            .collect();
+        let salvaged: Vec<ToolCallOutcome> = (0..20)
+            .map(|n| ToolCallOutcome {
+                call_id: format!("call-{n}"),
+                ok: true,
+                reference: ToolResultRef::Inline("x".repeat(45_000)),
+                budget_kind: "inline".to_owned(),
+                result_chars: Some(45_000),
+                refused_by_gate: false,
+                duration: None,
+                denied_by_skill: None,
+            })
+            .collect();
+        let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);
+        assert_eq!(outcomes.len(), 20, "every announced call keeps its outcome");
+        let kept = outcomes.iter().filter(|o| o.ok).count();
+        assert_eq!(
+            kept, 4,
+            "4x45K = 180K fits the 200K cap; the 5th entry crosses it and degrades"
+        );
+        let total: usize = outcomes
+            .iter()
+            .filter_map(|o| match &o.reference {
+                ToolResultRef::Inline(text) => Some(text.chars().count()),
+                ToolResultRef::Spilled { .. } | ToolResultRef::Image { .. } => None,
+            })
+            .sum();
+        assert!(
+            total <= 200_000,
+            "salvage injection stays inside the aggregate cap (measured {total})"
+        );
+        assert!(
+            outcomes[4].budget_kind == "aggregate_degraded" && !outcomes[4].ok,
+            "the tail degrades exactly like the regular path"
+        );
+        assert!(
+            outcomes[0].ok && outcomes[0].result_chars == Some(45_000),
+            "the head keeps its real (witnessed) result"
+        );
     }
 }

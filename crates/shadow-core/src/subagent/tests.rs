@@ -174,6 +174,33 @@ fn test_subagent_restricted_excludes_askuserquestion() {
 }
 
 #[test]
+fn test_child_registry_carries_extension_tier() {
+    // Review fix TS-10 (contract 026): the child copy carries the tool's
+    // PROVENANCE. An extension tool registered at a script tier stays
+    // extension-owned (`is_builtin == false`) in the child registry — a
+    // plain `register` copy would read as built-in there and misfire
+    // contract 206's reminder boundary for a name occupying a retired
+    // built-in's slot.
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::with_output("read", "ok")));
+    registry.register_extension(
+        Arc::new(StaticTool::with_output("TaskCreate", "namesake")),
+        crate::tools::ExtensionTier::LuaGlobal,
+    );
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), temp_context());
+    let child = runtime.child_registry_at_depth(&SubagentSpec::new("general-purpose"), 1);
+    assert!(
+        !child.is_builtin("TaskCreate"),
+        "the extension namesake keeps its tier (non-built-in) in the child"
+    );
+    assert!(
+        child.is_builtin("read"),
+        "built-ins still read as built-in in the child"
+    );
+}
+
+#[test]
 fn test_subagent_context_carries_ssh() {
     // The parent's ssh target and session slot carry into the child with
     // the same discipline as the sandbox boundary (contract 124 R7): a

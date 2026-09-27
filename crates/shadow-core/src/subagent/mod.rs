@@ -615,7 +615,21 @@ impl SubagentRuntime {
             let allowed = spec.allowed_tools.is_empty() || spec.allowed_tools.contains(&tool);
             let denied = spec.disallowed_tools.contains(&tool);
             if allowed && !denied {
-                child.register(registered);
+                // Review fix TS-10 (contract 026): the copy carries the
+                // tool's PROVENANCE. An extension-sourced tool goes through
+                // the tier-arbitrated channel so its tier entry lands in the
+                // child registry too — otherwise every copied tool would
+                // read as built-in there, and contract 206's reminder
+                // boundary (`is_builtin`) would misfire for an extension
+                // tool occupying a retired built-in's name. Built-ins keep
+                // `register` (the child has no tier entry for them, exactly
+                // like the parent).
+                match self.registry.extension_tier(&tool) {
+                    Some(tier) => {
+                        child.register_extension(registered, tier);
+                    }
+                    None => child.register(registered),
+                }
             }
         }
         child

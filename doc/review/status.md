@@ -16,7 +16,7 @@ reviews have been fixed:
 [x] shadow-core-prompt.md
 [x] shadow-core-context.md
 [x] shadow-core-tooling.md
-[ ] shadow-core-tools.md
+[x] shadow-core-tools.md
 [ ] shadow-core-subagent.md
 [ ] shadow-cli.md
 [ ] shadow-tui.md
