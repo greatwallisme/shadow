@@ -309,7 +309,8 @@ impl ToolOrchestrator {
                 });
                 let outcome = match join.join_next().await {
                     Some(Ok(ordered)) => ordered.outcome,
-                    _ => panicked_outcome(call_id),
+                    Some(Err(joined)) => panicked_outcome(call_id, panic_detail(joined)),
+                    None => panicked_outcome(call_id, None),
                 };
                 witness_push(witness, &outcome);
                 outcomes[order] = Some(outcome);
@@ -325,8 +326,9 @@ impl ToolOrchestrator {
 }
 
 /// Runs a contiguous run of read-only calls concurrently, bounded by
-/// `semaphore`. A panicking task is backfilled with a `tool panicked` result so
-/// the outcome vector never shrinks (which would misattribute call ids).
+/// `semaphore`. A panicking task is backfilled with a `tool panicked` result
+/// (carrying the real panic payload after the stable prefix) so the outcome
+/// vector never shrinks (which would misattribute call ids).
 #[expect(
     clippy::too_many_arguments,
     reason = "contract 219 adds the per-call start sink alongside the existing witness; \
@@ -370,20 +372,32 @@ async fn run_parallel_segment(
             (ordered.original_order, ordered.outcome)
         });
     }
+    let mut panic_details: Vec<String> = Vec::new();
     while let Some(joined) = join.join_next().await {
-        if let Ok((order, outcome)) = joined {
-            // Witnessed the moment it resolves (contract 197): a hung
-            // sibling must not bury a finished call's real result.
-            witness_push(witness, &outcome);
-            outcomes[order] = Some(outcome);
+        match joined {
+            Ok((order, outcome)) => {
+                // Witnessed the moment it resolves (contract 197): a hung
+                // sibling must not bury a finished call's real result.
+                witness_push(witness, &outcome);
+                outcomes[order] = Some(outcome);
+            }
+            Err(joined) => {
+                if let Some(detail) = panic_detail(joined) {
+                    panic_details.push(detail);
+                }
+            }
         }
     }
     for (order, call_id) in ids {
         if outcomes[order].is_none() {
             // Witnessed like the barrier arm's panic backfill (review fix
             // V-4): an interrupt after this point must not relabel a call
-            // that ran and crashed as "interrupted by user".
-            let outcome = panicked_outcome(call_id);
+            // that ran and crashed as "interrupted by user". Collected
+            // payloads pair with missing slots in arrival order — the
+            // single-panic shape, overwhelmingly the common one, lands its
+            // exact payload on the exact call that died with it.
+            let detail = (!panic_details.is_empty()).then(|| panic_details.remove(0));
+            let outcome = panicked_outcome(call_id, detail);
             witness_push(witness, &outcome);
             outcomes[order] = Some(outcome);
         }
@@ -415,18 +429,43 @@ fn witness_push(witness: Option<&CompletionWitness>, outcome: &ToolCallOutcome) 
     }
 }
 
-/// A `tool panicked` outcome for a call whose task panicked (or whose slot was
-/// otherwise left empty).
-fn panicked_outcome(call_id: String) -> ToolCallOutcome {
+/// A `tool panicked` outcome for a call whose task panicked. The real panic
+/// payload rides the text after the stable `tool panicked` prefix — a bare
+/// constant made the payload unobservable, so a regression to a generic
+/// message could not be caught by any test (review fix F-1). `None` keeps the
+/// bare prefix (no panic payload on the join error, or the slot was otherwise
+/// left empty).
+fn panicked_outcome(call_id: String, detail: Option<String>) -> ToolCallOutcome {
+    let text = match detail {
+        Some(payload) => format!("tool panicked: {payload}"),
+        None => "tool panicked".to_owned(),
+    };
     ToolCallOutcome {
         call_id,
         ok: false,
-        reference: ToolResultRef::Inline("tool panicked".to_owned()),
+        reference: ToolResultRef::Inline(text),
         budget_kind: "error".to_owned(),
         result_chars: None,
         refused_by_gate: false,
         duration: None,
         denied_by_skill: None,
+    }
+}
+
+/// Extracts a human-readable panic payload from a join error: `None` for a
+/// non-panic join error (cancellation, which this orchestrator never
+/// performs) or a non-string payload.
+fn panic_detail(joined: tokio::task::JoinError) -> Option<String> {
+    if !joined.is_panic() {
+        return None;
+    }
+    let payload = joined.into_panic();
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        Some((*text).to_owned())
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        Some(text.clone())
+    } else {
+        Some("non-string panic payload".to_owned())
     }
 }
 
@@ -1022,7 +1061,9 @@ mod tests {
             outcomes[0]
                 .reference
                 .as_inline()
-                .is_some_and(|t| t.contains("tool panicked"))
+                .is_some_and(|t| t.contains("tool panicked: boom")),
+            "the real panic payload rides the backfill: {:?}",
+            outcomes[0].reference
         );
         let witnessed = witness.lock().expect("witness locks");
         assert_eq!(
@@ -1355,8 +1396,9 @@ mod tests {
             outcomes[0]
                 .reference
                 .as_inline()
-                .is_some_and(|t| t.contains("tool panicked")),
-            "panic backfilled, turn continues"
+                .is_some_and(|t| t.contains("tool panicked: boom")),
+            "the barrier arm carries the real panic payload too: {:?}",
+            outcomes[0].reference
         );
     }
 

@@ -866,11 +866,35 @@ impl SubagentRuntime {
         // shape spec 188 requires for aborted children. The former
         // caller-side select dropped this whole future along with the
         // records; the tool layer's duplicate select is deleted with it.
+        //
+        // Review fix F-5 (2026-09-27): the same containment now covers a
+        // PANICKING child future — a buggy provider used to tear down this
+        // whole frame, so the records accumulated so far died with it and
+        // the delegation left a start-without-stop hole in the session
+        // tree. The child is contained like any tool call (043's
+        // discipline, lifted one level to the delegation boundary): the
+        // panic becomes a Failed result and the completion tail still runs,
+        // so the record set closes with error + usage + stop(ok:false).
+        // AssertUnwindSafe: `events` is plain append-only data (the same
+        // poison-recovery shape the tool-face sink documents) and every
+        // shared runtime slot already recovers from a poisoned lock.
         let result = {
             let cancel_flag = self.cancel_flag();
             let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
+            let child = std::panic::AssertUnwindSafe(self.run_child(
+                spec,
+                prompt,
+                depth,
+                composed_prefix,
+                origin.as_ref(),
+                &mut events,
+                boundary,
+            ));
             tokio::select! {
-                outcome = self.run_child(spec, prompt, depth, composed_prefix, origin.as_ref(), &mut events, boundary) => outcome,
+                outcome = futures::FutureExt::catch_unwind(child) => match outcome {
+                    Ok(inner) => inner,
+                    Err(payload) => Err(SubagentError::Failed(panic_payload_text(&*payload))),
+                },
                 () = cancelled => Err(SubagentError::Cancelled),
             }
         };
@@ -1050,19 +1074,22 @@ impl SubagentRuntime {
             .iter()
             .map(|(n, d)| (n.as_str(), d.as_str()))
             .collect();
-        // Review fix S-9 (contract 026, 2026-09-27): the task tool's
-        // description and schema point at the available_agents listing — a
-        // child that keeps the task tool (this spawn's depth still admits a
-        // deeper generation) must see the SAME listing its parent saw, or
-        // the bound wording points at a section that does not exist in its
-        // only-latched prompt. Rendered from THIS runtime's spec table
-        // through the same `agents_listing_layer` single source the parent
-        // face uses; a child whose registry dropped `task` (the default
-        // max_depth=1 after D9) carries no listing — no task tool, no
-        // listing obligation. The listing is session-stable (the spec table
+        // Review fix S-9 (contract 026, 2026-09-27; 2026-09-27 复审 F-3
+        // 收紧): the task tool's description and schema point at the
+        // available_agents listing — a child whose registry KEEPS the task
+        // tool must see that listing in its only-latched prompt, or the
+        // bound wording points at a section that does not exist. The gate
+        // is the registry itself, not a re-derivation of one admission
+        // arm: `child_registry_at_depth` already applied every filter
+        // (the depth ceiling, spec allow/deny, main-agent-only), so any
+        // arm that dropped `task` — the default max_depth=1 after D9, a
+        // depth past the ceiling, or a spec whose allowlist omits it —
+        // drops the listing with it. Rendered from THIS runtime's spec
+        // table through the same `agents_listing_layer` single source the
+        // parent face uses. The listing is session-stable (the spec table
         // is fixed at wiring), so the fingerprint material cannot drift
         // mid-session.
-        let agent_pairs = if child_may_spawn(depth + 1, self.max_depth) {
+        let agent_pairs = if child_registry.get(TASK_TOOL_NAME).is_some() {
             self.spec_pairs_impl()
         } else {
             Vec::new()
@@ -1945,6 +1972,20 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
         }
     }
     (hit, miss, completion, rounds)
+}
+
+/// A panic payload as a readable string (review fix F-5): the delegation
+/// boundary maps a panicking child future to a Failed result, and the text
+/// keeps the real payload instead of a bare constant. The non-string
+/// fallback stays honest without pretending to know the message.
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
 }
 
 // 2026-09-25 review revision AG-6: the former `result_message` helper — a

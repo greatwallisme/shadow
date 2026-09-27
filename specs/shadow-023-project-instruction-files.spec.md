@@ -57,6 +57,8 @@ satisfies: [REQ-SHADOW-024]
 - crates/shadow-instructions/**
 - crates/shadow-protocol/src/**（git root 探测单源 `git_repository_root`
   导出落点，158 同轮收敛）
+- crates/shadow-cli/src/run.rs（[2026-09-27 复审 F-2] 装配单点冻结共享槽的
+  生产落点与守卫——分发面扩展的装配半腿）
 
 ### 禁止做
 - 不加载未信任项目的指令文件
@@ -161,6 +163,15 @@ satisfies: [REQ-SHADOW-024]
   假设 指令文件内容变更
   当 下一轮请求
   那么 前缀重建且变更归因可诊断
+
+场景: 装配单点冻结项目指令快照供子代理消费（[2026-09-27 复审 F-2 新增] 分发面扩展的生产半腿——子代理渲染面由 026 场景钉定，本场景钉生产装配冻结点本身）
+  测试:
+    过滤: test_assembly_freezes_project_context_for_children
+    层级: 集成
+  假设 受信项目 cwd 携带 AGENTS.md 且经共享装配单点组装
+  当 装配完成
+  那么 tool_context 共享槽冻结与父提示词 project_context 层同源的合并串（重构若丢弃
+    冻结调用，本场景转红而子代理静默失去项目指令）
 
 场景: 空 topic 视同未声明
   测试:

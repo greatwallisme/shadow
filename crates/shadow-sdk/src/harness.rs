@@ -228,6 +228,16 @@ impl AgentHarness {
     /// path (128 precedent), routed through the loop's toolset-change
     /// rebuild so the prefix fingerprint attributes the change correctly.
     ///
+    /// Project-instruction pairing (contract 023/159; review fix F-7): the
+    /// subagent child prefixes render whatever was frozen into the tool
+    /// context's shared project-context slot — the CLI assembly freezes it
+    /// at instruction-assembly time, but this override path does NOT. An
+    /// embedder whose prompt carries an AGENTS.md/CLAUDE.md chain must pair
+    /// the override with `self.context().set_project_context(text)` for the
+    /// same composed text, or its subagents act without the project rules
+    /// the parent prompt carries (first freeze wins — call it before the
+    /// first `task` spawn).
+    ///
     /// # Errors
     ///
     /// Returns an operation error when the override text is empty (an

@@ -19,11 +19,11 @@ satisfies: [REQ-SHADOW-015]
 - `TaskTool` 注册改 `is_concurrency_safe=true`（进入编排器并行分段，由 `test_task_no_longer_barriers_batch` 验证）；子循环内部工具调用仍由子编排器自串行/自分段（每子独立 registry，子层语义不变）
 - 子代理层并发闸：`SUBAGENT_LIMIT` 信号量默认 4（对齐 pi MAX_CONCURRENCY=4 与 186 MCP 限流档）；与编排器 `PARALLEL_LIMIT=8` 两层独立——8 是工具层、4 是子代理层（闸值生效由 `test_concurrency_from_config` 验证）
 - 配置键：`shadow.toml` `[agents] subagent_concurrency`（默认 4）与 `max_depth`（默认 1；[2026-09-25 D9 定夺] 孙代理退役为默认不可达，机制与键保留可复活——187 depth-guard 修订，原「默认 2」随 2026-09-26 评审归真）；经 6 层合并与既有 trust 门控
-- 超额排队：第 5 个并发 spawn 等待信号量而非报错；排队限时独立于运行预算（[2026-09-27 评审修订 S-8] 原「排队时间计入该委托的 turn_timeout 预算」语义已由 208 反向修订废止——准入限时（admission 派生）只管排队段、运行预算只来自 `ChildBoundary.turn_timeout`，排队耗时不再扣减运行预算；原句括注「186 排队计入预算的同型决策」一并废止：186 的排队预算是 MCP 握手 `connect_timeout` 连接预算，与子代理 turn 预算不同域不构成同型；现行语义由 `test_queue_time_counts_toward_timeout` 验证）
+- 超额排队：第 5 个并发 spawn 等待信号量而非报错；排队限时独立于运行预算（[2026-09-27 评审修订 S-8] 原「排队时间计入该委托的 turn_timeout 预算」语义已由 208 反向修订废止——准入限时（admission 派生）只管排队段、运行预算只来自 `ChildBoundary.turn_timeout`，排队耗时不再扣减运行预算；原句括注「186 排队计入预算的同型决策」一并废止：186 的排队预算是 MCP 握手 `connect_timeout` 连接预算，与子代理 turn 预算不同域不构成同型；现行语义由 `test_queue_time_counts_toward_timeout` 验证，[2026-09-27 复审 F-10] 有限 turn_timeout 下「排队后入场者按完整预算完成」另由 `test_queued_child_keeps_full_run_budget` 钉定）
 - 结果回填序 = `original_order`（父对话顺序确定，与子完成先后解耦；`test_backfill_follows_original_order` 验证慢任务先声明时回填仍按调用序——[2026-09-27 评审修订 S-4] 测试重写为真父批装配：单批两 task 慢者先声明，断言父对话中两条 tool_result 的顺序等于声明序、call_id 对应正确、且慢者确实后完成（完成先后由 stop 时序证））
-- live 通道每子独立 mpsc；父循环 select 多路转发（seq 仍由父发射点统一分配；seq 全局序由 187 `test_live_events_seq_contiguous` 承接验证）
+- live 通道每子独立 mpsc；父循环 select 多路转发（seq 仍由父发射点统一分配；seq 全局序由 187 `test_drained_subagent_events_seq_contiguous` 承接验证[2026-09-27 复审 F-9 归真：原引 `test_live_events_seq_contiguous` 全仓无此测试名，真名为 038/187 同引的 `test_drained_subagent_events_seq_contiguous`]）
 - 父上下文纪律不变量：子代理任何事件（含 live 转发面）不进入父 LLM 上下文；父只收 1000-token 帽内最终结果
-- 兄弟隔离：单子失败/panic 只折叠该子结果（错误文本进该子 Done 行），兄弟继续运行（`test_sibling_failure_isolated` / `test_sibling_panic_isolated` 验证）
+- 兄弟隔离：单子失败/panic 只折叠该子结果（错误文本进该子 Done 行），兄弟继续运行（`test_sibling_failure_isolated` / `test_sibling_panic_isolated` 验证；[2026-09-27 复审 F-5] panic 臂的收容点上移到委托边界——子 future panic 经 run_gated 捕获转为 Failed 结果并补齐 error+usage+stop(ok:false) 记录，不再留 start-without-stop 洞，真实 panic 载荷（F-1）随结果文本可观测，记录面由 `test_sibling_panic_isolated` 记录断言钉定）
 - 取消传播：父回合中断 → JoinSet abort 全部运行中子任务；被 abort 子产生 `SubagentStop{ok:false}` + Failed("cancelled")
 
 ## 边界
@@ -68,6 +68,14 @@ satisfies: [REQ-SHADOW-015]
   假设 并发闸被占满且排队超过 admission 派生限时
   当 新 spawn 入队等待
   那么 委托快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（208 语义回归）
+
+场景: 排队后入场的子代理按完整运行预算完成（[2026-09-27 复审 F-10 新增] 有限 turn_timeout 臂——上一场景 turn_timeout=None 下「不扣减」一腿不可判，本臂钉运行钟面锚定在 admission 而非委托起点）
+  测试:
+    过滤: test_queued_child_keeps_full_run_budget
+    层级: 集成
+  假设 SUBAGENT_LIMIT=1 且前序子代理占用许可 800ms，排队子代理 turn_timeout=900ms、运行 500ms（排队+运行>预算>运行）
+  当 排队子代理获得许可后运行
+  那么 它按完整 900ms 运行预算完成而非被扣减后中途超时（若钟面自委托起点起算则 100ms 即超时，测试转红）
 
 场景: 并发值可配置
   测试: test_concurrency_from_config

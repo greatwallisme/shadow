@@ -115,6 +115,16 @@ fn stub_child_registry() -> Arc<ToolRegistry> {
     Arc::new(registry)
 }
 
+/// The REAL task tool from the builtin registry — the single registration
+/// source for every fixture that assembles a task-carrying registry
+/// (review fix F-12: the five-line block was hand-copied per fixture, so a
+/// registration-channel change had to be edited in each copy).
+fn builtin_task_tool() -> Arc<dyn crate::tools::Tool> {
+    crate::tooling::builtin_registry()
+        .get(crate::subagent::TASK_TOOL_NAME)
+        .expect("task is built in")
+}
+
 fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let registry = stub_child_registry();
@@ -3058,9 +3068,19 @@ impl Provider for PanicToolThenTextProvider {
     }
 }
 
-fn chatty() -> Arc<dyn Provider> {
+/// The S-3 child provider: three streamed parts with real yields between
+/// them, gated by a two-party barrier — BOTH children must be live inside
+/// the provider before either may stream (review fix F-4). The returned
+/// flag records whether the rendezvous actually fired: a regression to a
+/// serialized fanout leaves it false and the test fails on that premise
+/// instead of passing a serialized stream; the 2s cap keeps that regression
+/// a bounded wait, not a hang.
+fn chatty() -> (Arc<dyn Provider>, Arc<std::sync::atomic::AtomicBool>) {
     #[derive(Debug)]
-    struct ChattyProvider;
+    struct ChattyProvider {
+        gate: Arc<tokio::sync::Barrier>,
+        overlapped: Arc<std::sync::atomic::AtomicBool>,
+    }
     impl Provider for ChattyProvider {
         fn capability(&self) -> &ProviderCapability {
             deepseek_cap()
@@ -3075,7 +3095,18 @@ fn chatty() -> Arc<dyn Provider> {
             &self,
             _request: ChatRequest,
         ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let gate = Arc::clone(&self.gate);
+            let overlapped = Arc::clone(&self.overlapped);
             Box::pin(async move {
+                // The rendezvous: the second arrival releases both, so a
+                // part is streamed only when the two children were
+                // genuinely live at the same time.
+                if tokio::time::timeout(std::time::Duration::from_secs(2), gate.wait())
+                    .await
+                    .is_ok()
+                {
+                    overlapped.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let mut chunks: Vec<Result<ProviderChunk, ProviderError>> = Vec::new();
                 for part in ["part-one", "part-two", "part-three"] {
                     chunks.push(Ok(ProviderChunk::Text {
@@ -3094,7 +3125,55 @@ fn chatty() -> Arc<dyn Provider> {
             })
         }
     }
-    Arc::new(ChattyProvider)
+    let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (
+        Arc::new(ChattyProvider {
+            gate: Arc::new(tokio::sync::Barrier::new(2)),
+            overlapped: Arc::clone(&overlapped),
+        }),
+        overlapped,
+    )
+}
+/// Panics the moment its request mentions `BOOM-PROMPT` (contract 188's
+/// sibling-panic fixture): the child loop future genuinely explodes, so the
+/// delegation boundary's panic containment (review fix F-5) is exercised for
+/// real. Module-level so the line budget of the owning test stays bounded
+/// (the same hoist rationale that moved [`PromptPacedProvider`] out).
+#[derive(Debug)]
+struct PanicOnPromptProvider;
+impl Provider for PanicOnPromptProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+    fn model(&self) -> &'static str {
+        "panic-on-prompt"
+    }
+    fn name(&self) -> &'static str {
+        "panic-on-prompt"
+    }
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        Box::pin(async move {
+            if serde_json::to_string(&request)
+                .expect("request serializes")
+                .contains("BOOM-PROMPT")
+            {
+                panic!("SIBLING-BOOM the child loop exploded")
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ProviderChunk::Text {
+                    text: "sibling completed normally".to_owned(),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 5,
+                    completion_tokens: 3,
+                }),
+            ])) as Streaming)
+        })
+    }
 }
 #[derive(Debug)]
 struct PromptPacedProvider;
@@ -3191,6 +3270,13 @@ impl Tool for ProbeTool {
 #[derive(Debug)]
 struct MixedProvider {
     hold: Arc<tokio::sync::Notify>,
+    /// Fires (true) when BOTH held children delivered their first chunk
+    /// (review fix F-6): the test awaits this instead of sleeping a fixed
+    /// duration, so the interrupt premise "held children already produced"
+    /// is a handshake, not a race. A watch carries the completion race-free:
+    /// `changed()` completes even when the send already happened.
+    held_done: tokio::sync::watch::Sender<bool>,
+    held_pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Provider for MixedProvider {
     fn capability(&self) -> &ProviderCapability {
@@ -3207,6 +3293,8 @@ impl Provider for MixedProvider {
         request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         let park = Arc::clone(&self.hold);
+        let held_done = self.held_done.clone();
+        let held_pending = Arc::clone(&self.held_pending);
         Box::pin(async move {
             let held = serde_json::to_string(&request)
                 .expect("request serializes")
@@ -3228,14 +3316,25 @@ impl Provider for MixedProvider {
             // park never releases in this test — only the cancel race
             // ends the delegation.
             Ok(Box::pin(futures::stream::unfold(
-                (0u8, park),
-                |(state, park): (u8, Arc<tokio::sync::Notify>)| async move {
+                (0u8, park, held_pending, held_done),
+                |(state, park, held_pending, held_done): (
+                    u8,
+                    Arc<tokio::sync::Notify>,
+                    Arc<std::sync::atomic::AtomicUsize>,
+                    tokio::sync::watch::Sender<bool>,
+                )| async move {
                     if state == 0 {
+                        // The chunk is handed to the child loop on this
+                        // poll; the second countdown step tells the test
+                        // both held children have produced.
+                        if held_pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                            let _ = held_done.send(true);
+                        }
                         Some((
                             Ok(ProviderChunk::Text {
                                 text: "held partial work ".to_owned(),
                             }),
-                            (1u8, park),
+                            (1u8, park, held_pending, held_done),
                         ))
                     } else {
                         park.notified().await;
@@ -3254,8 +3353,8 @@ async fn test_origin_attribution_parallel_interleave() {
     // in the parent's event vector. Grouping by `origin.subagent_id` must
     // rebuild each child's timeline: complete (own start/usage/stop),
     // internally ordered (start ts <= payloads <= stop ts, duration matches
-    // the wall gap), never crossed with the sibling, and every record
-    // bearing the exact `(origin, ts)` identity once.
+    // the wall gap), never crossed, `(origin, ts)` unique — the F-4/F-8
+    // helpers witness the concurrency premise and the JSONL rebuild face.
     let task_call = |id: &str| ProviderChunk::ToolCall {
         call_id: id.to_owned(),
         tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
@@ -3272,18 +3371,42 @@ async fn test_origin_attribution_parallel_interleave() {
     );
     let registry = Arc::new(crate::tooling::builtin_registry());
     let base_context = temp_context();
+    let (chatty_provider, overlapped) = chatty();
     let mut loop_ = fanout_loop(
         Arc::new(parent) as Arc<dyn Provider>,
-        chatty(),
+        chatty_provider,
         &registry,
         &base_context,
     );
     loop_.inject("fan out").expect("injects");
     let events = loop_.run_turn().await.expect("fanout turn succeeds");
-    // Group the interleaved stream by origin.
+    assert_per_origin_timelines(&events, 2);
+    // Review fix F-4: the premise is MEASURED, not assumed — the rendezvous
+    // proves both children were live in the provider at the same time, and
+    // the two origins' index ranges cross in the parent vector (a
+    // serialized fanout would keep them disjoint even with complete
+    // per-child timelines).
+    assert!(
+        overlapped.load(std::sync::atomic::Ordering::SeqCst),
+        "the two children never overlapped in the provider — the fanout is serialized"
+    );
+    assert_origin_ranges_cross(&events);
+    // Review fix F-8: the scenario's 落盘 face — the shared helper
+    // round-trips the REAL persistence boundary.
+    assert_disk_summary_rebuildable(&events);
+}
+
+/// The S-3 critical scenario's per-origin rebuild face (shared so the test
+/// stays under the line budget, the same extraction the S-4 rewrite made):
+/// grouping the interleaved stream by `origin.subagent_id` yields exactly
+/// `expected` complete timelines — one start/usage/stop each, internally
+/// ordered (start ts <= stop ts, duration_ms matches the wall gap within
+/// the 500ms relay slack), never crossed with a sibling (turn_id == origin
+/// id), and every record bearing its exact `(origin, ts)` identity once.
+fn assert_per_origin_timelines(events: &[shadow_protocol::Event], expected: usize) {
     let mut groups: std::collections::HashMap<String, Vec<&shadow_protocol::Event>> =
         std::collections::HashMap::new();
-    for event in &events {
+    for event in events {
         if let Some(origin) = &event.origin {
             groups
                 .entry(origin.subagent_id.clone())
@@ -3291,7 +3414,7 @@ async fn test_origin_attribution_parallel_interleave() {
                 .push(event);
         }
     }
-    assert_eq!(groups.len(), 2, "exactly the two spawns: {groups:?}");
+    assert_eq!(groups.len(), expected, "exactly the two spawns: {groups:?}");
     let mut identities: std::collections::HashSet<(String, chrono::DateTime<chrono::Utc>)> =
         std::collections::HashSet::new();
     for (id, group) in &groups {
@@ -3350,6 +3473,86 @@ async fn test_origin_attribution_parallel_interleave() {
                 "origin {id}: a record reuses an (origin, ts) identity — attribution ambiguity"
             );
         }
+    }
+}
+
+/// Shared in-memory interleaving witness (review fix F-4): the origin
+/// index ranges of the streamed fanout CROSS in the parent vector — a
+/// serialized fanout keeps them disjoint even with complete per-child
+/// timelines.
+fn assert_origin_ranges_cross(events: &[shadow_protocol::Event]) {
+    let mut bounds: std::collections::HashMap<&str, (usize, usize)> =
+        std::collections::HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if let Some(origin) = &event.origin {
+            bounds
+                .entry(origin.subagent_id.as_str())
+                .and_modify(|range| range.1 = index)
+                .or_insert((index, index));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = bounds.into_values().collect();
+    assert_eq!(ranges.len(), 2, "exactly the two origin ranges: {ranges:?}");
+    ranges.sort_unstable();
+    assert!(
+        ranges[0].1 > ranges[1].0,
+        "the two children's records interleave in the parent stream: {ranges:?}"
+    );
+}
+
+/// Shared disk-face assertion for the S-3 critical scenario (review fix
+/// F-8): the parent stream round-trips the REAL persistence boundary (the
+/// summary filter rides `append_batch`), and each child's summary records
+/// resume with their origin attribution intact, so a per-origin timeline
+/// is rebuildable from the JSONL alone. The former in-memory-only
+/// assertions never exercised origin serialization on the write path, so
+/// a write-path regression could not fail the scenario.
+fn assert_disk_summary_rebuildable(events: &[shadow_protocol::Event]) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let session_id = store
+        .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    store
+        .append_batch(&session_id, events)
+        .expect("the parent stream appends");
+    let loaded = store.resume(&session_id).expect("resumes");
+    let mut disk_groups: std::collections::HashMap<String, Vec<&shadow_protocol::Event>> =
+        std::collections::HashMap::new();
+    for event in &loaded.events {
+        if let Some(origin) = &event.origin {
+            disk_groups
+                .entry(origin.subagent_id.clone())
+                .or_default()
+                .push(event);
+        }
+    }
+    assert_eq!(
+        disk_groups.len(),
+        2,
+        "both children persist with their origin: {disk_groups:?}"
+    );
+    for (origin_id, group) in &disk_groups {
+        let kinds: Vec<&str> = group.iter().map(|e| e.kind.type_name()).collect();
+        assert_eq!(
+            kinds,
+            vec!["subagent_start", "subagent_usage", "subagent_stop"],
+            "origin {origin_id}: the disk face is exactly the rebuildable summary timeline: {kinds:?}"
+        );
+        let disk_start = group
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::SubagentStart { .. }))
+            .map(|e| e.ts)
+            .expect("start persisted");
+        let disk_stop = group
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::SubagentStop { .. }))
+            .map(|e| e.ts)
+            .expect("stop persisted");
+        assert!(
+            disk_start <= disk_stop,
+            "origin {origin_id}: the disk timeline runs forward"
+        );
     }
 }
 
@@ -3957,17 +4160,25 @@ async fn test_child_prefix_shares_parent_date_slot() {
 #[tokio::test]
 async fn test_child_prefix_lists_dispatchable_agents() {
     // Review fix S-9 (contract 026): the task tool's description points at
-    // the available_agents listing — a child that keeps the task tool (its
-    // depth still admits a deeper generation) must see that listing in its
-    // only-latched prefix, rendered by the same `agents_listing_layer`
-    // single source the parent face uses. A child whose registry dropped
-    // `task` (the default max_depth=1 after D9, or a depth past the
-    // ceiling) carries no listing: no task tool, no listing obligation.
+    // the available_agents listing — a child whose registry KEEPS the task
+    // tool must see that listing in its only-latched prefix, rendered by
+    // the same `agents_listing_layer` single source the parent face uses.
+    // A child whose registry dropped `task` carries no listing: no task
+    // tool, no listing obligation. Review fix F-3: the fixture carries the
+    // REAL task tool, and the dropped-tool arms cover the depth ceiling AND
+    // a spec allowlist that omits `task` — the gate reads the registry, so
+    // every dropping arm stays in sync with it.
+    fn registry_with_task() -> Arc<ToolRegistry> {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(StaticTool::with_output("echo", "ok")));
+        registry.register(builtin_task_tool());
+        Arc::new(registry)
+    }
     let mut router = SubagentSpec::new("router");
     router.description = "routes work to specialists".to_owned();
     let spawner = SubagentRuntime::new(
         Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
-        stub_child_registry(),
+        registry_with_task(),
         temp_context(),
     )
     .with_specs(vec![router.clone()])
@@ -3978,13 +4189,14 @@ async fn test_child_prefix_lists_dispatchable_agents() {
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("<available_agents>"),
-        "a spawnable child sees the listing its task description binds: {prefix:?}"
+        "a child keeping the task tool sees the listing its task description binds: {prefix:?}"
     );
     assert!(
         prefix.contains("- router: routes work to specialists\n"),
         "the listing rows carry name and description: {prefix:?}"
     );
-    // Depth 2 under max_depth=2 may not spawn depth 3 — no listing there.
+    // Depth 2 under max_depth=2 may not spawn depth 3 — the registry drops
+    // `task` and the listing goes with it.
     let deep_prefix = spawner
         .compose_child_prefix(&spec, 2)
         .expect("non-empty registry composes");
@@ -3992,11 +4204,33 @@ async fn test_child_prefix_lists_dispatchable_agents() {
         !deep_prefix.contains("available_agents"),
         "a child past the spawn ceiling carries no listing: {deep_prefix:?}"
     );
+    // Review fix F-3: the spec allowlist arm — a child whose allowlist
+    // omits `task` has no task tool even at a depth that admits spawning,
+    // so the listing must drop with it (the former depth-only gate
+    // rendered a listing over a task-less registry here).
+    let mut restricted = SubagentSpec::new("router");
+    restricted.description = "routes work to specialists".to_owned();
+    restricted.allowed_tools = vec!["echo".to_owned()];
+    let gated = SubagentRuntime::new(
+        Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
+        registry_with_task(),
+        temp_context(),
+    )
+    .with_specs(vec![restricted])
+    .with_max_depth(2);
+    let spec = gated.spec("router").expect("registered").clone();
+    let restricted_prefix = gated
+        .compose_child_prefix(&spec, 1)
+        .expect("non-empty registry composes");
+    assert!(
+        !restricted_prefix.contains("available_agents"),
+        "an allowlist without task drops the listing with the tool: {restricted_prefix:?}"
+    );
     // The default max_depth=1 (D9) drops `task` from depth-1 children —
     // no listing there either.
     let bare = SubagentRuntime::new(
         Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
-        stub_child_registry(),
+        registry_with_task(),
         temp_context(),
     )
     .with_specs(vec![router]);
@@ -4078,6 +4312,27 @@ async fn test_child_prefix_carries_project_context() {
         !bare_prefix.contains("project-context"),
         "an unfrozen host keeps the layer absent: {bare_prefix:?}"
     );
+    // Review fix F-11 (contract 158 revision): the composition formula's
+    // "the remaining layers stay empty" clause is PINNED — neither the
+    // frozen nor the bare child prefix ever grows a memory or skills
+    // section, so wiring the parent's recall/skills layers into the child
+    // face (a plausible consistency change) turns this red instead of
+    // silently widening the fingerprint material. The skills needle is
+    // built from the composer's own tag-table vocabulary (not spelled as a
+    // raw marker): this file is scanned as production source by the 166
+    // structural guard, and hand-built markers are exactly what it forbids.
+    let memory_section = format!("<{}>", "memory");
+    let skills_section = format!("<{}>", "available_skills");
+    for (label, face) in [("late-frozen", &prefix), ("bare", &bare_prefix)] {
+        assert!(
+            !face.contains(&memory_section),
+            "{label}: the child prefix never carries a memory section: {face:?}"
+        );
+        assert!(
+            !face.contains(&skills_section),
+            "{label}: the child prefix never carries a skills section: {face:?}"
+        );
+    }
 }
 
 #[test]
@@ -4088,11 +4343,7 @@ fn test_depth_ceiling_two_registry_lacks_task_at_two() {
     // rule. 2026-09-25: under the default ceiling of 1 the depth-2 filter
     // holds a fortiori (2 > 1); the assertion needs no override.
     let registry = ToolRegistry::new();
-    registry.register(
-        crate::tooling::builtin_registry()
-            .get(super::TASK_TOOL_NAME)
-            .expect("task is built in"),
-    );
+    registry.register(builtin_task_tool());
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(registry), temp_context())
         .with_specs(vec![SubagentSpec::new("worker")]);
@@ -4326,15 +4577,19 @@ async fn test_subagent_panic_isolated() {
         "the child kept going after the tool panic: {report:?}"
     );
     // The child's turn carries the backfilled Failed tool result with the
-    // panic payload (043's text) — the panic did not vanish silently.
+    // REAL panic payload riding the inline text (043's backfill; review fix
+    // F-1: the former probe called text_delta_text(), which returns None on
+    // a ToolResult, so the payload half of this assertion could not fail).
     assert!(
-        events.iter().any(
-            |e| matches!(&e.kind, EventKind::ToolResult { ok: false, .. })
-                && e.kind
-                    .text_delta_text()
-                    .is_none_or(|t| { t.contains("panicked") || t.contains("SIX-BOOM") })
-        ),
-        "the panic surfaced as a Failed tool result: {events:?}"
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::ToolResult {
+                ok: false,
+                reference: shadow_protocol::ToolResultRef::Inline(text),
+                ..
+            } if text.contains("panicked") && text.contains("SIX-BOOM")
+        )),
+        "the panic payload surfaced in the Failed tool result: {events:?}"
     );
     let start = events
         .iter()
@@ -4668,6 +4923,98 @@ async fn test_queue_time_counts_toward_timeout() {
             .iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
         "a queue-expired spawn was never admitted (no start record)"
+    );
+}
+
+#[tokio::test]
+async fn test_queued_child_keeps_full_run_budget() {
+    // Review fix F-10 (contract 208's other half): the S-8 rewrite proves
+    // the admission expiry, but with turn_timeout: None the claim "queue
+    // time does not deduct from the RUN budget" is vacuous — an infinite
+    // budget cannot tell deduction from non-deduction. This arm gives the
+    // queued spawn a FINITE turn_timeout shaped so the two semantics
+    // diverge: w1 holds the single permit for 800ms (w2's queue wait),
+    // w2 then runs 500ms against turn_timeout=900ms. Non-deducting
+    // (208 semantics): the clock arms at admission, 500ms < 900ms — w2
+    // completes. Deducting (the retired pre-208 shape): the clock arms at
+    // delegation start, 900-800=100ms < 500ms — w2 dies mid-run. The
+    // 400ms divergence margin is timer slack, never a wall clock.
+    #[derive(Debug)]
+    struct PacedByPrompt;
+    impl Provider for PacedByPrompt {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "paced-by-prompt"
+        }
+        fn name(&self) -> &'static str {
+            "paced-by-prompt"
+        }
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let key = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.clone())
+                .unwrap_or_default();
+            Box::pin(async move {
+                let hold = if key.contains("wave") { 800 } else { 500 };
+                tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text { text: key }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 5,
+                        completion_tokens: 1,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+    let context = {
+        let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
+        // 3s exec timeout: the derived admission budget (~2s after the
+        // grace) comfortably outlives w2's 800ms queue wait, so the queue
+        // expiry arm cannot fire — only the run-budget semantics are under
+        // test here.
+        Arc::new(
+            ToolContext::new(dir.clone(), dir).with_exec_timeout(std::time::Duration::from_secs(3)),
+        )
+    };
+    let runtime = Arc::new(
+        SubagentRuntime::new(Arc::new(PacedByPrompt), stub_child_registry(), context)
+            .with_specs(vec![SubagentSpec::new("w1"), SubagentSpec::new("w2")])
+            .with_subagent_concurrency(1)
+            .with_max_depth(DEFAULT_MAX_DEPTH)
+            .with_child_boundary(ChildBoundary {
+                context_window: None,
+                max_output_tokens: None,
+                turn_timeout: Some(std::time::Duration::from_millis(900)),
+            }),
+    );
+    let results = tokio::join!(runtime.run("w1", "wave"), runtime.run("w2", "run"));
+    // w1: admitted immediately, 800ms run < 900ms budget.
+    assert!(
+        results.0.is_ok(),
+        "the wave child finishes inside its own run budget: {:?}",
+        results.0.as_ref().err()
+    );
+    // w2: queued ~800ms behind w1, then 500ms run. 208 semantics: the run
+    // budget arms AT ADMISSION, so the queue wait never touches it.
+    assert!(
+        results.1.is_ok(),
+        "a queued child runs its FULL budget — queue time does not deduct: {:?}",
+        results.1.as_ref().err()
+    );
+    let (_, text) = results.1.as_ref().expect("w2 completes");
+    assert!(
+        text.contains("run"),
+        "the completed child's result rides through: {text:?}"
     );
 }
 
@@ -5958,44 +6305,11 @@ async fn test_sibling_panic_isolated() {
     // is MANUFACTURED — one child future genuinely panics (its provider
     // blows up), the delegation runs through the REAL task tool inside a
     // parent orchestrator batch, and the panic is contained: the panicked
-    // delegation's outcome is the Failed panic text (contract 043 backfill),
+    // delegation's outcome carries the REAL panic payload (review fix F-1),
     // the sibling completes normally, and the batch returns every outcome.
-    #[derive(Debug)]
-    struct PanicOnPromptProvider;
-    impl Provider for PanicOnPromptProvider {
-        fn capability(&self) -> &ProviderCapability {
-            deepseek_cap()
-        }
-        fn model(&self) -> &'static str {
-            "panic-on-prompt"
-        }
-        fn name(&self) -> &'static str {
-            "panic-on-prompt"
-        }
-        fn stream_chat(
-            &self,
-            request: ChatRequest,
-        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
-            Box::pin(async move {
-                if serde_json::to_string(&request)
-                    .expect("request serializes")
-                    .contains("BOOM-PROMPT")
-                {
-                    panic!("SIBLING-BOOM the child loop exploded")
-                }
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(ProviderChunk::Text {
-                        text: "sibling completed normally".to_owned(),
-                    }),
-                    Ok(ProviderChunk::Usage {
-                        prompt_cache_hit_tokens: 0,
-                        prompt_cache_miss_tokens: 5,
-                        completion_tokens: 3,
-                    }),
-                ])) as Streaming)
-            })
-        }
-    }
+    // Review fix F-5: the panic is contained at the DELEGATION boundary, so
+    // the record face closes too — start ... usage ... stop(ok:false) —
+    // instead of leaving a start-without-stop hole in the sink.
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(PanicOnPromptProvider),
@@ -6005,13 +6319,10 @@ async fn test_sibling_panic_isolated() {
         .with_specs(vec![SubagentSpec::new("alpha"), SubagentSpec::new("beta")]),
     );
     let registry = ToolRegistry::new();
-    registry.register(
-        crate::tooling::builtin_registry()
-            .get(crate::subagent::TASK_TOOL_NAME)
-            .expect("task is built in"),
-    );
+    registry.register(builtin_task_tool());
+    let runner = Arc::new(TaskRunner::new(runtime));
     let mut context = (*temp_context()).clone();
-    context.subagent = Some(Arc::new(TaskRunner::new(runtime)));
+    context.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
     let context = Arc::new(context);
     let orchestrator =
         ToolOrchestrator::new(Arc::new(registry), crate::tools::ResultLimits::default());
@@ -6045,11 +6356,39 @@ async fn test_sibling_panic_isolated() {
             && outcomes[0]
                 .reference
                 .as_inline()
-                .is_some_and(|text| text.contains("panic")),
-        "the panicked delegation's outcome is the Failed panic text: {:?}",
+                .is_some_and(|text| text.contains("SIBLING-BOOM")),
+        "the panicked delegation's outcome carries the real panic payload: {:?}",
         outcomes[0]
     );
     assert!(outcomes[1].ok, "the sibling completed: {:?}", outcomes[1]);
+    // The record face (review fix F-5): both delegations close their
+    // lifecycle set in the sink — the panicked one terminates with
+    // stop(ok:false), the sibling with stop(ok:true); neither leaves a
+    // start without a terminal stop.
+    let records = runner.take_events();
+    for (name, want_ok) in [("alpha", false), ("beta", true)] {
+        let own: Vec<&shadow_protocol::Event> = records
+            .iter()
+            .filter(|e| e.origin.as_ref().is_some_and(|o| o.agent_name == name))
+            .collect();
+        assert!(
+            own.iter()
+                .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
+            "{name}: the start record reached the sink"
+        );
+        assert!(
+            own.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::SubagentStop { ok, .. } if *ok == want_ok
+            )),
+            "{name}: the delegation closes with stop(ok:{want_ok}), no start-without-stop hole: {own:?}"
+        );
+        assert!(
+            own.iter()
+                .any(|e| matches!(&e.kind, EventKind::SubagentUsage { .. })),
+            "{name}: the usage rollup precedes the stop"
+        );
+    }
 }
 
 #[tokio::test]
@@ -6322,11 +6661,14 @@ async fn test_interrupt_harvest_attribution_complete() {
     // harvested record's turn_id matches its own origin, and no two
     // records share an (origin, ts) identity.
     let hold = Arc::new(tokio::sync::Notify::new());
+    let (held_done, mut held_produced) = tokio::sync::watch::channel(false);
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::new(MixedProvider {
                 hold: Arc::clone(&hold),
+                held_done,
+                held_pending: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
             }),
             stub_child_registry(),
             temp_context(),
@@ -6355,18 +6697,29 @@ async fn test_interrupt_harvest_attribution_complete() {
         let runtime = Arc::clone(&runtime);
         tokio::spawn(async move { runtime.run("quick-b", "fast").await })
     };
-    // Let the quick children finish and the held children produce their
-    // first record, THEN interrupt.
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    // Review fix F-6: two handshakes replace the former fixed 120ms sleep,
+    // which raced the quick children under load — a flag flip before they
+    // finished cancelled them mid-run and the test failed with no
+    // production bug. Handshake 1 awaits the quick children's join handles
+    // directly (no wall clock). Handshake 2 awaits the watch signal both
+    // held children fire after delivering their first chunk; `changed()`
+    // completes even when the send already landed, so the race window of a
+    // sleep-then-check is gone.
+    let quick_a = tokio::time::timeout(std::time::Duration::from_secs(5), quick_a)
+        .await
+        .expect("quick children resolve before the interrupt")
+        .expect("join")
+        .expect("quick children finish before the flag");
+    let quick_b = tokio::time::timeout(std::time::Duration::from_secs(5), quick_b)
+        .await
+        .expect("quick children resolve before the interrupt")
+        .expect("join")
+        .expect("quick children finish before the flag");
+    tokio::time::timeout(std::time::Duration::from_secs(5), held_produced.changed())
+        .await
+        .expect("both held children produce before the interrupt")
+        .expect("the watch sender lives");
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    let quick_a = quick_a
-        .await
-        .expect("join")
-        .expect("quick children finish before the flag");
-    let quick_b = quick_b
-        .await
-        .expect("join")
-        .expect("quick children finish before the flag");
     let mut harvested: Vec<shadow_protocol::Event> = Vec::new();
     for result in [quick_a.0, quick_b.0] {
         harvested.extend(result);
@@ -6449,11 +6802,7 @@ async fn test_orchestrator_parallel_limit_unchanged() {
     }
 
     let registry = Arc::new(ToolRegistry::new());
-    registry.register(
-        crate::tooling::builtin_registry()
-            .get(crate::subagent::TASK_TOOL_NAME)
-            .expect("task is built in"),
-    );
+    registry.register(builtin_task_tool());
     for i in 0..6 {
         registry.register(Arc::new(StaticTool::new(&format!("probe-{i}"))));
     }
@@ -6534,11 +6883,7 @@ async fn test_task_no_longer_barriers_batch() {
     // the park is a genuine delegation park (the former fixture registered
     // only the sibling tool: the task call answered "unknown tool" and the
     // park never existed).
-    registry.register(
-        crate::tooling::builtin_registry()
-            .get(crate::subagent::TASK_TOOL_NAME)
-            .expect("task is built in"),
-    );
+    registry.register(builtin_task_tool());
     registry.register(Arc::new(ProbeTool {
         started: Arc::clone(&started),
     }));

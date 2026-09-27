@@ -90,9 +90,14 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 场景: 交错流中按 origin 重建单子代理时间线（critical）
   标签: critical
   测试: test_origin_attribution_parallel_interleave
-  假设 两个子代理并发运行且事件交错进入父流
-  当 按 `origin.subagent_id` 过滤落盘 JSONL
+  假设 两个子代理并发运行且事件交错进入父流（[2026-09-27 复审 F-4] 并发前提
+    由双到齐 rendezvous 门实测：两子都进 provider 才放行，串行扇出转红；
+    两 origin 索引区间在父向量中交叉亦被断言）
+  当 按 `origin.subagent_id` 过滤落盘 JSONL（[2026-09-27 复审 F-8] 归真：
+    测试现真实经 `SessionStore.append_batch` 落盘并 resume 回读，此前仅内存
+    向量断言，写路 origin 序列化回归不可测）
   那么 每个子代理可独立重建 start ts / 落盘事件序列 / stop ts / 时长，且互不串线
+    （落盘面=每 origin 恰 start/usage/stop 三行摘要且 origin 归因完整）
 
 场景: 子事件 turn_id 保留 subagent_id
   测试: test_subagent_events_keep_own_turn_id

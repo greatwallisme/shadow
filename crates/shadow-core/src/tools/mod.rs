@@ -812,6 +812,13 @@ impl ToolContext {
     /// (the 158/171 freeze; the ignored `Err` here is the designed freeze
     /// outcome, same shape as [`Self::attach_skill_gate`]). Returns whether
     /// THIS call won the freeze.
+    ///
+    /// Host pairing obligation (review fix F-7): the CLI assembly calls
+    /// this at its single discovery point, and the SDK's
+    /// `override_system_prompt` deliberately does not — an embedder whose
+    /// own prompt carries the AGENTS.md/CLAUDE.md chain must pair that
+    /// override with a freeze of the same text here, or its child prefixes
+    /// render no project layer while the parent prompt does.
     pub fn set_project_context(&self, project_context: String) -> bool {
         self.project_context.set(project_context).is_ok()
     }

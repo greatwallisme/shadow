@@ -25,6 +25,11 @@ TodoTool 原地截断写 + 损坏即永久锁死。修复后沙箱边界与权�
 - 并行准入加并发上限（`tokio::sync::Semaphore`，默认 ≤8）
 - 混合批次保持 `original_order` 语义：状态变更工具按原序串行，其依赖读在同一批内可见新写入
 - 串行路径加 panic 保护：状态变更工具 panic 被捕获并回填 `tool panicked`，不终止整轮
+  [2026-09-27 复审 F-1 修订] 回填文本自本日起携带真实 panic 载荷：稳定前缀
+  `tool panicked` 之后接 `: {panic 消息}`（两处捕获点=并行段空槽回填与 barrier 臂，
+  均经 `JoinError::into_panic` 提取；既有 `contains("tool panicked")` 断言全部兼容）。
+  动机=裸常量使载荷不可观测，回归到任何泛化文案都无法被测试捕获——子代理面
+  （187 S-6「panic 载荷可观测」）由此获得真载荷
 - 聚合预算计入 spill 结果大小（spill 文件长度计入 aggregate 累计）
 - TaskStore 写改原子写（temp 文件 + rename），崩溃不截断；损坏文件可被写侧重建
 

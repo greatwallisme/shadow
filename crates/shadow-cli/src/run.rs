@@ -7218,6 +7218,48 @@ mod tests {
         assert_entry_orders_prompt_after_limits("rpc.rs");
     }
 
+    #[test]
+    fn test_assembly_freezes_project_context_for_children() {
+        // Review fix F-2 (contract 023/159, 2026-09-27 复审): the Obs5
+        // decision's PRODUCTION half — the shared tool-context slot every
+        // subagent child prefix renders — is frozen by THIS assembly call.
+        // The subagent-side guard manufactures the premise by hand, so a
+        // refactor that dropped or reordered the set_project_context call
+        // here left every child prefix silently instruction-less while the
+        // whole suite stayed green. The freeze is same-source: the slot
+        // carries the exact composed string the parent prompt's project
+        // layer renders (one discovery, one composition, both faces).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "ASSEMBLY-FREEZE-MARKER keep the build dir clean\n",
+        )
+        .expect("project instruction writes");
+        // Trust rides the config (the 042 gate): an untrusted project
+        // contributes no instruction chain, so the freeze face only exists
+        // for trusted projects — exactly the production shape.
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads config");
+        let mut agent = wired_agent(&dir);
+        apply_project_instructions(&mut agent, Some(&config));
+        let frozen = agent.tool_context().project_context().to_owned();
+        assert!(
+            frozen.contains("ASSEMBLY-FREEZE-MARKER"),
+            "the assembly freezes the composed project instructions into the shared slot: {frozen:?}"
+        );
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt set by the assembly");
+        assert!(
+            prompt.contains("ASSEMBLY-FREEZE-MARKER"),
+            "the parent prompt renders the same composition the slot froze"
+        );
+    }
+
     /// Structural ordering guard (shadow-158, 143/147): the entry file's
     /// production source must call `apply_session_limits` before
     /// `apply_project_instructions` — the window builder replaces the
