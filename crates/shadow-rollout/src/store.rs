@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
 
 use serde_json::Value;
 use shadow_protocol::{
@@ -18,6 +16,7 @@ use shadow_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::flock::FlockGuard;
 use crate::subagent_log;
 
 /// Errors produced by the session store.
@@ -474,7 +473,8 @@ impl SessionStore {
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id)?;
         // An unknown (well-formed) id is refused before any filesystem
-        // effect (review RO-2): `lock_file` creates on open, so locking
+        // effect (review RO-2): `FlockGuard::lock_creatable` creates on
+        // open, so locking
         // first would leave a 0-byte orphan `.jsonl` behind and then
         // surface the miss downstream as `Corrupt` instead of the
         // documented `NotFound`.
@@ -492,7 +492,7 @@ impl SessionStore {
             .append_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+        let _lock = FlockGuard::lock_creatable(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
@@ -643,7 +643,7 @@ impl SessionStore {
             .append_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+        let _lock = FlockGuard::lock_creatable(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
@@ -843,7 +843,7 @@ impl SessionStore {
         // The same exclusive lock discipline as the session append (contract
         // 052): a cross-process reader of the child log never sees a torn
         // count, and two writers cannot interleave half a batch.
-        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+        let _lock = FlockGuard::lock_creatable(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
@@ -1049,18 +1049,10 @@ impl SessionStore {
         // Version gate BEFORE migration: a file newer than the supported
         // schema must be rejected outright with a distinct error, not folded
         // into a generic `Corrupt` (contract 046). `migrate_header` rewrites
-        // the version to current, so checking after it would be dead.
-        let raw_version = serde_json::from_str::<Value>(&header_line)
-            .ok()
-            .and_then(|v| v.get("version").and_then(Value::as_u64))
-            .unwrap_or(0);
-        if raw_version > u64::from(CURRENT_SESSION_VERSION) {
-            return Err(SessionError::VersionTooNew {
-                session_id: session_id.to_owned(),
-                version: raw_version,
-                current: CURRENT_SESSION_VERSION,
-            });
-        }
+        // the version to current, so checking after it would be dead. The
+        // gate is the shared `gate_version` (review F-5) — the list face
+        // reports the same file with the same vocabulary.
+        let raw_version = gate_version(&header_line, session_id)?;
         // A torn trailing line (crash mid-append leaves a partial JSON tail
         // WITHOUT a closing newline) is trimmed instead of corrupting the whole
         // session (contract 046). A final line that is invalid but terminated
@@ -1308,6 +1300,19 @@ impl SessionStore {
         // consumes it, so the walk pays no per-row clone (contract 194
         // review fix).
         let fork_point = raw.get("fork_point").and_then(Value::as_u64);
+        // The too-new gate rides the RAW header BEFORE the typed parse
+        // (review F-5): a version newer than this binary — including one
+        // past `SessionVersion`'s u32 width, which would fail the typed
+        // parse below and silently DROP the row — degrades as `too-new`,
+        // the same vocabulary the load face reports for the same file.
+        if let Err(SessionError::VersionTooNew { .. }) = gate_version_value(&raw, session_id) {
+            return Some(Self::degraded_summary_raw(
+                session_id,
+                &raw,
+                stamp,
+                SessionDegraded::TooNew,
+            ));
+        }
         let header = serde_json::from_value::<SessionHeader>(raw).ok()?;
         // An oversized file degrades on its stamp alone: the facts faces are
         // never consulted and the stream is never read.
@@ -1398,6 +1403,51 @@ impl SessionStore {
             first_prompt: None,
             closed: false,
             raw_version: header.version.0,
+            degraded: Some(degraded),
+        }
+    }
+
+    /// The degraded row for a header this binary cannot type-parse (review
+    /// F-5): created_at / parent_id / model / raw version are pulled
+    /// leniently off the raw value — the row must SURFACE (as `too-new`)
+    /// rather than vanish because one field's width refused the typed face.
+    /// Unparseable pieces fall back to the stamp's facts (the mtime for the
+    /// birth slot, empty defaults elsewhere).
+    fn degraded_summary_raw(
+        session_id: &str,
+        raw: &Value,
+        stamp: FileStamp,
+        degraded: SessionDegraded,
+    ) -> SessionSummary {
+        let created_at = raw
+            .get("created_at")
+            .and_then(|value| {
+                serde_json::from_value::<chrono::DateTime<chrono::Utc>>(value.clone()).ok()
+            })
+            .unwrap_or(stamp.modified.into());
+        SessionSummary {
+            session_id: session_id.to_owned(),
+            created_at,
+            parent_id: raw
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            model: raw
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            modified: stamp.modified,
+            size: stamp.len,
+            event_count: 0,
+            title: None,
+            first_prompt: None,
+            closed: false,
+            raw_version: raw
+                .get("version")
+                .and_then(Value::as_u64)
+                .and_then(|version| u32::try_from(version).ok())
+                .unwrap_or(u32::MAX),
             degraded: Some(degraded),
         }
     }
@@ -1500,8 +1550,8 @@ impl SessionStore {
     /// cache when its stamp matches the jsonl, else ONE full scan whose
     /// result is written back — the same lazy migration the list face
     /// pays. The strict error vocabulary (`NotFound` / `TooLarge` /
-    /// `Corrupt`) stays the callers'; this helper only decides where the
-    /// facts come from.
+    /// `Corrupt` / `VersionTooNew` — review F-12) stays the callers';
+    /// this helper only decides where the facts come from.
     fn strict_facts(&self, session_id: &str, path: &Path) -> Result<FactsFile, SessionError> {
         if let Some(stamp) = Self::file_stamp(path)
             && let Some(facts) = self.read_facts_fresh(session_id, stamp)
@@ -1550,7 +1600,7 @@ impl SessionStore {
         path: &Path,
         fork_point: Option<u64>,
     ) -> Result<FactsFile, SessionError> {
-        let scanned = read_list_facts(path)?;
+        let scanned = read_list_facts(session_id, path)?;
         let stamp = Self::file_stamp(path).unwrap_or_default();
         let file = facts_file_from_facts(&scanned, fork_point, stamp);
         self.write_facts(session_id, &file);
@@ -1920,7 +1970,7 @@ fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
 ///
 /// Returns [`SessionError::TooLarge`] / [`SessionError::Io`] /
 /// [`SessionError::Corrupt`] exactly as `read_session` does.
-fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
+fn read_list_facts(session_id: &str, path: &Path) -> Result<SessionFacts, SessionError> {
     if fs::metadata(path)
         .map_err(|source| SessionError::Io {
             path: path.to_path_buf(),
@@ -1960,32 +2010,17 @@ fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
     {
         event_lines.pop();
     }
-    // The raw header version rides the SAME scan (the value the unclean
-    // check gates on): one extra first-line parse, no second file read. A
-    // header number past `u32`'s range clamps to `u32::MAX` — every gate on
-    // this value is a `>=` against a historical bound, so the clamp reads
-    // as "newer than known" without a second error face.
-    let raw_version_u64 = serde_json::from_str::<Value>(header_line)
-        .ok()
-        .and_then(|value| value.get("version").and_then(Value::as_u64))
-        .unwrap_or_default();
+    // The too-new gate rides the raw header (review RO-9) through the
+    // SHARED `gate_version` (review F-5) — the load face reports the same
+    // file with the same vocabulary, and the session id comes from the
+    // caller: the walk holds the real one, and a file-stem re-derivation
+    // could diverge from it. A malformed header reads as version 0 and
+    // still fails the migration below.
+    let raw_version_u64 = gate_version(header_line, session_id)?;
+    // Post-gate the value fits `u32` by construction; the clamp is a belt
+    // for the facts struct's `u32` field (the value the unclean check
+    // gates on).
     let raw_version = u32::try_from(raw_version_u64).unwrap_or(u32::MAX);
-    // The version gate rides the raw header (review RO-9): a file newer than
-    // this binary is a `VersionTooNew` — the SAME vocabulary the load face
-    // reports for it — instead of folding through the migration refusal into
-    // `Corrupt` and presenting "needs an upgrade" as "damaged". A malformed
-    // header parses as version 0 here and still fails the migration below.
-    if raw_version_u64 > u64::from(CURRENT_SESSION_VERSION) {
-        return Err(SessionError::VersionTooNew {
-            session_id: path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or_default()
-                .to_owned(),
-            version: raw_version_u64,
-            current: CURRENT_SESSION_VERSION,
-        });
-    }
     // Migrate before parsing — the same single transform `read_session`
     // routes through, so an `EventRewrite` migration step applies to the
     // list face by construction too. A file the transform refuses (unknown
@@ -2101,6 +2136,40 @@ fn read_header_json(path: &Path) -> Result<Value, SessionError> {
         path: path.to_path_buf(),
         detail: format!("invalid header: {e}"),
     })
+}
+
+/// The shared too-new gate behind BOTH session-read faces (review F-5: one
+/// version policy, not two — the bff91a2 round grew a second copy whose
+/// behaviors drifted). Parses the header's raw `version` at full `u64`
+/// width and refuses a file newer than this binary with the
+/// [`SessionError::VersionTooNew`] vocabulary both faces report. A header
+/// without a parseable version reads as 0 and falls through to the
+/// migration refusal, which owns the malformed-header face.
+///
+/// # Errors
+///
+/// Returns [`SessionError::VersionTooNew`] for a newer file.
+fn gate_version_value(raw: &Value, session_id: &str) -> Result<u64, SessionError> {
+    let raw_version = raw.get("version").and_then(Value::as_u64).unwrap_or(0);
+    if raw_version > u64::from(CURRENT_SESSION_VERSION) {
+        return Err(SessionError::VersionTooNew {
+            session_id: session_id.to_owned(),
+            version: raw_version,
+            current: CURRENT_SESSION_VERSION,
+        });
+    }
+    Ok(raw_version)
+}
+
+/// [`gate_version_value`] over a header LINE — the shape the load face
+/// gates on before any event line read.
+///
+/// # Errors
+///
+/// Returns [`SessionError::VersionTooNew`] for a newer file.
+fn gate_version(header_line: &str, session_id: &str) -> Result<u64, SessionError> {
+    let raw = serde_json::from_str::<Value>(header_line).unwrap_or(Value::Null);
+    gate_version_value(&raw, session_id)
 }
 
 /// Counts the number of already-written event lines in a session file.
@@ -2227,12 +2296,15 @@ fn scan_back_line_start(file: &mut std::fs::File, end: u64) -> std::io::Result<u
 
 /// Ensures a session file ends with a newline before a new event is appended,
 /// so a crash's torn tail (or an external writer's legal no-newline line) is
-/// never concatenated onto the new event (contract 052):
+/// never concatenated onto the new event (contract 052). The legality
+/// predicate is the READ FACES' trim predicate — a final line survives iff
+/// it parses as an [`Event`] (review F-3), so what this face keeps is
+/// exactly what a load would keep:
 ///
-/// - a legal no-newline tail (valid JSON) is terminated with a newline;
-/// - a torn tail (invalid JSON, crash artifact) is truncated away, so the next
-///   event becomes the new final line and the read side is not bricked by a
-///   newline-terminated bad line.
+/// - a legal no-newline tail (a valid `Event`) is terminated with a newline;
+/// - a torn tail (an `Event`-invalid line, crash artifact) is truncated
+///   away, so the next event becomes the new final line and the read side
+///   is not bricked by a newline-terminated bad line.
 ///
 /// The classification holds for a tail LONGER than the window too (review
 /// RO-3): the line's true start is located by a backward scan and the whole
@@ -2270,11 +2342,26 @@ fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
                 ),
             ));
         }
+        if line_start == 0 {
+            // The whole file is ONE line, so it sits in the HEADER position:
+            // the event-line predicate below does not apply there (the read
+            // faces never trim the header line). Terminate it exactly as
+            // this face always has — a header-only file interrupted before
+            // its newline is a legal recoverable shape, not a torn tail.
+            file.seek(SeekFrom::End(0))?;
+            return file.write_all(b"\n");
+        }
         file.seek(SeekFrom::Start(line_start))?;
         let mut line = vec![0u8; line_len];
         file.read_exact(&mut line)?;
-        let text = String::from_utf8_lossy(&line);
-        if serde_json::from_str::<Value>(text.trim_end()).is_ok() {
+        // The classification predicate is the READ FACES' trim predicate —
+        // `Event` parses or it does not (review F-3): a JSON-valid but
+        // Event-invalid tail must truncate (exactly what a load would
+        // trim), not terminate — a newline-terminated invalid line is a
+        // permanent Corrupt. `from_slice` also keeps the cost at one
+        // line-sized buffer, bounded by SESSION_SIZE_LIMIT — the same
+        // whole-file read the read faces already pay to load this session.
+        if serde_json::from_slice::<Event>(line.trim_ascii_end()).is_ok() {
             // A legal oversized line: terminate it.
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
@@ -2288,7 +2375,9 @@ fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
     };
     let tail_start = tail_start + 1;
     let tail = std::str::from_utf8(&buf[tail_start..]).unwrap_or("");
-    if serde_json::from_str::<Value>(tail.trim_end()).is_ok() {
+    // Same predicate as the oversized branch and the read faces' trim: an
+    // `Event` parse, not bare JSON (review F-3).
+    if serde_json::from_str::<Event>(tail.trim_end()).is_ok() {
         // A legal no-newline tail: terminate it.
         file.seek(SeekFrom::End(0))?;
         file.write_all(b"\n")?;
@@ -2298,54 +2387,6 @@ fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
         file.set_len(full_start)?;
     }
     Ok(())
-}
-
-/// An exclusive advisory lock on a session file, held while a writer counts
-/// and appends so two concurrent writers (cross-process or cross-thread)
-/// cannot allocate the same seq (contract 052).
-#[cfg(unix)]
-struct FileLock(std::fs::File);
-
-#[cfg(unix)]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // LOCK_UN is best-effort: the OS releases the lock when the fd closes
-        // anyway. SAFETY: `flock` takes a raw fd from an owned File; the fd is
-        // valid for the lifetime of `self.0` and this is a plain syscall with
-        // no pointer arguments.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// Acquires an exclusive file lock on `path`, creating the file if needed.
-#[cfg(unix)]
-fn lock_file(path: &Path) -> std::io::Result<FileLock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    // SAFETY: `flock` takes a raw fd from an owned File; the fd is valid for
-    // the lifetime of `file` and the syscall has no pointer arguments.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(FileLock(file))
-}
-
-/// A no-op lock guard on platforms without flock (Windows): same-process
-/// writers are serialized by `SessionStore`'s in-process append mutex
-/// (contract 003, the 2026-09-24 review revision) — atomic-per-fd writes do
-/// not order two read-modify-write critical sections. Cross-process writers
-/// to one session file remain unordered there (recorded, not overstated).
-#[cfg(not(unix))]
-struct FileLock;
-
-#[cfg(not(unix))]
-fn lock_file(_path: &Path) -> std::io::Result<FileLock> {
-    Ok(FileLock)
 }
 
 /// Fsyncs a directory so a newly created entry survives a crash.
@@ -2619,8 +2660,11 @@ fn redact_event(event: &Event) -> Event {
         // Pass-through families, listed explicitly because the `other`
         // fallback is RETIRED (review RO-1): the match is exhaustive, so a
         // new variant without an arm is a compile error instead of a silent
-        // fallback, and test_redact_arms_cover_audit_families pins that every
-        // audit family lands here on purpose. The first group are the
+        // fallback, and test_export_covers_every_audit_family +
+        // test_export_audit_family_redaction_shapes pin that every audit
+        // family lands here ON PURPOSE with its designed export shape (the
+        // bff91a2 name-scan guard was tautological under the exhaustive
+        // match and is retired — review F-2). The first group are the
         // identifier-only audit families (only ids and numbers, no free
         // text); the second are the non-audit families, excluded by the
         // export filter before redaction runs (`is_audit_event` = false —
@@ -4222,7 +4266,7 @@ mod tests {
         let event_line = r#"{"seq":1,"ts":"2026-08-15T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hi"}}"#;
         std::fs::write(&path, format!("{v0_header}\n{event_line}\n")).expect("writes v0 file");
 
-        let scanned = super::read_list_facts(&path).expect("the list face scans the v0 file");
+        let scanned = super::read_list_facts(id, &path).expect("the list face scans the v0 file");
         let direct = shadow_contract::migrate_session(&[v0_header.as_str(), event_line])
             .expect("the single transform migrates the same bytes");
         let migrated_events: Vec<Event> = direct
@@ -4273,11 +4317,39 @@ mod tests {
         std::fs::write(&path, format!("{future_header}\n{{\"seq\":1}}\n"))
             .expect("writes future file");
         let err =
-            super::read_list_facts(&path).expect_err("a future-version file is not scannable");
+            super::read_list_facts(id, &path).expect_err("a future-version file is not scannable");
         assert!(
             matches!(err, super::SessionError::VersionTooNew { .. }),
             "the list face speaks the load face's version vocabulary: {err:?}"
         );
+    }
+
+    #[test]
+    fn test_list_face_u32_overflow_version_still_lists_too_new() {
+        // Review F-5: a header version past `SessionVersion`'s u32 width
+        // fails the TYPED header parse, which used to drop the row silently
+        // (`from_value(..).ok()?`) before the too-new gate ever ran — while
+        // the load face reported `VersionTooNew` for the same file. The
+        // raw-header gate runs BEFORE the typed parse, so the row surfaces
+        // as a `too-new` degraded row with a leniently extracted birth.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-00000000000a";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let header = format!(
+            r#"{{"format":"shadow-session","version":6000000000,"session_id":"{id}","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m1"}}"#
+        );
+        std::fs::write(&path, format!("{header}\n")).expect("writes overflow-version header");
+        assert!(
+            serde_json::from_str::<shadow_protocol::SessionHeader>(&header).is_err(),
+            "the fixture defeats the typed header parse (u32 overflow)"
+        );
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "the row surfaces, it does not vanish");
+        assert_eq!(summaries[0].degraded, Some(SessionDegraded::TooNew));
+        assert_eq!(summaries[0].session_id, id);
+        assert_eq!(summaries[0].model, "m1", "lenient extraction fills the row");
     }
 
     #[test]
@@ -4729,6 +4801,62 @@ mod tests {
         assert_eq!(seqs, expected, "seqs are strictly continuous, no gaps");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_warm_cache_appends_do_not_reread_file() {
+        // Review F-4: the O(1) hot path (contract 046/057) finally has a
+        // real witness. /proc/self/io's rchar counts EVERY read() byte —
+        // page-cache hits included, so a per-append full recount cannot
+        // hide behind the cache — while the warm count-cache path only
+        // pays the 256KB torn-tail window per append. 50 full re-reads of
+        // the ~2MB fixture would read ~100MB; the budget is the window
+        // shape (50 x 256KB) with slack.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let batch: Vec<Event> = (0..4000u64)
+            .map(|i| event(i + 1, &"x".repeat(500)))
+            .collect();
+        store.append_batch(&id, &batch).expect("bulk appends");
+        store.resume(&id).expect("warms the count cache");
+        let path = store.session_path(&id).expect("path");
+        let file_len = std::fs::metadata(&path).expect("meta").len();
+        assert!(
+            file_len > TAIL_WINDOW,
+            "the fixture must exceed the tail window: {file_len}"
+        );
+        let before = read_proc_rchar();
+        for i in 0..50u64 {
+            store
+                .append(&id, &event(1, &format!("s{i}")))
+                .expect("appends");
+        }
+        let after = read_proc_rchar();
+        let budget = 60 * TAIL_WINDOW;
+        assert!(
+            after - before <= budget,
+            "50 warm appends read {} bytes, over the {budget} tail-window budget (file {file_len} bytes) — a per-append recount would read ~{}",
+            after - before,
+            50 * file_len
+        );
+    }
+
+    /// This process's cumulative read() byte count (rchar) from
+    /// /proc/self/io — page-cache hits included, so a full-file recount
+    /// cannot hide behind the cache (linux only; the witness needs it).
+    #[cfg(target_os = "linux")]
+    fn read_proc_rchar() -> u64 {
+        let io = std::fs::read_to_string("/proc/self/io").expect("procfs reads");
+        for line in io.lines() {
+            if let Some(rest) = line.strip_prefix("rchar: ") {
+                return rest.trim().parse().expect("rchar is a number");
+            }
+        }
+        panic!("rchar line missing from /proc/self/io");
+    }
+
     #[test]
     fn test_external_writer_appended_seq_no_collision() {
         // After an external process appends an event, the local append must
@@ -5001,37 +5129,313 @@ mod tests {
         }
     }
 
+    /// One representative case per audit family (contract 049): the family
+    /// name as `is_audit_event` spells it, a representative event, a
+    /// witness string, and whether the witness must be ABSENT from the
+    /// export. Free-text families plant a credential-shaped marker the
+    /// export must not leak; identifier-only families name a distinctive
+    /// value (or their wire tag) that MUST survive — pass-through is their
+    /// designed shape, pinned here on purpose.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one explicit representative case per audit family — the table IS the coverage"
+    )]
+    fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, bool)> {
+        vec![
+            (
+                "ToolCall",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "api_key": "sk-tc111" }),
+                },
+                "sk-tc111",
+                true,
+            ),
+            (
+                "UserPrompt",
+                EventKind::UserPrompt {
+                    text: "note api_key=sk-up222".to_owned(),
+                    images: vec![],
+                },
+                "sk-up222",
+                true,
+            ),
+            (
+                "PermissionRequest",
+                EventKind::PermissionRequest {
+                    permission_kind: "bash".to_owned(),
+                    tool: "bash".to_owned(),
+                    decision: "ask".to_owned(),
+                    text: "curl api_key=sk-pr333".to_owned(),
+                },
+                "sk-pr333",
+                true,
+            ),
+            (
+                "PermissionDenied",
+                EventKind::PermissionDenied {
+                    permission_kind: "bash".to_owned(),
+                    tool: "bash".to_owned(),
+                    reason: "deny api_key=sk-pd444".to_owned(),
+                },
+                "sk-pd444",
+                true,
+            ),
+            (
+                "Error",
+                EventKind::Error {
+                    kind: "provider".to_owned(),
+                    message: "auth failed api_key=sk-er555".to_owned(),
+                },
+                "sk-er555",
+                true,
+            ),
+            (
+                "BashExec",
+                EventKind::BashExec {
+                    command: "echo api_key=sk-be666".to_owned(),
+                    output: "captured api_key=sk-be666".to_owned(),
+                    exit_code: Some(0),
+                    excluded: false,
+                    timed_out: false,
+                },
+                "sk-be666",
+                true,
+            ),
+            (
+                "HookContextInjected",
+                EventKind::HookContextInjected {
+                    hook: "hooks.h".to_owned(),
+                    event: "h".to_owned(),
+                    content: "body api_key=sk-hc777".to_owned(),
+                },
+                "sk-hc777",
+                true,
+            ),
+            (
+                "HookFailed",
+                EventKind::HookFailed {
+                    hook: "hooks.stop".to_owned(),
+                    event: "stop".to_owned(),
+                    reason: "exit 1 api_key=sk-hf888".to_owned(),
+                },
+                "sk-hf888",
+                true,
+            ),
+            (
+                "LazyInstructionInjected",
+                EventKind::LazyInstructionInjected {
+                    path: "AGENTS.md".to_owned(),
+                    content: "body api_key=sk-li999".to_owned(),
+                },
+                "sk-li999",
+                true,
+            ),
+            (
+                "TodoReminderInjected",
+                EventKind::TodoReminderInjected {
+                    content: "tasks api_key=sk-tr001".to_owned(),
+                },
+                "sk-tr001",
+                true,
+            ),
+            (
+                "MemoryRecallInjected",
+                EventKind::MemoryRecallInjected {
+                    topics: vec!["topic".to_owned()],
+                    content: "recall api_key=sk-mr002".to_owned(),
+                },
+                "sk-mr002",
+                true,
+            ),
+            (
+                "MemoryStaleReminder",
+                EventKind::MemoryStaleReminder {
+                    topics: vec!["topic".to_owned()],
+                    content: "stale api_key=sk-ms003".to_owned(),
+                },
+                "sk-ms003",
+                true,
+            ),
+            (
+                "LspDiagnosticsInjected",
+                EventKind::LspDiagnosticsInjected {
+                    server: "rust-analyzer".to_owned(),
+                    content: "diag api_key=sk-ld004".to_owned(),
+                    summary: "sum api_key=sk-ld004".to_owned(),
+                    preview: vec!["p api_key=sk-ld004".to_owned()],
+                },
+                "sk-ld004",
+                true,
+            ),
+            (
+                "Compaction",
+                EventKind::Compaction {
+                    reason: "auto".to_owned(),
+                    strategy: "rolling".to_owned(),
+                    tokens_before: 1,
+                    tokens_after: 1,
+                    summary: Some("summary api_key=sk-cp005".to_owned()),
+                    mode: None,
+                    pivot_seq: None,
+                },
+                "sk-cp005",
+                true,
+            ),
+            (
+                "DreamFinished",
+                EventKind::DreamFinished {
+                    ok: true,
+                    summary: "reflection api_key=sk-df006".to_owned(),
+                },
+                "sk-df006",
+                true,
+            ),
+            (
+                "SubagentStart",
+                EventKind::SubagentStart {
+                    agent_name: "audit-agent".to_owned(),
+                    subagent_id: "sub-start-x".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-start-x",
+                false,
+            ),
+            (
+                "SubagentStop",
+                EventKind::SubagentStop {
+                    subagent_id: "sub-stop-x".to_owned(),
+                    ok: true,
+                },
+                "sub-stop-x",
+                false,
+            ),
+            (
+                "SubagentUsage",
+                EventKind::SubagentUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 2,
+                    completion_tokens: 3,
+                    rounds: 1,
+                    duration_ms: 4,
+                },
+                "subagent_usage",
+                false,
+            ),
+            (
+                "SubagentCacheGuard",
+                EventKind::SubagentCacheGuard {
+                    agent_name: "guard-agent".to_owned(),
+                    previous: 1,
+                    current: 2,
+                },
+                "guard-agent",
+                false,
+            ),
+            (
+                "DreamStarted",
+                EventKind::DreamStarted {
+                    trigger: "manual".to_owned(),
+                },
+                "dream_started",
+                false,
+            ),
+            (
+                "MemorySaved",
+                EventKind::MemorySaved {
+                    verb: "saved".to_owned(),
+                    topics: vec!["topic-audit".to_owned()],
+                },
+                "topic-audit",
+                false,
+            ),
+            (
+                "SkillToolDenied",
+                EventKind::SkillToolDenied {
+                    call_id: "c-deny".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    skill: "audit-skill".to_owned(),
+                },
+                "audit-skill",
+                false,
+            ),
+        ]
+    }
+
     #[test]
-    fn test_redact_arms_cover_audit_families() {
-        // Table-alignment guard (review RO-1): every family `is_audit_event`
-        // admits has an explicit arm in `redact_event`. BOTH sides are
-        // scanned from source, so a newly admitted audit family enters this
-        // check automatically; with the `other` fallback retired the
-        // compiler already pins arm existence for all variants, and this
-        // test pins that every AUDIT family is armed on purpose (the
-        // 97afaf5 F14 shape cannot recur silently).
+    fn test_export_covers_every_audit_family() {
+        // Review F-2 — the bff91a2 name-scan guard was TAUTOLOGICAL: with
+        // the `other` fallback retired, the compiler already forces an arm
+        // per variant and every arm spells `EventKind::`, so comparing
+        // variant-name sets could never fail (the cited F14 recurrence — a
+        // free-text audit family armed as PASS-THROUGH — kept it green).
+        // The scan now only ENUMERATES the audit families off
+        // `is_audit_event`'s source; what it pins is that every scanned
+        // family has a BEHAVIORAL case in `audit_family_cases`, so a newly
+        // admitted family goes red here until its export shape is
+        // witnessed on purpose.
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let protocol_src =
             std::fs::read_to_string(manifest.join("../shadow-protocol/src/event.rs"))
                 .expect("protocol source reads");
-        let rollout_src =
-            std::fs::read_to_string(manifest.join("src/store.rs")).expect("rollout source reads");
         let audit_body = fn_body(&protocol_src, "pub fn is_audit_event");
-        let redact_body = fn_body(&rollout_src, "fn redact_event");
         let audit_families = variant_names_after(&audit_body, "Self::");
-        let armed = variant_names_after(&redact_body, "EventKind::");
         assert!(
             !audit_families.is_empty(),
             "the audit-family scan must not silently come up empty"
         );
+        let covered = audit_family_cases();
         let missing: Vec<&String> = audit_families
             .iter()
-            .filter(|family| !armed.contains(family))
+            .filter(|family| !covered.iter().any(|(name, ..)| name == *family))
             .collect();
         assert!(
             missing.is_empty(),
-            "audit families without an explicit redact_event arm: {missing:?}"
+            "audit families without an export-behavior case: {missing:?}"
         );
+    }
+
+    #[test]
+    fn test_export_audit_family_redaction_shapes() {
+        // The behavior half of the F-2 guard (see
+        // test_export_covers_every_audit_family): every audit family runs
+        // the REAL export face once; free-text families must not leak their
+        // planted credential, identifier-only families must round-trip
+        // verbatim. A pass-through arm on a free-text family, a missing
+        // sanitize, or a silently dropped field all go red here.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        for (family, kind, _, _) in audit_family_cases() {
+            let event = Event {
+                seq: 1,
+                ts: Utc::now(),
+                turn_id: "t".to_owned(),
+                kind,
+                origin: None,
+            };
+            store
+                .append(&id, &event)
+                .unwrap_or_else(|e| panic!("{family} appends: {e}"));
+        }
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        for (family, _, witness, must_be_absent) in audit_family_cases() {
+            if must_be_absent {
+                assert!(
+                    !exported.contains(witness),
+                    "{family} leaked its planted credential {witness}: {exported}"
+                );
+            } else {
+                assert!(
+                    exported.contains(witness),
+                    "{family} identifier missing from the export: {witness}"
+                );
+            }
+        }
     }
 
     /// Extracts the brace-balanced body of `signature` in `source`.
@@ -5125,6 +5529,46 @@ mod tests {
             store.session_ids().is_empty(),
             "no orphan file enters the id enumeration either"
         );
+        // The live-only divert half (review F-8): the NotFound refusal must
+        // also run before the all-live-only divert, so an unknown parent id
+        // cannot spawn a child-log directory either. The witness is the RAW
+        // directory listing — session_ids() only sees `.jsonl` files, so a
+        // `sessions/<ghost>/subagents/` tree would be invisible to it.
+        let live_only = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::ToolCall {
+                call_id: "c-ghost".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "a.rs" }),
+            },
+            origin: Some(shadow_protocol::EventOrigin {
+                subagent_id: "child-ghost".to_owned(),
+                agent_name: "general-purpose".to_owned(),
+                depth: 1,
+                parent_call_id: None,
+            }),
+        };
+        let err = store
+            .append_batch(ghost, &[live_only])
+            .expect_err("unknown id refused on the divert path too");
+        assert!(
+            matches!(err, SessionError::NotFound { .. }),
+            "divert path vocabulary is NotFound, got {err:?}"
+        );
+        let listing: Vec<_> = std::fs::read_dir(store.sessions_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            listing.is_empty(),
+            "zero residue in the sessions dir (file or directory): {listing:?}"
+        );
     }
 
     #[test]
@@ -5188,6 +5632,44 @@ mod tests {
         assert_eq!(loaded.events.len(), 2, "oversized line kept, not truncated");
         assert_eq!(loaded.events[0].seq, 1);
         assert_eq!(loaded.events[1].seq, 2);
+    }
+
+    #[test]
+    fn test_oversized_json_but_not_event_tail_truncated_on_append() {
+        // Review F-3: the classifier rides the READ faces' trim predicate
+        // (`Event`), not bare JSON. A >256KB line that is valid JSON but
+        // not a valid Event is exactly what a load would TRIM — the append
+        // side must truncate it, not terminate it into a newline-terminated
+        // invalid line (which the read face never trims: permanent Corrupt,
+        // the outcome RO-3 exists to prevent).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &event(1, "kept")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let bogus_line = format!(
+            r#"{{"seq":9,"ts":"2026-01-01T00:00:00Z","turn_id":"t","kind":"no_such_kind_v99","pad":"{}"}}"#,
+            "x".repeat(300_000)
+        );
+        assert!(bogus_line.len() as u64 > TAIL_WINDOW);
+        assert!(
+            serde_json::from_str::<shadow_protocol::Event>(&bogus_line).is_err(),
+            "the fixture is JSON-valid but Event-invalid"
+        );
+        let mut file = OpenOptions::new().append(true).open(&path).expect("opens");
+        write!(file, "{bogus_line}").expect("writes the bogus oversized tail");
+        drop(file);
+        store.append(&id, &event(1, "after")).expect("appends");
+        let loaded = store.resume(&id).expect("the session stays recoverable");
+        assert_eq!(loaded.events.len(), 2, "bogus tail gone, real events kept");
+        let content = std::fs::read_to_string(&path).expect("reads");
+        assert!(
+            !content.contains("no_such_kind_v99"),
+            "the invalid tail was truncated, not terminated: {}",
+            &content[..content.len().min(400)]
+        );
     }
 
     #[test]
@@ -5306,7 +5788,8 @@ mod tests {
         // The cross-instance face (review RO-5): two independent stores on
         // one root hold unrelated in-process mutexes, so their seq uniqueness
         // comes from the file's flock alone — a unix-only guarantee (the
-        // non-unix lock_file is a recorded no-op), hence the cfg gate.
+        // non-unix FlockGuard::lock_creatable is a recorded no-op), hence
+        // the cfg gate.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store

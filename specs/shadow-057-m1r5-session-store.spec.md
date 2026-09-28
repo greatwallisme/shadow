@@ -126,7 +126,7 @@ header 走 write_append 不 fsync + 无目录 fsync → 新建会话整文件可
 场景: 计数缓存热路径上的单事件追加 seq 正确（critical）（2026-09-28 RO-8④
   修订：与 046 的同体重复测试合并为一个（见 046
   test_appends_land_on_warm_count_cache），测试名归真——所见证的是缓存
-  热路径上的 seq 正确性；「O(1) 不整文件重数」性能属性由设计构造保证）
+  热路径上的 seq 正确性）
   标签: critical
   测试:
     过滤: test_appends_land_on_warm_count_cache
@@ -134,6 +134,17 @@ header 走 write_append 不 fsync + 无目录 fsync → 新建会话整文件可
   假设 会话已有大批事件（计数缓存已预热）
   当 追加事件
   那么 追加落盘且 seq 严格连续、读取所见与追加次数一致
+
+场景: 热路径追加不整文件重数（critical）（2026-09-28 bff91a2 复审 F-4 修订
+  新增：真实读量见证，仅 linux——/proc/self/io rchar 对页缓存命中同样计数）
+  标签: critical
+  测试:
+    过滤: test_warm_cache_appends_do_not_reread_file
+    层级: 单元
+  假设 会话文件大于尾窗且计数缓存已预热
+  当 连续追加 50 次
+  那么 读字节增量在尾窗预算内（O(1) 不整文件重数由真实读量见证，
+       非散文断言）
 
 ### Rule: session-size-guard — 大文件守卫
 

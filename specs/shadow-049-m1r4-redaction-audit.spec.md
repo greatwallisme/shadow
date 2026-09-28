@@ -29,9 +29,15 @@ estimate: 1.5d
   stdout/stderr 全文永不进入导出，与审计摘要面「the output never does」纪律一致）、
   `HookContextInjected.content`、`PermissionRequest.text`、`HookFailed.reason` 同过
   清洗——此前四族经兜底原样导出，而 `shadow-protocol`/`shadow-audit` 两侧注释均
-  断言「rollout 导出边有脱敏臂」为假声明；另立表对齐守卫（`is_audit_event` 族集合
-  ⊆ `redact_event` 臂集合的源扫描守卫）防新增审计 kind 再次静默落兜底
-  （97afaf5 F14 同型复发面）
+  断言「rollout 导出边有脱敏臂」为假声明；另立审计族覆盖守卫防新增审计 kind 再次
+  静默落兜底（97afaf5 F14 同型复发面）。
+  2026-09-28 bff91a2 复审（F-2）修订注：原名称对照守卫（族集合 ⊆ 臂集合的源扫描）
+  在 `other` 兜底退役、match 编译期穷尽后**恒真**（每个臂模式都拼写 `EventKind::`，
+  臂名集合按构造覆盖全部变体，对照永不出红；其声称挡的「新自由文本审计族配透传臂」
+  恰在名称对照下照绿）——退役，改为**行为见证**：源扫描只枚举 `is_audit_event`
+  族集合并断言 ⊆ 行为覆盖集 `audit_family_cases`，每个审计族构造代表事件跑真
+  `SessionStore::export`——自由文本族断言凭据标记不落盘、identifier-only 族断言
+  原样在场（透传是设计形，钉定于此）
 - audit `project()` 对 `PermissionDenied.reason` 与 `PermissionRequest.decision` 过 `sanitize_text`
 - `sanitize_text` 改为键值对解析匹配：允许 `=` 周围空白、JSON 键值对（`"key": value`）、`Authorization: Bearer` 形态；
   采用词边界避免 `monkey=` 过度脱敏
@@ -101,13 +107,23 @@ estimate: 1.5d
   当 `SessionStore::export`
   那么 三族文本字段在导出中均被脱敏，无凭据明文
 
-场景: 脱敏臂对审计族集合的表对齐守卫（2026-09-28 RO-1 修订新增）
+场景: 每个审计族都有 export 行为见证案（2026-09-28 bff91a2 复审 F-2 修订：
+  原表对齐守卫退役——编译期穷尽下名称对照恒真，改为族集合 ⊆ 行为覆盖集断言）
   测试:
-    过滤: test_redact_arms_cover_audit_families
+    过滤: test_export_covers_every_audit_family
     层级: 单元
   假设 `is_audit_event` 收录的审计族清单（源扫描提取）
-  当 对照 `redact_event` 的 match 臂集合（源扫描提取）
-  那么 每个审计族在 `redact_event` 中都有显式臂（无 `other` 兜底可达路径）
+  当 对照行为覆盖集 `audit_family_cases`（每族一个代表事件）
+  那么 每个审计族都有行为见证案（新收录族不进表即红）
+
+场景: 全部审计族的真实 export 行为（2026-09-28 bff91a2 复审 F-2 修订新增）
+  测试:
+    过滤: test_export_audit_family_redaction_shapes
+    层级: 单元
+  假设 每个审计族各构造一个代表事件（自由文本族内嵌凭据标记）
+  当 `SessionStore::export` 全量导出
+  那么 自由文本族凭据标记不落盘、identifier-only 族标识原样在场
+  （透传臂配自由文本族、清洗缺口、字段静默丢弃均在此变红）
 
 ### Rule: sanitize-no-over-no-under — sanitize 匹配精确
 

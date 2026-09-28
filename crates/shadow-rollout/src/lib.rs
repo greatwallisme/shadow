@@ -6,6 +6,7 @@
 //! dependencies: the file *is* the state.
 
 pub mod atomic;
+pub(crate) mod flock;
 pub mod history;
 pub mod store;
 pub(crate) mod subagent_log;

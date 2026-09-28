@@ -31,7 +31,12 @@ satisfies: [REQ-SHADOW-023]
   （2026-09-28 rollout 审核 RO-9 修订：未来版本不再折入 `Corrupt` 词汇——
   `read_list_facts` 在迁移前以首行原始 version 门禁返回 `VersionTooNew`，
   与 load 面同一词汇；调用方映射为 degraded `too-new` 行，畸形头仍走
-  `Corrupt`。两侧对同一文件的 reason 语义一致化）
+  `Corrupt`。两侧对同一文件的 reason 语义一致化。
+  2026-09-28 bff91a2 复审 F-5 修订：门禁收敛为单源 `gate_version` 双面消费，
+  列表面在 typed header 解析**之前**以原始 version 门禁——版本超出
+  `SessionVersion` u32 宽度的文件降级 `too-new` 行而非被 typed 解析失败
+  静默隐藏（两侧一致化延伸到该宽度）；门禁错误携带调用方真实 session_id，
+  不再 file_stem 重推导）
 - SC 清偿修订注：六冻结面各注守卫落位——permission 冻结流快照（`shadow-execpolicy`
   无通配穷尽 match + 默认策略/`--no-approve` 拦截语义钉，生产装配面由
   `shadow-cli` 模式映射测试钉）、MCP 配置词表快照

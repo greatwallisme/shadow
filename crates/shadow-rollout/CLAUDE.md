@@ -7,8 +7,10 @@
 
 - resume 必须走迁移路径（M4 评审教训：曾有 resume 绕过迁移的断层）
 - 会话导出必须过敏感键 redaction（清单单源 `shadow-protocol`）；`redact_event` 的
-  match **编译期穷尽**（无 `other` 兜底，2026-09-28 RO-1：新增变体漏臂=编译错误），
-  审计族覆盖由 `test_redact_arms_cover_audit_families` 源扫描守卫双向钉定
+  match **编译期穷尽**（无 `other` 兜底，2026-09-28 RO-1：新增变体漏臂=编译错误）；
+  审计族覆盖由**行为见证守卫**钉定（2026-09-28 bff91a2 复审 F-2：源扫描只枚举
+  `is_audit_event` 族集合并断言 ⊆ 行为覆盖集 `audit_family_cases`，每个审计族
+  构造代表事件跑真 export——名称对照守卫在编译期穷尽下恒真，已退役）
 - 格式受 shadow-034 契约冻结；`CURRENT_SESSION_VERSION` bump 必须伴随 `shadow-contract` 迁移步骤
 
 ## 验证

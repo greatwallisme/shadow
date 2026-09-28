@@ -83,8 +83,7 @@ seq 从 1 开始且 resume 拉全父事件致 seq 重复。修复后会话文件
 
 场景: 计数缓存热路径上的追加 seq 正确（critical）（2026-09-28 RO-8④ 修订：
   与 057 的同体重复测试合并为一个，测试名归真——所见证的是缓存热路径上
-  的 seq 正确性；「不整文件重读」性能属性由 cached_count 的 stamp 校验
-  设计构造保证，非本测试断言面）
+  的 seq 正确性）
   标签: critical
   测试:
     过滤: test_appends_land_on_warm_count_cache
@@ -92,6 +91,18 @@ seq 从 1 开始且 resume 拉全父事件致 seq 重复。修复后会话文件
   假设 会话文件已有大批事件（计数缓存已预热）
   当 连续追加多次且 `fork_point` 为根会话（无父）
   那么 每次追加落盘且 seq 严格连续、读取所见与追加次数一致
+
+场景: 帽下热路径追加不整文件重读（critical）（2026-09-28 bff91a2 复审 F-4
+  修订新增：真实读量见证，仅 linux——/proc/self/io rchar 可观测）
+  标签: critical
+  测试:
+    过滤: test_warm_cache_appends_do_not_reread_file
+    层级: 单元
+  假设 会话文件大于 256KB 尾窗且计数缓存已预热
+  当 连续追加 50 次
+  那么 读字节增量在尾窗预算内（每次追加只付尾窗读；计数缓存失守回落
+       `count_events` 全数会读出约 50 倍文件体积，rchar 对页缓存命中
+       同样计数、无法被缓存掩盖）
 
 ### Rule: concurrent-writer-seq — 并发写 seq 唯一
 

@@ -9,10 +9,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use crate::flock::FlockGuard;
 
 /// The recall window: at most this many entries are kept on disk (CC
 /// `MAX_HISTORY_ITEMS`).
@@ -37,53 +36,34 @@ pub struct HistoryLog {
     root: PathBuf,
 }
 
-/// An exclusive advisory lock guarding the whole-file rewrite, so two
-/// processes cannot interleave read→rename and lose each other's entries
-/// (review RO-4). Same discipline as `SessionStore`'s `FileLock`: without
-/// flock (Windows) this is a no-op and cross-process rewrite ordering stays
-/// undefined — recorded, not overstated.
-#[cfg(unix)]
-struct HistoryLock(std::fs::File);
-
-#[cfg(unix)]
-impl Drop for HistoryLock {
-    fn drop(&mut self) {
-        // LOCK_UN is best-effort: the OS releases the lock when the fd
-        // closes anyway. SAFETY: `flock` takes a raw fd from an owned File;
-        // the fd is valid for the lifetime of `self.0` and the syscall has
-        // no pointer arguments.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// Acquires the exclusive history lock on the ROOT DIRECTORY — not on
+/// The best-effort exclusive history lock on the ROOT DIRECTORY — not on
 /// `history.jsonl` itself: the rewrite publishes by rename, which swaps the
 /// file's inode, so a lock held on the old inode stops guarding anything
 /// (two writers could sit in the critical section on successive inodes).
 /// The directory inode is stable for the root's lifetime, so one flock
-/// serializes every rewrite through it, with no sidecar lock file to clean.
+/// serializes every submission through it, with no sidecar lock file to
+/// clean.
+///
+/// Flock REFUSAL degrades to `None` (review F-10): on a filesystem whose
+/// flock is unsupported, the pre-lock code recorded every submission and
+/// the lock must never turn that into a silent stop at the cap — the
+/// unlocked path re-accepts the narrow lost-entry window. A failure
+/// OPENING the root stays an error: that is a genuine I/O problem, not a
+/// missing locking feature. Without flock at all (Windows) this is `None`,
+/// the same recorded limitation as the session face's `FlockGuard`.
 #[cfg(unix)]
-fn lock_history(root: &std::path::Path) -> io::Result<HistoryLock> {
+fn lock_history_best_effort(root: &Path) -> io::Result<Option<FlockGuard>> {
     std::fs::create_dir_all(root)?;
-    let file = std::fs::File::open(root)?;
-    // SAFETY: see HistoryLock::drop.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(HistoryLock(file))
+    Ok(FlockGuard::lock_existing(root).ok())
 }
 
-/// No-op lock guard on platforms without flock (Windows): same recorded
-/// limitation as `SessionStore`'s `FileLock`. The rewrite still publishes
-/// atomically (temp + rename); only concurrent cross-process rewrites can
-/// lose a racing entry there.
+/// No-op lock on platforms without flock (Windows): same recorded
+/// limitation as the session face's `FlockGuard`. Every submission still
+/// publishes atomically (O_APPEND line or temp + rename); only concurrent
+/// cross-process submissions can lose a racing entry there.
 #[cfg(not(unix))]
-struct HistoryLock;
-
-#[cfg(not(unix))]
-fn lock_history(_path: &std::path::Path) -> io::Result<HistoryLock> {
-    Ok(HistoryLock)
+fn lock_history_best_effort(_root: &Path) -> io::Result<Option<FlockGuard>> {
+    Ok(None)
 }
 
 impl HistoryLog {
@@ -101,14 +81,17 @@ impl HistoryLog {
     }
 
     /// Appends one submitted line and trims the file back to
-    /// [`HISTORY_MAX_ENTRIES`]. Under the cap the write is a single
-    /// O_APPEND line — concurrent sessions never rewrite each other's
-    /// entries. At the cap EVERY submission rewrites the file (the count
-    /// never drops back below the cap), so that read-modify-write holds the
-    /// exclusive history lock across read→rename (review RO-4): without it,
-    /// two sessions interleaving in the window could drop each other's
-    /// just-appended entries. A blank display is refused — an empty
-    /// submission never enters history.
+    /// [`HISTORY_MAX_ENTRIES`]. EVERY submission holds the best-effort
+    /// history lock across the whole read→write decision (review F-1: the
+    /// under-cap O_APPEND path used to run unlocked, so an entry could land
+    /// on the old inode while a concurrent at-cap rewrite sat between its
+    /// re-read and its rename). Under the cap the write is still a single
+    /// O_APPEND line; at the cap the count never drops back below the cap,
+    /// so every submission there is a locked read→rename rewrite (review
+    /// RO-4). Without a working lock (no-flock platforms and filesystems,
+    /// review F-10's recorded degrade) cross-process submission ordering
+    /// stays undefined — recorded, not overstated. A blank display is
+    /// refused — an empty submission never enters history.
     ///
     /// # Errors
     ///
@@ -123,15 +106,11 @@ impl HistoryLog {
             display: display.to_owned(),
             session: session.to_owned(),
         };
-        let entries = self.read_all();
+        let _lock = lock_history_best_effort(&self.root)?;
+        let mut entries = self.read_all();
         if entries.len() < HISTORY_MAX_ENTRIES {
             return self.append_line(&entry);
         }
-        // The rewrite path's lock (review RO-4): the entry list is re-read
-        // under the lock so a concurrent session's entries that landed
-        // between the cap check and here are kept, not overwritten.
-        let _lock = lock_history(&self.root)?;
-        let mut entries = self.read_all();
         entries.push(entry);
         let drop = entries.len() - HISTORY_MAX_ENTRIES;
         entries.drain(..drop);
@@ -271,7 +250,7 @@ mod tests {
         // the exclusive history lock across read→rename (review RO-4): two
         // handles submitting concurrently at the cap keep every entry. Unix
         // only — without flock this guarantee does not exist (same recorded
-        // limitation as the session face's FileLock).
+        // limitation as the session face's FlockGuard).
         let (dir, _guard) = temp_root();
         let a = HistoryLog::new(&dir);
         let b = HistoryLog::new(&dir);
@@ -314,6 +293,78 @@ mod tests {
                 "b{i} survived the concurrent rewrites"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_concurrent_mixed_history_appends_no_loss() {
+        // The lock covers EVERY submission, not just the both-at-cap
+        // topology (review F-1): the old shape let a below-cap O_APPEND
+        // entry land on the old inode while a concurrent at-cap rewrite sat
+        // between its re-read and its rename. The witness is the two
+        // threads' FINAL submissions — the two most recent arrivals, which
+        // a swallowed window would drop (the trim only ever removes the
+        // oldest disk positions, never the newest arrivals).
+        let (dir, _guard) = temp_root();
+        let a = HistoryLog::new(&dir);
+        let b = HistoryLog::new(&dir);
+        for i in 0..(HISTORY_MAX_ENTRIES as u64 - 1) {
+            a.append(&format!("seed{i}"), "s0", ts(i))
+                .expect("seed appends");
+        }
+        let handle_a = std::thread::spawn(move || {
+            let mut last = String::new();
+            for i in 0..30u64 {
+                last = format!("mix-a{i}");
+                a.append(&last, "sa", ts(1000 + i)).expect("a appends");
+            }
+            last
+        });
+        let path = b.path();
+        let handle_b = std::thread::spawn(move || {
+            let mut last = String::new();
+            for i in 0..30u64 {
+                last = format!("mix-b{i}");
+                b.append(&last, "sb", ts(2000 + i)).expect("b appends");
+            }
+            last
+        });
+        let last_a = handle_a.join().expect("a joins");
+        let last_b = handle_b.join().expect("b joins");
+        // Disk order is oldest-first; parse the raw file so the newest
+        // arrivals are witnessed at the TAIL positions the trim protects.
+        let raw = std::fs::read_to_string(&path).expect("history file");
+        let entries: Vec<HistoryEntry> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(entries.len(), HISTORY_MAX_ENTRIES, "the cap holds");
+        let displays: std::collections::HashSet<&str> =
+            entries.iter().map(|e| e.display.as_str()).collect();
+        assert_eq!(
+            displays.len(),
+            HISTORY_MAX_ENTRIES,
+            "no duplicated or dropped entry in the mixed race"
+        );
+        // Arrival order: the 99 seeds land first (serially, before the
+        // threads start), then the 60 mix entries interleave. The cap trim
+        // drops the 59 OLDEST arrivals — all seeds — so every mix entry
+        // surviving is deterministic; a swallowed rewrite window would
+        // drop a mix entry while LATER arrivals survive.
+        for i in 0..30u64 {
+            assert!(
+                displays.contains(&format!("mix-a{i}").as_str()),
+                "a{i} survived the mixed race"
+            );
+            assert!(
+                displays.contains(&format!("mix-b{i}").as_str()),
+                "b{i} survived the mixed race"
+            );
+        }
+        assert!(
+            displays.contains(last_a.as_str()) && displays.contains(last_b.as_str()),
+            "both final submissions survive: (a={last_a}, b={last_b})"
+        );
     }
 
     #[test]

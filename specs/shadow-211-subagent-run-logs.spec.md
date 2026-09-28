@@ -227,7 +227,9 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
     过滤: test_concurrent_live_only_batches_child_log_dense
     层级: 单元
   当 同一 store 实例的两个克隆句柄并发向同一会话推全 live-only 子代理增量批
-  那么 子日志事件 seq 无重复且稠密，与分流批次总数一致
+  那么 子日志事件 seq 无重复且为稠密前缀（2026-09-28 bff91a2 复审 F-7 修订：
+  原文「与分流批次总数一致」超出测试见证——合约 213 去重游标下体量不作担保，
+  先到的 (ts,seq) 游标可把后到的整批合法丢弃；见证是稠密非体量）
 
 场景: Windows 保留设备名 id 不安全
   测试:

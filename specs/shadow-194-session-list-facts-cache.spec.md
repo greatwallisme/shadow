@@ -37,7 +37,12 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   2026-09-28 rollout 审核（RO-9）修订：原因词汇增加 `too-new`——版本比本二进制
   新的文件在列表面呈现为 too-new 降级行（`SessionDegraded::TooNew`），不再折入
   `corrupt` 误导运维（「文件损坏」与「需要升级 shadow」是两个事实）；load 面
-  同一文件本就报 `VersionTooNew`，两侧 reason 语义一致化；cli picker 消费随迁
+  同一文件本就报 `VersionTooNew`，两侧 reason 语义一致化；cli picker 消费随迁。
+  2026-09-28 bff91a2 复审（F-5）修订：too-new 门禁前置到 typed header 解析
+  **之前**（原始 version 全宽判定）——版本超出 `SessionVersion` u32 宽度的
+  文件在此前会因 typed 解析失败被 `.ok()?` 静默剔除（整行消失），修订后同样
+  呈现 too-new 降级行（行字段从原始 header 宽容提取，created_at 不可解析时
+  回落 stamp mtime）；facts 戳命中臂仍显健康行（既有 stamp 信任模型，不追）
 - 单会话查询面：`session_title` / `session_event_count` / `session_last_seq` 同走 facts
   读路径（戳命中即免全扫描），`--continue` 与启动 unclean-exit 检查共用面行为不变
 - 条数无上限（D2 定案）：沿用 mtime 降序 + UUIDv7 id 降序平手裁决，不引入扫描帽与分页
@@ -157,6 +162,17 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   假设 磁盘上存在版本号超出当前支持的会话文件
   当 调用 session_summaries
   那么 该会话以携带 `degraded` 原因 too-new 的条目出现且不中断其余会话列举
+
+场景: 版本超出 u32 宽度的会话仍呈现 too-new 降级行而非消失（2026-09-28
+  bff91a2 复审 F-5 修订新增）
+  测试:
+    过滤: test_list_face_u32_overflow_version_still_lists_too_new
+    层级: 单元
+  假设 会话 header 的 version 字段超出 `SessionVersion` 的 u32 宽度
+  （typed 解析必然失败）
+  当 调用 session_summaries
+  那么 该行以 too-new 降级出现且行字段从原始 header 宽容提取
+  （不再被 typed 解析失败静默剔除）
 
 场景: picker 灰行渲染与恢复拒绝
   测试: test_picker_renders_degraded_row_and_refuses_enter
