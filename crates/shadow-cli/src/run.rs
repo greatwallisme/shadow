@@ -1038,7 +1038,7 @@ pub(crate) fn resolve_web_search(
             }))
         }
         Ok(None) => Ok(None),
-        Err(error) => Err(format!("shadow: web search config error — {error}")),
+        Err(error) => Err(format!("web search config error — {error}")),
     }
 }
 
@@ -2060,9 +2060,12 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
         shadow_config::HookTimeoutPolicy::Pass => shadow_hooks::TimeoutPolicy::Pass,
         shadow_config::HookTimeoutPolicy::Block => shadow_hooks::TimeoutPolicy::Block,
     };
-    // The event name was validated at resolution time; carrying the parse
-    // across crates would need a typed HookEntry, so a divergence (version
-    // skew) is a classified startup error here, never a silent re-label.
+    // The event name is validated at resolution time by the SAME
+    // `HookEvent::from_str` inside `shadow_config::resolve_hook_entry`, so
+    // this parse cannot fail: what this re-arm documents is the cross-crate
+    // invariant (config-side validation is the single gate). A divergence
+    // here would be a version-skew bug, not user input — it panics rather
+    // than silently re-labeling the hook entry.
     let Ok(event) = shadow_hooks::HookEvent::from_str(&entry.event) else {
         unreachable!("hooks_from_config validated the event name");
     };
@@ -2106,9 +2109,9 @@ fn bash_command_prefix_from_config(config: &shadow_config::Config) -> Option<Str
         Some(toml::Value::String(prefix)) if prefix.is_empty() => None,
         Some(toml::Value::String(prefix)) => Some(prefix.clone()),
         Some(other) => {
-            eprintln!(
+            err_out(format!(
                 "shadow: ignoring `tools.bash.command_prefix`: expected a string, got `{other}`"
-            );
+            ));
             None
         }
     }
@@ -2358,8 +2361,9 @@ fn warn_stripped_security_keys(config: &shadow_config::Config) {
 /// Emits a structured failure for a `run` invocation: with `--json` a
 /// `{"ok":false,...}` report on stdout (never a zero-byte stdout), otherwise
 /// the diagnostic on stderr — every pre-turn failure path must report the same
-/// way (contract 052).
-fn fail(json: bool, message: &str, code: u8) -> ExitCode {
+/// way (contract 052). `pub(crate)` so the dispatch face's selection-class
+/// refusal (bare `--resume` in run mode) rides this single reporter too.
+pub(crate) fn fail(json: bool, message: &str, code: u8) -> ExitCode {
     if json {
         let report = serde_json::json!({ "ok": false, "error": message });
         crate::out(serde_json::to_string(&report).expect("report serializes"));
@@ -2639,16 +2643,13 @@ pub(crate) fn apply_memory_instructions_for_profile(
     // that did not describe what the model received (double-read TOCTOU,
     // review finding 6). The shared `MemoryLayerAssembly` carries both
     // faces of the same read.
-    let assembly = if startup_profile.is_minimal() {
-        // Contract 206: the resolver is a discovery face — zero calls under
-        // Minimal, so the layer stays empty and no truncation warning can
-        // exist (nothing was read).
-        None
-    } else {
-        memory_store
-            .as_ref()
-            .map(shadow_core::memory::memory_layer_with_truncation)
-    };
+    // Minimal never reaches here (the arm above already returned): the
+    // memory resolver is a discovery face with zero calls under the
+    // profile, so the truncation-warning read cannot exist on that path
+    // (contract 206) — no dead re-check of the same predicate.
+    let assembly = memory_store
+        .as_ref()
+        .map(shadow_core::memory::memory_layer_with_truncation);
     let layer = assembly
         .as_ref()
         .map_or_else(String::new, |assembly| assembly.layer.clone());
@@ -3198,10 +3199,43 @@ pub async fn run(
             // any more than it does in the TUI).
             let summaries = store.session_summaries();
             let Some(latest) = crate::interactive::continue_target(&summaries) else {
-                err_out("shadow: --continue found no resumable session in this project");
-                return ExitCode::from(2);
+                // A selection-class failure reports the same way as every
+                // pre-turn failure (contract 052/009): `--json` emits the
+                // `{"ok":false,...}` report on stdout, never a bare exit.
+                return fail(
+                    json,
+                    "--continue found no resumable session in this project",
+                    2,
+                );
             };
             Some(latest)
+        }
+        // The startup `--resume <value>` rides the SAME `/resume` lexer as
+        // the TUI (contract 192): UUID exact, unique title, multi-hit and
+        // no-hit are all classified HERE — the raw value never reaches
+        // `store.resume` unfiltered.
+        crate::ResumeSelection::Id(raw) => {
+            match crate::interactive::resolve_resume_arg(&store, raw) {
+                crate::interactive::ResumeMatch::Exact(id) => Some(id),
+                crate::interactive::ResumeMatch::Ambiguous(title) => {
+                    let hits = crate::interactive::resume_title_hits(&store, &title);
+                    return fail(
+                        json,
+                        &format!(
+                            "--resume `{title}` matches multiple sessions: {}",
+                            hits.join(", ")
+                        ),
+                        2,
+                    );
+                }
+                crate::interactive::ResumeMatch::NotFound => {
+                    return fail(
+                        json,
+                        &format!("--resume `{raw}` matches no session in this project"),
+                        2,
+                    );
+                }
+            }
         }
         other => other.session_id().map(str::to_owned),
     };
@@ -3277,11 +3311,19 @@ pub async fn run(
     if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
         return fail(json, &e, 2);
     }
-    let Ok(accepts_images) = resolve_accepts_images(provider.capability(), config.as_ref()) else {
-        let e = accept_images_override(config.as_ref())
-            .err()
-            .unwrap_or_default();
+    // `[features]` switches (contract 193): resolved at the entry like the
+    // limits above (139 discipline — a mistyped value is a classified
+    // startup failure), so `--json` reports `{"ok":false,...}` and the
+    // assembly factory's re-arm panic stays unreachable-by-construction.
+    if let Err(e) = shadow_config::checkpointing_from_config(config.as_ref()) {
         return fail(json, &e, 2);
+    }
+    let accepts_images = match resolve_accepts_images(provider.capability(), config.as_ref()) {
+        Ok(accepts) => accepts,
+        // One parse, one error: the resolver already classifies the
+        // override failure, so no second `accept_images_override` pass to
+        // fish the message back out (shadow-cli review CLI-16).
+        Err(e) => return fail(json, &e, 2),
     };
     let context = gated_context(
         cwd.clone(),

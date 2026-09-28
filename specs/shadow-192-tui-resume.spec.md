@@ -51,6 +51,13 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
 - CLI 面：新增全局 flag `-c/--continue`（当前项目 store 内 mtime 最近会话直接恢复）；
   `--resume` 改为可选值 flag（无值打开 picker，有值按 `/resume` 同词法解析 UUID|标题）；
   `shadow-contract` `cli_surface` 快照 v4→v5 走版本化变更，`tests/cli_contract.rs` 同步
+- 启动面 resume 词法（2026-09-29 修订注，shadow-cli 审核 CLI-2/13 定夺）：run/interactive
+  启动面的 `--resume <值>` 兑现上行「按 `/resume` 同词法解析 UUID|标题」——
+  `resolve_resume_arg` 单源接入启动面；UUID 精确命中直接恢复（含仅头文件与超限文件：
+  精确引用属显式意图，放行至 `store.resume` 由其精确错误口径拒绝——仅头文件 0 事件
+  恢复是有意设计，resolve_resume_arg 注释随此语义订正，CLI-13）；标题唯一命中恢复；
+  标题多命中：interactive 以该标题预填打开 picker、run 分类报错并列出全部命中会话 id
+  （退出码 2，不静默选一）；未知标题/无命中：分类报错，run `--json` 出 `{"ok":false,...}`
 - 预览面：`p` 键渲染选中会话尾部 transcript 只读投影（store 读侧投影文本行，上限 400 行）
 
 ## 边界
@@ -138,6 +145,30 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   假设 store 内存在至少一个会话
   当 以无值 resume 标志启动交互模式
   那么 启动期进入 picker 而非新会话
+
+场景: --resume 标题唯一命中恢复
+  测试: test_run_resume_title_unique_resumes
+  假设 store 内存在带 user 标题 "my-title" 的会话
+  当 以 `--resume my-title` 启动
+  那么 恢复该会话且 session id 与标题所属文件一致
+
+场景: --resume 标题多命中 run 列候选
+  测试: test_run_resume_title_ambiguous_lists_candidates
+  假设 store 内两个会话带同名标题 "shared"
+  当 以 `--resume shared` 启动 run 模式
+  那么 退出码为 2 且报错列出全部命中会话 id（不静默选一）
+
+场景: --resume 标题多命中 interactive 预填 picker
+  测试: test_interactive_resume_title_ambiguous_prefills_picker
+  假设 store 内两个会话带同名标题
+  当 以该标题解析启动面 resume 参数
+  那么 解析为歧义命中且 picker 以该标题为过滤词预填打开
+
+场景: --resume 未知标题分类报错
+  测试: test_run_resume_title_unknown_reports
+  假设 store 内无标题 "no-such" 的会话
+  当 以 `--resume no-such` 启动 run `--json`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码非零
 
 场景: Ctrl+F 键 fork 式恢复派生新 id
   测试: test_picker_fork_keys_new_session_id

@@ -43,7 +43,11 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   codex-rewind 同型尽力而为——备份是安全网不是闸门）；恢复侧 IO 失败按跳过计数
 - 开关：配置键 `features.checkpointing`（bool，默认 true，纳入安全键白名单与 [features] 段文档，
   008 合并序不变；键新增伴随 `shadow-contract` 配置快照的版本化变更，034 先例）；
-  关闭时不落 blob 不追加事件，`/rewind` 输出不可用 notice
+  关闭时不落 blob 不追加事件，`/rewind` 输出不可用 notice。
+  2026-09-29 修订注（shadow-cli 审核 CLI-1）：`[features]` 段误配（非布尔值/未知键）为
+  分类启动失败——四入口装配前预解析 `checkpointing_from_config`（139 类型严格同形：
+  入口解析、工厂再武装），run `--json` 出 `{"ok":false,...}` report，工厂内 panic 形态
+  退役（行为场景钉 009）
 - 跟踪集合：无独立状态文件——等于会话事件流内全部 `FileCheckpoint` 的路径并集，
   resume/fork 恢复时从事件流重建（003 append-only 单源纪律，与缓存诊断回种同型）
 - 对话回退：复用 `store.fork`（fork_at = 该快照 seq；fork_at 语义=最后继承的父事件 seq，含端点，

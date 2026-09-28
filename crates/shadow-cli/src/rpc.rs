@@ -276,6 +276,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }
+    // `[features]` switches (contract 193): resolved at the entry like the
+    // limits above (139 discipline) — the assembly factory only re-arms.
+    if let Err(e) = shadow_config::checkpointing_from_config(config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return ExitCode::from(2);
+    }
     let accepts_images =
         match crate::run::resolve_accepts_images(provider.capability(), config.as_ref()) {
             Ok(flag) => flag,

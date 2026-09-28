@@ -30,6 +30,11 @@ cwd/shadow.rules 不读配置键）、`resolve_effort` 对非字符串值静默�
 - **删除 `Config::effort_default()`**（零生产消费者，NEVER 规则：删除无用代码）；消费方
   （config_init round-trip 测试）改用 `get_str("effort.default")` 断言同一事实，round-trip
   守卫语义不变
+- **入口预解析家族扩展（2026-09-29 修订注，shadow-cli 审核 CLI-1）**：`checkpointing_from_config`
+  加入「入口解析、工厂再武装」家族——四入口（run/rpc/serve/interactive）在 `gated_context`
+  装配前预解析，`[features]` 误配为分类启动失败（run `--json` 出 `{"ok":false,...}` report，
+  工厂内 panic 形态退役）；行为场景钉 009，本合约不改场景
+<!-- lint-ack: decision-coverage — 跨合约 authoring 指令：行为覆盖在 009 的「[features] 误配出分类 report」场景（test_run_json_features_misconfig_reports），本条为纪律出处合约的修订注 -->
 
 ## 边界
 

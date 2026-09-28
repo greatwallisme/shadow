@@ -15,6 +15,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use shadow_core::agent::{AgentLoop, Clock, SystemClock};
 use shadow_core::tooling::builtin_registry;
 use shadow_core::tooling::run_shell_direct;
+use shadow_tui::complete::fuzzy_score;
 use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
     probe_keyboard_enhancement,
@@ -166,29 +167,38 @@ impl DialogApprovalGate {
     }
 }
 
-pub async fn run(
-    selection: crate::ResumeSelection,
-    no_approve: bool,
-    debug: bool,
-    startup_profile: shadow_protocol::StartupProfile,
-) -> ExitCode {
-    let mut session_id: Option<String> = None;
-    // The contract-192 startup faces resolve BEFORE the assembly: which
-    // session (if any) to resume, whether the picker pre-opens, and the
-    // unclean-exit notice — all read from ONE summaries pass.
-    let store = crate::run::session_store();
+/// The contract-192 startup faces, resolved in ONE summaries pass before
+/// the assembly: which session (if any) to resume, whether the picker
+/// pre-opens, and the unclean-exit notice. `Err` is the classified startup
+/// error message (the caller exits 2 with it).
+fn resolve_startup_faces(
+    selection: &crate::ResumeSelection,
+    store: &shadow_rollout::SessionStore,
+) -> Result<(Option<String>, StartupFace), String> {
     let summaries = store.session_summaries();
-    let startup_resume: Option<String> = match &selection {
+    let mut startup = StartupFace::default();
+    let startup_resume: Option<String> = match selection {
         crate::ResumeSelection::Continue => {
             let Some(id) = continue_target(&summaries) else {
-                err_out("shadow: --continue found no resumable session in this project");
-                return ExitCode::from(2);
+                return Err("--continue found no resumable session in this project".to_owned());
             };
             Some(id)
         }
+        // The startup `--resume <value>` rides the SAME `/resume` lexer as
+        // the TUI command arm (contract 192): exact ids resume, ambiguous
+        // titles prefill the picker (the same channel the bare `--resume`
+        // face uses), and no match is the classified startup error — the
+        // raw value never reaches `store.resume` unfiltered.
+        crate::ResumeSelection::Id(raw) => match resolve_startup_resume(store, raw) {
+            Ok(StartupResume::Resume(id)) => Some(id),
+            Ok(StartupResume::PickerPrefill(filter)) => {
+                startup.picker_prefill = Some(filter);
+                None
+            }
+            Err(message) => return Err(message),
+        },
         other => other.session_id().map(str::to_owned),
     };
-    let mut startup = StartupFace::default();
     if startup_resume.is_none() {
         if let crate::ResumeSelection::Picker = selection {
             // `--resume` with no value: the picker pre-opens over a fresh
@@ -212,6 +222,26 @@ pub async fn run(
             }
         }
     }
+    Ok((startup_resume, startup))
+}
+
+pub async fn run(
+    selection: crate::ResumeSelection,
+    no_approve: bool,
+    debug: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> ExitCode {
+    let mut session_id: Option<String> = None;
+    let store = crate::run::session_store();
+    // The contract-192 startup faces resolve BEFORE the assembly (one
+    // summaries pass — see [`resolve_startup_faces`]).
+    let (startup_resume, startup) = match resolve_startup_faces(&selection, &store) {
+        Ok(faces) => faces,
+        Err(message) => {
+            err_out(format!("shadow: {message}"));
+            return ExitCode::from(2);
+        }
+    };
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
     // outside `build_agent` so the receiver belongs to the loop task alone.
@@ -349,6 +379,11 @@ struct TuiAssembly {
     /// Minimal profile, contract 207) — carried to the loop for the
     /// `/experimental` arm.
     flags: Option<std::sync::Arc<shadow_flags::FlagState>>,
+    /// The project-trust gate as resolved by build_agent's ONE config read:
+    /// the skill discovery face consumes this instead of re-reading the
+    /// config (a second `load_config()` was duplicate I/O, a TOCTOU window
+    /// and a masked startup failure — shadow-cli review CLI-9).
+    project_trusted: bool,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -442,6 +477,9 @@ async fn build_agent(
     // the classified startup error, never the gated_context panic the
     // other three entries pre-empt.
     shadow_config::resolve_tool_limits(config.as_ref())?;
+    // `[features]` switches (contract 193): resolved at the entry like the
+    // limits above (139 discipline) — the assembly factory only re-arms.
+    shadow_config::checkpointing_from_config(config.as_ref())?;
     let accepts_images =
         crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
     let context = crate::run::gated_context(
@@ -636,6 +674,9 @@ async fn build_agent(
     // 30-day retention sweep ride the shared assembly helper. The
     // session-identity cell is set per-branch AFTER the id resolves.
     crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
+    let project_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
     if resume.is_some() {
         Ok(TuiAssembly {
             agent,
@@ -653,6 +694,7 @@ async fn build_agent(
             startup,
             startup_profile: effective_profile,
             flags,
+            project_trusted,
         })
     } else {
         let store = crate::run::session_store();
@@ -687,6 +729,7 @@ async fn build_agent(
             startup,
             startup_profile,
             flags,
+            project_trusted,
         })
     }
 }
@@ -754,6 +797,7 @@ async fn run_tui(
         startup,
         startup_profile,
         flags,
+        project_trusted,
     } = assembled;
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
@@ -883,7 +927,7 @@ async fn run_tui(
     {
         crate::wire_memory_session(recaller, store, session_id.clone(), Some(memory_tx.clone()));
     }
-    let (skills, skill_errors) = discover_skills(startup_profile);
+    let (skills, skill_errors) = discover_skills(startup_profile, project_trusted);
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
     }
@@ -1677,10 +1721,13 @@ pub(crate) enum ResumeMatch {
 }
 
 /// Resolves one `/resume` argument (contract 192): a well-formed UUID is
-/// matched against the store directly (an id the summaries skipped —
-/// header-only, oversized — is NotFound, not a crash); anything else is an
-/// EXACT title match over the resumable list, unique hits resuming and
-/// multi-hits prefilling the picker.
+/// matched against the store directly — an exact reference is explicit
+/// operator intent, so a file the summaries skipped (header-only, oversized)
+/// still resolves Exact and any refusal surfaces from `store.resume` itself
+/// (the picker refuses degraded rows at the list stage instead; the two
+/// faces intentionally differ — contract 194 revision note). Anything else
+/// is an EXACT title match over the resumable list, unique hits resuming
+/// and multi-hits prefilling the picker.
 #[must_use]
 pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str) -> ResumeMatch {
     if uuid::Uuid::parse_str(arg).is_ok() {
@@ -1692,21 +1739,49 @@ pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str
             Err(_) => ResumeMatch::NotFound,
         };
     }
-    let hits: Vec<String> = store
-        .session_summaries()
-        .into_iter()
-        .filter(|summary| {
-            summary
-                .title
-                .as_ref()
-                .is_some_and(|title| title.title == arg)
-        })
-        .map(|summary| summary.session_id)
-        .collect();
+    let hits = resume_title_hits(store, arg);
     match hits.len() {
         1 => ResumeMatch::Exact(hits.into_iter().next().unwrap_or_default()),
         0 => ResumeMatch::NotFound,
         _ => ResumeMatch::Ambiguous(arg.to_owned()),
+    }
+}
+
+/// The EXACT-title hit list over the resumable summaries (contract 192):
+/// the single title filter both [`resolve_resume_arg`]'s classification and
+/// the run face's candidate listing consume — one matcher, never two.
+pub(crate) fn resume_title_hits(store: &shadow_rollout::SessionStore, title: &str) -> Vec<String> {
+    store
+        .session_summaries()
+        .into_iter()
+        .filter(|summary| summary.title.as_ref().is_some_and(|t| t.title == title))
+        .map(|summary| summary.session_id)
+        .collect()
+}
+
+/// The interactive startup face a `--resume <value>` resolves to (contract
+/// 192): a direct resume, or a picker pre-open carrying the filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartupResume {
+    /// Resume this session id directly.
+    Resume(String),
+    /// Pre-open the picker with this filter text (the same channel the
+    /// bare `--resume` face uses).
+    PickerPrefill(String),
+}
+
+/// Resolves the interactive startup `--resume <value>` through the SAME
+/// `/resume` lexer ([`resolve_resume_arg`]): exact ids resume, ambiguous
+/// titles prefill the picker, and no match is the caller's classified
+/// startup error.
+pub(crate) fn resolve_startup_resume(
+    store: &shadow_rollout::SessionStore,
+    raw: &str,
+) -> Result<StartupResume, String> {
+    match resolve_resume_arg(store, raw) {
+        ResumeMatch::Exact(id) => Ok(StartupResume::Resume(id)),
+        ResumeMatch::Ambiguous(filter) => Ok(StartupResume::PickerPrefill(filter)),
+        ResumeMatch::NotFound => Err(format!("no session matches `{raw}`")),
     }
 }
 
@@ -1808,20 +1883,15 @@ pub(crate) fn filtered_resume_rows(
                 .map(|title| title.title.clone())
                 .or_else(|| summary.first_prompt.clone())
                 .unwrap_or_default();
-            is_subsequence(&needle, &title_line.to_lowercase())
-                || is_subsequence(&needle, &summary.session_id)
+            // The 142 completion matcher's rule, single-sourced (contract
+            // 192): `fuzzy_score` is case-insensitive and accepts exactly
+            // the ordered-subsequence matches, so the filter semantics are
+            // unchanged — no private re-derivation.
+            fuzzy_score(&title_line, &needle).is_some()
+                || fuzzy_score(&summary.session_id, &needle).is_some()
         })
         .map(|summary| resume_picker_row(summary, now))
         .collect()
-}
-
-/// Case-insensitive subsequence test (the 142 completion matcher's rule):
-/// every needle char must appear in order in the haystack.
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut chars = haystack.chars();
-    needle
-        .chars()
-        .all(|needle_char| chars.any(|haystack_char| haystack_char == needle_char))
 }
 
 /// Opens the picker from the store's fresh list (contract 192): the
@@ -1898,7 +1968,7 @@ pub(crate) fn filtered_rewind_rows(
     all.iter()
         .filter_map(|checkpoint| {
             let title = rewind_title_line(checkpoint);
-            if !needle.is_empty() && !is_subsequence(&needle, &title.to_lowercase()) {
+            if !needle.is_empty() && fuzzy_score(&title, &needle).is_none() {
                 return None;
             }
             let files_label = if checkpoint.files.is_empty() {
@@ -1979,14 +2049,21 @@ pub(crate) fn refresh_rewind_rows(model: &mut Model, all: &[shadow_rollout::Chec
 pub(crate) fn rewind_choice_options(has_files: bool) -> Vec<String> {
     if has_files {
         vec![
-            "restore code + conversation".to_owned(),
-            "restore conversation only".to_owned(),
-            "restore code only".to_owned(),
+            REWIND_LABEL_CODE_AND_CONVERSATION.to_owned(),
+            REWIND_LABEL_CONVERSATION.to_owned(),
+            REWIND_LABEL_CODE.to_owned(),
         ]
     } else {
-        vec!["restore conversation only".to_owned()]
+        vec![REWIND_LABEL_CONVERSATION.to_owned()]
     }
 }
+
+/// The rewind option labels (contract 193): the single vocabulary both the
+/// choice list and its parse consume — a label edit can no longer silently
+/// degrade a rewind to the conversation-only arm (shadow-cli review CLI-15).
+const REWIND_LABEL_CODE: &str = "restore code only";
+const REWIND_LABEL_CODE_AND_CONVERSATION: &str = "restore code + conversation";
+const REWIND_LABEL_CONVERSATION: &str = "restore conversation only";
 
 /// The rewind halves one execution performs (contract 193's three
 /// choices; the option label is the single source, this is its parse).
@@ -2004,8 +2081,11 @@ enum RewindMode {
 #[must_use]
 fn rewind_mode(label: &str) -> RewindMode {
     match label {
-        "restore code only" => RewindMode::Code,
-        "restore code + conversation" => RewindMode::CodeAndConversation,
+        REWIND_LABEL_CODE => RewindMode::Code,
+        REWIND_LABEL_CODE_AND_CONVERSATION => RewindMode::CodeAndConversation,
+        // The conversation label and any unknown text fall here: the choice
+        // list is the only label producer, and the round-trip test pins its
+        // parse (a label edit cannot silently change a rewind's meaning).
         _ => RewindMode::Conversation,
     }
 }
@@ -2583,10 +2663,14 @@ impl LiveTurnFlusher {
             .filter(|event| event.seq > self.cursor)
             .collect();
         self.skipped.clear();
+        // An empty mirror (everything the producer had has already landed)
+        // anchors PAST the cursor, so the next live event `cursor + 1` is
+        // accepted by the contiguous rule instead of parked in `skipped`
+        // (shadow-cli review CLI-17: the defensive empty-state).
         self.next_seq = self
             .pending
             .last()
-            .map_or(self.cursor, |event| event.seq + 1);
+            .map_or(self.cursor + 1, |event| event.seq + 1);
     }
 }
 
@@ -7387,24 +7471,27 @@ fn mcp_pending_count(
 /// project-content surface. Parse errors are diagnostics, not fatal.
 /// Contract 207: Minimal skips the discovery face entirely — zero
 /// `SkillLoader` calls, so the menu's skill area is empty and no parse
-/// diagnostic can exist.
+/// diagnostic can exist. The trust bit rides the assembly's ONE config read
+/// (the [`TuiAssembly`] field) — a second `load_config()` here was duplicate
+/// I/O, a TOCTOU window and a masked startup failure (shadow-cli review
+/// CLI-9, the same shape the effort path retired).
 fn discover_skills(
     startup_profile: shadow_protocol::StartupProfile,
+    project_trusted: bool,
 ) -> (Vec<shadow_skills::Skill>, Vec<String>) {
     if startup_profile.is_minimal() {
         return (Vec::new(), Vec::new());
     }
-    let config = crate::run::load_config().ok();
-    let trusted = config
-        .as_ref()
-        .is_some_and(shadow_config::Config::project_trusted);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // The resolver's None ("no home determinable") passes through untouched:
     // the loader then skips the global tier entirely — never a CWD-relative
     // stand-in, which would let a repo-supplied directory impersonate the
     // operator's globals (review 2026-09-01 on commit 082b5d2).
-    let loader =
-        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted);
+    let loader = shadow_skills::SkillLoader::new(
+        cwd,
+        crate::completion::global_skills_dir(),
+        project_trusted,
+    );
     let (skills, mut errors) = loader.discover();
     // The untrusted skip hint rides the same notice channel, single-sourced
     // on the loader: without it a trust-gated skip is indistinguishable
@@ -11167,6 +11254,112 @@ mod tests {
         );
         // Draining is complete: a second drain is empty (no re-land).
         assert!(!flusher.has_residue(), "the drain is one-shot");
+    }
+
+    #[test]
+    fn test_flusher_resync_empty_mirror_accepts_next_seq() {
+        // The empty-mirror hardening (shadow-cli review CLI-17): when the
+        // producer mirror carries NOTHING unlanded (every event already on
+        // disk), the re-baseline anchors `next_seq` PAST the cursor, so the
+        // next live event is accepted by the contiguous rule instead of
+        // being parked in `skipped` (the pre-fix empty state anchored ON
+        // the cursor and would freeze mid-turn persistence until settle).
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: "chunk".to_owned(),
+            },
+            origin: None,
+        };
+        flusher.resync_from(Vec::new());
+        flusher.push(event(1));
+        assert!(
+            flusher.skipped.is_empty(),
+            "the first post-resync event is accepted, not parked"
+        );
+        assert_eq!(flusher.pending.len(), 1, "the event joined the pending run");
+    }
+
+    #[test]
+    fn test_rewind_options_round_trip_modes() {
+        // The label single-source (shadow-cli review CLI-15): every label
+        // the choice list produces parses back to a DISTINCT rewind half,
+        // so a label edit cannot silently degrade a rewind to the
+        // conversation-only arm.
+        assert_eq!(
+            super::rewind_mode(super::REWIND_LABEL_CODE),
+            super::RewindMode::Code
+        );
+        assert_eq!(
+            super::rewind_mode(super::REWIND_LABEL_CODE_AND_CONVERSATION),
+            super::RewindMode::CodeAndConversation
+        );
+        assert_eq!(
+            super::rewind_mode(super::REWIND_LABEL_CONVERSATION),
+            super::RewindMode::Conversation
+        );
+        let with_files = super::rewind_choice_options(true);
+        let modes: Vec<super::RewindMode> = with_files
+            .iter()
+            .map(|label| super::rewind_mode(label))
+            .collect();
+        assert_eq!(
+            modes,
+            vec![
+                super::RewindMode::CodeAndConversation,
+                super::RewindMode::Conversation,
+                super::RewindMode::Code,
+            ],
+            "the full triple parses back distinct halves: {with_files:?}"
+        );
+        let without_files = super::rewind_choice_options(false);
+        assert_eq!(
+            super::rewind_mode(&without_files[0]),
+            super::RewindMode::Conversation,
+            "the empty-file checkpoint offers only the conversation arm"
+        );
+        assert_eq!(
+            super::rewind_mode("an unknown label"),
+            super::RewindMode::Conversation,
+            "the defensive fallback stays the conversation arm"
+        );
+    }
+
+    #[test]
+    fn test_interactive_resume_title_ambiguous_prefills_picker() {
+        // CLI-2 (shadow-cli review): the interactive startup `--resume
+        // <value>` resolves through the SAME lexer as `/resume` — a title
+        // shared by two sessions resolves to the picker prefill (the same
+        // channel the bare `--resume` face uses), an unknown value is the
+        // classified startup error, and the run face's candidate listing
+        // sees every hit through the same single title matcher.
+        let (store, _dir) = temp_store();
+        for prompt in ["first", "second"] {
+            let id = store
+                .create("m", shadow_protocol::StartupProfile::Full)
+                .expect("creates");
+            store.append(&id, &prompt_event(prompt)).expect("appends");
+            super::rename_session(&store, &id, "shared title").expect("renames");
+        }
+        assert_eq!(
+            super::resolve_startup_resume(&store, "shared title"),
+            Ok(super::StartupResume::PickerPrefill(
+                "shared title".to_owned()
+            ))
+        );
+        assert_eq!(
+            super::resolve_startup_resume(&store, "no such title"),
+            Err("no session matches `no such title`".to_owned())
+        );
+        assert_eq!(
+            super::resume_title_hits(&store, "shared title").len(),
+            2,
+            "the run face's candidate listing sees both hits"
+        );
     }
 
     #[test]
@@ -17409,7 +17602,8 @@ mod tests {
         // completion menu's skill area has zero entries. The Full control
         // proves the fixture is discoverable both as a layer and as menu
         // entries.
-        let (skills, errors) = super::discover_skills(shadow_protocol::StartupProfile::Minimal);
+        let (skills, errors) =
+            super::discover_skills(shadow_protocol::StartupProfile::Minimal, false);
         assert!(skills.is_empty(), "zero skills discovered under Minimal");
         assert!(errors.is_empty(), "zero discovery diagnostics exist");
         let sources = crate::completion::build_sources(

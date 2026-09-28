@@ -268,6 +268,9 @@ async fn assemble_driver(
     // entry (same failure semantics as `run` — a mistyped value fails the
     // serve assembly, 139 discipline).
     shadow_config::resolve_tool_limits(config.as_ref())?;
+    // `[features]` switches (contract 193): resolved at the entry like the
+    // limits above (139 discipline) — the assembly factory only re-arms.
+    shadow_config::checkpointing_from_config(config.as_ref())?;
     // `no_approve = false` is fixed for serve (see module docs): a remote
     // client never rides the operator's terminal trust override.
     let accepts_images =

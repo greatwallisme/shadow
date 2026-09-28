@@ -63,7 +63,7 @@ fn test_unreachable_hook_event_rejected_before_provider() {
     // the classified hook error, never the downstream "no API key" mask.
     let (dir, _guard) = temp_root_with_config("[hooks.session_end]\ncommand = \"echo x\"\n");
     let output = Command::new(binary())
-        .env("SHADOW_PROJECT_TRUST", "1")
+        .env_remove("SHADOW_TRUST_PROJECT")
         .env("SHADOW_CONFIG_DIR", &dir)
         .env("HOME", &dir)
         .current_dir(&dir)
@@ -87,7 +87,7 @@ fn test_broken_toml_surfaces_parse_error() {
     // provider's "no API key configured".
     let (dir, _guard) = temp_root_with_config("not valid toml =====");
     let output = Command::new(binary())
-        .env("SHADOW_PROJECT_TRUST", "1")
+        .env_remove("SHADOW_TRUST_PROJECT")
         .env("SHADOW_CONFIG_DIR", &dir)
         .env("HOME", &dir)
         .current_dir(&dir)
@@ -685,6 +685,226 @@ fn test_cli_resume_session() {
     assert!(
         stdout.contains("\"type\":\"text_delta\""),
         "restored history is emitted to stdout"
+    );
+}
+
+/// Seeds one session carrying a `user` title into `<dir>/.shadow`.
+fn seed_titled_session(dir: &Path, title: &str) -> String {
+    let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+    let session_id = store
+        .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+        .expect("session creates");
+    store
+        .append(
+            &session_id,
+            &Event {
+                seq: 1,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::SessionTitleSet {
+                    title: title.to_owned(),
+                    source: "user".to_owned(),
+                },
+                origin: None,
+            },
+        )
+        .expect("title appends");
+    session_id
+}
+
+#[test]
+fn test_run_json_features_misconfig_reports() {
+    // shadow-cli review CLI-1: a `[features]` misconfiguration is a
+    // classified startup failure through the single reporter — `--json`
+    // emits `{"ok":false,...}` and exits 2, never the gated_context
+    // factory panic (exit 101 with a zero-byte stdout).
+    let (dir, _guard) = temp_root_with_config("[features]\ncheckpointing = 3\n");
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("\"ok\":false"),
+        "the json report is emitted: {stdout}"
+    );
+}
+
+#[test]
+fn test_run_config_error_single_prefix() {
+    // shadow-cli review CLI-7: the error string is bare at the source — the
+    // non-json face gets exactly one `shadow: ` prefix (from the single
+    // reporter), and the json face's error field carries none (the same
+    // face the precheck path presents after its strip).
+    let (dir, _guard) =
+        temp_root_with_config("[web.search.tavily]\napi_key_env = \"SHADOW_CLI_TEST_UNSET_KEY\"\n");
+    let fixture = write_fixture(&dir);
+    let spawn = |args: &[&str]| {
+        Command::new(binary())
+            .env_remove("SHADOW_TRUST_PROJECT")
+            .env("SHADOW_CONFIG_DIR", &dir)
+            .env("HOME", &dir)
+            .current_dir(&dir)
+            .args(args)
+            .arg(&fixture)
+            .output()
+            .expect("shadow run spawns")
+    };
+    let plain = spawn(&["run", "hi", "--fixture"]);
+    assert_eq!(plain.status.code(), Some(2), "classified exit");
+    let stderr = String::from_utf8(plain.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("shadow: web search config error"),
+        "the classified error is present: {stderr}"
+    );
+    assert!(
+        !stderr.contains("shadow: shadow:"),
+        "exactly one prefix, never doubled: {stderr}"
+    );
+    let json = spawn(&["run", "hi", "--json", "--fixture"]);
+    assert_eq!(json.status.code(), Some(2), "classified exit");
+    let stdout = String::from_utf8(json.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("\"ok\":false"),
+        "the json report is emitted: {stdout}"
+    );
+    assert!(
+        !stdout.contains("shadow: "),
+        "the json error field carries no prefix: {stdout}"
+    );
+}
+
+#[test]
+fn test_run_json_continue_empty_store_reports() {
+    // shadow-cli review CLI-3: a selection-class failure with no resumable
+    // session reports through the single reporter — `--json` stdout carries
+    // the report (the zero-byte stdout form is retired), exit 2.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--continue", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(stdout.contains("\"ok\":false"), "report emitted: {stdout}");
+}
+
+#[test]
+fn test_run_json_bare_resume_reports() {
+    // shadow-cli review CLI-3: the bare `--resume` refusal in run mode is a
+    // selection-class failure through the single reporter — `--json` stdout
+    // carries `{"ok":false,...}` (the bare stderr-only exit is retired).
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--resume", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(stdout.contains("\"ok\":false"), "report emitted: {stdout}");
+}
+
+#[test]
+fn test_run_resume_title_unique_resumes() {
+    // shadow-cli review CLI-2 / contract 192: the startup `--resume <title>`
+    // rides the same lexer as `/resume` — a unique user title resumes that
+    // session (previously the raw string went straight to store.resume and
+    // always failed).
+    let (dir, _guard) = temp_root();
+    let session_id = seed_titled_session(&dir, "my pretty title");
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args([
+            "run",
+            "hi",
+            "--json",
+            "--resume",
+            "my pretty title",
+            "--fixture",
+        ])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(output.status.success(), "the titled resume succeeds");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        report["session_id"], session_id,
+        "the title resolved to its session: {report}"
+    );
+}
+
+#[test]
+fn test_run_resume_title_ambiguous_lists_candidates() {
+    // shadow-cli review CLI-2: a title shared by two sessions is a
+    // classified selection failure in the UI-less run face — the report
+    // lists every candidate id (it never silently picks one).
+    let (dir, _guard) = temp_root();
+    let first = seed_titled_session(&dir, "shared title");
+    let second = seed_titled_session(&dir, "shared title");
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--resume", "shared title"])
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("\"ok\":false") && stdout.contains("matches multiple sessions"),
+        "the ambiguity is reported: {stdout}"
+    );
+    assert!(
+        stdout.contains(&first) && stdout.contains(&second),
+        "both candidate ids are listed: {stdout}"
+    );
+}
+
+#[test]
+fn test_run_resume_title_unknown_reports() {
+    // shadow-cli review CLI-2: an unknown title is the classified
+    // selection failure — `--json` carries the report instead of the old
+    // "resume failed: session id ... is not valid" store face.
+    let (dir, _guard) = temp_root();
+    seed_titled_session(&dir, "some other title");
+    let output = Command::new(binary())
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--resume", "no such title"])
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("\"ok\":false") && stdout.contains("matches no session"),
+        "the no-hit selection failure is reported: {stdout}"
     );
 }
 
@@ -1373,7 +1593,7 @@ fn sandboxed_rpc_command(label: &str) -> AsyncCommand {
     let mut command = AsyncCommand::new(binary());
     command
         .arg("rpc")
-        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_TRUST_PROJECT", "1")
         .env("SHADOW_CONFIG_DIR", &sandbox)
         .env("HOME", &sandbox)
         .env("USERPROFILE", &sandbox);

@@ -437,10 +437,15 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             // silent fresh session. `--continue` needs no picker — the
             // most recent session resolves directly.
             if selection == ResumeSelection::Picker {
-                err_out(
-                    "shadow: --resume requires a value in run mode (the picker is interactive-only)",
+                // A selection-class failure reports through the same single
+                // reporter as every run pre-turn failure (contract 052/009):
+                // `--json` emits `{"ok":false,...}` on stdout, never a bare
+                // stderr-only exit.
+                return run::fail(
+                    json,
+                    "--resume requires a value in run mode (the picker is interactive-only)",
+                    2,
                 );
-                return ExitCode::from(2);
             }
             run::run(
                 prompt,

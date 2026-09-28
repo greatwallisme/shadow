@@ -20,7 +20,7 @@ reviews have been fixed:
 [x] shadow-core-subagent.md
 [x] shadow-sdk.md
 [x] shadow-rollout.md
-[ ] shadow-cli.md
+[x] shadow-cli.md
 [ ] shadow-tui.md
 [x] shadow-mcp.md
 [ ] shadow-lua.md

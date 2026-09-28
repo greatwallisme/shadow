@@ -85,7 +85,7 @@ RPC 2.0 通知/批语义正确。
   测试:
     过滤: test_run_json_all_pre_turn_failures_emit_report
     层级: 集成
-  假设 用临时目录下的真实配置分别触发 resume 失败、provider 构建失败、rules 加载失败、sandbox init 失败、空输入
+  假设 用临时目录下的真实配置分别触发 resume 失败、provider 构建失败、rules 加载失败、sandbox init 失败、空输入、--continue 无可恢复会话、裸 --resume（2026-09-29 修订：选择类失败纳入同一 report 不变量，shadow-cli 审核 CLI-3）
   当 每种场景下执行 `shadow run --json`
   那么 每种均 stdout 输出 `{"ok":false,...}` 且退出码非零（无零字节空 stdout）
 
@@ -96,6 +96,22 @@ RPC 2.0 通知/批语义正确。
   假设 `shadow run --json --resume bogus` （resume 失败）
   当 执行
   那么 stdout 输出 `{"ok":false,...}` 且退出码非零（非零字节空 stdout）
+
+场景: --continue 无会话输出 ok:false JSON
+  测试:
+    过滤: test_run_json_continue_empty_store_reports
+    层级: 集成
+  假设 空 store（无可恢复会话）
+  当 执行 `shadow run "hi" --json --continue`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码为 2（零字节 stdout 形态退役）
+
+场景: run 裸 --resume 输出 ok:false JSON
+  测试:
+    过滤: test_run_json_bare_resume_reports
+    层级: 集成
+  假设 run 模式以无值 `--resume` 启动
+  当 执行 `shadow run "hi" --json --resume`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码为 2
 
 场景: 成功路径 stdout 仅 JSON
   测试:
