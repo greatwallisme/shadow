@@ -192,6 +192,11 @@ mod tests {
             .expect("log exists");
         assert_eq!(log.header.subagent_id, "child-1");
         assert_eq!(log.events.len(), 2);
+        // The dense-seq claim is witnessed, not just the row count (review
+        // RO-8): the read face returns child-local seqs 1..=n starting at the
+        // write's base.
+        let seqs: Vec<u64> = log.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "dense child-local seq from base 1");
         assert!(
             read_run_log(&dir, "sess", "absent")
                 .expect("reads")

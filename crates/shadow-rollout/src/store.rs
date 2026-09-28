@@ -118,6 +118,12 @@ pub enum SessionDegraded {
     Oversized,
     /// A mid-file event line failed to parse; the stream cannot be trusted.
     Corrupt,
+    /// The file's header version is newer than this binary supports
+    /// (review RO-9): the session needs a newer shadow, which is a different
+    /// operator fact from "damaged" — the load face reports the very same
+    /// file as `VersionTooNew`, so the list face must not fold it into
+    /// `Corrupt`.
+    TooNew,
 }
 
 impl SessionDegraded {
@@ -127,6 +133,7 @@ impl SessionDegraded {
         match self {
             Self::Oversized => "oversized",
             Self::Corrupt => "corrupt",
+            Self::TooNew => "too-new",
         }
     }
 }
@@ -466,6 +473,16 @@ impl SessionStore {
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id)?;
+        // An unknown (well-formed) id is refused before any filesystem
+        // effect (review RO-2): `lock_file` creates on open, so locking
+        // first would leave a 0-byte orphan `.jsonl` behind and then
+        // surface the miss downstream as `Corrupt` instead of the
+        // documented `NotFound`.
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
         // The append critical section is one unit (contract 003, the
         // 2026-09-24 review revision): the count read, the seq allocation,
         // the write and the count-cache bump must not interleave with the
@@ -557,6 +574,15 @@ impl SessionStore {
         // errors here with zero filesystem side effect instead of creating
         // directories ahead of the parent face's rejection.
         let path = self.session_path(session_id)?;
+        // Same unknown-id refusal as `append` (review RO-2), and it must
+        // run BEFORE the all-live-only divert below: the divert joins the
+        // id into child-log paths, so an unknown parent id must not be
+        // able to spawn a child-log directory either.
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
         // The persistence projection (contract 155): contiguous delta runs
         // merge into whole-block events here — the single point every
         // persistence path (run / interactive / rpc / serve / subagent
@@ -584,7 +610,16 @@ impl SessionStore {
             // An all-live-only batch (mid-turn child delta flushes) lands no
             // parent rows, but its child transcript rows still divert — the
             // id is already validated and the parent face is definitionally
-            // landed (nothing to write).
+            // landed (nothing to write). The divert runs under the same
+            // in-process append mutex as the parent face (review RO-6): the
+            // child-log count→write section must never interleave with this
+            // store's other writer on platforms without flock either, so
+            // "child locks are only taken under the parent lock" holds for
+            // BOTH paths out of this function.
+            let _append_lock = self
+                .append_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.persist_subagent_logs(session_id, events);
             return Ok(());
         }
@@ -601,8 +636,9 @@ impl SessionStore {
         // 2026-09-24 review revision): everything from the count read to the
         // count-cache update holds the in-process mutex, so the second
         // writer (the memory sink racing the turn loop) cannot recompute the
-        // same start_seq on platforms without flock. Acquired after the
-        // all-live-only divert above — that path never touches a parent seq.
+        // same start_seq on platforms without flock. The all-live-only
+        // divert above takes this same mutex for its own child-log section
+        // (review RO-6); the two paths never nest, so no ordering hazard.
         let _append_lock = self
             .append_lock
             .lock()
@@ -1287,6 +1323,18 @@ impl SessionStore {
             Some(facts) => Some(facts),
             None => match self.scan_facts_writeback(session_id, path, fork_point) {
                 Ok(file) => Some(file),
+                // A file newer than this binary degrades with its own
+                // reason (review RO-9): "needs an upgrade" is not
+                // "corrupt", and the load face already reports the same
+                // file as `VersionTooNew`.
+                Err(SessionError::VersionTooNew { .. }) => {
+                    return Some(Self::degraded_summary(
+                        session_id,
+                        &header,
+                        stamp,
+                        SessionDegraded::TooNew,
+                    ));
+                }
                 // A corrupt stream degrades its row (the content was
                 // never read past the failing line); every other error
                 // (I/O) keeps the file hidden — the strict `load` face
@@ -1917,13 +1965,27 @@ fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
     // header number past `u32`'s range clamps to `u32::MAX` — every gate on
     // this value is a `>=` against a historical bound, so the clamp reads
     // as "newer than known" without a second error face.
-    let raw_version = u32::try_from(
-        serde_json::from_str::<Value>(header_line)
-            .ok()
-            .and_then(|value| value.get("version").and_then(Value::as_u64))
-            .unwrap_or_default(),
-    )
-    .unwrap_or(u32::MAX);
+    let raw_version_u64 = serde_json::from_str::<Value>(header_line)
+        .ok()
+        .and_then(|value| value.get("version").and_then(Value::as_u64))
+        .unwrap_or_default();
+    let raw_version = u32::try_from(raw_version_u64).unwrap_or(u32::MAX);
+    // The version gate rides the raw header (review RO-9): a file newer than
+    // this binary is a `VersionTooNew` — the SAME vocabulary the load face
+    // reports for it — instead of folding through the migration refusal into
+    // `Corrupt` and presenting "needs an upgrade" as "damaged". A malformed
+    // header parses as version 0 here and still fails the migration below.
+    if raw_version_u64 > u64::from(CURRENT_SESSION_VERSION) {
+        return Err(SessionError::VersionTooNew {
+            session_id: path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            version: raw_version_u64,
+            current: CURRENT_SESSION_VERSION,
+        });
+    }
     // Migrate before parsing — the same single transform `read_session`
     // routes through, so an `EventRewrite` migration step applies to the
     // list face by construction too. A file the transform refuses (unknown
@@ -2140,6 +2202,29 @@ fn write_append_synced(path: &Path, line: &str) -> std::io::Result<()> {
 /// before the next append.
 const TAIL_WINDOW: u64 = 256 * 1024;
 
+/// Scans backwards from `end` for the final newline and returns the offset
+/// just after it (0 when the prefix holds no newline at all). Used by the
+/// oversized-tail classification in [`ensure_newline_terminated`]: a line
+/// longer than the tail window cannot have its start seen from inside the
+/// window. The range below `end` is known newline-free upstream, so the scan
+/// never re-reads the window.
+fn scan_back_line_start(file: &mut std::fs::File, end: u64) -> std::io::Result<u64> {
+    const SCAN_CHUNK: u64 = 64 * 1024;
+    let mut cursor = end;
+    while cursor > 0 {
+        let chunk = SCAN_CHUNK.min(cursor) as usize;
+        let start = cursor - chunk as u64;
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; chunk];
+        file.read_exact(&mut buf)?;
+        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+            return Ok(start + pos as u64 + 1);
+        }
+        cursor = start;
+    }
+    Ok(0)
+}
+
 /// Ensures a session file ends with a newline before a new event is appended,
 /// so a crash's torn tail (or an external writer's legal no-newline line) is
 /// never concatenated onto the new event (contract 052):
@@ -2148,6 +2233,12 @@ const TAIL_WINDOW: u64 = 256 * 1024;
 /// - a torn tail (invalid JSON, crash artifact) is truncated away, so the next
 ///   event becomes the new final line and the read side is not bricked by a
 ///   newline-terminated bad line.
+///
+/// The classification holds for a tail LONGER than the window too (review
+/// RO-3): the line's true start is located by a backward scan and the whole
+/// line is classified — a blind newline append used to turn a torn oversized
+/// tail into a newline-terminated invalid line, which the read face never
+/// trims, permanently corrupting a recoverable session.
 fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
     let metadata = std::fs::metadata(path)?;
     let len = metadata.len();
@@ -2164,11 +2255,36 @@ fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
     }
     // The last line starts right after the final newline in the window.
     let Some(tail_start) = buf.iter().rposition(|&b| b == b'\n') else {
-        // No newline in the whole window: the file is one oversized line that
-        // we cannot safely classify — just terminate it so the next event is
-        // not concatenated onto it.
-        file.seek(SeekFrom::End(0))?;
-        return file.write_all(b"\n");
+        // No newline in the whole window: the final line is longer than the
+        // tail window, so classify it at its true start (review RO-3).
+        let line_start = scan_back_line_start(&mut file, len - window as u64)?;
+        let line_len = (len - line_start) as usize;
+        if line_len as u64 > SESSION_SIZE_LIMIT {
+            // A tail line this size means the file is unreadable by the
+            // size-gated read faces anyway; refuse to classify (and to
+            // truncate) rather than guess.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "session tail line is {line_len} bytes, over the {SESSION_SIZE_LIMIT} byte limit; refusing to classify"
+                ),
+            ));
+        }
+        file.seek(SeekFrom::Start(line_start))?;
+        let mut line = vec![0u8; line_len];
+        file.read_exact(&mut line)?;
+        let text = String::from_utf8_lossy(&line);
+        if serde_json::from_str::<Value>(text.trim_end()).is_ok() {
+            // A legal oversized line: terminate it.
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(b"\n")?;
+        } else {
+            // A torn oversized tail: truncate it at the line start — exactly
+            // what the read face would have trimmed on a load before this
+            // append, so the session stays recoverable.
+            file.set_len(line_start)?;
+        }
+        return Ok(());
     };
     let tail_start = tail_start + 1;
     let tail = std::str::from_utf8(&buf[tail_start..]).unwrap_or("");
@@ -2285,6 +2401,14 @@ fn is_audit_event(kind: &EventKind) -> bool {
 }
 
 /// Redacts sensitive fields in an event's payload (HLD §2.4).
+// The length IS the mechanism (review RO-1): every `EventKind` variant is an
+// explicit arm — identifier-only families pass through, free-text families
+// sanitize — so a variant added without an arm is a compile error, never a
+// silent `other` fallback.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive per-variant redaction table"
+)]
 fn redact_event(event: &Event) -> Event {
     let mut redacted = event.clone();
     redacted.kind = match &event.kind {
@@ -2431,7 +2555,104 @@ fn redact_event(event: &Event) -> Event {
                 content: shadow_audit::sanitize_text(content),
             }
         }
-        other => other.clone(),
+        // Free-text audit families (review RO-1): every family
+        // `is_audit_event` admits that carries free text is scrubbed here —
+        // these four used to fall through the retired `other` fallback and
+        // export verbatim, while the audit summary face sanitized (or
+        // dropped) the very same fields.
+        EventKind::BashExec {
+            command,
+            exit_code,
+            excluded,
+            timed_out,
+            ..
+        } => EventKind::BashExec {
+            // The command is the auditable action: credential-shaped
+            // strings are scrubbed, the same face as
+            // PermissionDenied.reason.
+            command: shadow_audit::sanitize_text(command),
+            // Captured stdout/stderr is arbitrary machine text the
+            // credential-shape wash cannot fully cover: the export drops it
+            // outright — the same "the output never [enters the export]"
+            // discipline the audit summary face states (contract 141).
+            output: String::new(),
+            exit_code: *exit_code,
+            excluded: *excluded,
+            timed_out: *timed_out,
+        },
+        EventKind::HookContextInjected {
+            hook,
+            event,
+            content,
+        } => EventKind::HookContextInjected {
+            hook: hook.clone(),
+            event: event.clone(),
+            // The injected body is conversation content the model actually
+            // received (contract 184 F6): scrubbed at this export edge —
+            // exactly what the protocol-side comment claims.
+            content: shadow_audit::sanitize_text(content),
+        },
+        EventKind::PermissionRequest {
+            permission_kind,
+            tool,
+            decision,
+            text,
+        } => EventKind::PermissionRequest {
+            permission_kind: permission_kind.clone(),
+            tool: tool.clone(),
+            decision: decision.clone(),
+            // The evaluated command text the operator was shown (contract
+            // 153) rides the same export-edge wash as PermissionDenied.
+            text: shadow_audit::sanitize_text(text),
+        },
+        EventKind::HookFailed {
+            hook,
+            event,
+            reason,
+        } => EventKind::HookFailed {
+            hook: hook.clone(),
+            event: event.clone(),
+            // The classified failure reason (contract 184 F4) is free text:
+            // the same wash the audit summary face applies before export.
+            reason: shadow_audit::sanitize_text(reason),
+        },
+        // Pass-through families, listed explicitly because the `other`
+        // fallback is RETIRED (review RO-1): the match is exhaustive, so a
+        // new variant without an arm is a compile error instead of a silent
+        // fallback, and test_redact_arms_cover_audit_families pins that every
+        // audit family lands here on purpose. The first group are the
+        // identifier-only audit families (only ids and numbers, no free
+        // text); the second are the non-audit families, excluded by the
+        // export filter before redaction runs (`is_audit_event` = false —
+        // see the `TodoUpdated` note above).
+        EventKind::SubagentStart { .. }
+        | EventKind::SubagentStop { .. }
+        | EventKind::SubagentUsage { .. }
+        | EventKind::SubagentCacheGuard { .. }
+        | EventKind::DreamStarted { .. }
+        | EventKind::MemorySaved { .. }
+        | EventKind::SkillToolDenied { .. }
+        | EventKind::AssistantText { .. }
+        | EventKind::CacheBreakAlert { .. }
+        | EventKind::DebugTrace { .. }
+        | EventKind::FileCheckpoint { .. }
+        | EventKind::MemoryUpdated { .. }
+        | EventKind::PermissionGranted { .. }
+        | EventKind::ReasoningDelta { .. }
+        | EventKind::ReasoningText { .. }
+        | EventKind::SessionClosed { .. }
+        | EventKind::SessionTitleSet { .. }
+        | EventKind::SkillActivated { .. }
+        | EventKind::Steer { .. }
+        | EventKind::StreamRetried { .. }
+        | EventKind::SuspiciousContent { .. }
+        | EventKind::TextDelta { .. }
+        | EventKind::TodoUpdated { .. }
+        | EventKind::ToolCallStarted { .. }
+        | EventKind::ToolResult { .. }
+        | EventKind::TurnCompleted { .. }
+        | EventKind::TurnStarted { .. }
+        | EventKind::TurnUsage { .. } => event.kind.clone(),
     };
     redacted
 }
@@ -2479,7 +2700,8 @@ mod tests {
 
     use super::{
         ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
-        SessionStore, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, count_events, redact_value,
+        SessionStore, TAIL_WINDOW, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, count_events,
+        redact_value,
     };
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -2749,6 +2971,111 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_str(line).expect("child row parses"))
             .collect()
+    }
+
+    #[test]
+    fn test_concurrent_live_only_batches_child_log_dense() {
+        // The all-live-only early-exit path diverts under the SAME in-process
+        // append mutex as the parent face (review RO-6): two clones pushing
+        // live-only batches concurrently cannot interleave one child log's
+        // count→write section on any platform — "child locks are only taken
+        // under the parent lock" holds for both paths out of append_batch.
+        //
+        // A shared monotone tick stamps every event with a unique ts: the
+        // divert's content-level dedup (contract 213) drops anything at or
+        // before the last-written (ts, source seq) cursor, so synthetic
+        // same-clock events from two threads would legitimately dedup and
+        // mask the property under test.
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let child = "01a0aece-51b4-77a2-94ff-3bcf854b980e";
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let id_a = id.clone();
+        let id_b = id.clone();
+        let child_a = child.to_owned();
+        let child_b = child.to_owned();
+        let push_batches =
+            |store: SessionStore, session_id: String, child_id: String, tag: &'static str| {
+                for _n in 0..10u64 {
+                    let batch: Vec<Event> = (0..20u64)
+                        .map(|_| {
+                            let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Event {
+                                seq: tick + 1,
+                                // ts derives from the tick alone (a fixed epoch +
+                                // tick offset), never from a per-event clock read:
+                                // a thread preempted between the tick fetch and a
+                                // clock read would stamp a LATER tick EARLIER, and
+                                // the contract-213 dedup would legitimately drop
+                                // the "stale" clump — a test-design artifact, not
+                                // a serialization failure.
+                                ts: chrono::DateTime::from_timestamp_millis(
+                                    1_700_000_000_000 + i64::try_from(tick).expect("tick fits"),
+                                )
+                                .expect("fixed epoch timestamp is in range"),
+                                turn_id: child_id.clone(),
+                                // Origin-bearing tool calls are live-only payload
+                                // rows (the divert's feed) and are NOT delta runs,
+                                // so consolidation lands each row one-for-one —
+                                // the density assertion then witnesses row-level
+                                // no-loss, not batch-level.
+                                kind: EventKind::ToolCall {
+                                    call_id: format!("call-{tag}-{tick}"),
+                                    tool_name: "read".to_owned(),
+                                    arguments: serde_json::json!({ "path": "a.rs" }),
+                                },
+                                origin: Some(EventOrigin {
+                                    subagent_id: child_id.clone(),
+                                    agent_name: "general-purpose".to_owned(),
+                                    depth: 1,
+                                    parent_call_id: Some("call-1".to_owned()),
+                                }),
+                            }
+                        })
+                        .collect();
+                    store
+                        .append_batch(&session_id, &batch)
+                        .expect("live-only batch diverts");
+                }
+            };
+        let handle_a = std::thread::spawn(move || {
+            push_batches(store_a, id_a, child_a, "a");
+        });
+        let handle_b = std::thread::spawn(move || {
+            push_batches(store_b, id_b, child_b, "b");
+        });
+        handle_a.join().expect("a joins");
+        handle_b.join().expect("b joins");
+        let events = child_log_events(&store, &id, child);
+        // What the lock guarantees: every LANDed row is unique and the child
+        // seq is a dense 1..=n prefix — an interleaved count→write section
+        // (the pre-fix non-unix hole) would surface as DUPLICATE seqs. The
+        // landed COUNT may sit below the offered 400: the contract-213
+        // content-level dedup cursor is per (session, child) in the SHARED
+        // cache, so a batch whose (ts, seq) pairs all sit at or before the
+        // cursor — an out-of-order offer from the other producer thread — is
+        // dropped wholesale by design. Density, not volume, is the witness.
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        let unique: std::collections::HashSet<u64> = seqs.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            seqs.len(),
+            "no duplicate child seq under concurrency: {seqs:?}"
+        );
+        let mut sorted = seqs.clone();
+        sorted.sort_unstable();
+        let expected: Vec<u64> = (1..=sorted.len() as u64).collect();
+        assert_eq!(sorted, expected, "landed child seq is a dense prefix");
+        assert!(
+            sorted.len() >= 20,
+            "at least the cursor-free first batch lands: {}",
+            sorted.len()
+        );
     }
 
     #[test]
@@ -3928,10 +4255,11 @@ mod tests {
 
     #[test]
     fn test_list_face_refuses_future_version_file() {
-        // The single transform refuses a file newer than the supported
-        // schema; the list face maps that to the same `Corrupt` vocabulary
-        // `read_session` uses, so the row degrades instead of presenting
-        // facts derived outside the migration discipline.
+        // A file newer than the supported schema is a `VersionTooNew` on the
+        // list face too (review RO-9) — the SAME vocabulary the load face
+        // reports, so the row degrades as "needs an upgrade" instead of the
+        // misleading `Corrupt`. Facts are still never derived outside the
+        // migration discipline (the gate fires before any event line read).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = "0198c0de-0000-7000-8000-000000000004";
@@ -3946,7 +4274,36 @@ mod tests {
             .expect("writes future file");
         let err =
             super::read_list_facts(&path).expect_err("a future-version file is not scannable");
-        assert!(matches!(err, super::SessionError::Corrupt { .. }));
+        assert!(
+            matches!(err, super::SessionError::VersionTooNew { .. }),
+            "the list face speaks the load face's version vocabulary: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_list_face_too_new_degraded_row_reason() {
+        // A file newer than this binary degrades as `too-new`, not `corrupt`
+        // (review RO-9): "needs an upgrade" is a different operator fact from
+        // "damaged", and the load face already reports `VersionTooNew` for
+        // the very same file.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-000000000009";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let header = format!(
+            r#"{{"format":"shadow-session","version":{},"session_id":"{id}","created_at":"2026-01-01T00:00:00Z","parent_id":null}}"#,
+            u64::from(shadow_protocol::CURRENT_SESSION_VERSION) + 1
+        );
+        std::fs::write(&path, format!("{header}\n")).expect("writes future header");
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "the too-new session still lists");
+        assert_eq!(summaries[0].degraded, Some(SessionDegraded::TooNew));
+        assert_eq!(
+            summaries[0].degraded.map(SessionDegraded::reason),
+            Some("too-new"),
+            "the row's reason word is the new vocabulary"
+        );
     }
 
     #[test]
@@ -4339,9 +4696,13 @@ mod tests {
     }
 
     #[test]
-    fn test_consecutive_appends_no_full_file_read() {
-        // The fork-point cache keeps consecutive appends correct on a large
-        // session without re-reading the whole file per event (contract 046).
+    fn test_appends_land_on_warm_count_cache() {
+        // Consecutive appends land with strictly continuous seqs once the
+        // count cache is warm (contract 046/052). This merges the formerly
+        // duplicated pair (RO-8): the witnessed fact is seq correctness on
+        // the cache-warm hot path — the "no full file re-read" performance
+        // property is enforced by the cached_count stamp design, not by a
+        // count assertion here.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
@@ -4357,8 +4718,15 @@ mod tests {
                 .append(&id, &event(1, &format!("s{i}")))
                 .expect("appends");
         }
-        let after = store.resume(&id).expect("resumes").events.len();
-        assert_eq!(after, before + 50, "all appends land with a correct seq");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(
+            loaded.events.len(),
+            before + 50,
+            "all appends land with a correct seq"
+        );
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+        assert_eq!(seqs, expected, "seqs are strictly continuous, no gaps");
     }
 
     #[test]
@@ -4438,9 +4806,12 @@ mod tests {
     }
 
     #[test]
-    fn test_append_syncs_to_disk() {
-        // An append fsyncs, so the event is durably readable afterwards
-        // (contract 046).
+    fn test_append_event_readable_after_write() {
+        // The event is readable immediately after the append returns, and the
+        // read-back matches what was written (contract 046). The sync itself
+        // is a property of the write path (write_append_synced), not
+        // observable from here: a page-cache read-back cannot witness an
+        // fsync call, so this test names what it actually sees (RO-8).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
@@ -4448,7 +4819,7 @@ mod tests {
             .expect("creates");
         store.append(&id, &event(1, "durable")).expect("appends");
         let path = store.session_path(&id).expect("path");
-        let content = std::fs::read_to_string(&path).expect("readable after sync");
+        let content = std::fs::read_to_string(&path).expect("readable after write");
         assert!(content.contains("durable"));
     }
 
@@ -4542,6 +4913,169 @@ mod tests {
     }
 
     #[test]
+    fn test_export_redacts_bash_exec_output() {
+        // The one ungated execution face exports its command sanitized and
+        // its captured output DROPPED (review RO-1, user decision): arbitrary
+        // machine text is not fully coverable by the credential-shape wash,
+        // so the export follows the audit summary face's "the output never
+        // [enters]" discipline outright.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::BashExec {
+                        command: "echo api_key=sk-bash777".to_owned(),
+                        output: "captured-output-marker\nsecond line".to_owned(),
+                        exit_code: Some(0),
+                        excluded: false,
+                        timed_out: false,
+                    },
+                    origin: None,
+                },
+            )
+            .expect("appends bash exec");
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            !exported.contains("sk-bash777"),
+            "command credential scrubbed: {exported}"
+        );
+        assert!(
+            !exported.contains("captured-output-marker"),
+            "captured output never enters the export: {exported}"
+        );
+    }
+
+    #[test]
+    fn test_export_redacts_hook_and_permission_text_families() {
+        // The remaining three free-text audit families (review RO-1) export
+        // sanitized: the injected hook body, the evaluated permission text
+        // and the classified hook-failure reason used to fall through the
+        // retired `other` fallback verbatim.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let events = [
+            EventKind::HookContextInjected {
+                hook: "hooks.user_prompt_submit".to_owned(),
+                event: "user_prompt_submit".to_owned(),
+                content: "body api_key=sk-hook111 reminder".to_owned(),
+            },
+            EventKind::PermissionRequest {
+                permission_kind: "bash".to_owned(),
+                tool: "bash".to_owned(),
+                decision: "ask".to_owned(),
+                text: "curl api_key=sk-perm222".to_owned(),
+            },
+            EventKind::HookFailed {
+                hook: "hooks.stop".to_owned(),
+                event: "stop".to_owned(),
+                reason: "exit 1 api_key=sk-fail333".to_owned(),
+            },
+        ]
+        .map(|kind| Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind,
+            origin: None,
+        });
+        for event in &events {
+            store.append(&id, event).expect("appends audit event");
+        }
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        for marker in ["sk-hook111", "sk-perm222", "sk-fail333"] {
+            assert!(
+                !exported.contains(marker),
+                "free-text family credential {marker} scrubbed: {exported}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redact_arms_cover_audit_families() {
+        // Table-alignment guard (review RO-1): every family `is_audit_event`
+        // admits has an explicit arm in `redact_event`. BOTH sides are
+        // scanned from source, so a newly admitted audit family enters this
+        // check automatically; with the `other` fallback retired the
+        // compiler already pins arm existence for all variants, and this
+        // test pins that every AUDIT family is armed on purpose (the
+        // 97afaf5 F14 shape cannot recur silently).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let protocol_src =
+            std::fs::read_to_string(manifest.join("../shadow-protocol/src/event.rs"))
+                .expect("protocol source reads");
+        let rollout_src =
+            std::fs::read_to_string(manifest.join("src/store.rs")).expect("rollout source reads");
+        let audit_body = fn_body(&protocol_src, "pub fn is_audit_event");
+        let redact_body = fn_body(&rollout_src, "fn redact_event");
+        let audit_families = variant_names_after(&audit_body, "Self::");
+        let armed = variant_names_after(&redact_body, "EventKind::");
+        assert!(
+            !audit_families.is_empty(),
+            "the audit-family scan must not silently come up empty"
+        );
+        let missing: Vec<&String> = audit_families
+            .iter()
+            .filter(|family| !armed.contains(family))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "audit families without an explicit redact_event arm: {missing:?}"
+        );
+    }
+
+    /// Extracts the brace-balanced body of `signature` in `source`.
+    fn fn_body(source: &str, signature: &str) -> String {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} must be present"));
+        let open = source[start..].find('{').expect("body opens") + start;
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return source[open..=open + offset].to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{signature} body never closes");
+    }
+
+    /// Collects the identifiers that directly follow each `token` occurrence
+    /// in `body` (`Self::ToolCall` yields "ToolCall").
+    fn variant_names_after(body: &str, token: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = body;
+        while let Some(pos) = rest.find(token) {
+            let after = &rest[pos + token.len()..];
+            let name: String = after
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            if !name.is_empty() {
+                names.push(name);
+            }
+            rest = &rest[pos + token.len()..];
+        }
+        names
+    }
+
+    #[test]
     fn test_append_after_no_newline_tail_no_concat() {
         // A legal event line written WITHOUT a trailing newline is terminated
         // before the next append, so the two events stay on separate lines and
@@ -4558,6 +5092,102 @@ mod tests {
         let loaded = store.resume(&id).expect("resumes without corruption");
         assert_eq!(loaded.events.len(), 1);
         assert_eq!(loaded.events[0].seq, 1);
+    }
+
+    #[test]
+    fn test_append_unknown_session_id_no_file_created() {
+        // An unknown (well-formed) id is a NotFound on BOTH write entries,
+        // with zero filesystem side effect (review RO-2): the file lock used
+        // to be taken first, creating a 0-byte orphan `.jsonl` that no list
+        // row ever displayed and no cleanup ever removed.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let ghost = "0199dead-0000-7000-8000-00000000000f";
+        let err = store
+            .append(ghost, &event(1, "nope"))
+            .expect_err("unknown id refused");
+        assert!(
+            matches!(err, SessionError::NotFound { .. }),
+            "documented vocabulary is NotFound, got {err:?}"
+        );
+        let batch_err = store
+            .append_batch(ghost, &[event(1, "nope")])
+            .expect_err("unknown id refused on the batch face too");
+        assert!(
+            matches!(batch_err, SessionError::NotFound { .. }),
+            "batch face vocabulary is NotFound, got {batch_err:?}"
+        );
+        assert!(
+            !store.session_path(ghost).expect("path").exists(),
+            "a refused write must not create the session file"
+        );
+        assert!(
+            store.session_ids().is_empty(),
+            "no orphan file enters the id enumeration either"
+        );
+    }
+
+    #[test]
+    fn test_oversized_torn_tail_truncated_on_append() {
+        // A torn tail LONGER than the tail window (review RO-3): the old
+        // blind newline append turned it into a newline-terminated invalid
+        // line the read face never trims — a recoverable session became
+        // permanently Corrupt. The classifier locates the line's true start
+        // by scanning back and truncates it, so the append succeeds and the
+        // session loads.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &event(1, "kept")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        // A >256KB no-newline torn line: a truncated serialization of an
+        // oversized event (invalid JSON by construction).
+        let torn: String = {
+            let big = event(2, &"x".repeat(300_000));
+            let line = serde_json::to_string(&big).expect("serializes");
+            line[..line.len() - 10_000].to_owned()
+        };
+        assert!(torn.len() as u64 > TAIL_WINDOW);
+        let mut file = OpenOptions::new().append(true).open(&path).expect("opens");
+        write!(file, "{torn}").expect("writes torn oversized tail");
+        drop(file);
+        // Before the append the session is still recoverable (read-side
+        // trim); the append must not destroy that.
+        store.append(&id, &event(1, "after")).expect("appends");
+        let loaded = store.resume(&id).expect("the session stays recoverable");
+        assert_eq!(loaded.events.len(), 2, "torn tail gone, real events kept");
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(loaded.events[1].seq, 2);
+    }
+
+    #[test]
+    fn test_oversized_legal_line_terminated_on_append() {
+        // A LEGAL no-newline line longer than the tail window (review RO-3's
+        // other half): the classifier must terminate it, not truncate it.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let path = store.session_path(&id).expect("path");
+        let big_line = {
+            let big = event(1, &"y".repeat(300_000));
+            serde_json::to_string(&big).expect("serializes")
+        };
+        assert!(big_line.len() as u64 > TAIL_WINDOW);
+        let header = std::fs::read_to_string(&path).expect("header reads");
+        std::fs::write(
+            &path,
+            format!("{header}{}", big_line.trim_end_matches('\n')),
+        )
+        .expect("writes header + oversized line without newline");
+        store.append(&id, &event(1, "after")).expect("appends");
+        let loaded = store.resume(&id).expect("the oversized line survives");
+        assert_eq!(loaded.events.len(), 2, "oversized line kept, not truncated");
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(loaded.events[1].seq, 2);
     }
 
     #[test]
@@ -4633,8 +5263,50 @@ mod tests {
 
     #[test]
     fn test_concurrent_append_no_duplicate_seq() {
-        // Two writers appending to the same session concurrently (flock
-        // serialized) must never allocate a duplicate seq (contract 052).
+        // Two clones of the SAME store instance appending to one session
+        // concurrently must never allocate a duplicate seq (contract 052 +
+        // the 003 in-process mutex revision). The clones share the append
+        // mutex — exactly the production sink topology (review RO-5: the
+        // former two-independent-instances topology asserted a guarantee
+        // only unix flock provides, a platform-dependent false failure).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let a_id = id.clone();
+        let b_id = id.clone();
+        let handle_a = std::thread::spawn(move || {
+            for i in 0..25 {
+                store_a
+                    .append(&a_id, &event(1, &format!("a{i}")))
+                    .expect("a appends");
+            }
+        });
+        let handle_b = std::thread::spawn(move || {
+            for i in 0..25 {
+                store_b
+                    .append(&b_id, &event(1, &format!("b{i}")))
+                    .expect("b appends");
+            }
+        });
+        handle_a.join().expect("a joins");
+        handle_b.join().expect("b joins");
+        let loaded = store.resume(&id).expect("resumes");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        let unique: std::collections::HashSet<u64> = seqs.iter().copied().collect();
+        assert_eq!(unique.len(), seqs.len(), "no duplicate seq: {seqs:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_concurrent_cross_instance_append_no_duplicate_seq() {
+        // The cross-instance face (review RO-5): two independent stores on
+        // one root hold unrelated in-process mutexes, so their seq uniqueness
+        // comes from the file's flock alone — a unix-only guarantee (the
+        // non-unix lock_file is a recorded no-op), hence the cfg gate.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
@@ -4663,7 +5335,11 @@ mod tests {
         let loaded = store.resume(&id).expect("resumes");
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         let unique: std::collections::HashSet<u64> = seqs.iter().copied().collect();
-        assert_eq!(unique.len(), seqs.len(), "no duplicate seq: {seqs:?}");
+        assert_eq!(
+            unique.len(),
+            seqs.len(),
+            "flock keeps cross-instance seqs unique: {seqs:?}"
+        );
     }
 
     #[test]
@@ -4696,10 +5372,12 @@ mod tests {
     }
 
     #[test]
-    fn test_create_session_header_fsynced() {
-        // Creating a session writes + fsyncs the header file and its parent
-        // directory; the new session file is immediately present and loadable
-        // (contract 052).
+    fn test_create_session_header_present_and_loadable() {
+        // Creating a session leaves the header file immediately present and
+        // loadable (contract 052). The fsync and parent-directory sync are
+        // properties of the create path by construction; a page-cache
+        // read-back cannot witness them, so this test names what it sees
+        // (RO-8).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store
@@ -4715,34 +5393,6 @@ mod tests {
         assert!(store.sessions_dir().exists(), "sessions dir exists");
         let loaded = store.resume(&id).expect("new session loads");
         assert_eq!(loaded.header.session_id, id);
-    }
-
-    #[test]
-    fn test_single_append_no_full_reread() {
-        // A single append after a bulk load must land with the correct seq,
-        // exercising the refreshed count-cache stamp (the hot path stays
-        // O(1) instead of re-counting the file per event) (contract 052).
-        let (root, _guard) = temp_root();
-        let store = SessionStore::new(&root);
-        let id = store
-            .create("m", shadow_protocol::StartupProfile::Full)
-            .expect("creates");
-        let batch: Vec<Event> = (0..500)
-            .map(|i| event(i as u64 + 1, &format!("e{i}")))
-            .collect();
-        store.append_batch(&id, &batch).expect("bulk appends");
-        let before = store.resume(&id).expect("resumes").events.len();
-        for i in 0..50 {
-            store
-                .append(&id, &event(1, &format!("s{i}")))
-                .expect("appends");
-        }
-        let after = store.resume(&id).expect("resumes").events.len();
-        assert_eq!(
-            after,
-            before + 50,
-            "all single appends land with correct seqs"
-        );
     }
 
     #[test]
@@ -5706,6 +6356,31 @@ mod tests {
                 Err(super::SessionError::NotFound { .. })
             ),
             "an unknown session id is a NotFound, not a silent None"
+        );
+        // A CORRUPT file is an Err too (review RO-8): the generator's read
+        // face refuses it the same way the picker does — the test used to
+        // claim this witness while only exercising the unknown-id arm.
+        let broken = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&broken, &[title_event(0, "Temp", "user")])
+            .expect("appends");
+        let broken_path = store.sessions_dir().join(format!("{broken}.jsonl"));
+        let content = std::fs::read_to_string(&broken_path).expect("reads");
+        let mut poisoned = content;
+        poisoned.push_str("{ definitely not json\n");
+        poisoned.push_str(
+            &serde_json::to_string(&title_event(0, "After", "user")).expect("serializes"),
+        );
+        poisoned.push('\n');
+        std::fs::write(&broken_path, poisoned).expect("splices mid-file corruption");
+        assert!(
+            matches!(
+                store.session_title(&broken),
+                Err(super::SessionError::Corrupt { .. })
+            ),
+            "a corrupt file is a Corrupt Err, not a silent None"
         );
     }
 

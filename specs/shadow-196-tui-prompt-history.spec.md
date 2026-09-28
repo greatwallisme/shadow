@@ -19,7 +19,12 @@ estimate: 1d
 
 - 载体：项目 .shadow 目录下的 history.jsonl，一行一条记录（ts / display / session 三字段）；归属 shadow-rollout（.shadow 布局单源），新增 HistoryLog 读写面
 - 写时机：TUI 提交被受理且 trim 后非空时追加——skill / slash / `!` bang 命令按原文入史（展开发生在 submit_route 内部，挂点在其之前）
-- 截断：追加后条数超过 100 时修剪最旧（整文件重写 ≤100 行，临时文件 + rename 原子替换）
+- 截断：追加后条数超过 100 时修剪最旧（整文件重写 ≤100 行，临时文件 + rename 原子替换）。
+  2026-09-28 rollout 审核（RO-4）修订注：条数达帽后每次提交都走该重写路径（帽值
+  永不再降）——原「rare trim path」措辞归真为「上限之上每次提交都是全量重写，
+  上限之下保持单行 O_APPEND 热路径」；重写路径全程持 `history.jsonl` 独占
+  flock（unix；非 unix no-op 如实记档，同 `SessionStore` FileLock 先例），
+  双会话在 read→rename 窗口不再互踩丢条
 - 读序：倒序读（newest-first），`session` 等于当前会话的条目 stable-partition 到最前
   （组内仍 newest-first，CC 同构）；读取窗口即全文件（截断保证 ≤100 条）
 - 导航态：事件循环持有 `history_index`（0 = 草稿位）；`HistoryPrevious` 使索引 +1、
@@ -79,6 +84,15 @@ estimate: 1d
   假设 history.jsonl 已有 100 条
   当 再提交一条
   那么 文件恰为 100 条且最旧一条被移除、最新一条在尾部
+
+场景: 满员并发提交不丢条（2026-09-28 RO-4 修订新增；仅 unix——非 unix 无
+  flock，该保证不存在，与 SessionStore FileLock 同先例如实记档）
+  测试:
+    过滤: test_concurrent_full_history_appends_never_lose_entries
+    层级: 单元
+  假设 history.jsonl 已满 100 条且两个句柄并发提交
+  当 双方完成写入
+  那么 全部提交均在史、无一条被重写窗口吞掉
 
 场景: Up 回填最近一条
   测试: test_up_recalls_most_recent_prompt

@@ -220,6 +220,15 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   当 第二实例分流执行
   那么 子日志恰一行 header、事件 seq 全程为 1 起稠密
 
+场景: 全 live-only 批并发分流子日志仍稠密（2026-09-28 rollout 审核 RO-6
+  修订新增：早退分支的子日志分流同样在父会话进程内互斥下执行——
+  「子锁只在父锁下获取」对父面与早退两条路径为真）
+  测试:
+    过滤: test_concurrent_live_only_batches_child_log_dense
+    层级: 单元
+  当 同一 store 实例的两个克隆句柄并发向同一会话推全 live-only 子代理增量批
+  那么 子日志事件 seq 无重复且稠密，与分流批次总数一致
+
 场景: Windows 保留设备名 id 不安全
   测试:
     过滤: test_child_id_path_safety

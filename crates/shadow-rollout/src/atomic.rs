@@ -42,11 +42,15 @@ pub fn write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// The process-unique staging sibling of `path`: two concurrent writers
-/// (this or another process) never truncate each other's staging file, so
-/// a rename can only publish a fully written file.
+/// The writer-unique staging sibling of `path`: pid plus a per-call atomic
+/// sequence, so two concurrent writers never truncate each other's staging
+/// file — within this process (review RO-7: the pid alone let two store
+/// instances writing the same target share one staging path) and across
+/// processes (distinct pid). A rename can only publish a fully written file.
 fn staging_path(path: &Path) -> PathBuf {
-    path.with_extension(format!("tmp.{}", std::process::id()))
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp.{}-{call}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -80,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_file_failure_leaves_original_and_no_residue() {
+    fn test_write_file_failure_reports_err_and_leaves_no_residue() {
         let dir = std::env::temp_dir().join(format!(
             "shadow-atomic-fail-{}-{}",
             std::process::id(),
@@ -90,21 +94,25 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
+        // Failure injection without predicting the staging name (review
+        // RO-7 — the name now carries a per-call sequence): the target path
+        // is a DIRECTORY, so the final rename fails. The write reports the
+        // error, its staging sibling is cleaned, and the target itself is
+        // untouched.
         let path = dir.join("target.json");
-        write_file(&path, b"original").expect("seeds");
-        // A directory in place of the staging sibling forces the create to
-        // fail: the original stays intact and no residue appears.
-        let blocker = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::create_dir(&blocker).expect("blocker");
+        std::fs::create_dir(&path).expect("target dir");
         assert!(
             write_file(&path, b"replacement").is_err(),
-            "the blocked staging path fails the write"
+            "a rename onto a directory fails the write"
         );
-        assert_eq!(
-            std::fs::read(&path).expect("reads"),
-            b"original",
-            "the original file is untouched by the failed write"
-        );
+        // No staging residue beside the target after the failed write.
+        let residue: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir reads")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(residue.is_empty(), "no staging residue: {residue:?}");
+        assert!(path.is_dir(), "the target is untouched by the failed write");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

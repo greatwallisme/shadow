@@ -33,7 +33,11 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   `resume()` 全链重建（根治 P2）；fork 语义与 `store.resume` 重建路径不变
 - 降级呈现（D3）：超过 `SESSION_SIZE_LIMIT` 或 mid-file 损坏的文件不再静默剔除——
   `SessionSummary` 携带 `degraded` 标记与原因（`oversized` / `corrupt`），picker 渲染灰行
-  并在元数据行注记原因，Enter 恢复被拒并输出 notice；其 jsonl 内容仍不被读取
+  并在元数据行注记原因，Enter 恢复被拒并输出 notice；其 jsonl 内容仍不被读取。
+  2026-09-28 rollout 审核（RO-9）修订：原因词汇增加 `too-new`——版本比本二进制
+  新的文件在列表面呈现为 too-new 降级行（`SessionDegraded::TooNew`），不再折入
+  `corrupt` 误导运维（「文件损坏」与「需要升级 shadow」是两个事实）；load 面
+  同一文件本就报 `VersionTooNew`，两侧 reason 语义一致化；cli picker 消费随迁
 - 单会话查询面：`session_title` / `session_event_count` / `session_last_seq` 同走 facts
   读路径（戳命中即免全扫描），`--continue` 与启动 unclean-exit 检查共用面行为不变
 - 条数无上限（D2 定案）：沿用 mtime 降序 + UUIDv7 id 降序平手裁决，不引入扫描帽与分页
@@ -145,6 +149,14 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   假设 会话文件中部存在无法解析的事件行
   当 调用 session_summaries
   那么 该会话以携带 `degraded` 原因 corrupt 的条目出现且不中断其余会话列举
+
+场景: 版本过新会话呈现 too-new 降级行并注记原因（2026-09-28 RO-9 修订新增）
+  测试:
+    过滤: test_list_face_too_new_degraded_row_reason
+    层级: 单元
+  假设 磁盘上存在版本号超出当前支持的会话文件
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 too-new 的条目出现且不中断其余会话列举
 
 场景: picker 灰行渲染与恢复拒绝
   测试: test_picker_renders_degraded_row_and_refuses_enter

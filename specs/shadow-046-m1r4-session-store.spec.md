@@ -81,14 +81,17 @@ seq 从 1 开始且 resume 拉全父事件致 seq 重复。修复后会话文件
 
 ### Rule: append-not-quadratic — 追加不读全文件
 
-场景: 连续追加不随文件增长变慢（critical）
+场景: 计数缓存热路径上的追加 seq 正确（critical）（2026-09-28 RO-8④ 修订：
+  与 057 的同体重复测试合并为一个，测试名归真——所见证的是缓存热路径上
+  的 seq 正确性；「不整文件重读」性能属性由 cached_count 的 stamp 校验
+  设计构造保证，非本测试断言面）
   标签: critical
   测试:
-    过滤: test_consecutive_appends_no_full_file_read
+    过滤: test_appends_land_on_warm_count_cache
     层级: 单元
-  假设 会话文件已有 100k 事件
+  假设 会话文件已有大批事件（计数缓存已预热）
   当 连续追加多次且 `fork_point` 为根会话（无父）
-  那么 每次追加不执行整文件 read_to_string（且完成时间不随文件大小线性增长）
+  那么 每次追加落盘且 seq 严格连续、读取所见与追加次数一致
 
 ### Rule: concurrent-writer-seq — 并发写 seq 唯一
 
@@ -112,12 +115,30 @@ seq 从 1 开始且 resume 拉全父事件致 seq 重复。修复后会话文件
   当 读取/resume
   那么 丢弃该半行并成功解析完整事件，而非整会话 Corrupt
 
-场景: 正常追加后 fsync 落盘
+场景: 超窗（>256KB）撕裂尾在追加前被截断修复（2026-09-28 RO-3 修订新增）
   测试:
-    过滤: test_append_syncs_to_disk
+    过滤: test_oversized_torn_tail_truncated_on_append
+    层级: 单元
+  假设 文件末尾存在长度超过 256KB 尾窗、无换行结尾的撕裂残行
+  当 追加前预处理（回扫定位真实行首并分类）后再追加、随后读取
+  那么 残行被截断至行首、新事件成为新尾行且会话成功加载（不再因补 `\n`
+       把可恢复会话钉成永久 Corrupt）
+
+场景: 超窗合法无换行尾行被终止而非截断（2026-09-28 RO-3 修订新增）
+  测试:
+    过滤: test_oversized_legal_line_terminated_on_append
+    层级: 单元
+  假设 文件末尾存在长度超过尾窗、无换行结尾但整体合法的 JSON 行
+  当 追加前预处理后再追加、随后读取
+  那么 该行被补 `\n` 终止保留、新事件另起一行且两行均可解析
+
+场景: 追加事件落盘可读（2026-09-28 RO-8 修订更名：fsync 由写路径构造保证，
+  页缓存回读无法见证 sync 调用本身，测试名归真为所见事实）
+  测试:
+    过滤: test_append_event_readable_after_write
     层级: 单元
   当 追加事件
-  那么 文件内容同步到磁盘（sync 调用发生）
+  那么 事件内容立即可读回且读取所见与写入一致
 
 ### Rule: version-too-new-reachable — 版本门禁真实可达
 

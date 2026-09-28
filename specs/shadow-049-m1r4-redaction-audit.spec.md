@@ -21,7 +21,17 @@ estimate: 1.5d
 
 - `SENSITIVE_KEYS` 扩充：加入 `access_token`/`auth_token`/`client_secret`/`private_key`/`secret_key`/`authorization`/
   `cookie`/`bearer`/`api-key`/`x-api-key` 等拼写（仍小写精确叶匹配，单源 shadow-protocol）
-- `redact_event` 覆盖 `UserPrompt` 与 `PermissionDenied`：`text`/`reason` 经 `sanitize_text`/`redact_tree` 处理后再导出
+- `redact_event` 覆盖 `UserPrompt` 与 `PermissionDenied`：`text`/`reason` 经 `sanitize_text`/`redact_tree` 处理后再导出。
+  2026-09-28 rollout 审核（RO-1）修订注：覆盖面从「两族」收敛为**审计族穷尽**——
+  `redact_event` 删除 `other => other.clone()` 兜底，`EventKind` 全部变体显式列臂
+  （无自由文本的变体透传并注明，新增变体漏臂=编译错误）；带自由文本的审计族全部
+  过 `sanitize_text`：`BashExec.command` 过清洗且 **`output` 清空**（捕获的
+  stdout/stderr 全文永不进入导出，与审计摘要面「the output never does」纪律一致）、
+  `HookContextInjected.content`、`PermissionRequest.text`、`HookFailed.reason` 同过
+  清洗——此前四族经兜底原样导出，而 `shadow-protocol`/`shadow-audit` 两侧注释均
+  断言「rollout 导出边有脱敏臂」为假声明；另立表对齐守卫（`is_audit_event` 族集合
+  ⊆ `redact_event` 臂集合的源扫描守卫）防新增审计 kind 再次静默落兜底
+  （97afaf5 F14 同型复发面）
 - audit `project()` 对 `PermissionDenied.reason` 与 `PermissionRequest.decision` 过 `sanitize_text`
 - `sanitize_text` 改为键值对解析匹配：允许 `=` 周围空白、JSON 键值对（`"key": value`）、`Authorization: Bearer` 形态；
   采用词边界避免 `monkey=` 过度脱敏
@@ -73,6 +83,31 @@ estimate: 1.5d
   假设 deny reason 含 `api_key=sk-live-xyz`
   当 audit project 生成 summary
   那么 summary 中该凭据被脱敏
+
+场景: BashExec 导出 command 清洗且 output 清空（2026-09-28 RO-1 修订新增）
+  测试:
+    过滤: test_export_redacts_bash_exec_output
+    层级: 单元
+  假设 会话含 `BashExec` 事件（command 内嵌凭据、output 为捕获的命令输出全文）
+  当 `SessionStore::export`
+  那么 导出中 command 凭据形串被脱敏且 output 为空串，命令输出全文不进入导出
+
+场景: 注入/审批/钩子三族导出文本被清洗（2026-09-28 RO-1 修订新增）
+  测试:
+    过滤: test_export_redacts_hook_and_permission_text_families
+    层级: 单元
+  假设 会话分别含 `HookContextInjected`（content 内嵌凭据）、
+  `PermissionRequest`（text 内嵌凭据）、`HookFailed`（reason 内嵌凭据）事件
+  当 `SessionStore::export`
+  那么 三族文本字段在导出中均被脱敏，无凭据明文
+
+场景: 脱敏臂对审计族集合的表对齐守卫（2026-09-28 RO-1 修订新增）
+  测试:
+    过滤: test_redact_arms_cover_audit_families
+    层级: 单元
+  假设 `is_audit_event` 收录的审计族清单（源扫描提取）
+  当 对照 `redact_event` 的 match 臂集合（源扫描提取）
+  那么 每个审计族在 `redact_event` 中都有显式臂（无 `other` 兜底可达路径）
 
 ### Rule: sanitize-no-over-no-under — sanitize 匹配精确
 

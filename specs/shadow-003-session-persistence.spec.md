@@ -24,7 +24,14 @@ satisfies: [REQ-SHADOW-011]
   所有平台统一——同一 store 实例的并发写方（后台记忆任务 sink 与回合
   主循环，合约 160 的 2026-09-23 接线引入的第二写方）串行通过；unix 面
   flock 跨进程语义不变，Windows 无 flock 面由进程内 Mutex 保证同进程
-  seq 单调（跨进程并发写同一文件仍属未定义，如实记录不夸大）
+  seq 单调（跨进程并发写同一文件仍属未定义，如实记录不夸大）。
+  2026-09-28 rollout 审核（RO-2/RO-5/RO-6）修订：写入口对未知（合法格式）
+  session_id 在取锁前返回 `NotFound`，被拒绝的调用零文件副作用（不再由
+  `lock_file` 的 create 语义留下空 `.jsonl` 孤儿、也不再误报 `Corrupt`）；
+  append_batch 的全 live-only 早退分支同样在进程内互斥下执行子日志分流
+  （「子锁只在父锁下获取」对两条路径为真）；并发测试拓扑对齐生产——
+  同实例 `clone()` 见证进程内互斥（两平台同源），跨实例 flock 跨进程
+  语义以 `cfg(unix)` 单独钉定（非 unix 上该保证不存在，如实记录）
 <!-- lint-ack: decision-coverage — 由 append 进程内互斥并发 seq 单调场景覆盖 -->
 
 ## 边界
@@ -107,3 +114,11 @@ satisfies: [REQ-SHADOW-011]
   当 两个任务对同一 store 的同一会话并发 `append_batch`
   那么 落盘 seq 无重复且严格递增，计数缓存与磁盘行数一致
   （进程内互斥生效——第二写方不再复算同一 start_seq）
+
+场景: 未知会话 id 追加零文件副作用（2026-09-28 RO-2 修订新增）
+  测试:
+    过滤: test_append_unknown_session_id_no_file_created
+    层级: 单元
+  假设 一个从未创建过的合法格式 session_id
+  当 对其调用 `append` 与 `append_batch`
+  那么 两者均返回 `NotFound` 且 sessions 目录下不产生任何文件

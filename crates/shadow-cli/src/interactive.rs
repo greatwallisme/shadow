@@ -1652,6 +1652,12 @@ fn picker_refusal_notice(
         shadow_rollout::SessionDegraded::Corrupt => {
             format!("has a {} event line", reason.reason())
         }
+        shadow_rollout::SessionDegraded::TooNew => {
+            format!(
+                "was written by a newer shadow ({}); upgrade shadow to resume it",
+                reason.reason()
+            )
+        }
     };
     Some(format!("cannot resume {id8}: the session file {detail}"))
 }
@@ -1751,6 +1757,10 @@ pub(crate) fn resume_picker_row(
             shadow_rollout::SessionDegraded::Corrupt => {
                 format!("{} event line", reason.reason())
             }
+            shadow_rollout::SessionDegraded::TooNew => format!(
+                "{} (written by a newer shadow; upgrade to resume)",
+                reason.reason()
+            ),
         };
         format!("{} · {note} · {id8}", relative_time(now, summary.modified))
     } else {

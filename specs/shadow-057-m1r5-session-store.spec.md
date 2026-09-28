@@ -77,12 +77,24 @@ header 走 write_append 不 fsync + 无目录 fsync → 新建会话整文件可
 
 ### Rule: seq-cross-process-safe — 双写者 seq 不重复
 
-场景: 并发双进程 append 不产生重复 seq（critical）
+场景: 并发双写方 append 不产生重复 seq（critical）（2026-09-28 RO-5 修订：
+  拓扑对齐生产——同一 store 实例 `clone()` 双线程见证进程内互斥（契约 003
+  保证的面，两平台同源）；原双独立实例拓扑断言的是仅 unix flock 提供的
+  跨实例保证，移入下方 cfg(unix) 专属场景）
   标签: critical
   测试:
     过滤: test_concurrent_append_no_duplicate_seq
     层级: 集成
-  假设 两个进程同时向同一会话 append
+  假设 同一 store 实例的两个克隆句柄并发向同一会话 append
+  当 双方完成写入
+  那么 文件无重复 seq 事件且可完整解析
+
+场景: 跨实例（跨进程 flock 面）append 不产生重复 seq（2026-09-28 RO-5
+  修订新增；仅 unix——非 unix 平台无 flock，该保证不存在，如实不入表）
+  测试:
+    过滤: test_concurrent_cross_instance_append_no_duplicate_seq
+    层级: 集成
+  假设 两个独立 store 实例（unix，flock 生效）并发向同一会话 append
   当 双方完成写入
   那么 文件无重复 seq 事件且可完整解析
 
@@ -99,24 +111,29 @@ header 走 write_append 不 fsync + 无目录 fsync → 新建会话整文件可
 
 ### Rule: header-durable — create/fork 持久化
 
-场景: 新建会话 header 落盘且目录同步（critical）
+场景: 新建会话 header 立即在盘且可加载（critical）（2026-09-28 RO-8 修订
+  更名：header 后 fsync 与目录 sync 由 create 路径构造保证，页缓存回读
+  无法见证 sync 调用本身，测试名归真为所见事实）
   标签: critical
   测试:
-    过滤: test_create_session_header_fsynced
+    过滤: test_create_session_header_present_and_loadable
     层级: 集成
   当 create 会话并立即（无附加 append）检查磁盘
-  那么 header 已 fsync 且 sessions 目录条目同步（崩溃后不消失）
+  那么 header 文件在盘、内容可读且会话可立即加载
 
 ### Rule: append-o1 — 单事件追加 O(1)
 
-场景: 连续单事件 append 不整文件重数（critical）
+场景: 计数缓存热路径上的单事件追加 seq 正确（critical）（2026-09-28 RO-8④
+  修订：与 046 的同体重复测试合并为一个（见 046
+  test_appends_land_on_warm_count_cache），测试名归真——所见证的是缓存
+  热路径上的 seq 正确性；「O(1) 不整文件重数」性能属性由设计构造保证）
   标签: critical
   测试:
-    过滤: test_single_append_no_full_reread
-    层级: 集成
-  假设 会话已有 N 条事件
-  当 追加单事件
-  那么 不整文件重数（O(1)），性能与 N 无关
+    过滤: test_appends_land_on_warm_count_cache
+    层级: 单元
+  假设 会话已有大批事件（计数缓存已预热）
+  当 追加事件
+  那么 追加落盘且 seq 严格连续、读取所见与追加次数一致
 
 ### Rule: session-size-guard — 大文件守卫
 
