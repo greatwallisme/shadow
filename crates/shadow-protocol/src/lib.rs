@@ -45,8 +45,9 @@ pub use question::{
 pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
 pub use rpc::{
     CODE_PARSE_ERROR, CODE_SERVER_ERROR, ERR_INJECT_AFTER_CANCEL, InboundLine, RPC_METHODS,
-    RpcMethod, RpcMethodFace, RpcRequest, batch_envelope, classify, error_envelope,
-    is_immediate_method, method_face, notification_envelope, parse_error_envelope, result_envelope,
+    RpcMethod, RpcMethodDispatch, RpcMethodFace, RpcRequest, batch_envelope, classify,
+    error_envelope, is_immediate_method, method_face, notification_envelope, parse_error_envelope,
+    respond, respond_line, result_envelope,
 };
 pub use session::{SessionFormat, SessionHeader, SessionVersion, StartupProfile};
 pub use subagent_log::{SUBAGENT_LOG_FORMAT_ID, SUBAGENT_LOG_VERSION, SubagentLogHeader};

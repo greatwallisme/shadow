@@ -18,11 +18,14 @@ wire 单源信封与语言无关 conformance 测试套件。
 <!-- 2026-09-28 修订注（SD-8 定夺）：公开面归真为 `AgentHarness` + 类型化事件流 + `handle_rpc`/`serve`/`client`；`ToolContext` re-export 之外增补 `ToolRegistry`（shadow-core）与 `HookRegistry`（shadow-hooks，经新增 shadow-sdk→shadow-hooks 依赖边）门面再导出；`Session` 类型不存在（core 无此类型，会话面=类型化事件流），纸面承诺作废记档 -->
 - 交付物：协议规范文档 + Rust 官方客户端 crate + 语言无关 conformance 测试套件
 <!-- 2026-09-28 修订注（SD-11 定夺）：「Rust 官方客户端」实体化 = shadow-sdk `client` 面（spawn `shadow rpc` + stdio JSONL 收发 + 请求 id 关联 + 无 `id` 通知分路）；协议文档措辞同步归真（官方 Rust 实现 = 进程内库 + client + 服务端参考面 + 套件） -->
+<!-- 2026-09-28 复审修订注（F-16/F-17/F-21 清偿，用户定夺=三项全修）：`request_batch` 改按元素出料 `Vec<Result<Value, RpcClientError>>`（混合成败批不再首错弃兄弟响应）；`route_element` 关联回退兼容 string `id` 回复；`RpcClient` 补 best-effort `Drop`（abort 读者任务；`close()` 仍为正 teardown 面）；以上 client 面变更登记 `Surface::Sdk` v3 -->
 - 事件与控制契约：WS / JSON-RPC 覆盖 `turn_started` / `tool_call` / `text_delta` 等事件与 `start` / `inject` / `cancel` / `steer` 控制面
 - wire 单源（2026-09-28 修订注，SD-1/SD-5 定夺）：JSON-RPC 信封解析、批请求帧、方法词表（携 Shared/RpcOnly 传输面标注）、错误码与钉定错误文本（`cannot inject after cancel; call reset first`）单源进 shadow-protocol `rpc` 模块；`shadow rpc`（CLI）与 SDK `handle_rpc`/`serve` 均为薄封装共同消费，两份手抄信封实现退役；SDK 参考面实现集恰为词表 Shared 面（`agent.answer`/`mcp.servers` = RpcOnly 有据不实现，一律 `-32000` 拒绝）；SDK 补齐 `agent.compact` 与批请求；取消中断标记构造器单源进 shadow-protocol（合成 `seq`/`turn_id` 语义 doc 随构造器）
+<!-- 2026-09-28 复审修订注（F-2/F-8/F-11/F-13/F-14 清偿，用户定夺=码向 doc）：应答策略再下沉单源——`rpc::respond`/`respond_line`（classified 加 dispatch 闭包）为通知不应答、批组装或 None、空 `method` 拒绝的唯一策略点：批内（含顶面）无 `method` 元素一律元素级 `-32700` parse error（码向 doc 收敛，恢复改前行为），两面 dispatch 只剩方法表；即时臂属性入 RPC_METHODS 词表（immediacy 标注单源，两 crate 手写谓词退役）；出站通知帧统一 `notification_envelope` 真消费 -->
 - 通知语义（2026-09-28 修订注，SD-4 定夺）：无 `id` 的 JSON-RPC 通知一律不应答（JSON-RPC 2.0 通知语义，与 `shadow rpc` 一致）；`handle_rpc` 签名改 `-> Option<String>`（`None` = 通知），单源信封按 `Option` 出料两面共用
 <!-- lint-ack: precedence-fallback-coverage — 通知不应答无优先级/回退链可述：语义由「通知不应答」（handler 返回 None）与「通知用例零响应」（套件 silent 臂，正反两向）两场景覆盖 -->
 - 混合分发 serve 面（2026-09-28 修订注，SD-6 定夺）：SDK 新增 `serve` 混合分发传输面——`agent.run` 在 spawned task、`agent.cancel` 经 `CancelHandle` 读者侧即时臂（不排队不取互斥）、stdin EOF 先取消在飞回合再退出，与 `shadow rpc` 同构兑现 189 语义；`agent.answer` 在 serve 面仍按 189 现状报传输面不支持（gate 注入面为后续合约）
+<!-- 2026-09-28 复审修订注（F-1 清偿，用户定夺=读者侧即时拒绝）：serve 读者侧即时臂扩 `agent.answer`——park 中的回合在入队前即得 `-32000` unsupported 拒绝（拒绝文本与排队路径单源），RpcOnly 无 gate 语义不变；即时臂判定=词表 immediacy 标注单源 -->
 - conformance 套件强化（2026-09-28 修订注，SD-2 定夺）：断言升级（`result.ok` 值校验、`jsonrpc == "2.0"` 校验、通知零响应 `silent` 臂）+ 用例携适用面（`transport`，缺省两传输面）与 provider 依赖（`needs_provider`）标注 + 有状态串联须同会话按行序串行运行成文 + 免 provider 用例全集经 shadow-cli 集成测试驱动真实 `shadow rpc` 二进制（套件此前只对 scripted demo 自洽）
 - 034 冻结落地（2026-09-28 修订注，SD-7 定夺）：`Surface::Sdk` v1 基线入 `shipped_changelog`（六面台账齐整）；SDK pub 面结构守卫钉定（shadow-sdk `tests/sdk_surface.rs`）；守卫声明归真——wire 守卫 = 022 conformance 套件、Rust 类型面守卫 = 结构守卫（versioning.rs / shadow-contract lib.rs / sdk CLAUDE.md / doctor 四处归真）；本战役破坏性签名变更（`handle_rpc`、`ConformanceSuite::run`）登记 v2
 - SDK 入口管道措辞（2026-09-28 修订注，SD-9 定夺）：SDK 入口与 CLI 同过权限管道；沙箱路由由嵌入方经 `with_sandbox` 附加（默认 `local_direct` 等价于不挂），「同样过 SandboxGate」措辞退役
@@ -129,6 +132,14 @@ wire 单源信封与语言无关 conformance 测试套件。
   当 读者侧写入 `agent.cancel` 行
   那么 该 `agent.run` 即时返回 `{"ok":false,"interrupted":true}` 且回合不再继续
 
+场景: serve park 中 answer 即时拒绝
+  测试:
+    过滤: test_serve_parked_answer_rejected_immediately
+    层级: 集成
+  假设 serve 会话回合 park 在问题上（嵌入方接 gate）
+  当 读者侧写入 `agent.answer` 行
+  那么 即时返回 `-32000` unsupported 拒绝（不入队不被 park 阻塞）且该拒绝文本与排队路径单源
+
 场景: serve pre-cancelled run 中断标记
   测试:
     过滤: test_serve_precancelled_run_returns_interrupt_marker
@@ -147,6 +158,30 @@ wire 单源信封与语言无关 conformance 测试套件。
   当 并发发起请求并接收无 `id` 通知
   那么 响应按请求 `id` 关联返回且通知进独立通道不串扰
 
+场景: 客户端批请求按元素出料
+  测试:
+    过滤: test_rpc_client_batch_reports_each_element
+    层级: 单元
+  假设 客户端发送含成败混合元素的批请求
+  当 批响应返回
+  那么 逐元素得到各自 `Result`（成功值或错误码）且顺序同请求序（首错不再弃兄弟响应）
+
+场景: 客户端 string id 回复关联
+  测试:
+    过滤: test_rpc_client_correlates_string_id_replies
+    层级: 单元
+  假设 对端把数字 `id` 规范化为字符串回传
+  当 该回复到达
+  那么 仍按同一请求关联解析（不误入通知通道）
+
+场景: 客户端裸 drop 收停读者任务
+  测试:
+    过滤: test_rpc_client_drop_aborts_reader
+    层级: 单元
+  假设 客户端经内存流构建且未调用 `close`
+  当 客户端被 drop
+  那么 读者任务被收停（底层流被释放）不永久悬挂
+
 ### Rule: wire-single-source — wire 单源
 
 场景: 方法词表单源
@@ -156,6 +191,14 @@ wire 单源信封与语言无关 conformance 测试套件。
   假设 shadow-protocol 词表携带方法与传输面标注
   当 SDK 参考面对照词表自查
   那么 实现集恰为 Shared 面且 RpcOnly 方法一律 `-32000` 拒绝
+
+场景: 批内无 method 元素 parse error
+  测试:
+    过滤: test_batch_methodless_element_answers_parse_error
+    层级: 单元
+  假设 批请求含缺 `method` 的元素
+  当 两面参考 dispatch 应答
+  那么 该元素得元素级 `-32700` parse error（码向 doc 收敛单点在 `rpc::respond`）
 
 场景: 中断标记构造器单源
   测试:

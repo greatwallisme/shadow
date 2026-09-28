@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
 use shadow_protocol::QuestionOutcome;
-use shadow_protocol::rpc::{self, RpcRequest};
+use shadow_protocol::rpc::{self, InboundLine, RpcRequest};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::out;
@@ -99,33 +99,33 @@ impl RpcShared {
 fn question_gate_for(out: LineSink) -> Arc<shadow_core::tools::ParkQuestionGate> {
     Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
         move |payload, call_id| {
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "agent.question",
-                "params": {
+            // The outbound-notification single source (2026-09-28 review
+            // F-8: the frame shape is no longer hand-rolled here).
+            let notification = rpc::notification_envelope(
+                "agent.question",
+                &json!({
                     "call_id": call_id,
                     "questions": payload.questions,
-                }
-            })
-            .to_string();
+                }),
+            );
             out.write_line(&notification);
         },
     )))
 }
 
-/// Whether the line is an immediate-arm method (`agent.cancel` /
-/// `agent.answer`): handled inline on the reader task — no queue, no agent
-/// mutex — so a parked turn's controls stay responsive (contract 189 mixed
-/// dispatch). Everything else rides the ordered queue.
-fn is_immediate_line(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .is_some_and(|value| {
-            value
-                .get("method")
-                .and_then(Value::as_str)
-                .is_some_and(rpc::is_immediate_method)
-        })
+/// The shared state as the wire policy layer's dispatch seam (the transport
+/// method table behind [`shadow_protocol::rpc::respond`]).
+struct SharedDispatch<'s> {
+    shared: &'s RpcShared,
+}
+
+impl shadow_protocol::rpc::RpcMethodDispatch for SharedDispatch<'_> {
+    fn dispatch(
+        &mut self,
+        request: &RpcRequest,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        dispatch(self.shared, request)
+    }
 }
 
 /// The rpc face's task-store wiring (contract 174 revision, 2026-09-24
@@ -150,23 +150,25 @@ pub(crate) async fn wire_task_identity(
 
 /// Spawns the single ordered-queue worker (contract 189 mixed dispatch):
 /// state-method lines arrive on the channel and are processed strictly one
-/// at a time, in arrival order — the FIFO the serial era guaranteed.
+/// at a time, in arrival order — the FIFO the serial era guaranteed. The
+/// queue carries the CLASSIFIED line (the reader parses each line exactly
+/// once; the 2026-09-28 review retired the per-line re-parse), and the
+/// response policy itself lives in [`shadow_protocol::rpc::respond`] —
+/// this worker only owns the write lane.
 fn spawn_dispatch_worker(
     shared: &RpcShared,
 ) -> (
-    tokio::sync::mpsc::UnboundedSender<String>,
+    tokio::sync::mpsc::UnboundedSender<InboundLine>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (queue_tx, mut queue_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (queue_tx, mut queue_rx) = tokio::sync::mpsc::unbounded_channel::<InboundLine>();
     let worker_shared = shared.clone();
     let worker = tokio::spawn(async move {
-        while let Some(line) = queue_rx.recv().await {
-            let response = if line.trim_start().starts_with('[') {
-                handle_batch(&worker_shared, &line).await
-            } else {
-                process_single(&worker_shared, &line).await
+        while let Some(classified) = queue_rx.recv().await {
+            let mut dispatch = SharedDispatch {
+                shared: &worker_shared,
             };
-            if let Some(response) = response {
+            if let Some(response) = rpc::respond(classified, &mut dispatch).await {
                 worker_shared.write_line(&response);
             }
         }
@@ -174,19 +176,23 @@ fn spawn_dispatch_worker(
     (queue_tx, worker)
 }
 
-/// Routes one line (contract 189 mixed dispatch): the immediate arms run
-/// inline on the caller (reader task / test), everything else queues.
+/// Routes one classified line (contract 189 mixed dispatch): the immediate
+/// arms — read from the frozen vocabulary's immediacy annotation, not a
+/// hand list — run inline on the caller (reader task / test), everything
+/// else queues.
 async fn dispatch_line(
     shared: &RpcShared,
-    queue: &tokio::sync::mpsc::UnboundedSender<String>,
-    line: &str,
+    queue: &tokio::sync::mpsc::UnboundedSender<InboundLine>,
+    classified: InboundLine,
 ) {
-    if is_immediate_line(line) {
-        if let Some(response) = process_single(shared, line).await {
+    let immediate = matches!(&classified, InboundLine::One(request) if rpc::is_immediate_method(&request.method));
+    if immediate {
+        let mut dispatch = SharedDispatch { shared };
+        if let Some(response) = rpc::respond(classified, &mut dispatch).await {
             shared.write_line(&response);
         }
     } else {
-        let _unused = queue.send(line.to_owned());
+        let _unused = queue.send(classified);
     }
 }
 
@@ -436,7 +442,8 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        dispatch_line(&shared, &queue_tx, &line).await;
+        let classified = rpc::classify(&line);
+        dispatch_line(&shared, &queue_tx, classified).await;
     }
     // EOF: no answer can ever arrive again — cancel the in-flight turn so a
     // parked question unwinds (the cancel race declines it; the explicit
@@ -469,86 +476,6 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // end — reap through the single teardown point.
     crate::run::reap_lsp(lsp_manager.as_ref()).await;
     ExitCode::SUCCESS
-}
-
-/// Processes one single JSON-RPC request line, returning its response string
-/// or `None` when it is a notification (no `id`), which JSON-RPC 2.0 says must
-/// not be answered (contract 052).
-async fn process_single(shared: &RpcShared, line: &str) -> Option<String> {
-    match rpc::classify(line) {
-        rpc::InboundLine::One(request) if request.is_notification() => {
-            // A notification is processed but never answered.
-            let _unused = dispatch(shared, &request).await;
-            None
-        }
-        _ => Some(handle(shared, line).await),
-    }
-}
-
-/// Answers every request element of a batch, skipping notifications — the
-/// shared batch routine of the dispatch worker and the single-line face.
-async fn answer_batch(shared: &RpcShared, requests: &[RpcRequest]) -> Vec<String> {
-    let mut responses = Vec::new();
-    for request in requests {
-        if request.is_notification() {
-            let _unused = dispatch(shared, request).await;
-            continue;
-        }
-        responses.push(answer_request(shared, request).await);
-    }
-    responses
-}
-
-/// Handles a JSON-RPC batch request (a top-level array): each element is
-/// processed and answered with an element-level response array; notifications
-/// inside the batch emit no entry. A malformed batch yields a single parse
-/// error response. Returns `None` when every element is a notification.
-async fn handle_batch(shared: &RpcShared, line: &str) -> Option<String> {
-    match rpc::classify(line) {
-        rpc::InboundLine::Batch(requests) => {
-            let responses = answer_batch(shared, &requests).await;
-            rpc::batch_envelope(&responses)
-        }
-        // The dispatch worker routes only array lines here; any other shape
-        // answers through the single-line face (a malformed array is a
-        // `-32700`, not a batch).
-        _ => Some(handle(shared, line).await),
-    }
-}
-
-/// Handles one request line, always producing a well-formed JSON-RPC response.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one match arm per RPC method; the F3 compaction anchor wiring lives beside the arm it serves"
-)]
-async fn handle(shared: &RpcShared, line: &str) -> String {
-    match rpc::classify(line) {
-        rpc::InboundLine::Malformed(id) => rpc::parse_error_envelope(id.as_ref()),
-        rpc::InboundLine::One(request) => answer_request(shared, &request).await,
-        rpc::InboundLine::Batch(requests) => {
-            let responses = answer_batch(shared, &requests).await;
-            rpc::batch_envelope(&responses).unwrap_or_else(|| {
-                // An all-notification batch reaching the always-answer face:
-                // the dispatch worker never routes one here (its None is the
-                // JSON-RPC-correct silence), so this total-face fallback only
-                // names the shape.
-                rpc::error_envelope(
-                    None,
-                    rpc::CODE_SERVER_ERROR,
-                    "batch carried no answerable element",
-                )
-            })
-        }
-    }
-}
-
-/// Answers one decoded request, never suppressing the response (the helper
-/// behind the single-line face).
-async fn answer_request(shared: &RpcShared, request: &RpcRequest) -> String {
-    match dispatch(shared, request).await {
-        Ok(result) => rpc::result_envelope(request.id.as_ref(), &result),
-        Err(message) => rpc::error_envelope(request.id.as_ref(), rpc::CODE_SERVER_ERROR, &message),
-    }
 }
 
 /// Dispatches one decoded request against the shared state — the FULL frozen
@@ -885,9 +812,18 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{
-        RpcShared, dispatch_line, handle, process_single, question_gate_for, spawn_dispatch_worker,
-    };
+    use super::{RpcShared, dispatch_line, question_gate_for, spawn_dispatch_worker};
+
+    /// Answers one REQUEST line through the wire policy single source: the
+    /// test face of what the production worker and immediate arms consume
+    /// from `rpc::respond`. Every caller passes a non-notification line, so
+    /// the response is required.
+    async fn answer_line(shared: &RpcShared, line: &str) -> String {
+        let mut dispatch = super::SharedDispatch { shared };
+        shadow_protocol::rpc::respond_line(line, &mut dispatch)
+            .await
+            .expect("a request line is always answered")
+    }
 
     /// A shared fixture with a capturing writer: every outbound line
     /// (responses AND notifications) lands in the recorded vec.
@@ -956,7 +892,7 @@ mod tests {
             let agent = fixture.shared.agent.lock().await;
             let _unused = slot.set(agent.debug_trace_tx());
         }
-        let reply = handle(
+        let reply = answer_line(
             &fixture.shared.clone(),
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
         )
@@ -1088,7 +1024,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(&fixture.shared, "{not json}"));
+            .block_on(answer_line(&fixture.shared, "{not json}"));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32700);
     }
@@ -1100,7 +1036,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(
+            .block_on(answer_line(
                 &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
             ));
@@ -1116,7 +1052,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(
+            .block_on(answer_line(
                 &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#,
             ));
@@ -1130,7 +1066,7 @@ mod tests {
         // driving the provider, and inject is rejected until reset
         // (protocol.md / cases.jsonl `inject-after-cancel-rejected`).
         let fixture = fixture(agent());
-        let cancel = handle(
+        let cancel = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
         )
@@ -1138,7 +1074,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&cancel).expect("cancel response is JSON");
         assert_eq!(value["result"]["ok"], true);
-        let run = handle(
+        let run = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
         )
@@ -1159,7 +1095,7 @@ mod tests {
             marker["ts"].is_string(),
             "a real Event carries its timestamp: {value}"
         );
-        let inject = handle(
+        let inject = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
         )
@@ -1176,7 +1112,7 @@ mod tests {
                 .is_some_and(|m| m.contains("cannot inject after cancel")),
             "names the protocol message: {value}"
         );
-        let reset = handle(
+        let reset = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.reset"}"#,
         )
@@ -1194,7 +1130,7 @@ mod tests {
         // and the dropped park declines.
         let fixture = ask_fixture();
         let run_shared = fixture.shared.clone();
-        let inject = handle(
+        let inject = answer_line(
             &run_shared,
             r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
@@ -1204,7 +1140,7 @@ mod tests {
             "inject seeds the turn: {inject}"
         );
         let run_handle = tokio::spawn(async move {
-            handle(
+            answer_line(
                 &run_shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             )
@@ -1212,7 +1148,7 @@ mod tests {
         });
         // Wait for the park, then cancel concurrently.
         wait_for_notification(&fixture, "agent.question").await;
-        let cancel = handle(
+        let cancel = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.cancel"}"#,
         )
@@ -1245,8 +1181,16 @@ mod tests {
         // A JSON-RPC 2.0 notification (no `id`) must not be answered: the
         // server processes it and writes no response line (contract 052).
         let fixture = fixture(agent());
-        let response =
-            process_single(&fixture.shared, r#"{"jsonrpc":"2.0","method":"ping"}"#).await;
+        let response = {
+            let mut dispatch = super::SharedDispatch {
+                shared: &fixture.shared,
+            };
+            shadow_protocol::rpc::respond_line(
+                r#"{"jsonrpc":"2.0","method":"ping"}"#,
+                &mut dispatch,
+            )
+            .await
+        };
         assert!(
             response.is_none(),
             "a notification produces no response: {response:?}"
@@ -1263,12 +1207,11 @@ mod tests {
         // and answered with an element-level response array — not a -32700
         // parse error (contract 052).
         let fixture = fixture(agent());
-        let response = super::handle_batch(
+        let response = answer_line(
             &fixture.shared,
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
         )
-        .await
-        .expect("batch produces a response array");
+        .await;
         let value: serde_json::Value =
             serde_json::from_str(&response).expect("batch response is JSON");
         assert!(
@@ -1317,7 +1260,7 @@ mod tests {
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         // An empty message: inject rejects it; the park must not happen.
-        let response = handle(
+        let response = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":""}}"#,
         )
@@ -1397,7 +1340,7 @@ mod tests {
         };
         // A validated inject parks a prefetch (multi-word message, one
         // seeded topic).
-        let injected = handle(
+        let injected = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"what role does the user have"}}"#,
         )
@@ -1409,7 +1352,7 @@ mod tests {
         // Sleep so the spawned selector task claims response slot 0 (the
         // stem) before the run's own request — deterministic settlement.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let response = handle(
+        let response = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
         )
@@ -1429,17 +1372,17 @@ mod tests {
         );
         // A second inject parks again; cancel + reset MUST clear the slot
         // (finding 9).
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"what else does the user do"}}"#,
         )
         .await;
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
         )
         .await;
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":5,"method":"agent.reset"}"#,
         )
@@ -1476,7 +1419,7 @@ mod tests {
         fixture.shared.mcp_reports = Arc::new(reports);
         let response = tokio::runtime::Runtime::new()
             .expect("runtime")
-            .block_on(handle(
+            .block_on(answer_line(
                 &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":9,"method":"mcp.servers"}"#,
             ));
@@ -1502,7 +1445,7 @@ mod tests {
         // questions; `agent.answer` resolves it; the run's response then
         // carries the answered ToolResult.
         let fixture = ask_fixture();
-        let inject = handle(
+        let inject = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
@@ -1510,7 +1453,7 @@ mod tests {
         assert!(inject.contains("\"ok\":true"));
         let run_shared = fixture.shared.clone();
         let run_handle = tokio::spawn(async move {
-            handle(
+            answer_line(
                 &run_shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             )
@@ -1534,7 +1477,7 @@ mod tests {
         );
         // Answering resolves the park and the turn completes with the
         // answered result.
-        let answer = handle(
+        let answer = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
                 "call_id": "call-q",
@@ -1569,21 +1512,21 @@ mod tests {
         // A declined answer resolves the park; the turn's ToolResult carries
         // the CC refusal constant.
         let fixture = ask_fixture();
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
         .await;
         let run_shared = fixture.shared.clone();
         let run_handle = tokio::spawn(async move {
-            handle(
+            answer_line(
                 &run_shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             )
             .await
         });
         wait_for_notification(&fixture, "agent.question").await;
-        let answer = handle(
+        let answer = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
                 "call_id": "call-q",
@@ -1608,14 +1551,14 @@ mod tests {
         // and parks: no per-line deadlock — the answer lands and the parked
         // turn completes (the run response carries the answered result).
         let fixture = ask_fixture();
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
         .await;
         let run_shared = fixture.shared.clone();
         let run_handle = tokio::spawn(async move {
-            handle(
+            answer_line(
                 &run_shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             )
@@ -1626,7 +1569,7 @@ mod tests {
         let answer = tokio::spawn({
             let shared = fixture.shared.clone();
             async move {
-                handle(
+                answer_line(
                     &shared,
                     r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
                         "call_id": "call-q",
@@ -1655,21 +1598,21 @@ mod tests {
         // An agent.answer with an unknown call_id errors and leaves the
         // in-flight park untouched.
         let fixture = ask_fixture();
-        let _ = handle(
+        let _ = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
         .await;
         let run_shared = fixture.shared.clone();
         let run_handle = tokio::spawn(async move {
-            handle(
+            answer_line(
                 &run_shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             )
             .await
         });
         wait_for_notification(&fixture, "agent.question").await;
-        let bogus = handle(
+        let bogus = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
                 "call_id": "not-a-real-call",
@@ -1684,7 +1627,7 @@ mod tests {
         );
         // The real park survives: answering the real id still completes the
         // run (the bogus answer did not consume it).
-        let answer = handle(
+        let answer = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.answer","params":{
                 "call_id": "call-q",
@@ -1709,7 +1652,7 @@ mod tests {
     async fn test_rpc_answer_invalid_params_rejected() {
         // Missing call_id / missing outcome each yield a parameter error.
         let fixture = fixture(agent());
-        let missing_id = handle(
+        let missing_id = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.answer","params":{
                 "outcome": { "kind": "declined" }
@@ -1720,7 +1663,7 @@ mod tests {
             missing_id.contains("call_id") && missing_id.contains("-32000"),
             "missing call_id rejected: {missing_id}"
         );
-        let missing_outcome = handle(
+        let missing_outcome = answer_line(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
                 "call_id": "call-q"
@@ -1764,13 +1707,15 @@ mod tests {
         dispatch_line(
             &fixture.shared,
             &queue,
-            r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"hello"}}"#,
+            shadow_protocol::rpc::classify(
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"hello"}}"#,
+            ),
         )
         .await;
         dispatch_line(
             &fixture.shared,
             &queue,
-            r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+            shadow_protocol::rpc::classify(r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#),
         )
         .await;
         drop(queue);
@@ -1810,19 +1755,19 @@ mod tests {
         dispatch_line(
             &fixture.shared,
             &queue,
-            r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+            shadow_protocol::rpc::classify(r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#),
         )
         .await;
         dispatch_line(
             &fixture.shared,
             &queue,
-            r#"{"jsonrpc":"2.0","id":2,"method":"agent.reset"}"#,
+            shadow_protocol::rpc::classify(r#"{"jsonrpc":"2.0","id":2,"method":"agent.reset"}"#),
         )
         .await;
         dispatch_line(
             &fixture.shared,
             &queue,
-            r#"{"jsonrpc":"2.0","id":3,"method":"agent.run"}"#,
+            shadow_protocol::rpc::classify(r#"{"jsonrpc":"2.0","id":3,"method":"agent.run"}"#),
         )
         .await;
         drop(queue);
@@ -1877,7 +1822,7 @@ mod tests {
         for method in shadow_protocol::rpc::RPC_METHODS {
             let fixture = fixture(agent());
             let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{}"}}"#, method.name);
-            let response = handle(&fixture.shared, &line).await;
+            let response = answer_line(&fixture.shared, &line).await;
             let value: serde_json::Value =
                 serde_json::from_str(&response).expect("response is JSON");
             let unknown = value["error"]["message"]

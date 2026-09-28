@@ -4,8 +4,10 @@
 //! (shadow-cli) and the SDK reference faces `handle_rpc` / `serve` —
 //! consumes THIS module for the envelope: inbound line classification
 //! (request / notification / batch / malformed), the frozen method
-//! vocabulary with its transport-face annotation, the error codes, the
-//! pinned error text and the outbound envelope serialization. A second
+//! vocabulary with its transport-face AND immediacy annotations, the error
+//! codes, the pinned error text, the outbound envelope serialization and the
+//! response policy itself ([`respond`] — notifications unanswered, batch
+//! element-level, empty `method` = `-32700`). A second
 //! hand-rolled envelope copy anywhere else is a wire-single-source
 //! violation by construction (the drift this module retires: the two
 //! former copies had already diverged on methods, batch framing and
@@ -48,6 +50,11 @@ pub struct RpcMethod {
     pub name: &'static str,
     /// Transport face that implements it.
     pub face: RpcMethodFace,
+    /// Mixed-dispatch immediate arm (contract 189): processed inline on the
+    /// reader side — no queue, no agent mutex. The SINGLE table both
+    /// transports read immediacy from (the 2026-09-28 review retired the two
+    /// hand-maintained per-crate predicates).
+    pub immediate: bool,
 }
 
 /// The frozen v1 method vocabulary — the single table both transports are
@@ -57,34 +64,42 @@ pub const RPC_METHODS: &[RpcMethod] = &[
     RpcMethod {
         name: "ping",
         face: RpcMethodFace::Shared,
+        immediate: false,
     },
     RpcMethod {
         name: "agent.inject",
         face: RpcMethodFace::Shared,
+        immediate: false,
     },
     RpcMethod {
         name: "agent.run",
         face: RpcMethodFace::Shared,
+        immediate: false,
     },
     RpcMethod {
         name: "agent.cancel",
         face: RpcMethodFace::Shared,
+        immediate: true,
     },
     RpcMethod {
         name: "agent.reset",
         face: RpcMethodFace::Shared,
+        immediate: false,
     },
     RpcMethod {
         name: "agent.compact",
         face: RpcMethodFace::Shared,
+        immediate: false,
     },
     RpcMethod {
         name: "agent.answer",
         face: RpcMethodFace::RpcOnly,
+        immediate: true,
     },
     RpcMethod {
         name: "mcp.servers",
         face: RpcMethodFace::RpcOnly,
+        immediate: false,
     },
 ];
 
@@ -99,10 +114,17 @@ pub fn method_face(name: &str) -> Option<RpcMethodFace> {
 
 /// Whether the method is a mixed-dispatch immediate arm (contract 189):
 /// processed inline on the reader side — no queue, no agent mutex — so the
-/// controls stay responsive while a turn runs or parks.
+/// controls stay responsive while a turn runs or parks. The answer is the
+/// frozen table's `immediate` annotation (single source; a new immediate arm
+/// is one table row, not a per-transport predicate edit).
 #[must_use]
 pub fn is_immediate_method(name: &str) -> bool {
-    name == "agent.cancel" || name == "agent.answer"
+    method_face(name).is_some_and(|_| {
+        RPC_METHODS
+            .iter()
+            .find(|method| method.name == name)
+            .is_some_and(|method| method.immediate)
+    })
 }
 
 /// One decoded JSON-RPC request line (a request or a notification).
@@ -158,17 +180,14 @@ pub fn classify(line: &str) -> InboundLine {
                 .collect(),
         ),
         object => {
-            let id = object.get("id").cloned();
-            let method = object
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if method.is_empty() {
-                return InboundLine::Malformed(id);
+            // The SAME decode rules as a batch element, by construction (the
+            // 2026-09-28 review retired the inline copy): one extraction
+            // feeds both faces of the classifier.
+            let request = element_request(&object);
+            if request.method.is_empty() {
+                return InboundLine::Malformed(request.id);
             }
-            let params = object.get("params").cloned().unwrap_or(Value::Null);
-            InboundLine::One(RpcRequest { id, method, params })
+            InboundLine::One(request)
         }
     }
 }
@@ -218,6 +237,74 @@ pub fn batch_envelope(responses: &[String]) -> Option<String> {
         None
     } else {
         Some(format!("[{}]", responses.join(",")))
+    }
+}
+
+/// The transport's method table, injected into [`respond`]. A trait (not a
+/// closure) because the dispatch future borrows the transport state across
+/// awaits, which higher-ranked closure types cannot name. The envelope layer
+/// owns the response policy; this seam owns the methods.
+pub trait RpcMethodDispatch {
+    /// Resolves one non-empty-`method` request (the policy layer never calls
+    /// it for notifications or `method`-less input).
+    fn dispatch(
+        &mut self,
+        request: &RpcRequest,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send;
+}
+
+/// Answers one classified inbound line — THE response-policy single source
+/// (contract 022; the 2026-09-28 review collapsed the per-transport copies):
+/// notifications are dispatched but NEVER answered (SD-4), batch elements
+/// answer element-level, an all-notification batch stays silent (`None`), and
+/// a `method`-less request — top-level or nested — answers a `-32700` parse
+/// error at THIS one point (the rule the module doc promises and the retired
+/// hand copies had already drifted on).
+pub async fn respond(
+    classified: InboundLine,
+    dispatch: &mut impl RpcMethodDispatch,
+) -> Option<String> {
+    match classified {
+        InboundLine::Malformed(id) => Some(parse_error_envelope(id.as_ref())),
+        InboundLine::One(request) => {
+            if request.is_notification() {
+                let _unused = dispatch.dispatch(&request).await;
+                None
+            } else {
+                Some(answer_request(&request, dispatch).await)
+            }
+        }
+        InboundLine::Batch(requests) => {
+            let mut responses = Vec::new();
+            for request in &requests {
+                if request.is_notification() {
+                    let _unused = dispatch.dispatch(request).await;
+                    continue;
+                }
+                responses.push(answer_request(request, dispatch).await);
+            }
+            batch_envelope(&responses)
+        }
+    }
+}
+
+/// The convenience face: classify one raw line, then [`respond`].
+pub async fn respond_line(line: &str, dispatch: &mut impl RpcMethodDispatch) -> Option<String> {
+    respond(classify(line), dispatch).await
+}
+
+/// Answers one non-notification request through `dispatch` — the envelope
+/// shaping behind [`respond`], including the empty-`method` parse-error rule.
+async fn answer_request(request: &RpcRequest, dispatch: &mut impl RpcMethodDispatch) -> String {
+    if request.method.is_empty() {
+        // A request with no method is invalid input, not an unknown method:
+        // `-32700` at the single policy point (top level never reaches here —
+        // classify folds it into `Malformed` — nested batch elements do).
+        return error_envelope(request.id.as_ref(), CODE_PARSE_ERROR, "parse error");
+    }
+    match dispatch.dispatch(request).await {
+        Ok(result) => result_envelope(request.id.as_ref(), &result),
+        Err(message) => error_envelope(request.id.as_ref(), CODE_SERVER_ERROR, &message),
     }
 }
 
@@ -322,6 +409,80 @@ mod tests {
         assert_eq!(value.as_array().map(Vec::len), Some(2));
     }
 
+    /// Drives ready-only futures on the current thread (this crate is
+    /// zero-internal-dependency: no async runtime in tests).
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => unreachable!("the test dispatch never yields"),
+        }
+    }
+
+    #[test]
+    fn test_respond_policy_single_source() {
+        // The single policy point: notification silence, element-level
+        // answers, empty `method` = -32700 (top-level AND nested), and the
+        // all-notification batch staying silent.
+        struct RecordingDispatch(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl RpcMethodDispatch for RecordingDispatch {
+            fn dispatch(
+                &mut self,
+                request: &RpcRequest,
+            ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request.method.clone());
+                std::future::ready(Ok(serde_json::json!({ "ok": true })))
+            }
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut dispatch = RecordingDispatch(std::sync::Arc::clone(&seen));
+        // A notification is dispatched but never answered.
+        assert_eq!(
+            poll_ready(respond(
+                classify(r#"{"jsonrpc":"2.0","method":"ping"}"#),
+                &mut dispatch
+            )),
+            None
+        );
+        // A nested element without `method` answers the ELEMENT-level -32700
+        // the module doc promises (the rule the retired copies broke).
+        let batch = poll_ready(respond(
+            classify(r#"[{"jsonrpc":"2.0","id":3},{"id":4,"method":"ping"}]"#),
+            &mut dispatch,
+        ))
+        .expect("a batch with an answerable element answers");
+        let value: Value = serde_json::from_str(&batch).expect("batch parses");
+        assert_eq!(value.as_array().map(Vec::len), Some(2));
+        assert_eq!(value[0]["id"], 3);
+        assert_eq!(value[0]["error"]["code"], -32700);
+        assert_eq!(value[1]["result"]["ok"], true);
+        // Every element reached dispatch (the method-less one was answered by
+        // the policy layer before the table).
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2,
+            "the notification ping and the batch ping reached the table; \
+             the method-less element was answered by the policy layer"
+        );
+        // An all-notification batch stays silent.
+        assert_eq!(
+            poll_ready(respond(classify(r#"[{"method":"ping"}]"#), &mut dispatch)),
+            None
+        );
+        // Malformed input answers -32700 with the echoed id.
+        let malformed =
+            poll_ready(respond(classify(r#"{"id":9}"#), &mut dispatch)).expect("malformed answers");
+        let value: Value = serde_json::from_str(&malformed).expect("parses");
+        assert_eq!(value["error"]["code"], -32700);
+        assert_eq!(value["id"], 9);
+    }
+
     #[test]
     fn test_vocabulary_faces_and_immediate_arms() {
         // The vocabulary names every protocol.md method exactly once.
@@ -349,10 +510,21 @@ mod tests {
         }
         assert_eq!(method_face("nope"), None);
 
-        // Immediate arms are exactly the 189 pair.
+        // Immediate arms are exactly the 189 pair, read from the table's
+        // immediacy annotation (single source for every transport).
         assert!(is_immediate_method("agent.cancel"));
         assert!(is_immediate_method("agent.answer"));
         assert!(!is_immediate_method("agent.run"));
+        assert!(!is_immediate_method("ping"));
+        assert!(!is_immediate_method("nope"));
+        for method in RPC_METHODS {
+            assert_eq!(
+                is_immediate_method(method.name),
+                method.immediate,
+                "{}: the predicate mirrors the table row",
+                method.name
+            );
+        }
     }
 
     #[test]

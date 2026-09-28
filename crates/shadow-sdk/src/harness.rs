@@ -379,7 +379,10 @@ impl AgentHarness {
     /// Runs a manual compaction round (contract 027; the `agent.compact`
     /// protocol method, SD-1): the truncating compactor over the loop's
     /// RESOLVED window — the same single source the rpc transport uses. The
-    /// round never drives the provider.
+    /// round never drives the provider. The events dispatch through the
+    /// loop's emit anchor exactly like the CLI's `agent.compact` arm
+    /// (contract 184 F3): a `post_compact` hook fires on this face too, not
+    /// only on `shadow rpc` (2026-09-28 review F-4).
     ///
     /// # Errors
     ///
@@ -389,7 +392,8 @@ impl AgentHarness {
             self.agent.context_window(),
             self.agent.resolved_max_output_tokens(),
         );
-        self.agent
+        let events = self
+            .agent
             .compact_session(
                 &compactor,
                 &shadow_core::compaction::FileState::default(),
@@ -397,7 +401,12 @@ impl AgentHarness {
                 None,
             )
             .await
-            .map_err(map_loop_error)
+            .map_err(map_loop_error)?;
+        let mut wired = Vec::with_capacity(events.len());
+        self.agent
+            .emit_events_through_anchor(&mut wired, events)
+            .await;
+        Ok(wired)
     }
 
     /// Drives one turn, returning the typed event stream.

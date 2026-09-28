@@ -11,7 +11,7 @@ use shadow_core::tooling::builtin_registry;
 use shadow_protocol::EventKind;
 use shadow_provider::{Provider, ProviderChunk};
 use shadow_sdk::{AgentHarness, RpcClient, default_suite, gated_context, handle_rpc, serve};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
 /// Builds a harness replaying one turn of text plus a tool call, followed by
 /// the model's reply to the tool result (a realistic multi-phase turn).
@@ -421,8 +421,15 @@ async fn test_serve_immediate_cancel_during_run() {
     );
 }
 
-/// The serialized outbound capture shared by the serve fixtures.
-type Capture = Arc<Mutex<Vec<String>>>;
+/// The serialized outbound capture shared by the serve fixtures: every
+/// outbound line lands here AND on the wire lane through ONE sink (the
+/// 2026-09-28 review F-6 retired the shadowed two-sink fixture whose
+/// `agent.question` frames never reached the wire), and `notify` wakes the
+/// wait helper event-driven (F-20) instead of a 5 ms poll.
+struct Capture {
+    lines: Mutex<Vec<String>>,
+    notify: tokio::sync::Notify,
+}
 
 /// A serve session over an in-memory duplex: returns the client write half,
 /// a buffered client read half and the capture every outbound line lands in
@@ -433,16 +440,49 @@ fn serve_setup(
 ) -> (
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
     tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-    Capture,
+    Arc<Capture>,
 ) {
-    let written: Capture = Arc::new(Mutex::new(Vec::new()));
+    let written = Arc::new(Capture {
+        lines: Mutex::new(Vec::new()),
+        notify: tokio::sync::Notify::new(),
+    });
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read_half, client_write) = tokio::io::split(client_io);
+    // The outbound lane pump: the sink closure is sync (the gate callbacks
+    // and the response path share it, CLI-同构), so lines ride an unbounded
+    // channel to the async write half — the SAME serialized-lane shape the
+    // rpc transport owns.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = line_rx.recv().await {
+            let framed = format!("{line}\n");
+            if server_write.write_all(framed.as_bytes()).await.is_err() {
+                return;
+            }
+            if server_write.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let lane: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+        let _unused = line_tx.send(line.to_owned());
+    });
+    // ONE sink, built BEFORE the gate so the gate callback and serve's
+    // response path share it: capture, notify, and forward onto the wire
+    // lane (the F-6 fixture fix — the shadowed two-sink shape never put
+    // question frames on the wire).
     let sink: Arc<dyn Fn(&str) + Send + Sync> = {
         let written = Arc::clone(&written);
+        let lane = Arc::clone(&lane);
         Arc::new(move |line: &str| {
             written
+                .lines
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(line.to_owned());
+            written.notify.notify_one();
+            lane(line);
         })
     };
     let registry = Arc::new(builtin_registry());
@@ -490,40 +530,6 @@ fn serve_setup(
     let harness = Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
         provider, registry, &context,
     )));
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (server_read, mut server_write) = tokio::io::split(server_io);
-    let (client_read_half, client_write) = tokio::io::split(client_io);
-    // The outbound lane pump: the sink closure is sync (the gate callbacks
-    // and the response path share it, CLI-同构), so lines ride an unbounded
-    // channel to the async write half — the SAME serialized-lane shape the
-    // rpc transport owns.
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(line) = line_rx.recv().await {
-            let framed = format!("{line}\n");
-            if server_write.write_all(framed.as_bytes()).await.is_err() {
-                return;
-            }
-            if server_write.flush().await.is_err() {
-                return;
-            }
-        }
-    });
-    let lane: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
-        let _unused = line_tx.send(line.to_owned());
-    });
-    // The sink captures AND forwards onto the lane.
-    let sink: Arc<dyn Fn(&str) + Send + Sync> = {
-        let written = Arc::clone(&written);
-        let lane = Arc::clone(&lane);
-        Arc::new(move |line: &str| {
-            written
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line.to_owned());
-            lane(line);
-        })
-    };
     tokio::spawn(serve(harness, tokio::io::BufReader::new(server_read), sink));
     (
         client_write,
@@ -560,11 +566,14 @@ where
 }
 
 /// Waits until the `agent.question` notification frame lands in the capture
-/// (the parked turn signals through the shared sink).
+/// (the parked turn signals through the shared sink). Event-driven via the
+/// sink's `Notify` — the stored-permit semantics make the check-then-wait
+/// loop race-free without any polling sleep (2026-09-28 review F-20).
 async fn wait_for_question_notification(capture: &Capture) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let hit = capture
+                .lines
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
@@ -572,7 +581,7 @@ async fn wait_for_question_notification(capture: &Capture) {
             if hit {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            capture.notify.notified().await;
         }
     })
     .await
@@ -733,14 +742,12 @@ async fn test_rpc_client_correlates_ids_and_routes_notifications() {
     .await
     .expect("batch answers in time")
     .expect("batch answers");
-    assert_eq!(
-        responses[0]["first"], true,
-        "id 1 correlated: {responses:?}"
-    );
-    assert_eq!(
-        responses[1]["second"], true,
-        "id 2 correlated: {responses:?}"
-    );
+    // Element-wise results in request order (F-21 shape): each element is
+    // its own Result, and crossed wire replies still correlate.
+    let first = responses[0].as_ref().expect("element 1 answered");
+    let second = responses[1].as_ref().expect("element 2 answered");
+    assert_eq!(first["first"], true, "id 1 correlated: {responses:?}");
+    assert_eq!(second["second"], true, "id 2 correlated: {responses:?}");
 
     // The notification frame rode its own channel, not a reply slot.
     let notification = tokio::time::timeout(Duration::from_secs(5), client.notifications().recv())
@@ -807,4 +814,246 @@ fn test_sdk_harness_empty_registry_panic_names_empty_listing() {
         message.contains("without tools"),
         "the panic names the embedder-side remedy: {message}"
     );
+}
+
+#[test]
+fn test_batch_methodless_element_answers_parse_error() {
+    // 2026-09-28 review F-2 (code-toward-doc): a batch element without
+    // `method` answers the ELEMENT-level -32700 the wire single source's doc
+    // promises — invalid input, not an unknown method. The rule lives at the
+    // one policy point (`rpc::respond`), so both transports answer it.
+    let mut harness = harness();
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"[{"jsonrpc":"2.0","id":3},{"jsonrpc":"2.0","id":4,"method":"ping"}]"#,
+    ))
+    .expect("a batch with an answerable element answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    let elements = value.as_array().expect("the reply is a batch array");
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[0]["id"], 3);
+    assert_eq!(
+        elements[0]["error"]["code"], -32700,
+        "the method-less element is a parse error: {value}"
+    );
+    assert_eq!(elements[1]["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn test_serve_parked_answer_rejected_immediately() {
+    // 2026-09-28 review F-1: on serve, `agent.answer` is an immediate arm —
+    // the reader answers the RpcOnly -32000 rejection BEFORE the queue, so a
+    // turn parked inside the worker can never swallow the line (before this
+    // arm the answer queued behind the blocked worker and was neither
+    // resolved nor rejected). The rejection text is the single-source one the
+    // queue path answers with.
+    let (mut client_write, mut client_read, capture) = serve_setup(true);
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"pick"}}"#,
+    )
+    .await;
+    let response = read_serve_line(&mut client_read).await;
+    assert!(response.contains("\"ok\":true"), "inject seeds: {response}");
+
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+    )
+    .await;
+    wait_for_question_notification(&capture).await;
+
+    // The answer line arrives while the run parks on the harness mutex: the
+    // rejection must come back promptly, not after the park unwinds.
+    // Single-line framing: the wire is one JSON object PER LINE (a multiline
+    // body would be split into malformed fragments by the reader).
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":3,"method":"agent.answer","params":{"call_id":"call-q","outcome":{"kind":"declined"}}}"#,
+    )
+    .await;
+    // The parked turn's agent.question frame now rides the SAME wire (the
+    // F-6 fixture fix), so skip notification frames until the id:3 rejection.
+    let rejection = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let line = read_serve_line(&mut client_read).await;
+            let value: Value = serde_json::from_str(&line).expect("line is JSON");
+            if value.get("id").is_some() {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("the immediate rejection arrives while parked");
+    assert_eq!(rejection["id"], 3);
+    assert_eq!(
+        rejection["error"]["code"], -32000,
+        "RpcOnly rejection: {rejection}"
+    );
+    assert_eq!(
+        rejection["error"]["message"], "unsupported on this transport: agent.answer",
+        "the queue path and the immediate arm share one text: {rejection}"
+    );
+
+    // The park never resolved (the answer was rejected, not consumed): unwind
+    // via the cancel immediate arm and confirm the interrupted face.
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_cancel = false;
+        let mut saw_interrupt = false;
+        loop {
+            let line = read_serve_line(&mut client_read).await;
+            if line.contains(r#""id":4"#) {
+                saw_cancel = true;
+            }
+            if line.contains(r#""id":2"#) {
+                saw_interrupt = true;
+            }
+            if saw_cancel && saw_interrupt {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("cancel reply and interrupted run both arrive");
+}
+
+#[tokio::test]
+async fn test_rpc_client_batch_reports_each_element() {
+    // 2026-09-28 review F-21: request_batch returns EVERY element's outcome
+    // in request order — a mixed batch's error element no longer discards the
+    // already-received successful siblings.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.starts_with('[') {
+                let error_element = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cannot inject after cancel; call reset first"}}"#;
+                server_write
+                    .write_all(format!("{error_element}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                let ok_element = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+                server_write
+                    .write_all(format!("{ok_element}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                server_write.flush().await.expect("flushes");
+            }
+        }
+    });
+
+    let responses = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_batch(&[
+            ("agent.inject", json!({ "message": "hi" })),
+            ("ping", json!({})),
+        ]),
+    )
+    .await
+    .expect("batch answers in time")
+    .expect("the wire round trip completes");
+    assert_eq!(responses.len(), 2, "every element reported: {responses:?}");
+    let first = responses[0]
+        .as_ref()
+        .expect_err("element 1 is the server error");
+    assert!(
+        first.to_string().contains("cannot inject after cancel"),
+        "the pinned text rides the element error: {first}"
+    );
+    assert_eq!(
+        responses[1].as_ref().expect("element 2 answered")["ok"],
+        true,
+        "the sibling success SURVIVES the error element: {responses:?}"
+    );
+    // Drop the client FIRST: the server task's `next_line` only ends on the
+    // client half's EOF (a duplex half-drop propagates no EOF to a live peer
+    // is not the case here — the peer's own read half IS what ends it).
+    drop(client);
+    let _unused = server.await;
+}
+
+#[tokio::test]
+async fn test_rpc_client_correlates_string_id_replies() {
+    // 2026-09-28 review F-16: a server that normalizes numeric ids to their
+    // string form (legal JSON-RPC 2.0) still correlates — the reply no longer
+    // misroutes to the notification channel and hangs the request.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("ping") {
+                // The STRING id form: "1", not 1.
+                let reply = r#"{"jsonrpc":"2.0","id":"1","result":{"ok":true}}"#;
+                server_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                server_write.flush().await.expect("flushes");
+            }
+        }
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(5), client.request("ping", json!({})))
+        .await
+        .expect("the string-id reply resolves the request in time")
+        .expect("the reply is a success");
+    assert_eq!(
+        reply["ok"], true,
+        "correlated through the string id: {reply:?}"
+    );
+    drop(client);
+    let _unused = server.await;
+}
+
+#[tokio::test]
+async fn test_rpc_client_drop_aborts_reader() {
+    // 2026-09-28 review F-17: a bare drop (no `close`) still tears the reader
+    // task down — on the `over`/split shape a split half's drop propagates no
+    // EOF, so without the abort the reader would spin on `next_line` forever
+    // holding the pending map. Observed through the stream half the reader
+    // owns: an aborted task drops it, which flips the flag.
+    struct DropFlag {
+        inner: tokio::io::DuplexStream,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl AsyncRead for DropFlag {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_half = DropFlag {
+        inner: server_io,
+        dropped: Arc::clone(&dropped),
+    };
+    let client = RpcClient::over(client_io, read_half, None);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the aborted reader drops its stream half");
 }

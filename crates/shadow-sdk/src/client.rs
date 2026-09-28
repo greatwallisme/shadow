@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use shadow_protocol::rpc::CODE_SERVER_ERROR;
+use shadow_protocol::rpc::{self, CODE_SERVER_ERROR};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -46,12 +46,15 @@ type PendingReplies =
 /// A JSON-RPC 2.0 client over one server connection (contract 022 Track B,
 /// the out-of-process client face).
 pub struct RpcClient {
-    stdin: Box<dyn AsyncWrite + Unpin + Send>,
+    // Taken by `close()` BEFORE the child wait: the write half's drop is what
+    // sends EOF to a child pipe (a `shutdown` alone never closes it), so it
+    // must not outlive that step — hence `Option` rather than a bare field.
+    stdin: Option<Box<dyn AsyncWrite + Unpin + Send>>,
     child: Option<Child>,
     next_id: u64,
     pending: PendingReplies,
     notifications: mpsc::UnboundedReceiver<Value>,
-    reader: tokio::task::JoinHandle<()>,
+    reader: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for RpcClient {
@@ -110,12 +113,12 @@ impl RpcClient {
             }
         });
         Self {
-            stdin: Box::new(stdin),
+            stdin: Some(Box::new(stdin)),
             child,
             next_id: 1,
             pending,
             notifications,
-            reader,
+            reader: Some(reader),
         }
     }
 
@@ -137,7 +140,12 @@ impl RpcClient {
         self.pending.lock().await.insert(id, tx);
         let line =
             json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
-        self.write_line(&line).await?;
+        if let Err(error) = self.write_line(&line).await {
+            // Release the correlation slot a failed write would otherwise
+            // strand (2026-09-28 review F-15).
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
         match rx.await {
             Ok(reply) => reply,
             // The reader task ended (stream closed) without a reply.
@@ -146,39 +154,63 @@ impl RpcClient {
     }
 
     /// Sends one batch request (a top-level array, protocol.md: the batch
-    /// queues as a whole and its elements run serially) and awaits the
-    /// element responses in request order.
+    /// queues as a whole and its elements run serially) and returns EVERY
+    /// element's outcome in request order — a success `Value` or the element's
+    /// [`RpcClientError::Server`] each (2026-09-28 review F-21: a mixed batch
+    /// no longer aborts at its first error envelope, which discarded the
+    /// already-received sibling responses). An empty batch answers `Ok` with
+    /// an empty vector and writes nothing (JSON-RPC 2.0: an empty batch is
+    /// not answerable).
     ///
     /// # Errors
     ///
-    /// Same faces as [`Self::request`].
+    /// Returns [`RpcClientError::Io`] on the write path and
+    /// [`RpcClientError::Closed`] when the server closes before every element
+    /// answered; per-element server errors ride the element results.
     pub async fn request_batch(
         &mut self,
         batch: &[(&str, Value)],
-    ) -> Result<Vec<Value>, RpcClientError> {
-        let (waiters, line) = self.prepare_batch(batch).await;
-        self.write_line(&line).await?;
+    ) -> Result<Vec<Result<Value, RpcClientError>>, RpcClientError> {
+        let Some((ids, waiters, line)) = self.prepare_batch(batch).await else {
+            return Ok(Vec::new());
+        };
+        if let Err(error) = self.write_line(&line).await {
+            // Release the correlation slots a failed write would strand.
+            let mut slots = self.pending.lock().await;
+            for id in &ids {
+                slots.remove(id);
+            }
+            return Err(error);
+        }
         let mut responses = Vec::with_capacity(waiters.len());
         for waiter in waiters {
             // The reader task ended (stream closed) without a reply.
             let Ok(reply) = waiter.await else {
                 return Err(RpcClientError::Closed);
             };
-            responses.push(reply?);
+            responses.push(reply);
         }
         Ok(responses)
     }
 
     /// Reserves ids, registers the correlation slots BEFORE any byte is
     /// written (a reply can never race the insert) and builds the BATCH wire
-    /// line — the array framing only [`Self::request_batch`] uses.
+    /// line through the framing single source
+    /// ([`shadow_protocol::rpc::batch_envelope`] — the 2026-09-28 review
+    /// retired the hand-written `[..]` copy). `None` for an empty batch
+    /// (nothing to write).
     async fn prepare_batch(
         &mut self,
         batch: &[(&str, Value)],
-    ) -> (
+    ) -> Option<(
+        Vec<u64>,
         Vec<oneshot::Receiver<Result<Value, RpcClientError>>>,
         String,
-    ) {
+    )> {
+        if batch.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(batch.len());
         let mut waiters = Vec::with_capacity(batch.len());
         let mut elements = Vec::with_capacity(batch.len());
         let mut slots = self.pending.lock().await;
@@ -187,21 +219,30 @@ impl RpcClient {
             self.next_id += 1;
             let (tx, rx) = oneshot::channel();
             slots.insert(id, tx);
+            ids.push(id);
             waiters.push(rx);
             elements.push(
                 json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
                     .to_string(),
             );
         }
-        (waiters, format!("[{}]", elements.join(",")))
+        let line = rpc::batch_envelope(&elements)
+            .expect("a non-empty batch always frames (the empty case returned None above)");
+        Some((ids, waiters, line))
     }
 
     /// Writes one framed line (protocol.md: one complete JSON object per
     /// line).
     async fn write_line(&mut self, line: &str) -> Result<(), RpcClientError> {
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
+        // `None` only between `close()`'s take and the final drop, which the
+        // `&mut self` receiver cannot observe.
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("the write half is only taken by close(), which consumes self");
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
         Ok(())
     }
 
@@ -223,21 +264,43 @@ impl RpcClient {
     /// half only propagates EOF to the peer via an explicit SHUTDOWN (a bare
     /// drop merely releases the bilock and pins the peer open forever).
     ///
+    /// This stays the ORDERLY face — drop alone is only best-effort (see
+    /// [`Drop for RpcClient`]): it aborts the reader task but cannot await
+    /// the child.
+    ///
     /// # Errors
     ///
     /// Returns the wait error when the child cannot be reaped.
-    pub async fn close(self) -> Result<(), RpcClientError> {
-        let mut stdin = self.stdin;
-        // Best effort: the shutdown face (split duplex halves). An error
-        // here is the peer already gone; the drop face below still runs.
-        let _ = AsyncWriteExt::shutdown(stdin.as_mut()).await;
-        // The drop face (child pipes): the descriptor closes here.
-        drop(stdin);
-        if let Some(mut child) = self.child {
+    pub async fn close(mut self) -> Result<(), RpcClientError> {
+        if let Some(mut stdin) = self.stdin.take() {
+            // Best effort: the shutdown face (split duplex halves). An error
+            // here is the peer already gone; the drop face below still runs.
+            let _ = AsyncWriteExt::shutdown(stdin.as_mut()).await;
+            // The drop face (child pipes): the descriptor closes here.
+            drop(stdin);
+        }
+        if let Some(mut child) = self.child.take() {
             child.wait().await?;
         }
-        let _unused = self.reader.await;
+        if let Some(reader) = self.reader.take() {
+            let _unused = reader.await;
+        }
         Ok(())
+    }
+}
+
+impl Drop for RpcClient {
+    fn drop(&mut self) {
+        // Best-effort teardown (`close` is the orderly face): abort the
+        // reader task so a forgotten `close` on the `over`/split shape cannot
+        // spin on `next_line` forever holding the pending map — a split
+        // half's bare drop propagates no EOF (contract 022 lesson), so
+        // without this the task only ever ends when the PEER closes
+        // (2026-09-28 review F-17). The write half drops through the field;
+        // a spawned child is reaped by the runtime's orphan reaper.
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
     }
 }
 
@@ -270,7 +333,7 @@ async fn route_element(
     pending: &PendingReplies,
     notifications: &mpsc::UnboundedSender<Value>,
 ) {
-    let Some(id) = value.get("id").and_then(Value::as_u64) else {
+    let Some(id) = reply_correlation_id(&value) else {
         let _unused = notifications.send(value);
         return;
     };
@@ -292,4 +355,18 @@ async fn route_element(
     if let Some(sender) = pending.lock().await.remove(&id) {
         let _unused = sender.send(reply);
     }
+}
+
+/// The correlation id of one reply frame: the numeric form the client sends,
+/// with a string fallback for servers that normalize numeric ids to strings
+/// (legal JSON-RPC 2.0; the 2026-09-28 review F-16 — such replies used to be
+/// misrouted to the notification channel, hanging the request until close).
+#[must_use]
+fn reply_correlation_id(value: &Value) -> Option<u64> {
+    value.get("id").and_then(Value::as_u64).or_else(|| {
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<u64>().ok())
+    })
 }

@@ -1,23 +1,115 @@
 //! The frozen SDK pub-surface structural guard (contract 034; SD-7).
 //!
 //! Every embedder-facing pub item of the crate is pinned here — types by
-//! their full `type_name` path, functions by path references — so a rename,
-//! removal or module move breaks this guard, and the `Surface::Sdk` ledger
-//! must carry the v1 frozen baseline plus this campaign's v2 signature
-//! change. A pub-surface change without a matching ledger entry is a silent
-//! contract violation by construction (the honest scope: renames, removals
-//! and moves are caught mechanically; additions are covered by the review
-//! discipline that pairs every surface change with this file's list).
-//! The v2 signature semantics (`handle_rpc` returning `Option<String>`) are
-//! behaviorally pinned by `test_handle_rpc_notification_not_answered` and
-//! the suite runner's `Option` handler in `tests/sdk.rs`.
+//! their full `type_name` path, functions by path references AND signatures
+//! — so a rename, removal, module move or SIGNATURE change breaks this guard,
+//! and the `Surface::Sdk` ledger must carry the v1 frozen baseline plus the
+//! v2/v3 registered changes. A pub-surface change without a matching ledger
+//! entry is a silent contract violation by construction (the honest scope:
+//! renames, removals, moves and signature changes are caught mechanically;
+//! additions are covered by the review discipline that pairs every surface
+//! change with this file's list). The v2 signature semantics (`handle_rpc`
+//! returning `Option<String>`) are behaviorally pinned by
+//! `test_handle_rpc_notification_not_answered` and the suite runner's
+//! `Option` handler in `tests/sdk.rs`; the 2026-09-28 review (F-5) added the
+//! signature pins after the guard was shown to pass a signature-only change
+//! green.
 
+use shadow_core::agent::AgentLoop;
+use shadow_core::tools::{ToolContext, ToolRegistry};
 use shadow_sdk::{
     AgentHarness, ConformanceCase, ConformanceSuite, ExpectedOutcome, RpcClient, RpcClientError,
     SdkError, SuiteReport, default_suite, handle_rpc, serve,
 };
 
+/// Signature-only pins (the 2026-09-28 review F-5 fix): `let _ = fn` pins
+/// name resolution only, so the exact v2-class change this campaign
+/// registered compiled green. Each async face is pinned through a wrapper
+/// whose return type NAMES the future's `Output`; each sync face through a
+/// fn-pointer type assertion. Any parameter or return-type change is now a
+/// compile error — spec 034's 「增删改 pub 项即守卫红」 enforcement.
+#[expect(
+    dead_code,
+    reason = "signature-only pins: the wrapper bodies are the compile-time enforcement, never called"
+)]
+mod signature_pins {
+    use super::*;
+    use std::sync::Arc;
+
+    pub fn pin_handle_rpc<'a>(
+        harness: &'a mut AgentHarness,
+        line: &'a str,
+    ) -> impl Future<Output = Option<String>> + 'a {
+        handle_rpc(harness, line)
+    }
+
+    pub fn pin_serve<R: tokio::io::AsyncBufRead + Unpin>(
+        harness: std::sync::Arc<tokio::sync::Mutex<AgentHarness>>,
+        reader: R,
+        sink: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> impl Future<Output = std::io::Result<()>> {
+        serve(harness, reader, sink)
+    }
+
+    pub fn pin_start(
+        harness: &mut AgentHarness,
+    ) -> impl Future<Output = Result<Vec<shadow_protocol::Event>, SdkError>> + '_ {
+        harness.start()
+    }
+
+    pub fn pin_compact(
+        harness: &mut AgentHarness,
+    ) -> impl Future<Output = Result<Vec<shadow_protocol::Event>, SdkError>> + '_ {
+        harness.compact()
+    }
+
+    pub fn pin_request<'a>(
+        client: &'a mut RpcClient,
+        method: &'a str,
+        params: serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, RpcClientError>> + 'a {
+        client.request(method, params)
+    }
+
+    pub fn pin_request_batch<'a>(
+        client: &'a mut RpcClient,
+        batch: &'a [(&'a str, serde_json::Value)],
+    ) -> impl Future<Output = Result<Vec<Result<serde_json::Value, RpcClientError>>, RpcClientError>> + 'a
+    {
+        client.request_batch(batch)
+    }
+
+    pub fn pin_close(client: RpcClient) -> impl Future<Output = Result<(), RpcClientError>> {
+        client.close()
+    }
+
+    /// Sync faces: the fn-pointer coercion checks the EXACT signature.
+    pub fn sync_pins() {
+        type NewFace = fn(
+            Arc<dyn shadow_provider::Provider>,
+            Arc<ToolRegistry>,
+            &Arc<ToolContext>,
+        ) -> AgentHarness;
+        let _: NewFace = AgentHarness::new;
+        let _: fn(AgentLoop) -> AgentHarness = AgentHarness::from_assembled;
+        let _: fn(&mut AgentHarness, &str) -> Result<(), SdkError> = AgentHarness::inject;
+        let _: fn(&mut AgentHarness) = AgentHarness::cancel;
+        let _: fn(&mut AgentHarness) = AgentHarness::reset;
+        let _: fn(&AgentHarness) -> bool = AgentHarness::is_cancelled;
+        let _: fn(&AgentHarness) -> shadow_protocol::Event = AgentHarness::interrupt_event;
+        let _: fn(&mut tokio::process::Command) -> Result<RpcClient, RpcClientError> =
+            RpcClient::spawn;
+        let _: fn() -> ConformanceSuite = default_suite;
+        let _: fn(Option<&str>, &ExpectedOutcome) -> Result<(), String> =
+            shadow_sdk::conformance::evaluate_response;
+    }
+}
+
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pinned item per assertion: the frozen surface reads as one linear checklist"
+)]
 fn test_sdk_type_surface_frozen() {
     // -- The embedder-visible types (the facade re-exports included, SD-8):
     //    the full-path strings pin module AND name. --
@@ -130,8 +222,9 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         ledger.latest_version(shadow_contract::Surface::Sdk),
-        2,
-        "the campaign's signature change is ledgered as v2: {sdk_versions:?}"
+        3,
+        "the ledger carries v2 (handle_rpc/conformance) and v3 (client faces): \
+         {sdk_versions:?}"
     );
 }
 

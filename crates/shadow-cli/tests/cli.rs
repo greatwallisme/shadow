@@ -488,7 +488,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v4, config v2, session v{CURRENT_SESSION_VERSION}, sdk v2"
+            "contract: cli v4, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -1369,8 +1369,19 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
     // — `cancel-accepted` feeds `pre-cancelled-run`), the notification case
     // proves ZERO response live, and the provider-dependent case is skipped
     // with the skip reported (never silent).
+    // Config-isolated (the file's standard sandbox): a machine whose ambient
+    // global config carries a strict-but-unset credential would otherwise
+    // kill the child at startup and report as an I/O panic instead of a
+    // clean suite run (2026-09-28 review F-3).
+    let sandbox =
+        std::env::temp_dir().join(format!("shadow-rpc-conformance-{}", std::process::id()));
+    std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
     let mut child = AsyncCommand::new(binary())
         .arg("rpc")
+        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_CONFIG_DIR", &sandbox)
+        .env("HOME", &sandbox)
+        .env("USERPROFILE", &sandbox)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1396,16 +1407,21 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
                 // A bounded probe: no response line may arrive. A probe that
                 // elapses reads as zero bytes — silence.
                 let mut line = String::new();
-                let n = match tokio::time::timeout(
-                    Duration::from_millis(250),
-                    reader.read_line(&mut line),
-                )
-                .await
-                {
-                    Err(_) => 0,
-                    Ok(result) => result.expect("the rpc stream stays open"),
-                };
-                assert!(n == 0, "a notification must get no response line: {line:?}");
+                let probe =
+                    tokio::time::timeout(Duration::from_millis(250), reader.read_line(&mut line))
+                        .await;
+                match probe {
+                    // No line within the probe window: silence.
+                    Err(_) => {}
+                    // A closed stream is NOT silence — a server that died
+                    // mid-suite must read as a failure here, not as a pass
+                    // (2026-09-28 review F-3).
+                    Ok(Ok(0)) => panic!("the rpc stream closed during the silence probe"),
+                    Ok(Ok(n)) => {
+                        assert!(n == 0, "a notification must get no response line: {line:?}");
+                    }
+                    Ok(Err(error)) => panic!("the silence probe failed: {error}"),
+                }
             }
             outcome => {
                 let mut line = String::new();
@@ -1438,8 +1454,16 @@ async fn test_rpc_client_drives_real_shadow_rpc() {
     // SD-11: the official Rust client spawns the REAL `shadow rpc` binary
     // and drives a session — id-correlated requests and the pre-cancelled
     // run carrying the real-Event interrupt marker (SD-3 shape on the wire).
+    // The same config sandbox as the suite driver above (F-3).
+    let sandbox = std::env::temp_dir().join(format!("shadow-rpc-client-{}", std::process::id()));
+    std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
     let mut command = AsyncCommand::new(binary());
-    command.arg("rpc");
+    command
+        .arg("rpc")
+        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_CONFIG_DIR", &sandbox)
+        .env("HOME", &sandbox)
+        .env("USERPROFILE", &sandbox);
     let mut client = RpcClient::spawn(&mut command).expect("shadow rpc spawns");
     let ping = tokio::time::timeout(
         Duration::from_secs(10),

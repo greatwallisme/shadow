@@ -6,6 +6,11 @@
 
 - `event.rs` — `Event` / `EventKind`（serde 内部标签产生 `type` 判别符）；每事件一行：共享 envelope（`seq` / `ts` / `turn_id`）+ 变体字段
 - `session.rs` — `SessionHeader`（首行，`FORMAT_ID = "shadow-session"`）+ 会话 wire schema；`lib.rs` 的 `CURRENT_SESSION_VERSION` bump 必须伴随 `shadow-contract` 迁移步骤（HLD §2.5）
+- `rpc.rs` — JSON-RPC 2.0 wire 单源（contract 022，2026-09-28 复审扩展）：信封分类/批帧/
+  方法词表（`RPC_METHODS` 携 Shared/RpcOnly 传输面标注 + `immediate` 即时臂标注）、错误码、
+  钉定错误文本、出站信封（含 `notification_envelope`）与**应答策略单源 `respond`**（通知不
+  应答/批元素级/空 method=-32700，经 `RpcMethodDispatch` trait 注入方法表）；`interrupt_marker`
+  在 `event.rs`；任何传输面（shadow rpc / SDK handle_rpc+serve / client）不得自建第二份
 - `redact.rs` — 敏感键清单单源：audit / config 显示 / rollout 导出 / ssh 日志全部 re-export 匹配这一份，**任何面不得自建清单漂移**；`PROVIDER_CREDENTIAL_LEAVES` + `is_provider_credential_key`（lib.rs）为 provider 凭据叶词表及其匹配谓词的单一来源，execpolicy 安全键分类与 config reload restart 门共同消费谓词（2026-09-22 评审修订及收尾）
 - `http.rs` — 跨 crate 最小 HTTP 单源（081）：mcp / hooks / lua 消费，**禁止第四份手写客户端、禁止引入 reqwest**；
   https 分支走 rustls+ring+webpki-roots（081 第三轮修订，纯 Rust 零系统 OpenSSL）；同步 TLS 实现只落本模块一处；

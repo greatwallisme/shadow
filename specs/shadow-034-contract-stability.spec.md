@@ -217,8 +217,9 @@ satisfies: [REQ-SHADOW-023]
     层级: 集成
   假设 SDK 类型表面为六冻结面之一
   当 结构守卫钉定 `AgentHarness` 控制面/pub 自由函数/再导出清单与台账登记
+  <!-- 2026-09-28 复审修订注（F-5 清偿，用户定夺=真钉签名）：守卫增签名钉——async 面经签名包装函数钉 `Output`、同步面经 fn 指针类型断言，「改」字（签名变更）执法落地为编译红 -->
   那么 增删改 pub 项即守卫红
-  并且 `Surface::Sdk` v1 基线与本战役 v2 登记在案
+  并且 `Surface::Sdk` v1 基线与 v2/v3 登记在案（v3 = client 面 `request_batch` 按元素出料 + `Drop` 收停 + string `id` 关联，2026-09-28 复审）
 
 ## 排除范围
 

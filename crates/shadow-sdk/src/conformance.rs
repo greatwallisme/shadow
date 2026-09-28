@@ -159,8 +159,12 @@ impl ConformanceSuite {
     /// The transport-agnostic runner: `exec` sends one line and returns the
     /// response line (or `None` for silence); `applicable` decides whether a
     /// case's `transport` tag applies to this runner (`false` = skip and
-    /// report). Drives the same stateful serial order for every runner —
-    /// the CLI real-binary driver consumes exactly this face (SD-2).
+    /// report). Drives the same stateful serial order for every runner. Note
+    /// the CLI real-binary driver does NOT run through this face: its
+    /// silence probe needs per-expectation timing `exec`'s shape cannot
+    /// express, so it consumes [`default_suite`]/[`Self::cases`] plus
+    /// [`evaluate_response`] directly (the 2026-09-28 review F-19 retired
+    /// the false "consumes this face" claim).
     pub fn run_with(
         &self,
         mut exec: impl FnMut(&str) -> Option<String>,

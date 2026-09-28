@@ -12,8 +12,11 @@
 //!   arms (the `agent.run` await holds the `&mut` borrow, SD-6); embedders
 //!   needing mid-run responsiveness use [`serve`].
 //! - [`serve`] — the mixed-dispatch transport (contract 189): state methods
-//!   on one ordered queue, `agent.cancel` handled inline on the reader side
-//!   through the loop's `CancelHandle`, stdin EOF cancels the in-flight turn.
+//!   on one ordered queue, the vocabulary's immediate arms (`agent.cancel`,
+//!   `agent.answer`) handled inline on the reader side — cancel through the
+//!   loop's `CancelHandle`, answer as the immediate `-32000` unsupported
+//!   rejection (2026-09-28 review F-1: a parked turn can no longer swallow
+//!   the line) — and stdin EOF cancels the in-flight turn.
 //!
 //! Notifications (no `id`) are processed but NEVER answered on either face
 //! (SD-4). `agent.answer` / `mcp.servers` are RpcOnly vocabulary faces
@@ -49,37 +52,23 @@ fn protocol_message(error: &SdkError) -> String {
 /// unknown methods yield a `-32000` error, so the process stays alive for the
 /// next request.
 pub async fn handle_rpc(harness: &mut AgentHarness, line: &str) -> Option<String> {
-    match rpc::classify(line) {
-        InboundLine::Malformed(id) => Some(rpc::parse_error_envelope(id.as_ref())),
-        InboundLine::Batch(requests) => {
-            let mut responses = Vec::new();
-            for request in &requests {
-                if request.is_notification() {
-                    let _unused = dispatch_method(harness, request).await;
-                    continue;
-                }
-                responses.push(answer(harness, request).await);
-            }
-            rpc::batch_envelope(&responses)
-        }
-        InboundLine::One(request) => {
-            if request.is_notification() {
-                let _unused = dispatch_method(harness, &request).await;
-                None
-            } else {
-                Some(answer(harness, &request).await)
-            }
-        }
-    }
+    // The wire single source answers: notification silence, element-level
+    // batches and the empty-`method` rule all live in `rpc::respond` (the
+    // 2026-09-28 review collapsed the per-transport policy copies).
+    rpc::respond_line(line, &mut HarnessDispatch { harness }).await
 }
 
-/// Answers one decoded request, never suppressing the response (the helper
-/// behind [`handle_rpc`]'s notification gate).
-async fn answer(harness: &mut AgentHarness, request: &RpcRequest) -> String {
-    let outcome = dispatch_method(harness, request).await;
-    match outcome {
-        Ok(result) => rpc::result_envelope(request.id.as_ref(), &result),
-        Err(message) => rpc::error_envelope(request.id.as_ref(), rpc::CODE_SERVER_ERROR, &message),
+/// The harness method table as the policy layer's dispatch seam.
+struct HarnessDispatch<'h> {
+    harness: &'h mut AgentHarness,
+}
+
+impl shadow_protocol::rpc::RpcMethodDispatch for HarnessDispatch<'_> {
+    fn dispatch(
+        &mut self,
+        request: &RpcRequest,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        dispatch_method(self.harness, request)
     }
 }
 
@@ -124,20 +113,31 @@ async fn dispatch_method(
         other => match rpc::method_face(other) {
             // A vocabulary face this transport does not implement (RpcOnly):
             // the rejection is by design and named as such (protocol.md).
-            Some(_) => Err(format!("unsupported on this transport: {other}")),
+            Some(_) => Err(unsupported_on_this_transport(other)),
             None => Err(format!("unknown method: {other}")),
         },
     }
 }
 
+/// The single-source RpcOnly rejection text — the queue path and serve's
+/// immediate arm answer with EXACTLY this message (2026-09-28 review F-1).
+fn unsupported_on_this_transport(method: &str) -> String {
+    format!("unsupported on this transport: {method}")
+}
+
 /// Serves JSON-RPC lines from `reader` until EOF — the SDK mixed-dispatch
 /// transport face (contract 189, SD-6): state methods run on ONE ordered
-/// queue in arrival order; `agent.cancel` is an immediate arm handled inline
-/// on the reader side through the loop's `CancelHandle` (no queue, no agent
-/// mutex), so a turn in flight is cancellable the moment the line arrives.
-/// `agent.answer` is RpcOnly on this face (no SDK gate yet) and rides the
-/// ordered queue's standard `-32000` rejection. stdin EOF cancels the
-/// in-flight turn before the worker is reaped (protocol.md 混合分发).
+/// queue in arrival order; the vocabulary's immediate arms are handled inline
+/// on the reader side (no queue, no agent mutex), so a parked or running turn
+/// can never swallow them: `agent.cancel` goes through the loop's
+/// `CancelHandle`, `agent.answer` gets the IMMEDIATE `-32000` unsupported
+/// rejection — the same single-source text the queue path answers with
+/// (2026-09-28 review F-1: before this arm, an answer arriving during a park
+/// queued behind the blocked worker and was neither resolved nor rejected).
+/// stdin EOF cancels the in-flight turn before the worker is reaped
+/// (protocol.md 混合分发). Each line is classified exactly once at the
+/// reader; the decoded form rides the queue (the 2026-09-28 review retired
+/// the per-line re-parse).
 ///
 /// Every outbound line is written through `sink` — the caller owns the
 /// serialization lane, the same shape the CLI transport uses; embedders that
@@ -153,11 +153,19 @@ pub async fn serve(
     sink: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> std::io::Result<()> {
     let cancel_handle = harness.lock().await.agent_ref().cancel_handle();
-    let (queue_tx, mut queue_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (queue_tx, mut queue_rx) = tokio::sync::mpsc::unbounded_channel::<InboundLine>();
     let worker_sink = Arc::clone(&sink);
     let worker = tokio::spawn(async move {
-        while let Some(line) = queue_rx.recv().await {
-            if let Some(response) = handle_rpc(&mut *harness.lock().await, &line).await {
+        while let Some(classified) = queue_rx.recv().await {
+            let mut guard = harness.lock().await;
+            if let Some(response) = rpc::respond(
+                classified,
+                &mut HarnessDispatch {
+                    harness: &mut guard,
+                },
+            )
+            .await
+            {
                 worker_sink(&response);
             }
         }
@@ -170,24 +178,33 @@ pub async fn serve(
         if read == 0 {
             break;
         }
-        // The immediate arm (contract 189): a cancel line never queues — it
-        // cancels through the handle and answers inline, even while a run
-        // holds the agent mutex. `agent.answer` is NOT an immediate arm on
-        // this face (RpcOnly, no gate), so only the cancel line shortcuts
-        // the queue.
-        if is_cancel_line(&line) {
-            cancel_handle.cancel();
-            if let InboundLine::One(request) = rpc::classify(&line)
-                && !request.is_notification()
-            {
-                sink(&rpc::result_envelope(
-                    request.id.as_ref(),
-                    &json!({ "ok": true }),
-                ));
+        match rpc::classify(&line) {
+            InboundLine::One(request) if rpc::is_immediate_method(&request.method) => {
+                // The immediate arm (contract 189 + 2026-09-28 review F-1):
+                // answered on the reader side BEFORE any queue, so a turn
+                // parked inside the worker can never block it. cancel trips
+                // the handle; every other immediate face is RpcOnly here and
+                // takes the single-source unsupported rejection.
+                if request.method == "agent.cancel" {
+                    cancel_handle.cancel();
+                }
+                if !request.is_notification() {
+                    let response = if request.method == "agent.cancel" {
+                        rpc::result_envelope(request.id.as_ref(), &json!({ "ok": true }))
+                    } else {
+                        rpc::error_envelope(
+                            request.id.as_ref(),
+                            rpc::CODE_SERVER_ERROR,
+                            &unsupported_on_this_transport(&request.method),
+                        )
+                    };
+                    sink(&response);
+                }
             }
-            continue;
+            classified => {
+                let _unused = queue_tx.send(classified);
+            }
         }
-        let _unused = queue_tx.send(std::mem::take(&mut line));
     }
     drop(queue_tx);
     // EOF is the session end (contract 189): cancel the in-flight turn (the
@@ -196,12 +213,4 @@ pub async fn serve(
     cancel_handle.cancel();
     let _unused = worker.await;
     Ok(())
-}
-
-/// Whether the line is a cancel line (the reader task's immediate-arm probe;
-/// the light parse keeps every other line's fast path at one allocation).
-fn is_cancel_line(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .is_some_and(|value| value.get("method").and_then(Value::as_str) == Some("agent.cancel"))
 }

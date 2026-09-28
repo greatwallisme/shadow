@@ -242,11 +242,25 @@ pub fn shipped_changelog() -> ChangeLog {
         BreakingChange {
             version: 2,
             surface: Surface::Sdk,
-            description: "handle_rpc -> Option<String> (notifications unanswered) + conformance silent/ok/transport faces (contract 022 SD-2/SD-4)".to_owned(),
+            description: "handle_rpc -> Option<String> (notifications unanswered) + conformance silent/ok/transport faces + is_cancelled ORs the loop's shared cancel flag (an out-of-band CancelHandle cancel now yields the Ok marker face for start() and the pinned -32000 for inject) (contract 022 SD-2/SD-4; behavior note registered 2026-09-28 review F-18)".to_owned(),
         },
         "sdk: signature change only — embedders match on None for notifications; no data migration",
     )
     .expect("shipped sdk v2 migration registers");
+    // The v2→v3 SDK client-face changes (contract 022 review, 2026-09-28):
+    // `request_batch` returns EVERY element's outcome in request order
+    // (element-wise `Result`, no first-error abort), `RpcClient` drops with a
+    // best-effort reader-task teardown, and reply correlation accepts the
+    // string-id form some servers echo. Client-face only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 3,
+            surface: Surface::Sdk,
+            description: "client faces: request_batch -> element-wise Vec<Result<Value, RpcClientError>>, best-effort Drop teardown, string-id reply correlation (contract 022 review 2026-09-28)".to_owned(),
+        },
+        "sdk: client-face shape change only — no data migration",
+    )
+    .expect("shipped sdk v3 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

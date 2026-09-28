@@ -66,11 +66,14 @@ pipelining 写入 `agent.inject` 后紧跟 `agent.run`，inject 先生效、先�
 的 FIFO 语义）。排队请求的响应延迟至前序回合完成（含 park 在问题上的等待——
 人类作答时长级，客户端应按此设超时或避免在 park 期 pipelining 状态方法）。
 `agent.cancel` 与 `agent.answer` 为即时臂：读入即在读者任务处理，不排队、不取
-agent 互斥——回合 park 在问题上时二者即时生效。cancel 的「置位直至 reset、
+agent 互斥——回合 park 在问题上时二者即时生效。serve 参考面的 answer 即时臂=
+即时 `-32000` 传输面不支持拒绝（无 gate 不解析 park，拒绝文本与排队路径单源；
+2026-09-28 复审修订）。批请求整体排队，批内元素串行；批内无 `method` 的元素以
+元素级 `-32700` parse error 应答（2026-09-28 复审修订，码向 doc 收敛）。cancel 的「置位直至 reset、
 pre-cancelled run 返回中断标记」语义不变（`shadow rpc` 与 `shadow-sdk` `serve`
 两传输面一致；单行参考面 `handle_rpc` 无即时臂，pre-cancelled 语义一致——
 2026-09-28 修订，SD-6 定夺）；到达序保障使
-cancel 不会错落到后续回合。批请求整体排队，批内元素串行。stdin EOF 时服务端先
+cancel 不会错落到后续回合。stdin EOF 时服务端先
 取消在飞回合（park 中的问题按 declined 收尾）再退出。
 
 ### 问题通知（contract 189）
