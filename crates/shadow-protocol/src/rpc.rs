@@ -1,0 +1,377 @@
+//! JSON-RPC 2.0 wire single source (contract 022 / 009; SD-1 review fix).
+//!
+//! Every transport that speaks `docs/protocol/protocol.md` — `shadow rpc`
+//! (shadow-cli) and the SDK reference faces `handle_rpc` / `serve` —
+//! consumes THIS module for the envelope: inbound line classification
+//! (request / notification / batch / malformed), the frozen method
+//! vocabulary with its transport-face annotation, the error codes, the
+//! pinned error text and the outbound envelope serialization. A second
+//! hand-rolled envelope copy anywhere else is a wire-single-source
+//! violation by construction (the drift this module retires: the two
+//! former copies had already diverged on methods, batch framing and
+//! notification semantics).
+
+use serde_json::{Value, json};
+
+/// Parse error: the line is not valid JSON or carries no `method`
+/// (protocol.md 错误码表).
+pub const CODE_PARSE_ERROR: i64 = -32700;
+
+/// Server error: unknown method or a failed operation (protocol.md).
+pub const CODE_SERVER_ERROR: i64 = -32000;
+
+/// The pinned post-cancel inject rejection text (protocol.md): both
+/// transports answer `agent.inject` after cancel with EXACTLY this message,
+/// so text-matching clients see one contract (SD-5). The library-facing
+/// `Display` prefixes (`harness error: ` / `turn failed: `) never reach the
+/// wire — the RPC exit maps errors to their bare protocol text.
+pub const ERR_INJECT_AFTER_CANCEL: &str = "cannot inject after cancel; call reset first";
+
+/// Which transport face implements a vocabulary method (protocol.md
+/// annotations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcMethodFace {
+    /// Every compliant transport implements it — the SDK reference faces
+    /// included.
+    Shared,
+    /// Only the `shadow rpc` transport implements it; the SDK reference
+    /// faces reject it with [`CODE_SERVER_ERROR`] by design (e.g.
+    /// `agent.answer` has no SDK gate face yet, `mcp.servers` reports the
+    /// CLI assembly's MCP wiring).
+    RpcOnly,
+}
+
+/// One frozen v1 protocol method (protocol.md 方法表, table order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcMethod {
+    /// Wire method name.
+    pub name: &'static str,
+    /// Transport face that implements it.
+    pub face: RpcMethodFace,
+}
+
+/// The frozen v1 method vocabulary — the single table both transports are
+/// guarded against (the SDK reference set must equal the `Shared` face; the
+/// CLI transport implements every entry).
+pub const RPC_METHODS: &[RpcMethod] = &[
+    RpcMethod {
+        name: "ping",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.inject",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.run",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.cancel",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.reset",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.compact",
+        face: RpcMethodFace::Shared,
+    },
+    RpcMethod {
+        name: "agent.answer",
+        face: RpcMethodFace::RpcOnly,
+    },
+    RpcMethod {
+        name: "mcp.servers",
+        face: RpcMethodFace::RpcOnly,
+    },
+];
+
+/// Looks a method name up in the frozen vocabulary.
+#[must_use]
+pub fn method_face(name: &str) -> Option<RpcMethodFace> {
+    RPC_METHODS
+        .iter()
+        .find(|method| method.name == name)
+        .map(|method| method.face)
+}
+
+/// Whether the method is a mixed-dispatch immediate arm (contract 189):
+/// processed inline on the reader side — no queue, no agent mutex — so the
+/// controls stay responsive while a turn runs or parks.
+#[must_use]
+pub fn is_immediate_method(name: &str) -> bool {
+    name == "agent.cancel" || name == "agent.answer"
+}
+
+/// One decoded JSON-RPC request line (a request or a notification).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcRequest {
+    /// The correlation id; `None` for notifications (JSON-RPC 2.0: a
+    /// notification is processed but never answered).
+    pub id: Option<Value>,
+    /// Method name; empty only for input with no method (malformed).
+    pub method: String,
+    /// `params` object; `Null` when absent.
+    pub params: Value,
+}
+
+impl RpcRequest {
+    /// Whether this line must NOT be answered (JSON-RPC 2.0 notification
+    /// semantics; SD-4).
+    #[must_use]
+    pub fn is_notification(&self) -> bool {
+        self.id.is_none()
+    }
+}
+
+/// One classified inbound line (protocol.md 消息形状).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboundLine {
+    /// Not valid JSON, or a JSON object with no `method`. The id is
+    /// preserved when the line parsed, so the `-32700` envelope echoes it.
+    Malformed(Option<Value>),
+    /// A top-level array (protocol.md: the batch queues as a whole, its
+    /// elements run serially in arrival order). Nested elements decode with
+    /// the same rules — a nested element without `method` answers `-32700`
+    /// inside the batch, a nested element without `id` is never answered.
+    Batch(Vec<RpcRequest>),
+    /// A single request or notification.
+    One(RpcRequest),
+}
+
+/// Classifies one inbound line — the single source both transports share
+/// (the retired duplicates lived in shadow-cli `rpc.rs` and shadow-sdk
+/// `rpc.rs` and had already drifted).
+#[must_use]
+pub fn classify(line: &str) -> InboundLine {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => return InboundLine::Malformed(None),
+    };
+    match value {
+        Value::Array(elements) => InboundLine::Batch(
+            elements
+                .into_iter()
+                .map(|element| element_request(&element))
+                .collect(),
+        ),
+        object => {
+            let id = object.get("id").cloned();
+            let method = object
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if method.is_empty() {
+                return InboundLine::Malformed(id);
+            }
+            let params = object.get("params").cloned().unwrap_or(Value::Null);
+            InboundLine::One(RpcRequest { id, method, params })
+        }
+    }
+}
+
+/// Decodes one batch element with the same rules as a top-level line.
+fn element_request(element: &Value) -> RpcRequest {
+    let id = element.get("id").cloned();
+    let method = element
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let params = element.get("params").cloned().unwrap_or(Value::Null);
+    RpcRequest { id, method, params }
+}
+
+/// Serializes a success envelope (protocol.md 消息形状).
+#[must_use]
+pub fn result_envelope(id: Option<&Value>, result: &Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
+}
+
+/// Serializes an error envelope.
+#[must_use]
+pub fn error_envelope(id: Option<&Value>, code: i64, message: &str) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
+}
+
+/// Serializes the `-32700` parse-error envelope for a malformed line.
+#[must_use]
+pub fn parse_error_envelope(id: Option<&Value>) -> String {
+    error_envelope(id, CODE_PARSE_ERROR, "parse error")
+}
+
+/// Serializes an outbound notification frame (no `id`): `agent.question` /
+/// `agent.debug` ride the same shape (contract 189/191).
+#[must_use]
+pub fn notification_envelope(method: &str, params: &Value) -> String {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string()
+}
+
+/// Serializes the batch response array; `None` when every element was a
+/// notification (JSON-RPC 2.0: an all-notification batch is not answered).
+#[must_use]
+pub fn batch_envelope(responses: &[String]) -> Option<String> {
+    if responses.is_empty() {
+        None
+    } else {
+        Some(format!("[{}]", responses.join(",")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EventKind;
+
+    #[test]
+    fn test_classify_request_notification_batch_malformed() {
+        // Single request: id / method / params decoded.
+        let one = classify(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        let InboundLine::One(request) = one else {
+            panic!("a single object classifies as One");
+        };
+        assert_eq!(request.id, Some(serde_json::json!(7)));
+        assert_eq!(request.method, "ping");
+        assert!(!request.is_notification());
+
+        // Notification: no id — the transport must not answer it.
+        let note = classify(r#"{"jsonrpc":"2.0","method":"ping"}"#);
+        let InboundLine::One(request) = note else {
+            panic!("a single object classifies as One");
+        };
+        assert!(request.is_notification());
+
+        // Batch: elements decoded in arrival order, nested notification kept.
+        let batch = classify(r#"[{"id":1,"method":"ping"},{"method":"ping"}]"#);
+        let InboundLine::Batch(elements) = batch else {
+            panic!("a top-level array classifies as Batch");
+        };
+        assert_eq!(elements.len(), 2);
+        assert!(!elements[0].is_notification());
+        assert!(elements[1].is_notification());
+
+        // Malformed: garbage carries no id; a method-less object echoes its id.
+        assert_eq!(classify("{not json"), InboundLine::Malformed(None));
+        let methodless = classify(r#"{"id":9,"params":{}}"#);
+        assert_eq!(
+            methodless,
+            InboundLine::Malformed(Some(serde_json::json!(9)))
+        );
+        // A batch element without method decodes to the empty-method request.
+        let nested = classify(r#"[{"id":3}]"#);
+        let InboundLine::Batch(elements) = nested else {
+            panic!("array classifies as Batch");
+        };
+        assert_eq!(elements[0].method, "");
+    }
+
+    #[test]
+    fn test_batch_envelope_accepts_slice() {
+        let responses = vec![
+            result_envelope(
+                Some(&serde_json::json!(1)),
+                &serde_json::json!({ "ok": true }),
+            ),
+            result_envelope(
+                Some(&serde_json::json!(2)),
+                &serde_json::json!({ "ok": true }),
+            ),
+        ];
+        let joined = batch_envelope(&responses).expect("a non-empty batch answers");
+        let value: Value = serde_json::from_str(&joined).expect("batch parses as array");
+        assert_eq!(value.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn test_envelopes_match_protocol_shape() {
+        let id = serde_json::json!(7);
+        let result = result_envelope(Some(&id), &serde_json::json!({ "ok": true }));
+        let value: Value = serde_json::from_str(&result).expect("envelope parses");
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["result"]["ok"], true);
+
+        let error = error_envelope(Some(&id), CODE_SERVER_ERROR, "boom");
+        let value: Value = serde_json::from_str(&error).expect("envelope parses");
+        assert_eq!(value["error"]["code"], -32000);
+        assert_eq!(value["error"]["message"], "boom");
+        assert_eq!(
+            parse_error_envelope(Some(&id)),
+            error_envelope(Some(&id), CODE_PARSE_ERROR, "parse error")
+        );
+
+        // A null id serializes explicitly (the malformed-without-id face).
+        let value: Value =
+            serde_json::from_str(&parse_error_envelope(None)).expect("envelope parses");
+        assert!(value["id"].is_null());
+
+        // Batch envelope: empty (all notifications) is None, else one array line.
+        assert_eq!(batch_envelope(&[]), None);
+        let responses = vec![
+            result_envelope(Some(&id), &serde_json::json!({ "ok": true })),
+            result_envelope(
+                Some(&serde_json::json!(2)),
+                &serde_json::json!({ "ok": true }),
+            ),
+        ];
+        let joined = batch_envelope(&responses).expect("a non-empty batch answers");
+        let value: Value = serde_json::from_str(&joined).expect("batch parses as array");
+        assert_eq!(value.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn test_vocabulary_faces_and_immediate_arms() {
+        // The vocabulary names every protocol.md method exactly once.
+        let names: Vec<_> = RPC_METHODS.iter().map(|method| method.name).collect();
+        let count = names.len();
+        let mut sorted = names;
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), count, "no duplicate vocabulary names");
+        assert_eq!(count, 8, "the frozen v1 table has eight methods");
+
+        // RpcOnly faces are exactly the protocol.md-annotated pair.
+        for name in ["agent.answer", "mcp.servers"] {
+            assert_eq!(method_face(name), Some(RpcMethodFace::RpcOnly), "{name}");
+        }
+        for name in [
+            "ping",
+            "agent.inject",
+            "agent.run",
+            "agent.cancel",
+            "agent.reset",
+            "agent.compact",
+        ] {
+            assert_eq!(method_face(name), Some(RpcMethodFace::Shared), "{name}");
+        }
+        assert_eq!(method_face("nope"), None);
+
+        // Immediate arms are exactly the 189 pair.
+        assert!(is_immediate_method("agent.cancel"));
+        assert!(is_immediate_method("agent.answer"));
+        assert!(!is_immediate_method("agent.run"));
+    }
+
+    #[test]
+    fn test_interrupt_marker_event_shape() {
+        // SD-3/SD-10: the marker is a REAL Event both transports share —
+        // a client deserializing `events` as Event succeeds on either face.
+        let marker = crate::interrupt_marker(1);
+        assert_eq!(marker.seq, 1);
+        assert_eq!(marker.turn_id, "interrupt");
+        assert!(matches!(
+            &marker.kind,
+            EventKind::Error { kind, message }
+                if kind == "interrupted" && message == "turn cancelled by user"
+        ));
+        assert_eq!(marker.origin, None);
+        // The wire shape carries the type discriminator inside the kind +
+        // the full envelope.
+        let wire = serde_json::to_value(&marker).expect("marker serializes");
+        assert_eq!(wire["kind"]["type"], "error");
+        assert!(wire["ts"].is_string(), "the envelope carries a timestamp");
+    }
+}

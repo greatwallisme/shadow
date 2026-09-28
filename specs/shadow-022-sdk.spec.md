@@ -8,27 +8,44 @@ satisfies: [REQ-SHADOW-017]
 ---
 ## 意图
 
-实现双轨 SDK：进程内 Rust 库（`shadow-core` API）+ 进程外协议客户端（`shadow rpc` / WS），
-交付协议规范文档、Rust 官方客户端与语言无关 conformance 测试套件。
+实现双轨 SDK：进程内 Rust 库（`shadow-core` API）+ 进程外协议面（`client` 客户端 +
+`handle_rpc`/`serve` 服务端参考 dispatch），交付协议规范文档、Rust 官方客户端、
+wire 单源信封与语言无关 conformance 测试套件。
 
 ## 已定决策
 
 - 双轨：(A) 进程内 Rust 库，公开 `AgentHarness` / `Session` / `ToolRegistry` / `HookRegistry` 与类型化事件流 API；(B) 进程外协议客户端 `shadow rpc`（JSON-RPC over stdio）+ `shadow serve`（WS）
+<!-- 2026-09-28 修订注（SD-8 定夺）：公开面归真为 `AgentHarness` + 类型化事件流 + `handle_rpc`/`serve`/`client`；`ToolContext` re-export 之外增补 `ToolRegistry`（shadow-core）与 `HookRegistry`（shadow-hooks，经新增 shadow-sdk→shadow-hooks 依赖边）门面再导出；`Session` 类型不存在（core 无此类型，会话面=类型化事件流），纸面承诺作废记档 -->
 - 交付物：协议规范文档 + Rust 官方客户端 crate + 语言无关 conformance 测试套件
-- 官方仅维护 Rust；Python / TypeScript 社区主导
-<!-- lint-ack: decision-coverage — 语言覆盖政策（官方仅维护 Rust、Python/TS 社区主导）属交付范围声明，非行为契约 -->
+<!-- 2026-09-28 修订注（SD-11 定夺）：「Rust 官方客户端」实体化 = shadow-sdk `client` 面（spawn `shadow rpc` + stdio JSONL 收发 + 请求 id 关联 + 无 `id` 通知分路）；协议文档措辞同步归真（官方 Rust 实现 = 进程内库 + client + 服务端参考面 + 套件） -->
 - 事件与控制契约：WS / JSON-RPC 覆盖 `turn_started` / `tool_call` / `text_delta` 等事件与 `start` / `inject` / `cancel` / `steer` 控制面
+- wire 单源（2026-09-28 修订注，SD-1/SD-5 定夺）：JSON-RPC 信封解析、批请求帧、方法词表（携 Shared/RpcOnly 传输面标注）、错误码与钉定错误文本（`cannot inject after cancel; call reset first`）单源进 shadow-protocol `rpc` 模块；`shadow rpc`（CLI）与 SDK `handle_rpc`/`serve` 均为薄封装共同消费，两份手抄信封实现退役；SDK 参考面实现集恰为词表 Shared 面（`agent.answer`/`mcp.servers` = RpcOnly 有据不实现，一律 `-32000` 拒绝）；SDK 补齐 `agent.compact` 与批请求；取消中断标记构造器单源进 shadow-protocol（合成 `seq`/`turn_id` 语义 doc 随构造器）
+- 通知语义（2026-09-28 修订注，SD-4 定夺）：无 `id` 的 JSON-RPC 通知一律不应答（JSON-RPC 2.0 通知语义，与 `shadow rpc` 一致）；`handle_rpc` 签名改 `-> Option<String>`（`None` = 通知），单源信封按 `Option` 出料两面共用
+<!-- lint-ack: precedence-fallback-coverage — 通知不应答无优先级/回退链可述：语义由「通知不应答」（handler 返回 None）与「通知用例零响应」（套件 silent 臂，正反两向）两场景覆盖 -->
+- 混合分发 serve 面（2026-09-28 修订注，SD-6 定夺）：SDK 新增 `serve` 混合分发传输面——`agent.run` 在 spawned task、`agent.cancel` 经 `CancelHandle` 读者侧即时臂（不排队不取互斥）、stdin EOF 先取消在飞回合再退出，与 `shadow rpc` 同构兑现 189 语义；`agent.answer` 在 serve 面仍按 189 现状报传输面不支持（gate 注入面为后续合约）
+- conformance 套件强化（2026-09-28 修订注，SD-2 定夺）：断言升级（`result.ok` 值校验、`jsonrpc == "2.0"` 校验、通知零响应 `silent` 臂）+ 用例携适用面（`transport`，缺省两传输面）与 provider 依赖（`needs_provider`）标注 + 有状态串联须同会话按行序串行运行成文 + 免 provider 用例全集经 shadow-cli 集成测试驱动真实 `shadow rpc` 二进制（套件此前只对 scripted demo 自洽）
+- 034 冻结落地（2026-09-28 修订注，SD-7 定夺）：`Surface::Sdk` v1 基线入 `shipped_changelog`（六面台账齐整）；SDK pub 面结构守卫钉定（shadow-sdk `tests/sdk_surface.rs`）；守卫声明归真——wire 守卫 = 022 conformance 套件、Rust 类型面守卫 = 结构守卫（versioning.rs / shadow-contract lib.rs / sdk CLAUDE.md / doctor 四处归真）；本战役破坏性签名变更（`handle_rpc`、`ConformanceSuite::run`）登记 v2
+- SDK 入口管道措辞（2026-09-28 修订注，SD-9 定夺）：SDK 入口与 CLI 同过权限管道；沙箱路由由嵌入方经 `with_sandbox` 附加（默认 `local_direct` 等价于不挂），「同样过 SandboxGate」措辞退役
+<!-- lint-ack: decision-coverage — 语言覆盖政策（官方仅维护 Rust、Python/TS 社区主导）属交付范围声明，非行为契约 -->
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-sdk/**
 - docs/protocol/**
+- crates/shadow-protocol/src/rpc.rs
+- crates/shadow-protocol/src/lib.rs
+- crates/shadow-protocol/src/event.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/tests/cli.rs
+- crates/shadow-contract/src/versioning.rs
+- crates/shadow-contract/src/lib.rs
 
 ### 禁止做
-- 不破坏对外协议契约（v1 后冻结，§13.5）
+- 不破坏对外协议契约（v1 后冻结，§13.5；实现向已冻结文档收敛的归真类修订除外）
 - 不把 conformance 套件限定为仅 Rust
 - 不在 SDK 层绕过会话核心直接改状态
+- 不在 shadow-protocol 之外自建第二份 JSON-RPC 信封/方法词表/钉定错误文本（wire 单源）
 
 ## 完成条件
 
@@ -69,6 +86,85 @@ satisfies: [REQ-SHADOW-017]
   当 处理
   那么 返回错误响应且进程不崩溃
 
+场景: 通知不应答
+  测试:
+    过滤: test_handle_rpc_notification_not_answered
+    层级: 单元
+  假设 无 `id` 的 JSON-RPC 通知行
+  当 `handle_rpc` 处理
+  那么 返回 `None` 不写响应线且方法效果照常生效
+
+场景: 批请求串行处理
+  测试:
+    过滤: test_handle_rpc_batch_queued_serial
+    层级: 单元
+  假设 顶层数组批请求含混排元素
+  当 `handle_rpc` 处理
+  那么 批内元素串行执行并回元素级响应数组且全通知批零响应
+
+场景: 手动压缩回合
+  测试:
+    过滤: test_handle_rpc_compact_returns_events
+    层级: 单元
+  假设 SDK 参考面已注入对话
+  当 发送 `agent.compact`
+  那么 返回 `ok:true` 且 `events` 数组（截断压缩不经 provider）
+
+场景: inject after cancel 钉定文本
+  测试:
+    过滤: test_handle_rpc_inject_after_cancel_pinned_text
+    层级: 集成
+  假设 会话已取消未 reset
+  当 发送 `agent.inject`
+  那么 `-32000` 错误文本逐字等于 shadow-protocol 钉定常量（无 `harness error:` 库面前缀）
+  <!-- lint-ack: external-io-error-strength — 本场景验 in-process 错误映射无外部 I/O；传输面真实验证由「conformance 套件驱动真实传输」承担（inject-after-cancel-rejected 用例对真 shadow rpc 二进制逐字核对同一钉定文本） -->
+
+### Rule: mixed-dispatch — serve 混合分发
+
+场景: serve 运行中即时取消
+  测试:
+    过滤: test_serve_immediate_cancel_during_run
+    层级: 集成
+  假设 serve 会话回合在飞且 provider 尚未产出首个块
+  当 读者侧写入 `agent.cancel` 行
+  那么 该 `agent.run` 即时返回 `{"ok":false,"interrupted":true}` 且回合不再继续
+
+场景: serve pre-cancelled run 中断标记
+  测试:
+    过滤: test_serve_precancelled_run_returns_interrupt_marker
+    层级: 集成
+  假设 serve 会话已取消未 reset
+  当 发送 `agent.run`
+  那么 返回 `ok:true` 且 `events[0]` 为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`）
+
+### Rule: client — 官方客户端
+
+场景: 客户端 id 关联与通知分路
+  测试:
+    过滤: test_rpc_client_correlates_ids_and_routes_notifications
+    层级: 单元
+  假设 客户端经内存流连接协议服务
+  当 并发发起请求并接收无 `id` 通知
+  那么 响应按请求 `id` 关联返回且通知进独立通道不串扰
+
+### Rule: wire-single-source — wire 单源
+
+场景: 方法词表单源
+  测试:
+    过滤: test_rpc_method_table_matches_vocabulary
+    层级: 单元
+  假设 shadow-protocol 词表携带方法与传输面标注
+  当 SDK 参考面对照词表自查
+  那么 实现集恰为 Shared 面且 RpcOnly 方法一律 `-32000` 拒绝
+
+场景: 中断标记构造器单源
+  测试:
+    过滤: test_interrupt_marker_event_shape
+    层级: 单元
+  假设 取消中断标记为协议级合成事件
+  当 shadow-protocol 单源构造器产出事件
+  那么 事件为真 `Event` 形状（`type:"error"` + `interrupted`）且合成 `seq`/`turn_id` 语义成文于构造器 doc
+
 ### Rule: conformance — 一致性
 
 场景: conformance 套件跑通
@@ -87,7 +183,24 @@ satisfies: [REQ-SHADOW-017]
   当 运行 conformance 套件
   那么 漂移用例失败且退出码非 0
 
+场景: 套件断言强化
+  测试:
+    过滤: test_conformance_rejects_field_drift
+    层级: 集成
+  假设 实现把请求回成缺 `ok` 或错 `jsonrpc` 版本的 result
+  当 运行 conformance 套件
+  那么 字段漂移用例失败且漂移被具名归因
+
+场景: 通知用例零响应
+  测试:
+    过滤: test_conformance_silent_case_passes
+    层级: 集成
+  假设 套件含无 `id` 通知用例（期望零响应）
+  当 对不回通知的合规实现运行
+  那么 `silent` 用例通过且对误回响应的实现失败
+
 ## 排除范围
 
 - 远程 serve / WS 服务端（合约 029）
 - 语言覆盖中 Python / TS 官方实现（社区主导）
+- `agent.answer` 的 SDK gate 注入面（189 记档的后续合约）

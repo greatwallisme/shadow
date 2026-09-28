@@ -1142,11 +1142,13 @@ fn doctor_cmd() -> ExitCode {
     // code stays bound to the config/credential health above.
     let changelog = shadow_contract::shipped_changelog();
     out(format!(
-        "contract: cli v{}, config v{}, session v{} (sdk guarded by the sdk \
-         conformance suite; permission/mcp vocabularies frozen in their crates)",
+        "contract: cli v{}, config v{}, session v{}, sdk v{} (sdk wire guarded \
+         by the sdk conformance suite, its type surface by the structural \
+         guard; permission/mcp vocabularies frozen in their crates)",
         changelog.latest_version(shadow_contract::Surface::Cli),
         changelog.latest_version(shadow_contract::Surface::Config),
         changelog.latest_version(shadow_contract::Surface::Session),
+        changelog.latest_version(shadow_contract::Surface::Sdk),
     ));
     for entry in shadow_contract::baseline() {
         out(format!(

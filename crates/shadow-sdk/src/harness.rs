@@ -120,7 +120,9 @@ impl AgentHarness {
     /// would land at zero and every turn would auto-compact). A harness built
     /// on a degenerate window is a programmer error — the constructor has no
     /// `Result` channel, so it fails loud carrying the rejected pair and the
-    /// required floor.
+    /// required floor. Also panics when `registry` holds no tools, for the
+    /// same reason as [`Self::new`]: the default baseline cannot compose an
+    /// empty tools section.
     #[must_use]
     pub fn new_with_limits(
         provider: Arc<dyn Provider>,
@@ -332,21 +334,28 @@ impl AgentHarness {
         &self.agent
     }
 
-    /// True when a cancel has been issued and not cleared.
+    /// True when a cancel is outstanding and not cleared: either the
+    /// harness-level flag or the loop's shared cancel flag. Both planes are
+    /// checked because a cancel through an out-of-band
+    /// [`shadow_core::agent::CancelHandle`] — the `serve` face's immediate
+    /// arm (contract 189) — lands in the loop only (SD-6).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled
+        self.cancelled || self.agent.is_cancelled()
     }
 
     /// Appends a user prompt to the conversation.
     ///
     /// # Errors
     ///
-    /// Returns an operation error when the prompt cannot be injected.
+    /// Returns the protocol's pinned post-cancel rejection
+    /// ([`shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL`] — the exact text
+    /// both transports answer with, SD-5) when a cancel is outstanding, and
+    /// an operation error when the prompt cannot be injected.
     pub fn inject(&mut self, message: &str) -> Result<(), SdkError> {
-        if self.cancelled {
+        if self.is_cancelled() {
             return Err(SdkError::Operation(
-                "cannot inject after cancel; call reset first".to_owned(),
+                shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL.to_owned(),
             ));
         }
         self.agent
@@ -367,14 +376,44 @@ impl AgentHarness {
         self.agent.reset();
     }
 
-    /// Drives one turn, returning the typed event stream.
+    /// Runs a manual compaction round (contract 027; the `agent.compact`
+    /// protocol method, SD-1): the truncating compactor over the loop's
+    /// RESOLVED window — the same single source the rpc transport uses. The
+    /// round never drives the provider.
     ///
     /// # Errors
     ///
-    /// Returns [`SdkError::Interrupted`] when the turn was cancelled; the
-    /// interrupt marker is still available through [`Self::interrupt_event`].
+    /// Returns a turn error when the compaction round fails.
+    pub async fn compact(&mut self) -> Result<Vec<Event>, SdkError> {
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            self.agent.context_window(),
+            self.agent.resolved_max_output_tokens(),
+        );
+        self.agent
+            .compact_session(
+                &compactor,
+                &shadow_core::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .map_err(map_loop_error)
+    }
+
+    /// Drives one turn, returning the typed event stream.
+    ///
+    /// The two cancel states have different faces (protocol.md 事件流; SD-10
+    /// doc fix): a cancel issued BEFORE the turn is `Ok` carrying the single
+    /// interrupt marker (the provider is never driven), while a cancel
+    /// landing DURING the turn surfaces as [`SdkError::Interrupted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdkError::Interrupted`] when the in-flight turn was
+    /// cancelled mid-run (the pre-cancelled face is `Ok`, not an error) and
+    /// [`SdkError::Turn`] when the provider / loop aborted the turn.
     pub async fn start(&mut self) -> Result<Vec<Event>, SdkError> {
-        if self.cancelled {
+        if self.is_cancelled() {
             return Ok(vec![self.interrupt_event()]);
         }
         self.agent.run_turn().await.map_err(map_loop_error)
@@ -390,19 +429,16 @@ impl AgentHarness {
         self.start().await
     }
 
-    /// The interrupt-marker event reported after a cancel.
+    /// The interrupt-marker event reported after a cancel: the single
+    /// [`shadow_protocol::interrupt_marker`] constructor both transports
+    /// share (SD-3). Its synthetic envelope semantics are documented there —
+    /// `seq` 1 because no session numbering applies on this face (neither
+    /// rpc transport persists a session file), and an embedder that appends
+    /// the marker to a session store must re-stamp `seq` to keep the
+    /// monotonic append order.
     #[must_use]
     pub fn interrupt_event(&self) -> Event {
-        Event {
-            seq: 1,
-            ts: chrono::Utc::now(),
-            turn_id: "interrupt".to_owned(),
-            kind: shadow_protocol::EventKind::Error {
-                kind: "interrupted".to_owned(),
-                message: "turn cancelled by user".to_owned(),
-            },
-            origin: None,
-        }
+        shadow_protocol::interrupt_marker(1)
     }
 }
 

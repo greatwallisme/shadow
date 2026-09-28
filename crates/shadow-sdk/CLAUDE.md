@@ -5,23 +5,45 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # shadow-sdk — 双轨 SDK（合约 022）
 
 - **Track A（进程内）**：`harness.rs` `AgentHarness` 包装 core agent 循环，
-  `start` / `inject` / `cancel` / `steer` 控制平面 + 类型化事件流
-- **Track B（进程外）**：`rpc.rs` JSON-RPC 2.0 over stdio（`shadow rpc` 说同一协议）+
-  `conformance.rs` 语言无关一致性套件（JSON fixtures，任何客户端实现可对照校验）
-
-协议契约文档：`docs/protocol/protocol.md`。
+  `start` / `inject` / `cancel` / `steer` / `compact` 控制平面 + 类型化事件流；
+  装配统一走 core 单点 `wire_runtime_capabilities(_tuned)`，prompt 基线走
+  `compose_system_prompt` 单源
+- **Track B（进程外）**：
+  - `client.rs` 官方 Rust 协议客户端（spawn `shadow rpc` + stdio JSONL 收发 +
+    请求 id 关联 + 无 `id` 通知分路 + 批支持；`over` 面可驱动任意字节流；
+    teardown 必须走 `close()`——`tokio::io::split` 半体 drop 不关底层流，
+    裸 drop 会让对端悬挂）
+  - `rpc.rs` 参考服务端 dispatch：`handle_rpc`（单行串行面，签名
+    `-> Option<String>`：通知返回 None 不应答）与 `serve`（混合分发传输面：
+    `agent.cancel` 经 `AgentLoop::cancel_handle()` 读者侧即时臂，EOF 先取消在飞回合）
+  - **wire 单源**：信封分类/批帧/方法词表（Shared/RpcOnly 传输面标注）/错误码/
+    钉定错误文本全在 `shadow-protocol` 的 `rpc` 模块，本 crate 与
+    `shadow-cli/src/rpc.rs` 都是薄封装，禁止任何一面自建第二份；SDK 参考面
+    实现集=词表 Shared 面（`agent.answer` / `mcp.servers` = RpcOnly，-32000
+    拒绝）；取消中断标记构造器=`shadow_protocol::interrupt_marker`（合成
+    seq/turn_id 语义随构造器 doc；追写会话的嵌入方须重盖 seq）
+  - `conformance.rs` 语言无关一致性套件（JSON fixtures；`result.ok` /
+    `jsonrpc=="2.0"` / `silent` 通知零响应断言 + `transport` / `needs_provider`
+    适用面标注；**用例有状态**，须同会话按行序串行跑）；免 provider 用例全集由
+    `shadow-cli/tests/cli.rs`（`test_conformance_suite_drives_real_shadow_rpc`）
+    对真实 `shadow rpc` 二进制驱动
 
 ## 边界
 
-- 权限模型由调用方显式传入：`gated_context` 只是硬编码默认（M4 评审教训：
-  宿主带 `--no-approve` 类策略时无法表达，会静默得到默认 ask 模型——须显式传 model）
-- SDK 入口同样过 SandboxGate / 权限管道（032 全入口接线不变量）
-- SDK 类型表面受 shadow-034 契约冻结，破坏性变更须版本化登记
+- 权限模型由调用方显式传入：`gated_context` 只是硬编码默认（M4 评审教训：宿主带
+  `--no-approve` 类策略时无法表达，须显式传 model）；SDK 入口与 CLI 同过**权限管道**，
+  沙箱路由由嵌入方经 `ToolContext::with_sandbox` 附加（默认 `local_direct` 等价于不挂）
+- SDK pub 类型表面受 shadow-034 冻结且已落地：`Surface::Sdk` v1 基线 + v2
+  （`handle_rpc`/套件签名，SD-2/SD-4）入 `shipped_changelog`；结构守卫=本 crate
+  `tests/sdk_surface.rs`（pub 项改名/移除即红），wire 守卫=conformance 套件；
+  任何 pub 面变更必须同改 `tests/sdk_surface.rs` 并登记 034 台账
+- 破坏性签名面：`handle_rpc -> Option<String>` 与 `ConformanceSuite::run` 的
+  Option handler——消费方匹配 `None` 即通知
 
 ## 验证
 
 ```bash
-cargo test -p shadow-sdk --test sdk
+cargo test -p shadow-sdk                       # 全部（lib 内联 + sdk.rs + sdk_surface.rs）
 cargo clippy -p shadow-sdk --all-targets
-agent-spec lifecycle --code crates/shadow-sdk specs/shadow-022-sdk.spec.md
+agent-spec lifecycle --code . specs/shadow-022-sdk.spec.md   # 场景触约跨 crate，用全仓口径
 ```

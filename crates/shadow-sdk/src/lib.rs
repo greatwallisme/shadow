@@ -4,22 +4,27 @@
 //! [`AgentHarness`] wraps a core agent loop with a `start` / `inject` /
 //! `cancel` / `steer` control plane and a typed event stream.
 //!
-//! Track B (out-of-process) exposes the JSON-RPC 2.0 protocol over stdio
-//! ([`handle_rpc`]) that `shadow rpc` speaks, plus a language-agnostic
-//! conformance suite ([`ConformanceSuite`]) with JSON fixtures any client
-//! implementation can be checked against.
-//!
-//! The protocol contract is documented in `docs/protocol/protocol.md`.
+//! Track B (out-of-process) covers the JSON-RPC 2.0 protocol over stdio
+//! documented in `docs/protocol/protocol.md`: [`RpcClient`] is the official
+//! Rust protocol client (spawn `shadow rpc`, correlate replies by id, route
+//! notification frames); [`handle_rpc`] and [`serve`] are the reference
+//! server dispatches — the wire envelope, method vocabulary and pinned error
+//! texts are single-sourced in `shadow_protocol::rpc` so both transports and
+//! the CLI cannot drift (SD-1); plus a language-agnostic conformance suite
+//! ([`ConformanceSuite`]) with JSON fixtures any client implementation can be
+//! checked against.
 
+pub mod client;
 pub mod conformance;
 pub mod harness;
 pub mod rpc;
 
+pub use client::{RpcClient, RpcClientError};
 pub use conformance::{
     ConformanceCase, ConformanceSuite, ExpectedOutcome, SuiteReport, default_suite,
 };
 pub use harness::{AgentHarness, SdkError};
-pub use rpc::handle_rpc;
+pub use rpc::{handle_rpc, serve};
 
 /// Builds the SDK tool context with the shared permission gate attached
 /// (contract 032: every entry point — CLI, SDK — gates state-changing tools
@@ -58,3 +63,12 @@ pub fn gated_context(cwd: std::path::PathBuf, spill_dir: std::path::PathBuf) -> 
 
 /// Re-exported so embedders can build custom gates against the same types.
 pub use shadow_core::tools::ToolContext;
+/// The tool registry type embedders assemble and hand to [`AgentHarness`]
+/// (contract 022 facade re-export, SD-8): the official-library face, so a
+/// client of this crate does not need a direct `shadow-core` dependency to
+/// name the type.
+pub use shadow_core::tools::ToolRegistry;
+/// The hook registry type (contract 022 facade re-export, SD-8): re-exported
+/// through the new `shadow-sdk` → `shadow-hooks` dependency edge for the same
+/// facade reason.
+pub use shadow_hooks::HookRegistry;

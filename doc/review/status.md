@@ -18,6 +18,8 @@ reviews have been fixed:
 [x] shadow-core-tooling.md
 [x] shadow-core-tools.md
 [x] shadow-core-subagent.md
+[x] shadow-sdk.md
+[ ] shadow-rollout.md
 [ ] shadow-cli.md
 [ ] shadow-tui.md
 [ ] shadow-mcp.md

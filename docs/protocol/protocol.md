@@ -1,12 +1,19 @@
 # shadow 进程外协议规范（Protocol Specification）
 
 > 版本：v1（冻结，contract 022 / REQ-SHADOW-017）。语言无关：任何客户端
-> 实现只要满足本规范即可互操作，官方仅维护 Rust 客户端（`shadow-sdk`）。
+> 实现只要满足本规范即可互操作。官方仅维护 Rust 实现（`shadow-sdk`）：进程内库
+> + `client` 协议客户端 + `handle_rpc`/`serve` 服务端参考面 + 一致性套件
+> （2026-09-28 修订，SD-11 名实归真）。
 
 ## 传输
 
 - `shadow rpc`：JSON-RPC 2.0 消息按行（`\n`）在 stdin/stdout 上交换。
+- `shadow-sdk` 参考传输面：`serve`（混合分发，与 `shadow rpc` 同语义）与单行
+  参考 dispatch `handle_rpc`（串行子集：无即时臂），供嵌入方与套件驱动
+  （2026-09-28 修订，SD-6 定夺）。
 - 每行一个完整 JSON 对象；响应按请求 `id` 对应。
+- 无 `id` 的请求为 JSON-RPC 2.0 通知：服务端**不得应答**（不写任何响应线），
+  方法效果照常生效（2026-09-28 修订，SD-4 归真）。
 - stdout 只写数据；诊断走 stderr。
 
 ## 消息形状
@@ -47,7 +54,7 @@
 | `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
 | `agent.compact` | — | `{ "ok": true, "events": [ ... ] }` | 手动压缩回合 |
 | `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }`。**仅 shadow rpc 传输面实现**——`shadow rpc` 二进制与编程客户端；`shadow-sdk` 进程内 `AgentHarness` 的 gate 注入面为后续合约（当前 SDK 会话中该工具返回无交互面错误） |
-| `mcp.servers` | — | `{ "servers": [ { "name", "transport", "trusted", "tools": [ { "name", "description" } ] } ] }` | 已接线 MCP 服务器报告（contract 183）；tools 元素为 `{name, description}` 摘要（2026-09-14 修订，v1 为字符串数组） |
+| `mcp.servers` | — | `{ "servers": [ { "name", "transport", "trusted", "tools": [ { "name", "description" } ] } ] }` | 已接线 MCP 服务器报告（contract 183）；tools 元素为 `{name, description}` 摘要（2026-09-14 修订，v1 为字符串数组）。**仅 shadow rpc 传输面实现**——MCP 接线报告属 CLI 装配面，`shadow-sdk` 参考面无从产报告（2026-09-28 修订，SD-1 归真） |
 
 未知方法必须返回 `-32000` 错误且进程保持存活（contract 022 非法消息拒绝）。
 
@@ -60,7 +67,9 @@ pipelining 写入 `agent.inject` 后紧跟 `agent.run`，inject 先生效、先�
 人类作答时长级，客户端应按此设超时或避免在 park 期 pipelining 状态方法）。
 `agent.cancel` 与 `agent.answer` 为即时臂：读入即在读者任务处理，不排队、不取
 agent 互斥——回合 park 在问题上时二者即时生效。cancel 的「置位直至 reset、
-pre-cancelled run 返回中断标记」语义不变（与 SDK 传输面一致）；到达序保障使
+pre-cancelled run 返回中断标记」语义不变（`shadow rpc` 与 `shadow-sdk` `serve`
+两传输面一致；单行参考面 `handle_rpc` 无即时臂，pre-cancelled 语义一致——
+2026-09-28 修订，SD-6 定夺）；到达序保障使
 cancel 不会错落到后续回合。批请求整体排队，批内元素串行。stdin EOF 时服务端先
 取消在飞回合（park 中的问题按 declined 收尾）再退出。
 
@@ -111,14 +120,20 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 | `error` | `kind`, `message` | 中断 / 故障 |
 
 `agent.cancel` 之后：
-- 若取消落在在飞回合上，该次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`（事件流含 `error/interrupted` 标记）。
-- 取消后的下一次 `agent.run` 不驱动 provider 请求，直接返回 `{ "ok": true, "events": [error/interrupted 标记] }`；`agent.inject` 返回 `-32000` 错误（`cannot inject after cancel; call reset first`）。
+- 若取消落在在飞回合上，该次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`（该臂不携 `events` 数组——2026-09-28 修订，形状归真）。
+- 取消后的下一次 `agent.run` 不驱动 provider 请求，直接返回 `{ "ok": true, "events": [error/interrupted 标记] }`；标记为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`，构造器单源）；`agent.inject` 返回 `-32000` 错误（`cannot inject after cancel; call reset first`，文本钉定且无库面前缀——SD-5 归真）。
 - `agent.reset` 清除取消状态；此后 `agent.inject` / `agent.run` 恢复正常。
 
 ## 一致性（Conformance）
 
 语言无关的一致性套件位于 `crates/shadow-sdk/conformance/cases.jsonl`：
-每行一个 JSON 用例（`request` + 期望 `result` / `error{code}`）。任何客户端
-实现可用同一套用例自检；偏离本规范的实现会在套件中暴露漂移用例。
+每行一个 JSON 用例：`request` 加期望 `result`（可携 `result_field` 与 `ok`
+断言）/ `error{code}` / `silent`（通知零响应）。断言恒验 `jsonrpc == "2.0"`
+（2026-09-28 修订，SD-2 定夺）。用例可携 `transport`（适用面：缺省两传输面，
+`"rpc"` = 仅 `shadow rpc`）与 `needs_provider`（需 live provider 的用例不进
+真二进制驱动集）。**用例为有状态串联**：套件必须在同一会话上下文、按行序
+串行运行（`cancel-accepted` 之后的用例依赖前序状态）。`shadow-cli` 集成测试
+以同一套件对真实 `shadow rpc` 二进制驱动免 provider 用例全集（此前套件只对
+scripted demo 自洽，同轮修订）。
 
 [`Event`]: /root/project/shadow/crates/shadow-protocol/src/event.rs

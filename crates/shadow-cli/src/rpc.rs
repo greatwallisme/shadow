@@ -12,6 +12,13 @@
 //! A parked `AskUserQuestion` turn therefore neither deadlocks the reader
 //! nor blocks its own answer, and a cancel can no longer land out of order
 //! onto a LATER turn (the reordering defect the per-line spawn introduced).
+//!
+//! The wire envelope — line classification, batch framing, the method
+//! vocabulary, the error codes and the pinned error text — is single-sourced
+//! in [`shadow_protocol::rpc`] (contract 022 SD-1): this transport consumes
+//! it instead of a hand-rolled copy, so it cannot drift from the SDK
+//! reference faces again. The cancel interrupt marker is the shared
+//! [`shadow_protocol::interrupt_marker`] constructor (SD-3).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +28,7 @@ use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
 use shadow_protocol::QuestionOutcome;
+use shadow_protocol::rpc::{self, RpcRequest};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::out;
@@ -112,13 +120,12 @@ fn question_gate_for(out: LineSink) -> Arc<shadow_core::tools::ParkQuestionGate>
 fn is_immediate_line(line: &str) -> bool {
     serde_json::from_str::<Value>(line)
         .ok()
-        .and_then(|value| {
+        .is_some_and(|value| {
             value
                 .get("method")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
+                .is_some_and(rpc::is_immediate_method)
         })
-        .is_some_and(|method| method == "agent.cancel" || method == "agent.answer")
 }
 
 /// The rpc face's task-store wiring (contract 174 revision, 2026-09-24
@@ -468,11 +475,28 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
 /// or `None` when it is a notification (no `id`), which JSON-RPC 2.0 says must
 /// not be answered (contract 052).
 async fn process_single(shared: &RpcShared, line: &str) -> Option<String> {
-    let notification = serde_json::from_str::<Value>(line)
-        .ok()
-        .is_some_and(|value| value.get("id").is_none());
-    let response = handle(shared, line).await;
-    if notification { None } else { Some(response) }
+    match rpc::classify(line) {
+        rpc::InboundLine::One(request) if request.is_notification() => {
+            // A notification is processed but never answered.
+            let _unused = dispatch(shared, &request).await;
+            None
+        }
+        _ => Some(handle(shared, line).await),
+    }
+}
+
+/// Answers every request element of a batch, skipping notifications — the
+/// shared batch routine of the dispatch worker and the single-line face.
+async fn answer_batch(shared: &RpcShared, requests: &[RpcRequest]) -> Vec<String> {
+    let mut responses = Vec::new();
+    for request in requests {
+        if request.is_notification() {
+            let _unused = dispatch(shared, request).await;
+            continue;
+        }
+        responses.push(answer_request(shared, request).await);
+    }
+    responses
 }
 
 /// Handles a JSON-RPC batch request (a top-level array): each element is
@@ -480,34 +504,15 @@ async fn process_single(shared: &RpcShared, line: &str) -> Option<String> {
 /// inside the batch emit no entry. A malformed batch yields a single parse
 /// error response. Returns `None` when every element is a notification.
 async fn handle_batch(shared: &RpcShared, line: &str) -> Option<String> {
-    let elements: Result<Vec<Value>, _> = serde_json::from_str(line);
-    let Ok(elements) = elements else {
-        return Some(
-            json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32700, "message": "parse error" }
-            })
-            .to_string(),
-        );
-    };
-    let mut responses = Vec::new();
-    for element in elements {
-        let element_line = element.to_string();
-        if element.get("id").is_none() {
-            // A notification within the batch is processed but not answered.
-            let _ = handle(shared, &element_line).await;
-            continue;
+    match rpc::classify(line) {
+        rpc::InboundLine::Batch(requests) => {
+            let responses = answer_batch(shared, &requests).await;
+            rpc::batch_envelope(&responses)
         }
-        responses.push(
-            serde_json::from_str::<Value>(&handle(shared, &element_line).await)
-                .unwrap_or(Value::Null),
-        );
-    }
-    if responses.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&responses).expect("batch serializes"))
+        // The dispatch worker routes only array lines here; any other shape
+        // answers through the single-line face (a malformed array is a
+        // `-32700`, not a batch).
+        _ => Some(handle(shared, line).await),
     }
 }
 
@@ -517,40 +522,55 @@ async fn handle_batch(shared: &RpcShared, line: &str) -> Option<String> {
     reason = "one match arm per RPC method; the F3 compaction anchor wiring lives beside the arm it serves"
 )]
 async fn handle(shared: &RpcShared, line: &str) -> String {
-    let parsed: Result<Value, serde_json::Error> = serde_json::from_str(line);
-    let (id, method, params) = match parsed {
-        Ok(value) => (
-            value.get("id").cloned(),
-            value
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            value.get("params").cloned().unwrap_or(Value::Null),
-        ),
-        Err(_) => (None, String::new(), Value::Null),
-    };
-
-    if method.is_empty() {
-        return json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32700, "message": "parse error" }
-        })
-        .to_string();
+    match rpc::classify(line) {
+        rpc::InboundLine::Malformed(id) => rpc::parse_error_envelope(id.as_ref()),
+        rpc::InboundLine::One(request) => answer_request(shared, &request).await,
+        rpc::InboundLine::Batch(requests) => {
+            let responses = answer_batch(shared, &requests).await;
+            rpc::batch_envelope(&responses).unwrap_or_else(|| {
+                // An all-notification batch reaching the always-answer face:
+                // the dispatch worker never routes one here (its None is the
+                // JSON-RPC-correct silence), so this total-face fallback only
+                // names the shape.
+                rpc::error_envelope(
+                    None,
+                    rpc::CODE_SERVER_ERROR,
+                    "batch carried no answerable element",
+                )
+            })
+        }
     }
+}
 
-    let outcome: Result<Value, String> = match method.as_str() {
+/// Answers one decoded request, never suppressing the response (the helper
+/// behind the single-line face).
+async fn answer_request(shared: &RpcShared, request: &RpcRequest) -> String {
+    match dispatch(shared, request).await {
+        Ok(result) => rpc::result_envelope(request.id.as_ref(), &result),
+        Err(message) => rpc::error_envelope(request.id.as_ref(), rpc::CODE_SERVER_ERROR, &message),
+    }
+}
+
+/// Dispatches one decoded request against the shared state — the FULL frozen
+/// vocabulary (the SDK reference face implements the Shared subset; this
+/// transport implements every entry).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per frozen vocabulary method; the 189 cancel/answer arms and the 160/184/191 wiring live beside the arms they serve"
+)]
+async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, String> {
+    let params = &request.params;
+    match request.method.as_str() {
         "ping" => Ok(json!({ "ok": true })),
         "agent.inject" => {
             let message = params.get("message").and_then(Value::as_str).unwrap_or("");
             let mut agent = shared.agent.lock().await;
             if agent.is_cancelled() {
                 // Protocol (docs/protocol/protocol.md): inject after cancel is
-                // rejected until reset — the same semantics the SDK harness
-                // implements, so both transports of the shared wire contract
-                // behave identically.
-                Err("cannot inject after cancel; call reset first".to_owned())
+                // rejected until reset — the SAME pinned constant the SDK
+                // harness answers with, so text-matching clients see one
+                // contract on both transports (SD-5).
+                Err(shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL.to_owned())
             } else {
                 let injected = agent.inject(message).map(|()| json!({ "ok": true }));
                 // Contract 160 revision: the recall prefetch rides every
@@ -763,16 +783,6 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
         // taken there and carried through.
         "mcp.servers" => Ok(json!({ "servers": *shared.mcp_reports })),
         other => Err(format!("unknown method: {other}")),
-    };
-
-    match outcome {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
-        Err(message) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32000, "message": message }
-        })
-        .to_string(),
     }
 }
 
@@ -808,13 +818,14 @@ async fn consume_parked_recall_into(
     }
 }
 
-/// The interrupt-marker event reported for a run after cancel (protocol.md).
+/// The interrupt-marker event reported for a run after cancel (protocol.md):
+/// the single [`shadow_protocol::interrupt_marker`] constructor both
+/// transports share (SD-3) — a REAL `Event` (type discriminator + the
+/// seq/ts/turn_id envelope), serialized through serde. A language-agnostic
+/// client deserializing `events` as `Event` succeeds on either transport.
 fn interrupt_event() -> Value {
-    json!({
-        "turn_id": "interrupt",
-        "kind": "error",
-        "error": { "kind": "interrupted", "message": "turn cancelled by user" },
-    })
+    serde_json::to_value(shadow_protocol::interrupt_marker(1))
+        .expect("the interrupt marker serializes to JSON")
 }
 
 #[cfg(test)]
@@ -1137,7 +1148,17 @@ mod tests {
             value["result"]["ok"], true,
             "a pre-cancelled run is ok:true with the interrupt marker: {value}"
         );
-        assert_eq!(value["result"]["events"][0]["error"]["kind"], "interrupted");
+        // SD-3: the marker is a REAL Event (the shared constructor) — type
+        // discriminator + the full envelope, deserializable by any
+        // language-agnostic client.
+        let marker = &value["result"]["events"][0];
+        assert_eq!(marker["kind"]["type"], "error");
+        assert_eq!(marker["kind"]["kind"], "interrupted");
+        assert_eq!(marker["turn_id"], "interrupt");
+        assert!(
+            marker["ts"].is_string(),
+            "a real Event carries its timestamp: {value}"
+        );
         let inject = handle(
             &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
@@ -1845,5 +1866,28 @@ mod tests {
             doc.contains("混合分发"),
             "the mixed-dispatch section describes the ordered-queue model"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_transport_implements_full_vocabulary() {
+        // SD-1 single-source guard: this transport implements EVERY frozen
+        // vocabulary entry — no name may answer as unknown. (The SDK
+        // reference face mirrors this with the Shared-subset guard in
+        // `shadow-sdk`'s `test_rpc_method_table_matches_vocabulary`.)
+        for method in shadow_protocol::rpc::RPC_METHODS {
+            let fixture = fixture(agent());
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{}"}}"#, method.name);
+            let response = handle(&fixture.shared, &line).await;
+            let value: serde_json::Value =
+                serde_json::from_str(&response).expect("response is JSON");
+            let unknown = value["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("unknown method"));
+            assert!(
+                !unknown,
+                "{} is a frozen vocabulary entry, never unknown: {response}",
+                method.name
+            );
+        }
     }
 }

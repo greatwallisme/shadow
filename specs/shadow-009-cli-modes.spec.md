@@ -19,6 +19,7 @@ headless 既是产品功能，也是核心的测试逃生口与 SDK 铺垫。
 - `--resume <session_id>` 恢复既有会话
 - 辅助命令：`shadow reload` / `shadow config` / `shadow doctor`
 - 非 TTY 自动降级 headless 或明确提示
+- rpc 面 wire 单源随迁（2026-09-28 修订注，SD-1/SD-3/SD-5 定夺）：`shadow rpc` 的信封解析/批请求帧/方法词表/钉定错误文本改消费 shadow-protocol `rpc` 单源模块（本 crate 手抄信封退役）；取消中断标记改真 `Event` 构造器单源（含 `seq`/`ts`/`type` 判别的合法事件形状，手搓裸对象退役，既有测试断言随迁）；conformance 套件以适用面标注驱动真实 `shadow rpc` 二进制（免 provider 用例全集按行序串行，通知零响应 live 证实）
 
 ## 边界
 
@@ -76,6 +77,22 @@ headless 既是产品功能，也是核心的测试逃生口与 SDK 铺垫。
   假设 发送格式非法的 JSON-RPC 消息
   当 处理
   那么 返回错误响应且进程不崩溃
+
+场景: conformance 套件驱动真实传输
+  测试:
+    过滤: test_conformance_suite_drives_real_shadow_rpc
+    层级: 集成
+  假设 conformance 用例携适用面与 provider 依赖标注
+  当 同一套件按行序对真实 `shadow rpc` 二进制串行驱动免 provider 用例全集
+  那么 全部通过且通知用例在有界窗内证零响应
+
+场景: 客户端驱动真实 shadow rpc
+  测试:
+    过滤: test_rpc_client_drives_real_shadow_rpc
+    层级: 集成
+  假设 shadow-sdk 官方客户端 spawn 真实 `shadow rpc` 子进程
+  当 依次发送 ping / inject / cancel / run / reset 请求
+  那么 响应按请求 `id` 关联且 pre-cancelled run 返回真 `Event` 中断标记
 
 ### Rule: resume-mode — 恢复
 

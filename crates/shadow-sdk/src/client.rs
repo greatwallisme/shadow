@@ -1,0 +1,295 @@
+//! The official Rust protocol client (contract 022 / REQ-SHADOW-017; SD-11).
+//!
+//! Speaks `docs/protocol/protocol.md` over a server's stdio — typically the
+//! `shadow rpc` binary spawned through [`RpcClient::spawn`], or any byte
+//! stream pair through [`RpcClient::over`] (embedders that already own the
+//! connection, and the in-memory tests): line-framed JSON-RPC 2.0 with
+//! request-`id` correlation, an independent channel for the server's no-`id`
+//! notification frames (`agent.question` / `agent.debug`), and batch
+//! support. Notifications are read but never answered (SD-4 semantics on the
+//! client side: the client simply routes them).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use shadow_protocol::rpc::CODE_SERVER_ERROR;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+
+/// Errors surfaced by the client.
+#[derive(Debug, Error)]
+pub enum RpcClientError {
+    /// The child process or stream failed on the write / wait path.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The connection closed before the response arrived.
+    #[error("connection closed before a response arrived")]
+    Closed,
+    /// The server answered an error envelope (protocol.md 错误码表).
+    #[error("server error {code}: {message}")]
+    Server {
+        /// The protocol error code (`-32700` / `-32000`).
+        code: i64,
+        /// The server's message (protocol-pinned texts travel bare, SD-5).
+        message: String,
+    },
+}
+
+/// The correlation slots shared with the reader task: request id -> the
+/// oneshot that resolves that request's reply.
+type PendingReplies =
+    Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcClientError>>>>>;
+
+/// A JSON-RPC 2.0 client over one server connection (contract 022 Track B,
+/// the out-of-process client face).
+pub struct RpcClient {
+    stdin: Box<dyn AsyncWrite + Unpin + Send>,
+    child: Option<Child>,
+    next_id: u64,
+    pending: PendingReplies,
+    notifications: mpsc::UnboundedReceiver<Value>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for RpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcClient")
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RpcClient {
+    /// Spawns `command` (e.g. `shadow rpc`) and speaks the protocol over its
+    /// stdio. The child's stderr is left inherited — protocol.md sends
+    /// diagnostics there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the spawn error when the child cannot start, or I/O shaping
+    /// errors when its stdio pipes are unavailable.
+    pub fn spawn(command: &mut Command) -> Result<Self, RpcClientError> {
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = command.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("child stdin pipe unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("child stdout pipe unavailable"))?;
+        Ok(Self::over(stdin, stdout, Some(child)))
+    }
+
+    /// Builds a client over an existing byte-stream pair (an embedder that
+    /// already owns the connection, and the in-memory duplex tests).
+    #[must_use]
+    pub fn over(
+        stdin: impl AsyncWrite + Unpin + Send + 'static,
+        stdout: impl AsyncRead + Unpin + Send + 'static,
+        child: Option<Child>,
+    ) -> Self {
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let (notification_tx, notifications) = mpsc::unbounded_channel();
+        let reader_pending = Arc::clone(&pending);
+        let reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                route_line(&line, &reader_pending, &notification_tx).await;
+            }
+            // The stream ended: fail every still-pending request so a caller
+            // parked in `request` is released with a truthful error.
+            for (_, sender) in reader_pending.lock().await.drain() {
+                let _unused = sender.send(Err(RpcClientError::Closed));
+            }
+        });
+        Self {
+            stdin: Box::new(stdin),
+            child,
+            next_id: 1,
+            pending,
+            notifications,
+            reader,
+        }
+    }
+
+    /// Sends one request and awaits its correlated response (the reply is
+    /// matched by the request's `id`, so pipelined requests cannot cross).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcClientError::Server`] on an error envelope,
+    /// [`RpcClientError::Closed`] when the server closes before answering,
+    /// and I/O errors on the write path.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcClientError> {
+        // A single request rides a SINGLE OBJECT line — never the batch
+        // array framing (protocol.md 消息形状; a batch-wrapped single would
+        // be indistinguishable from a batch on a strict server).
+        let id = self.next_id;
+        self.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let line =
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        self.write_line(&line).await?;
+        match rx.await {
+            Ok(reply) => reply,
+            // The reader task ended (stream closed) without a reply.
+            Err(_) => Err(RpcClientError::Closed),
+        }
+    }
+
+    /// Sends one batch request (a top-level array, protocol.md: the batch
+    /// queues as a whole and its elements run serially) and awaits the
+    /// element responses in request order.
+    ///
+    /// # Errors
+    ///
+    /// Same faces as [`Self::request`].
+    pub async fn request_batch(
+        &mut self,
+        batch: &[(&str, Value)],
+    ) -> Result<Vec<Value>, RpcClientError> {
+        let (waiters, line) = self.prepare_batch(batch).await;
+        self.write_line(&line).await?;
+        let mut responses = Vec::with_capacity(waiters.len());
+        for waiter in waiters {
+            // The reader task ended (stream closed) without a reply.
+            let Ok(reply) = waiter.await else {
+                return Err(RpcClientError::Closed);
+            };
+            responses.push(reply?);
+        }
+        Ok(responses)
+    }
+
+    /// Reserves ids, registers the correlation slots BEFORE any byte is
+    /// written (a reply can never race the insert) and builds the BATCH wire
+    /// line — the array framing only [`Self::request_batch`] uses.
+    async fn prepare_batch(
+        &mut self,
+        batch: &[(&str, Value)],
+    ) -> (
+        Vec<oneshot::Receiver<Result<Value, RpcClientError>>>,
+        String,
+    ) {
+        let mut waiters = Vec::with_capacity(batch.len());
+        let mut elements = Vec::with_capacity(batch.len());
+        let mut slots = self.pending.lock().await;
+        for (method, params) in batch {
+            let id = self.next_id;
+            self.next_id += 1;
+            let (tx, rx) = oneshot::channel();
+            slots.insert(id, tx);
+            waiters.push(rx);
+            elements.push(
+                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                    .to_string(),
+            );
+        }
+        (waiters, format!("[{}]", elements.join(",")))
+    }
+
+    /// Writes one framed line (protocol.md: one complete JSON object per
+    /// line).
+    async fn write_line(&mut self, line: &str) -> Result<(), RpcClientError> {
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    /// The server's notification frames (no `id`): `agent.question` /
+    /// `agent.debug` arrive here, never interleaved with request replies.
+    /// Receive through the returned handle (`recv().await`).
+    #[must_use]
+    pub fn notifications(&mut self) -> &mut mpsc::UnboundedReceiver<Value> {
+        &mut self.notifications
+    }
+
+    /// Closes the connection (stdin EOF — protocol.md: the server cancels
+    /// its in-flight turn on EOF) and awaits the child's exit, then reaps
+    /// the reader task.
+    ///
+    /// The teardown does BOTH closes, because the two transport shapes need
+    /// opposite faces: a child pipe only truly closes on DROP (a `shutdown`
+    /// alone never closes the descriptor), while a `tokio::io::split` duplex
+    /// half only propagates EOF to the peer via an explicit SHUTDOWN (a bare
+    /// drop merely releases the bilock and pins the peer open forever).
+    ///
+    /// # Errors
+    ///
+    /// Returns the wait error when the child cannot be reaped.
+    pub async fn close(self) -> Result<(), RpcClientError> {
+        let mut stdin = self.stdin;
+        // Best effort: the shutdown face (split duplex halves). An error
+        // here is the peer already gone; the drop face below still runs.
+        let _ = AsyncWriteExt::shutdown(stdin.as_mut()).await;
+        // The drop face (child pipes): the descriptor closes here.
+        drop(stdin);
+        if let Some(mut child) = self.child {
+            child.wait().await?;
+        }
+        let _unused = self.reader.await;
+        Ok(())
+    }
+}
+
+/// Routes one inbound line: a batch fans out to its elements, a single
+/// object routes by id — a numeric id resolves the pending slot (an error
+/// envelope becomes a [`RpcClientError::Server`]), anything else is a
+/// notification frame and rides the notification channel.
+async fn route_line(
+    line: &str,
+    pending: &PendingReplies,
+    notifications: &mpsc::UnboundedSender<Value>,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        // An unparseable line carries no routable id; nothing to fail.
+        return;
+    };
+    match value {
+        Value::Array(elements) => {
+            for element in elements {
+                route_element(element, pending, notifications).await;
+            }
+        }
+        object => route_element(object, pending, notifications).await,
+    }
+}
+
+/// Routes one decoded reply object.
+async fn route_element(
+    value: Value,
+    pending: &PendingReplies,
+    notifications: &mpsc::UnboundedSender<Value>,
+) {
+    let Some(id) = value.get("id").and_then(Value::as_u64) else {
+        let _unused = notifications.send(value);
+        return;
+    };
+    let reply = if let Some(error) = value.get("error") {
+        Err(RpcClientError::Server {
+            code: error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(CODE_SERVER_ERROR),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+    } else {
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    };
+    if let Some(sender) = pending.lock().await.remove(&id) {
+        let _unused = sender.send(reply);
+    }
+}

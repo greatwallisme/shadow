@@ -6,10 +6,15 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use shadow_protocol::{
     CURRENT_SESSION_VERSION, Event, EventKind, SessionFormat, SessionHeader, SessionVersion,
 };
+use shadow_sdk::conformance::evaluate_response;
+use shadow_sdk::{ExpectedOutcome, RpcClient, default_suite};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader};
+use tokio::process::Command as AsyncCommand;
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_shadow")
@@ -483,9 +488,10 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v4, config v2, session v{CURRENT_SESSION_VERSION}"
+            "contract: cli v4, config v2, session v{CURRENT_SESSION_VERSION}, sdk v2"
         )),
-        "the frozen-surface versions are reported: {stdout}"
+        "the frozen-surface versions are reported — sdk's ledger entry included \
+         (contract 034 SD-7): {stdout}"
     );
     for provider in ["deepseek", "openai", "anthropic"] {
         assert!(
@@ -1353,4 +1359,132 @@ fn test_run_classified_startup_failure_leaves_no_session_file() {
         "no session file is written before the validations pass"
     );
     drop(guard);
+}
+
+#[tokio::test]
+async fn test_conformance_suite_drives_real_shadow_rpc() {
+    // SD-2: the SAME fixture corpus drives the REAL `shadow rpc` binary.
+    // Every case the frozen vocabulary applies to the rpc face that needs no
+    // live provider runs serially over one session (the cases are stateful
+    // — `cancel-accepted` feeds `pre-cancelled-run`), the notification case
+    // proves ZERO response live, and the provider-dependent case is skipped
+    // with the skip reported (never silent).
+    let mut child = AsyncCommand::new(binary())
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("shadow rpc spawns");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = AsyncBufReader::new(stdout);
+    let mut failures = Vec::new();
+    let mut skipped = 0;
+    for case in default_suite().cases() {
+        if case.needs_provider {
+            skipped += 1;
+            continue;
+        }
+        stdin
+            .write_all(format!("{}\n", case.request).as_bytes())
+            .await
+            .expect("writes request");
+        stdin.flush().await.expect("flushes");
+        match &case.expect {
+            ExpectedOutcome::Silent => {
+                // A bounded probe: no response line may arrive. A probe that
+                // elapses reads as zero bytes — silence.
+                let mut line = String::new();
+                let n = match tokio::time::timeout(
+                    Duration::from_millis(250),
+                    reader.read_line(&mut line),
+                )
+                .await
+                {
+                    Err(_) => 0,
+                    Ok(result) => result.expect("the rpc stream stays open"),
+                };
+                assert!(n == 0, "a notification must get no response line: {line:?}");
+            }
+            outcome => {
+                let mut line = String::new();
+                let read =
+                    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                        .await
+                        .expect("a response arrives in time")
+                        .expect("the rpc stream stays open");
+                assert!(read > 0, "the rpc stream closed early");
+                if let Err(detail) = evaluate_response(Some(line.trim()), outcome) {
+                    failures.push(format!("{}: {detail}", case.name));
+                }
+            }
+        }
+    }
+    drop(stdin);
+    let _ = child.wait().await;
+    assert!(
+        failures.is_empty(),
+        "the real transport drifted from the frozen fixtures: {failures:?}"
+    );
+    assert!(
+        skipped > 0,
+        "the provider-dependent case's skip is reported, never silent"
+    );
+}
+
+#[tokio::test]
+async fn test_rpc_client_drives_real_shadow_rpc() {
+    // SD-11: the official Rust client spawns the REAL `shadow rpc` binary
+    // and drives a session — id-correlated requests and the pre-cancelled
+    // run carrying the real-Event interrupt marker (SD-3 shape on the wire).
+    let mut command = AsyncCommand::new(binary());
+    command.arg("rpc");
+    let mut client = RpcClient::spawn(&mut command).expect("shadow rpc spawns");
+    let ping = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request("ping", serde_json::json!({})),
+    )
+    .await
+    .expect("ping answers in time")
+    .expect("ping answers");
+    assert_eq!(ping["ok"], true);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request("agent.inject", serde_json::json!({ "message": "hi" })),
+    )
+    .await
+    .expect("inject answers in time")
+    .expect("injects");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request("agent.cancel", serde_json::json!({})),
+    )
+    .await
+    .expect("cancel answers in time")
+    .expect("cancels");
+    let run = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request("agent.run", serde_json::json!({})),
+    )
+    .await
+    .expect("run answers in time")
+    .expect("run answers");
+    assert_eq!(run["ok"], true, "a pre-cancelled run is ok:true: {run}");
+    assert_eq!(
+        run["events"][0]["kind"]["type"], "error",
+        "the marker is a real Event: {run}"
+    );
+    assert_eq!(run["events"][0]["kind"]["kind"], "interrupted");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request("agent.reset", serde_json::json!({})),
+    )
+    .await
+    .expect("reset answers in time")
+    .expect("resets");
+    tokio::time::timeout(Duration::from_secs(10), client.close())
+        .await
+        .expect("close finishes in time")
+        .expect("closes cleanly");
 }

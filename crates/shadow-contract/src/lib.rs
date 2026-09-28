@@ -5,8 +5,10 @@
 //! named guard — the enforcement point a drift test fails at:
 //! - CLI flags and command semantics — the live-vs-frozen clap gate in
 //!   `shadow-cli` (`test_cli_contract_stable`)
-//! - SDK type surface — the SDK conformance suite (contract 022,
-//!   `shadow-sdk`); this crate only registers changes
+//! - SDK type surface — the SDK conformance suite (the WIRE face, contract
+//!   022) plus the frozen pub-surface structural guard (`shadow-sdk`
+//!   `tests/sdk_surface.rs`, the Rust type face); this crate only registers
+//!   changes
 //! - session JSONL format — the migration chain and the pinned version
 //!   assertions in this crate
 //! - configuration schema — the features catalogue's unknown-key hard

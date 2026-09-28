@@ -2,14 +2,16 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use shadow_core::agent::ScriptedProvider;
 use shadow_core::tooling::builtin_registry;
 use shadow_protocol::EventKind;
 use shadow_provider::{Provider, ProviderChunk};
-use shadow_sdk::{AgentHarness, default_suite, gated_context, handle_rpc};
+use shadow_sdk::{AgentHarness, RpcClient, default_suite, gated_context, handle_rpc, serve};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Builds a harness replaying one turn of text plus a tool call, followed by
 /// the model's reply to the tool result (a realistic multi-phase turn).
@@ -111,19 +113,22 @@ async fn test_rpc_drives_session() {
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"agent.run"}}"#).expect("writes");
     stdin.flush().expect("flushes");
 
-    let ping = read_line(&mut reader);
-    let inject = read_line(&mut reader);
-    let run = read_line(&mut reader);
+    let ping = read_child_line(&mut reader);
+    let inject = read_child_line(&mut reader);
+    let run_line = read_child_line(&mut reader);
     drop(stdin);
 
-    let ping: serde_json::Value = serde_json::from_str(&ping).expect("json");
+    let ping: Value = serde_json::from_str(&ping).expect("json");
     assert_eq!(ping["result"]["ok"], true);
-    let inject: serde_json::Value = serde_json::from_str(&inject).expect("json");
+    let inject: Value = serde_json::from_str(&inject).expect("json");
     assert_eq!(inject["result"]["ok"], true);
-    let run: serde_json::Value = serde_json::from_str(&run).expect("json");
-    assert_eq!(run["result"]["ok"], true);
-    let events = run["result"]["events"].as_array();
-    assert!(events.is_some(), "missing events in run response: {run}");
+    let run_value: Value = serde_json::from_str(&run_line).expect("json");
+    assert_eq!(run_value["result"]["ok"], true);
+    let events = run_value["result"]["events"].as_array();
+    assert!(
+        events.is_some(),
+        "missing events in run response: {run_value}"
+    );
     let events = events.expect("asserted above");
     assert!(
         events.iter().any(|e| e["kind"]["type"] == "turn_started"),
@@ -133,7 +138,7 @@ async fn test_rpc_drives_session() {
 }
 
 /// Reads one non-empty line from the child's stdout.
-fn read_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
+fn read_child_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
     let mut line = String::new();
     loop {
         let read = reader.read_line(&mut line).expect("reads");
@@ -149,16 +154,429 @@ fn read_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
 fn test_invalid_rpc_rejected() {
     let mut harness = harness();
     // Malformed JSON yields an error response, never a crash.
-    let response = run(handle_rpc(&mut harness, "{not json"));
-    let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
+    let response = run(handle_rpc(&mut harness, "{not json")).expect("answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
     assert_eq!(value["error"]["code"], -32700);
     // The process stays alive: a second request is served normally.
     let response = run(handle_rpc(
         &mut harness,
         r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
-    ));
-    let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
+    ))
+    .expect("answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
     assert_eq!(value["result"]["ok"], true);
+}
+
+#[test]
+fn test_handle_rpc_notification_not_answered() {
+    // SD-4: a notification (no `id`) is processed but NEVER answered.
+    let mut harness = harness();
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","method":"agent.cancel"}"#,
+    ));
+    assert!(response.is_none(), "a notification gets no response line");
+    // The method still took effect: the next run is pre-cancelled.
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+    ))
+    .expect("requests are answered");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(value["result"]["ok"], true);
+    assert_eq!(
+        value["result"]["events"][0]["kind"]["type"], "error",
+        "the notification's cancel took effect: {value}"
+    );
+}
+
+#[test]
+fn test_handle_rpc_batch_queued_serial() {
+    // SD-1: a top-level array is a batch — elements run serially and the
+    // reply is one element-level response array; notifications inside emit
+    // no entry and an all-notification batch is not answered at all.
+    let mut harness = harness();
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"[{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","method":"agent.cancel"},{"jsonrpc":"2.0","id":11,"method":"nope"}]"#,
+    ))
+    .expect("a batch with requests is answered");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    let elements = value.as_array().expect("the reply is a batch array");
+    assert_eq!(elements.len(), 2, "the notification emits no entry");
+    assert_eq!(elements[0]["id"], 10);
+    assert_eq!(elements[0]["result"]["ok"], true);
+    assert_eq!(elements[1]["id"], 11);
+    assert_eq!(elements[1]["error"]["code"], -32000);
+    // The serial effect: the batch's cancel notification landed — the next
+    // run is pre-cancelled.
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":12,"method":"agent.run"}"#,
+    ))
+    .expect("answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(
+        value["result"]["events"][0]["kind"]["kind"], "interrupted",
+        "the batch took effect in arrival order: {value}"
+    );
+
+    // An all-notification batch is not answered (JSON-RPC 2.0).
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"[{"jsonrpc":"2.0","method":"agent.reset"},{"jsonrpc":"2.0","method":"ping"}]"#,
+    ));
+    assert!(
+        response.is_none(),
+        "an all-notification batch gets no reply"
+    );
+}
+
+#[tokio::test]
+async fn test_handle_rpc_compact_returns_events() {
+    // SD-1: `agent.compact` joins the Shared vocabulary face — a manual
+    // compaction round over the resolved window, provider-free.
+    let mut harness = harness();
+    harness.inject("seed the conversation").expect("injects");
+    let response = handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":5,"method":"agent.compact"}"#,
+    )
+    .await
+    .expect("answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(value["result"]["ok"], true);
+    assert!(
+        value["result"]["events"].is_array(),
+        "the compaction round returns its events: {value}"
+    );
+}
+
+#[test]
+fn test_handle_rpc_inject_after_cancel_pinned_text() {
+    // SD-5: the wire text is EXACTLY the protocol's pinned constant — the
+    // `harness error:` library Display prefix never reaches the wire.
+    let mut harness = harness();
+    run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+    ))
+    .expect("cancel answers");
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.inject","params":{"message":"after"}}"#,
+    ))
+    .expect("answers");
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(value["error"]["code"], -32000);
+    assert_eq!(
+        value["error"]["message"],
+        shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL,
+        "the pinned text travels bare, both transports identical"
+    );
+}
+
+#[test]
+fn test_rpc_method_table_matches_vocabulary() {
+    // SD-1 guard: the reference face implements EXACTLY the Shared vocabulary
+    // face — RpcOnly methods reject by design, unknown names reject as
+    // unknown, and nothing else answers.
+    for method in shadow_protocol::rpc::RPC_METHODS {
+        let mut harness = harness();
+        // `agent.inject` validates its payload, so the probe carries a real
+        // message; every other Shared method takes empty params.
+        let params = if method.name == "agent.inject" {
+            r#","params":{"message":"probe"}"#
+        } else {
+            ""
+        };
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{}"{params}}}"#,
+            method.name
+        );
+        let response = run(handle_rpc(&mut harness, &line)).expect("requests are answered");
+        let value: Value = serde_json::from_str(&response).expect("response is JSON");
+        match method.face {
+            shadow_protocol::rpc::RpcMethodFace::Shared => {
+                assert!(
+                    value.get("result").is_some(),
+                    "{} (Shared) answers with a result: {response}",
+                    method.name
+                );
+            }
+            shadow_protocol::rpc::RpcMethodFace::RpcOnly => {
+                let message = value["error"]["message"].as_str().expect("message");
+                assert_eq!(value["error"]["code"], -32000);
+                assert!(
+                    message.starts_with("unsupported on this transport:"),
+                    "{} (RpcOnly) rejects by design: {response}",
+                    method.name
+                );
+            }
+        }
+    }
+    // A name outside the vocabulary is unknown, not unsupported.
+    let mut harness = harness();
+    let response = run(handle_rpc(
+        &mut harness,
+        r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#,
+    ))
+    .expect("answers");
+    assert!(
+        response.contains("unknown method: nope"),
+        "out-of-vocabulary names reject as unknown: {response}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_precancelled_run_returns_interrupt_marker() {
+    // SD-6: the serve face carries the cancel semantics — a cancel line
+    // through the immediate arm sets the shared flag; the NEXT run returns
+    // the interrupt marker as a REAL Event (SD-3 shape).
+    let (mut client_write, mut client_read, _capture) = serve_setup(false);
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+    )
+    .await;
+    let response = read_serve_line(&mut client_read).await;
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(
+        value["result"]["ok"], true,
+        "the immediate arm answers: {response}"
+    );
+
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+    )
+    .await;
+    let response = read_serve_line(&mut client_read).await;
+    let value: Value = serde_json::from_str(&response).expect("response is JSON");
+    assert_eq!(value["result"]["ok"], true);
+    let marker = &value["result"]["events"][0];
+    assert_eq!(marker["seq"], 1, "synthetic envelope seq: {value}");
+    assert_eq!(marker["turn_id"], "interrupt");
+    assert!(marker["ts"].is_string(), "a real Event carries ts: {value}");
+    assert_eq!(marker["kind"]["type"], "error");
+    assert_eq!(marker["kind"]["kind"], "interrupted");
+}
+
+#[tokio::test]
+async fn test_serve_immediate_cancel_during_run() {
+    // SD-6: `agent.cancel` lands WHILE the run holds the harness mutex — the
+    // reader-side immediate arm cancels through the loop's CancelHandle, the
+    // run returns {"ok":false,"interrupted":true} promptly, and the parked
+    // question declines through the cancel race. The `agent.question`
+    // notification frame rides the same sink as the responses.
+    let (mut client_write, mut client_read, capture) = serve_setup(true);
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"pick"}}"#,
+    )
+    .await;
+    let response = read_serve_line(&mut client_read).await;
+    assert!(response.contains("\"ok\":true"), "inject seeds: {response}");
+
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+    )
+    .await;
+    wait_for_question_notification(&capture).await;
+
+    // The cancel must not queue behind the run: it is handled inline.
+    write_line(
+        &mut client_write,
+        r#"{"jsonrpc":"2.0","id":3,"method":"agent.cancel"}"#,
+    )
+    .await;
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_interrupt = false;
+        let mut saw_cancel_reply = false;
+        loop {
+            let line = read_serve_line(&mut client_read).await;
+            if line.contains(r#""id":2"#) {
+                let value: Value = serde_json::from_str(&line).expect("json");
+                assert_eq!(
+                    value["result"]["interrupted"], true,
+                    "the run was interrupted in flight: {line}"
+                );
+                saw_interrupt = true;
+            }
+            if line.contains(r#""id":3"#) {
+                let value: Value = serde_json::from_str(&line).expect("json");
+                assert_eq!(value["result"]["ok"], true, "cancel answers: {line}");
+                saw_cancel_reply = true;
+            }
+            if saw_interrupt && saw_cancel_reply {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        completed.is_ok(),
+        "the run+cancel pair never completed in time"
+    );
+}
+
+/// The serialized outbound capture shared by the serve fixtures.
+type Capture = Arc<Mutex<Vec<String>>>;
+
+/// A serve session over an in-memory duplex: returns the client write half,
+/// a buffered client read half and the capture every outbound line lands in
+/// (responses AND, with the question gate wired, the `agent.question`
+/// notification frame — one serialized lane, contract 189).
+fn serve_setup(
+    with_question: bool,
+) -> (
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    Capture,
+) {
+    let written: Capture = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn Fn(&str) + Send + Sync> = {
+        let written = Arc::clone(&written);
+        Arc::new(move |line: &str| {
+            written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+        })
+    };
+    let registry = Arc::new(builtin_registry());
+    let (provider, context) = if with_question {
+        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new({
+            let sink = Arc::clone(&sink);
+            move |payload, call_id| {
+                let params = json!({ "call_id": call_id, "questions": payload.questions });
+                sink(&shadow_protocol::rpc::notification_envelope(
+                    "agent.question",
+                    &params,
+                ));
+            }
+        })));
+        let turns = vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-q".to_owned(),
+                tool_name: "AskUserQuestion".to_owned(),
+                arguments: json!({
+                    "questions": [{
+                        "question": "Which layout?",
+                        "header": "layout",
+                        "options": [
+                            { "label": "sidebar", "description": "left list" },
+                            { "label": "tabs", "description": "top tabs" }
+                        ]
+                    }]
+                }),
+            }],
+            vec![ProviderChunk::Text {
+                text: "done".to_owned(),
+            }],
+        ];
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-ask", turns));
+        let context = Arc::new(
+            gated_context(std::env::temp_dir(), std::env::temp_dir())
+                .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
+        );
+        (provider, context)
+    } else {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", Vec::new()));
+        let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
+        (provider, context)
+    };
+    let harness = Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
+        provider, registry, &context,
+    )));
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (client_read_half, client_write) = tokio::io::split(client_io);
+    // The outbound lane pump: the sink closure is sync (the gate callbacks
+    // and the response path share it, CLI-同构), so lines ride an unbounded
+    // channel to the async write half — the SAME serialized-lane shape the
+    // rpc transport owns.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = line_rx.recv().await {
+            let framed = format!("{line}\n");
+            if server_write.write_all(framed.as_bytes()).await.is_err() {
+                return;
+            }
+            if server_write.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let lane: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+        let _unused = line_tx.send(line.to_owned());
+    });
+    // The sink captures AND forwards onto the lane.
+    let sink: Arc<dyn Fn(&str) + Send + Sync> = {
+        let written = Arc::clone(&written);
+        let lane = Arc::clone(&lane);
+        Arc::new(move |line: &str| {
+            written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+            lane(line);
+        })
+    };
+    tokio::spawn(serve(harness, tokio::io::BufReader::new(server_read), sink));
+    (
+        client_write,
+        tokio::io::BufReader::new(client_read_half),
+        written,
+    )
+}
+
+async fn write_line<W>(writer: &mut W, line: &str)
+where
+    W: AsyncWrite + Unpin,
+{
+    writer
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .expect("client writes");
+    writer.flush().await.expect("client flushes");
+}
+
+async fn read_serve_line<R>(reader: &mut R) -> String
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("a response line arrives in time")
+        .expect("the serve stream stays open");
+    assert!(
+        !line.trim().is_empty(),
+        "a non-empty response line: {line:?}"
+    );
+    line
+}
+
+/// Waits until the `agent.question` notification frame lands in the capture
+/// (the parked turn signals through the shared sink).
+async fn wait_for_question_notification(capture: &Capture) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hit = capture
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("agent.question"));
+            if hit {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the parked question emitted its notification frame");
 }
 
 #[test]
@@ -178,11 +596,12 @@ fn test_conformance_suite_passes() {
 fn test_protocol_drift_rejected() {
     let mut harness = harness();
     let suite = default_suite();
-    // A drifting implementation answers every request with a success result,
-    // including the unknown-method / parse-error cases the spec requires to
-    // reject. The suite must flag the drift as a failure.
+    // A drifting implementation answers every request with a bare success
+    // result — including the unknown-method / parse-error cases the spec
+    // requires to reject AND the pinned `ok` values (SD-2). The suite must
+    // flag the drift as a failure.
     let report = suite.run(&mut harness, |_h, _line| {
-        json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } }).to_string()
+        Some(json!({ "jsonrpc": "2.0", "id": null, "result": {} }).to_string())
     });
     assert!(
         !report.all_passed,
@@ -196,6 +615,162 @@ fn test_protocol_drift_rejected() {
         "the drift is attributed to the rejection cases: {:?}",
         report.failures()
     );
+}
+
+#[test]
+fn test_conformance_rejects_field_drift() {
+    // SD-2: the ok/jsonrpc assertions catch drift the old suite ignored —
+    // even `ping` answering `{"result":{}}` (result present, ok missing) is
+    // now a named failure.
+    let suite = default_suite();
+    let report = suite.run_with(
+        |_line| Some(json!({ "jsonrpc": "2.0", "id": null, "result": {} }).to_string()),
+        |face| face != Some("rpc"),
+    );
+    assert!(
+        report.failures().contains(&"ping"),
+        "a bare success no longer passes the ok pin: {:?}",
+        report.failures()
+    );
+    // A wrong protocol version is caught on every envelope.
+    let report = suite.run_with(
+        |_line| Some(json!({ "jsonrpc": "1.0", "id": null, "result": { "ok": true } }).to_string()),
+        |face| face != Some("rpc"),
+    );
+    assert!(
+        report.failures().contains(&"ping"),
+        "a wrong jsonrpc version fails: {:?}",
+        report.failures()
+    );
+}
+
+#[test]
+fn test_conformance_silent_case_passes() {
+    // SD-4 guard: a compliant handler (notifications unanswered) passes the
+    // `silent` case; one that answers notifications fails it.
+    let suite = default_suite();
+    let compliant = suite.run_with(|_line| None, |face| face != Some("rpc"));
+    let silent = "notification-not-answered";
+    assert!(
+        compliant
+            .cases
+            .iter()
+            .filter(|case| case.name == silent)
+            .all(|case| case.passed),
+        "silence passes the silent case: {compliant:?}"
+    );
+    let chatty = suite.run_with(
+        |_line| Some(json!({ "jsonrpc": "2.0", "id": null, "result": {} }).to_string()),
+        |face| face != Some("rpc"),
+    );
+    assert!(
+        chatty
+            .cases
+            .iter()
+            .filter(|case| case.name == silent)
+            .any(|case| !case.passed),
+        "answering a notification fails the silent case: {chatty:?}"
+    );
+    // The skipped transport-rpc cases are reported, never silent.
+    assert!(
+        !compliant.skipped.is_empty(),
+        "rpc-only skips are reported: {:?}",
+        compliant.skipped
+    );
+}
+
+#[tokio::test]
+async fn test_rpc_client_correlates_ids_and_routes_notifications() {
+    // SD-11: the official client correlates replies BY ID (even when the
+    // server answers out of order), routes no-`id` frames to the
+    // notification channel, and surfaces error envelopes as typed errors.
+    // EVERY await is bounded — a stall under full-suite load is a RED test,
+    // never a hung one (the load-flake discipline).
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+
+    // A scripted server: on the batch line it emits a notification first,
+    // then answers the two elements OUT OF ORDER (id 2 before id 1).
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.starts_with('[') {
+                let notification = r#"{"jsonrpc":"2.0","method":"agent.debug","params":{"category":"cache_usage","message":"n"}}"#;
+                server_write
+                    .write_all(format!("{notification}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                let reply2 = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true,"second":true}}"#;
+                server_write
+                    .write_all(format!("{reply2}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                let reply1 = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"first":true}}"#;
+                server_write
+                    .write_all(format!("{reply1}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                server_write.flush().await.expect("flushes");
+            } else if line.contains("nope") {
+                let reply = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"unknown method: nope"}}"#;
+                server_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("writes");
+                server_write.flush().await.expect("flushes");
+            }
+        }
+    });
+
+    // Pipelined batch: replies crossed on the wire, correlation restores
+    // request order.
+    let responses = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_batch(&[("ping", json!({})), ("ping", json!({}))]),
+    )
+    .await
+    .expect("batch answers in time")
+    .expect("batch answers");
+    assert_eq!(
+        responses[0]["first"], true,
+        "id 1 correlated: {responses:?}"
+    );
+    assert_eq!(
+        responses[1]["second"], true,
+        "id 2 correlated: {responses:?}"
+    );
+
+    // The notification frame rode its own channel, not a reply slot.
+    let notification = tokio::time::timeout(Duration::from_secs(5), client.notifications().recv())
+        .await
+        .expect("the notification arrives in time")
+        .expect("channel open");
+    assert_eq!(notification["method"], "agent.debug");
+
+    // An error envelope surfaces as a typed server error.
+    let error = tokio::time::timeout(Duration::from_secs(5), client.request("nope", json!({})))
+        .await
+        .expect("the nope reply arrives in time")
+        .expect_err("an unknown method answers an error envelope");
+    assert!(
+        matches!(
+            &error,
+            shadow_sdk::RpcClientError::Server { code: -32000, message }
+                if message.contains("unknown method")
+        ),
+        "expected a typed server error, got {error:?}"
+    );
+
+    // EOF close (the `close` face): dropping the stdin half propagates EOF
+    // to the server, which exits; the client then reaps its reader task.
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close finishes in time")
+        .expect("closes cleanly");
+    let reaped = tokio::time::timeout(Duration::from_secs(5), server).await;
+    assert!(reaped.is_ok(), "the scripted server task is reaped in time");
 }
 
 #[test]

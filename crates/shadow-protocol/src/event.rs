@@ -1866,6 +1866,32 @@ pub fn retained_streamed_text(events: &[Event]) -> Vec<&str> {
         .collect()
 }
 
+/// The synthetic interrupt marker reported for a run after cancel
+/// (protocol.md 事件流; contract 022 single source — both transports
+/// serialize THIS event, so a language-agnostic client deserializing
+/// `events` as [`Event`] succeeds on either face).
+///
+/// Synthetic envelope semantics (contract 022): `seq` is supplied by the
+/// caller — pass `1` when no session numbering applies (neither rpc
+/// transport persists a session file, so the marker is never appended and
+/// carries no real append order). An embedder that DOES append the marker
+/// to a session store must re-stamp `seq` to keep the file's monotonic
+/// order. `turn_id` is the constant `"interrupt"` for the same reason: no
+/// real turn produced it.
+#[must_use]
+pub fn interrupt_marker(seq: u64) -> Event {
+    Event {
+        seq,
+        ts: Utc::now(),
+        turn_id: "interrupt".to_owned(),
+        kind: EventKind::Error {
+            kind: "interrupted".to_owned(),
+            message: "turn cancelled by user".to_owned(),
+        },
+        origin: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

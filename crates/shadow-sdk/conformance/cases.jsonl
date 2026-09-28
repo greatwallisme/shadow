@@ -1,9 +1,15 @@
-{"name":"ping","request":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}","expect":"result"}
-{"name":"inject-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"agent.inject\",\"params\":{\"message\":\"hello\"}}","expect":"result"}
+{"name":"ping","request":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}","expect":"result","ok":true}
+{"name":"inject-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"agent.inject\",\"params\":{\"message\":\"hello\"}}","expect":"result","ok":true}
+{"name":"run-returns-event-stream","request":"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"agent.run\"}","expect":"result","result_field":"events","ok":true,"needs_provider":true}
 {"name":"unknown-method-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}","expect":"error","code":-32000}
 {"name":"parse-error-on-garbage","request":"{not json","expect":"error","code":-32700}
-{"name":"run-returns-event-stream","request":"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"agent.run\"}","expect":"result","result_field":"events"}
-{"name":"cancel-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"agent.cancel\"}","expect":"result"}
-{"name":"inject-after-cancel-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"agent.inject\",\"params\":{\"message\":\"after\"}}","expect":"error","code":-32000}
-{"name":"reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent.reset\"}","expect":"result"}
-{"name":"inject-after-reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"agent.inject\",\"params\":{\"message\":\"back\"}}","expect":"result"}
+{"name":"cancel-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"agent.cancel\"}","expect":"result","ok":true}
+{"name":"pre-cancelled-run-interrupt-marker","request":"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"agent.run\"}","expect":"result","result_field":"events","ok":true}
+{"name":"inject-after-cancel-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent.inject\",\"params\":{\"message\":\"after\"}}","expect":"error","code":-32000}
+{"name":"reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"agent.reset\"}","expect":"result","ok":true}
+{"name":"inject-after-reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"agent.inject\",\"params\":{\"message\":\"back\"}}","expect":"result","ok":true}
+{"name":"compact-returns-events","request":"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"agent.compact\"}","expect":"result","result_field":"events","ok":true}
+{"name":"batch-ping-ping","request":"[{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"ping\"}]","expect":"result","ok":true}
+{"name":"notification-not-answered","request":"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}","expect":"silent"}
+{"name":"answer-unknown-call-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"agent.answer\",\"params\":{\"call_id\":\"no-such-call\",\"outcome\":{\"kind\":\"declined\"}}}","expect":"error","code":-32000,"transport":"rpc"}
+{"name":"mcp-servers-report","request":"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"mcp.servers\"}","expect":"result","result_field":"servers","transport":"rpc"}

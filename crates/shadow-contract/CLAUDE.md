@@ -1,6 +1,6 @@
 # shadow-contract — 外部契约稳定性（034）
 
-v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默破坏）：CLI flags 与子命令语义、SDK 类型表面、session JSONL 格式、配置 schema、权限流语义、MCP 配置格式。每面有具名守卫：CLI=shadow-cli 活表面门、SDK=022 conformance 套件、session=本 crate 迁移链钉、config=features 目录未知键硬报错、permission=shadow-execpolicy 冻结流快照、MCP=shadow-config 配置词表快照。
+v1 后以下表面**冻结**，只能通过版本化迁移变更（禁止静默破坏）：CLI flags 与子命令语义、SDK 类型表面、session JSONL 格式、配置 schema、权限流语义、MCP 配置格式。每面有具名守卫：CLI=shadow-cli 活表面门、SDK wire 面=022 conformance 套件 + SDK Rust 类型面=shadow-sdk `tests/sdk_surface.rs` 结构守卫（`Surface::Sdk` v1 基线与 v2 签名变更已入台账）、session=本 crate 迁移链钉、config=features 目录未知键硬报错、permission=shadow-execpolicy 冻结流快照、MCP=shadow-config 配置词表快照。
 
 ## 模块
 

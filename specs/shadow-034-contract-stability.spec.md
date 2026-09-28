@@ -33,6 +33,12 @@ satisfies: [REQ-SHADOW-023]
   `shadow-cli` 模式映射测试钉）、MCP 配置词表快照
   （`shadow-config` 键表/方案集/默认值/声明形态钉）、SDK 由 022 conformance
   套件守（本 crate 只登记）；SDK/permission/MCP 变更同样须登记台账
+- 评审清偿修订注（2026-09-28，SD-7 定夺）：SDK 冻结落地——`Surface::Sdk` v1 基线入
+  `shipped_changelog`（六面台账齐整），SDK pub 面结构守卫（shadow-sdk
+  `tests/sdk_surface.rs`）为该面具名守卫：wire 守卫 = 022 conformance 套件、
+  Rust 类型面守卫 = 结构守卫（versioning.rs Surface doc / 本 crate lib.rs 模块 doc /
+  doctor 文案随迁归真）；首笔破坏性变更（`handle_rpc` / `ConformanceSuite::run`
+  签名，SD-4 定夺）登记 v2
 - SC 清偿修订注：`excluded` 有意忽略判定——排除区域取条目首个冒号前缀，
   变更 detail 提及该区域即报 `ignored` 且不影响 `passed`
 - SC 清偿修订注：台账版本语义钉死——版本号=该面目标 schema 版本（v1=冻结基线，各面一致），会话双台账 `changelog` 与迁移表以 `(version, kind)` 对相等守卫防静默分叉（`register` 记录常量 `HeaderIdentity`，首个 `EventRewrite` 步落地须同步扩登记面，守卫即镜像强制）
@@ -204,6 +210,15 @@ satisfies: [REQ-SHADOW-023]
   当 守卫测试比对两侧 `(version, kind)` 序列
   那么 版本集合相等钉满 1 到当前版本全链
   并且 两侧 `StepKind` 逐条相等（首个 `EventRewrite` 步落地即红）
+
+场景: SDK 类型面结构守卫
+  测试:
+    过滤: test_sdk_type_surface_frozen
+    层级: 集成
+  假设 SDK 类型表面为六冻结面之一
+  当 结构守卫钉定 `AgentHarness` 控制面/pub 自由函数/再导出清单与台账登记
+  那么 增删改 pub 项即守卫红
+  并且 `Surface::Sdk` v1 基线与本战役 v2 登记在案
 
 ## 排除范围
 

@@ -16,8 +16,10 @@ pub enum Surface {
     /// CLI flags / command semantics. Guard: the live-vs-frozen clap gate
     /// in `shadow-cli` (`test_cli_contract_stable`).
     Cli,
-    /// SDK type surface. Guard: the SDK conformance suite (contract 022,
-    /// `shadow-sdk`); this crate only registers changes.
+    /// SDK type surface. Guards: the SDK conformance suite (the WIRE face,
+    /// contract 022) plus the frozen pub-surface structural guard in
+    /// `shadow-sdk` (`tests/sdk_surface.rs`, the Rust type face); this crate
+    /// only registers changes.
     Sdk,
     /// Session JSONL format. Guard: the migration chain + the pinned
     /// version assertions (this crate).
@@ -217,6 +219,34 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive command only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v3 migration registers");
+    // The v1 frozen SDK type surface baseline (contract 022; SD-7): the
+    // ledger previously carried NO Sdk entry despite the surface's freeze
+    // declaration — this registration completes the six-surface ledger, and
+    // the structural guard in `shadow-sdk`'s `tests/sdk_surface.rs` pins the
+    // face against it.
+    log.register(
+        BreakingChange {
+            version: 1,
+            surface: Surface::Sdk,
+            description: "v1 frozen SDK type surface baseline (contract 022)".to_owned(),
+        },
+        "sdk: frozen v1 baseline — no data migration",
+    )
+    .expect("shipped sdk v1 baseline registers");
+    // The v1→v2 SDK surface change (contract 022 SD-4/SD-2, 2026-09-28):
+    // `handle_rpc` returns `Option<String>` — notifications (no `id`) are
+    // processed but never answered, matching `shadow rpc` and JSON-RPC 2.0 —
+    // and the conformance outcome model gains the `silent` / `ok` /
+    // transport faces. Signature-shape only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 2,
+            surface: Surface::Sdk,
+            description: "handle_rpc -> Option<String> (notifications unanswered) + conformance silent/ok/transport faces (contract 022 SD-2/SD-4)".to_owned(),
+        },
+        "sdk: signature change only — embedders match on None for notifications; no data migration",
+    )
+    .expect("shipped sdk v2 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

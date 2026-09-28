@@ -18,11 +18,13 @@ pub mod http;
 pub mod platform;
 pub mod question;
 pub mod redact;
+pub mod rpc;
 pub mod session;
 pub mod subagent_log;
 pub mod text;
 pub mod uri;
 
+pub use event::interrupt_marker;
 pub use event::{
     CHILD_OUTPUT_CAP_BYTES, CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, DEBUG_CATEGORIES,
     DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
@@ -41,6 +43,11 @@ pub use question::{
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,
 };
 pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
+pub use rpc::{
+    CODE_PARSE_ERROR, CODE_SERVER_ERROR, ERR_INJECT_AFTER_CANCEL, InboundLine, RPC_METHODS,
+    RpcMethod, RpcMethodFace, RpcRequest, batch_envelope, classify, error_envelope,
+    is_immediate_method, method_face, notification_envelope, parse_error_envelope, result_envelope,
+};
 pub use session::{SessionFormat, SessionHeader, SessionVersion, StartupProfile};
 pub use subagent_log::{SUBAGENT_LOG_FORMAT_ID, SUBAGENT_LOG_VERSION, SubagentLogHeader};
 pub use text::count_phrase;

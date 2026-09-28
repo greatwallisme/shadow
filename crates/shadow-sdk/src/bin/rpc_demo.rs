@@ -44,8 +44,9 @@ fn main() {
         if trimmed.is_empty() {
             continue;
         }
-        let response = runtime.block_on(handle_rpc(&mut harness, trimmed));
-        let mut out = stdout.lock();
-        let _ = writeln!(out, "{response}");
+        if let Some(response) = runtime.block_on(handle_rpc(&mut harness, trimmed)) {
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "{response}");
+        }
     }
 }
