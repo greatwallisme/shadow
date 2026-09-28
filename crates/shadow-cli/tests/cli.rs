@@ -1361,6 +1361,25 @@ fn test_run_classified_startup_failure_leaves_no_session_file() {
     drop(guard);
 }
 
+/// The config sandbox both real-binary drivers share (the file's standard
+/// isolation): a fresh temp dir becomes SHADOW_CONFIG_DIR / HOME /
+/// USERPROFILE and project trust is forced on, so an ambient
+/// strict-but-unset credential on the host cannot kill the child at startup
+/// and masquerade as an I/O panic (the 2026-09-28 review F-3 discipline —
+/// one helper, not a copy per test).
+fn sandboxed_rpc_command(label: &str) -> AsyncCommand {
+    let sandbox = std::env::temp_dir().join(format!("shadow-rpc-{label}-{}", std::process::id()));
+    std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
+    let mut command = AsyncCommand::new(binary());
+    command
+        .arg("rpc")
+        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_CONFIG_DIR", &sandbox)
+        .env("HOME", &sandbox)
+        .env("USERPROFILE", &sandbox);
+    command
+}
+
 #[tokio::test]
 async fn test_conformance_suite_drives_real_shadow_rpc() {
     // SD-2: the SAME fixture corpus drives the REAL `shadow rpc` binary.
@@ -1373,15 +1392,7 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
     // global config carries a strict-but-unset credential would otherwise
     // kill the child at startup and report as an I/O panic instead of a
     // clean suite run (2026-09-28 review F-3).
-    let sandbox =
-        std::env::temp_dir().join(format!("shadow-rpc-conformance-{}", std::process::id()));
-    std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
-    let mut child = AsyncCommand::new(binary())
-        .arg("rpc")
-        .env("SHADOW_PROJECT_TRUST", "1")
-        .env("SHADOW_CONFIG_DIR", &sandbox)
-        .env("HOME", &sandbox)
-        .env("USERPROFILE", &sandbox)
+    let mut child = sandboxed_rpc_command("conformance")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1393,7 +1404,12 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
     let mut failures = Vec::new();
     let mut skipped = 0;
     for case in default_suite().cases() {
-        if case.needs_provider {
+        // Both applicability axes: provider-dependent cases skip, and a
+        // transport tag this driver cannot satisfy (any face other than the
+        // `shadow rpc` binary itself) skips too — a future `transport: "ws"`
+        // fixture must never be misjudged against the rpc face.
+        let transport = case.transport.as_deref();
+        if case.needs_provider || transport.is_some_and(|face| face != "rpc") {
             skipped += 1;
             continue;
         }
@@ -1438,7 +1454,13 @@ async fn test_conformance_suite_drives_real_shadow_rpc() {
         }
     }
     drop(stdin);
-    let _ = child.wait().await;
+    // Bounded like every other await in this driver: a child stuck in its
+    // exit arm must fail the test with a timeout, not hang the slot after
+    // every assertion already passed. The exit status itself stays ignored
+    // (the suite already asserted on the wire).
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("the rpc child exits in time");
     assert!(
         failures.is_empty(),
         "the real transport drifted from the frozen fixtures: {failures:?}"
@@ -1454,16 +1476,9 @@ async fn test_rpc_client_drives_real_shadow_rpc() {
     // SD-11: the official Rust client spawns the REAL `shadow rpc` binary
     // and drives a session — id-correlated requests and the pre-cancelled
     // run carrying the real-Event interrupt marker (SD-3 shape on the wire).
-    // The same config sandbox as the suite driver above (F-3).
-    let sandbox = std::env::temp_dir().join(format!("shadow-rpc-client-{}", std::process::id()));
-    std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
-    let mut command = AsyncCommand::new(binary());
-    command
-        .arg("rpc")
-        .env("SHADOW_PROJECT_TRUST", "1")
-        .env("SHADOW_CONFIG_DIR", &sandbox)
-        .env("HOME", &sandbox)
-        .env("USERPROFILE", &sandbox);
+    // The same config sandbox as the suite driver above, via the shared
+    // helper.
+    let mut command = sandboxed_rpc_command("client");
     let mut client = RpcClient::spawn(&mut command).expect("shadow rpc spawns");
     let ping = tokio::time::timeout(
         Duration::from_secs(10),

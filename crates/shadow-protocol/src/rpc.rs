@@ -43,6 +43,26 @@ pub enum RpcMethodFace {
     RpcOnly,
 }
 
+/// What a method's mixed-dispatch immediate arm DOES (contract 189): the arm
+/// kind rides the vocabulary row itself, so adding an immediate method is one
+/// table row and every transport decides how to EXECUTE the kind — no
+/// per-transport name predicate (the 2026-09-28 review retired the
+/// serve-side `"agent.cancel"` hardcode that made the one-row promise
+/// half-true).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcImmediateArm {
+    /// Not an immediate arm: the method rides the ordered queue.
+    None,
+    /// Cancel the in-flight turn inline — both transports hold a lock-free
+    /// cancel face (`CancelHandle` / the harness flag), so the arm never
+    /// queues behind the turn it cancels.
+    Cancel,
+    /// The question-answer control: a transport WITH a question gate
+    /// resolves the parked question; one WITHOUT answers the pinned
+    /// unsupported-on-this-transport rejection.
+    Answer,
+}
+
 /// One frozen v1 protocol method (protocol.md 方法表, table order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RpcMethod {
@@ -52,9 +72,9 @@ pub struct RpcMethod {
     pub face: RpcMethodFace,
     /// Mixed-dispatch immediate arm (contract 189): processed inline on the
     /// reader side — no queue, no agent mutex. The SINGLE table both
-    /// transports read immediacy from (the 2026-09-28 review retired the two
+    /// transports read the arm from (the 2026-09-28 review retired the two
     /// hand-maintained per-crate predicates).
-    pub immediate: bool,
+    pub arm: RpcImmediateArm,
 }
 
 /// The frozen v1 method vocabulary — the single table both transports are
@@ -64,67 +84,67 @@ pub const RPC_METHODS: &[RpcMethod] = &[
     RpcMethod {
         name: "ping",
         face: RpcMethodFace::Shared,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
     RpcMethod {
         name: "agent.inject",
         face: RpcMethodFace::Shared,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
     RpcMethod {
         name: "agent.run",
         face: RpcMethodFace::Shared,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
     RpcMethod {
         name: "agent.cancel",
         face: RpcMethodFace::Shared,
-        immediate: true,
+        arm: RpcImmediateArm::Cancel,
     },
     RpcMethod {
         name: "agent.reset",
         face: RpcMethodFace::Shared,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
     RpcMethod {
         name: "agent.compact",
         face: RpcMethodFace::Shared,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
     RpcMethod {
         name: "agent.answer",
         face: RpcMethodFace::RpcOnly,
-        immediate: true,
+        arm: RpcImmediateArm::Answer,
     },
     RpcMethod {
         name: "mcp.servers",
         face: RpcMethodFace::RpcOnly,
-        immediate: false,
+        arm: RpcImmediateArm::None,
     },
 ];
 
-/// Looks a method name up in the frozen vocabulary.
+/// Looks a method name up in the frozen vocabulary — the ROW, not a copy of
+/// one field: one scan feeds every annotation query (the 2026-09-28 review
+/// retired the double linear scan the former boolean predicate made).
 #[must_use]
-pub fn method_face(name: &str) -> Option<RpcMethodFace> {
-    RPC_METHODS
-        .iter()
-        .find(|method| method.name == name)
-        .map(|method| method.face)
+pub fn method(name: &str) -> Option<&'static RpcMethod> {
+    RPC_METHODS.iter().find(|candidate| candidate.name == name)
 }
 
-/// Whether the method is a mixed-dispatch immediate arm (contract 189):
-/// processed inline on the reader side — no queue, no agent mutex — so the
-/// controls stay responsive while a turn runs or parks. The answer is the
-/// frozen table's `immediate` annotation (single source; a new immediate arm
-/// is one table row, not a per-transport predicate edit).
+/// The transport face that implements a method (`None` for unknown names).
 #[must_use]
-pub fn is_immediate_method(name: &str) -> bool {
-    method_face(name).is_some_and(|_| {
-        RPC_METHODS
-            .iter()
-            .find(|method| method.name == name)
-            .is_some_and(|method| method.immediate)
-    })
+pub fn method_face(name: &str) -> Option<RpcMethodFace> {
+    method(name).map(|method| method.face)
+}
+
+/// The mixed-dispatch immediate arm of a method (contract 189): processed
+/// inline on the reader side — no queue, no agent mutex — so the controls
+/// stay responsive while a turn runs or parks. The KIND comes from the
+/// frozen table row (single source; a new immediate arm is one table row,
+/// and each transport executes the kind its own way).
+#[must_use]
+pub fn immediate_arm(name: &str) -> RpcImmediateArm {
+    method(name).map_or(RpcImmediateArm::None, |method| method.arm)
 }
 
 /// One decoded JSON-RPC request line (a request or a notification).
@@ -151,15 +171,20 @@ impl RpcRequest {
 /// One classified inbound line (protocol.md 消息形状).
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundLine {
-    /// Not valid JSON, or a JSON object with no `method`. The id is
-    /// preserved when the line parsed, so the `-32700` envelope echoes it.
-    Malformed(Option<Value>),
+    /// Not valid JSON. The id cannot be extracted from an unparseable line,
+    /// so the `-32700` envelope carries a null id (JSON-RPC 2.0); a PARSEABLE
+    /// object with no `method` classifies as [`InboundLine::One`] and the
+    /// response policy answers it — the id echo included — at the single
+    /// policy point.
+    Malformed,
     /// A top-level array (protocol.md: the batch queues as a whole, its
     /// elements run serially in arrival order). Nested elements decode with
-    /// the same rules — a nested element without `method` answers `-32700`
-    /// inside the batch, a nested element without `id` is never answered.
+    /// the same rules — EVERY method-less element answers an element-level
+    /// `-32700` (the id echoed when present, null otherwise), and a valid
+    /// notification element is never answered.
     Batch(Vec<RpcRequest>),
-    /// A single request or notification.
+    /// A single request or notification (a `method`-less object included —
+    /// the response policy, not the classifier, owns that rule).
     One(RpcRequest),
 }
 
@@ -170,7 +195,7 @@ pub enum InboundLine {
 pub fn classify(line: &str) -> InboundLine {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
-        Err(_) => return InboundLine::Malformed(None),
+        Err(_) => return InboundLine::Malformed,
     };
     match value {
         Value::Array(elements) => InboundLine::Batch(
@@ -179,16 +204,36 @@ pub fn classify(line: &str) -> InboundLine {
                 .map(|element| element_request(&element))
                 .collect(),
         ),
-        object => {
-            // The SAME decode rules as a batch element, by construction (the
-            // 2026-09-28 review retired the inline copy): one extraction
-            // feeds both faces of the classifier.
-            let request = element_request(&object);
-            if request.method.is_empty() {
-                return InboundLine::Malformed(request.id);
-            }
-            InboundLine::One(request)
-        }
+        // The SAME decode rules as a batch element, by construction (the
+        // 2026-09-28 review retired the inline copy): one extraction feeds
+        // both faces of the classifier.
+        object => InboundLine::One(element_request(&object)),
+    }
+}
+
+/// One classified inbound REPLY line — the response side of the same framing
+/// rule (contract 022; the 2026-09-28 review sank the client-side copy:
+/// a server answers single requests with one object and batches with an
+/// array, and the client must not re-derive that shape on its own).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplyLine {
+    /// Not valid JSON: no routable id, nothing to fail.
+    Malformed,
+    /// A top-level array: the batch reply fans out element-wise.
+    Batch(Vec<Value>),
+    /// A single reply / notification frame.
+    One(Value),
+}
+
+/// Classifies one inbound reply line — the framing single source the Rust
+/// client consumes (an array fans out, an object routes by id, garbage is
+/// dropped).
+#[must_use]
+pub fn classify_reply(line: &str) -> ReplyLine {
+    match serde_json::from_str::<Value>(line) {
+        Err(_) => ReplyLine::Malformed,
+        Ok(Value::Array(elements)) => ReplyLine::Batch(elements),
+        Ok(object) => ReplyLine::One(object),
     }
 }
 
@@ -202,6 +247,14 @@ fn element_request(element: &Value) -> RpcRequest {
         .to_owned();
     let params = element.get("params").cloned().unwrap_or(Value::Null);
     RpcRequest { id, method, params }
+}
+
+/// Serializes an outbound request frame (protocol.md 消息形状) — the client
+/// side of the wire; the Rust client is a thin consumer like every transport
+/// (the 2026-09-28 review retired its hand-rolled copies).
+#[must_use]
+pub fn request_envelope(id: u64, method: &str, params: &Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
 }
 
 /// Serializes a success envelope (protocol.md 消息形状).
@@ -229,14 +282,28 @@ pub fn notification_envelope(method: &str, params: &Value) -> String {
     json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string()
 }
 
+/// The pinned unknown-method error text (protocol.md `-32000` family): both
+/// transports answer unknown names with EXACTLY this message, so
+/// text-matching clients see one contract (the 2026-09-28 review sank the
+/// two per-transport copies).
+#[must_use]
+pub fn unknown_method_message(method: &str) -> String {
+    format!("unknown method: {method}")
+}
+
 /// Serializes the batch response array; `None` when every element was a
 /// notification (JSON-RPC 2.0: an all-notification batch is not answered).
+/// Element strings are trimmed before the join: a trailing newline would
+/// split the framed line (the wire is line-framed), so the single source
+/// carries that invariant instead of trusting every producer (2026-09-28
+/// review).
 #[must_use]
 pub fn batch_envelope(responses: &[String]) -> Option<String> {
     if responses.is_empty() {
         None
     } else {
-        Some(format!("[{}]", responses.join(",")))
+        let elements: Vec<&str> = responses.iter().map(|response| response.trim()).collect();
+        Some(format!("[{}]", elements.join(",")))
     }
 }
 
@@ -254,19 +321,30 @@ pub trait RpcMethodDispatch {
 }
 
 /// Answers one classified inbound line — THE response-policy single source
-/// (contract 022; the 2026-09-28 review collapsed the per-transport copies):
-/// notifications are dispatched but NEVER answered (SD-4), batch elements
-/// answer element-level, an all-notification batch stays silent (`None`), and
-/// a `method`-less request — top-level or nested — answers a `-32700` parse
-/// error at THIS one point (the rule the module doc promises and the retired
-/// hand copies had already drifted on).
+/// (contract 022; the 2026-09-28 review collapsed the per-transport copies).
+/// The empty-`method` rule precedes the notification check at EVERY shape, so
+/// the policy here is complete:
+///
+/// - unparseable JSON: one `-32700` with a null id;
+/// - a `method`-less request — top-level OR a batch element, id present or
+///   not, object or not — answers `-32700` (the id echoed when present) and
+///   `dispatch` never sees method-less input (its contract);
+/// - a valid notification is dispatched but NEVER answered (SD-4);
+/// - an EMPTY batch answers one `-32700` (JSON-RPC 2.0 §6: a value-less
+///   array is not a processable batch; the pre-single-source SDK answered
+///   the same — the 2026-09-28 review restored it);
+/// - an all-notification batch stays silent (`None` — the spec forbids an
+///   empty reply array).
 pub async fn respond(
     classified: InboundLine,
     dispatch: &mut impl RpcMethodDispatch,
 ) -> Option<String> {
     match classified {
-        InboundLine::Malformed(id) => Some(parse_error_envelope(id.as_ref())),
+        InboundLine::Malformed => Some(parse_error_envelope(None)),
         InboundLine::One(request) => {
+            if request.method.is_empty() {
+                return Some(parse_error_envelope(request.id.as_ref()));
+            }
             if request.is_notification() {
                 let _unused = dispatch.dispatch(&request).await;
                 None
@@ -275,8 +353,15 @@ pub async fn respond(
             }
         }
         InboundLine::Batch(requests) => {
+            if requests.is_empty() {
+                return Some(parse_error_envelope(None));
+            }
             let mut responses = Vec::new();
             for request in &requests {
+                if request.method.is_empty() {
+                    responses.push(parse_error_envelope(request.id.as_ref()));
+                    continue;
+                }
                 if request.is_notification() {
                     let _unused = dispatch.dispatch(request).await;
                     continue;
@@ -293,15 +378,10 @@ pub async fn respond_line(line: &str, dispatch: &mut impl RpcMethodDispatch) -> 
     respond(classify(line), dispatch).await
 }
 
-/// Answers one non-notification request through `dispatch` — the envelope
-/// shaping behind [`respond`], including the empty-`method` parse-error rule.
+/// Answers one non-notification request with a non-empty `method` through
+/// `dispatch` — the envelope shaping behind [`respond`] (the policy layer
+/// guarantees both properties before this runs).
 async fn answer_request(request: &RpcRequest, dispatch: &mut impl RpcMethodDispatch) -> String {
-    if request.method.is_empty() {
-        // A request with no method is invalid input, not an unknown method:
-        // `-32700` at the single policy point (top level never reaches here —
-        // classify folds it into `Malformed` — nested batch elements do).
-        return error_envelope(request.id.as_ref(), CODE_PARSE_ERROR, "parse error");
-    }
     match dispatch.dispatch(request).await {
         Ok(result) => result_envelope(request.id.as_ref(), &result),
         Err(message) => error_envelope(request.id.as_ref(), CODE_SERVER_ERROR, &message),
@@ -340,19 +420,26 @@ mod tests {
         assert!(!elements[0].is_notification());
         assert!(elements[1].is_notification());
 
-        // Malformed: garbage carries no id; a method-less object echoes its id.
-        assert_eq!(classify("{not json"), InboundLine::Malformed(None));
+        // Malformed is ONLY unparseable JSON: a parseable object — even a
+        // method-less one — classifies as One and the response policy owns
+        // the -32700 rule (one encoding, one enforcement point).
+        assert_eq!(classify("{not json"), InboundLine::Malformed);
         let methodless = classify(r#"{"id":9,"params":{}}"#);
-        assert_eq!(
-            methodless,
-            InboundLine::Malformed(Some(serde_json::json!(9)))
-        );
-        // A batch element without method decodes to the empty-method request.
-        let nested = classify(r#"[{"id":3}]"#);
+        let InboundLine::One(request) = methodless else {
+            panic!("a parseable object classifies as One");
+        };
+        assert_eq!(request.method, "");
+        assert_eq!(request.id, Some(serde_json::json!(9)));
+        // A batch element without method decodes to the empty-method request;
+        // a NON-OBJECT element decodes the same way (id None — the
+        // element-level -32700 must reach it too).
+        let nested = classify(r#"[{"id":3},1]"#);
         let InboundLine::Batch(elements) = nested else {
             panic!("array classifies as Batch");
         };
         assert_eq!(elements[0].method, "");
+        assert_eq!(elements[1].method, "");
+        assert_eq!(elements[1].id, None);
     }
 
     #[test]
@@ -460,27 +547,63 @@ mod tests {
         assert_eq!(value[0]["id"], 3);
         assert_eq!(value[0]["error"]["code"], -32700);
         assert_eq!(value[1]["result"]["ok"], true);
-        // Every element reached dispatch (the method-less one was answered by
-        // the policy layer before the table).
+        // Every element reached dispatch (the notification ping and the batch
+        // ping); the method-less element was answered by the policy layer.
         assert_eq!(
             seen.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
-            2,
-            "the notification ping and the batch ping reached the table; \
-             the method-less element was answered by the policy layer"
+            2
         );
+        // A method-less element WITHOUT an id — and a NON-OBJECT element —
+        // also answer the element-level -32700 (null id), instead of being
+        // silently dispatched as "notifications".
+        let idless = poll_ready(respond(
+            classify(r#"[{"jsonrpc":"2.0"},1,{"id":5,"method":"ping"}]"#),
+            &mut dispatch,
+        ))
+        .expect("the answerable element answers");
+        let value: Value = serde_json::from_str(&idless).expect("batch parses");
+        assert_eq!(value.as_array().map(Vec::len), Some(3));
+        assert!(value[0]["id"].is_null());
+        assert_eq!(value[0]["error"]["code"], -32700);
+        assert!(value[1]["id"].is_null());
+        assert_eq!(value[1]["error"]["code"], -32700);
+        assert_eq!(value[2]["result"]["ok"], true);
+        // The policy layer never feeds method-less input to dispatch.
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3
+        );
+        // An EMPTY batch answers one -32700 (JSON-RPC 2.0 §6 — the
+        // pre-single-source SDK answered the same).
+        let empty = poll_ready(respond(classify("[]"), &mut dispatch)).expect("empty answers");
+        let value: Value = serde_json::from_str(&empty).expect("parses as one envelope");
+        assert!(
+            value.is_object(),
+            "the empty batch gets ONE response, not []"
+        );
+        assert_eq!(value["error"]["code"], -32700);
+        // A method-less TOP-LEVEL object answers -32700 with the echoed id —
+        // the same rule, the same single point.
+        let methodless =
+            poll_ready(respond(classify(r#"{"id":9}"#), &mut dispatch)).expect("malformed answers");
+        let value: Value = serde_json::from_str(&methodless).expect("parses");
+        assert_eq!(value["error"]["code"], -32700);
+        assert_eq!(value["id"], 9);
+        // Unparseable JSON answers -32700 with a null id (nothing to echo).
+        let garbage =
+            poll_ready(respond(classify("{not json"), &mut dispatch)).expect("garbage answers");
+        let value: Value = serde_json::from_str(&garbage).expect("parses");
+        assert_eq!(value["error"]["code"], -32700);
+        assert!(value["id"].is_null());
         // An all-notification batch stays silent.
         assert_eq!(
             poll_ready(respond(classify(r#"[{"method":"ping"}]"#), &mut dispatch)),
             None
         );
-        // Malformed input answers -32700 with the echoed id.
-        let malformed =
-            poll_ready(respond(classify(r#"{"id":9}"#), &mut dispatch)).expect("malformed answers");
-        let value: Value = serde_json::from_str(&malformed).expect("parses");
-        assert_eq!(value["error"]["code"], -32700);
-        assert_eq!(value["id"], 9);
     }
 
     #[test]
@@ -510,21 +633,43 @@ mod tests {
         }
         assert_eq!(method_face("nope"), None);
 
-        // Immediate arms are exactly the 189 pair, read from the table's
-        // immediacy annotation (single source for every transport).
-        assert!(is_immediate_method("agent.cancel"));
-        assert!(is_immediate_method("agent.answer"));
-        assert!(!is_immediate_method("agent.run"));
-        assert!(!is_immediate_method("ping"));
-        assert!(!is_immediate_method("nope"));
-        for method in RPC_METHODS {
+        // Immediate arms are exactly the 189 pair, read from the table's arm
+        // annotation (single source for every transport; F-6: the row carries
+        // the arm KIND, so a transport executes kinds — not names).
+        assert_eq!(immediate_arm("agent.cancel"), RpcImmediateArm::Cancel);
+        assert_eq!(immediate_arm("agent.answer"), RpcImmediateArm::Answer);
+        assert_eq!(immediate_arm("agent.run"), RpcImmediateArm::None);
+        assert_eq!(immediate_arm("ping"), RpcImmediateArm::None);
+        assert_eq!(immediate_arm("nope"), RpcImmediateArm::None);
+        for row in RPC_METHODS {
             assert_eq!(
-                is_immediate_method(method.name),
-                method.immediate,
+                immediate_arm(row.name),
+                row.arm,
                 "{}: the predicate mirrors the table row",
-                method.name
+                row.name
             );
         }
+        // One scan feeds every annotation query (no double linear scan).
+        let row = method("agent.answer").expect("the row exists");
+        assert_eq!(row.face, RpcMethodFace::RpcOnly);
+        assert_eq!(row.arm, RpcImmediateArm::Answer);
+    }
+
+    #[test]
+    fn test_classify_reply_frames_the_response_side() {
+        // The response side of the framing rule lives in the same single
+        // source the request side does.
+        assert_eq!(classify_reply("{not json"), ReplyLine::Malformed);
+        let single = classify_reply(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#);
+        assert_eq!(
+            single,
+            ReplyLine::One(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}))
+        );
+        let batch = classify_reply(r#"[{"id":1,"result":{}},{"id":2,"result":{}}]"#);
+        let ReplyLine::Batch(elements) = batch else {
+            panic!("a top-level array classifies as a batch reply");
+        };
+        assert_eq!(elements.len(), 2);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use shadow_protocol::rpc::{self, CODE_SERVER_ERROR};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -99,6 +99,11 @@ impl RpcClient {
         child: Option<Child>,
     ) -> Self {
         let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        // Unbounded BY DESIGN (2026-09-28 review): the reader task must
+        // never block on its consumer — a bounded channel would stall the
+        // wire reader behind a slow embedder. The cost is the documented
+        // contract on [`RpcClient::notifications`]: drain it during long
+        // requests, or frames accumulate.
         let (notification_tx, notifications) = mpsc::unbounded_channel();
         let reader_pending = Arc::clone(&pending);
         let reader = tokio::spawn(async move {
@@ -138,8 +143,7 @@ impl RpcClient {
         self.next_id += 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        let line =
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        let line = rpc::request_envelope(id, method, &params);
         if let Err(error) = self.write_line(&line).await {
             // Release the correlation slot a failed write would otherwise
             // strand (2026-09-28 review F-15).
@@ -159,14 +163,18 @@ impl RpcClient {
     /// [`RpcClientError::Server`] each (2026-09-28 review F-21: a mixed batch
     /// no longer aborts at its first error envelope, which discarded the
     /// already-received sibling responses). An empty batch answers `Ok` with
-    /// an empty vector and writes nothing (JSON-RPC 2.0: an empty batch is
-    /// not answerable).
+    /// an empty vector and writes nothing — a batch with no elements carries
+    /// nothing to ask (the spec's empty-array rule binds SERVERS, which must
+    /// answer one error envelope; the client simply sends no line).
     ///
     /// # Errors
     ///
-    /// Returns [`RpcClientError::Io`] on the write path and
-    /// [`RpcClientError::Closed`] when the server closes before every element
-    /// answered; per-element server errors ride the element results.
+    /// Returns [`RpcClientError::Io`] on the write path. Connection loss and
+    /// per-element server errors ride the ELEMENT results: a stream that
+    /// closed before some element was answered yields [`RpcClientError::Closed`]
+    /// for exactly those elements while the received siblings stay (the
+    /// review-F-21 shape, now on the close path too: no first-error abort on
+    /// any path).
     pub async fn request_batch(
         &mut self,
         batch: &[(&str, Value)],
@@ -184,11 +192,10 @@ impl RpcClient {
         }
         let mut responses = Vec::with_capacity(waiters.len());
         for waiter in waiters {
-            // The reader task ended (stream closed) without a reply.
-            let Ok(reply) = waiter.await else {
-                return Err(RpcClientError::Closed);
-            };
-            responses.push(reply);
+            // The reader task ended (stream closed) without replying THIS
+            // element: it rides as `Closed` in the per-element list — the
+            // already-received siblings stay (2026-09-28 review).
+            responses.push(waiter.await.unwrap_or(Err(RpcClientError::Closed)));
         }
         Ok(responses)
     }
@@ -221,10 +228,7 @@ impl RpcClient {
             slots.insert(id, tx);
             ids.push(id);
             waiters.push(rx);
-            elements.push(
-                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
-                    .to_string(),
-            );
+            elements.push(rpc::request_envelope(id, method, params));
         }
         let line = rpc::batch_envelope(&elements)
             .expect("a non-empty batch always frames (the empty case returned None above)");
@@ -249,6 +253,11 @@ impl RpcClient {
     /// The server's notification frames (no `id`): `agent.question` /
     /// `agent.debug` arrive here, never interleaved with request replies.
     /// Receive through the returned handle (`recv().await`).
+    ///
+    /// The channel is unbounded BY DESIGN — the reader task must never block
+    /// on its consumer — so an embedder that never drains it during long
+    /// requests accumulates frames (a `--debug` server emits one per provider
+    /// event): drain it concurrently, or scope `--debug` to short sessions.
     #[must_use]
     pub fn notifications(&mut self) -> &mut mpsc::UnboundedReceiver<Value> {
         &mut self.notifications
@@ -304,26 +313,27 @@ impl Drop for RpcClient {
     }
 }
 
-/// Routes one inbound line: a batch fans out to its elements, a single
-/// object routes by id — a numeric id resolves the pending slot (an error
-/// envelope becomes a [`RpcClientError::Server`]), anything else is a
-/// notification frame and rides the notification channel.
+/// Routes one inbound line through the framing single source
+/// ([`shadow_protocol::rpc::classify_reply`] — the 2026-09-28 review
+/// retired the client's own array-vs-object copy): a batch fans out to its
+/// elements, a single object routes by id — a resolvable id completes the
+/// pending slot (an error envelope becomes a [`RpcClientError::Server`]),
+/// anything else rides the notification channel.
 async fn route_line(
     line: &str,
     pending: &PendingReplies,
     notifications: &mpsc::UnboundedSender<Value>,
 ) {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        // An unparseable line carries no routable id; nothing to fail.
-        return;
-    };
-    match value {
-        Value::Array(elements) => {
+    match rpc::classify_reply(line) {
+        rpc::ReplyLine::Malformed => {
+            // An unparseable line carries no routable id; nothing to fail.
+        }
+        rpc::ReplyLine::Batch(elements) => {
             for element in elements {
                 route_element(element, pending, notifications).await;
             }
         }
-        object => route_element(object, pending, notifications).await,
+        rpc::ReplyLine::One(object) => route_element(object, pending, notifications).await,
     }
 }
 
@@ -352,21 +362,46 @@ async fn route_element(
     } else {
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     };
-    if let Some(sender) = pending.lock().await.remove(&id) {
-        let _unused = sender.send(reply);
+    match pending.lock().await.remove(&id) {
+        Some(sender) => {
+            let _unused = sender.send(reply);
+        }
+        // An id this client never correlated. Legal JSON-RPC — a
+        // server->client REQUEST carries an id too (protocol.md servers
+        // never send one, but `over` faces arbitrary streams) — and it must
+        // stay OBSERVABLE, so it rides the notification channel instead of
+        // being silently dropped (2026-09-28 review).
+        None => {
+            let _unused = notifications.send(value);
+        }
     }
 }
 
+/// Above this bound an f64 can no longer represent every integer exactly, so
+/// an integral float id is only correlated below it (JSON interop shares the
+/// same 2^53 wisdom).
+const MAX_EXACT_FLOAT_ID: f64 = 9_007_199_254_740_992.0;
+
 /// The correlation id of one reply frame: the numeric form the client sends,
-/// with a string fallback for servers that normalize numeric ids to strings
-/// (legal JSON-RPC 2.0; the 2026-09-28 review F-16 — such replies used to be
-/// misrouted to the notification channel, hanging the request until close).
+/// a string fallback for servers that normalize numeric ids to strings, and
+/// an integral-float fallback for servers that normalize them to floats (all
+/// legal JSON-RPC 2.0; the 2026-09-28 review F-16 fixed the string form —
+/// such replies used to be misrouted to the notification channel, hanging
+/// the request until close — and the same review fixed the float form, which
+/// had the identical hang shape).
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the float id is fract- and range-checked to [0, 2^53], so the cast is exact and non-negative"
+)]
 fn reply_correlation_id(value: &Value) -> Option<u64> {
-    value.get("id").and_then(Value::as_u64).or_else(|| {
-        value
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|id| id.parse::<u64>().ok())
-    })
+    let id = value.get("id")?;
+    id.as_u64()
+        .or_else(|| id.as_str().and_then(|id| id.parse::<u64>().ok()))
+        .or_else(|| {
+            id.as_f64()
+                .filter(|id| id.fract() == 0.0 && (0.0..=MAX_EXACT_FLOAT_ID).contains(id))
+                .map(|id| id as u64)
+        })
 }

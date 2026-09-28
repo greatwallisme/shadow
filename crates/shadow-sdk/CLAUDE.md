@@ -10,27 +10,37 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `compose_system_prompt` 单源
 - **Track B（进程外）**：
   - `client.rs` 官方 Rust 协议客户端（spawn `shadow rpc` + stdio JSONL 收发 +
-    请求 id 关联（string id 回复兼容关联）+ 无 `id` 通知分路 + 批按元素出料
-    `Vec<Result<Value, RpcClientError>>`（2026-09-28 复审 F-21，台账 v3）；
-    `over` 面可驱动任意字节流；teardown 正面=`close()`（shutdown+drop 双面），
-    `Drop`=best-effort 收停读者任务（`tokio::io::split` 半体裸 drop 不传 EOF）
+    请求 id 关联（string 与 integral-float id 回复兼容关联）+ 无 `id` 通知分路
+    （未关联 id 帧亦走通知通道可观测）+ 批按元素出料
+    `Vec<Result<Value, RpcClientError>>`（错误信封与流关闭两路径皆无首错弃断，
+    2026-09-28 复审 F-21，台账 v3）；通知通道 unbounded 为设计取舍——读者任务
+    永不阻塞，嵌入方长请求期间须并发 drain；`over` 面可驱动任意字节流；
+    teardown 正面=`close()`（shutdown+drop 双面），`Drop`=best-effort 收停读者
+    任务（`tokio::io::split` 半体裸 drop 不传 EOF）
   - `rpc.rs` 参考服务端 dispatch：`handle_rpc`（单行串行面，签名
     `-> Option<String>`：通知返回 None 不应答）与 `serve`（混合分发传输面：
-    词表即时臂在读者侧——`agent.cancel` 经 `AgentLoop::cancel_handle()`、
-    `agent.answer` 即时 `-32000` 拒绝（同文本单源），EOF 先取消在飞回合）
-  - **wire 单源**：信封分类/批帧/方法词表（Shared/RpcOnly 传输面标注 + immediate
-    即时臂标注）/错误码/钉定错误文本/**应答策略 `rpc::respond`（通知不应答/批元素级/
-    空 method=-32700）**全在 `shadow-protocol` 的 `rpc` 模块，本 crate 与
+    词表即时臂在读者侧按 `RpcImmediateArm` 类别执行——`Cancel` 经
+    `AgentLoop::cancel_handle()`、`Answer` 即时 `-32000` 拒绝（同文本单源）；
+    EOF 与读侧 I/O 错误同纪律：先取消在飞回合+收停 worker 再出 Err）
+  - **wire 单源**：信封分类/批帧/响应侧分帧（`classify_reply`）/方法词表
+    （Shared/RpcOnly 传输面标注 + `RpcImmediateArm` 即时臂类别标注）/错误码/
+    钉定错误文本（含 `unknown_method_message`）/请求信封 `request_envelope`/
+    **应答策略 `rpc::respond`（通知不应答/批元素级/空 method=-32700/空批单个
+    -32700）**全在 `shadow-protocol` 的 `rpc` 模块，本 crate 与
     `shadow-cli/src/rpc.rs` 都是薄封装，禁止任何一面自建第二份；SDK 参考面
     实现集=词表 Shared 面（`agent.answer` / `mcp.servers` = RpcOnly，-32000
     拒绝，serve 读者侧即时臂同文本即时拒绝）；取消中断标记构造器=
     `shadow_protocol::interrupt_marker`（合成 seq/turn_id 语义随构造器 doc；
     追写会话的嵌入方须重盖 seq）
+  - `harness.rs` `compact` 为 core `AgentLoop::manual_compaction_round`
+    单源面薄消费（与 CLI rpc 臂同配方：截断压缩器经 RESOLVED 窗、emit 锚
+    发 `post_compact` 钩）
   - `conformance.rs` 语言无关一致性套件（JSON fixtures；`result.ok` /
     `jsonrpc=="2.0"` / `silent` 通知零响应断言 + `transport` / `needs_provider`
     适用面标注；**用例有状态**，须同会话按行序串行跑）；免 provider 用例全集由
     `shadow-cli/tests/cli.rs`（`test_conformance_suite_drives_real_shadow_rpc`）
-    对真实 `shadow rpc` 二进制驱动
+    对真实 `shadow rpc` 二进制驱动（驱动消费 `transport` 与 `needs_provider`
+    两轴适用面）
 
 ## 边界
 

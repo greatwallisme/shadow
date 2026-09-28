@@ -14,3 +14,6 @@
 {"name":"answer-unknown-call-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"agent.answer\",\"params\":{\"call_id\":\"no-such-call\",\"outcome\":{\"kind\":\"declined\"}}}","expect":"error","code":-32000,"transport":"rpc"}
 {"name":"mcp-servers-report","request":"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"mcp.servers\"}","expect":"result","result_field":"servers","transport":"rpc"}
 {"name":"batch-methodless-element-parse-error","request":"[{\"jsonrpc\":\"2.0\",\"id\":3}]","expect":"error","code":-32700}
+{"name":"batch-methodless-notification-element-parse-error","request":"[{\"jsonrpc\":\"2.0\"}]","expect":"error","code":-32700}
+{"name":"batch-non-object-element-parse-error","request":"[1]","expect":"error","code":-32700}
+{"name":"empty-batch-parse-error","request":"[]","expect":"error","code":-32700}

@@ -185,7 +185,11 @@ async fn dispatch_line(
     queue: &tokio::sync::mpsc::UnboundedSender<InboundLine>,
     classified: InboundLine,
 ) {
-    let immediate = matches!(&classified, InboundLine::One(request) if rpc::is_immediate_method(&request.method));
+    let immediate = matches!(
+        &classified,
+        InboundLine::One(request)
+            if rpc::immediate_arm(&request.method) != rpc::RpcImmediateArm::None
+    );
     if immediate {
         let mut dispatch = SharedDispatch { shared };
         if let Some(response) = rpc::respond(classified, &mut dispatch).await {
@@ -580,17 +584,17 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
                                         message,
                                     } = event.kind
                                     {
-                                        shared.write_line(
+                                        // The outbound-notification single
+                                        // source — the same shape the
+                                        // gate's `agent.question` frame
+                                        // rides above.
+                                        shared.write_line(&rpc::notification_envelope(
+                                            "agent.debug",
                                             &json!({
-                                                "jsonrpc": "2.0",
-                                                "method": "agent.debug",
-                                                "params": {
-                                                    "category": category,
-                                                    "message": message,
-                                                }
-                                            })
-                                            .to_string(),
-                                        );
+                                                "category": category,
+                                                "message": message,
+                                            }),
+                                        ));
                                     }
                                 }
                                 // Empty/closed end the drain (the rows
@@ -675,41 +679,26 @@ async fn dispatch(shared: &RpcShared, request: &RpcRequest) -> Result<Value, Str
         // fork or event persistence — the conversation compacts in memory
         // (contract 066).
         "agent.compact" => {
-            let mut agent = shared.agent.lock().await;
-            // The compaction round shares the loop's RESOLVED window — the
-            // same single source the manager was built from (shadow-144).
-            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
-                agent.context_window(),
-                agent.resolved_max_output_tokens(),
-            );
-            match agent
-                .compact_session(
-                    &compactor,
-                    &shadow_core::compaction::FileState::default(),
-                    None,
-                    None,
-                )
+            // The manual-compaction single source in core — the recipe the
+            // SDK's `AgentHarness::compact` consumes too (truncating
+            // compactor over the RESOLVED window, no provider round, events
+            // through the emit anchor so a `post_compact` hook fires here
+            // exactly as on the automatic rounds, contract 184 F3).
+            let wired = shared
+                .agent
+                .lock()
                 .await
-            {
-                Ok(events) => {
-                    // Contract 184 F3: the manual compaction face dispatches
-                    // hooks too — the Compaction events run through the same
-                    // emit anchor the auto path uses, so a `post_compact`
-                    // hook fires here exactly as it does on the automatic
-                    // rounds.
-                    let mut wired = Vec::with_capacity(events.len());
-                    agent.emit_events_through_anchor(&mut wired, events).await;
-                    Ok(json!({ "ok": true, "events": wired }))
-                }
-                Err(e) => Err(e.to_string()),
-            }
+                .manual_compaction_round()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "events": wired }))
         }
         // Contract 183: the MCP presentation increment over rpc — the same
         // reports the interactive `/mcp` panel shows, as JSON. Static
         // startup data: servers connect once at wiring, so the snapshot is
         // taken there and carried through.
         "mcp.servers" => Ok(json!({ "servers": *shared.mcp_reports })),
-        other => Err(format!("unknown method: {other}")),
+        other => Err(rpc::unknown_method_message(other)),
     }
 }
 

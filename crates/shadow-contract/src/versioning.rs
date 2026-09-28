@@ -249,14 +249,16 @@ pub fn shipped_changelog() -> ChangeLog {
     .expect("shipped sdk v2 migration registers");
     // The v2→v3 SDK client-face changes (contract 022 review, 2026-09-28):
     // `request_batch` returns EVERY element's outcome in request order
-    // (element-wise `Result`, no first-error abort), `RpcClient` drops with a
-    // best-effort reader-task teardown, and reply correlation accepts the
-    // string-id form some servers echo. Client-face only — no data migration.
+    // (element-wise `Result`, no first-error abort on the error-envelope OR
+    // the stream-close path), `RpcClient` drops with a best-effort
+    // reader-task teardown, and reply correlation accepts the string-id and
+    // integral-float-id forms some servers echo. Client-face only — no data
+    // migration.
     log.register(
         BreakingChange {
             version: 3,
             surface: Surface::Sdk,
-            description: "client faces: request_batch -> element-wise Vec<Result<Value, RpcClientError>>, best-effort Drop teardown, string-id reply correlation (contract 022 review 2026-09-28)".to_owned(),
+            description: "client faces: request_batch -> element-wise Vec<Result<Value, RpcClientError>> (no first-error abort on any path), best-effort Drop teardown, string- and integral-float-id reply correlation (contract 022 review 2026-09-28)".to_owned(),
         },
         "sdk: client-face shape change only — no data migration",
     )

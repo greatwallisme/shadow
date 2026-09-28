@@ -114,7 +114,7 @@ async fn dispatch_method(
             // A vocabulary face this transport does not implement (RpcOnly):
             // the rejection is by design and named as such (protocol.md).
             Some(_) => Err(unsupported_on_this_transport(other)),
-            None => Err(format!("unknown method: {other}")),
+            None => Err(rpc::unknown_method_message(other)),
         },
     }
 }
@@ -134,10 +134,11 @@ fn unsupported_on_this_transport(method: &str) -> String {
 /// rejection — the same single-source text the queue path answers with
 /// (2026-09-28 review F-1: before this arm, an answer arriving during a park
 /// queued behind the blocked worker and was neither resolved nor rejected).
-/// stdin EOF cancels the in-flight turn before the worker is reaped
-/// (protocol.md 混合分发). Each line is classified exactly once at the
-/// reader; the decoded form rides the queue (the 2026-09-28 review retired
-/// the per-line re-parse).
+/// Session end — stdin EOF or a reader I/O error alike — cancels the
+/// in-flight turn before the worker is reaped; both exits run the same
+/// discipline (protocol.md 混合分发; 2026-09-28 review). Each line is
+/// classified exactly once at the reader; the decoded form rides the queue
+/// (the 2026-09-28 review retired the per-line re-parse).
 ///
 /// Every outbound line is written through `sink` — the caller owns the
 /// serialization lane, the same shape the CLI transport uses; embedders that
@@ -146,7 +147,8 @@ fn unsupported_on_this_transport(method: &str) -> String {
 ///
 /// # Errors
 ///
-/// Propagates I/O errors from the reader.
+/// Propagates I/O errors from the reader — after the cancel + worker reap,
+/// so a failing reader cannot strand the in-flight turn (2026-09-28 review).
 pub async fn serve(
     harness: Arc<Mutex<AgentHarness>>,
     mut reader: impl tokio::io::AsyncBufRead + Unpin,
@@ -172,45 +174,61 @@ pub async fn serve(
     });
 
     let mut line = String::new();
+    // The session ends on stdin EOF OR a reader failure alike (2026-09-28
+    // review): the error is remembered and the cancel + reap discipline
+    // below runs on BOTH exits — an in-flight turn must never outlive the
+    // serve loop just because the reader errored instead of hitting EOF.
+    let mut outcome = Ok(());
     loop {
         line.clear();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
-            break;
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                outcome = Err(error);
+                break;
+            }
         }
-        match rpc::classify(&line) {
-            InboundLine::One(request) if rpc::is_immediate_method(&request.method) => {
-                // The immediate arm (contract 189 + 2026-09-28 review F-1):
-                // answered on the reader side BEFORE any queue, so a turn
-                // parked inside the worker can never block it. cancel trips
-                // the handle; every other immediate face is RpcOnly here and
-                // takes the single-source unsupported rejection.
-                if request.method == "agent.cancel" {
-                    cancel_handle.cancel();
+        let classified = rpc::classify(&line);
+        let InboundLine::One(request) = classified else {
+            // Batches queue as a whole (protocol.md); malformed lines ride
+            // the queue too — the policy layer answers them there.
+            let _unused = queue_tx.send(classified);
+            continue;
+        };
+        // The immediate arm (contract 189 + 2026-09-28 review F-1): executed
+        // on the reader side BEFORE any queue, so a turn parked inside the
+        // worker can never block it. The arm KIND comes from the vocabulary
+        // row — no method-name predicate (2026-09-28 review): Cancel trips
+        // the handle; every other immediate kind (Answer) has no gate
+        // on this face and takes the single-source unsupported rejection.
+        let arm = rpc::immediate_arm(&request.method);
+        if arm == rpc::RpcImmediateArm::None {
+            let _unused = queue_tx.send(InboundLine::One(request));
+            continue;
+        }
+        if arm == rpc::RpcImmediateArm::Cancel {
+            cancel_handle.cancel();
+        }
+        if !request.is_notification() {
+            let response = match arm {
+                rpc::RpcImmediateArm::Cancel => {
+                    rpc::result_envelope(request.id.as_ref(), &json!({ "ok": true }))
                 }
-                if !request.is_notification() {
-                    let response = if request.method == "agent.cancel" {
-                        rpc::result_envelope(request.id.as_ref(), &json!({ "ok": true }))
-                    } else {
-                        rpc::error_envelope(
-                            request.id.as_ref(),
-                            rpc::CODE_SERVER_ERROR,
-                            &unsupported_on_this_transport(&request.method),
-                        )
-                    };
-                    sink(&response);
-                }
-            }
-            classified => {
-                let _unused = queue_tx.send(classified);
-            }
+                _ => rpc::error_envelope(
+                    request.id.as_ref(),
+                    rpc::CODE_SERVER_ERROR,
+                    &unsupported_on_this_transport(&request.method),
+                ),
+            };
+            sink(&response);
         }
     }
     drop(queue_tx);
     // EOF is the session end (contract 189): cancel the in-flight turn (the
     // parked-question decline face is the CLI's; this face has no gate) and
-    // reap the worker.
+    // reap the worker — on the reader-error exit too (2026-09-28 review).
     cancel_handle.cancel();
     let _unused = worker.await;
-    Ok(())
+    outcome
 }

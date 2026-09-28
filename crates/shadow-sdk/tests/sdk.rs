@@ -1,8 +1,11 @@
 //! Integration tests for the dual-track SDK (contract 022).
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -485,57 +488,71 @@ fn serve_setup(
             lane(line);
         })
     };
-    let registry = Arc::new(builtin_registry());
-    let (provider, context) = if with_question {
-        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new({
-            let sink = Arc::clone(&sink);
-            move |payload, call_id| {
-                let params = json!({ "call_id": call_id, "questions": payload.questions });
-                sink(&shadow_protocol::rpc::notification_envelope(
-                    "agent.question",
-                    &params,
-                ));
-            }
-        })));
-        let turns = vec![
-            vec![ProviderChunk::ToolCall {
-                call_id: "call-q".to_owned(),
-                tool_name: "AskUserQuestion".to_owned(),
-                arguments: json!({
-                    "questions": [{
-                        "question": "Which layout?",
-                        "header": "layout",
-                        "options": [
-                            { "label": "sidebar", "description": "left list" },
-                            { "label": "tabs", "description": "top tabs" }
-                        ]
-                    }]
-                }),
-            }],
-            vec![ProviderChunk::Text {
-                text: "done".to_owned(),
-            }],
-        ];
-        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-ask", turns));
-        let context = Arc::new(
-            gated_context(std::env::temp_dir(), std::env::temp_dir())
-                .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
-        );
-        (provider, context)
+    let harness = if with_question {
+        parking_question_harness(&sink)
     } else {
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", Vec::new()));
         let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
-        (provider, context)
+        Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
+            provider,
+            Arc::new(builtin_registry()),
+            &context,
+        )))
     };
-    let harness = Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
-        provider, registry, &context,
-    )));
     tokio::spawn(serve(harness, tokio::io::BufReader::new(server_read), sink));
     (
         client_write,
         tokio::io::BufReader::new(client_read_half),
         written,
     )
+}
+
+/// The ask-gated harness the park fixtures share (the `serve_setup` fixture
+/// and the reader-error test): one scripted turn that parks on
+/// `AskUserQuestion`, with the park emitting the `agent.question` frame
+/// through `sink` — the ONE serialized lane the contract 189 fixtures pin.
+fn parking_question_harness(
+    sink: &Arc<dyn Fn(&str) + Send + Sync>,
+) -> Arc<tokio::sync::Mutex<AgentHarness>> {
+    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new({
+        let sink = Arc::clone(sink);
+        move |payload, call_id| {
+            let params = json!({ "call_id": call_id, "questions": payload.questions });
+            sink(&shadow_protocol::rpc::notification_envelope(
+                "agent.question",
+                &params,
+            ));
+        }
+    })));
+    let turns = vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "call-q".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            arguments: json!({
+                "questions": [{
+                    "question": "Which layout?",
+                    "header": "layout",
+                    "options": [
+                        { "label": "sidebar", "description": "left list" },
+                        { "label": "tabs", "description": "top tabs" }
+                    ]
+                }]
+            }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }],
+    ];
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-ask", turns));
+    let context = Arc::new(
+        gated_context(std::env::temp_dir(), std::env::temp_dir())
+            .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
+    );
+    Arc::new(tokio::sync::Mutex::new(AgentHarness::new(
+        provider,
+        Arc::new(builtin_registry()),
+        &context,
+    )))
 }
 
 async fn write_line<W>(writer: &mut W, line: &str)
@@ -778,6 +795,258 @@ async fn test_rpc_client_correlates_ids_and_routes_notifications() {
         .expect("closes cleanly");
     let reaped = tokio::time::timeout(Duration::from_secs(5), server).await;
     assert!(reaped.is_ok(), "the scripted server task is reaped in time");
+}
+
+#[tokio::test]
+async fn test_rpc_client_batch_keeps_received_siblings_when_stream_closes() {
+    // The close path carries the same no-first-error-abort shape as the
+    // error-envelope path: elements answered before the server vanished keep
+    // their results; only the never-answered elements ride `Closed`.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        if let Ok(Some(line)) = lines.next_line().await {
+            assert!(line.starts_with('['), "a batch line arrives: {line}");
+            let reply1 = r#"{"jsonrpc":"2.0","id":1,"result":{"first":true}}"#;
+            server_write
+                .write_all(format!("{reply1}\n").as_bytes())
+                .await
+                .expect("writes");
+            let reply2 = r#"{"jsonrpc":"2.0","id":2,"result":{"second":true}}"#;
+            server_write
+                .write_all(format!("{reply2}\n").as_bytes())
+                .await
+                .expect("writes");
+            server_write.flush().await.expect("flushes");
+        }
+        // The server vanishes before element 3 is ever answered: dropping
+        // the halves is what closes the client's read side.
+    });
+    let responses = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_batch(&[
+            ("ping", json!({})),
+            ("ping", json!({})),
+            ("ping", json!({})),
+        ]),
+    )
+    .await
+    .expect("the batch resolves in time")
+    .expect("the element list returns");
+    assert_eq!(responses.len(), 3);
+    assert_eq!(
+        responses[0].as_ref().expect("sibling 1 kept")["first"],
+        true,
+        "received siblings stay: {responses:?}"
+    );
+    assert_eq!(
+        responses[1].as_ref().expect("sibling 2 kept")["second"],
+        true
+    );
+    assert!(
+        matches!(responses[2], Err(shadow_sdk::RpcClientError::Closed)),
+        "only the unanswered element rides Closed: {responses:?}"
+    );
+    // Teardown discipline: drop the client BEFORE awaiting the server task
+    // (the duplex peer's next_line waits on this half's EOF).
+    drop(client);
+    let reaped = tokio::time::timeout(Duration::from_secs(5), server).await;
+    assert!(reaped.is_ok(), "the scripted server task is reaped in time");
+}
+
+#[tokio::test]
+async fn test_rpc_client_correlates_float_normalized_ids() {
+    // A server that normalizes numeric ids to FLOATS (1 -> 1.0 — legal
+    // JSON-RPC, common in dynamic-language servers) must not hang the
+    // request: integral floats correlate, exactly like the string fallback.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        while let Ok(Some(_)) = lines.next_line().await {
+            let reply = r#"{"jsonrpc":"2.0","id":1.0,"result":{"ok":true}}"#;
+            server_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("writes");
+            server_write.flush().await.expect("flushes");
+        }
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(5), client.request("ping", json!({})))
+        .await
+        .expect("the float-id reply arrives in time")
+        .expect("the float-normalized id correlates");
+    assert_eq!(reply["ok"], true);
+    drop(client);
+    let reaped = tokio::time::timeout(Duration::from_secs(5), server).await;
+    assert!(reaped.is_ok(), "the scripted server task is reaped in time");
+}
+
+#[tokio::test]
+async fn test_rpc_client_unmatched_id_frame_stays_observable() {
+    // A frame whose id correlates to nothing (a server->client REQUEST is
+    // legal JSON-RPC, though protocol.md servers never send one) must not be
+    // silently dropped: it rides the notification channel.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (mut server_read, mut server_write) = tokio::io::split(server_io);
+    let mut client = RpcClient::over(client_write, client_read, None);
+    let server = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(&mut server_read).lines();
+        if let Ok(Some(_)) = lines.next_line().await {
+            let unmatched = r#"{"jsonrpc":"2.0","id":999,"method":"agent.cancel","params":{}}"#;
+            server_write
+                .write_all(format!("{unmatched}\n").as_bytes())
+                .await
+                .expect("writes");
+            let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+            server_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("writes");
+            server_write.flush().await.expect("flushes");
+        }
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(5), client.request("ping", json!({})))
+        .await
+        .expect("the reply arrives in time")
+        .expect("the correlated request resolves");
+    assert_eq!(reply["ok"], true);
+    let unmatched = tokio::time::timeout(Duration::from_secs(5), client.notifications().recv())
+        .await
+        .expect("the unmatched frame arrives in time")
+        .expect("channel open");
+    assert_eq!(unmatched["id"], 999);
+    assert_eq!(unmatched["method"], "agent.cancel");
+    drop(client);
+    let reaped = tokio::time::timeout(Duration::from_secs(5), server).await;
+    assert!(reaped.is_ok(), "the scripted server task is reaped in time");
+}
+
+/// A reader that serves exactly one full line, then fails with a hard I/O
+/// error once `fail` flips (never EOF): the session-end-by-failure shape the
+/// serve loop must survive with the cancel + reap discipline. The flag is
+/// armed by the sink when the park's question notification fires, so the
+/// error lands strictly AFTER the turn is parked.
+struct FailsAfterLine {
+    line: Option<Vec<u8>>,
+    fail: Arc<AtomicBool>,
+}
+
+impl AsyncRead for FailsAfterLine {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(line) = this.line.take() {
+            buf.put_slice(&line);
+            return Poll::Ready(Ok(()));
+        }
+        if this.fail.load(Ordering::Acquire) {
+            return Poll::Ready(Err(std::io::Error::other("reader exploded mid-session")));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl AsyncBufRead for FailsAfterLine {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if let Some(line) = &this.line {
+            return Poll::Ready(Ok(line.as_slice()));
+        }
+        if this.fail.load(Ordering::Acquire) {
+            return Poll::Ready(Err(std::io::Error::other("reader exploded mid-session")));
+        }
+        // The line was consumed and the failure is not armed yet: wake
+        // immediately until it is (the window is the park's own dispatch).
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        if let Some(line) = this.line.as_mut() {
+            let tail = line.split_off(amt);
+            *line = tail;
+            if line.is_empty() {
+                this.line = None;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_serve_reader_error_cancels_parked_turn_and_reaps() {
+    // A reader I/O error is a session end exactly like EOF: serve must
+    // surface the error AND cancel the in-flight turn AND reap the worker.
+    // Before the fix the error return stranded the parked run inside the
+    // worker — the response line never landed and the harness mutex stayed
+    // locked forever.
+    let fail = Arc::new(AtomicBool::new(false));
+    let capture = Arc::new(Capture {
+        lines: Mutex::new(Vec::new()),
+        notify: tokio::sync::Notify::new(),
+    });
+    let sink: Arc<dyn Fn(&str) + Send + Sync> = {
+        let capture = Arc::clone(&capture);
+        let fail = Arc::clone(&fail);
+        Arc::new(move |line: &str| {
+            if line.contains("agent.question") {
+                fail.store(true, Ordering::Release);
+            }
+            capture
+                .lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+            capture.notify.notify_one();
+        })
+    };
+    let harness = parking_question_harness(&sink);
+    let reader = FailsAfterLine {
+        line: Some(
+            format!("{}\n", r#"{"jsonrpc":"2.0","id":7,"method":"agent.run"}"#).into_bytes(),
+        ),
+        fail,
+    };
+    let serve_task = tokio::spawn(serve(harness, reader, sink));
+    // The turn parks (the question frame fires and arms the failure).
+    wait_for_question_notification(&capture).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), serve_task)
+        .await
+        .expect("serve ends in time after the reader failure")
+        .expect("the serve task is not panicked");
+    assert!(
+        outcome.is_err(),
+        "the reader error surfaces to the caller: {outcome:?}"
+    );
+    // The parked run unwound: its response line landed on the sink (the
+    // declined-park interrupted face — the marker carries `interrupted`).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hit = capture
+                .lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("interrupted"));
+            if hit {
+                return;
+            }
+            capture.notify.notified().await;
+        }
+    })
+    .await
+    .expect("the parked run's response lands in time");
 }
 
 #[test]

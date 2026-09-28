@@ -306,6 +306,37 @@ impl AgentLoop {
         Ok(events)
     }
 
+    /// The MANUAL whole-round compaction face the `agent.compact` transports
+    /// share (contract 022 SD-1 + 184 F3; the 2026-09-28 review sank the
+    /// recipe that shadow-cli's rpc arm and shadow-sdk's `AgentHarness::compact`
+    /// each hand-assembled): the truncating compactor over the loop's RESOLVED
+    /// window pair, a round that never drives the provider and never forks a
+    /// session, with the returned events run through the emit anchor so a
+    /// `post_compact` hook fires here exactly as on the automatic rounds.
+    /// Both transports are thin consumers — the recipe lives here so they
+    /// cannot drift.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::CompactionFailed`] when the round cannot run.
+    pub async fn manual_compaction_round(&mut self) -> Result<Vec<Event>, LoopError> {
+        let compactor = crate::compaction::Compactor::truncating_with_window(
+            self.context_window(),
+            self.resolved_max_output_tokens(),
+        );
+        let events = self
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await?;
+        let mut wired = Vec::with_capacity(events.len());
+        self.emit_events_through_anchor(&mut wired, events).await;
+        Ok(wired)
+    }
+
     /// The PARTIAL compact entry (contract 199): one direction-bounded
     /// round around `pivot_seq`. `messages` is the caller's authoritative
     /// conversation view (the seq-stamped reconstruction the picker
