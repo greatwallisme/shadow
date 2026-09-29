@@ -4461,6 +4461,14 @@ async fn event_loop(
                         // Closing an already-open menu keeps one owner for
                         // the keys until the next real edit.
                         menu = None;
+                        // The recall also VOIDS a pending edit-dirty (196
+                        // revision 2026-09-29c): the Debounce wake (152) is
+                        // armed while the flag lives, so a survivor from an
+                        // edit inside the 120ms window before Up re-runs the
+                        // completion refresh on the RECALLED text ~120ms
+                        // later — a slash entry pops the menu with no further
+                        // keystroke and the hijack returns.
+                        completion_dirty = false;
                     }
                 }
             }

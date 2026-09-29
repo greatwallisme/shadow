@@ -3878,18 +3878,12 @@ impl Model {
                 ..
             } => {
                 // The SAME hard-newline split the renderer draws (contract
-                // 142 revision): the prefix rides the first segment only, so
-                // the measured row count IS the drawn row count.
+                // 142 revision): the prefix rides every segment (revision
+                // 2026-09-29c), so the measured row count IS the drawn row
+                // count.
                 let rows = message
                     .split('\n')
-                    .enumerate()
-                    .map(|(i, segment)| {
-                        if i == 0 {
-                            wrap_rows_ratatui([notice_prefix(*level), segment], width)
-                        } else {
-                            wrap_rows_ratatui([segment], width)
-                        }
-                    })
+                    .map(|segment| wrap_rows_ratatui([notice_prefix(*level), segment], width))
                     .sum::<usize>();
                 details
                     .iter()
@@ -6110,13 +6104,13 @@ impl Renderer {
                 // the whole notice reflows into one paragraph (the
                 // /experimental flag table read as glued prose). Long
                 // segments still wrap within their own row via the Wrap.
-                for (i, segment) in message.split('\n').enumerate() {
-                    let row = if i == 0 {
-                        format!("{}{segment}", notice_prefix(*level))
-                    } else {
-                        segment.to_owned()
-                    };
-                    lines.push(Line::from(self.span(row, color)));
+                // The level prefix rides EVERY segment (revision 2026-09-29c,
+                // user verdict: all-or-none — a first-line-only marker reads
+                // as a broken bullet list).
+                for segment in message.split('\n') {
+                    lines.push(Line::from(
+                        self.span(format!("{}{segment}", notice_prefix(*level)), color),
+                    ));
                 }
                 // The dim detail lines under the headline (contract 204
                 // revision): the diagnostics notice previews the injected
@@ -9245,7 +9239,9 @@ mod tests {
         // each segment draws as its own row (the /experimental flag table
         // used to reflow into one glued paragraph) and the height measure
         // splits the same way, so the scroll bound never drifts from the
-        // drawn rows.
+        // drawn rows. Revision 2026-09-29c (user verdict, all-or-none): the
+        // level prefix rides EVERY segment — a first-line-only marker reads
+        // as a broken bullet list.
         let mut model = Model::new();
         model.info_notice(
             "flag one    off  first description\nflag two    on   second description\n2 flag(s); usage: /experimental [<name> [on|off]]",
@@ -9267,11 +9263,11 @@ mod tests {
         let first = flagged[0].as_str();
         assert!(
             first.contains("· flag one"),
-            "the info prefix rides the first segment only: {first}"
+            "the info prefix leads segment one: {first}"
         );
         assert!(
-            !flagged[1].contains('·') && !flagged[2].contains('·'),
-            "continuation segments carry no prefix: {flagged:?}"
+            flagged[1].contains("· flag two") && flagged[2].contains("· 2 flag(s)"),
+            "every segment carries the level prefix (2026-09-29c, all-or-none): {flagged:?}"
         );
         assert!(
             !flagged[0].contains("flag two"),

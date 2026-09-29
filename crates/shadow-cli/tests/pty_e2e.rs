@@ -2423,14 +2423,7 @@ fn test_pty_up_recall_does_not_open_completion_menu() {
     // open menu owned Up/Down (contract 142), permanently trapping the walk
     // before any pre-command entry (tmux-reproduced: four Up presses stuck
     // on `/clear`).
-    let root = std::env::temp_dir().join(format!(
-        "shadow-pty-history-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
+    let (root, _root_guard) = temp_project_dir("shadow-pty-history");
     std::fs::create_dir_all(root.join(".shadow")).expect("history dir creates");
     std::fs::write(
         root.join(".shadow/history.jsonl"),
@@ -2506,5 +2499,104 @@ fn test_pty_up_recall_does_not_open_completion_menu() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_pty_recall_after_edit_does_not_reopen_completion_menu() {
+    // Contract 196 revision 2026-09-29c: a recall inside the 120ms
+    // completion-debounce window after a real edit must ALSO void the
+    // pending dirty flag. A survivor keeps the Debounce wake (152) armed,
+    // and it re-runs the completion refresh on the RECALLED text ~120ms
+    // later — a slash entry pops the menu with no further keystroke and
+    // the walk is hijacked again (the same defect the 2026-09-29 revision
+    // fixed for the clean-recall path; the poison here is the edit).
+    let (root, _root_guard) = temp_project_dir("shadow-pty-history-edit");
+    std::fs::create_dir_all(root.join(".shadow")).expect("history dir creates");
+    std::fs::write(
+        root.join(".shadow/history.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-09-29T00:00:01Z\",\"display\":\"plant a tree\",\"session\":\"seeded\"}\n",
+            "{\"ts\":\"2026-09-29T00:00:02Z\",\"display\":\"/status\",\"session\":\"seeded\"}\n",
+        ),
+    )
+    .expect("history seed writes");
+    let (child, reader) = spawn_shadow_in(&root, false);
+    let pgid = child.id() as libc::pid_t;
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    // "/" then Up inside ONE write: both keys land inside the 120ms
+    // debounce window, so the completion refresh never runs before the
+    // recall — the exact poison window.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/\x1b[A")
+        .expect("edit and up written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let recalled = wait_for(&reader, "status", Duration::from_secs(5));
+    assert!(
+        recalled.contains("status"),
+        "the slash entry recalls right after the edit: {recalled:?}"
+    );
+    // The recall patches only the DELTA cells (the typed "/" already owns
+    // the first input cell), so the contiguous "/status" never enters the
+    // diff-rendered byte stream — the multi-span CSI lesson; the bare
+    // "status" patch IS the recall evidence (the menu is the only other
+    // producer of that text, and the asserts below would catch it).
+
+    // Cross the debounce deadline: a surviving dirty flag fires the refresh
+    // HERE and paints the menu with no further keystroke; the next Up would
+    // then belong to the menu (142) and the walk dies.
+    std::thread::sleep(Duration::from_millis(400));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b[A")
+        .expect("up written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    // The walk repaint splits into diff runs ("plan" / " a" / "tree" —
+    // the shared 't' cell with the recalled "/status" breaks the run), so
+    // the contiguous "plant a tree" never enters the byte stream (the
+    // multi-span CSI lesson again); the single-run "tree" patch is the
+    // walk evidence.
+    let walked = wait_for(&reader, "tree", Duration::from_secs(5));
+    assert!(
+        walked.contains("tree"),
+        "the walk continues past the command entry: {walked:?}"
+    );
+    assert!(
+        !walked.contains("(1/1)"),
+        "the menu never opens across edit, recall, debounce and walk: {walked:?}"
+    );
+
+    // Clear the recalled line, then exit cleanly.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x15")
+        .expect("ctrl-u written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/exit\r")
+        .expect("exit written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !tree_has_shadow_binary(pgid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the keyboard stays free after the poisoned recall: /exit terminates"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
