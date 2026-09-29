@@ -1833,7 +1833,7 @@ impl EffortLevel {
 /// the session file or the wire.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct QueuedPrompts {
-    lines: Vec<String>,
+    lines: VecDeque<String>,
 }
 
 impl QueuedPrompts {
@@ -1847,17 +1847,13 @@ impl QueuedPrompts {
         if self.lines.len() >= Self::CAP {
             return false;
         }
-        self.lines.push(line);
+        self.lines.push_back(line);
         true
     }
 
     /// Takes the head line (the FIFO drain order).
     pub fn pop_first(&mut self) -> Option<String> {
-        if self.lines.is_empty() {
-            None
-        } else {
-            Some(self.lines.remove(0))
-        }
+        self.lines.pop_front()
     }
 
     /// Joins every line with newlines for the interrupt restore (the CC
@@ -1866,8 +1862,7 @@ impl QueuedPrompts {
         if self.lines.is_empty() {
             None
         } else {
-            let joined = self.lines.join("\n");
-            self.lines.clear();
+            let joined = Vec::from(std::mem::take(&mut self.lines)).join("\n");
             Some(joined)
         }
     }
@@ -1887,7 +1882,7 @@ impl QueuedPrompts {
     /// The newest queued line (the preview's sample text).
     #[must_use]
     pub fn latest(&self) -> Option<&str> {
-        self.lines.last().map(String::as_str)
+        self.lines.back().map(String::as_str)
     }
 }
 
@@ -4521,12 +4516,19 @@ impl Renderer {
         // only while lines are queued, never covering the editor or the
         // stats footer (the 010 band discipline; ultra-short terminals drop
         // it together with the rest of the chrome).
-        let queued_preview = if short {
+        // Contract 223 2026-09-29b revision (review F-9): headroom guard —
+        // the preview is strictly ADDITIVE chrome. When the height cannot
+        // hold every band plus the one-row content floor once the preview
+        // is added, the Layout solver would squeeze some other band
+        // (footer/activity/input rules) instead; the preview yields first.
+        // `short` already drops it wholesale — this covers the in-between
+        // heights where the stack overflows by exactly the preview row.
+        let mut queued_preview = if short {
             None
         } else {
             self.queued_preview_line(model, area.width)
         };
-        let queue_height = u16::from(queued_preview.is_some());
+        let mut queue_height = u16::from(queued_preview.is_some());
         // The activity row (contract 131 2026-09-23 revision) is a
         // permanent band: running shows the glyph + state word + elapsed,
         // idle shows the dim `idle` word — the run state is visible in both
@@ -4534,6 +4536,22 @@ impl Renderer {
         // input band.
         let activity_line = self.activity_line(model);
         let activity_height = u16::from(!short);
+        let chrome_without_queue = 2
+            + input_rule
+            + input_height
+            + input_rule
+            + help_height
+            + footer_height
+            + activity_height;
+        if queue_height == 1
+            && area.height
+                < chrome_without_queue
+                    .saturating_add(queue_height)
+                    .saturating_add(1)
+        {
+            queued_preview = None;
+            queue_height = 0;
+        }
         let chrome = 2
             + input_rule
             + input_height
@@ -6753,12 +6771,20 @@ impl Renderer {
     /// plus the newest line's text, dim, truncated to the terminal width —
     /// the count always leads, so a truncation never hides it. `None`
     /// renders nothing: an empty queue leaves zero rows.
+    /// Contract 223 2026-09-29b revision (review F-3/F-10): truncation is
+    /// DISPLAY-WIDTH based (a char count lets CJK text overflow the cell
+    /// budget without ever arming the truncation branch) and embedded
+    /// newlines flatten to a visible separator — a bare `\n` is filtered
+    /// out by the grapheme renderer and would jam the line's words
+    /// together, misrepresenting the queued text.
     fn queued_preview_line(&self, model: &Model, width: u16) -> Option<Line<'static>> {
+        use unicode_width::UnicodeWidthStr as _;
         let latest = model.queued.latest()?;
-        let mut text = format!("{} queued · {latest}", model.queued.len());
+        let flat = latest.replace('\n', " | ");
+        let mut text = format!("{} queued · {flat}", model.queued.len());
         let max = usize::from(width);
-        if text.chars().count() > max {
-            let head: String = text.chars().take(max.saturating_sub(1)).collect();
+        if text.width() > max {
+            let head = truncate_to_width(&text, max.saturating_sub(1));
             text = format!("{head}…");
         }
         Some(Line::from(self.span(text, Some(self.palette.dim))))
@@ -11918,6 +11944,20 @@ mod tests {
             preview_idx < lines.len().saturating_sub(1),
             "preview sits above the footer band: {lines:?}"
         );
+        // Contract 223 2026-09-29b revision (review F-6): the band discipline
+        // is CONTENT-level, not ordering-only — the frame's tail rows are
+        // byte-identical to the footer's own projection, and the editor row
+        // still carries the draft.
+        let expected_footer = footer_rows(&mut model, 80);
+        assert_eq!(
+            &lines[lines.len() - expected_footer.len()..],
+            expected_footer.as_slice(),
+            "footer rows intact below the preview: {lines:?}"
+        );
+        assert!(
+            lines[input_idx].contains("hello"),
+            "the editor row keeps its draft: {lines:?}"
+        );
         // An empty queue leaves zero rows: no preview line, no residue.
         let mut bare = Model::new();
         bare.prompt = "hello".to_owned();
@@ -11953,6 +11993,61 @@ mod tests {
         }
         assert!(!queue.push("over".to_owned()), "cap refuses the overflow");
         assert_eq!(queue.len(), super::QueuedPrompts::CAP);
+    }
+
+    #[test]
+    fn test_queue_preview_truncates_by_display_width() {
+        // Contract 223 2026-09-29b revision (review F-3): truncation follows
+        // DISPLAY width, not char count — 40 CJK chars fit the char budget
+        // (51 chars <= 80) while overflowing the cell budget (91 > 80), so
+        // the branch must still fire and land the ellipsis inside the row.
+        // The old char-count form rendered 91 cells into an 80-cell area:
+        // the Paragraph clipped the tail and the marker never appeared.
+        let mut model = Model::new();
+        model.prompt = "hello".to_owned();
+        let cjk = "\u{4ff5}\u{53e5}".repeat(20);
+        assert!(model.queued.push(cjk));
+        let lines = render_lines(&mut model, 80, 16);
+        let preview = lines
+            .iter()
+            .find(|row| row.contains("1 queued"))
+            .expect("preview row renders");
+        assert!(
+            preview.contains('…'),
+            "the truncation marker renders inside the row: {preview:?}"
+        );
+        // The marker marks a REAL cut: fewer queued glyphs render than were
+        // queued (buffer_rows stringify each wide char plus its spacing
+        // cell, so the row's own string length is not a cell count).
+        let rendered = preview.matches('\u{4ff5}').count() + preview.matches('\u{53e5}').count();
+        assert!(
+            rendered < 40,
+            "the truncation actually cut queued glyphs (rendered {rendered}/40): {preview:?}"
+        );
+    }
+
+    #[test]
+    fn test_queue_preview_yields_on_eight_row_terminal() {
+        // Contract 223 2026-09-29b revision (review F-9): at exactly 8 rows
+        // (the shortest non-short height) the band stack plus the content
+        // floor fills the frame exactly — the preview must YIELD rather
+        // than push the Layout solver into squeezing some other band, and
+        // the footer band stays byte-identical to its own projection.
+        let mut model = Model::new();
+        model.prompt = "hi".to_owned();
+        assert!(model.queued.push("only".to_owned()));
+        let lines = render_lines(&mut model, 80, 8);
+        let text = text_content(&lines);
+        assert!(
+            !text.contains("1 queued") && !text.contains("only"),
+            "the preview yields on the 8-row terminal: {lines:?}"
+        );
+        let expected_footer = footer_rows(&mut model, 80);
+        assert_eq!(
+            &lines[lines.len() - expected_footer.len()..],
+            expected_footer.as_slice(),
+            "the footer band is intact below the yielded preview: {lines:?}"
+        );
     }
 
     #[test]

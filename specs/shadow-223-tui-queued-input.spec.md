@@ -23,19 +23,43 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
   全部缓冲进 prompt LineEdit；Up/Down 保持时间线滚动（131 语义不变）
 - Enter=入队：运行中 Submit 不再吞、不中断；非空行 push 进 Model 的排队状态
   （FIFO），输入栏清空；空行无动作
+  <!-- 修订 2026-09-29b（60820ea 评审 F-4/F-11 清偿）: 入队行先 trim 再入队——
+  与 idle 提交同形（idle 路径 text.trim() 后入史/路由），排队与否不再改变
+  history.jsonl 与会话 JSONL 的字节；同修订：idle Submit 臂提交即清补全脏标记
+  （902d26d 姊妹面——脏标记不得跨回合边界存活，否则回合结束后 idle 去抖臂对
+  回合中缓冲/回填的斜杠文本无键自开补全菜单劫持 Up/Down） -->
 - 队列状态单一来源：排队状态收敛为 Model 上的一个具名队列结构（带容量帽的
   FIFO），入队/取队首/回填/清空四个操作只经该结构——P2 的注入排水将消费
   同一队列，不另设第二数据源
 - 斜杠命令受理：busy_refusal_for 命中的 idle-only 命令（/resume//rewind）
   入队即拒——提示原样、行保留输入栏、不入队；其余行（含普通斜杠命令）受理
+  <!-- 修订 2026-09-29b（60820ea 评审 F-12 清偿）: /compact select（199 宿主
+  模态 pivot picker）同列入队即拒——host-modal 命令族纪律对齐，模态不随排水
+  弹开、其后队列不因此搁浅 -->
 - 队列预览：输入栏下方带区一行式预览（计数+最新条文本，超长截断），无排队
   时零渲染痕迹；禁止遮盖输入栏与 footer 状态栏（010 卡片带区纪律同族约束）
+  <!-- 修订 2026-09-29b（60820ea 评审 F-3/F-10/F-9 清偿）: 截断按 display
+  width（unicode-width，复用 truncate_to_width 纪律——char 计数对 CJK 连未
+  触发截断也 cell 溢出裁尾）；预览文本内嵌换行归一为可见分隔（单行 Span 遇
+  \n 图素过滤致两词粘连）；带栈余量守卫——非 short 但高度不足以在保住
+  content 地板与 footer 的前提下容纳预览行时预览让位（不渲染），Layout 求解
+  器不得因预览行挤压任何 chrome 带 -->
 - 排水：回合完成臂在收尾前取队首，非空则以该行作为下一回合的提交行继续
   驱动；排水路径复用 route_submit 单点路由（命令行按命令执行、prompt 行发给
   模型，与 idle 提交同语义），队列排空后回归 idle 循环
+  <!-- 修订 2026-09-29b（60820ea 评审 F-1 清偿）: 「队列排空后回归 idle」为
+  硬语义——命令行（Handled 路由）排水后继续取下一队首直至排空，不得以
+  Handled 为出口搁浅队尾；prompt 提交失败（submit_prompt Err）同样继续排水；
+  队列非空时 idle 态零滞留。修订 2026-09-29b（F-2 清偿）: 回合失败（provider
+  错误等 Err 面）不排水——剩余队列与中断同形回填编辑栏，护住文本不逐行烧给
+  失败的 provider；spec 排水语义仅覆盖回合完成（Ok 面） -->
 - Esc 恒中断（197 冻结语义不动）；Interrupt 臂置位 cancel 后把队列整体回填
   输入栏——多条以换行拼接、光标移至文本尾、队列清空、即时画一帧（176 Input
   臂 DrawNow 已有）
+  <!-- 修订 2026-09-29b（60820ea 评审 F-5 清偿）: 回填保留未提交草稿——编辑
+  栏既有草稿非空时以「队列在前、草稿在后」换行连接后整体replace（光标仍在
+  文本尾），与 F-2 失败回填共用同一合并助手；223 前中断时编辑栏恒空，草稿
+  丢失面系本合约新造，文本永不因取消/失败丢失为硬语义 -->
 - 渲染策略零新增：入队/回填/预览变更走既有 WakeKind::Input 即时画面
 - wire/协议零改动：队列是纯 CLI 内存状态，不进会话 JSONL、不加 EventKind、
   不动 wire 版本与会话 resume 语义（resume 后队列为空）
@@ -143,3 +167,36 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
   假设 一回合正在运行且队列为空
   当 按 Esc
   那么 回合中断且输入栏内容保持不变
+
+场景: 排水命令行后队列继续排空（critical）
+  标签: critical
+  测试: test_command_drain_keeps_draining_queue
+  假设 运行中已依次入队 "/status" 与 "follow up"
+  当 运行回合完成且 "/status" 按命令路由执行
+  那么 "follow up" 无需用户操作即作为下一回合发出
+  并且 排队预览归零回归 idle
+
+场景: 回合失败队列回填不排水且保留草稿
+  测试: test_queue_restore_keeps_draft
+  假设 队列已有排队行且编辑栏存在未提交草稿
+  当 失败/中断回填触发
+  那么 队列清空且编辑栏为「队列行在前、草稿在后」的换行拼接
+  并且 光标位于文本尾
+
+场景: 补全菜单不随回合结束自开
+  测试: test_mid_turn_typing_does_not_open_completion_menu
+  假设 idle 键入开启回合（补全脏标记已武装）且回合中键入斜杠前缀草稿
+  当 回合完成回到 idle 并越过补全去抖窗
+  那么 补全菜单不出现且 Up/Down 保持历史走查语义
+
+场景: 预览截断按显示宽度
+  测试: test_queue_preview_truncates_by_display_width
+  假设 排队最新条为超宽 CJK 文本
+  当 渲染一帧
+  那么 预览行显示宽度不超过终端列数且计数前缀与截断标记可见
+
+场景: 短屏排队预览让位
+  测试: test_queue_preview_yields_on_eight_row_terminal
+  假设 终端恰 8 行且已入队 1 条
+  当 渲染一帧
+  那么 预览行不渲染且 footer 状态行与输入栏逐行完好

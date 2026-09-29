@@ -1315,9 +1315,16 @@ mod live_stream_gateway {
     fn live_delta_stream(
         flag: Arc<AtomicBool>,
     ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+        // Contract 223 2026-09-29b revision (review F-13): the stream ends
+        // usage-then-finish like every other gateway in this file — without
+        // the usage frame the deepseek adapter fails the turn ("stream ended
+        // without usage"), and the queued-drain scenarios were silently
+        // pinned to the FAILED-turn face instead of the spec's completed
+        // turn.
         #[derive(Debug)]
         enum Phase {
             Delta,
+            Usage,
             Finish,
             Done,
         }
@@ -1326,15 +1333,21 @@ mod live_stream_gateway {
                 Phase::Delta => Some((
                     Ok(Event::default()
                         .data(r#"{"choices":[{"delta":{"content":"LIVE-DELTA-0"}}]}"#)),
-                    (flag, Phase::Finish),
+                    (flag, Phase::Usage),
                 )),
-                Phase::Finish => {
+                Phase::Usage => {
                     loop {
                         if flag.load(Ordering::SeqCst) {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
+                    Some((
+                        Ok(Event::default().data(USAGE_FRAME)),
+                        (flag, Phase::Finish),
+                    ))
+                }
+                Phase::Finish => {
                     Some((Ok(Event::default().data(FINISH_FRAME)), (flag, Phase::Done)))
                 }
                 Phase::Done => None,
@@ -1604,16 +1617,22 @@ async fn release_gateway(port: u16) {
     assert!(released.status().is_success());
 }
 
-/// Polls until the gateway has served `wanted` chat requests: the drain
-/// chain fires follow-up turns with NO further release — once the flag is
-/// set, every later request completes immediately.
-async fn wait_gateway_hits(gateway: &live_stream_gateway::Gateway, wanted: usize) {
+/// Polls until some served request body carries `needle`. The auto-title
+/// request (contract 192) races the drain chain at the provider boundary,
+/// so positional body indices are not stable — a content needle is.
+async fn wait_body_containing(gateway: &live_stream_gateway::Gateway, needle: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while gateway.hits.load(std::sync::atomic::Ordering::SeqCst) < wanted {
+    loop {
+        {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            if bodies.iter().any(|body| body.contains(needle)) {
+                return;
+            }
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "gateway never served {wanted} requests (hits={})",
-            gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
+            "no request body ever carried {needle:?} ({} requests)",
+            gateway.bodies.lock().expect("bodies").len(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1624,6 +1643,28 @@ fn type_line(child: &mut std::process::Child, line: &str) {
     let stdin = child.stdin.as_mut().expect("stdin");
     stdin.write_all(line.as_bytes()).expect("write");
     stdin.flush().expect("flush");
+}
+
+/// Polls until the activity row RE-RENDERS `idle` (a NEW occurrence over
+/// `baseline` in the accumulated buffer). A plain `wait_for("idle")` is
+/// vacuous here: the boot frame already carries the word, so the needle
+/// matches before the turn ever finishes (2026-09-29b review fix). The
+/// run→idle transition rewrites the row, so exactly one new occurrence
+/// lands when the loop actually returns to idle.
+fn wait_idle_arrival(reader: &OutputReader, baseline: usize, what: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        let count = now.matches("idle").count();
+        if count > baseline {
+            return now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never returned to idle after {what} (idle x{count}, baseline {baseline}): {now:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1664,6 +1705,18 @@ async fn test_mid_turn_enter_enqueues_without_interrupt() {
         !screen.contains("interrupted"),
         "no interrupt marker mid-queue: {screen:?}"
     );
+    // Contract 223 2026-09-29b revision (review F-6): the queued text is
+    // pinned by an occurrence count — per-character typing never lands a
+    // contiguous word in the byte stream, so the ONLY contiguous render of
+    // "check" is the queue preview's. (The spec's other clause — the editor
+    // CLEARS — is not provable over an accumulated byte stream: a cleared
+    // editor rewrites cells as spaces and the old bytes never leave; the
+    // drain-side test pins the queued text's actual submission instead.)
+    assert_eq!(
+        screen.matches("check").count(),
+        1,
+        "the queue preview carries the queued text: {screen:?}"
+    );
     assert_eq!(
         gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -1678,16 +1731,20 @@ async fn test_mid_turn_enter_enqueues_without_interrupt() {
 async fn test_queued_prompt_autosubmits_after_turn() {
     // Contract 223: when the turn finishes with a queued head line, the
     // drain chain drives the next turn with it — provable at the provider
-    // boundary: request 2's body carries the queued text.
+    // boundary: a later request's body carries the queued text. (The
+    // 2026-09-29b revision pins the CONTENT, not a positional index: the
+    // auto-title request races the drain at the provider boundary, and the
+    // completed-turn fixture now serves usage so this is the spec's
+    // completed-turn face, not the failed-turn one.)
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "summarize results\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
     release_gateway(gateway.port).await;
-    wait_gateway_hits(&gateway, 2).await;
+    wait_body_containing(&gateway, "summarize results").await;
     let bodies = gateway.bodies.lock().expect("bodies");
     assert!(
-        bodies.len() >= 2 && bodies[1].contains("summarize results"),
-        "the drained head line drives the next turn ({} requests)",
+        bodies.len() >= 2,
+        "the drain fired a second request ({} requests)",
         bodies.len()
     );
     let _ = reader.snapshot();
@@ -1696,27 +1753,32 @@ async fn test_queued_prompt_autosubmits_after_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_multiple_queued_prompts_drain_fifo() {
     // Contract 223: multiple queued lines drain strictly in FIFO order —
-    // request 2 carries only the head, request 3 carries the tail.
+    // the first request carrying queued content carries the head only, and
+    // the tail's request lands strictly later. (The 2026-09-29b revision
+    // pins order via body POSITIONS of the content needles: the auto-title
+    // request races the drains at the provider boundary, and positional
+    // indices like bodies[1]/bodies[2] were only stable while the fixture
+    // turned every round into a failure.)
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "first task\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
     type_line(guard.0.as_mut().expect("child"), "second task\r");
     wait_for(&reader, "2 queued", Duration::from_secs(5));
     release_gateway(gateway.port).await;
-    wait_gateway_hits(&gateway, 3).await;
+    wait_body_containing(&gateway, "second task").await;
     let bodies = gateway.bodies.lock().expect("bodies");
+    let head = bodies
+        .iter()
+        .position(|body| body.contains("first task"))
+        .expect("the head line drained");
+    let tail = bodies
+        .iter()
+        .position(|body| body.contains("second task"))
+        .expect("the tail line drained");
+    assert!(head < tail, "FIFO order: head at {head}, tail at {tail}");
     assert!(
-        bodies.len() >= 3,
-        "both queued lines drained ({} requests)",
-        bodies.len()
-    );
-    assert!(
-        bodies[1].contains("first task") && !bodies[1].contains("second task"),
-        "the head line drains first"
-    );
-    assert!(
-        bodies[2].contains("second task"),
-        "the tail line drains second"
+        !bodies[head].contains("second task"),
+        "the head request carries only the head line"
     );
     let _ = reader.snapshot();
 }
@@ -1725,7 +1787,10 @@ async fn test_multiple_queued_prompts_drain_fifo() {
 async fn test_queued_command_line_routes_as_command() {
     // Contract 223: a queued slash command routes through the SAME
     // submit chain at drain time — the /status panel opens and the
-    // provider is never called again (a prompt would fire request 2).
+    // queued line never reaches the provider as a prompt. (The
+    // 2026-09-29b revision pins the negative via request BODIES: the
+    // auto-title request legally fires once the first turn completes, so
+    // a raw hit count can no longer mean "nothing drained".)
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "/status\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
@@ -1735,10 +1800,62 @@ async fn test_queued_command_line_routes_as_command() {
         screen.contains("esc close"),
         "the status panel opened (command routed, not a prompt): {screen:?}"
     );
-    assert_eq!(
-        gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a drained command never reaches the provider"
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let bodies = gateway.bodies.lock().expect("bodies");
+    assert!(
+        bodies.iter().all(|body| !body.contains("/status")),
+        "the drained command never reaches the provider ({} requests)",
+        bodies.len()
+    );
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_command_drain_keeps_draining_queue() {
+    // Contract 223 2026-09-29b revision (review F-1): "queue drained, then
+    // idle" is the hard exit — a drained COMMAND does not strand the lines
+    // queued behind it. /status drains, routes as a command (the panel
+    // opens) and the chain keeps popping: "follow up" starts the next turn
+    // with NO user keystroke, provable at the provider boundary, and the
+    // session lands idle with the queue empty.
+    let (gateway, mut guard, reader) = parked_turn().await;
+    type_line(guard.0.as_mut().expect("child"), "/status\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    type_line(guard.0.as_mut().expect("child"), "follow up\r");
+    wait_for(&reader, "2 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    let screen = wait_for(&reader, "esc close", Duration::from_secs(10));
+    assert!(
+        screen.contains("esc close"),
+        "the command drained and opened the panel: {screen:?}"
+    );
+    wait_body_containing(&gateway, "follow up").await;
+    // The drained prompt's turn ran to its stream: the response block
+    // renders once per turn, so a SECOND contiguous LIVE-DELTA-0 marks the
+    // follow-up's stream (the parked flag releases every frame at once,
+    // so the stream end and the turn boundary are effectively joint). The
+    // activity row is NOT a marker here: an idle→run→idle cycle at the
+    // same row position re-renders nothing (diff skip), which is exactly
+    // the vacuity class this revision removes.
+    let delta_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("LIVE-DELTA-0").count() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < delta_deadline,
+            "the drained follow-up never streamed (delta x{}): {now:?}",
+            now.matches("LIVE-DELTA-0").count(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let bodies = gateway.bodies.lock().expect("bodies");
+    assert!(
+        bodies.iter().all(|body| !body.contains("/status")),
+        "the command never reaches the provider ({} requests)",
+        bodies.len()
     );
     let _ = reader.snapshot();
 }
@@ -1746,26 +1863,54 @@ async fn test_queued_command_line_routes_as_command() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_interrupt_restores_queue_into_prompt() {
     // Contract 223: Esc interrupts (contract 197 unchanged) AND the queued
-    // lines restore into the editor — "alpha" was never on screen before
-    // (the preview shows only the newest line), so its appearance proves
-    // the restore. The cancelled turn drains nothing.
+    // lines restore into the editor. The 2026-09-29b revision (review F-8)
+    // asserts by OCCURRENCE DELTAS against a pre-Esc snapshot: the
+    // accumulated pty buffer already carries "alpha"/"beta" from the queue
+    // previews, so a plain `contains` is vacuously true (deleting the
+    // restore implementation left this test green). Only NEW contiguous
+    // renders of the words — the restored editor rows — prove the restore;
+    // per-character typing never lands a contiguous word in the byte
+    // stream, so the pre-Esc counts are exactly the preview renders.
+    // The draft phase (review F-5) also pins that an unsubmitted mid-turn
+    // draft SURVIVES the restore, re-rendered after the queue lines.
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "alpha\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
     type_line(guard.0.as_mut().expect("child"), "beta\r");
     wait_for(&reader, "2 queued", Duration::from_secs(5));
+    type_line(guard.0.as_mut().expect("child"), "todo");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = reader.snapshot();
+    let count = |text: &str, needle: &str| text.matches(needle).count();
+    // "alpha" pins the restore (its only contiguous render so far is the
+    // queue preview; the editor row adds a second). "todo" pins the F-5
+    // draft survival (per-character typing never rendered it contiguously).
+    // "beta" is deliberately NOT a needle: the diff renderer may split a
+    // restored word across runs when only part of the row's cells change.
+    let (alpha_before, todo_before) = (count(&before, "alpha"), count(&before, "todo"));
     type_line(guard.0.as_mut().expect("child"), "\x1b");
-    let screen = wait_for(&reader, "alpha", Duration::from_secs(5));
-    assert!(
-        screen.contains("alpha") && screen.contains("beta"),
-        "the queue restores into the editor on interrupt: {screen:?}"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let screen = loop {
+        let now = reader.snapshot();
+        if count(&now, "alpha") > alpha_before && count(&now, "todo") > todo_before {
+            break now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the queue never restored into the editor (alpha {alpha_before}/{}, \
+             todo {todo_before}/{}): {now:?}",
+            count(&now, "alpha"),
+            count(&now, "todo"),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "a cancelled turn drains nothing"
     );
+    let _ = screen;
     let _ = reader.snapshot();
 }
 
@@ -1773,7 +1918,11 @@ async fn test_interrupt_restores_queue_into_prompt() {
 async fn test_busy_refusal_command_rejected_from_queue() {
     // Contract 223: an idle-only command (/resume, contract 192) refuses
     // at enqueue time — the refusal notice renders, the line stays in the
-    // editor for the idle submit, and the queue stays empty.
+    // editor for the idle submit, and the queue stays empty. The
+    // 2026-09-29b revision (review F-8) proves "the line stays"
+    // FUNCTIONALLY: after the turn ends, a bare Enter submits the surviving
+    // "/resume" and the picker opens — the accumulated pty buffer cannot
+    // prove survival (its bytes never leave), only a route can.
     let (gateway, mut guard, reader) = parked_turn().await;
     // The line arrives as one bracketed paste (one Insert) so "/resume"
     // paints contiguously; Enter then hits the enqueue gate.
@@ -1795,9 +1944,26 @@ async fn test_busy_refusal_command_rejected_from_queue() {
         !screen.contains("1 queued"),
         "the refused line never queues: {screen:?}"
     );
-    assert!(screen.contains("/resume"), "the line stays in the editor");
     release_gateway(gateway.port).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The idle boundary has no render marker an accumulated buffer can
+    // prove (a run→idle cycle at the same row re-renders nothing), so the
+    // surviving line is submitted with a RETRY handshake: each early Enter
+    // mid-turn just re-refuses (the notice re-renders, the line stays),
+    // and the first Enter after the boundary opens the picker.
+    let mut picker = String::new();
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        type_line(guard.0.as_mut().expect("child"), "\r");
+        let snap = reader.snapshot();
+        if snap.contains("Resume session") {
+            picker = snap;
+            break;
+        }
+    }
+    assert!(
+        picker.contains("Resume session"),
+        "the refused line survived to the idle submit (picker opened): {picker:?}"
+    );
     let _ = reader.snapshot();
 }
 
@@ -1828,6 +1994,13 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
     // Contract 223 x 142: mid-turn typing is buffering, not editing-for-
     // completion — the slash prefix must NOT pop the completion menu (the
     // menu would own Up/Down and the 902d26d hijack shape returns).
+    // The 2026-09-29b revision (reviews F-8/F-11) makes the guard REAL in
+    // both windows: mid-turn, AND after the turn — the boot prompt's idle
+    // typing armed `completion_dirty`, the submit no longer clears it only
+    // if the F-11 fix regresses, and the slash draft sitting in the editor
+    // at turn end would then let the idle debounce arm pop the menu with
+    // zero keystrokes. The negative assertion runs after the turn settles
+    // past the 120ms debounce window, where that regression manifests.
     let (gateway, mut guard, reader) = parked_turn().await;
     // One bracketed paste (one Insert) so "/sta" paints contiguously —
     // incrementally typed characters never land as one run in the pty
@@ -1844,7 +2017,16 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
         "the completion menu never opens mid-turn: {screen:?}"
     );
     release_gateway(gateway.port).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let idle_baseline = reader.snapshot().matches("idle").count();
+    wait_idle_arrival(&reader, idle_baseline, "the turn");
+    // Settle past the idle debounce window (contract 152: 120ms after the
+    // last key) — a regressed dirty flag pops the menu here.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = reader.snapshot();
+    assert!(
+        !after.contains("(1/"),
+        "the completion menu never opens after the turn either: {after:?}"
+    );
     let _ = reader.snapshot();
 }
 
@@ -1854,17 +2036,20 @@ async fn test_interrupt_without_queue_unchanged() {
     // exactly the old shape — the turn unwinds to idle and nothing is
     // restored into the editor.
     let (_gateway, mut guard, reader) = parked_turn().await;
+    // The 2026-09-29b revision (review F-8 sibling): the boot frame already
+    // carries the `idle` word, so a plain wait_for("idle") returns before
+    // the interrupt ever lands — the unwind is pinned by a NEW occurrence
+    // (the activity row's run→idle re-render).
+    let idle_baseline = reader.snapshot().matches("idle").count();
     type_line(guard.0.as_mut().expect("child"), "\x1b");
-    let screen = wait_for(&reader, "idle", Duration::from_secs(5));
-    assert!(
-        screen.contains("idle"),
-        "the turn unwinds to idle: {screen:?}"
-    );
-    assert!(
-        !screen.contains(" queued"),
-        "nothing was queued, nothing restored: {screen:?}"
-    );
+    let screen = wait_idle_arrival(&reader, idle_baseline, "the bare interrupt");
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = reader.snapshot();
+    assert!(
+        !after.contains(" queued"),
+        "nothing was queued, nothing restored: {after:?}"
+    );
+    let _ = screen;
     let _ = reader.snapshot();
 }
 
