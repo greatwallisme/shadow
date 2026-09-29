@@ -30,9 +30,10 @@ estimate: 1d
   空格形由宿主 `host_args_notice` 以「不收参数」提示承接（2026-09-14 评审修订：dispatcher 的
   "unknown command `/mcp`" 会误述裸命令可用），冒号形与词边界外 token 仍走 dispatcher 未知命令；
   `mcp_panel_from` 的 focus 参数与未知名错误分支随之删除。
-- **面板滚动跟随光标（2026-09-14 评审修订，推翻排除项「滚动待真实规模」）**：工具描述行把展开
-  渲染行数加倍、可超 pane 内高（pane 定高钳到屏高）——`draw_bottom_pane` 增加光标渲染行窗
-  `follow` 参数，内容溢出时滚动窗口钉住光标行（名字行 + 描述行整体可见），领先行滚出；
+- **面板滚动跟随光标（2026-09-14 评审修订，推翻排除项「滚动待真实规模」；2026-09-29b 归真：
+  pane 定高现钳到卡片带区而非屏高，承载函数更名 `draw_floating_card`（原 `draw_bottom_pane`））**：
+  工具描述行把展开渲染行数加倍、可超 pane 内高——光标渲染行窗 `follow` 参数在内容
+  溢出时滚动窗口钉住光标行（名字行 + 描述行整体可见），领先行滚出；
   导航行模型不变（`rows()` 仍每工具一个导航单元），不发明翻页键位。
 - **报告结构携带工具描述（2026-09-14 修订）**：`McpServerReport.tools` 从 `Vec<String>` 改为
   `Vec<McpToolSummary>`（`name` + `description`，描述取自 `McpToolInfo`；注册顺序、077 幸存者
@@ -182,7 +183,8 @@ estimate: 1d
   当 光标钉在末位工具（导航行 8）后 TestBackend 渲染
   那么 光标工具的名字行与描述行均可见、领先行（server 行与首工具行）滚出窗口、
     pane 定高钳到卡片带区（2026-09-29 修订：运行状态行上方，010 纪律；
-    `draw_bottom_pane` 以光标渲染行窗计算滚动偏移、导航行模型 `rows()` 不变）
+    `draw_floating_card`（2026-09-29b 更名自 draw_bottom_pane）以光标渲染行窗计算
+    滚动偏移、导航行模型 `rows()` 不变）
 
 场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
   测试:

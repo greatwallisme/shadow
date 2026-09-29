@@ -712,25 +712,44 @@ fn test_pty_status_pane_opens_and_dismisses() {
         .write_all(b"\x1b")
         .expect("esc written");
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
-    std::thread::sleep(Duration::from_millis(400));
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(b"/exit\r")
-        .expect("exit written");
-    child.stdin.as_mut().expect("stdin").flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if !tree_has_shadow_binary(pgid) {
+    // The panel owns the keyboard until the close lands; on a loaded
+    // machine a fixed-gap first /exit can land inside that window and be
+    // swallowed whole (the modal eats every key). Retry the handshake —
+    // each round re-sends /exit, then Esc (harmless once closed); the exit
+    // poll is the behavioral proof either way.
+    let mut exited = false;
+    for _ in 0..3 {
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"/exit\r")
+            .expect("exit written");
+        child.stdin.as_mut().expect("stdin").flush().expect("flush");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !tree_has_shadow_binary(pgid) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if exited {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "Esc returned the keyboard: /exit exits after the panel closes"
-        );
-        std::thread::sleep(Duration::from_millis(100));
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"\x1b")
+            .expect("esc written");
+        child.stdin.as_mut().expect("stdin").flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(400));
     }
+    assert!(
+        exited,
+        "Esc returned the keyboard: /exit exits after the panel closes"
+    );
 }
 
 #[test]

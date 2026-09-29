@@ -150,6 +150,15 @@ estimate: 3d
   那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
     footer 状态栏完整可见（挂起的编辑器带仅剩上下分隔线为预期形态）
 
+场景: 矮终端键位提示尾锚可见（2026-09-29b 评审修订）
+  测试: test_status_pane_small_terminal_keeps_close_hint
+  层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 内容行数超过卡片内高的 /status 面板（矮终端）
+  当 TestBackend 渲染
+  那么 尾锚滚动窗口保住 `esc close` 键位行与最新状态行、
+    被裁的只有头部内容行（关闭线索绝不静默消失）
+
 场景: /status 不泄漏为提示词
   测试: test_status_routed_not_prompted
   当 用户提交 /status
