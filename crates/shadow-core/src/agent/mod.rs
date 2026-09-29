@@ -573,6 +573,14 @@ pub struct AgentLoop {
     /// without borrowing the agent. `CacheDiagnostics` stays the single
     /// computation source — the snapshot is only its publication channel.
     hit_rate_snapshot: HitRateSnapshot,
+    /// Live compaction-round flag (contract 027 revision 2026-09-29b): set
+    /// for the duration of an AUTO threshold round's summary request and
+    /// cleared on both outcomes, so the TUI turn ticker lights the dedicated
+    /// `compacting` word mid-turn without borrowing the agent (the same
+    /// live-handle family as the ctx/hit snapshots — the pinned `run_turn`
+    /// future holds the `&mut`). Manual faces keep their host-side flag;
+    /// micro rounds are mechanical-instant and never set it.
+    compaction_active: Arc<std::sync::atomic::AtomicBool>,
     /// Child records already live-forwarded during a tool segment (review
     /// fix 187-F7 / 188-F6; 2026-09-26 doc revision AG-2b): record-identity
     /// fingerprints ([`shadow_protocol::subagent_record_key`] — attribution
@@ -728,6 +736,7 @@ impl AgentLoop {
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
             hit_rate_snapshot: HitRateSnapshot::new(),
+            compaction_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_forwarded: std::collections::HashSet::new(),
         };
         // The window publishes at birth: a handle taken before the first
@@ -1188,6 +1197,16 @@ impl AgentLoop {
     #[must_use]
     pub fn hit_rate_snapshot(&self) -> HitRateSnapshot {
         self.hit_rate_snapshot.clone()
+    }
+
+    /// The live compaction-round handle (contract 027 revision 2026-09-29b):
+    /// the same read-shape as the ctx/hit snapshots — the turn ticker holds
+    /// this `Arc` across the pinned run future and lights the TUI's
+    /// `compacting` word from the atomic while an AUTO threshold round's
+    /// summary request is in flight.
+    #[must_use]
+    pub fn compaction_active_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.compaction_active)
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -8384,6 +8403,74 @@ mod tests {
             loop_.messages().len(),
             before + 2,
             "the store grew by the exchange only"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_threshold_round_lights_compaction_active_flag() {
+        // The auto round's live feedback face (contract 027 revision
+        // 2026-09-29b): the flag is lit for the duration of the summary
+        // request and cleared on the success arm — the TUI turn ticker reads
+        // it mid-turn to swap the bare `run` word for `compacting`.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(
+            super::ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![ProviderChunk::Text {
+                    text: "scripted summary".to_owned(),
+                }]],
+            )
+            .with_delay(std::time::Duration::from_millis(200)),
+        );
+        // A 25K window degenerates the threshold arithmetic, so the round
+        // fires on the first driver call regardless of message sizes (the
+        // same shape the resume-counter tests use to force a round).
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), cwd)),
+        )
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::with_provider(
+                25_000,
+                crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+                provider,
+            )),
+            crate::compaction::FileState::default(),
+            None,
+        );
+        loop_.inject("seed the conversation").expect("injects");
+        let flag = loop_.compaction_active_handle();
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Relaxed),
+            "the flag starts cleared"
+        );
+        let sampler_flag = Arc::clone(&flag);
+        let sampler = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if sampler_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        });
+        let mut events = Vec::new();
+        loop_.compact_for_turn(&mut events).await;
+        assert!(
+            sampler.await.unwrap_or_default(),
+            "the flag was observed lit during the summary request"
+        );
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Relaxed),
+            "the flag clears after the round (success arm)"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "the round actually fired (the sampling was not vacuous)"
         );
     }
 

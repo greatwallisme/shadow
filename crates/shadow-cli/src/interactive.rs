@@ -1476,8 +1476,7 @@ pub(crate) async fn run_partial_compact_command(
     let child = fork.map_err(|e| format!("session fork failed: {e} (session {sid})"))?;
     // The round: engine + hook dispatch through the emit anchor (the
     // manual-compaction face fires post_compact exactly like /compact).
-    let (window, max_output) = (agent.context_window(), agent.resolved_max_output_tokens());
-    let compactor = shadow_core::compaction::Compactor::truncating_with_window(window, max_output);
+    let compactor = agent.production_compactor();
     let engine_events = agent
         .compact_partial_session(
             &compactor,
@@ -4454,7 +4453,14 @@ async fn event_loop(
                     };
                     if let Some(text) = installed {
                         prompt.replace_text(&text);
-                        completion_dirty = true;
+                        // Recalled text is NOT typed input (contract 196
+                        // revision 2026-09-29): it must not open the
+                        // completion menu — a slash-command entry would open
+                        // it, and with the menu open Up/Down belong to the
+                        // menu (142), permanently trapping the recall walk.
+                        // Closing an already-open menu keeps one owner for
+                        // the keys until the next real edit.
+                        menu = None;
                     }
                 }
             }
@@ -4713,14 +4719,11 @@ async fn submit_route(
             return RouteOutcome::Handled;
         }
         SubmitRoute::Compact(instructions) => {
-            // The window is resolved BEFORE the future pins the
-            // agent mutably: one resolution, both consumers
+            // The production compactor resolves the loop's own (window,
+            // output-ceiling) pair and carries the LLM summary generator
+            // (contract 027 revision): one resolution, both consumers
             // (shadow-144 discipline).
-            let window = agent.context_window();
-            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
-                window,
-                agent.resolved_max_output_tokens(),
-            );
+            let compactor = agent.production_compactor();
             model.activity = Activity {
                 running: true,
                 compacting: true,
@@ -5546,6 +5549,10 @@ async fn drive_turn(
     // ticker reads the tenths-of-a-percent rate mid-turn instead of
     // waiting for the completion arm's full refresh_stats.
     let hit_rate_snapshot = agent.hit_rate_snapshot();
+    // Live compaction flag (contract 027 revision 2026-09-29b): same handle
+    // family again — the ticker lights the `compacting` word while an AUTO
+    // threshold round's summary request is in flight mid-turn.
+    let compaction_flag = agent.compaction_active_handle();
     // The producer-side event mirror (contract 213 revision): taken BEFORE
     // the turn future borrows the agent — after a broadcast lag it is the
     // only complete view of the running turn, and the flusher re-baselines
@@ -5860,6 +5867,14 @@ async fn drive_turn(
                 // every usage chunk, so the footer follows within one tick
                 // instead of freezing until the completion arm.
                 model.stats.cache_hit = hit_rate_snapshot.get();
+                // The auto-compaction round lights the dedicated spinner word
+                // (contract 027 revision 2026-09-29b): read from the same
+                // live-handle family — the run future pins `&mut agent`, so
+                // the ticker reads the atomic.
+                let compacting_before = model.activity.compacting;
+                model.activity.compacting = compaction_flag
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let compacting_flip = model.activity.compacting != compacting_before;
                 let dialog_parked = model.approval.is_some();
                 if !dialog_parked {
                     model.activity = model
@@ -5875,7 +5890,7 @@ async fn drive_turn(
                     .is_multiple_of(shadow_tui::render::ACTIVITY_BLINK_TICKS);
                 if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
                     && !dialog_parked
-                    && (frame_dirty || model.stats != stats_before || blink_flip)
+                    && (frame_dirty || model.stats != stats_before || blink_flip || compacting_flip)
                 {
                     frame_dirty = false;
                     if terminal
@@ -7792,6 +7807,13 @@ fn current_branch() -> String {
 /// (`PermissionMode.label()`) is its only footer surface.
 fn refresh_stats(agent: &AgentLoop, model: &mut Model, branch: &str) {
     let (used, window) = agent.ctx_snapshot().get();
+    // The compacting word resets through the same live-handle family
+    // (contract 027 revision 2026-09-29b): rounds run inside `run_turn`, so
+    // at idle and post-turn sync points the flag is already cleared — this
+    // line makes that invariant structural instead of assumed.
+    model.activity.compacting = agent
+        .compaction_active_handle()
+        .load(std::sync::atomic::Ordering::Relaxed);
     // The hit rate rides the core-published snapshot handle (2026-09-10
     // revision of contract 176): the mid-turn run future pins `&mut agent`,
     // so the ticker can only read the atomics — same shape as the ctx
@@ -15104,7 +15126,10 @@ mod tests {
         // Structural reachability guard (contract 066): every mechanism the
         // R7 review found dead has at least one production (non-test) caller
         // after the fix — compact_session, end_session_compact,
-        // SessionStore::fork and the TruncatingGenerator production path.
+        // SessionStore::fork and the production compaction construction. The
+        // generator member changed with the 027 revision swap (2026-09-29):
+        // the production construction is with_provider / production_compactor;
+        // the truncating generator is a test double, not a mechanism member.
         let interactive =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive readable");
@@ -15121,8 +15146,12 @@ mod tests {
             "SessionStore::fork has a production caller"
         );
         assert!(
-            interactive_non_test.contains("truncating_with_window"),
-            "the production generator is constructed from the live loop's window"
+            interactive_non_test.contains("production_compactor"),
+            "the manual faces build the production (provider-backed) compactor"
+        );
+        assert!(
+            !interactive_non_test.contains("truncating_with_window"),
+            "the manual faces no longer hand-assemble the truncating generator"
         );
         let agent_src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -15153,32 +15182,55 @@ mod tests {
             agent_non_test.contains("end_session_compact(false)"),
             "compact_session drives end_session_compact in production"
         );
+        // The assembly single source (contract 102/110): the parent AND child
+        // auto-compaction drivers install the production generator too — the
+        // swap's most important face, because auto rounds used to truncate
+        // silently here.
+        let subagent_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shadow-core/src/subagent/mod.rs"
+        ))
+        .expect("subagent source readable");
+        let subagent_non_test = subagent_src
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&subagent_src);
+        assert!(
+            subagent_non_test.contains("Compactor::with_provider"),
+            "the auto-compaction assembly installs the provider-backed generator"
+        );
+        assert!(
+            !subagent_non_test.contains("truncating_with_window"),
+            "no production assembly constructs the truncating generator"
+        );
     }
 
     #[test]
-    fn test_production_truncating_generator_default() {
-        // The default production constructor completes a full compaction:
-        // tokens shrink and the rebuilt list opens with a system summary
-        // message (contract 066).
+    fn test_production_generator_default_compacts_via_provider() {
+        // The production construction carries the LLM summary generator over
+        // the given provider (contract 027 revision; the 2026-09-29 swap
+        // retired the mechanical truncation all five production sites used to
+        // hand-assemble): the round issues ONE provider request and the
+        // provider's answer becomes the rebuilt conversation's summary —
+        // never a `role: text` join.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .expect("runtime");
         rt.block_on(async {
-            let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            let provider = shadow_core::agent::ScriptedProvider::new(
+                "summary-model",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "SCRIPTED SUMMARY BODY".to_owned(),
+                }]],
+            );
+            let compactor = shadow_core::compaction::Compactor::with_provider(
                 128_000,
                 shadow_core::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+                std::sync::Arc::new(provider),
             );
-            // Long enough that the joined conversation exceeds the 20K-token
-            // (80K-char) summary cap, so truncation genuinely shrinks the
-            // result.
-            let messages: Vec<shadow_provider::ChatMessage> = (0..300)
-                .map(|i| {
-                    shadow_provider::ChatMessage::text(
-                        "user",
-                        format!("message {i}: {}", "context ".repeat(120)),
-                    )
-                })
+            let messages: Vec<shadow_provider::ChatMessage> = (0..8)
+                .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
                 .collect();
             let outcome = compactor
                 .compact(
@@ -15193,22 +15245,22 @@ mod tests {
                 outcome.strategy,
                 shadow_core::compaction::CompactionStrategy::Full
             );
-            assert!(
-                outcome.tokens_after < outcome.tokens_before,
-                "tokens shrink ({} -> {})",
-                outcome.tokens_before,
-                outcome.tokens_after
-            );
             // The summary leads the rebuild at role=user with the marker
             // line (contract 173 role change — system before).
             let first = outcome.messages.first().expect("rebuilt");
             assert_eq!(first.role, "user");
+            let summary = first.content.as_deref().unwrap_or_default();
             assert!(
-                first
-                    .content
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with("[compacted session summary]")),
+                summary.starts_with("[compacted session summary]"),
                 "summary marker on the leading message"
+            );
+            assert!(
+                summary.contains("SCRIPTED SUMMARY BODY"),
+                "the summary is the provider's answer, not a mechanical join: {summary}"
+            );
+            assert!(
+                !summary.contains("message 0:"),
+                "the mechanical role: text join shape is gone: {summary}"
             );
         });
     }
@@ -19344,7 +19396,16 @@ mod tests {
     }
 
     fn test_agent(cwd: std::path::PathBuf) -> AgentLoop {
-        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![]));
+        // One scripted summary answer: the manual compact faces build the
+        // production provider-backed compactor (contract 027 revision), so a
+        // picker-driven round consumes a real summary request — an empty
+        // queue would fail the round with "no text".
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "scripted partial summary".to_owned(),
+            }]],
+        ));
         AgentLoop::new(
             provider,
             Arc::new(builtin_registry()),

@@ -1939,7 +1939,13 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         "fixture requires a session cwd distinct from the process cwd"
     );
     let boundary = ChildBoundary {
-        context_window: Some(8_000),
+        // Well above the auto-compaction threshold floor (reserve + guard):
+        // a degenerate window fires an auto round on EVERY turn, and since
+        // the 027 revision swap (2026-09-29) that round issues a real
+        // provider request — it would eat this fixture's scripted response
+        // and the selector would never settle. The inheritance face under
+        // test needs SOME window value, not a degenerate one.
+        context_window: Some(200_000),
         max_output_tokens: Some(1_024),
         turn_timeout: Some(std::time::Duration::from_secs(3)),
     };

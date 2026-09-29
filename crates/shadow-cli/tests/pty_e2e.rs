@@ -2413,3 +2413,98 @@ fn test_full_profile_interactive_renders_no_marker() {
     );
     drop(guard);
 }
+
+#[test]
+fn test_pty_up_recall_does_not_open_completion_menu() {
+    // Contract 196 revision 2026-09-29: recalled text is NOT typed input —
+    // it must not open the completion menu. With slash commands recorded
+    // verbatim, the newest entry after a /clear-style flow is itself a
+    // "/..." line; before the fix the recall opened the menu `(1/1)` and the
+    // open menu owned Up/Down (contract 142), permanently trapping the walk
+    // before any pre-command entry (tmux-reproduced: four Up presses stuck
+    // on `/clear`).
+    let root = std::env::temp_dir().join(format!(
+        "shadow-pty-history-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join(".shadow")).expect("history dir creates");
+    std::fs::write(
+        root.join(".shadow/history.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-09-29T00:00:01Z\",\"display\":\"plant a tree\",\"session\":\"seeded\"}\n",
+            "{\"ts\":\"2026-09-29T00:00:02Z\",\"display\":\"/status\",\"session\":\"seeded\"}\n",
+        ),
+    )
+    .expect("history seed writes");
+    let (child, reader) = spawn_shadow_in(&root, false);
+    let pgid = child.id() as libc::pid_t;
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b[A")
+        .expect("up written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let first = wait_for(&reader, "/status", Duration::from_secs(5));
+    // The input row renders `❯ ` once at boot; the recall patches only the
+    // text cells after it (`[21;3H/status`), so the joined "❯ /status" never
+    // appears in the diff-rendered byte stream (the multi-span CSI lesson) —
+    // the bare text patch IS the recall evidence.
+    assert!(
+        first.contains("/status"),
+        "the newest (slash) entry recalls into the input row: {first:?}"
+    );
+    assert!(
+        !first.contains("(1/1)"),
+        "the recall does NOT open the completion menu: {first:?}"
+    );
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b[A")
+        .expect("up written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let second = wait_for(&reader, "plant a tree", Duration::from_secs(5));
+    assert!(
+        !second.contains("(1/1)"),
+        "the walk continues past the command entry, menu-free: {second:?}"
+    );
+
+    // Clear the recalled line, then exit cleanly.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x15")
+        .expect("ctrl-u written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/exit\r")
+        .expect("exit written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !tree_has_shadow_binary(pgid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the keyboard stays free after menu-free recalls: /exit terminates"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

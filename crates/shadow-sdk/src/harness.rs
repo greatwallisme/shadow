@@ -378,11 +378,13 @@ impl AgentHarness {
 
     /// Runs a manual compaction round (contract 027; the `agent.compact`
     /// protocol method, SD-1): a thin consumer of the loop's
-    /// [`AgentLoop::manual_compaction_round`] — the recipe (truncating
-    /// compactor over the RESOLVED window, no provider round, emit-anchor
+    /// [`AgentLoop::manual_compaction_round`] — the recipe (production
+    /// provider-backed compactor over the RESOLVED window, emit-anchor
     /// dispatch so a `post_compact` hook fires) lives in core, shared with
     /// the CLI's `agent.compact` arm (contract 184 F3; the 2026-09-28 review
-    /// sank the hand-assembled copy that lived here).
+    /// sank the hand-assembled copy that lived here; the 2026-09-29 027
+    /// revision swap replaced the former mechanical truncation with the LLM
+    /// summary generator over the loop's provider).
     ///
     /// # Errors
     ///

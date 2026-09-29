@@ -32,6 +32,22 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   `Provider::stream_chat`）：输入为 keep-eligible 会话 + 摘要指令；请求显式
   `skip_cache_write: true` 不留缓存尾（原「fork 子代理复用父前缀=缓存命中」
   决策在此修订，理由见意图段）；`TruncatingGenerator` 降为无 provider 场景回退
+- [027 修订 2026-09-29] 生产接线补全（日落实现债）：上条承诺的唯一生产实现此前
+  **零生产调用方**——五个生产构造点（auto 装配父/子两处、TUI `/compact` 臂、
+  `/compact select`、`manual_compaction_round`）全部接截断生成器，属「承诺-实现
+  半途」。取证三证在案：临时探针（TruncatingGenerator 实际触发）、本地 provider
+  请求日志（/compact 时间窗零请求）、会话 JSONL 摘要为机械 `role: text` 拼接。
+  本修订全点换装：经单源生产构造 `Compactor::with_provider` /
+  `AgentLoop::production_compactor`，截断生成器退为测试替身与保留回退
+  （不再出现在任何生产构造点）
+- [027 修订 2026-09-29b] 自动轮活体反馈：阈值轮在 `run_turn` 内驱动，而 `compacting`
+  状态词此前只由手动 `/compact` 臂直置——自动轮发生时 TUI 只有回合本身的 `run` 词，
+  「正在压缩」与「正在等模型」不可区分。修订后 core 在阈值轮摘要请求期间置活体标志
+  （`compaction_active_handle`，`Arc<AtomicBool>`，与 176 的 ctx/hit 快照同族——
+  回合期 agent 被 future 独占，TUI ticker 靠预取句柄读原子），TUI turn ticker 与
+  `refresh_stats` 两处同步进活动行状态词：自动轮期间显示 `compacting Ns`，轮后回
+  `run Ns`，翻转当帧即重绘。micro 轮机械瞬时零模型请求，不置标志；手动面的直置
+  语义不变（臂自持 spinner select 循环，主循环同步点不在场，无双真冲突）。
 - 摘要请求反污染面：`ChatRequest.skip_cache_write`（serde skip-serializing，
   wire 零变化）→ anthropic 适配器据此不放消息级 marker（[027 修订 2026-09-11
   随 190] 根治原「移动 message marker 到倒数第二条」：one-shot 请求经
@@ -123,6 +139,15 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   假设 上下文接近 `autocompactThreshold`
   当 继续处理请求
   那么 触发压缩轮且事件流含 `pre_compact` / `post_compact`
+
+场景: 阈值轮点亮活体压缩标志（2026-09-29b 修订新增）
+  测试:
+    过滤: test_threshold_round_lights_compaction_active_flag
+    层级: 单元
+  假设 一个阈值算术退化（必然触发）的会话与延迟响应的摘要 provider
+  当 阈值轮驱动期间并发采样活体标志
+  那么 标志在摘要请求期间为真、轮后为假（成功臂清位）
+  并且 轮产生 Compaction 事件（采样非空转）
 
 场景: 摘要上限 20k
   测试:

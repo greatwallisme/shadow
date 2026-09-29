@@ -50,6 +50,11 @@ estimate: 2d
 - **CLI 接线**：CLI `build_agent` 把 `Compactor`（default_truncating）`Arc` 注入
   AgentLoop（新增字段或经方法装配）；交互/run/rpc 三模式经同一装配点，避免三处
   零散接线。`Compactor` 与 subagent 的 TaskRunner 装配同点（101），一次接线两能力。
+  [2026-09-29 修订] 注入的生成器随 027 修订（2026-09-29 生产接线补全）升级为
+  `LlmSummaryGenerator`——本条与「复用一个 Compactor 实例（default_truncating
+  生产路径）」中的 default_truncating 措辞废止；装配单源
+  `wire_runtime_capabilities_tuned` 与子代理 child 装配同步换装，驱动点/顺序/
+  单轮上限/尽力而为语义零变化。
 - **单源**：复用 `compaction::estimate_tokens_messages` 计量；`TIME_BASED_IDLE`、
   `AUTOCOMPACT_GUARD` 常量不变；不复刻压缩管线。
 - 零回归纪律：027/066 既有场景原样通过——`test_auto_compaction_trigger`、

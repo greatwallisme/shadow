@@ -70,6 +70,12 @@ estimate: 2d
   name 与 description 双列展示，选中行高亮；maxVisible=8（描述列成为一等菜单
   内容后行数补偿），宽度响应式=48 列下限与帧宽 3/5 取大再以帧宽封顶（窄终端
   全宽不越界；对照 CC 菜单约占终端宽一半以上）
+- **通知面多行渲染**（2026-09-29 修订）：notice 块的消息体按 `\n` 硬换行拆行渲染
+  与测量——换行是行边界，不参与词折行；长段仍在自身行内折行，高度测量与绘制同拆
+  同源（测量行数=绘制行数，滚动边界不漂）。缺陷取证：`/experimental` 旗标表
+  （`join("\n")` 多行文本）被整段塞进单个渲染行，`\n` 被当空白词分隔，整表 reflow
+  成流式段落、折行处与下一旗标名直接粘连（tmux 实机 133x42 复现）；/effort 列表
+  与多行错误文本同病同源
 <!-- lint-ack: decision-coverage — 渲染布局参数由菜单结构场景侧面验证 -->
 
 ## 边界
@@ -296,6 +302,16 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   测试: test_completion_overlay_wide_terminal_shows_description
   当 120 列终端渲染含长描述的菜单条目
   那么 "aliases /reset /new" 完整可见（旧 48 列硬编码会截断）
+
+### Rule: notice-multiline — 通知面多行硬换行
+场景: 多行通知按硬换行分行渲染（2026-09-29 修订新增）
+  测试:
+    过滤: test_notice_multiline_message_renders_one_row_per_line
+    层级: 单元
+  假设 一条 notice 携带含换行的多行文本（如 /experimental 的旗标表）
+  当 渲染该 notice 块
+  那么 每个换行段各占独立行、命令前缀只在首行
+  并且 高度测量行数与绘制行数一致（同拆同源，滚动边界不漂）
 
 ## 排除范围
 

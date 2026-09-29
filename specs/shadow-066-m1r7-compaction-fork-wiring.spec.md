@@ -21,6 +21,15 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 边界自身事件的新 child 文件——父历史已折叠进摘要，继续继承会让 resume 重放全部
 被压缩事件（压缩对重启无效的根因之一）；父文件原样保留可独立 resume。
 
+[2026-09-29 修订] 生产生成器换装落地：027 修订承诺的 `LlmSummaryGenerator` 此前
+**零生产调用方**——五个生产构造点（auto 装配父/子两处 `subagent/mod.rs`、TUI
+`/compact` 臂、`/compact select`、core `manual_compaction_round`）全部接截断
+生成器，属「承诺-实现半途」（tmux 实机 + 探针 + 本地 provider 请求日志三证在案，
+/compact 时间窗零请求、摘要为机械 `role: text` 拼接）。本修订全点换装：经单源
+生产构造 `Compactor::with_provider` / `AgentLoop::production_compactor`，截断
+生成器退为测试替身与保留回退（不再出现在任何生产构造点，可达性守卫成员随之
+更名）。
+
 ## 已定决策
 
 - 生产 SummaryGenerator：把 `TruncatingGenerator`（现 `pub(crate)`，compaction/mod.rs:177）提升为 `pub`，并暴露
@@ -61,15 +70,19 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 ### Rule: mechanism-reachability — 压缩/fork 机制生产可达（类级）
 
 本规则把「零生产调用者的 pub 机制」作为**一个类**约束：压缩与 fork 的全部入口（`compact_session` /
-`end_session_compact` / `SessionStore::fork` / `TruncatingGenerator`）修复后必须各有生产调用者；
+`end_session_compact` / `SessionStore::fork` / 生产压缩构造）修复后必须各有生产调用者；
 任何新增 pub 机制不得再次零生产调用者（通用可达性守卫在合约 072 常驻）。
+[2026-09-29 修订] 类成员「生产压缩构造」由 `TruncatingGenerator` 更名为
+`Compactor::with_provider` / `AgentLoop::production_compactor`（027 修订换装后
+截断生成器退为测试替身与保留回退，不再是生产机制成员）。
 
 场景: 压缩与 fork 入口均有生产调用者（critical，结构守卫）
   标签: critical
   测试:
     过滤: test_compaction_fork_have_production_callers
     层级: 单元
-  当 扫描生产源码（非测试段）对 compact_session / end_session_compact / SessionStore::fork / TruncatingGenerator 的引用
+  当 扫描生产源码（非测试段）对 compact_session / end_session_compact / SessionStore::fork /
+  生产压缩构造（Compactor::with_provider 或 AgentLoop::production_compactor）的引用
   那么 每个入口至少有一个非测试调用者（零生产调用者即失败）
 
 场景: 可达性守卫能抓回已知死机制（守卫有效）
@@ -111,13 +124,17 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 
 ### Rule: production-generator-wired — 生产摘要生成器可用
 
-场景: 生产默认构造器完成压缩
+场景: 生产构造经 provider 完成压缩（2026-09-29 修订：生产生成器 = 027 修订的
+  `LlmSummaryGenerator`，构造经 `with_provider` 单源；原 default_truncating
+  构造场景废止——换装前五个生产点全接截断生成器，实现违约于 2026-09-29 清偿）
   测试:
-    过滤: test_production_truncating_generator_default
+    过滤: test_production_generator_default_compacts_via_provider
     层级: 单元
-  假设 Compactor 经 default_truncating() 构造（生产路径，非测试专用构造）
+  假设 Compactor 经生产构造 with_provider（LlmSummaryGenerator + resolved 窗口对）
+    挂 scripting provider
   当 compact(长会话消息, 空 file_state, None)
-  那么 返回 Ok(outcome)，strategy 为 Full，tokens_after < tokens_before，消息首条为 system 摘要
+  那么 返回 Ok(outcome)，strategy 为 Full，provider 恰收到一次摘要请求
+  并且 消息首条为摘要标记消息
 
 ### Rule: session-fork-chain-wired — 会话 fork 链生产可达
 

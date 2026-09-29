@@ -87,6 +87,15 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "cli_runtime_with_boundary_and_specs",
         "contract-188 embedder shim over cli_runtime_tuned; production entries call the tuned form with resolved AgentSettings",
     ),
+    // --- contract-027 revision (2026-09-29): the truncating summary
+    // generator construction lost its production callers by design — the
+    // production generator is the LLM-backed one (`Compactor::with_provider`
+    // / `AgentLoop::production_compactor`); the truncating form stays as the
+    // compaction test double and the reserved no-provider fallback.
+    (
+        "truncating_with_window",
+        "027 revision 2026-09-29: compaction test double and reserved no-provider fallback; every production construction point now routes through with_provider / production_compactor",
+    ),
     // --- contract-186 revision: the declaration-write face is exported so
     // the integration tests drive the REAL toml-serializer (never a
     // parallel hand-built copy); production reaches it through `mcp add`.
@@ -812,7 +821,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        42,
+        43,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

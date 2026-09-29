@@ -33,6 +33,12 @@ fn harness() -> AgentHarness {
         vec![ProviderChunk::Text {
             text: "done after tool".to_owned(),
         }],
+        // The manual compact face builds the production provider-backed
+        // compactor (contract 027 revision), so `agent.compact` consumes a
+        // real summary request — an exhausted queue would fail the round.
+        vec![ProviderChunk::Text {
+            text: "scripted harness summary".to_owned(),
+        }],
     ];
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", turns));
     let registry = Arc::new(builtin_registry());

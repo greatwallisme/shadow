@@ -1170,13 +1170,19 @@ impl SubagentRuntime {
         let max_output = boundary
             .max_output_tokens
             .unwrap_or_else(|| provider.capability().max_output_tokens);
+        // The production compactor rides the SAME provider Arc the child
+        // streams on (contract 027 revision 2026-09-29): clone before `new`
+        // consumes the handle.
+        let summary_provider = Arc::clone(&provider);
         let mut child = AgentLoop::new(provider, registry, context);
         if let Some(clock) = clock {
             child = child.with_clock(clock);
         }
         child = child.with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(
-                window, max_output,
+            Arc::new(crate::compaction::Compactor::with_provider(
+                window,
+                max_output,
+                summary_provider,
             )),
             crate::compaction::FileState::default(),
             None,
@@ -2272,11 +2278,16 @@ pub fn wire_runtime_capabilities_tuned(
     // manager, so the two consumers cannot drift.
     let capability_window = provider.capability().context_window;
     let capability_max_output = provider.capability().max_output_tokens;
+    // The production compactor rides the SAME provider Arc the loop streams
+    // on (contract 027 revision 2026-09-29): clone before `new` consumes the
+    // handle — the summary generator and the main requests share one provider.
+    let summary_provider = Arc::clone(&provider);
     let agent = AgentLoop::new(provider, registry, Arc::clone(&wired))
         .with_compactor(
-            Arc::new(crate::compaction::Compactor::truncating_with_window(
+            Arc::new(crate::compaction::Compactor::with_provider(
                 capability_window,
                 capability_max_output,
+                summary_provider,
             )),
             crate::compaction::FileState::default(),
             None,

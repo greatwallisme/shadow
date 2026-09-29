@@ -387,6 +387,27 @@ impl Compactor {
         )
     }
 
+    /// The PRODUCTION summary construction (contract 027 revision): the
+    /// LLM-backed generator over `provider`, bounded by the session's
+    /// RESOLVED (window, output-ceiling) pair — the same pair discipline as
+    /// [`Self::truncating_with_window`]. The 027 revision names
+    /// [`LlmSummaryGenerator`] the only production generator, so every
+    /// production construction site routes through here (or through
+    /// `AgentLoop::production_compactor`, which delegates to this);
+    /// [`TruncatingGenerator`] stays a test double and the reserved
+    /// no-provider fallback, constructed by nothing in production.
+    #[must_use]
+    pub fn with_provider(
+        context_window: u64,
+        max_output_tokens: u64,
+        provider: Arc<dyn shadow_provider::Provider>,
+    ) -> Self {
+        Self::new(
+            ContextBudget::new(context_window, max_output_tokens),
+            Arc::new(LlmSummaryGenerator::new(provider, context_window)),
+        )
+    }
+
     /// The resolved window this compactor's budget was built around
     /// (shadow-144 share-window observability).
     #[must_use]

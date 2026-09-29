@@ -309,21 +309,20 @@ impl AgentLoop {
     /// The MANUAL whole-round compaction face the `agent.compact` transports
     /// share (contract 022 SD-1 + 184 F3; the 2026-09-28 review sank the
     /// recipe that shadow-cli's rpc arm and shadow-sdk's `AgentHarness::compact`
-    /// each hand-assembled): the truncating compactor over the loop's RESOLVED
-    /// window pair, a round that never drives the provider and never forks a
-    /// session, with the returned events run through the emit anchor so a
-    /// `post_compact` hook fires here exactly as on the automatic rounds.
-    /// Both transports are thin consumers — the recipe lives here so they
-    /// cannot drift.
+    /// each hand-assembled): the production compactor over the loop's RESOLVED
+    /// window pair, a round that never forks a session, with the returned
+    /// events run through the emit anchor so a `post_compact` hook fires here
+    /// exactly as on the automatic rounds. Both transports are thin
+    /// consumers — the recipe lives here so they cannot drift. [027 修订
+    /// 2026-09-29] the round's summary is the production LLM generator over
+    /// this loop's provider (`production_compactor`), never the mechanical
+    /// truncation the transports used to hand-assemble.
     ///
     /// # Errors
     ///
     /// Returns [`LoopError::CompactionFailed`] when the round cannot run.
     pub async fn manual_compaction_round(&mut self) -> Result<Vec<Event>, LoopError> {
-        let compactor = crate::compaction::Compactor::truncating_with_window(
-            self.context_window(),
-            self.resolved_max_output_tokens(),
-        );
+        let compactor = self.production_compactor();
         let events = self
             .compact_session(
                 &compactor,
@@ -335,6 +334,21 @@ impl AgentLoop {
         let mut wired = Vec::with_capacity(events.len());
         self.emit_events_through_anchor(&mut wired, events).await;
         Ok(wired)
+    }
+
+    /// The production compaction round's compactor (contract 027 revision):
+    /// the LLM-backed summary generator over THIS loop's provider and RESOLVED
+    /// (window, output-ceiling) pair — the manual faces (CLI `/compact`,
+    /// `/compact select`, rpc `agent.compact`) build through here and the
+    /// auto driver's assembly installs the same construction, so the
+    /// generator choice has one owner (`Compactor::with_provider`).
+    #[must_use]
+    pub fn production_compactor(&self) -> crate::compaction::Compactor {
+        crate::compaction::Compactor::with_provider(
+            self.context_window(),
+            self.resolved_max_output_tokens(),
+            self.provider_handle(),
+        )
     }
 
     /// The PARTIAL compact entry (contract 199): one direction-bounded
@@ -502,6 +516,12 @@ impl AgentLoop {
             return;
         }
         let round = {
+            // The live feedback face (contract 027 revision 2026-09-29b):
+            // the flag is lit for exactly the summary request's duration —
+            // the TUI ticker reads it mid-turn and shows the dedicated
+            // `compacting` word instead of the bare `run` one.
+            self.compaction_active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let sent = &self.messages.get()[..self.messages.sent_count()];
             compactor
                 .compact(
@@ -512,6 +532,11 @@ impl AgentLoop {
                 )
                 .await
         };
+        // Cleared on EVERY arm below (the match never diverges): success,
+        // breaker-advancing failures and the Busy skip alike — a stuck flag
+        // would freeze the word after the round.
+        self.compaction_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         match round {
             Ok(outcome) => {
                 let unsent = self.messages.unsent().to_vec();

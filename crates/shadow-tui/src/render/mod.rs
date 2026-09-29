@@ -3877,7 +3877,20 @@ impl Model {
                 details,
                 ..
             } => {
-                let rows = wrap_rows_ratatui([notice_prefix(*level), message], width);
+                // The SAME hard-newline split the renderer draws (contract
+                // 142 revision): the prefix rides the first segment only, so
+                // the measured row count IS the drawn row count.
+                let rows = message
+                    .split('\n')
+                    .enumerate()
+                    .map(|(i, segment)| {
+                        if i == 0 {
+                            wrap_rows_ratatui([notice_prefix(*level), segment], width)
+                        } else {
+                            wrap_rows_ratatui([segment], width)
+                        }
+                    })
+                    .sum::<usize>();
                 details
                     .iter()
                     // Measure the SAME string the renderer draws
@@ -6091,9 +6104,20 @@ impl Renderer {
                     NoticeLevel::Error => Some(self.palette.error),
                     NoticeLevel::Debug => Some(self.palette.dim),
                 };
-                lines.push(Line::from(
-                    self.span(format!("{}{message}", notice_prefix(*level)), color),
-                ));
+                // The message body honors hard newlines (contract 142
+                // revision 2026-09-29): each \n-separated segment is its own
+                // Line — a \n inside one Line renders as a word separator and
+                // the whole notice reflows into one paragraph (the
+                // /experimental flag table read as glued prose). Long
+                // segments still wrap within their own row via the Wrap.
+                for (i, segment) in message.split('\n').enumerate() {
+                    let row = if i == 0 {
+                        format!("{}{segment}", notice_prefix(*level))
+                    } else {
+                        segment.to_owned()
+                    };
+                    lines.push(Line::from(self.span(row, color)));
+                }
                 // The dim detail lines under the headline (contract 204
                 // revision): the diagnostics notice previews the injected
                 // entries verbatim.
@@ -9213,6 +9237,46 @@ mod tests {
         // degrades to the tail — never a wrong middle position.
         crate::render::insert_pivot_notice(&mut blocks, 99, "tail notice".to_owned());
         assert!(matches!(blocks.back(), Some(TimelineBlock::Notice { .. })));
+    }
+
+    #[test]
+    fn test_notice_multiline_message_renders_one_row_per_line() {
+        // Contract 142 revision 2026-09-29: a notice's \n is a HARD break —
+        // each segment draws as its own row (the /experimental flag table
+        // used to reflow into one glued paragraph) and the height measure
+        // splits the same way, so the scroll bound never drifts from the
+        // drawn rows.
+        let mut model = Model::new();
+        model.info_notice(
+            "flag one    off  first description\nflag two    on   second description\n2 flag(s); usage: /experimental [<name> [on|off]]",
+        );
+        let rows = render_lines(&mut model, 120, 30);
+        let flagged: Vec<&String> = rows
+            .iter()
+            .filter(|row| {
+                row.contains("flag one")
+                    || row.contains("flag two")
+                    || row.contains("usage: /experimental")
+            })
+            .collect();
+        assert_eq!(
+            flagged.len(),
+            3,
+            "each newline segment is its own row: {rows:?}"
+        );
+        let first = flagged[0].as_str();
+        assert!(
+            first.contains("· flag one"),
+            "the info prefix rides the first segment only: {first}"
+        );
+        assert!(
+            !flagged[1].contains('·') && !flagged[2].contains('·'),
+            "continuation segments carry no prefix: {flagged:?}"
+        );
+        assert!(
+            !flagged[0].contains("flag two"),
+            "segment one never shares a row with segment two: {first}"
+        );
     }
 
     #[test]
