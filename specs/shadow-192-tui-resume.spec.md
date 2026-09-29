@@ -58,6 +58,16 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   恢复是有意设计，resolve_resume_arg 注释随此语义订正，CLI-13）；标题唯一命中恢复；
   标题多命中：interactive 以该标题预填打开 picker、run 分类报错并列出全部命中会话 id
   （退出码 2，不静默选一）；未知标题/无命中：分类报错，run `--json` 出 `{"ok":false,...}`
+- 不可读精确引用与词汇单源（2026-09-29 复审修订注，77ec1b2 F-3/F-5）：`--resume <uuid>`
+  指向**在项目内但 store 不可服务**的文件（版本过新/损坏/IO）时，`ResumeMatch::Refused`
+  携带 store 自身分类词汇拒绝（如 `session <id> has version N, newer than supported M`）
+  ——TUI `/resume` 臂、interactive 启动面、run 面 三面同吃该词汇，对在场文件报
+  「no session matches」属假话且隐藏升级补救，退役（与 194 降级行 upgrade 提示的
+  词汇纪律对齐）；真正不存在的 id 仍为 NotFound。无命中否定词汇单源
+  `resume_no_match_message`（`no session matches \`<raw>\``）——TUI 通知、interactive
+  启动错误、run 面 report 同一句话（此前 run 面第二措辞
+  「matches no session in this project」退役）；歧义命中携带与分类同源的 hits 列表，
+  run 面候选清单即分类所见清单（一次扫描，不再对第二次重扫断言多重性）
 - 预览面：`p` 键渲染选中会话尾部 transcript 只读投影（store 读侧投影文本行，上限 400 行）
 
 ## 边界
@@ -169,6 +179,12 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   假设 store 内无标题 "no-such" 的会话
   当 以 `--resume no-such` 启动 run `--json`
   那么 stdout 输出 `{"ok":false,...}` 且退出码非零
+
+场景: --resume 不可读精确引用带 store 词汇拒绝
+  测试: test_run_resume_unreadable_session_reports_store_refusal
+  假设 store 内存在一个损坏会话文件
+  当 以 `--resume <其uuid>` 启动 run `--json`
+  那么 stdout 输出 `{"ok":false,...}` 携带 store 损坏词汇且不含 `no session matches`
 
 场景: Ctrl+F 键 fork 式恢复派生新 id
   测试: test_picker_fork_keys_new_session_id

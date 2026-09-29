@@ -85,7 +85,10 @@ RPC 2.0 通知/批语义正确。
   测试:
     过滤: test_run_json_all_pre_turn_failures_emit_report
     层级: 集成
-  假设 用临时目录下的真实配置分别触发 resume 失败、provider 构建失败、rules 加载失败、sandbox init 失败、空输入、--continue 无可恢复会话、裸 --resume（2026-09-29 修订：选择类失败纳入同一 report 不变量，shadow-cli 审核 CLI-3）
+  假设 用临时目录下的真实配置分别触发 resume 失败、provider 构建失败、rules 加载失败、
+  sandbox init 失败、空输入（本命名测试恰 spawn 此五类；--continue 无可恢复会话与
+  裸 --resume 两选择类由下方两专场景各自的选择器钉定，2026-09-29 修订注归真：
+  此前一行把七类全写进本场景假设属见证超claim，77ec1b2 复审 F-4）
   当 每种场景下执行 `shadow run --json`
   那么 每种均 stdout 输出 `{"ok":false,...}` 且退出码非零（无零字节空 stdout）
 

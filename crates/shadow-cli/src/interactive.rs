@@ -167,28 +167,37 @@ impl DialogApprovalGate {
     }
 }
 
-/// The contract-192 startup faces, resolved in ONE summaries pass before
-/// the assembly: which session (if any) to resume, whether the picker
-/// pre-opens, and the unclean-exit notice. `Err` is the classified startup
-/// error message (the caller exits 2 with it).
+/// The classified `--continue` empty-store refusal (contract 009/059): one
+/// wording for the run face's reporter and the interactive startup error —
+/// a selection verdict never wears two sentences (77ec1b2 review F-9, the
+/// REWIND_LABEL_* single-source shape).
+pub(crate) const CONTINUE_NO_SESSION: &str =
+    "--continue found no resumable session in this project";
+
+/// The contract-192 startup faces, resolved before the assembly: which
+/// session (if any) to resume, whether the picker pre-opens, and the
+/// unclean-exit notice — every selection reads the store through exactly
+/// ONE summaries pass (the Id face's pass lives inside the lexer; an outer
+/// pass used by nobody was dead weight, 77ec1b2 review F-6). `Err` is the
+/// classified startup error message (the caller exits 2 with it).
 fn resolve_startup_faces(
     selection: &crate::ResumeSelection,
     store: &shadow_rollout::SessionStore,
-) -> Result<(Option<String>, StartupFace), String> {
-    let summaries = store.session_summaries();
+) -> Result<StartupFace, String> {
     let mut startup = StartupFace::default();
-    let startup_resume: Option<String> = match selection {
+    startup.resume_id = match selection {
         crate::ResumeSelection::Continue => {
-            let Some(id) = continue_target(&summaries) else {
-                return Err("--continue found no resumable session in this project".to_owned());
+            let Some(id) = continue_target(&store.session_summaries()) else {
+                return Err(CONTINUE_NO_SESSION.to_owned());
             };
             Some(id)
         }
         // The startup `--resume <value>` rides the SAME `/resume` lexer as
         // the TUI command arm (contract 192): exact ids resume, ambiguous
         // titles prefill the picker (the same channel the bare `--resume`
-        // face uses), and no match is the classified startup error — the
-        // raw value never reaches `store.resume` unfiltered.
+        // face uses), and no match / a store refusal is the classified
+        // startup error — the raw value never reaches `store.resume`
+        // unfiltered.
         crate::ResumeSelection::Id(raw) => match resolve_startup_resume(store, raw) {
             Ok(StartupResume::Resume(id)) => Some(id),
             Ok(StartupResume::PickerPrefill(filter)) => {
@@ -197,9 +206,10 @@ fn resolve_startup_faces(
             }
             Err(message) => return Err(message),
         },
-        other => other.session_id().map(str::to_owned),
+        // Fresh and Picker carry no session id — the fresh-session faces.
+        crate::ResumeSelection::Fresh | crate::ResumeSelection::Picker => None,
     };
-    if startup_resume.is_none() {
+    if startup.resume_id.is_none() {
         if let crate::ResumeSelection::Picker = selection {
             // `--resume` with no value: the picker pre-opens over a fresh
             // session (a bare escape leaves the operator in it).
@@ -212,6 +222,7 @@ fn resolve_startup_faces(
             // up (header-only files never qualify). Degraded rows
             // (contract 194) are not crash candidates — the face must
             // keep pointing at a session a resume action can open.
+            let summaries = store.session_summaries();
             if let Some(latest) = summaries.iter().find(|summary| summary.degraded.is_none())
                 && latest.is_unclean_candidate()
             {
@@ -222,7 +233,7 @@ fn resolve_startup_faces(
             }
         }
     }
-    Ok((startup_resume, startup))
+    Ok(startup)
 }
 
 pub async fn run(
@@ -234,8 +245,8 @@ pub async fn run(
     let mut session_id: Option<String> = None;
     let store = crate::run::session_store();
     // The contract-192 startup faces resolve BEFORE the assembly (one
-    // summaries pass — see [`resolve_startup_faces`]).
-    let (startup_resume, startup) = match resolve_startup_faces(&selection, &store) {
+    // summaries pass per face — see [`resolve_startup_faces`]).
+    let startup = match resolve_startup_faces(&selection, &store) {
         Ok(faces) => faces,
         Err(message) => {
             err_out(format!("shadow: {message}"));
@@ -263,7 +274,6 @@ pub async fn run(
     // slot and the live-only handle fill right after the assembly lands.
     let debug_pair = crate::debug_assembly_pair(debug);
     let assembled = match build_agent(
-        startup_resume.as_deref(),
         startup,
         no_approve,
         startup_profile,
@@ -338,6 +348,10 @@ pub async fn run(
 /// one-shot unclean-exit notice.
 #[derive(Debug, Default)]
 struct StartupFace {
+    /// The startup face's resolved resume target (`--continue`, `--resume
+    /// <id|title>`) — a startup face lives here, not in a tuple slot beside
+    /// the face struct (the TuiAssembly grouping rule; 77ec1b2 review F-11).
+    resume_id: Option<String>,
     picker_prefill: Option<String>,
     unclean_notice: Option<String>,
 }
@@ -399,13 +413,8 @@ struct TuiAssembly {
     clippy::too_many_lines,
     reason = "one session assembly: config, provider, registry wiring, limits and persistence seed read as one linear script (same shape as `run`); splitting it would hide the ordering constraints"
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the assembly consumes the whole startup face at once (contract 192/205): each parameter is a distinct operator or session input, and a params struct would only rename the list"
-)]
 async fn build_agent(
-    resume: Option<&str>,
-    startup: StartupFace,
+    mut startup: StartupFace,
     no_approve: bool,
     startup_profile: shadow_protocol::StartupProfile,
     session_id: &mut Option<String>,
@@ -413,16 +422,20 @@ async fn build_agent(
     question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
     debug_sink: Option<shadow_provider::DebugSink>,
 ) -> Result<TuiAssembly, String> {
+    // The startup face owns the resume target (77ec1b2 review F-11): take
+    // it out so the face that rides into the assembly carries only the
+    // render-side state.
+    let resume = startup.resume_id.take();
     // Contract 184 F5 (revision): the single shared precheck runs FIRST —
     // the precheck physically precedes `build_provider` in every entry mode,
     // so a misconfigured hook or a broken config file surfaces as the config
     // error it is, never masked behind a downstream provider diagnostic.
+    // The Err is BARE by precheck's own discipline: the caller adds the one
+    // `shadow: ` prefix — printing here doubled both the line and the
+    // prefix (77ec1b2 review F-1).
     let config = match crate::run::precheck_hooks() {
         Ok(config) => Some(config),
-        Err(e) => {
-            crate::err_out(&e);
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     let stripped_warnings = config
         .as_ref()
@@ -443,7 +456,7 @@ async fn build_agent(
     // is byte-identical.
     let mut effective_profile = crate::run::effective_startup_profile(
         &crate::run::session_store(),
-        resume,
+        resume.as_deref(),
         startup_profile,
     );
     let mut registry = if effective_profile.is_minimal() {
@@ -476,10 +489,7 @@ async fn build_agent(
     // resolved at the entry like run / rpc / serve so a mistyped value is
     // the classified startup error, never the gated_context panic the
     // other three entries pre-empt.
-    shadow_config::resolve_tool_limits(config.as_ref())?;
-    // `[features]` switches (contract 193): resolved at the entry like the
-    // limits above (139 discipline) — the assembly factory only re-arms.
-    shadow_config::checkpointing_from_config(config.as_ref())?;
+    crate::run::resolve_startup_config_gates(config.as_ref())?;
     let accepts_images =
         crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
     let context = crate::run::gated_context(
@@ -648,7 +658,7 @@ async fn build_agent(
     // resume-time single source — the marker folds to the seeded header
     // (the same value the assembly gates above already consumed).
     let mut restored_events: Vec<shadow_protocol::Event> = Vec::new();
-    if let Some(id) = resume {
+    if let Some(id) = resume.as_deref() {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
         agent.set_turn_counter(loaded.last_turn);
         // Seed the compaction counter from the same loaded stream: a
@@ -1709,13 +1719,25 @@ fn picker_refusal_notice(
 /// The `/resume` argument grammar's outcome (contract 192): a UUID (or a
 /// title) that names exactly one session resolves directly; an ambiguous
 /// title becomes the picker's prefilled filter; nothing matches is the
-/// caller's error notice.
+/// caller's error notice; a PRESENT session the store cannot serve is the
+/// store's own classified refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResumeMatch {
     /// Resume this session id directly.
     Exact(String),
-    /// Open the picker with this filter text.
-    Ambiguous(String),
+    /// Open the picker with this filter text; the hit list rides along so
+    /// the run face's candidate listing consumes the SAME list the
+    /// classification saw — one scan, and the report can never assert a
+    /// multiplicity its own pass did not witness (77ec1b2 review F-5).
+    Ambiguous { title: String, hits: Vec<String> },
+    /// The exact reference names a session file that EXISTS but cannot be
+    /// served (too-new version, corruption, I/O): the store's own classified
+    /// refusal rides back verbatim — folding these into "no session
+    /// matches" reported a falsehood and hid the upgrade remedy (RO-9's
+    /// too-new vocabulary; 77ec1b2 review F-3). Only the oversized /
+    /// header-only shapes resolve Exact to `store.resume` (the CLI-13
+    /// verdict — contract 194 revision note).
+    Refused { id: String, reason: String },
     /// Nothing resumable matches the argument.
     NotFound,
 }
@@ -1725,8 +1747,9 @@ pub(crate) enum ResumeMatch {
 /// operator intent, so a file the summaries skipped (header-only, oversized)
 /// still resolves Exact and any refusal surfaces from `store.resume` itself
 /// (the picker refuses degraded rows at the list stage instead; the two
-/// faces intentionally differ — contract 194 revision note). Anything else
-/// is an EXACT title match over the resumable list, unique hits resuming
+/// faces intentionally differ — contract 194 revision note), while a
+/// present-but-unreadable file refuses with the store's own message. Anything
+/// else is an EXACT title match over the resumable list, unique hits resuming
 /// and multi-hits prefilling the picker.
 #[must_use]
 pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str) -> ResumeMatch {
@@ -1736,14 +1759,25 @@ pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str
             // session is a legal resume target (the operator may be
             // re-entering a session created moments ago).
             Ok(_) => ResumeMatch::Exact(arg.to_owned()),
-            Err(_) => ResumeMatch::NotFound,
+            // No file: the refusal is literally true.
+            Err(shadow_rollout::SessionError::NotFound { .. }) => ResumeMatch::NotFound,
+            // A file the store cannot serve: carry the store's own
+            // classified message (VersionTooNew / Corrupt / I/O) — never
+            // the false "no session matches".
+            Err(error) => ResumeMatch::Refused {
+                id: arg.to_owned(),
+                reason: error.to_string(),
+            },
         };
     }
     let hits = resume_title_hits(store, arg);
     match hits.len() {
         1 => ResumeMatch::Exact(hits.into_iter().next().unwrap_or_default()),
         0 => ResumeMatch::NotFound,
-        _ => ResumeMatch::Ambiguous(arg.to_owned()),
+        _ => ResumeMatch::Ambiguous {
+            title: arg.to_owned(),
+            hits,
+        },
     }
 }
 
@@ -1759,6 +1793,14 @@ pub(crate) fn resume_title_hits(store: &shadow_rollout::SessionStore, title: &st
         .collect()
 }
 
+/// The single no-match refusal (contract 192): one wording for the TUI
+/// command arm, the interactive startup face and the run face — a lexer
+/// verdict never wears two sentences (77ec1b2 review F-5).
+#[must_use]
+pub(crate) fn resume_no_match_message(raw: &str) -> String {
+    format!("no session matches `{raw}`")
+}
+
 /// The interactive startup face a `--resume <value>` resolves to (contract
 /// 192): a direct resume, or a picker pre-open carrying the filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1772,16 +1814,17 @@ pub(crate) enum StartupResume {
 
 /// Resolves the interactive startup `--resume <value>` through the SAME
 /// `/resume` lexer ([`resolve_resume_arg`]): exact ids resume, ambiguous
-/// titles prefill the picker, and no match is the caller's classified
-/// startup error.
+/// titles prefill the picker, and no match / a store refusal is the
+/// caller's classified startup error.
 pub(crate) fn resolve_startup_resume(
     store: &shadow_rollout::SessionStore,
     raw: &str,
 ) -> Result<StartupResume, String> {
     match resolve_resume_arg(store, raw) {
         ResumeMatch::Exact(id) => Ok(StartupResume::Resume(id)),
-        ResumeMatch::Ambiguous(filter) => Ok(StartupResume::PickerPrefill(filter)),
-        ResumeMatch::NotFound => Err(format!("no session matches `{raw}`")),
+        ResumeMatch::Ambiguous { title, .. } => Ok(StartupResume::PickerPrefill(title)),
+        ResumeMatch::Refused { reason, .. } => Err(reason),
+        ResumeMatch::NotFound => Err(resume_no_match_message(raw)),
     }
 }
 
@@ -5004,11 +5047,18 @@ async fn submit_route(
                         Err(e) => model.error_notice(format!("Error resuming: {e}")),
                     }
                 }
-                Some((text, ResumeMatch::Ambiguous(_))) => {
-                    *resume_all = open_resume_picker(store, model, Some(text));
+                Some((_, ResumeMatch::Ambiguous { title, .. })) => {
+                    *resume_all = open_resume_picker(store, model, Some(title.as_str()));
+                }
+                Some((_, ResumeMatch::Refused { reason, .. })) => {
+                    // A present-but-unreadable exact reference: the store's
+                    // own classified refusal (too-new version, corruption)
+                    // — never the false "no session matches" (77ec1b2
+                    // review F-3).
+                    model.error_notice(reason);
                 }
                 Some((text, ResumeMatch::NotFound)) => {
-                    model.error_notice(format!("no session matches `{text}`"));
+                    model.error_notice(resume_no_match_message(text));
                 }
             }
             return RouteOutcome::Handled;
@@ -18587,6 +18637,41 @@ mod tests {
     }
 
     #[test]
+    fn test_resume_unreadable_exact_reference_refuses_with_store_message() {
+        // 77ec1b2 review F-3: an exact UUID reference to a PRESENT session
+        // the store cannot serve is the store's own classified refusal —
+        // folding corruption into "no session matches" reported a falsehood
+        // (the file IS in the project). A genuinely absent id stays the
+        // true NotFound.
+        let (store, _dir) = temp_store();
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("hi"), completion_event()])
+            .expect("appends");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let content = std::fs::read_to_string(&path).expect("reads");
+        std::fs::write(
+            &path,
+            content.lines().next().expect("header").to_owned() + "\nnot an event line\n",
+        )
+        .expect("writes the corrupted file");
+        match super::resolve_resume_arg(&store, &id) {
+            super::ResumeMatch::Refused { reason, .. } => assert!(
+                reason.contains("corrupt"),
+                "the store's own vocabulary rides back: {reason}"
+            ),
+            other => panic!("the unreadable exact reference refuses, got {other:?}"),
+        }
+        assert_eq!(
+            super::resolve_resume_arg(&store, "01980b1a-0000-7000-8000-00000000dead"),
+            super::ResumeMatch::NotFound,
+            "a genuinely absent id stays the true NotFound"
+        );
+    }
+
+    #[test]
     fn test_resume_ambiguous_title_prefills_picker() {
         let (store, _dir) = temp_store();
         for _ in 0..2 {
@@ -18600,7 +18685,10 @@ mod tests {
         }
         assert_eq!(
             super::resolve_resume_arg(&store, "shared title"),
-            super::ResumeMatch::Ambiguous("shared title".to_owned())
+            super::ResumeMatch::Ambiguous {
+                title: "shared title".to_owned(),
+                hits: super::resume_title_hits(&store, "shared title"),
+            }
         );
         // The prefill filters the rows down to the titled pair.
         let mut model = Model::new();

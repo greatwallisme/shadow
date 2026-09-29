@@ -22,6 +22,7 @@ headless 既是产品功能，也是核心的测试逃生口与 SDK 铺垫。
 - rpc 面 wire 单源随迁（2026-09-28 修订注，SD-1/SD-3/SD-5 定夺）：`shadow rpc` 的信封解析/批请求帧/方法词表/钉定错误文本改消费 shadow-protocol `rpc` 单源模块（本 crate 手抄信封退役）；取消中断标记改真 `Event` 构造器单源（含 `seq`/`ts`/`type` 判别的合法事件形状，手搓裸对象退役，既有测试断言随迁）；conformance 套件以适用面标注驱动真实 `shadow rpc` 二进制（免 provider 用例全集按行序串行，通知零响应 live 证实）
 - rpc 面 wire 单源再收敛（2026-09-28 二轮复审修订注）：未知方法钉定文本与 `agent.debug` 出站帧改消费协议单源（`unknown_method_message` / `notification_envelope`，手抄副本退役）；即时臂改按词表 `RpcImmediateArm` 类别执行（方法名硬编码退役，语义不变）；`agent.compact` 臂改消费 core `AgentLoop::manual_compaction_round` 单源面（与 SDK harness 同配方）；真二进制套件驱动补 `transport` 轴适用面过滤（未来非 rpc 面用例不再误判）且收尾 `child.wait` 有界（满载纪律）；两真二进制测试沙箱收敛单 helper
 - run 面配置误配与选择类失败纪律（2026-09-29 修订注，shadow-cli 审核 CLI-1/3/7 定夺）：`[features]` 误配（非布尔值/未知键，含 `features.checkpointing`）为分类启动失败——四入口（run/rpc/serve/interactive）在 `gated_context` 装配前预解析 `checkpointing_from_config`（139 类型严格同形：入口解析、工厂再武装），run `--json` 出 `{"ok":false,...}` 且退出码 2（panic 退出码 101 / 零字节 stdout 形态退役）。选择类失败（`--continue` 无可恢复会话、run 模式裸 `--resume`）统一走 `fail()`——`--json` 出 report，与「未知 id resume 失败」同形态。run 面错误串源头为裸文本：非 json 面 stderr 由 `fail()` 单点加 `shadow: ` 前缀、`--json` error 字段不带前缀（与 precheck 面 strip 后口径一致），双前缀形态退役
+- 启动门禁单源与 precheck 源头裸化（2026-09-29 复审修订注，77ec1b2 F-1/F-2/F-8）：配置形启动门（`resolve_tool_limits` + `checkpointing_from_config`）收敛为单一 `run::resolve_startup_config_gates`，四入口一行消费——家族完备性（「四入口都要落漏一面即下轮 finding」）由结构执法不再靠评审警觉，下一门成员单点添加。`precheck_hooks` 错误串源头裸化（`config error: {e}` 不带 `shadow: ` 前缀），每一消费面各在其单点报告器加一层前缀（run `fail(json)` / rpc `fail(false)` / serve·interactive 调用点 `shadow: {e}` / mcp refresh `shadow mcp refresh: {e}`）——interactive 与 serve precheck 臂「先打印再上抛、调用点再打印」的双行双前缀形态退役，`shadow: shadow:` 全入口消灭（run 面 strip 工作区随源头裸化退役）
 
 ## 边界
 
@@ -79,6 +80,15 @@ headless 既是产品功能，也是核心的测试逃生口与 SDK 铺垫。
   当 分别以带与不带 `--json` 执行 `shadow run`
   那么 非 json 面 stderr 恰好一层 `shadow: ` 前缀
   并且 json 面 error 字段不带 `shadow: ` 前缀
+
+场景: serve 配置错误单点报告
+  测试:
+    过滤: test_serve_broken_config_reports_once
+    层级: 集成
+  假设 全局层配置 TOML 损坏
+  当 执行 `shadow serve`
+  那么 退出码为 2 且 stderr 携带 `shadow: config error` 分类诊断
+  并且 诊断只打印一次且无双前缀（precheck 臂双行双前缀形态退役）
 
 ### Rule: rpc-mode — 程序化模式
 

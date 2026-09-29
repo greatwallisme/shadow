@@ -2286,9 +2286,29 @@ pub(crate) fn attach_compaction_inputs(agent: &mut AgentLoop, session_id: &str, 
 /// default that the provider then masks with "no API key" — and resolves
 /// the hook section before any provider construction.
 pub(crate) fn precheck_hooks() -> Result<shadow_config::Config, String> {
-    let config = load_config().map_err(|e| format!("shadow: config error: {e}"))?;
+    // The Err is BARE — every consumer face adds the single `shadow: `
+    // prefix at its own single reporter. The prefix used to live HERE, and
+    // every face that wraps the message again printed `shadow: shadow:`
+    // (the interactive assembly and serve both did; 77ec1b2 review F-1/F-2).
+    let config = load_config().map_err(|e| format!("config error: {e}"))?;
     shadow_config::hooks_from_config(Some(&config))?;
     Ok(config)
+}
+
+/// The config-shaped startup gates every entry face resolves BEFORE the
+/// assembly (contract 139 discipline: the entry parses, the factory
+/// re-arms through `gated_context`): `[tools]` limits and the `[features]`
+/// switches. One gate for the four entries — the family's completeness
+/// ("every entry lands, a missed face is next round's finding") is
+/// structural instead of reviewer vigilance (77ec1b2 review F-8), and the
+/// next gate member is a single-site addition. The Err is bare; each face
+/// reports it through its own single reporter.
+pub(crate) fn resolve_startup_config_gates(
+    config: Option<&shadow_config::Config>,
+) -> Result<(), String> {
+    shadow_config::resolve_tool_limits(config)?;
+    shadow_config::checkpointing_from_config(config)?;
+    Ok(())
 }
 
 pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::ConfigError> {
@@ -3180,10 +3200,12 @@ pub async fn run(
     // Contract 184 F5 (revision): the single precheck runs FIRST — config
     // load errors (broken TOML included) and hook-section errors both
     // surface before any provider construction, through the same function
-    // every entry mode uses.
+    // every entry mode uses. The Err is bare at the source (77ec1b2 review
+    // F-1/F-2: the prefix lived at the source and every wrapping face
+    // doubled it) — `fail` adds the one prefix the reporter owns.
     let config = match precheck_hooks() {
         Ok(config) => Some(config),
-        Err(e) => return fail(json, e.strip_prefix("shadow: ").unwrap_or(&e), 2),
+        Err(e) => return fail(json, &e, 2),
     };
     // The resume TARGET resolves at the top (the 184 F5 fail-fast
     // discipline): `--continue` resolves its latest session before any
@@ -3202,23 +3224,19 @@ pub async fn run(
                 // A selection-class failure reports the same way as every
                 // pre-turn failure (contract 052/009): `--json` emits the
                 // `{"ok":false,...}` report on stdout, never a bare exit.
-                return fail(
-                    json,
-                    "--continue found no resumable session in this project",
-                    2,
-                );
+                return fail(json, crate::interactive::CONTINUE_NO_SESSION, 2);
             };
             Some(latest)
         }
         // The startup `--resume <value>` rides the SAME `/resume` lexer as
-        // the TUI (contract 192): UUID exact, unique title, multi-hit and
-        // no-hit are all classified HERE — the raw value never reaches
-        // `store.resume` unfiltered.
+        // the TUI (contract 192): exact, ambiguous, refused and no-hit are
+        // all classified HERE — the raw value never reaches `store.resume`
+        // unfiltered, and every verdict wears the lexer's own wording (one
+        // no-match sentence across both faces, 77ec1b2 review F-5).
         crate::ResumeSelection::Id(raw) => {
             match crate::interactive::resolve_resume_arg(&store, raw) {
                 crate::interactive::ResumeMatch::Exact(id) => Some(id),
-                crate::interactive::ResumeMatch::Ambiguous(title) => {
-                    let hits = crate::interactive::resume_title_hits(&store, &title);
+                crate::interactive::ResumeMatch::Ambiguous { title, hits } => {
                     return fail(
                         json,
                         &format!(
@@ -3228,16 +3246,20 @@ pub async fn run(
                         2,
                     );
                 }
+                crate::interactive::ResumeMatch::Refused { reason, .. } => {
+                    // A present-but-unreadable exact reference carries the
+                    // store's own classified message (VersionTooNew /
+                    // Corrupt) — never the false "no session matches"
+                    // (77ec1b2 review F-3).
+                    return fail(json, &reason, 2);
+                }
                 crate::interactive::ResumeMatch::NotFound => {
-                    return fail(
-                        json,
-                        &format!("--resume `{raw}` matches no session in this project"),
-                        2,
-                    );
+                    return fail(json, &crate::interactive::resume_no_match_message(raw), 2);
                 }
             }
         }
-        other => other.session_id().map(str::to_owned),
+        // Fresh and Picker carry no session id — the fresh-session faces.
+        crate::ResumeSelection::Fresh | crate::ResumeSelection::Picker => None,
     };
     // Contract 205/206: on resume the SESSION HEADER's profile is the
     // resume-time single source — the launch flag loses (the
@@ -3305,17 +3327,12 @@ pub async fn run(
         Ok(target) => target,
         Err(e) => return fail(json, &e, 2),
     };
-    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
-    // entry so a mistyped value is a classified startup failure (139
-    // discipline) — `gated_context` only attaches the resolved value.
-    if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
-        return fail(json, &e, 2);
-    }
-    // `[features]` switches (contract 193): resolved at the entry like the
-    // limits above (139 discipline — a mistyped value is a classified
-    // startup failure), so `--json` reports `{"ok":false,...}` and the
-    // assembly factory's re-arm panic stays unreachable-by-construction.
-    if let Err(e) = shadow_config::checkpointing_from_config(config.as_ref()) {
+    // The config-shaped startup gates (contract 139/193 discipline): limits
+    // and `[features]` resolved at the entry through the ONE shared gate —
+    // a mistyped value is a classified startup failure, `--json` reports
+    // `{"ok":false,...}`, and the assembly factory's re-arm panic stays
+    // unreachable-by-construction.
+    if let Err(e) = resolve_startup_config_gates(config.as_ref()) {
         return fail(json, &e, 2);
     }
     let accepts_images = match resolve_accepts_images(provider.capability(), config.as_ref()) {

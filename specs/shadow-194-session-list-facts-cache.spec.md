@@ -45,7 +45,11 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   回落 stamp mtime）；facts 戳命中臂仍显健康行（既有 stamp 信任模型，不追）。
   2026-09-29 修订注（shadow-cli 审核 CLI-13）：降级拒绝的口径分工——picker 列表阶段
   拒绝（本条）；UUID 精确引用面放行至 resume 阶段由 `store.resume` 精确错误（`TooLarge`
-  等）拒绝，两口径并行为设计：精确引用属显式意图，resolve_resume_arg 注释已随此语义订正
+  等）拒绝，两口径并行为设计：精确引用属显式意图，resolve_resume_arg 注释已随此语义订正。
+  2026-09-29 复审修订注（77ec1b2 F-3）：放行口径只覆盖 `session_title` 的 `Ok(None)`
+  形（仅头文件/超限）；`VersionTooNew`/`Corrupt` 等 Err 形在解析阶段即以 store 自身
+  分类词汇拒绝（`ResumeMatch::Refused`，192 修订注），折叠为「no session matches」
+  对在场文件属假话，退役
 - 单会话查询面：`session_title` / `session_event_count` / `session_last_seq` 同走 facts
   读路径（戳命中即免全扫描），`--continue` 与启动 unclean-exit 检查共用面行为不变
 - 条数无上限（D2 定案）：沿用 mtime 降序 + UUIDv7 id 降序平手裁决，不引入扫描帽与分页

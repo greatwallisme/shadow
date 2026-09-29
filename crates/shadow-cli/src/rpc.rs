@@ -208,12 +208,11 @@ async fn dispatch_line(
 pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
+    // The Err is bare at the source (77ec1b2 review F-1/F-2); this face's
+    // single reporter adds the one prefix.
     let config = match crate::run::precheck_hooks() {
         Ok(config) => Some(config),
-        Err(e) => {
-            crate::err_out(&e);
-            return ExitCode::from(2);
-        }
+        Err(e) => return crate::run::fail(false, &e, 2),
     };
     let debug_pair = crate::debug_assembly_pair(debug);
     let provider = match crate::run::build_provider(
@@ -269,18 +268,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
-    // entry (same failure semantics as `run` — a mistyped value fails the
-    // session, 139 discipline).
-    if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
-        crate::err_out(format!("shadow: {e}"));
-        return ExitCode::from(2);
-    }
-    // `[features]` switches (contract 193): resolved at the entry like the
-    // limits above (139 discipline) — the assembly factory only re-arms.
-    if let Err(e) = shadow_config::checkpointing_from_config(config.as_ref()) {
-        crate::err_out(format!("shadow: {e}"));
-        return ExitCode::from(2);
+    // The config-shaped startup gates (contract 139/193 discipline): limits
+    // and `[features]` resolved at the entry through the ONE shared gate,
+    // reported through the one reporter (`run::fail`) — the same failure
+    // semantics as `run` (77ec1b2 review F-7/F-8).
+    if let Err(e) = crate::run::resolve_startup_config_gates(config.as_ref()) {
+        return crate::run::fail(false, &e, 2);
     }
     let accepts_images =
         match crate::run::resolve_accepts_images(provider.capability(), config.as_ref()) {

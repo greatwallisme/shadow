@@ -231,12 +231,12 @@ async fn assemble_driver(
 > {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
+    // The Err is bare at the source (77ec1b2 review F-1/F-2); the caller's
+    // `shadow: {e}` print is the single prefixed report — printing here
+    // doubled both the line and the prefix.
     let config = match crate::run::precheck_hooks() {
         Ok(config) => Some(config),
-        Err(e) => {
-            crate::err_out(&e);
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
     let provider =
         crate::run::build_provider_for_profile(None, config.as_ref(), None, startup_profile)?;
@@ -264,13 +264,10 @@ async fn assemble_driver(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
-    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
-    // entry (same failure semantics as `run` — a mistyped value fails the
-    // serve assembly, 139 discipline).
-    shadow_config::resolve_tool_limits(config.as_ref())?;
-    // `[features]` switches (contract 193): resolved at the entry like the
-    // limits above (139 discipline) — the assembly factory only re-arms.
-    shadow_config::checkpointing_from_config(config.as_ref())?;
+    // The config-shaped startup gates (contract 139/193 discipline): limits
+    // and `[features]` resolved at the entry through the ONE shared gate —
+    // the assembly factory only re-arms (77ec1b2 review F-8).
+    crate::run::resolve_startup_config_gates(config.as_ref())?;
     // `no_approve = false` is fixed for serve (see module docs): a remote
     // client never rides the operator's terminal trust override.
     let accepts_images =

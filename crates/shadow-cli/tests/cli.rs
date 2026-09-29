@@ -712,6 +712,23 @@ fn seed_titled_session(dir: &Path, title: &str) -> String {
     session_id
 }
 
+/// Spawns `shadow` inside the CLI-test sandbox — the trust var REMOVED (a
+/// stale inherited value must never flip the trust gate; the CLI-14
+/// hygiene), config and HOME pinned to `dir` — with the caller's args
+/// pre-set. One env set for every run-face test, never a per-test hand
+/// copy: a misnamed variable silently no-ops and makes the suite
+/// machine-dependent (77ec1b2 review F-12).
+fn sandboxed_shadow(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary());
+    command
+        .env_remove("SHADOW_TRUST_PROJECT")
+        .env("SHADOW_CONFIG_DIR", dir)
+        .env("HOME", dir)
+        .current_dir(dir)
+        .args(args);
+    command
+}
+
 #[test]
 fn test_run_json_features_misconfig_reports() {
     // shadow-cli review CLI-1: a `[features]` misconfiguration is a
@@ -720,12 +737,7 @@ fn test_run_json_features_misconfig_reports() {
     // factory panic (exit 101 with a zero-byte stdout).
     let (dir, _guard) = temp_root_with_config("[features]\ncheckpointing = 3\n");
     let fixture = write_fixture(&dir);
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json", "--fixture"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
         .arg(&fixture)
         .output()
         .expect("shadow run spawns");
@@ -747,12 +759,7 @@ fn test_run_config_error_single_prefix() {
         temp_root_with_config("[web.search.tavily]\napi_key_env = \"SHADOW_CLI_TEST_UNSET_KEY\"\n");
     let fixture = write_fixture(&dir);
     let spawn = |args: &[&str]| {
-        Command::new(binary())
-            .env_remove("SHADOW_TRUST_PROJECT")
-            .env("SHADOW_CONFIG_DIR", &dir)
-            .env("HOME", &dir)
-            .current_dir(&dir)
-            .args(args)
+        sandboxed_shadow(&dir, args)
             .arg(&fixture)
             .output()
             .expect("shadow run spawns")
@@ -788,12 +795,7 @@ fn test_run_json_continue_empty_store_reports() {
     // the report (the zero-byte stdout form is retired), exit 2.
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json", "--continue", "--fixture"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--continue", "--fixture"])
         .arg(&fixture)
         .output()
         .expect("shadow run spawns");
@@ -809,12 +811,7 @@ fn test_run_json_bare_resume_reports() {
     // carries `{"ok":false,...}` (the bare stderr-only exit is retired).
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json", "--resume", "--fixture"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--resume", "--fixture"])
         .arg(&fixture)
         .output()
         .expect("shadow run spawns");
@@ -832,22 +829,20 @@ fn test_run_resume_title_unique_resumes() {
     let (dir, _guard) = temp_root();
     let session_id = seed_titled_session(&dir, "my pretty title");
     let fixture = write_fixture(&dir);
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args([
+    let output = sandboxed_shadow(
+        &dir,
+        &[
             "run",
             "hi",
             "--json",
             "--resume",
             "my pretty title",
             "--fixture",
-        ])
-        .arg(&fixture)
-        .output()
-        .expect("shadow run spawns");
+        ],
+    )
+    .arg(&fixture)
+    .output()
+    .expect("shadow run spawns");
     assert!(output.status.success(), "the titled resume succeeds");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
@@ -865,12 +860,7 @@ fn test_run_resume_title_ambiguous_lists_candidates() {
     let (dir, _guard) = temp_root();
     let first = seed_titled_session(&dir, "shared title");
     let second = seed_titled_session(&dir, "shared title");
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json", "--resume", "shared title"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--resume", "shared title"])
         .output()
         .expect("shadow run spawns");
     assert_eq!(output.status.code(), Some(2), "classified exit 2");
@@ -892,20 +882,79 @@ fn test_run_resume_title_unknown_reports() {
     // "resume failed: session id ... is not valid" store face.
     let (dir, _guard) = temp_root();
     seed_titled_session(&dir, "some other title");
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json", "--resume", "no such title"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--resume", "no such title"])
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    // The single no-match wording the lexer owns (77ec1b2 review F-5): the
+    // same sentence the interactive face and the TUI notice show.
+    assert!(
+        stdout.contains("\"ok\":false") && stdout.contains("no session matches"),
+        "the no-hit selection failure is reported: {stdout}"
+    );
+}
+
+#[test]
+fn test_run_resume_unreadable_session_reports_store_refusal() {
+    // 77ec1b2 review F-3: `--resume <uuid>` naming a PRESENT session the
+    // store cannot serve reports the store's own classified refusal
+    // (the corruption vocabulary rides the report) — never the false
+    // "no session matches", which hid the remedy for a file that IS in
+    // the project.
+    let (dir, _guard) = temp_root();
+    let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+    let session_id = store
+        .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+        .expect("session creates");
+    let path = store.sessions_dir().join(format!("{session_id}.jsonl"));
+    let content = std::fs::read_to_string(&path).expect("reads the session file");
+    std::fs::write(
+        &path,
+        content.lines().next().expect("header").to_owned() + "\nnot an event line\n",
+    )
+    .expect("writes the corrupted file");
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--resume", &session_id])
         .output()
         .expect("shadow run spawns");
     assert_eq!(output.status.code(), Some(2), "classified exit 2");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
-        stdout.contains("\"ok\":false") && stdout.contains("matches no session"),
-        "the no-hit selection failure is reported: {stdout}"
+        stdout.contains("corrupt"),
+        "the store's own refusal rides the report: {stdout}"
     );
+    assert!(
+        !stdout.contains("no session matches"),
+        "the falsehood is retired: {stdout}"
+    );
+}
+
+#[test]
+fn test_serve_broken_config_reports_once() {
+    // 77ec1b2 review F-2: a broken config file is the serve face's
+    // classified startup failure, reported ONCE with ONE `shadow: `
+    // prefix — the precheck arm no longer prints and then lets the
+    // caller print again (the doubled line and doubled prefix are
+    // retired, the same discipline the run face already held).
+    let (dir, _guard) = temp_root_with_config("not valid toml =====");
+    let output = sandboxed_shadow(&dir, &["serve"])
+        .output()
+        .expect("shadow serve spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit 2");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("shadow: config error"),
+        "the classified error is present: {stderr}"
+    );
+    assert!(
+        !stderr.contains("shadow: shadow:"),
+        "exactly one prefix, never doubled: {stderr}"
+    );
+    let reports = stderr
+        .lines()
+        .filter(|line| line.contains("config error"))
+        .count();
+    assert_eq!(reports, 1, "the diagnostic prints exactly once: {stderr}");
 }
 
 #[test]
