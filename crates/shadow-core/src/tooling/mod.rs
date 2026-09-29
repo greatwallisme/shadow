@@ -7135,11 +7135,21 @@ mod tests {
             "captured output is bounded ({size} bytes)"
         );
         // The subprocess was terminated at the run deadline (the cap only
-        // latches buffering; killing flows through the deadline path).
+        // latches buffering; killing flows through the deadline path — and
+        // it is SYNCHRONOUS: `local_shell` group-kills and reaps before the
+        // result returns, so a bounded result here already proves the child
+        // is gone and this probe can only ever catch a LEAKED child, never
+        // one still being killed). The pattern is ANCHORED so the probe
+        // matches the exec'd cat alone: an unanchored scan of the whole
+        // process table also matches any unrelated process whose command
+        // line merely MENTIONS the string — a wrapping shell replaying this
+        // very test command is one, and that observer effect produced a
+        // false failure under a parallel suite run (load-flake family
+        // discipline: a probe must not race its own observers).
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("cat /dev/zero")
+            .arg("^cat /dev/zero$")
             .output()
             .expect("pgrep runs");
         assert!(

@@ -324,15 +324,6 @@ impl ResumeSelection {
     pub fn resumes_existing(&self) -> bool {
         matches!(self, Self::Continue | Self::Id(_))
     }
-
-    /// The explicit session id, when the selection carries one.
-    #[must_use]
-    pub fn session_id(&self) -> Option<&str> {
-        match self {
-            Self::Id(id) => Some(id),
-            _ => None,
-        }
-    }
 }
 
 /// Rejects the global trust-overriding flags on the commands that cannot

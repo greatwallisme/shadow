@@ -25,7 +25,10 @@ RPC 2.0 通知/批语义正确。
 - 交互轮错误可见：`run_turn` 返回 Err 时渲染错误事件/写 stderr（不 `unwrap_or_default()` 静默丢弃），
   错误轮事件进入模型
 - `run --json` 全失败路径输出结构化报告：resume 失败/provider 构建/rules 加载/sandbox init/空注入等前置失败
-  一律 stdout `{"ok":false,...}` 且非零退出
+  一律 stdout `{"ok":false,...}` 且非零退出（2026-09-29 复审修订注，6f5c037 复审 F-4：resume
+  失败的退出码两面统一为 2——选择阶段拒绝与装配后晚失败（超限文件等经 store.resume 的精确引用
+  拒绝）同码，此前 run 面晚失败 exit 1 与 interactive exit 2 构成三态矩阵；晚失败形态无 512MB 级
+  夹具不实用，以本注记档不入场景）
 - 全局 `--no-approve` 生效：`interactive::run` 接收并应用（`gated_context(no_approve=true)`），与
   run/rpc 一致
 - JSON-RPC 2.0 语义：无 id 的通知不返回响应；批请求（顶层数组）按 JSON-RPC 规范逐个处理并返回数组
@@ -85,10 +88,11 @@ RPC 2.0 通知/批语义正确。
   测试:
     过滤: test_run_json_all_pre_turn_failures_emit_report
     层级: 集成
-  假设 用临时目录下的真实配置分别触发 resume 失败、provider 构建失败、rules 加载失败、
-  sandbox init 失败、空输入（本命名测试恰 spawn 此五类；--continue 无可恢复会话与
-  裸 --resume 两选择类由下方两专场景各自的选择器钉定，2026-09-29 修订注归真：
-  此前一行把七类全写进本场景假设属见证超claim，77ec1b2 复审 F-4）
+  假设 用临时目录下的真实配置分别触发 provider 构建失败、rules 加载失败、sandbox init 失败、
+  空输入（本命名测试恰 spawn 此四类，2026-09-29 复审修订注归真：此前一行写五类含 resume
+  失败，但该测试体从未 spawn 任何 resume 类——7 类改 5 类仍多算 1 类属同一超claim 病，
+  6f5c037 复审 F-2；resume 失败的 report 不变量由下方 resume 失败/--continue 无会话/
+  裸 --resume 三专场景与 192 的 resume 词法组各自的选择器钉定）
   当 每种场景下执行 `shadow run --json`
   那么 每种均 stdout 输出 `{"ok":false,...}` 且退出码非零（无零字节空 stdout）
 

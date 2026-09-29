@@ -62,12 +62,7 @@ fn test_unreachable_hook_event_rejected_before_provider() {
     // Contract 184 F5: a misconfigured hook section fails the launch with
     // the classified hook error, never the downstream "no API key" mask.
     let (dir, _guard) = temp_root_with_config("[hooks.session_end]\ncommand = \"echo x\"\n");
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json"])
         .output()
         .expect("shadow run spawns");
     assert_eq!(output.status.code(), Some(2), "classified exit");
@@ -86,12 +81,7 @@ fn test_broken_toml_surfaces_parse_error() {
     // the launch reports the config failure instead of masking it with the
     // provider's "no API key configured".
     let (dir, _guard) = temp_root_with_config("not valid toml =====");
-    let output = Command::new(binary())
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", &dir)
-        .env("HOME", &dir)
-        .current_dir(&dir)
-        .args(["run", "hi", "--json"])
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json"])
         .output()
         .expect("shadow run spawns");
     assert_eq!(output.status.code(), Some(2), "classified exit");
@@ -308,7 +298,11 @@ fn test_run_json_resume_failure_emits_report() {
 fn test_run_json_all_pre_turn_failures_emit_report() {
     // Every pre-turn failure path of `shadow run --json` emits a
     // `{"ok":false,...}` report on stdout and exits non-zero — provider
-    // build, rules load, sandbox init, resume and empty input (contract 052).
+    // build, rules load, sandbox init and empty input (contract 052). This
+    // body spawns exactly these FOUR; the resume-class failures have their
+    // own dedicated scenarios (the `--resume` lexing refusals and the
+    // empty-`--continue` face) — the earlier five-class list claimed a
+    // resume spawn this body never made (6f5c037 review F-2).
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);
 
@@ -712,18 +706,54 @@ fn seed_titled_session(dir: &Path, title: &str) -> String {
     session_id
 }
 
-/// Spawns `shadow` inside the CLI-test sandbox — the trust var REMOVED (a
-/// stale inherited value must never flip the trust gate; the CLI-14
-/// hygiene), config and HOME pinned to `dir` — with the caller's args
+/// The env operation both spawner types share, so the ambient sweep is
+/// written once for the std and tokio `Command` twins (review 6f5c037 F-1).
+trait SandboxEnv {
+    fn remove_sandbox_env(&mut self, key: &str);
+}
+
+impl SandboxEnv for Command {
+    fn remove_sandbox_env(&mut self, key: &str) {
+        self.env_remove(key);
+    }
+}
+
+impl SandboxEnv for AsyncCommand {
+    fn remove_sandbox_env(&mut self, key: &str) {
+        self.env_remove(key);
+    }
+}
+
+/// Removes every ambient `SHADOW_*` variable from the child's environment:
+/// a stale trust flag, a developer's `SHADOW_MINIMAL`, an exported serve
+/// token or policy file must never reach a sandboxed test — the F-12
+/// machine-dependence class has more doors than the trust flag alone
+/// (review 6f5c037 F-1: `SHADOW_SERVE_TOKEN` aborts serve before its
+/// config precheck, `SHADOW_POLICY_FILE` injects a managed layer, generic
+/// `SHADOW_*` keys ride the env merge layer).
+fn strip_ambient_shadow_env(command: &mut impl SandboxEnv) {
+    for (key, _) in std::env::vars() {
+        if key.starts_with("SHADOW_") {
+            command.remove_sandbox_env(&key);
+        }
+    }
+}
+
+/// Spawns `shadow` inside the CLI-test sandbox: every ambient `SHADOW_*`
+/// variable is REMOVED (the sweep above), HOME and USERPROFILE are BOTH
+/// pinned to `dir` — windows resolves the global layer from USERPROFILE
+/// only, unix from HOME only, the suite-wide sandbox rule (the earlier
+/// `SHADOW_CONFIG_DIR` pin was an inert variable no production code reads;
+/// the home pair is the actual isolation) — with the caller's args
 /// pre-set. One env set for every run-face test, never a per-test hand
 /// copy: a misnamed variable silently no-ops and makes the suite
 /// machine-dependent (77ec1b2 review F-12).
 fn sandboxed_shadow(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(binary());
+    strip_ambient_shadow_env(&mut command);
     command
-        .env_remove("SHADOW_TRUST_PROJECT")
-        .env("SHADOW_CONFIG_DIR", dir)
         .env("HOME", dir)
+        .env("USERPROFILE", dir)
         .current_dir(dir)
         .args(args);
     command
@@ -1631,19 +1661,23 @@ fn test_run_classified_startup_failure_leaves_no_session_file() {
 }
 
 /// The config sandbox both real-binary drivers share (the file's standard
-/// isolation): a fresh temp dir becomes SHADOW_CONFIG_DIR / HOME /
-/// USERPROFILE and project trust is forced on, so an ambient
-/// strict-but-unset credential on the host cannot kill the child at startup
-/// and masquerade as an I/O panic (the 2026-09-28 review F-3 discipline —
-/// one helper, not a copy per test).
+/// isolation): a fresh temp dir becomes HOME / USERPROFILE (windows
+/// resolves the global layer from USERPROFILE only, unix from HOME only)
+/// and project trust is forced on, so an ambient strict-but-unset
+/// credential on the host cannot kill the child at startup and masquerade
+/// as an I/O panic (the 2026-09-28 review F-3 discipline — one helper,
+/// not a copy per test). Every ambient `SHADOW_*` variable is swept first
+/// and the deliberate trust pin re-set after it; the earlier
+/// `SHADOW_CONFIG_DIR` entry was an inert variable no production code
+/// reads and is retired (review 6f5c037 F-1).
 fn sandboxed_rpc_command(label: &str) -> AsyncCommand {
     let sandbox = std::env::temp_dir().join(format!("shadow-rpc-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&sandbox).expect("sandbox dir creates");
     let mut command = AsyncCommand::new(binary());
+    strip_ambient_shadow_env(&mut command);
     command
         .arg("rpc")
         .env("SHADOW_TRUST_PROJECT", "1")
-        .env("SHADOW_CONFIG_DIR", &sandbox)
         .env("HOME", &sandbox)
         .env("USERPROFILE", &sandbox);
     command

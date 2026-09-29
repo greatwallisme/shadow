@@ -244,6 +244,20 @@ pub async fn run(
 ) -> ExitCode {
     let mut session_id: Option<String> = None;
     let store = crate::run::session_store();
+    // The shared precheck runs FIRST — before any selection verdict (the
+    // run face's order, contract 184 F5): a broken config file surfaces as
+    // the config error it is, never behind a resume/picker diagnostic, so
+    // the two entry faces can no longer classify the same double failure
+    // differently (6f5c037 review F-3). The resolved config rides the
+    // assembly parameter — re-loading it inside `build_agent` would be the
+    // duplicate-I/O shape this ordering retires.
+    let config = match crate::run::precheck_hooks() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     // The contract-192 startup faces resolve BEFORE the assembly (one
     // summaries pass per face — see [`resolve_startup_faces`]).
     let startup = match resolve_startup_faces(&selection, &store) {
@@ -275,6 +289,7 @@ pub async fn run(
     let debug_pair = crate::debug_assembly_pair(debug);
     let assembled = match build_agent(
         startup,
+        config,
         no_approve,
         startup_profile,
         &mut session_id,
@@ -413,8 +428,13 @@ struct TuiAssembly {
     clippy::too_many_lines,
     reason = "one session assembly: config, provider, registry wiring, limits and persistence seed read as one linear script (same shape as `run`); splitting it would hide the ordering constraints"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one session assembly: each parameter is a distinct operator or session input (contract 192/205) and a params struct would only rename the list; the config rides in prechecked since the caller owns the 184-F5 ordering (6f5c037 review F-3)"
+)]
 async fn build_agent(
     mut startup: StartupFace,
+    config: Option<shadow_config::Config>,
     no_approve: bool,
     startup_profile: shadow_protocol::StartupProfile,
     session_id: &mut Option<String>,
@@ -426,17 +446,11 @@ async fn build_agent(
     // it out so the face that rides into the assembly carries only the
     // render-side state.
     let resume = startup.resume_id.take();
-    // Contract 184 F5 (revision): the single shared precheck runs FIRST —
-    // the precheck physically precedes `build_provider` in every entry mode,
-    // so a misconfigured hook or a broken config file surfaces as the config
-    // error it is, never masked behind a downstream provider diagnostic.
-    // The Err is BARE by precheck's own discipline: the caller adds the one
-    // `shadow: ` prefix — printing here doubled both the line and the
-    // prefix (77ec1b2 review F-1).
-    let config = match crate::run::precheck_hooks() {
-        Ok(config) => Some(config),
-        Err(e) => return Err(e),
-    };
+    // The config arrives PRECHECKED (contract 184 F5): the caller resolved
+    // it before the selection faces, so a broken config surfaced as the
+    // config error it is and never reaches this assembly (6f5c037 review
+    // F-3). The internal `precheck_hooks` arm is retired — a second load
+    // here was the duplicate-I/O shape the entry-owned ordering replaces.
     let stripped_warnings = config
         .as_ref()
         .map(crate::run::stripped_key_warnings)
@@ -485,10 +499,11 @@ async fn build_agent(
     // semantics as `run` / rpc): a web-search config error fails the
     // session build instead of silently degrading to no-web.
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
-    // `[tools] exec_timeout_secs` (2026-09-01 CC parity, review fix):
-    // resolved at the entry like run / rpc / serve so a mistyped value is
-    // the classified startup error, never the gated_context panic the
-    // other three entries pre-empt.
+    // The config-shaped startup gates (contract 139/193 discipline): limits
+    // and `[features]` resolved at the entry through the ONE shared gate —
+    // a mistyped value is the classified startup error and `gated_context`'s
+    // re-arm stays unreachable (the same line run / rpc / serve consume;
+    // 77ec1b2 review F-8, comment re-aligned 6f5c037 review F-9).
     crate::run::resolve_startup_config_gates(config.as_ref())?;
     let accepts_images =
         crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
@@ -1737,7 +1752,7 @@ pub(crate) enum ResumeMatch {
     /// too-new vocabulary; 77ec1b2 review F-3). Only the oversized /
     /// header-only shapes resolve Exact to `store.resume` (the CLI-13
     /// verdict — contract 194 revision note).
-    Refused { id: String, reason: String },
+    Refused { reason: String },
     /// Nothing resumable matches the argument.
     NotFound,
 }
@@ -1754,6 +1769,17 @@ pub(crate) enum ResumeMatch {
 #[must_use]
 pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str) -> ResumeMatch {
     if uuid::Uuid::parse_str(arg).is_ok() {
+        // The classification read is a DELIBERATE second pass over the
+        // session file (review 6f5c037 F-7): refusing a bad exact reference
+        // at the selection stage — with the store's own vocabulary (F-3) —
+        // requires the store to have looked at the file, and otherwise only
+        // the seed-time `store.resume` would. The verdict is all this pass
+        // keeps; the seed re-reads through `store.resume`, landing on a
+        // warm file. Threading the loaded session through the face structs
+        // to save that one parse was weighed and declined — the read is
+        // load-bearing here, not dead weight (the contract-118 single-load
+        // rule covers the assembly's repeated `store.load`, not this
+        // selection-stage check).
         return match store.session_title(arg) {
             // A UUID with a file but zero events still resumes: the empty
             // session is a legal resume target (the operator may be
@@ -1765,7 +1791,6 @@ pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str
             // classified message (VersionTooNew / Corrupt / I/O) — never
             // the false "no session matches".
             Err(error) => ResumeMatch::Refused {
-                id: arg.to_owned(),
                 reason: error.to_string(),
             },
         };
@@ -1822,8 +1847,14 @@ pub(crate) fn resolve_startup_resume(
 ) -> Result<StartupResume, String> {
     match resolve_resume_arg(store, raw) {
         ResumeMatch::Exact(id) => Ok(StartupResume::Resume(id)),
+        // The prefill rides the picker's fuzzy channel (the same channel
+        // the bare `--resume` face uses), so the panel may list fuzzy rows
+        // beyond the exact-title hits the run face's candidate listing
+        // names — the two faces answer different questions by design (the
+        // UI-less face classifies, the interactive face filters
+        // progressively; review 6f5c037 F-5, contract 192 revision note).
         ResumeMatch::Ambiguous { title, .. } => Ok(StartupResume::PickerPrefill(title)),
-        ResumeMatch::Refused { reason, .. } => Err(reason),
+        ResumeMatch::Refused { reason } => Err(reason),
         ResumeMatch::NotFound => Err(resume_no_match_message(raw)),
     }
 }
@@ -5050,12 +5081,14 @@ async fn submit_route(
                 Some((_, ResumeMatch::Ambiguous { title, .. })) => {
                     *resume_all = open_resume_picker(store, model, Some(title.as_str()));
                 }
-                Some((_, ResumeMatch::Refused { reason, .. })) => {
+                Some((_, ResumeMatch::Refused { reason })) => {
                     // A present-but-unreadable exact reference: the store's
                     // own classified refusal (too-new version, corruption)
                     // — never the false "no session matches" (77ec1b2
-                    // review F-3).
-                    model.error_notice(reason);
+                    // review F-3). The operation label matches the sibling
+                    // failure arm above, so the notice names the step that
+                    // was refused (6f5c037 review F-10).
+                    model.error_notice(format!("Error resuming: {reason}"));
                 }
                 Some((text, ResumeMatch::NotFound)) => {
                     model.error_notice(resume_no_match_message(text));
@@ -18658,7 +18691,7 @@ mod tests {
         )
         .expect("writes the corrupted file");
         match super::resolve_resume_arg(&store, &id) {
-            super::ResumeMatch::Refused { reason, .. } => assert!(
+            super::ResumeMatch::Refused { reason } => assert!(
                 reason.contains("corrupt"),
                 "the store's own vocabulary rides back: {reason}"
             ),

@@ -68,6 +68,13 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   启动错误、run 面 report 同一句话（此前 run 面第二措辞
   「matches no session in this project」退役）；歧义命中携带与分类同源的 hits 列表，
   run 面候选清单即分类所见清单（一次扫描，不再对第二次重扫断言多重性）
+- 启动面歧义命中的两通道语义（2026-09-29 三审修订注，6f5c037 复审 F-5）：run 面候选
+  清单是词法分类的精确相等命中集；interactive 预填走 picker 的 fuzzy 过滤通道（与裸
+  `--resume` 同通道，承 142 补全语义），面板可列出精确命中之外的子序列行——两面回答
+  的问题不同（无 UI 面的确定分类报错 vs 交互面的渐进过滤）为有意设计，候选 id 清单
+  与 picker 行集不要求同集；TUI `/resume` 拒绝臂通知穿「Error resuming: 」操作标签
+  与同通道其他失败臂同形（词汇本身不变，6f5c037 复审 F-10）
+<!-- lint-ack: decision-coverage — 本条为设计分野记档（有意不同集，不新增行为场景）：TUI 拒绝臂措辞由 test_resume_unreadable_exact_reference_refuses_with_store_message 的分类面钉定，候选集差异属交互通道既有 fuzzy 语义（142），无独立可断言场景 -->
 - 预览面：`p` 键渲染选中会话尾部 transcript 只读投影（store 读侧投影文本行，上限 400 行）
 
 ## 边界

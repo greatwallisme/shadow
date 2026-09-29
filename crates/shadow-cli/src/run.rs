@@ -3246,7 +3246,7 @@ pub async fn run(
                         2,
                     );
                 }
-                crate::interactive::ResumeMatch::Refused { reason, .. } => {
+                crate::interactive::ResumeMatch::Refused { reason } => {
                     // A present-but-unreadable exact reference carries the
                     // store's own classified message (VersionTooNew /
                     // Corrupt) — never the false "no session matches"
@@ -3522,10 +3522,14 @@ pub async fn run(
     // retention sweep ride the shared assembly helper.
     wired_context.set_session_id(session_id.clone());
     crate::run::apply_task_store_assembly(&mut agent, config.as_ref(), &cwd).await;
-    // A failed --resume exits after the diagnostic; a failed create only
+    // A failed --resume exits after the diagnostic at the CLASSIFIED exit
+    // code: selection-stage refusals and this late failure are the same
+    // resume refusal, so every face wears 2 (interactive already does; the
+    // former exit 1 made one input a three-way code matrix across faces
+    // and refusal stages — 6f5c037 review F-4). A failed create only
     // downgrades persistence (the turn still runs).
     if resume.is_some() && session_id.is_none() {
-        return ExitCode::from(1);
+        return ExitCode::from(2);
     }
     // Contract 160/180 (2026-09-23): the turn-end dream arm's gate inputs
     // and lifecycle sink ride the session identity resolved above (the
