@@ -121,11 +121,11 @@ estimate: 3d
   那么 时间线出现含归因文案的告警行
 
 ### Rule: status-diagnostic-pane — /status 真实诊断面板
-场景: /status 打开底部诊断面板
+场景: /status 打开诊断面板（2026-09-29 修订：运行状态行上方，不再称「底部」）
   测试: test_status_pane_shows_hit_rate
   假设 会话已有稳态缓存数据
   当 用户提交 /status
-  那么 底部模态面板显示 status_text 的命中率与告警归因行
+  那么 模态面板（运行状态行上方闭合盒，010 纪律）显示 status_text 的命中率与告警归因行
   并且 该行不进入任何提供者请求
 
 场景: 无稳态数据显示占位
@@ -140,6 +140,15 @@ estimate: 3d
   假设 /status 面板已打开
   当 用户按 Esc
   那么 面板关闭且输入编辑器恢复
+
+场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
+  测试: test_status_panel_closed_box_above_activity_row
+  层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 /status 面板打开
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
+    footer 状态栏完整可见（挂起的编辑器带仅剩上下分隔线为预期形态）
 
 场景: /status 不泄漏为提示词
   测试: test_status_routed_not_prompted
@@ -234,9 +243,14 @@ estimate: 3d
   那么 HEADER 版本为 13 且 migration 链含 v12 到 v13 步进
 
 ### Rule: live-verification — 实机行为
-场景: tmux 实机 /status 与告警可见
+场景: [2026-09-29 修订] pty 实机 /status 面板开合与键盘归还
   审核: human
-  测试: test_tmux_status_pane_and_alert
-  假设 tmux 内运行 shadow 交互会话并注入破缓存序列
-  当 用户执行 /status 并观察回合
-  那么 面板命中率与告警行实机可见
+  测试:
+    过滤: test_pty_status_pane_opens_and_dismisses
+    层级: 集成
+  假设 真机 pty 运行 shadow 交互会话（修订注：旧选择器
+    test_tmux_status_pane_and_alert 零匹配恒 skip 退役；告警行渲染由
+    单元场景 test_tui_renders_cache_break_alert 承载）
+  当 提交 /status 观察面板、Esc 后提交 /exit
+  那么 面板实机可见（status 行与 "esc close" 键位提示）、
+    Esc 归还键盘且 /exit 真实退出

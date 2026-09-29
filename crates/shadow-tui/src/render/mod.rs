@@ -4384,7 +4384,8 @@ impl Renderer {
     }
 
     /// Draws one frame: header, separator, timeline content, tool cards,
-    /// input line, help overlay (when open) and the stats footer.
+    /// input line, help overlay (when open), the stats footer and the
+    /// floating cards (anchored above the activity row, contract 010).
     #[expect(
         clippy::too_many_lines,
         reason = "the frame composer: one linear band sequence (header/sep/content/input/\
@@ -4502,6 +4503,20 @@ impl Renderer {
         model.content_width = content_area.width;
         let measured = Self::measured_content_height(model, content_area.width);
         model.set_measured_height(measured);
+        // The card zone (contract 010 2026-09-29 revision): the only region
+        // a floating card may occupy — from below the separator down to the
+        // top of the activity row, so the input band, the help rows and the
+        // stats footer stay visible under every card. Ultra-short terminals
+        // (the 131 input band and activity row dropped) end the zone at the
+        // footer instead: the footer is the only chrome left and keeps its
+        // rows.
+        let zone_bottom = if short { footer.y } else { activity.y };
+        let card_zone = Rect {
+            x: area.x,
+            y: content.y,
+            width: area.width,
+            height: zone_bottom.saturating_sub(content.y).max(1),
+        };
 
         frame.render_widget(Paragraph::new(self.header_line()), header);
         frame.render_widget(
@@ -4573,7 +4588,7 @@ impl Renderer {
         {
             self.draw_completion_overlay(frame, state, input, area);
         }
-        self.draw_modal_overlays(frame, model, area);
+        self.draw_modal_overlays(frame, model, area, card_zone);
     }
 
     /// The modal overlay dispatch (contracts 153/169/183/189/190/213):
@@ -4587,22 +4602,31 @@ impl Renderer {
     /// agree, or the dialog is invisible and its keys fire blind (an Esc
     /// meant for the view would deny the child's ask). `&mut Model`
     /// because the live view's follow resolution is draw-seeded (the
-    /// measured-height precedent).
-    fn draw_modal_overlays(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
+    /// measured-height precedent). The floating cards (approval, `/mcp`,
+    /// `/status`, tasks) anchor inside `card_zone` instead — the 010
+    /// card-zone rule keeps them off the input band and the stats footer;
+    /// the full-screen mode replacements keep the whole frame.
+    fn draw_modal_overlays(
+        &self,
+        frame: &mut Frame,
+        model: &mut Model,
+        area: Rect,
+        card_zone: Rect,
+    ) {
         if model.subagent_view.is_some() {
             self.draw_subagent_view_overlay(frame, model, area);
         }
         if let Some(dialog) = &model.approval {
-            self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
+            self.draw_approval_overlay(frame, dialog, model.approval_selected, area, card_zone);
         }
         if let Some(panel) = &model.mcp_panel {
-            self.draw_mcp_panel_overlay(frame, panel, area);
+            self.draw_mcp_panel_overlay(frame, panel, card_zone);
         }
         if let Some(panel) = &model.status_panel {
-            self.draw_status_panel_overlay(frame, panel, area);
+            self.draw_status_panel_overlay(frame, panel, card_zone);
         }
         if model.tasks_panel_open {
-            self.draw_tasks_panel_overlay(frame, model, area);
+            self.draw_tasks_panel_overlay(frame, model, area, card_zone);
         }
         if let Some(picker) = &model.resume_picker {
             self.draw_resume_picker_overlay(frame, picker, area);
@@ -4756,40 +4780,43 @@ impl Renderer {
         }
     }
 
-    /// The ADR-00006 bottom-pane frame shared by the approval view and the
-    /// `/mcp` + `/status` panels (contracts 153/169/183/190): floats at the
-    /// frame's bottom edge sized to the content rows, clears the pane and
-    /// renders the rows in a rounded top/left/right-bordered block with the
-    /// accent title. Height = content rows + ONE border row (only the top
-    /// border is drawn — the pane's bottom edge IS the screen bottom, the
-    /// codex/CC shape); the approval view's v1 revision over-counted a
-    /// phantom bottom border and its blank row erased the footer stats bar.
+    /// The floating card frame shared by the approval view and the `/mcp` +
+    /// `/status` + task panels (contracts 010/153/169/183/174/190;
+    /// 2026-09-29 revision): anchors inside the CARD ZONE the caller
+    /// passes — a closed rounded box (all four borders) whose bottom edge
+    /// sits on the zone's last row, i.e. directly above the activity row.
+    /// The input band, the help rows and the stats footer are outside the
+    /// zone and stay visible under every card (the 2026-09-10 screen-bottom
+    /// anchor that painted the cards over them is retired, and with it the
+    /// ADR-00006 "screen edge is the bottom border" shape).
+    ///
+    /// Height = content rows + TWO border rows, clamped to the zone.
     ///
     /// `follow` (contract 183 revision) is the cursor row's rendered-line
-    /// window `(start, count)` — tool descriptions make a pane outgrow the
-    /// screen, so when the rows exceed the pane the window scrolls to keep
-    /// the cursor row's every line visible; `None` (or a fitting pane)
+    /// window `(start, count)` — tool descriptions make a card outgrow the
+    /// zone, so when the rows exceed the card the window scrolls to keep
+    /// the cursor row's every line visible; `None` (or a fitting card)
     /// renders from the top unchanged.
     fn draw_bottom_pane(
         &self,
         frame: &mut Frame,
-        area: Rect,
+        zone: Rect,
         rows: Vec<Line>,
         title: String,
         follow: Option<(usize, usize)>,
     ) {
-        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
-        let y = area.y + area.height.saturating_sub(height);
+        let height = (u16::try_from(rows.len() + 2).unwrap_or(u16::MAX)).min(zone.height);
+        let y = zone.y + zone.height.saturating_sub(height);
         let pane = Rect {
-            x: area.x,
+            x: zone.x,
             y,
-            width: area.width,
+            width: zone.width,
             height,
         };
-        // The pane shows `height - 1` content rows (the top border takes the
-        // last one); scrolling past that only helps when rows overflow, and
-        // the offset is clamped so the window never runs past the tail.
-        let inner = usize::from(height).saturating_sub(1);
+        // The card shows `height - 2` content rows (top and bottom borders
+        // take one each); scrolling past that only helps when rows overflow,
+        // and the offset is clamped so the window never runs past the tail.
+        let inner = usize::from(height).saturating_sub(2);
         let scroll = follow
             .filter(|_| rows.len() > inner)
             .map_or(0, |(start, count)| {
@@ -4798,7 +4825,7 @@ impl Renderer {
                     .min(rows.len() - inner)
             });
         let block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title(self.span(title, Some(self.palette.accent)));
         frame.render_widget(Clear, pane);
@@ -4816,7 +4843,7 @@ impl Renderer {
     /// expanded server's tools indented beneath, failed and connecting
     /// servers surfaced, the cursor row highlighted. Navigation state comes
     /// from [`McpPanel::rows`] — the single row model navigation walks.
-    fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, area: Rect) {
+    fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, card_zone: Rect) {
         let mut rows: Vec<Line> = Vec::new();
         if panel.servers.is_empty() && panel.failed.is_empty() {
             let label = if panel.connecting > 0 {
@@ -4917,7 +4944,7 @@ impl Renderer {
 
         self.draw_bottom_pane(
             frame,
-            area,
+            card_zone,
             rows,
             format!(" MCP servers ({}) ", panel.servers.len()),
             cursor_window,
@@ -4930,7 +4957,7 @@ impl Renderer {
     /// snapshot: no cursor, no expansion, Esc/Ctrl-C closes. An empty line
     /// set still renders the `n/a` placeholder so the pane never reads as a
     /// blank frame (the live path always feeds core's own `n/a` line).
-    fn draw_status_panel_overlay(&self, frame: &mut Frame, panel: &StatusPanel, area: Rect) {
+    fn draw_status_panel_overlay(&self, frame: &mut Frame, panel: &StatusPanel, card_zone: Rect) {
         let mut rows: Vec<Line> = if panel.lines.is_empty() {
             vec![Line::from(
                 self.span("n/a".to_owned(), Some(self.palette.dim)),
@@ -4943,7 +4970,7 @@ impl Renderer {
                 .collect()
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
-        self.draw_bottom_pane(frame, area, rows, " status ".to_owned(), None);
+        self.draw_bottom_pane(frame, card_zone, rows, " status ".to_owned(), None);
     }
 
     /// Builds (or serves from cache) the panel rows under the
@@ -5061,7 +5088,13 @@ impl Renderer {
     /// rows (completed struck out + dim, in-progress bold, pending plain),
     /// the row budget from the terminal height, and the overflow tail
     /// note. No navigation state (the StatusPanel shape).
-    fn draw_tasks_panel_overlay(&self, frame: &mut Frame, model: &mut Model, area: Rect) {
+    fn draw_tasks_panel_overlay(
+        &self,
+        frame: &mut Frame,
+        model: &mut Model,
+        area: Rect,
+        card_zone: Rect,
+    ) {
         // The header counts the tasks the panel currently represents —
         // visible rows plus the budget-hidden ones the tail note explains —
         // so the count and the row area never disagree (evicted completed
@@ -5080,8 +5113,11 @@ impl Renderer {
             return;
         }
         // The cached slice clones into the pane (the rows themselves stay
-        // cached — the sort/format work does not rerun per frame).
-        self.draw_bottom_pane(frame, area, rows.to_vec(), title, None);
+        // cached — the sort/format work does not rerun per frame). The 174
+        // row budget keeps the FULL frame height as its input (the formula
+        // and its cutoffs are unchanged); only the pane anchor moved into
+        // the card zone.
+        self.draw_bottom_pane(frame, card_zone, rows.to_vec(), title, None);
     }
 
     /// The `/resume` picker (contract 192): a full-screen mode replacement
@@ -5640,6 +5676,7 @@ impl Renderer {
         dialog: &ApprovalDialog,
         selected: usize,
         area: Rect,
+        card_zone: Rect,
     ) {
         let title = format!(" {} ({}) ", dialog.tool, dialog.permission_kind);
         // The command text is pre-split into display rows HERE (single wrap
@@ -5704,7 +5741,7 @@ impl Renderer {
             Some(self.palette.dim),
         )));
 
-        self.draw_bottom_pane(frame, area, rows, title, None);
+        self.draw_bottom_pane(frame, card_zone, rows, title, None);
     }
 
     /// The completion menu overlay (contract 142): anchored just above the
@@ -11197,8 +11234,9 @@ mod tests {
     #[test]
     fn test_mcp_panel_follows_cursor_past_pane_height() {
         // Contract 183 revision: descriptions DOUBLE the rendered row count,
-        // so an expanded server can outgrow the pane (height clamps at the
-        // screen). The window must follow the cursor: the selected tool's
+        // so an expanded server can outgrow the pane (2026-09-29 revision:
+        // height clamps at the card zone, not the screen). The window must
+        // follow the cursor: the selected tool's
         // name AND its description stay visible while leading rows scroll
         // out — navigation still walks one row per tool, nothing is
         // selectable-but-invisible.
@@ -11224,9 +11262,9 @@ mod tests {
             expanded: Some(0),
         };
         model.mcp_panel = Some(panel);
-        // 1 server row + 8x2 tool lines + the key hint = 18 lines against an
-        // 11-line pane interior: without the follow window the last tools
-        // and the hint would clip.
+        // 1 server row + 8x2 tool lines + the key hint = 18 lines against a
+        // handful of card-zone interior rows: without the follow window the
+        // last tools and the hint would clip.
         let content = text_content(&render_lines(&mut model, 100, 12));
         assert!(
             content.contains("tool7"),
@@ -11383,6 +11421,197 @@ mod tests {
             closed.contains("draft text"),
             "the editor returns byte-identical once dismissed: {closed}"
         );
+    }
+
+    /// Renders the card-free frame and the card-open frame for the same
+    /// fixture and asserts the 010 card-zone contract (2026-09-29
+    /// revision): every chrome row below the card zone — the activity row,
+    /// both input rules, the editor row and the packed footer — is
+    /// unaltered (the editor row exempted when the card suspends it, in
+    /// which case it must render blank), and the card itself is a closed
+    /// rounded box whose bottom border is exactly the row above the
+    /// activity row.
+    fn assert_card_zone_contract(
+        width: u16,
+        height: u16,
+        suspended_editor: bool,
+        open_card: &dyn Fn(&mut Model),
+    ) {
+        let mut model = Model::new();
+        model.prompt = "draft text".to_owned();
+        let base = render_lines(&mut model, width, height);
+        let footer = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .footer_lines(&model, width)
+            .len();
+        open_card(&mut model);
+        let open = render_lines(&mut model, width, height);
+        // Tail rows from the zone floor down: activity, top rule, editor,
+        // bottom rule, then the packed footer.
+        let start = open.len() - (4 + footer);
+        for (offset, (open_row, base_row)) in
+            open[start..].iter().zip(base[start..].iter()).enumerate()
+        {
+            if suspended_editor && offset == 2 {
+                assert!(
+                    !open_row.contains("draft text"),
+                    "the suspended editor stays blank: {open_row:?}"
+                );
+                continue;
+            }
+            assert_eq!(
+                open_row, base_row,
+                "the card alters chrome row {offset} below the zone"
+            );
+        }
+        let bottom = &open[start - 1];
+        assert!(
+            bottom.starts_with('╰') && bottom.ends_with('╯'),
+            "the card's closed bottom border sits above the activity row: {bottom:?}"
+        );
+        assert!(
+            open[..start - 1].iter().any(|row| row.contains('╭')),
+            "the card renders a top border (closed box)"
+        );
+    }
+
+    #[test]
+    fn test_card_overlay_leaves_input_footer_and_activity_visible() {
+        // Contract 010 card-zone rule (critical): with ANY floating card
+        // open, the chrome below the card zone survives byte-identical —
+        // the retired screen-bottom anchor painted the cards over the
+        // input band and the stats footer.
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.approval = Some(ApprovalDialog {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "rm -rf /tmp/x".to_owned(),
+            });
+        });
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.mcp_panel = Some(mcp_panel_fixture());
+        });
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.status_panel = Some(super::StatusPanel::from_status_text(
+                "cache hit rate: 99.01% (0.9901)",
+            ));
+        });
+        assert_card_zone_contract(80, 24, false, &|model: &mut Model| {
+            model.tasks_panel_open = true;
+            model.tasks = vec![TaskSnapshot {
+                id: "1".to_owned(),
+                subject: "ship it".to_owned(),
+                status: "pending".to_owned(),
+                active_form: None,
+            }];
+        });
+    }
+
+    #[test]
+    fn test_card_pane_bottom_border_above_activity_row() {
+        // Contract 010 card-zone rule: the closed-box geometry pinned on a
+        // concrete frame — the card's bottom border row is the activity
+        // row's upper neighbor, not the screen's last row.
+        let (width, height) = (80u16, 24u16);
+        let mut model = Model::new();
+        model.status_panel = Some(super::StatusPanel::from_status_text(
+            "cache hit rate: n/a (no steady-state turns yet)",
+        ));
+        let footer = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .footer_lines(&model, width)
+            .len();
+        let lines = render_lines(&mut model, width, height);
+        let activity_row = (height as usize) - (4 + footer);
+        let bottom = &lines[activity_row - 1];
+        assert!(
+            bottom.starts_with('╰') && bottom.ends_with('╯'),
+            "the bottom border sits above the activity row: {bottom:?}"
+        );
+        assert!(
+            !lines[activity_row].contains('╰'),
+            "the activity row renders below the card, unboxed: {:?}",
+            lines[activity_row]
+        );
+    }
+
+    #[test]
+    fn test_card_overlay_short_terminal_falls_back_to_screen_bottom() {
+        // Contract 010 card-zone rule, ultra-short terminal: below the 131
+        // input-band floor the activity row and the input band are dropped,
+        // so the zone ends at the footer — the card's bottom border is the
+        // row directly above the footer and the footer keeps its rows.
+        let (width, height) = (80u16, 6u16);
+        let mut model = Model::new();
+        model.status_panel = Some(super::StatusPanel::from_status_text(
+            "cache hit rate: n/a (no steady-state turns yet)",
+        ));
+        let footer = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .footer_lines(&model, width)
+            .len();
+        let lines = render_lines(&mut model, width, height);
+        let footer_top = (height as usize) - footer;
+        let bottom = &lines[footer_top - 1];
+        assert!(
+            bottom.starts_with('╰') && bottom.ends_with('╯'),
+            "the card anchors above the footer: {bottom:?}"
+        );
+        for row in &lines[footer_top..] {
+            assert!(
+                !row.contains('╰'),
+                "the footer stays visible under the card: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_panel_closed_box_above_activity_row() {
+        // Contract 183 (2026-09-29 revision): the /mcp panel is a closed
+        // rounded box above the activity row; the suspended editor band and
+        // the stats footer stay visible.
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.mcp_panel = Some(mcp_panel_fixture());
+        });
+    }
+
+    #[test]
+    fn test_tasks_panel_closed_box_above_activity_row() {
+        // Contract 174 (2026-09-29 revision): the task panel is a closed
+        // rounded box above the activity row; the editor stays live (the
+        // panel never suspended it) and the stats footer stays visible.
+        assert_card_zone_contract(80, 24, false, &|model: &mut Model| {
+            model.tasks_panel_open = true;
+            model.tasks = vec![TaskSnapshot {
+                id: "1".to_owned(),
+                subject: "ship it".to_owned(),
+                status: "pending".to_owned(),
+                active_form: None,
+            }];
+        });
+    }
+
+    #[test]
+    fn test_approval_pane_closed_box_above_activity_row() {
+        // Contract 169 (2026-09-29 revision): the approval view is a closed
+        // rounded box above the activity row; the suspended editor band and
+        // the stats footer stay visible.
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.approval = Some(ApprovalDialog {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "rm -rf /tmp/x".to_owned(),
+            });
+        });
+    }
+
+    #[test]
+    fn test_status_panel_closed_box_above_activity_row() {
+        // Contract 190 (2026-09-29 revision): the /status panel is a closed
+        // rounded box above the activity row; the suspended editor band and
+        // the stats footer stay visible.
+        assert_card_zone_contract(80, 24, true, &|model: &mut Model| {
+            model.status_panel = Some(super::StatusPanel::from_status_text(
+                "cache hit rate: 99.01% (0.9901)",
+            ));
+        });
     }
 
     #[test]

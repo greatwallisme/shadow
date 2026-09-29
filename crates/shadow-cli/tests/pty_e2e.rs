@@ -609,7 +609,7 @@ fn test_pty_completion_menu_renders_live() {
 #[test]
 fn test_pty_mcp_panel_opens_navigates_and_closes() {
     // Contract 183 revision (the /mcp redesign): `/mcp` opens the modal
-    // bottom pane (key hint row is the panel's own marker) with the empty
+    // card (key hint row is the panel's own marker) with the empty
     // state inside it, ordinary typing is SWALLOWED while it is open (the
     // modal owns the keyboard — a stray `x` must never reach the prompt),
     // and Esc hands the keyboard back — proven behaviorally: a following
@@ -648,6 +648,61 @@ fn test_pty_mcp_panel_opens_navigates_and_closes() {
     assert!(
         !swallowed.contains("❯ x"),
         "the modal swallows ordinary typing: {swallowed:?}"
+    );
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b")
+        .expect("esc written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(400));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/exit\r")
+        .expect("exit written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !tree_has_shadow_binary(pgid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Esc returned the keyboard: /exit exits after the panel closes"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn test_pty_status_pane_opens_and_dismisses() {
+    // Contract 190 live-verification (2026-09-29 revision: the live scenario
+    // binds a real pty test — the old selector matched zero tests and
+    // skipped forever). `/status` opens the floating card live (the status
+    // body and the key hint render), Esc hands the keyboard back — proven
+    // behaviorally: a following `/exit` actually exits, which only works
+    // with the prompt editable again.
+    let (child, reader) = spawn_shadow();
+    let pgid = child.id() as libc::pid_t;
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/status\r")
+        .expect("status line written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let panel = wait_for(&reader, "esc close", Duration::from_secs(5));
+    assert!(
+        panel.contains("cache hit rate") || panel.contains("n/a"),
+        "the status body renders inside the live pane: {panel:?}"
     );
 
     child
@@ -1990,7 +2045,8 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
 
     // The approval view renders (contract 169 revision): the option list is
     // its unambiguous signature (the title lost the "allow" prefix when the
-    // view moved to the codex/CC bottom-pane shape).
+    // view became a modal card — anchored above the activity row since the
+    // 2026-09-29 card-zone revision).
     let dialog = wait_for_async(&reader, "Yes, proceed", Duration::from_secs(15)).await;
     assert!(
         dialog.contains("bash (command)"),

@@ -65,9 +65,9 @@ pub enum Command {
 pub enum Builtin {
     /// `/status`: the cache-diagnostics panel (contract 190). Host-driven
     /// like `/effort` — the interactive loop intercepts the line at
-    /// `route_submit` and renders core's `status_text` in a bottom pane;
-    /// this builtin only serves non-interactive dispatchers with the
-    /// readiness summary.
+    /// `route_submit` and renders core's `status_text` in a floating card
+    /// above the activity row (contract 010 card-zone rule); this builtin
+    /// only serves non-interactive dispatchers with the readiness summary.
     Status,
     /// `/help`: list the registered command names.
     Help,

@@ -499,6 +499,16 @@ TaskGet/TaskList 四工具、任务变更事件化驱动 TUI 面板与活动行�
   当 渲染
   那么 仅 3 行可见并以 `… +N pending, N in progress` 尾注折叠溢出计数
 
+场景: [2026-09-29 修订] 面板闭合盒锚定运行状态行上方
+  测试:
+    过滤: test_tasks_panel_closed_box_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 任务面板打开（非空快照）
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行，
+    输入栏（面板不挂起编辑器）与 footer 状态栏完整可见；行预算公式不变
+
 场景: [2026-09-25 第三战役清偿] 可见集全逐出自动收起且标题计数一致
   测试:
     过滤: test_task_panel_closes_when_visible_set_drains

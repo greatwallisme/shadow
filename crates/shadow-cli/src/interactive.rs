@@ -5037,7 +5037,8 @@ async fn submit_route(
             return RouteOutcome::Handled;
         }
         // Contract 183 revision: the local MCP panel — a navigable
-        // bottom pane (server rows + expandable tools with descriptions)
+        // floating card (server rows + expandable tools with descriptions,
+        // anchored above the activity row per the 010 card-zone rule)
         // replacing the notice-line rendering. Everything the operator
         // sees comes from the wiring reports captured at startup; the
         // timeline never persists this and no provider round runs.
@@ -5059,7 +5060,7 @@ async fn submit_route(
             return RouteOutcome::Handled;
         }
         // Contract 190: the cache-diagnostics panel — a purely local
-        // bottom-pane snapshot fed by the live window's `status_text`
+        // floating-card snapshot fed by the live window's `status_text`
         // (steady hit rate plus the latest alert attribution). No provider
         // round, no session event; Esc closes.
         SubmitRoute::Status => {
@@ -7157,7 +7158,7 @@ pub enum SubmitRoute {
     /// retired: `/mcp` alone is the route.
     Mcp,
     /// The status command (contract 190): the cache-diagnostics panel — a
-    /// purely local bottom-pane snapshot fed by the live window's
+    /// purely local floating-card snapshot fed by the live window's
     /// `status_text`. No model turn, no session event; the dispatcher's
     /// `status` builtin stays the non-interactive fallback.
     Status,

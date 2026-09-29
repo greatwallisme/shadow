@@ -19,6 +19,10 @@ TUI 只是 core 状态的一个投影，渲染层与业务逻辑严格分离，�
 - core/view 分离：TUI 仅订阅 core 类型化事件流并渲染，渲染用 `TestBackend` 无终端 golden 快照
 - CJK 宽字符列宽正确计算
 - 退出时恢复终端原始模式（`raw_mode`）与备用屏幕
+- 卡片锚定纪律（2026-09-29 修订）：一切浮层卡片（审批框 / `/mcp` / `/status` / 任务面板及
+  未来任何新卡片）以四边圆角闭合盒浮于运行状态行上方、底边贴运行状态行上沿——输入编辑器、
+  其上下分隔线、运行状态行与 footer 状态栏全程可见，任何卡片不得遮盖其中任何一行；极矮终端
+  （131 输入带整体退役）卡片回落屏幕底缘。补全菜单（142，本就锚在输入栏上方）同域不冲突
 
 ## 边界
 
@@ -92,6 +96,37 @@ TUI 只是 core 状态的一个投影，渲染层与业务逻辑严格分离，�
   假设 事件载荷异常
   当 渲染
   那么 渲染层降级且进程不崩溃
+
+### Rule: tui-card-zone — 卡片锚定
+
+场景: 卡片打开时输入栏与状态栏全程可见（critical）
+  标签: critical
+  测试:
+    过滤: test_card_overlay_leaves_input_footer_and_activity_visible
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 审批框、/mcp 面板、/status 面板、任务面板逐一打开
+  当 逐一渲染一帧
+  那么 每帧输入编辑器行、上下分隔线、运行状态行与 footer 状态栏行完整可见，
+    卡片不遮盖其中任何一行
+
+场景: 卡片闭合盒底边贴运行状态行上沿
+  测试:
+    过滤: test_card_pane_bottom_border_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 审批框、/mcp 面板、/status 面板、任务面板逐一打开
+  当 逐一渲染一帧
+  那么 每张卡片为四边闭合圆角盒、底边框行恰为运行状态行的上一行
+
+场景: 极矮终端卡片让开 footer 锚在内容带底缘
+  测试:
+    过滤: test_card_overlay_short_terminal_falls_back_to_screen_bottom
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 终端高度低于 131 输入带存活下限（<8 行）
+  当 /status 面板打开并渲染
+  那么 卡片底边贴 footer 状态栏上沿、footer 状态栏行完整可见，不发明新的挤压形态
 
 ## 排除范围
 

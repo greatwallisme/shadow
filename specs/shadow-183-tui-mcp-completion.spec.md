@@ -41,8 +41,9 @@ estimate: 1d
   （描述行 dim）；行模型 `rows()` 中工具仍是一个导航单元（描述行不单独占导航位）。
 - **v1 遗留清理（2026-09-14 修订）**：`completion_entry()`、`panel()`、`overview()`（notice
   文本渲染时代的呈现面，模态面板取代后生产代码已无消费者）自 `McpServerReport` 删除。
-- **/mcp 面板形态（2026-09-10 修订保留）**：`/mcp` 打开模态底 pane 面板（ADR-00006 审批视图
-  同款形态：TOP|LEFT|RIGHT 圆角边框、Clear、底部锚定、编辑器挂起）——每 server 一行
+- **/mcp 面板形态（2026-09-29 修订：锚定运行状态行上方，推翻 2026-09-10「底部锚定=屏幕底缘」
+  ——旧锚定压住输入带与 footer 状态栏，用户实测否决）**：`/mcp` 打开模态面板（010 卡片锚定
+  纪律同款：四边圆角闭合盒、Clear、底边贴运行状态行上沿、编辑器挂起不变）——每 server 一行
   `▸/▾ name · transport · trusted · N tool(s)`，可导航展开工具清单，失败 server 以
   `✖ name (failed to connect)` 行呈现、connecting 计数随行。纯本地：不落盘、不调模型。
 - **面板状态与键位（2026-09-10 修订保留）**：`McpPanel/McpPanelServer/McpPanelRow` 为
@@ -177,11 +178,21 @@ estimate: 1d
     过滤: test_mcp_panel_follows_cursor_past_pane_height
     层级: 单元
   替身: TestBackend 渲染缓冲
-  假设 12 行终端展开 8 工具（各携描述行，渲染 18 行超 pane 内高 11 行）
+  假设 12 行终端展开 8 工具（各携描述行，渲染 18 行超 pane 内高）
   当 光标钉在末位工具（导航行 8）后 TestBackend 渲染
   那么 光标工具的名字行与描述行均可见、领先行（server 行与首工具行）滚出窗口、
-    pane 定高钳到屏高（`draw_bottom_pane` 以光标渲染行窗计算滚动偏移、
-    导航行模型 `rows()` 不变）
+    pane 定高钳到卡片带区（2026-09-29 修订：运行状态行上方，010 纪律；
+    `draw_bottom_pane` 以光标渲染行窗计算滚动偏移、导航行模型 `rows()` 不变）
+
+场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
+  测试:
+    过滤: test_mcp_panel_closed_box_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 /mcp 面板打开
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
+    输入编辑器（挂起）与 footer 状态栏完整可见
 
 场景: 宿主命令带参数形得到不收参数提示（2026-09-14 评审修订）
   测试: test_host_command_with_args_gets_notice_not_unknown_command
