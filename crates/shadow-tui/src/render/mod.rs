@@ -1826,6 +1826,71 @@ impl EffortLevel {
     }
 }
 
+/// The queued-prompt FIFO (contract 223): prompt lines submitted while a
+/// turn runs. The single source for enqueue / drain / interrupt-restore —
+/// the planned mid-turn injection consumes this same queue, so no second
+/// data source may appear. Pure display-side state: nothing here reaches
+/// the session file or the wire.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct QueuedPrompts {
+    lines: Vec<String>,
+}
+
+impl QueuedPrompts {
+    /// The capacity cap: past it, enqueue refuses and the line stays in the
+    /// editor (the operator sees the notice instead of a silent drop).
+    pub const CAP: usize = 32;
+
+    /// Enqueues one line at the tail; `false` when the cap is reached (the
+    /// caller keeps the line in the editor and shows the notice).
+    pub fn push(&mut self, line: String) -> bool {
+        if self.lines.len() >= Self::CAP {
+            return false;
+        }
+        self.lines.push(line);
+        true
+    }
+
+    /// Takes the head line (the FIFO drain order).
+    pub fn pop_first(&mut self) -> Option<String> {
+        if self.lines.is_empty() {
+            None
+        } else {
+            Some(self.lines.remove(0))
+        }
+    }
+
+    /// Joins every line with newlines for the interrupt restore (the CC
+    /// cancel shape: nothing typed mid-turn is lost) and empties the queue.
+    pub fn restore_joined(&mut self) -> Option<String> {
+        if self.lines.is_empty() {
+            None
+        } else {
+            let joined = self.lines.join("\n");
+            self.lines.clear();
+            Some(joined)
+        }
+    }
+
+    /// Queued line count (the preview's counter).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Whether nothing is queued (drain and preview guards).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The newest queued line (the preview's sample text).
+    #[must_use]
+    pub fn latest(&self) -> Option<&str> {
+        self.lines.last().map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -1849,6 +1914,10 @@ pub struct Model {
     /// caret is the projection of the EDIT position onto the wrapped rows —
     /// the same rows, so it can never drift from the text.
     pub prompt_caret: usize,
+    /// The queued-prompt FIFO (contract 223): lines submitted while a turn
+    /// runs — previewed below the input band, drained FIFO at turn ends,
+    /// restored into the editor on interrupt.
+    pub queued: QueuedPrompts,
     /// Contextual stats (injected every tick by the loop).
     pub stats: UiStats,
     /// Whether the `?` help overlay is open.
@@ -2550,6 +2619,7 @@ impl Model {
             activity: Activity::idle(),
             prompt: String::new(),
             prompt_caret: 0,
+            queued: QueuedPrompts::default(),
             stats: UiStats::default(),
             help: false,
             exit_pending: false,
@@ -4446,6 +4516,17 @@ impl Renderer {
         // absorbs the difference (its `.max(1)` floor unchanged).
         let footer_lines = self.footer_lines(model, area.width);
         let footer_height = u16::try_from(footer_lines.len()).unwrap_or(u16::MAX);
+        // Contract 223: the queued-prompt preview rides its own single row
+        // between the input band's bottom rule and the help rows — present
+        // only while lines are queued, never covering the editor or the
+        // stats footer (the 010 band discipline; ultra-short terminals drop
+        // it together with the rest of the chrome).
+        let queued_preview = if short {
+            None
+        } else {
+            self.queued_preview_line(model, area.width)
+        };
+        let queue_height = u16::from(queued_preview.is_some());
         // The activity row (contract 131 2026-09-23 revision) is a
         // permanent band: running shows the glyph + state word + elapsed,
         // idle shows the dim `idle` word — the run state is visible in both
@@ -4457,11 +4538,12 @@ impl Renderer {
             + input_rule
             + input_height
             + input_rule
+            + queue_height
             + help_height
             + footer_height
             + activity_height;
         // header + sep + activity + input top rule + input + input bottom
-        // rule + help + footer
+        // rule + queued preview + help + footer
         let content_height = area.height.saturating_sub(chrome).max(1);
 
         let [
@@ -4472,6 +4554,7 @@ impl Renderer {
             input_top_rule,
             input,
             input_bottom_rule,
+            queued,
             help,
             footer,
         ] = Layout::vertical([
@@ -4482,6 +4565,7 @@ impl Renderer {
             Constraint::Length(input_rule),
             Constraint::Length(input_height),
             Constraint::Length(input_rule),
+            Constraint::Length(queue_height),
             Constraint::Length(help_height),
             Constraint::Length(footer_height),
         ])
@@ -4580,6 +4664,12 @@ impl Renderer {
                 frame.set_cursor_position(position);
             }
             frame.render_widget(Paragraph::new(input_rows).scroll((scroll, 0)), input);
+        }
+        // Contract 223: the queued preview paints in its own row — the
+        // computation above returned None for an empty queue, so this only
+        // fires while lines are pending.
+        if let Some(line) = queued_preview {
+            frame.render_widget(Paragraph::new(line), queued);
         }
         if help_height > 0 {
             frame.render_widget(Paragraph::new(self.help_lines()), help);
@@ -6659,6 +6749,21 @@ impl Renderer {
         self.span(format!("{marker} {text}"), color)
     }
 
+    /// The one-row queued-prompt preview (contract 223): the FIFO count
+    /// plus the newest line's text, dim, truncated to the terminal width —
+    /// the count always leads, so a truncation never hides it. `None`
+    /// renders nothing: an empty queue leaves zero rows.
+    fn queued_preview_line(&self, model: &Model, width: u16) -> Option<Line<'static>> {
+        let latest = model.queued.latest()?;
+        let mut text = format!("{} queued · {latest}", model.queued.len());
+        let max = usize::from(width);
+        if text.chars().count() > max {
+            let head: String = text.chars().take(max.saturating_sub(1)).collect();
+            text = format!("{head}…");
+        }
+        Some(Line::from(self.span(text, Some(self.palette.dim))))
+    }
+
     fn span<'a>(&self, text: impl Into<String>, color: Option<Color>) -> Span<'a> {
         let style = match (self.color_mode, color) {
             (ColorMode::None, _) | (_, None) => Style::new(),
@@ -8469,8 +8574,8 @@ mod tests {
         );
         assert_eq!(
             prod.matches("Constraint::Length").count(),
-            9,
-            "nine-area layout (input band rules + the activity row included)"
+            10,
+            "ten-area layout (contract 223 added the queued-preview row to the nine-area band stack)"
         );
     }
 
@@ -11781,6 +11886,73 @@ mod tests {
             "the latest status row survives"
         );
         assert!(!content.contains("hit one"), "only the head clips");
+    }
+
+    #[test]
+    fn test_queue_preview_renders_below_input() {
+        // Contract 223: the queued-prompt preview renders as its own row
+        // between the input band and the footer stats — the FIFO count plus
+        // the newest queued text, with the editor and the footer fully
+        // visible (the 010 band discipline: the preview covers nothing).
+        let mut model = Model::new();
+        model.prompt = "hello".to_owned();
+        assert!(model.queued.push("alpha one".to_owned()));
+        assert!(model.queued.push("beta two".to_owned()));
+        let lines = render_lines(&mut model, 80, 16);
+        let text = text_content(&lines);
+        assert!(text.contains("2 queued"), "count renders: {text:?}");
+        assert!(
+            text.contains("beta two"),
+            "newest queued text renders: {text:?}"
+        );
+        let input_idx = lines
+            .iter()
+            .position(|row| row.contains('\u{276f}'))
+            .expect("input row renders");
+        let preview_idx = lines
+            .iter()
+            .position(|row| row.contains("2 queued"))
+            .expect("preview row renders");
+        assert!(preview_idx > input_idx, "preview sits below the input row");
+        assert!(
+            preview_idx < lines.len().saturating_sub(1),
+            "preview sits above the footer band: {lines:?}"
+        );
+        // An empty queue leaves zero rows: no preview line, no residue.
+        let mut bare = Model::new();
+        bare.prompt = "hello".to_owned();
+        let bare_lines = render_lines(&mut bare, 80, 16);
+        assert!(
+            !text_content(&bare_lines).contains("queued"),
+            "an empty queue renders nothing: {bare_lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_queued_prompts_fifo_cap_restore() {
+        // Contract 223 queue invariants: FIFO drain order, the interrupt
+        // restore joins with newlines and empties, and the cap refuses
+        // instead of silently dropping.
+        let mut queue = super::QueuedPrompts::default();
+        assert!(queue.is_empty());
+        assert!(queue.push("first".to_owned()));
+        assert!(queue.push("second".to_owned()));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.latest(), Some("second"));
+        assert_eq!(queue.pop_first().as_deref(), Some("first"));
+        assert!(queue.push("third".to_owned()));
+        assert_eq!(
+            queue.restore_joined().as_deref(),
+            Some("second\nthird"),
+            "restore joins in FIFO order"
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.restore_joined(), None, "restore on empty is None");
+        for n in 0..super::QueuedPrompts::CAP {
+            assert!(queue.push(n.to_string()), "fill to the cap");
+        }
+        assert!(!queue.push("over".to_owned()), "cap refuses the overflow");
+        assert_eq!(queue.len(), super::QueuedPrompts::CAP);
     }
 
     #[test]

@@ -4563,36 +4563,99 @@ async fn event_loop(
                     // skill line arrives here already expanded (contract
                     // 142 revision).
                     RouteOutcome::Turn(effective) => {
-                        match drive_turn(
-                            &effective,
-                            agent,
-                            model,
-                            &mut terminal,
-                            &renderer,
-                            store.as_ref(),
-                            session_id.as_deref(),
-                            branch,
-                            approval_gate,
-                            &mut notify_rx,
-                            question_gate,
-                            &mut question_rx,
-                            tool_context,
-                            recaller,
-                            &mut rx,
-                            shutdown_rx.clone(),
-                            &cancel,
-                            &mut router,
-                            &prompt,
-                            debug_tx.as_ref(),
-                            &mut title_pending,
-                        )
-                        .await
-                        {
-                            // Last statement before the loop tail: a
-                            // `continue` here would be redundant (clippy
-                            // needless_continue).
-                            TurnDrive::Handled => {}
-                            TurnDrive::Exit => return Ok(()),
+                        // Contract 223: the drain chain. A turn that finishes
+                        // with a non-empty queue hands its head line back and
+                        // the SAME submit path runs it — history record,
+                        // route_submit routing (commands route as commands,
+                        // prompts drive turns) and the render sync all stay
+                        // single-source with the idle Enter path.
+                        let mut effective = effective;
+                        loop {
+                            match drive_turn(
+                                &effective,
+                                agent,
+                                model,
+                                &mut terminal,
+                                &renderer,
+                                store.as_ref(),
+                                session_id.as_deref(),
+                                branch,
+                                approval_gate,
+                                &mut notify_rx,
+                                question_gate,
+                                &mut question_rx,
+                                tool_context,
+                                recaller,
+                                &mut rx,
+                                shutdown_rx.clone(),
+                                &cancel,
+                                &mut router,
+                                &mut prompt,
+                                debug_tx.as_ref(),
+                                &mut title_pending,
+                            )
+                            .await
+                            {
+                                TurnDrive::Exit => return Ok(()),
+                                TurnDrive::Handled => break,
+                                TurnDrive::Queued(next) => {
+                                    // The drained line is an accepted
+                                    // submission: it enters the project
+                                    // history exactly like an Enter'd line
+                                    // (contract 196), and navigation resets
+                                    // to the draft position.
+                                    crate::history::record(
+                                        history.as_ref(),
+                                        &next,
+                                        session_id.as_deref(),
+                                        chrono::Utc::now(),
+                                    );
+                                    history_nav.reset();
+                                    history_entries_session = None;
+                                    // The queue shrank: one Input frame
+                                    // repaints the preview count before the
+                                    // next turn occupies the loop (176).
+                                    if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                                        terminal.draw(|frame| renderer.draw(frame, model))?;
+                                    }
+                                    match submit_route(
+                                        &next,
+                                        agent,
+                                        model,
+                                        &mut terminal,
+                                        &renderer,
+                                        store.as_ref(),
+                                        session_id,
+                                        runtime_effort,
+                                        &mut prompt,
+                                        &mut router,
+                                        &mut exec_counter,
+                                        &mut rx,
+                                        shutdown_rx.clone(),
+                                        tool_context,
+                                        recaller,
+                                        memory_tx.as_ref(),
+                                        &dispatcher,
+                                        flags,
+                                        command_profile,
+                                        &sources,
+                                        &mcp_background,
+                                        &mcp_reports,
+                                        &mcp_failed,
+                                        &mut resume_all,
+                                        &mut rename_target,
+                                        &mut rewind_checkpoints,
+                                    )
+                                    .await
+                                    {
+                                        RouteOutcome::Exit => return Ok(()),
+                                        RouteOutcome::Handled => break,
+                                        RouteOutcome::Turn(next_effective) => {
+                                            effective = next_effective;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5425,6 +5488,11 @@ enum TurnDrive {
     Handled,
     /// The session exits here; the caller returns `Ok(())`.
     Exit,
+    /// The turn finished with a queued head line (contract 223): the caller
+    /// runs it through the SAME submit chain (history record + route_submit)
+    /// instead of returning to idle — commands route as commands, prompts
+    /// drive turns.
+    Queued(String),
 }
 
 /// The activity glyph's streaming flag for one event (contract 131
@@ -5484,7 +5552,7 @@ async fn drive_turn(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     cancel: &std::sync::atomic::AtomicBool,
     router: &mut RouterState,
-    prompt: &crate::editing::LineEdit,
+    prompt: &mut crate::editing::LineEdit,
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
     title_pending: &mut bool,
 ) -> TurnDrive {
@@ -5582,7 +5650,11 @@ async fn drive_turn(
     // its 100ms cadence (the B6 fix — the probe baseline showed
     // ~900 paints/s per-event vs the ≤10/s cap here).
     let mut frame_dirty = false;
-    loop {
+    // The loop is value-bearing (contract 223): the completion arm breaks
+    // with the queue's head line, and the tail turns it into
+    // `TurnDrive::Queued` so the idle submit chain (history + route_submit)
+    // stays the single drain point.
+    let drained_next = loop {
         tokio::select! {
             // Biased with the run future first (155 review fix):
             // when the turn completes in the same wake window as
@@ -5760,7 +5832,10 @@ async fn drive_turn(
                 // prompt: reset clears the cancellation so the loop
                 // can keep running (contract 052).
                 agent.reset();
-                break;
+                // Contract 223: a queued line becomes the next submission —
+                // popped here so the preview count drops with the finished
+                // turn, then handed to the idle submit chain by the tail.
+                break model.queued.pop_first();
             }
             // Turn-loop hangup arm (shadow-145): drain and exit.
             _ = shutdown_rx.changed() => {
@@ -6237,6 +6312,13 @@ async fn drive_turn(
                         let _resolved = question_gate
                             .resolve(shadow_protocol::QuestionOutcome::Declined);
                         model.question = None;
+                        // Contract 223: the interrupt restores every queued
+                        // line into the editor (the CC cancel shape) — text
+                        // typed mid-turn is never lost to a cancelled run.
+                        // The render-copy sync below paints it this frame.
+                        if let Some(joined) = model.queued.restore_joined() {
+                            prompt.replace_text(&joined);
+                        }
                     }
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
@@ -6255,14 +6337,44 @@ async fn drive_turn(
                         hydrate_subagent_view_logs(model, store, session_id);
                     }
                     UiAction::HelpToggle => model.help = !model.help,
-                    // Mid-turn the input bar is NOT an editing surface (every
-                    // edit action drops in the catch-all below), so the 195
-                    // vertical dispatch has no target here and the 131
-                    // timeline-scroll semantics carry: Up/Down scroll instead
-                    // of dying in the catch-all (the pre-195 behavior).
+                    // Contract 223 revision of the old NOT-an-editing-surface
+                    // shape: the editor is a live surface MID-TURN (the CC
+                    // editor is always active). The 141-review-fix bang-loop
+                    // shape: every edit action buffers into the prompt
+                    // instead of dropping. Up/Down keep the 131
+                    // timeline-scroll semantics — no vertical caret dispatch
+                    // and no history walk mid-turn.
                     UiAction::CaretUp | UiAction::HistoryPrevious => model.scroll_by(-1),
                     UiAction::CaretDown | UiAction::HistoryNext => model.scroll_by(1),
-                    _ => {}
+                    UiAction::CaretLeft => prompt.left(),
+                    UiAction::CaretRight => prompt.right(),
+                    UiAction::CaretHome => prompt.line_home(),
+                    UiAction::CaretEnd => prompt.line_end(),
+                    UiAction::KillToLineStart => prompt.kill_to_line_start(),
+                    UiAction::DeleteForward => prompt.delete_forward(),
+                    UiAction::Newline { eat_backslash } => prompt.newline(eat_backslash),
+                    UiAction::Char(c) => prompt.insert(&c.to_string()),
+                    UiAction::Insert(text) => prompt.insert(&text),
+                    UiAction::Backspace => prompt.backspace(),
+                    UiAction::Submit(line) => {
+                        // Contract 223 enqueue: an idle-only command refuses
+                        // at enqueue time (the 192 refusal notice — the line
+                        // stays for the idle submit), a blank Enter queues
+                        // nothing, and any other line joins the FIFO. Never
+                        // an interrupt, never a silent swallow.
+                        let blank = line.trim().is_empty();
+                        if let Some(refusal) = busy_refusal_for(&line) {
+                            model.info_notice(refusal);
+                        } else if !blank && model.queued.push(line) {
+                            prompt.clear();
+                        } else if !blank {
+                            model.warn_notice("prompt queue is full");
+                        }
+                    }
+                    // CycleMode is router-guarded to idle presses (contract
+                    // 182) and None carries the router's armed-then-disarmed
+                    // Ctrl-C states — both stay no-ops here.
+                    UiAction::CycleMode | UiAction::None => {}
                 }
                 // Input is an immediate wake (contract 176): the
                 // echo (scroll, help, interrupt feedback) paints
@@ -6283,6 +6395,11 @@ async fn drive_turn(
                 }
             }
         }
+    };
+    // Contract 223: the drained head line re-enters the idle submit chain
+    // as `TurnDrive::Queued`; an empty queue resolves to the plain Handled.
+    if let Some(next) = drained_next {
+        return TurnDrive::Queued(next);
     }
     TurnDrive::Handled
 }
