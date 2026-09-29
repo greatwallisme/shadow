@@ -23,5 +23,11 @@ reviews have been fixed:
 [x] shadow-cli.md
 [ ] shadow-tui.md
 [x] shadow-mcp.md
+[ ] shadow-audit.md
 [ ] shadow-lua.md
 [ ] shadow-webui.md
+[ ] shadow-commands.md
+[ ] shadow-lsp.md
+[ ] shadow-server.md
+[ ] shadow-config.md
+[ ] shadow-sandbox.md
