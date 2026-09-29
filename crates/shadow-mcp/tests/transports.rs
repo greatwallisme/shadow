@@ -277,6 +277,7 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         file_history: None,
         lsp_edit: None,
         lsp_diagnostics: None,
+        queued_prompt_source: shadow_core::tools::QueuedPromptSourceSlot::default(),
         skill_gate: std::sync::OnceLock::new(),
         project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
         session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),

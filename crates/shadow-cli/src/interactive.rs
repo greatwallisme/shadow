@@ -2405,7 +2405,7 @@ pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
 /// queue is a no-op: the draft survives untouched (the interrupt-with-empty-
 /// queue regression face, contract 197).
 fn restore_queue_into_editor(
-    queued: &mut shadow_tui::render::QueuedPrompts,
+    queued: &shadow_tui::render::QueuedPrompts,
     prompt: &mut crate::editing::LineEdit,
 ) {
     let Some(joined) = queued.restore_joined() else {
@@ -4636,6 +4636,7 @@ async fn event_loop(
                                 &mut question_rx,
                                 tool_context,
                                 recaller,
+                                history.as_ref(),
                                 &mut rx,
                                 shutdown_rx.clone(),
                                 &cancel,
@@ -5614,6 +5615,7 @@ async fn drive_turn(
     question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    history: Option<&shadow_rollout::HistoryLog>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     cancel: &std::sync::atomic::AtomicBool,
@@ -5622,6 +5624,29 @@ async fn drive_turn(
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
     title_pending: &mut bool,
 ) -> TurnDrive {
+    // Contract 224: install the mid-turn injection source for THIS turn.
+    // The closure drains the Model's shared queue (the single source — no
+    // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
+    // runs and quit words stay for the 223 turn-end chain) and records
+    // prompt history at the consumption point. Re-installed every turn so
+    // the baked session id can never go stale across an in-session /resume.
+    tool_context.set_queued_prompt_source(Some(std::sync::Arc::new({
+        let queue = model.queued.clone();
+        let history = history.cloned();
+        let session = session_id.map(str::to_owned);
+        move || {
+            let lines = queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
+            for line in &lines {
+                crate::history::record(
+                    history.as_ref(),
+                    line,
+                    session.as_deref(),
+                    chrono::Utc::now(),
+                );
+            }
+            lines
+        }
+    })));
     // Submit the prompt through the single entry: inject plus the
     // matching UserPrompt event in one call (contract 076).
     // Contract 160 revision: the recall prefetch rides the
@@ -5921,7 +5946,7 @@ async fn drive_turn(
                     // the restore is a no-op there. Spec 223 defines drain
                     // on turn COMPLETION only; the failure face lands idle
                     // with the text intact.
-                    restore_queue_into_editor(&mut model.queued, prompt);
+                    restore_queue_into_editor(&model.queued, prompt);
                     break None;
                 }
                 // Contract 223: a queued line becomes the next submission —
@@ -6412,7 +6437,7 @@ async fn drive_turn(
                         // text typed mid-turn is never lost to a cancelled
                         // run. The render-copy sync below paints it this
                         // frame.
-                        restore_queue_into_editor(&mut model.queued, prompt);
+                        restore_queue_into_editor(&model.queued, prompt);
                     }
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
@@ -13479,6 +13504,40 @@ mod tests {
     }
 
     #[test]
+    fn test_queued_prompt_source_wired_from_model_queue() {
+        // Contract 224 structural guard: the injection source installed at
+        // turn entry drains the MODEL'S shared queue handle (no second data
+        // source) and classifies with `route_submit` (the single routing
+        // truth) — commands, bang runs and quit words never inject. Same
+        // source-scan discipline as `test_handled_route_never_reaches_
+        // drive_turn`.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        let install = non_test
+            .find("set_queued_prompt_source(Some(std::sync::Arc::new(")
+            .expect("the turn-entry injection installation");
+        let block = &non_test[install..non_test.len().min(install + 1400)];
+        assert!(
+            block.contains("model.queued.clone()"),
+            "the closure drains the Model's shared queue handle: {block:?}"
+        );
+        assert!(
+            block.contains("drain_while("),
+            "the drain takes the head prompt run: {block:?}"
+        );
+        assert!(
+            block.contains("route_submit(line), SubmitRoute::Prompt"),
+            "only Prompt-routed lines may inject: {block:?}"
+        );
+        assert!(
+            block.contains("crate::history::record("),
+            "the consumption point records prompt history: {block:?}"
+        );
+    }
+
+    #[test]
     fn test_interactive_persist_helper_shared_with_run() {
         // Both persisting modes submit their prompt through the single entry
         // `AgentLoop::submit_prompt` (contract 076): one construction site, not
@@ -19043,22 +19102,22 @@ mod tests {
         // unsubmitted mid-turn draft (FIFO age order, newline-joined, caret
         // at the tail), so text typed mid-turn survives both faces; an empty
         // queue is a no-op that leaves the draft untouched (197 regression).
-        let mut queued = shadow_tui::render::QueuedPrompts::default();
+        let queued = shadow_tui::render::QueuedPrompts::default();
         assert!(queued.push("alpha".to_owned()));
         assert!(queued.push("beta".to_owned()));
         let mut prompt = crate::editing::LineEdit::from_text("todo notes");
-        super::restore_queue_into_editor(&mut queued, &mut prompt);
+        super::restore_queue_into_editor(&queued, &mut prompt);
         assert_eq!(prompt.text(), "alpha\nbeta\ntodo notes");
         assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
         assert!(queued.is_empty(), "the queue empties into the editor");
         // A blank draft is absorbed (no leading/trailing blank line).
         assert!(queued.push("alpha".to_owned()));
         let mut bare = crate::editing::LineEdit::from_text("");
-        super::restore_queue_into_editor(&mut queued, &mut bare);
+        super::restore_queue_into_editor(&queued, &mut bare);
         assert_eq!(bare.text(), "alpha");
         // An empty queue leaves the editor exactly as it was (197 face).
         let mut untouched = crate::editing::LineEdit::from_text("draft only");
-        super::restore_queue_into_editor(&mut queued, &mut untouched);
+        super::restore_queue_into_editor(&queued, &mut untouched);
         assert_eq!(untouched.text(), "draft only");
     }
 

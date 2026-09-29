@@ -1304,6 +1304,214 @@ mod live_stream_gateway {
     }
 
     #[derive(Clone)]
+    pub struct SteerState {
+        pub stage_a: Arc<AtomicBool>,
+        pub stage_b: Arc<AtomicBool>,
+        pub hits: Arc<std::sync::atomic::AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn release_steer_a(State(state): State<SteerState>) -> StatusCode {
+        state.stage_a.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    async fn release_steer_b(State(state): State<SteerState>) -> StatusCode {
+        state.stage_b.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    /// The contract-224 tool-phase stream: the FIRST request answers with a
+    /// read tool_call delta then parks before its finish until stage A; the
+    /// SECOND request — the injection boundary, assembled right after the
+    /// tool result joins — streams one text delta then parks until stage B;
+    /// every later request finishes immediately. Two stages because the
+    /// interrupt test must catch the injected request mid-flight and the
+    /// body assertions must run before the auto-title request can fire.
+    #[axum::debug_handler]
+    async fn steer_chat(
+        State(state): State<SteerState>,
+        body: axum::body::Bytes,
+    ) -> axum::response::sse::Sse<
+        std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>,
+    > {
+        let n = state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let tool_stream = futures::stream::unfold(
+            (Arc::clone(&state.stage_a), 0usize),
+            |(flag, phase)| async move {
+                match phase {
+                    0 => {
+                        let frame = serde_json::json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "function": {
+                                            "name": "read",
+                                            "arguments": "{\"path\":\"notes.txt\"}",
+                                        },
+                                    }],
+                                },
+                            }],
+                        })
+                        .to_string();
+                        Some((Ok(Event::default().data(frame)), (flag, 1usize)))
+                    }
+                    1 => {
+                        loop {
+                            if flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        Some((Ok(Event::default().data(USAGE_FRAME)), (flag, 2usize)))
+                    }
+                    _ => None,
+                }
+            },
+        );
+        let steer_stream = futures::stream::unfold(
+            (Arc::clone(&state.stage_b), 0usize),
+            |(flag, phase)| async move {
+                match phase {
+                    0 => Some((Ok(Event::default().data(TEXT_DONE)), (flag, 1usize))),
+                    1 => {
+                        loop {
+                            if flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        Some((Ok(Event::default().data(USAGE_FRAME)), (flag, 2usize)))
+                    }
+                    2 => Some((Ok(Event::default().data(FINISH_FRAME)), (flag, 3usize))),
+                    _ => None,
+                }
+            },
+        );
+        let stream: std::pin::Pin<
+            Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        > = match n {
+            0 => Box::pin(tool_stream),
+            1 => Box::pin(steer_stream),
+            _ => Box::pin(futures::stream::iter(vec![
+                Ok(Event::default().data(TEXT_DONE)),
+                Ok(Event::default().data(USAGE_FRAME)),
+                Ok(Event::default().data(FINISH_FRAME)),
+            ])),
+        };
+        Sse::new(stream)
+    }
+
+    pub async fn start_steer() -> Gateway {
+        let stage_a = Arc::new(AtomicBool::new(false));
+        let stage_b = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(steer_chat))
+            .route("/release", post(release_steer_a))
+            .route("/release2", post(release_steer_b))
+            .with_state(SteerState {
+                stage_a: Arc::clone(&stage_a),
+                stage_b: Arc::clone(&stage_b),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits, bodies }
+    }
+
+    #[derive(Clone)]
+    pub struct FailState {
+        pub flag: Arc<AtomicBool>,
+        pub hits: Arc<std::sync::atomic::AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn release_fail(State(state): State<FailState>) -> StatusCode {
+        state.flag.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    /// The contract-224 failure stream: one content delta immediately, then
+    /// (released) the stream ENDS WITHOUT USAGE — the exact shape the 223
+    /// fixture review F-13 documented, where the deepseek adapter fails the
+    /// turn ("stream ended without usage"): the queued-line failure face.
+    #[axum::debug_handler]
+    async fn fail_chat(
+        State(state): State<FailState>,
+        body: axum::body::Bytes,
+    ) -> axum::response::sse::Sse<
+        std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>,
+    > {
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let flag = Arc::clone(&state.flag);
+        let stream: std::pin::Pin<
+            Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        > = Box::pin(futures::stream::unfold(
+            (flag, 0usize),
+            |(flag, phase)| async move {
+                match phase {
+                    0 => Some((Ok(Event::default().data(TEXT_DONE)), (flag, 1usize))),
+                    1 => {
+                        loop {
+                            if flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            },
+        ));
+        Sse::new(stream)
+    }
+
+    pub async fn start_fail() -> Gateway {
+        let flag = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(fail_chat))
+            .route("/release", post(release_fail))
+            .with_state(FailState {
+                flag: Arc::clone(&flag),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits, bodies }
+    }
+
+    #[derive(Clone)]
     struct PlainState {
         flag: Arc<AtomicBool>,
         hits: Arc<std::sync::atomic::AtomicUsize>,
@@ -1911,6 +2119,318 @@ async fn test_interrupt_restores_queue_into_prompt() {
         "a cancelled turn drains nothing"
     );
     let _ = screen;
+    let _ = reader.snapshot();
+}
+
+/// Releases the steer gateway's second stage: the injected request finishes
+/// and the turn completes.
+async fn release_steer_b(port: u16) {
+    let released = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/release2"))
+        .send()
+        .await
+        .expect("release2 posted");
+    assert!(released.status().is_success());
+}
+
+/// Polls until the gateway has served `n` requests — the provider-side
+/// proof the turn reached that assembly point (the run state is already
+/// entered by then, so mid-turn typing queues).
+async fn wait_hits(gateway: &live_stream_gateway::Gateway, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if gateway.hits.load(std::sync::atomic::Ordering::SeqCst) >= n {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never reached {n} requests (at {})",
+            gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Boots shadow against the two-stage steer gateway and submits the opening
+/// prompt; returns once the first request (the read tool call) is parked —
+/// the turn is running, so mid-turn typing queues.
+async fn parked_steer_turn() -> (live_stream_gateway::Gateway, ChildGuard, OutputReader) {
+    let gateway = live_stream_gateway::start_steer().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+    type_line(child, "explore the repo\r");
+    wait_hits(&gateway, 1).await;
+    (gateway, guard, reader)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_queued_prompt_injects_at_tool_boundary() {
+    // Contract 224 (critical): a line queued while the tool phase runs
+    // joins the CURRENT turn's next request — the opening request never
+    // carries it and exactly one request does (the line joined the running
+    // turn; no follow-up turn fired). The body assertions run while the
+    // injected request is still parked, so the auto-title request cannot
+    // have fired yet.
+    let (gateway, mut guard, reader) = parked_steer_turn().await;
+    type_line(guard.0.as_mut().expect("child"), "steer now\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    wait_body_containing(&gateway, "steer now").await;
+    // The guard releases at the block's end; no await happens inside, so
+    // the assertions also run while the injected request is still parked
+    // (before any auto-title request can fire).
+    let (opening_clean, carriers, total) = {
+        let bodies = gateway.bodies.lock().expect("bodies");
+        (
+            !bodies[0].contains("steer now"),
+            bodies
+                .iter()
+                .filter(|body| body.contains("steer now"))
+                .count(),
+            bodies.len(),
+        )
+    };
+    assert!(
+        opening_clean,
+        "the opening request never carries the queued line"
+    );
+    assert_eq!(
+        carriers, 1,
+        "exactly one request carries it ({total} requests)"
+    );
+    release_steer_b(gateway.port).await;
+    // The preview emptied at the injection and never re-appeared: exactly
+    // one contiguous render of the counter (the enqueue frame).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        if now.contains("done-text") && now.matches("1 queued").count() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never completed cleanly: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_injected_prompt_recorded_in_history() {
+    // Contract 224 + 196: the injection IS the accepted submission — the
+    // line enters history.jsonl exactly once at the consumption point, and
+    // the turn-end chain never sees it again (the queue emptied) so no
+    // second record lands.
+    let base = std::env::temp_dir().join(format!("shadow-224-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("project dir creates");
+    std::fs::write(base.join("notes.txt"), "note\n").expect("notes fixture writes");
+    let gateway = live_stream_gateway::start_steer().await;
+    let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &base);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+    type_line(child, "explore the repo\r");
+    wait_hits(&gateway, 1).await;
+    type_line(child, "steer now\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    wait_body_containing(&gateway, "steer now").await;
+    release_steer_b(gateway.port).await;
+    wait_idle_arrival(&reader, boot.matches("idle").count(), "the injected turn");
+    let history =
+        std::fs::read_to_string(base.join(".shadow/history.jsonl")).expect("history log readable");
+    assert_eq!(
+        history.matches("steer now").count(),
+        1,
+        "the injected line recorded exactly once: {history}"
+    );
+    assert!(
+        history.contains("explore the repo"),
+        "the submitted line is recorded too: {history}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_queued_command_not_injected_mid_turn() {
+    // Contract 224: a queued COMMAND line never rides the running turn —
+    // route_submit classifies it out of the injection drain — and it still
+    // reaches its command face at the turn-end drain (the /status panel).
+    let (gateway, mut guard, reader) = parked_steer_turn().await;
+    type_line(guard.0.as_mut().expect("child"), "/status\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    wait_hits(&gateway, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (command_free, total) = {
+        let bodies = gateway.bodies.lock().expect("bodies");
+        (
+            bodies.iter().all(|body| !body.contains("/status")),
+            bodies.len(),
+        )
+    };
+    assert!(
+        command_free,
+        "the command never reaches the provider ({total} requests)"
+    );
+    release_steer_b(gateway.port).await;
+    let screen = wait_for(&reader, "esc close", Duration::from_secs(10));
+    assert!(
+        screen.contains("esc close"),
+        "the command routed at the turn-end drain: {screen:?}"
+    );
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_interrupt_after_injection_preserves_injected_and_restores_rest() {
+    // Contract 224 + 197 + 223: "steer now" (a prompt) injects at the
+    // boundary and STAYS in the conversation; "/status" (a command queued
+    // behind it) never injects and restores into the editor on Esc. The
+    // restore is pinned by an occurrence delta — the queue previews already
+    // rendered the line once, so only a NEW contiguous render (the restored
+    // editor row) proves it.
+    let (gateway, mut guard, reader) = parked_steer_turn().await;
+    type_line(guard.0.as_mut().expect("child"), "steer now\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    type_line(guard.0.as_mut().expect("child"), "/status\r");
+    wait_for(&reader, "2 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    wait_body_containing(&gateway, "steer now").await;
+    let status_before = reader.snapshot().matches("/status").count();
+    type_line(guard.0.as_mut().expect("child"), "\x1b");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("/status").count() > status_before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the remaining queue never restored (/status {status_before}/{}): {now:?}",
+            now.matches("/status").count(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let bodies = gateway.bodies.lock().expect("bodies");
+    assert!(
+        bodies.iter().all(|body| !body.contains("/status")),
+        "the command never injected ({} requests)",
+        bodies.len(),
+    );
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| body.contains("steer now"))
+            .count(),
+        1,
+        "the injected line stays in the conversation ({} requests)",
+        bodies.len(),
+    );
+    assert_eq!(
+        reader.snapshot().matches("steer now").count(),
+        2,
+        "exactly the enqueue preview's lingering render plus the user block — \
+         the restored editor carries only /status"
+    );
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_turn_failure_restores_queue_without_injection() {
+    // Contract 224 + 223 failure face: the turn fails at its FIRST request
+    // (the stream ends without usage); no boundary was ever reached, so the
+    // queued line never injects (one request total) and restores into the
+    // editor per the 223 failure arm.
+    let gateway = live_stream_gateway::start_fail().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+    type_line(child, "hello\r");
+    wait_hits(&gateway, 1).await;
+    type_line(child, "steer now\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    let screen = wait_for(&reader, "turn failed", Duration::from_secs(10));
+    assert!(
+        screen.contains("turn failed"),
+        "the failed turn is visible: {screen:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("steer now").count() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the queue never restored (steer x{}): {now:?}",
+            now.matches("steer now").count(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Two contiguous renders: the enqueue preview plus the restored editor
+    // row (the typed paste lands as word runs — never contiguous).
+    assert_eq!(
+        reader.snapshot().matches("steer now").count(),
+        2,
+        "preview plus restore, nothing else"
+    );
+    assert_eq!(
+        gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no request ever carried the line"
+    );
+    let bodies = gateway.bodies.lock().expect("bodies");
+    assert!(
+        bodies.iter().all(|body| !body.contains("steer now")),
+        "the failed turn injected nothing"
+    );
+    let _ = reader.snapshot();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_injected_prompt_renders_and_queue_empties() {
+    // Contract 224: the injected line renders as a USER message block (the
+    // UserPrompt face) in the timeline, and the queue preview empties at the
+    // injection and never returns — occurrence counts against the
+    // accumulated buffer, which already carries the enqueue renders.
+    let (gateway, mut guard, reader) = parked_steer_turn().await;
+    type_line(guard.0.as_mut().expect("child"), "steer now\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_gateway(gateway.port).await;
+    wait_body_containing(&gateway, "steer now").await;
+    release_steer_b(gateway.port).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("steer now").count() >= 2 && now.matches("1 queued").count() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the injected line never rendered as a user block (steer x{}, queued x{}): {now:?}",
+            now.matches("steer now").count(),
+            now.matches("1 queued").count(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Two contiguous renders: the enqueue preview plus the injected line's
+    // own user block; the typed paste lands as word runs (never contiguous).
+    assert_eq!(
+        reader.snapshot().matches("steer now").count(),
+        2,
+        "preview plus user block, nothing else"
+    );
     let _ = reader.snapshot();
 }
 

@@ -1828,12 +1828,16 @@ impl EffortLevel {
 
 /// The queued-prompt FIFO (contract 223): prompt lines submitted while a
 /// turn runs. The single source for enqueue / drain / interrupt-restore —
-/// the planned mid-turn injection consumes this same queue, so no second
-/// data source may appear. Pure display-side state: nothing here reaches
-/// the session file or the wire.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// AND the mid-turn injection (contract 224): the CLI hands the core loop
+/// a clone of this handle, so both consumers read and write ONE queue and
+/// no second data source can appear. Interior-shared (`Arc` + lock) because
+/// the injection closure runs inside the core loop while the UI keeps its
+/// own clone; a poisoned lock is recovered, never propagated (its interior
+/// stays valid — same discipline as the session-id cell). Pure display-side
+/// state: nothing here reaches the session file or the wire.
+#[derive(Debug, Default, Clone)]
 pub struct QueuedPrompts {
-    lines: VecDeque<String>,
+    lines: std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl QueuedPrompts {
@@ -1841,48 +1845,75 @@ impl QueuedPrompts {
     /// editor (the operator sees the notice instead of a silent drop).
     pub const CAP: usize = 32;
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        match self.lines.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Enqueues one line at the tail; `false` when the cap is reached (the
     /// caller keeps the line in the editor and shows the notice).
-    pub fn push(&mut self, line: String) -> bool {
-        if self.lines.len() >= Self::CAP {
+    #[must_use]
+    pub fn push(&self, line: String) -> bool {
+        let mut lines = self.lock();
+        if lines.len() >= Self::CAP {
             return false;
         }
-        self.lines.push_back(line);
+        lines.push_back(line);
         true
     }
 
     /// Takes the head line (the FIFO drain order).
-    pub fn pop_first(&mut self) -> Option<String> {
-        self.lines.pop_front()
+    #[must_use]
+    pub fn pop_first(&self) -> Option<String> {
+        self.lock().pop_front()
     }
 
     /// Joins every line with newlines for the interrupt restore (the CC
     /// cancel shape: nothing typed mid-turn is lost) and empties the queue.
-    pub fn restore_joined(&mut self) -> Option<String> {
-        if self.lines.is_empty() {
+    #[must_use]
+    pub fn restore_joined(&self) -> Option<String> {
+        let mut lines = self.lock();
+        if lines.is_empty() {
             None
         } else {
-            let joined = Vec::from(std::mem::take(&mut self.lines)).join("\n");
+            let joined = Vec::from(std::mem::take(&mut *lines)).join("\n");
             Some(joined)
         }
+    }
+
+    /// Takes the longest head run of lines `take` accepts and leaves the
+    /// first refusal (with everything behind it) queued in FIFO order —
+    /// the mid-turn injection stops at the first command line so the
+    /// turn-end drain chain keeps its routing order (contract 224).
+    pub fn drain_while(&self, take: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut lines = self.lock();
+        let mut taken = Vec::new();
+        while lines.front().is_some_and(|head| take(head)) {
+            if let Some(line) = lines.pop_front() {
+                taken.push(line);
+            }
+        }
+        taken
     }
 
     /// Queued line count (the preview's counter).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lines.len()
+        self.lock().len()
     }
 
     /// Whether nothing is queued (drain and preview guards).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.lock().is_empty()
     }
 
     /// The newest queued line (the preview's sample text).
     #[must_use]
-    pub fn latest(&self) -> Option<&str> {
-        self.lines.back().map(String::as_str)
+    pub fn latest(&self) -> Option<String> {
+        self.lock().back().cloned()
     }
 }
 
@@ -11973,12 +12004,12 @@ mod tests {
         // Contract 223 queue invariants: FIFO drain order, the interrupt
         // restore joins with newlines and empties, and the cap refuses
         // instead of silently dropping.
-        let mut queue = super::QueuedPrompts::default();
+        let queue = super::QueuedPrompts::default();
         assert!(queue.is_empty());
         assert!(queue.push("first".to_owned()));
         assert!(queue.push("second".to_owned()));
         assert_eq!(queue.len(), 2);
-        assert_eq!(queue.latest(), Some("second"));
+        assert_eq!(queue.latest().as_deref(), Some("second"));
         assert_eq!(queue.pop_first().as_deref(), Some("first"));
         assert!(queue.push("third".to_owned()));
         assert_eq!(
@@ -11993,6 +12024,28 @@ mod tests {
         }
         assert!(!queue.push("over".to_owned()), "cap refuses the overflow");
         assert_eq!(queue.len(), super::QueuedPrompts::CAP);
+    }
+
+    #[test]
+    fn test_drain_while_stops_at_command_line() {
+        // Contract 224: the injection drain takes the longest HEAD run of
+        // acceptable lines and stops at the first refusal — the command
+        // line and everything behind it stay queued in FIFO order for the
+        // turn-end chain, and an empty queue drains to nothing.
+        let queue = super::QueuedPrompts::default();
+        assert!(queue.push("fix it".to_owned()));
+        assert!(queue.push("/status".to_owned()));
+        assert!(queue.push("more".to_owned()));
+        let taken = queue.drain_while(|line| !line.starts_with('/'));
+        assert_eq!(taken, vec!["fix it".to_owned()], "only the head run drains");
+        assert_eq!(queue.len(), 2, "the refusal and its tail stay queued");
+        assert_eq!(queue.pop_first().as_deref(), Some("/status"));
+        assert_eq!(queue.pop_first().as_deref(), Some("more"));
+        assert!(queue.is_empty());
+        assert!(
+            queue.drain_while(|_| true).is_empty(),
+            "draining an empty queue is a no-op"
+        );
     }
 
     #[test]

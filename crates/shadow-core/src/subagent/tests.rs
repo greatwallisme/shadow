@@ -321,6 +321,40 @@ fn test_lsp_diagnostics_absent_in_subagent_turns() {
 }
 
 #[test]
+fn test_queued_prompt_source_absent_in_subagent_contexts() {
+    // Contract 224: the mid-turn queued-prompt injection source is a
+    // MAIN-LOOP-ONLY face — the child context builder deliberately skips
+    // the field, so a delegated child turn reads `None` at the request
+    // boundary and can never drain the operator's queue. Structural gate,
+    // same shape as the 204 diagnostics source.
+    let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source_queue = Arc::clone(&pending);
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-steer"),
+        std::env::temp_dir(),
+    )
+    .with_queued_prompt_source(Arc::new(move || {
+        source_queue
+            .lock()
+            .expect("pending lock")
+            .drain(..)
+            .collect::<Vec<String>>()
+    }));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runtime.child_context_for(&spec, 1);
+    assert!(
+        child.queued_prompt_source.get().is_none(),
+        "the child context never carries the injection source"
+    );
+    assert!(
+        pending.lock().expect("pending lock").is_empty(),
+        "building the child consumed nothing"
+    );
+}
+
+#[test]
 fn test_subagent_does_not_inherit_activation() {
     // Contract 217: the parent's skill activation whitelist is a MAIN-LOOP
     // face — the child context builder deliberately skips `skill_gate`, so

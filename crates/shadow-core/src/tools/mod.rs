@@ -572,6 +572,15 @@ pub struct ToolContext {
     /// (`child_context_for`) deliberately never carries it, so diagnostics
     /// inject at main-loop turn boundaries only.
     pub lsp_diagnostics: Option<Arc<dyn LspDiagnosticsSource>>,
+    /// The mid-turn queued-prompt injection source (contract 224): present
+    /// ONLY on the main loop's context — the subagent context builder
+    /// (`child_context_for`) deliberately never carries it, so a delegated
+    /// child turn can never drain the operator's queue. The slot is
+    /// runtime-repointable (`set_queued_prompt_source`) because the
+    /// interactive loop refreshes it at every turn entry: the closure bakes
+    /// the session id for prompt-history recording, and an in-session
+    /// `/resume` fork must never leave a stale one behind.
+    pub queued_prompt_source: QueuedPromptSourceSlot,
     /// The skill activation boundary (contract 217): the discovered-skills
     /// snapshot plus the single activation slot, shared with the turn loop
     /// (activation detection) and the orchestrator (whitelist enforcement —
@@ -637,6 +646,64 @@ pub const MAX_EXEC_TIMEOUT: std::time::Duration =
 /// `Option` stays empty until the first successful dial.
 pub type SshSessionSlot = Arc<std::sync::Mutex<Option<Arc<dyn crate::tooling::RemoteExecSession>>>>;
 
+/// The mid-turn queued-prompt injection source (contract 224): called by
+/// the request loop at every tool boundary, returns the prompt lines that
+/// join the NEXT request as tail user messages. The host owns WHAT may
+/// inject (the CLI hands out only `SubmitRoute::Prompt` lines and records
+/// prompt history at the consumption point) — core appends whatever the
+/// source returns and drains once, so provider retries re-read the
+/// appended messages instead of re-draining.
+pub type QueuedPromptSource = dyn Fn() -> Vec<String> + Send + Sync;
+
+/// The shared slot holding the injection source (contract 224): a
+/// `Debug`/`Clone`-transparent cell so it can sit on the derived
+/// `ToolContext` — the closure is opaque to formatting (only its presence
+/// is reported), and a clone shares the SAME slot, so a `/resume` re-point
+/// is visible through every handle. A poisoned lock is recovered, never
+/// propagated (same discipline as the session-id cell).
+#[derive(Default)]
+pub struct QueuedPromptSourceSlot(
+    std::sync::Arc<std::sync::RwLock<Option<Arc<QueuedPromptSource>>>>,
+);
+
+impl std::fmt::Debug for QueuedPromptSourceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let armed = match self.0.read() {
+            Ok(slot) => slot.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        f.debug_struct("QueuedPromptSourceSlot")
+            .field("armed", &armed)
+            .finish()
+    }
+}
+
+impl Clone for QueuedPromptSourceSlot {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl QueuedPromptSourceSlot {
+    /// Re-points the source; `None` stands the injection face down.
+    pub fn set(&self, source: Option<Arc<QueuedPromptSource>>) {
+        match self.0.write() {
+            Ok(mut slot) => *slot = source,
+            Err(poisoned) => *poisoned.into_inner() = source,
+        }
+    }
+
+    /// An owned snapshot so the turn loop never holds the slot lock across
+    /// an await point.
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<QueuedPromptSource>> {
+        match self.0.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
 impl ToolContext {
     /// Builds a context rooted at `cwd`.
     #[must_use]
@@ -660,6 +727,7 @@ impl ToolContext {
             file_history: None,
             lsp_edit: None,
             lsp_diagnostics: None,
+            queued_prompt_source: QueuedPromptSourceSlot::default(),
             skill_gate: std::sync::OnceLock::new(),
             project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -751,6 +819,33 @@ impl ToolContext {
     pub fn with_lsp_diagnostics(mut self, source: Arc<dyn LspDiagnosticsSource>) -> Self {
         self.lsp_diagnostics = Some(source);
         self
+    }
+
+    /// Attaches the mid-turn queued-prompt injection source (contract 224) —
+    /// MAIN LOOP ONLY: subagent contexts are built field-by-field and never
+    /// receive this field, so the attachment can never leak into a child.
+    /// Same injection-point shape as [`Self::with_lsp_diagnostics`].
+    #[must_use]
+    pub fn with_queued_prompt_source(self, source: Arc<QueuedPromptSource>) -> Self {
+        self.set_queued_prompt_source(Some(source));
+        self
+    }
+
+    /// (Re)installs the mid-turn queued-prompt injection source at runtime
+    /// (contract 224): the interactive loop refreshes the slot at every
+    /// turn entry so an in-session `/resume` fork never leaves the closure
+    /// holding a stale session id. A poisoned lock is recovered, never
+    /// propagated (same discipline as `set_session_id`).
+    pub fn set_queued_prompt_source(&self, source: Option<Arc<QueuedPromptSource>>) {
+        self.queued_prompt_source.set(source);
+    }
+
+    /// The mid-turn queued-prompt injection source snapshot (contract 224):
+    /// an owned clone so the turn loop never holds the slot lock across an
+    /// await point.
+    #[must_use]
+    pub fn queued_prompt_source(&self) -> Option<Arc<QueuedPromptSource>> {
+        self.queued_prompt_source.get()
     }
 
     /// Stands the file-checkpoint engine down for this context (contract

@@ -734,6 +734,14 @@ impl AgentLoop {
         // and resets the auto breaker (same reset a successful auto round
         // applies).
         let mut recovery_pending_success = false;
+        // Mid-turn queued-prompt injection gate (contract 224): the FIRST
+        // iteration assembles the turn's own opening request — no tool
+        // results exist to react to, and the 223 turn-end drain chain owns
+        // that arrival path. Every later iteration follows a COMPLETED
+        // provider phase, i.e. tool results just joined the message list
+        // (the loop only re-enters its head after a tool phase; a final
+        // text phase exits) — the CC snapshot point, query.ts:1654-1696.
+        let mut after_tool_results = false;
         loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
@@ -752,6 +760,16 @@ impl AgentLoop {
             // skips the field), so the 仅主循环 gate is structural: a
             // child turn reads `None` here and pays one branch.
             self.lsp_diagnostics_before_request(turn_id, events).await;
+            // Mid-turn queued-prompt injection (contract 224): queued prompt
+            // lines join THIS turn's next request as tail user messages,
+            // after the LSP block so the operator's text stays the last
+            // thing before the request. Drain-once: the source empties what
+            // it returns, so provider retries and the 198 recovery chain
+            // re-read the appended messages instead of re-draining.
+            if after_tool_results {
+                self.queued_prompts_before_request(turn_id, events).await;
+            }
+            after_tool_results = true;
             let phase = loop {
                 match self
                     .run_provider_phase(turn_id, events, &mut text_index)
@@ -2248,6 +2266,27 @@ impl AgentLoop {
                 preview: round.preview,
             };
             self.emit_tail_injection(events, turn_id, body, kind).await;
+        }
+    }
+
+    /// Runs the pre-request queued-prompt injection (contract 224): lines
+    /// the operator queued mid-turn (contract 223) join THIS turn's next
+    /// request as tail user messages — the CC steering shape, one
+    /// `UserPrompt` event per line so every face (timeline, session JSONL,
+    /// resume replay, audit) treats them like any submitted prompt. The
+    /// hook face stays zero: `user_prompt_submit` arms only through
+    /// `submit_prompt`, never through this drain. The host decides WHAT may
+    /// inject through the source closure; core appends whatever it returns.
+    async fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        let Some(source) = self.context.queued_prompt_source() else {
+            return;
+        };
+        for line in source() {
+            let kind = EventKind::UserPrompt {
+                text: line.clone(),
+                images: Vec::new(),
+            };
+            self.emit_tail_injection(events, turn_id, line, kind).await;
         }
     }
 

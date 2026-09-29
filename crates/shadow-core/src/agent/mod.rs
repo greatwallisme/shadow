@@ -7524,6 +7524,391 @@ mod tests {
         }
     }
 
+    /// A tool that pushes one queued-prompt line into the shared pending
+    /// list when it runs — the operator's typing timing (the line lands
+    /// while the tool round executes), for the mid-turn injection test.
+    #[derive(Debug)]
+    struct QueueArmingTool(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Tool for QueueArmingTool {
+        fn definition(&self) -> &ToolDefinition {
+            static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+            DEF.get_or_init(|| ToolDefinition {
+                name: "queue_arm".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .expect("pending lock")
+                    .push("steer now".to_owned());
+                Ok(ToolOutput::ok("armed"))
+            })
+        }
+    }
+
+    /// A provider that records every request's messages AND answers from a
+    /// scripted round list (the contract-224 request-boundary double: the
+    /// injection's arrival is proven on the actual wire messages).
+    #[derive(Debug)]
+    struct RecordingScriptedProvider {
+        rounds: std::sync::Mutex<std::collections::VecDeque<Vec<ProviderChunk>>>,
+        requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
+    }
+
+    impl RecordingScriptedProvider {
+        fn new(rounds: Vec<Vec<ProviderChunk>>) -> Self {
+            Self {
+                rounds: std::sync::Mutex::new(rounds.into()),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl shadow_provider::Provider for RecordingScriptedProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "deepseek-v4-flash"
+        }
+
+        fn name(&self) -> &'static str {
+            "fixture"
+        }
+
+        fn stream_chat(
+            &self,
+            request: shadow_provider::ChatRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
+        > {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(request.messages);
+            let round = self
+                .rounds
+                .lock()
+                .expect("rounds lock")
+                .pop_front()
+                .unwrap_or_else(|| vec![text_chunk("done")]);
+            Box::pin(async move {
+                Ok(Box::pin(futures::stream::iter(round.into_iter().map(Ok)))
+                    as shadow_provider::Streaming)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_injects_at_tool_boundary() {
+        // Contract 224 (critical): the line pushed WHILE the tool round ran
+        // (the operator typed it mid-turn) joins the NEXT request as a tail
+        // user message — after the tool result, before the final reply — as
+        // one UserPrompt event riding the RUNNING turn, and the queue is
+        // empty afterwards.
+        let (cwd, _guard) = temp_cwd();
+        let pending: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingScriptedProvider::new(vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "queue_arm".to_owned(),
+                arguments: serde_json::json!({}),
+            }],
+            vec![text_chunk("done")],
+        ]));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(QueueArmingTool(Arc::clone(&pending))));
+        let source_queue = Arc::clone(&pending);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    source_queue
+                        .lock()
+                        .expect("pending lock")
+                        .drain(..)
+                        .collect::<Vec<String>>()
+                },
+            )),
+        );
+        let capture = Arc::clone(&provider);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let injected: Vec<&Event> = events
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EventKind::UserPrompt { ref text, .. } if text.as_str() == "steer now")
+            })
+            .collect();
+        assert_eq!(injected.len(), 1, "one steering user prompt event");
+        assert_eq!(
+            injected[0].turn_id, events[0].turn_id,
+            "the injection rides the RUNNING turn, not a follow-up"
+        );
+        let messages = loop_.messages();
+        let tool_index = messages
+            .iter()
+            .position(|m| m.role == "tool")
+            .expect("the tool result landed");
+        let steer_index = messages
+            .iter()
+            .position(|m| m.role == "user" && m.content.as_deref() == Some("steer now"))
+            .expect("the injected message landed");
+        let final_assistant = messages
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .expect("the reply landed");
+        assert!(
+            tool_index < steer_index && steer_index < final_assistant,
+            "the line rides between the tool result and the final reply"
+        );
+        assert!(
+            pending.lock().expect("pending lock").is_empty(),
+            "consumption empties the queue"
+        );
+        let requests = capture.requests.lock().expect("requests lock");
+        let first = serde_json::to_string(&requests[0]).expect("first request serializes");
+        assert!(
+            !first.contains("steer now"),
+            "the opening request never carries the queued line: {first}"
+        );
+        let second = serde_json::to_string(&requests[1]).expect("second request serializes");
+        assert!(
+            second.contains("steer now"),
+            "the boundary request carries the injected line: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_skips_first_request() {
+        // Contract 224 (guard face): a queue that already holds lines at
+        // turn start does NOT fold them into the turn's opening request —
+        // iteration one assembles the turn's own prompt; the lines join the
+        // first post-tool assembly (the 223 drain chain owns the opening
+        // arrival path).
+        let (cwd, _guard) = temp_cwd();
+        let pending: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
+        let provider = Arc::new(RecordingScriptedProvider::new(vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "notes.txt" }),
+            }],
+            vec![text_chunk("done")],
+        ]));
+        let registry = Arc::new(builtin_registry());
+        let source_queue = Arc::clone(&pending);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    source_queue
+                        .lock()
+                        .expect("pending lock")
+                        .drain(..)
+                        .collect::<Vec<String>>()
+                },
+            )),
+        );
+        let capture = Arc::clone(&provider);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn runs");
+        let requests = capture.requests.lock().expect("requests lock");
+        let first = serde_json::to_string(&requests[0]).expect("first request serializes");
+        assert!(
+            !first.contains("steer now"),
+            "the opening request never carries the queued line: {first}"
+        );
+        let second = serde_json::to_string(&requests[1]).expect("second request serializes");
+        assert!(
+            second.contains("steer now"),
+            "the first post-tool assembly does: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_drains_once_as_user_prompt() {
+        // Contract 224: the source drains ONCE per line — across two tool
+        // boundaries (three provider phases) the line produces exactly one
+        // UserPrompt event and one message; later assemblies re-read the
+        // appended message instead of re-draining.
+        let (cwd, _guard) = temp_cwd();
+        let pending: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
+        let tool_round = || {
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "notes.txt" }),
+            }]
+        };
+        let provider = Arc::new(RecordingScriptedProvider::new(vec![
+            tool_round(),
+            tool_round(),
+            vec![text_chunk("done")],
+        ]));
+        let registry = Arc::new(builtin_registry());
+        let source_queue = Arc::clone(&pending);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    source_queue
+                        .lock()
+                        .expect("pending lock")
+                        .drain(..)
+                        .collect::<Vec<String>>()
+                },
+            )),
+        );
+        let capture = Arc::clone(&provider);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let injected = events
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EventKind::UserPrompt { ref text, .. } if text.as_str() == "steer now")
+            })
+            .count();
+        assert_eq!(
+            injected, 1,
+            "exactly one steering event across two boundaries"
+        );
+        assert_eq!(
+            loop_
+                .messages()
+                .iter()
+                .filter(|m| m.role == "user" && m.content.as_deref() == Some("steer now"))
+                .count(),
+            1,
+            "exactly one injected message"
+        );
+        let requests = capture.requests.lock().expect("requests lock");
+        assert_eq!(requests.len(), 3, "three provider phases ran");
+        let second = serde_json::to_string(&requests[1]).expect("second request serializes");
+        assert!(
+            second.contains("steer now"),
+            "the first boundary carries it"
+        );
+        let third = serde_json::to_string(&requests[2]).expect("third request serializes");
+        assert!(third.contains("steer now"), "the appended message persists");
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_injection_appends_tail_only() {
+        // Contract 224 cache-prefix law: the injection APPENDS — every
+        // pre-existing message stays byte-identical and the steering line
+        // rides the tail only.
+        let (cwd, _guard) = temp_cwd();
+        let pending: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
+        let tool_round = vec![ProviderChunk::ToolCall {
+            call_id: "call-1".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": "notes.txt" }),
+        }];
+        let provider = Arc::new(RecordingScriptedProvider::new(vec![
+            vec![text_chunk("first")],
+            tool_round,
+            vec![text_chunk("done")],
+        ]));
+        let registry = Arc::new(builtin_registry());
+        let source_queue = Arc::clone(&pending);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    source_queue
+                        .lock()
+                        .expect("pending lock")
+                        .drain(..)
+                        .collect::<Vec<String>>()
+                },
+            )),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("p1").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        let before: Vec<String> = loop_
+            .messages()
+            .iter()
+            .map(|m| serde_json::to_string(m).expect("message serializes"))
+            .collect();
+        loop_.inject("p2").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+        let after = loop_.messages();
+        assert!(after.len() > before.len(), "the injection added messages");
+        for (index, snap) in before.iter().enumerate() {
+            assert_eq!(
+                &serde_json::to_string(&after[index]).expect("message serializes"),
+                snap,
+                "prefix message {index} byte-identical"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_source_empty_queue_noop() {
+        // Contract 224: an empty queue is a no-op — the source is still
+        // consulted at the boundary, returns nothing, and no message or
+        // event appears beyond the turn's own flow.
+        let (cwd, _guard) = temp_cwd();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(RecordingScriptedProvider::new(vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "notes.txt" }),
+            }],
+            vec![text_chunk("done")],
+        ]));
+        let registry = Arc::new(builtin_registry());
+        let counter = Arc::clone(&calls);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Vec::new()
+                },
+            )),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn runs");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the source is consulted at the tool boundary only"
+        );
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .any(|m| m.role == "user" && m.content.as_deref() == Some("")),
+            "no empty user message injected"
+        );
+    }
+
     #[tokio::test]
     async fn test_lsp_diagnostics_injected_after_edit() {
         // Contract 204, core face (2026-09-17 修订): the round armed by the
