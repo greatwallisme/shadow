@@ -33,6 +33,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 clap = { workspace = true }
 shadow-core = { path = "../shadow-core" }
+shadow-sanitize = { path = "../shadow-sanitize" }
 # Feature-flag runtime state: `[flags]` config feeds FlagState at startup
 # (contract 164), gating the experimental Lua tool channel.
 shadow-flags = { path = "../shadow-flags" }

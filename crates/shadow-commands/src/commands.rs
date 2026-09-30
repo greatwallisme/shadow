@@ -57,6 +57,19 @@ pub enum Command {
         sandbox: Arc<LuaSandbox>,
         function: mlua::RegistryKey,
     },
+    /// An MCP server prompt registered as a slash command (contract 226).
+    /// The dispatcher holds only the data; the execution face (`prompts/get`)
+    /// belongs to the host that holds the connected clients — the
+    /// interactive loop intercepts the line before dispatch, the way the
+    /// host-driven built-ins route.
+    McpPrompt {
+        /// The configured server name.
+        server: String,
+        /// The prompt's name.
+        prompt: String,
+        /// Declared argument names, declaration order.
+        arg_names: Vec<String>,
+    },
 }
 
 /// The exhaustive set of built-in commands: adding one is a compile error
@@ -169,6 +182,14 @@ impl CommandDispatcher {
         self.commands.keys().map(String::as_str)
     }
 
+    /// The command registered under `name`, if any (contract 226: the
+    /// host checks whether a submitted line names an MCP prompt node it
+    /// must expand itself, before generic dispatch claims the line).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Command> {
+        self.commands.get(name)
+    }
+
     /// The registered commands with their menu descriptions (contract 142
     /// revision): built-ins carry their static line, custom commands an
     /// empty description (the menu renders the label alone).
@@ -176,7 +197,7 @@ impl CommandDispatcher {
         self.commands.iter().map(|(name, command)| {
             let description = match command {
                 Command::Builtin(kind) => kind.description(),
-                Command::Markdown(_) | Command::Lua { .. } => "",
+                Command::Markdown(_) | Command::Lua { .. } | Command::McpPrompt { .. } => "",
             };
             (name.as_str(), description)
         })
@@ -205,6 +226,14 @@ impl CommandDispatcher {
             }),
             Some(Command::Builtin(kind)) => self.run_builtin(*kind, args),
             Some(Command::Markdown(body)) => CommandResult::Output(body.clone()),
+            // Contract 226: `prompts/get` is async network I/O the sync
+            // dispatcher cannot run — the interactive loop intercepts the
+            // line before dispatch (the host-driven built-in routing
+            // pattern). A dispatcher that still sees the node reports the
+            // routing contract instead of pretending to expand.
+            Some(Command::McpPrompt { .. }) => CommandResult::Output(
+                "mcp prompt: interactive only — run it from the TUI input line".to_owned(),
+            ),
             Some(Command::Lua { sandbox, function }) => {
                 let args = serde_json::json!({ "args": args });
                 match sandbox.json_to_lua(&args) {
@@ -287,6 +316,38 @@ pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Comm
         sandbox,
         function: command.function,
     }
+}
+
+/// The slash-command name of one server prompt — CC
+/// `buildMcpPromptCommandName` verbatim: `mcp__<server>__<prompt>`
+/// (contract 226). Lives here (not in shadow-mcp) so the dispatcher's own
+/// registration face and its tests consume one spelling.
+#[must_use]
+pub fn mcp_prompt_command_name(server: &str, prompt: &str) -> String {
+    format!("mcp__{server}__{prompt}")
+}
+
+/// Zips the command line's arguments onto the prompt's declared argument
+/// names positionally (CC `getPromptForCommand` parity, contract 226):
+/// whitespace-split, declaration order, an exhausted list yields empty
+/// strings so the request shape stays total. Returns the `prompts/get`
+/// `arguments` object.
+#[must_use]
+pub fn zip_prompt_arguments(arg_names: &[String], args: &str) -> serde_json::Value {
+    let supplied: Vec<&str> = args.split_whitespace().collect();
+    let mut map = serde_json::Map::new();
+    for (position, name) in arg_names.iter().enumerate() {
+        map.insert(
+            name.clone(),
+            serde_json::Value::String(
+                supplied
+                    .get(position)
+                    .map(|piece| (*piece).to_owned())
+                    .unwrap_or_default(),
+            ),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Renders a Lua call result as command output text. Structured results

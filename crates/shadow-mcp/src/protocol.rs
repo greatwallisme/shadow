@@ -15,6 +15,23 @@ pub const NOTIFICATION_INITIALIZED: &str = "notifications/initialized";
 pub const METHOD_TOOLS_LIST: &str = "tools/list";
 /// MCP method: invoke one tool.
 pub const METHOD_TOOLS_CALL: &str = "tools/call";
+/// MCP method: enumerate the server's resources (contract 226).
+pub const METHOD_RESOURCES_LIST: &str = "resources/list";
+/// MCP method: read one resource's contents (contract 226).
+pub const METHOD_RESOURCES_READ: &str = "resources/read";
+/// MCP method: enumerate the server's prompt templates (contract 226).
+pub const METHOD_PROMPTS_LIST: &str = "prompts/list";
+/// MCP method: render one prompt template (contract 226).
+pub const METHOD_PROMPTS_GET: &str = "prompts/get";
+/// MCP server-to-client method: enumerate the client's filesystem roots
+/// (contract 226). The client answers it through the transport reverse
+/// dispatcher, never by issuing it itself.
+pub const METHOD_ROOTS_LIST: &str = "roots/list";
+/// JSON-RPC standard error code: the method is not known to the responder.
+pub const METHOD_NOT_FOUND_CODE: i64 = -32601;
+/// JSON-RPC standard error code: the responder failed while serving a
+/// well-formed request.
+pub const INTERNAL_ERROR_CODE: i64 = -32603;
 
 /// An outbound JSON-RPC request (never a notification: every request carries
 /// an `id` the client awaits).
@@ -51,9 +68,14 @@ pub struct RpcResponse {
     /// Present when the frame is a server-to-client REQUEST or notification
     /// (it carries a `method`) rather than a response — an id collision with
     /// a pending request must not misclassify it as "a response with no
-    /// result" (contract 089). Transports skip frames with a `method`.
+    /// result" (contract 089). Transports route such frames to the reverse
+    /// dispatcher, never into the pending-response table (contract 226).
     #[serde(default)]
     pub method: Option<String>,
+    /// The server-to-client request's parameters. Only meaningful when
+    /// `method` is present; responses never carry it.
+    #[serde(default)]
+    pub params: Option<Value>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
@@ -102,4 +124,78 @@ pub struct McpToolInfo {
     pub description: String,
     /// The JSON schema for `arguments`.
     pub input_schema: Value,
+}
+
+/// A resource advertised by an MCP server's `resources/list` (contract 226).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceInfo {
+    /// The resource URI.
+    pub uri: String,
+    /// Human-readable name.
+    pub name: String,
+    /// Human-readable description, when the server provides one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The MIME type, when the server declares one.
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+/// One content entry of a `resources/read` result (contract 226). A server
+/// returns text content inline, or binary content as base64 in `blob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceContent {
+    /// The resource URI this content belongs to.
+    pub uri: String,
+    /// The MIME type, when the server declares one.
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    /// The text content, when the resource is textual.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The base64-encoded binary content, when the resource is binary.
+    #[serde(default)]
+    pub blob: Option<String>,
+}
+
+/// One declared argument of an MCP prompt (contract 226).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgument {
+    /// The argument name.
+    pub name: String,
+    /// Human-readable description, when the server provides one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the argument must be supplied.
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A prompt advertised by an MCP server's `prompts/list` (contract 226).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptInfo {
+    /// The prompt name.
+    pub name: String,
+    /// Human-readable description, when the server provides one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The declared arguments, in the server's declaration order.
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+/// One message of a `prompts/get` result (contract 226). Only text content
+/// is modeled: a non-text content block makes the whole result an error
+/// rather than being silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptMessage {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// The message text.
+    pub text: String,
 }

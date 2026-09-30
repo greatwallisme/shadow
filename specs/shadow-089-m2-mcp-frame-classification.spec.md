@@ -25,6 +25,12 @@ estimate: 1d
   [2026-09-27 审核修订 MC-13] 保真面扩至 `client.rs` 的 `initialize` notify 臂：notify 错误经 `fill_server` 同法只回填 server 字段直传（删除 `to_string().replace` 文本手术重包与对错误文本恰好含 `` `name`: `` 的脆性依赖）；「错误不重包」守卫的扫描面同步扩到 client.rs（原守卫只切 `impl SseTransport` 区段，管不到该重包点）。
 - **mock server 模式开关**：`shadow-mcp-mock` 增加可选 argv 开关（如 `--prefix-server-request`、`--prefix-non-json-line`）：对每个请求先写出一行指定形态的帧再写响应行。**无开关时行为与现状逐字节一致**（既有 stdio 集成测试零改动通过）。
 - 零回归纪律：087 全部既有场景（id 匹配三态 / 重连单窗口 / authority verbatim / 守卫）与 012/078 既有传输测试原样通过（绑定见「既有语义零回归」场景）。
+  [2026-09-30 修订（随 226）] method-skip 语义演进为 method-dispatch：三传输读架构重构为后台读
+  循环后，server→client 请求帧不再静默跳过而是分发到已注册反向处理器（未知方法应答 -32601）。
+  本合约类级不变量「method 帧永不误读为 pending 响应」原样保真——下方三场景断言目标
+  （请求成功返回响应 result 且无假错）不变；三个测试的 mock 面同步演进（server 侧按 id 读
+  响应，容忍客户端对反向请求的 -32601 应答帧先行到达）。Rule 名 method-field-skip 为历史名
+  （id 为锚），语义以本条为准。
 
 ## 排除范围
 

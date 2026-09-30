@@ -312,11 +312,28 @@ pub async fn wire_mcp_servers_with_reports(
 /// paired with its advertised tools on success, or the warning record the
 /// registration half replays. Detached from the registry so a background
 /// task can run every handshake while the event loop owns registration.
+/// Contract 226: the success payload also carries the server's prompt
+/// templates (empty when the server advertises no `prompts` capability or
+/// the enumeration failed — a prompt-listing miss degrades that face only,
+/// never the server's tool wiring).
 #[derive(Debug)]
 pub struct HandshakeOutcome {
-    /// The handshake result: the shared client and the advertised tool
-    /// list, or the failure warning.
-    pub result: Result<(Arc<Mutex<McpClient>>, Vec<crate::McpToolInfo>), McpWiringWarning>,
+    /// The handshake result: the shared client, the advertised tool list
+    /// and the prompt templates, or the failure warning.
+    pub result: Result<WiredServer, McpWiringWarning>,
+}
+
+/// One wired server's connected state (contract 226 shape): the shared
+/// client plus both advertised capability faces.
+#[derive(Debug)]
+pub struct WiredServer {
+    /// The shared client all of this server's tools (and the resource
+    /// tools) serialize on.
+    pub client: Arc<Mutex<McpClient>>,
+    /// The advertised tools (`tools/list`).
+    pub tools: Vec<crate::McpToolInfo>,
+    /// The advertised prompt templates (`prompts/list`), capability-gated.
+    pub prompts: Vec<crate::McpPromptInfo>,
 }
 
 /// Handshakes every declared server CONCURRENTLY, bounded by
@@ -381,9 +398,7 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
 }
 
 /// Dials, handshakes and enumerates one server over a single connection.
-async fn handshake_one(
-    server: &McpWiringServer,
-) -> Result<(Arc<Mutex<McpClient>>, Vec<crate::McpToolInfo>), McpWiringWarning> {
+async fn handshake_one(server: &McpWiringServer) -> Result<WiredServer, McpWiringWarning> {
     let warn = |kind, message| McpWiringWarning {
         server: server.name.clone(),
         kind,
@@ -407,7 +422,21 @@ async fn handshake_one(
                 ));
             }
         };
-    Ok((Arc::new(Mutex::new(client)), tools))
+    let client = Arc::new(Mutex::new(client));
+    // Prompt templates ride the same handshake window (contract 226): a
+    // server that advertises `prompts` gets exactly one prompts/list here;
+    // a failure (or a missing capability) degrades to zero prompts and is
+    // never a wiring failure — the tools stay wired.
+    let prompts = if client.lock().await.capabilities().prompts {
+        client.lock().await.list_prompts().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(WiredServer {
+        client,
+        tools,
+        prompts,
+    })
 }
 
 /// The post-handshake verification verdict (review finding MC-2, review
@@ -464,16 +493,43 @@ pub fn register_wired(
     outcomes: Vec<HandshakeOutcome>,
     reserved: &[(String, Vec<ReservedHandle>)],
 ) -> (Vec<McpServerReport>, Vec<McpWiringWarning>) {
+    let (reports, warnings, _face) =
+        register_wired_with_capabilities(registry, servers, outcomes, reserved, None);
+    (reports, warnings)
+}
+
+/// [`register_wired`] plus the contract-226 capability face: the connected
+/// client map and the prompt commands. The resource tools land through the
+/// same call.
+pub fn register_wired_with_capabilities(
+    registry: &ToolRegistry,
+    servers: &[McpWiringServer],
+    outcomes: Vec<HandshakeOutcome>,
+    reserved: &[(String, Vec<ReservedHandle>)],
+    t0_hub: Option<&crate::resource_tool::McpResourcesHub>,
+) -> (
+    Vec<McpServerReport>,
+    Vec<McpWiringWarning>,
+    McpCapabilityFace,
+) {
     let mut reports = Vec::new();
     let mut warnings = Vec::new();
+    let mut clients: std::collections::BTreeMap<String, Arc<Mutex<McpClient>>> =
+        std::collections::BTreeMap::new();
+    let mut prompt_commands: Vec<McpPromptCommand> = Vec::new();
     for (server, outcome) in servers.iter().zip(outcomes) {
-        let (client, tools) = match outcome.result {
-            Ok(pair) => pair,
+        let wired = match outcome.result {
+            Ok(wired) => wired,
             Err(warning) => {
                 warnings.push(warning);
                 continue;
             }
         };
+        let WiredServer {
+            client,
+            tools,
+            prompts,
+        } = wired;
         // The catalog write (contract 186 revision): this handshake's
         // advertised surface becomes the NEXT session's T0 table.
         // Best-effort and AFTER the fingerprint: a fresh catalog entry is
@@ -493,6 +549,8 @@ pub fn register_wired(
         if let Some((_, reserved_handles)) = reserved.iter().find(|(name, _)| *name == server.name)
         {
             if reserved_landing_holds(registry, reserved_handles, &tools) {
+                clients.insert(server.name.clone(), Arc::clone(&client));
+                collect_prompt_commands(&mut prompt_commands, &server.name, &prompts);
                 reports.push(McpServerReport {
                     name: server.name.clone(),
                     transport: McpServerReport::transport_label(server),
@@ -514,37 +572,7 @@ pub fn register_wired(
         // re-derivation.
         let summaries: Vec<McpToolSummary> = tools.iter().map(Into::into).collect();
         let report = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
-        if !report.skipped.is_empty() {
-            // The warning names the REAL reason per tool (review round
-            // fix): a shape rejection is not a name collision, and folding
-            // both into one wording told the operator something false.
-            let mut message = String::new();
-            for (reason, wording) in [
-                (
-                    crate::tool::McpToolSkipReason::NameCollision,
-                    "tool(s) skipped by name collision (contract 077)",
-                ),
-                (
-                    crate::tool::McpToolSkipReason::InvalidName,
-                    "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64} (contract 012)",
-                ),
-            ] {
-                let names: Vec<&str> = report
-                    .skipped
-                    .iter()
-                    .filter(|(_, r)| *r == reason)
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if names.is_empty() {
-                    continue;
-                }
-                if !message.is_empty() {
-                    message.push_str("; ");
-                }
-                message.push_str(wording);
-                message.push_str(": ");
-                message.push_str(&names.join(", "));
-            }
+        if let Some(message) = skip_warning_message(&report) {
             warnings.push(McpWiringWarning {
                 server: server.name.clone(),
                 kind: REGISTRATION_WARNING_LABEL,
@@ -569,6 +597,8 @@ pub fn register_wired(
                 ),
             });
         }
+        clients.insert(server.name.clone(), Arc::clone(&client));
+        collect_prompt_commands(&mut prompt_commands, &server.name, &prompts);
         reports.push(McpServerReport {
             name: server.name.clone(),
             transport: McpServerReport::transport_label(server),
@@ -580,7 +610,111 @@ pub fn register_wired(
                 .collect(),
         });
     }
-    (reports, warnings)
+    // The capability face (contract 226): without a T0 hub the resource
+    // tools land here, once per session, when any server is connected — the
+    // tier guard decides placement, a refusal (a server tool already owns
+    // the name) is a skip. With a T0 hub the tools predate this landing and
+    // the fill alone updates them (the prefix never moves mid-session).
+    let hub = if let Some(t0_hub) = t0_hub {
+        t0_hub.fill(clients);
+        t0_hub.clone()
+    } else {
+        let hub = crate::resource_tool::McpResourcesHub::new(clients);
+        if !hub.is_empty() {
+            crate::resource_tool::register_mcp_resource_tools(registry, &hub);
+        }
+        hub
+    };
+    (
+        reports,
+        warnings,
+        McpCapabilityFace {
+            hub,
+            prompts: prompt_commands,
+        },
+    )
+}
+
+/// Projects one server's prompt templates onto slash-command registrations
+/// (contract 226): the CC `buildMcpPromptCommandName` shape, declaration
+/// order preserved.
+fn collect_prompt_commands(
+    out: &mut Vec<McpPromptCommand>,
+    server: &str,
+    prompts: &[crate::McpPromptInfo],
+) {
+    for prompt in prompts {
+        out.push(McpPromptCommand {
+            server: server.to_owned(),
+            prompt: prompt.name.clone(),
+            description: prompt.description.clone().unwrap_or_default(),
+            arg_names: prompt.arguments.iter().map(|a| a.name.clone()).collect(),
+        });
+    }
+}
+
+/// Builds the registration-skip warning message (review round fix): the
+/// warning names the REAL reason per tool — a shape rejection is not a name
+/// collision, and folding both into one wording told the operator something
+/// false. `None` when nothing was skipped.
+fn skip_warning_message(report: &crate::tool::McpRegistrationReport) -> Option<String> {
+    if report.skipped.is_empty() {
+        return None;
+    }
+    let mut message = String::new();
+    for (reason, wording) in [
+        (
+            crate::tool::McpToolSkipReason::NameCollision,
+            "tool(s) skipped by name collision (contract 077)",
+        ),
+        (
+            crate::tool::McpToolSkipReason::InvalidName,
+            "tool(s) rejected: name violates [A-Za-z0-9_-]{1,64} (contract 012)",
+        ),
+    ] {
+        let names: Vec<&str> = report
+            .skipped
+            .iter()
+            .filter(|(_, r)| *r == reason)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
+        message.push_str(wording);
+        message.push_str(": ");
+        message.push_str(&names.join(", "));
+    }
+    Some(message)
+}
+
+/// The contract-226 capability face of one wiring round: the connected
+/// client map (behind the resource tools) and the prompt commands the entry
+/// point registers into its dispatcher.
+#[derive(Debug, Clone, Default)]
+pub struct McpCapabilityFace {
+    /// The connected servers' clients, shared with the resource tools.
+    pub hub: crate::resource_tool::McpResourcesHub,
+    /// One entry per advertised prompt, declaration order.
+    pub prompts: Vec<McpPromptCommand>,
+}
+
+/// A server prompt registered as a slash command (contract 226): the
+/// dispatcher entry's data — the execution face (prompts/get) stays with
+/// the host that holds the connected clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPromptCommand {
+    /// The configured server name.
+    pub server: String,
+    /// The prompt's name.
+    pub prompt: String,
+    /// Human-readable description (empty when the server provides none).
+    pub description: String,
+    /// Declared argument names, in declaration order.
+    pub arg_names: Vec<String>,
 }
 
 /// Registers one server's tools from its CACHED catalog at T0 (contract

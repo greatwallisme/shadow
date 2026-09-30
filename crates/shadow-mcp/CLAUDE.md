@@ -1,6 +1,13 @@
-# shadow-mcp — MCP 客户端（012）
+# shadow-mcp — MCP 客户端（012 + 226）
 
 连接 Model Context Protocol 服务器，三传输（`transport.rs` 单文件）：`stdio` / `streamable HTTP` / `SSE`（`sse://` 明文、`sse+tls://` TLS——经 tokio-rustls，信任面取 `shadow_protocol::http::tls_client_config()` 单源，081 第五轮修订）。远端工具经与内置工具**相同的 `shadow_core::Tool` schema 与审批管道**暴露（`tool/`）。
+
+## 反向请求分发（226）
+
+- 三传输读面为后台读循环 + `FrameHub`（pending 表 + `ReverseDispatcher`）：带 `method` 的 server→client 帧分发应答（`roots/list` → cwd 的 `file://` URI；未知方法 -32601），永不入 pending 表（089 不变量原样）；入站 id 路由单点在 `FrameHub::handle_frame`（结构守卫钉三读点）
+- HTTP 反向通道 = POST 响应体帧（GET 事件流面推迟：常驻 GET 连接对串行 accept 的 server 是结构性挂死）；SSE 应答 POST 写回 message endpoint（`message_url` 经 `Arc<RwLock<>>` 共享，重连重解析对写面可见，083 重连语义原样）；stdio 应答经共享 `Arc<Mutex<ChildStdin>>`
+- `initialize` 广告 `roots`（`listChanged=false`）；`ServerCapabilities`（resources/prompts）从 initialize 结果留存做能力门
+- 资源双工具 `ListMcpResourcesTool` / `ReadMcpResourceTool`（CC 逐字命名与描述，`resource_tool.rs`）：只读、`external_output`（033 咽喉点包裹）、blob base64 解码落临时文件返路径；wiring 注册面在 ≥1 已连 server 时挂接（`McpCapabilityFace` = hub + prompt 命令清单，`register_wired_with_capabilities` 返回）
 
 ## 信任分级与安全边界
 

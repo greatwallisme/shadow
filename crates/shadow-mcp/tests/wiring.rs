@@ -144,7 +144,13 @@ fn test_mcp_stdio_server_tools_registered() {
                 registry.get("echo_tool").is_some(),
                 "the mock's tool registers under its advertised name"
             );
-            assert_eq!(registry.len(), builtin_len + 1, "exactly one tool added");
+            // Contract 226: the two resource tools land with any wired
+            // server, on top of the mock's one advertised tool.
+            assert_eq!(
+                registry.len(),
+                builtin_len + 3,
+                "one server tool + the two resource tools"
+            );
             let definition = registry
                 .get("echo_tool")
                 .expect("tool")
@@ -242,9 +248,11 @@ fn test_mcp_name_collision_surfaces_warning() {
                 "the warning names the skipped tool: {}",
                 warnings[0].message
             );
+            // The incumbent keeps its slot; the +2 is the contract-226
+            // resource tools (the server tool itself was skipped).
             assert_eq!(
                 registry.len(),
-                before,
+                before + 2,
                 "the incumbent keeps its slot; nothing replaced"
             );
         });
@@ -1165,8 +1173,8 @@ fn test_catalog_hit_with_changed_toolset_rebuilds() {
             );
             assert_eq!(
                 registry.len(),
-                before + 1,
-                "the table grew by exactly the fresh tool (stale one replaced)"
+                before + 3,
+                "the fresh tool replaced the stale one (+2 contract-226 resource tools)"
             );
             // The catalog itself refreshed to the fresh set.
             let refreshed = shadow_mcp::catalog::load(&server_decl).expect("refreshed entry");
@@ -1250,8 +1258,8 @@ fn test_catalog_hit_with_unlandable_name_stays_put() {
             );
             assert_eq!(
                 registry.len(),
-                before + 1,
-                "no teardown, no re-registration"
+                before + 3,
+                "no teardown, no re-registration (+2 contract-226 resource tools)"
             );
         });
 }
@@ -1311,7 +1319,11 @@ fn test_catalog_hit_with_drifted_definition_rebuilds() {
                 "cached-v1 description",
                 "the session table carries the fresh definition, not the cached bytes"
             );
-            assert_eq!(registry.len(), before + 1, "one tool, freshly defined");
+            assert_eq!(
+                registry.len(),
+                before + 3,
+                "one tool freshly defined (+2 contract-226 resource tools)"
+            );
         });
 }
 
@@ -1650,4 +1662,45 @@ fn test_mcp_tool_name_validation_rejects_invalid() {
             "{name:?} never reaches the registry (wire table and prompt listing)"
         );
     }
+}
+
+#[tokio::test]
+async fn test_prompts_capability_gated_no_commands() {
+    // Contract 226: a server WITHOUT the `prompts` capability contributes
+    // zero prompt commands; one WITH it yields one entry per advertised
+    // prompt, declaration order preserved.
+    let registry = builtin_registry();
+    let before = registry.len();
+    // The gated server omits prompts via the mock switch.
+    let gated_args = shadow_mcp::McpWiringServer {
+        argv: Some(vec![mock_exe(), "--no-prompts".to_owned()]),
+        ..mock_server("bare", true)
+    };
+    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&gated_args)).await;
+    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        std::slice::from_ref(&gated_args),
+        outcomes,
+        &[],
+        None,
+    );
+    assert!(
+        face.prompts.is_empty(),
+        "a server without the prompts capability registers zero commands: {:?}",
+        face.prompts
+    );
+
+    let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
+    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        &[mock_server("mock", true)],
+        outcomes,
+        &[],
+        None,
+    );
+    assert_eq!(face.prompts.len(), 2, "both advertised prompts register");
+    assert_eq!(face.prompts[0].prompt, "greet");
+    assert_eq!(face.prompts[0].arg_names, vec!["name".to_owned()]);
+    assert_eq!(face.prompts[1].prompt, "dirty");
+    assert_eq!(registry.len(), before + 3, "+1 tool and +2 resource tools");
 }

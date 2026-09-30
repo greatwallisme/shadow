@@ -2,7 +2,7 @@
 
 ## 模块
 
-- `commands.rs` — 斜杠命令分派：内置（`/status`、`/help`）+ 用户命令（markdown 体或 Lua 脚本）；插件命令隔离在 `plugin:<name>:<cmd>` 命名空间防碰撞；未知命令返回 `CommandError::UnknownCommand`
+- `commands.rs` — 斜杠命令分派：内置（`/status`、`/help`）+ 用户命令（markdown 体或 Lua 脚本）；插件命令隔离在 `plugin:<name>:<cmd>` 命名空间防碰撞；未知命令返回 `CommandError::UnknownCommand`；MCP server prompt 命令节点（226：`Command::McpPrompt`，命名单源 `mcp__<server>__<prompt>`，参数按位 zip `zip_prompt_arguments`；同步分派器只报路由契约，`prompts/get` 执行面在 shadow-cli 交互环拦截）
 - 内联 `tests`
 
 ## 边界

@@ -16,18 +16,24 @@ pub mod catalog;
 pub mod client;
 pub mod error;
 pub mod protocol;
+pub mod resource_tool;
 pub mod tool;
 pub mod transport;
 pub mod wiring;
 
-pub use client::{McpClient, McpServerConfig, TransportKind};
+pub use client::{McpClient, McpServerConfig, ServerCapabilities, TransportKind};
 pub use error::{McpError, McpErrorKind};
-pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
+pub use protocol::{
+    McpPromptArgument, McpPromptInfo, McpPromptMessage, McpResourceContent, McpResourceInfo,
+    McpToolInfo, RpcRequest, RpcResponse,
+};
+pub use resource_tool::{McpResourceTool, McpResourcesHub, register_mcp_resource_tools};
 pub use tool::{McpTool, McpToolSkipReason, register_mcp_tools};
 pub use wiring::{
-    HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpServerReport, McpToolSummary, McpWiringServer,
-    McpWiringWarning, REGISTRATION_WARNING_LABEL, ReservedHandle, handshake_all, is_sse_dialect,
-    register_from_catalog, register_wired, wire_mcp_servers, wire_mcp_servers_with_reports,
+    HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpCapabilityFace, McpPromptCommand,
+    McpServerReport, McpToolSummary, McpWiringServer, McpWiringWarning, REGISTRATION_WARNING_LABEL,
+    ReservedHandle, handshake_all, is_sse_dialect, register_from_catalog, register_wired,
+    register_wired_with_capabilities, wire_mcp_servers, wire_mcp_servers_with_reports,
 };
 
 #[cfg(test)]

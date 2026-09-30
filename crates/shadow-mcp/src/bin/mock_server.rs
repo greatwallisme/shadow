@@ -7,8 +7,16 @@
 //! frame of a chosen shape, exercising the client's inbound frame
 //! classification. Without a switch the behavior is byte-identical to the
 //! historical mock.
+//!
+//! Contract 226 additions: the `initialize` result advertises the
+//! `resources` and `prompts` capabilities (unless `--no-resources` /
+//! `--no-prompts`), `resources/list` + `resources/read` and `prompts/list` +
+//! `prompts/get` are answered, and `--push-roots <log>` / `--push-unknown
+//! <log>` make the mock PUSH one server-to-client request (roots/list, or an
+//! unregistered method) before its first response, then record the client's
+//! answer line in the log file for the test to assert on.
 
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead, Write as _};
 
 use serde_json::{Value, json};
 
@@ -20,11 +28,21 @@ fn handle(request: &Value, options: &MockOptions) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "mock-stdio", "version": "1.0" }
-        }),
+        "initialize" => {
+            let mut capabilities = serde_json::Map::new();
+            capabilities.insert("tools".to_owned(), json!({}));
+            if options.resources {
+                capabilities.insert("resources".to_owned(), json!({}));
+            }
+            if options.prompts {
+                capabilities.insert("prompts".to_owned(), json!({}));
+            }
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": capabilities,
+                "serverInfo": { "name": "mock-stdio", "version": "1.0" }
+            })
+        }
         "tools/list" => json!({
             "tools": [{
                 "name": "echo_tool",
@@ -32,6 +50,10 @@ fn handle(request: &Value, options: &MockOptions) -> Value {
                 "inputSchema": { "type": "object", "properties": { "message": { "type": "string" } } }
             }]
         }),
+        "resources/list" => mock_resources_list(),
+        "resources/read" => mock_resources_read(request),
+        "prompts/list" => mock_prompts_list(),
+        "prompts/get" => mock_prompts_get(request),
         "tools/call" => {
             let name = request
                 .pointer("/params/name")
@@ -60,6 +82,93 @@ fn handle(request: &Value, options: &MockOptions) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+/// The `resources/list` face (contract 226): two resources, one textual and
+/// one binary.
+fn mock_resources_list() -> Value {
+    json!({
+        "resources": [
+            { "uri": "file:///mock/a.txt", "name": "mock-a", "mimeType": "text/plain" },
+            { "uri": "file:///mock/blob.bin", "name": "mock-blob", "mimeType": "application/octet-stream" }
+        ]
+    })
+}
+
+/// The `resources/read` face (contract 226): a dirty-text resource (the
+/// sanitize probe), a base64 blob resource (the persistence probe), and the
+/// plain text default.
+fn mock_resources_read(request: &Value) -> Value {
+    let uri = request
+        .pointer("/params/uri")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if uri.ends_with("dirty.txt") {
+        json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": "dirty\u{0007}resource\u{200b}body"
+            }]
+        })
+    } else if uri.ends_with("blob.bin") {
+        // base64("SHADOW-BLOB-BYTES") — the binary face the blob
+        // persistence test decodes and compares byte-for-byte.
+        json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/octet-stream",
+                "blob": "U0hBRE9XLUJMT0ItQllURVM="
+            }]
+        })
+    } else {
+        json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": "resource-a-body"
+            }]
+        })
+    }
+}
+
+/// The `prompts/list` face (contract 226): one prompted prompt and one
+/// argument-free dirty prompt.
+fn mock_prompts_list() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": "greet",
+                "description": "Greet one person",
+                "arguments": [{ "name": "name", "description": "who", "required": true }]
+            },
+            { "name": "dirty", "description": "Carries invisible characters" }
+        ]
+    })
+}
+
+/// The `prompts/get` face (contract 226): the dirty prompt returns text
+/// carrying invisible characters (the contract-033 pipeline must strip them
+/// before the expansion enters the session); `greet` echoes its argument.
+fn mock_prompts_get(request: &Value) -> Value {
+    let name = request
+        .pointer("/params/name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = if name == "dirty" {
+        "dirty\u{0007}text\u{200b}here".to_owned()
+    } else {
+        let who = request
+            .pointer("/params/arguments/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        format!("Hello, {who}!")
+    };
+    json!({
+        "messages": [
+            { "role": "user", "content": { "type": "text", "text": text } }
+        ]
+    })
+}
+
 /// The inbound-frame shape a mode switch prefixes before each response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prefix {
@@ -85,6 +194,18 @@ struct MockOptions {
     /// programmable handshake latency so concurrent-wiring tests can prove
     /// ordering and bound behavior against a server that answers slowly.
     startup_delay_ms: Option<u64>,
+    /// Advertise the `resources` capability (contract 226; on by default).
+    resources: bool,
+    /// Advertise the `prompts` capability (contract 226; on by default).
+    prompts: bool,
+    /// Push a `roots/list` server-to-client request before the first
+    /// response and append the client's answer line to this file (contract
+    /// 226 reverse-dispatch probe).
+    push_roots_log: Option<String>,
+    /// Push an UNREGISTERED server-to-client request before the first
+    /// response and append the client's answer line to this file — the
+    /// JSON-RPC `-32601` probe (contract 226).
+    push_unknown_log: Option<String>,
 }
 
 impl MockOptions {
@@ -108,10 +229,20 @@ impl MockOptions {
             .position(|arg| arg == "--startup-delay")
             .and_then(|index| args.get(index + 1))
             .and_then(|value| value.parse().ok());
+        let flag_value = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
         Self {
             prefix,
             echo_env,
             startup_delay_ms,
+            resources: !args.iter().any(|arg| arg == "--no-resources"),
+            prompts: !args.iter().any(|arg| arg == "--no-prompts"),
+            push_roots_log: flag_value("--push-roots"),
+            push_unknown_log: flag_value("--push-unknown"),
         }
     }
 }
@@ -133,15 +264,44 @@ impl Prefix {
     }
 }
 
+/// Pushes one server-to-client request, blocks for the client's answer line,
+/// and appends the answer to `log` (contract 226): the test reads the file
+/// to assert the dispatch answered — or answered `-32601`.
+fn push_and_log(push_method: &str, push_id: u64, log_path: &str, stdin: &mut impl BufRead) {
+    let mut stdout = std::io::stdout();
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": push_id,
+        "method": push_method,
+        "params": {}
+    });
+    let _ = writeln!(stdout, "{request}");
+    let _ = stdout.flush();
+    let mut answer = String::new();
+    if stdin.read_line(&mut answer).is_ok()
+        && !answer.is_empty()
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+    {
+        let _ = writeln!(file, "{}", answer.trim());
+    }
+}
+
 fn main() {
     let options = MockOptions::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut answered_any = false;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
+    let mut pushed = false;
+    let mut reader = stdin.lock();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap_or(0);
+        if read == 0 {
             break;
-        };
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -153,6 +313,18 @@ fn main() {
         let Some(id) = request.get("id").cloned() else {
             continue;
         };
+        // The reverse-dispatch probes fire once, BEFORE the first response:
+        // the client's background read loop must answer them while its own
+        // request is still pending (contract 226).
+        if !pushed {
+            pushed = true;
+            if let Some(log) = &options.push_roots_log {
+                push_and_log("roots/list", 9001, log, &mut reader);
+            }
+            if let Some(log) = &options.push_unknown_log {
+                push_and_log("client/unknownProbe", 9002, log, &mut reader);
+            }
+        }
         // The startup delay fires once before the FIRST response and never
         // again: it models a slow-to-handshake server, not a slow tool
         // (contract 186 probe).

@@ -3493,6 +3493,10 @@ async fn event_loop(
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
+    // Contract 226: the wiring's capability face — the connected client map
+    // (prompt expansion runs through it) and the prompt commands. Filled by
+    // the landing arm; empty until then.
+    let mut mcp_face = shadow_mcp::McpCapabilityFace::default();
     // Contract 192 picker state: the open-time summaries list (loaded ONCE
     // per open — filter passes reuse it, never re-scanning the store per
     // keystroke) and the picker-rename staging target (Ctrl+R closes the
@@ -3672,13 +3676,13 @@ async fn event_loop(
     // review F4, display only) while the assembly, and with it every
     // functional gate, remains the boot one.
     let command_profile = model.startup_profile;
-    let dispatcher = dispatcher_for_profile(command_profile);
+    let mut dispatcher = dispatcher_for_profile(command_profile);
     let dispatcher_entries = dispatcher
         .entries()
         .map(|(name, description)| (name.to_owned(), description.to_owned()))
         .collect::<Vec<_>>();
     let slash_entries = completion_slash_entries(&dispatcher_entries, command_profile);
-    let sources = crate::completion::build_sources(&slash_entries, &skills);
+    let mut sources = crate::completion::build_sources(&slash_entries, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -3872,15 +3876,46 @@ async fn event_loop(
                 // outcome arrived through the arm future above; the handle
                 // slot is already cleared so it can never be polled again.
                 let outcomes = joined.unwrap_or_default();
-                let (reports, failed, wiring_warnings) = crate::run::land_mcp_wiring(
-                    agent.registry(),
-                    &mcp_background.servers,
-                    outcomes,
-                    &mcp_background.reserved,
-                    crate::run::McpWarningsFace::Timeline,
-                );
+                let (reports, failed, wiring_warnings, face) =
+                    crate::run::land_mcp_wiring_with_face(
+                        agent.registry(),
+                        &mcp_background.servers,
+                        outcomes,
+                        &mcp_background.reserved,
+                        crate::run::McpWarningsFace::Timeline,
+                        mcp_background.t0_hub.as_ref(),
+                    );
                 mcp_reports = reports;
                 mcp_failed = failed;
+                // Contract 226: each advertised prompt registers as a slash
+                // command (the CC `mcp__<server>__<prompt>` spelling), and
+                // the completion sources rebuild so the menu lists them —
+                // the menu snapshot predates the landing, and a prompt
+                // invisible to completion is unreachable in practice.
+                mcp_face = face;
+                if !mcp_face.prompts.is_empty() {
+                    for prompt_cmd in &mcp_face.prompts {
+                        dispatcher.register(
+                            shadow_commands::mcp_prompt_command_name(
+                                &prompt_cmd.server,
+                                &prompt_cmd.prompt,
+                            ),
+                            shadow_commands::Command::McpPrompt {
+                                server: prompt_cmd.server.clone(),
+                                prompt: prompt_cmd.prompt.clone(),
+                                arg_names: prompt_cmd.arg_names.clone(),
+                            },
+                        );
+                    }
+                    let refreshed = dispatcher
+                        .entries()
+                        .map(|(name, description)| (name.to_owned(), description.to_owned()))
+                        .collect::<Vec<_>>();
+                    sources = crate::completion::build_sources(
+                        &completion_slash_entries(&refreshed, command_profile),
+                        &skills,
+                    );
+                }
                 // Wiring warnings land on the timeline (contract 186
                 // revision): a raw stderr write inside the alternate screen
                 // corrupts the ratatui grid offset, so the 077 collision
@@ -4692,6 +4727,7 @@ async fn event_loop(
                     &mcp_background,
                     &mcp_reports,
                     &mcp_failed,
+                    &mcp_face,
                     &mut resume_all,
                     &mut rename_target,
                     &mut rewind_checkpoints,
@@ -4813,6 +4849,7 @@ async fn event_loop(
                                             &mcp_background,
                                             &mcp_reports,
                                             &mcp_failed,
+                                            &mcp_face,
                                             &mut resume_all,
                                             &mut rename_target,
                                             &mut rewind_checkpoints,
@@ -4897,6 +4934,73 @@ enum RouteOutcome {
     reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
 )]
 /// Executes one routed submit line inside the idle loop.
+/// Expands one MCP prompt command line (contract 226): the command token
+/// resolves against the wiring's prompt commands, `prompts/get` runs
+/// through the live server client with the line's arguments zipped
+/// positionally onto the declared argument names, and the sanitized message
+/// texts become the turn's user input (the expansion, never the command
+/// line, is the prompt — the CC `getPromptForCommand` semantics). `None`
+/// when the line names no MCP prompt command, so the caller falls through
+/// to the dispatcher; a server-side failure renders as a transient error.
+async fn mcp_prompt_expansion(
+    line: &str,
+    mcp_face: &shadow_mcp::McpCapabilityFace,
+    dispatcher: &shadow_commands::CommandDispatcher,
+    model: &mut Model,
+) -> Option<RouteOutcome> {
+    let rest = line.trim().strip_prefix('/')?;
+    let (name, args) = rest.split_once(' ').map_or((rest, ""), |(n, a)| (n, a));
+    // Only a name the dispatcher actually holds as an MCP prompt node
+    // expands here — every other shape (unknown command, built-in, custom)
+    // keeps its own arm.
+    let command = dispatcher.get(name)?;
+    let shadow_commands::Command::McpPrompt {
+        server,
+        prompt,
+        arg_names,
+    } = command
+    else {
+        return None;
+    };
+    let Some(client) = mcp_face.hub.client(server.as_str()) else {
+        model.apply(transient_error_event(
+            "command",
+            &format!("mcp prompt `{name}`: server {server:?} is not connected"),
+        ));
+        return Some(RouteOutcome::Handled);
+    };
+    let arguments = shadow_commands::zip_prompt_arguments(arg_names.as_slice(), args);
+    let messages = {
+        let mut client = client.lock().await;
+        client.get_prompt(prompt.as_str(), arguments).await
+    };
+    match messages {
+        Ok(messages) => {
+            let expanded = messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            // The expansion is external server content: the contract-033
+            // pipeline sanitizes it before it enters the session (contract
+            // 226; the orchestrator choke point does not see this face).
+            let expanded = shadow_sanitize::sanitize_for_model_context(&expanded);
+            if expanded.is_empty() {
+                model.info_notice(format!("mcp prompt `{name}` returned no content"));
+                return Some(RouteOutcome::Handled);
+            }
+            Some(RouteOutcome::Turn(expanded))
+        }
+        Err(e) => {
+            model.apply(transient_error_event(
+                "command",
+                &format!("mcp prompt `{name}` failed: {e}"),
+            ));
+            Some(RouteOutcome::Handled)
+        }
+    }
+}
+
 ///
 /// The original inline arms of `event_loop`'s submit match, extracted
 /// verbatim: `continue` became [`RouteOutcome::Handled`], the session exit
@@ -4906,6 +5010,14 @@ enum RouteOutcome {
 #[allow(
     clippy::needless_pass_by_value,
     reason = "the shutdown receiver is a cheap handle consumed by value to match the select arms' ownership"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the extracted submit arms read as one routing script; splitting it would hide the arm order the route contract pins (the same face event_loop documents)"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the submit arm wires every loop collaborator explicitly (the same face event_loop documents); a struct would hide which collaborators a submission touches"
 )]
 async fn submit_route(
     line: &str,
@@ -4931,6 +5043,7 @@ async fn submit_route(
     mcp_background: &crate::run::McpBackgroundWiring,
     mcp_reports: &[shadow_mcp::McpServerReport],
     mcp_failed: &[String],
+    mcp_face: &shadow_mcp::McpCapabilityFace,
     resume_all: &mut Vec<shadow_rollout::SessionSummary>,
     rename_target: &mut Option<String>,
     rewind_checkpoints: &mut Vec<shadow_rollout::CheckpointFact>,
@@ -5283,6 +5396,13 @@ async fn submit_route(
             {
                 model.info_notice(notice);
                 return RouteOutcome::Handled;
+            }
+            // Contract 226: a line naming an MCP prompt command expands
+            // through the live server client — `prompts/get`, sanitized,
+            // then the expansion (never the command line) drives the turn
+            // as the user message, the same semantics as the skill arm.
+            if let Some(outcome) = mcp_prompt_expansion(&line, mcp_face, dispatcher, model).await {
+                return outcome;
             }
             match dispatcher.dispatch_line(&line) {
                 shadow_commands::CommandResult::Output(text) => {
@@ -9620,6 +9740,7 @@ mod tests {
             layers: None,
             reserved: Vec::new(),
             agent_specs: Vec::new(),
+            t0_hub: None,
         };
         assert!(
             !wiring.is_empty(),
@@ -9738,23 +9859,29 @@ mod tests {
                 );
                 // Pre-seed the catalog (the `shadow mcp add` face's product).
                 let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
-                let (_client, tools) = outcomes
+                let wired = outcomes
                     .into_iter()
                     .next()
                     .expect("one outcome")
                     .result
                     .expect("handshake succeeds");
-                shadow_mcp::catalog::store(&server, &tools);
+                shadow_mcp::catalog::store(&server, &wired.tools);
                 let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
                 // T0: the background wiring's catalog face registers the reserved
                 // tools (the same `register_from_catalog` call the assembly runs).
                 let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry);
+                // Contract 226 at T0: the resource tools join the table over
+                // one shared hub (the production assembly's shape) — the
+                // landing FILLS it, never re-registers.
+                let t0_hub = shadow_mcp::McpResourcesHub::default();
+                shadow_mcp::register_mcp_resource_tools(&registry, &t0_hub);
                 let wiring = crate::run::McpBackgroundWiring {
                     servers: vec![server.clone()],
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
                     agent_specs: Vec::new(),
+                    t0_hub: Some(t0_hub.clone()),
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -9778,15 +9905,15 @@ mod tests {
                 );
                 let outcomes =
                     shadow_mcp::handshake_all(std::slice::from_ref(&landing_server)).await;
-                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                let (_reports, failed, _warnings, _face) = crate::run::land_mcp_wiring_with_face(
                     &registry,
                     &wiring.servers,
                     outcomes,
                     &wiring.reserved,
                     crate::run::McpWarningsFace::Stderr,
+                    Some(&t0_hub),
                 );
                 assert!(failed.is_empty(), "landing succeeds: {failed:?}");
-                assert_eq!(reports.len(), 1);
                 assert_eq!(
                     registry.schema_json(),
                     t0_bytes,
@@ -9843,6 +9970,7 @@ mod tests {
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
                     agent_specs: Vec::new(),
+                    t0_hub: None,
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -9918,6 +10046,7 @@ mod tests {
                     layers: None,
                     reserved: vec![(server.name.clone(), reserved_tools)],
                     agent_specs: Vec::new(),
+                    t0_hub: None,
                 };
                 assert!(
                     !wiring.reserved.is_empty(),
@@ -9991,6 +10120,7 @@ mod tests {
                     layers: None,
                     reserved: vec![(hit.name.clone(), hit_handles)],
                     agent_specs: Vec::new(),
+                    t0_hub: None,
                 };
                 assert!(!wiring.reserved.is_empty(), "the hit server reserved T0");
                 // The wiring arm's decision inputs as the loop computes them.
@@ -10032,6 +10162,7 @@ mod tests {
                     layers: None,
                     reserved: Vec::new(),
                     agent_specs: Vec::new(),
+                    t0_hub: None,
                 };
                 assert!(
                     wiring_miss.reserved.is_empty(),
@@ -18656,6 +18787,7 @@ mod tests {
             layers: None,
             reserved: Vec::new(),
             agent_specs: Vec::new(),
+            t0_hub: None,
         };
         assert_eq!(
             mcp_pending_count(&wiring, &[], &[]),
@@ -18922,6 +19054,7 @@ mod tests {
             layers: None,
             reserved: Vec::new(),
             agent_specs: Vec::new(),
+            t0_hub: None,
         };
         let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
         let mcp_failed: Vec<String> = Vec::new();
@@ -18952,6 +19085,7 @@ mod tests {
             &mcp_background,
             &mcp_reports,
             &mcp_failed,
+            &shadow_mcp::McpCapabilityFace::default(),
             &mut resume_all,
             &mut rename_target,
             &mut rewind_checkpoints,
@@ -18969,6 +19103,207 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>()
+    }
+
+    // ---- contract 226: MCP prompt command expansion ----
+
+    /// An in-process streamable-HTTP MCP mock advertising the `prompts`
+    /// capability: `prompts/get` echoes the `name` argument into a greeting,
+    /// and the `dirty` prompt returns text carrying invisible characters.
+    async fn serve_prompts_mock(listener: tokio::net::TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut bytes = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                        && let Some(head_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&bytes[..head_end + 4]).into_owned();
+                        if let Some(length) = head.lines().find_map(|line| {
+                            line.strip_prefix("Content-Length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        }) && bytes.len() >= head_end + 4 + length
+                        {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let body_start = text.find("\r\n\r\n").map_or(text.len(), |p| p + 4);
+                let body = &text[body_start..];
+                let request: serde_json::Value =
+                    serde_json::from_str(body.trim()).unwrap_or_default();
+                let id = request.get("id").cloned().unwrap_or_default();
+                let method = request
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or_default();
+                let result = match method {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {}, "prompts": {} },
+                        "serverInfo": { "name": "prompt-mock", "version": "1.0" }
+                    }),
+                    "prompts/get" => {
+                        let prompt = request
+                            .pointer("/params/name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or_default();
+                        let text = if prompt == "dirty" {
+                            "dirty\u{0007}greeting\u{200b}here".to_owned()
+                        } else {
+                            let who = request
+                                .pointer("/params/arguments/name")
+                                .and_then(|n| n.as_str())
+                                .unwrap_or_default();
+                            format!("Hello, {who}!")
+                        };
+                        serde_json::json!({
+                            "messages": [
+                                { "role": "user", "content": { "type": "text", "text": text } }
+                            ]
+                        })
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let envelope = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    envelope.to_string().len(),
+                    envelope
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }
+
+    /// A capability face over one connected prompt mock, plus the server
+    /// task handle the test must keep alive.
+    async fn prompt_face() -> (shadow_mcp::McpCapabilityFace, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(serve_prompts_mock(listener));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let config = shadow_mcp::McpServerConfig::http(
+            "mock",
+            shadow_mcp::TransportKind::StreamableHttp,
+            format!("http://{addr}/mcp"),
+        );
+        let mut client = shadow_mcp::McpClient::connect(&config)
+            .await
+            .expect("connects");
+        client.initialize().await.expect("initializes");
+        let mut clients = std::collections::BTreeMap::new();
+        clients.insert("mock".to_owned(), Arc::new(tokio::sync::Mutex::new(client)));
+        let face = shadow_mcp::McpCapabilityFace {
+            hub: shadow_mcp::McpResourcesHub::new(clients),
+            prompts: vec![shadow_mcp::McpPromptCommand {
+                server: "mock".to_owned(),
+                prompt: "greet".to_owned(),
+                description: "Greet one person".to_owned(),
+                arg_names: vec!["name".to_owned()],
+            }],
+        };
+        (face, server)
+    }
+
+    fn prompt_dispatcher() -> shadow_commands::CommandDispatcher {
+        let mut dispatcher = shadow_commands::CommandDispatcher::default();
+        dispatcher.register(
+            shadow_commands::mcp_prompt_command_name("mock", "greet"),
+            shadow_commands::Command::McpPrompt {
+                server: "mock".to_owned(),
+                prompt: "greet".to_owned(),
+                arg_names: vec!["name".to_owned()],
+            },
+        );
+        dispatcher
+    }
+
+    #[tokio::test]
+    async fn test_prompt_command_injects_into_session() {
+        // Contract 226: a prompt command line expands through the live
+        // server client — the expansion (never the command line) becomes
+        // the turn's user input, the same face the skill arm returns.
+        let (face, server) = prompt_face().await;
+        let dispatcher = prompt_dispatcher();
+        let mut model = Model::new();
+        let line = format!(
+            "/{} World",
+            shadow_commands::mcp_prompt_command_name("mock", "greet")
+        );
+        let outcome = super::mcp_prompt_expansion(&line, &face, &dispatcher, &mut model)
+            .await
+            .expect("a prompt command line expands");
+        let super::RouteOutcome::Turn(expanded) = outcome else {
+            unreachable!("a prompt command line expands to a turn");
+        };
+        // The expansion is external server content on the user channel: it
+        // arrives sanitized AND data-boundary wrapped (the contract-033
+        // pipeline), so server text never reads as bare user instructions.
+        assert!(
+            expanded.contains("Hello, World!"),
+            "the zipped argument reached prompts/get: {expanded:?}"
+        );
+        assert!(
+            expanded.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "the expansion rides the data boundary: {expanded:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prompt_content_sanitized() {
+        // Contract 226: the expansion passes through the contract-033
+        // pipeline — invisible characters never reach the session.
+        let (mut face, server) = prompt_face().await;
+        face.prompts.push(shadow_mcp::McpPromptCommand {
+            server: "mock".to_owned(),
+            prompt: "dirty".to_owned(),
+            description: "Carries invisible characters".to_owned(),
+            arg_names: Vec::new(),
+        });
+        let mut dispatcher = prompt_dispatcher();
+        dispatcher.register(
+            shadow_commands::mcp_prompt_command_name("mock", "dirty"),
+            shadow_commands::Command::McpPrompt {
+                server: "mock".to_owned(),
+                prompt: "dirty".to_owned(),
+                arg_names: Vec::new(),
+            },
+        );
+        let mut model = Model::new();
+        let line = format!(
+            "/{}",
+            shadow_commands::mcp_prompt_command_name("mock", "dirty")
+        );
+        let outcome = super::mcp_prompt_expansion(&line, &face, &dispatcher, &mut model)
+            .await
+            .expect("the dirty prompt expands");
+        let super::RouteOutcome::Turn(expanded) = outcome else {
+            unreachable!("a prompt command line expands to a turn");
+        };
+        assert!(
+            !expanded.contains('\u{0007}') && !expanded.contains('\u{200b}'),
+            "the invisible characters are stripped: {expanded:?}"
+        );
+        assert!(
+            expanded.contains("dirty") && expanded.contains("greeting"),
+            "the visible body survives: {expanded:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

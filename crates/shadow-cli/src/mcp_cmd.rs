@@ -108,8 +108,8 @@ async fn add(
     };
     // A failed handshake names its failure class and message on stderr —
     // a silent nonzero exit would leave the operator guessing.
-    let (_client, tools) = match outcome.result {
-        Ok(pair) => pair,
+    let tools = match outcome.result {
+        Ok(wired) => wired.tools,
         Err(warning) => {
             crate::err_out(format!(
                 "shadow mcp add {}: handshake failed ({}): {}",
@@ -313,12 +313,12 @@ async fn refresh(name: Option<&str>) -> ExitCode {
     let mut failures = 0usize;
     for (server, outcome) in servers.iter().zip(outcomes) {
         match outcome.result {
-            Ok((_client, tools)) => {
-                shadow_mcp::catalog::store(server, &tools);
+            Ok(wired) => {
+                shadow_mcp::catalog::store(server, &wired.tools);
                 crate::out(format!(
                     "mcp {}: refreshed, {} tool(s) cataloged",
                     server.name,
-                    tools.len()
+                    wired.tools.len()
                 ));
             }
             Err(warning) => {

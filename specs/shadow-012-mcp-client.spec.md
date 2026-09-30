@@ -41,7 +41,11 @@ satisfies: [REQ-SHADOW-013]
   `event_kind()` 映射 None；诊断保留 stderr/timeline 面。`label` /
   `event_name` / `from_label` 三表归 `faces()` 单表（from_label 同表反查，
   新变体不再静默腐烂）；事件落盘条件与空批守卫收敛
-  `append_wiring_error_events` 单面（run + interactive 共同消费）
+  `append_wiring_error_events` 单面（run + interactive 共同消费）。
+  [2026-09-30 镜像授权注（随 226）] 本 crate 能力面由 shadow-226 扩展：三传输读架构补
+  server→client 反向请求分发（roots 前提）、resources/prompts 客户端方法与模型面双工具、
+  initialize capabilities 广告 roots；本合约三传输与工具场景不受扰动，lifecycle 随 226
+  批次复验
 
 ## 边界
 

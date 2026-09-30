@@ -1854,3 +1854,331 @@ async fn test_trusted_mcp_output_still_boundary_wrapped() {
     );
     server.await.expect("server joins");
 }
+
+// ---- contract 226: server-to-client reverse dispatch ----
+
+/// A unique per-test log path under the crate target temp area.
+fn reverse_log(test: &str) -> String {
+    let mut path = std::env::temp_dir();
+    path.push(format!("shadow-mcp-226-{test}-{}.log", std::process::id()));
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn test_stdio_roots_list_answered() {
+    // Contract 226: the mock pushes `roots/list` BEFORE answering the
+    // client's `initialize` — the background read loop must answer it while
+    // the handshake request is still pending, and the pending request must
+    // complete untouched.
+    let log = reverse_log("roots");
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio(
+        "mock",
+        vec![exe.clone(), "--push-roots".to_owned(), log.clone()],
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client
+        .initialize()
+        .await
+        .expect("initializes (roots answered en route)");
+    let logged = std::fs::read_to_string(&log).expect("the mock logged the client's answer");
+    let answer: Value =
+        serde_json::from_str(logged.trim()).expect("the answer is a JSON-RPC frame");
+    assert_eq!(
+        answer["id"], 9001,
+        "the answer matches the pushed request id"
+    );
+    assert!(
+        answer["result"]["roots"].is_array(),
+        "the answer carries the roots result: {answer}"
+    );
+    // The client's own protocol still works end to end.
+    assert_round_trip(&mut client).await;
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn test_roots_list_answers_cwd_file_uri() {
+    let log = reverse_log("cwd");
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio(
+        "mock",
+        vec![exe.clone(), "--push-roots".to_owned(), log.clone()],
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let logged = std::fs::read_to_string(&log).expect("answer logged");
+    let answer: Value = serde_json::from_str(logged.trim()).expect("frame");
+    let roots = answer["result"]["roots"].as_array().expect("roots array");
+    assert_eq!(roots.len(), 1, "exactly the process cwd is advertised");
+    let cwd = std::env::current_dir().expect("cwd resolves");
+    assert_eq!(
+        roots[0]["uri"].as_str().expect("uri string"),
+        format!("file://{}", cwd.display()),
+        "the root is the cwd as a file:// URI"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn test_unknown_server_request_method_not_found() {
+    let log = reverse_log("unknown");
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio(
+        "mock",
+        vec![exe.clone(), "--push-unknown".to_owned(), log.clone()],
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let logged = std::fs::read_to_string(&log).expect("answer logged");
+    let answer: Value = serde_json::from_str(logged.trim()).expect("frame");
+    assert_eq!(answer["id"], 9002, "the answer matches the pushed id");
+    assert_eq!(
+        answer["error"]["code"], -32601,
+        "an unregistered server-to-client method answers JSON-RPC -32601: {answer}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn test_initialize_advertises_roots_capability() {
+    // Contract 226: the initialize params advertise `roots` with
+    // `listChanged=false` (v1 sends no roots-change notifications).
+    let params = shadow_mcp::transport::initialize_params();
+    assert!(
+        params["capabilities"]["roots"].is_object(),
+        "the capabilities advertise roots: {params}"
+    );
+    assert_eq!(
+        params["capabilities"]["roots"]["listChanged"], false,
+        "listChanged is false: v1 sends no roots/list_changed notifications"
+    );
+}
+
+#[tokio::test]
+async fn test_server_request_interleave_keeps_id_matching() {
+    // Contract 089 invariant under the 226 dispatch semantics: a
+    // server-to-client REQUEST frame colliding with the pending request's
+    // id is dispatched (answered on the wire), never read as the response —
+    // the client's own result arrives verbatim.
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio("mock", vec![exe, "--prefix-server-request".to_owned()]);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "interleaved" }))
+        .await
+        .expect("the colliding frame never read as the response");
+    assert_eq!(text, "hello interleaved", "the exact result value arrives");
+}
+
+/// Writes one precomputed response body (no request handling) — the
+/// reverse-dispatch mocks answer their branches with finished envelopes.
+async fn serve_http_response(stream: TcpStream, body: String) {
+    let (_, mut write) = stream.into_split();
+    let framed = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    write.write_all(framed.as_bytes()).await.expect("writes");
+    write.shutdown().await.expect("closes");
+}
+
+/// Serves the reverse-dispatch HTTP mock (contract 226): the FIRST POST's
+/// response body embeds a `roots/list` server-to-client request frame ahead
+/// of the response frame; the client's reverse answer arrives as the SECOND
+/// POST and is recorded for the test to assert on. Remaining rounds answer
+/// plain POSTs (the post-landing `tools/list` / `tools/call` round trip).
+async fn serve_http_roots(listener: TcpListener, answers: Arc<Mutex<Vec<String>>>) {
+    // Concurrent accepts: the reverse answer and the client's plain POSTs
+    // race freely, so every connection is served in its own task. The FIRST
+    // POST gets the roots-prefixed SSE body; any later POST carrying the
+    // roots answer is recorded; everything else answers plainly. Exactly
+    // five POSTs arrive (initialize / initialized notification / answer /
+    // list / call), then the mock returns so the test's join terminates.
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _round in 0..5 {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let answers = Arc::clone(&answers);
+        let first = Arc::clone(&first);
+        tokio::spawn(async move {
+            let body = read_http_body(&mut stream).await;
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let response = mock_handle_jsonrpc(&body);
+                let pushed = json!({
+                    "jsonrpc": "2.0", "id": 9001, "method": "roots/list", "params": {}
+                });
+                let sse_body = format!("data: {pushed}\n\ndata: {}\n\n", response.trim());
+                let framed = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let (_, mut write) = stream.into_split();
+                let _ = write.write_all(framed.as_bytes()).await;
+                let _ = write.shutdown().await;
+            } else if body.contains("\"roots\"") && body.contains("9001") {
+                eprintln!("[mock] recording roots answer: {body}");
+                answers.lock().await.push(body);
+                serve_http_response(stream, String::new()).await;
+            } else {
+                let response = mock_handle_jsonrpc(&body);
+                eprintln!("[mock] plain body: {body} -> {response}");
+                serve_http_response(stream, response).await;
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_http_roots_list_answered() {
+    // Contract 226 (streamable HTTP face): server-to-client requests ride
+    // the POST response stream; the client routes them out of the body and
+    // answers by POST to the endpoint, while the pending request resolves
+    // from the same body untouched.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(serve_http_roots(listener, Arc::clone(&answers)));
+    let config = McpServerConfig::http(
+        "mock-http",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client
+        .initialize()
+        .await
+        .expect("initializes (roots answered en route)");
+    let recorded = answers.lock().await;
+    assert!(
+        !recorded.is_empty(),
+        "the reverse answer was POSTed back to the endpoint"
+    );
+    let answer: Value =
+        serde_json::from_str(recorded[0].trim()).expect("the answer is a JSON frame");
+    assert_eq!(
+        answer["id"], 9001,
+        "the answer matches the pushed request id"
+    );
+    assert!(
+        answer["result"]["roots"].is_array(),
+        "roots result rides the answer: {answer}"
+    );
+    drop(recorded);
+    // The client's own protocol still works end to end (two plain rounds).
+    let tools = client.list_tools().await.expect("lists tools");
+    assert_eq!(tools.len(), 1);
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "after-roots" }))
+        .await
+        .expect("calls after the reverse exchange");
+    assert_eq!(text, "hello after-roots");
+    server.await.expect("server joins");
+}
+
+/// Serves the reverse-dispatch SSE mock (contract 226): the event stream
+/// pushes a `roots/list` server-to-client request right after the endpoint
+/// event; the client's answer arrives as a POST on the message endpoint and
+/// is recorded. Remaining POSTs answer plain requests.
+async fn serve_sse_roots(listener: TcpListener, answers: Arc<Mutex<Vec<String>>>) {
+    // Round 1: the GET event stream. After the endpoint event the mock
+    // pushes a `roots/list` server-to-client request; the responses to the
+    // message-endpoint POSTs ride the SAME stream through a pump task (the
+    // SSE transport reads responses off the stream, never off the POST).
+    let (stream, _) = listener.accept().await.expect("accepts the GET");
+    let (_, mut write) = stream.into_split();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    write.write_all(head.as_bytes()).await.expect("writes head");
+    let _ = write.write_all(b"event: endpoint\ndata: /msg\n\n").await;
+    let pushed = json!({
+        "jsonrpc": "2.0", "id": 9001, "method": "roots/list", "params": {}
+    });
+    let _ = write
+        .write_all(format!("data: {pushed}\n\n").as_bytes())
+        .await;
+    let _ = write.flush().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pump = tokio::spawn(async move {
+        while let Some(envelope) = rx.recv().await {
+            let _ = write
+                .write_all(format!("data: {envelope}\n\n").as_bytes())
+                .await;
+            let _ = write.flush().await;
+        }
+    });
+    // The message endpoint: the reverse answer is recorded (ack-only), and
+    // every plain request's handled envelope is pumped onto the stream.
+    // Exactly five POSTs arrive (initialize / notification / answer / list
+    // / call), then the endpoint closes so the test's join terminates.
+    for _round in 0..5 {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let answers = Arc::clone(&answers);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let body = read_http_body(&mut stream).await;
+            if body.contains("\"roots\"") && body.contains("9001") {
+                answers.lock().await.push(body);
+                serve_http_response(stream, String::new()).await;
+            } else {
+                let envelope = mock_handle_jsonrpc(&body);
+                let _ = tx.send(envelope);
+                serve_http_response(stream, String::new()).await;
+            }
+        });
+    }
+    drop(tx);
+    let _ = pump.await;
+}
+
+#[tokio::test]
+async fn test_sse_roots_list_answered() {
+    // Contract 226 (SSE face): a server-to-client request pushed on the
+    // event stream is answered by POST to the message endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(serve_sse_roots(listener, Arc::clone(&answers)));
+    let config = McpServerConfig::http(
+        "mock-sse",
+        TransportKind::Sse,
+        format!("http://{addr}/events"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    // The SSE GET stream is already pushing; the handshake and the answer
+    // interleave freely.
+    client.initialize().await.expect("initializes");
+    // Wait for the background answer to land on the mock.
+    for _ in 0..50 {
+        if !answers.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let recorded = answers.lock().await;
+    assert!(
+        !recorded.is_empty(),
+        "the reverse answer was POSTed to the message endpoint"
+    );
+    let answer: Value =
+        serde_json::from_str(recorded[0].trim()).expect("the answer is a JSON frame");
+    assert_eq!(answer["id"], 9001, "the answer matches the pushed id");
+    assert!(
+        answer["result"]["roots"].is_array(),
+        "roots result rides the answer: {answer}"
+    );
+    drop(recorded);
+    let tools = client.list_tools().await.expect("lists tools");
+    assert_eq!(tools.len(), 1);
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "after-roots" }))
+        .await
+        .expect("calls after the reverse exchange");
+    assert_eq!(text, "hello after-roots");
+    server.await.expect("server joins");
+}

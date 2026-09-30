@@ -288,11 +288,12 @@ fn test_transport_url_parsing_single_source() {
         non_test.contains("Host: {authority}"),
         "the SSE GET Host header carries the authority verbatim (port and IPv6 brackets kept)"
     );
-    // HttpTransport's request path filters frames by id (the stdio skip
-    // family): the `as_u64`-based skip must exist in the non-test source.
+    // Contract 226 revision: inbound-frame id routing lives in ONE place —
+    // FrameHub::handle_frame (the reverse-dispatch hub the three transports
+    // share). The `as_u64` family pin follows the single point.
     assert!(
-        non_test.contains("response.id.as_u64()"),
-        "HttpTransport::request_once must skip frames by id (as_u64 family, contract 087)"
+        non_test.contains("frame.id.as_u64()"),
+        "FrameHub::handle_frame must route response frames by id (as_u64 family, contract 087)"
     );
 }
 
@@ -359,9 +360,19 @@ fn test_frame_classification_single_source() {
         !non_test.contains("starts_with(\"data:\")"),
         "body-mode detection must scan for SSE field lines anywhere in the body, not sniff the first line (contract 089)"
     );
+    // Contract 226 revision (089 method-skip evolved to method-dispatch): a
+    // frame carrying a `method` is routed to the reverse dispatcher INSIDE
+    // FrameHub::handle_frame and NEVER reaches the pending table — the
+    // 089 invariant (an id collision must not read as "no result") is now
+    // enforced at the single router every transport shares.
     assert!(
-        non_test.contains("response.method.is_some()"),
-        "inbound frames carrying a `method` must be skipped (contract 089, three transports)"
+        non_test.contains("if let Some(method) = frame.method"),
+        "inbound frames carrying a `method` must dispatch through FrameHub, never the pending table (contract 089/226)"
+    );
+    let router_callers = non_test.matches("hub.handle_frame(").count();
+    assert!(
+        router_callers >= 3,
+        "all three read points (stdio loop, http POST body, SSE loop) route frames through the single hub; found {router_callers}"
     );
     // The method capture exists on the wire type itself.
     let protocol = include_str!("protocol.rs");

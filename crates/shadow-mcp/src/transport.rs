@@ -4,7 +4,9 @@
 //! Transport failures (spawn / connect / timeout / closed) surface as
 //! [`crate::McpError::Transport`] and map to session error events.
 
+use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,10 +19,13 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::McpError;
-use crate::protocol::{RpcNotification, RpcRequest, RpcResponse};
+use crate::protocol::{
+    JSONRPC_VERSION, METHOD_NOT_FOUND_CODE, METHOD_ROOTS_LIST, RpcNotification, RpcRequest,
+    RpcResponse,
+};
 
 // HTTP bounded-read caps consume the shadow-protocol single source
 // (contracts 081/086): no local `const MAX_*_BYTES` definitions may reappear.
@@ -47,11 +52,275 @@ pub trait JsonRpcTransport: Send + std::fmt::Debug {
     ) -> futures::future::BoxFuture<'a, Result<(), McpError>>;
 }
 
+// ---- contract 226: server-to-client reverse dispatch ----
+//
+// All three transports share one inbound-frame plumbing shape: a background
+// read loop parses every inbound frame; frames carrying a `method` are
+// dispatched to the [`ReverseDispatcher`] and answered through the
+// transport's write face; response frames resolve a pending slot in the
+// [`FrameHub`]. A `method` frame never enters the pending table — the
+// contract-089 invariant (an id collision with a server request must not
+// read as "no result") survives the rework verbatim.
+
+/// An async reverse handler: receives the request's method name and returns
+/// the response `result` value, or an `(error code, message)` pair for the
+/// JSON-RPC error frame. (The request id and params are transport-level:
+/// v1's only handler, `roots/list`, consumes neither.)
+type ReverseHandler = Arc<
+    dyn Fn(String) -> futures::future::BoxFuture<'static, Result<Value, (i64, String)>>
+        + Send
+        + Sync,
+>;
+
+/// Registry of server-to-client request handlers (contract 226). A request
+/// for an unregistered method is answered with JSON-RPC `-32601`.
+#[derive(Clone, Default)]
+pub(crate) struct ReverseDispatcher {
+    handlers: Arc<Mutex<BTreeMap<String, ReverseHandler>>>,
+}
+
+impl ReverseDispatcher {
+    /// The v1 dispatcher: `roots/list` answered from the process working
+    /// directory (contract 226).
+    #[must_use]
+    pub fn with_roots() -> Self {
+        let dispatcher = Self::default();
+        dispatcher.register(
+            METHOD_ROOTS_LIST,
+            Arc::new(|_method| {
+                Box::pin(async move {
+                    let cwd = tokio::task::spawn_blocking(std::env::current_dir)
+                        .await
+                        .map_err(|e| {
+                            (
+                                crate::protocol::INTERNAL_ERROR_CODE,
+                                format!("roots: join failed: {e}"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            (
+                                crate::protocol::INTERNAL_ERROR_CODE,
+                                format!("roots: working directory unavailable: {e}"),
+                            )
+                        })?;
+                    Ok(serde_json::json!({
+                        "roots": [ { "uri": format!("file://{}", cwd.display()) } ]
+                    }))
+                })
+            }),
+        );
+        dispatcher
+    }
+
+    /// Registers (or replaces) the handler for one server-to-client method.
+    pub(crate) fn register(&self, method: &str, handler: ReverseHandler) {
+        if let Ok(mut handlers) = self.handlers.lock() {
+            handlers.insert(method.to_owned(), handler);
+        }
+    }
+
+    async fn dispatch(&self, method: String) -> Result<Value, (i64, String)> {
+        let handler = self
+            .handlers
+            .lock()
+            .ok()
+            .and_then(|handlers| handlers.get(&method).cloned());
+        match handler {
+            Some(handler) => handler(method.clone()).await,
+            None => Err((METHOD_NOT_FOUND_CODE, format!("Method not found: {method}"))),
+        }
+    }
+}
+
+/// How an answered reverse request reaches the server, per transport.
+#[derive(Clone)]
+pub(crate) enum WriteFace {
+    /// stdio: a line through the shared child stdin.
+    Stdio {
+        server: String,
+        stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    },
+    /// HTTP and SSE: a POST of the response frame to the (current) endpoint.
+    Post {
+        server: String,
+        url: Arc<RwLock<String>>,
+        timeout: Duration,
+    },
+}
+
+impl WriteFace {
+    /// Writes one JSON value (a reverse-response frame) to the server.
+    /// A failed reverse answer means the connection is dead; the transport's
+    /// own pending requests surface that condition on their next wait, so
+    /// the failure is never a silent loss of client state.
+    async fn send_value(&self, value: &Value) {
+        match self {
+            Self::Stdio { stdin, .. } => {
+                let mut pipe = stdin.lock().await;
+                let Ok(line) = serde_json::to_string(value) else {
+                    return;
+                };
+                let _ = pipe.write_all(format!("{line}\n").as_bytes()).await;
+                let _ = pipe.flush().await;
+            }
+            Self::Post {
+                server,
+                url,
+                timeout,
+            } => {
+                let Ok(body) = serde_json::to_string(value) else {
+                    return;
+                };
+                let endpoint = url.read().map(|url| url.clone()).unwrap_or_default();
+                let _ = post_json(server, &endpoint, &body, *timeout).await;
+            }
+        }
+    }
+}
+
+/// Shared inbound-frame plumbing (contract 226): pending response slots plus
+/// the reverse dispatcher.
+pub(crate) struct FrameHub {
+    server: String,
+    pending: Mutex<std::collections::HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>,
+    dispatcher: ReverseDispatcher,
+}
+
+impl FrameHub {
+    fn new(server: &str, dispatcher: ReverseDispatcher) -> Arc<Self> {
+        Arc::new(Self {
+            server: server.to_owned(),
+            pending: Mutex::new(std::collections::HashMap::new()),
+            dispatcher,
+        })
+    }
+
+    fn insert(&self, id: u64, sender: oneshot::Sender<Result<Value, McpError>>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id, sender);
+        }
+    }
+
+    fn take(&self, id: u64) -> Option<oneshot::Sender<Result<Value, McpError>>> {
+        self.pending.lock().ok().and_then(|mut p| p.remove(&id))
+    }
+
+    /// Resolves every pending slot with `error` — the read loop died (EOF /
+    /// oversized line), so waiting requests must fail now instead of
+    /// silently burning their timeout budget.
+    fn fail_all(&self, error: &McpError) {
+        let drained: Vec<oneshot::Sender<Result<Value, McpError>>> = self
+            .pending
+            .lock()
+            .map(|mut p| p.drain().map(|(_, sender)| sender).collect())
+            .unwrap_or_default();
+        for sender in drained {
+            let _ = sender.send(Err(fill_server(clone_error(error), &self.server)));
+        }
+    }
+
+    /// Routes one inbound frame (contract 226). A `method` frame is a
+    /// server-to-client request: dispatched and answered — never a pending
+    /// response (contract 089). A frame without `method` resolves the
+    /// pending slot matching its id, if any.
+    async fn handle_frame(&self, frame: RpcResponse, write: &WriteFace) {
+        if let Some(method) = frame.method {
+            // A server NOTIFICATION (no id) has nothing to answer; drop it.
+            let Some(id) = frame.id.as_u64() else {
+                return;
+            };
+            let reply = self.dispatcher.dispatch(method).await;
+            let frame_json = match reply {
+                Ok(result) => serde_json::json!({
+                    "jsonrpc": JSONRPC_VERSION, "id": id, "result": result
+                }),
+                Err((code, message)) => serde_json::json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": id,
+                    "error": { "code": code, "message": message }
+                }),
+            };
+            write.send_value(&frame_json).await;
+            return;
+        }
+        let Some(id) = frame.id.as_u64() else {
+            return;
+        };
+        let Some(sender) = self.take(id) else {
+            // Unmatched ids (late response to an already-timed-out request,
+            // or a server push with an unrelated id) are dropped, never
+            // misrouted (the LSP PendingSlotGuard discipline).
+            return;
+        };
+        let result = if let Some(error) = frame.error {
+            Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: error.code,
+                message: error.message,
+            })
+        } else {
+            frame.result.ok_or_else(|| McpError::Handshake {
+                server: self.server.clone(),
+                message: "response carried no result".to_owned(),
+            })
+        };
+        let _ = sender.send(result);
+    }
+}
+
+impl std::fmt::Debug for WriteFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio { server, .. } => f
+                .debug_struct("WriteFace::Stdio")
+                .field("server", server)
+                .finish_non_exhaustive(),
+            Self::Post { server, .. } => f
+                .debug_struct("WriteFace::Post")
+                .field("server", server)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FrameHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameHub")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Copies an [`McpError`] so one failure can be broadcast to every pending
+/// slot (`McpError` is deliberately not `Clone` on the wire-shape variants;
+/// the fields are plain data, so a manual copy is exact).
+fn clone_error(error: &McpError) -> McpError {
+    match error {
+        McpError::Transport { message, .. } => McpError::Transport {
+            server: String::new(),
+            message: message.clone(),
+        },
+        McpError::Protocol { code, message, .. } => McpError::Protocol {
+            server: String::new(),
+            code: *code,
+            message: message.clone(),
+        },
+        McpError::Handshake { message, .. } => McpError::Handshake {
+            server: String::new(),
+            message: message.clone(),
+        },
+    }
+}
+
 /// `stdio` transport: a child process speaking JSON-RPC on stdin/stdout.
+/// A background read loop owns the stdout face (contract 226): server-to-client
+/// requests are dispatched and answered while the client awaits its own
+/// responses, so a server that answers `roots/list` before a pending tool
+/// response never deadlocks the client.
 pub struct StdioTransport {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    hub: Arc<FrameHub>,
     next_id: u64,
 }
 
@@ -116,94 +385,93 @@ impl StdioTransport {
             server: server.to_owned(),
             message: "stdout pipe unavailable".to_owned(),
         })?;
+        let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
+        let hub = FrameHub::new(server, ReverseDispatcher::with_roots());
+        let write = WriteFace::Stdio {
+            server: server.to_owned(),
+            stdin: Arc::clone(&stdin),
+        };
+        tokio::spawn(stdio_read_loop(
+            BufReader::new(stdout),
+            Arc::clone(&hub),
+            write.clone(),
+        ));
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            hub,
             next_id: 0,
         })
     }
+}
 
-    async fn request_once(
-        &mut self,
-        server: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, McpError> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let request = RpcRequest::new(id, method, Some(params));
-        let line = serde_json::to_string(&request).map_err(|e| McpError::Transport {
-            server: server.to_owned(),
-            message: format!("request serialization: {e}"),
-        })?;
-        self.stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| McpError::Transport {
-                server: server.to_owned(),
-                message: format!("write failed: {e}"),
-            })?;
-        self.stdin.flush().await.map_err(|e| McpError::Transport {
-            server: server.to_owned(),
-            message: format!("flush failed: {e}"),
-        })?;
-        loop {
-            let mut line_buf = String::new();
-            let read = read_line_limited(&mut self.stdout, &mut line_buf)
-                .await
-                .map_err(|e| McpError::Transport {
-                    server: server.to_owned(),
+/// The background stdout loop (contract 226): every line is a frame; a
+/// `method` frame is dispatched and answered through the write face, a
+/// response frame resolves its pending slot. The loop ends on EOF / read
+/// failure and fails every pending slot so requests never wait out their
+/// timeout against a dead stream.
+async fn stdio_read_loop(mut stdout: BufReader<ChildStdout>, hub: Arc<FrameHub>, write: WriteFace) {
+    loop {
+        let mut line_buf = String::new();
+        let read = match read_line_limited(&mut stdout, &mut line_buf).await {
+            Ok(read) => read,
+            Err(e) => {
+                hub.fail_all(&McpError::Transport {
+                    server: String::new(),
                     message: format!("read failed: {e}"),
-                })?
-                .map_err(|message| McpError::Transport {
-                    server: server.to_owned(),
-                    message,
-                })?;
-            if read == 0 {
-                return Err(McpError::Transport {
-                    server: server.to_owned(),
+                });
+                break;
+            }
+        };
+        match read {
+            Ok(0) => {
+                hub.fail_all(&McpError::Transport {
+                    server: String::new(),
                     message: "server closed the stream".to_owned(),
                 });
+                break;
             }
-            let trimmed = line_buf.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(response) = serde_json::from_str::<RpcResponse>(trimmed) else {
+            Ok(_) => {
+                let trimmed = line_buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
                 // An unparseable line is skipped, not fatal (contract 089):
-                // stdio is a line protocol where every line is a frame, but
-                // a server may still emit non-JSON traffic (heartbeats);
-                // the loop keeps waiting for the matching response. The
-                // stream end (read == 0) above is the terminal condition.
-                continue;
-            };
-            // A notification (no id) or a server-to-client REQUEST (frame
-            // carries a `method`) is not a response; skip it instead of
-            // failing the pending request (contract 089: an id collision
-            // with a server request must not read as "no result").
-            if response.method.is_some() {
-                continue;
+                // a server may emit non-JSON traffic (heartbeats).
+                if let Ok(frame) = serde_json::from_str::<RpcResponse>(trimmed) {
+                    hub.handle_frame(frame, &write).await;
+                }
             }
-            let Some(response_id) = response.id.as_u64() else {
-                continue;
-            };
-            if response_id != id {
-                continue;
-            }
-            if let Some(error) = response.error {
-                return Err(McpError::Protocol {
-                    server: server.to_owned(),
-                    code: error.code,
-                    message: error.message,
+            Err(oversized) => {
+                hub.fail_all(&McpError::Transport {
+                    server: String::new(),
+                    message: oversized,
                 });
+                break;
             }
-            return response.result.ok_or_else(|| McpError::Handshake {
-                server: server.to_owned(),
-                message: format!("response to `{method}` carried no result"),
-            });
         }
     }
+}
+
+/// Writes one line through the shared child stdin (contract 226): the
+/// request path and the reverse-response path serialize on the same mutex.
+async fn stdio_write_line(
+    stdin: &tokio::sync::Mutex<ChildStdin>,
+    line: &str,
+    server: &str,
+    what: &str,
+) -> Result<(), McpError> {
+    let mut pipe = stdin.lock().await;
+    pipe.write_all(line.as_bytes())
+        .await
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{what} write failed: {e}"),
+        })?;
+    pipe.flush().await.map_err(|e| McpError::Transport {
+        server: server.to_owned(),
+        message: format!("{what} flush failed: {e}"),
+    })
 }
 
 impl JsonRpcTransport for StdioTransport {
@@ -213,7 +481,32 @@ impl JsonRpcTransport for StdioTransport {
         method: &'a str,
         params: Value,
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>> {
-        Box::pin(async move { self.request_once(server, method, params).await })
+        Box::pin(async move {
+            self.next_id += 1;
+            let id = self.next_id;
+            let request = RpcRequest::new(id, method, Some(params));
+            let line = serde_json::to_string(&request).map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("request serialization: {e}"),
+            })?;
+            let (sender, receiver) = oneshot::channel();
+            self.hub.insert(id, sender);
+            if let Err(error) =
+                stdio_write_line(&self.stdin, &format!("{line}\n"), server, "request").await
+            {
+                // Release the slot a failed write would otherwise strand.
+                self.hub.take(id);
+                return Err(error);
+            }
+            match receiver.await {
+                Ok(result) => result,
+                // The read loop ended (stream closed) without a reply.
+                Err(_canceled) => Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: "server closed the stream".to_owned(),
+                }),
+            }
+        })
     }
 
     fn notify<'a>(
@@ -226,17 +519,7 @@ impl JsonRpcTransport for StdioTransport {
                 server: server.to_owned(),
                 message: format!("notification serialization: {e}"),
             })?;
-            self.stdin
-                .write_all(format!("{line}\n").as_bytes())
-                .await
-                .map_err(|e| McpError::Transport {
-                    server: server.to_owned(),
-                    message: format!("notification write failed: {e}"),
-                })?;
-            self.stdin.flush().await.map_err(|e| McpError::Transport {
-                server: server.to_owned(),
-                message: format!("notification flush failed: {e}"),
-            })
+            stdio_write_line(&self.stdin, &format!("{line}\n"), server, "notification").await
         })
     }
 }
@@ -252,13 +535,21 @@ impl Drop for StdioTransport {
 }
 
 /// `streamable HTTP` transport: JSON-RPC over POST, JSON or SSE response.
+/// Reverse dispatch (contract 226): frames embedded in a POST response body
+/// flow through the shared [`FrameHub`] — server-to-client requests are
+/// answered by POST back to the endpoint. The GET event-stream face is
+/// deliberately deferred: a standing GET connection deadlocks serially
+/// accepting servers (the same shape as the transport test mocks), and the
+/// POST response stream is the legal carrier for server pushes.
 #[derive(Debug)]
 pub struct HttpTransport {
-    url: String,
+    url: Arc<RwLock<String>>,
     /// The per-request budget (review finding MC-11): bounds the blocking
     /// HTTP request itself, not just the outer wait — the configured
     /// `connect_timeout` is the single knob for both.
     timeout: Duration,
+    hub: Arc<FrameHub>,
+    write: WriteFace,
     next_id: u64,
 }
 
@@ -266,12 +557,25 @@ impl HttpTransport {
     /// Creates a transport bound to a server `url` with the request budget
     /// `timeout`.
     #[must_use]
-    pub fn new(url: String, timeout: Duration) -> Self {
-        Self {
-            url,
+    pub fn new(server: &str, url: String, timeout: Duration) -> Self {
+        let hub = FrameHub::new(server, ReverseDispatcher::with_roots());
+        let shared_url = Arc::new(RwLock::new(url));
+        let write = WriteFace::Post {
+            server: server.to_owned(),
+            url: Arc::clone(&shared_url),
             timeout,
+        };
+        Self {
+            url: shared_url,
+            timeout,
+            hub,
+            write,
             next_id: 0,
         }
+    }
+
+    fn endpoint(&self) -> String {
+        self.url.read().map(|url| url.clone()).unwrap_or_default()
     }
 
     async fn request_once(
@@ -287,14 +591,15 @@ impl HttpTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let text = post_json(server, &self.url, &body, self.timeout).await?;
-        // Scan every event of the response body for the frame whose id
-        // matches this request (contract 087): a server may legitimately push
-        // server-to-client notifications (no id) or unrelated responses
-        // before ours — the stdio transport's skip semantics, applied here.
-        // An SSE body is split into events on blank lines and each event's
-        // `data:` lines are reassembled with a single `\n` (the SSE spec);
-        // a plain JSON body is one frame.
+        let text = post_json(server, &self.endpoint(), &body, self.timeout).await?;
+        let (sender, mut receiver) = oneshot::channel();
+        self.hub.insert(id, sender);
+        // Route every event of the response body through the hub (contract
+        // 087): a server may legitimately push server-to-client requests and
+        // notifications (now dispatched and answered — contract 226) or
+        // unrelated responses before ours. An SSE body is split into events
+        // on blank lines and each event's `data:` lines are reassembled with
+        // a single `\n` (the SSE spec); a plain JSON body is one frame.
         //
         // Body-mode detection (contract 089): the mode is NOT sniffed from
         // the body's first line — an SSE body may legally open with an
@@ -320,7 +625,7 @@ impl HttpTransport {
             if frame.is_empty() {
                 continue;
             }
-            let Ok(response) = serde_json::from_str::<RpcResponse>(&frame) else {
+            let Ok(parsed) = serde_json::from_str::<RpcResponse>(&frame) else {
                 // An unparseable frame is skipped, not fatal (contract 089):
                 // SSE data payloads need not be JSON at all (e.g. a
                 // `data: ping` heartbeat) — the family exemplar
@@ -335,34 +640,27 @@ impl HttpTransport {
                 }
                 continue;
             };
-            // A server-to-client REQUEST or notification (frame carries a
-            // `method`), or a response to another request (no id match), is
-            // skipped, not treated as the answer (contracts 087 + 089).
-            if response.method.is_some() {
-                continue;
-            }
-            let Some(response_id) = response.id.as_u64() else {
-                continue;
-            };
-            if response_id != id {
-                continue;
-            }
-            if let Some(error) = response.error {
-                return Err(McpError::Protocol {
-                    server: server.to_owned(),
-                    code: error.code,
-                    message: error.message,
-                });
-            }
-            return response.result.ok_or_else(|| McpError::Handshake {
-                server: server.to_owned(),
-                message: format!("response to `{method}` carried no result"),
-            });
+            self.hub.handle_frame(parsed, &self.write).await;
         }
-        Err(McpError::Transport {
-            server: server.to_owned(),
-            message: format!("no matching response for id {id}"),
-        })
+        // Every frame of the body has been routed: either our reply was in
+        // it (the routing fired the slot) or nothing will ever fire it —
+        // the contract-087 family errors immediately, with no wait arm
+        // (the GET reverse channel is deferred; see the type doc).
+        match receiver.try_recv() {
+            Ok(reply) => reply,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(McpError::Transport {
+                server: server.to_owned(),
+                message: "server closed the stream".to_owned(),
+            }),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                // Release the slot the routing never consumed.
+                self.hub.take(id);
+                Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!("no matching response for id {id}"),
+                })
+            }
+        }
     }
 }
 
@@ -388,7 +686,7 @@ impl JsonRpcTransport for HttpTransport {
             })?;
             // A notification has no response body to await; the POST itself
             // (and its 2xx status) is the whole exchange.
-            post_json(server, &self.url, &body, self.timeout)
+            post_json(server, &self.endpoint(), &body, self.timeout)
                 .await
                 .map(|_| ())
         })
@@ -484,15 +782,21 @@ async fn sse_tls_face(
 }
 
 /// `SSE` transport: GET establishes a response stream, POST sends requests.
+/// Reverse dispatch (contract 226): server-to-client requests arriving on
+/// the event stream are answered by POST to the current message endpoint.
 #[derive(Debug)]
 pub struct SseTransport {
     /// The base URL, kept so a dropped event stream can be re-established.
     base_url: String,
-    message_url: String,
+    /// The resolved POST endpoint, shared with the write face so a reconnect
+    /// (which may re-resolve it) is visible to reverse-response POSTs.
+    message_url: Arc<RwLock<String>>,
     responses: mpsc::Receiver<(u64, Result<Value, McpError>)>,
     /// The per-request budget for the POST face (review finding MC-11):
     /// the same `connect_timeout` the connect used.
     timeout: Duration,
+    hub: Arc<FrameHub>,
+    write: WriteFace,
     next_id: u64,
 }
 
@@ -502,8 +806,18 @@ impl SseTransport {
     /// https resolution it pins is contract-081 fifth-revision behavior.
     #[doc(hidden)]
     #[must_use]
-    pub fn message_url(&self) -> &str {
-        &self.message_url
+    pub fn message_url(&self) -> String {
+        self.message_url
+            .read()
+            .map(|url| url.clone())
+            .unwrap_or_default()
+    }
+
+    fn endpoint(&self) -> String {
+        self.message_url
+            .read()
+            .map(|url| url.clone())
+            .unwrap_or_default()
     }
 
     /// Connects to `base_url` (bounded by `timeout`), discovering the message
@@ -536,6 +850,40 @@ impl SseTransport {
         base_url: &str,
         timeout: Duration,
     ) -> Result<Self, McpError> {
+        let hub = FrameHub::new(server, ReverseDispatcher::with_roots());
+        let message_url = Arc::new(RwLock::new(String::new()));
+        let write = WriteFace::Post {
+            server: server.to_owned(),
+            url: Arc::clone(&message_url),
+            timeout,
+        };
+        let (tx, rx) = mpsc::channel(16);
+        let (reader, endpoint) = Self::open(server, base_url).await?;
+        if let Ok(mut slot) = message_url.write() {
+            *slot = endpoint;
+        }
+        tokio::spawn(sse_event_loop(reader, Arc::clone(&hub), write.clone(), tx));
+        Ok(Self {
+            base_url: base_url.to_owned(),
+            message_url,
+            responses: rx,
+            timeout,
+            hub,
+            write,
+            next_id: 0,
+        })
+    }
+
+    /// Opens the GET event stream and resolves the POST endpoint — the
+    /// connection machinery shared by the initial connect and every
+    /// reconnect. Returns the stream reader and the resolved message URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error when the connection fails, the server
+    /// stalls past `timeout` before delivering the endpoint event, the
+    /// endpoint event is malformed, or it demands a plaintext downgrade.
+    async fn open(server: &str, base_url: &str) -> Result<(BufReader<SseFace>, String), McpError> {
         // URL/authority parsing consumes the shadow-protocol single source
         // (contract 087): no local URL splitting may reappear here.
         let (host, port, path, authority) =
@@ -622,15 +970,7 @@ impl SseTransport {
                 format!("{scheme}://{authority}{endpoint}")
             }
         };
-        let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(read_sse_loop(reader, tx));
-        Ok(Self {
-            base_url: base_url.to_owned(),
-            message_url,
-            responses: rx,
-            timeout,
-            next_id: 0,
-        })
+        Ok((reader, message_url))
     }
 
     async fn request_once(
@@ -647,7 +987,7 @@ impl SseTransport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
-        let _ = post_json(server, &self.message_url, &body, self.timeout).await?;
+        let _ = post_json(server, &self.endpoint(), &body, self.timeout).await?;
         // The POST already went out: the request may have taken effect
         // server-side, so it is NEVER re-POSTed. After a stream drop the
         // reconnected stream is only watched for the matching id (the server
@@ -695,36 +1035,36 @@ impl SseTransport {
         budget: u32,
     ) -> Result<Value, McpError> {
         let recovery = async {
-            let reconnected = Self::connect_unbounded(server, &self.base_url, self.timeout)
-                .await
-                .map_err(|error| {
-                    // Strip the duplicated "`{server}`: " prefix the connect
-                    // error already carries (it reads as nested server
-                    // attribution inside the reconnect message).
-                    let server_prefix = format!("`{server}`: ");
-                    let detail = match &error {
-                        McpError::Transport { message, .. }
-                        | McpError::Protocol { message, .. }
-                        | McpError::Handshake { message, .. } => {
-                            message.replace(&server_prefix, "")
-                        }
-                    };
-                    McpError::Transport {
-                        server: server.to_owned(),
-                        message: format!("event stream dropped and reconnect failed: {detail}"),
-                    }
-                })?;
-            let SseTransport {
-                message_url,
-                responses,
-                next_id,
-                ..
-            } = reconnected;
-            self.message_url = message_url;
-            self.responses = responses;
-            // Keep id monotonic across reconnects so stale server-side ids are
-            // never confused with fresh ones.
-            self.next_id = self.next_id.max(next_id);
+            // Re-open the stream around THIS transport's shared state: the
+            // new event loop binds to the same hub, write face and message
+            // url slot, so reverse responses follow the re-resolved
+            // endpoint (contract 226).
+            let (reader, endpoint) = Self::open(server, &self.base_url).await.map_err(|error| {
+                // Strip the duplicated "`{server}`: " prefix the connect
+                // error already carries (it reads as nested server
+                // attribution inside the reconnect message).
+                let server_prefix = format!("`{server}`: ");
+                let detail = match &error {
+                    McpError::Transport { message, .. }
+                    | McpError::Protocol { message, .. }
+                    | McpError::Handshake { message, .. } => message.replace(&server_prefix, ""),
+                };
+                McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!("event stream dropped and reconnect failed: {detail}"),
+                }
+            })?;
+            if let Ok(mut slot) = self.message_url.write() {
+                *slot = endpoint;
+            }
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(sse_event_loop(
+                reader,
+                Arc::clone(&self.hub),
+                self.write.clone(),
+                tx,
+            ));
+            self.responses = rx;
             // Watch the reconnected stream for the pending id. Another drop
             // within the same request exhausts the remaining budget.
             loop {
@@ -784,7 +1124,7 @@ impl JsonRpcTransport for SseTransport {
             })?;
             // A notification has no response on the event stream; the POST
             // itself (and its 2xx status) is the whole exchange.
-            post_json(server, &self.message_url, &body, self.timeout)
+            post_json(server, &self.endpoint(), &body, self.timeout)
                 .await
                 .map(|_| ())
         })
@@ -878,38 +1218,6 @@ fn response_frames(body: &str) -> Vec<String> {
 /// sent (never re-sent), so this window is the only recovery path and must be
 /// bounded (contract 083).
 const RESPONSE_REDELIVERY_WINDOW: Duration = Duration::from_secs(2);
-
-/// Test-visible alias for [`read_line_limited`]: the line cap is driven
-/// directly (the 16MB trickle over a socket is slow in CI; the bounded-read
-/// mechanism itself is what contract 086 pins).
-#[cfg(test)]
-pub(crate) async fn read_line_limited_for_test<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut String,
-) -> Result<Result<usize, String>, std::io::Error> {
-    read_line_limited(reader, buf).await
-}
-
-/// Test-visible alias for [`response_frames`]: the body-mode family
-/// (data-first / event-first / comment-first / id-line-first / plain JSON)
-/// is pinned table-driven (contract 089).
-#[cfg(test)]
-pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
-    response_frames(body)
-}
-
-/// Test-visible alias for [`read_endpoint_event`] (contract 081 fourth
-/// revision). Generic over the buffered stream, mirroring the internal
-/// reader: the same framing serves the plaintext and TLS faces (integration
-/// tests exercise it over a plain `TcpStream`), while `SseFace` itself stays
-/// crate-private.
-#[doc(hidden)]
-pub async fn read_endpoint_event_for_test<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    server: &str,
-) -> Result<String, String> {
-    read_endpoint_event_generic(reader, server).await
-}
 
 /// Reads the initial SSE `endpoint` event and returns the message path —
 /// generic over the buffered stream so the plaintext and TLS faces share one
@@ -1014,10 +1322,15 @@ async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Background loop: parse SSE events (multi-line `data:` reassembled per the
-/// spec) and forward responses; a structured JSON-RPC error keeps its code so
-/// the caller classifies it as a protocol error, not a transport failure.
-async fn read_sse_loop(
+/// spec) and route frames. A server-to-client REQUEST (frame carries a
+/// `method`) is dispatched and answered through the write face — never
+/// delivered as a response (contract 089, dispatch per contract 226). A
+/// response frame keeps its structured error so the caller classifies it as
+/// a protocol error, not a transport failure.
+async fn sse_event_loop(
     mut reader: BufReader<SseFace>,
+    hub: Arc<FrameHub>,
+    write: WriteFace,
     tx: mpsc::Sender<(u64, Result<Value, McpError>)>,
 ) {
     let mut data_lines: Vec<String> = Vec::new();
@@ -1038,8 +1351,10 @@ async fn read_sse_loop(
                             // (frame carries a `method`) is never delivered
                             // as a response (contract 089): an id collision
                             // with a pending request must not read as "no
-                            // result".
+                            // result". Contract 226 dispatches the request
+                            // and answers it by POST.
                             if response.method.is_some() {
+                                hub.handle_frame(response, &write).await;
                                 continue;
                             }
                             let Some(id) = response.id.as_u64() else {
@@ -1139,12 +1454,17 @@ pub fn protocol_version() -> &'static str {
     "2024-11-05"
 }
 
-/// Builds the `initialize` params.
+/// Builds the `initialize` params. The client advertises the `roots`
+/// capability (contract 226): the reverse dispatcher answers `roots/list`
+/// with the process working directory; `listChanged` is false because v1
+/// sends no `notifications/roots/list_changed`.
 #[must_use]
 pub fn initialize_params() -> Value {
     serde_json::json!({
         "protocolVersion": protocol_version(),
-        "capabilities": {},
+        "capabilities": {
+            "roots": { "listChanged": false }
+        },
         "clientInfo": { "name": "shadow", "version": env!("CARGO_PKG_VERSION") }
     })
 }
@@ -1183,4 +1503,36 @@ impl SseTransport {
             )
         }))
     }
+}
+
+/// Test-visible alias for [`read_line_limited`]: the line cap is driven
+/// directly (the 16MB trickle over a socket is slow in CI; the bounded-read
+/// mechanism itself is what contract 086 pins).
+#[cfg(test)]
+pub(crate) async fn read_line_limited_for_test<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+) -> Result<Result<usize, String>, std::io::Error> {
+    read_line_limited(reader, buf).await
+}
+
+/// Test-visible alias for [`response_frames`]: the body-mode family
+/// (data-first / event-first / comment-first / id-line-first / plain JSON)
+/// is pinned table-driven (contract 089).
+#[cfg(test)]
+pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
+    response_frames(body)
+}
+
+/// Test-visible alias for [`read_endpoint_event`] (contract 081 fourth
+/// revision). Generic over the buffered stream, mirroring the internal
+/// reader: the same framing serves the plaintext and TLS faces (integration
+/// tests exercise it over a plain `TcpStream`), while `SseFace` itself stays
+/// crate-private.
+#[doc(hidden)]
+pub async fn read_endpoint_event_for_test<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    server: &str,
+) -> Result<String, String> {
+    read_endpoint_event_generic(reader, server).await
 }

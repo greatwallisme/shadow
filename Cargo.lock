@@ -3169,6 +3169,7 @@ dependencies = [
  "shadow-provider",
  "shadow-rollout",
  "shadow-sandbox",
+ "shadow-sanitize",
  "shadow-sdk",
  "shadow-server",
  "shadow-skills",
@@ -3351,6 +3352,7 @@ dependencies = [
 name = "shadow-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "futures",
  "rustls",
  "serde",

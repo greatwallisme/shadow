@@ -1313,6 +1313,28 @@ pub(crate) fn land_mcp_wiring(
     Vec<String>,
     Vec<shadow_mcp::McpWiringWarning>,
 ) {
+    let (reports, failed, warnings, _face) =
+        land_mcp_wiring_with_face(registry, servers, outcomes, reserved, warnings_face, None);
+    (reports, failed, warnings)
+}
+
+/// [`land_mcp_wiring`] plus the contract-226 capability face: the connected
+/// client map (already shared with the resource tools the registration just
+/// landed) and the prompt commands the interactive loop registers into its
+/// dispatcher.
+pub(crate) fn land_mcp_wiring_with_face(
+    registry: &shadow_core::tools::ToolRegistry,
+    servers: &[shadow_mcp::McpWiringServer],
+    outcomes: Vec<shadow_mcp::HandshakeOutcome>,
+    reserved: &[(String, Vec<shadow_mcp::ReservedHandle>)],
+    warnings_face: McpWarningsFace,
+    t0_hub: Option<&shadow_mcp::McpResourcesHub>,
+) -> (
+    Vec<shadow_mcp::McpServerReport>,
+    Vec<String>,
+    Vec<shadow_mcp::McpWiringWarning>,
+    shadow_mcp::McpCapabilityFace,
+) {
     // The reserved face (contract 186 revision): a server whose handshake
     // succeeded AND whose tools rode the wire from T0 connects its
     // reserved slots in place — no registry mutation beyond the identical
@@ -1323,11 +1345,11 @@ pub(crate) fn land_mcp_wiring(
             .map(|(name, handles)| (name.as_str(), handles))
             .collect();
     for (server, outcome) in servers.iter().zip(&outcomes) {
-        if let Ok((client, _tools)) = &outcome.result
+        if let Ok(wired) = &outcome.result
             && let Some(handles) = reserved_by_server.get(server.name.as_str())
         {
             for handle in *handles {
-                handle.connect(registry, client);
+                handle.connect(registry, &wired.client);
             }
         }
     }
@@ -1338,7 +1360,8 @@ pub(crate) fn land_mcp_wiring(
     // (contract 183 revision: the name mapping lived here only to feed the
     // retired name-only report shape).
     let declared: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
-    let (reports, warnings) = shadow_mcp::register_wired(registry, servers, outcomes, reserved);
+    let (reports, warnings, face) =
+        shadow_mcp::register_wired_with_capabilities(registry, servers, outcomes, reserved, t0_hub);
     // The failed list is declaration minus wired, so only servers with no
     // report at all count as unreachable.
     let wired: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();
@@ -1359,7 +1382,7 @@ pub(crate) fn land_mcp_wiring(
         }
         McpWarningsFace::Timeline => {}
     }
-    (reports, failed, warnings)
+    (reports, failed, warnings, face)
 }
 
 /// Where [`land_mcp_wiring`] sends its wiring warnings (contract 186
@@ -1406,6 +1429,11 @@ pub(crate) struct McpBackgroundWiring {
     /// exactly that point. Empty on every other path (the assembly-time
     /// check already ran against a final registry).
     pub agent_specs: Vec<shadow_core::subagent::SubagentSpec>,
+    /// The contract-226 resource hub: the two resource tools registered at
+    /// T0 over this SHARED instance (the tool-table prefix is complete from
+    /// the first request, contract 186); the landing fills it. `None` when
+    /// no server was declared (Minimal profile, empty declaration).
+    pub t0_hub: Option<shadow_mcp::McpResourcesHub>,
 }
 
 impl McpBackgroundWiring {
@@ -1458,8 +1486,14 @@ pub(crate) fn start_mcp_background_wiring(
             layers: None,
             reserved,
             agent_specs: Vec::new(),
+            t0_hub: None,
         };
     }
+    // Contract 226 at T0: the two resource tools join the table NOW (one
+    // shared hub, empty until the landing fills it) — the prefix is complete
+    // from the first request and never moves mid-session (contract 186).
+    let t0_hub = shadow_mcp::McpResourcesHub::default();
+    shadow_mcp::register_mcp_resource_tools(registry, &t0_hub);
     let handshake_servers = servers.clone();
     let outcomes = tokio::spawn(async move { shadow_mcp::handshake_all(&handshake_servers).await });
     McpBackgroundWiring {
@@ -1468,6 +1502,7 @@ pub(crate) fn start_mcp_background_wiring(
         layers: None,
         reserved,
         agent_specs: Vec::new(),
+        t0_hub: Some(t0_hub),
     }
 }
 
@@ -1488,6 +1523,7 @@ pub(crate) fn mcp_background_wiring_for_profile(
             layers: None,
             reserved: Vec::new(),
             agent_specs: Vec::new(),
+            t0_hub: None,
         };
     }
     start_mcp_background_wiring(registry, config)

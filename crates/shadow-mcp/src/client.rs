@@ -6,8 +6,9 @@ use serde_json::Value;
 
 use crate::error::McpError;
 use crate::protocol::{
-    METHOD_INITIALIZE, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, McpToolInfo, NOTIFICATION_INITIALIZED,
-    RpcNotification,
+    METHOD_INITIALIZE, METHOD_PROMPTS_GET, METHOD_PROMPTS_LIST, METHOD_RESOURCES_LIST,
+    METHOD_RESOURCES_READ, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, McpPromptInfo, McpPromptMessage,
+    McpResourceContent, McpResourceInfo, McpToolInfo, NOTIFICATION_INITIALIZED, RpcNotification,
 };
 use crate::transport::{
     HttpTransport, JsonRpcTransport, SseTransport, StdioTransport, fill_server, initialize_params,
@@ -91,12 +92,41 @@ impl McpServerConfig {
     }
 }
 
+/// The server's advertised capabilities, captured from the `initialize`
+/// result (contract 226). A capability the server did not advertise gates
+/// the matching client method: calls are refused locally instead of being
+/// sent to a server that must reject them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    /// The server advertises `resources` (`resources/list` / `resources/read`).
+    pub resources: bool,
+    /// The server advertises `prompts` (`prompts/list` / `prompts/get`).
+    pub prompts: bool,
+}
+
+impl ServerCapabilities {
+    fn from_initialize_result(result: &Value) -> Self {
+        let capabilities = result.get("capabilities");
+        Self {
+            resources: capabilities
+                .and_then(|c| c.get("resources"))
+                .is_some_and(serde_json::Value::is_object),
+            prompts: capabilities
+                .and_then(|c| c.get("prompts"))
+                .is_some_and(serde_json::Value::is_object),
+        }
+    }
+}
+
 /// A connected MCP client over one transport.
 #[derive(Debug)]
 pub struct McpClient {
     server: String,
     transport: Box<dyn JsonRpcTransport>,
     timeout: Duration,
+    /// Capabilities advertised by the server's `initialize` result (empty
+    /// until the handshake completes).
+    capabilities: ServerCapabilities,
 }
 
 impl McpClient {
@@ -118,7 +148,7 @@ impl McpClient {
                     server: name.clone(),
                     message: "streamable HTTP config requires a url".to_owned(),
                 })?;
-                Box::new(HttpTransport::new(url, config.timeout))
+                Box::new(HttpTransport::new(&name, url, config.timeout))
             }
             TransportKind::Sse => {
                 let url = config.url.clone().ok_or_else(|| McpError::Transport {
@@ -132,6 +162,7 @@ impl McpClient {
             server: name,
             transport,
             timeout: config.timeout,
+            capabilities: ServerCapabilities::default(),
         })
     }
 
@@ -144,7 +175,8 @@ impl McpClient {
     ///
     /// Returns a handshake or transport error.
     pub async fn initialize(&mut self) -> Result<(), McpError> {
-        self.request(METHOD_INITIALIZE, initialize_params()).await?;
+        let result = self.request(METHOD_INITIALIZE, initialize_params()).await?;
+        self.capabilities = ServerCapabilities::from_initialize_result(&result);
         let notification = RpcNotification::new(
             NOTIFICATION_INITIALIZED,
             Some(Value::Object(serde_json::Map::default())),
@@ -210,6 +242,124 @@ impl McpClient {
         extract_text_content(&self.server, &value)
     }
 
+    /// The server's advertised capabilities (contract 226): empty until
+    /// `initialize` completes.
+    #[must_use]
+    pub fn capabilities(&self) -> ServerCapabilities {
+        self.capabilities
+    }
+
+    /// Lists the server's resources (contract 226). Refused locally when the
+    /// server did not advertise the `resources` capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capability error, or a protocol / transport error.
+    pub async fn list_resources(&mut self) -> Result<Vec<McpResourceInfo>, McpError> {
+        if !self.capabilities.resources {
+            return Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: "server does not support resources".to_owned(),
+            });
+        }
+        let value = self
+            .request(METHOD_RESOURCES_LIST, Value::Object(serde_json::Map::new()))
+            .await?;
+        parse_list(&value, "resources", &self.server)
+    }
+
+    /// Reads one resource (contract 226). Refused locally when the server
+    /// did not advertise the `resources` capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capability error, or a protocol / transport error.
+    pub async fn read_resource(&mut self, uri: &str) -> Result<Vec<McpResourceContent>, McpError> {
+        if !self.capabilities.resources {
+            return Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: "server does not support resources".to_owned(),
+            });
+        }
+        let params = serde_json::json!({ "uri": uri });
+        let value = self.request(METHOD_RESOURCES_READ, params).await?;
+        parse_list(&value, "contents", &self.server)
+    }
+
+    /// Lists the server's prompt templates (contract 226). Refused locally
+    /// when the server did not advertise the `prompts` capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capability error, or a protocol / transport error.
+    pub async fn list_prompts(&mut self) -> Result<Vec<McpPromptInfo>, McpError> {
+        if !self.capabilities.prompts {
+            return Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: "server does not support prompts".to_owned(),
+            });
+        }
+        let value = self
+            .request(METHOD_PROMPTS_LIST, Value::Object(serde_json::Map::new()))
+            .await?;
+        parse_list(&value, "prompts", &self.server)
+    }
+
+    /// Renders one prompt template (contract 226). Refused locally when the
+    /// server did not advertise the `prompts` capability. Only text content
+    /// is modeled: a non-text content block is an error, never silently
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capability error, or a protocol / transport error.
+    pub async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Vec<McpPromptMessage>, McpError> {
+        if !self.capabilities.prompts {
+            return Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: "server does not support prompts".to_owned(),
+            });
+        }
+        let params = serde_json::json!({ "name": name, "arguments": arguments });
+        let value = self.request(METHOD_PROMPTS_GET, params).await?;
+        let messages = value
+            .get("messages")
+            .cloned()
+            .ok_or_else(|| McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: "prompts/get result carried no `messages` array".to_owned(),
+            })?;
+        let wire: Vec<PromptMessageWire> =
+            serde_json::from_value(messages).map_err(|e| McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: format!("malformed prompts/get result: {e}"),
+            })?;
+        let mut parsed = Vec::with_capacity(wire.len());
+        for message in wire {
+            match message.into_domain() {
+                Ok(text_message) => parsed.push(text_message),
+                Err(detail) => {
+                    return Err(McpError::Protocol {
+                        server: self.server.clone(),
+                        code: 0,
+                        message: detail,
+                    });
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
         tokio::time::timeout(
             self.timeout,
@@ -243,4 +393,57 @@ fn extract_text_content(server: &str, value: &Value) -> Result<String, McpError>
         }
     }
     Ok(text)
+}
+
+/// Extracts one named array field from a result envelope and decodes it.
+fn parse_list<T: serde::de::DeserializeOwned>(
+    value: &Value,
+    field: &str,
+    server: &str,
+) -> Result<Vec<T>, McpError> {
+    let items = value
+        .get(field)
+        .cloned()
+        .ok_or_else(|| McpError::Protocol {
+            server: server.to_owned(),
+            code: 0,
+            message: format!("result carried no `{field}` array"),
+        })?;
+    serde_json::from_value(items).map_err(|e| McpError::Protocol {
+        server: server.to_owned(),
+        code: 0,
+        message: format!("malformed `{field}` result: {e}"),
+    })
+}
+
+/// The wire shape of a `prompts/get` message: `{role, content: {type, text}}`.
+#[derive(Debug, serde::Deserialize)]
+struct PromptMessageWire {
+    role: String,
+    content: PromptContentWire,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PromptContentWire {
+    #[serde(rename = "type")]
+    content_type: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl PromptMessageWire {
+    /// Projects the wire shape onto the domain message. A non-text content
+    /// block is a named refusal, never a silent drop (contract 226).
+    fn into_domain(self) -> Result<McpPromptMessage, String> {
+        if self.content.content_type != "text" {
+            return Err(format!(
+                "prompts/get message carried non-text content (type: {}), unsupported",
+                self.content.content_type
+            ));
+        }
+        Ok(McpPromptMessage {
+            role: self.role,
+            text: self.content.text.unwrap_or_default(),
+        })
+    }
 }

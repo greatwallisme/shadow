@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use shadow_lua::{LuaSandbox, SandboxLimits, SandboxTier};
 
-use crate::{Command, CommandDispatcher, CommandError, CommandResult, lua_command};
+use crate::{
+    Command, CommandDispatcher, CommandError, CommandResult, lua_command, mcp_prompt_command_name,
+    zip_prompt_arguments,
+};
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
 fn temp_root() -> (PathBuf, TempRootGuard) {
@@ -110,5 +113,72 @@ fn test_plugin_namespace_isolation() {
             CommandResult::Error(CommandError::UnknownCommand { .. })
         ),
         "no top-level `cmd` collision"
+    );
+}
+
+#[test]
+fn test_prompts_register_as_mcp_commands() {
+    // Contract 226: server prompts register as slash commands under the CC
+    // `mcp__<server>__<prompt>` spelling, and the completion faces (names /
+    // entries) list them.
+    let mut dispatcher = CommandDispatcher::default();
+    for prompt in ["review", "summarize"] {
+        dispatcher.register(
+            mcp_prompt_command_name("docs", prompt),
+            Command::McpPrompt {
+                server: "docs".to_owned(),
+                prompt: prompt.to_owned(),
+                arg_names: Vec::new(),
+            },
+        );
+    }
+    for prompt in ["review", "summarize"] {
+        let name = mcp_prompt_command_name("docs", prompt);
+        assert_eq!(
+            name,
+            format!("mcp__docs__{prompt}"),
+            "the CC spelling, verbatim"
+        );
+        assert!(
+            dispatcher.names().any(|n| n == name),
+            "the command is registered and completable: {name}"
+        );
+        assert!(
+            dispatcher.entries().any(|(n, _)| n == name),
+            "the menu lists the command: {name}"
+        );
+    }
+    // The node survives dispatch (the non-interactive arm states the
+    // routing contract; the interactive loop intercepts before dispatch).
+    let line = format!("/{}", mcp_prompt_command_name("docs", "review"));
+    let result = dispatcher.dispatch_line(&line);
+    let text = result.output().expect("the routing note is an output");
+    assert!(text.contains("interactive only"), "{text}");
+}
+
+#[test]
+fn test_prompt_args_zipped_positionally() {
+    // Contract 226: command-line arguments zip onto the declared argument
+    // names positionally (CC getPromptForCommand parity); an exhausted list
+    // yields empty strings so the request shape stays total, and surplus
+    // arguments are ignored.
+    let arg_names = vec!["name".to_owned(), "tone".to_owned()];
+    let zipped = zip_prompt_arguments(&arg_names, "alice warm");
+    assert_eq!(zipped["name"], "alice");
+    assert_eq!(zipped["tone"], "warm");
+    let partial = zip_prompt_arguments(&arg_names, "just-one");
+    assert_eq!(partial["name"], "just-one");
+    assert_eq!(
+        partial["tone"], "",
+        "a missing argument stays an empty string"
+    );
+    let surplus = zip_prompt_arguments(&arg_names, "a b c d");
+    assert_eq!(surplus["name"], "a");
+    assert_eq!(surplus["tone"], "b");
+    let empty = zip_prompt_arguments(&[], "ignored");
+    assert_eq!(
+        empty,
+        serde_json::json!({}),
+        "no declared arguments, no entries"
     );
 }

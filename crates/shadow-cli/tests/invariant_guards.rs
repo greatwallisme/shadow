@@ -1288,9 +1288,12 @@ fn test_guard_wire_mcp_split_single_source() {
         "the aggregate face chains the SAME handshake + registration halves the background face uses"
     );
     // The background face's task body also runs the shared handshake_all.
+    // The window spans the contract-226 T0 hub registration that now sits
+    // between the catalog face and the spawn (the guard pins the face, not
+    // a byte budget).
     let background = production
         .find("pub(crate) fn start_mcp_background_wiring")
-        .map(|start| &production[start..start + 1600])
+        .map(|start| &production[start..start + 2400])
         .expect("background face present");
     assert!(
         background.contains("shadow_mcp::handshake_all"),
@@ -1524,11 +1527,10 @@ fn test_mcp_add_handshakes_catalogs_then_writes() {
                 std::time::Duration::from_secs(10),
             );
             let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
-            let Ok((_client, tools)) = outcomes.into_iter().next().expect("one outcome").result
-            else {
+            let Ok(wired) = outcomes.into_iter().next().expect("one outcome").result else {
                 panic!("the mock handshakes");
             };
-            shadow_mcp::catalog::store(&server, &tools);
+            shadow_mcp::catalog::store(&server, &wired.tools);
             let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
             assert!(!entry.tools.is_empty(), "tools recorded");
             assert!(

@@ -286,7 +286,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 
 ### 6.2 M2 · 扩展层
 
-1. **MCP 客户端**：传输支持 **stdio + streamable HTTP + SSE**（streamable HTTP 为 2026 事实标准，也服务远程会话）。
+1. **MCP 客户端**：传输支持 **stdio + streamable HTTP + SSE**（streamable HTTP 为 2026 事实标准，也服务远程会话）〔2026-09-30 修订（随 226）：能力面扩展至 CC 对齐三件——resources（模型面双工具 `ListMcpResourcesTool`/`ReadMcpResourceTool`）、prompts（斜杠命令 `mcp__<server>__<prompt>`）、roots（客户端应答 server 的 `roots/list`，广告进程 cwd）；三传输读架构随之补 server→client 反向请求分发；sampling 与 elicitation 明确排除（另立后续合约）〕。
 2. **Hooks**：28 个事件分类（§6.9.1）；命令四类形态：`command` / `prompt` / `http` / `agent`（§6.9.3）；hooks 配置支持热加载（§9.3）。详见 §6.9。
 3. **Slash commands**：内建 + 用户自定义（markdown 或 Lua 实现）。
 4. **Lua 扩展**：工具 + 命令 + hooks；跨平台 stdlib（§8.2）；插件发现与热加载（§9.3）。
@@ -1292,12 +1292,15 @@ entities:
     - id: REQ-SHADOW-013
       class: functional
       title: MCP 客户端
-      statement: MCP 客户端支持 stdio + streamable HTTP + SSE 三种传输。
+      statement: MCP 客户端支持 stdio + streamable HTTP + SSE 三种传输；客户端具备 resources / prompts / roots 三能力（CC 对齐）〔2026-09-30 修订（随 226）〕。
       priority: P1
       status: proposed
       scope: in
       acceptance_criteria:
         - 三种传输均可连接并调用 MCP 工具
+        - server 反向请求（roots/list）经三传输反向分发获应答；未知反向方法应答 -32601〔2026-09-30 修订（随 226）〕
+        - 模型面双工具 ListMcpResourcesTool / ReadMcpResourceTool 经 resources/list + resources/read 暴露 server 资源，内容过注入清洗〔2026-09-30 修订（随 226）〕
+        - server prompts 经 prompts/list + prompts/get 注册为 mcp__<server>__<prompt> 斜杠命令，展开内容过注入清洗〔2026-09-30 修订（随 226）〕
       dependencies: []
       source_refs:
         - artifact_id: PRD-SHADOW-001
