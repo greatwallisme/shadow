@@ -2306,6 +2306,15 @@ fn execute_rewind(
         }
     }
     if want_code || want_conversation {
+        // Contract 225 fork disposition (the 2026-09-30b review fix): the
+        // rewind rewinds the CONVERSATION, so its old reads are void in
+        // every arm — the former "restore rewrites the files, changed
+        // mtimes force the re-read" exception only covered the code arm
+        // with a non-empty checkpoint; the conversation-only arm (and the
+        // empty-checkpoint face) never touched the disk and would have
+        // let the model write from pre-rewind memory the ledger wrongly
+        // called fresh. Unconditional clear, no branch faces.
+        agent.tool_context().clear_read_state();
         let mut notice = format!("Rewound (rewind @seq {target_seq}");
         if !restored_note.is_empty() {
             notice.push_str(" · files: ");
@@ -4374,7 +4383,15 @@ async fn event_loop(
                                 recaller,
                                 memory_tx.as_ref(),
                             ) {
-                                Ok(notice) => model.info_notice(notice),
+                                Ok(notice) => {
+                                    // Contract 225 fork disposition (the
+                                    // 2026-09-30b review fix): the Confirm
+                                    // arm switches the conversation to a
+                                    // session that never held the old
+                                    // reads — same void as the fork arm.
+                                    agent.tool_context().clear_read_state();
+                                    model.info_notice(notice);
+                                }
                                 Err(e) => model.error_notice(format!("Error resuming: {e}")),
                             }
                         }
@@ -14643,12 +14660,14 @@ mod tests {
     #[test]
     fn test_fork_clears_ledger_structural() {
         // Contract 225 fork disposition: the /clear, /compact, partial-
-        // compact and /resume-fork faces drop the freshness ledger (a new
-        // conversation context voids old observations — the model re-reads
-        // before its next write). /rewind deliberately does NOT clear: the
-        // rewind rewrites the files, so changed mtimes already force the
-        // re-read gate. The needle is WHITESPACE-FLATTENED (the fmt-folding
-        // lesson): rustfmt must never silently break the guard.
+        // compact, /resume (Confirm AND fork arms) and /rewind faces drop
+        // the freshness ledger — every conversation-identity change voids
+        // old observations (the 2026-09-30b review fix added the resume
+        // Confirm arm and made /rewind unconditional; the former
+        // "restore rewrites mtimes" exception only covered the code arm
+        // with a non-empty checkpoint). The needle is WHITESPACE-FLATTENED
+        // (the fmt-folding lesson): rustfmt must never silently break the
+        // guard.
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
@@ -14656,8 +14675,8 @@ mod tests {
         let flat: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         let clears = flat.matches("clear_read_state();").count();
         assert_eq!(
-            clears, 4,
-            "clear + compact + partial compact + resume fork all drop the ledger, found {clears}"
+            clears, 6,
+            "clear + compact + partial compact + resume confirm + resume fork + rewind all drop the ledger, found {clears}"
         );
     }
 

@@ -37,11 +37,14 @@ impl AgentHarness {
     /// Builds a harness over a provider, tool registry and shared context.
     ///
     /// The caller's context seeds the execution context; embedders build it
-    /// with [`crate::gated_context`] (or attach their own gate via
-    /// [`ToolContext::with_permission`]) so state-changing tools run
-    /// through the shared permission pipeline (contract 032). The harness
-    /// holds the context immutably, so the gate must be chosen at
-    /// construction.
+    /// with [`crate::gated_context`] — the single assembly face that wires
+    /// BOTH mandatory state faces: the permission gate (contract 032) AND
+    /// the read-before-write freshness ledger (contract 225). Attaching a
+    /// bare gate via [`ToolContext::with_permission`] instead leaves the
+    /// ledger unwired, which is the explicit fail-open bypass: the
+    /// edit/write/apply_patch tools then skip the read-first enforcement.
+    /// The harness holds the context immutably, so both faces must be
+    /// chosen at construction.
     ///
     /// The agent is assembled through the SINGLE core assembly point
     /// ([`shadow_core::subagent::wire_runtime_capabilities`]): the subagent

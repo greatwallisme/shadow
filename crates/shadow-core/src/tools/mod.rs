@@ -832,12 +832,13 @@ impl ToolContext {
     }
 
     /// Drops every freshness-ledger entry (contract 225 fork disposition):
-    /// the `/clear` / `/compact` / `/resume` fork handlers call this
-    /// alongside their session-id swap — a new conversation context
-    /// invalidates old observations, so the model re-reads before its
-    /// next write. `/rewind` deliberately does NOT clear: the rewind
-    /// rewrites the files themselves, so the changed mtimes already force
-    /// the re-read gate. Poison-tolerant like every ledger face.
+    /// every conversation-identity change voids old observations — the
+    /// `/clear` / `/compact` / `/partial-compact` / `/resume` (Confirm and
+    /// fork arms) / `/rewind` handlers call this alongside their session-id
+    /// swap, so the model re-reads before its next write. The core
+    /// conversation-replacement faces (compaction rounds, resume rebuild,
+    /// session clear) clear through `finish_store_replacement` with the
+    /// same semantics. Poison-tolerant like every ledger face.
     pub fn clear_read_state(&self) {
         if let Some(tracker) = self.read_state.as_ref() {
             tracker.clear();

@@ -42,7 +42,7 @@ pub const AUDITED_SHARED_SURFACES: [&str; 10] = [
 /// DIFFERENT enumeration from [`AUDITED_SHARED_SURFACES`]: these are the
 /// loop's own state faces the compact paths (auto / manual / partial)
 /// replace, never a shared-state inventory.
-pub const MAIN_COMPACT_RESET_SURFACES: [&str; 8] = [
+pub const MAIN_COMPACT_RESET_SURFACES: [&str; 9] = [
     "message-store",
     "request-cache",
     "usage-anchor",
@@ -51,6 +51,10 @@ pub const MAIN_COMPACT_RESET_SURFACES: [&str; 8] = [
     "cache-diagnostics-baseline",
     "lazy-injected-set",
     "collapse-store",
+    // Contract 225 (2026-09-30b): the compacted conversation no longer
+    // holds the read results the ledger vouches for — a kept ledger would
+    // admit blind writes from the model's post-compaction memory.
+    "read-state-ledger",
 ];
 
 /// The audit helper assertion (contract 201): a reusable detector that
@@ -282,7 +286,7 @@ impl AgentLoop {
         // rebuild and the next request projected stale coordinates over the
         // rebuilt store (silently dropped keep segment, or an out-of-range
         // panic past the shortened store).
-        self.finish_store_replacement(Some(head_len));
+        self.finish_store_replacement(Some(head_len), true);
         // The round's file state merges into the loop (contract 114): the
         // caller-provided state is what the restore read from — the loop must
         // agree with what the conversation now carries.
@@ -411,7 +415,7 @@ impl AgentLoop {
             self.messages.push(message);
         }
         let head_len = self.messages.get().len();
-        self.finish_store_replacement(Some(head_len));
+        self.finish_store_replacement(Some(head_len), true);
         self.file_state = file_state.clone();
         self.end_session_compact(false);
         self.publish_ctx_snapshot();
@@ -837,7 +841,7 @@ impl AgentLoop {
         // would keep pricing a prefix that no longer exists. `None` selects
         // the reset arm of the shared tail; `mark_prefix_sent` above stays
         // the drain's own sent-boundary semantics.
-        self.finish_store_replacement(None);
+        self.finish_store_replacement(None, false);
         self.publish_ctx_snapshot();
     }
 
@@ -1092,7 +1096,11 @@ impl AgentLoop {
     /// (`mark_sent` / `mark_prefix_sent`). Publish stays at each call site
     /// — the paths differ in what runs between the tail and the
     /// publication.
-    pub(super) fn finish_store_replacement(&mut self, head_len: Option<usize>) {
+    pub(super) fn finish_store_replacement(
+        &mut self,
+        head_len: Option<usize>,
+        voids_read_observations: bool,
+    ) {
         self.collapse_store.clear();
         self.usage_anchor = None;
         if let Some(len) = head_len {
@@ -1102,6 +1110,16 @@ impl AgentLoop {
             self.rebuild_head_len = None;
         }
         self.request_cache = None;
+        // Contract 225 (2026-09-30b): a conversation whose read results are
+        // gone must not keep a freshness ledger that vouches for them —
+        // clearing here is what makes the compaction faces (auto threshold,
+        // manual whole round, partial round, resume rebuild, session clear)
+        // honor the CC compact-clear shape. The micro-drain face passes
+        // `false`: it drains staged spans in place and the read results
+        // stay in the conversation.
+        if voids_read_observations && let Some(tracker) = self.context.read_state.as_ref() {
+            tracker.clear();
+        }
     }
 
     fn apply_compaction_outcome(&mut self, outcome: &crate::compaction::CompactionOutcome) {
@@ -1135,7 +1153,7 @@ impl AgentLoop {
         // The rebuild REPLACES the conversation the anchor priced (contract
         // 181 revision): the shared finalization tail drops the anchor, the
         // request memo and the staged-span coordinates together.
-        self.finish_store_replacement(Some(head_len));
+        self.finish_store_replacement(Some(head_len), true);
         // The round's file state merges back into the loop (contract 114): a
         // round that carried file records (full / session-memory rebuilds)
         // replaces the loop's state; a round without records (micro) leaves

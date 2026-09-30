@@ -1375,6 +1375,13 @@ impl EventKind {
                     // 190): without this arm a subagent-origin alert is
                     // live-only and silently lost on replay.
                     | Self::CacheBreakAlert { .. }
+                    // Contract 225 (2026-09-30b): the child loop runs the
+                    // freshness scan too, so its file-change notices carry
+                    // an origin — without this arm the notice the model
+                    // actually received would be live-only, breaking the
+                    // injection family's byte-for-byte replay promise
+                    // (same shape as the 190 F4 alert arm).
+                    | Self::FileChangeNotice { .. }
                     | Self::Error { .. }
             )
     }
@@ -3489,6 +3496,33 @@ mod tests {
                 kind.type_name()
             );
         }
+    }
+
+    #[test]
+    fn test_file_change_notice_persists_for_subagent_origin() {
+        // Contract 225 (2026-09-30b review fix): the child loop runs the
+        // freshness scan, so an origin-bearing FileChangeNotice must
+        // persist — live-only would lose the notice the model actually
+        // received, breaking the injection family's replay promise (the
+        // 190 F4 alert arm shape).
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+            parent_call_id: None,
+        };
+        let kind = EventKind::FileChangeNotice {
+            path: "src/a.rs".to_owned(),
+            content: "Note: src/a.rs was modified".to_owned(),
+        };
+        assert!(
+            kind.persists_mid_turn(Some(&origin)),
+            "a child file-change notice persists"
+        );
+        assert!(
+            kind.persists_mid_turn(None),
+            "the parent-face notice keeps persisting"
+        );
     }
 
     #[test]

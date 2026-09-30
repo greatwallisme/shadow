@@ -300,12 +300,19 @@ fn test_subagent_snapshot_isolation() {
     // child's post-write refreshes stay local, so the parent's next write
     // after a child edit is refused by the mtime gate and forced to
     // re-read (fork isolation biased toward re-reading).
-    let dir = std::env::temp_dir().join("shadow-subagent-read-state");
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-subagent-read-state-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock reads")
+            .as_nanos()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir creates");
     let file = dir.join("f.txt");
     std::fs::write(&file, "v1\n").expect("writes");
-    let tracker = crate::tools::read_state::ReadStateTracker::shared();
+    let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
     tracker.record_read(&file, "v1\n", None, None);
     let parent =
         ToolContext::new(dir.clone(), std::env::temp_dir()).with_read_state(Arc::clone(&tracker));

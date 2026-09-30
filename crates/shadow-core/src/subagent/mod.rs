@@ -538,9 +538,12 @@ impl SubagentRuntime {
         // sees everything the parent observed (its own edits pass the gate
         // without a re-read), while the child's post-write refreshes stay
         // local to its copy. The parent therefore still holds its pre-fork
-        // observation: after a child edits a file, the parent's next write
-        // is refused by the mtime gate and forced to re-read (fork
-        // isolation biased toward re-reading, never blind writing).
+        // observation: after a child edits a file, the parent's next
+        // request-head scan notices the change WITHOUT refreshing the
+        // observation, so the parent's write is refused by the mtime gate
+        // and forced to re-read (fork isolation biased toward re-reading,
+        // never blind writing — honored in the live loop by the 2026-09-30b
+        // stale-notice semantics).
         child_context.read_state = self
             .context
             .read_state

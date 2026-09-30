@@ -20,14 +20,23 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
 
 - 台账单源：`ReadStateTracker`，条目含 `hash` 与按帽全文（每文件 256KB、总量 4MB LRU，
   超帽退化为 hash-only 条目——执法门完整，提醒无片段）；条目 timestamp 记读取时刻观察的
-  文件 mtime（毫秒），非墙钟；台账为会话内存态，不持久化到会话 JSONL（resume 后空台账
+  文件 mtime（毫秒），非墙钟（2026-09-30b 修订：read 工具面在读取内容**之前**捕获 mtime
+  并随记账传递——读后 stat 会把新 mtime 绑到旧内容，令写门按 mtime 相等永久放行盲写；
+  读前捕获方向保守：外部写落在捕获与内容之间时条目 mtime 早于盘面，门拒绝并强制重读）；
+  台账键为词法归一路径（components 归一 `.`/`..`，同文件不同拼写同条目；symlink 别名
+  仍为不同键，记录为已知限界）；台账为会话内存态，不持久化到会话 JSONL（resume 后空台账
   = 全部要求重读，CC 同形）
 - 执法面（edit / write / apply_patch 三工具）：文件存在时——台账无条目 → 工具返回错误
   "File has not been read yet"；盘面 mtime 晚于条目 → 盘面 `hash` 与条目相等则放行
   （mtime 假阳性消解，CC FileEditTool.ts:290-310 同形），否则返回错误 "File has been
-  modified since read"；目标不存在（ENOENT）→ write 放行（新建无需先读），edit /
-  apply_patch 保持既有文件不存在错误面；执法检查与写盘之间无外部写方可插入的中介窗口
-  （同闭包内完成，TOCTOU 零缝）；拒绝表现为工具错误结果，不阻断回合、不静默改写盘面
+  modified since read"；2026-09-30b 修订：盘面 mtime **严格早于**条目（时间回退，`cp -p`
+  /`rsync -a` 保时间戳恢复面）同样进入 hash 对比臂，不再走 mtime 快路径放行——内容异
+  则拒绝、同则放行并前滚条目 mtime；目标不存在（ENOENT）→ write 放行（新建无需先读），
+  edit / apply_patch 保持既有文件不存在错误面；执法检查与写盘同闭包完成（2026-09-30b
+  修订归真：同闭包把窗口收窄到系统调用间隙，非「零缝」——mtime 快路径上落在 stat 之后的
+  外部写仍可能被覆盖，属 mtime 基新鲜度检测的固有限界，CC 同形）；hash 对比需整读盘面，
+  目标字节数超验证上限（64MB，read 工具文本帽同值）时不整读、保守拒绝（fail-closed）；
+  拒绝表现为工具错误结果，不阻断回合、不静默改写盘面
 - 写后自更新：三工具写盘成功后台账条目更新为新内容 + 写后 mtime + `source=Write` +
   读取窗清空 → 同文件连续编辑不需要重读（CC FileEditTool.ts:520 同形）
 - Read 去重短桩：同 offset/limit 重读且 mtime 相等且条目 source 为 Read → 返回
@@ -39,9 +48,15 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
   外部改动」失明，实机取证抓出后归真），盘面 mtime 晚于条目 → 读盘比对 `hash`，
   相等仅刷新条目（touched-not-modified 不注入），不等则注入 CC 对齐文本 "was
   modified, either by the user or by a linter" + 行号片段（similar 行级 hunk、上下文
-  8 行、字节帽截断尾注；hash-only 条目只通知无片段）；注入后台账条目刷新且 source
-  保持（drain-once）；文件已删除（ENOENT）→ 从台账驱逐且不注入（CC 仅 ENOENT 驱逐
-  纪律，PR #18525）
+  8 行、字节帽截断尾注；hash-only 条目只通知无片段）。2026-09-30b 修订（评审 F-3/F-4
+  归真）：注入**不再刷新** observation——条目 hash/mtime/content 保持陈旧，故 (a)
+  写门继续拒绝直至模型真重读（fork 隔离「宁可多读」承诺由活环路兑现，父对子代理编辑
+  的下一次写被拒），(b) dedup 因 mtime 不等自然不命中，通知后的全量重读返回新内容，
+  "read it again" 指示不再落空；(c) drain-once 改由条目上的 `noticed` 抑制标记承载
+  （记录已通知过的盘面 hash：同 hash 不重复注入，新一轮外部变更再注入）；文件已删除
+  （ENOENT）→ 从台账驱逐且不注入（CC 仅 ENOENT 驱逐纪律，PR #18525）。2026-09-30b
+  修订：全文条目的 diff 渲染为空（如 lossy 归一吞掉不可见差异）时通知文案如实说明
+  变更不可见为文本差异，不误称文件过大；空台账跳过阻塞池派发（零成本面）
 - 注入事件词汇：新增专属 `FileChangeNotice` EventKind（携 path 与 notice 文本），走
   emit_tail_injection 家族仪式（消息入史 + 快照重发布 + 无 hook 发射面），不复用
   UserPrompt 词汇（避免 224 评审 F-1 的隐藏面孔类缺陷）；wire 协议版本 bump，渲染面补齐
@@ -50,14 +65,32 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
   FileWriteTool/prompt.ts:7-9 同形，工具名小写化
 - 子代理：`child_context_for` 快照克隆台账（clone-on-fork，CC runAgent.ts:358 同形）——
   子代理编辑更新自己的副本，父代理不感知；父下次写同一文件被 mtime 门拒绝并重读
-  （fork 隔离的方向性：宁可多读，不可盲写）
+  （fork 隔离的方向性：宁可多读，不可盲写；2026-09-30b 修订：该承诺由变更提醒的
+  陈旧条目语义在活环路兑现——回合头扫描注入通知但不刷新 observation，父的写门保持
+  拒绝直至重读）
 - 装配纪律：`with_read_state` 装配五生产面必装（shadow-cli interactive / run / serve /
   rpc 与 shadow-sdk harness）；ToolContext 字段 Option 形状，未装配（None）为显式构造
-  旁路（同 file_history / lsp_edit 先例，193 形状），结构守卫钉五面
-- fork 处置：`/clear` `/compact` `/resume` 清空台账（新会话语境旧读取记录失效，CC
-  compact clear 同形）；`/rewind` 不清（回滚写盘改变 mtime，门自然强制重读）
+  旁路（同 file_history / lsp_edit 先例，193 形状），结构守卫钉五面；SDK harness doc
+  与装配指引同点说明两张必装面（权限门 + 台账），嵌入方自装路线被 doc 指回 gated_context
+- fork 处置：`/clear` `/compact` `/partial-compact` `/resume` 清空台账（2026-09-30b
+  修订：`/resume` 的 **Confirm 臂**与 Fork 臂同清——切到既有会话同样换语境；`/rewind`
+  改为**无条件清**——原「回滚写盘改 mtime 自然强制重读」例外只对 Code 臂且 checkpoint
+  有文件时成立，conversation-only 臂与空 checkpoint 不写盘，前提落空即盲写；统一清空
+  消灭分支面）；core 压缩同样清（2026-09-30b 修订：自动阈值压缩 compact_for_turn 与
+  rpc/SDK 共用的 manual_compaction_round、compact_partial_session 三点——压缩把 read
+  结果逐出模型上下文，台账不清则压缩后按残存记忆盲写，CC compact clear 同形承诺由
+  core 兑现而非仅 CLI 面）
 - bash 不拦（CC 同形：shell 自由写，靠变更提醒 + 下次写门兜底）；ssh 工具（远端文件）
   不入台账
+- 非文本读记账（2026-09-30b 修订，评审 F-9/F-11）：read 的图片分支与非 UTF-8 文件面
+  同样入账——图片读成功记 hash-only 条目（字节 hash，无全文）；非 UTF-8 文件读返回
+  事实 stub（字节数与 not valid UTF-8 说明，不重发字节）并记 hash-only 条目。两面前
+  此前早退不入账，令已存在图片/二进制文件对写工具永久 NOT_READ（模型照提示重读也
+  不入账的死循环）；入账后写门放行，二进制文件的 read→write 覆盖路径重新可达
+- 子代理面孔通知持久化（2026-09-30b 修订，评审 F-7）：`FileChangeNotice` 入
+  `persists_mid_turn` 子代理家族（190 F4 CacheBreakAlert 先例同形）——子代理回合的
+  变更通知落会话 JSONL 与审计导出，resume 可重建；不入族即 live-only，与注入族
+  byte-for-byte 重建承诺矛盾
 
 ## 边界
 
@@ -84,7 +117,8 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
 ## 排除范围
 
 - isPartialView 半读标记（shadow 无 instructions 内容改写注入面，无对应宿主）
-- 图片文件的新鲜度跟踪与图片变更提醒（read 图片分支不入台账）
+- 图片文件的**变更提醒**（图片入账只为解锁写门，2026-09-30b 修订；图片无行级文本窗，
+  diff 片段无对应物，变更扫描对无全文条目只通知无片段已覆盖最小面）
 - NotebookEdit 对应物（shadow 无该工具）
 - Read 去重的 killswitch 配置面（CC tengu_read_dedup_killswitch 为平台开关，shadow
   无此配置层）
@@ -194,14 +228,27 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
   测试: test_changed_file_reminder_drains_once
   假设 外部修改已触发一次 FileChangeNotice 注入
   当 下一回合再次进入循环头
-  那么 零二次注入（条目已刷新为新盘面）
+  那么 零二次注入（noticed 抑制标记记录已通知的盘面 hash）
+
+场景: 通知后重读返回新内容
+  测试: test_reread_after_notice_returns_new_content
+  假设 外部修改已触发一次 FileChangeNotice 注入（条目保持陈旧）
+  当 模型全量 read 该文件
+  那么 工具返回新内容（dedup 因 mtime 不等不命中，read it again 指示不落空）
+
+场景: 通知后写门拒绝直至重读
+  测试: test_notice_keeps_write_gate_refusing_until_reread
+  假设 外部修改已触发一次 FileChangeNotice 注入（条目保持陈旧）
+  当 模型未重读直接 write 该文件
+  那么 工具被拒（fork 隔离承诺在活环路兑现：宁可多读不可盲写）
+  并且 模型重读后 write 放行
 
 场景: 编辑后条目的外部改动同样提醒
   测试: test_edited_file_change_also_notices
   假设 edit 已刷新目标文件台账条目（source=Write）
   当 外部写方改写该文件后发起下一回合
   那么 事件流出现 FileChangeNotice 注入（编辑后条目不退出变更扫描，CC 同形）
-  并且 注入后条目 source 仍为 Write
+  并且 注入后条目 source 仍为 Write 且保持陈旧（写门拒绝直至重读）
 
 场景: 被删除文件从台账驱逐
   测试: test_deleted_file_evicted_from_ledger
@@ -243,10 +290,76 @@ agent/attachments.ts:2164）：会话级文件读取台账 + 写前双道门 + �
   并且 read 重读后编辑放行
 
 场景: fork 清空台账
-  测试: test_fork_clears_ledger
+  测试: test_fork_clears_ledger_structural
   假设 台账已记录条目
-  当 /clear /compact /resume 任一 fork 处置点执行
+  当 /clear /compact /partial-compact /resume（Confirm 与 Fork 两臂）/rewind 任一
+    fork 处置点执行
   那么 台账为空（新语境全部要求重读）
+
+场景: core 压缩清空台账
+  测试: test_compaction_clears_read_state
+  假设 台账已记录条目且 core 自动压缩或 rpc/SDK 手动压缩触发
+  当 压缩回合完成
+  那么 台账为空（压缩逐出 read 结果后台账不再承认旧观察）
+
+场景: mtime 严格回退被拒
+  测试:
+    过滤: test_rollback_mtime_refused_when_content_differs
+    层级: 单元
+    替身: 真实临时目录
+  假设 read 已记录目标文件
+  当 盘面被替换为内容不同且 mtime 早于条目的文件（保时间戳恢复面）后 write
+  那么 工具被拒（时间回退不进快路径，hash 对比臂兜底）
+  并且 内容相同的时间回退放行（假阳性消解臂同形）
+
+场景: 非文本读入账解锁写门
+  测试: test_binary_file_read_stub_then_writable
+  假设 目标文件为非 UTF-8 二进制内容
+  当 read 该文件后 write 覆盖
+  那么 read 返回字节数事实 stub（不重发字节）且条目 hash-only 入账
+  并且 write 放行（NOT_READ 死循环消除）
+
+场景: 图片读入账后写放行
+  测试:
+    过滤: test_image_read_then_write_passes
+    层级: 单元
+    替身: 真实临时目录
+  假设 目标文件为合法图片且模型接受图片输入
+  当 read 该图片后 write 覆盖同一路径
+  那么 read 成功且条目 hash-only 入账，write 放行（图片分支早退不入账的死循环消除）
+
+场景: 子代理面孔变更通知持久化
+  测试: test_file_change_notice_persists_for_subagent_origin
+  假设 FileChangeNotice 事件携带子代理 origin
+  当 persists_mid_turn 判定该事件
+  那么 事件持久化（会话 JSONL 与审计导出可追溯，CacheBreakAlert 同形）
+
+场景: diff 截断字符边界安全
+  测试: test_diff_snippet_truncates_on_char_boundary
+  假设 多字节 UTF-8 内容的长 diff 超过字节帽
+  当 diff_snippet 渲染截断
+  那么 不 panic 且截断点落在字符边界（截断尾注行数只数内容行）
+
+场景: write 落盘失败错误单前缀
+  测试:
+    过滤: test_write_io_error_single_prefix
+    层级: 单元
+    替身: 真实临时目录
+  假设 write 目标为不可落盘路径（如目录）
+  当 tracked_write 返回 io 错误
+  那么 工具错误文本恰含一次路径前缀（display: io 错误，无双写）
+
+场景: 词法拼写变体同条目
+  测试: test_ledger_keys_normalize_lexical_spelling
+  假设 read 以 src/a.rs 拼写记录条目
+  当 edit 以 ./src/a.rs 拼写触碰写门
+  那么 门命中同一条目（components 归一，假 NOT_READ 消除）
+
+场景: 通知文案不误称过大
+  测试: test_invisible_diff_notice_not_labeled_oversize
+  假设 全文条目的新旧文本经 lossy 归一渲染相等（真实差异为不可见字节）
+  当 scan 注入变更通知
+  那么 通知不含 file is too large 且如实说明变更不可见为文本差异
 
 场景: wire 回放与渲染面
   测试: test_file_change_notice_roundtrip

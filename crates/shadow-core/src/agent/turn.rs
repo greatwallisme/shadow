@@ -760,9 +760,11 @@ impl AgentLoop {
             // child turn reads `None` here and pays one branch.
             self.lsp_diagnostics_before_request(turn_id, events);
             // Freshness scan (contract 225): externally changed tracked
-            // files inject before the diagnostics block so the model sees
-            // the state note first, the server findings second, and the
-            // operator's queued text still last before the request.
+            // files inject AFTER the diagnostics block — the tail order the
+            // model reads is [LSP findings, file-change notices, queued
+            // operator text], the operator's words still last before the
+            // request (2026-09-30b: the head comment claimed the opposite
+            // order and lied against the wire).
             self.changed_files_before_request(turn_id, events).await;
             // Mid-turn queued-prompt injection (contract 224): queued prompt
             // lines join THIS turn's next request as tail user messages,
@@ -2293,6 +2295,12 @@ impl AgentLoop {
         let Some(tracker) = self.context.read_state.clone() else {
             return;
         };
+        // An empty ledger has nothing to scan: skip the blocking-pool hop
+        // entirely (the 2026-09-30b review fix — fresh sessions and
+        // short-lived children paid one dispatch per request head).
+        if tracker.is_empty() {
+            return;
+        }
         let changed = tokio::task::spawn_blocking(move || tracker.scan_changes())
             .await
             .unwrap_or_default();

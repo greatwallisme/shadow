@@ -707,6 +707,50 @@ fn optional_line_number(args: &serde_json::Value, key: &str) -> Result<Option<u6
 /// cancellable on any supported platform, and the dedicated-thread face only
 /// isolates the leak instead of removing it; recorded as a known residual
 /// (contract 053 boundary note).
+/// The invalid-UTF-8 face of the read tool (contract 225, 2026-09-30b
+/// revision): the file exists and is bounded but has no text form, so the
+/// model gets the byte-count fact and the observation lands hash-only in
+/// the freshness ledger — this is what keeps an existing binary file
+/// reachable through the write gate (read the fact, then overwrite)
+/// instead of the pre-225 no-read direct write colliding with a permanent
+/// not-read lockout. An over-cap target keeps the cap refusal verbatim
+/// (the cap face surfaces as InvalidData too).
+async fn binary_read_fact(
+    ctx: &ToolContext,
+    path: &Path,
+    label: &str,
+    cause: &std::io::Error,
+    observed: Option<u64>,
+) -> Result<ToolOutput, ToolError> {
+    let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_TEXT_READ_BYTES);
+    if oversized {
+        return Err(ToolError::Execution {
+            tool: "read".to_owned(),
+            message: format!("{label}: {cause}"),
+        });
+    }
+    let read_path = path.to_path_buf();
+    let label_owned = label.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&read_path))
+        .await
+        .map_err(|e| ToolError::Execution {
+            tool: "read".to_owned(),
+            message: format!("{label_owned}: {e}"),
+        })?
+        .map_err(|e| ToolError::Execution {
+            tool: "read".to_owned(),
+            message: format!("{label_owned}: {e}"),
+        })?;
+    if let Some(tracker) = ctx.read_state.as_ref() {
+        tracker.record_read_bytes(path, &bytes, observed.unwrap_or_default());
+    }
+    Ok(ToolOutput::ok(format!(
+        "{label}: {} bytes, not valid UTF-8 text; \
+         the content is shown as a byte count only",
+        bytes.len()
+    )))
+}
+
 async fn read_text_bounded(
     path: &Path,
     offset: Option<u64>,
@@ -930,6 +974,12 @@ impl Tool for ReadTool {
                         ),
                     });
                 }
+                // Contract 225 (2026-09-30b): a successful image read lands
+                // a hash-only ledger entry — without it an existing image
+                // file could never pass the write gate (the model re-reads,
+                // the image branch returned early, the gate stayed shut).
+                let observed = ctx.read_state.as_ref().map(|t| t.observe_mtime(&path));
+                let tracker = ctx.read_state.clone();
                 let bytes =
                     read_bytes_cancellable(&path)
                         .await
@@ -937,13 +987,18 @@ impl Tool for ReadTool {
                             tool: "read".to_owned(),
                             message: format!("{label}: {e}"),
                         })?;
-                let outcome =
-                    tokio::task::spawn_blocking(move || image::process_image(&path, &bytes))
-                        .await
-                        .map_err(|e| ToolError::Execution {
-                            tool: "read".to_owned(),
-                            message: format!("{label}: {e}"),
-                        })?;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let outcome = image::process_image(&path, &bytes);
+                    if let (Some(tracker), image::ImageOutcome::Parts(_)) = (&tracker, &outcome) {
+                        tracker.record_read_bytes(&path, &bytes, observed.unwrap_or_default());
+                    }
+                    outcome
+                })
+                .await
+                .map_err(|e| ToolError::Execution {
+                    tool: "read".to_owned(),
+                    message: format!("{label}: {e}"),
+                })?;
                 return match outcome {
                     image::ImageOutcome::Parts(parts) => {
                         // The text face keeps the meta line so text-only
@@ -980,17 +1035,39 @@ impl Tool for ReadTool {
                     crate::tools::read_state::UNCHANGED_MESSAGE.to_owned(),
                 ));
             }
-            let content = read_text_bounded(&path, offset, limit).await.map_err(|e| {
-                ToolError::Execution {
-                    tool: "read".to_owned(),
-                    message: format!("{label}: {e}"),
+            // Contract 225 (2026-09-30b): the mtime is captured BEFORE the
+            // content read — a post-read stat could bind a newer mtime to
+            // older content and let the write gate pass a racing external
+            // write forever. The pre-read capture errs conservative: a
+            // write racing the read leaves the entry stale, which forces
+            // one re-read instead of ever admitting a blind write.
+            let observed = ctx.read_state.as_ref().map(|t| t.observe_mtime(&path));
+            let content = match read_text_bounded(&path, offset, limit).await {
+                Ok(content) => content,
+                // The invalid-UTF-8 face: the file exists and is bounded,
+                // but has no text form — the byte-count fact answers here
+                // (see `binary_read_fact`).
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return binary_read_fact(ctx, &path, &label, &e, observed).await;
                 }
-            })?;
+                Err(e) => {
+                    return Err(ToolError::Execution {
+                        tool: "read".to_owned(),
+                        message: format!("{label}: {e}"),
+                    });
+                }
+            };
             // Contract 225: the observation lands in the freshness ledger —
             // the RAW text (pre-sanitization) is what hash and diff compare
             // against the disk later.
             if let Some(tracker) = ctx.read_state.as_ref() {
-                tracker.record_read(&path, &content, offset, limit);
+                tracker.record_read_observed(
+                    &path,
+                    &content,
+                    offset,
+                    limit,
+                    observed.unwrap_or_default(),
+                );
             }
             // File content is untrusted external input: it enters the model
             // context sanitized and boundary-wrapped (contract 033).
@@ -1934,9 +2011,11 @@ impl Tool for EditTool {
             let display_owned = display.clone();
             let file_history = ctx.file_history.clone();
             // Contract 225: the freshness gate and the post-write entry
-            // refresh ride the SAME closure as the read-modify-write, so no
-            // external writer can slip in between the check and the write
-            // (the TOCTOU-free window).
+            // refresh ride the SAME closure as the read-modify-write, which
+            // NARROWS the race to the syscalls themselves — no await point
+            // or scheduler hop between check and write (an external write
+            // inside the equal-mtime fast path can still land; mtime-based
+            // detection cannot see it, CC parity).
             let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
@@ -2057,7 +2136,8 @@ impl Tool for WriteTool {
             let lines = content.lines().count();
             let file_history = ctx.file_history.clone();
             // Contract 225: the freshness gate rides the same closure as the
-            // write (TOCTOU-free window); an ENOENT target passes (the
+            // write (the race narrowed to the syscalls, see the edit face);
+            // an ENOENT target passes (the
             // create-file arm — a brand-new path needs no prior read).
             let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
@@ -2073,7 +2153,10 @@ impl Tool for WriteTool {
                 }
                 // Contract 193: the write-before-edit backup single point.
                 // An ENOENT target tracks as the absent marker (the
-                // create-file arm) inside the backup, then lands fresh.
+                // create-file arm) inside the backup, then lands fresh. The
+                // display prefix is applied HERE and exactly once (the
+                // 225-review fix: the outer flatten used to prefix the
+                // already-prefixed message — "path: path: …").
                 tracked_write(file_history.as_deref(), &path, &content).map_err(|e| {
                     ToolError::Execution {
                         tool: "write".to_owned(),
@@ -2090,11 +2173,7 @@ impl Tool for WriteTool {
             .map_err(|e| ToolError::Execution {
                 tool: "write".to_owned(),
                 message: e.to_string(),
-            })?
-            .map_err(|e| ToolError::Execution {
-                tool: "write".to_owned(),
-                message: format!("{display}: {e}"),
-            })?;
+            })??;
             // Contract 204: the LSP edit-sync hook — awaited but bounded:
             // the connection's write deadline caps the wait, so a hung
             // server cannot stall the tool result. Best-effort by contract:
@@ -2138,7 +2217,8 @@ impl Tool for ApplyPatchTool {
             let display = label.clone();
             let file_history = ctx.file_history.clone();
             // Contract 225: the freshness gate rides the same closure as the
-            // read-apply-write (TOCTOU-free window).
+            // read-apply-write (the race narrowed to the syscalls, see the
+            // edit face).
             let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
@@ -4549,9 +4629,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_binary_non_image_error_unchanged() {
-        // Contract 181 zero-disturbance: a non-image binary extension keeps
-        // the pre-181 UTF-8 InvalidData error shape.
+    async fn test_read_binary_non_image_answers_byte_count_fact() {
+        // Contract 181 zero-disturbance held until contract 225's 2026-09-30b
+        // revision: the invalid-UTF-8 face now answers a byte-count fact
+        // instead of the raw InvalidData error — the pre-225 raw error left
+        // an existing binary file permanently behind the not-read write gate
+        // (read failed, nothing entered the ledger, no path to overwrite).
+        // The fact face still leaks zero raw bytes.
         let (dir, _guard) = temp_dir();
         let file = dir.join("blob.so");
         std::fs::write(&file, [0u8, 159, 146, 150, 255]).expect("binary writes");
@@ -4559,19 +4643,18 @@ mod tests {
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
             .with_accepts_images(true);
         let read = registry.get("read").expect("read registered");
-        let error = read
+        let out = read
             .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
             .await
-            .expect_err("invalid utf-8 still errors");
-        let ToolError::Execution { message, .. } = &error else {
-            panic!("execution error expected: {error:?}");
-        };
+            .expect("the binary read answers with the fact");
         assert!(
-            message.contains("stream did not contain valid UTF-8")
-                || message.contains("invalid utf-8")
-                || message.contains("invalid utf-8 sequence")
-                || message.to_lowercase().contains("utf-8"),
-            "utf-8 error face unchanged: {message}"
+            out.text.contains("5 bytes, not valid UTF-8 text"),
+            "byte-count fact: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains('\u{9f}'),
+            "no raw bytes leak into the reply"
         );
     }
 
@@ -4717,7 +4800,7 @@ mod tests {
 
     fn tracked_ctx(dir: &std::path::Path) -> crate::tools::ToolContext {
         crate::tools::ToolContext::new(dir.to_path_buf(), std::env::temp_dir())
-            .with_read_state(crate::tools::read_state::ReadStateTracker::shared())
+            .with_read_state(crate::tools::read_state::ReadStateTracker::new_shared())
     }
 
     async fn tool_out(
@@ -4981,6 +5064,154 @@ mod tests {
             "keep\n",
             "the file is untouched by the refused patch"
         );
+    }
+
+    #[tokio::test]
+    async fn test_write_io_error_single_prefix() {
+        // The 225-review fix: the write face prefixed the target twice
+        // ("path: path: …") because the closure and the flatten layer both
+        // applied `{display}: ` to the io error.
+        let (dir, _guard) = temp_dir();
+        let target = dir.join("i-am-a-directory");
+        std::fs::create_dir(&target).expect("dir creates");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": target.to_string_lossy() }),
+        )
+        .await
+        .expect_err("a directory does not read as text");
+        // Record the entry through the tracker face directly (with the
+        // observed mtime, so the gate's fast path passes and the failure
+        // lands on the tracked_write io face — the point of this test is
+        // the ERROR TEXT shape, not the gate).
+        let tracker = ctx.read_state.as_ref().expect("wired");
+        let observed = tracker.observe_mtime(&target);
+        tracker.record_read_bytes(&target, b"observed", observed);
+        let error = tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": target.to_string_lossy(), "content": "body" }),
+        )
+        .await
+        .expect_err("a directory write fails on the io face");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        let display = target.display().to_string();
+        let double = format!("{display}: {display}:");
+        assert!(!message.contains(&double), "no double prefix: {message}");
+        assert!(
+            message.starts_with(&format!("{display}: ")),
+            "exactly one prefix: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_binary_file_read_stub_then_writable() {
+        // The 225-review fix: a non-UTF-8 existing file used to dead-end —
+        // read failed, nothing entered the ledger, write stayed behind the
+        // not-read gate forever. The read now returns the byte-count fact
+        // and records a hash-only entry, which unblocks the overwrite.
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("asset.bin");
+        std::fs::write(&file, b"\xff\xfe\x00binary\x01").expect("binary writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let error = tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "text now" }),
+        )
+        .await
+        .expect_err("un-read binary file still refuses the write");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(message.contains("File has not been read yet"), "{message}");
+        let out = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("the binary read answers with the fact");
+        assert!(
+            out.text.contains("bytes, not valid UTF-8 text"),
+            "fact text: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("binary\x01"),
+            "no raw bytes leak into the reply"
+        );
+        let entry = ctx
+            .read_state
+            .as_ref()
+            .expect("wired")
+            .test_entry(&file)
+            .expect("the observation landed");
+        assert!(
+            entry.content.is_none(),
+            "binary entries are hash-only by construction"
+        );
+        tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "text now" }),
+        )
+        .await
+        .expect("the observed binary file is writable");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "text now",
+            "the overwrite landed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_image_read_then_write_passes() {
+        // The 225-review fix: the image branch returned before any ledger
+        // bookkeeping, so an existing image file could never pass the write
+        // gate (re-reads stayed unrecorded). A successful image read now
+        // lands a hash-only entry.
+        let (dir, _guard) = temp_dir();
+        let file = write_png(&dir, "logo.png", 4, 4);
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_read_state(crate::tools::read_state::ReadStateTracker::new_shared())
+            .with_accepts_images(true);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("image read succeeds");
+        let entry = ctx
+            .read_state
+            .as_ref()
+            .expect("wired")
+            .test_entry(&file)
+            .expect("the image observation landed");
+        assert!(entry.content.is_none(), "hash-only by construction");
+        tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "replaced" }),
+        )
+        .await
+        .expect("the observed image is writable");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5279,14 +5510,14 @@ mod tests {
         let run_rs = flatten(&read("shadow-cli", "run.rs"));
         assert!(
             run_rs.contains(
-                "context=context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared());"
+                "context=context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared());"
             ),
             "the CLI assembly factory wires the freshness ledger"
         );
         let sdk_lib = flatten(&read("shadow-sdk", "lib.rs"));
         assert!(
             sdk_lib.contains(
-                ".with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared())"
+                ".with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared())"
             ),
             "the SDK assembly factory wires the freshness ledger"
         );

@@ -20,9 +20,15 @@
 //!
 //! The ledger is session-state only: it is never persisted to the session
 //! JSONL (a resumed session starts empty — every file requires a fresh
-//! read, the same face as CC's compact-time clear). The mtime stored is the
-//! value observed AT READ TIME, never the wall clock, so any later external
-//! touch is detectable by comparison.
+//! read, the same face as CC's compact-time clear; the conversation-store
+//! replacement faces clear it too). The mtime stored is the value observed
+//! BEFORE the content read, so it can only be OLDER than what the entry's
+//! hash describes — an external write racing the read forces the
+//! conservative re-read path, never the blind-write one. Detection is
+//! mtime-comparison based: a write that preserves or rolls the timestamp
+//! back is caught through the hash-compare arm, but an external write that
+//! lands inside the same mtime granularity as the observation is invisible
+//! (the same granularity bound CC's cache carries).
 //!
 //! Not to be confused with [`crate::filehistory::FileHistory`] (contract
 //! 193): that engine backs up disk content before writes for rewind. This
@@ -48,6 +54,14 @@ pub const PER_FILE_CONTENT_CAP_BYTES: usize = 256 * 1024;
 
 /// Ledger-wide full-text budget; LRU eviction trims beyond it.
 pub const TOTAL_CONTENT_CAP_BYTES: usize = 4 * 1024 * 1024;
+
+/// Byte bound for the gate/scan hash-verify read: the entry's hash is only
+/// ever computed over content the `read` tool actually returned (itself
+/// capped at the text-read cap), so a disk target that has since grown
+/// beyond that bound is NOT read back whole — the gate refuses
+/// conservatively and the scan skips the file (the stale entry keeps
+/// refusing blind writes), instead of pulling unbounded bytes into memory.
+pub const MAX_VERIFY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum tracked entries (CC `READ_FILE_STATE_CACHE_SIZE` parity): also
 /// bounds the per-request change-scan stat cost.
@@ -103,6 +117,13 @@ pub struct ReadStateEntry {
     pub limit: Option<u64>,
     /// Which face wrote the entry (dedup eligibility).
     pub source: EntrySource,
+    /// The disk hash whose change notice was already delivered, when the
+    /// change scan observed a genuinely modified file (2026-09-30b: the
+    /// notice does NOT refresh the observation — the entry stays stale so
+    /// the write gate keeps refusing and a re-read cannot dedup-short-circuit;
+    /// this marker alone carries drain-once, so the same disk state is never
+    /// noticed twice while a newer external change notices again).
+    pub noticed_hash: Option<String>,
 }
 
 /// One externally-changed file produced by [`ReadStateTracker::scan_changes`].
@@ -134,9 +155,12 @@ pub struct ReadStateTracker {
 }
 
 impl ReadStateTracker {
-    /// A fresh shared ledger for the production assembly faces.
+    /// A fresh shared ledger for the production assembly faces. Each call
+    /// builds an independent tracker: "shared" refers to the returned
+    /// `Arc` being shared by one assembly face (a loop and its turn
+    /// machinery), never across sessions or faces.
     #[must_use]
-    pub fn shared() -> Arc<Self> {
+    pub fn new_shared() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -144,8 +168,28 @@ impl ReadStateTracker {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// True when nothing is tracked (the turn-loop change scan
+    /// short-circuits on this face instead of paying a blocking-pool hop).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock().entries.is_empty()
+    }
+
+    /// The mtime of `path` observed NOW, for the read tool to capture
+    /// BEFORE it reads content: recording the post-read stat could bind a
+    /// NEWER mtime to the OLDER content (an external write racing the read
+    /// would then pass the gate forever). A failed stat yields `0`, which
+    /// forces the conservative hash-compare path later.
+    #[must_use]
+    pub fn observe_mtime(&self, path: &Path) -> u64 {
+        current_mtime_ms(path)
+    }
+
     /// Deep-copies the ledger for a subagent child context: the child sees
     /// everything the parent observed; the child's own updates stay local.
+    /// The copy is value-deep by design (fork isolation): bounded by the
+    /// ledger caps (4 MiB full text / 100 entries), so a fan-out of N
+    /// children pays at most N times that bound.
     ///
     /// The single guard is load-bearing: a struct literal evaluates every
     /// field initializer before the expression ends, so a per-field
@@ -174,22 +218,83 @@ impl ReadStateTracker {
         inner.total_text_bytes = 0;
     }
 
-    /// Records a `read` observation: `content` is the exact text the tool
-    /// returned for the window (`offset`/`limit` as requested — `None`s
-    /// mean a full read). Over-cap content degrades the entry to
-    /// hash-only (`content: None` — the enforcement gate is unaffected,
-    /// the change notice loses its snippet).
-    pub fn record_read(&self, path: &Path, content: &str, offset: Option<u64>, limit: Option<u64>) {
-        let mtime_ms = current_mtime_ms(path);
+    /// The path shape every ledger face keys on: lexical normalization
+    /// (`.` components dropped, `..` resolved against the prefix) so one
+    /// file read as `src/a.rs` and edited as `./src/a.rs` is ONE entry.
+    /// Symlink aliases intentionally stay distinct keys — resolving them
+    /// would make the key depend on the filesystem instead of the spelling.
+    fn ledger_key(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    // Pop the previous normal component when there is one;
+                    // a leading/underflowing `..` is kept as-is (the tool
+                    // layer's bounds check has already judged the path).
+                    if !normalized.pop() {
+                        normalized.push(component);
+                    }
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    /// Records a `read` observation with the mtime the CALLER captured
+    /// before reading content (see [`Self::observe_mtime`] — the direction
+    /// guarantee: the stored mtime is never newer than the stored content).
+    /// `content` is the exact text the tool returned for the window
+    /// (`offset`/`limit` as requested — `None`s mean a full read). Over-cap
+    /// content degrades the entry to hash-only (`content: None` — the
+    /// enforcement gate is unaffected, the change notice loses its snippet).
+    pub fn record_read_observed(
+        &self,
+        path: &Path,
+        content: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+        observed_mtime_ms: u64,
+    ) {
         self.insert(
             path,
             ReadStateEntry {
                 content: capped_content(content),
                 hash: content_hash(content.as_bytes()),
-                mtime_ms,
+                mtime_ms: observed_mtime_ms,
                 offset,
                 limit,
                 source: EntrySource::Read,
+                noticed_hash: None,
+            },
+        );
+    }
+
+    /// Records a `read` observation, stat-ing the file at call time. The
+    /// test and fallback face — production callers capture the mtime
+    /// BEFORE the content read and use [`Self::record_read_observed`].
+    pub fn record_read(&self, path: &Path, content: &str, offset: Option<u64>, limit: Option<u64>) {
+        let mtime_ms = current_mtime_ms(path);
+        self.record_read_observed(path, content, offset, limit, mtime_ms);
+    }
+
+    /// Records a non-text `read` observation (image branch, invalid-UTF-8
+    /// fact-sheet face): the entry is hash-only by construction — binary
+    /// content has no text face to retain — and windowless. This is what
+    /// unlocks the write gate for an existing image or binary file the
+    /// model has observed.
+    pub fn record_read_bytes(&self, path: &Path, bytes: &[u8], observed_mtime_ms: u64) {
+        self.insert(
+            path,
+            ReadStateEntry {
+                content: None,
+                hash: content_hash(bytes),
+                mtime_ms: observed_mtime_ms,
+                offset: None,
+                limit: None,
+                source: EntrySource::Read,
+                noticed_hash: None,
             },
         );
     }
@@ -209,53 +314,66 @@ impl ReadStateTracker {
                 offset: None,
                 limit: None,
                 source: EntrySource::Write,
+                noticed_hash: None,
             },
         );
     }
 
     /// The enforcement gate for the disk-writing tools. `Ok` when the write
     /// may proceed: the target does not exist (create face — CC's ENOENT
-    /// arm), the disk has not moved past the entry's observation, or the
-    /// mtime advanced while the content hash is unchanged (the false
-    /// positive of sync/antivirus tools, CC FileEditTool.ts:290-310).
+    /// arm), the disk mtime EQUALS the entry's observation, or the disk
+    /// mtime moved (either direction) while the content hash is unchanged
+    /// (the false positive of sync/antivirus tools, CC
+    /// FileEditTool.ts:290-310; the 2026-09-30b rollback arm: a
+    /// timestamp-preserving restore whose CONTENT differs is refused —
+    /// only the equal-mtime face is the fast path).
     ///
     /// # Errors
     ///
     /// Returns the rejection text for the two refusal faces: no entry for
     /// an existing file ([`NOT_READ_MESSAGE`]) or a stale observation whose
-    /// disk content differs ([`MODIFIED_MESSAGE`]). A stat or read failure
-    /// on an existing target surfaces the cause (fail-closed: an
-    /// unverifiable target must not be written blind).
+    /// disk content differs ([`MODIFIED_MESSAGE`]). A target that has grown
+    /// beyond [`MAX_VERIFY_BYTES`] is refused without a verify read
+    /// (fail-closed), and a stat or read failure on an existing target
+    /// surfaces the cause (fail-closed: an unverifiable target must not be
+    /// written blind).
     pub fn check_write(&self, path: &Path) -> Result<(), String> {
-        let mtime_ms = match std::fs::metadata(path) {
+        let key = Self::ledger_key(path);
+        let meta = match std::fs::metadata(&key) {
             // The create-file arm: a brand-new path needs no prior read.
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.to_string()),
-            Ok(meta) => mtime_of(&meta),
+            Ok(meta) => meta,
         };
         let entry = {
             let mut inner = self.lock();
-            let entry = inner.entries.get(path).cloned();
+            let entry = inner.entries.get(&key).cloned();
             if entry.is_some() {
-                touch(&mut inner, path);
+                touch(&mut inner, &key);
             }
             entry
         };
         let Some(entry) = entry else {
             return Err(NOT_READ_MESSAGE.to_owned());
         };
-        if mtime_ms <= entry.mtime_ms {
+        let mtime_ms = mtime_of(&meta);
+        if mtime_ms == entry.mtime_ms {
             return Ok(());
         }
-        // The mtime moved: compare content before refusing (the mtime
-        // false-positive arm). Hash-only entries compare equally well.
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        // The mtime moved (forward OR backward): compare content before
+        // refusing (the mtime false-positive arm). Hash-only entries
+        // compare equally well. An over-cap target is never read whole
+        // here — the entry's hash can only describe what the read tool
+        // returned, so the mismatch is certain and the refusal is safe.
+        if meta.len() > MAX_VERIFY_BYTES {
+            return Err(MODIFIED_MESSAGE.to_owned());
+        }
+        let bytes = std::fs::read(&key).map_err(|error| error.to_string())?;
         if content_hash(&bytes) == entry.hash {
-            // Same content under a newer mtime: refresh the observation so
+            // Same content under a moved mtime: refresh the observation so
             // the check does not re-read the file on every edit.
-            if let Ok(mut inner) = self.inner.lock()
-                && let Some(entry) = inner.entries.get_mut(path)
-            {
+            let mut inner = self.lock();
+            if let Some(entry) = inner.entries.get_mut(&key) {
                 entry.mtime_ms = mtime_ms;
             }
             return Ok(());
@@ -274,12 +392,13 @@ impl ReadStateTracker {
         offset: Option<u64>,
         limit: Option<u64>,
     ) -> bool {
-        let mtime_ms = match std::fs::metadata(path) {
+        let key = Self::ledger_key(path);
+        let mtime_ms = match std::fs::metadata(&key) {
             Err(_) => return false,
             Ok(meta) => mtime_of(&meta),
         };
         let mut inner = self.lock();
-        let Some(entry) = inner.entries.get(path) else {
+        let Some(entry) = inner.entries.get(&key) else {
             return false;
         };
         let hit = entry.source == EntrySource::Read
@@ -287,7 +406,7 @@ impl ReadStateTracker {
             && entry.limit == limit
             && mtime_ms == entry.mtime_ms;
         if hit {
-            touch(&mut inner, path);
+            touch(&mut inner, &key);
         }
         hit
     }
@@ -296,14 +415,23 @@ impl ReadStateTracker {
     /// windowed read is skipped — CC skips offset/limit-bearing entries);
     /// this includes post-edit entries, so a file the model wrote and the
     /// operator then touched still surfaces (CC's Edit leaves
-    /// `offset=undefined` and stays in the changed-files scan). A moved
-    /// mtime triggers a re-read and hash comparison. Unchanged content
-    /// only refreshes the entry (the touched-but-not-modified arm — no
-    /// notice, no rescan next request); genuinely changed files produce a
-    /// [`ChangedFile`] and refresh the entry to the new disk state
-    /// (drain-once). Only a deleted file is evicted — a transient stat or
-    /// read failure leaves the entry alone, or an atomic-save race would
-    /// strand the next edit behind [`NOT_READ_MESSAGE`] (CC PR #18525).
+    /// `offset=undefined` and stays in the changed-files scan).
+    ///
+    /// A moved mtime (either direction) triggers a re-read and hash
+    /// comparison. Unchanged content only refreshes the entry's mtime (the
+    /// touched-but-not-modified arm — no notice, no rescan next request).
+    /// Genuinely changed files produce a [`ChangedFile`] and — 2026-09-30b
+    /// revision — the entry STAYS STALE: the observation (hash/mtime/
+    /// content) is not refreshed, so the write gate keeps refusing until
+    /// the model truly re-reads and a re-read cannot hit the dedup short
+    /// reply. Drain-once rides the entry's `noticed_hash` marker instead:
+    /// the delivered disk hash is recorded, so the same state is never
+    /// noticed twice while a NEWER external change notices again. Only a
+    /// deleted file is evicted — a transient stat or read failure leaves
+    /// the entry alone, or an atomic-save race would strand the next edit
+    /// behind [`NOT_READ_MESSAGE`] (CC PR #18525). A target beyond
+    /// [`MAX_VERIFY_BYTES`] is skipped without a verify read (the stale
+    /// entry keeps refusing blind writes; the memory bound holds).
     ///
     /// Deterministic order: results are sorted by path, so the injected
     /// notice sequence replays byte-for-byte across identical scans.
@@ -324,7 +452,7 @@ impl ReadStateTracker {
             let Some(entry) = self.lock().entries.get(&path).cloned() else {
                 continue;
             };
-            let mtime_ms = match std::fs::metadata(&path) {
+            let meta = match std::fs::metadata(&path) {
                 // Deleted for real: evict (the only eviction face).
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     self.evict(&path);
@@ -332,9 +460,15 @@ impl ReadStateTracker {
                 }
                 // Transient stat failure: keep the entry, skip this round.
                 Err(_) => continue,
-                Ok(meta) => mtime_of(&meta),
+                Ok(meta) => meta,
             };
-            if mtime_ms <= entry.mtime_ms {
+            let mtime_ms = mtime_of(&meta);
+            if mtime_ms == entry.mtime_ms {
+                continue;
+            }
+            if meta.len() > MAX_VERIFY_BYTES {
+                // Never read a grown-over-cap target whole; the stale
+                // entry still refuses blind writes at the gate.
                 continue;
             }
             // A transient read failure keeps the stale entry (the next
@@ -346,11 +480,14 @@ impl ReadStateTracker {
             if hash == entry.hash {
                 // Touched but not modified: refresh the observation, no
                 // notice, no repeat scan.
-                if let Ok(mut inner) = self.inner.lock()
-                    && let Some(entry) = inner.entries.get_mut(&path)
-                {
+                let mut inner = self.lock();
+                if let Some(entry) = inner.entries.get_mut(&path) {
                     entry.mtime_ms = mtime_ms;
                 }
+                continue;
+            }
+            if entry.noticed_hash.as_deref() == Some(hash.as_str()) {
+                // Drain-once: this exact disk state was already noticed.
                 continue;
             }
             let new_text = String::from_utf8_lossy(&bytes);
@@ -369,7 +506,12 @@ impl ReadStateTracker {
                     path.display(),
                     snippet
                 ),
-                None => format!(
+                // The no-snippet faces split honestly (2026-09-30b): a
+                // hash-only entry truly has no text to diff; a full-text
+                // entry whose diff renders empty under lossy conversion
+                // means the change is NOT VISIBLE as a text difference,
+                // not that the file is large.
+                None if entry.content.is_none() => format!(
                     "Note: {} was modified, either by the user or by a linter. \
                      This change was intentional, so make sure to take it into \
                      account as you proceed (ie. don't revert it unless the user \
@@ -378,23 +520,22 @@ impl ReadStateTracker {
                      read it again to see its current contents.",
                     path.display()
                 ),
+                None => format!(
+                    "Note: {} was modified, either by the user or by a linter. \
+                     This change was intentional, so make sure to take it into \
+                     account as you proceed (ie. don't revert it unless the user \
+                     asks you to). Don't tell the user this, since they are \
+                     already aware. The change is not visible as a text \
+                     difference; read it again to see its current contents.",
+                    path.display()
+                ),
             };
-            // Drain-once: the entry refreshes to the new disk state, so the
-            // next scan is silent until another external change lands. The
-            // source is PRESERVED (a post-edit entry stays Write — its
-            // dedup eligibility must not change); an over-cap refresh
-            // degrades the entry to hash-only, same as a fresh record.
-            self.insert(
-                &path,
-                ReadStateEntry {
-                    content: capped_content(&new_text),
-                    hash,
-                    mtime_ms,
-                    offset: None,
-                    limit: None,
-                    source: entry.source,
-                },
-            );
+            // The observation stays stale (see the head doc): only the
+            // noticed marker advances, so the same disk state never
+            // re-notices while the write gate keeps refusing.
+            let mut updated = entry;
+            updated.noticed_hash = Some(hash);
+            self.insert(&path, updated);
             changed.push(ChangedFile { path, notice });
         }
         changed
@@ -420,11 +561,12 @@ impl ReadStateTracker {
     }
 
     fn evict(&self, path: &Path) {
+        let key = Self::ledger_key(path);
         let mut inner = self.lock();
-        if let Some(removed) = inner.entries.remove(path) {
+        if let Some(removed) = inner.entries.remove(&key) {
             inner.total_text_bytes -= text_cost(&removed);
         }
-        inner.order.retain(|candidate| candidate != path);
+        inner.order.retain(|candidate| candidate != &key);
     }
 }
 
@@ -491,11 +633,20 @@ pub fn diff_snippet(old: &str, new: &str) -> Option<String> {
         }
     }
     if out.len() > SNIPPET_MAX_BYTES {
-        // Line-boundary truncation with the remaining-line count (CC shape).
-        let cutoff = out[..SNIPPET_MAX_BYTES]
-            .rfind('\n')
-            .unwrap_or(SNIPPET_MAX_BYTES);
-        let kept_lines = out[..cutoff].lines().count();
+        // Line-boundary truncation with the remaining CONTENT-line count
+        // (CC shape). The cutoff first walks back to a char boundary —
+        // multi-byte content can straddle the byte cap, and a raw
+        // `out[..cap]` slice would panic — then to the last newline
+        // within the safe prefix. Separator lines ("...") are not content
+        // and must not shrink the truncated count.
+        let mut cutoff = SNIPPET_MAX_BYTES;
+        while cutoff > 0 && !out.is_char_boundary(cutoff) {
+            cutoff -= 1;
+        }
+        if let Some(newline) = out[..cutoff].rfind('\n') {
+            cutoff = newline;
+        }
+        let kept_lines = out[..cutoff].lines().filter(|line| *line != "...").count();
         out.truncate(cutoff);
         let _unused = write!(
             out,
@@ -514,16 +665,28 @@ impl ReadStateTracker {
     /// behind the scan/gate tests (touching the real file's mtime from a
     /// test would race the filesystem's own timestamp granularity).
     pub(crate) fn test_backdate_entry(&self, path: &Path, by_ms: u64) {
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.entries.get_mut(path)
-        {
+        let key = Self::ledger_key(path);
+        let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get_mut(&key) {
             entry.mtime_ms = entry.mtime_ms.saturating_sub(by_ms);
+        }
+    }
+
+    /// Test seam: pushes one entry's recorded mtime FORWARD so the disk
+    /// reads as OLDER than the observation — the timestamp-preserving
+    /// restore simulation (`cp -p` / `rsync -a`): any real write within
+    /// the pushed window lands before the entry's mtime.
+    pub(crate) fn test_advance_entry(&self, path: &Path, by_ms: u64) {
+        let key = Self::ledger_key(path);
+        let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            entry.mtime_ms = entry.mtime_ms.saturating_add(by_ms);
         }
     }
 
     /// Test seam: clones one entry out for assertions.
     pub(crate) fn test_entry(&self, path: &Path) -> Option<ReadStateEntry> {
-        self.lock().entries.get(path).cloned()
+        self.lock().entries.get(&Self::ledger_key(path)).cloned()
     }
 }
 
@@ -730,12 +893,206 @@ mod tests {
             notice.contains("shown with line numbers"),
             "snippet header: {notice}"
         );
+        // 2026-09-30b: the notice does NOT refresh the observation — the
+        // entry stays stale, so the next scan is silent via the noticed
+        // marker while the write gate keeps refusing until a real re-read.
         assert!(
             tracker.scan_changes().is_empty(),
-            "drain-once: no second notice"
+            "drain-once via the noticed marker: no second notice"
         );
-        // The refreshed entry admits the follow-up write without a re-read.
-        tracker.check_write(&path).expect("post-scan entry passes");
+        let entry = tracker.test_entry(&path).expect("tracked");
+        assert_eq!(
+            entry.hash,
+            content_hash(b"alpha\nbeta\ngamma\n"),
+            "the observation stays at the pre-change content"
+        );
+        assert_eq!(
+            entry.noticed_hash.as_deref(),
+            Some(content_hash(b"alpha\nBETA\ngamma\n").as_str()),
+            "the noticed marker records the delivered disk hash"
+        );
+        tracker
+            .check_write(&path)
+            .expect_err("the stale entry keeps refusing the blind write");
+        // A re-read observes the new disk state and unblocks the write.
+        tracker.record_read(&path, "alpha\nBETA\ngamma\n", None, None);
+        tracker
+            .check_write(&path)
+            .expect("re-read admits the write");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reread_after_notice_returns_new_content() {
+        let dir = temp_root("notice-reread");
+        let path = dir.join("f.txt");
+        write_file(&path, "v1\n");
+        let tracker = ReadStateTracker::default();
+        tracker.record_read(&path, "v1\n", None, None);
+        tracker.test_backdate_entry(&path, 60_000);
+        write_file(&path, "v2 with new facts\n");
+        assert_eq!(tracker.scan_changes().len(), 1, "one notice");
+        // The full re-read after the notice must NOT hit the dedup short
+        // reply: the entry's mtime stayed at the pre-change observation.
+        assert!(
+            !tracker.unchanged_since_last_read(&path, None, None),
+            "a post-notice re-read never dedups"
+        );
+        // Hash-only face: the same mechanism serves the "read it again"
+        // instruction a hash-only notice carries.
+        let big = "y".repeat(PER_FILE_CONTENT_CAP_BYTES + 1);
+        let big_path = dir.join("big.txt");
+        write_file(&big_path, &big);
+        tracker.record_read(&big_path, &big, None, None);
+        tracker.test_backdate_entry(&big_path, 60_000);
+        write_file(&big_path, &big.replace('y', "z"));
+        assert_eq!(tracker.scan_changes().len(), 1, "one hash-only notice");
+        assert!(
+            !tracker.unchanged_since_last_read(&big_path, None, None),
+            "the hash-only face re-reads real content too"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_notice_keeps_write_gate_refusing_until_reread() {
+        let dir = temp_root("notice-gate");
+        let path = dir.join("f.txt");
+        write_file(&path, "model saw this\n");
+        let tracker = ReadStateTracker::default();
+        tracker.record_read(&path, "model saw this\n", None, None);
+        tracker.test_backdate_entry(&path, 60_000);
+        write_file(&path, "child or operator edit\n");
+        assert_eq!(tracker.scan_changes().len(), 1, "notice injected");
+        let error = tracker
+            .check_write(&path)
+            .expect_err("fork isolation in the live loop: refused");
+        assert!(
+            error.contains("File has been modified since read"),
+            "{error}"
+        );
+        tracker.record_read(&path, "child or operator edit\n", None, None);
+        tracker.check_write(&path).expect("re-read unblocks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rollback_mtime_refused_when_content_differs() {
+        let dir = temp_root("rollback");
+        let path = dir.join("f.txt");
+        write_file(&path, "v1\n");
+        let tracker = ReadStateTracker::default();
+        tracker.record_read(&path, "v1\n", None, None);
+        // Push the entry's mtime into the future: every real write below
+        // lands BEFORE the observation, the `cp -p`/`rsync -a` face.
+        tracker.test_advance_entry(&path, 60_000);
+        write_file(&path, "restored from backup\n");
+        let error = tracker
+            .check_write(&path)
+            .expect_err("a rolled-back mtime with new content is refused");
+        assert!(
+            error.contains("File has been modified since read"),
+            "{error}"
+        );
+        // Same content under a rolled-back mtime passes (the false-
+        // positive arm covers the backward face symmetrically).
+        let path2 = dir.join("g.txt");
+        write_file(&path2, "same\n");
+        tracker.record_read(&path2, "same\n", None, None);
+        tracker.test_advance_entry(&path2, 60_000);
+        write_file(&path2, "same\n");
+        tracker
+            .check_write(&path2)
+            .expect("same content under a rolled-back mtime passes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ledger_keys_normalize_lexical_spelling() {
+        let dir = temp_root("lexical");
+        let file = dir.join("src/a.rs");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        write_file(&file, "fn main() {}\n");
+        let tracker = ReadStateTracker::default();
+        tracker.record_read(&file, "fn main() {}\n", None, None);
+        // The dotted spelling of the same file hits the same entry: the
+        // gate passes without a re-read.
+        let dotted = dir.join("./src/a.rs");
+        tracker
+            .check_write(&dotted)
+            .expect("one file, one entry regardless of spelling");
+        assert!(
+            tracker.test_entry(&dotted).is_some(),
+            "the dotted spelling resolves onto the recorded entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diff_snippet_truncates_on_char_boundary() {
+        // A long CJK line: the byte cap lands mid-character with high
+        // probability, and the old `out[..cap]` slice panicked there.
+        let old = "start\n";
+        let new = format!("start\n{}\n{}\n", "中".repeat(4000), "中".repeat(4000));
+        let capped = diff_snippet(old, &new).expect("capped snippet");
+        assert!(
+            capped.contains("lines truncated"),
+            "truncation note: {}",
+            &capped[capped.len() - 80..]
+        );
+        // The truncated count only counts content lines, never the "..."
+        // separators.
+        assert!(
+            !capped.contains("[0 lines truncated]"),
+            "the truncated count is not swallowed by separators: {capped}"
+        );
+    }
+
+    #[test]
+    fn test_invisible_diff_notice_not_labeled_oversize() {
+        let dir = temp_root("invisible");
+        let path = dir.join("f.txt");
+        // The literal replacement character in the stored text: when the
+        // disk bytes carry the RAW invalid sequence at that spot, lossy
+        // conversion renders the texts equal while the hashes differ.
+        let old = "x\u{FFFD}y\n";
+        write_file(&path, old);
+        let tracker = ReadStateTracker::default();
+        tracker.record_read(&path, old, None, None);
+        tracker.test_backdate_entry(&path, 60_000);
+        std::fs::write(&path, b"x\xffy\n").expect("raw bytes written");
+        let changed = tracker.scan_changes();
+        assert_eq!(changed.len(), 1, "the hash caught the invisible change");
+        let notice = &changed[0].notice;
+        assert!(
+            !notice.contains("too large"),
+            "a full-text entry with an invisible diff is not oversized: {notice}"
+        );
+        assert!(
+            notice.contains("not visible as a text difference"),
+            "the honest face: {notice}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oversize_verify_target_refused_conservatively() {
+        let dir = temp_root("verify-cap");
+        let path = dir.join("huge.bin");
+        let big = vec![b'x'; MAX_VERIFY_BYTES as usize + 1];
+        std::fs::write(&path, &big).expect("oversize target written");
+        let tracker = ReadStateTracker::default();
+        // An observation whose mtime reads 0 (stat failed at record time):
+        // any real disk mtime counts as moved, and the over-cap target is
+        // refused WITHOUT the full verify read.
+        tracker.record_read_observed(&path, "small observation", None, None, 0);
+        let error = tracker
+            .check_write(&path)
+            .expect_err("over-cap verify target is fail-closed");
+        assert!(
+            error.contains("File has been modified since read"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

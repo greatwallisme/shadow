@@ -1593,7 +1593,8 @@ pub(crate) fn gated_context(
     // factory, so this is the whole CLI wiring face; the structural
     // guard `test_read_state_wired_at_production_assembly` pins it here
     // and at the SDK factory.
-    context = context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared());
+    context =
+        context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::new_shared());
     context
 }
 

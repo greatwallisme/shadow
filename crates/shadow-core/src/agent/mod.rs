@@ -1148,7 +1148,7 @@ impl AgentLoop {
         // (contract 200 single finalization; 178 anchor rule) — the reset
         // arm of the shared tail: staged spans, request memo, head boundary
         // and priced anchor all die with the replaced store.
-        self.finish_store_replacement(None);
+        self.finish_store_replacement(None, true);
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.
@@ -7866,7 +7866,7 @@ mod tests {
             ],
         ));
         let registry = Arc::new(builtin_registry());
-        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
         let context = Arc::new(
             ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
         );
@@ -7936,7 +7936,7 @@ mod tests {
             ],
         ));
         let registry = Arc::new(builtin_registry());
-        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
         let context = Arc::new(
             ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
         );
@@ -7975,7 +7975,7 @@ mod tests {
             ],
         ));
         let registry = Arc::new(builtin_registry());
-        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
         let context = Arc::new(
             ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
         );
@@ -8034,7 +8034,7 @@ mod tests {
             ],
         ));
         let registry = Arc::new(builtin_registry());
-        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
         let context = Arc::new(
             ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
         );
@@ -8083,7 +8083,7 @@ mod tests {
             ],
         ));
         let registry = Arc::new(builtin_registry());
-        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
         let context = Arc::new(
             ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
         );
@@ -15525,8 +15525,51 @@ mod tests {
             "not a compact face"
         );
         assert_eq!(loop_.provider.name(), provider_before, "not a compact face");
-        assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 8);
+        assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 9);
         assert_eq!(AUDITED_SHARED_SURFACES.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_compaction_clears_read_state() {
+        // Contract 225 (2026-09-30b review fix): the compacted conversation
+        // no longer holds the read results the freshness ledger vouches
+        // for — the whole-round face (rpc `agent.compact` and the SDK
+        // `AgentHarness::compact` share `manual_compaction_round`) must
+        // clear it, or the model writes post-compaction from memory the
+        // ledger wrongly calls fresh.
+        let (cwd, _guard) = temp_cwd();
+        let file = cwd.join("observed.txt");
+        std::fs::write(&file, "model read this\n").expect("writes");
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+        tracker.record_read(&file, "model read this\n", None, None);
+        let generator = Arc::new(ToggledGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(
+                200_000,
+                crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+            ),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("answer")]; 8],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        loop_.inject("before compact").expect("injects");
+        assert!(!tracker.is_empty(), "the observation is recorded");
+        let _ = loop_.manual_compaction_round().await.expect("round runs");
+        assert!(
+            tracker.is_empty(),
+            "the compacted conversation voids the ledger"
+        );
     }
 
     // --- contract 217: skill activation boundary --------------------------

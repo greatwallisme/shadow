@@ -31,14 +31,14 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   已实现（2026-08-20）；TUI 视觉重构 131、输入修复 132/133、config/effort/reasoning 134–139、
   wrap parity 140、bang-shell/补全 141/142、回合边界与模型参数去硬编码 143/144、终端挂断生命周期
   145 全部闭环（HEAD debda5f，2026-08-23）。
-- 27 crate workspace（`crates/shadow-*`），3330 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 27 crate workspace（`crates/shadow-*`），3342 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
 
 # 常用命令
 
 ```bash
 cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
-cargo test --workspace                           # 全量测试（当前 3330 passed）
+cargo test --workspace                           # 全量测试（当前 3342 passed）
 cargo test -p shadow-core                        # 单 crate 全部测试
 cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
 cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
