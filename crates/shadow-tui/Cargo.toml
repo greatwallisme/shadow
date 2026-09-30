@@ -25,6 +25,7 @@ libc = "0.2"
 pulldown-cmark = { workspace = true }
 unicode-width = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+shadow-core = { path = "../shadow-core" }
 
 [dev-dependencies]
 vt100 = { workspace = true }

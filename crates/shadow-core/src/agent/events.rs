@@ -113,6 +113,34 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         event: Event,
     ) -> HookVerdict {
+        if self.hooks.is_some() {
+            // The kind feeds the hook dispatch; borrow it before the move.
+            // No re-entrancy exists: the record kinds dispatch itself may
+            // append (`hook_failed`, `hook_context_injected`) map to NO
+            // hook face, so the nested `dispatch_hooks` returns before any
+            // runner call — the direct call below needs no boxing.
+            let kind = event.kind.clone();
+            let turn_id = event.turn_id.clone();
+            self.emit_event_unhooked(events, event);
+            return self.dispatch_hooks(events, &kind, &turn_id).await;
+        }
+        self.emit_event_unhooked(events, event);
+        HookVerdict::None
+    }
+
+    /// The emission anchor's single push body (contract 224 review F-1;
+    /// shape single-sourced 2026-09-30c — `emit_event` delegates here, so
+    /// the bus/push/mirror ritual has ONE body): bus + mirror + events vec
+    /// in the anchor's exact order, never dispatching hooks. With a runner
+    /// installed the anchor clones the kind/turn-id BEFORE delegating and
+    /// dispatches AFTER the push; without one this is the whole anchor, so
+    /// the unconfigured path still skips the kind/turn-id clones (contract
+    /// 163 zero-overhead bypass). Every kind the tail-injection family
+    /// carries is either face-less by the `hook_face_for` table, or — the
+    /// 224 `UserPrompt` steering line — must NOT re-arm the 163
+    /// `user_prompt_submit` face, which `submit_prompt` alone arms through
+    /// the pending channel taken at the turn head.
+    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
         // The live-bus face renders the image SUMMARY (contract 181
         // revision: base64 never reaches the subscribers — TUI timeline, SDK
         // stream, serve WS — the session JSONL is the single on-disk image
@@ -122,36 +150,6 @@ impl AgentLoop {
         // The producer-side mirror (contract 213 revision): every emitted
         // event lands here no matter which consumer is listening — the bus
         // drops to a slow consumer, the mirror does not.
-        let mirror_event = event.clone();
-        if self.hooks.is_some() {
-            // The kind feeds the hook dispatch; borrow it before the move.
-            // No re-entrancy exists: the record kinds dispatch itself may
-            // append (`hook_failed`, `hook_context_injected`) map to NO
-            // hook face, so the nested `dispatch_hooks` returns before any
-            // runner call — the direct call below needs no boxing.
-            let kind = event.kind.clone();
-            let turn_id = event.turn_id.clone();
-            events.push(event);
-            self.record_event_mirror(mirror_event);
-            return self.dispatch_hooks(events, &kind, &turn_id).await;
-        }
-        events.push(event);
-        self.record_event_mirror(mirror_event);
-        HookVerdict::None
-    }
-
-    /// The injection family's no-hook emission face (contract 224 review
-    /// F-1): bus + mirror + events vec in the anchor's exact order, never
-    /// dispatching hooks. Every kind the tail-injection family carries is
-    /// either face-less by the `hook_face_for` table, or — the 224
-    /// `UserPrompt` steering line — must NOT re-arm the 163
-    /// `user_prompt_submit` face, which `submit_prompt` alone arms through
-    /// the pending channel taken at the turn head. Emission and dispatch
-    /// stay siblings (not delegation) so the hot delta path keeps skipping
-    /// the kind/turn-id clones when no hooks are configured.
-    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
-        let bus_event = Self::project_image_reference_for_bus(event.clone());
-        let _unused = self.event_bus.send(bus_event);
         let mirror_event = event.clone();
         events.push(event);
         self.record_event_mirror(mirror_event);

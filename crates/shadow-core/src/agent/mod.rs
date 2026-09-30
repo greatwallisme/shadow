@@ -10928,8 +10928,10 @@ mod tests {
                     && !line.trim_start_matches([' ', '\t']).starts_with("//")
             })
             .collect();
-        // emit_event's body holds exactly one `events.push(event)`; any other
-        // hit is a regression.
+        // The emission anchor holds exactly one `events.push(event)`; the
+        // anchor's push body is DELEGATED to the no-hook face (224 review
+        // F-1 single-sourcing), so both sibling bodies share the exemption.
+        // Any other hit is a regression.
         let body = production
             .find("fn emit_event(")
             .and_then(|pos| {
@@ -10938,7 +10940,15 @@ mod tests {
                     .map(|end| &production[pos..pos + end])
             })
             .unwrap_or("");
-        if body.contains("events.push(event)") {
+        let unhooked = production
+            .find("fn emit_event_unhooked(")
+            .and_then(|pos| {
+                production[pos..]
+                    .find('}')
+                    .map(|end| &production[pos..pos + end])
+            })
+            .unwrap_or("");
+        if body.contains("events.push(event)") || unhooked.contains("events.push(event)") {
             offenders.retain(|line| line.trim() != "events.push(event);");
         }
         assert!(
@@ -12364,21 +12374,24 @@ mod tests {
     fn test_hooks_dispatched_at_emit_anchor_structural() {
         // Contract 163 critical guard (P-03 mechanized): the emit_event
         // anchor itself dispatches hooks, and the Vec+broadcast structure
-        // inside it is unchanged (the 149 single-emission contract).
+        // inside it is unchanged (the 149 single-emission contract). The
+        // push body is DELEGATED to the no-hook face (224 review F-1
+        // single-sourcing), so the broadcast/Vec assertions read that body.
         let source = include_str!("events.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let body = fn_body_at(production, "async fn emit_event(");
         assert!(
-            body.contains("self.event_bus.send("),
-            "the anchor still broadcasts at the same point"
-        );
-        assert!(
-            body.contains("events.push(event);"),
-            "the anchor still holds the single Vec push (149)"
+            body.contains("self.emit_event_unhooked(events, event)"),
+            "the anchor delegates its single push body to the no-hook face"
         );
         assert!(
             body.contains("self.dispatch_hooks("),
             "the anchor dispatches hooks (P-03 excluded)"
+        );
+        let unhooked = fn_body_at(production, "fn emit_event_unhooked(");
+        assert!(
+            unhooked.contains("self.event_bus.send(") && unhooked.contains("events.push(event);"),
+            "the shared push body still broadcasts and Vec-pushes in anchor order (149)"
         );
     }
 

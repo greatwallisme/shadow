@@ -3,6 +3,7 @@
 pub mod ask;
 pub mod orchestrator;
 pub mod park;
+pub mod queued_prompts;
 pub mod skillgate;
 
 pub use ask::{
@@ -11,6 +12,7 @@ pub use ask::{
 };
 pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator, ToolStartSender};
 pub use park::{ParkResolve, ParkSlot};
+pub use queued_prompts::QueuedPrompts;
 pub use skillgate::{ActiveSkill, SharedSkillGate, SkillGateEntry, SkillGateState};
 
 use std::path::{Path, PathBuf};
@@ -576,7 +578,7 @@ pub struct ToolContext {
     /// ONLY on the main loop's context — the subagent context builder
     /// (`child_context_for`) deliberately never carries it, so a delegated
     /// child turn can never drain the operator's queue. The slot is
-    /// runtime-repointable (`set_queued_prompt_source`) because the
+    /// runtime-repointable (`QueuedPromptSourceSlot::set`) because the
     /// interactive loop refreshes it at every turn entry: the closure bakes
     /// the session id for prompt-history recording, and an in-session
     /// `/resume` fork must never leave a stale one behind.
@@ -824,28 +826,14 @@ impl ToolContext {
     /// Attaches the mid-turn queued-prompt injection source (contract 224) —
     /// MAIN LOOP ONLY: subagent contexts are built field-by-field and never
     /// receive this field, so the attachment can never leak into a child.
-    /// Same injection-point shape as [`Self::with_lsp_diagnostics`].
+    /// Same injection-point shape as [`Self::with_lsp_diagnostics`]; a host
+    /// that re-points the source at runtime goes through
+    /// `self.queued_prompt_source.set` directly (the slot is the single
+    /// runtime face — 224 review F-11 retired the one-line wrappers).
     #[must_use]
     pub fn with_queued_prompt_source(self, source: Arc<QueuedPromptSource>) -> Self {
-        self.set_queued_prompt_source(Some(source));
+        self.queued_prompt_source.set(Some(source));
         self
-    }
-
-    /// (Re)installs the mid-turn queued-prompt injection source at runtime
-    /// (contract 224): the interactive loop refreshes the slot at every
-    /// turn entry so an in-session `/resume` fork never leaves the closure
-    /// holding a stale session id. A poisoned lock is recovered, never
-    /// propagated (same discipline as `set_session_id`).
-    pub fn set_queued_prompt_source(&self, source: Option<Arc<QueuedPromptSource>>) {
-        self.queued_prompt_source.set(source);
-    }
-
-    /// The mid-turn queued-prompt injection source snapshot (contract 224):
-    /// an owned clone so the turn loop never holds the slot lock across an
-    /// await point.
-    #[must_use]
-    pub fn queued_prompt_source(&self) -> Option<Arc<QueuedPromptSource>> {
-        self.queued_prompt_source.get()
     }
 
     /// Stands the file-checkpoint engine down for this context (contract

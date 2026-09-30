@@ -2280,7 +2280,7 @@ impl AgentLoop {
     /// `submit_prompt`'s pending channel. The host decides WHAT may inject
     /// through the source closure; core appends whatever it returns.
     fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
-        let Some(source) = self.context.queued_prompt_source() else {
+        let Some(source) = self.context.queued_prompt_source.get() else {
             return;
         };
         for line in source() {

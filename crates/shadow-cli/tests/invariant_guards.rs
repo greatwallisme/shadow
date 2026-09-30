@@ -107,6 +107,15 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "check_duplicate_for_test",
         "shadow-186 test face over the production pre-handshake duplicate check; the add action is the production caller",
     ),
+    // --- contract-224 (review F-12): the steering queue's preview face
+    // moved to shadow-core with the type; its production caller is the TUI
+    // preview line in shadow-tui, which sits BEHIND render/mod.rs's early
+    // testutil `#[cfg(test)]` split (line 978) and is therefore invisible
+    // to this guard's per-file production scan.
+    (
+        "preview",
+        "shadow-core tools::QueuedPrompts preview; the production caller is shadow-tui render's queued_preview_line, past that file's early testutil split",
+    ),
     // --- contract-201: the isolation-audit helper surface is exported as the
     // crate's public audit face; the 201 guard tests and future assembly-side
     // checks consume it (the inventory constants are the single source the
@@ -821,7 +830,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        43,
+        44,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

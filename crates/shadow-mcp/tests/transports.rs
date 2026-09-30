@@ -258,30 +258,10 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         },
         true,
     );
-    let context = ToolContext {
-        cwd: std::env::temp_dir(),
-        spill_dir: std::env::temp_dir(),
-        permission: Some(Arc::new(AskGate)),
-        approval: None,
-        cancel: std::sync::OnceLock::new(),
-        sandbox: None,
-        subagent: None,
-        timeout: std::time::Duration::from_secs(5),
-        ssh: None,
-        ssh_session: None,
-        bash_command_prefix: None,
-        web_search: None,
-        accepts_images: false,
-        question: None,
-        call_id: None,
-        file_history: None,
-        lsp_edit: None,
-        lsp_diagnostics: None,
-        queued_prompt_source: shadow_core::tools::QueuedPromptSourceSlot::default(),
-        skill_gate: std::sync::OnceLock::new(),
-        project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
-        session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
-    };
+    // The builder path (224 review F-3): core grows pub fields without
+    // breaking this test's compilation again.
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+        .with_permission(Arc::new(AskGate));
     let result = tool
         .run(&context, serde_json::json!({ "message": "hi" }))
         .await;

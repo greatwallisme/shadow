@@ -33,6 +33,13 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
 - 队列单一来源不破：`QueuedPrompts` 内部收敛为共享句柄（Arc + 锁），TUI 的
   Model 与 core 注入源闭包持同一句柄；入队/预览/回填/回合尾排水/回合中注入
   全部经同一队列，无第二数据源
+  <!-- 修订 2026-09-30c（2cfbce1+b4cdf1b 评审 F-12 清偿）: 类型宿主自
+  shadow-tui/render 迁 shadow-core/src/tools/queued_prompts.rs（与注入源槽
+  同域）——224 后该类型是跨 crate steering 单源，宿主在渲染层 crate 意味着
+  后续 serve/rpc steer 接线须依赖渲染栈或再造第二队列；shadow-tui 新增对
+  shadow-core 的依赖边（表现层→领域层，与 sdk/server 同向），TUI 只读该
+  队列渲染预览，决策面不变 -->
+
 - 可注入判定复用 `route_submit`：仅 `SubmitRoute::Prompt` 行进入回合；斜杠命令、
   `!` bang、`exit` 等 Quit 词不注入，保持 223 回合尾排水链的路由语义
   （与 CC isSlashCommand「排队命令路由、不作为文本发模型」同纪律）
@@ -44,17 +51,31 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
   dispatch_hooks），163 的 user_prompt_submit 面仍由 submit_prompt 的 pending
   通道独享、回合头恰跑一次。首实现把注入的 UserPrompt 事件推进了 emit anchor
   （hook_face_for 对该词汇有面），配置的钩子对每条注入行真跑且 prompt 形
-  ContextInjected verdict 被弃——本修订使实现与既定语义一致 -->
+  ContextInjected verdict 被弃——本修订使实现与既定语义一致
+  （2026-09-30c 评审 F-1 清偿: 发射仪式单源化——emit_event 的 push 体委托
+  无 hook 面 emit_event_unhooked（bus 先行、push 先于 dispatch、无 hook
+  路径零 kind/turn-id 克隆的零开销形状全部保留），同文件三份逐字复制的
+  发射仪式收敛为单主体） -->
 - 注入源经 ToolContext 具名槽接线、按回合在 drive_turn 入口刷新：闭包在
   drive_turn 入口由 CLI 安装（捕获共享队列句柄与会话句柄），子代理上下文
   field-by-field 构建永不接收该字段（与 204 lsp_diagnostics 同族结构性门）
+  <!-- 修订 2026-09-30c（评审 F-11 清偿）: 访问面收敛——pub 字段 + 槽原语
+  get/set + 构造期 with_queued_prompt_source builder 三层并存退役为两层:
+  运行期 repoint 直走 slot.set，一行转发包装（set_queued_prompt_source /
+  queued_prompt_source）删除 -->
+
 - 注入行在消费点入史：注入即提交被受理（196 写时机语义的延伸），与回合尾
   排水链的 history::record 同点同形；会话 id 烘焙于回合入口（回合内不变）
   <!-- 修订 2026-09-30b（2cfbce1 评审 F-2/F-3 清偿）: 「同点同形」补全两步——
   召回快照失效（history_nav 复位 + entries 会话标清空）由回合尾收束臂统一补做
   （196 三点单源助手，注入行 Up 可召回）；注入行同步武装 160 prose 门
   （note_user_prompt，消费点 fire-and-forget），recall prefetch 仍为回合入口
-  独有时点（回合中注入的行无本回合召回可预热） -->
+  独有时点（回合中注入的行无本回合召回可预热）
+  （2026-09-30c 评审 F-4/F-5 清偿: 消费点两个 I/O 副作用——history::record
+  曾同步内联在 core 请求组装热路径（阻塞 flock + 全量读），note 曾 spawn 但
+  JoinHandle 丢失使 /quit 丢写——两者收敛为单任务 spawn，句柄入 TUI 侧
+  memory-arms 台账，退出排水面 join 兜底；热路径零阻塞 I/O，退出不丢写，
+  会话内 fire-and-forget 语义不变） -->
 - 消费即出队：被注入的行离开队列，排队预览计数随之归零；未被注入的行
   （命令行及其后行）留在队列
 - Esc 中断（197）不追回已注入行：已注入行是回合会话内容（已持久化），仅
@@ -71,19 +92,24 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
 - crates/shadow-core/src/agent/**
 - crates/shadow-core/src/tools/**
 - crates/shadow-core/src/subagent/tests.rs（「子代理上下文无注入源」场景的宿主测试文件）
-- crates/shadow-mcp/tests/transports.rs（ToolContext 新增 pub 字段令字面构造强制连带；2026-09-30 评审 F-8 补列，204 当轮同因连带过）
+- crates/shadow-mcp/tests/transports.rs（ToolContext 新增 pub 字段令字面构造强制连带；2026-09-30 评审 F-8 补列，204 当轮同因连带过；2026-09-30c 评审 F-3 清偿改走 with_permission builder，字面构造退役）
 - crates/shadow-tui/src/**
+- crates/shadow-tui/Cargo.toml（依赖面新增 shadow-core：队列类型宿主迁 core，2026-09-30c 评审 F-12）
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/history.rs
 - crates/shadow-cli/tests/**
 - specs/shadow-224-tui-queued-steering-injection.spec.md
 - specs/shadow-223-tui-queued-input.spec.md（修订注）
-- specs/shadow-196-tui-prompt-history.spec.md（修订注）
+- specs/shadow-196-tui-prompt-history.spec.md（修订注；2026-09-30c 评审 F-10 增回合尾收束臂场景）
 - specs/shadow-002-core-loop.spec.md（修订注）
 
 ### 禁止做
 - 不改 197 的「运行中 Esc=中断」语义
 - 不改 223 回合尾排水链的语义与代码形状（其为 fallback 到达路径）
+  <!-- 修订 2026-09-30c（评审 F-6 清偿）: 条款绑定的是语义——FIFO 路由、
+  排空至尽、到达路径次序不变；形状级单源化换装（2026-09-30b 已把排水链内
+  召回失效两行换装 invalidate_history_recall 助手，语义逐字节保持）由本注
+  与 223/196 修订注共同授权，后续同类换装随修订注入约 -->
 - 不动 wire schema、EventKind 词表、会话 JSONL 形状、会话版本常量
 - 不引入队列优先级分级或 one-at-a-time 模式
 - 子代理上下文不得获得注入源字段

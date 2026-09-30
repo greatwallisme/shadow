@@ -56,7 +56,11 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
   Handled 为出口搁浅队尾；prompt 提交失败（submit_prompt Err）同样继续排水；
   队列非空时 idle 态零滞留。修订 2026-09-29b（F-2 清偿）: 回合失败（provider
   错误等 Err 面）不排水——剩余队列与中断同形回填编辑栏，护住文本不逐行烧给
-  失败的 provider；spec 排水语义仅覆盖回合完成（Ok 面） -->
+  失败的 provider；spec 排水语义仅覆盖回合完成（Ok 面）
+  修订 2026-09-30c（2cfbce1+b4cdf1b 评审 F-6 清偿）: 排水链内召回失效两行
+  2026-09-30b 换装 invalidate_history_recall 助手为语义保持的单源化形状
+  变更，由 224 边界修订注与本注共同授权——排水语义（FIFO 路由/排空至尽/
+  失败不排水）逐字节不变 -->
 - Esc 恒中断（197 冻结语义不动）；Interrupt 臂置位 cancel 后把队列整体回填
   输入栏——多条以换行拼接、光标移至文本尾、队列清空、即时画一帧（176 Input
   臂 DrawNow 已有）

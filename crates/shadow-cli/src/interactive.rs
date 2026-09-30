@@ -963,6 +963,7 @@ async fn run_tui(
         model.warn_notice(format!("skill skipped: {error}"));
     }
     let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()));
+    let memory_arms = MemoryArms::default();
     let result = event_loop(
         terminal,
         TuiLoop {
@@ -988,8 +989,8 @@ async fn run_tui(
             branch: &branch,
             skills,
             flags: flags.as_deref(),
-            recaller: recaller.as_deref(),
             recaller_shared: recaller.clone(),
+            memory_arms: &memory_arms,
             mcp_background,
             debug_tx,
             startup_prefill: startup.picker_prefill,
@@ -1012,6 +1013,10 @@ async fn run_tui(
     // consolidation AFTER the terminal is restored — memory bookkeeping must
     // never hold the operator's screen hostage, and the single funnel here
     // covers every event_loop exit path.
+    // The 224 consumption arms (review F-5) join first: the drain below
+    // reads the gate they charge, and record-only arms (no recaller
+    // configured) still need their history write joined before teardown.
+    memory_arms.join_all().await;
     if let Some(recaller) = &recaller {
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
@@ -2412,7 +2417,7 @@ pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
 /// queue is a no-op: the draft survives untouched (the interrupt-with-empty-
 /// queue regression face, contract 197).
 fn restore_queue_into_editor(
-    queued: &shadow_tui::render::QueuedPrompts,
+    queued: &shadow_core::tools::QueuedPrompts,
     prompt: &mut crate::editing::LineEdit,
 ) {
     let Some(joined) = queued.restore_joined() else {
@@ -2440,6 +2445,39 @@ fn invalidate_history_recall(
 ) {
     history_nav.reset();
     *history_entries_session = None;
+}
+
+/// The 224 injection consumption point's memory arms (contracts 160/196,
+/// review F-4/F-5): each injected line spawns ONE task carrying both side
+/// effects (the prompt-history record, the 160 prose gate) so the core
+/// request-assembly path never runs the blocking flock/read of
+/// `history::record` inline, and the handles land here so the exit drain
+/// can join them — a fully detached task would be dropped by runtime
+/// teardown and the arm lost. Completed handles linger until exit; awaiting
+/// one is immediate.
+#[derive(Clone, Default)]
+struct MemoryArms(std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>);
+
+impl MemoryArms {
+    /// Registers one spawned consumption task.
+    fn arm(&self, handle: tokio::task::JoinHandle<()>) {
+        match self.0.lock() {
+            Ok(mut arms) => arms.push(handle),
+            Err(poisoned) => poisoned.into_inner().push(handle),
+        }
+    }
+
+    /// Awaits every registered arm. The exit drain joins BEFORE the 160
+    /// extraction drain reads the gate these arms charge.
+    async fn join_all(&self) {
+        let handles = match self.0.lock() {
+            Ok(mut arms) => std::mem::take(&mut *arms),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
 }
 
 /// The preview-page cap (contract 192): the tail projection never renders
@@ -3329,12 +3367,15 @@ struct TuiLoop<'a> {
     /// Contract 221: the session's runtime feature flags (`None` under the
     /// Minimal profile, contract 207) — the `/experimental` arm's state.
     flags: Option<&'a shadow_flags::FlagState>,
-    recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
     /// Contract 224 (review F-3): the SHARED recaller handle — the per-turn
     /// injection closure needs an owned `Arc` to arm the 160 prose gate at
-    /// the consumption point (`note_user_prompt` fires fire-and-forget);
-    /// the borrow above keeps serving the turn-entry faces unchanged.
+    /// the consumption point; the turn-entry faces read it through
+    /// `as_deref` (review F-9 collapsed the duplicate borrow field — one
+    /// handle, one derivation).
     recaller_shared: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
+    /// Contract 224 (review F-4/F-5): the consumption arms ledger — one
+    /// spawned task per injected line, joined by the exit drain.
+    memory_arms: &'a MemoryArms,
     /// Contract 186: the background MCP wiring rides the loop; its arm lands
     /// the registration (declaration order), the prompt rebuild and the
     /// timeline notices, then feeds the `/mcp` panel (contract 183; the
@@ -3403,14 +3444,17 @@ async fn event_loop(
         runtime_effort,
         branch,
         skills,
-        recaller,
         recaller_shared,
+        memory_arms,
         mut mcp_background,
         debug_tx,
         startup_prefill,
         mut title_pending,
         flags,
     } = ctx;
+    // Review F-9: the turn-entry faces read the SHARED handle through one
+    // derivation — no second field can drift from it.
+    let recaller = recaller_shared.as_deref();
     // Contract 191 (2026-09-23 face): the stderr drain of the memory arms'
     // live-only traces — subscribed HERE so probes sent while a turn or the
     // idle window runs are retained by the broadcast and drained on the next
@@ -4664,6 +4708,7 @@ async fn event_loop(
                                 &mut question_rx,
                                 tool_context,
                                 recaller_shared.clone(),
+                                memory_arms,
                                 history.as_ref(),
                                 &mut rx,
                                 shutdown_rx.clone(),
@@ -5655,6 +5700,7 @@ async fn drive_turn(
     question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
+    memory_arms: &MemoryArms,
     history: Option<&shadow_rollout::HistoryLog>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -5667,43 +5713,53 @@ async fn drive_turn(
     // Contract 224: install the mid-turn injection source for THIS turn.
     // The closure drains the Model's shared queue (the single source — no
     // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
-    // runs and quit words stay for the 223 turn-end chain), records prompt
-    // history at the consumption point and arms the 160 prose gate
-    // (review F-3). Re-installed every turn so the baked session id can
-    // never go stale across an in-session /resume.
-    tool_context.set_queued_prompt_source(Some(std::sync::Arc::new({
-        let queue = model.queued.clone();
-        let history = history.cloned();
-        let session = session_id.map(str::to_owned);
-        let recall = recaller.clone();
-        // Captured on the driver's runtime: the spawned note below rides
-        // the session runtime even though core invokes the source inline.
-        let spawner = tokio::runtime::Handle::current();
-        move || {
-            let lines = queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
-            for line in &lines {
-                crate::history::record(
-                    history.as_ref(),
-                    line,
-                    session.as_deref(),
-                    chrono::Utc::now(),
-                );
-                // Contract 224 review F-3: an injected line is an accepted
-                // user prompt — it arms the 160 prose gate at the SAME
-                // consumption point that records history (the 223 drain
-                // chain arms its lines at the drive_turn entry; this is
-                // the injection family's face of the same ritual).
-                if let Some(recaller) = recall.as_ref() {
-                    let recaller = std::sync::Arc::clone(recaller);
+    // runs and quit words stay for the 223 turn-end chain) and hands BOTH
+    // consumption side effects to one spawned task per line — the core
+    // request-assembly path never runs the blocking history I/O inline
+    // (review F-4), and the handles land in the arms ledger so the exit
+    // drain can join them (review F-5). Re-installed every turn so the
+    // baked session id can never go stale across an in-session /resume.
+    tool_context
+        .queued_prompt_source
+        .set(Some(std::sync::Arc::new({
+            let queue = model.queued.clone();
+            let history = history.cloned();
+            let session = session_id.map(str::to_owned);
+            let recall = recaller.clone();
+            let arms = memory_arms.clone();
+            // Captured on the driver's runtime: the spawned arm below rides
+            // the session runtime even though core invokes the source inline.
+            let spawner = tokio::runtime::Handle::current();
+            move || {
+                let lines =
+                    queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
+                for line in &lines {
+                    // Contract 224 review F-3: an injected line is an accepted
+                    // user prompt — BOTH consumption effects fire at this one
+                    // consumption point (the 196 history record and the 160
+                    // prose gate; the 223 drain chain arms its lines at the
+                    // drive_turn entry — this is the injection family's face
+                    // of the same ritual).
                     let line = line.clone();
-                    spawner.spawn(async move {
-                        recaller.note_user_prompt(&line).await;
-                    });
+                    let history = history.clone();
+                    let session = session.clone();
+                    let recall = recall.clone();
+                    let arms = arms.clone();
+                    arms.arm(spawner.spawn(async move {
+                        crate::history::record(
+                            history.as_ref(),
+                            &line,
+                            session.as_deref(),
+                            chrono::Utc::now(),
+                        );
+                        if let Some(recaller) = recall.as_deref() {
+                            recaller.note_user_prompt(&line).await;
+                        }
+                    }));
                 }
+                lines
             }
-            lines
-        }
-    })));
+        })));
     // Submit the prompt through the single entry: inject plus the
     // matching UserPrompt event in one call (contract 076).
     // Contract 160 revision: the recall prefetch rides the
@@ -13574,10 +13630,14 @@ mod tests {
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-        let install = non_test
-            .find("set_queued_prompt_source(Some(std::sync::Arc::new(")
+        // Whitespace-flattened scan: rustfmt may wrap the chained install
+        // call (and any needle's line) across lines — a single-line needle
+        // would break on the first reformat.
+        let flat: String = non_test.chars().filter(|c| !c.is_whitespace()).collect();
+        let install = flat
+            .find("queued_prompt_source.set(Some(std::sync::Arc::new(")
             .expect("the turn-entry injection installation");
-        let block = &non_test[install..non_test.len().min(install + 2000)];
+        let block = &flat[install..flat.len().min(install + 2000)];
         assert!(
             block.contains("model.queued.clone()"),
             "the closure drains the Model's shared queue handle: {block:?}"
@@ -13587,7 +13647,7 @@ mod tests {
             "the drain takes the head prompt run: {block:?}"
         );
         assert!(
-            block.contains("route_submit(line), SubmitRoute::Prompt"),
+            block.contains("route_submit(line),SubmitRoute::Prompt"),
             "only Prompt-routed lines may inject: {block:?}"
         );
         assert!(
@@ -19165,14 +19225,17 @@ mod tests {
         // unsubmitted mid-turn draft (FIFO age order, newline-joined, caret
         // at the tail), so text typed mid-turn survives both faces; an empty
         // queue is a no-op that leaves the draft untouched (197 regression).
-        let queued = shadow_tui::render::QueuedPrompts::default();
+        let queued = shadow_core::tools::QueuedPrompts::default();
         assert!(queued.push("alpha".to_owned()));
         assert!(queued.push("beta".to_owned()));
         let mut prompt = crate::editing::LineEdit::from_text("todo notes");
         super::restore_queue_into_editor(&queued, &mut prompt);
         assert_eq!(prompt.text(), "alpha\nbeta\ntodo notes");
         assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
-        assert!(queued.is_empty(), "the queue empties into the editor");
+        assert!(
+            queued.preview().is_none(),
+            "the queue empties into the editor"
+        );
         // A blank draft is absorbed (no leading/trailing blank line).
         assert!(queued.push("alpha".to_owned()));
         let mut bare = crate::editing::LineEdit::from_text("");

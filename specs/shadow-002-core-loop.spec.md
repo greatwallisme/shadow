@@ -24,7 +24,9 @@ core 是「无 UI 的状态机」，TUI / headless / 远程 / SDK 都只是它�
   非循环头迭代计数——「循环头必刚落工具结果」由构造保证），经 ToolContext
   注入源槽取行、以 emit_tail_injection × UserPrompt 纯尾部追加进当前回合
   （与 204 LSP 注入同族同位，drain-once；注入族尾带发射走无 hook 派发面，
-  163 user_prompt_submit 面由 submit_prompt 独享——评审 F-1）；子代理上下文
+  163 user_prompt_submit 面由 submit_prompt 独享——评审 F-1；2026-09-30c
+  F-1 清偿: 发射仪式单源化，emit_event 的 push 体委托无 hook 面
+  emit_event_unhooked，push 先于 dispatch 与无 hook 零克隆形状保留）；子代理上下文
   结构性无源，回合尾排水链（223）不受影响）
 - 确定性测试：`mock provider` 与录制转录（fixture）喂给 core，无网络、可复现
 - 主循环仅依赖 provider 能力抽象与 ToolRegistry 接口，不感知厂商差异

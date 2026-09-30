@@ -1589,13 +1589,7 @@ mod live_stream_gateway {
                 hits: Arc::clone(&hits),
                 bodies: Arc::clone(&bodies),
             });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("gateway serves");
-        });
+        let port = serve_gateway(app).await;
         Gateway { port, hits, bodies }
     }
 }
@@ -1786,13 +1780,25 @@ async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
 /// submits the first prompt, leaving the turn in flight (the finish frame
 /// held back). Returns the gateway (the hits/bodies probes included), the
 /// child guard and the output reader.
-async fn parked_turn() -> (live_stream_gateway::Gateway, ChildGuard, OutputReader) {
-    let gateway = live_stream_gateway::start().await;
-    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
-    let mut guard = ChildGuard(Some(child));
-    let child = guard.0.as_mut().expect("child");
+/// Boots shadow against a gateway and returns the guarded child, the reader
+/// and the boot frame (the occurrence-delta baseline) once the input line
+/// rendered — the shared assembly of this file's parked boots (review F-7:
+/// one orchestration for every boot shape).
+fn booted_child(
+    port: u16,
+    spawn: impl FnOnce(u16) -> (std::process::Child, OutputReader),
+) -> (ChildGuard, OutputReader, String) {
+    let (child, reader) = spawn(port);
+    let guard = ChildGuard(Some(child));
     let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+    (guard, reader, boot)
+}
+
+async fn parked_turn() -> (live_stream_gateway::Gateway, ChildGuard, OutputReader) {
+    let gateway = live_stream_gateway::start().await;
+    let (mut guard, reader, _) = booted_child(gateway.port, spawn_shadow_with_gateway);
+    let child = guard.0.as_mut().expect("child");
     child
         .stdin
         .as_mut()
@@ -2151,8 +2157,7 @@ async fn wait_hits(gateway: &live_stream_gateway::Gateway, n: usize) {
 /// wide-project variant serves the history face) and submits the opening
 /// prompt; returns once the first request (the read tool call) is parked —
 /// the turn is running, so mid-turn typing queues. The boot string is
-/// returned for occurrence-delta baselines (review F-10: one orchestration
-/// for both boot shapes).
+/// returned for occurrence-delta baselines.
 async fn parked_steer_turn_with(
     spawn: impl FnOnce(u16) -> (std::process::Child, OutputReader),
 ) -> (
@@ -2162,12 +2167,8 @@ async fn parked_steer_turn_with(
     String,
 ) {
     let gateway = live_stream_gateway::start_steer().await;
-    let (child, reader) = spawn(gateway.port);
-    let mut guard = ChildGuard(Some(child));
-    let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
-    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
-    type_line(child, "explore the repo\r");
+    let (mut guard, reader, boot) = booted_child(gateway.port, spawn);
+    type_line(guard.0.as_mut().expect("child"), "explore the repo\r");
     wait_hits(&gateway, 1).await;
     (gateway, guard, reader, boot)
 }
@@ -2266,6 +2267,48 @@ async fn test_injected_prompt_recorded_in_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_injected_line_recallable_after_turn() {
+    // Contract 196 (review F-10): the turn-end invalidation arm covers the
+    // 224 injection consumption point — the recall snapshot went stale when
+    // the closure recorded history behind the loop's back, and the arm
+    // resets it, so Up right after the turn recalls the injected line at
+    // the same face an idle submit has. The queued line is ONE word: a
+    // recalled editor row paints as word runs (the space cell is never
+    // repainted), so a multi-word needle would split across runs.
+    let base = std::env::temp_dir().join(format!("shadow-224-recall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("project dir creates");
+    std::fs::write(base.join("notes.txt"), "note\n").expect("notes fixture writes");
+    let (gateway, mut guard, reader, boot) =
+        parked_steer_turn_with(|port| spawn_shadow_with_gateway_wide_in(port, &base)).await;
+    type_line(guard.0.as_mut().expect("child"), "steer\r");
+    wait_for(&reader, "1 queued", Duration::from_secs(5));
+    release_steer_a(gateway.port).await;
+    wait_body_containing(&gateway, "steer").await;
+    release_steer_b(gateway.port).await;
+    wait_idle_arrival(&reader, boot.matches("idle").count(), "the injected turn");
+    // Up recalls the newest history record — the injected line. A THIRD
+    // contiguous render (enqueue preview + timeline user block came first;
+    // word-run typing never lands contiguous).
+    let before = reader.snapshot().matches("steer").count();
+    type_line(guard.0.as_mut().expect("child"), "\x1b[A");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = reader.snapshot();
+        if now.matches("steer").count() > before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the injected line never recalled (steer x{}): {now:?}",
+            now.matches("steer").count(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_queued_command_not_injected_mid_turn() {
     // Contract 224: a queued COMMAND line never rides the running turn —
     // route_submit classifies it out of the injection drain — and it still
@@ -2358,11 +2401,8 @@ async fn test_turn_failure_restores_queue_without_injection() {
     // queued line never injects (one request total) and restores into the
     // editor per the 223 failure arm.
     let gateway = live_stream_gateway::start_fail().await;
-    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
-    let mut guard = ChildGuard(Some(child));
+    let (mut guard, reader, _) = booted_child(gateway.port, spawn_shadow_with_gateway);
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
-    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
     type_line(child, "hello\r");
     wait_hits(&gateway, 1).await;
     type_line(child, "steer now\r");
