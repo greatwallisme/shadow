@@ -23,6 +23,9 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
   steering 事实由事件携带的 turn_id 与 seq 位置可导出；零 wire schema、零
   EventKind 词表、零会话版本变化。044 的 `EventKind::Steer`（程序化
   `[system instruction]` 控制面）不复用
+  <!-- 修订 2026-09-30b（2cfbce1 评审 F-9 清偿）: pty 集成面同名测试更名
+  test_queued_prompt_injects_at_tool_boundary_pty，本场景（core wire 面）的
+  选择器回到单一证明，--code . 全仓扫描下不再两层同名互为背书 -->
 - 注入点=core `drive_turn` 请求循环头、自第二次迭代起：迭代 1 是回合首请求
   （无工具结果可依据），迭代 2+ 的上一迭代刚落了工具结果——与 CC 快照点同形，
   也与 204 LSP 注入同位同族（emit_tail_injection 单源）；每请求至多排空一次，
@@ -36,11 +39,22 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
 - 注入为纯尾部追加：既有消息序列逐字节不变，注入行以 user 角色 push 至消息尾
   （缓存前缀纪律）；hook 面天然为零（user_prompt_submit 挂点由 submit_prompt
   独享置位，注入路径不置位）
+  <!-- 修订 2026-09-30b（2cfbce1 评审 F-1 清偿）: 「hook 面天然为零」由发射面
+  执法——注入族的尾带发射走无 hook 派发面（bus/mirror/events 三面同序，不进
+  dispatch_hooks），163 的 user_prompt_submit 面仍由 submit_prompt 的 pending
+  通道独享、回合头恰跑一次。首实现把注入的 UserPrompt 事件推进了 emit anchor
+  （hook_face_for 对该词汇有面），配置的钩子对每条注入行真跑且 prompt 形
+  ContextInjected verdict 被弃——本修订使实现与既定语义一致 -->
 - 注入源经 ToolContext 具名槽接线、按回合在 drive_turn 入口刷新：闭包在
   drive_turn 入口由 CLI 安装（捕获共享队列句柄与会话句柄），子代理上下文
   field-by-field 构建永不接收该字段（与 204 lsp_diagnostics 同族结构性门）
 - 注入行在消费点入史：注入即提交被受理（196 写时机语义的延伸），与回合尾
   排水链的 history::record 同点同形；会话 id 烘焙于回合入口（回合内不变）
+  <!-- 修订 2026-09-30b（2cfbce1 评审 F-2/F-3 清偿）: 「同点同形」补全两步——
+  召回快照失效（history_nav 复位 + entries 会话标清空）由回合尾收束臂统一补做
+  （196 三点单源助手，注入行 Up 可召回）；注入行同步武装 160 prose 门
+  （note_user_prompt，消费点 fire-and-forget），recall prefetch 仍为回合入口
+  独有时点（回合中注入的行无本回合召回可预热） -->
 - 消费即出队：被注入的行离开队列，排队预览计数随之归零；未被注入的行
   （命令行及其后行）留在队列
 - Esc 中断（197）不追回已注入行：已注入行是回合会话内容（已持久化），仅
@@ -56,6 +70,8 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
 ### 允许修改
 - crates/shadow-core/src/agent/**
 - crates/shadow-core/src/tools/**
+- crates/shadow-core/src/subagent/tests.rs（「子代理上下文无注入源」场景的宿主测试文件）
+- crates/shadow-mcp/tests/transports.rs（ToolContext 新增 pub 字段令字面构造强制连带；2026-09-30 评审 F-8 补列，204 当轮同因连带过）
 - crates/shadow-tui/src/**
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/history.rs

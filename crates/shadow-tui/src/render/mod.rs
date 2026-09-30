@@ -1833,8 +1833,12 @@ impl EffortLevel {
 /// no second data source can appear. Interior-shared (`Arc` + lock) because
 /// the injection closure runs inside the core loop while the UI keeps its
 /// own clone; a poisoned lock is recovered, never propagated (its interior
-/// stays valid — same discipline as the session-id cell). Pure display-side
-/// state: nothing here reaches the session file or the wire.
+/// stays valid — same discipline as the session-id cell). Display-side in
+/// SHAPE only: the lines themselves cross the crate boundary by design —
+/// an injected line rides the provider request and persists as a
+/// `UserPrompt` event plus a prompt-history record (contract 224/196; the
+/// pre-224 "nothing reaches the wire" wording retired as false, review
+/// F-7).
 #[derive(Debug, Default, Clone)]
 pub struct QueuedPrompts {
     lines: std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
@@ -1891,11 +1895,19 @@ impl QueuedPrompts {
         let mut lines = self.lock();
         let mut taken = Vec::new();
         while lines.front().is_some_and(|head| take(head)) {
-            if let Some(line) = lines.pop_front() {
-                taken.push(line);
-            }
+            taken.extend(lines.pop_front());
         }
         taken
+    }
+
+    /// One locked snapshot of the preview face (contract 224 review F-6):
+    /// the count and the newest line leave the SAME lock acquisition, so a
+    /// core-side drain between two reads can never render a torn frame
+    /// ("0 queued · steer now"). `None` when the queue is empty.
+    #[must_use]
+    pub fn preview(&self) -> Option<(usize, String)> {
+        let lines = self.lock();
+        Some((lines.len(), lines.back().cloned()?))
     }
 
     /// Queued line count (the preview's counter).
@@ -6808,11 +6820,14 @@ impl Renderer {
     /// newlines flatten to a visible separator — a bare `\n` is filtered
     /// out by the grapheme renderer and would jam the line's words
     /// together, misrepresenting the queued text.
+    /// Contract 224 review F-6: count and sample leave ONE lock
+    /// acquisition (`QueuedPrompts::preview`) — a core-side drain between
+    /// two reads can never render a torn "0 queued · steer now" frame.
     fn queued_preview_line(&self, model: &Model, width: u16) -> Option<Line<'static>> {
         use unicode_width::UnicodeWidthStr as _;
-        let latest = model.queued.latest()?;
+        let (count, latest) = model.queued.preview()?;
         let flat = latest.replace('\n', " | ");
-        let mut text = format!("{} queued · {flat}", model.queued.len());
+        let mut text = format!("{count} queued · {flat}");
         let max = usize::from(width);
         if text.width() > max {
             let head = truncate_to_width(&text, max.saturating_sub(1));
@@ -12046,6 +12061,20 @@ mod tests {
             queue.drain_while(|_| true).is_empty(),
             "draining an empty queue is a no-op"
         );
+    }
+
+    #[test]
+    fn test_queue_preview_snapshot_is_single_lock() {
+        // Contract 224 review F-6: the preview snapshot pairs the count and
+        // the newest line from ONE lock acquisition — the pair is always
+        // consistent, and an empty queue previews nothing.
+        let queue = super::QueuedPrompts::default();
+        assert!(queue.preview().is_none(), "an empty queue previews nothing");
+        assert!(queue.push("alpha".to_owned()));
+        assert!(queue.push("beta".to_owned()));
+        let (count, latest) = queue.preview().expect("non-empty snapshot");
+        assert_eq!(count, 2);
+        assert_eq!(latest, "beta");
     }
 
     #[test]

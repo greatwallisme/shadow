@@ -353,8 +353,7 @@ impl AgentLoop {
                 // message store gains one user message, the session list
                 // one persisted record — both faces replay identically on
                 // resume. The submitted prompt text is untouched.
-                self.emit_tail_injection(&mut events, &turn_id, content, kind)
-                    .await;
+                self.emit_tail_injection(&mut events, &turn_id, content, kind);
             }
         }
         let now = self.clock.now();
@@ -378,8 +377,7 @@ impl AgentLoop {
                 topics: notice.topics,
                 content: body.clone(),
             };
-            self.emit_tail_injection(&mut events, &turn_id, body, kind)
-                .await;
+            self.emit_tail_injection(&mut events, &turn_id, body, kind);
         }
         let started = Event {
             seq: next_seq(&events),
@@ -737,10 +735,11 @@ impl AgentLoop {
         // Mid-turn queued-prompt injection gate (contract 224): the FIRST
         // iteration assembles the turn's own opening request — no tool
         // results exist to react to, and the 223 turn-end drain chain owns
-        // that arrival path. Every later iteration follows a COMPLETED
-        // provider phase, i.e. tool results just joined the message list
-        // (the loop only re-enters its head after a tool phase; a final
-        // text phase exits) — the CC snapshot point, query.ts:1654-1696.
+        // that arrival path. The flag arms AT THE TOOL-RESULT JOIN (right
+        // after `execute_tool_calls`, review F-4) — the phase essence, not
+        // an iteration count — so any future loop-body arm that skips tool
+        // execution can never flip it: the loop head reads the CC snapshot
+        // point, query.ts:1654-1696, only when tool results just landed.
         let mut after_tool_results = false;
         loop {
             if self.is_cancelled() {
@@ -759,7 +758,7 @@ impl AgentLoop {
             // context never carries `lsp_diagnostics` (the child builder
             // skips the field), so the 仅主循环 gate is structural: a
             // child turn reads `None` here and pays one branch.
-            self.lsp_diagnostics_before_request(turn_id, events).await;
+            self.lsp_diagnostics_before_request(turn_id, events);
             // Mid-turn queued-prompt injection (contract 224): queued prompt
             // lines join THIS turn's next request as tail user messages,
             // after the LSP block so the operator's text stays the last
@@ -767,9 +766,8 @@ impl AgentLoop {
             // it returns, so provider retries and the 198 recovery chain
             // re-read the appended messages instead of re-draining.
             if after_tool_results {
-                self.queued_prompts_before_request(turn_id, events).await;
+                self.queued_prompts_before_request(turn_id, events);
             }
-            after_tool_results = true;
             let phase = loop {
                 match self
                     .run_provider_phase(turn_id, events, &mut text_index)
@@ -968,6 +966,10 @@ impl AgentLoop {
             // 044).
             self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
+            // The 224 injection gate arms here — tool results just joined
+            // the message list (the CC snapshot point), not at the loop
+            // head by iteration count (review F-4).
+            after_tool_results = true;
             self.messages.mark_sent();
             self.publish_ctx_snapshot();
             // Track the assistant timestamp for the time-based micro-compaction
@@ -2024,7 +2026,7 @@ impl AgentLoop {
             // snapshot → emit. The seq is drawn from `events` either way,
             // so normalizing the old emit-first order changes nothing on
             // the wire.
-            self.emit_tail_injection(events, turn_id, body, kind).await;
+            self.emit_tail_injection(events, turn_id, body, kind);
         }
     }
 
@@ -2100,14 +2102,13 @@ impl AgentLoop {
         })
         .await
         .unwrap_or_default();
-        self.inject_task_reminder_with_items(turn_id, &items, events)
-            .await;
+        self.inject_task_reminder_with_items(turn_id, &items, events);
     }
 
     /// The snapshot-consuming half of the boundary: applies the open-work
     /// gate and, when it holds, emits the one reminder (contract 174
     /// revision). Both windows restart after a fired reminder.
-    async fn inject_task_reminder_with_items(
+    fn inject_task_reminder_with_items(
         &mut self,
         turn_id: &str,
         items: &[shadow_protocol::TaskSnapshot],
@@ -2137,7 +2138,7 @@ impl AgentLoop {
         let kind = EventKind::TodoReminderInjected {
             content: body.clone(),
         };
-        self.emit_tail_injection(events, turn_id, body, kind).await;
+        self.emit_tail_injection(events, turn_id, body, kind);
         // The window restarts after a fired reminder (no-stacking rule;
         // this same reset is what keeps two reminders >= threshold apart —
         // the interval floor rides this window).
@@ -2249,7 +2250,7 @@ impl AgentLoop {
     /// the CC-parity gain. Drain-once semantics keep retries byte-stable:
     /// a rebuilt request re-reads the already-appended message instead of
     /// re-draining an emptied buffer.
-    async fn lsp_diagnostics_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+    fn lsp_diagnostics_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         if let Some(source) = self.context.lsp_diagnostics.as_ref()
             && let Some(round) = source.drain_diagnostics_block()
         {
@@ -2265,7 +2266,7 @@ impl AgentLoop {
                 summary: round.summary,
                 preview: round.preview,
             };
-            self.emit_tail_injection(events, turn_id, body, kind).await;
+            self.emit_tail_injection(events, turn_id, body, kind);
         }
     }
 
@@ -2274,10 +2275,11 @@ impl AgentLoop {
     /// request as tail user messages — the CC steering shape, one
     /// `UserPrompt` event per line so every face (timeline, session JSONL,
     /// resume replay, audit) treats them like any submitted prompt. The
-    /// hook face stays zero: `user_prompt_submit` arms only through
-    /// `submit_prompt`, never through this drain. The host decides WHAT may
-    /// inject through the source closure; core appends whatever it returns.
-    async fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+    /// hook face stays zero BY EMISSION (review F-1): the event rides the
+    /// no-hook face, so `user_prompt_submit` keeps arming only through
+    /// `submit_prompt`'s pending channel. The host decides WHAT may inject
+    /// through the source closure; core appends whatever it returns.
+    fn queued_prompts_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         let Some(source) = self.context.queued_prompt_source() else {
             return;
         };
@@ -2286,19 +2288,23 @@ impl AgentLoop {
                 text: line.clone(),
                 images: Vec::new(),
             };
-            self.emit_tail_injection(events, turn_id, line, kind).await;
+            self.emit_tail_injection(events, turn_id, line, kind);
         }
     }
 
     /// The tail-reminder injection ritual (single source for the
-    /// 172/174/184-hook/204 family, review round #10): the body lands as
-    /// ONE tail user message, the ctx snapshot republishes, and the
+    /// 172/174/184-hook/204/224 family, review round #10): the body lands
+    /// as ONE tail user message, the ctx snapshot republishes, and the
     /// announcement event is emitted — always in this order, so the
     /// message store and the session log stay in lockstep and every
-    /// injection replays byte-for-byte on resume. Callers build the body
-    /// (system-reminder wrap or pre-shaped hook content) and the event
-    /// kind (which usually carries a clone of the body).
-    async fn emit_tail_injection(
+    /// injection replays byte-for-byte on resume. The event rides the
+    /// NO-HOOK emission face (review F-1): the family's kinds are either
+    /// face-less records or, for the 224 steering line, must not re-arm
+    /// the 163 `user_prompt_submit` face that `submit_prompt` alone arms.
+    /// Callers build the body (system-reminder wrap or pre-shaped hook
+    /// content) and the event kind (which usually carries a clone of the
+    /// body).
+    fn emit_tail_injection(
         &mut self,
         events: &mut Vec<Event>,
         turn_id: &str,
@@ -2308,7 +2314,7 @@ impl AgentLoop {
         self.messages.push(ChatMessage::text("user", body));
         self.publish_ctx_snapshot();
         let seq = next_seq(events);
-        self.emit_event(
+        self.emit_event_unhooked(
             events,
             Event {
                 seq,
@@ -2317,8 +2323,7 @@ impl AgentLoop {
                 kind,
                 origin: None,
             },
-        )
-        .await;
+        );
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume

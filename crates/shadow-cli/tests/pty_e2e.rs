@@ -1293,6 +1293,22 @@ mod live_stream_gateway {
                 hits: Arc::clone(&hits),
                 bodies: Arc::clone(&bodies),
             });
+        let port = serve_gateway(app).await;
+        Gateway { port, hits, bodies }
+    }
+
+    /// Parks the stream phase until the test releases the stage flag — the
+    /// shared wait shape of the steer/fail unfold arms (review F-10).
+    async fn park_until(flag: &AtomicBool) {
+        while !flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Binds the gateway app on an ephemeral localhost port and serves it in
+    /// the background; returns the port (the shared assembly of this
+    /// module's `start_*` constructors, review F-10).
+    async fn serve_gateway(app: Router) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1300,7 +1316,7 @@ mod live_stream_gateway {
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("gateway serves");
         });
-        Gateway { port, hits, bodies }
+        port
     }
 
     #[derive(Clone)]
@@ -1311,12 +1327,12 @@ mod live_stream_gateway {
         pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    async fn release_steer_a(State(state): State<SteerState>) -> StatusCode {
+    async fn steer_release_a(State(state): State<SteerState>) -> StatusCode {
         state.stage_a.store(true, Ordering::SeqCst);
         StatusCode::OK
     }
 
-    async fn release_steer_b(State(state): State<SteerState>) -> StatusCode {
+    async fn steer_release_b(State(state): State<SteerState>) -> StatusCode {
         state.stage_b.store(true, Ordering::SeqCst);
         StatusCode::OK
     }
@@ -1364,12 +1380,7 @@ mod live_stream_gateway {
                         Some((Ok(Event::default().data(frame)), (flag, 1usize)))
                     }
                     1 => {
-                        loop {
-                            if flag.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        }
+                        park_until(&flag).await;
                         Some((Ok(Event::default().data(USAGE_FRAME)), (flag, 2usize)))
                     }
                     _ => None,
@@ -1382,12 +1393,7 @@ mod live_stream_gateway {
                 match phase {
                     0 => Some((Ok(Event::default().data(TEXT_DONE)), (flag, 1usize))),
                     1 => {
-                        loop {
-                            if flag.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        }
+                        park_until(&flag).await;
                         Some((Ok(Event::default().data(USAGE_FRAME)), (flag, 2usize)))
                     }
                     2 => Some((Ok(Event::default().data(FINISH_FRAME)), (flag, 3usize))),
@@ -1417,21 +1423,15 @@ mod live_stream_gateway {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/chat/completions", post(steer_chat))
-            .route("/release", post(release_steer_a))
-            .route("/release2", post(release_steer_b))
+            .route("/release", post(steer_release_a))
+            .route("/release2", post(steer_release_b))
             .with_state(SteerState {
                 stage_a: Arc::clone(&stage_a),
                 stage_b: Arc::clone(&stage_b),
                 hits: Arc::clone(&hits),
                 bodies: Arc::clone(&bodies),
             });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("gateway serves");
-        });
+        let port = serve_gateway(app).await;
         Gateway { port, hits, bodies }
     }
 
@@ -1473,12 +1473,7 @@ mod live_stream_gateway {
                 match phase {
                     0 => Some((Ok(Event::default().data(TEXT_DONE)), (flag, 1usize))),
                     1 => {
-                        loop {
-                            if flag.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        }
+                        park_until(&flag).await;
                         None
                     }
                     _ => None,
@@ -1501,13 +1496,7 @@ mod live_stream_gateway {
                 hits: Arc::clone(&hits),
                 bodies: Arc::clone(&bodies),
             });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("gateway serves");
-        });
+        let port = serve_gateway(app).await;
         Gateway { port, hits, bodies }
     }
 
@@ -2122,6 +2111,13 @@ async fn test_interrupt_restores_queue_into_prompt() {
     let _ = reader.snapshot();
 }
 
+/// Releases the steer gateway's FIRST stage: the tool result lands and the
+/// injected boundary request assembles (the stage-B twin below keeps the
+/// two-stage release symmetric at call sites, review F-11).
+async fn release_steer_a(port: u16) {
+    release_gateway(port).await;
+}
+
 /// Releases the steer gateway's second stage: the injected request finishes
 /// and the turn completes.
 async fn release_steer_b(port: u16) {
@@ -2151,23 +2147,41 @@ async fn wait_hits(gateway: &live_stream_gateway::Gateway, n: usize) {
     }
 }
 
-/// Boots shadow against the two-stage steer gateway and submits the opening
+/// Boots shadow against the two-stage steer gateway with a custom spawn (the
+/// wide-project variant serves the history face) and submits the opening
 /// prompt; returns once the first request (the read tool call) is parked —
-/// the turn is running, so mid-turn typing queues.
-async fn parked_steer_turn() -> (live_stream_gateway::Gateway, ChildGuard, OutputReader) {
+/// the turn is running, so mid-turn typing queues. The boot string is
+/// returned for occurrence-delta baselines (review F-10: one orchestration
+/// for both boot shapes).
+async fn parked_steer_turn_with(
+    spawn: impl FnOnce(u16) -> (std::process::Child, OutputReader),
+) -> (
+    live_stream_gateway::Gateway,
+    ChildGuard,
+    OutputReader,
+    String,
+) {
     let gateway = live_stream_gateway::start_steer().await;
-    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let (child, reader) = spawn(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
     let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
     type_line(child, "explore the repo\r");
     wait_hits(&gateway, 1).await;
+    (gateway, guard, reader, boot)
+}
+
+/// Boots shadow against the two-stage steer gateway and submits the opening
+/// prompt; returns once the first request (the read tool call) is parked —
+/// the turn is running, so mid-turn typing queues.
+async fn parked_steer_turn() -> (live_stream_gateway::Gateway, ChildGuard, OutputReader) {
+    let (gateway, guard, reader, _) = parked_steer_turn_with(spawn_shadow_with_gateway).await;
     (gateway, guard, reader)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_queued_prompt_injects_at_tool_boundary() {
+async fn test_queued_prompt_injects_at_tool_boundary_pty() {
     // Contract 224 (critical): a line queued while the tool phase runs
     // joins the CURRENT turn's next request — the opening request never
     // carries it and exactly one request does (the line joined the running
@@ -2177,7 +2191,7 @@ async fn test_queued_prompt_injects_at_tool_boundary() {
     let (gateway, mut guard, reader) = parked_steer_turn().await;
     type_line(guard.0.as_mut().expect("child"), "steer now\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
-    release_gateway(gateway.port).await;
+    release_steer_a(gateway.port).await;
     wait_body_containing(&gateway, "steer now").await;
     // The guard releases at the block's end; no await happens inside, so
     // the assertions also run while the injected request is still parked
@@ -2229,17 +2243,11 @@ async fn test_injected_prompt_recorded_in_history() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("project dir creates");
     std::fs::write(base.join("notes.txt"), "note\n").expect("notes fixture writes");
-    let gateway = live_stream_gateway::start_steer().await;
-    let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &base);
-    let mut guard = ChildGuard(Some(child));
-    let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
-    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
-    type_line(child, "explore the repo\r");
-    wait_hits(&gateway, 1).await;
-    type_line(child, "steer now\r");
+    let (gateway, mut guard, reader, boot) =
+        parked_steer_turn_with(|port| spawn_shadow_with_gateway_wide_in(port, &base)).await;
+    type_line(guard.0.as_mut().expect("child"), "steer now\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
-    release_gateway(gateway.port).await;
+    release_steer_a(gateway.port).await;
     wait_body_containing(&gateway, "steer now").await;
     release_steer_b(gateway.port).await;
     wait_idle_arrival(&reader, boot.matches("idle").count(), "the injected turn");
@@ -2265,7 +2273,7 @@ async fn test_queued_command_not_injected_mid_turn() {
     let (gateway, mut guard, reader) = parked_steer_turn().await;
     type_line(guard.0.as_mut().expect("child"), "/status\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
-    release_gateway(gateway.port).await;
+    release_steer_a(gateway.port).await;
     wait_hits(&gateway, 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (command_free, total) = {
@@ -2301,7 +2309,7 @@ async fn test_interrupt_after_injection_preserves_injected_and_restores_rest() {
     wait_for(&reader, "1 queued", Duration::from_secs(5));
     type_line(guard.0.as_mut().expect("child"), "/status\r");
     wait_for(&reader, "2 queued", Duration::from_secs(5));
-    release_gateway(gateway.port).await;
+    release_steer_a(gateway.port).await;
     wait_body_containing(&gateway, "steer now").await;
     let status_before = reader.snapshot().matches("/status").count();
     type_line(guard.0.as_mut().expect("child"), "\x1b");
@@ -2407,7 +2415,7 @@ async fn test_injected_prompt_renders_and_queue_empties() {
     let (gateway, mut guard, reader) = parked_steer_turn().await;
     type_line(guard.0.as_mut().expect("child"), "steer now\r");
     wait_for(&reader, "1 queued", Duration::from_secs(5));
-    release_gateway(gateway.port).await;
+    release_steer_a(gateway.port).await;
     wait_body_containing(&gateway, "steer now").await;
     release_steer_b(gateway.port).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

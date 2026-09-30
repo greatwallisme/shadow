@@ -140,6 +140,23 @@ impl AgentLoop {
         HookVerdict::None
     }
 
+    /// The injection family's no-hook emission face (contract 224 review
+    /// F-1): bus + mirror + events vec in the anchor's exact order, never
+    /// dispatching hooks. Every kind the tail-injection family carries is
+    /// either face-less by the `hook_face_for` table, or — the 224
+    /// `UserPrompt` steering line — must NOT re-arm the 163
+    /// `user_prompt_submit` face, which `submit_prompt` alone arms through
+    /// the pending channel taken at the turn head. Emission and dispatch
+    /// stay siblings (not delegation) so the hot delta path keeps skipping
+    /// the kind/turn-id clones when no hooks are configured.
+    pub(super) fn emit_event_unhooked(&mut self, events: &mut Vec<Event>, event: Event) {
+        let bus_event = Self::project_image_reference_for_bus(event.clone());
+        let _unused = self.event_bus.send(bus_event);
+        let mirror_event = event.clone();
+        events.push(event);
+        self.record_event_mirror(mirror_event);
+    }
+
     /// Writes one emitted event into the shared mirror. A poisoned lock
     /// means another writer panicked mid-turn; the mirror is a recovery
     /// aid, so a lost snapshot degrades to the pre-lag behavior instead of

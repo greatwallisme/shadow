@@ -7561,63 +7561,6 @@ mod tests {
         }
     }
 
-    /// A provider that records every request's messages AND answers from a
-    /// scripted round list (the contract-224 request-boundary double: the
-    /// injection's arrival is proven on the actual wire messages).
-    #[derive(Debug)]
-    struct RecordingScriptedProvider {
-        rounds: std::sync::Mutex<std::collections::VecDeque<Vec<ProviderChunk>>>,
-        requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
-    }
-
-    impl RecordingScriptedProvider {
-        fn new(rounds: Vec<Vec<ProviderChunk>>) -> Self {
-            Self {
-                rounds: std::sync::Mutex::new(rounds.into()),
-                requests: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl shadow_provider::Provider for RecordingScriptedProvider {
-        fn capability(&self) -> &shadow_provider::ProviderCapability {
-            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
-                std::sync::OnceLock::new();
-            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
-        }
-
-        fn model(&self) -> &'static str {
-            "deepseek-v4-flash"
-        }
-
-        fn name(&self) -> &'static str {
-            "fixture"
-        }
-
-        fn stream_chat(
-            &self,
-            request: shadow_provider::ChatRequest,
-        ) -> futures::future::BoxFuture<
-            '_,
-            Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
-        > {
-            self.requests
-                .lock()
-                .expect("requests lock")
-                .push(request.messages);
-            let round = self
-                .rounds
-                .lock()
-                .expect("rounds lock")
-                .pop_front()
-                .unwrap_or_else(|| vec![text_chunk("done")]);
-            Box::pin(async move {
-                Ok(Box::pin(futures::stream::iter(round.into_iter().map(Ok)))
-                    as shadow_provider::Streaming)
-            })
-        }
-    }
-
     #[tokio::test]
     async fn test_queued_prompt_injects_at_tool_boundary() {
         // Contract 224 (critical): the line pushed WHILE the tool round ran
@@ -7628,14 +7571,17 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let pending: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = Arc::new(RecordingScriptedProvider::new(vec![
-            vec![ProviderChunk::ToolCall {
-                call_id: "call-1".to_owned(),
-                tool_name: "queue_arm".to_owned(),
-                arguments: serde_json::json!({}),
-            }],
-            vec![text_chunk("done")],
-        ]));
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-1".to_owned(),
+                    tool_name: "queue_arm".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+                vec![text_chunk("done")],
+            ],
+        ));
         let registry = Arc::new(builtin_registry());
         registry.register(Arc::new(QueueArmingTool(Arc::clone(&pending))));
         let source_queue = Arc::clone(&pending);
@@ -7686,7 +7632,7 @@ mod tests {
             pending.lock().expect("pending lock").is_empty(),
             "consumption empties the queue"
         );
-        let requests = capture.requests.lock().expect("requests lock");
+        let requests = capture.requests();
         let first = serde_json::to_string(&requests[0]).expect("first request serializes");
         assert!(
             !first.contains("steer now"),
@@ -7709,14 +7655,13 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let pending: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
-        let provider = Arc::new(RecordingScriptedProvider::new(vec![
-            vec![ProviderChunk::ToolCall {
-                call_id: "call-1".to_owned(),
-                tool_name: "read".to_owned(),
-                arguments: serde_json::json!({ "path": "notes.txt" }),
-            }],
-            vec![text_chunk("done")],
-        ]));
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "notes.txt")],
+                vec![text_chunk("done")],
+            ],
+        ));
         let registry = Arc::new(builtin_registry());
         let source_queue = Arc::clone(&pending);
         let context = Arc::new(
@@ -7734,7 +7679,7 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("go").expect("injects");
         loop_.run_turn().await.expect("turn runs");
-        let requests = capture.requests.lock().expect("requests lock");
+        let requests = capture.requests();
         let first = serde_json::to_string(&requests[0]).expect("first request serializes");
         assert!(
             !first.contains("steer now"),
@@ -7756,18 +7701,15 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let pending: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
-        let tool_round = || {
-            vec![ProviderChunk::ToolCall {
-                call_id: "call-1".to_owned(),
-                tool_name: "read".to_owned(),
-                arguments: serde_json::json!({ "path": "notes.txt" }),
-            }]
-        };
-        let provider = Arc::new(RecordingScriptedProvider::new(vec![
-            tool_round(),
-            tool_round(),
-            vec![text_chunk("done")],
-        ]));
+        let tool_round = || lazy_read_call("call-1", "notes.txt");
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![tool_round()],
+                vec![tool_round()],
+                vec![text_chunk("done")],
+            ],
+        ));
         let registry = Arc::new(builtin_registry());
         let source_queue = Arc::clone(&pending);
         let context = Arc::new(
@@ -7804,7 +7746,7 @@ mod tests {
             1,
             "exactly one injected message"
         );
-        let requests = capture.requests.lock().expect("requests lock");
+        let requests = capture.requests();
         assert_eq!(requests.len(), 3, "three provider phases ran");
         let second = serde_json::to_string(&requests[1]).expect("second request serializes");
         assert!(
@@ -7823,16 +7765,14 @@ mod tests {
         let (cwd, _guard) = temp_cwd();
         let pending: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
-        let tool_round = vec![ProviderChunk::ToolCall {
-            call_id: "call-1".to_owned(),
-            tool_name: "read".to_owned(),
-            arguments: serde_json::json!({ "path": "notes.txt" }),
-        }];
-        let provider = Arc::new(RecordingScriptedProvider::new(vec![
-            vec![text_chunk("first")],
-            tool_round,
-            vec![text_chunk("done")],
-        ]));
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![text_chunk("first")],
+                vec![lazy_read_call("call-1", "notes.txt")],
+                vec![text_chunk("done")],
+            ],
+        ));
         let registry = Arc::new(builtin_registry());
         let source_queue = Arc::clone(&pending);
         let context = Arc::new(
@@ -7874,14 +7814,13 @@ mod tests {
         // event appears beyond the turn's own flow.
         let (cwd, _guard) = temp_cwd();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = Arc::new(RecordingScriptedProvider::new(vec![
-            vec![ProviderChunk::ToolCall {
-                call_id: "call-1".to_owned(),
-                tool_name: "read".to_owned(),
-                arguments: serde_json::json!({ "path": "notes.txt" }),
-            }],
-            vec![text_chunk("done")],
-        ]));
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "notes.txt")],
+                vec![text_chunk("done")],
+            ],
+        ));
         let registry = Arc::new(builtin_registry());
         let counter = Arc::clone(&calls);
         let context = Arc::new(
@@ -7906,6 +7845,61 @@ mod tests {
                 .iter()
                 .any(|m| m.role == "user" && m.content.as_deref() == Some("")),
             "no empty user message injected"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_queued_prompt_injection_skips_hook_dispatch() {
+        // Contract 224 review F-1: the injected UserPrompt event must NOT
+        // re-arm the 163 `user_prompt_submit` face — `submit_prompt` alone
+        // arms it (the pending channel taken at the turn head). The entry
+        // prompt fires the hook exactly once; the mid-turn injection adds
+        // no run, because the injection family emits through the no-hook
+        // face.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("user-prompt-hook-marker");
+        let pending: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(vec!["steer now".to_owned()]));
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "hooked",
+            vec![
+                vec![lazy_read_call("call-1", "notes.txt")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let source_queue = Arc::clone(&pending);
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_queued_prompt_source(Arc::new(
+                move || {
+                    source_queue
+                        .lock()
+                        .expect("pending lock")
+                        .drain(..)
+                        .collect::<Vec<String>>()
+                },
+            )),
+        );
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::UserPromptSubmit,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "echo fired >> {}",
+                marker.display()
+            ))),
+        )));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        // A REAL submission (contract 163): arms the pending hook channel
+        // the turn head consumes — exactly one run for the entry prompt.
+        loop_.submit_prompt("go").expect("submits");
+        loop_.run_turn().await.expect("turn runs");
+        let recorded =
+            std::fs::read_to_string(&marker).expect("the entry prompt fired the hook once");
+        assert_eq!(
+            recorded.lines().count(),
+            1,
+            "one run for the entry prompt only — the injected line re-armed nothing: {recorded}"
         );
     }
 

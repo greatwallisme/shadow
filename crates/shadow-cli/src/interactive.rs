@@ -378,7 +378,7 @@ struct TuiAssembly {
     agent: AgentLoop,
     restored: Vec<shadow_protocol::Event>,
     mode: String,
-    recaller: Option<shadow_core::memory::MemoryRecaller>,
+    recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
     tool_context: std::sync::Arc<shadow_core::ToolContext>,
     stripped_warnings: Vec<String>,
     effort: Option<shadow_provider::EffortLevel>,
@@ -657,13 +657,19 @@ async fn build_agent(
     // listing moves when the background MCP lands.
     mcp_background.layers = Some(prompt_layers);
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
-        shadow_core::memory::MemoryRecaller::new(
-            store, settings, provider, &agent, registry, boundary,
+        // Contract 224 (review F-3): the Arc wrap is the SHARED face — the
+        // per-turn injection closure clones this handle to arm the 160
+        // prose gate at the consumption point (same pattern serve/rpc
+        // already hold).
+        std::sync::Arc::new(
+            shadow_core::memory::MemoryRecaller::new(
+                store, settings, provider, &agent, registry, boundary,
+            )
+            // Contract 160 (2026-09-23 revision): the interactive face runs
+            // both automatic arms by default — run / rpc / serve need
+            // auto_extract_noninteractive.
+            .with_interactive(true),
         )
-        // Contract 160 (2026-09-23 revision): the interactive face runs
-        // both automatic arms by default — run / rpc / serve need
-        // auto_extract_noninteractive.
-        .with_interactive(true)
     });
     let debug_tx = debug.then(|| agent.debug_trace_tx());
     // The resume seed runs AFTER the prompt assembly armed the
@@ -947,7 +953,7 @@ async fn run_tui(
     // and lifecycle sink ride the now-final session identity — the arm's
     // DreamStarted/DreamFinished pair lands in the session file exactly
     // like the manual and exit arms' pairs.
-    if let Some(recaller) = recaller.as_ref()
+    if let Some(recaller) = recaller.as_deref()
         && let Some(store) = store.as_ref()
     {
         crate::wire_memory_session(recaller, store, session_id.clone(), Some(memory_tx.clone()));
@@ -982,7 +988,8 @@ async fn run_tui(
             branch: &branch,
             skills,
             flags: flags.as_deref(),
-            recaller: recaller.as_ref(),
+            recaller: recaller.as_deref(),
+            recaller_shared: recaller.clone(),
             mcp_background,
             debug_tx,
             startup_prefill: startup.picker_prefill,
@@ -2420,6 +2427,21 @@ fn restore_queue_into_editor(
     prompt.replace_text(&merged);
 }
 
+/// The 196 recall-snapshot invalidation ritual (single source, review F-2):
+/// the walk index returns to the draft position and the session-scoped
+/// entries snapshot is dropped, so the next Up re-reads history.jsonl with
+/// the newest record. Every consumption point that records a prompt shares
+/// this one shape — the idle Enter arm, the 223 drain chain, and the
+/// turn-end arm (which also covers the 224 mid-turn injection recorded
+/// inside core's source closure).
+fn invalidate_history_recall(
+    history_nav: &mut crate::history::HistoryNav,
+    history_entries_session: &mut Option<String>,
+) {
+    history_nav.reset();
+    *history_entries_session = None;
+}
+
 /// The preview-page cap (contract 192): the tail projection never renders
 /// more than this many lines.
 const PREVIEW_MAX_LINES: usize = 400;
@@ -3308,6 +3330,11 @@ struct TuiLoop<'a> {
     /// Minimal profile, contract 207) — the `/experimental` arm's state.
     flags: Option<&'a shadow_flags::FlagState>,
     recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
+    /// Contract 224 (review F-3): the SHARED recaller handle — the per-turn
+    /// injection closure needs an owned `Arc` to arm the 160 prose gate at
+    /// the consumption point (`note_user_prompt` fires fire-and-forget);
+    /// the borrow above keeps serving the turn-entry faces unchanged.
+    recaller_shared: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
     /// Contract 186: the background MCP wiring rides the loop; its arm lands
     /// the registration (declaration order), the prompt rebuild and the
     /// timeline notices, then feeds the `/mcp` panel (contract 183; the
@@ -3377,6 +3404,7 @@ async fn event_loop(
         branch,
         skills,
         recaller,
+        recaller_shared,
         mut mcp_background,
         debug_tx,
         startup_prefill,
@@ -4548,11 +4576,11 @@ async fn event_loop(
                     session_id.as_deref(),
                     chrono::Utc::now(),
                 );
-                history_nav.reset();
                 // The snapshot is stale the moment the submission landed on
                 // disk: the next recall re-reads it with the new newest
-                // entry (contract 196 fix round).
-                history_entries_session = None;
+                // entry (contract 196 fix round; the ritual is the shared
+                // `invalidate_history_recall` helper, review F-2).
+                invalidate_history_recall(&mut history_nav, &mut history_entries_session);
                 let outcome = submit_route(
                     &text,
                     agent,
@@ -4635,7 +4663,7 @@ async fn event_loop(
                                 question_gate,
                                 &mut question_rx,
                                 tool_context,
-                                recaller,
+                                recaller_shared.clone(),
                                 history.as_ref(),
                                 &mut rx,
                                 shutdown_rx.clone(),
@@ -4663,8 +4691,10 @@ async fn event_loop(
                                             session_id.as_deref(),
                                             chrono::Utc::now(),
                                         );
-                                        history_nav.reset();
-                                        history_entries_session = None;
+                                        invalidate_history_recall(
+                                            &mut history_nav,
+                                            &mut history_entries_session,
+                                        );
                                         // The queue shrank: one Input frame
                                         // repaints the preview count before the
                                         // next turn occupies the loop (176).
@@ -4724,6 +4754,16 @@ async fn event_loop(
                                 }
                             }
                         }
+                        // Contract 224 review F-2 (+196): the turn and its
+                        // drain chain are over — the recall snapshot went
+                        // stale whenever a consumption point recorded
+                        // history.jsonl behind this loop's back (the 224
+                        // mid-turn injection records inside core's source
+                        // closure). Invalidate here so the next Up re-reads
+                        // the log: the injected line becomes recallable at
+                        // the same face the idle submit and the drained
+                        // line already had.
+                        invalidate_history_recall(&mut history_nav, &mut history_entries_session);
                     }
                 }
             }
@@ -5614,7 +5654,7 @@ async fn drive_turn(
     question_gate: &shadow_core::tools::ParkQuestionGate,
     question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &shadow_core::ToolContext,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    recaller: Option<std::sync::Arc<shadow_core::memory::MemoryRecaller>>,
     history: Option<&shadow_rollout::HistoryLog>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -5627,13 +5667,18 @@ async fn drive_turn(
     // Contract 224: install the mid-turn injection source for THIS turn.
     // The closure drains the Model's shared queue (the single source — no
     // copy), keeps only `SubmitRoute::Prompt` lines (commands, `!` bang
-    // runs and quit words stay for the 223 turn-end chain) and records
-    // prompt history at the consumption point. Re-installed every turn so
-    // the baked session id can never go stale across an in-session /resume.
+    // runs and quit words stay for the 223 turn-end chain), records prompt
+    // history at the consumption point and arms the 160 prose gate
+    // (review F-3). Re-installed every turn so the baked session id can
+    // never go stale across an in-session /resume.
     tool_context.set_queued_prompt_source(Some(std::sync::Arc::new({
         let queue = model.queued.clone();
         let history = history.cloned();
         let session = session_id.map(str::to_owned);
+        let recall = recaller.clone();
+        // Captured on the driver's runtime: the spawned note below rides
+        // the session runtime even though core invokes the source inline.
+        let spawner = tokio::runtime::Handle::current();
         move || {
             let lines = queue.drain_while(|line| matches!(route_submit(line), SubmitRoute::Prompt));
             for line in &lines {
@@ -5643,6 +5688,18 @@ async fn drive_turn(
                     session.as_deref(),
                     chrono::Utc::now(),
                 );
+                // Contract 224 review F-3: an injected line is an accepted
+                // user prompt — it arms the 160 prose gate at the SAME
+                // consumption point that records history (the 223 drain
+                // chain arms its lines at the drive_turn entry; this is
+                // the injection family's face of the same ritual).
+                if let Some(recaller) = recall.as_ref() {
+                    let recaller = std::sync::Arc::clone(recaller);
+                    let line = line.clone();
+                    spawner.spawn(async move {
+                        recaller.note_user_prompt(&line).await;
+                    });
+                }
             }
             lines
         }
@@ -5653,10 +5710,12 @@ async fn drive_turn(
     // submission — the selector side-query runs CONCURRENTLY with
     // the turn and is consumed after it (zero-wait: the turn
     // never blocks on the selection).
-    let prefetch = recaller.and_then(|r| r.start_recall_prefetch(agent, line));
+    let prefetch = recaller
+        .as_deref()
+        .and_then(|r| r.start_recall_prefetch(agent, line));
     // Contract 160 (2026-09-23 revision): the prose gate arms on real user
     // input — a prompt of >=3 words enables the next due derivation.
-    if let Some(r) = recaller {
+    if let Some(r) = recaller.as_deref() {
         r.note_user_prompt(line).await;
     }
     let prompt_event = match agent.submit_prompt(line) {
@@ -5814,7 +5873,7 @@ async fn drive_turn(
                         // Contract 160: a successful turn feeds the
                         // auto-memory observer (fire-and-forget —
                         // the derivation never blocks the loop).
-                        if let Some(recaller) = recaller {
+                        if let Some(recaller) = recaller.as_deref() {
                             recaller.observe(agent, &events).await;
                         }
                         // Contract 192 auto-title: the first completed turn
@@ -5842,7 +5901,7 @@ async fn drive_turn(
                         // unsettled selector is dropped). A payload
                         // lands as a tail user reminder message plus
                         // the persisted audit event.
-                        if let Some(recaller) = recaller
+                        if let Some(recaller) = recaller.as_deref()
                             && let Some(prefetch) = prefetch
                             && let Some(injection) = recaller
                                 .collect_recall_prefetch(agent, prefetch)
@@ -13518,7 +13577,7 @@ mod tests {
         let install = non_test
             .find("set_queued_prompt_source(Some(std::sync::Arc::new(")
             .expect("the turn-entry injection installation");
-        let block = &non_test[install..non_test.len().min(install + 1400)];
+        let block = &non_test[install..non_test.len().min(install + 2000)];
         assert!(
             block.contains("model.queued.clone()"),
             "the closure drains the Model's shared queue handle: {block:?}"
@@ -13534,6 +13593,10 @@ mod tests {
         assert!(
             block.contains("crate::history::record("),
             "the consumption point records prompt history: {block:?}"
+        );
+        assert!(
+            block.contains("note_user_prompt("),
+            "the consumption point arms the 160 prose gate (review F-3): {block:?}"
         );
     }
 
