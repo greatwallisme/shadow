@@ -7849,6 +7849,294 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_changed_file_injects_reminder() {
+        // Contract 225 (critical): a tracked file the disk moved past the
+        // model's read surfaces at the next request assembly as one
+        // FileChangeNotice event — the CC-parity notice body lands as the
+        // tail user message and the ledger refreshes (drain-once).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("target.txt");
+        std::fs::write(&target, "alpha\nbeta\n").expect("writes");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "target.txt")],
+                vec![text_chunk("t1")],
+                vec![text_chunk("t2")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let first = loop_.run_turn().await.expect("turn 1 runs");
+        assert!(
+            !first
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::FileChangeNotice { .. })),
+            "a fresh read arms nothing"
+        );
+        // An out-of-band writer moves the file past the observation. The
+        // backdate makes the ordering strict (mtime granularity: a same-
+        // millisecond write would read as equal and skip the scan).
+        tracker.test_backdate_entry(&target, 60_000);
+        std::fs::write(&target, "alpha\nBETA\n").expect("external write");
+        loop_.inject("again").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        let notices: Vec<&Event> = second
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::FileChangeNotice { .. }))
+            .collect();
+        assert_eq!(notices.len(), 1, "one notice for the one changed file");
+        let EventKind::FileChangeNotice { path, content } = &notices[0].kind else {
+            panic!("the filtered arm is FileChangeNotice by construction")
+        };
+        assert!(path.ends_with("target.txt"), "the tracked path: {path}");
+        assert!(
+            content.contains("was modified, either by the user or by a linter"),
+            "CC notice text: {content}"
+        );
+        assert!(content.contains("BETA"), "the snippet quotes the new line");
+        assert!(
+            content.contains("shown with line numbers"),
+            "line-numbered snippet header"
+        );
+        // The tail user message carries the same body (replay face).
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .any(|m| m.role == "user" && content.as_str().contains("BETA")),
+            "the notice body landed in the message tail"
+        );
+        // Drain-once: the entry refreshed to the new disk state.
+        assert!(
+            tracker.scan_changes().is_empty(),
+            "no rescan after the injection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_touched_not_modified_no_reminder() {
+        // Contract 225: an mtime that moved WITHOUT a content change only
+        // refreshes the entry — zero notices, zero rescans (the sync /
+        // antivirus false-positive arm).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("target.txt");
+        std::fs::write(&target, "stable\n").expect("writes");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "target.txt")],
+                vec![text_chunk("t1")],
+                vec![text_chunk("t2")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn 1 runs");
+        tracker.test_backdate_entry(&target, 60_000);
+        loop_.inject("again").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        assert!(
+            !second
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::FileChangeNotice { .. })),
+            "touched-but-not-modified is silent"
+        );
+        assert!(
+            tracker.scan_changes().is_empty(),
+            "the refreshed entry does not rescan"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_changed_file_reminder_drains_once() {
+        // Contract 225: the notice fires once per external change — the
+        // following request re-scans the refreshed entry and stays silent.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("target.txt");
+        std::fs::write(&target, "one\n").expect("writes");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "target.txt")],
+                vec![text_chunk("t1")],
+                vec![text_chunk("t2")],
+                vec![text_chunk("t3")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn 1 runs");
+        tracker.test_backdate_entry(&target, 60_000);
+        std::fs::write(&target, "two\n").expect("external write");
+        loop_.inject("again").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        assert_eq!(
+            second
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::FileChangeNotice { .. }))
+                .count(),
+            1,
+            "one notice"
+        );
+        loop_.inject("third").expect("injects");
+        let third = loop_.run_turn().await.expect("turn 3 runs");
+        assert!(
+            !third
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::FileChangeNotice { .. })),
+            "no second notice for the same change"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edited_file_change_also_notices() {
+        // Contract 225 (2026-09-30 live-evidence revision): a file the model
+        // EDITED stays in the change scan (CC's Edit leaves offset=undefined
+        // and keeps participating in changed-files) — without this arm the
+        // model is blind to operator touches after its own edit, which the
+        // tmux run caught as a zero-notice turn. The refresh also preserves
+        // the Write source.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("target.txt");
+        std::fs::write(&target, "v1\n").expect("writes");
+        let edit_call = |call_id: &str| ProviderChunk::ToolCall {
+            call_id: call_id.to_owned(),
+            tool_name: "edit".to_owned(),
+            arguments: serde_json::json!({
+                "path": "target.txt",
+                "old_string": "v1",
+                "new_string": "v2"
+            }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "target.txt")],
+                vec![edit_call("call-2")],
+                vec![text_chunk("t1")],
+                vec![text_chunk("t2")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn 1 runs");
+        let entry = tracker.test_entry(&target).expect("tracked");
+        assert_eq!(
+            entry.source,
+            crate::tools::read_state::EntrySource::Write,
+            "the edit refreshed the entry as Write-source"
+        );
+        tracker.test_backdate_entry(&target, 60_000);
+        std::fs::write(&target, "v2\noperator tail\n").expect("external write");
+        loop_.inject("again").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        let notices = second
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::FileChangeNotice { .. }))
+            .count();
+        assert_eq!(notices, 1, "the edited file's external change notices");
+        let refreshed = tracker.test_entry(&target).expect("still tracked");
+        assert_eq!(
+            refreshed.source,
+            crate::tools::read_state::EntrySource::Write,
+            "the scan refresh preserves the Write source"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deleted_file_evicted_from_ledger() {
+        // Contract 225: only a real deletion evicts (CC PR #18525 — a
+        // transient stat failure must never strand the next edit behind
+        // the not-read gate); the recreated path is untracked again.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("target.txt");
+        std::fs::write(&target, "doomed\n").expect("writes");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![lazy_read_call("call-1", "target.txt")],
+                vec![text_chunk("t1")],
+                vec![text_chunk("t2")],
+                vec![lazy_write_call("call-2", "target.txt")],
+                vec![text_chunk("t3")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let tracker = crate::tools::read_state::ReadStateTracker::shared();
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir()).with_read_state(Arc::clone(&tracker)),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn 1 runs");
+        tracker.test_backdate_entry(&target, 60_000);
+        std::fs::remove_file(&target).expect("external delete");
+        loop_.inject("again").expect("injects");
+        let second = loop_.run_turn().await.expect("turn 2 runs");
+        assert!(
+            !second
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::FileChangeNotice { .. })),
+            "a deletion is silent (no snippet to show)"
+        );
+        assert!(
+            tracker.test_entry(&target).is_none(),
+            "the deleted file is evicted"
+        );
+        // The recreated path lost its observation: the write gate refuses.
+        std::fs::write(&target, "recreated\n").expect("recreate");
+        assert!(
+            tracker.check_write(&target).is_err(),
+            "back behind the gate"
+        );
+    }
+
+    #[test]
+    fn test_file_change_notice_has_no_hook_face() {
+        // Contract 225: the notice rides the NO-HOOK emission face like the
+        // whole tail-injection family — the 163 `user_prompt_submit` hook
+        // stays armed only through `submit_prompt` (the 224 review F-1
+        // discipline, enforced at the dispatch table single source).
+        let kind = EventKind::FileChangeNotice {
+            path: "x.txt".to_owned(),
+            content: "body".to_owned(),
+        };
+        assert!(
+            super::hooks::hook_face_for(&kind).is_none(),
+            "the notice never dispatches hooks"
+        );
+        // The replay face: the kind carries its body through the injected
+        // reminder accessor (resume reconstruction single source).
+        assert_eq!(
+            kind.injected_reminder_text(),
+            Some("body"),
+            "the body replays byte-for-byte"
+        );
+        assert_eq!(kind.min_session_version(), 26, "v26 vocabulary");
+    }
+
+    #[tokio::test]
     async fn test_queued_prompt_injection_skips_hook_dispatch() {
         // Contract 224 review F-1: the injected UserPrompt event must NOT
         // re-arm the 163 `user_prompt_submit` face — `submit_prompt` alone
@@ -10514,8 +10802,10 @@ mod tests {
         // at v21 / contract 216, the tool_call_started kind at v22 /
         // contract 219, and the skill activation / refusal kinds at v23 /
         // contract 217, and the memory banner / stale-notice kinds at v24 /
-        // contract 180's 2026-09-23 revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 25);
+        // contract 180's 2026-09-23 revision, and the task-snapshot kind at
+        // v25 / contract 174's 2026-09-24 revision, and the
+        // file_change_notice kind at v26 / contract 225).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 26);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -10687,7 +10977,7 @@ mod tests {
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 25);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 26);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

@@ -1385,6 +1385,12 @@ pub(crate) async fn run_compact_command(
         && let Err(e) = carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, child)
     {
         task_carry_warning = Some(e.to_string());
+    } else {
+        // Contract 225 fork disposition: the compacted conversation's old
+        // freshness observations are void — the model re-reads before its
+        // next write. Only on the switched identity (a failed round keeps
+        // the parent, contract 073).
+        agent.tool_context().clear_read_state();
     }
     Ok(CompactOutcome {
         events,
@@ -1466,6 +1472,10 @@ fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
 /// carries the CHILD-space pivot (so the child's own reconstruction
 /// transform is consistent). The engine fails atomically — no child events,
 /// no pointer change.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the failable-step chain plus the 225 fork ledger-clear read as one atomic sequence"
+)]
 pub(crate) async fn run_partial_compact_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
@@ -1569,7 +1579,13 @@ pub(crate) async fn run_partial_compact_command(
     // (display and store in lockstep) alongside the operator notice.
     let task_carry_warning: Option<String> =
         match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child) {
-            Ok(()) => None,
+            // Contract 225 fork disposition: old freshness observations are
+            // void on the switched identity (contract 073 keeps the parent
+            // — and its ledger — on a failed round).
+            Ok(()) => {
+                agent.tool_context().clear_read_state();
+                None
+            }
             Err(e) => Some(e.to_string()),
         };
     let carry_note = task_carry_warning
@@ -1686,6 +1702,11 @@ pub(crate) fn run_clear_command(
         }
     }
     agent.clear_session();
+    // Contract 225 fork disposition: the cleared conversation invalidates
+    // every freshness observation — the model re-reads before its next
+    // write (unconditional: the conversation reset happens with or
+    // without a session store).
+    agent.tool_context().clear_read_state();
     *session_id = child_session;
     crate::rewire_memory_session(recaller, store, session_id.as_deref(), memory_tx);
     Ok(())
@@ -4316,6 +4337,11 @@ async fn event_loop(
                                         &child,
                                         "the forked session",
                                     );
+                                    // Contract 225 fork disposition: the
+                                    // resumed conversation's observations
+                                    // are void — the model re-reads before
+                                    // its next write.
+                                    agent.tool_context().clear_read_state();
                                     let parent8: String = parent_id.chars().take(8).collect();
                                     format!("Forked from {parent8} · {notice}")
                                 })
@@ -14612,6 +14638,27 @@ mod tests {
             "mid-turn Ctrl+C stays the interrupt key"
         );
         assert!(model.tasks_panel_open, "the panel stayed open mid-turn");
+    }
+
+    #[test]
+    fn test_fork_clears_ledger_structural() {
+        // Contract 225 fork disposition: the /clear, /compact, partial-
+        // compact and /resume-fork faces drop the freshness ledger (a new
+        // conversation context voids old observations — the model re-reads
+        // before its next write). /rewind deliberately does NOT clear: the
+        // rewind rewrites the files, so changed mtimes already force the
+        // re-read gate. The needle is WHITESPACE-FLATTENED (the fmt-folding
+        // lesson): rustfmt must never silently break the guard.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let flat: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+        let clears = flat.matches("clear_read_state();").count();
+        assert_eq!(
+            clears, 4,
+            "clear + compact + partial compact + resume fork all drop the ledger, found {clears}"
+        );
     }
 
     #[test]

@@ -303,6 +303,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "task panel snapshot: session task-snapshot kind (contract 174)",
             "header unchanged; event lines gain the additive session task-snapshot kind",
         ),
+        // v25 -> v26 is purely additive (contract 225, the read-before-write
+        // freshness revision): the `file_change_notice` EVENT kind joins the
+        // vocabulary (the externally-changed-file injection the turn loop
+        // emits when the freshness scan finds the disk past a tracked
+        // read). The HEADER shape is unchanged, and older files never
+        // contain the kind — the step is an identity on the header.
+        step(
+            26,
+            "read-before-write freshness: file_change_notice kind (contract 225)",
+            "header unchanged; event lines gain the additive file_change_notice kind",
+        ),
     ]
 }
 

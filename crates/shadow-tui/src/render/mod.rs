@@ -3172,6 +3172,16 @@ impl Model {
             EventKind::HookContextInjected { ref hook, .. } => {
                 self.push_notice(Notice::info(format!("Hook context injected: {hook}")));
             }
+            // Contract 225: an externally-changed tracked file folded to an
+            // info notice — the body itself is conversation content the
+            // model received (persisted + replayed as the tail user
+            // message); the timeline surfaces WHICH file changed and never
+            // renders the injection as the operator's speech.
+            EventKind::FileChangeNotice { ref path, .. } => {
+                self.push_notice(Notice::info(format!(
+                    "External file change injected: {path}"
+                )));
+            }
             // Contract 184 F4: a hook runtime failure is a warning-level
             // timeline notice — the operation's outcome already flowed
             // elsewhere (tool error / turn continuation), so this arm only
@@ -9486,6 +9496,37 @@ mod tests {
             "entry lines render: {joined}"
         );
         assert!(joined.contains("/b.rs:L2:1: [Warning] watch"), "{joined}");
+    }
+
+    #[test]
+    fn test_file_change_notice_folds_to_meta_line() {
+        // Contract 225: the externally-changed-file notice renders as one
+        // dim meta notice naming the file — never as the operator's speech
+        // row (the body is conversation content the model received; the
+        // timeline only surfaces THAT it was injected).
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::FileChangeNotice {
+                path: "/tmp/x/target.txt".to_owned(),
+                content: "<system-reminder>Note: /tmp/x/target.txt was \
+                          modified, either by the user or by a linter.\
+                          </system-reminder>"
+                    .to_owned(),
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 80, 20).join("\n");
+        assert!(
+            joined.contains("External file change injected: /tmp/x/target.txt"),
+            "the meta line names the changed file: {joined}"
+        );
+        assert!(
+            !joined.contains("was modified, either by the user"),
+            "the notice body never renders as operator speech: {joined}"
+        );
     }
 
     #[test]

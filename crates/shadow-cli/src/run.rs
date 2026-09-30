@@ -1585,6 +1585,15 @@ pub(crate) fn gated_context(
             shadow_core::filehistory::FileHistory::new(dir, cwd),
         ));
     }
+    // Read-before-write freshness ledger (contract 225): ALWAYS wired —
+    // unlike checkpointing it is not a config-gated capability but the
+    // disk-safety discipline itself (an unwired context would let edit /
+    // write / apply_patch overwrite files the model never read). Every
+    // CLI mode (run / interactive / serve / rpc) routes through this
+    // factory, so this is the whole CLI wiring face; the structural
+    // guard `test_read_state_wired_at_production_assembly` pins it here
+    // and at the SDK factory.
+    context = context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared());
     context
 }
 
@@ -10397,6 +10406,44 @@ mod tests {
     }
 
     #[test]
+    fn test_file_change_notice_roundtrip() {
+        // Contract 225 wire face: the FileChangeNotice event round-trips
+        // serde byte-for-byte, rides the injected-reminder accessor (so a
+        // resume rebuilds the notice as a user message), and carries the
+        // v26 vocabulary version.
+        let kind = EventKind::FileChangeNotice {
+            path: "/tmp/x/target.txt".to_owned(),
+            content: "NOTICE-BODY".to_owned(),
+        };
+        let json = serde_json::to_string(&kind).expect("serializes");
+        assert!(
+            json.contains(r#""type":"file_change_notice""#),
+            "snake_case tag: {json}"
+        );
+        let back: EventKind = serde_json::from_str(&json).expect("roundtrips");
+        assert_eq!(back, kind, "serde byte-for-byte");
+        assert_eq!(
+            back.min_session_version(),
+            shadow_protocol::SESSION_VERSION_FILE_CHANGE_NOTICE,
+            "the kind's vocabulary version is the v26 constant"
+        );
+        let events = [event(1, "turn-1", kind)];
+        let (messages, _) = reconstruct_messages_stamped(&events);
+        assert!(
+            messages.iter().any(|message| message.role == "user"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("NOTICE-BODY"))),
+            "the notice replays as a user message on resume: {messages:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one behavioral replay case per injected family member, kept adjacent in a single fixtures list (the 97afaf5 guard)"
+    )]
     fn test_resume_replays_every_injected_channel() {
         // Structural guard (review round D1; the 97afaf5 revision): every
         // event kind the protocol's injected_reminder_text accessor names
@@ -10488,6 +10535,14 @@ mod tests {
                     content: "MARKER-stale".to_owned(),
                 },
             ),
+            event(
+                7,
+                "turn-1",
+                EventKind::FileChangeNotice {
+                    path: "/tmp/x/target.txt".to_owned(),
+                    content: "MARKER-change".to_owned(),
+                },
+            ),
         ];
         // One behavioral case per scanned family member: a kind added to
         // the accessor without a case here (or a case orphaned by a
@@ -10505,6 +10560,7 @@ mod tests {
             "MARKER-recall",
             "MARKER-diagnostics",
             "MARKER-stale",
+            "MARKER-change",
         ] {
             assert!(
                 messages.iter().any(|message| message.role == "user"

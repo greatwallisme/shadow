@@ -759,6 +759,11 @@ impl AgentLoop {
             // skips the field), so the 仅主循环 gate is structural: a
             // child turn reads `None` here and pays one branch.
             self.lsp_diagnostics_before_request(turn_id, events);
+            // Freshness scan (contract 225): externally changed tracked
+            // files inject before the diagnostics block so the model sees
+            // the state note first, the server findings second, and the
+            // operator's queued text still last before the request.
+            self.changed_files_before_request(turn_id, events).await;
             // Mid-turn queued-prompt injection (contract 224): queued prompt
             // lines join THIS turn's next request as tail user messages,
             // after the LSP block so the operator's text stays the last
@@ -2265,6 +2270,42 @@ impl AgentLoop {
                 content: body.clone(),
                 summary: round.summary,
                 preview: round.preview,
+            };
+            self.emit_tail_injection(events, turn_id, body, kind);
+        }
+    }
+
+    /// Runs the request-assembly freshness scan (contract 225): tracked
+    /// files whose disk moved past the model's read surface as CC-parity
+    /// notices — one `FileChangeNotice` event per changed file, telling
+    /// the model the change was intentional (never revert it silently)
+    /// and carrying the line-numbered change snippet when the entry
+    /// retained full text. Drain-once: the scan refreshes each entry to
+    /// the new disk state, so a notice never repeats on the next request
+    /// and provider retries re-read appended messages instead of
+    /// re-scanning. The scan does blocking stat/read I/O, so it rides the
+    /// blocking pool; a join failure skips the round (fail-open — the
+    /// next edit's mtime gate still refuses a blind write). The event
+    /// rides the NO-HOOK emission face like the whole tail-injection
+    /// family: the 163 `user_prompt_submit` hook stays armed only through
+    /// `submit_prompt`.
+    async fn changed_files_before_request(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        let Some(tracker) = self.context.read_state.clone() else {
+            return;
+        };
+        let changed = tokio::task::spawn_blocking(move || tracker.scan_changes())
+            .await
+            .unwrap_or_default();
+        for file in changed {
+            let body = format!(
+                "{open}{block}{close}",
+                open = shadow_instructions::REMINDER_OPEN,
+                block = file.notice,
+                close = shadow_instructions::REMINDER_CLOSE
+            );
+            let kind = EventKind::FileChangeNotice {
+                path: file.path.display().to_string(),
+                content: body.clone(),
             };
             self.emit_tail_injection(events, turn_id, body, kind);
         }

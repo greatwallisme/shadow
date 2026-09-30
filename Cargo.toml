@@ -50,6 +50,10 @@ webpki-roots = "0.26"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.150"
+# Line-diff hunks for the read-before-write change notices (contract 225):
+# pure Rust, no default features beyond the text face, identical on all
+# three platforms.
+similar = { version = "3.1.1", default-features = false, features = ["text"] }
 # Content-addressed blob hashing for file checkpointing (contract 193):
 # RustCrypto, pure Rust, identical on all three platforms.
 sha2 = "0.11"

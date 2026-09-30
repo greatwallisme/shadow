@@ -47,6 +47,12 @@ pub fn gated_context_with_model(
 ) -> ToolContext {
     ToolContext::new(cwd, spill_dir)
         .with_permission(std::sync::Arc::new(shadow_core::PolicyGate::new(model)))
+        // Read-before-write freshness ledger (contract 225): ALWAYS wired —
+        // the disk-safety discipline itself, not a config-gated capability.
+        // The CLI factory (run::gated_context) wires the same face for its
+        // modes; the structural guard
+        // `test_read_state_wired_at_production_assembly` pins both.
+        .with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared())
 }
 
 /// Convenience wrapper: the default permission model (explicit for

@@ -2553,6 +2553,14 @@ fn redact_event(event: &Event) -> Event {
                 content: shadow_audit::sanitize_text(content),
             }
         }
+        EventKind::FileChangeNotice { path, content } => EventKind::FileChangeNotice {
+            path: path.clone(),
+            // The change snippet embeds disk-derived conversation content:
+            // the same text redaction the 204 injection family applies
+            // scrubs credential-shaped lines before export (contract 225 /
+            // 049).
+            content: shadow_audit::sanitize_text(content),
+        },
         EventKind::LspDiagnosticsInjected {
             server,
             content,
@@ -5270,6 +5278,15 @@ mod tests {
                 true,
             ),
             (
+                "FileChangeNotice",
+                EventKind::FileChangeNotice {
+                    path: "/tmp/x/target.txt".to_owned(),
+                    content: "diff api_key=sk-fc026".to_owned(),
+                },
+                "sk-fc026",
+                true,
+            ),
+            (
                 "Compaction",
                 EventKind::Compaction {
                     reason: "auto".to_owned(),
@@ -6997,7 +7014,7 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
             "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
@@ -7037,7 +7054,7 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25],
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
             "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
         );
         assert_eq!(
@@ -7088,7 +7105,7 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24, 25],
+            vec![18, 19, 20, 21, 22, 23, 24, 25, 26],
             "exactly the v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
         );
         assert_eq!(
@@ -7165,7 +7182,7 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
             "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
         );
         assert_eq!(

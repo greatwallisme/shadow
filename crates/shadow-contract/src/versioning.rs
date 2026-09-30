@@ -607,6 +607,23 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v25 migration registers");
+    // Contract 225 (the read-before-write freshness revision): the
+    // `file_change_notice` event kind joins the vocabulary — the
+    // externally-changed-file injection the turn loop emits when the
+    // freshness scan finds the disk past a tracked read. Additive on EVENT
+    // lines only, header identity, no data migration (older files never
+    // contain the kind).
+    log.register(
+        BreakingChange {
+            version: 26,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains the file_change_notice kind (read-before-write freshness)"
+                    .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v26 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

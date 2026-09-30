@@ -968,12 +968,30 @@ impl Tool for ReadTool {
             // cancellable dedicated-thread face so a timeout releases the
             // descriptor without leaking it (contract 053
             // `blocking-read-cancellable`).
+            // Contract 225: a same-window re-read of an unchanged file
+            // returns the short reply instead of the full text — the earlier
+            // read result is still in context, and a second copy only spends
+            // cache budget. Only `Read`-source entries dedup, so the reply
+            // never points the model at pre-edit content.
+            if let Some(tracker) = ctx.read_state.as_ref()
+                && tracker.unchanged_since_last_read(&path, offset, limit)
+            {
+                return Ok(ToolOutput::ok(
+                    crate::tools::read_state::UNCHANGED_MESSAGE.to_owned(),
+                ));
+            }
             let content = read_text_bounded(&path, offset, limit).await.map_err(|e| {
                 ToolError::Execution {
                     tool: "read".to_owned(),
                     message: format!("{label}: {e}"),
                 }
             })?;
+            // Contract 225: the observation lands in the freshness ledger —
+            // the RAW text (pre-sanitization) is what hash and diff compare
+            // against the disk later.
+            if let Some(tracker) = ctx.read_state.as_ref() {
+                tracker.record_read(&path, &content, offset, limit);
+            }
             // File content is untrusted external input: it enters the model
             // context sanitized and boundary-wrapped (contract 033).
             Ok(ToolOutput::ok(sanitize_external(&content)))
@@ -1873,7 +1891,10 @@ impl Tool for EditTool {
         DEF.get_or_init(|| {
             def(
                 "edit",
-                "Replace an exact string occurrence in a file.",
+                "Replace an exact string occurrence in a file.\n\n\
+                 - You must use your `read` tool at least once in the \
+                 conversation before editing. This tool will error if you \
+                 attempt an edit without reading the file.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } }, "required": ["path", "old_string", "new_string"] }),
                 false,
                 false,
@@ -1912,8 +1933,21 @@ impl Tool for EditTool {
             let (added, removed) = line_diff_counts(&old_string, &new_string);
             let display_owned = display.clone();
             let file_history = ctx.file_history.clone();
+            // Contract 225: the freshness gate and the post-write entry
+            // refresh ride the SAME closure as the read-modify-write, so no
+            // external writer can slip in between the check and the write
+            // (the TOCTOU-free window).
+            let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker
+                        .check_write(&path)
+                        .map_err(|message| ToolError::Execution {
+                            tool: "edit".to_owned(),
+                            message,
+                        })?;
+                }
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "edit".to_owned(),
                     message: format!("{label}: {e}"),
@@ -1941,7 +1975,13 @@ impl Tool for EditTool {
                         tool: "edit".to_owned(),
                         message: format!("{label}: {e}"),
                     }
-                })
+                })?;
+                // Contract 225: the entry refreshes to the post-edit state so
+                // a follow-up edit of the same file needs no re-read.
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker.record_write(&path, &updated);
+                }
+                Ok(())
             })
             .await
             .map_err(|e| ToolError::Execution {
@@ -1981,7 +2021,11 @@ impl Tool for WriteTool {
         DEF.get_or_init(|| {
             def(
                 "write",
-                "Write content to a file (overwrites).",
+                "Write content to a file (overwrites).\n\n\
+                 - If this is an existing file, you MUST use the `read` tool \
+                 first to read the file's contents. This tool will fail if \
+                 you did not read the file first. Prefer `edit` for \
+                 modifying existing files.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] }),
                 false,
                 false,
@@ -2012,12 +2056,35 @@ impl Tool for WriteTool {
             // BEFORE the move into the blocking pool.
             let lines = content.lines().count();
             let file_history = ctx.file_history.clone();
+            // Contract 225: the freshness gate rides the same closure as the
+            // write (TOCTOU-free window); an ENOENT target passes (the
+            // create-file arm — a brand-new path needs no prior read).
+            let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            let display_owned = display.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker
+                        .check_write(&path)
+                        .map_err(|message| ToolError::Execution {
+                            tool: "write".to_owned(),
+                            message,
+                        })?;
+                }
                 // Contract 193: the write-before-edit backup single point.
                 // An ENOENT target tracks as the absent marker (the
                 // create-file arm) inside the backup, then lands fresh.
-                tracked_write(file_history.as_deref(), &path, &content)
+                tracked_write(file_history.as_deref(), &path, &content).map_err(|e| {
+                    ToolError::Execution {
+                        tool: "write".to_owned(),
+                        message: format!("{display_owned}: {e}"),
+                    }
+                })?;
+                // Contract 225: the entry refreshes to the post-write state.
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker.record_write(&path, &content);
+                }
+                Ok(())
             })
             .await
             .map_err(|e| ToolError::Execution {
@@ -2070,8 +2137,19 @@ impl Tool for ApplyPatchTool {
             let label = path.display().to_string();
             let display = label.clone();
             let file_history = ctx.file_history.clone();
+            // Contract 225: the freshness gate rides the same closure as the
+            // read-apply-write (TOCTOU-free window).
+            let read_state = ctx.read_state.clone();
             let hook_path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker
+                        .check_write(&path)
+                        .map_err(|message| ToolError::Execution {
+                            tool: "apply_patch".to_owned(),
+                            message,
+                        })?;
+                }
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "apply_patch".to_owned(),
                     message: format!("{label}: {e}"),
@@ -2083,7 +2161,12 @@ impl Tool for ApplyPatchTool {
                         tool: "apply_patch".to_owned(),
                         message: format!("{label}: {e}"),
                     }
-                })
+                })?;
+                // Contract 225: the entry refreshes to the post-patch state.
+                if let Some(tracker) = read_state.as_ref() {
+                    tracker.record_write(&path, &updated);
+                }
+                Ok(())
             })
             .await
             .map_err(|e| ToolError::Execution {
@@ -3652,6 +3735,7 @@ mod tests {
     use shadow_protocol::ToolResultRef;
 
     use crate::tools::ToolError;
+    use crate::tools::ToolOutput;
 
     /// Walks every `.rs` file under `dir` and returns sources with the
     /// post-first-`#[cfg(test)]` tail stripped (the same production/test
@@ -4625,6 +4709,598 @@ mod tests {
             std::fs::read_to_string(dir.join("a.txt")).expect("file exists"),
             "abc"
         );
+    }
+
+    // --- Contract 225: read-before-write freshness (spec shadow-225) ---
+    // The tracker-wired harness: an absolute target path (the ledger keys
+    // on the resolved path the tool layer hands every face).
+
+    fn tracked_ctx(dir: &std::path::Path) -> crate::tools::ToolContext {
+        crate::tools::ToolContext::new(dir.to_path_buf(), std::env::temp_dir())
+            .with_read_state(crate::tools::read_state::ReadStateTracker::shared())
+    }
+
+    async fn tool_out(
+        registry: &crate::tools::ToolRegistry,
+        name: &str,
+        ctx: &crate::tools::ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        registry
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} registered"))
+            .run(ctx, args)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_edit_requires_prior_read() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "original\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let error = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "original", "new_string": "replaced" }),
+        )
+        .await
+        .expect_err("un-read edit refused");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has not been read yet"),
+            "not-read text: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "original\n",
+            "the file is untouched by the refused edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_after_read_succeeds() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "hello shadow\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read succeeds");
+        let out = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "hello", "new_string": "goodbye" }),
+        )
+        .await
+        .expect("edit succeeds after read");
+        assert!(out.text.contains("edited"));
+        assert!(
+            std::fs::read_to_string(&file)
+                .expect("reads")
+                .contains("goodbye"),
+            "the edit landed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_rejects_externally_modified() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "v1\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read succeeds");
+        // Backdate the observation: a same-millisecond external write would
+        // leave the mtimes equal and legitimately pass the gate.
+        ctx.read_state
+            .as_ref()
+            .expect("wired")
+            .test_backdate_entry(&file, 60_000);
+        // An out-of-band writer moves the file past the observation.
+        std::fs::write(&file, "operator edit\n").expect("external write");
+        let error = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "v1", "new_string": "v2" }),
+        )
+        .await
+        .expect_err("stale edit refused");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has been modified since read"),
+            "modified text: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "operator edit\n",
+            "the external content is preserved, never overwritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unchanged_content_passes_stale_mtime() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "same\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read succeeds");
+        // The mtime moved without a content change (sync/antivirus face).
+        let tracker = ctx.read_state.as_ref().expect("wired");
+        tracker.test_backdate_entry(&file, 60_000);
+        let out = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "same", "new_string": "changed" }),
+        )
+        .await
+        .expect("stale-mtime same-content edit passes");
+        assert!(out.text.contains("edited"));
+    }
+
+    #[tokio::test]
+    async fn test_consecutive_edits_without_reread() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "a\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read succeeds");
+        let first = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "a", "new_string": "b" }),
+        )
+        .await
+        .expect("first edit");
+        assert!(first.text.contains("edited"));
+        let second = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "b", "new_string": "c" }),
+        )
+        .await
+        .expect("second edit needs no re-read");
+        assert!(second.text.contains("edited"));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "c\n",
+            "both edits landed in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_requires_prior_read() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "precious\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let error = tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "overwritten" }),
+        )
+        .await
+        .expect_err("un-read overwrite refused");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has not been read yet"),
+            "not-read text: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "precious\n",
+            "the original content is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_create_file_without_read() {
+        let (dir, _guard) = temp_dir();
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let file = dir.join("fresh.txt");
+        tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "new" }),
+        )
+        .await
+        .expect("create-file write needs no prior read");
+        assert_eq!(std::fs::read_to_string(&file).expect("reads"), "new");
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_requires_prior_read() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "keep\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let error = tool_out(
+            &registry,
+            "apply_patch",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "patch": "- keep\n+ drop\n" }),
+        )
+        .await
+        .expect_err("un-read patch refused");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has not been read yet"),
+            "not-read text: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "keep\n",
+            "the file is untouched by the refused patch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_records_state_and_caps_content() {
+        let (dir, _guard) = temp_dir();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "small body\n").expect("writes");
+        let big = dir.join("big.txt");
+        let big_body = "x".repeat(crate::tools::read_state::PER_FILE_CONTENT_CAP_BYTES + 1);
+        std::fs::write(&big, &big_body).expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let tracker = ctx.read_state.as_ref().expect("wired");
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": small.to_string_lossy() }),
+        )
+        .await
+        .expect("small read");
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": big.to_string_lossy() }),
+        )
+        .await
+        .expect("big read");
+        // Backdate both entries, then change the BIG file's disk content:
+        // a hash-only entry must still refuse a changed disk (the gate
+        // compares hashes, never the retained text). A same-millisecond
+        // write would leave the mtimes equal and legitimately pass, and an
+        // unchanged disk legitimately passes the false-positive arm.
+        tracker.test_backdate_entry(&small, 60_000);
+        tracker.test_backdate_entry(&big, 60_000);
+        std::fs::write(&big, "external clobber\n").expect("external write");
+        let small_entry = tracker
+            .snapshot()
+            .test_entry(&small)
+            .expect("small tracked");
+        assert!(small_entry.content.is_some(), "small entry keeps full text");
+        let big_entry = tracker.snapshot().test_entry(&big).expect("big tracked");
+        assert!(big_entry.content.is_none(), "over-cap entry degrades");
+        assert!(!big_entry.hash.is_empty(), "hash-only entry still hashes");
+        // The degraded entry enforces identically.
+        let error = tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": big.to_string_lossy(), "content": "clobber" }),
+        )
+        .await
+        .expect_err("over-cap tracked write refused");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has not been read yet")
+                || message.contains("File has been modified since read"),
+            "the degraded entry still gates: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_dedup_returns_unchanged_stub() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "l1\nl2\nl3\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let first = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "offset": 1, "limit": 2 }),
+        )
+        .await
+        .expect("first read");
+        assert!(first.text.contains("l1"), "full window content");
+        let second = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "offset": 1, "limit": 2 }),
+        )
+        .await
+        .expect("same-window re-read");
+        assert!(
+            second.text.contains("File unchanged since last read"),
+            "short reply replaces the duplicate body: {}",
+            second.text
+        );
+        assert!(!second.text.contains("l1"), "no duplicate body");
+    }
+
+    #[tokio::test]
+    async fn test_read_different_window_full_reread() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "l1\nl2\nl3\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "offset": 1, "limit": 1 }),
+        )
+        .await
+        .expect("first read");
+        let second = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "offset": 3, "limit": 1 }),
+        )
+        .await
+        .expect("different window re-read");
+        assert!(
+            second.text.contains("l3"),
+            "a different window re-reads in full: {}",
+            second.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_source_entry_skips_dedup() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "v1\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read");
+        let _ = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "v1", "new_string": "v2" }),
+        )
+        .await
+        .expect("edit refreshes the entry as Write-source");
+        let after_edit = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("post-edit read");
+        assert!(
+            after_edit.text.contains("v2"),
+            "a read after an edit returns full content, never a dedup reply: {}",
+            after_edit.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unwired_context_bypasses_enforcement() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "pre-225\n").expect("writes");
+        let registry = builtin_registry();
+        // Explicitly-constructed context without the ledger: the byte-level
+        // pre-225 face (the 193 `file_history: None` shape).
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        assert!(ctx.read_state.is_none(), "the bypass face");
+        tool_out(
+            &registry,
+            "write",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "content": "over" }),
+        )
+        .await
+        .expect("unwired context keeps the old behavior");
+        assert_eq!(std::fs::read_to_string(&file).expect("reads"), "over");
+    }
+
+    #[tokio::test]
+    async fn test_bash_modified_file_requires_reread() {
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "before\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = tracked_ctx(&dir);
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("read");
+        // The bash tool writes freely (CC parity — shell output is never
+        // ledger-gated); the freshness gate catches the change at the next
+        // edit, not at the shell boundary. Backdate the observation first
+        // so the shell write lands strictly after it (mtime granularity).
+        ctx.read_state
+            .as_ref()
+            .expect("wired")
+            .test_backdate_entry(&file, 60_000);
+        let _ = tool_out(
+            &registry,
+            "bash",
+            &ctx,
+            serde_json::json!({ "command": format!("printf 'shell wrote\\n' > {}", file.display()) }),
+        )
+        .await
+        .expect("bash runs");
+        let error = tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "before", "new_string": "after" }),
+        )
+        .await
+        .expect_err("bash-mutated file refuses a blind edit");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error: {error:?}")
+        };
+        assert!(
+            message.contains("File has been modified since read"),
+            "the mtime gate catches out-of-band writes: {message}"
+        );
+        // The re-read unblocks the edit.
+        let _ = tool_out(
+            &registry,
+            "read",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy() }),
+        )
+        .await
+        .expect("re-read");
+        tool_out(
+            &registry,
+            "edit",
+            &ctx,
+            serde_json::json!({ "path": file.to_string_lossy(), "old_string": "shell wrote", "new_string": "edited" }),
+        )
+        .await
+        .expect("edit after re-read");
+    }
+
+    #[test]
+    fn test_tool_descriptions_carry_preread_instruction() {
+        let registry = builtin_registry();
+        let edit = registry.get("edit").expect("edit registered");
+        assert!(
+            edit.definition()
+                .description
+                .contains("conversation before editing"),
+            "edit description carries the CC-parity must-read line: {}",
+            edit.definition().description
+        );
+        let write = registry.get("write").expect("write registered");
+        assert!(
+            write
+                .definition()
+                .description
+                .contains("you MUST use the `read` tool first"),
+            "write description carries the CC-parity must-read line: {}",
+            write.definition().description
+        );
+    }
+
+    #[test]
+    fn test_read_state_wired_at_production_assembly() {
+        // Contract 225 structural guard: the freshness ledger is ALWAYS
+        // wired on the production faces. The CLI wires it inside the one
+        // assembly factory every mode funnels through
+        // (`run::gated_context` — run / interactive / serve / rpc), the
+        // SDK inside its own (`gated_context_with_model`); the guard
+        // pins both wiring points AND the routing proof that the other
+        // CLI faces call the factory. Needles match WHITESPACE-FLATTENED
+        // source: rustfmt folding must never silently break the guard
+        // (the 2026-09-30 fmt-folding lesson).
+        let flatten = |source: &str| {
+            source
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |crate_name: &str, file: &str| {
+            let path = crates_dir.join(crate_name).join("src").join(file);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()))
+        };
+        let run_rs = flatten(&read("shadow-cli", "run.rs"));
+        assert!(
+            run_rs.contains(
+                "context=context.with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared());"
+            ),
+            "the CLI assembly factory wires the freshness ledger"
+        );
+        let sdk_lib = flatten(&read("shadow-sdk", "lib.rs"));
+        assert!(
+            sdk_lib.contains(
+                ".with_read_state(shadow_core::tools::read_state::ReadStateTracker::shared())"
+            ),
+            "the SDK assembly factory wires the freshness ledger"
+        );
+        for (face, file) in [
+            ("interactive", "interactive.rs"),
+            ("serve", "serve.rs"),
+            ("rpc", "rpc.rs"),
+        ] {
+            let source = read("shadow-cli", file);
+            assert!(
+                source.contains("gated_context("),
+                "the {face} face routes through the assembly factory"
+            );
+        }
     }
 
     #[test]

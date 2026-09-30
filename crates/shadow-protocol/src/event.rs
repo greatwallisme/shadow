@@ -654,6 +654,24 @@ pub enum EventKind {
         #[serde(default)]
         preview: Vec<String>,
     },
+    /// A tracked file was externally changed between the model's read and
+    /// the current turn (contract 225): the request-assembly freshness
+    /// scan found the disk past the read-state ledger's observation and
+    /// injected the CC-parity notice — with the line-numbered change
+    /// snippet when the entry retained full text — as one tail user
+    /// message. Recorded at injection so a resumed session reconstructs
+    /// the message byte-for-byte — the same face
+    /// [`EventKind::LspDiagnosticsInjected`] covers for the diagnostics
+    /// channel (audit-visible: harness-injected content the model actually
+    /// received must be traceable).
+    FileChangeNotice {
+        /// The changed file's path as tracked by the freshness ledger.
+        path: String,
+        /// The full injected notice body (the CC text plus the change
+        /// snippet; over-cap hash-only entries carry the re-read
+        /// direction instead of a snippet).
+        content: String,
+    },
     /// A lifecycle hook failed at runtime (contract 184 F4): spawn failure,
     /// non-zero exit, signal death, timeout, agent-spawn failure, or an
     /// HTTP-transport failure. The hook channel's failures were previously
@@ -924,6 +942,7 @@ impl EventKind {
             Self::MemorySaved { .. } => "memory_saved",
             Self::MemoryStaleReminder { .. } => "memory_stale_reminder",
             Self::LspDiagnosticsInjected { .. } => "lsp_diagnostics_injected",
+            Self::FileChangeNotice { .. } => "file_change_notice",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
             Self::SubagentUsage { .. } => "subagent_usage",
@@ -1052,6 +1071,13 @@ impl EventKind {
             // version — a v17 reader deserializes the line with the fields
             // defaulting to empty.
             Self::LspDiagnosticsInjected { .. } => 17,
+            // An externally-changed-file notice is v26 vocabulary (contract
+            // 225): the kind appears only when the freshness scan observed a
+            // disk change past a tracked read. Writing into a pre-v26 header
+            // file OMITS the line (the established downgrade discipline — a
+            // bounded observability loss) instead of emitting a shape an
+            // older reader would reject.
+            Self::FileChangeNotice { .. } => 26,
             // Session-title and clean-close records are v14 vocabulary
             // (contract 192): host-written metadata lines. Writing into a
             // pre-v14 header file OMITS the line (the established downgrade
@@ -1149,6 +1175,7 @@ impl EventKind {
             | Self::MemoryRecallInjected { content, .. }
             | Self::MemoryStaleReminder { content, .. }
             | Self::LspDiagnosticsInjected { content, .. }
+            | Self::FileChangeNotice { content, .. }
             | Self::HookContextInjected { content, .. } => Some(content),
             _ => None,
         }
@@ -1261,6 +1288,12 @@ impl EventKind {
                 // audit face as the reminder channel (contract 204; the body
                 // is redacted at the export edge, never dropped here).
                 | Self::LspDiagnosticsInjected { .. }
+                // The externally-changed-file notice is harness-injected
+                // content the model actually receives (its snippet quotes
+                // disk-derived conversation content): the same audit face
+                // as the injection family (contract 225; the body is
+                // redacted at the export edge, never dropped here).
+                | Self::FileChangeNotice { .. }
                 // A compaction summary is disk-derived conversation content
                 // the model actually receives on every later turn: its body
                 // enters the audit projection (redacted at the export edge,
@@ -2853,7 +2886,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 25);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 26);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.

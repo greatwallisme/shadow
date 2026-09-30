@@ -197,7 +197,24 @@ pub use uri::{file_path, file_url};
 /// ledger and migration chain (header identity), so an older reader
 /// refuses a v25 file as version-too-new — a classified rejection, never
 /// a mid-stream deserialize failure.
-pub const CURRENT_SESSION_VERSION: u32 = 25;
+/// v25 -> v26 (contract 225, the read-before-write freshness revision) is
+/// purely additive: the `file_change_notice` EVENT kind joins the
+/// vocabulary — the externally-changed-file injection the turn loop emits
+/// when the freshness scan finds the disk past a tracked read (its
+/// snake_case serde tag is the wire word). The HEADER is untouched and
+/// every v1..=25 file reads unchanged (older files simply never contain
+/// the kind). The step is registered in shadow-contract's ledger and
+/// migration chain (header identity), so an older reader refuses a v26
+/// file as version-too-new — a classified rejection, never a mid-stream
+/// deserialize failure.
+pub const CURRENT_SESSION_VERSION: u32 = 26;
+
+/// The wire version that introduced the externally-changed-file notice
+/// kind (contract 225): `file_change_notice`. NEW vocabulary, not an
+/// additive field: an older file simply never contains it, so readers need
+/// no vintage gate for correctness. The constant documents the surface
+/// boundary and anchors the migration registration and tests.
+pub const SESSION_VERSION_FILE_CHANGE_NOTICE: u32 = 26;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn

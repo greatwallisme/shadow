@@ -152,6 +152,12 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // the summary (contract 204 导出边 redaction).
             format!("lsp_diagnostics_injected: {server}")
         }
+        EventKind::FileChangeNotice { path, .. } => {
+            // The 225 audit face: the fact is WHICH file was announced as
+            // externally changed; the change snippet never enters the
+            // summary (contract 225 导出边 redaction).
+            format!("file_change_notice: {path}")
+        }
         EventKind::DreamStarted { trigger } => {
             format!("dream_started ({trigger})")
         }

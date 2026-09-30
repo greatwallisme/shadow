@@ -4,6 +4,7 @@ pub mod ask;
 pub mod orchestrator;
 pub mod park;
 pub mod queued_prompts;
+pub mod read_state;
 pub mod skillgate;
 
 pub use ask::{
@@ -593,6 +594,16 @@ pub struct ToolContext {
     /// headless embedders and bare test contexts, which simply have no
     /// skills face.
     pub skill_gate: std::sync::OnceLock<crate::tools::skillgate::SharedSkillGate>,
+    /// The read-before-write freshness ledger (contract 225): the
+    /// `read` tool records observations, the `edit` / `write` /
+    /// `apply_patch` tools gate writes through it and refresh the entry
+    /// after every successful disk write, and the turn loop scans it for
+    /// externally changed files. `None` is the explicit-construction
+    /// bypass (the same 193 shape as `file_history`) — production keeps
+    /// the ledger wired at every assembly face; a subagent child context
+    /// receives a snapshot clone (fork isolation), so a parent is forced
+    /// to re-read after a child edit.
+    pub read_state: Option<Arc<crate::tools::read_state::ReadStateTracker>>,
     /// The session's project-instruction snapshot (contract 023/159;
     /// 2026-09-27 用户定夺·CC 对齐): the AGENTS.md/CLAUDE.md chain composed
     /// ONCE at instruction-assembly time, rendered by the subagent runtime's
@@ -727,6 +738,7 @@ impl ToolContext {
             question: None,
             call_id: None,
             file_history: None,
+            read_state: None,
             lsp_edit: None,
             lsp_diagnostics: None,
             queued_prompt_source: QueuedPromptSourceSlot::default(),
@@ -803,6 +815,33 @@ impl ToolContext {
     ) -> Self {
         self.file_history = Some(engine);
         self
+    }
+
+    /// Attaches the read-before-write freshness ledger (contract 225):
+    /// every production assembly face wires one shared tracker (the
+    /// structural guard pins the five faces); the `None` default keeps an
+    /// explicitly-constructed context byte-identical to the pre-225
+    /// behavior.
+    #[must_use]
+    pub fn with_read_state(
+        mut self,
+        tracker: Arc<crate::tools::read_state::ReadStateTracker>,
+    ) -> Self {
+        self.read_state = Some(tracker);
+        self
+    }
+
+    /// Drops every freshness-ledger entry (contract 225 fork disposition):
+    /// the `/clear` / `/compact` / `/resume` fork handlers call this
+    /// alongside their session-id swap — a new conversation context
+    /// invalidates old observations, so the model re-reads before its
+    /// next write. `/rewind` deliberately does NOT clear: the rewind
+    /// rewrites the files themselves, so the changed mtimes already force
+    /// the re-read gate. Poison-tolerant like every ledger face.
+    pub fn clear_read_state(&self) {
+        if let Some(tracker) = self.read_state.as_ref() {
+            tracker.clear();
+        }
     }
 
     /// Attaches the LSP edit-synchronization hook (contract 204) — the

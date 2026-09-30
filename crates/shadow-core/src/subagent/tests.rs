@@ -293,6 +293,54 @@ fn test_subagent_context_carries_bash_command_prefix() {
 }
 
 #[test]
+fn test_subagent_snapshot_isolation() {
+    // Contract 225 (2026-09-30 user decision: inherit): the freshness
+    // ledger forks as a SNAPSHOT clone, not a shared Arc — the child sees
+    // the parent's observations (its own edits pass the gate), while the
+    // child's post-write refreshes stay local, so the parent's next write
+    // after a child edit is refused by the mtime gate and forced to
+    // re-read (fork isolation biased toward re-reading).
+    let dir = std::env::temp_dir().join("shadow-subagent-read-state");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    let file = dir.join("f.txt");
+    std::fs::write(&file, "v1\n").expect("writes");
+    let tracker = crate::tools::read_state::ReadStateTracker::shared();
+    tracker.record_read(&file, "v1\n", None, None);
+    let parent =
+        ToolContext::new(dir.clone(), std::env::temp_dir()).with_read_state(Arc::clone(&tracker));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, stub_child_registry(), Arc::new(parent));
+    let spec = SubagentSpec::new("general-purpose");
+    let child = runtime.child_context_for(&spec, 1);
+    let child_tracker = child.read_state.as_ref().expect("the child inherits");
+    // The child observes the parent's entry: its write passes.
+    child_tracker.check_write(&file).expect("child inherits");
+    // The child's bookkeeping stays local: the parent entry is untouched.
+    child_tracker.record_write(&file, "child edit\n");
+    let parent_entry = tracker.test_entry(&file).expect("parent tracks");
+    assert_eq!(
+        parent_entry.content.as_deref(),
+        Some("v1\n"),
+        "the parent never sees the child's refresh"
+    );
+    // An out-of-band change matching the child's edit still refuses the
+    // parent (its observation is pre-fork). The backdate makes the
+    // ordering strict — a same-millisecond write would leave the mtimes
+    // equal and legitimately pass the gate.
+    tracker.test_backdate_entry(&file, 60_000);
+    std::fs::write(&file, "child edit\n").expect("external write");
+    let error = tracker
+        .check_write(&file)
+        .expect_err("the parent is forced to re-read");
+    assert!(
+        error.contains("File has been modified since read"),
+        "fork isolation: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_lsp_diagnostics_absent_in_subagent_turns() {
     // Contract 204 (D6 定夺): the turn-boundary diagnostics source is a
     // MAIN-LOOP-ONLY face — the child context builder deliberately skips

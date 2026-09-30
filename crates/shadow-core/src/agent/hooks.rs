@@ -218,6 +218,12 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // Turn-boundary LSP diagnostics are harness-internal injection like
         // the reminder channel: no hook face (contract 204).
         | EventKind::LspDiagnosticsInjected { .. }
+        // The externally-changed-file notice is harness-internal injection
+        // from the request-assembly freshness scan (contract 225): it rides
+        // the no-hook emission face like the whole tail-injection family,
+        // never re-arming the 163 `user_prompt_submit` face that
+        // `submit_prompt` alone arms.
+        | EventKind::FileChangeNotice { .. }
         // A hook-failure record is an OUTCOME of hook dispatch, never a
         // face that dispatches hooks again (contract 184 F4) — re-entrant
         // dispatch would let a failing hook's own failure recurse.

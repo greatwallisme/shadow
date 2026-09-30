@@ -533,6 +533,19 @@ impl SubagentRuntime {
         child_context
             .file_history
             .clone_from(&self.context.file_history);
+        // Contract 225 (2026-09-30 user decision: inherit): the freshness
+        // ledger forks as a SNAPSHOT clone, not a shared Arc — the child
+        // sees everything the parent observed (its own edits pass the gate
+        // without a re-read), while the child's post-write refreshes stay
+        // local to its copy. The parent therefore still holds its pre-fork
+        // observation: after a child edits a file, the parent's next write
+        // is refused by the mtime gate and forced to re-read (fork
+        // isolation biased toward re-reading, never blind writing).
+        child_context.read_state = self
+            .context
+            .read_state
+            .as_ref()
+            .map(|tracker| std::sync::Arc::new(tracker.snapshot()));
         // Contract 204: the LSP edit-sync hook is the same session
         // capability — a child's edits sync to the routed server like the
         // parent's. `lsp_diagnostics` is deliberately NOT cloned: the
