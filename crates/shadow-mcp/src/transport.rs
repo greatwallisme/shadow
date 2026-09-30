@@ -61,6 +61,24 @@ pub trait JsonRpcTransport: Send + std::fmt::Debug {
 // [`FrameHub`]. A `method` frame never enters the pending table — the
 // contract-089 invariant (an id collision with a server request must not
 // read as "no result") survives the rework verbatim.
+//
+// 2026-10-01 review revision: the dispatch+answer runs OUTSIDE the read
+// loop (a spawned task per reverse request), so a stalled answer POST or a
+// server that stops draining its stdin can never delay the delivery of an
+// in-flight response frame. The stdio answer write carries a budget; a
+// blown budget (or a dead read loop) latches the [`FrameHub`] closed and
+// every request arriving afterwards fails immediately instead of waiting
+// out its timeout.
+
+/// The stdio reverse-answer write budget: a server that stopped reading its
+/// stdin must not hold a stuck write task (and the shared stdin lock)
+/// forever — the budget closing the hub fails every pending request fast.
+const REVERSE_ANSWER_WRITE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The reverse-routing depth cap: frames embedded in a reverse answer's
+/// response body are routed once; a body embedded twice is dropped (no
+/// unbounded recursion through crafted servers).
+const MAX_REVERSE_ROUTE_DEPTH: u8 = 1;
 
 /// An async reverse handler: receives the request's method name and returns
 /// the response `result` value, or an `(error code, message)` pair for the
@@ -104,7 +122,7 @@ impl ReverseDispatcher {
                             )
                         })?;
                     Ok(serde_json::json!({
-                        "roots": [ { "uri": format!("file://{}", cwd.display()) } ]
+                        "roots": [ { "uri": file_uri(&cwd) } ]
                     }))
                 })
             }),
@@ -150,18 +168,19 @@ pub(crate) enum WriteFace {
 
 impl WriteFace {
     /// Writes one JSON value (a reverse-response frame) to the server.
-    /// A failed reverse answer means the connection is dead; the transport's
-    /// own pending requests surface that condition on their next wait, so
-    /// the failure is never a silent loss of client state.
-    async fn send_value(&self, value: &Value) {
+    /// Returns the response body for the POST faces — it may legally carry
+    /// further server frames, which the answer task routes back through the
+    /// [`FrameHub`] — and `None` for the stdio face or a failed write.
+    async fn send_value(&self, value: &Value) -> Option<String> {
         match self {
             Self::Stdio { stdin, .. } => {
                 let mut pipe = stdin.lock().await;
                 let Ok(line) = serde_json::to_string(value) else {
-                    return;
+                    return None;
                 };
                 let _ = pipe.write_all(format!("{line}\n").as_bytes()).await;
                 let _ = pipe.flush().await;
+                None
             }
             Self::Post {
                 server,
@@ -169,10 +188,10 @@ impl WriteFace {
                 timeout,
             } => {
                 let Ok(body) = serde_json::to_string(value) else {
-                    return;
+                    return None;
                 };
                 let endpoint = url.read().map(|url| url.clone()).unwrap_or_default();
-                let _ = post_json(server, &endpoint, &body, *timeout).await;
+                post_json(server, &endpoint, &body, *timeout).await.ok()
             }
         }
     }
@@ -183,6 +202,11 @@ impl WriteFace {
 pub(crate) struct FrameHub {
     server: String,
     pending: Mutex<std::collections::HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>,
+    /// The read-loop death latch (2026-10-01 review fix): set by [`FrameHub::close`]
+    /// (EOF / oversized line / blown answer-write budget). A request arriving
+    /// after the latch resolves immediately with the closing error instead of
+    /// waiting out its full timeout against a dead stream.
+    closed: Mutex<Option<String>>,
     dispatcher: ReverseDispatcher,
 }
 
@@ -191,11 +215,27 @@ impl FrameHub {
         Arc::new(Self {
             server: server.to_owned(),
             pending: Mutex::new(std::collections::HashMap::new()),
+            closed: Mutex::new(None),
             dispatcher,
         })
     }
 
     fn insert(&self, id: u64, sender: oneshot::Sender<Result<Value, McpError>>) {
+        // The hub is closed: the stream is dead — resolve immediately with
+        // the closing error rather than parking the request on a slot that
+        // nothing will ever fire.
+        if let Ok(closed) = self.closed.lock()
+            && let Some(message) = closed.as_ref()
+        {
+            let _ = sender.send(Err(fill_server(
+                McpError::Transport {
+                    server: String::new(),
+                    message: message.clone(),
+                },
+                &self.server,
+            )));
+            return;
+        }
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(id, sender);
         }
@@ -205,42 +245,52 @@ impl FrameHub {
         self.pending.lock().ok().and_then(|mut p| p.remove(&id))
     }
 
-    /// Resolves every pending slot with `error` — the read loop died (EOF /
-    /// oversized line), so waiting requests must fail now instead of
-    /// silently burning their timeout budget.
-    fn fail_all(&self, error: &McpError) {
-        let drained: Vec<oneshot::Sender<Result<Value, McpError>>> = self
-            .pending
-            .lock()
-            .map(|mut p| p.drain().map(|(_, sender)| sender).collect())
-            .unwrap_or_default();
+    /// Latches the hub closed and resolves every pending slot with `message`
+    /// — the read loop died (EOF / oversized line / blown answer-write
+    /// budget), so waiting requests must fail now instead of silently
+    /// burning their timeout budget, and later requests must fail on arrival.
+    /// The first closer wins; later closes are no-ops.
+    fn close(&self, message: &str) {
+        let drained: Vec<oneshot::Sender<Result<Value, McpError>>> = {
+            let Ok(mut closed) = self.closed.lock() else {
+                return;
+            };
+            if closed.is_some() {
+                return;
+            }
+            *closed = Some(message.to_owned());
+            self.pending
+                .lock()
+                .ok()
+                .map(|mut p| p.drain().map(|(_, sender)| sender).collect())
+                .unwrap_or_default()
+        };
         for sender in drained {
-            let _ = sender.send(Err(fill_server(clone_error(error), &self.server)));
+            let _ = sender.send(Err(fill_server(
+                McpError::Transport {
+                    server: String::new(),
+                    message: message.to_owned(),
+                },
+                &self.server,
+            )));
         }
     }
 
     /// Routes one inbound frame (contract 226). A `method` frame is a
-    /// server-to-client request: dispatched and answered — never a pending
-    /// response (contract 089). A frame without `method` resolves the
-    /// pending slot matching its id, if any.
-    async fn handle_frame(&self, frame: RpcResponse, write: &WriteFace) {
+    /// server-to-client request: the dispatch and the answer run in a
+    /// spawned task (never in the read loop — a stalled answer write must
+    /// not delay in-flight response delivery), the reply carries the
+    /// request's id verbatim (any JSON-RPC id shape; only a null id — a
+    /// server NOTIFICATION — has nothing to answer) and never enters the
+    /// pending table (contract 089). A frame without `method` resolves the
+    /// pending slot matching its numeric id, if any.
+    fn route_frame(self: &Arc<Self>, frame: RpcResponse, write: &WriteFace, depth: u8) {
         if let Some(method) = frame.method {
-            // A server NOTIFICATION (no id) has nothing to answer; drop it.
-            let Some(id) = frame.id.as_u64() else {
-                return;
-            };
-            let reply = self.dispatcher.dispatch(method).await;
-            let frame_json = match reply {
-                Ok(result) => serde_json::json!({
-                    "jsonrpc": JSONRPC_VERSION, "id": id, "result": result
-                }),
-                Err((code, message)) => serde_json::json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "id": id,
-                    "error": { "code": code, "message": message }
-                }),
-            };
-            write.send_value(&frame_json).await;
+            let hub = Arc::clone(self);
+            let write = write.clone();
+            tokio::spawn(async move {
+                hub.answer_reverse(method, frame.id, &write, depth).await;
+            });
             return;
         }
         let Some(id) = frame.id.as_u64() else {
@@ -265,6 +315,70 @@ impl FrameHub {
             })
         };
         let _ = sender.send(result);
+    }
+
+    /// Dispatches one reverse request and writes the answer (the spawned
+    /// half of [`FrameHub::route_frame`]). The stdio write face carries a
+    /// budget: a blown budget means the server stopped reading its stdin —
+    /// the hub closes and every pending and future request fails fast. A
+    /// non-empty POST answer body may carry further server frames, which are
+    /// routed back through the hub up to the depth cap.
+    async fn answer_reverse(
+        self: Arc<Self>,
+        method: String,
+        id: Value,
+        write: &WriteFace,
+        depth: u8,
+    ) {
+        let reply = self.dispatcher.dispatch(method).await;
+        let frame_json = match reply {
+            Ok(result) => serde_json::json!({
+                "jsonrpc": JSONRPC_VERSION, "id": id, "result": result
+            }),
+            Err((code, message)) => serde_json::json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        };
+        let body = match &write {
+            WriteFace::Stdio { .. } => {
+                match tokio::time::timeout(
+                    REVERSE_ANSWER_WRITE_BUDGET,
+                    write.send_value(&frame_json),
+                )
+                .await
+                {
+                    Ok(body) => body,
+                    Err(_elapsed) => {
+                        self.close(&format!(
+                            "reverse answer write exceeded its {REVERSE_ANSWER_WRITE_BUDGET:?} budget (the server stopped reading its stdin)"
+                        ));
+                        return;
+                    }
+                }
+            }
+            WriteFace::Post { .. } => write.send_value(&frame_json).await,
+        };
+        if depth >= MAX_REVERSE_ROUTE_DEPTH {
+            return;
+        }
+        let Some(body) = body else {
+            return;
+        };
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        for frame in response_frames(trimmed) {
+            if frame.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<RpcResponse>(&frame) else {
+                continue;
+            };
+            self.route_frame(parsed, write, depth + 1);
+        }
     }
 }
 
@@ -291,25 +405,48 @@ impl std::fmt::Debug for FrameHub {
     }
 }
 
-/// Copies an [`McpError`] so one failure can be broadcast to every pending
-/// slot (`McpError` is deliberately not `Clone` on the wire-shape variants;
-/// the fields are plain data, so a manual copy is exact).
-fn clone_error(error: &McpError) -> McpError {
-    match error {
-        McpError::Transport { message, .. } => McpError::Transport {
-            server: String::new(),
-            message: message.clone(),
-        },
-        McpError::Protocol { code, message, .. } => McpError::Protocol {
-            server: String::new(),
-            code: *code,
-            message: message.clone(),
-        },
-        McpError::Handshake { message, .. } => McpError::Handshake {
-            server: String::new(),
-            message: message.clone(),
-        },
+/// Builds the `file://` URI for one path (RFC 8089, contract 226): Windows
+/// drive paths become `file:///C:/Users/dev` (forward slashes, one leading
+/// authority slash), POSIX paths `file:///home/u`; every path byte outside
+/// the RFC 8089 path-safe set is percent-encoded, so a cwd containing
+/// spaces or non-ASCII characters yields a legal URI.
+pub(crate) fn file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+    let text = path.to_string_lossy();
+    // POSIX absolute paths carry their root slash inside the authority
+    // (`file:///...`); Windows drive paths keep the drive (`file:///C:/...`).
+    let rest = text.strip_prefix('/').unwrap_or(text.as_ref());
+    let mut uri = String::from("file:///");
+    for byte in rest.bytes() {
+        match byte {
+            b'\\' => uri.push('/'),
+            b'/'
+            | b':'
+            | b'@'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z' => uri.push(byte as char),
+            _ => {
+                let _ = write!(uri, "%{byte:02X}");
+            }
+        }
     }
+    uri
 }
 
 /// `stdio` transport: a child process speaking JSON-RPC on stdin/stdout.
@@ -416,19 +553,13 @@ async fn stdio_read_loop(mut stdout: BufReader<ChildStdout>, hub: Arc<FrameHub>,
         let read = match read_line_limited(&mut stdout, &mut line_buf).await {
             Ok(read) => read,
             Err(e) => {
-                hub.fail_all(&McpError::Transport {
-                    server: String::new(),
-                    message: format!("read failed: {e}"),
-                });
+                hub.close(&format!("read failed: {e}"));
                 break;
             }
         };
         match read {
             Ok(0) => {
-                hub.fail_all(&McpError::Transport {
-                    server: String::new(),
-                    message: "server closed the stream".to_owned(),
-                });
+                hub.close("server closed the stream");
                 break;
             }
             Ok(_) => {
@@ -439,14 +570,11 @@ async fn stdio_read_loop(mut stdout: BufReader<ChildStdout>, hub: Arc<FrameHub>,
                 // An unparseable line is skipped, not fatal (contract 089):
                 // a server may emit non-JSON traffic (heartbeats).
                 if let Ok(frame) = serde_json::from_str::<RpcResponse>(trimmed) {
-                    hub.handle_frame(frame, &write).await;
+                    hub.route_frame(frame, &write, 0);
                 }
             }
             Err(oversized) => {
-                hub.fail_all(&McpError::Transport {
-                    server: String::new(),
-                    message: oversized,
-                });
+                hub.close(&oversized);
                 break;
             }
         }
@@ -633,6 +761,9 @@ impl HttpTransport {
                 // single-JSON body has nowhere to skip to and keeps the
                 // `malformed response` family below.
                 if let Some(message) = &single_frame_malformed {
+                    // Release the slot a failed parse would otherwise strand
+                    // (2026-10-01 review fix).
+                    self.hub.take(id);
                     return Err(McpError::Transport {
                         server: server.to_owned(),
                         message: format!("malformed response: {message}"),
@@ -640,7 +771,7 @@ impl HttpTransport {
                 }
                 continue;
             };
-            self.hub.handle_frame(parsed, &self.write).await;
+            self.hub.route_frame(parsed, &self.write, 0);
         }
         // Every frame of the body has been routed: either our reply was in
         // it (the routing fired the slot) or nothing will ever fire it —
@@ -1354,7 +1485,7 @@ async fn sse_event_loop(
                             // result". Contract 226 dispatches the request
                             // and answers it by POST.
                             if response.method.is_some() {
-                                hub.handle_frame(response, &write).await;
+                                hub.route_frame(response, &write, 0);
                                 continue;
                             }
                             let Some(id) = response.id.as_u64() else {

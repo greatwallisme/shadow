@@ -321,6 +321,10 @@ pub struct HandshakeOutcome {
     /// The handshake result: the shared client, the advertised tool list
     /// and the prompt templates, or the failure warning.
     pub result: Result<WiredServer, McpWiringWarning>,
+    /// The soft prompt-listing warning (2026-10-01 review fix): set when the
+    /// server advertises `prompts` but the enumeration failed — the tools
+    /// stay wired, the slash-command face degrades to zero with a signal.
+    pub prompt_listing_warning: Option<McpWiringWarning>,
 }
 
 /// One wired server's connected state (contract 226 shape): the shared
@@ -374,26 +378,46 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
                 }
             };
             match tokio::time::timeout(server.connect_timeout, verdict).await {
-                // The inner verdict landed within the shared budget.
-                Ok(outcome) => outcome,
+                // The inner verdict landed within the shared budget. The
+                // prompt enumeration rides OUTSIDE it (2026-10-01 review
+                // fix): its own budget, its own soft warning, never a
+                // wiring failure.
+                Ok(Ok(wired)) => {
+                    let (prompts, prompt_listing_warning) =
+                        enumerate_prompts(&wired.client, server).await;
+                    Ok((WiredServer { prompts, ..wired }, prompt_listing_warning))
+                }
+                Ok(Err(warning)) => Err((warning, None)),
                 // The shared budget expired: the wait itself is the failure
                 // (the contract-186 queue-bounded face).
-                Err(_elapsed) => Err(McpWiringWarning {
-                    server: server.name.clone(),
-                    kind: McpErrorKind::Transport.label(),
-                    message: format!(
-                        "queued behind the concurrency limit; connection budget of {:?} \
-                         expired before a verdict (queue wait and handshake share one deadline)",
-                        server.connect_timeout
-                    ),
-                }),
+                Err(_elapsed) => Err((
+                    McpWiringWarning {
+                        server: server.name.clone(),
+                        kind: McpErrorKind::Transport.label(),
+                        message: format!(
+                            "queued behind the concurrency limit; connection budget of {:?} \
+                             expired before a verdict (queue wait and handshake share one deadline)",
+                            server.connect_timeout
+                        ),
+                    },
+                    None,
+                )),
             }
         });
     }
     let resolved = futures::future::join_all(futures).await;
     resolved
         .into_iter()
-        .map(|result| HandshakeOutcome { result })
+        .map(|verdict| {
+            let (result, prompt_listing_warning) = match verdict {
+                Ok((wired, listing_warning)) => (Ok(wired), listing_warning),
+                Err((warning, listing_warning)) => (Err(warning), listing_warning),
+            };
+            HandshakeOutcome {
+                result,
+                prompt_listing_warning,
+            }
+        })
         .collect()
 }
 
@@ -422,21 +446,40 @@ async fn handshake_one(server: &McpWiringServer) -> Result<WiredServer, McpWirin
                 ));
             }
         };
-    let client = Arc::new(Mutex::new(client));
-    // Prompt templates ride the same handshake window (contract 226): a
-    // server that advertises `prompts` gets exactly one prompts/list here;
-    // a failure (or a missing capability) degrades to zero prompts and is
-    // never a wiring failure — the tools stay wired.
-    let prompts = if client.lock().await.capabilities().prompts {
-        client.lock().await.list_prompts().await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     Ok(WiredServer {
-        client,
+        client: Arc::new(Mutex::new(client)),
         tools,
-        prompts,
+        prompts: Vec::new(),
     })
+}
+
+/// Enumerates one server's prompt templates (contract 226, 2026-10-01
+/// review revision): OUTSIDE the shared handshake deadline, under its own
+/// budget (the client's per-request timeout), so a slow `prompts/list` can
+/// never sink the server's tool wiring — the 186 queue-bounded deadline
+/// keeps covering queue wait + handshake only. A failure degrades that face
+/// to zero prompts and surfaces as the soft wiring warning.
+async fn enumerate_prompts(
+    client: &Arc<Mutex<McpClient>>,
+    server: &McpWiringServer,
+) -> (Vec<crate::McpPromptInfo>, Option<McpWiringWarning>) {
+    let mut client = client.lock().await;
+    if !client.capabilities().prompts {
+        return (Vec::new(), None);
+    }
+    match client.list_prompts().await {
+        Ok(prompts) => (prompts, None),
+        Err(error) => (
+            Vec::new(),
+            Some(McpWiringWarning {
+                server: server.name.clone(),
+                kind: "prompts",
+                message: format!(
+                    "prompts/list failed; slash commands degrade to zero (the tools stay wired): {error}"
+                ),
+            }),
+        ),
+    }
 }
 
 /// The post-handshake verification verdict (review finding MC-2, review
@@ -501,6 +544,10 @@ pub fn register_wired(
 /// [`register_wired`] plus the contract-226 capability face: the connected
 /// client map and the prompt commands. The resource tools land through the
 /// same call.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the registration loop reads as one declaration-order script (catalog, reserved arm, guard, warnings, capability face); splitting it would hide the arm order the 186 contract pins"
+)]
 pub fn register_wired_with_capabilities(
     registry: &ToolRegistry,
     servers: &[McpWiringServer],
@@ -525,6 +572,11 @@ pub fn register_wired_with_capabilities(
                 continue;
             }
         };
+        // The soft prompt-listing warning (2026-10-01 review fix): a failed
+        // prompts/list is observable, not silent — the tools stay wired.
+        if let Some(warning) = outcome.prompt_listing_warning {
+            warnings.push(warning);
+        }
         let WiredServer {
             client,
             tools,
@@ -612,16 +664,29 @@ pub fn register_wired_with_capabilities(
     }
     // The capability face (contract 226): without a T0 hub the resource
     // tools land here, once per session, when any server is connected — the
-    // tier guard decides placement, a refusal (a server tool already owns
-    // the name) is a skip. With a T0 hub the tools predate this landing and
-    // the fill alone updates them (the prefix never moves mid-session).
+    // tier guard decides placement, and a refusal (a server tool already
+    // owns the name) is OBSERVABLE (2026-10-01 review fix): it lands as a
+    // wiring warning instead of vanishing. With a T0 hub the tools predate
+    // this landing and the fill alone updates them (the prefix never moves
+    // mid-session); a refusal there cannot happen (the T0 registry is the
+    // fresh builtin table).
     let hub = if let Some(t0_hub) = t0_hub {
         t0_hub.fill(clients);
         t0_hub.clone()
     } else {
         let hub = crate::resource_tool::McpResourcesHub::new(clients);
         if !hub.is_empty() {
-            crate::resource_tool::register_mcp_resource_tools(registry, &hub);
+            let refused = crate::resource_tool::register_mcp_resource_tools(registry, &hub);
+            if !refused.is_empty() {
+                warnings.push(McpWiringWarning {
+                    server: String::new(),
+                    kind: REGISTRATION_WARNING_LABEL,
+                    message: format!(
+                        "resource tool(s) refused by name collision (contract 077): {}",
+                        refused.join(", ")
+                    ),
+                });
+            }
         }
         hub
     };
@@ -649,6 +714,12 @@ fn collect_prompt_commands(
             prompt: prompt.name.clone(),
             description: prompt.description.clone().unwrap_or_default(),
             arg_names: prompt.arguments.iter().map(|a| a.name.clone()).collect(),
+            required_names: prompt
+                .arguments
+                .iter()
+                .filter(|a| a.required)
+                .map(|a| a.name.clone())
+                .collect(),
         });
     }
 }
@@ -715,6 +786,10 @@ pub struct McpPromptCommand {
     pub description: String,
     /// Declared argument names, in declaration order.
     pub arg_names: Vec<String>,
+    /// The declared argument names marked `required` (2026-10-01 review
+    /// fix): a submission missing one is refused locally, never shipped to
+    /// the server with an empty substitution.
+    pub required_names: Vec<String>,
 }
 
 /// Registers one server's tools from its CACHED catalog at T0 (contract

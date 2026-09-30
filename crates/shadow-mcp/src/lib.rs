@@ -27,7 +27,9 @@ pub use protocol::{
     McpPromptArgument, McpPromptInfo, McpPromptMessage, McpResourceContent, McpResourceInfo,
     McpToolInfo, RpcRequest, RpcResponse,
 };
-pub use resource_tool::{McpResourceTool, McpResourcesHub, register_mcp_resource_tools};
+pub use resource_tool::{
+    McpResourceTool, McpResourcesHub, persist_blob_for_test, register_mcp_resource_tools,
+};
 pub use tool::{McpTool, McpToolSkipReason, register_mcp_tools};
 pub use wiring::{
     HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpCapabilityFace, McpPromptCommand,

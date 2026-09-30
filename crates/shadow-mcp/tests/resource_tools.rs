@@ -161,7 +161,7 @@ async fn test_resource_content_sanitized() {
     // AND boundary-wrap it (external_output tools never ship raw).
     let hub = hub_with(&[("alpha", &[])]).await;
     let registry = builtin_registry();
-    shadow_mcp::register_mcp_resource_tools(&registry, &hub);
+    let _ = shadow_mcp::register_mcp_resource_tools(&registry, &hub);
     let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
     let outcomes = orchestrator
         .execute(
@@ -203,5 +203,42 @@ async fn test_resource_content_sanitized() {
     assert!(
         text.contains("dirty") && text.contains("resource"),
         "the visible body survives the cleaning: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_list_mcp_resources_follows_pagination() {
+    // The 2026-10-01 review fix: a paged listing is followed to exhaustion —
+    // the tool output carries BOTH pages, not a silent first page.
+    let hub = hub_with(&[("paged", &["--page-resources"])]).await;
+    let tool = McpResourceTool::list(hub);
+    let output = tool
+        .run(&context(), json!({}))
+        .await
+        .expect("the listing runs");
+    assert!(
+        output.text.contains("file:///mock/a.txt") && output.text.contains("mock-a"),
+        "page one rides the output: {}",
+        output.text
+    );
+    assert!(
+        output.text.contains("file:///mock/blob.bin") && output.text.contains("mock-blob"),
+        "page two rides the output (nextCursor followed): {}",
+        output.text
+    );
+}
+
+#[test]
+fn test_persist_blob_refuses_oversize() {
+    // The 2026-10-01 review fix: a blob past the byte cap is refused by
+    // name — nothing is decoded to disk.
+    let oversized = "A".repeat(64 * 1024 * 1024 / 3 * 4 + 8);
+    let error = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async { shadow_mcp::persist_blob_for_test(&oversized, None).await })
+        .expect_err("the oversize blob refuses");
+    assert!(
+        error.contains("too large to persist"),
+        "the refusal names the cap: {error}"
     );
 }

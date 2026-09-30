@@ -7,7 +7,7 @@ use shadow_core::tooling::builtin_registry;
 use shadow_core::tools::{PermissionGate, Tool, ToolContext, ToolError};
 use shadow_execpolicy::{Decision, PermissionKind};
 use shadow_mcp::{
-    McpClient, McpServerConfig, McpTool, McpToolInfo, TransportKind, register_mcp_tools,
+    McpClient, McpError, McpServerConfig, McpTool, McpToolInfo, TransportKind, register_mcp_tools,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -2053,6 +2053,15 @@ async fn test_http_roots_list_answered() {
         .initialize()
         .await
         .expect("initializes (roots answered en route)");
+    // The 2026-10-01 revision answers reverse requests OUTSIDE the routing
+    // loop (a spawned task), so the answer POST races the return of
+    // `initialize` — poll for it instead of asserting synchronously.
+    for _ in 0..50 {
+        if !answers.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let recorded = answers.lock().await;
     assert!(
         !recorded.is_empty(),
@@ -2181,4 +2190,208 @@ async fn test_sse_roots_list_answered() {
         .expect("calls after the reverse exchange");
     assert_eq!(text, "hello after-roots");
     server.await.expect("server joins");
+}
+
+// ---- contract 226 review revisions (2026-10-01) ----
+
+#[tokio::test]
+async fn test_stdio_request_after_read_loop_death_fails_fast() {
+    // The review fix: a dead read loop (oversized line) must latch the hub
+    // closed — the next request fails with the latched read error instead of
+    // waiting out its full timeout against a stream nothing reads anymore.
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio("mock", vec![exe, "--corrupt-after-init".to_owned()]);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let error = client
+        .call_tool("echo_tool", json!({ "message": "post-mortem" }))
+        .await
+        .expect_err("the dead read loop fails the request");
+    assert!(
+        matches!(&error, McpError::Transport { message, .. } if message.contains("exceeded")),
+        "the latched read error surfaces immediately, not a timeout: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_stdio_roots_list_string_id_answered() {
+    // The review fix: a server-to-client request with a non-numeric JSON-RPC
+    // id is answered too — the reply carries the id verbatim.
+    let log = reverse_log("roots-string");
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio(
+        "mock",
+        vec![exe.clone(), "--push-roots-string".to_owned(), log.clone()],
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client
+        .initialize()
+        .await
+        .expect("initializes (string-id roots answered en route)");
+    let logged = std::fs::read_to_string(&log).expect("answer logged");
+    let answer: Value = serde_json::from_str(logged.trim()).expect("frame");
+    assert_eq!(
+        answer["id"], "shadow-roots-9003",
+        "the reply carries the string id verbatim: {answer}"
+    );
+    assert!(
+        answer["result"]["roots"].is_array(),
+        "roots result rides the answer: {answer}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+/// Serves the stall probe (contract 226 review revision): the FIRST POST's
+/// response body embeds a `roots/list` frame ahead of the response frame;
+/// the reverse answer POST is recorded and then NEVER responded — the
+/// in-flight request must still land (the dispatch runs outside the routing
+/// loop).
+async fn serve_http_stalled_answer(listener: TcpListener, answers: Arc<Mutex<Vec<String>>>) {
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _round in 0..4 {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let answers = Arc::clone(&answers);
+        let first = Arc::clone(&first);
+        tokio::spawn(async move {
+            let body = read_http_body(&mut stream).await;
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let response = mock_handle_jsonrpc(&body);
+                let pushed = json!({
+                    "jsonrpc": "2.0", "id": 9001, "method": "roots/list", "params": {}
+                });
+                let sse_body = format!("data: {pushed}\n\ndata: {}\n\n", response.trim());
+                serve_http_response(stream, sse_body).await;
+            } else if body.contains("\"roots\"") && body.contains("9001") {
+                answers.lock().await.push(body);
+                // The stall: accepted, recorded, never answered.
+                std::future::pending::<()>().await;
+            } else {
+                let response = mock_handle_jsonrpc(&body);
+                serve_http_response(stream, response).await;
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_http_answer_post_stall_does_not_delay_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(serve_http_stalled_answer(listener, Arc::clone(&answers)));
+    let config = McpServerConfig::http(
+        "mock-http",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client
+        .initialize()
+        .await
+        .expect("the in-flight response lands despite the stalled answer POST");
+    // The reverse answer still went out (in its own task).
+    for _ in 0..50 {
+        if !answers.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let recorded = answers.lock().await;
+    assert!(
+        !recorded.is_empty(),
+        "the reverse answer was POSTed despite the stall"
+    );
+    let answer: Value = serde_json::from_str(recorded[0].trim()).expect("frame");
+    assert_eq!(answer["id"], 9001, "the answer matches the pushed id");
+    assert!(
+        answer["result"]["roots"].is_array(),
+        "roots result rides the answer: {answer}"
+    );
+    drop(recorded);
+    server.abort();
+}
+
+/// Serves the answer-chain probe (contract 226 review revision): the reverse
+/// answer POST gets a response body carrying a SECOND server-to-client
+/// request — the client must route it (depth cap) and answer `-32601`.
+async fn serve_http_answer_chain(listener: TcpListener, answers: Arc<Mutex<Vec<String>>>) {
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _round in 0..4 {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let answers = Arc::clone(&answers);
+        let first = Arc::clone(&first);
+        tokio::spawn(async move {
+            let body = read_http_body(&mut stream).await;
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let response = mock_handle_jsonrpc(&body);
+                let pushed = json!({
+                    "jsonrpc": "2.0", "id": 9001, "method": "roots/list", "params": {}
+                });
+                let sse_body = format!("data: {pushed}\n\ndata: {}\n\n", response.trim());
+                serve_http_response(stream, sse_body).await;
+            } else if body.contains("\"roots\"") && body.contains("9001") {
+                answers.lock().await.push(body);
+                // The answer's response body carries a SECOND push.
+                let second = json!({
+                    "jsonrpc": "2.0", "id": 9002,
+                    "method": "client/unknownProbe", "params": {}
+                });
+                let sse_body = format!("data: {second}\n\n");
+                serve_http_response(stream, sse_body).await;
+            } else if body.contains("9002") {
+                answers.lock().await.push(body);
+                serve_http_response(stream, String::new()).await;
+            } else {
+                let response = mock_handle_jsonrpc(&body);
+                serve_http_response(stream, response).await;
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_http_answer_body_frames_routed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(serve_http_answer_chain(listener, Arc::clone(&answers)));
+    let config = McpServerConfig::http(
+        "mock-http",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client
+        .initialize()
+        .await
+        .expect("initializes (the first push answered en route)");
+    // Both answers must land: the roots reply and the -32601 reply to the
+    // frame embedded in the first answer's response body.
+    for _ in 0..50 {
+        if answers.lock().await.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let recorded = answers.lock().await;
+    assert_eq!(
+        recorded.len(),
+        2,
+        "both reverse answers were POSTed: {recorded:?}"
+    );
+    let second: Value = serde_json::from_str(recorded[1].trim()).expect("frame");
+    assert_eq!(
+        second["id"], 9002,
+        "the second answer matches the embedded push id: {second}"
+    );
+    assert_eq!(
+        second["error"]["code"], -32601,
+        "the embedded unknown method answers -32601: {second}"
+    );
+    drop(recorded);
+    server.abort();
 }

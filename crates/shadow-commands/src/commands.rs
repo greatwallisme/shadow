@@ -67,8 +67,14 @@ pub enum Command {
         server: String,
         /// The prompt's name.
         prompt: String,
+        /// Human-readable description for the completion menu (2026-10-01
+        /// review fix: the description rode the wire and was dropped).
+        description: String,
         /// Declared argument names, declaration order.
         arg_names: Vec<String>,
+        /// The declared argument names marked `required` (2026-10-01 review
+        /// fix): a submission missing one is refused locally.
+        required_names: Vec<String>,
     },
 }
 
@@ -197,7 +203,8 @@ impl CommandDispatcher {
         self.commands.iter().map(|(name, command)| {
             let description = match command {
                 Command::Builtin(kind) => kind.description(),
-                Command::Markdown(_) | Command::Lua { .. } | Command::McpPrompt { .. } => "",
+                Command::Markdown(_) | Command::Lua { .. } => "",
+                Command::McpPrompt { description, .. } => description.as_str(),
             };
             (name.as_str(), description)
         })
@@ -206,14 +213,12 @@ impl CommandDispatcher {
     /// Parses and dispatches a full command line (`/name [args]`).
     #[must_use]
     pub fn dispatch_line(&self, line: &str) -> CommandResult {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix('/') else {
+        let Some((name, args)) = parse_command_line(line) else {
             return CommandResult::Error(CommandError::Execution {
                 name: String::new(),
                 message: "expected a `/command` line".to_owned(),
             });
         };
-        let (name, args) = rest.split_once(' ').map_or((rest, ""), |(n, a)| (n, a));
         self.dispatch(name, args)
     }
 
@@ -316,6 +321,17 @@ pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Comm
         sandbox,
         function: command.function,
     }
+}
+
+/// Splits one submitted slash line into its command token and the argument
+/// rest — the single tokenizer both [`CommandDispatcher::dispatch_line`]
+/// and every host-side intercept consume (2026-10-01 review fix: an
+/// intercept is only correct while it parses the line the dispatcher
+/// parses). `None` when the line carries no leading `/`.
+#[must_use]
+pub fn parse_command_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim().strip_prefix('/')?;
+    Some(rest.split_once(' ').unwrap_or((rest, "")))
 }
 
 /// The slash-command name of one server prompt — CC

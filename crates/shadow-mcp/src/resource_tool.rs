@@ -238,7 +238,7 @@ impl McpResourceTool {
                 // CC persistBinaryContent parity: the base64 blob is decoded
                 // to a file (mime-derived extension) and replaced by its
                 // path — raw base64 never enters the model context.
-                match persist_blob(blob, content.mime_type.as_deref()) {
+                match persist_blob(blob, content.mime_type.as_deref()).await {
                     Ok(path) => parts.push(format!(
                         "{}: binary content saved to {}",
                         content.uri,
@@ -324,37 +324,98 @@ fn extension_for_mime(mime: Option<&str>) -> &'static str {
 /// nanosecond tail so parallel sessions never collide).
 static BLOB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The blob persistence cap (2026-10-01 review fix): a blob past this many
+/// decoded bytes is refused by name instead of decoded and written. The
+/// decoded files are deliberately NOT swept at session end (CC parity) —
+/// they are plain temp-dir entries reaped by the platform's tmp
+/// maintenance.
+const MAX_PERSIST_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decodes a base64 blob and persists it to a temp file (CC
 /// `persistBinaryContent` parity): process-unique name, mime-derived
-/// extension, raw bytes verbatim. Returns the file path.
-fn persist_blob(blob: &str, mime: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let bytes = BASE64
-        .decode(blob.as_bytes())
-        .map_err(|e| format!("invalid base64 payload: {e}"))?;
-    let id = BLOB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or_default();
-    let path = std::env::temp_dir().join(format!(
-        "shadow-mcp-resource-{id}-{nanos}.{}",
-        extension_for_mime(mime)
-    ));
-    std::fs::write(&path, bytes).map_err(|e| format!("write failed: {e}"))?;
-    Ok(path)
+/// extension, raw bytes verbatim. Returns the file path. The decode+write
+/// runs on the blocking pool (2026-10-01 review fix) — a multi-megabyte
+/// blob must not stall the async worker.
+async fn persist_blob(blob: &str, mime: Option<&str>) -> Result<std::path::PathBuf, String> {
+    // Cheap encoded-length pre-check: base64 expands 4:3, so an encoded
+    // payload past the cap's expansion cannot decode under it.
+    if blob.len() > MAX_PERSIST_BLOB_BYTES / 3 * 4 + 4 {
+        return Err(format!(
+            "binary content too large to persist: {} encoded bytes exceeds the {MAX_PERSIST_BLOB_BYTES}-byte cap",
+            blob.len()
+        ));
+    }
+    let mime = mime.map(str::to_owned);
+    let blob = blob.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let bytes = BASE64
+            .decode(blob.as_bytes())
+            .map_err(|e| format!("invalid base64 payload: {e}"))?;
+        if bytes.len() > MAX_PERSIST_BLOB_BYTES {
+            return Err(format!(
+                "binary content too large to persist: {} decoded bytes exceeds the {MAX_PERSIST_BLOB_BYTES}-byte cap",
+                bytes.len()
+            ));
+        }
+        let id = BLOB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "shadow-mcp-resource-{id}-{nanos}.{}",
+            extension_for_mime(mime.as_deref())
+        ));
+        std::fs::write(&path, bytes).map_err(|e| format!("write failed: {e}"))?;
+        Ok(path)
+    })
+    .await
+    .map_err(|e| format!("blob persistence task failed: {e}"))?
+}
+
+/// Test-visible alias for [`persist_blob`] (the 2026-10-01 review fix's
+/// cap probe): the integration test drives the oversize refusal without a
+/// server that would have to ship a 64MB+ base64 payload.
+#[doc(hidden)]
+pub async fn persist_blob_for_test(
+    blob: &str,
+    mime: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    persist_blob(blob, mime).await
 }
 
 /// Registers both resource tools through the tier-arbitrated extension guard
 /// (contract 226): the wiring face calls this once per session when at least
-/// one server is connected. A name owned by a built-in or an equal-tier tool
-/// is refused by the guard and skipped (never a silent displacement).
-pub fn register_mcp_resource_tools(registry: &ToolRegistry, hub: &McpResourcesHub) {
+/// one server is connected. Returns the names the guard refused (a built-in
+/// or an equal-tier tool owns the name) — the caller surfaces them as a
+/// wiring warning (2026-10-01 review fix: never a silent displacement).
+pub fn register_mcp_resource_tools(registry: &ToolRegistry, hub: &McpResourcesHub) -> Vec<String> {
+    let mut refused = Vec::new();
     for tool in [
         McpResourceTool::list(hub.clone()),
         McpResourceTool::read(hub.clone()),
     ] {
-        // The guard's verdict is silent by contract: a landed tool (fresh or
-        // takeover) and a refusal need no wiring diagnostic on this face.
-        let _ = registry.register_extension_replacing(Arc::new(tool), ExtensionTier::Mcp);
+        let name = tool.definition().name.clone();
+        if let Err(refusal) =
+            refused_name(registry.register_extension_replacing(Arc::new(tool), ExtensionTier::Mcp))
+        {
+            refused.push(format!("{name} ({refusal})"));
+        }
+    }
+    refused
+}
+
+/// The refused faces of the tier guard (contract 077 / 164): everything
+/// else — a free slot or an equal-tier takeover — lands.
+fn refused_name(outcome: shadow_core::tools::ExtensionRegisterOutcome) -> Result<(), String> {
+    match outcome {
+        shadow_core::tools::ExtensionRegisterOutcome::Registered
+        | shadow_core::tools::ExtensionRegisterOutcome::Replaced(_) => Ok(()),
+        shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(incumbent) => {
+            Err(format!("built-in `{incumbent}` owns the name"))
+        }
+        shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(tier) => {
+            Err(format!("{tier} extension owns the name"))
+        }
     }
 }

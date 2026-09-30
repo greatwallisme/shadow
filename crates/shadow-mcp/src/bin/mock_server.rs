@@ -50,9 +50,9 @@ fn handle(request: &Value, options: &MockOptions) -> Value {
                 "inputSchema": { "type": "object", "properties": { "message": { "type": "string" } } }
             }]
         }),
-        "resources/list" => mock_resources_list(),
+        "resources/list" => mock_resources_list(options, request),
         "resources/read" => mock_resources_read(request),
-        "prompts/list" => mock_prompts_list(),
+        "prompts/list" => mock_prompts_list(options, request),
         "prompts/get" => mock_prompts_get(request),
         "tools/call" => {
             let name = request
@@ -83,14 +83,24 @@ fn handle(request: &Value, options: &MockOptions) -> Value {
 }
 
 /// The `resources/list` face (contract 226): two resources, one textual and
-/// one binary.
-fn mock_resources_list() -> Value {
-    json!({
-        "resources": [
-            { "uri": "file:///mock/a.txt", "name": "mock-a", "mimeType": "text/plain" },
-            { "uri": "file:///mock/blob.bin", "name": "mock-blob", "mimeType": "application/octet-stream" }
-        ]
-    })
+/// one binary. With `--page-resources` the listing splits across two pages
+/// (page one carries `nextCursor`) — the client pagination probe.
+fn mock_resources_list(options: &MockOptions, request: &Value) -> Value {
+    let all = vec![
+        json!({ "uri": "file:///mock/a.txt", "name": "mock-a", "mimeType": "text/plain" }),
+        json!({ "uri": "file:///mock/blob.bin", "name": "mock-blob", "mimeType": "application/octet-stream" }),
+    ];
+    if !options.page_resources {
+        return json!({ "resources": all });
+    }
+    paged_response(
+        all,
+        request
+            .pointer("/params/cursor")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        |items| json!({ "resources": items }),
+    )
 }
 
 /// The `resources/read` face (contract 226): a dirty-text resource (the
@@ -131,18 +141,51 @@ fn mock_resources_read(request: &Value) -> Value {
 }
 
 /// The `prompts/list` face (contract 226): one prompted prompt and one
-/// argument-free dirty prompt.
-fn mock_prompts_list() -> Value {
-    json!({
-        "prompts": [
-            {
-                "name": "greet",
-                "description": "Greet one person",
-                "arguments": [{ "name": "name", "description": "who", "required": true }]
-            },
-            { "name": "dirty", "description": "Carries invisible characters" }
-        ]
-    })
+/// argument-free dirty prompt. With `--page-prompts` the listing splits
+/// across two pages (page one carries `nextCursor`).
+fn mock_prompts_list(options: &MockOptions, request: &Value) -> Value {
+    let all = vec![
+        json!({
+            "name": "greet",
+            "description": "Greet one person",
+            "arguments": [{ "name": "name", "description": "who", "required": true }]
+        }),
+        json!({ "name": "dirty", "description": "Carries invisible characters" }),
+    ];
+    if !options.page_prompts {
+        return json!({ "prompts": all });
+    }
+    paged_response(
+        all,
+        request
+            .pointer("/params/cursor")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        |items| json!({ "prompts": items }),
+    )
+}
+
+/// Slices one listing across two pages (the `--page-*` probe shape): an
+/// absent cursor serves the first half plus `nextCursor: "p2"`; the `"p2"`
+/// cursor serves the rest with no trailing cursor.
+fn paged_response(
+    mut items: Vec<Value>,
+    cursor: &str,
+    wrap: impl Fn(Vec<Value>) -> Value,
+) -> Value {
+    let split_at = items.len().div_ceil(2);
+    let (page, has_more) = if cursor == "p2" {
+        let rest = items.split_off(split_at);
+        (rest, false)
+    } else {
+        let rest = items.split_off(split_at);
+        (items, !rest.is_empty())
+    };
+    let mut page_value = wrap(page);
+    if has_more {
+        page_value["nextCursor"] = json!("p2");
+    }
+    page_value
 }
 
 /// The `prompts/get` face (contract 226): the dirty prompt returns text
@@ -183,6 +226,10 @@ enum Prefix {
 
 /// The mock's behavior switches (contract 089 family): the argv prefix mode
 /// plus the optional `--echo-env <NAME>` echo request.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each capability/probe switch is an independent argv flag the tests spell literally; a bitflags value would hide the switch names"
+)]
 #[derive(Debug, Clone)]
 struct MockOptions {
     prefix: Prefix,
@@ -206,6 +253,24 @@ struct MockOptions {
     /// response and append the client's answer line to this file — the
     /// JSON-RPC `-32601` probe (contract 226).
     push_unknown_log: Option<String>,
+    /// Push a `roots/list` carrying a STRING id before the first response
+    /// and log the answer — the non-numeric-id answering probe (contract
+    /// 226, 2026-10-01 review revision).
+    push_roots_string_log: Option<String>,
+    /// After the FIRST response, emit one line past the client's bounded-read
+    /// cap and keep serving — the read-loop-death latch probe (the client's
+    /// later requests must fail fast, not wait out their timeout).
+    corrupt_after_init: bool,
+    /// Split `resources/list` across two pages with `nextCursor` — the
+    /// client pagination probe.
+    page_resources: bool,
+    /// Split `prompts/list` across two pages with `nextCursor` — the client
+    /// pagination probe.
+    page_prompts: bool,
+    /// Answer `initialize` (with the prompts capability advertised) but never
+    /// answer `prompts/list` — the wiring never-sink probe (the tools must
+    /// still land, with a listing warning).
+    hang_prompts: bool,
 }
 
 impl MockOptions {
@@ -243,6 +308,11 @@ impl MockOptions {
             prompts: !args.iter().any(|arg| arg == "--no-prompts"),
             push_roots_log: flag_value("--push-roots"),
             push_unknown_log: flag_value("--push-unknown"),
+            push_roots_string_log: flag_value("--push-roots-string"),
+            corrupt_after_init: args.iter().any(|arg| arg == "--corrupt-after-init"),
+            page_resources: args.iter().any(|arg| arg == "--page-resources"),
+            page_prompts: args.iter().any(|arg| arg == "--page-prompts"),
+            hang_prompts: args.iter().any(|arg| arg == "--hang-prompts"),
         }
     }
 }
@@ -267,7 +337,7 @@ impl Prefix {
 /// Pushes one server-to-client request, blocks for the client's answer line,
 /// and appends the answer to `log` (contract 226): the test reads the file
 /// to assert the dispatch answered — or answered `-32601`.
-fn push_and_log(push_method: &str, push_id: u64, log_path: &str, stdin: &mut impl BufRead) {
+fn push_and_log(push_method: &str, push_id: &Value, log_path: &str, stdin: &mut impl BufRead) {
     let mut stdout = std::io::stdout();
     let request = json!({
         "jsonrpc": "2.0",
@@ -289,12 +359,23 @@ fn push_and_log(push_method: &str, push_id: u64, log_path: &str, stdin: &mut imp
     }
 }
 
+/// Emits one line past the client's bounded-read cap (the
+/// `--corrupt-after-init` probe): the client's read loop must die and latch
+/// the hub closed while this process keeps running.
+fn write_oversized_line() {
+    let mut out = std::io::stdout();
+    let line = "a".repeat(17 * 1024 * 1024);
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
 fn main() {
     let options = MockOptions::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut answered_any = false;
     let mut pushed = false;
+    let mut corrupted = false;
     let mut reader = stdin.lock();
     loop {
         let mut line = String::new();
@@ -319,10 +400,13 @@ fn main() {
         if !pushed {
             pushed = true;
             if let Some(log) = &options.push_roots_log {
-                push_and_log("roots/list", 9001, log, &mut reader);
+                push_and_log("roots/list", &json!(9001), log, &mut reader);
             }
             if let Some(log) = &options.push_unknown_log {
-                push_and_log("client/unknownProbe", 9002, log, &mut reader);
+                push_and_log("client/unknownProbe", &json!(9002), log, &mut reader);
+            }
+            if let Some(log) = &options.push_roots_string_log {
+                push_and_log("roots/list", &json!("shadow-roots-9003"), log, &mut reader);
             }
         }
         // The startup delay fires once before the FIRST response and never
@@ -332,11 +416,30 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         answered_any = true;
+        // The `--hang-prompts` probe: accept the request, never answer it —
+        // stdin drains until EOF so the child stays alive and exit-clean.
+        if options.hang_prompts
+            && request.get("method").and_then(Value::as_str) == Some("prompts/list")
+        {
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+                sink.clear();
+            }
+            break;
+        }
         let response = handle(&request, &options);
         let mut out = stdout.lock();
         if options.prefix != Prefix::None {
             let _ = writeln!(out, "{}", options.prefix.line(&id));
         }
         let _ = writeln!(out, "{response}");
+        drop(out);
+        // The `--corrupt-after-init` probe fires once, AFTER the first
+        // response: the handshake succeeds, then the read loop dies on the
+        // oversized line while this child stays alive reading stdin.
+        if options.corrupt_after_init && answered_any && !corrupted {
+            corrupted = true;
+            write_oversized_line();
+        }
     }
 }

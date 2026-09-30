@@ -369,7 +369,7 @@ fn test_frame_classification_single_source() {
         non_test.contains("if let Some(method) = frame.method"),
         "inbound frames carrying a `method` must dispatch through FrameHub, never the pending table (contract 089/226)"
     );
-    let router_callers = non_test.matches("hub.handle_frame(").count();
+    let router_callers = non_test.matches("hub.route_frame(").count();
     assert!(
         router_callers >= 3,
         "all three read points (stdio loop, http POST body, SSE loop) route frames through the single hub; found {router_callers}"
@@ -668,4 +668,30 @@ async fn test_sse_absolute_http_endpoint_downgrade_rejected() {
         "no POST reached the demanded plaintext endpoint"
     );
     server.await.expect("server joins");
+}
+
+#[test]
+fn test_roots_uri_percent_encodes_special_characters() {
+    // The file_uri builder (contract 226, 2026-10-01 review revision):
+    // spaces and non-ASCII percent-encode into a legal RFC 8089 URI, and a
+    // Windows drive path becomes `file:///C:/...`.
+    let tmp = std::env::temp_dir().join(format!(
+        "shadow-226-uri-{}-spacey dir 中文",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).expect("creates");
+    let uri = crate::transport::file_uri(&tmp);
+    let _ = std::fs::remove_dir(&tmp);
+    assert!(uri.starts_with("file:///"), "authority form: {uri}");
+    assert!(uri.contains("%20"), "the space is encoded: {uri}");
+    assert!(!uri.contains(' '), "no raw space survives: {uri}");
+    assert!(
+        uri.contains("%E4%B8%AD"),
+        "CJK encodes per UTF-8 byte: {uri}"
+    );
+    assert_eq!(
+        crate::transport::file_uri(std::path::Path::new("C:\\Users\\dev")),
+        "file:///C:/Users/dev",
+        "the Windows drive shape"
+    );
 }

@@ -1493,7 +1493,11 @@ pub(crate) fn start_mcp_background_wiring(
     // shared hub, empty until the landing fills it) — the prefix is complete
     // from the first request and never moves mid-session (contract 186).
     let t0_hub = shadow_mcp::McpResourcesHub::default();
-    shadow_mcp::register_mcp_resource_tools(registry, &t0_hub);
+    let refused = shadow_mcp::register_mcp_resource_tools(registry, &t0_hub);
+    debug_assert!(
+        refused.is_empty(),
+        "the T0 table is the fresh builtin registry — nothing owns these names: {refused:?}"
+    );
     let handshake_servers = servers.clone();
     let outcomes = tokio::spawn(async move { shadow_mcp::handshake_all(&handshake_servers).await });
     McpBackgroundWiring {

@@ -3726,3 +3726,119 @@ fn test_pty_recall_after_edit_does_not_reopen_completion_menu() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+// --- Contract 226: prompt expansion lands in the session JSONL (2026-10-01
+// --- review fix F-18: the scenario's request+JSONL clause proven end to
+// --- end over a real pty, not just at the RouteOutcome boundary) ---
+
+/// The MCP mock binary path: a sibling of this test binary in the shared
+/// target layout (`shadow-cli` tests do not get the mock's
+/// `CARGO_BIN_EXE_*` env — only same-crate binaries get one).
+fn mcp_mock_exe() -> String {
+    let exe = std::env::current_exe().expect("test exe path");
+    let bin = exe
+        .parent()
+        .and_then(|dir| dir.parent())
+        .map(|dir| dir.join("shadow-mcp-mock"))
+        .expect("target layout");
+    #[cfg(windows)]
+    let bin = bin.with_extension("exe");
+    bin.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
+    // The gateway holds the finish frame so the turn stays in flight while
+    // the assertions run; the mock MCP server rides the PROJECT config
+    // layer (`mcp.servers` is not a security key).
+    let gateway = live_stream_gateway::start().await;
+    let fixture = hermetic_root("226-jsonl");
+    std::fs::write(
+        fixture.join("shadow.toml"),
+        format!("[mcp.servers.mock]\ncommand = \"{}\"\n", mcp_mock_exe()),
+    )
+    .expect("project config writes");
+    let (child, reader) = spawn_shadow_pty(&SpawnPty {
+        port: gateway.port,
+        cols: 80,
+        cwd: Some(&fixture),
+        extra_envs: &[],
+        log_tag: "226-jsonl",
+    });
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+
+    // The landing registers the prompt commands BEFORE the timeline notices
+    // render (one arm, in order), so the ready notice is a safe gate.
+    wait_for(&reader, "mcp mock ready", Duration::from_secs(15));
+
+    // The prompt command: the EXPANSION (Hello, World!), never the command
+    // line, drives the turn.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/mcp__mock__greet World\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    let screen = wait_for_async(&reader, "LIVE-DELTA-0", Duration::from_secs(20)).await;
+    assert!(
+        screen.contains("LIVE-DELTA-0"),
+        "the expansion drove a real provider turn: {screen:?}"
+    );
+
+    // The provider request carried the expansion text.
+    let bodies = gateway.bodies.lock().expect("bodies").join("\n");
+    assert!(
+        bodies.contains("Hello, World!"),
+        "the expansion reached the request: {bodies}"
+    );
+
+    // Release the finish frame and let the turn settle before teardown.
+    let released = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await
+        .expect("release posted");
+    assert!(released.status().is_success());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The session JSONL carries the expansion as the turn's user input.
+    let sessions = fixture.join(".shadow").join("sessions");
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(&sessions).expect("sessions dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        if newest.as_ref().is_none_or(|(latest, _)| modified > *latest) {
+            newest = Some((modified, path));
+        }
+    }
+    let (_, session_path) = newest.expect("a session file exists");
+    let jsonl = std::fs::read_to_string(&session_path).expect("session reads");
+    assert!(
+        jsonl.contains("Hello, World!"),
+        "the expansion lands in the session JSONL: {}",
+        session_path.display()
+    );
+    assert!(
+        !jsonl.contains("mcp__mock__greet"),
+        "the command line never enters the session as user input"
+    );
+
+    // Clean exit.
+    let _ = child.stdin.as_mut().expect("stdin").write_all(b"/quit\r");
+    let _ = child.stdin.as_mut().expect("stdin").flush();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(guard);
+    let _ = reader.snapshot();
+}

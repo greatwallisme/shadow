@@ -8,7 +8,7 @@ use shadow_lua::{LuaSandbox, SandboxLimits, SandboxTier};
 
 use crate::{
     Command, CommandDispatcher, CommandError, CommandResult, lua_command, mcp_prompt_command_name,
-    zip_prompt_arguments,
+    parse_command_line, zip_prompt_arguments,
 };
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -128,7 +128,9 @@ fn test_prompts_register_as_mcp_commands() {
             Command::McpPrompt {
                 server: "docs".to_owned(),
                 prompt: prompt.to_owned(),
+                description: String::new(),
                 arg_names: Vec::new(),
+                required_names: Vec::new(),
             },
         );
     }
@@ -180,5 +182,69 @@ fn test_prompt_args_zipped_positionally() {
         empty,
         serde_json::json!({}),
         "no declared arguments, no entries"
+    );
+}
+
+#[test]
+fn test_prompt_command_carries_description_and_required() {
+    // Contract 226, 2026-10-01 review fix: the completion menu carries the
+    // prompt's description and the node carries the required flags — the
+    // description rode the wire and was dropped, and `required` was parsed
+    // and discarded.
+    let mut dispatcher = CommandDispatcher::default();
+    dispatcher.register(
+        mcp_prompt_command_name("docs", "translate"),
+        Command::McpPrompt {
+            server: "docs".to_owned(),
+            prompt: "translate".to_owned(),
+            description: "Translate one document".to_owned(),
+            arg_names: vec!["text".to_owned(), "tone".to_owned()],
+            required_names: vec!["text".to_owned()],
+        },
+    );
+    let entries: Vec<(String, String)> = dispatcher
+        .entries()
+        .map(|(name, description)| (name.to_owned(), description.to_owned()))
+        .collect();
+    assert!(
+        entries.contains(&(
+            mcp_prompt_command_name("docs", "translate"),
+            "Translate one document".to_owned()
+        )),
+        "the menu entry carries the description: {entries:?}"
+    );
+    let Some(Command::McpPrompt {
+        arg_names,
+        required_names,
+        ..
+    }) = dispatcher.get(&mcp_prompt_command_name("docs", "translate"))
+    else {
+        unreachable!("the prompt node resolves");
+    };
+    assert_eq!(arg_names.len(), 2, "both declared arguments ride the node");
+    assert_eq!(required_names, &vec!["text".to_owned()]);
+}
+
+#[test]
+fn test_parse_command_line_single_source() {
+    // Contract 226, 2026-10-01 review fix: the tokenizer dispatch_line and
+    // the interactive intercept share — one source, one shape.
+    assert_eq!(
+        parse_command_line("/deploy prod x"),
+        Some(("deploy", "prod x"))
+    );
+    assert_eq!(parse_command_line("/status"), Some(("status", "")));
+    assert_eq!(parse_command_line("  /status  "), Some(("status", "")));
+    assert_eq!(parse_command_line("deploy prod"), None);
+    // dispatch_line routes through the same parse: an unknown command with
+    // arguments keeps the same (name, args) shape.
+    let dispatcher = CommandDispatcher::default();
+    let result = dispatcher.dispatch_line("/nope with args");
+    assert!(
+        matches!(
+            result,
+            CommandResult::Error(CommandError::UnknownCommand { name }) if name == "nope"
+        ),
+        "the token splits identically under dispatch_line"
     );
 }

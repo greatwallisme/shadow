@@ -57,6 +57,19 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
   传输测试 mock 家族同构）是结构性挂死，等真流式 HTTP 客户端原语再落；POST 体无匹配 id
   即刻报 `no matching response for id`（087 错误族原样，无等待臂）
   <!-- lint-ack: precedence-fallback-coverage — 本条是对其它合约钉死行为的回归承诺，验证面即那些合约各自的 lifecycle；本合约内不存在优先级或回退链，人为构造一个链式场景是假覆盖 -->
+  [2026-10-01 评审修订（a1e88ef findings 同批清偿，语义演进不回退钉面）] 分发应答**出读循环**：
+  method 帧的分发与应答写入在独立任务执行，读循环只做路由（应答 POST/写管道的停摆不再迟滞在途
+  响应交付）；stdio 应答写臂带预算常量，写失败/超时闭锁 FrameHub——读循环死亡（EOF/超长行/写臂
+  失败）后到达的请求**立即**以闭锁错误失败，不再等满超时；反向请求的 `id` 为任意 JSON-RPC 合法
+  形状（字符串/负数）同样应答（仅 server 通知 null id 无应答），响应臂的 u64 匹配不变；
+  应答 POST 的响应体若携带帧，回同一路由（深度帽 2，防递归失控）；roots 的 file:// URI 按
+  RFC 8089 拼装（Windows `file:///C:/...`）并百分号编码路径段。客户端列举面 resources/list、
+  prompts/list（连带 tools/list）跟随 `nextCursor` 分页直至取尽（页数帽防失控）；wiring 的
+  prompts 顺取**移出 186 共享 deadline**、带独立预算——列举失败/超时降级零命令并出 wiring
+  warning，绝不停摆该 server 的工具接线；资源双工具经 tier guard 拒收（撞名）时出诊断不再静默；
+  blob 落盘走 spawn_blocking 且带字节帽（超帽具名拒绝，不落盘）；prompt 斜杠命令携带 description
+  进补全菜单、携带 required 旗标（缺必填参数本地拒，不发 prompts/get）；命令名碰撞先注册者胜、
+  新命令撞名 skip 并提示；空展开（消息为空或清洗后净空）不驱动回合、出 notice。
 
 ## 边界
 
@@ -134,6 +147,40 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
   那么 在途请求按 id 匹配收到自己的响应
   并且 反向请求独立获得应答
 
+场景: 读循环死亡后请求快速失败
+  测试:
+    包: shadow-mcp
+    过滤: test_stdio_request_after_read_loop_death_fails_fast
+    层级: 集成
+  假设 server 在握手后发出超长行使读循环死亡而子进程仍存活
+  当 客户端在此之后发起请求
+  那么 请求立即以闭锁错误失败而不等满超时
+
+场景: 非数值 id 反向请求获应答
+  测试:
+    包: shadow-mcp
+    过滤: test_stdio_roots_list_string_id_answered
+  假设 server 发送携带字符串 id 的 roots/list 反向请求
+  当 客户端后台读循环收到该帧
+  那么 server 收到以同一字符串 id 为键的 roots 结果响应帧
+
+场景: 反向应答停摆不迟滞在途响应
+  测试:
+    包: shadow-mcp
+    过滤: test_http_answer_post_stall_does_not_delay_response
+    层级: 集成
+  假设 streamable HTTP server 在 POST 响应体内嵌 roots/list 后对应答 POST 永不应答
+  当 客户端路由该响应体
+  那么 在途请求仍按期收到自己的响应（分发应答在独立任务执行）
+
+场景: 应答响应体帧回路由
+  测试:
+    包: shadow-mcp
+    过滤: test_http_answer_body_frames_routed
+  假设 server 对客户端的反向应答 POST 回以携带第二帧 server→client 请求的响应体
+  当 客户端处理该应答响应体
+  那么 第二帧同样获得应答（深度帽内回同一路由）
+
 ### Rule: roots — 能力广告与应答内容
 
 场景: initialize 广告 roots 能力
@@ -150,6 +197,15 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
     过滤: test_roots_list_answers_cwd_file_uri
   当 server 发送 roots/list 反向请求
   那么 响应结果含且仅含进程 cwd 的 file:// URI
+
+场景: roots URI 百分号编码特殊字符
+  测试:
+    包: shadow-mcp
+    过滤: test_roots_uri_percent_encodes_special_characters
+    层级: 单元
+  假设 进程 cwd 含空格或非 ASCII 字符
+  当 构建 roots/list 应答
+  那么 URI 为合法 file:// 形（路径段百分号编码，Windows 为 file:///C:/... 形）
 
 ### Rule: resources — 模型面双工具
 
@@ -211,6 +267,22 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
   当 ReadMcpResourceTool 结果注入模型上下文
   那么 内容经 sanitize_for_model_context 清洗并以数据边界包裹
 
+场景: 分页 server 全量列举
+  测试:
+    包: shadow-mcp
+    过滤: test_list_mcp_resources_follows_pagination
+  假设 一个 server 的 resources/list 分页返回（首页带 nextCursor）
+  当 调用 ListMcpResourcesTool
+  那么 输出含全部页的资源条目（跟随 nextCursor 取尽）
+
+场景: blob 超帽具名拒绝
+  测试:
+    包: shadow-mcp
+    过滤: test_persist_blob_refuses_oversize
+  假设 一个 blob 解码后超过落盘字节帽
+  当 调用 ReadMcpResourceTool
+  那么 不落盘且输出具名拒绝（字节计数与帽值）
+
 ### Rule: prompts — 斜杠命令
 
 场景: prompts 注册为 mcp 斜杠命令（critical）
@@ -230,6 +302,30 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
   当 wiring 注册阶段完成
   那么 该 server 零 prompt 命令注册
 
+场景: prompts 列举失败降级并告警不停摆工具
+  测试:
+    包: shadow-mcp
+    过滤: test_prompts_listing_failure_warns_and_keeps_tools
+  假设 一个广告 prompts 能力的 server 其 prompts/list 挂起不答
+  当 wiring 握手窗口结束
+  那么 该 server 工具照常接线（零 prompt 命令）且出列举失败 warning
+
+场景: 分页 prompts 全量注册
+  测试:
+    包: shadow-mcp
+    过滤: test_paged_prompts_register
+  假设 一个 server 的 prompts/list 分页返回（首页带 nextCursor）
+  当 wiring 注册阶段完成
+  那么 全部页的 prompt 都注册为斜杠命令
+
+场景: 资源工具撞名出诊断
+  测试:
+    包: shadow-mcp
+    过滤: test_resource_tool_name_collision_warns
+  假设 注册表已有同名工具占位
+  当 wiring 落地资源双工具
+  那么 拒收结果出 wiring warning 而非静默
+
 场景: 命令参数空格切分按位 zip
   测试:
     包: shadow-commands
@@ -238,13 +334,46 @@ stdio 为 lock-step 读，HTTP 无 GET 流。本合约完成三传输读架构�
   当 用户以两个空格分隔参数调用该命令
   那么 prompts/get 请求的 arguments 按声明位次逐位对应
 
+场景: 命令携带 description 与 required 旗标
+  测试:
+    包: shadow-commands
+    过滤: test_prompt_command_carries_description_and_required
+  假设 server 广告的 prompt 带 description 与 required 参数声明
+  当 wiring 注册与补全列举
+  那么 补全条目携带 description 且命令节点携带 required 旗标
+
 场景: 命令展开消息注入会话
   测试:
     包: shadow-cli
-    过滤: test_prompt_command_injects_into_session
+    过滤: test_prompt_command_expansion_lands_in_session_jsonl_pty
+    层级: 集成
   假设 一个已注册 prompt 命令且其 prompts/get 返回用户角色消息
   当 用户在 TUI 调用该命令
   那么 展开消息作为该回合用户输入进入请求与会话 JSONL
+
+场景: 空展开不驱动回合
+  测试:
+    包: shadow-cli
+    过滤: test_prompt_expansion_empty_content_notices
+  假设 一个 prompt 的 prompts/get 返回空消息列表
+  当 用户在 TUI 调用该命令
+  那么 不驱动回合且出 no content 提示
+
+场景: 缺必填参数本地拒
+  测试:
+    包: shadow-cli
+    过滤: test_prompt_expansion_missing_required_arg_refuses
+  假设 一个 prompt 声明 required 参数
+  当 用户不提供该参数调用命令
+  那么 本地出 usage 提示且不发 prompts/get 请求
+
+场景: 命令名碰撞跳过并提示
+  测试:
+    包: shadow-cli
+    过滤: test_prompt_command_collision_skips_with_notice
+  假设 dispatcher 已有同名命令（用户自定义或先注册 prompt）
+  当 landing 注册后到 server 的 prompt 命令
+  那么 新命令跳过且出碰撞提示（先注册者胜）
 
 场景: prompt 内容过清洗
   测试:

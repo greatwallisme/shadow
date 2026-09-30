@@ -1704,3 +1704,158 @@ async fn test_prompts_capability_gated_no_commands() {
     assert_eq!(face.prompts[1].prompt, "dirty");
     assert_eq!(registry.len(), before + 3, "+1 tool and +2 resource tools");
 }
+
+#[tokio::test]
+async fn test_prompts_listing_failure_warns_and_keeps_tools() {
+    // The 2026-10-01 review fix (findings F-1 + F-13): the prompt
+    // enumeration runs OUTSIDE the shared handshake deadline with its own
+    // budget — a hung prompts/list degrades to zero commands WITH a wiring
+    // warning, never sinking the server's tool wiring.
+    let registry = builtin_registry();
+    let before = registry.len();
+    let hanging = McpWiringServer::stdio(
+        "hanging",
+        vec![mock_exe(), "--hang-prompts".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(5),
+    );
+    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hanging)).await;
+    let (reports, warnings, face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        std::slice::from_ref(&hanging),
+        outcomes,
+        &[],
+        None,
+    );
+    assert_eq!(reports.len(), 1, "the server still lands: {reports:?}");
+    assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+    assert!(
+        face.prompts.is_empty(),
+        "the hung listing degrades to zero commands: {:?}",
+        face.prompts
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.contains("prompts/list failed")),
+        "the listing failure is observable: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_paged_prompts_register() {
+    // The 2026-10-01 review fix (finding F-7): a paged prompts/list is
+    // followed to exhaustion — every page's prompt registers.
+    let registry = builtin_registry();
+    let before = registry.len();
+    let paged = McpWiringServer::stdio(
+        "paged",
+        vec![mock_exe(), "--page-prompts".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(10),
+    );
+    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&paged)).await;
+    let (_reports, _warnings, face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        std::slice::from_ref(&paged),
+        outcomes,
+        &[],
+        None,
+    );
+    let names: Vec<&str> = face
+        .prompts
+        .iter()
+        .map(|command| command.prompt.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["greet", "dirty"],
+        "both pages registered in declaration order: {names:?}"
+    );
+    assert_eq!(
+        face.prompts[0].required_names,
+        vec!["name".to_owned()],
+        "the required flag rides the registration"
+    );
+    assert_eq!(
+        face.prompts[0].description, "Greet one person",
+        "the description rides the registration"
+    );
+    assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+}
+
+/// A minimal extension tool (the shadow-core test shape) pre-landing the
+/// `ListMcpResourcesTool` name (distinct from the existing `IncumbentTool`
+/// pinned to `echo_tool`).
+#[derive(Debug)]
+struct ResourceToolIncumbent {
+    definition: shadow_core::tools::ToolDefinition,
+}
+
+impl ResourceToolIncumbent {
+    fn named_list() -> Self {
+        Self {
+            definition: shadow_core::tools::ToolDefinition {
+                name: "ListMcpResourcesTool".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            },
+        }
+    }
+}
+
+impl shadow_core::tools::Tool for ResourceToolIncumbent {
+    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
+        &self.definition
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a shadow_core::tools::ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+    > {
+        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("incumbent")) })
+    }
+}
+
+#[tokio::test]
+async fn test_resource_tool_name_collision_warns() {
+    // The 2026-10-01 review fix (finding F-10): a resource tool whose name
+    // an incumbent owns is refused OBSERVABLY — a wiring warning, never the
+    // silent `let _ =` drop. The incumbent shape is what a server tool
+    // landed first in aggregate mode produces.
+    let registry = builtin_registry();
+    let before = registry.len();
+    let outcomes = shadow_mcp::handshake_all(&[mock_server("mock", true)]).await;
+    let incumbent = Arc::new(ResourceToolIncumbent::named_list());
+    match registry.register_extension_replacing(incumbent, shadow_core::tools::ExtensionTier::Mcp) {
+        shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+        other => panic!("the test incumbent lands over the fresh table: {other:?}"),
+    }
+    let (_reports, warnings, _face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        &[mock_server("mock", true)],
+        outcomes,
+        &[],
+        None,
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.contains("resource tool(s) refused")),
+        "the resource-tool refusal is a warning: {warnings:?}"
+    );
+    let _ = before;
+}

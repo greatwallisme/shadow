@@ -118,6 +118,11 @@ impl ServerCapabilities {
     }
 }
 
+/// The MCP listing pagination cap (2026-10-01 review fix): a server must
+/// not keep a client paging forever — a listing that refuses to stop is a
+/// named protocol failure, not an unbounded loop.
+const MAX_LIST_PAGES: usize = 100;
+
 /// A connected MCP client over one transport.
 #[derive(Debug)]
 pub struct McpClient {
@@ -200,24 +205,41 @@ impl McpClient {
     ///
     /// Returns a protocol or transport error.
     pub async fn list_tools(&mut self) -> Result<Vec<McpToolInfo>, McpError> {
-        let value = self
-            .request(METHOD_TOOLS_LIST, Value::Object(serde_json::Map::new()))
-            .await?;
-        let tools_value = value
-            .get("tools")
-            .cloned()
-            .ok_or_else(|| McpError::Protocol {
-                server: self.server.clone(),
-                code: 0,
-                message: "tools/list result carried no `tools` array".to_owned(),
-            })?;
-        let tools: Vec<McpToolInfo> =
-            serde_json::from_value(tools_value).map_err(|e| McpError::Protocol {
-                server: self.server.clone(),
-                code: 0,
-                message: format!("malformed tools/list result: {e}"),
-            })?;
-        Ok(tools)
+        self.list_all(METHOD_TOOLS_LIST, "tools").await
+    }
+
+    /// Pages one MCP listing to exhaustion (2026-10-01 review fix): each
+    /// round feeds the result's `nextCursor` back as the `cursor` param
+    /// until the server stops paging, decoding every page's named array
+    /// into one total list. A server that pages past [`MAX_LIST_PAGES`]
+    /// fails with a named protocol error instead of paging forever.
+    async fn list_all<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        field: &str,
+    ) -> Result<Vec<T>, McpError> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                None => Value::Object(serde_json::Map::new()),
+            };
+            let value = self.request(method, params).await?;
+            items.extend(parse_list(&value, field, &self.server)?);
+            cursor = value
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(items);
+            }
+        }
+        Err(McpError::Protocol {
+            server: self.server.clone(),
+            code: 0,
+            message: format!("`{method}` paginated past {MAX_LIST_PAGES} pages"),
+        })
     }
 
     /// Calls one tool and returns its concatenated text content.
@@ -263,10 +285,7 @@ impl McpClient {
                 message: "server does not support resources".to_owned(),
             });
         }
-        let value = self
-            .request(METHOD_RESOURCES_LIST, Value::Object(serde_json::Map::new()))
-            .await?;
-        parse_list(&value, "resources", &self.server)
+        self.list_all(METHOD_RESOURCES_LIST, "resources").await
     }
 
     /// Reads one resource (contract 226). Refused locally when the server
@@ -302,10 +321,7 @@ impl McpClient {
                 message: "server does not support prompts".to_owned(),
             });
         }
-        let value = self
-            .request(METHOD_PROMPTS_LIST, Value::Object(serde_json::Map::new()))
-            .await?;
-        parse_list(&value, "prompts", &self.server)
+        self.list_all(METHOD_PROMPTS_LIST, "prompts").await
     }
 
     /// Renders one prompt template (contract 226). Refused locally when the

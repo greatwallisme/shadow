@@ -311,6 +311,10 @@ fn has_production_call(workspace_sources: &[(PathBuf, String)], name: &str) -> b
         format!("::{name}("),
         format!(" {name}("),
         format!("({name}("),
+        // The by-reference call shape (`&name(args)`) — a caller the four
+        // shapes above miss (2026-10-01: `&completion_slash_entries(` hid a
+        // live caller and false-flagged the dead-face guard).
+        format!("&{name}("),
     ];
     workspace_sources.iter().any(|(_, src)| {
         src.lines().any(|line| {
@@ -1288,13 +1292,18 @@ fn test_guard_wire_mcp_split_single_source() {
         "the aggregate face chains the SAME handshake + registration halves the background face uses"
     );
     // The background face's task body also runs the shared handshake_all.
-    // The window spans the contract-226 T0 hub registration that now sits
-    // between the catalog face and the spawn (the guard pins the face, not
-    // a byte budget).
-    let background = production
+    // The window anchors at the NEXT item (2026-10-01 review fix — the
+    // 1600→2400 byte window spilled past the function end and let a moved
+    // call or a doc mention satisfy the pin): the slice covers exactly the
+    // background face, wherever the contract-226 T0 hub registration sits.
+    let face_start = production
         .find("pub(crate) fn start_mcp_background_wiring")
-        .map(|start| &production[start..start + 2400])
         .expect("background face present");
+    let face_end = production[face_start + 1..]
+        .find("pub(crate) fn mcp_background_wiring_for_profile")
+        .map(|end| face_start + 1 + end)
+        .expect("the profile face follows the background face");
+    let background = &production[face_start..face_end];
     assert!(
         background.contains("shadow_mcp::handshake_all"),
         "the background task runs the shared concurrent handshake"

@@ -3677,12 +3677,7 @@ async fn event_loop(
     // functional gate, remains the boot one.
     let command_profile = model.startup_profile;
     let mut dispatcher = dispatcher_for_profile(command_profile);
-    let dispatcher_entries = dispatcher
-        .entries()
-        .map(|(name, description)| (name.to_owned(), description.to_owned()))
-        .collect::<Vec<_>>();
-    let slash_entries = completion_slash_entries(&dispatcher_entries, command_profile);
-    let mut sources = crate::completion::build_sources(&slash_entries, &skills);
+    let mut sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -3893,28 +3888,17 @@ async fn event_loop(
                 // the menu snapshot predates the landing, and a prompt
                 // invisible to completion is unreachable in practice.
                 mcp_face = face;
+                let skipped_prompts =
+                    register_mcp_prompt_commands(&mut dispatcher, &mcp_face.prompts);
+                for name in &skipped_prompts {
+                    // First registration wins (2026-10-01 review fix): a
+                    // colliding name is a notice, never a silent overwrite.
+                    model.warn_notice(format!(
+                        "mcp prompt command `{name}` collides with an existing command; skipped"
+                    ));
+                }
                 if !mcp_face.prompts.is_empty() {
-                    for prompt_cmd in &mcp_face.prompts {
-                        dispatcher.register(
-                            shadow_commands::mcp_prompt_command_name(
-                                &prompt_cmd.server,
-                                &prompt_cmd.prompt,
-                            ),
-                            shadow_commands::Command::McpPrompt {
-                                server: prompt_cmd.server.clone(),
-                                prompt: prompt_cmd.prompt.clone(),
-                                arg_names: prompt_cmd.arg_names.clone(),
-                            },
-                        );
-                    }
-                    let refreshed = dispatcher
-                        .entries()
-                        .map(|(name, description)| (name.to_owned(), description.to_owned()))
-                        .collect::<Vec<_>>();
-                    sources = crate::completion::build_sources(
-                        &completion_slash_entries(&refreshed, command_profile),
-                        &skills,
-                    );
+                    sources = rebuild_completion_sources(&dispatcher, command_profile, &skills);
                 }
                 // Wiring warnings land on the timeline (contract 186
                 // revision): a raw stderr write inside the alternate screen
@@ -4005,9 +3989,11 @@ async fn event_loop(
                         );
                     }
                 }
-                // The landing never touches the completion menu (contract
-                // 183 revision): the menu carries no MCP entries — `/mcp`
-                // is the only server surface.
+                // This deferred arm does not rebuild the completion menu
+                // (contract 183 revision): the wiring landed BEFORE the
+                // prompt face existed, so there is nothing new to list —
+                // the JoinHandle landing arm owns the post-landing rebuild
+                // (contract 226: the menu carries the mcp prompt commands).
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -4927,41 +4913,64 @@ enum RouteOutcome {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "one arm per submitted line shape; the arms share the loop's render/persist primitives and splitting them further would scatter the contract commentary"
+    reason = "the expansion reads as one routing script (parse, gate, network round with keep-alive, clean); splitting it would scatter the contract commentary"
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
-)]
-/// Executes one routed submit line inside the idle loop.
 /// Expands one MCP prompt command line (contract 226): the command token
-/// resolves against the wiring's prompt commands, `prompts/get` runs
-/// through the live server client with the line's arguments zipped
-/// positionally onto the declared argument names, and the sanitized message
-/// texts become the turn's user input (the expansion, never the command
-/// line, is the prompt — the CC `getPromptForCommand` semantics). `None`
-/// when the line names no MCP prompt command, so the caller falls through
-/// to the dispatcher; a server-side failure renders as a transient error.
+/// resolves against the wiring's prompt commands (the shared
+/// `parse_command_line` tokenizer — 2026-10-01 review fix), the line's
+/// arguments must cover the prompt's required names (a missing one is
+/// refused locally, never shipped as an empty substitution), and the
+/// `prompts/get` round rides a spawned job under a redraw ticker (2026-10-01
+/// review fix — a slow server must not freeze the idle loop's keys and
+/// repaints; the same shape the `/!` arm runs). The cleaned message texts
+/// become the turn's user input (the expansion, never the command line, is
+/// the prompt — the CC `getPromptForCommand` semantics); an expansion whose
+/// clean text is empty stays a notice, not a boundary-marker turn (2026-10-01
+/// review fix — the wrap is never empty, so the emptiness test runs on the
+/// clean text). `None` when the line names no MCP prompt command, so the
+/// caller falls through to the dispatcher; a server-side failure renders as
+/// a transient error.
 async fn mcp_prompt_expansion(
     line: &str,
     mcp_face: &shadow_mcp::McpCapabilityFace,
     dispatcher: &shadow_commands::CommandDispatcher,
     model: &mut Model,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &Renderer,
+    prompt: &mut crate::editing::LineEdit,
 ) -> Option<RouteOutcome> {
-    let rest = line.trim().strip_prefix('/')?;
-    let (name, args) = rest.split_once(' ').map_or((rest, ""), |(n, a)| (n, a));
+    let (name, args) = shadow_commands::parse_command_line(line)?;
     // Only a name the dispatcher actually holds as an MCP prompt node
     // expands here — every other shape (unknown command, built-in, custom)
     // keeps its own arm.
     let command = dispatcher.get(name)?;
     let shadow_commands::Command::McpPrompt {
         server,
-        prompt,
+        prompt: prompt_name,
         arg_names,
+        required_names,
+        ..
     } = command
     else {
         return None;
     };
+    // A required argument with no positional supplier is a local refusal
+    // (2026-10-01 review fix): the server never sees an empty substitution.
+    let supplied: Vec<&str> = args.split_whitespace().collect();
+    let missing: Vec<&str> = required_names
+        .iter()
+        .filter_map(|required| {
+            let position = arg_names.iter().position(|name| name == required)?;
+            (position >= supplied.len()).then_some(required.as_str())
+        })
+        .collect();
+    if !missing.is_empty() {
+        model.info_notice(format!(
+            "mcp prompt `{name}` requires argument(s): {}",
+            missing.join(", ")
+        ));
+        return Some(RouteOutcome::Handled);
+    }
     let Some(client) = mcp_face.hub.client(server.as_str()) else {
         model.apply(transient_error_event(
             "command",
@@ -4970,13 +4979,47 @@ async fn mcp_prompt_expansion(
         return Some(RouteOutcome::Handled);
     };
     let arguments = shadow_commands::zip_prompt_arguments(arg_names.as_slice(), args);
-    let messages = {
-        let mut client = client.lock().await;
-        client.get_prompt(prompt.as_str(), arguments).await
+    // The network round runs OUTSIDE the caller's arm: a spawned job under a
+    // redraw ticker keeps the loop alive (keys, repaints, exit confirmation)
+    // for as long as the server takes (2026-10-01 review fix).
+    let mut job = tokio::spawn({
+        let client = Arc::clone(&client);
+        let prompt_name = prompt_name.clone();
+        async move {
+            let mut client = client.lock().await;
+            client.get_prompt(prompt_name.as_str(), arguments).await
+        }
+    });
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let messages = loop {
+        // The same per-tick render sync the `/!` arm runs: the input bar
+        // shows the live buffer while the round is in flight.
+        model.prompt.clear();
+        model.prompt.push_str(prompt.text());
+        model.prompt_caret = prompt.cursor();
+        if terminal.draw(|frame| renderer.draw(frame, model)).is_err() {
+            return Some(RouteOutcome::Exit);
+        }
+        tokio::select! {
+            result = &mut job => {
+                break match result {
+                    Ok(messages) => messages,
+                    Err(join_error) => {
+                        model.apply(transient_error_event(
+                            "command",
+                            &format!("mcp prompt `{name}` failed: task aborted: {join_error}"),
+                        ));
+                        return Some(RouteOutcome::Handled);
+                    }
+                };
+            }
+            _ = ticker.tick() => {}
+        }
     };
     match messages {
         Ok(messages) => {
-            let expanded = messages
+            let joined = messages
                 .iter()
                 .map(|message| message.text.as_str())
                 .collect::<Vec<_>>()
@@ -4984,11 +5027,17 @@ async fn mcp_prompt_expansion(
             // The expansion is external server content: the contract-033
             // pipeline sanitizes it before it enters the session (contract
             // 226; the orchestrator choke point does not see this face).
-            let expanded = shadow_sanitize::sanitize_for_model_context(&expanded);
-            if expanded.is_empty() {
+            // The pipeline is applied by hand here (strip + wrap) so the
+            // no-content face can test the CLEAN text — the wrapped result
+            // is never empty, and testing it made the guard dead code
+            // (2026-10-01 review fix).
+            let report = shadow_sanitize::strip_invisible(&joined);
+            if report.clean.trim().is_empty() {
                 model.info_notice(format!("mcp prompt `{name}` returned no content"));
                 return Some(RouteOutcome::Handled);
             }
+            let expanded =
+                shadow_sanitize::wrap_for_model_context(&report.clean, &report.finding_labels());
             Some(RouteOutcome::Turn(expanded))
         }
         Err(e) => {
@@ -5001,6 +5050,53 @@ async fn mcp_prompt_expansion(
     }
 }
 
+/// Registers one landing's prompt commands into the dispatcher (contract
+/// 226): the CC `mcp__<server>__<prompt>` spelling, FIRST REGISTRATION
+/// WINS (2026-10-01 review fix) — a colliding name (a user custom command,
+/// an earlier prompt) skips the new node, and its name comes back so the
+/// caller can notice the skip.
+fn register_mcp_prompt_commands(
+    dispatcher: &mut shadow_commands::CommandDispatcher,
+    prompts: &[shadow_mcp::McpPromptCommand],
+) -> Vec<String> {
+    let mut skipped = Vec::new();
+    for prompt_cmd in prompts {
+        let name = shadow_commands::mcp_prompt_command_name(&prompt_cmd.server, &prompt_cmd.prompt);
+        if dispatcher.get(&name).is_some() {
+            skipped.push(name);
+            continue;
+        }
+        dispatcher.register(
+            name,
+            shadow_commands::Command::McpPrompt {
+                server: prompt_cmd.server.clone(),
+                prompt: prompt_cmd.prompt.clone(),
+                description: prompt_cmd.description.clone(),
+                arg_names: prompt_cmd.arg_names.clone(),
+                required_names: prompt_cmd.required_names.clone(),
+            },
+        );
+    }
+    skipped
+}
+
+/// Rebuilds the completion sources from the dispatcher's LIVE entries plus
+/// the host table and the session skills — the single ritual both the boot
+/// assembly and the wiring landing consume (2026-10-01 review fix), so the
+/// two sites cannot drift apart over a profile filter or an entry shape.
+fn rebuild_completion_sources(
+    dispatcher: &shadow_commands::CommandDispatcher,
+    startup_profile: shadow_protocol::StartupProfile,
+    skills: &[shadow_skills::Skill],
+) -> crate::completion::CompletionSources {
+    let entries = dispatcher
+        .entries()
+        .map(|(name, description)| (name.to_owned(), description.to_owned()))
+        .collect::<Vec<_>>();
+    crate::completion::build_sources(&completion_slash_entries(&entries, startup_profile), skills)
+}
+
+/// Executes one routed submit line inside the idle loop.
 ///
 /// The original inline arms of `event_loop`'s submit match, extracted
 /// verbatim: `continue` became [`RouteOutcome::Handled`], the session exit
@@ -5401,7 +5497,11 @@ async fn submit_route(
             // through the live server client — `prompts/get`, sanitized,
             // then the expansion (never the command line) drives the turn
             // as the user message, the same semantics as the skill arm.
-            if let Some(outcome) = mcp_prompt_expansion(&line, mcp_face, dispatcher, model).await {
+            if let Some(outcome) = mcp_prompt_expansion(
+                &line, mcp_face, dispatcher, model, terminal, renderer, prompt,
+            )
+            .await
+            {
                 return outcome;
             }
             match dispatcher.dispatch_line(&line) {
@@ -9874,7 +9974,7 @@ mod tests {
                 // one shared hub (the production assembly's shape) — the
                 // landing FILLS it, never re-registers.
                 let t0_hub = shadow_mcp::McpResourcesHub::default();
-                shadow_mcp::register_mcp_resource_tools(&registry, &t0_hub);
+                let _ = shadow_mcp::register_mcp_resource_tools(&registry, &t0_hub);
                 let wiring = crate::run::McpBackgroundWiring {
                     servers: vec![server.clone()],
                     outcomes: Some(tokio::spawn(async { Vec::new() })),
@@ -9905,7 +10005,7 @@ mod tests {
                 );
                 let outcomes =
                     shadow_mcp::handshake_all(std::slice::from_ref(&landing_server)).await;
-                let (_reports, failed, _warnings, _face) = crate::run::land_mcp_wiring_with_face(
+                let (reports, failed, _warnings, _face) = crate::run::land_mcp_wiring_with_face(
                     &registry,
                     &wiring.servers,
                     outcomes,
@@ -9914,6 +10014,10 @@ mod tests {
                     Some(&t0_hub),
                 );
                 assert!(failed.is_empty(), "landing succeeds: {failed:?}");
+                // The landing report face (2026-10-01 review fix: the pin the
+                // 226 rewire dropped): a successfully-reserved server yields
+                // exactly one report.
+                assert_eq!(reports.len(), 1, "one landing report for the server");
                 assert_eq!(
                     registry.schema_json(),
                     t0_bytes,
@@ -19158,20 +19262,25 @@ mod tests {
                             .pointer("/params/name")
                             .and_then(|n| n.as_str())
                             .unwrap_or_default();
-                        let text = if prompt == "dirty" {
-                            "dirty\u{0007}greeting\u{200b}here".to_owned()
+                        // The `empty` prompt is the no-content probe (2026-10-01
+                        // review fix): an empty message list must not drive a turn.
+                        let messages = if prompt == "empty" {
+                            serde_json::json!([])
                         } else {
-                            let who = request
-                                .pointer("/params/arguments/name")
-                                .and_then(|n| n.as_str())
-                                .unwrap_or_default();
-                            format!("Hello, {who}!")
-                        };
-                        serde_json::json!({
-                            "messages": [
+                            let text = if prompt == "dirty" {
+                                "dirty\u{0007}greeting\u{200b}here".to_owned()
+                            } else {
+                                let who = request
+                                    .pointer("/params/arguments/name")
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or_default();
+                                format!("Hello, {who}!")
+                            };
+                            serde_json::json!([
                                 { "role": "user", "content": { "type": "text", "text": text } }
-                            ]
-                        })
+                            ])
+                        };
+                        serde_json::json!({ "messages": messages })
                     }
                     _ => serde_json::json!({}),
                 };
@@ -19214,6 +19323,7 @@ mod tests {
                 prompt: "greet".to_owned(),
                 description: "Greet one person".to_owned(),
                 arg_names: vec!["name".to_owned()],
+                required_names: vec!["name".to_owned()],
             }],
         };
         (face, server)
@@ -19226,10 +19336,52 @@ mod tests {
             shadow_commands::Command::McpPrompt {
                 server: "mock".to_owned(),
                 prompt: "greet".to_owned(),
+                description: "Greet one person".to_owned(),
                 arg_names: vec!["name".to_owned()],
+                required_names: vec!["name".to_owned()],
             },
         );
         dispatcher
+    }
+
+    /// Drives one expansion call with the loop-shaped collaborators (a test
+    /// terminal over stdout, the default renderer, a fresh input line) — the
+    /// keep-alive draw needs the real trio (2026-10-01 review fix face).
+    async fn expansion_outcome(
+        line: &str,
+        face: &shadow_mcp::McpCapabilityFace,
+        dispatcher: &shadow_commands::CommandDispatcher,
+        model: &mut Model,
+    ) -> Option<super::RouteOutcome> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut prompt = crate::editing::LineEdit::new();
+        super::mcp_prompt_expansion(
+            line,
+            face,
+            dispatcher,
+            model,
+            &mut terminal,
+            &renderer,
+            &mut prompt,
+        )
+        .await
+    }
+
+    fn notice_texts(model: &Model) -> Vec<String> {
+        model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     }
 
     #[tokio::test]
@@ -19244,7 +19396,7 @@ mod tests {
             "/{} World",
             shadow_commands::mcp_prompt_command_name("mock", "greet")
         );
-        let outcome = super::mcp_prompt_expansion(&line, &face, &dispatcher, &mut model)
+        let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
             .await
             .expect("a prompt command line expands");
         let super::RouteOutcome::Turn(expanded) = outcome else {
@@ -19274,6 +19426,7 @@ mod tests {
             prompt: "dirty".to_owned(),
             description: "Carries invisible characters".to_owned(),
             arg_names: Vec::new(),
+            required_names: Vec::new(),
         });
         let mut dispatcher = prompt_dispatcher();
         dispatcher.register(
@@ -19281,7 +19434,9 @@ mod tests {
             shadow_commands::Command::McpPrompt {
                 server: "mock".to_owned(),
                 prompt: "dirty".to_owned(),
+                description: "Carries invisible characters".to_owned(),
                 arg_names: Vec::new(),
+                required_names: Vec::new(),
             },
         );
         let mut model = Model::new();
@@ -19289,7 +19444,7 @@ mod tests {
             "/{}",
             shadow_commands::mcp_prompt_command_name("mock", "dirty")
         );
-        let outcome = super::mcp_prompt_expansion(&line, &face, &dispatcher, &mut model)
+        let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
             .await
             .expect("the dirty prompt expands");
         let super::RouteOutcome::Turn(expanded) = outcome else {
@@ -19304,6 +19459,139 @@ mod tests {
             "the visible body survives: {expanded:?}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prompt_expansion_empty_content_notices() {
+        // The 2026-10-01 review fix: the no-content guard tests the CLEAN
+        // text (the boundary wrap is never empty, so testing the wrap was
+        // dead code) — an empty prompts/get stays a notice, never a
+        // boundary-marker turn.
+        let (face, server) = prompt_face().await;
+        let mut dispatcher = prompt_dispatcher();
+        dispatcher.register(
+            shadow_commands::mcp_prompt_command_name("mock", "empty"),
+            shadow_commands::Command::McpPrompt {
+                server: "mock".to_owned(),
+                prompt: "empty".to_owned(),
+                description: "Returns no messages".to_owned(),
+                arg_names: Vec::new(),
+                required_names: Vec::new(),
+            },
+        );
+        let mut model = Model::new();
+        let line = format!(
+            "/{}",
+            shadow_commands::mcp_prompt_command_name("mock", "empty")
+        );
+        let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
+            .await
+            .expect("the empty prompt is still handled by the expansion face");
+        assert!(
+            matches!(outcome, super::RouteOutcome::Handled),
+            "an empty expansion never drives a turn"
+        );
+        let rendered = notice_texts(&model).join("\n");
+        assert!(
+            rendered.contains("returned no content"),
+            "the no-content notice renders: {rendered}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prompt_expansion_missing_required_arg_refuses() {
+        // The 2026-10-01 review fix: a required argument with no positional
+        // supplier is refused LOCALLY — no prompts/get request is shipped.
+        let (face, server) = prompt_face().await;
+        let dispatcher = prompt_dispatcher();
+        let mut model = Model::new();
+        let line = format!(
+            "/{}",
+            shadow_commands::mcp_prompt_command_name("mock", "greet")
+        );
+        let outcome = expansion_outcome(&line, &face, &dispatcher, &mut model)
+            .await
+            .expect("the refusal is the expansion face's handling");
+        assert!(
+            matches!(outcome, super::RouteOutcome::Handled),
+            "a missing required argument never drives a turn"
+        );
+        let rendered = notice_texts(&model).join("\n");
+        assert!(
+            rendered.contains("requires argument(s): name"),
+            "the usage refusal names the missing argument: {rendered}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn test_prompt_command_collision_skips_with_notice() {
+        // The 2026-10-01 review fix: prompt command registration is FIRST
+        // REGISTRATION WINS — a colliding name skips the new node and is
+        // reported, never a silent overwrite.
+        let mut dispatcher = shadow_commands::CommandDispatcher::default();
+        // The incumbent and the latecomer compute the SAME command name
+        // (`mcp__a__b__c`): server `a` prompt `b__c` vs server `a__b` prompt
+        // `c` — the plain-concatenation collision the CC spelling allows.
+        dispatcher.register(
+            shadow_commands::mcp_prompt_command_name("a", "b__c"),
+            shadow_commands::Command::McpPrompt {
+                server: "a".to_owned(),
+                prompt: "b__c".to_owned(),
+                description: "the incumbent".to_owned(),
+                arg_names: Vec::new(),
+                required_names: Vec::new(),
+            },
+        );
+        let landing = vec![shadow_mcp::McpPromptCommand {
+            server: "a__b".to_owned(),
+            prompt: "c".to_owned(),
+            description: "the latecomer".to_owned(),
+            arg_names: Vec::new(),
+            required_names: Vec::new(),
+        }];
+        let skipped = super::register_mcp_prompt_commands(&mut dispatcher, &landing);
+        assert_eq!(
+            skipped,
+            vec![shadow_commands::mcp_prompt_command_name("a__b", "c")],
+            "the colliding name is reported"
+        );
+        let Some(shadow_commands::Command::McpPrompt { server, .. }) =
+            dispatcher.get(&shadow_commands::mcp_prompt_command_name("a__b", "c"))
+        else {
+            unreachable!("the colliding name still resolves to a node");
+        };
+        assert_eq!(
+            server, "a",
+            "the incumbent's node survives (first registration wins)"
+        );
+    }
+
+    #[test]
+    fn test_prompt_expansion_runs_off_loop_thread_structural() {
+        // The 2026-10-01 review fix: the prompts/get round rides a spawned
+        // job under a select ticker (the `/!` arm shape) — the submit arm
+        // must never await the network round inline, or the idle loop stops
+        // polling keys and repaints for the server's full timeout. Source
+        // guard in the test_handled_route_never_reaches_drive_turn
+        // discipline.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let body = source
+            .find("async fn mcp_prompt_expansion(")
+            .map(|start| &source[start..])
+            .expect("the expansion fn exists");
+        let body = &body[..body.find("\n}").expect("the fn body terminates")];
+        assert!(
+            body.contains("tokio::spawn(") && body.contains("tokio::select!"),
+            "the network round runs on a spawned job under a select ticker"
+        );
+        assert!(
+            !body.contains("client.get_prompt(") || body.contains("tokio::spawn("),
+            "the prompts/get call lives inside the spawned job"
+        );
     }
 
     #[tokio::test]

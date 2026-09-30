@@ -4,10 +4,11 @@
 
 ## 反向请求分发（226）
 
-- 三传输读面为后台读循环 + `FrameHub`（pending 表 + `ReverseDispatcher`）：带 `method` 的 server→client 帧分发应答（`roots/list` → cwd 的 `file://` URI；未知方法 -32601），永不入 pending 表（089 不变量原样）；入站 id 路由单点在 `FrameHub::handle_frame`（结构守卫钉三读点）
+- 三传输读面为后台读循环 + `FrameHub`（pending 表 + `ReverseDispatcher`）：带 `method` 的 server→client 帧分发应答（`roots/list` → cwd 的 `file://` URI（RFC 8089 形，路径段百分号编码）；未知方法 -32601；任意 JSON-RPC 合法 id 形状均应答），永不入 pending 表（089 不变量原样）；入站 id 路由单点在 `FrameHub::handle_frame`（结构守卫钉三读点）；2026-10-01 评审修订：分发与应答写入在独立任务执行（应答停摆不迟滞在途响应），stdio 应答写臂带预算，写失败/超时闭锁 FrameHub（循环死亡后请求立即失败），应答 POST 响应体帧回同一路由（深度帽 2）
 - HTTP 反向通道 = POST 响应体帧（GET 事件流面推迟：常驻 GET 连接对串行 accept 的 server 是结构性挂死）；SSE 应答 POST 写回 message endpoint（`message_url` 经 `Arc<RwLock<>>` 共享，重连重解析对写面可见，083 重连语义原样）；stdio 应答经共享 `Arc<Mutex<ChildStdin>>`
-- `initialize` 广告 `roots`（`listChanged=false`）；`ServerCapabilities`（resources/prompts）从 initialize 结果留存做能力门
-- 资源双工具 `ListMcpResourcesTool` / `ReadMcpResourceTool`（CC 逐字命名与描述，`resource_tool.rs`）：只读、`external_output`（033 咽喉点包裹）、blob base64 解码落临时文件返路径；wiring 注册面在 ≥1 已连 server 时挂接（`McpCapabilityFace` = hub + prompt 命令清单，`register_wired_with_capabilities` 返回）
+- `initialize` 广告 `roots`（`listChanged=false`）；`ServerCapabilities`（resources/prompts）从 initialize 结果留存做能力门；客户端列举面（resources/prompts/tools）跟随 `nextCursor` 分页取尽（页数帽）
+- 资源双工具 `ListMcpResourcesTool` / `ReadMcpResourceTool`（CC 逐字命名与描述，`resource_tool.rs`）：只读、`external_output`（033 咽喉点包裹）、blob base64 解码 spawn_blocking 落临时文件返路径（字节帽，超帽具名拒绝）；wiring 注册面在 ≥1 已连 server 时挂接，tier guard 拒收出诊断（`McpCapabilityFace` = hub + prompt 命令清单，`register_wired_with_capabilities` 返回）；wiring 的 prompts 顺取在 186 共享 deadline 之外带独立预算，失败降级零命令并出 wiring warning
+
 
 ## 信任分级与安全边界
 
