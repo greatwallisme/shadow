@@ -895,3 +895,37 @@ fn test_spawn_records_depth_in_audit() {
         "the projected summaries carry the incrementing depth chain"
     );
 }
+
+#[test]
+fn test_audit_projects_lua_run_report() {
+    // Contract 227: the run report projects into the audit summary with the
+    // run's cost shape; the terminal text / error body never enter the
+    // summary (export-edge redaction discipline).
+    let report = event(
+        7,
+        EventKind::LuaRunReport {
+            tool: "scraper".to_owned(),
+            call_id: Some("c1".to_owned()),
+            ok: true,
+            wall_ms: 33,
+            cpu_ms: Some(9),
+            memory_bytes: 2048,
+            error_kind: None,
+            error: None,
+            terminal_output: Some("secret api_key=sk-audit1".to_owned()),
+        },
+    );
+    let record = project(&report).expect("the run report is audit-visible");
+    assert!(
+        record
+            .summary
+            .contains("lua_run_report: scraper ok=true wall=33ms cpu=9ms mem=2048B"),
+        "the cost shape projects: {:?}",
+        record.summary
+    );
+    assert!(
+        !record.summary.contains("secret") && !record.summary.contains("sk-audit1"),
+        "the terminal text never enters the summary: {:?}",
+        record.summary
+    );
+}

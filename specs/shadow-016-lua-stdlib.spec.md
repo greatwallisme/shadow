@@ -17,6 +17,8 @@ satisfies: [REQ-SHADOW-012]
 - 跨平台一致：同一脚本在 linux / macOS / windows 行为一致
 - 平台抽象：`shadow.process` 统一 cmd-vs-sh 抽象；`shadow.path` 处理路径分隔符
 - 安全边界：`shadow.*` 唯一白名单入口
+  （2026-10-01 227 修订：Lua 自身库装载根同步白名单化，14 模块集不增删；
+  `os.date`/`os.clock`/`os.getenv` 随装载根退役为已知限界，shadow.time/os/env 替代面既有）
 - 三平台 CI 跑同一测试集
 
 ## 边界

@@ -626,6 +626,47 @@ pub struct ToolContext {
     /// caller never wired an identity: the task tools answer with a
     /// classified error and the reminder boundary skips silently.
     pub session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// The Lua sandbox run-report slot (contract 227): a script tool drops
+    /// its per-run wall/CPU/memory/error report here; the orchestrator
+    /// drains the slot around every call (before AND after) and rides the
+    /// report on the outcome so the turn loop emits the `lua_run_report`
+    /// wire event. Non-Lua tools never touch it — the drain discipline
+    /// keeps a stale report from one call leaking into the next.
+    pub lua_run_report: LuaRunReportSlot,
+}
+
+/// One Lua run-report slot (contract 227): the `Arc` keeps the slot
+/// shareable across `ToolContext` clones (the orchestrator's per-call clone
+/// and the base context see the same cell); the `Mutex` guards the swap;
+/// the inner `Option` is empty except while a report is in flight.
+pub type LuaRunReportSlot = Arc<std::sync::Mutex<Option<LuaRunReport>>>;
+
+/// The per-run Lua sandbox report as it crosses the tool channel (contract
+/// 227). A script tool drops it into the context slot; the orchestrator
+/// drains it onto the outcome; the turn loop projects the fields into the
+/// flat `lua_run_report` wire variant. `shadow-lua` builds it from its own
+/// `SandboxRunReport` (core holds no VM types).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LuaRunReport {
+    /// The script tool's registered name.
+    pub tool: String,
+    /// The orchestrator call id (`None` off the tool channel).
+    pub call_id: Option<String>,
+    /// Whether the run produced a usable result.
+    pub ok: bool,
+    /// Wall-clock duration in milliseconds.
+    pub wall_ms: u64,
+    /// Per-thread CPU time in milliseconds (`None` when the platform clock
+    /// is unavailable).
+    pub cpu_ms: Option<u64>,
+    /// The VM's memory usage at completion (bytes).
+    pub memory_bytes: u64,
+    /// Classified error kind (`limit` / `script`) when the run failed.
+    pub error_kind: Option<String>,
+    /// The error message when the run failed.
+    pub error: Option<String>,
+    /// Byte-capped `shadow.terminal.write` text from the run.
+    pub terminal_output: Option<String>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -745,6 +786,7 @@ impl ToolContext {
             skill_gate: std::sync::OnceLock::new(),
             project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            lua_run_report: LuaRunReportSlot::default(),
         }
     }
 
@@ -1414,6 +1456,11 @@ pub struct ToolCallOutcome {
     /// so the turn loop can emit the `skill_tool_denied` record without
     /// sniffing error text.
     pub denied_by_skill: Option<String>,
+    /// The drained Lua sandbox run report (contract 227): `Some` only when
+    /// the executed tool dropped a report into the context slot — the turn
+    /// loop emits it as the `lua_run_report` wire event. `None` for every
+    /// other tool and for calls that never ran (refusals, unknown tools).
+    pub lua_report: Option<LuaRunReport>,
 }
 
 /// Default single-result spill threshold (contract 006).

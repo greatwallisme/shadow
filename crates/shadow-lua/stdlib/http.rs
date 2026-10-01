@@ -9,8 +9,7 @@
 
 use std::time::Duration;
 
-use mlua::{Lua, LuaSerdeExt, Table, Value};
-use serde_json::Value as Json;
+use mlua::{Lua, Table, Value};
 
 use crate::sandbox::SandboxError;
 
@@ -64,29 +63,36 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
 /// Normalizes the optional Lua headers table into single-source pairs. The
 /// table must map strings to strings; framing keys managed by the single
 /// source are rejected by name.
-fn header_pairs(lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, String)>, mlua::Error> {
-    let Some(value) = headers else {
-        return Ok(Vec::new());
-    };
-    if !matches!(value, Value::Table(_)) {
-        return Err(mlua::Error::RuntimeError(
-            "http headers must be a table of string keys and string values".to_owned(),
-        ));
-    }
-    let json: Json = lua.from_value(value).map_err(mlua::Error::external)?;
-    let serde_json::Value::Object(map) = json else {
+///
+/// Traversed with mlua's own table iterator (contract 227): the previous
+/// JSON round-trip conflated integer keys with their stringified forms
+/// (`{[10]="x"}` arriving as the same pair as `{["10"]="x"}`) and array-ified
+/// contiguous integer tables before the shape check could reject them — the
+/// key type is now inspected directly on the Lua face.
+fn header_pairs(_lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, String)>, mlua::Error> {
+    let Some(Value::Table(table)) = headers else {
         return Err(mlua::Error::RuntimeError(
             "http headers must be a table of string keys and string values".to_owned(),
         ));
     };
     let mut pairs = Vec::new();
-    for (name, value) in &map {
-        let Some(text) = value.as_str() else {
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(mlua::Error::external)?;
+        let Value::String(name) = key else {
             return Err(mlua::Error::RuntimeError(format!(
-                "http header `{name}` must map to a string"
+                "http header keys must be strings (got {})",
+                lua_value_face(&key)
             )));
         };
-        if is_forbidden_header(name) {
+        let name = name.to_string_lossy();
+        let Value::String(text) = value else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "http header `{name}` must map to a string (got {})",
+                lua_value_face(&value)
+            )));
+        };
+        let text = text.to_string_lossy();
+        if is_forbidden_header(&name) {
             return Err(mlua::Error::RuntimeError(format!(
                 "http header `{name}` is set by shadow itself and cannot be overridden"
             )));
@@ -96,9 +102,26 @@ fn header_pairs(lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, String
                 "http header `{name}` value contains control characters"
             )));
         }
-        pairs.push((name.clone(), text.to_owned()));
+        pairs.push((name, text));
     }
     Ok(pairs)
+}
+
+/// The Lua-level type name of a value, for named rejections (contract 227).
+fn lua_value_face(value: &Value) -> &'static str {
+    match value {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "boolean",
+        Value::LightUserData(_) => "light userdata",
+        Value::Integer(_) => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::UserData(_) => "userdata",
+        Value::Thread(_) => "thread",
+        _ => "value",
+    }
 }
 
 /// Performs one request and returns the body text; a non-2xx status is an

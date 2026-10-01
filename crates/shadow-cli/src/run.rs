@@ -10481,6 +10481,37 @@ mod tests {
     }
 
     #[test]
+    fn test_lua_run_report_roundtrip() {
+        // Contract 227 wire face: the LuaRunReport event round-trips serde
+        // byte-for-byte and carries the v27 vocabulary version. It is pure
+        // telemetry — deliberately NOT an injected-reminder family member,
+        // so a resumed session reconstructs no report message.
+        let kind = EventKind::LuaRunReport {
+            tool: "scraper".to_owned(),
+            call_id: Some("call-1".to_owned()),
+            ok: true,
+            wall_ms: 33,
+            cpu_ms: Some(9),
+            memory_bytes: 2048,
+            error_kind: None,
+            error: None,
+            terminal_output: Some("script says hi".to_owned()),
+        };
+        let json = serde_json::to_string(&kind).expect("serializes");
+        assert!(
+            json.contains(r#""type":"lua_run_report""#),
+            "snake_case tag: {json}"
+        );
+        let back: EventKind = serde_json::from_str(&json).expect("roundtrips");
+        assert_eq!(back, kind, "serde byte-for-byte");
+        assert_eq!(
+            back.min_session_version(),
+            shadow_protocol::SESSION_VERSION_LUA_RUN_REPORT,
+            "the kind's vocabulary version is the v27 constant"
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "one behavioral replay case per injected family member, kept adjacent in a single fixtures list (the 97afaf5 guard)"

@@ -49,6 +49,8 @@ estimate: 2d
   的脚本路径；同时把超大有限值钳到 `sandbox_timeout` 上限，`Duration::from_secs_f64` 的输入
   恒为有限且在 `[epsilon, sandbox_timeout]` 区间，panic 路径消除。`run()` 的
   `Duration::ZERO = unbounded` 语义仅保留给内部 `run`（sandbox_timeout 恒 >0）。
+  [2026-10-01 227 镜像授权] 本条的 instruction-hook 封堵语义由主线程扩展至**一切 Lua 线程**——
+  协程经 shadow 安装面逐线程装钩，pcall 吞超时的封堵在协程路径同步成立（类级不变量由 227 承载）。
 - **工具注册冲突守卫单源**：`ToolRegistry` 增加 `register_extension`（或等价 API），语义 =
   「重名即跳过并返回被跳过名」，内建注册路径保持 `register` 直插；`register_lua_tools` 与
   `register_mcp_tools` **都**改走该守卫面（mcp 的现有 `if registry.get(..).is_some() { continue }`

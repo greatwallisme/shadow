@@ -10,6 +10,12 @@ use mlua::{Lua, LuaSerdeExt, Table};
 use crate::sandbox::SandboxError;
 
 /// Installs the `shadow.json` module table.
+///
+/// Known limit (contract 227, pinned by `test_json_roundtrip_integer_key_shape`):
+/// encode/decode ride the serde pipeline, so table keys ARE JSON keys — a Lua
+/// integer key is rejected by name (`invalid type: integer N, expected a string
+/// key`), and a JSON `"10"` key decodes back as a STRING Lua key. Scripts
+/// needing type-faithful keys must carry them as values, not table keys.
 pub(super) fn install_json(lua: &Lua) -> Result<Table, SandboxError> {
     let json = lua.create_table()?;
     json.set(

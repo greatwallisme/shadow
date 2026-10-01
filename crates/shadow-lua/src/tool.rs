@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use shadow_core::tools::{
-    InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
+    InterruptBehavior, LuaRunReport, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+    ToolRegistry,
 };
 
 use crate::register::RegisteredTool;
-use crate::sandbox::{LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
+use crate::sandbox::{
+    LuaSandbox, SandboxError, SandboxLimits, SandboxRunErrorKind, SandboxRunReport, SandboxTier,
+};
 
 /// A tool backed by a Lua function registered through `shadow.register_tool`.
 ///
@@ -18,7 +21,10 @@ use crate::sandbox::{LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
 pub struct LuaTool {
     sandbox: Arc<LuaSandbox>,
     definition: ToolDefinition,
-    function: mlua::RegistryKey,
+    /// The registered function, shared through an `Arc` so the blocking
+    /// closure can own a handle (contract 227: `RegistryKey` is `Send +
+    /// Sync` under mlua's `send` feature but is not `Clone`).
+    function: Arc<mlua::RegistryKey>,
 }
 
 impl LuaTool {
@@ -43,7 +49,7 @@ impl LuaTool {
         Self {
             sandbox,
             definition,
-            function: registered.function,
+            function: Arc::new(registered.function),
         }
     }
 }
@@ -55,34 +61,86 @@ impl Tool for LuaTool {
 
     fn run<'a>(
         &'a self,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
         args: serde_json::Value,
     ) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let lua_value = self
-                .sandbox
-                .json_to_lua(&args)
-                .map_err(|e| lua_tool_error(&self.definition.name, &e))?;
-            let result = self
-                .sandbox
-                .call(&self.function, lua_value)
-                .map_err(|e| lua_tool_error(&self.definition.name, &e))?;
-            let text = match result {
-                mlua::Value::String(value) => value.to_string_lossy(),
-                mlua::Value::Nil => String::new(),
-                // Structured results (tables, numbers, booleans) are
-                // JSON-serialized so the model receives usable data instead
-                // of Lua's `table: 0x…` pointer string.
-                other => {
-                    let fallback = other.to_string().unwrap_or_default();
-                    match self.sandbox.value_to_json(other) {
-                        Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
-                        Err(_) => fallback,
+            let sandbox = Arc::clone(&self.sandbox);
+            let function = Arc::clone(&self.function);
+            // Contract 227 blocking discipline: the WHOLE VM face — the json
+            // conversion, the sandboxed call and the result render — runs on
+            // the blocking pool. Every step serializes on the VM mutex, so
+            // any part left on the async worker could pin that worker for a
+            // full sandbox timeout (a Global-tier script calling
+            // `shadow.http` does exactly that).
+            let executed = tokio::task::spawn_blocking(move || {
+                let lua_value = sandbox.json_to_lua(&args)?;
+                let result = sandbox.call(&function, lua_value)?;
+                let text = match result {
+                    mlua::Value::String(value) => value.to_string_lossy(),
+                    mlua::Value::Nil => String::new(),
+                    // Structured results (tables, numbers, booleans) are
+                    // JSON-serialized so the model receives usable data
+                    // instead of Lua's `table: 0x…` pointer string.
+                    other => {
+                        let fallback = other.to_string().unwrap_or_default();
+                        match sandbox.value_to_json(other) {
+                            Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
+                            Err(_) => fallback,
+                        }
                     }
+                };
+                let report = sandbox.take_run_report();
+                Ok((text, report))
+            })
+            .await;
+            match executed {
+                Ok(Ok((text, report))) => {
+                    if let Some(report) = report
+                        && let Ok(mut slot) = ctx.lua_run_report.lock()
+                    {
+                        *slot = Some(channel_report(
+                            &self.definition.name,
+                            ctx.call_id.clone(),
+                            report,
+                        ));
+                    }
+                    Ok(ToolOutput::ok(text))
                 }
-            };
-            Ok(ToolOutput::ok(text))
+                Ok(Err(error)) => Err(lua_tool_error(&self.definition.name, &error)),
+                Err(join) => Err(ToolError::Execution {
+                    tool: self.definition.name.clone(),
+                    message: format!("blocking task failed: {join}"),
+                }),
+            }
         })
+    }
+}
+
+/// Projects the sandbox run report into the tool-channel face (contract
+/// 227): wall / CPU / memory plus the classified error and the byte-capped
+/// terminal text. The tool name comes from the definition, the call id from
+/// the per-call context.
+fn channel_report(name: &str, call_id: Option<String>, run: SandboxRunReport) -> LuaRunReport {
+    LuaRunReport {
+        tool: name.to_owned(),
+        call_id,
+        ok: run.error.is_none(),
+        wall_ms: u64::try_from(run.wall.as_millis()).unwrap_or(u64::MAX),
+        cpu_ms: run
+            .cpu
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        memory_bytes: u64::try_from(run.memory_used).unwrap_or(u64::MAX),
+        error_kind: run
+            .error
+            .as_ref()
+            .map(|(kind, _)| match kind {
+                SandboxRunErrorKind::Limit => "limit",
+                SandboxRunErrorKind::Script => "script",
+            })
+            .map(str::to_owned),
+        error: run.error.map(|(_, message)| message),
+        terminal_output: (!run.terminal.is_empty()).then_some(run.terminal),
     }
 }
 

@@ -17,7 +17,12 @@ satisfies: [REQ-SHADOW-012]
 - 构建方式：mlua 使用 `vendored` 特性（内嵌 Lua 源码编译），不依赖开发机系统 Lua 开发库，保证三平台同一运行时
 - 入口：脚本以 `shadow.*` 模块为主入口，注册工具 / 命令 / hooks
 - 安全边界：`shadow.*` 是脚本访问系统的唯一白名单入口，脚本不可直呼任意系统 API / C API
+  （2026-10-01 227 修订：Lua 自身库装载根同步白名单化
+  `Lua::new_with(TABLE|STRING|MATH|COROUTINE|UTF8)`，os/io/package/require 全局缺席；
+  mlua 的 `_G`/base 无条件装载，hide-list 保留为 print/dofile/load 的防御层）
 - 沙箱资源限制：内存上限 / `timeout` / 嵌套深度
+  （2026-10-01 227 修订：`timeout` 对协程路径不可逃逸——协程经 shadow 安装面逐线程装钩，
+  类级不变量由 227 承载）
 - 生命周期：沙箱实例可按需重建（热加载时）
 <!-- lint-ack: decision-coverage — 沙箱重建语义由合约 019 配置热加载统一覆盖，本合约仅声明生命周期可重建 -->
 - 插件来源可信度分级（项目级半可信、全局可信）

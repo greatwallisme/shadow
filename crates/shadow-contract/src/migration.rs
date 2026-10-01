@@ -314,6 +314,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "read-before-write freshness: file_change_notice kind (contract 225)",
             "header unchanged; event lines gain the additive file_change_notice kind",
         ),
+        // v26 -> v27 is purely additive (contract 227, the lua sandbox
+        // hardening revision): the `lua_run_report` EVENT kind joins the
+        // vocabulary (the per-run wall/CPU/memory/error report the turn
+        // loop emits after a script tool completes). The HEADER shape is
+        // unchanged, and older files never contain the kind — the step is
+        // an identity on the header.
+        step(
+            27,
+            "lua sandbox run report: lua_run_report kind (contract 227)",
+            "header unchanged; event lines gain the additive lua_run_report kind",
+        ),
     ]
 }
 

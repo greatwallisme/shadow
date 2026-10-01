@@ -672,6 +672,33 @@ pub enum EventKind {
         /// direction instead of a snippet).
         content: String,
     },
+    /// One Lua sandbox run's host-facing report (contract 227): the run's
+    /// wall-clock and per-thread CPU durations, the VM's memory usage at
+    /// completion, the classified error (when the run failed) and the
+    /// byte-capped `shadow.terminal.write` text. Pure telemetry the model
+    /// never receives — recorded so the operator / audit face sees what a
+    /// script tool actually cost.
+    LuaRunReport {
+        /// The script tool's registered name.
+        tool: String,
+        /// The orchestrator call id (`None` off the tool channel).
+        call_id: Option<String>,
+        /// Whether the run produced a usable result.
+        ok: bool,
+        /// Wall-clock duration in milliseconds.
+        wall_ms: u64,
+        /// Per-thread CPU time in milliseconds (`None` when the platform
+        /// clock is unavailable).
+        cpu_ms: Option<u64>,
+        /// The VM's memory usage at completion (bytes).
+        memory_bytes: u64,
+        /// Classified error kind (`limit` / `script`) when the run failed.
+        error_kind: Option<String>,
+        /// The error message when the run failed.
+        error: Option<String>,
+        /// Byte-capped `shadow.terminal.write` text from the run.
+        terminal_output: Option<String>,
+    },
     /// A lifecycle hook failed at runtime (contract 184 F4): spawn failure,
     /// non-zero exit, signal death, timeout, agent-spawn failure, or an
     /// HTTP-transport failure. The hook channel's failures were previously
@@ -943,6 +970,7 @@ impl EventKind {
             Self::MemoryStaleReminder { .. } => "memory_stale_reminder",
             Self::LspDiagnosticsInjected { .. } => "lsp_diagnostics_injected",
             Self::FileChangeNotice { .. } => "file_change_notice",
+            Self::LuaRunReport { .. } => "lua_run_report",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
             Self::SubagentUsage { .. } => "subagent_usage",
@@ -1078,6 +1106,13 @@ impl EventKind {
             // bounded observability loss) instead of emitting a shape an
             // older reader would reject.
             Self::FileChangeNotice { .. } => 26,
+            // A Lua run report is v27 vocabulary (contract 227): the kind
+            // appears only when a script tool completed and the host drained
+            // its run report. Writing into a pre-v27 header file OMITS the
+            // line (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::LuaRunReport { .. } => 27,
             // Session-title and clean-close records are v14 vocabulary
             // (contract 192): host-written metadata lines. Writing into a
             // pre-v14 header file OMITS the line (the established downgrade
@@ -1339,6 +1374,12 @@ impl EventKind {
                 // prefix-stability law, both attribution-preserved.
                 | Self::SubagentUsage { .. }
                 | Self::SubagentCacheGuard { .. }
+                // A Lua run report is the same operator-facing execution
+                // fact (contract 227): which script tool ran, what it cost
+                // (wall / CPU / memory) and how it failed — the audit face
+                // carries the cost shape; the error body and terminal text
+                // are redacted at the export edge, never dropped here.
+                | Self::LuaRunReport { .. }
         )
     }
 
@@ -2893,7 +2934,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 26);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 27);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.

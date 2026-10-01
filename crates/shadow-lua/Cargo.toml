@@ -32,6 +32,9 @@ chrono = { workspace = true }
 glob = "0.3"
 flate2 = { workspace = true }
 mlua = { workspace = true }
+# The tool-channel blocking discipline (contract 227): `LuaTool::run` runs
+# the whole VM face on the blocking pool via `spawn_blocking`.
+tokio = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
 
@@ -39,5 +42,11 @@ shadow-protocol = { path = "../shadow-protocol" }
 # Process-group kill for `shadow.process` timeouts (unix only).
 libc = "0.2"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Per-thread CPU time for sandbox run reports (contract 227): GetThreadTimes
+# on the calling thread's pseudo-handle.
+windows-sys = { workspace = true }
+
 [dev-dependencies]
-tokio = { workspace = true }
+# (tokio moved to [dependencies] for the contract-227 blocking discipline;
+# tests keep using it through the main dependency.)

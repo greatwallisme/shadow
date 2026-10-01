@@ -158,6 +158,23 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // summary (contract 225 导出边 redaction).
             format!("file_change_notice: {path}")
         }
+        EventKind::LuaRunReport {
+            tool,
+            ok,
+            wall_ms,
+            cpu_ms,
+            memory_bytes,
+            ..
+        } => {
+            // The 227 audit face: the fact is the script run's cost shape
+            // (wall / CPU / memory, success or classified failure); the
+            // error body and terminal text never enter the summary
+            // (contract 227 导出边 redaction).
+            let cpu = cpu_ms.map_or_else(|| "n/a".to_owned(), |ms| ms.to_string());
+            format!(
+                "lua_run_report: {tool} ok={ok} wall={wall_ms}ms cpu={cpu}ms mem={memory_bytes}B"
+            )
+        }
         EventKind::DreamStarted { trigger } => {
             format!("dream_started ({trigger})")
         }

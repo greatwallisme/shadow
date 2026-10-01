@@ -224,6 +224,10 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // never re-arming the 163 `user_prompt_submit` face that
         // `submit_prompt` alone arms.
         | EventKind::FileChangeNotice { .. }
+        // A Lua run report is harness telemetry about a completed script
+        // run (contract 227) — an OUTCOME record like the tool_result it
+        // follows, never a face that dispatches hooks.
+        | EventKind::LuaRunReport { .. }
         // A hook-failure record is an OUTCOME of hook dispatch, never a
         // face that dispatches hooks again (contract 184 F4) — re-entrant
         // dispatch would let a failing hook's own failure recurse.

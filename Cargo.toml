@@ -104,6 +104,7 @@ html2text = "0.17"
 windows-sys = { version = "0.59.0", features = [
     "Wdk_System_SystemServices",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_Foundation",
 ] }
 

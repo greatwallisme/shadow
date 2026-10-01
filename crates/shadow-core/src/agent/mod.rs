@@ -2529,6 +2529,246 @@ mod tests {
         }
     }
 
+    /// A stand-in script tool (contract 227 core-side): drops a canned run
+    /// report into the context slot, exactly the face `shadow-lua`'s
+    /// `LuaTool` presents to the orchestrator.
+    #[derive(Debug)]
+    struct ReportingTool;
+
+    impl crate::tools::Tool for ReportingTool {
+        fn definition(&self) -> &crate::tools::ToolDefinition {
+            static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> =
+                std::sync::OnceLock::new();
+            DEF.get_or_init(|| crate::tools::ToolDefinition {
+                name: "report_lua".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            ctx: &'a crate::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+        {
+            Box::pin(async move {
+                if let Ok(mut slot) = ctx.lua_run_report.lock() {
+                    *slot = Some(crate::tools::LuaRunReport {
+                        tool: "report_lua".to_owned(),
+                        call_id: ctx.call_id.clone(),
+                        ok: true,
+                        wall_ms: 12,
+                        cpu_ms: Some(7),
+                        memory_bytes: 4096,
+                        error_kind: None,
+                        error: None,
+                        terminal_output: Some("script says hi".to_owned()),
+                    });
+                }
+                Ok(crate::tools::ToolOutput::ok("reported"))
+            })
+        }
+    }
+
+    /// The failing-run twin of [`ReportingTool`]: drops a limit-kill report
+    /// (contract 227 error face).
+    #[derive(Debug)]
+    struct FailingReportTool;
+
+    impl crate::tools::Tool for FailingReportTool {
+        fn definition(&self) -> &crate::tools::ToolDefinition {
+            static DEF: std::sync::OnceLock<crate::tools::ToolDefinition> =
+                std::sync::OnceLock::new();
+            DEF.get_or_init(|| crate::tools::ToolDefinition {
+                name: "failing_lua".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                self_bounded: false,
+                main_agent_only: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            ctx: &'a crate::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, crate::tools::ToolError>>
+        {
+            Box::pin(async move {
+                if let Ok(mut slot) = ctx.lua_run_report.lock() {
+                    *slot = Some(crate::tools::LuaRunReport {
+                        tool: "failing_lua".to_owned(),
+                        call_id: ctx.call_id.clone(),
+                        ok: false,
+                        wall_ms: 200,
+                        cpu_ms: Some(198),
+                        memory_bytes: 1024,
+                        error_kind: Some("limit".to_owned()),
+                        error: Some("sandbox limit exceeded: script timed out".to_owned()),
+                        terminal_output: None,
+                    });
+                }
+                Ok(crate::tools::ToolOutput::ok("killed"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lua_run_report_event_lands_in_session() {
+        // Contract 227: a script tool's drained run report rides the
+        // outcome and lands in the session event flow as `lua_run_report`,
+        // carrying the run's cost shape.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-r", "report_lua")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = crate::tools::ToolRegistry::new();
+        registry.register(Arc::new(ReportingTool));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            Arc::new(registry),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("run the script tool").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let reports: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::LuaRunReport { .. }))
+            .collect();
+        assert_eq!(reports.len(), 1, "one report per script-tool run");
+        let EventKind::LuaRunReport {
+            tool,
+            call_id,
+            ok,
+            wall_ms,
+            cpu_ms,
+            memory_bytes,
+            error_kind,
+            error,
+            terminal_output,
+        } = &reports[0].kind
+        else {
+            panic!("filtered arm is LuaRunReport by construction")
+        };
+        assert_eq!(tool, "report_lua");
+        assert_eq!(call_id.as_deref(), Some("call-r"), "call correlation rides");
+        assert!(ok);
+        assert_eq!(*wall_ms, 12);
+        assert_eq!(*cpu_ms, Some(7));
+        assert_eq!(*memory_bytes, 4096);
+        assert!(error_kind.is_none() && error.is_none());
+        assert_eq!(terminal_output.as_deref(), Some("script says hi"));
+    }
+
+    #[tokio::test]
+    async fn test_lua_run_report_error_face() {
+        // Contract 227: a failed script run's report carries the CLASSIFIED
+        // error face (kind + message) on the wire, not a bare error string.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-x", "failing_lua")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = crate::tools::ToolRegistry::new();
+        registry.register(Arc::new(FailingReportTool));
+        let mut loop_ = AgentLoop::new(
+            provider,
+            Arc::new(registry),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        loop_.inject("run the failing tool").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let report = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::LuaRunReport {
+                    ok,
+                    error_kind,
+                    error,
+                    ..
+                } => Some((ok, error_kind, error)),
+                _ => None,
+            })
+            .expect("the failed run still reports");
+        assert_eq!(report.0, &false, "the run is marked failed");
+        assert_eq!(
+            report.1.as_deref(),
+            Some("limit"),
+            "classified as a limit kill"
+        );
+        assert!(
+            report
+                .2
+                .as_deref()
+                .is_some_and(|e| e.contains("script timed out")),
+            "the classified message rides: {:?}",
+            report.2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_lua_tools_emit_no_report_and_slot_never_leaks() {
+        // Contract 227: a stale report left in the slot (a crashed script
+        // tool, a foreign embedder) must never attach to the NEXT call —
+        // the orchestrator drains before dispatch, and a non-Lua tool
+        // emits no report event at all.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![stub_call("call-s", "slow_a")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let slot: crate::tools::LuaRunReportSlot = Arc::default();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(crate::tools::LuaRunReport {
+                tool: "stale".to_owned(),
+                call_id: None,
+                ok: true,
+                wall_ms: 1,
+                cpu_ms: None,
+                memory_bytes: 1,
+                error_kind: None,
+                error: None,
+                terminal_output: None,
+            });
+        }
+        let mut context = ToolContext::new(cwd.clone(), std::env::temp_dir());
+        context.lua_run_report = Arc::clone(&slot);
+        let mut loop_ = AgentLoop::new(provider, stub_registry(), Arc::new(context));
+        loop_.inject("run the builtin").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::LuaRunReport { .. })),
+            "a non-Lua tool never emits a run report"
+        );
+        assert!(
+            slot.lock().is_ok_and(|guard| guard.is_none()),
+            "the stale report was drained, not left for a later call"
+        );
+    }
+
     #[tokio::test]
     async fn test_parallel_segment_calls_emit_started() {
         // Contract 219: every call that actually begins running carries
@@ -10804,8 +11044,9 @@ mod tests {
         // contract 217, and the memory banner / stale-notice kinds at v24 /
         // contract 180's 2026-09-23 revision, and the task-snapshot kind at
         // v25 / contract 174's 2026-09-24 revision, and the
-        // file_change_notice kind at v26 / contract 225).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 26);
+        // file_change_notice kind at v26 / contract 225, and the
+        // lua_run_report kind at v27 / contract 227).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 27);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -10977,7 +11218,7 @@ mod tests {
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 26);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 27);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

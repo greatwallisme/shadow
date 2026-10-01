@@ -87,6 +87,7 @@ fn interrupted_outcomes(
                     refused_by_gate: false,
                     duration: None,
                     denied_by_skill: None,
+                    lua_report: None,
                 })
         })
         .collect()
@@ -1826,6 +1827,33 @@ impl AgentLoop {
             .await;
             self.backfill_ask_decision(asked_calls, outcome, turn_id, events)
                 .await;
+            // Contract 227: the Lua sandbox run report rides the outcome —
+            // pure telemetry the model never receives (the operator/audit
+            // face reads the run's wall/CPU/memory/error shape). Live-only:
+            // a resumed session reconstructs no reports.
+            if let Some(report) = &outcome.lua_report {
+                self.emit_event(
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::LuaRunReport {
+                            tool: report.tool.clone(),
+                            call_id: report.call_id.clone(),
+                            ok: report.ok,
+                            wall_ms: report.wall_ms,
+                            cpu_ms: report.cpu_ms,
+                            memory_bytes: report.memory_bytes,
+                            error_kind: report.error_kind.clone(),
+                            error: report.error.clone(),
+                            terminal_output: report.terminal_output.clone(),
+                        },
+                        origin: None,
+                    },
+                )
+                .await;
+            }
             // Contract 217: the whitelist-refusal record rides its error
             // tool_result — the model reads the named constraint from the
             // result text, and the session carries the structured
@@ -2638,6 +2666,7 @@ mod tests {
                 refused_by_gate: false,
                 duration: None,
                 denied_by_skill: None,
+                lua_report: None,
             })
             .collect();
         let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);
@@ -2688,6 +2717,7 @@ mod tests {
                 refused_by_gate: false,
                 duration: None,
                 denied_by_skill: None,
+                lua_report: None,
             })
             .collect();
         let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);

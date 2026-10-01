@@ -1,6 +1,24 @@
-# shadow-lua — Lua 5.4 沙箱运行时与 stdlib（015/016）
+# shadow-lua — Lua 5.4 沙箱运行时与 stdlib（015/016/227）
 
 mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖系统 Lua 开发库，三平台同源——workspace 依赖已钉死）。
+
+## 227 类级不变量（deadline 对一切 Lua 执行路径不可逃逸）
+
+- 装载根白名单：`Lua::new_with(TABLE|STRING|MATH|COROUTINE|UTF8)`——io/os/package/require
+  从装载根不存在；mlua 的 `_G`/base 无条件装载（print/dofile/load 由 hide-list 承担）；
+  `os.date`/`os.clock`/`os.getenv` 退役为已知限界（shadow.time/os/env 替代面既有）
+- 协程覆盖：sandbox 安装期 shadow `coroutine.create`/`coroutine.wrap`（委托原实现），
+  新线程经 `Thread::set_hook` 装 deadline hook（arm_thread_hook 单点）；escalation 经
+  `Lua::current_thread()` 升级 per-instruction（077 语义逐线程复刻）
+- 阻塞纪律：`LuaTool::run` 的转换+call+渲染+报告排水全程 `spawn_blocking`
+  （`RegistryKey` 入 `Arc`）；命令臂 dispatch 保持同步有界面
+- 宿主暴露面：`SandboxRunReport`（墙钟 + 平台 per-thread CPU time `thread_cpu_time()`
+  ——linux libc / macos mach thread_info 自声明 FFI / windows GetThreadTimes，零新增依赖）
+  + per-run drain 的 terminal 文本字节帽（RUN_TERMINAL_DRAIN_CAP=2048）→
+  `ToolContext.lua_run_report` 槽（每调用先排水）→ `EventKind::LuaRunReport` wire v27
+- `SandboxError::Path` 死变体已退役；watchdog 旗标全 `Relaxed`（正确性由 join happens-before 承载，
+  escalated swap 保持 SeqCst）；`LUA_VERSION` 与 `_VERSION` 断言同源；`header_pairs` 走
+  mlua 表遍历（整数键具名拒绝）
 
 ## 模块
 
@@ -20,5 +38,5 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
 ```bash
 cargo test -p shadow-lua
 cargo clippy -p shadow-lua --all-targets
-agent-spec lifecycle --code crates/shadow-lua specs/shadow-015-lua-runtime.spec.md
+agent-spec lifecycle --code crates/shadow-lua specs/shadow-227-lua-sandbox-deadline-class-contract.spec.md
 ```

@@ -624,6 +624,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v26 migration registers");
+    // Contract 227 (the lua sandbox hardening revision): the
+    // `lua_run_report` event kind joins the vocabulary — the per-run
+    // wall/CPU/memory/error report the turn loop emits after a script tool
+    // completes. Additive on EVENT lines only, header identity, no data
+    // migration (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 27,
+            surface: Surface::Session,
+            description: "event vocabulary gains the lua_run_report kind (lua sandbox run reports)"
+                .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v27 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

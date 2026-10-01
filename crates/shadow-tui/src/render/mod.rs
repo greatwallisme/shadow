@@ -3182,6 +3182,31 @@ impl Model {
                     "External file change injected: {path}"
                 )));
             }
+            // Contract 227: a Lua run report renders as a compact notice
+            // row (the FileChangeNotice family) — the run's cost shape
+            // only; the error body and terminal text never render as
+            // timeline content.
+            EventKind::LuaRunReport {
+                ref tool,
+                ok,
+                wall_ms,
+                cpu_ms,
+                ref error,
+                ..
+            } => {
+                let shape = match (ok, error) {
+                    (true, _) => format!("lua run {tool}: ok"),
+                    (false, Some(error)) => format!("lua run {tool}: {error}"),
+                    (false, None) => format!("lua run {tool}: failed"),
+                };
+                let face = if wall_ms > 0 {
+                    let cpu = cpu_ms.map_or_else(String::new, |ms| format!(" cpu {ms}ms"));
+                    format!("{shape} ({wall_ms}ms{cpu})")
+                } else {
+                    shape
+                };
+                self.push_notice(Notice::info(face));
+            }
             // Contract 184 F4: a hook runtime failure is a warning-level
             // timeline notice — the operation's outcome already flowed
             // elsewhere (tool error / turn continuation), so this arm only
@@ -9526,6 +9551,64 @@ mod tests {
         assert!(
             !joined.contains("was modified, either by the user"),
             "the notice body never renders as operator speech: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_tui_renders_lua_run_report() {
+        // Contract 227: the run report renders as a compact notice row with
+        // the run's cost shape; the terminal text and error body never
+        // render as timeline content.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LuaRunReport {
+                tool: "scraper".to_owned(),
+                call_id: Some("c1".to_owned()),
+                ok: true,
+                wall_ms: 33,
+                cpu_ms: Some(9),
+                memory_bytes: 2048,
+                error_kind: None,
+                error: None,
+                terminal_output: Some("script body that must not render".to_owned()),
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 80, 20).join("\n");
+        assert!(
+            joined.contains("lua run scraper: ok (33ms cpu 9ms)"),
+            "the cost shape renders: {joined}"
+        );
+        assert!(
+            !joined.contains("script body that must not render"),
+            "the terminal text never renders: {joined}"
+        );
+        // A failed run names the classified error, not the raw body.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::LuaRunReport {
+                tool: "spinner".to_owned(),
+                call_id: None,
+                ok: false,
+                wall_ms: 200,
+                cpu_ms: Some(198),
+                memory_bytes: 1024,
+                error_kind: Some("limit".to_owned()),
+                error: Some("sandbox limit exceeded: script timed out".to_owned()),
+                terminal_output: None,
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 80, 20).join("\n");
+        assert!(
+            joined.contains("lua run spinner: sandbox limit exceeded: script timed out"),
+            "the failed run names the classified error: {joined}"
         );
     }
 

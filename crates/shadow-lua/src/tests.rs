@@ -3,11 +3,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
-use shadow_core::tools::{ToolContext, ToolRegistry};
+use shadow_core::tools::{Tool, ToolContext, ToolRegistry};
 
-use crate::{LUA_VENDORED, LuaSandbox, SandboxLimits, SandboxTier};
+use crate::{LUA_VENDORED, LUA_VERSION, LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
 fn temp_root() -> (PathBuf, TempRootGuard) {
@@ -261,9 +262,12 @@ fn test_vendored_runtime_consistent() {
     assert_vendored_build();
     let (sandbox, _guard) = project_sandbox();
     let version = sandbox.eval("_VERSION").expect("version readable");
+    // The runtime face is pinned to the crate's single version constant
+    // (contract 227): the handwritten `LUA_VERSION` and the interpreter's
+    // `_VERSION` can no longer drift apart.
     assert!(
-        matches!(&version, mlua::Value::String(v) if v.to_string_lossy() == "Lua 5.4"),
-        "Lua 5.4 runtime: {version:?}"
+        matches!(&version, mlua::Value::String(v) if v.to_string_lossy() == format!("Lua {LUA_VERSION}")),
+        "Lua {LUA_VERSION} runtime: {version:?}"
     );
 }
 
@@ -397,8 +401,8 @@ fn test_extension_registration_uses_guard() {
     }
 }
 
-#[test]
-fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
+#[tokio::test]
+async fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
     // Contract 164 integration: a directory of user scripts — one valid,
     // one syntactically broken, one registering nothing — loads the valid
     // tool into the registry, and each broken script is skipped with a
@@ -438,7 +442,9 @@ fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
     assert_eq!(tool.definition().description, "Greets a user");
     // End-to-end call: the script product flows back as tool output.
     let ctx = ToolContext::new(root.clone(), root.clone());
-    let output = futures::executor::block_on(tool.run(&ctx, json!({"name": "sam"})))
+    let output = tool
+        .run(&ctx, json!({"name": "sam"}))
+        .await
         .expect("the script tool runs");
     assert_eq!(output.text_for_test(), "hello sam");
 
@@ -562,4 +568,425 @@ impl OutputText for shadow_core::tools::ToolOutput {
     fn text_for_test(&self) -> String {
         self.text.clone()
     }
+}
+
+/// Builds a Project-tier sandbox with an explicit timeout (contract 227
+/// deadline tests; `memory_bytes: 0` keeps the memory guard out of the way).
+fn sandbox_with_timeout(timeout: Duration) -> (Arc<LuaSandbox>, TempRootGuard) {
+    let (root, guard) = temp_root();
+    let sandbox = Arc::new(
+        LuaSandbox::new(
+            SandboxTier::Project,
+            &root,
+            SandboxLimits {
+                memory_bytes: 0,
+                timeout,
+            },
+        )
+        .expect("sandbox builds"),
+    );
+    (sandbox, guard)
+}
+
+/// Runs `exec` on a side thread bounded by `bound`: a sandbox regression that
+/// hangs (the pre-227 coroutine deadlock) fails the test on the bound instead
+/// of hanging the suite.
+fn exec_bounded(
+    sandbox: &Arc<LuaSandbox>,
+    code: &'static str,
+    bound: Duration,
+) -> Option<Result<(), SandboxError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sandbox = Arc::clone(sandbox);
+    std::thread::spawn(move || {
+        let _ = tx.send(sandbox.exec(code));
+    });
+    rx.recv_timeout(bound).ok()
+}
+
+#[test]
+fn test_coroutine_infinite_loop_killed_by_deadline() {
+    let (sandbox, _guard) = sandbox_with_timeout(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let outcome = exec_bounded(
+        &sandbox,
+        r"coroutine.wrap(function() while true do end end)()",
+        Duration::from_secs(5),
+    )
+    .expect("sandbox call must return within 5s (pre-227 this hung forever)");
+    let error = outcome.expect_err("infinite coroutine loop is killed by the deadline");
+    assert!(
+        error.to_string().contains("script timed out"),
+        "timeout error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "kill lands near the 200ms deadline, not at the test bound"
+    );
+    // The VM must be reusable afterwards — the mutex was not left stuck.
+    let value = sandbox.eval("1 + 1").expect("vm reusable after kill");
+    assert!(
+        matches!(&value, mlua::Value::Integer(2)),
+        "value: {value:?}"
+    );
+}
+
+#[test]
+fn test_coroutine_pcall_timeout_swallow_escalated() {
+    let (sandbox, _guard) = sandbox_with_timeout(Duration::from_millis(200));
+    let outcome = exec_bounded(
+        &sandbox,
+        r#"
+local co = coroutine.wrap(function()
+  local ok = pcall(function() while true do end end)
+  error("swallowed:" .. tostring(ok))
+end)
+co()
+"#,
+        Duration::from_secs(5),
+    )
+    .expect("sandbox call must return within 5s");
+    let error = outcome.expect_err("escalated timeout escapes the coroutine's pcall");
+    let text = error.to_string();
+    assert!(text.contains("script timed out"), "timeout error: {text}");
+    assert!(
+        !text.contains("swallowed"),
+        "the swallowed branch never ran: {text}"
+    );
+}
+
+#[test]
+fn test_nested_coroutine_deadline() {
+    let (sandbox, _guard) = sandbox_with_timeout(Duration::from_millis(200));
+    let outcome = exec_bounded(
+        &sandbox,
+        r"
+local outer = coroutine.wrap(function()
+  local inner = coroutine.wrap(function() while true do end end)
+  inner()
+end)
+outer()
+",
+        Duration::from_secs(5),
+    )
+    .expect("sandbox call must return within 5s");
+    let error = outcome.expect_err("nested coroutine loop is killed");
+    assert!(
+        error.to_string().contains("script timed out"),
+        "timeout error: {error}"
+    );
+}
+
+#[test]
+fn test_shadowed_coroutine_wrap_semantics() {
+    let (sandbox, _guard) = project_sandbox();
+    let value = sandbox
+        .eval(
+            r#"(function()
+  local co = coroutine.wrap(function(a)
+    local b = coroutine.yield(a + 1)
+    return b * 2
+  end)
+  local r1 = co(1)
+  local r2 = co(10)
+  return r1 .. "," .. r2
+end)()"#,
+        )
+        .expect("wrap yields and returns pass through");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "2,20"),
+        "value: {value:?}"
+    );
+    // The coroutine's error raises at the wrap-call site.
+    let error = sandbox
+        .exec(r#"coroutine.wrap(function() error("boom") end)()"#)
+        .expect_err("coroutine error propagates");
+    assert!(error.to_string().contains("boom"), "error: {error}");
+    // Resuming a dead coroutine errors, like the native wrap (the message
+    // wording is mlua's Rust-side resume face: "coroutine is non-resumable").
+    let error = sandbox
+        .exec(r"local co = coroutine.wrap(function() end) co() co()")
+        .expect_err("dead coroutine resume errors");
+    let text = error.to_string();
+    assert!(
+        text.contains("dead") || text.contains("resumable"),
+        "error: {text}"
+    );
+}
+
+#[test]
+fn test_coroutine_shadow_installs_thread_hooks_structural() {
+    let source = include_str!("sandbox.rs");
+    let flat: String = source.split_whitespace().collect();
+    assert!(
+        flat.contains("fninstall_coroutine_guards"),
+        "the coroutine shadow installer exists"
+    );
+    assert!(
+        flat.contains(r#"coroutine.set("create""#) && flat.contains(r#"coroutine.set("wrap""#),
+        "both coroutine constructors are shadowed"
+    );
+    let hits = flat.matches("arm_thread_hook").count();
+    assert!(
+        hits >= 3,
+        "create+wrap shadows must arm each thread via arm_thread_hook (found {hits})"
+    );
+    assert!(
+        flat.contains("every_nth_instruction(1)") && flat.contains("current_thread()"),
+        "deadline escalation is per-thread via Lua::current_thread()"
+    );
+}
+
+#[test]
+fn test_watchdog_ordering_relaxed() {
+    let source = include_str!("sandbox.rs");
+    for line in source.lines() {
+        if line.contains("Ordering::SeqCst") {
+            assert!(
+                line.contains("swap("),
+                "SeqCst is reserved for the escalation swap: {line}"
+            );
+        }
+    }
+    assert!(
+        source.contains("Ordering::Relaxed"),
+        "watchdog flags run Relaxed"
+    );
+}
+
+#[test]
+fn test_sandbox_error_path_variant_absent() {
+    let sources = [
+        ("sandbox.rs", include_str!("sandbox.rs")),
+        ("lib.rs", include_str!("lib.rs")),
+        ("tool.rs", include_str!("tool.rs")),
+        ("register.rs", include_str!("register.rs")),
+        ("stdlib/mod.rs", include_str!("../stdlib/mod.rs")),
+        ("stdlib/fs.rs", include_str!("../stdlib/fs.rs")),
+        ("stdlib/text.rs", include_str!("../stdlib/text.rs")),
+        ("stdlib/util.rs", include_str!("../stdlib/util.rs")),
+        ("stdlib/http.rs", include_str!("../stdlib/http.rs")),
+        ("stdlib/process.rs", include_str!("../stdlib/process.rs")),
+    ];
+    for (name, source) in sources {
+        assert!(
+            !source.contains("SandboxError::Path"),
+            "{name} must not reference the removed Path variant"
+        );
+    }
+    assert!(
+        !include_str!("sandbox.rs").contains("Path(String)"),
+        "the dead Path variant is deleted"
+    );
+}
+
+#[test]
+fn test_thread_cpu_time_sampling() {
+    let start = crate::thread_cpu_time().expect("platform cpu clock available");
+    // Burn real CPU on this thread so the second sample must advance.
+    let mut acc = 0u64;
+    for i in 0..2_000_000u64 {
+        acc = acc.wrapping_add(i * i);
+    }
+    let end = crate::thread_cpu_time().expect("platform cpu clock available");
+    assert!(end > start, "cpu time advances across real work ({acc})");
+}
+
+#[test]
+fn test_load_root_whitelist_excludes_io_os_package() {
+    let (sandbox, _guard) = project_sandbox();
+    let value = sandbox
+        .eval(r#"tostring(os) .. "/" .. tostring(io) .. "/" .. tostring(package) .. "/" .. tostring(require)"#)
+        .expect("globals readable");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "nil/nil/nil/nil"),
+        "io/os/package/require absent at the load root: {value:?}"
+    );
+}
+
+#[test]
+fn test_load_root_whitelist_keeps_safe_globals() {
+    let (sandbox, _guard) = project_sandbox();
+    let value = sandbox
+        .eval(
+            r"_VERSION ~= nil and next ~= nil and pcall ~= nil and setmetatable ~= nil
+               and table ~= nil and string ~= nil and math ~= nil and coroutine ~= nil
+               and utf8 ~= nil and shadow ~= nil",
+        )
+        .expect("safe globals present");
+    assert!(
+        matches!(&value, mlua::Value::Boolean(true)),
+        "whitelist six libs plus base plus shadow entry point present: {value:?}"
+    );
+}
+
+#[test]
+fn test_http_headers_integer_key_rejected() {
+    let (root, guard) = temp_root();
+    let sandbox = LuaSandbox::new(SandboxTier::Global, &root, SandboxLimits::default())
+        .expect("global sandbox builds");
+    let error = sandbox
+        .exec(r#"shadow.http.get("http://127.0.0.1:1/x", {[10]="v"})"#)
+        .expect_err("integer header key is rejected by name");
+    assert!(
+        error.to_string().contains("must be strings"),
+        "named rejection: {error}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_json_roundtrip_integer_key_shape() {
+    let (sandbox, _guard) = project_sandbox();
+    // The serde pipeline rejects a Lua integer key BY NAME rather than
+    // silently stringifying it (contract 227 pinned limit).
+    let error = sandbox
+        .eval(r#"shadow.json.encode({[10]="x"})"#)
+        .expect_err("integer key is a named deserialize error");
+    assert!(
+        error.to_string().contains("expected a string key"),
+        "named rejection: {error}"
+    );
+    let decoded = sandbox
+        .eval(r#"shadow.json.decode('{"10":"x"}')["10"]"#)
+        .expect("string-key json decodes");
+    assert!(
+        matches!(&decoded, mlua::Value::String(v) if v.to_string_lossy() == "x"),
+        "decode side keeps the JSON string key: {decoded:?}"
+    );
+}
+
+/// Builds one registered script tool over a Collected-sink sandbox with the
+/// given timeout (contract 227 tool-channel tests).
+fn lua_tool_with(
+    name: &str,
+    body: &str,
+    timeout: Duration,
+) -> (Arc<crate::tool::LuaTool>, TempRootGuard) {
+    let (root, guard) = temp_root();
+    let sandbox = Arc::new(
+        LuaSandbox::with_terminal_sink(
+            SandboxTier::Project,
+            &root,
+            SandboxLimits {
+                memory_bytes: 0,
+                timeout,
+            },
+            crate::sandbox::TerminalSink::Collected,
+        )
+        .expect("sandbox builds"),
+    );
+    sandbox
+        .exec(&format!(
+            "shadow.register_tool({name:?}, \"test tool\", {{}}, function() {body} end)"
+        ))
+        .expect("registers the tool");
+    let mut registrations = sandbox.take_registrations();
+    let registered = registrations.tools.pop().expect("one tool registered");
+    (
+        Arc::new(crate::tool::LuaTool::new(Arc::clone(&sandbox), registered)),
+        guard,
+    )
+}
+
+fn drained_slot_report(ctx: &ToolContext) -> shadow_core::tools::LuaRunReport {
+    ctx.lua_run_report
+        .lock()
+        .expect("report slot")
+        .take()
+        .expect("the run report rides the slot")
+}
+
+#[tokio::test]
+async fn test_runtime_terminal_output_drained_and_capped() {
+    // Contract 227: terminal text written DURING a tool run is drained per
+    // run into the report (byte-capped) — never accumulated unbounded, never
+    // silently lost the way the pre-227 loader-only drain did.
+    let (tool, _guard) = lua_tool_with(
+        "chatty",
+        r#"for i = 1, 4000 do shadow.terminal.write("x") end return "done""#,
+        Duration::from_secs(5),
+    );
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let output = tool
+        .run(&ctx, json!({}))
+        .await
+        .expect("the script tool runs");
+    assert_eq!(output.text_for_test(), "done");
+    let report = drained_slot_report(&ctx);
+    assert!(report.ok, "the run succeeded");
+    assert!(report.wall_ms > 0, "wall clock recorded: {report:?}");
+    assert!(report.memory_bytes > 0, "memory face recorded");
+    let terminal = report.terminal_output.expect("terminal text carried");
+    assert!(
+        terminal.contains("(truncated)"),
+        "over-cap output is marked truncated"
+    );
+    assert!(
+        terminal.len() <= 2048 + "... (truncated)".len(),
+        "the report never carries unbounded text ({} bytes)",
+        terminal.len()
+    );
+}
+
+#[test]
+fn test_lua_tool_run_uses_spawn_blocking_structural() {
+    // Contract 227 blocking discipline: the whole VM face (json conversion,
+    // sandboxed call, render, report drain) sits inside the spawn_blocking
+    // closure — the structural order pins the containment.
+    let source = include_str!("tool.rs");
+    let flat: String = source.split_whitespace().collect();
+    let spawn = flat
+        .find("tokio::task::spawn_blocking")
+        .expect("spawn_blocking");
+    let convert = flat.find("sandbox.json_to_lua").expect("json conversion");
+    let call = flat
+        .find("sandbox.call(&function,lua_value)")
+        .expect("the call");
+    let drain = flat.find("take_run_report").expect("the report drain");
+    assert!(
+        spawn < convert && convert < call && call < drain,
+        "convert+call+render+drain live inside the blocking closure"
+    );
+}
+
+#[tokio::test]
+async fn test_long_script_tool_does_not_stall_concurrent_dispatch() {
+    // Contract 227: a spinning script tool parks the BLOCKING pool, not an
+    // async worker — a concurrent task still completes while the spin burns
+    // its sandbox deadline. (Pre-227 the blocking call ran inline on the
+    // runtime thread and this wait was pinned past the spin's timeout.)
+    let (spin, _guard) = lua_tool_with("spin", "while true do end", Duration::from_millis(400));
+    let spin_task = {
+        let spin = Arc::clone(&spin);
+        let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        tokio::spawn(async move { spin.run(&ctx, json!({})).await })
+    };
+    // Give the spin a beat to enter the blocking pool, then measure how long
+    // an independent task needs — timed INSIDE that task (the join! returns
+    // only when the spin's deadline fires, so a post-join clock would just
+    // measure the spin).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let noop_started = std::time::Instant::now();
+    let (noop_tx, noop_rx) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let done = 1u8;
+        let _ = noop_tx.send(noop_started.elapsed());
+        let _ = done;
+    });
+    let spin_outcome = spin_task.await;
+    let noop_elapsed = noop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the independent task completed");
+    let error = spin_outcome
+        .expect("no join panic")
+        .expect_err("the spinning script hits its sandbox deadline");
+    assert!(
+        error.to_string().contains("script timed out"),
+        "deadline error: {error}"
+    );
+    assert!(
+        noop_elapsed < Duration::from_millis(300),
+        "the async worker was never pinned by the blocking VM call ({noop_elapsed:?})"
+    );
 }

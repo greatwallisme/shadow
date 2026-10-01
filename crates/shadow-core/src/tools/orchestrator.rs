@@ -74,6 +74,7 @@ fn skill_refusal_outcome(ctx: &ToolContext, call: &ToolCallRequest) -> Option<To
         refused_by_gate: false,
         duration: None,
         denied_by_skill: Some(active.name.clone()),
+        lua_report: None,
     })
 }
 
@@ -112,6 +113,7 @@ fn validate_slots(
                 refused_by_gate: false,
                 duration: None,
                 denied_by_skill: None,
+                lua_report: None,
             });
             continue;
         }
@@ -248,6 +250,7 @@ impl ToolOrchestrator {
                         refused_by_gate: false,
                         duration: None,
                         denied_by_skill: None,
+                        lua_report: None,
                     };
                     witness_push(witness, &outcome);
                     outcomes[original_order] = Some(outcome);
@@ -449,6 +452,7 @@ fn panicked_outcome(call_id: String, detail: Option<String>) -> ToolCallOutcome 
         refused_by_gate: false,
         duration: None,
         denied_by_skill: None,
+        lua_report: None,
     }
 }
 
@@ -510,6 +514,12 @@ async fn run_one(
         call_id: Some(call_id.clone()),
         ..(*ctx).clone()
     };
+    // Contract 227: drain any stale run report BEFORE dispatch — the slot is
+    // shared with the base context, so a previous call's report must never
+    // attach to this call.
+    if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
+        slot.take();
+    }
     // A tool-declared per-call outer-timeout argument (2026-09-01 CC
     // parity) must bound BOTH deadline layers: the outer drop here AND the
     // tool's inner graceful deadline. The argument KEY is declared on the
@@ -555,6 +565,7 @@ async fn run_one(
                 refused_by_gate: false,
                 duration: None,
                 denied_by_skill: None,
+                lua_report: None,
             },
         }
     };
@@ -563,6 +574,13 @@ async fn run_one(
     // wait) is excluded by construction: the clock starts here, inside the
     // execution wrap, exactly where the `tool_call_started` record fires.
     outcome.duration = Some(run_started.elapsed());
+    // Contract 227: attach the run report the tool (if any) dropped into the
+    // slot — drained again so it cannot leak into the next call. A tool
+    // dropped by the outer timeout leaves nothing (its detached blocking
+    // task dies at the sandbox deadline; the outcome already says so).
+    if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
+        outcome.lua_report = slot.take();
+    }
     OrderedOutcome {
         original_order,
         outcome,
@@ -631,6 +649,7 @@ fn finish_outcome(
                         refused_by_gate: false,
                         duration: None,
                         denied_by_skill: None,
+                        lua_report: None,
                     };
                 }
             }
@@ -667,6 +686,7 @@ fn finish_outcome(
                         refused_by_gate: false,
                         duration: None,
                         denied_by_skill: None,
+                        lua_report: None,
                     }
                 }
                 Err(e) => ToolCallOutcome {
@@ -678,6 +698,7 @@ fn finish_outcome(
                     refused_by_gate: false,
                     duration: None,
                     denied_by_skill: None,
+                    lua_report: None,
                 },
             }
         }
@@ -704,6 +725,7 @@ fn finish_outcome(
                 result_chars: None,
                 duration: None,
                 denied_by_skill: None,
+                lua_report: None,
             }
         }
     }
@@ -1463,6 +1485,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         // A 30K cap is under the ~50K spill: the carried count meters the
         // spill from memory (the encoded path no longer needs decoding) and
@@ -1492,6 +1515,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -1505,6 +1529,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1544,6 +1569,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         let result = super::apply_aggregate_budget(vec![image], 200_000);
         assert_eq!(result[0].budget_kind, "image", "the image stays intact");
@@ -1572,6 +1598,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         let text = ToolCallOutcome {
             call_id: "txt".to_owned(),
@@ -1582,6 +1609,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         let result = super::apply_aggregate_budget(vec![image, text], 200_000);
         assert_eq!(result[1].budget_kind, "inline", "text after a huge image");
@@ -1598,6 +1626,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         let result = super::apply_aggregate_budget(vec![big_text], 200_000);
         assert_eq!(
@@ -2158,6 +2187,7 @@ mod tests {
             refused_by_gate: false,
             duration: None,
             denied_by_skill: None,
+            lua_report: None,
         };
         // A 10K cap is far under the ~50K spill: the carried count meters the
         // spill even though its file is already gone (contract 068).

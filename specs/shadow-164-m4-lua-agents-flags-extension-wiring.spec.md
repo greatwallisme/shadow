@@ -40,11 +40,15 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   （每脚本一 VM + 沙箱 watchdog），经 tokio::spawn_blocking 执行——
   wire_lua_into_registry 把 registry 整体 move 进任务、随警告移回，move
   即独占证明；阻塞不钉 runtime worker（052 纪律，F10）
+  [2026-10-01 227 修订] 运行期同纪律：`LuaTool::run` 的 json 转换+call+渲染
+  整体经 `spawn_blocking`（RegistryKey 入 Arc 跨闭包），装载与运行两臂同纪律
 - [164 评审修订] 脚本 terminal 通道：register_user_tools 构建沙箱用
   TerminalSink::Collected——shadow.terminal.write 文本收集为逐脚本诊断、
   永不写进程 stdout（stdout 可能是 rpc JSON-RPC 协议面/run --json 输出/
   TUI 交替屏，F3；016 tier 矩阵不变、Stdout sink 保留给交互嵌入者）；
   脚本注册的 hooks/commands 在 tools 通道无消费者，出现即具名诊断（F9）
+  [2026-10-01 227 修订] 运行期 terminal 文本不再无限累积——per-run drain
+  进 `SandboxRunReport`（字节帽），经 `EventKind::LuaRunReport` wire v27 落会话
 - lua 接线：[lua] enabled=true 且 experimental_lua=true 双条件满足时，启动
   期装配 register_user_tools(registry, dir, tier, limits)——每个 `*.lua`
   工具脚本在自己的独立 VM 内 exec（沙箱根=共享脚本目录；同目录脚本共享

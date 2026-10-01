@@ -2561,6 +2561,34 @@ fn redact_event(event: &Event) -> Event {
             // 049).
             content: shadow_audit::sanitize_text(content),
         },
+        EventKind::LuaRunReport {
+            tool,
+            call_id,
+            ok,
+            wall_ms,
+            cpu_ms,
+            memory_bytes,
+            error_kind,
+            error,
+            terminal_output,
+        } => EventKind::LuaRunReport {
+            tool: tool.clone(),
+            call_id: call_id.clone(),
+            ok: *ok,
+            wall_ms: *wall_ms,
+            cpu_ms: *cpu_ms,
+            memory_bytes: *memory_bytes,
+            error_kind: error_kind.clone(),
+            // The error message and the terminal text are script-authored
+            // faces (an error echoes script source; terminal.write is
+            // script output): the same text redaction the injection family
+            // applies scrubs credential-shaped lines before export
+            // (contract 227 / 049).
+            error: error.as_ref().map(|text| shadow_audit::sanitize_text(text)),
+            terminal_output: terminal_output
+                .as_ref()
+                .map(|text| shadow_audit::sanitize_text(text)),
+        },
         EventKind::LspDiagnosticsInjected {
             server,
             content,
@@ -5287,6 +5315,22 @@ mod tests {
                 true,
             ),
             (
+                "LuaRunReport",
+                EventKind::LuaRunReport {
+                    tool: "scraper".to_owned(),
+                    call_id: Some("c1".to_owned()),
+                    ok: false,
+                    wall_ms: 33,
+                    cpu_ms: Some(9),
+                    memory_bytes: 2048,
+                    error_kind: Some("script".to_owned()),
+                    error: Some("boom api_key=sk-lr027".to_owned()),
+                    terminal_output: Some("out api_key=sk-lr027".to_owned()),
+                },
+                "sk-lr027",
+                true,
+            ),
+            (
                 "Compaction",
                 EventKind::Compaction {
                     reason: "auto".to_owned(),
@@ -5379,6 +5423,54 @@ mod tests {
                 false,
             ),
         ]
+    }
+
+    #[test]
+    fn test_redact_lua_run_report_sanitizes() {
+        // Contract 227: the run report's script-authored faces (the error
+        // body echoing script source, the terminal text) redact
+        // credential-shaped lines before export; the identifier/numeric
+        // fields ride untouched.
+        let event = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: EventKind::LuaRunReport {
+                tool: "scraper".to_owned(),
+                call_id: Some("c1".to_owned()),
+                ok: false,
+                wall_ms: 33,
+                cpu_ms: Some(9),
+                memory_bytes: 2048,
+                error_kind: Some("script".to_owned()),
+                error: Some("boom api_key=sk-rr027".to_owned()),
+                terminal_output: Some("out api_key=sk-rr027".to_owned()),
+            },
+            origin: None,
+        };
+        let redacted = super::redact_event(&event);
+        let EventKind::LuaRunReport {
+            wall_ms,
+            error,
+            terminal_output,
+            ..
+        } = &redacted.kind
+        else {
+            panic!("the arm is LuaRunReport by construction")
+        };
+        assert_eq!(wall_ms, &33, "numeric faces ride untouched");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|text| !text.contains("sk-rr027")),
+            "the error body is scrubbed: {error:?}"
+        );
+        assert!(
+            terminal_output
+                .as_deref()
+                .is_some_and(|text| !text.contains("sk-rr027")),
+            "the terminal text is scrubbed: {terminal_output:?}"
+        );
     }
 
     #[test]
@@ -7014,8 +7106,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
-            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -7054,8 +7146,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
-            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v27 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -7105,8 +7197,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24, 25, 26],
-            "exactly the v18 + v19 + v20 + v21 + v22 + v23 identity steps apply"
+            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -7182,8 +7274,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
-            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 identity steps apply"
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
