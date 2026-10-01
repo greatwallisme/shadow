@@ -237,12 +237,13 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     };
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
+    let rpc_project_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
     let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
         &cwd,
         crate::run::global_agents_dir(),
-        config
-            .as_ref()
-            .is_some_and(shadow_config::Config::project_trusted),
+        rpc_project_trusted,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     // Same permission gate and sandbox routing as `run` (contract 032: one
@@ -389,7 +390,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
-    let (memory_store, memory_settings, _) =
+    let (memory_store, memory_settings, session_layers) =
         match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
             Ok(triple) => triple,
             Err(e) => {
@@ -426,6 +427,69 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         // `agent.debug` notification frames on the outbound lane.
         debug,
     };
+
+    // Contract 228: the rpc face arms the SAME extension watcher the
+    // interactive face does (the 191 debug watcher stays separate). The
+    // consumer task runs the RESTRICTED auto-apply under the agent mutex —
+    // an in-flight turn holds the lock, so a mid-turn signal applies after
+    // the turn ends (the same idle-only discipline, enforced by ownership).
+    // Reload lines ride stderr (the protocol diagnostics channel); the
+    // JSON-RPC outbound lane never carries them.
+    let mut reload_rx = crate::reload::spawn_extension_reload_watcher(
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
+    let reload_context = Arc::clone(&wired_context);
+    let reload_layers = session_layers.clone();
+    let reload_shared =
+        std::sync::Arc::<tokio::sync::Mutex<shadow_core::agent::AgentLoop>>::clone(&shared.agent);
+    // The skills diff baseline starts at the session's own discovery
+    // face (the same loader the prompt assembly used) and advances only
+    // with an APPLIED class (the rejection face keeps it stale).
+    let initial_baseline = crate::run::skills_layer_with_diagnostics(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        crate::completion::global_skills_dir(),
+        rpc_project_trusted,
+    )
+    .2;
+    let reload_baseline = Arc::new(std::sync::RwLock::new(initial_baseline));
+    let reload_trusted = rpc_project_trusted;
+    tokio::spawn(async move {
+        while reload_rx.recv().await.is_some() {
+            let baseline = reload_baseline
+                .read()
+                .expect("reload baseline lock")
+                .clone();
+            let guard = reload_shared.lock().await;
+            let face = crate::reload::ReloadFace {
+                agent: &guard,
+                tool_context: &reload_context,
+                layers: Some(reload_layers.clone()),
+                baseline_skills: &baseline,
+                // The auto face never applies the config classes, so
+                // the manual-face inputs are inert here.
+                config_text: None,
+                local_config_text: None,
+                no_approve: false,
+                runtime_mode: shadow_tui::render::PermissionMode::Ask,
+                profile: shadow_protocol::StartupProfile::Full,
+                project_trusted: reload_trusted,
+                global_skills_dir: crate::completion::global_skills_dir(),
+                global_agents_dir: crate::run::global_agents_dir(),
+                auto: true,
+            };
+            let outcome = crate::reload::apply_session_reload(face).await;
+            drop(guard);
+            if let Some(applied) = outcome.applied_skills {
+                *reload_baseline.write().expect("reload baseline lock") = applied;
+            }
+            for line in outcome.warnings {
+                crate::err_out(format!("shadow: {line}"));
+            }
+            for line in outcome.infos {
+                crate::err_out(format!("shadow: {line}"));
+            }
+        }
+    });
 
     // Contract 189 mixed dispatch (2026-09-11 review fix): state methods
     // ride ONE ordered queue drained by a single worker — stdin arrival

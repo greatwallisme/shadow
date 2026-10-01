@@ -31,10 +31,10 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v6 (contract 205 revision): `--minimal` joins the global flags
-        // (the folded startup profile); kept in lockstep with
-        // `shadow_contract::cli_surface`.
-        snapshot_version: 6,
+        // v7 (contract 228): the standalone `reload` subcommand retires —
+        // the in-session `/reload` apply face replaces it; kept in lockstep
+        // with `shadow_contract::cli_surface`.
+        snapshot_version: 7,
         global_flags,
         commands,
     }

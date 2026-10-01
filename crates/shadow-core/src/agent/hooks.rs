@@ -16,6 +16,22 @@ use super::AgentLoop;
 // through a chatty session.
 const HOOK_DIAGNOSTIC_CAP: usize = 128;
 
+/// The hook runner slot (contract 228): lock-wrapped so the reload apply
+/// face swaps the runner mid-session while every dispatch read takes the
+/// shared lock. `None` keeps the zero-overhead bypass (the unconfigured
+/// absolute rule).
+pub(super) type HookSlot = Arc<std::sync::RwLock<Option<Arc<shadow_hooks::HookRunner>>>>;
+
+/// Builds an empty slot (the `AgentLoop::new` initializer).
+pub(super) fn new_slot() -> HookSlot {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+/// Clones the installed runner out of the slot, `None` when unconfigured.
+fn slot_read(slot: &HookSlot) -> Option<Arc<shadow_hooks::HookRunner>> {
+    slot.read().ok().and_then(|guard| guard.clone())
+}
+
 /// The shared trail handle: the `Arc` moves into spawned observability
 /// dispatches (which outlive the dispatch call) and backs the engine's
 /// private field.
@@ -452,7 +468,7 @@ impl AgentLoop {
         kind: &EventKind,
         turn_id: &str,
     ) -> HookVerdict {
-        let Some(runner) = self.hooks.as_ref() else {
+        let Some(runner) = slot_read(&self.hooks) else {
             return HookVerdict::None;
         };
         let Some(face) = hook_face_for(kind) else {
@@ -634,7 +650,7 @@ impl AgentLoop {
         // a shared queue that the turn boundaries drain, so a background
         // hook failure reaches the session log and the audit projection
         // instead of dying with the process.
-        let runner = Arc::clone(runner);
+        let runner = Arc::clone(&runner);
         let (trail, pending) = self.hook_engine.handles();
         tokio::spawn(async move {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
@@ -735,7 +751,38 @@ impl AgentLoop {
     /// Same `set`-shape as [`Self::enable_lazy_instructions`]: the shared
     /// assembly owns the loop as `&mut`.
     pub fn enable_hooks(&mut self, runner: shadow_hooks::HookRunner) {
-        self.hooks = (!runner.is_empty()).then(|| Arc::new(runner));
+        let stored = (!runner.is_empty()).then(|| Arc::new(runner));
+        if let Ok(mut guard) = self.hooks.write() {
+            *guard = stored;
+        }
+    }
+
+    /// Swaps the hook runner mid-session (contract 228): the reload apply
+    /// face rebuilds the registry from the re-read `[hooks.*]` configuration
+    /// and hands it here — the next dispatched event uses the new snapshot
+    /// (hooks config hot reload). An empty runner stores `None`, the same
+    /// bypass [`Self::enable_hooks`] installs. Takes `&self`: the apply face
+    /// holds the loop as an `Arc`.
+    pub fn swap_hooks(&self, runner: shadow_hooks::HookRunner) {
+        let stored = (!runner.is_empty()).then(|| Arc::new(runner));
+        if let Ok(mut guard) = self.hooks.write() {
+            *guard = stored;
+        }
+    }
+
+    /// The installed runner handle (contract 228): the reload apply face
+    /// fires `config_change` through the SAME runner it just swapped in —
+    /// never a second registry. `None` keeps the unconfigured bypass.
+    #[must_use]
+    pub fn hook_runner(&self) -> Option<Arc<shadow_hooks::HookRunner>> {
+        slot_read(&self.hooks)
+    }
+
+    /// True when a runner is installed. The emit_event zero-overhead
+    /// bypass reads this instead of the bare `Option` field — the swap
+    /// slot's shared lock replaces the plain field read (contract 228).
+    pub(super) fn hooks_installed(&self) -> bool {
+        self.hooks.read().is_ok_and(|guard| guard.is_some())
     }
 
     /// The exit reaper (contract 184 F4 revision): reaps completed AND
@@ -747,7 +794,7 @@ impl AgentLoop {
     /// parity: finished hooks are awaited, in-flight ones are cancelled
     /// loudly). Turn semantics untouched: this runs only on exit paths.
     pub fn reap_background_hook_failures(&mut self) {
-        let Some(runner) = self.hooks.as_ref() else {
+        let Some(runner) = slot_read(&self.hooks) else {
             return;
         };
         let reaped = runner.reap_at_exit();

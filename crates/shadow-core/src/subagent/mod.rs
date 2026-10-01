@@ -249,7 +249,11 @@ pub struct SubagentRuntime {
     registry: Arc<ToolRegistry>,
     context: Arc<ToolContext>,
     clock: Arc<dyn Clock>,
-    specs: Vec<SubagentSpec>,
+    /// The spawnable catalogue (contract 228: lock-wrapped so the reload
+    /// face swaps definitions mid-session — an in-flight child holds the
+    /// spec copy it spawned with, untouched; the swap only affects the
+    /// next spawn).
+    specs: Arc<std::sync::RwLock<Vec<SubagentSpec>>>,
     boundary: ChildBoundary,
     /// The nesting-depth ceiling (contract 187): `DEFAULT_MAX_DEPTH` unless
     /// overridden.
@@ -321,7 +325,7 @@ impl SubagentRuntime {
             registry,
             context,
             clock: Arc::new(SystemClock),
-            specs: Vec::new(),
+            specs: Arc::new(std::sync::RwLock::new(Vec::new())),
             boundary: ChildBoundary::default(),
             max_depth: DEFAULT_MAX_DEPTH,
             gate: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SUBAGENT_CONCURRENCY)),
@@ -420,9 +424,19 @@ impl SubagentRuntime {
 
     /// Registers spawnable agent specs by name.
     #[must_use]
-    pub fn with_specs(mut self, specs: Vec<SubagentSpec>) -> Self {
-        self.specs = specs;
+    pub fn with_specs(self, specs: Vec<SubagentSpec>) -> Self {
+        self.set_specs(specs);
         self
+    }
+
+    /// Replaces the spawnable catalogue mid-session (contract 228): the
+    /// reload face hands the re-scanned definitions here. Running children
+    /// are untouched — each holds its spawn-time copy.
+    pub fn set_specs(&self, specs: Vec<SubagentSpec>) {
+        match self.specs.write() {
+            Ok(mut guard) => *guard = specs,
+            Err(poisoned) => *poisoned.into_inner() = specs,
+        }
     }
 
     /// Pins the child-prefix date (review fix PR-3/D3 test face): the value
@@ -458,16 +472,20 @@ impl SubagentRuntime {
         *guard.get_or_insert_with(crate::prompt::assembly_local_date)
     }
 
-    /// The registered specs.
+    /// The registered specs (a snapshot copy — the catalogue is
+    /// lock-protected since contract 228).
     #[must_use]
-    pub fn specs(&self) -> &[SubagentSpec] {
-        &self.specs
+    pub fn specs(&self) -> Vec<SubagentSpec> {
+        self.specs
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// [`SubagentRunner::spec_pairs`] — the dispatchable catalogue in
     /// registration order (built-in default head first).
     fn spec_pairs_impl(&self) -> Vec<(String, String)> {
-        self.specs
+        self.specs()
             .iter()
             .map(|spec| (spec.name.clone(), spec.description.clone()))
             .collect()
@@ -475,8 +493,8 @@ impl SubagentRuntime {
 
     /// Resolves a spec by name.
     #[must_use]
-    pub fn spec(&self, name: &str) -> Option<&SubagentSpec> {
-        self.specs.iter().find(|spec| spec.name == name)
+    pub fn spec(&self, name: &str) -> Option<SubagentSpec> {
+        self.specs().into_iter().find(|spec| spec.name == name)
     }
 
     /// Builds the child execution context from the parent context. The
@@ -751,7 +769,7 @@ impl SubagentRuntime {
         // separate limit now. The run faces only the boundary's opt-in
         // whole-run clock.
         self.run_gated(
-            spec,
+            &spec,
             prompt,
             depth,
             parent_call_id,
@@ -1853,6 +1871,17 @@ impl TaskRunner {
 }
 
 impl SubagentRunner for TaskRunner {
+    /// Delegates to the runtime's swap slot (contract 228): in-flight
+    /// children keep their spawn-time copies; the next spawn resolves the
+    /// new catalogue.
+    fn swap_specs(&self, specs: Vec<SubagentSpec>) {
+        self.runtime.set_specs(specs);
+    }
+
+    fn specs_snapshot(&self) -> Vec<SubagentSpec> {
+        self.runtime.specs()
+    }
+
     /// The parent loop drains lifecycle events through this hook after the
     /// `task` tool completes, so `subagent_start` / `subagent_stop` reach the
     /// session event stream.
@@ -1896,7 +1925,7 @@ impl SubagentRunner for TaskRunner {
             // `["a"]`) must pass through verbatim, not be stripped of its
             // quotes/brackets (contract 101).
             let default_spec = runtime
-                .specs
+                .specs()
                 .first()
                 .map(|spec| spec.name.clone())
                 .unwrap_or_default();

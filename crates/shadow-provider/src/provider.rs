@@ -330,6 +330,25 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// default is a deliberate no-op for adapters without an effort concept
     /// (the scripted fixture): the call has no behavior to change there.
     fn set_effort(&self, _effort: crate::openai::EffortLevel) {}
+
+    /// Background prefix warm-up support (contract 228): the reload face
+    /// calls this after a prompt-affecting reload so the next real turn
+    /// finds a warm cache. Default: unsupported — the reload face skips
+    /// the warm-up and its notice entirely.
+    fn warm_up_supported(&self) -> bool {
+        false
+    }
+
+    /// Runs the background warm-up. Only called when
+    /// [`Provider::warm_up_supported`] returned true; the default no-op
+    /// keeps non-warming implementors honest without an unreachable arm.
+    fn warm_up<'a>(
+        &'a self,
+        _request: &'a ChatRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProviderError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Builds a pinned, `Send` future for a provider stream implementation.

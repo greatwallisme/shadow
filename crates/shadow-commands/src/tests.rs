@@ -248,3 +248,16 @@ fn test_parse_command_line_single_source() {
         "the token splits identically under dispatch_line"
     );
 }
+
+#[test]
+fn test_reload_t0_reports_usage_contract() {
+    // Contract 228: the reload apply face lives in the interactive loop;
+    // a non-interactive dispatcher (T0 frame face) reports the usage
+    // contract and never reloads — the /effort /rewind sibling shape.
+    let dispatcher = CommandDispatcher::new();
+    let result = dispatcher.dispatch_line("/reload");
+    let text = result
+        .output()
+        .expect("the usage contract is an Output result");
+    assert!(text.contains("reload: interactive only"), "{text}");
+}

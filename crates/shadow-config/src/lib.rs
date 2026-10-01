@@ -2655,20 +2655,24 @@ pub fn hooks_from_config(config: Option<&Config>) -> Result<Vec<HookEntry>, Stri
     Ok(entries)
 }
 
-/// The v1 hook events with NO protocol producer in the core loop (contract
-/// 163; the unreachable set is pinned by shadow-core's dispatch-table guard
-/// test). Configuring one is a classified startup error — the section would
+/// The v1 hook events with NO producer ANYWHERE (contract 163; the
+/// unreachable set is pinned by shadow-core's dispatch-table guard test).
+/// Configuring one is a classified startup error — the section would
 /// parse, load and then NEVER fire, which is worse than a rejection naming
-/// the reachable vocabulary (contract 184 F2). DERIVED from
-/// `shadow_hooks::reachable_events` (the F2 single source) so a 17th event
-/// extends both faces at once; public so the CLI-side tests can pin the
+/// the reachable vocabulary (contract 184 F2). DERIVED from the
+/// shadow-hooks single sources so a 17th event extends both faces at once:
+/// an event is rejected when it has neither an in-loop dispatch face
+/// (`reachable_events`) nor an out-of-loop producer (`externally_produced_events`
+/// — contract 228 gave `config_change` the reload apply face, retiring it
+/// from this rejection set); public so the CLI-side tests can pin the
 /// rejection set against the dispatch table.
 #[must_use]
 pub fn hooks_unreachable_events() -> Vec<&'static str> {
     let all = shadow_hooks::HookEvent::all();
     let reachable = shadow_hooks::reachable_events();
+    let external = shadow_hooks::externally_produced_events();
     all.into_iter()
-        .filter(|event| !reachable.contains(event))
+        .filter(|event| !reachable.contains(event) && !external.contains(event))
         .map(shadow_hooks::HookEvent::as_str)
         .collect()
 }
@@ -3338,6 +3342,27 @@ mod tests {
             let hooks = super::hooks_from_config(Some(&config)).expect("reachable event resolves");
             assert_eq!(hooks.len(), 1);
         }
+    }
+
+    #[test]
+    fn test_config_change_hook_section_accepted() {
+        // Contract 228: config_change left the rejection set — the reload
+        // apply face produces the event outside the core loop, so the
+        // section parses, loads and fires (184 F2 rejection retired for
+        // this event; the other three no-producer events still reject).
+        let table: Table =
+            toml::from_str("[hooks.config_change]\ncommand = \"echo reloaded\"\n").expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("config_change resolves");
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].event, "config_change");
+        assert!(
+            !super::hooks_unreachable_events().contains(&"config_change"),
+            "config_change is no longer in the rejection set"
+        );
     }
 
     #[test]

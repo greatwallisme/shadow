@@ -63,7 +63,7 @@ pub fn settings_diff_summary(old_text: &str, new_text: &str) -> Option<String> {
 /// (the redaction runs at render). An unparseable document flattens to an
 /// empty map: a torn file IS a real reload change and every key reports as
 /// removed/re-added.
-fn flatten(text: &str) -> BTreeMap<Vec<String>, Json> {
+pub(crate) fn flatten(text: &str) -> BTreeMap<Vec<String>, Json> {
     let json = match toml::from_str::<toml::Value>(text) {
         Ok(tree) => {
             serde_json::to_value(tree).unwrap_or_else(|_| Json::Object(serde_json::Map::new()))

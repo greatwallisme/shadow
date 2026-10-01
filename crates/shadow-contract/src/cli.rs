@@ -41,7 +41,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 6,
+        snapshot_version: 7,
         global_flags: vec![
             "--continue".to_owned(),
             "--debug".to_owned(),
@@ -68,10 +68,6 @@ pub fn cli_surface() -> CliContract {
             },
             CliCommand {
                 name: "doctor".to_owned(),
-                flags: Vec::new(),
-            },
-            CliCommand {
-                name: "reload".to_owned(),
                 flags: Vec::new(),
             },
             CliCommand {

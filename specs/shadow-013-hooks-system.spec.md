@@ -13,7 +13,7 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 
 ## 已定决策
 
-- 事件分类（v1 核心）：`session_start` / `session_end` / `user_prompt_submit` / `user_prompt_expansion` / `pre_tool_use` / `post_tool_use` / `post_tool_use_failure` / `permission_request` / `permission_denied` / `pre_compact` / `post_compact` / `subagent_start` / `subagent_stop` / `stop` / `stop_failure` / `config_change`
+- 事件分类（v1 核心；2026-10-01 修订：`config_change` 生产者由合约 228 建立——019 reload face 在 core 循环外经本 crate runner 派发，配置侧拒配同步退役，见 184 修订）：`session_start` / `session_end` / `user_prompt_submit` / `user_prompt_expansion` / `pre_tool_use` / `post_tool_use` / `post_tool_use_failure` / `permission_request` / `permission_denied` / `pre_compact` / `post_compact` / `subagent_start` / `subagent_stop` / `stop` / `stop_failure` / `config_change`
 - 四类命令：`command` / `prompt` / `http` / `agent`
 - 决策语义：`pre_tool_use` 返回 `blocked` 阻断或 `continue` 放行（`rewrite` 须携带 `input`，缺 `input` 不算改写、按原输入继续）；`stop` 总是 continue；`continueOnBlock` soft-fail
 - 公告前提：决策公告必须占据 stdout 全部内容（一个 JSON 对象），其余输出一律走 stderr；stdout 前置其他输出时决策被静默丢弃，`pre_tool_use` 的此类杂音 stdout 记警告诊断且与退出码无关（可解析的 `blocked` 本无视退出码否决——失败分类只报退出码，不报丢失的否决企图）。2026-09-23 审核修订：`config_change` exit 2 veto 退役——该事件 v1 无派发面，配置侧拒绝，见合约 184 F2

@@ -13,7 +13,7 @@ satisfies: [REQ-SHADOW-012]
 
 ## 已定决策
 
-- 双触发：文件监听自动重载 + 手动 `/reload`
+- 双触发：文件监听自动重载 + 手动 `/reload`（2026-10-01 修订：接线语义由合约 228 承接——本约保持原语层，watcher / 分类 / 摘要 / diff 四原语锚定不变；`test_running_subagent_not_interrupted` 重写为真原语钉（agent 变更分类 HotReload 且归因到名字），真实「不打断」行为钉由 228 在 shadow-core 侧承载）
 - 作用域：热加载（skills / agents / hooks / slash-commands / 插件）；即时生效（`shadow.toml` 权限类键、settings.env）；重启（provider key 等安全键、沙箱初始化）
 - 进行中的子代理不打断，下次 spawn 用新定义；已注入 skill 下一轮生效
 - 缓存联动：工具集/系统提示变化 → `prefix_rebuild`；仅 Anthropic 触发后台预热并提示

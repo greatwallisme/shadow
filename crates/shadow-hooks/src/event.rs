@@ -117,6 +117,20 @@ pub fn reachable_events() -> [HookEvent; 12] {
     ]
 }
 
+/// The events produced OUTSIDE the core loop (contract 228): the reload
+/// apply face dispatches `config_change` from the CLI assembly after a hot
+/// reload applies, through the same [`HookRunner`] the in-loop faces use.
+/// The hooks-config rejection set derives from [`reachable_events`] PLUS
+/// this list, so a `hooks.config_change` section parses, loads and fires —
+/// while `reachable_events` itself stays the 12-face core dispatch table
+/// (shadow-core's dispatch-table guard keeps pinning `config_change` as
+/// unreachable from the IN-LOOP anchor). A free function beside
+/// [`reachable_events`], same single-source convention.
+#[must_use]
+pub fn externally_produced_events() -> [HookEvent; 1] {
+    [HookEvent::ConfigChange]
+}
+
 impl std::str::FromStr for HookEvent {
     type Err = String;
 

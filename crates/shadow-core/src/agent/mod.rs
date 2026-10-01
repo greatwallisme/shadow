@@ -538,8 +538,10 @@ pub struct AgentLoop {
     ///
     /// C2 interface contract (decomposition note): this field is touched
     /// ONLY from `agent/hooks.rs`, alongside the [`HookEngine`] component
-    /// that owns the hook-side shared locks.
-    hooks: Option<Arc<shadow_hooks::HookRunner>>,
+    /// that owns the hook-side shared locks. Contract 228: the slot is
+    /// lock-wrapped so the reload apply face swaps the runner mid-session
+    /// (`swap_hooks`) while every dispatch read takes the shared lock.
+    hooks: hooks::HookSlot,
     /// The hook-side shared state (contract 163/184): the diagnostic trail
     /// and the background-failure queue, owned by the [`HookEngine`]
     /// component — the loop reaches neither lock directly.
@@ -730,7 +732,7 @@ impl AgentLoop {
             collapse_stage_tokens: None,
             collapse_summary_failures: 0,
             collapse_drained_this_turn: false,
-            hooks: None,
+            hooks: hooks::new_slot(),
             hook_engine: HookEngine::default(),
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
@@ -4073,6 +4075,38 @@ mod tests {
             causes,
             vec![crate::diagnostics::CacheBreakCause::LatchFlipped.label()],
             "the post-flip break attributes to the latch flip"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_prefix_change_attributed_honestly() {
+        // Contract 228: a reload swaps the system prompt through the
+        // production rebuild face (the same face the 186 late-toolset
+        // path uses); the next break attributes to the system-prompt
+        // change — never to a server-side eviction.
+        let (mut loop_, _guard) = usage_loop(&[(2_000, 20), (2_000, 20), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("baseline turn");
+
+        loop_
+            .context_manager()
+            .rebuild_system_prompt("reloaded skills layer".to_owned());
+        loop_.inject("three").expect("injects");
+        let events = loop_.run_turn().await.expect("post-reload turn");
+
+        let causes: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::CacheBreakAlert { cause, .. } => Some(cause.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![crate::diagnostics::CacheBreakCause::SystemPromptChanged.label()],
+            "the reload-attributed break names the prompt change"
         );
     }
 
@@ -12724,7 +12758,9 @@ mod tests {
             // event fires hooks yet — the serve/CLI exit face is a later
             // contract), `user_prompt_expansion` (no expansion producer),
             // `pre_compact` (compaction fires post-hoc as `post_compact`),
-            // `config_change` (rides the 019 reload face outside core).
+            // `config_change` (produced OUTSIDE core since contract 228: the
+            // reload apply face dispatches it through `shadow_hooks`'s
+            // `externally_produced_events` — still no in-loop face).
             let unreachable = [
                 "session_end",
                 "stop",
@@ -12967,8 +13003,12 @@ mod tests {
             "the assembly setter for the hook runner exists"
         );
         assert!(
-            production.contains("self.hooks.as_ref()"),
-            "the loop reads the hook runner in production"
+            production.contains("slot_read(&self.hooks)"),
+            "the loop reads the hook runner through the swap slot"
+        );
+        assert!(
+            production.contains("pub fn swap_hooks("),
+            "the reload apply face can swap the runner mid-session (contract 228)"
         );
         assert!(
             production.contains("async fn dispatch_hooks("),
@@ -13780,13 +13820,16 @@ mod tests {
     )]
     #[test]
     fn test_hook_event_unreachable_set_matches_rejection() {
-        // Contract 184 (review revision): the config resolver's rejection
-        // set and the dispatch table are COMPLEMENTS over the full 16-event
-        // vocabulary — every reachable event has a dispatch face (a hook
-        // configured there actually fires), every unreachable event maps to
-        // NO face (rejecting it is honest), and the two sets neither overlap
-        // nor leave a name out. The config side derives from
-        // `shadow_hooks::reachable_events`; this side reads the actual
+        // Contract 184 (review revision; 228 evolution): the vocabulary
+        // partitions into THREE single-sourced sets — in-loop dispatch faces
+        // (`reachable_events`, a hook configured there actually fires from
+        // the core anchor), externally produced events
+        // (`externally_produced_events`; `config_change` fires from the
+        // contract-228 reload apply face OUTSIDE the core dispatch table),
+        // and the config resolver's rejection set (an event in neither
+        // producer set must be rejected, never silently dead). The sets
+        // neither overlap nor leave a name out. The config side derives from
+        // the shadow-hooks single sources; this side reads the actual
         // `hook_face_for` mapping, so the guard pins REAL complements
         // against each other instead of a constant against its own copy.
         let all: Vec<&'static str> = shadow_hooks::HookEvent::all()
@@ -13795,11 +13838,22 @@ mod tests {
             .collect();
         let unreachable = shadow_config::hooks_unreachable_events();
         let reachable = shadow_hooks::reachable_events();
+        let external: Vec<&'static str> = shadow_hooks::externally_produced_events()
+            .into_iter()
+            .map(shadow_hooks::HookEvent::as_str)
+            .collect();
         assert_eq!(
-            unreachable.len() + reachable.len(),
+            unreachable.len() + reachable.len() + external.len(),
             all.len(),
-            "the two sets cover the vocabulary exactly"
+            "the three sets cover the vocabulary exactly"
         );
+        for name in &external {
+            let event: shadow_hooks::HookEvent = (*name).parse().expect("a known event name");
+            assert!(
+                !unreachable.contains(name) && !reachable.contains(&event),
+                "the external producer set overlaps no other set: {name}"
+            );
+        }
         for name in &all {
             let parsed: shadow_hooks::HookEvent = (*name).parse().expect("a known event name");
             let has_face = {
@@ -13880,6 +13934,7 @@ mod tests {
                 };
                 super::hooks::hook_face_for(&kind).is_some()
             };
+            let external = external.contains(name);
             if reachable.contains(&parsed) {
                 assert!(
                     has_face,
@@ -13888,6 +13943,18 @@ mod tests {
                 assert!(
                     !unreachable.contains(name),
                     "{name} is reachable but the config resolver rejects it"
+                );
+            } else if external {
+                // Contract 228: an externally produced event fires OUTSIDE
+                // the core dispatch table — the config resolver accepts it,
+                // and the in-loop face count stays 12.
+                assert!(
+                    !has_face,
+                    "{name} is external but the core dispatch table grew a face"
+                );
+                assert!(
+                    !unreachable.contains(name),
+                    "{name} is external but the config resolver rejects it"
                 );
             } else {
                 assert!(
@@ -14041,7 +14108,7 @@ mod tests {
         let source = include_str!("events.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let body = fn_body_at(production, "async fn emit_event(");
-        let guard = "if self.hooks.is_some() {";
+        let guard = "if self.hooks_installed() {";
         assert!(
             body.contains(guard),
             "the kind clone sits behind the runner-present guard"

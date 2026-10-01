@@ -802,6 +802,24 @@ impl AnthropicProvider {
 }
 
 impl Provider for AnthropicProvider {
+    /// Contract 228: the reload face's warm-up capability gate — the
+    /// concrete warm-up has shipped since contract 094; this is its first
+    /// production caller.
+    fn warm_up_supported(&self) -> bool {
+        true
+    }
+
+    /// Delegates to the inherent warm-up (the same zero-output pre-warm
+    /// request; the trait face exists so the reload face can hold the
+    /// provider as `Arc<dyn Provider>`).
+    fn warm_up<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProviderError>> + Send + 'a>>
+    {
+        Box::pin(async move { AnthropicProvider::warm_up(self, request).await })
+    }
+
     /// Routes the trait-level effort swap to the inherent setter (contract 182):
     /// dynamic-dispatch callers reach the runtime override through here.
     fn set_effort(&self, effort: crate::openai::EffortLevel) {

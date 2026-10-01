@@ -80,6 +80,15 @@ impl SkillGateState {
         }
     }
 
+    /// Replaces the discovered snapshot mid-session (contract 228): the
+    /// reload face hands the re-scanned entries here. The ACTIVE slot is
+    /// deliberately preserved — an in-flight activation and its whitelist
+    /// are not interrupted by a reload (the running-work discipline); the
+    /// new entries govern the next activation.
+    pub fn refresh_entries(&mut self, entries: Vec<SkillGateEntry>) {
+        self.entries = entries;
+    }
+
     /// The model-read activation face: `requested` is the read tool's raw
     /// `path` argument, resolved against `cwd` and normalized the same way
     /// as every entry's source path. Returns the NEWLY engaged slot —

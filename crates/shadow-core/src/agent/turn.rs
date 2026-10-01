@@ -344,7 +344,7 @@ impl AgentLoop {
                 text: prompt,
                 images: Vec::new(),
             };
-            if self.hooks.is_some()
+            if self.hooks_installed()
                 && let HookVerdict::ContextInjected { kind, content } = self
                     .dispatch_hooks(&mut events, &prompt_kind, &turn_id)
                     .await

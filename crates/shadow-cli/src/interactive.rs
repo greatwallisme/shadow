@@ -958,7 +958,15 @@ async fn run_tui(
     {
         crate::wire_memory_session(recaller, store, session_id.clone(), Some(memory_tx.clone()));
     }
+    // Contract 228 reload baseline: the raw project config text as read at
+    // boot — the config-class diff baseline for the `/reload` arm (a fresh
+    // read at reload time compares against THIS snapshot, never against a
+    // re-derived view).
+    let config_text = std::fs::read_to_string(tool_context.cwd.join("shadow.toml")).ok();
+    let local_config_text =
+        std::fs::read_to_string(tool_context.cwd.join(".shadow.local").join("shadow.toml")).ok();
     let (skills, skill_errors) = discover_skills(startup_profile, project_trusted);
+    let reload_signal_rx = crate::reload::spawn_extension_reload_watcher(tool_context.cwd.clone());
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
     }
@@ -988,6 +996,11 @@ async fn run_tui(
             runtime_effort: &mut runtime_effort,
             branch: &branch,
             skills,
+            config_text,
+            local_config_text,
+            no_approve,
+            project_trusted,
+            reload_signal_rx,
             flags: flags.as_deref(),
             recaller_shared: recaller.clone(),
             memory_arms: &memory_arms,
@@ -3356,6 +3369,14 @@ enum IdleWake {
     /// joined handshake outcome (a `None` join means the task panicked or
     /// was cancelled — degrade to an empty landing).
     McpWiring(Option<Vec<shadow_mcp::HandshakeOutcome>>),
+    /// The extension watcher detected a skills / agents change (contract
+    /// 228): the idle arm runs the RESTRICTED auto-apply inline — the
+    /// non-privileged classes only (skills / agents; the security gate
+    /// keeps permission / settings / hooks / commands manual-only). IDLE
+    /// ONLY by construction, same discipline as the wiring arm: the apply
+    /// reads `&mut agent` for the prompt rebuild, so a signal landing
+    /// mid-turn queues in the channel and drains on the next idle wake.
+    AutoReload,
 }
 
 /// The interactive loop's session context: every collaborator the loop owns
@@ -3394,6 +3415,17 @@ struct TuiLoop<'a> {
     runtime_effort: &'a mut shadow_tui::render::EffortLevel,
     branch: &'a str,
     skills: Vec<shadow_skills::Skill>,
+    /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
+    /// boot (`None` when no project file existed), the boot `--no-approve`
+    /// fold and the boot project-trust gate — the diff baseline and the
+    /// rebuild inputs the `/reload` arm consumes.
+    config_text: Option<String>,
+    local_config_text: Option<String>,
+    no_approve: bool,
+    project_trusted: bool,
+    /// Contract 228: the extension watcher's detection signal (the thread
+    /// only DETECTS; the idle arm applies — the loop decides).
+    reload_signal_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// Contract 221: the session's runtime feature flags (`None` under the
     /// Minimal profile, contract 207) — the `/experimental` arm's state.
     flags: Option<&'a shadow_flags::FlagState>,
@@ -3473,7 +3505,12 @@ async fn event_loop(
         runtime_mode,
         runtime_effort,
         branch,
-        skills,
+        mut skills,
+        config_text,
+        local_config_text,
+        no_approve,
+        project_trusted,
+        mut reload_signal_rx,
         recaller_shared,
         memory_arms,
         mut mcp_background,
@@ -3838,6 +3875,9 @@ async fn event_loop(
                 mcp_background.outcomes = None;
                 IdleWake::McpWiring(outcome)
             }
+            // The extension watcher's detection signal (contract 228): the
+            // apply runs in the wake handler below, never in the thread.
+            _ = reload_signal_rx.recv() => IdleWake::AutoReload,
         };
         let event = match idle {
             IdleWake::Debounce => {
@@ -3861,6 +3901,48 @@ async fn event_loop(
                 // park whose turn already died resolves Declined on the next
                 // reset; the dialog never survives into the idle frame.
                 model.question = None;
+                continue;
+            }
+            IdleWake::AutoReload => {
+                // Contract 228: the watcher detected a skills / agents
+                // change. The RESTRICTED auto-apply runs inline (idle only,
+                // the same `&mut agent` discipline as the wiring arm): the
+                // non-privileged classes only — the security gate keeps
+                // permission / settings / hooks / commands manual-only, so
+                // an external file edit can never silently widen the
+                // session. Every line lands as a timeline notice; a
+                // requires-restart key change surfaces the /reload hint.
+                let face = crate::reload::ReloadFace {
+                    agent,
+                    tool_context,
+                    layers: mcp_background.layers.clone(),
+                    baseline_skills: &skills,
+                    config_text: config_text.as_deref(),
+                    local_config_text: local_config_text.as_deref(),
+                    no_approve,
+                    runtime_mode: *runtime_mode,
+                    profile: model.startup_profile,
+                    project_trusted,
+                    global_skills_dir: crate::completion::global_skills_dir(),
+                    global_agents_dir: crate::run::global_agents_dir(),
+                    auto: true,
+                };
+                let outcome = crate::reload::apply_session_reload(face).await;
+                for line in outcome.warnings {
+                    model.warn_notice(line);
+                }
+                for line in outcome.infos {
+                    model.info_notice(line);
+                }
+                // The baseline advances ONLY with an applied class
+                // (contract 228): a rejected round keeps the previous
+                // definitions, so the next detection must still diff
+                // against them.
+                if let Some(applied) = outcome.applied_skills {
+                    skills = applied;
+                }
+                // Applied in the wake arm; the head-of-loop draw renders
+                // the new state (the same re-entry the Memory arm takes).
                 continue;
             }
             IdleWake::McpWiring(joined) => {
@@ -4717,6 +4799,12 @@ async fn event_loop(
                     &mut resume_all,
                     &mut rename_target,
                     &mut rewind_checkpoints,
+                    &mut skills,
+                    config_text.as_deref(),
+                    local_config_text.as_deref(),
+                    no_approve,
+                    project_trusted,
+                    runtime_mode,
                 )
                 .await;
                 match outcome {
@@ -4839,6 +4927,12 @@ async fn event_loop(
                                             &mut resume_all,
                                             &mut rename_target,
                                             &mut rewind_checkpoints,
+                                            &mut skills,
+                                            config_text.as_deref(),
+                                            local_config_text.as_deref(),
+                                            no_approve,
+                                            project_trusted,
+                                            runtime_mode,
                                         )
                                         .await
                                         {
@@ -5143,6 +5237,12 @@ async fn submit_route(
     resume_all: &mut Vec<shadow_rollout::SessionSummary>,
     rename_target: &mut Option<String>,
     rewind_checkpoints: &mut Vec<shadow_rollout::CheckpointFact>,
+    skills: &mut Vec<shadow_skills::Skill>,
+    config_text: Option<&str>,
+    local_config_text: Option<&str>,
+    no_approve: bool,
+    project_trusted: bool,
+    runtime_mode: &shadow_tui::render::PermissionMode,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -5535,6 +5635,47 @@ async fn submit_route(
             }
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
             model.mcp_panel = Some(mcp_panel_from(mcp_reports, mcp_failed, connecting));
+            return RouteOutcome::Handled;
+        }
+        // Contract 228: the hot-reload apply face. The route runs the
+        // whole apply round inline (file I/O + registry swaps are bounded;
+        // the config_change hook fire is timeout-capped) and lands every
+        // line as a timeline notice — no provider round, no session event.
+        // Under Minimal the command is filtered like its host-driven
+        // siblings (zero background faces to reload into).
+        SubmitRoute::Reload => {
+            if command_profile.is_minimal() {
+                render_filtered_dispatch(dispatcher, "reload", model);
+                return RouteOutcome::Handled;
+            }
+            let face = crate::reload::ReloadFace {
+                agent,
+                tool_context,
+                layers: mcp_background.layers.clone(),
+                baseline_skills: skills.as_slice(),
+                config_text,
+                local_config_text,
+                no_approve,
+                runtime_mode: *runtime_mode,
+                profile: command_profile,
+                project_trusted,
+                global_skills_dir: crate::completion::global_skills_dir(),
+                global_agents_dir: crate::run::global_agents_dir(),
+                auto: false,
+            };
+            let outcome = crate::reload::apply_session_reload(face).await;
+            for line in outcome.warnings {
+                model.warn_notice(line);
+            }
+            for line in outcome.infos {
+                model.info_notice(line);
+            }
+            // The baseline advances ONLY with an applied class — a
+            // rejected round keeps the previous definitions as the diff
+            // baseline (the auto arm takes the same discipline).
+            if let Some(applied) = outcome.applied_skills {
+                *skills = applied;
+            }
             return RouteOutcome::Handled;
         }
         // Contract 190: the cache-diagnostics panel — a purely local
@@ -7569,7 +7710,7 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
 /// absent from the completion menu, and a hard-typed line gets the same
 /// unknown-command error any unregistered name produces — every form of
 /// the line, the host arm gates before any domain-specific text.
-const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember", "experimental"];
+const MINIMAL_FILTERED_BUILTINS: &[&str] = &["dream", "remember", "experimental", "reload"];
 
 /// The host-routed names a profile filters out (contract 207): `/mcp` —
 /// under Minimal zero MCP servers are wired, so the server panel has
@@ -7786,6 +7927,11 @@ pub enum SubmitRoute {
     /// `status_text`. No model turn, no session event; the dispatcher's
     /// `status` builtin stays the non-interactive fallback.
     Status,
+    /// The reload command (contract 228): re-scans the hot-reload classes
+    /// and swaps the live faces. Host-driven like `/effort` — the
+    /// dispatcher's `reload` builtin stays the non-interactive usage
+    /// fallback. No argument form.
+    Reload,
     /// The resume command (contract 192): `None` opens the picker, `Some`
     /// resolves the argument by the UUID-title grammar — an exact hit
     /// resumes directly, an ambiguous title opens the picker prefilled.
@@ -8095,6 +8241,15 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // form), the `/status` discipline.
         let _ = rest;
         return SubmitRoute::Rewind;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/reload")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 228: same word-boundary rule — "/reloadfoo" is NOT this
+        // command. No argument form (the reload face takes none).
+        let _ = rest;
+        return SubmitRoute::Reload;
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -19193,6 +19348,12 @@ mod tests {
             &mut resume_all,
             &mut rename_target,
             &mut rewind_checkpoints,
+            &mut Vec::new(),
+            None,
+            None,
+            false,
+            false,
+            &shadow_tui::render::PermissionMode::Ask,
         )
         .await;
         assert!(

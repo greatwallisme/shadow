@@ -2062,3 +2062,32 @@ fn test_latch_reset_docs_match_contract() {
         "the latch doc must not claim /compact resets the table (contract 190)"
     );
 }
+
+#[test]
+fn test_rpc_arms_reload_watcher_structural() {
+    // Contract 228: the rpc face arms the SAME extension watcher the
+    // interactive face does — the detect thread is one single source and
+    // the rpc consumer task runs the RESTRICTED auto-apply under the agent
+    // mutex (an in-flight turn holds the lock, so a mid-turn signal applies
+    // after the turn ends).
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc.rs"),
+    )
+    .expect("rpc source reads");
+    assert!(
+        source.contains("crate::reload::spawn_extension_reload_watcher("),
+        "the rpc assembly arms the extension watcher"
+    );
+    assert!(
+        source.contains("auto: true"),
+        "the rpc consumer runs the restricted auto face"
+    );
+    let reload_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/reload.rs"),
+    )
+    .expect("reload source reads");
+    assert!(
+        reload_source.contains("pub(crate) fn spawn_extension_reload_watcher("),
+        "the detect thread is the single source both faces arm through"
+    );
+}

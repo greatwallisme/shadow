@@ -120,6 +120,12 @@ pub enum Builtin {
     /// this builtin only serves non-interactive dispatchers with the
     /// usage summary.
     Experimental,
+    /// `/reload`: rescan and apply hot-reload scopes (contract 228).
+    /// Host-driven like `/effort` — the interactive loop intercepts the
+    /// line at `route_submit` and runs the reload apply face (skills /
+    /// agents / permissions / hooks / commands); this builtin only serves
+    /// non-interactive dispatchers with the usage summary.
+    Reload,
 }
 
 impl Builtin {
@@ -137,6 +143,7 @@ impl Builtin {
             Self::Effort => "Show or set the reasoning effort level",
             Self::Rewind => "Rewind files and/or conversation to a checkpoint",
             Self::Experimental => "Browse and toggle experimental feature flags",
+            Self::Reload => "Rescan skills, agents, permissions, hooks and commands",
         }
     }
 }
@@ -160,6 +167,7 @@ impl CommandDispatcher {
         dispatcher.register("effort", Command::Builtin(Builtin::Effort));
         dispatcher.register("rewind", Command::Builtin(Builtin::Rewind));
         dispatcher.register("experimental", Command::Builtin(Builtin::Experimental));
+        dispatcher.register("reload", Command::Builtin(Builtin::Reload));
         dispatcher
     }
 
@@ -308,6 +316,13 @@ impl CommandDispatcher {
                 // spelling (contract 221 revision) — the same bytes the
                 // interactive usage error and the render footer carry.
                 "experimental: usage `/experimental [<name> [on|off]]` (session only)"
+                    .to_owned(),
+            ),
+            Builtin::Reload => CommandResult::Output(
+                // Contract 228: the reload apply face lives in the
+                // interactive loop (it holds the session handles); a
+                // non-interactive dispatcher has nothing to reload into.
+                "reload: interactive only — run /reload in the session to rescan skills,                  agents, permissions, hooks and commands"
                     .to_owned(),
             ),
         }

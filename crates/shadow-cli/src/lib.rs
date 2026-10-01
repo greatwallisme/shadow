@@ -13,6 +13,7 @@ pub mod editing;
 pub mod history;
 pub mod interactive;
 pub mod mcp_cmd;
+pub(crate) mod reload;
 pub mod rpc;
 pub mod run;
 pub mod serve;
@@ -170,8 +171,6 @@ pub enum Command {
     },
     /// Run environment / configuration health checks.
     Doctor,
-    /// Reload configuration from disk.
-    Reload,
     /// Export a stored session's sanitized audit projection (contract 165).
     Audit {
         /// The session id to export.
@@ -479,12 +478,6 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 return code;
             }
             doctor_cmd()
-        }
-        Some(Command::Reload) => {
-            if let Some(code) = reject_unsupported_flags(&switches, "reload", NO_FLAGS) {
-                return code;
-            }
-            reload_cmd()
         }
         Some(Command::Audit { session_id, out }) => {
             if let Some(code) = reject_unsupported_flags(&switches, "audit", NO_FLAGS) {
@@ -1159,120 +1152,6 @@ fn doctor_cmd() -> ExitCode {
     }
 }
 
-/// Reloads configuration from disk (contract 019 manual `/reload` path).
-///
-/// Re-validates the config layers and re-scans the skill directories,
-/// reporting the change summary and warning when the reload requires a
-/// cache-prefix rebuild (so a break is attributed, never silent).
-///
-/// The diff is computed against the fingerprints PERSISTED by the previous
-/// reload (contract 080): a one-shot process has no in-memory baseline, so
-/// comparing two views of the same discovery always reported 0/0/0. The
-/// baseline lives in `<project>/.shadow/reload-fingerprints.json` (atomic
-/// write), never in the frozen shadow.toml schema. The skills trust gate
-/// consumes the effective config's `projectTrust` instead of an unconditional
-/// literal (contract 080): an untrusted project's `.shadow/skills/**` is not
-/// discovered, while global skills stay available.
-fn reload_cmd() -> ExitCode {
-    let config = match crate::run::load_config() {
-        Ok(config) => config,
-        Err(e) => {
-            err_out(format!("shadow: reload failed: {e}"));
-            return ExitCode::from(2);
-        }
-    };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let trusted = config.project_trusted();
-    let (skills, errors) =
-        shadow_skills::SkillLoader::new(&cwd, crate::completion::global_skills_dir(), trusted)
-            .discover();
-    for error in &errors {
-        // Discovery distinguishes two families: parse rejection (invalid
-        // frontmatter) and unreadable manifests (exists but IO-failed). Both
-        // surface on stderr with the `shadow: skill` prefix family —
-        // neither is silently dropped (contract 086).
-        if let Some((path, detail)) = error.split_once(": unreadable: ") {
-            err_out(format!("shadow: skill unreadable: {path}: {detail}"));
-        } else {
-            err_out(format!("shadow: skill rejected: {error}"));
-        }
-    }
-    // The candidate feeds `reload_skills`, which re-parses the FULL document
-    // (frontmatter included); passing the stripped body would fail every
-    // skill with "missing frontmatter". A skill that cannot be READ after
-    // discovery (permissions changed, TOCTOU disappearance) is reported and
-    // SKIPPED — an empty-string fingerprint must not pollute the persisted
-    // baseline (contract 086); the file rejoins the diff once readable again.
-    let mut unreadable = false;
-    let mut candidates = Vec::with_capacity(skills.len());
-    for skill in &skills {
-        match std::fs::read_to_string(&skill.source_path) {
-            Ok(content) => candidates.push((skill.source_path.clone(), content)),
-            Err(e) => {
-                unreadable = true;
-                err_out(format!(
-                    "shadow: skill unreadable: {}: {e}",
-                    skill.source_path.display()
-                ));
-            }
-        }
-    }
-    let old_entries = read_reload_baseline(&cwd);
-    match shadow_config::reload::reload_skills(&old_entries, &candidates) {
-        Ok((new_entries, report)) => {
-            if let Err(e) = write_reload_baseline(&cwd, &new_entries) {
-                err_out(format!("shadow: reload baseline not persisted: {e}"));
-            }
-            out(report.summary_text());
-            if report.prefix_rebuild() {
-                let attributed = report.attributed().join(", ");
-                err_out(format!(
-                    "shadow: cache prefix rebuild required (changed: {attributed})"
-                ));
-            }
-            out("config reloaded");
-            if errors.is_empty() && !unreadable {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        Err(e) => {
-            err_out(format!("shadow: reload failed: {e}"));
-            ExitCode::from(2)
-        }
-    }
-}
-
-/// The persisted reload baseline path inside the project's shadow directory.
-fn reload_baseline_path(project: &std::path::Path) -> std::path::PathBuf {
-    project.join(".shadow").join("reload-fingerprints.json")
-}
-
-/// Reads the previous reload's fingerprints; a missing file is an empty
-/// baseline (the first reload reports everything as added).
-fn read_reload_baseline(project: &std::path::Path) -> Vec<(String, u64)> {
-    let Ok(raw) = std::fs::read_to_string(reload_baseline_path(project)) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-/// Persists the fingerprints through the shared atomic-write face (temp
-/// sibling + fsync + rename + failure cleanup) so a crash never leaves a
-/// torn baseline — and a failed write never leaves residue beside it.
-fn write_reload_baseline(
-    project: &std::path::Path,
-    entries: &[(String, u64)],
-) -> std::io::Result<()> {
-    let path = reload_baseline_path(project);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string(entries).map_err(std::io::Error::other)?;
-    shadow_rollout::atomic::write_file(&path, body.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1281,6 +1160,16 @@ mod tests {
     };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
+
+    #[test]
+    fn test_shadow_reload_subcommand_retired() {
+        // Contract 228 (cli ledger v5): the standalone `reload` subcommand
+        // is gone — the in-session `/reload` apply face replaced it. The
+        // clap surface rejects the invocation, so a script cannot silently
+        // run the retired skills-diff semantics.
+        let parsed = Cli::try_parse_from(["shadow", "reload"]);
+        assert!(parsed.is_err(), "the reload subcommand no longer parses");
+    }
 
     #[test]
     fn test_debug_flag_parses_all_modes() {

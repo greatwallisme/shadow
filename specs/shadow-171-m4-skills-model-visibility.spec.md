@@ -70,7 +70,7 @@ Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三�
   tools/mod.rs 常量家族），超帽截断并尾注 `[skills listing truncated]`；
   对齐 CC 1% 上下文预算思想（SkillTool/prompt.ts:21）取固定行数帽，v1
   不做按窗口比例缩放
-- 快照纪律（158 D7 通用不变量约束本层）：会话装配时发现一次，会话中途
+- 快照纪律（158 D7 通用不变量约束本层；2026-10-01 修订：语义收敛为「无显式重载时快照稳定」——`/reload` 或 watcher 自动应用原地重建 listing 与 gate entries，`test_skills_snapshot_stable_within_session` 的无重载前提不变）：会话装配时发现一次，会话中途
   磁盘增删技能不回灌当前会话、下会话生效；不设 fingerprint→rebuild
   豁免（技能增删频率低于 AGENTS.md 编辑，且豁免会引入会话内前缀变异）
 <!-- lint-ack: decision-coverage — 由会话中快照稳定场景覆盖 -->

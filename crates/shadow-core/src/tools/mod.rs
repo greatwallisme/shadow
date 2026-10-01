@@ -197,6 +197,13 @@ pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     /// mode cycle — would-ask commands deny instead of parking a dialog.
     /// Default no-op, same rationale as `set_policy`.
     fn set_no_approve(&self, _no_approve: bool) {}
+
+    /// Whole-model replacement (contract 228): the reload face rebuilds
+    /// `PermissionModel` from the re-read config + rules files and hands it
+    /// here — the next permission decision evaluates the new rules. Default
+    /// no-op for gates without a replaceable model layer, keeping the reload
+    /// face free of concrete-gate downcasts (same shape as `set_policy`).
+    fn swap_model(&self, _model: shadow_execpolicy::PermissionModel) {}
 }
 
 /// LSP edit-synchronization hook (contract 204): the edit / write /
@@ -280,6 +287,19 @@ impl PolicyGate {
         }
     }
 
+    /// Replaces the whole model (contract 228): the reload face rebuilds
+    /// `PermissionModel` from the re-read config + rules files and hands it
+    /// here — the next permission decision evaluates the new rules. The
+    /// session allowlist resets to whatever the new model carries (a fresh
+    /// model starts empty), matching the whole-model semantics rather than
+    /// a field-wise patch. Same lock discipline as `set_policy`.
+    pub fn swap_model(&self, model: shadow_execpolicy::PermissionModel) {
+        match self.0.write() {
+            Ok(mut guard) => *guard = model,
+            Err(poisoned) => *poisoned.into_inner() = model,
+        }
+    }
+
     /// Swaps the `--no-approve`-style deny override (contract 182): the
     /// `never` mode half of the shift+tab cycle — would-ask commands deny
     /// instead of parking a dialog.
@@ -319,6 +339,10 @@ impl PermissionGate for PolicyGate {
 
     fn set_no_approve(&self, no_approve: bool) {
         Self::set_no_approve(self, no_approve);
+    }
+    /// Delegates to the inherent whole-model swap (contract 228).
+    fn swap_model(&self, model: shadow_execpolicy::PermissionModel) {
+        PolicyGate::swap_model(self, model);
     }
 }
 
@@ -418,6 +442,20 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     /// prompt layer renders exactly the set the runtime can dispatch. Runners
     /// without a spec table return empty.
     fn spec_pairs(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Replaces the spawnable agent catalogue mid-session (contract 228):
+    /// the reload face hands the re-scanned definitions here. Default no-op
+    /// — runners without a swap slot (test doubles, static embedders)
+    /// ignore a reload; the production runtime implements it. Running
+    /// children keep their spawn-time copies.
+    fn swap_specs(&self, _specs: Vec<crate::subagent::SubagentSpec>) {}
+
+    /// The current spec catalogue, for the reload face's baseline diff
+    /// (contract 228). Default empty — runners without a catalogue have
+    /// nothing to diff and their reload reports no agent changes.
+    fn specs_snapshot(&self) -> Vec<crate::subagent::SubagentSpec> {
         Vec::new()
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::reload::{
     ChangeOp, DebouncedWatcher, ReloadKind, ReloadReport, ReloadScope, classify_scope,
-    compute_changes, fingerprint, reload_skills,
+    compute_changes, config_changes, fingerprint, reload_agents, reload_skills,
 };
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -143,22 +143,183 @@ fn test_security_keys_require_restart() {
 
 #[test]
 fn test_running_subagent_not_interrupted() {
-    // A running subagent holds the definition it spawned with; reloading the
-    // definition set leaves that held copy intact and only affects the next
-    // spawn.
+    // Contract 228 rewrite (the 019 anchor selector stays): the primitive
+    // layer pins what the reload face reports for an agent definition
+    // change — the change is REAL (attributed to the entry, not a phantom)
+    // and classifies HotReload, which is exactly the property the
+    // next-spawn semantics consume. The behavioral "running child keeps
+    // its spawn-time spec" pin lives in shadow-core (228 scenario
+    // `test_reload_running_subagent_keeps_spec`); a fingerprint constant
+    // compared against itself here proved nothing.
     let old_agents = vec![("researcher".to_owned(), fingerprint(b"v1"))];
     let new_agents = vec![("researcher".to_owned(), fingerprint(b"v2"))];
-    let held_fingerprint = old_agents[0].1;
     let changes = compute_changes(ReloadKind::Agent, &old_agents, &new_agents);
+    assert_eq!(changes.len(), 1, "one attributed change: {changes:?}");
+    assert_eq!(changes[0].op, ChangeOp::Modified);
+    assert_eq!(changes[0].name, "researcher", "attributed to the entry");
+    assert_eq!(
+        classify_scope(ReloadKind::Agent, "researcher"),
+        ReloadScope::HotReload,
+        "an agent definition hot reloads — the next spawn resolves it"
+    );
+    assert_eq!(
+        changes[0].scope,
+        ReloadScope::HotReload,
+        "the change carries its scope for the apply face"
+    );
+}
+
+#[test]
+fn test_reload_agents_diffs_and_rejects_invalid() {
+    // Contract 228: the agent diff primitive fingerprints every spawn-path
+    // field, and an unparsable candidate fails the whole reload (the old
+    // definition set stays effective — the same rejection semantics as
+    // skills).
+    let dir = std::env::temp_dir();
+    let valid = (
+        dir.join("researcher.md"),
+        "---\nname: researcher\ndescription: digs\n---\nbody v1\n".to_owned(),
+    );
+    let (entries, report) = reload_agents(&[], &[valid]).expect("valid candidate parses");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "researcher");
+    assert_eq!(report.count(ReloadKind::Agent, ChangeOp::Added), 1);
+    assert!(report.prefix_rebuild(), "agents enter the system prompt");
+
+    // A body edit changes the fingerprint (Modified), a description-only
+    // edit too.
+    let edited = (
+        dir.join("researcher.md"),
+        "---\nname: researcher\ndescription: digs\n---\nbody v2\n".to_owned(),
+    );
+    let (_, report) = reload_agents(&entries, &[edited]).expect("parses");
+    assert_eq!(report.count(ReloadKind::Agent, ChangeOp::Modified), 1);
+
+    // An invalid frontmatter (missing description) rejects the reload.
+    let invalid = vec![(dir.join("broken.md"), "---\nname: broken\n---\n".to_owned())];
+    let error = reload_agents(&entries, &invalid).expect_err("invalid rejected");
+    assert!(error.contains("description"), "{error}");
+}
+
+#[test]
+fn test_config_changes_classify_permission_vs_settings() {
+    // Contract 228: dotted keys under `permissions.` classify as Permission
+    // (Immediate scope); other keys classify as Settings whose scope the
+    // requires-restart predicate resolves (credentials / sandbox → Restart).
+    let old =
+        "model = \"m1\"\n[provider.deepseek]\napi_key = \"sk-a\"\n[permissions]\nbash = \"ask\"\n";
+    let new = "model = \"m2\"\n[provider.deepseek]\napi_key = \"sk-b\"\n[permissions]\nbash = \"allow\"\n";
+    let changes = config_changes(old, new);
+    let perm = changes
+        .iter()
+        .find(|c| c.name == "permissions.bash")
+        .expect("permission key diffs");
+    assert_eq!(perm.kind, ReloadKind::Permission);
+    assert_eq!(perm.op, ChangeOp::Modified);
+    assert_eq!(perm.scope, ReloadScope::Immediate);
+    let model = changes
+        .iter()
+        .find(|c| c.name == "model")
+        .expect("settings key diffs");
+    assert_eq!(model.kind, ReloadKind::Settings);
+    assert_eq!(model.scope, ReloadScope::HotReload);
+    let key = changes
+        .iter()
+        .find(|c| c.name == "provider.deepseek.api_key")
+        .expect("credential key diffs");
+    assert_eq!(key.kind, ReloadKind::Settings);
+    assert_eq!(key.scope, ReloadScope::Restart);
+}
+
+#[test]
+fn test_config_changes_added_removed_and_torn_file() {
+    // Added and removed keys report; an unparseable side flattens to the
+    // empty map (the caller rejects on the parse error before applying).
+    let old = "[permissions]\nbash = \"ask\"\n";
+    let added_text = "[permissions]\nbash = \"ask\"\nnetwork = [{ allow = \"curl\" }]\n";
+    let changes = config_changes(old, added_text);
+    let added = changes
+        .iter()
+        .find(|c| c.name == "permissions.network")
+        .expect("added permission key diffs");
+    assert_eq!(added.op, ChangeOp::Added);
+    assert_eq!(added.kind, ReloadKind::Permission);
+
+    let removed = config_changes(added_text, old);
+    assert!(
+        removed
+            .iter()
+            .any(|c| c.name == "permissions.network" && c.op == ChangeOp::Deleted),
+        "removed key reports: {removed:?}"
+    );
+
+    // A torn NEW side reads as everything removed from it (the old keys
+    // report Deleted); a torn OLD side conversely reports the new keys as
+    // Added — either way the caller rejects on its own parse error before
+    // applying anything.
+    let torn = config_changes(old, "not toml at all [[");
+    assert!(
+        torn.iter()
+            .any(|c| c.name == "permissions.bash" && c.op == ChangeOp::Deleted),
+        "a torn new side reads as its keys removed: {torn:?}"
+    );
+}
+
+#[test]
+fn test_command_kind_reserved_as_primitive() {
+    // Contract 228 (2026-10-01 forensics revision): shadow v1 has NO
+    // file-based custom command face (`Command::Markdown` has zero
+    // production constructors), so the Command kind stays a reserved
+    // primitive classification — the rescan wiring lands with the
+    // plugin/MCP contract. The classification and the summary face are
+    // pinned so the reserved kind cannot rot.
+    let changes = compute_changes(
+        ReloadKind::Command,
+        &[],
+        &[("deploy".to_owned(), fingerprint(b"v1"))],
+    );
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].scope, ReloadScope::HotReload);
     let report = ReloadReport { changes };
     assert!(
-        report.count(ReloadKind::Agent, ChangeOp::Modified) == 1,
-        "the agent definition changed for the next spawn"
+        report.summary_text().contains("commands 1+0-0"),
+        "{}",
+        report.summary_text()
     );
-    // The in-flight subagent's copy is untouched by the reload.
-    assert_eq!(held_fingerprint, fingerprint(b"v1"));
-    // The next spawn resolves the new fingerprint.
-    assert_eq!(new_agents[0].1, fingerprint(b"v2"));
+    assert!(
+        !report.prefix_rebuild(),
+        "commands never enter the system prompt"
+    );
+}
+
+#[test]
+fn test_summary_text_carries_per_class_detail_and_restart_keys() {
+    // Contract 228: the headline counts stay stable; the per-class detail
+    // names every class carrying changes; restart keys list the
+    // requires-restart entries for the apply face to report.
+    let old = "[provider.deepseek]\napi_key = \"a\"\n[permissions]\nbash = \"ask\"\n";
+    let new = "[provider.deepseek]\napi_key = \"b\"\n[permissions]\nbash = \"allow\"\n";
+    let mut changes = config_changes(old, new);
+    changes.extend(compute_changes(
+        ReloadKind::Hook,
+        &[],
+        &[("pre_tool_use".to_owned(), fingerprint(b"v1"))],
+    ));
+    let report = ReloadReport { changes };
+    let summary = report.summary_text();
+    assert!(
+        summary.starts_with("reload: 1 added, 2 modified, 0 deleted"),
+        "{summary}"
+    );
+    assert!(summary.contains("permissions 0+1-0"), "{summary}");
+    assert!(summary.contains("settings 0+1-0"), "{summary}");
+    assert!(summary.contains("hooks 1+0-0"), "{summary}");
+    let restarts = report.restart_keys();
+    assert_eq!(restarts, vec!["provider.deepseek.api_key".to_owned()]);
+    // Zero-change report keeps the bare headline (no empty detail tail).
+    let bare = ReloadReport::default().summary_text();
+    assert_eq!(bare, "reload: 0 added, 0 modified, 0 deleted");
+    assert!(bare.find('(').is_none(), "no empty detail tail: {bare}");
 }
 
 #[test]

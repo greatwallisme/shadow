@@ -2016,9 +2016,25 @@ pub(crate) fn apply_hooks_for_profile(
     if entries.is_empty() {
         return Ok(());
     }
+    let runner = build_hook_runner(&entries, wired_context, startup_profile);
+    agent.enable_hooks(runner);
+    Ok(())
+}
+
+/// Builds the hook runner from resolved entries (contract 228 extraction):
+/// the startup face and the reload face build through this one body, so a
+/// re-armed registry can never drift from the boot-built shape (same
+/// bridge, same Minimal disable). An empty registry still returns a runner
+/// — the swap face stores `None` for it (the same bypass `enable_hooks`
+/// installs).
+pub(crate) fn build_hook_runner(
+    entries: &[shadow_config::HookEntry],
+    wired_context: &shadow_core::tools::ToolContext,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> shadow_hooks::HookRunner {
     let mut registry = shadow_hooks::HookRegistry::new();
     for entry in entries {
-        registry.add(shadow_hooks::Hook::new(hook_from_entry(&entry)));
+        registry.add(shadow_hooks::Hook::new(hook_from_entry(entry)));
     }
     if startup_profile.is_minimal() {
         registry.disable_all(true);
@@ -2027,8 +2043,7 @@ pub(crate) fn apply_hooks_for_profile(
     if let Some(subagent) = wired_context.subagent.clone() {
         runner = runner.with_agent_runner(Arc::new(HookSubagentBridge { subagent }));
     }
-    agent.enable_hooks(runner);
-    Ok(())
+    runner
 }
 
 /// Bridges the production subagent runtime into the hook runner's
@@ -2362,10 +2377,24 @@ pub(crate) fn resolve_startup_config_gates(
 }
 
 pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::ConfigError> {
+    load_config_for_dir(
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        crate::project_trusted_from_env(shadow_config::ConfigLoader::system().env().as_ref()),
+    )
+}
+
+/// [`load_config`] over an EXPLICIT project directory (contract 228): the
+/// reload face re-reads the config of the SESSION's cwd, never the
+/// process's (a session started elsewhere would reload the wrong project —
+/// the same TOCTOU/correctness seam the effort path retired a second
+/// `load_config()` for).
+pub(crate) fn load_config_for_dir(
+    project_dir: std::path::PathBuf,
+    trusted: bool,
+) -> Result<shadow_config::Config, shadow_config::ConfigError> {
     let loader = shadow_config::ConfigLoader::system();
-    let trusted = crate::project_trusted_from_env(loader.env().as_ref());
     let config = loader
-        .with_project_dir(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+        .with_project_dir(project_dir)
         .with_project_trust(trusted)
         .load()?;
     warn_stripped_security_keys(&config);
@@ -3004,7 +3033,7 @@ pub(crate) fn apply_project_instructions_with_globals(
 /// task tool would reject (review fix 188-F12: the former pointer named
 /// the embedder shim, which ignores shadow.toml and is not the production
 /// assembly point).
-fn agents_listing_layer(agent: &AgentLoop) -> String {
+pub(crate) fn agents_listing_layer(agent: &AgentLoop) -> String {
     let pairs = agent
         .tool_context()
         .subagent
@@ -3035,7 +3064,7 @@ fn agents_listing_layer(agent: &AgentLoop) -> String {
 /// trust-gated skip must not masquerade as "no skills exist" (contract 086
 /// observability family). Read ONCE here (snapshot discipline 158/171):
 /// mid-session disk changes reach the prompt next session.
-fn skills_layer_with_diagnostics(
+pub(crate) fn skills_layer_with_diagnostics(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,

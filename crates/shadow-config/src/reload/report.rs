@@ -13,6 +13,10 @@ pub enum ReloadKind {
     Settings,
     /// A `shadow.toml` permission key.
     Permission,
+    /// A `shadow.toml` hooks section (contract 228 wiring round).
+    Hook,
+    /// A custom slash-command entry (contract 228 wiring round).
+    Command,
 }
 
 /// How a reload changed an entry.
@@ -90,16 +94,60 @@ impl ReloadReport {
             .collect()
     }
 
-    /// The `/reload` change summary: added / modified / deleted counts.
+    /// The `/reload` change summary: added / modified / deleted counts,
+    /// extended with the per-class detail when any non-extension class
+    /// carries changes (contract 228: settings / permissions / hooks /
+    /// commands are config-side classes the operator reads differently
+    /// from skill / agent diffs). The headline format is unchanged —
+    /// existing pins read the leading counts.
     #[must_use]
     pub fn summary_text(&self) -> String {
         let count = |op| self.changes.iter().filter(|c| c.op == op).count();
-        format!(
+        let mut out = format!(
             "reload: {} added, {} modified, {} deleted",
             count(ChangeOp::Added),
             count(ChangeOp::Modified),
             count(ChangeOp::Deleted)
-        )
+        );
+        let detail = |kind, label: &str| {
+            let (added, modified, deleted) = (
+                self.count(kind, ChangeOp::Added),
+                self.count(kind, ChangeOp::Modified),
+                self.count(kind, ChangeOp::Deleted),
+            );
+            (added + modified + deleted > 0)
+                .then(|| format!("{label} {added}+{modified}-{deleted}"))
+        };
+        let parts: Vec<String> = [
+            detail(ReloadKind::Skill, "skills"),
+            detail(ReloadKind::Agent, "agents"),
+            detail(ReloadKind::Plugin, "plugins"),
+            detail(ReloadKind::Settings, "settings"),
+            detail(ReloadKind::Permission, "permissions"),
+            detail(ReloadKind::Hook, "hooks"),
+            detail(ReloadKind::Command, "commands"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !parts.is_empty() {
+            out.push_str(" (");
+            out.push_str(&parts.join(", "));
+            out.push(')');
+        }
+        out
+    }
+
+    /// The changed entries whose scope is [`ReloadScope::Restart`] (contract
+    /// 228: the reload face reports these as requires-restart and applies
+    /// nothing — the provider and the sandbox instance stay as assembled).
+    #[must_use]
+    pub fn restart_keys(&self) -> Vec<String> {
+        self.changes
+            .iter()
+            .filter(|change| change.scope == ReloadScope::Restart)
+            .map(|change| change.name.clone())
+            .collect()
     }
 }
 
@@ -193,28 +241,130 @@ pub fn reload_skills(
     let mut new_entries = Vec::new();
     for (path, content) in candidates {
         let skill = shadow_skills::parse_skill(path, content).map_err(|e| e.to_string())?;
-        // The change-detected surface is everything the model-facing listing
-        // row renders (name, description, when_to_use, version, load path)
-        // plus the membership input (`paths`) and the body the model reads
-        // on load: an edit to any of them changes what the model sees next
-        // session, so none may pass undetected.
-        let fingerprint = fingerprint(
-            format!(
-                "{}|{}|{}|{}|{}|{}|{}",
-                skill.name,
-                skill.description,
-                skill.when_to_use.as_deref().unwrap_or(""),
-                skill.version.as_deref().unwrap_or(""),
-                skill.source_path.display(),
-                skill.paths.join(","),
-                skill.body
-            )
-            .as_bytes(),
-        );
-        new_entries.push((skill.name, fingerprint));
+        new_entries.push((skill.name.clone(), fingerprint_skill(&skill)));
     }
     let changes = compute_changes(ReloadKind::Skill, old, &new_entries);
     Ok((new_entries, ReloadReport { changes }))
+}
+
+/// The change-detected surface of one discovered skill (contract 228
+/// single source): everything the model-facing listing row renders (name,
+/// description, when_to_use, version, load path) plus the membership input
+/// (`paths`) and the body the model reads on load — an edit to any of them
+/// changes what the model sees next session, so none may pass undetected.
+/// The in-session reload face fingerprints the DISCOVERED structs directly
+/// through this (no file re-read), the same bytes [`reload_skills`] hashes.
+#[must_use]
+pub fn fingerprint_skill(skill: &shadow_skills::Skill) -> u64 {
+    fingerprint(
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            skill.name,
+            skill.description,
+            skill.when_to_use.as_deref().unwrap_or(""),
+            skill.version.as_deref().unwrap_or(""),
+            skill.source_path.display(),
+            skill.paths.join(","),
+            skill.body
+        )
+        .as_bytes(),
+    )
+}
+
+/// Validates and reloads custom agent definitions from candidate files
+/// (contract 228). Mirrors [`reload_skills`]: any candidate that fails to
+/// parse fails the whole reload, so the previous definition set stays
+/// effective. The fingerprint covers every field the spawn path consumes
+/// (identity prompt, tool gates, permission mode, turn cap) plus the
+/// on-disk path — an edit to any of them changes the next spawn.
+///
+/// # Errors
+///
+/// Returns an error when any candidate fails to parse.
+pub fn reload_agents(
+    old: &[(String, u64)],
+    candidates: &[(std::path::PathBuf, String)],
+) -> Result<(Vec<(String, u64)>, ReloadReport), String> {
+    let mut new_entries = Vec::new();
+    for (path, content) in candidates {
+        let agent = shadow_agents::parse_agent(path, content).map_err(|e| e.to_string())?;
+        let fingerprint = fingerprint(
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                agent.name,
+                agent.description,
+                agent.tools.join(","),
+                agent.disallowed_tools.join(","),
+                agent.permission_mode,
+                agent
+                    .max_turns
+                    .map(|turns| turns.to_string())
+                    .unwrap_or_default(),
+                agent.initial_prompt.as_deref().unwrap_or(""),
+                agent.mcp_servers.join(","),
+                agent.prompt_body
+            )
+            .as_bytes(),
+        );
+        new_entries.push((agent.name, fingerprint));
+    }
+    let changes = compute_changes(ReloadKind::Agent, old, &new_entries);
+    Ok((new_entries, ReloadReport { changes }))
+}
+
+/// Classifies a dotted `shadow.toml` key into its reload kind (contract
+/// 228): keys under `permissions.` are permission keys (the Immediate
+/// scope); everything else is a settings key whose scope `classify_scope`
+/// resolves (security keys → Restart, the rest → hot reload).
+#[must_use]
+pub fn classify_config_key(key: &str) -> ReloadKind {
+    if key.starts_with("permissions.") {
+        ReloadKind::Permission
+    } else if key.starts_with("hooks.") {
+        ReloadKind::Hook
+    } else {
+        ReloadKind::Settings
+    }
+}
+
+/// Diffs two `shadow.toml` documents into classified changes (contract
+/// 228): every added / removed / changed dotted key becomes one
+/// [`ReloadChange`] whose kind is [`classify_config_key`] and whose scope
+/// is the classify_scope single source. Comparison runs on RAW values (the
+/// same discipline as [`settings_diff_summary`] — redaction is a render
+/// face, never a comparison face). The two documents need not parse: an
+/// unparseable side flattens to the empty map, so a torn file reads as
+/// "everything removed" — the caller rejects the reload on the parse error
+/// before applying anything.
+#[must_use]
+pub fn config_changes(old_text: &str, new_text: &str) -> Vec<ReloadChange> {
+    let old = super::diff::flatten(old_text);
+    let new = super::diff::flatten(new_text);
+    let mut changes = Vec::new();
+    let mut push = |path: &[String], op: ChangeOp| {
+        let key = path.join(".");
+        let kind = classify_config_key(&key);
+        let scope = classify_scope(kind, &key);
+        changes.push(ReloadChange {
+            kind,
+            op,
+            name: key,
+            scope,
+        });
+    };
+    for (key, value) in &new {
+        match old.get(key) {
+            None => push(key, ChangeOp::Added),
+            Some(previous) if previous != value => push(key, ChangeOp::Modified),
+            Some(_) => {}
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            push(key, ChangeOp::Deleted);
+        }
+    }
+    changes
 }
 
 #[cfg(test)]

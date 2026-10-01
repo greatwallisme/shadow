@@ -7097,3 +7097,41 @@ fn test_tail_budget_charge_is_single_sited() {
         "the loop-carried budget handle must not return"
     );
 }
+
+#[test]
+fn test_reload_running_subagent_keeps_spec() {
+    // Contract 228: the reload swap replaces the CATALOGUE; a child already
+    // spawned holds its spawn-time spec copy (run_gated takes the spec by
+    // value), so the in-flight run keeps the old definition while the next
+    // spawn resolves the new one. The ownership model is the structural
+    // guarantee — this pin captures a spec, swaps the catalogue and proves
+    // both halves.
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let runtime = SubagentRuntime::new(provider, registry, temp_context());
+    let mut original = SubagentSpec::new("worker");
+    original.system_prompt = Some("v1 prompt".to_owned());
+    runtime.set_specs(vec![original]);
+    // The spawn-time copy: what an in-flight child holds.
+    let held = runtime.spec("worker").expect("the spec resolves");
+    // The reload swaps the catalogue.
+    let mut replacement = SubagentSpec::new("worker");
+    replacement.system_prompt = Some("v2 prompt".to_owned());
+    runtime.set_specs(vec![replacement]);
+    // The in-flight copy is untouched.
+    assert_eq!(
+        held.system_prompt.as_deref(),
+        Some("v1 prompt"),
+        "the running child keeps its spawn-time definition"
+    );
+    // The next spawn resolves the new definition.
+    assert_eq!(
+        runtime
+            .spec("worker")
+            .expect("resolves")
+            .system_prompt
+            .as_deref(),
+        Some("v2 prompt"),
+        "the next spawn uses the swapped definition"
+    );
+}

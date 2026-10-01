@@ -113,7 +113,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         event: Event,
     ) -> HookVerdict {
-        if self.hooks.is_some() {
+        if self.hooks_installed() {
             // The kind feeds the hook dispatch; borrow it before the move.
             // No re-entrancy exists: the record kinds dispatch itself may
             // append (`hook_failed`, `hook_context_injected`) map to NO

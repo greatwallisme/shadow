@@ -651,6 +651,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v4 registration registers");
+    // The v4→v5 CLI surface change really shipped (contract 228): the
+    // standalone `reload` subcommand retires — the in-session `/reload`
+    // apply face replaces it (skills diff 收编 + the five hot-reload
+    // classes). The persisted `.shadow/reload-fingerprints.json` baseline
+    // is simply no longer read; no data migration.
+    log.register(
+        BreakingChange {
+            version: 5,
+            surface: Surface::Cli,
+            description:
+                "`reload` subcommand removed (the in-session /reload apply face replaces it)"
+                    .to_owned(),
+        },
+        "cli: command removal — scripts invoking `shadow reload` move to the in-session /reload",
+    )
+    .expect("shipped cli v5 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

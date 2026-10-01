@@ -24,7 +24,7 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 
 - F1 stop 竞态：turn 收尾（`TurnCompleted` 发出之后）对 stop face 同步 `await`，
   每钩子自身 `timeout_ms` 是唯一上界；turn 内其余 face 保持 fire-and-forget 不变
-- F2 无生产者事件拒配：`hooks_from_config` 对 `session_end` / `user_prompt_expansion` /
+- F2 无生产者事件拒配（2026-10-01 修订：`config_change` 自拒配清单退役——其生产者由合约 228 建立，`hooks_from_config` 对其放行；`session_end` / `user_prompt_expansion` / `pre_compact` 拒配保持。原文：`hooks_from_config` 对 `session_end` / `user_prompt_expansion` /
   `pre_compact` / `config_change` 返回错误（exit 2），消息列出该事件名并给出当前
   可触发事件全集；`shadow.toml.example` 词汇表同步标注这四个名字「暂不支持」。
   [184 评审修订] 可触发事件全集由 shadow-hooks 单源导出，错误文案与两侧测试数组

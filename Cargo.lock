@@ -3200,6 +3200,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "shadow-agents",
  "shadow-audit",
  "shadow-execpolicy",
  "shadow-flags",
