@@ -10,7 +10,8 @@ use shadow_core::tools::{
 
 use crate::register::RegisteredTool;
 use crate::sandbox::{
-    LuaSandbox, SandboxError, SandboxLimits, SandboxRunErrorKind, SandboxRunReport, SandboxTier,
+    LuaSandbox, RUN_ERROR_DRAIN_CAP, SandboxError, SandboxLimits, SandboxRunErrorKind,
+    SandboxRunReport, SandboxTier, cap_text_bytes,
 };
 
 /// A tool backed by a Lua function registered through `shadow.register_tool`.
@@ -73,47 +74,85 @@ impl Tool for LuaTool {
             // any part left on the async worker could pin that worker for a
             // full sandbox timeout (a Global-tier script calling
             // `shadow.http` does exactly that).
+            //
+            // Contract 227 review fix: the run report is drained
+            // UNCONDITIONALLY, success or failure alike. A failed run owns
+            // its own report (the classified error and the terminal text);
+            // leaving it in the sandbox used to mean no report event at all
+            // for the failure, unbounded terminal-text growth across
+            // repeated failures, and the accumulated text bleeding into the
+            // NEXT successful run's report.
             let executed = tokio::task::spawn_blocking(move || {
-                let lua_value = sandbox.json_to_lua(&args)?;
-                let result = sandbox.call(&function, lua_value)?;
-                let text = match result {
-                    mlua::Value::String(value) => value.to_string_lossy(),
-                    mlua::Value::Nil => String::new(),
-                    // Structured results (tables, numbers, booleans) are
-                    // JSON-serialized so the model receives usable data
-                    // instead of Lua's `table: 0x…` pointer string.
-                    other => {
-                        let fallback = other.to_string().unwrap_or_default();
-                        match sandbox.value_to_json(other) {
-                            Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
-                            Err(_) => fallback,
-                        }
-                    }
-                };
-                let report = sandbox.take_run_report();
-                Ok((text, report))
+                let result = sandbox
+                    .json_to_lua(&args)
+                    .and_then(|lua_value| sandbox.call(&function, lua_value))
+                    .map(|value| render_result(&sandbox, value));
+                ExecutedCall {
+                    result,
+                    report: sandbox.take_run_report(),
+                }
             })
             .await;
             match executed {
-                Ok(Ok((text, report))) => {
-                    if let Some(report) = report
-                        && let Ok(mut slot) = ctx.lua_run_report.lock()
-                    {
-                        *slot = Some(channel_report(
-                            &self.definition.name,
-                            ctx.call_id.clone(),
-                            report,
-                        ));
+                // The report parks on every arm: success, script failure and
+                // blocking-task failure each own their run's report.
+                Ok(executed) => {
+                    park_report(ctx, &self.definition.name, executed.report);
+                    match executed.result {
+                        Ok(text) => Ok(ToolOutput::ok(text)),
+                        Err(error) => Err(lua_tool_error(&self.definition.name, &error)),
                     }
-                    Ok(ToolOutput::ok(text))
                 }
-                Ok(Err(error)) => Err(lua_tool_error(&self.definition.name, &error)),
-                Err(join) => Err(ToolError::Execution {
-                    tool: self.definition.name.clone(),
-                    message: format!("blocking task failed: {join}"),
-                }),
+                // The blocking task panicked mid-run: drain whatever report
+                // the run had already written so it cannot bleed into a later
+                // call either.
+                Err(join) => {
+                    park_report(ctx, &self.definition.name, self.sandbox.take_run_report());
+                    Err(ToolError::Execution {
+                        tool: self.definition.name.clone(),
+                        message: format!("blocking task failed: {join}"),
+                    })
+                }
             }
         })
+    }
+}
+
+/// One blocking closure outcome: the call result (rendered text or the
+/// sandbox error) plus the always-drained run report. A plain struct — not a
+/// `Result` — so the report rides both faces without a large error variant.
+struct ExecutedCall {
+    result: Result<String, SandboxError>,
+    report: Option<SandboxRunReport>,
+}
+
+/// Renders a successful call result into the tool text: strings pass
+/// through; structured results (tables, numbers, booleans) are
+/// JSON-serialized so the model receives usable data instead of Lua's
+/// `table: 0x…` pointer string — with the tostring form as the fallback when
+/// the JSON pipeline cannot represent the value.
+fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
+    match result {
+        mlua::Value::String(value) => value.to_string_lossy(),
+        mlua::Value::Nil => String::new(),
+        other => {
+            let fallback = other.to_string().unwrap_or_default();
+            match sandbox.value_to_json(other) {
+                Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
+                Err(_) => fallback,
+            }
+        }
+    }
+}
+
+/// Parks the drained run report into the per-call context slot (contract
+/// 227); the turn loop emits it as the `lua_run_report` event. Shared by the
+/// success, failure and join-failure arms so every run reports exactly once.
+fn park_report(ctx: &ToolContext, name: &str, report: Option<SandboxRunReport>) {
+    if let Some(report) = report
+        && let Ok(mut slot) = ctx.lua_run_report.lock()
+    {
+        *slot = Some(channel_report(name, ctx.call_id.clone(), report));
     }
 }
 
@@ -139,7 +178,12 @@ fn channel_report(name: &str, call_id: Option<String>, run: SandboxRunReport) ->
                 SandboxRunErrorKind::Script => "script",
             })
             .map(str::to_owned),
-        error: run.error.map(|(_, message)| message),
+        // The message rides the wire (redacted at the export edge) and must
+        // not be unbounded: byte-capped like the terminal text (contract 227
+        // review fix).
+        error: run
+            .error
+            .map(|(_, message)| cap_text_bytes(&message, RUN_ERROR_DRAIN_CAP)),
         terminal_output: (!run.terminal.is_empty()).then_some(run.terminal),
     }
 }

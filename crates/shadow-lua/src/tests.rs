@@ -656,6 +656,39 @@ co()
 }
 
 #[test]
+fn test_pcall_loop_on_second_thread_still_killed() {
+    // Contract 227 review fix: the coroutine is the hot thread and observes
+    // the deadline first; the main thread's pcall loop must NOT survive on
+    // the count hook. Every thread escalates ITSELF on its own next fire, so
+    // the loop dies deterministically instead of catching the count-hook
+    // timeout forever (the one-shot shared escalation flag hung exactly here
+    // — the pre-227 mutex deadlock through the back door).
+    let (sandbox, _guard) = sandbox_with_timeout(Duration::from_millis(200));
+    let outcome = exec_bounded(
+        &sandbox,
+        r"
+local co = coroutine.wrap(function() while true do end end)
+while true do
+  pcall(function() co() end)
+end
+",
+        Duration::from_secs(5),
+    )
+    .expect("sandbox call must return within 5s (the one-shot escalation hung here)");
+    let error = outcome.expect_err("the main-thread pcall loop is killed too");
+    assert!(
+        error.to_string().contains("script timed out"),
+        "timeout error: {error}"
+    );
+    // The VM must be reusable afterwards — the mutex was not left stuck.
+    let value = sandbox.eval("1 + 1").expect("vm reusable after kill");
+    assert!(
+        matches!(&value, mlua::Value::Integer(2)),
+        "value: {value:?}"
+    );
+}
+
+#[test]
 fn test_nested_coroutine_deadline() {
     let (sandbox, _guard) = sandbox_with_timeout(Duration::from_millis(200));
     let outcome = exec_bounded(
@@ -715,6 +748,22 @@ end)()"#,
 }
 
 #[test]
+fn test_shadowed_wrap_preserves_error_object() {
+    // Contract 227 review fix: the wrap trampoline re-raises the ORIGINAL
+    // error value (`error(v, 0)`); the previous Rust-side `Thread::resume`
+    // closure stringified non-string errors through mlua's pop_error, so an
+    // error-object contract broke across the wrap boundary.
+    let (sandbox, _guard) = project_sandbox();
+    let value = sandbox
+        .eval(r"select(2, pcall(coroutine.wrap(function() error({code = 42}) end))).code")
+        .expect("the error object crosses the wrap boundary");
+    assert!(
+        matches!(&value, mlua::Value::Integer(42)),
+        "the original table's field survives: {value:?}"
+    );
+}
+
+#[test]
 fn test_coroutine_shadow_installs_thread_hooks_structural() {
     let source = include_str!("sandbox.rs");
     let flat: String = source.split_whitespace().collect();
@@ -740,14 +789,14 @@ fn test_coroutine_shadow_installs_thread_hooks_structural() {
 #[test]
 fn test_watchdog_ordering_relaxed() {
     let source = include_str!("sandbox.rs");
-    for line in source.lines() {
-        if line.contains("Ordering::SeqCst") {
-            assert!(
-                line.contains("swap("),
-                "SeqCst is reserved for the escalation swap: {line}"
-            );
-        }
-    }
+    // Contract 227 review fix: the one-shot escalation flag is retired
+    // (every thread escalates itself on its own next fire), so no SeqCst
+    // remains anywhere in the file — the watchdog face is all Relaxed, with
+    // correctness carried by the join happens-before.
+    assert!(
+        !source.contains("Ordering::SeqCst"),
+        "the escalation swap retired with the one-shot flag: no SeqCst remains"
+    );
     assert!(
         source.contains("Ordering::Relaxed"),
         "watchdog flags run Relaxed"
@@ -790,6 +839,54 @@ fn test_thread_cpu_time_sampling() {
     }
     let end = crate::thread_cpu_time().expect("platform cpu clock available");
     assert!(end > start, "cpu time advances across real work ({acc})");
+}
+
+#[test]
+fn test_mach_thread_basic_info_layout_structural() {
+    // Contract 227 review fix: the self-declared mach THREAD_BASIC_INFO must
+    // mirror the XNU layout in full — the kernel rejects the call with
+    // KERN_INVALID_ARGUMENT unless the caller's count covers
+    // THREAD_BASIC_INFO_COUNT, so a shortened struct silently killed the CPU
+    // clock on every macOS call (cpu=None across the board).
+    let source = include_str!("sandbox.rs");
+    let flat: String = source.split_whitespace().collect();
+    for field in ["run_state", "suspend_count", "freeze_count", "sleep_time"] {
+        assert!(
+            flat.contains(&format!("{field}:i32,")),
+            "ThreadBasicInfo must declare the full XNU layout (missing {field})"
+        );
+    }
+}
+
+#[test]
+fn test_wall_sampled_before_watchdog_join_structural() {
+    // Contract 227 review fix: the wall clock is sampled by the caller right
+    // after the operation returns — before finish_run joins the watchdog —
+    // so the watcher's 10ms poll-step wake latency never lands in the wall
+    // (a 3ms script used to report ~8-13ms).
+    let source = include_str!("sandbox.rs");
+    let flat: String = source.split_whitespace().collect();
+    let finish = flat.find("fnfinish_run").expect("finish_run exists");
+    assert!(
+        !flat[finish..].contains("started.elapsed()"),
+        "wall is computed from the caller's ended instant, never after the join"
+    );
+    for entry in ["pubfnexec", "pubfneval", "pubfncall"] {
+        let start = flat
+            .find(entry)
+            .unwrap_or_else(|| panic!("{entry} exists in sandbox.rs"));
+        let scope = &flat[start..];
+        let ended = scope
+            .find("letended=std::time::Instant::now()")
+            .unwrap_or_else(|| panic!("{entry} samples ended"));
+        let finish_call = scope
+            .find("self.finish_run(&lua,watchdog,ended")
+            .unwrap_or_else(|| panic!("{entry} passes ended to finish_run"));
+        assert!(
+            ended < finish_call,
+            "{entry}: ended is sampled before the watchdog join"
+        );
+    }
 }
 
 #[test]
@@ -926,6 +1023,86 @@ async fn test_runtime_terminal_output_drained_and_capped() {
         terminal.len() <= 2048 + "... (truncated)".len(),
         "the report never carries unbounded text ({} bytes)",
         terminal.len()
+    );
+}
+
+#[tokio::test]
+async fn test_failing_lua_tool_emits_run_report() {
+    // Contract 227 review fix: a failed run owns its report too — the drain
+    // is unconditional, so the failure's classified error and terminal text
+    // reach the slot and never bleed into the next run's report.
+    let (tool, _guard) = lua_tool_with(
+        "boom",
+        r#"
+shadow.terminal.write("progress before the crash")
+error("kaboom")
+"#,
+        Duration::from_secs(5),
+    );
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let error = tool
+        .run(&ctx, json!({}))
+        .await
+        .expect_err("the script tool fails");
+    assert!(
+        error.to_string().contains("kaboom"),
+        "the tool error names the script failure: {error}"
+    );
+    let report = drained_slot_report(&ctx);
+    assert!(!report.ok, "the failed run reports ok=false: {report:?}");
+    assert_eq!(
+        report.error_kind.as_deref(),
+        Some("script"),
+        "a script failure classifies as Script: {report:?}"
+    );
+    let error_message = report.error.expect("the classified message rides");
+    assert!(error_message.contains("kaboom"), "message: {error_message}");
+    let terminal = report
+        .terminal_output
+        .expect("the failure drains its own terminal text");
+    assert!(
+        terminal.contains("progress before the crash"),
+        "terminal: {terminal}"
+    );
+    // A second failing run carries exactly ONE copy of its progress line —
+    // the first run's text was drained by the first failure, not accumulated
+    // and misattributed forward.
+    let _ = tool.run(&ctx, json!({})).await;
+    let report = drained_slot_report(&ctx);
+    let terminal = report
+        .terminal_output
+        .expect("the second failure drains its own text");
+    assert_eq!(
+        terminal.matches("progress before the crash").count(),
+        1,
+        "per-run drain: no accumulation across failed runs: {terminal}"
+    );
+}
+
+#[tokio::test]
+async fn test_lua_report_error_message_capped() {
+    // Contract 227 review fix: the wire error message is byte-capped like
+    // the terminal text — a script raising a huge error string must not ride
+    // an unbounded value onto the report.
+    let (tool, _guard) = lua_tool_with(
+        "loud",
+        r#"error(string.rep("x", 100000))"#,
+        Duration::from_secs(5),
+    );
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let _ = tool.run(&ctx, json!({})).await;
+    let report = drained_slot_report(&ctx);
+    let error = report
+        .error
+        .expect("the failed run carries the classified message");
+    assert!(
+        error.len() <= crate::sandbox::RUN_ERROR_DRAIN_CAP + "... (truncated)".len(),
+        "the message is capped ({} bytes)",
+        error.len()
+    );
+    assert!(
+        error.contains("(truncated)"),
+        "the cap is marked, never silent: {error}"
     );
 }
 

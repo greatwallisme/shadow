@@ -928,4 +928,31 @@ fn test_audit_projects_lua_run_report() {
         "the terminal text never enters the summary: {:?}",
         record.summary
     );
+    // An absent CPU sample formats the standalone `cpu=n/a` token — the
+    // measured form's `ms` suffix never glues onto it (227 review fix).
+    let report = event(
+        8,
+        EventKind::LuaRunReport {
+            tool: "scraper".to_owned(),
+            call_id: None,
+            ok: true,
+            wall_ms: 12,
+            cpu_ms: None,
+            memory_bytes: 512,
+            error_kind: None,
+            error: None,
+            terminal_output: None,
+        },
+    );
+    let record = project(&report).expect("the run report is audit-visible");
+    assert!(
+        record.summary.contains("cpu=n/a "),
+        "the absent sample is a standalone token: {:?}",
+        record.summary
+    );
+    assert!(
+        !record.summary.contains("n/ams"),
+        "the ms suffix never glues onto the absent marker: {:?}",
+        record.summary
+    );
 }

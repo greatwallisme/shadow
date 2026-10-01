@@ -8,17 +8,22 @@ mlua **必须以 `feature = "vendored"` 编译**（内嵌 Lua 源码，不依赖
   从装载根不存在；mlua 的 `_G`/base 无条件装载（print/dofile/load 由 hide-list 承担）；
   `os.date`/`os.clock`/`os.getenv` 退役为已知限界（shadow.time/os/env 替代面既有）
 - 协程覆盖：sandbox 安装期 shadow `coroutine.create`/`coroutine.wrap`（委托原实现），
-  新线程经 `Thread::set_hook` 装 deadline hook（arm_thread_hook 单点）；escalation 经
-  `Lua::current_thread()` 升级 per-instruction（077 语义逐线程复刻）
+  新线程经 `Thread::set_hook` 装 deadline hook（arm_thread_hook 单点）；escalation 逐线程
+  各自升级——每个观测到 deadline 的线程都把自己升为 per-instruction（077 语义逐线程复刻；
+  2026-10-01 评审清偿：一次性共享升级旗标退役，二线程 pcall 循环不再逃逸）；`wrap` 面经
+  Lua 层 trampoline 复刻原生语义（`error(v,0)` 重抛原错误值，错误对象身份保真）
 - 阻塞纪律：`LuaTool::run` 的转换+call+渲染+报告排水全程 `spawn_blocking`
   （`RegistryKey` 入 `Arc`）；命令臂 dispatch 保持同步有界面
-- 宿主暴露面：`SandboxRunReport`（墙钟 + 平台 per-thread CPU time `thread_cpu_time()`
-  ——linux libc / macos mach thread_info 自声明 FFI / windows GetThreadTimes，零新增依赖）
-  + per-run drain 的 terminal 文本字节帽（RUN_TERMINAL_DRAIN_CAP=2048）→
-  `ToolContext.lua_run_report` 槽（每调用先排水）→ `EventKind::LuaRunReport` wire v27
+- 宿主暴露面：`SandboxRunReport`（墙钟——取点先于 watchdog join——+ 平台 per-thread CPU
+  time `thread_cpu_time()`——linux libc / macos mach thread_info 自声明 FFI（完整 XNU
+  ThreadBasicInfo 布局）/ windows GetThreadTimes，零新增依赖——+ used_memory + 分类错误 +
+  per-run drain 的 terminal/error 文本字节帽（RUN_TERMINAL_DRAIN_CAP=RUN_ERROR_DRAIN_CAP=2048））
+  → `ToolContext.lua_run_report` 槽（每调用先排水）→ `EventKind::LuaRunReport` wire v27；
+  失败运行同样出报告（排水不分成败臂）；子代理 origin 报告入 `persists_mid_turn` 持久化臂；
+  TUI 只渲染 `error_kind` 分类，错误原文/terminal 文本不作为时间线内容
 - `SandboxError::Path` 死变体已退役；watchdog 旗标全 `Relaxed`（正确性由 join happens-before 承载，
-  escalated swap 保持 SeqCst）；`LUA_VERSION` 与 `_VERSION` 断言同源；`header_pairs` 走
-  mlua 表遍历（整数键具名拒绝）
+  全文件无 SeqCst 点）；`LUA_VERSION` 与 `_VERSION` 断言同源；`header_pairs` 走
+  mlua 表遍历（整数键具名拒绝；缺省形态——未传 headers——按空 headers 执行，081 只增不改）
 
 ## 模块
 

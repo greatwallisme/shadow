@@ -117,17 +117,28 @@ pub struct SandboxRunReport {
 /// never grow unbounded with a chatty script (contract 227).
 const RUN_TERMINAL_DRAIN_CAP: usize = 2048;
 
-/// Caps drained terminal text at [`RUN_TERMINAL_DRAIN_CAP`] bytes on a char
-/// boundary, marking the truncation in ASCII (never silent).
-fn cap_terminal_text(text: &str) -> String {
-    if text.len() <= RUN_TERMINAL_DRAIN_CAP {
+/// The byte cap for the classified error message a run report carries
+/// (contract 227 review fix): a script raising `error(string.rep(...))` must
+/// not ride an unbounded string onto the wire, same shape as the terminal
+/// cap.
+pub(crate) const RUN_ERROR_DRAIN_CAP: usize = 2048;
+
+/// Caps report text at `cap` bytes on a char boundary, marking the
+/// truncation in ASCII (never silent).
+pub(crate) fn cap_text_bytes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
         return text.to_owned();
     }
-    let mut end = RUN_TERMINAL_DRAIN_CAP;
+    let mut end = cap;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     format!("{}... (truncated)", &text[..end])
+}
+
+/// Caps drained terminal text at [`RUN_TERMINAL_DRAIN_CAP`] bytes.
+fn cap_terminal_text(text: &str) -> String {
+    cap_text_bytes(text, RUN_TERMINAL_DRAIN_CAP)
 }
 
 /// Samples the calling thread's CPU time (contract 227 decision: real
@@ -155,7 +166,12 @@ pub fn thread_cpu_time() -> Option<Duration> {
     {
         // mach `thread_info(THREAD_BASIC_INFO)` — declared here so the face
         // stays self-contained; `mach_task_self_` is the global the
-        // `mach_task_self()` macro aliases.
+        // `mach_task_self()` macro aliases. The layout mirrors the XNU
+        // `struct thread_basic_info` in full (mach/thread_info.h): the kernel
+        // rejects the call with KERN_INVALID_ARGUMENT unless the caller's
+        // count covers `THREAD_BASIC_INFO_COUNT`, so every declared field is
+        // load-bearing — dropping the trailing fields makes the clock fail on
+        // every call (contract 227 review fix).
         #[repr(C)]
         #[derive(Default)]
         struct TimeValue {
@@ -169,7 +185,11 @@ pub fn thread_cpu_time() -> Option<Duration> {
             system_time: TimeValue,
             cpu_usage: i32,
             policy: i32,
+            run_state: i32,
             flags: i32,
+            suspend_count: i32,
+            freeze_count: i32,
+            sleep_time: i32,
         }
         const THREAD_BASIC_INFO: u32 = 3;
         extern "C" {
@@ -262,10 +282,11 @@ pub struct LuaSandbox {
     tier: SandboxTier,
     root: PathBuf,
     limits: SandboxLimits,
+    /// The fired-deadline flag shared by every thread's instruction hook;
+    /// each thread that observes it escalates ITSELF to every-instruction
+    /// mode to defeat pcall-based timeout evasion (contract 227).
     deadline: Arc<AtomicBool>,
-    /// Set once the deadline has already fired; the instruction hook escalates
-    /// to every-instruction mode to defeat pcall-based timeout evasion.
-    escalated: Arc<AtomicBool>,
+
     registrations: Arc<Mutex<Registrations>>,
     /// Host-side buffer for [`TerminalSink::Collected`] writes.
     terminal_text: Arc<Mutex<String>>,
@@ -345,7 +366,6 @@ impl LuaSandbox {
         let terminal_text = Arc::new(Mutex::new(String::new()));
         let registrations = Arc::new(Mutex::new(Registrations::default()));
         let deadline = Arc::new(AtomicBool::new(false));
-        let escalated = Arc::new(AtomicBool::new(false));
         install_shadow_with_sink(
             &lua,
             tier,
@@ -358,15 +378,14 @@ impl LuaSandbox {
         if limits.memory_bytes > 0 {
             lua.set_memory_limit(limits.memory_bytes)?;
         }
-        install_hooks(&lua, &deadline, &escalated)?;
-        install_coroutine_guards(&lua, &deadline, &escalated)?;
+        install_hooks(&lua, &deadline)?;
+        install_coroutine_guards(&lua, &deadline)?;
         Ok(Self {
             lua: Mutex::new(lua),
             tier,
             root,
             limits,
             deadline,
-            escalated,
             registrations,
             terminal_text,
             run_state: Mutex::new(RunArm::default()),
@@ -412,7 +431,8 @@ impl LuaSandbox {
             .map_err(|_poisoned| SandboxError::Script("sandbox lock poisoned".to_owned()))?;
         let watchdog = self.arm_run(&lua)?;
         let result = lua.load(code).exec().map_err(SandboxError::from);
-        self.finish_run(&lua, watchdog, result.as_ref().err());
+        let ended = std::time::Instant::now();
+        self.finish_run(&lua, watchdog, ended, result.as_ref().err());
         result
     }
 
@@ -428,7 +448,8 @@ impl LuaSandbox {
             .map_err(|_poisoned| SandboxError::Script("sandbox lock poisoned".to_owned()))?;
         let watchdog = self.arm_run(&lua)?;
         let value = lua.load(expression).eval().map_err(SandboxError::from);
-        self.finish_run(&lua, watchdog, value.as_ref().err());
+        let ended = std::time::Instant::now();
+        self.finish_run(&lua, watchdog, ended, value.as_ref().err());
         value
     }
 
@@ -478,7 +499,8 @@ impl LuaSandbox {
             let function: mlua::Function = lua.registry_value(key)?;
             function.call(args).map_err(SandboxError::from)
         })();
-        self.finish_run(&lua, watchdog, result.as_ref().err());
+        let ended = std::time::Instant::now();
+        self.finish_run(&lua, watchdog, ended, result.as_ref().err());
         result
     }
 
@@ -535,8 +557,7 @@ impl LuaSandbox {
     /// running script's deadline.
     fn arm_run(&self, lua: &Lua) -> Result<Watchdog, SandboxError> {
         self.deadline.store(false, Ordering::Relaxed);
-        self.escalated.store(false, Ordering::Relaxed);
-        install_hooks(lua, &self.deadline, &self.escalated)?;
+        install_hooks(lua, &self.deadline)?;
         *self
             .run_state
             .lock()
@@ -551,8 +572,17 @@ impl LuaSandbox {
     /// Joins the watchdog, clears the deadline and records the run's report
     /// (contract 227). Same cancel-before-clear discipline as documented on
     /// [`Self::finish_watchdog`]; the report is drained through
-    /// [`Self::take_run_report`].
-    fn finish_run(&self, lua: &Lua, watchdog: Watchdog, error: Option<&SandboxError>) {
+    /// [`Self::take_run_report`]. `ended` is sampled by the CALLER right
+    /// after the operation returns — before the watchdog join — so the
+    /// watcher's poll-step wake latency never lands in the wall clock
+    /// (contract 227 review fix).
+    fn finish_run(
+        &self,
+        lua: &Lua,
+        watchdog: Watchdog,
+        ended: std::time::Instant,
+        error: Option<&SandboxError>,
+    ) {
         self.finish_watchdog(watchdog);
         let arm = {
             let mut guard = self
@@ -564,7 +594,7 @@ impl LuaSandbox {
         };
         let wall = arm
             .started
-            .map_or_else(Duration::default, |start| start.elapsed());
+            .map_or_else(Duration::default, |start| ended.duration_since(start));
         let cpu = arm
             .cpu0
             .zip(thread_cpu_time())
@@ -755,23 +785,19 @@ fn install_registrars(
 /// [`install_coroutine_guards`]; the hook body is shared
 /// ([`deadline_hook_body`]).
 ///
-/// The hook fires every 256 instructions normally. On the first deadline
-/// firing it escalates the CURRENT thread to an every-instruction hook: a Lua
-/// error raised from a hook is an ordinary catchable error, so a script could
-/// otherwise swallow the timeout with `pcall`/`xpcall` and resume past the
-/// deadline. With a per-instruction hook even the pcall error handler is
-/// aborted, so the timeout error escapes every protected call and the chunk —
-/// on the main thread and inside any coroutine alike (contract 227).
-fn install_hooks(
-    lua: &Lua,
-    deadline: &Arc<AtomicBool>,
-    escalated: &Arc<AtomicBool>,
-) -> Result<(), SandboxError> {
+/// The hook fires every 256 instructions normally. When the deadline has
+/// fired, a thread escalates ITSELF to an every-instruction hook (see
+/// [`deadline_hook_body`]): a Lua error raised from a hook is an ordinary
+/// catchable error, so a script could otherwise swallow the timeout with
+/// `pcall`/`xpcall` and resume past the deadline. With a per-instruction hook
+/// even the pcall error handler is aborted, so the timeout error escapes
+/// every protected call and the chunk — on the main thread and inside any
+/// coroutine alike (contract 227).
+fn install_hooks(lua: &Lua, deadline: &Arc<AtomicBool>) -> Result<(), SandboxError> {
     let deadline = Arc::clone(deadline);
-    let escalated = Arc::clone(escalated);
     lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(256),
-        move |lua, debug| deadline_hook_body(lua, &deadline, &escalated, debug),
+        move |lua, debug| deadline_hook_body(lua, &deadline, debug),
     )
     .map_err(|e| SandboxError::Script(e.to_string()))
 }
@@ -782,94 +808,107 @@ fn install_hooks(
 /// threads without inheriting the main state's hook — an unhooked coroutine
 /// would loop forever holding the VM mutex (the pre-227 hang). Both shadows
 /// delegate to the original constructors and arm the fresh thread before any
-/// script code can resume it; the `deadline`/`escalated` flags are shared
-/// with the main state's hook.
-fn install_coroutine_guards(
-    lua: &Lua,
-    deadline: &Arc<AtomicBool>,
-    escalated: &Arc<AtomicBool>,
-) -> Result<(), SandboxError> {
+/// script code can resume it; the `deadline` flag is shared with the main
+/// state's hook.
+fn install_coroutine_guards(lua: &Lua, deadline: &Arc<AtomicBool>) -> Result<(), SandboxError> {
     let coroutine: mlua::Table = lua.globals().get("coroutine")?;
     let original_create: mlua::Function = coroutine.get("create")?;
 
     // create: delegate, arm the fresh thread, return it unchanged.
     let create = original_create.clone();
     let deadline_for_create = Arc::clone(deadline);
-    let escalated_for_create = Arc::clone(escalated);
     coroutine.set(
         "create",
         lua.create_function(move |_lua, function: mlua::Function| {
             let thread: Thread = create.call(function).map_err(mlua::Error::external)?;
-            arm_thread_hook(&thread, &deadline_for_create, &escalated_for_create)
+            arm_thread_hook(&thread, &deadline_for_create)
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             Ok(thread)
         })?,
     )?;
 
-    // wrap: the same armed thread, resumed through a Rust closure replicating
-    // wrap semantics — yielded/returned values pass through, the coroutine's
-    // error raises at the wrap-call site, and resuming a dead thread errors.
+    // wrap: the same armed thread, wrapped by a Lua-level trampoline that
+    // replicates NATIVE wrap semantics — the resume result re-raises through
+    // `error(v, 0)`, which propagates the ORIGINAL error value. The previous
+    // Rust-side `Thread::resume` closure stringified non-string error objects
+    // through mlua's `pop_error` (`error({code=42})` surfaced as a flattened
+    // tostring string), diverging from the coroutine library's value-identity
+    // contract. Resuming a dead thread still errors, with the C library's
+    // own message.
+    let make_wrap: mlua::Function = lua
+        .load(
+            r"
+return function(co)
+  return function(...)
+    local r = table.pack(coroutine.resume(co, ...))
+    if r[1] then
+      return table.unpack(r, 2, r.n)
+    end
+    error(r[2], 0)
+  end
+end
+",
+        )
+        .eval()
+        .map_err(SandboxError::from)?;
     let create = original_create.clone();
     let deadline_for_wrap = Arc::clone(deadline);
-    let escalated_for_wrap = Arc::clone(escalated);
     coroutine.set(
         "wrap",
-        lua.create_function(move |lua, function: mlua::Function| {
+        lua.create_function(move |_lua, function: mlua::Function| {
             let thread: Thread = create.call(function).map_err(mlua::Error::external)?;
-            arm_thread_hook(&thread, &deadline_for_wrap, &escalated_for_wrap)
+            arm_thread_hook(&thread, &deadline_for_wrap)
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            lua.create_function(move |_lua, args: mlua::MultiValue| {
-                thread.resume::<mlua::MultiValue>(args)
-            })
+            make_wrap.call::<mlua::Function>(thread)
         })?,
     )?;
     Ok(())
 }
 
 /// Arms one Lua thread with the deadline hook — the same hook the main state
-/// runs, over the shared `deadline`/`escalated` flags (contract 227).
-fn arm_thread_hook(
-    thread: &Thread,
-    deadline: &Arc<AtomicBool>,
-    escalated: &Arc<AtomicBool>,
-) -> Result<(), SandboxError> {
+/// runs, over the shared `deadline` flag (contract 227).
+fn arm_thread_hook(thread: &Thread, deadline: &Arc<AtomicBool>) -> Result<(), SandboxError> {
     let deadline = Arc::clone(deadline);
-    let escalated = Arc::clone(escalated);
     thread
         .set_hook(
             mlua::HookTriggers::new().every_nth_instruction(256),
-            move |lua, debug| deadline_hook_body(lua, &deadline, &escalated, debug),
+            move |lua, debug| deadline_hook_body(lua, &deadline, debug),
         )
         .map_err(|e| SandboxError::Script(e.to_string()))
 }
 
 /// The instruction-hook body shared by the main state and every script
-/// thread: raises the timeout error when the deadline fired, escalating the
-/// CURRENT thread — main or coroutine; `Lua::current_thread()` returns the
-/// running one inside a hook — to an every-instruction hook on first fire so
+/// thread: when the deadline fired, the CURRENT thread — main or coroutine;
+/// `Lua::current_thread()` returns the running one inside a hook — escalates
+/// ITSELF to an every-instruction hook and the timeout error is raised, so
 /// `pcall` cannot swallow the timeout (contract 077 semantics, per thread).
-/// An escalation install failure is swallowed: the timeout error itself is
-/// still raised, so the kill classifies as `Limit` deterministically.
+///
+/// The escalation is UNCONDITIONAL (contract 227 review fix): every thread
+/// that observes the fired deadline installs its own per-instruction hook.
+/// The previous one-shot shared flag let a second thread's `pcall` loop catch
+/// the count-hook timeout forever after a first thread had consumed the
+/// escalation — the deadline hang returned through the back door. The install
+/// still runs at most once per thread: `set_hook` REPLACES this thread's
+/// hook, so the every-instruction body below never re-enters here. An install
+/// failure is swallowed: the timeout error itself is still raised, so the
+/// kill classifies as `Limit` deterministically.
 fn deadline_hook_body(
     lua: &Lua,
     deadline: &Arc<AtomicBool>,
-    escalated: &Arc<AtomicBool>,
     _debug: &mlua::debug::Debug,
 ) -> mlua::Result<mlua::VmState> {
     if deadline.load(Ordering::Relaxed) {
-        if !escalated.swap(true, Ordering::SeqCst) {
-            let deadline_again = Arc::clone(deadline);
-            let thread = lua.current_thread();
-            let _ = thread.set_hook(
-                mlua::HookTriggers::new().every_nth_instruction(1),
-                move |_lua, _debug| {
-                    if deadline_again.load(Ordering::Relaxed) {
-                        return Err(mlua::Error::RuntimeError(TIMEOUT_MESSAGE.to_owned()));
-                    }
-                    Ok(mlua::VmState::Continue)
-                },
-            );
-        }
+        let deadline_again = Arc::clone(deadline);
+        let thread = lua.current_thread();
+        let _ = thread.set_hook(
+            mlua::HookTriggers::new().every_nth_instruction(1),
+            move |_lua, _debug| {
+                if deadline_again.load(Ordering::Relaxed) {
+                    return Err(mlua::Error::RuntimeError(TIMEOUT_MESSAGE.to_owned()));
+                }
+                Ok(mlua::VmState::Continue)
+            },
+        );
         return Err(mlua::Error::RuntimeError(TIMEOUT_MESSAGE.to_owned()));
     }
     Ok(mlua::VmState::Continue)

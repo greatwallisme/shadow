@@ -1423,6 +1423,13 @@ impl EventKind {
                     // injection family's byte-for-byte replay promise
                     // (same shape as the 190 F4 alert arm).
                     | Self::FileChangeNotice { .. }
+                    // Contract 227 (2026-10-01 review fix): a Lua tool is
+                    // reachable from a subagent (`main_agent_only` is false),
+                    // so its run report carries a child origin — without this
+                    // arm the report `is_audit_event` declares audit-worthy
+                    // would be live-only, lost on replay and missing from the
+                    // audit projection (same shape as the two arms above).
+                    | Self::LuaRunReport { .. }
                     | Self::Error { .. }
             )
     }
@@ -3563,6 +3570,40 @@ mod tests {
         assert!(
             kind.persists_mid_turn(None),
             "the parent-face notice keeps persisting"
+        );
+    }
+
+    #[test]
+    fn test_lua_run_report_persists_from_child_origin() {
+        // Contract 227 (2026-10-01 review fix): a Lua tool is reachable from
+        // a subagent (`main_agent_only` is false), so its run report carries
+        // a child origin — live-only would lose the report `is_audit_event`
+        // declares audit-worthy, on the exact shape of the 190 F4 / 225 F7
+        // arms above.
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+            parent_call_id: None,
+        };
+        let kind = EventKind::LuaRunReport {
+            tool: "scraper".to_owned(),
+            call_id: Some("c1".to_owned()),
+            ok: true,
+            wall_ms: 33,
+            cpu_ms: Some(9),
+            memory_bytes: 2048,
+            error_kind: None,
+            error: None,
+            terminal_output: None,
+        };
+        assert!(
+            kind.persists_mid_turn(Some(&origin)),
+            "a child lua run report persists"
+        );
+        assert!(
+            kind.persists_mid_turn(None),
+            "the parent-face report keeps persisting"
         );
     }
 

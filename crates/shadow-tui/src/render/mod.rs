@@ -3184,19 +3184,21 @@ impl Model {
             }
             // Contract 227: a Lua run report renders as a compact notice
             // row (the FileChangeNotice family) — the run's cost shape
-            // only; the error body and terminal text never render as
-            // timeline content.
+            // only. A failure names the CLASSIFIED kind, and the error
+            // body and terminal text never render as timeline content
+            // (the 2026-10-01 review fix: this arm used to inline the raw
+            // error body, contradicting exactly that rule).
             EventKind::LuaRunReport {
                 ref tool,
                 ok,
                 wall_ms,
                 cpu_ms,
-                ref error,
+                ref error_kind,
                 ..
             } => {
-                let shape = match (ok, error) {
+                let shape = match (ok, error_kind) {
                     (true, _) => format!("lua run {tool}: ok"),
-                    (false, Some(error)) => format!("lua run {tool}: {error}"),
+                    (false, Some(kind)) => format!("lua run {tool}: {kind} failure"),
                     (false, None) => format!("lua run {tool}: failed"),
                 };
                 let face = if wall_ms > 0 {
@@ -9607,8 +9609,12 @@ mod tests {
         });
         let joined = render_lines(&mut model, 80, 20).join("\n");
         assert!(
-            joined.contains("lua run spinner: sandbox limit exceeded: script timed out"),
-            "the failed run names the classified error: {joined}"
+            joined.contains("lua run spinner: limit failure"),
+            "the failed run names the classified kind: {joined}"
+        );
+        assert!(
+            !joined.contains("script timed out"),
+            "the error body never renders as timeline content: {joined}"
         );
     }
 

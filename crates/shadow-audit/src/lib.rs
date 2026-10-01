@@ -169,11 +169,15 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // The 227 audit face: the fact is the script run's cost shape
             // (wall / CPU / memory, success or classified failure); the
             // error body and terminal text never enter the summary
-            // (contract 227 导出边 redaction).
-            let cpu = cpu_ms.map_or_else(|| "n/a".to_owned(), |ms| ms.to_string());
-            format!(
-                "lua_run_report: {tool} ok={ok} wall={wall_ms}ms cpu={cpu}ms mem={memory_bytes}B"
-            )
+            // (contract 227 导出边 redaction). An absent CPU sample formats
+            // as the standalone token `cpu=n/a` — the `ms` suffix belongs to
+            // the measured form only and must never glue onto the absent
+            // marker (contract 227 review fix).
+            let cpu = match cpu_ms {
+                Some(ms) => format!("cpu={ms}ms"),
+                None => "cpu=n/a".to_owned(),
+            };
+            format!("lua_run_report: {tool} ok={ok} wall={wall_ms}ms {cpu} mem={memory_bytes}B")
         }
         EventKind::DreamStarted { trigger } => {
             format!("dream_started ({trigger})")

@@ -447,7 +447,7 @@ fn test_session_version_three_registered_and_v2_loads() {
             3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27
         ],
-        "the v2->..->v28 identity steps apply"
+        "the v2->..->v27 identity steps apply"
     );
     assert_eq!(migrated.header["version"], 27);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
@@ -596,7 +596,7 @@ fn test_session_version6_registration_and_roundtrip() {
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
         27,
-        "changelog latest session version is the literal 26"
+        "changelog latest session version is the literal 27"
     );
     for kind in versioned_kinds() {
         let event = shadow_protocol::Event {
@@ -671,7 +671,7 @@ fn test_session_version_v13() {
     assert_eq!(
         migrated.applied,
         vec![13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
-        "exactly the v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v28 identity steps apply"
+        "exactly the v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 identity steps apply"
     );
     assert_eq!(migrated.header["version"], 27);
 }

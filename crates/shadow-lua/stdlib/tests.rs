@@ -1,5 +1,6 @@
 //! Tests for the cross-platform `shadow.*` stdlib (contract 016).
 
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -515,7 +516,6 @@ fn test_shadow_http_post_with_body_and_headers() {
     // Contract 081 third revision: the Lua bridge exposes the full
     // method/header/body surface of the single source — a local echo server
     // proves the POST body and custom header actually reach the wire.
-    use std::io::{Read as _, Write as _};
     let (sandbox, _guard) = sandbox(SandboxTier::Global);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener binds");
     let addr = listener.local_addr().expect("local addr");
@@ -592,4 +592,97 @@ fn test_shadow_http_forbidden_headers_rejected() {
             "the error names the offending key `{key}`: {message}"
         );
     }
+}
+
+#[test]
+fn test_http_headers_absent_accepted() {
+    // Contract 227 review fix: an ABSENT optional headers argument means "no
+    // headers", not a shape error — the header-less call forms predate the
+    // table-traversal revision and 081 pins the lua face as additive-only.
+    // A local echo server proves the requests actually go out with no
+    // headers attached.
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener binds");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let mut request_lines = Vec::new();
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().expect("accepts");
+            // The client keeps the socket open for the response, so the head
+            // terminator alone is not enough: drain the Content-Length body
+            // too before responding, or the late body bytes RST the client's
+            // response read.
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let head_end = loop {
+                let read = sock.read(&mut buf).expect("reads");
+                request.extend_from_slice(&buf[..read]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+            let content_length = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while request.len() < head_end + content_length {
+                let read = sock.read(&mut buf).expect("reads");
+                request.extend_from_slice(&buf[..read]);
+            }
+            request_lines.push(head.lines().next().expect("request line").to_owned());
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("writes");
+        }
+        request_lines
+    });
+    let port = addr.port();
+    for script in [
+        format!(r#"return shadow.http.get("http://127.0.0.1:{port}/x")"#),
+        format!(r#"return shadow.http.post("http://127.0.0.1:{port}/x", "payload")"#),
+        format!(r#"return shadow.http.request("PUT", "http://127.0.0.1:{port}/x", "body")"#),
+    ] {
+        let value = sandbox
+            .eval(&script)
+            .expect("the header-less form executes (absent headers are empty, not an error)");
+        assert!(
+            matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "ok"),
+            "the request round-trips: {value:?}"
+        );
+    }
+    let request_lines = server.join().expect("server joins");
+    assert_eq!(request_lines.len(), 3, "all three forms hit the wire");
+    assert!(
+        request_lines[0].starts_with("GET /x "),
+        "get without headers: {request_lines:?}"
+    );
+    assert!(
+        request_lines[1].starts_with("POST /x "),
+        "post without headers: {request_lines:?}"
+    );
+    assert!(
+        request_lines[2].starts_with("PUT /x "),
+        "request without headers: {request_lines:?}"
+    );
+}
+
+#[test]
+fn test_http_error_url_prefixed_once() {
+    // Contract 227 review fix: the single source prefixes its transport
+    // errors with the URL, so the lua face must never stack a second copy —
+    // the failure used to read `http://…: http://…: read failed`.
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    let error = sandbox
+        .eval(r#"return shadow.http.get("http://127.0.0.1:1/x")"#)
+        .expect_err("connection refused on the loopback discard port");
+    let message = error.to_string();
+    assert_eq!(
+        message.matches("http://127.0.0.1:1/x").count(),
+        1,
+        "the URL prefix lands exactly once: {message}"
+    );
 }

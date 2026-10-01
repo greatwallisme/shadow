@@ -14,6 +14,9 @@ satisfies: [REQ-SHADOW-012]
 ## 已定决策
 
 - 模块清单：`shadow.fs` / `shadow.path` / `shadow.process` / `shadow.http` / `shadow.json` / `shadow.regex` / `shadow.glob` / `shadow.time` / `shadow.env` / `shadow.terminal` / `shadow.hashing` / `shadow.strings` / `shadow.compression` / `shadow.os`
+  （2026-10-01 227 评审清偿：`shadow.http` 可选 headers 缺省形态按空 headers 执行——
+  None 与非 table 分流，081「lua 面只增不改」；错误消息 URL 前缀恰好一次——单源已带
+  `{url}: ` 前缀时 lua 面不再叠加）
 - 跨平台一致：同一脚本在 linux / macOS / windows 行为一致
 - 平台抽象：`shadow.process` 统一 cmd-vs-sh 抽象；`shadow.path` 处理路径分隔符
 - 安全边界：`shadow.*` 唯一白名单入口
@@ -51,6 +54,13 @@ satisfies: [REQ-SHADOW-012]
   假设 一个临时目录
   当 经 `shadow.fs` 写文件再读回
   那么 内容一致且清理临时目录
+
+场景: shadow.http 无头调用形态（评审清偿）
+  测试:
+    过滤: test_http_headers_absent_accepted
+    层级: 单元
+  当 以省略可选 headers 参数的形态调用 `shadow.http` 的 `get` / `post` / `request`
+  那么 按空 headers 执行而非具名拒绝（缺省与非 table 输入分流）
 
 ### Rule: cross-platform — 跨平台
 

@@ -1,0 +1,168 @@
+# shadow-lua — Lua 脚本工具使用指南
+
+Shadow 的 Lua 脚本面：在项目或全局目录放 `*.lua` 脚本，脚本调用 `shadow.register_tool`
+注册自定义工具，agent 启动时装载进工具表，模型即可像内建工具一样调用。
+运行时是 Lua 5.4（mlua，vendored 特性内嵌源码，三平台同源、零系统依赖）。
+
+## 1. 快速开始
+
+### 目录与信任级别
+
+| 目录 | 级别 | 说明 |
+| --- | --- | --- |
+| `~/.shadow/lua/*.lua` | Global | 操作员自己的脚本，全项目可用，不需要项目信任 |
+| `<项目>/.shadow/lua/*.lua` | Project | 随项目走的脚本，**只在项目受信时装载** |
+
+项目信任开关：启动前 `export SHADOW_TRUST_PROJECT=1`。不受信时项目脚本整体跳过，
+启动时会在 stderr 提示 `project lua tool scripts skipped`。
+
+### 两个开关（缺一不可）
+
+项目 `shadow.toml` 里同时打开：
+
+```toml
+[lua]
+enabled = true
+
+[flags]
+experimental_lua = true
+```
+
+两个开关全关且 `.shadow/lua/` 存在时，启动完全静默（当前无提示，脚本不会装载）。
+注意 `[flags]` 与 `[lua]` 都不是安全键，可以放项目层；凭证类配置仍须放
+`.shadow.local/shadow.toml` 或全局层。
+
+### 装载规则
+
+- 只扫描目录下扩展名为 `.lua` 的文件，按文件名排序逐个装载。
+- **每个脚本一个独立 VM**：脚本间注册互不冲突，但也不能互相访问。
+- 脚本在装载期执行一遍顶层代码——注册调用必须发生在装载期。
+- 某个脚本报错（语法错/运行错/没注册任何工具）只跳过该脚本，stderr 出具名诊断，
+  其余脚本照常装载。
+- 重名仲裁由注册表决定：内建工具名永远拒收；Global 装载在先、Project 在后，
+  Project 脚本可覆盖同名 Global 工具，覆盖行为会出诊断（双方来源具名）。
+
+## 2. 注册工具
+
+```lua
+shadow.register_tool(名字, 描述, 参数schema, function(args) ... end)
+```
+
+- `名字`：`[A-Za-z0-9_-]{1,64}`，形状不合格直接拒收并出诊断。
+- `描述`：给模型看的一句话说明。
+- `schema`：JSON Schema 形态的 Lua table，至少 `type = "object"`；
+  `properties`/`required` 写法照搬 JSON Schema。
+- 处理函数收一个 `args` table（模型给的参数已按 schema 转好）。
+
+完整最小示例（放在 `<项目>/.shadow/lua/notes.lua`）：
+
+```lua
+shadow.register_tool(
+  "notes_append",
+  "Append a line to notes.txt and return the file status as JSON",
+  {
+    type = "object",
+    properties = {
+      line = { type = "string", description = "the exact line to append" }
+    },
+    required = { "line" }
+  },
+  function(args)
+    local current = ""
+    local ok, existing = pcall(shadow.fs.read_file, "notes.txt")
+    if ok and type(existing) == "string" then current = existing end
+    shadow.fs.write_file("notes.txt", current .. args.line .. "\n")
+    shadow.terminal.write("appended: " .. args.line)
+    return shadow.json.encode({ ok = true })
+  end
+)
+```
+
+返回值形态：字符串原样给模型；table / number / boolean 自动 JSON 序列化
+（模型收到的是文本，不是 Lua 对象）。
+
+`shadow.register_hook` / `shadow.register_command` 也可注册，但当前工具通道只消费
+`register_tool`——前两者会被记录并在装载时出诊断（注册了也不生效）。
+
+## 3. 标准库（`shadow.*` 全 14 模块）
+
+前 12 个所有级别可用；`process` 与 `http` 是特权模块，**仅 Global 级（`~/.shadow/lua/`）**。
+
+| 模块 | 函数 | 说明 |
+| --- | --- | --- |
+| `shadow.fs` | `read_file(path)` / `write_file(path, content)` / `list_dir(path)` | 文件读写与列目录；**访问根 = 脚本所在目录**（`..`/绝对路径/盘符前缀被具名拒绝，symlink 逃逸同样被拒）；目标不存在时 `read_file` 报错而非返回 nil |
+| `shadow.path` | `join(a, b)` / `basename(p)` / `dirname(p)` | 跨平台路径拼接与拆分 |
+| `shadow.json` | `encode(value)` / `decode(text)` | JSON 序列化与解析 |
+| `shadow.regex` | `is_match(pattern, text)` / `find(pattern, text)` | 正则匹配与查找 |
+| `shadow.glob` | `expand(pattern)` | 在脚本目录根下展开 glob 模式 |
+| `shadow.time` | `now()` / `epoch()` | 当前时间 / Unix 秒 |
+| `shadow.env` | `get(name)` | 环境变量读取，默认拒绝、凭据名单永拒、白名单放行 |
+| `shadow.terminal` | `write(text)` | 输出通道：交互会话走进程 stdout；协议/TUI 会话被收进运行报告 |
+| `shadow.hashing` | `fnv1a(text)` | FNV-1a 哈希，返回 16 位十六进制 |
+| `shadow.strings` | `upper` / `lower` / `trim` / `split` / `join` | 字符串工具 |
+| `shadow.compression` | `gzip_compress(data)` / `gzip_decompress(data)` | gzip 压缩与解压 |
+| `shadow.os` | `platform()` | 平台名 |
+| `shadow.process`（Global） | `run(cmd)` / `run_with_timeout(cmd, seconds)` | 子进程执行，受沙箱超时钳位 |
+| `shadow.http`（Global） | `get(url [, headers])` / `post(url [, body] [, headers])` / `request(method, url [, body] [, headers])` | HTTP 客户端，headers 是 string→string 的 table |
+
+`shadow.http` 细节：非 2xx 状态即报错（错误带状态码，不返回响应体）；错误消息以
+`<url>: ` 前缀开头且只出现一次；`Host`/`Content-Length`/`Connection` 由宿主管理，
+脚本重复设置会被具名拒绝；连接与读取全程受沙箱超时钳位，黑洞地址不会挂死脚本。
+
+## 4. 沙箱边界（写脚本前必读）
+
+- **没有的东西**：Lua 的 `os`、`io`、`package`、`require`、`debug` 从装载根就不存在；
+  `print` 被移除（用 `shadow.terminal.write`）。一切系统能力走 `shadow.*` 白名单。
+- **可用的 Lua 自身库**：`table`、`string`、`math`、`coroutine`、`utf8`（`_G`/base 随之在位，
+  `pcall`/`tostring`/`select` 等常规函数可用）。
+- **协程可用且被沙箱接管**：`coroutine.create`/`coroutine.wrap` 创建的线程自动带 deadline
+  hook，超时照样击杀；错误对象跨 `wrap` 边界保持原值（`pcall` 拿回的是原 table，不是字符串）。
+- **文件访问根**：`shadow.fs`/`shadow.glob` 的根是**脚本所在目录**，不是项目根——想在项目根
+  读写，路径里自己 `..` 上去是不行的，把文件放在脚本旁边即可。
+- **资源上限（当前为内建默认值，不可配置）**：
+  - 指令 deadline：5 秒。任何脚本（含协程、含 `shadow.http`/`shadow.process` 的原生阻塞调用）
+    超过 5 秒被强制终止；
+  - 内存上限：32 MB；
+  - `shadow.terminal.write` 与错误消息各自截断到 2048 字节（带 `(truncated)` 标记）。
+
+## 5. 工具调用与运行报告
+
+模型每次调用脚本工具：
+
+- 调用在阻塞线程池执行，不占用 async worker；同一脚本的多个工具串行（共享一个 VM）。
+- 脚本输出是外部内容，进入模型上下文前过注入防御清洗（数据边界包裹）。
+- 每次调用产生一条 `lua_run_report` 事件落会话 JSONL，**成功失败都有**：
+
+| 字段 | 含义 |
+| --- | --- |
+| `ok` | true/false |
+| `wall_ms` / `cpu_ms` | 墙钟与该线程 CPU 耗时（毫秒；亚毫秒截 0；CPU 在无平台时钟时为 null） |
+| `memory_bytes` | 运行结束时的 VM 内存用量 |
+| `error_kind` | `limit`（超时/内存击杀）或 `script`（脚本自身报错） |
+| `error` | 分类后的错误消息（帽内） |
+| `terminal_output` | 本次调用 `shadow.terminal.write` 的文本（帽内，per-run 排水不串线） |
+
+超时击杀时模型收到的错误是 `sandbox limit exceeded: script timed out`，回合继续、VM 可复用；
+TUI 只显示分类（如 `lua run spin_forever: limit failure`），错误原文与脚本输出不渲染上时间线；
+审计导出只载代价形状（ok/wall/cpu/mem），不载错误体。
+
+## 6. 排错
+
+| 现象 | 原因与处置 |
+| --- | --- |
+| 工具没出现在模型工具表 | 查双开关、`SHADOW_TRUST_PROJECT=1`、文件扩展名是否 `.lua`、`register_tool` 是否在装载期被调到 |
+| 启动 stderr 有 `lua tool script: …` | 该脚本装载失败被跳过（语法错/运行错/未注册工具），按消息修脚本，其余脚本不受影响 |
+| `attempt to index a nil value`（`os.`/`io.` 开头） | 装载根白名单：改用 `shadow.time`/`shadow.fs` 等替代面 |
+| `http headers must be a table…` | headers 传了非 table（缺省不传是合法的，等于无自定义头） |
+| `http header \`X\` is set by shadow itself…` | 该键由宿主管理（Host/Content-Length/Connection），不能覆盖 |
+| 脚本莫名被杀 | 5 秒 deadline；协程内死循环、黑洞 HTTP 都会被杀，错误带 `script timed out` |
+
+## 7. 代码位置（改动时看这里）
+
+| 面 | 位置 |
+| --- | --- |
+| VM 构建/装载根白名单/deadline hook/运行报告 | `crates/shadow-lua/src/sandbox.rs` |
+| 工具桥接与注册仲裁 | `crates/shadow-lua/src/tool.rs`、`crates/shadow-lua/src/register.rs` |
+| 14 模块实现 | `crates/shadow-lua/stdlib/`（`fs.rs`/`process.rs`/`util.rs`/`text.rs`/`http.rs`；注意 stdlib 在 crate 根、不在 `src/` 内，这是 016 允许变更边界特意如此） |
+| CLI 装配（目录扫描/信任门/装载警告） | `crates/shadow-cli/src/run.rs` 的 `wire_lua_into_registry*` |
+| 合约 | `specs/shadow-015-lua-runtime.spec.md`、`specs/shadow-016-lua-stdlib.spec.md`、`specs/shadow-227-lua-sandbox-deadline-class-contract.spec.md` |

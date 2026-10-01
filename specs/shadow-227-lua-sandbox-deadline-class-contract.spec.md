@@ -45,10 +45,15 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
 
 - **类级不变量**：`deadline` 对一切 Lua 执行路径不可逃逸——主线程、`coroutine.create`、
   `coroutine.wrap`、嵌套协程、协程内 pcall 吞噬全部在 instruction hook 覆盖内
+  （2026-10-01 评审清偿：escalation 逐线程各自升级——每个观测到 deadline 的线程都把自己
+  升为 per-instruction，共享一次性升级旗标退役；否则第二个线程的 pcall 循环会永久捕获
+  count-hook 的可捕超时错误，deadline 挂死回归）
 - **协程覆盖机制**：sandbox 安装期 shadow `coroutine.create`/`coroutine.wrap`（保存原实现
   委托调用），新线程经 mlua `Thread::set_hook` 装 deadline hook；escalation 经
   `Lua::current_thread()` + `Thread::set_hook` 升级 per-instruction（077 escalation 语义
-  逐线程复刻）；`deadline`/`escalated` 旗标全沙箱共享
+  逐线程复刻；2026-10-01 评审清偿：`deadline` 旗标全沙箱共享、升级逐线程各自发生）
+  ——`wrap` 面经 Lua 层 trampoline 复刻原生语义（resume 后 `error(v, 0)` 重抛**原错误值**，
+  非 Rust 侧 resume：mlua `pop_error` 会把非字符串错误对象摊平为 tostring 串）
 - **装载根白名单**：`Lua::new_with(StdLib::TABLE | STRING | MATH | COROUTINE | UTF8, ..)`——
   io/os/package/require 从装载根不存在；mlua 无 BASE 常量且 `_G`/base 库无条件装载
   （raw.rs:142），print/dofile/load 由 hide-list 承担；`os.date`/`os.clock`/`os.getenv`
@@ -60,7 +65,12 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
 - **宿主暴露面**：`LuaSandbox` 每 run 出 `SandboxRunReport`（墙钟 + per-thread CPU time +
   `used_memory` + Limit/Script 分类错误 + per-run drain 的 terminal 文本字节帽）；工具
   通道经 `ToolContext` 报告槽（每调用先排空防串线）→ `ToolCallOutcome.lua_report` →
-  `EventKind::LuaRunReport` wire v27 专属词汇落会话 JSONL
+  `EventKind::LuaRunReport` wire v27 专属词汇落会话 JSONL（2026-10-01 评审清偿：报告排水
+  不分成败臂——`call` 结果与报告同出 spawn_blocking，失败运行同样出报告且 `ok=false`/
+  `error_kind`/`error` 生产可达；error 消息字节帽与 terminal 帽同形；墙钟取点先于 watchdog
+  join，join 等待不入墙钟；子代理 origin 报告入 `persists_mid_turn` 持久化臂（225
+  FileChangeNotice 同形），audit-in 承诺全场景兑现；TUI 通知行只渲染 `error_kind` 分类，
+  错误原文与 terminal 文本同样不作为时间线内容）
 - **CPU time 取平台真值，零新增第三方依赖**：linux `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
   （libc 既有依赖）、macos mach `thread_info` 自声明 FFI、windows `GetThreadTimes`
   （workspace `windows-sys` 增 feature，非新依赖）；采样点在 VM 执行线程（arm/finish 同线程）
@@ -68,9 +78,10 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
   迁移步 + rollout redact 穷尽臂 + audit summary 臂 + TUI dim 渲染 + 155 record-sample
   资产 + 计数钉三族（225 的 v26 同款全套仪式）
 - **P4 批**：`SandboxError::Path` 变体删除；watchdog 原子序收敛 `Relaxed`（正确性由 join
-  happens-before 承载，escalated swap 保持原序）；`header_pairs` 改 mlua 表遍历（整数键
-  具名拒绝，string→string 语义收紧）；`shadow.json` 往返键型限界文档化+行为钉；
-  `LUA_VERSION` 测试同源钉（断言拼常量，单一手写点）
+  happens-before 承载；2026-10-01 评审清偿：升级随一次性旗标退役，全沙箱无 SeqCst 点）；
+  `header_pairs` 改 mlua 表遍历（整数键具名拒绝，string→string 语义收紧；缺省形态——
+  未传 headers——按空 headers 执行，None 与非 table 分流，081 只增不改）；`shadow.json`
+  往返键型限界文档化+行为钉；`LUA_VERSION` 测试同源钉（断言拼常量，单一手写点）
 
 ## 边界
 
@@ -123,6 +134,21 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
     层级: 单元
   当 协程再 resume 子协程死循环
   那么 仍在 deadline 内被杀（hook 覆盖链不因嵌套断裂）
+
+场景: 第二线程 pcall 循环不再逃逸 deadline（评审清偿）
+  测试:
+    过滤: test_pcall_loop_on_second_thread_still_killed
+    层级: 单元
+  当 协程先观测到 deadline 并升级后，主线程以 pcall 循环反复捕获 count-hook 超时错误
+  那么 主线程在自身下一次 hook 触发时也升级 per-instruction 并被击杀（升级逐线程各自发生，
+    调用限 5s 内返回 Limit）
+
+场景: wrap 错误对象保真（评审清偿）
+  测试:
+    过滤: test_shadowed_wrap_preserves_error_object
+    层级: 单元
+  当 协程体内 `error({code=42})` 且调用方以 pcall 捕获
+  那么 捕获值仍是原 table（`.code == 42`，非 tostring 摊平串）
 
 场景: 协程 shadow 不改 wrap 语义
   测试:
@@ -211,6 +237,43 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
   当 内建工具在 Lua 工具之后运行
   那么 无 LuaRunReport 事件（报告槽每调用先排空，不误挂前一调用）
 
+场景: 失败运行同样出报告且不串线（评审清偿）
+  测试:
+    过滤: test_failing_lua_tool_emits_run_report
+    层级: 单元
+  当 脚本工具先 `shadow.terminal.write` 再抛错，随后同沙箱另一工具成功运行
+  那么 失败调用报告槽携带 `ok=false`/`error_kind`/帽内 terminal 文本，成功调用只携带自身
+    报告（失败路径排水，历史累积不归到后继成功运行）
+
+场景: 报告错误消息字节帽（评审清偿）
+  测试:
+    过滤: test_lua_report_error_message_capped
+    层级: 单元
+  当 脚本以超长错误串失败
+  那么 报告 `error` 在帽内截断（与 terminal 帽同形，wire 面无无界字符串）
+
+场景: 墙钟采样先于 watchdog join（评审清偿）
+  测试:
+    过滤: test_wall_sampled_before_watchdog_join_structural
+    层级: 单元
+  当 静态扫描 sandbox.rs 的 run 收尾面
+  那么 ended 取点先于 `finish_run` 且 `finish_run` 不再调 `started.elapsed()`（join 等待不入墙钟）
+
+场景: 子代理来源报告持久化（评审清偿）
+  测试:
+    过滤: test_lua_run_report_persists_from_child_origin
+    层级: 单元
+  当 `persists_mid_turn` 收到带子代理 origin 的 `LuaRunReport`
+  那么 返回 true（225 FileChangeNotice 同形；audit-in 承诺全场景兑现）
+
+场景: mac CPU FFI 布局字段齐全（评审清偿）
+  测试:
+    过滤: test_mach_thread_basic_info_layout_structural
+    层级: 单元
+  当 静态扫描 sandbox.rs 的 macos cfg 臂
+  那么 `ThreadBasicInfo` 含 `run_state` 与 `suspend_count` 字段（count 与
+    THREAD_BASIC_INFO_COUNT 对齐，防 KERN_INVALID_ARGUMENT 恒败致 CPU 面静默缺席）
+
 场景: per-thread CPU time 平台采样非零
   测试:
     过滤: test_thread_cpu_time_sampling
@@ -230,7 +293,8 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
     过滤: test_tui_renders_lua_run_report
     层级: 单元
   当 LuaRunReport 事件到达渲染层
-  那么 以 dim 行渲染（FileChangeNotice 通知行同族）
+  那么 以 dim 行渲染（FileChangeNotice 通知行同族；失败臂只出 `error_kind` 分类，
+    错误原文与 terminal 文本不渲染）
 
 场景: rollout redact 臂清洗脚本面
   测试:

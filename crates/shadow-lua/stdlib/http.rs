@@ -28,16 +28,16 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
     let http = lua.create_table()?;
     http.set("get", {
         let timeout = sandbox_timeout;
-        lua.create_function(move |lua, (url, headers): (String, Option<Value>)| {
-            let headers = header_pairs(lua, headers)?;
+        lua.create_function(move |_lua, (url, headers): (String, Option<Value>)| {
+            let headers = header_pairs(headers)?;
             request_text("GET", &url, &headers, None, timeout)
         })?
     })?;
     http.set("post", {
         let timeout = sandbox_timeout;
         lua.create_function(
-            move |lua, (url, body, headers): (String, Option<String>, Option<Value>)| {
-                let headers = header_pairs(lua, headers)?;
+            move |_lua, (url, body, headers): (String, Option<String>, Option<Value>)| {
+                let headers = header_pairs(headers)?;
                 request_text("POST", &url, &headers, body.as_deref(), timeout)
             },
         )?
@@ -45,14 +45,14 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
     http.set("request", {
         let timeout = sandbox_timeout;
         lua.create_function(
-                move |lua,
+                move |_lua,
                       (method, url, body, headers): (
                     String,
                     String,
                     Option<String>,
                     Option<Value>,
                 )| {
-                    let headers = header_pairs(lua, headers)?;
+                    let headers = header_pairs(headers)?;
                     request_text(&method, &url, &headers, body.as_deref(), timeout)
                 },
             )?
@@ -60,7 +60,12 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
     Ok(http)
 }
 
-/// Normalizes the optional Lua headers table into single-source pairs. The
+/// Normalizes the optional Lua headers table into single-source pairs. An
+/// ABSENT argument (`None` — mlua maps a missing trailing arg to nil) means
+/// "no headers", NOT a shape error: the header-less call forms
+/// (`shadow.http.get(url)`, `post(url, body)`, `request(m, u, b)`) predate
+/// this module's revision and 081 pins the lua face as additive-only
+/// (contract 227 review fix). Only a PRESENT non-table value is rejected. The
 /// table must map strings to strings; framing keys managed by the single
 /// source are rejected by name.
 ///
@@ -69,8 +74,11 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
 /// (`{[10]="x"}` arriving as the same pair as `{["10"]="x"}`) and array-ified
 /// contiguous integer tables before the shape check could reject them — the
 /// key type is now inspected directly on the Lua face.
-fn header_pairs(_lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, String)>, mlua::Error> {
-    let Some(Value::Table(table)) = headers else {
+fn header_pairs(headers: Option<Value>) -> Result<Vec<(String, String)>, mlua::Error> {
+    let Some(headers) = headers else {
+        return Ok(Vec::new());
+    };
+    let Value::Table(table) = headers else {
         return Err(mlua::Error::RuntimeError(
             "http headers must be a table of string keys and string values".to_owned(),
         ));
@@ -81,14 +89,14 @@ fn header_pairs(_lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, Strin
         let Value::String(name) = key else {
             return Err(mlua::Error::RuntimeError(format!(
                 "http header keys must be strings (got {})",
-                lua_value_face(&key)
+                key.type_name()
             )));
         };
         let name = name.to_string_lossy();
         let Value::String(text) = value else {
             return Err(mlua::Error::RuntimeError(format!(
                 "http header `{name}` must map to a string (got {})",
-                lua_value_face(&value)
+                value.type_name()
             )));
         };
         let text = text.to_string_lossy();
@@ -107,23 +115,6 @@ fn header_pairs(_lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, Strin
     Ok(pairs)
 }
 
-/// The Lua-level type name of a value, for named rejections (contract 227).
-fn lua_value_face(value: &Value) -> &'static str {
-    match value {
-        Value::Nil => "nil",
-        Value::Boolean(_) => "boolean",
-        Value::LightUserData(_) => "light userdata",
-        Value::Integer(_) => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Table(_) => "table",
-        Value::Function(_) => "function",
-        Value::UserData(_) => "userdata",
-        Value::Thread(_) => "thread",
-        _ => "value",
-    }
-}
-
 /// Performs one request and returns the body text; a non-2xx status is an
 /// error carrying the status code, never a body (the standing lua-bridge
 /// contract). The connect and every read are bounded by the sandbox timeout
@@ -137,7 +128,19 @@ fn request_text(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<String, mlua::Error> {
-    let to_runtime = |message: String| mlua::Error::RuntimeError(format!("{url}: {message}"));
+    // The single source prefixes its transport errors with the URL itself;
+    // only its parse family (a garbage server response) arrives without one.
+    // Prefix EXACTLY ONCE — stacking a second copy produced
+    // `http://…: http://…: read failed` (contract 227 review fix).
+    let prefix = format!("{url}: ");
+    let to_runtime = |message: String| {
+        let text = if message.starts_with(&prefix) {
+            message
+        } else {
+            format!("{prefix}{message}")
+        };
+        mlua::Error::RuntimeError(text)
+    };
     let borrowed: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
