@@ -10,6 +10,22 @@ use std::time::{Duration, Instant};
 
 use notify::Watcher as _;
 
+/// True for the WRITE-family event kinds the reload flow cares about.
+/// `Modify(Metadata)` (atime/chmod) and the whole `Access` family are
+/// deliberately excluded — they are the self-trigger noise class.
+fn is_write_family(kind: notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(
+                notify::event::ModifyKind::Any
+                    | notify::event::ModifyKind::Data(_)
+                    | notify::event::ModifyKind::Name(_)
+            )
+    )
+}
+
 /// A debounced watcher over one directory tree.
 #[derive(Debug)]
 pub struct DebouncedWatcher {
@@ -91,7 +107,21 @@ impl DebouncedWatcher {
                 .max(Duration::from_millis(1));
             loop {
                 match event_rx.recv_timeout(tick) {
-                    Ok(Ok(event)) => core.on_event(started.elapsed(), event.paths),
+                    Ok(Ok(event)) => {
+                        // The write-family gate (contract 228, 2026-10-02
+                        // smoke fix): only data writes / creates / removals
+                        // / renames reach the debouncer. Read-family noise
+                        // (Access/Open — fired by EVERY directory traversal,
+                        // including the reload round's own rescans) and
+                        // metadata-only churn (atime updates) are dropped:
+                        // without the gate the round's own reads re-trigger
+                        // the next round — a self-sustaining loop at the
+                        // debouncer cadence (live-smoke proven: one touch
+                        // produced 113 zero-change rounds).
+                        if is_write_family(event.kind) {
+                            core.on_event(started.elapsed(), event.paths);
+                        }
+                    }
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         // The stream has been quiet for `tick`; the core decides

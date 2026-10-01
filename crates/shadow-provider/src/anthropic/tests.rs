@@ -821,6 +821,51 @@ fn test_is_warmed_up_removed() {
 }
 
 #[test]
+fn test_warmup_request_prefix_is_legal() {
+    // Contract 228 (2026-10-02 review fix): the reload face's warm-up
+    // request — the live system prompt, the FULL tool table and a
+    // trailing user message — builds a body whose messages END on a user
+    // turn (the 094 truncation contract: a legal cacheable prefix exists,
+    // so the request reaches the wire) and whose tools block reaches the
+    // wire (cache order tools → system → messages: a tools-less warm-up
+    // would warm a prefix no real turn shares). The reload face's
+    // original system-only shape deterministically took the
+    // no-legal-prefix zero-dispatch arm instead.
+    let provider = provider();
+    let request = ChatRequest {
+        model: provider.model().to_owned(),
+        messages: vec![
+            ChatMessage::text("system", "the composed session system prompt"),
+            ChatMessage::text("user", "warm-up"),
+        ],
+        tools: Some(vec![serde_json::json!({
+            "name": "bash",
+            "description": "run a shell command",
+            "input_schema": {"type": "object"}
+        })]),
+        max_tokens: None,
+        stream: false,
+        skip_cache_write: false,
+    };
+    let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
+    let messages = body["messages"].as_array().expect("messages on the wire");
+    assert_eq!(
+        messages.last().and_then(|message| message["role"].as_str()),
+        Some("user"),
+        "the messages end on a user turn: {messages:?}"
+    );
+    assert!(
+        body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.len() == 1),
+        "the tool table reaches the wire: {}",
+        body["tools"]
+    );
+    let prefix_end = super::warmup_message_prefix(messages);
+    assert_eq!(prefix_end, Some(messages.len()), "a legal prefix exists");
+}
+
+#[test]
 fn test_warmup_status_observable() {
     // The public warm-up observability face survives the dead-surface cleanup
     // (contract 103): since the 2026-09-25 review (PR-10) it also has a

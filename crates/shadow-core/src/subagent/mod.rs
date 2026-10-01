@@ -84,6 +84,8 @@ pub enum SubagentError {
 /// The definition a subagent spawns from: everything the runtime needs to run
 /// a child with restricted permissions, without depending on the layered
 /// loader (contract 018 owns discovery; this is the runtime view of it).
+/// Adding a spawn-path field extends [`fingerprint_spec`] in this file —
+/// the reload diff hashes through it (contract 228).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentSpec {
     /// The agent name the parent requested.
@@ -2072,6 +2074,32 @@ pub(crate) fn builtin_default_spec() -> SubagentSpec {
         description: DEFAULT_SUBAGENT_DESCRIPTION.to_owned(),
         ..SubagentSpec::new(DEFAULT_SUBAGENT_NAME)
     }
+}
+
+/// Fingerprints one spawnable spec (contract 228): every field the spawn
+/// path consumes — an edit to any of them must register as a reload change.
+/// Lives beside the struct (2026-10-02 review fix): a spawn-path field added
+/// to [`SubagentSpec`] extends THIS function in the same file, never a
+/// hand-locked copy in a downstream crate. The same `fnv1a` single source
+/// the persisted fingerprints use.
+#[must_use]
+pub fn fingerprint_spec(spec: &SubagentSpec) -> u64 {
+    shadow_protocol::fnv1a(
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            spec.name,
+            spec.description,
+            spec.allowed_tools.join(","),
+            spec.disallowed_tools.join(","),
+            spec.permission_mode,
+            spec.max_turns
+                .map(|turns| turns.to_string())
+                .unwrap_or_default(),
+            spec.required_mcp_servers.join(","),
+            spec.system_prompt.as_deref().unwrap_or("")
+        )
+        .as_bytes(),
+    )
 }
 
 /// Bridges one custom agent definition (contract 018) into a spawnable

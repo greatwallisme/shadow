@@ -380,6 +380,7 @@ async fn assemble_driver(
         &wired_context,
         config.as_ref(),
         startup_profile,
+        false,
     )?;
     // The ONE memory-aware assembly (contract 160, the same call the CLI
     // entries make): renders the AGENTS.md chain, `[project] instructions`,

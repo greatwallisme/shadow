@@ -81,6 +81,41 @@ satisfies: [REQ-SHADOW-012]
   由本约在 shadow-core 侧承载
   <!-- lint-ack: decision-coverage — 测试钉点处置决策，行为面由「进行中的子代理不被重载打断」场景承载 -->
 
+- **2026-10-02 评审清偿（efdf4ce 评审 18 findings，`.planning/2026-10-01-efdf4ce-review/`）**：
+  - `agents 类 diff=customs 作用域`：diff 基线与 swap 都不触及装配面固有的
+    `内置 default spec`（`general-purpose`，`DEFAULT_SUBAGENT_NAME` 保留名）——
+    内置头由装配面持有、重扫面永不产出保留名；swap 后目录表 = default 头 + customs，
+    裸 `task` 兜底名不因重载漂移
+  - `watcher 触发面收窄`：项目 skills 树（`**/SKILL.md`）+ 项目 agents 树（`**/*.md`）
+    + 两份配置文件（`shadow.toml`、`.shadow.local/shadow.toml`）——全树任意位置的
+    SKILL.md/`agents` 目录不触发（零变更通知噪音根除）；配置文件信号驱动
+    `「/reload 以应用」提示行`（安全门不变，提示可达，spec 场景「修改权限键出提示行」
+    在生产触发面真实可达）
+  - `watcher 死亡面`：检测线程任何退出（创建失败含 inotify 上限耗尽 / 通道断开）→
+    消费面`一次性告警并退役`接收臂（select 臂 `Ready(None)` 每轮通选热旋根除）；
+    `Minimal 会话不武装 watcher`（207 零后台面，interactive spawn 点 profile 门）
+  - `config 类基线推进`：`ReloadOutcome` 携 applied 后的配置文本，应用回合推进
+    调用面基线（二次 `/reload` 零重放、改回原样重应用，`session allowlist` 不再被
+    幻影重换装清空）；auto 面提示行每次编辑至多一次（提示后采纳观测文本）
+  - `hooks fire 门`：config_change 仅在 hooks 快照`实际换装成功`后派发——auto 面
+    （永不换装）与被拒回合（破损 TOML / 解析失败保持旧值）不 fire
+  - `预热请求形状`：`warm-up 请求=系统 prompt+全量工具表+合法 user 结尾`
+    （Anthropic 缓存序 tools→system→messages，094 裁剪要求 user 结尾——system-only
+    请求必落零派发臂）；预热失败出警告行不再静默（`let _` 吞错退役）
+  - `config_change payload 摘要`：`HookContext.message` = `ReloadReport::summary_text`
+    （spec 决策「payload 携带变更摘要」兑现；「无自由文本通道」旧注释退役）
+  - `非重载面告警`：`run`/`serve` 启动装配对 `config_change` 钩子段出「本会话无
+    生产者、钩子不会 fire」告警（不拒绝——拒绝面已全局退役，告警恢复 184 F2 的
+    可观测性而不回退 228 放行）
+  - `类型化拒绝判定`：skills/agents 重扫诊断分流为解析错误与信任提示两通道
+    （`SkillsRescan`/`AgentsRescan` 类型化结构），整类拒绝只看解析错误通道——
+    「匹配显示文本子串」的判定面退役
+  - `settings 键仅报告不应用`：HotReload 级 settings 键变更出「本轮不应用」说明行
+  - `rpc 基线`：传真实 boot 配置文本基线（`None` 全 Added 幻影根除）；skills 基线走
+    discovery-only 面（不重复构建提示层文本）
+  - `槽位 poison 恢复式`：hooks 槽与 skill gate 锁 poison 走 `into_inner` 恢复
+    （不静默禁用、不引入 panic 新模态）
+
 
 ## 边界
 
@@ -270,3 +305,110 @@ satisfies: [REQ-SHADOW-012]
   当 检查 reload 面
   那么 子命令与 `.shadow/reload-fingerprints.json` baseline 机制均已删除
     并且 034 契约快照同步（若钉有该面）
+
+### Rule: reload-review — 2026-10-02 评审清偿语义修正
+
+场景: agents 类 diff 不触及装配面内置 default spec
+  测试:
+    过滤: test_reload_agent_class_scoped_to_customs
+    层级: 集成
+  假设 生产装配的运行时目录表以内置 default spec 为头（无自定义 agent）
+  当 提交 /reload（磁盘零变更）
+  那么 摘要各类计数为零（default 不幻报 deleted）
+    并且 default spec 在 swap 后仍可解析、裸 task 兜底名不漂移
+    并且 新增一个 custom agent 的 reload 只报该 custom
+
+场景: 配置文件编辑唤醒 watcher 出提示行
+  测试:
+    过滤: test_watcher_signals_config_change_for_hint
+    层级: 集成
+  假设 交互会话武装了 watcher
+  当 磁盘上修改 shadow.toml 的权限键并越过稳定阈值
+  那么 watcher 信号驱动自动回合且出「/reload 以应用」提示行
+    并且 权限模型保持装配期原样（安全门不变）
+
+场景: watcher 谓词限项目树与两份配置文件
+  测试:
+    过滤: test_watcher_relevant_path
+    层级: 单元
+  假设 watcher 触发判定
+  当 全树任意位置的 SKILL.md 或 agents 目录外的 markdown 变更
+  那么 仅项目 skills 树、项目 agents 树与两份配置文件触发
+    并且 docs/agents/、node_modules/ 等树外路径不触发
+
+场景: 检测线程死亡消费面告警并退役
+  测试: test_reload_watcher_death_signals_closed_channel
+  假设 watcher 创建失败（目录不可观察）
+  当 检测线程退出且通道关闭
+  那么 接收端读到关闭信号（消费面据此一次性告警并退役该臂）
+    并且 通道关闭不产生任何变更信号
+
+场景: Minimal 会话不武装 watcher
+  测试: test_minimal_session_never_arms_reload_watcher
+  假设 interactive 装配面源码
+  当 检查 watcher 武装点
+  那么 Minimal profile 在 spawn 点前置返回（207 零后台面）
+    并且 接收臂带存在性前置（通道关闭即退役）
+
+场景: config 基线随应用回合推进
+  测试:
+    过滤: test_reload_config_baseline_advances_on_apply
+    层级: 集成
+  假设 权限键在会话启动后被修改且已 /reload 应用
+  当 无进一步磁盘变更再次提交 /reload
+  那么 摘要为零（不幻影重报）且权限模型不重换装（allowlist 保留）
+    并且 config_change 钩子不重复 fire
+
+场景: 改回原样重应用不脱钩
+  测试:
+    过滤: test_reload_revert_to_baseline_reapplies
+    层级: 集成
+  假设 权限键修改已应用（会话基线=修改后文本）
+  当 磁盘改回启动前原样并提交 /reload
+  那么 权限模型按磁盘原样重建（不报零变更）
+
+场景: auto 面 config 提示行同一漂移至多一次
+  测试:
+    过滤: test_watcher_config_hint_fires_once_per_edit
+    层级: 集成
+  假设 auto 面已对一次配置漂移出过提示行
+  当 后续 watcher 信号驱动新自动回合（漂移文本未变且未应用）
+  那么 不再重复提示行（独立文本闩，diff 基线不受污染）
+    并且 手动 /reload 应用后新漂移重新提示
+
+场景: hooks 快照未换装不派发 config_change
+  测试: test_config_change_hook_fires_only_on_applied_swap
+  假设 会话配置了 config_change 命令钩子
+  当 auto 面观测到 hooks 段变更（或破损 TOML 被拒）
+  那么 钩子不 fire（旧快照不谎报已重载）
+    并且 手动 /reload 实际换装后才 fire
+
+场景: 预热请求以合法前缀发起
+  测试: test_warmup_request_prefix_is_legal
+  假设 provider 侧 warm-up 裁剪语义（094）
+  当 重载面构造的预热请求（系统 prompt+工具表+user 结尾）进入 build_body
+  那么 消息表以 user 结尾（合法可缓存前缀存在）且工具表在 wire body 上
+
+场景: 预热失败出警告行
+  测试: test_reload_warmup_failure_surfaces_warning
+  假设 provider 具备预热能力但预热请求失败
+  当 重载应用完成
+  那么 失败行进摘要（不静默、不出成功提示行）
+
+场景: 非重载 face 启动告警 config_change 无生产者
+  测试: test_config_change_hook_without_producer_warns
+  假设 run/serve 装配面解析出 config_change 钩子段
+  当 启动装配
+  那么 出「本会话无生产者、钩子不会 fire」告警（不拒绝装载）
+
+场景: 类型化拒绝判定不误拒信任提示
+  测试: test_reload_untrusted_hint_does_not_reject
+  假设 未信任项目的 skills 树存在候选
+  当 提交 /reload
+  那么 信任提示行照发但不触发整类拒绝（提示与解析错误分流）
+
+场景: 不可读 skill 候选拒绝整类
+  测试: test_reload_unreadable_skill_rejects_class
+  假设 skills 树存在不可读候选（IO 失败族）
+  当 提交 /reload
+  那么 整类拒绝且旧定义保持（与解析失败同通道，不经显示文本判定）

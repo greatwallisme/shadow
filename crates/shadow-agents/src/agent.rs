@@ -90,7 +90,10 @@ impl AgentPriority {
     }
 }
 
-/// A resolved custom agent definition (contract 018).
+/// A resolved custom agent definition (contract 018). The spawn-surface
+/// fingerprint consumed by the hot-reload diff lives in shadow-config's
+/// `reload_agents` (contract 228) — a field added to the spawn path extends
+/// that fingerprint in the same round.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentDefinition {
     /// `name` (required).

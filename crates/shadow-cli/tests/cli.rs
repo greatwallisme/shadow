@@ -76,6 +76,26 @@ fn test_unreachable_hook_event_rejected_before_provider() {
 }
 
 #[test]
+fn test_config_change_hook_without_producer_warns() {
+    // Contract 228 (2026-10-02 review fix): the config_change acceptance is
+    // global (the rejection retired), but the producer lives only in the
+    // interactive / rpc faces — the run face surfaces a startup warning
+    // instead of loading a hook that would never fire (the 184 F2
+    // observability, restored without reverting the acceptance).
+    let (dir, _guard) = temp_root_with_config("[hooks.config_change]\ncommand = \"echo x\"\n");
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("hooks.config_change has no producer"),
+        "the producer-less face warns on stderr: {stderr}"
+    );
+}
+
+#[test]
 fn test_broken_toml_surfaces_parse_error() {
     // Contract 184 F5 revision: a broken local-layer TOML is a HARD error —
     // the launch reports the config failure instead of masking it with the

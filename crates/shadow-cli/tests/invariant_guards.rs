@@ -2091,3 +2091,46 @@ fn test_rpc_arms_reload_watcher_structural() {
         "the detect thread is the single source both faces arm through"
     );
 }
+
+#[test]
+fn test_minimal_session_never_arms_reload_watcher() {
+    // Contract 228 (2026-10-02 review fix): Minimal starts ZERO background
+    // faces (contract 207) — the extension watcher is gated at the spawn
+    // point, the select arm carries an existence precondition, and a dead
+    // detection thread retires the arm after ONE warning (a closed channel
+    // resolves instantly and would otherwise win every select — the
+    // 97afaf5 F2 hot-loop shape).
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interactive.rs"),
+    )
+    .expect("interactive source reads");
+    assert!(
+        source.contains("let reload_signal_rx = if startup_profile.is_minimal() {"),
+        "the watcher spawn is gated on the Minimal profile"
+    );
+    assert!(
+        source.contains("}, if reload_signal_rx.is_some() => {"),
+        "the select arm carries the existence precondition"
+    );
+    assert!(
+        source.contains("extension watcher unavailable; skill/agent/config auto-apply disabled"),
+        "a dead detection thread warns once before the arm retires"
+    );
+    let reload_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/reload.rs"),
+    )
+    .expect("reload source reads");
+    assert!(
+        reload_source.contains("Minimal never calls this"),
+        "the spawn face documents the Minimal gate"
+    );
+    let rpc_source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc.rs"),
+    )
+    .expect("rpc source reads");
+    assert!(
+        rpc_source
+            .contains("extension watcher unavailable; skill/agent/config auto-apply disabled"),
+        "the rpc consumer retires with a stderr line, never silently"
+    );
+}

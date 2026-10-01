@@ -1898,8 +1898,49 @@ pub(crate) fn discover_agent_specs_for_profile(
     trusted: bool,
     startup_profile: shadow_protocol::StartupProfile,
 ) -> (Vec<shadow_core::subagent::SubagentSpec>, Vec<String>) {
+    let rescan = discover_agent_specs_typed(cwd, global_dir, trusted, startup_profile);
+    let mut warnings = rescan
+        .errors
+        .into_iter()
+        .map(|error| format!("agent definition: {error}"))
+        .collect::<Vec<_>>();
+    for name in rescan.reserved_skips {
+        warnings.push(format!(
+            "agent `{name}` ignored (the built-in spec owns that name)"
+        ));
+    }
+    (rescan.specs, warnings)
+}
+
+/// The typed agent rescan (contract 228, 2026-10-02 review fix): the
+/// discovery facts split into PARSE/load failures (`errors` — a non-empty
+/// vec rejects the reload class) and reserved-name skips
+/// (`reserved_skips` — persistent boot conditions, never a rejection), so
+/// the reload face never re-derives control flow from display-text
+/// matching.
+pub(crate) struct AgentsRescan {
+    /// The bridged spawnable specs (customs only — discovery never yields
+    /// the reserved built-in default name).
+    pub specs: Vec<shadow_core::subagent::SubagentSpec>,
+    /// Parse / load failures (the class-rejection channel).
+    pub errors: Vec<String>,
+    /// Reserved-name skips (observability only).
+    pub reserved_skips: Vec<String>,
+}
+
+/// [`discover_agent_specs_for_profile`] with the diagnostics kept typed.
+pub(crate) fn discover_agent_specs_typed(
+    cwd: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
+    trusted: bool,
+    startup_profile: shadow_protocol::StartupProfile,
+) -> AgentsRescan {
     if startup_profile.is_minimal() {
-        return (Vec::new(), Vec::new());
+        return AgentsRescan {
+            specs: Vec::new(),
+            errors: Vec::new(),
+            reserved_skips: Vec::new(),
+        };
     }
     let mut loader = shadow_agents::AgentLoader::new();
     if let Some(global) = global_dir {
@@ -1915,16 +1956,11 @@ pub(crate) fn discover_agent_specs_for_profile(
     let reserved = [shadow_core::subagent::DEFAULT_SUBAGENT_NAME];
     let mut specs = Vec::new();
     let skipped = shadow_core::subagent::merge_agent_specs(&mut specs, &registry, &reserved);
-    let mut warnings = errors
-        .into_iter()
-        .map(|error| format!("agent definition: {error}"))
-        .collect::<Vec<_>>();
-    for name in skipped {
-        warnings.push(format!(
-            "agent `{name}` ignored (the built-in spec owns that name)"
-        ));
+    AgentsRescan {
+        specs,
+        errors: errors.into_iter().collect(),
+        reserved_skips: skipped,
     }
-    (specs, warnings)
 }
 
 /// Emits the contract-164 discovery warnings to stderr (the startup
@@ -1990,12 +2026,14 @@ pub(crate) fn apply_hooks(
     agent: &mut shadow_core::agent::AgentLoop,
     wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
     config: Option<&shadow_config::Config>,
+    reload_producer: bool,
 ) -> Result<(), String> {
     apply_hooks_for_profile(
         agent,
         wired_context,
         config,
         shadow_protocol::StartupProfile::Full,
+        reload_producer,
     )
 }
 
@@ -2011,8 +2049,27 @@ pub(crate) fn apply_hooks_for_profile(
     wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
     config: Option<&shadow_config::Config>,
     startup_profile: shadow_protocol::StartupProfile,
+    reload_producer: bool,
 ) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
+    // The 228 contract retired the config_change REJECTION globally, but the
+    // producer exists only in the session faces that run the reload apply
+    // (interactive / rpc). A producer-less face would load the section and
+    // never fire it — the exact silent-dead-config harm the 184 F2 rejection
+    // existed to prevent — so those faces surface a startup warning instead
+    // (observability without reverting the acceptance).
+    if !reload_producer {
+        for entry in &entries {
+            if entry.event == "config_change" {
+                err_out(
+                    "shadow: warning: hooks.config_change has no producer in this session face; \
+                     the hook will not fire (it only fires from the reload apply face in \
+                     interactive / rpc sessions)",
+                );
+                break;
+            }
+        }
+    }
     if entries.is_empty() {
         return Ok(());
     }
@@ -3069,19 +3126,66 @@ pub(crate) fn skills_layer_with_diagnostics(
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> (String, Vec<String>, Vec<shadow_skills::Skill>) {
-    let loader = shadow_skills::SkillLoader::new(cwd, global_dir, trusted);
-    let (discovered, errors) = loader.discover();
-    let mut diagnostics: Vec<String> = errors
+    let rescan = skills_rescan(cwd, global_dir, trusted);
+    let mut diagnostics: Vec<String> = rescan
+        .errors
         .iter()
         .map(|error| format!("shadow: warning: skill skipped: {error}"))
         .collect();
     // The hint body is single-sourced on the loader; only the stderr prefix
     // is a run-mode concern (interactive assembles its timeline-notice form
     // from the same body).
-    if let Some(hint) = loader.untrusted_skip_diagnostic() {
+    if let Some(hint) = rescan.untrusted_hint {
         diagnostics.push(format!("shadow: warning: {hint}"));
     }
-    let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = discovered
+    (
+        skills_listing_layer(&rescan.skills),
+        diagnostics,
+        rescan.skills,
+    )
+}
+
+/// The typed skills rescan (contract 228, 2026-10-02 review fix): the
+/// discovery facts with the class-rejection signal TYPED — parse /
+/// unreadable failures in `errors`, the trust-gated skip hint separate —
+/// so the reload face never re-derives control flow from display-text
+/// matching.
+pub(crate) struct SkillsRescan {
+    /// The discovered skills (the reload diff baseline candidates).
+    pub skills: Vec<shadow_skills::Skill>,
+    /// Parse / unreadable failures: a non-empty vec REJECTS the reload
+    /// class (the previous definitions stay effective).
+    pub errors: Vec<String>,
+    /// The untrusted-project skip hint (observability, never a rejection —
+    /// a trust-gated skip must not masquerade as a failure, contract 086).
+    pub untrusted_hint: Option<String>,
+}
+
+/// The single discovery walk behind [`skills_layer_with_diagnostics`]:
+/// discovery only, no listing-text build — the rpc reload baseline
+/// fingerprints the discovery without rebuilding prompt text it never
+/// renders (the walk itself is shared with the assembly face's own walk by
+/// design: the assembly face does not expose its typed result).
+pub(crate) fn skills_rescan(
+    cwd: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
+    trusted: bool,
+) -> SkillsRescan {
+    let loader = shadow_skills::SkillLoader::new(cwd, global_dir, trusted);
+    let (skills, errors) = loader.discover();
+    let untrusted_hint = loader.untrusted_skip_diagnostic();
+    SkillsRescan {
+        skills,
+        errors,
+        untrusted_hint,
+    }
+}
+
+/// The model-facing skills listing layer (only model-invocable skills
+/// enter the listing), extracted so the reload face rebuilds it exactly
+/// when the class applied — never eagerly per rescan.
+pub(crate) fn skills_listing_layer(skills: &[shadow_skills::Skill]) -> String {
+    let entries: Vec<shadow_core::prompt::SkillListingEntry<'_>> = skills
         .iter()
         .filter(|skill| skill.model_invocable())
         .map(|skill| shadow_core::prompt::SkillListingEntry {
@@ -3092,11 +3196,7 @@ pub(crate) fn skills_layer_with_diagnostics(
             source_path: &skill.source_path,
         })
         .collect();
-    (
-        shadow_core::prompt::skill_listing_layer(&entries),
-        diagnostics,
-        discovered,
-    )
+    shadow_core::prompt::skill_listing_layer(&entries)
 }
 
 /// Persists the terminal events of a failed turn, so the prompt already
@@ -3530,6 +3630,7 @@ pub async fn run(
         &wired_context,
         config.as_ref(),
         effective_profile,
+        false,
     ) {
         return fail(json, &e, 2);
     }
@@ -11814,6 +11915,7 @@ mod tests {
             &wired_context,
             Some(&config),
             shadow_protocol::StartupProfile::Minimal,
+            false,
         )
         .expect("hooks assemble");
         minimal.inject("run the tool").expect("injects");
@@ -11835,6 +11937,7 @@ mod tests {
             &wired_context,
             Some(&config),
             shadow_protocol::StartupProfile::Full,
+            false,
         )
         .expect("hooks assemble");
         full.inject("run the tool").expect("injects");
@@ -12569,6 +12672,7 @@ mod tests {
             &wired_context,
             Some(&config),
             shadow_protocol::StartupProfile::Full,
+            false,
         )
         .expect("hooks assemble");
         agent.inject("run the tool").expect("injects");

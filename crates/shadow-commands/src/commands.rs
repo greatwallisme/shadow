@@ -123,7 +123,8 @@ pub enum Builtin {
     /// `/reload`: rescan and apply hot-reload scopes (contract 228).
     /// Host-driven like `/effort` — the interactive loop intercepts the
     /// line at `route_submit` and runs the reload apply face (skills /
-    /// agents / permissions / hooks / commands); this builtin only serves
+    /// agents / permissions / hooks; the Command class stays a reserved
+    /// primitive with no production rescan); this builtin only serves
     /// non-interactive dispatchers with the usage summary.
     Reload,
 }
@@ -143,7 +144,7 @@ impl Builtin {
             Self::Effort => "Show or set the reasoning effort level",
             Self::Rewind => "Rewind files and/or conversation to a checkpoint",
             Self::Experimental => "Browse and toggle experimental feature flags",
-            Self::Reload => "Rescan skills, agents, permissions, hooks and commands",
+            Self::Reload => "Rescan skills, agents, permissions and hooks",
         }
     }
 }
@@ -322,7 +323,7 @@ impl CommandDispatcher {
                 // Contract 228: the reload apply face lives in the
                 // interactive loop (it holds the session handles); a
                 // non-interactive dispatcher has nothing to reload into.
-                "reload: interactive only — run /reload in the session to rescan skills,                  agents, permissions, hooks and commands"
+                "reload: interactive only — run /reload in the session to rescan skills, agents, permissions and hooks"
                     .to_owned(),
             ),
         }

@@ -634,6 +634,7 @@ async fn build_agent(
         &wired_context,
         config.as_ref(),
         effective_profile,
+        true,
     )?;
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
@@ -961,12 +962,24 @@ async fn run_tui(
     // Contract 228 reload baseline: the raw project config text as read at
     // boot — the config-class diff baseline for the `/reload` arm (a fresh
     // read at reload time compares against THIS snapshot, never against a
-    // re-derived view).
+    // re-derived view). Both baselines ADVANCE with a clean apply round
+    // (2026-10-02 review fix), so they stay mutable loop state.
     let config_text = std::fs::read_to_string(tool_context.cwd.join("shadow.toml")).ok();
     let local_config_text =
         std::fs::read_to_string(tool_context.cwd.join(".shadow.local").join("shadow.toml")).ok();
     let (skills, skill_errors) = discover_skills(startup_profile, project_trusted);
-    let reload_signal_rx = crate::reload::spawn_extension_reload_watcher(tool_context.cwd.clone());
+    // Contract 207 Minimal gate (2026-10-02 review fix): a Minimal session
+    // starts ZERO background faces, so the extension watcher is never
+    // armed — the `Option` also carries the retire signal for the select
+    // arm below (a closed channel disables it after one warning).
+    let reload_signal_rx = if startup_profile.is_minimal() {
+        None
+    } else {
+        Some(crate::reload::spawn_extension_reload_watcher(
+            tool_context.cwd.clone(),
+        ))
+    };
+    let hinted_config_text = None;
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
     }
@@ -1001,6 +1014,7 @@ async fn run_tui(
             no_approve,
             project_trusted,
             reload_signal_rx,
+            hinted_config_text,
             flags: flags.as_deref(),
             recaller_shared: recaller.clone(),
             memory_arms: &memory_arms,
@@ -3418,14 +3432,26 @@ struct TuiLoop<'a> {
     /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
     /// boot (`None` when no project file existed), the boot `--no-approve`
     /// fold and the boot project-trust gate — the diff baseline and the
-    /// rebuild inputs the `/reload` arm consumes.
+    /// rebuild inputs the `/reload` arm consumes. Both text baselines
+    /// advance with a clean apply round (2026-10-02 review fix), so a
+    /// second `/reload` diffs against the last APPLIED state, never the
+    /// boot snapshot.
     config_text: Option<String>,
     local_config_text: Option<String>,
     no_approve: bool,
     project_trusted: bool,
     /// Contract 228: the extension watcher's detection signal (the thread
-    /// only DETECTS; the idle arm applies — the loop decides).
-    reload_signal_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// only DETECTS; the idle arm applies — the loop decides). `None`
+    /// under Minimal (never armed) or after the detection thread died
+    /// (the arm retires after one warning — a closed channel would
+    /// otherwise resolve instantly and win every select, the 97afaf5 F2
+    /// hot-loop shape).
+    reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    /// Contract 228 (2026-10-02 smoke fix): the config drift text the auto
+    /// face last hinted about — the same drift never re-hints, while the
+    /// diff baseline stays independent so `/reload` can still apply it.
+    /// Cleared by a clean manual apply.
+    hinted_config_text: Option<String>,
     /// Contract 221: the session's runtime feature flags (`None` under the
     /// Minimal profile, contract 207) — the `/experimental` arm's state.
     flags: Option<&'a shadow_flags::FlagState>,
@@ -3506,11 +3532,12 @@ async fn event_loop(
         runtime_effort,
         branch,
         mut skills,
-        config_text,
-        local_config_text,
+        mut config_text,
+        mut local_config_text,
         no_approve,
         project_trusted,
         mut reload_signal_rx,
+        mut hinted_config_text,
         recaller_shared,
         memory_arms,
         mut mcp_background,
@@ -3877,7 +3904,29 @@ async fn event_loop(
             }
             // The extension watcher's detection signal (contract 228): the
             // apply runs in the wake handler below, never in the thread.
-            _ = reload_signal_rx.recv() => IdleWake::AutoReload,
+            // The arm future rides `pending()` when retired so a consumed
+            // receiver can never resolve instantly and spin the loop (the
+            // 97afaf5 F2 shape; the precondition skips polling entirely).
+            reload_signal = async {
+                match reload_signal_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if reload_signal_rx.is_some() => {
+                if reload_signal.is_none() {
+                    // The detection thread is gone (creation failure —
+                    // inotify limits, unreadable cwd — or channel close):
+                    // warn once and retire the arm.
+                    model.warn_notice(
+                        "extension watcher unavailable; skill/agent/config auto-apply disabled"
+                            .to_owned(),
+                    );
+                    reload_signal_rx = None;
+                    IdleWake::Debounce
+                } else {
+                    IdleWake::AutoReload
+                }
+            }
         };
         let event = match idle {
             IdleWake::Debounce => {
@@ -3919,6 +3968,7 @@ async fn event_loop(
                     baseline_skills: &skills,
                     config_text: config_text.as_deref(),
                     local_config_text: local_config_text.as_deref(),
+                    hinted_config_text: hinted_config_text.as_deref(),
                     no_approve,
                     runtime_mode: *runtime_mode,
                     profile: model.startup_profile,
@@ -3937,9 +3987,19 @@ async fn event_loop(
                 // The baseline advances ONLY with an applied class
                 // (contract 228): a rejected round keeps the previous
                 // definitions, so the next detection must still diff
-                // against them.
+                // against them. The auto face also CONSUMES config drift
+                // observations (hint-once-per-edit, 2026-10-02 review fix).
                 if let Some(applied) = outcome.applied_skills {
                     skills = applied;
+                }
+                if let Some(text) = outcome.applied_config_text {
+                    config_text = Some(text);
+                }
+                if let Some(text) = outcome.applied_local_config_text {
+                    local_config_text = Some(text);
+                }
+                if let Some(text) = outcome.hinted_config_text {
+                    hinted_config_text = Some(text);
                 }
                 // Applied in the wake arm; the head-of-loop draw renders
                 // the new state (the same re-entry the Memory arm takes).
@@ -4800,8 +4860,9 @@ async fn event_loop(
                     &mut rename_target,
                     &mut rewind_checkpoints,
                     &mut skills,
-                    config_text.as_deref(),
-                    local_config_text.as_deref(),
+                    &mut config_text,
+                    &mut local_config_text,
+                    &mut hinted_config_text,
                     no_approve,
                     project_trusted,
                     runtime_mode,
@@ -4928,8 +4989,9 @@ async fn event_loop(
                                             &mut rename_target,
                                             &mut rewind_checkpoints,
                                             &mut skills,
-                                            config_text.as_deref(),
-                                            local_config_text.as_deref(),
+                                            &mut config_text,
+                                            &mut local_config_text,
+                                            &mut hinted_config_text,
                                             no_approve,
                                             project_trusted,
                                             runtime_mode,
@@ -5238,8 +5300,9 @@ async fn submit_route(
     rename_target: &mut Option<String>,
     rewind_checkpoints: &mut Vec<shadow_rollout::CheckpointFact>,
     skills: &mut Vec<shadow_skills::Skill>,
-    config_text: Option<&str>,
-    local_config_text: Option<&str>,
+    config_text: &mut Option<String>,
+    local_config_text: &mut Option<String>,
+    hinted_config_text: &mut Option<String>,
     no_approve: bool,
     project_trusted: bool,
     runtime_mode: &shadow_tui::render::PermissionMode,
@@ -5653,8 +5716,9 @@ async fn submit_route(
                 tool_context,
                 layers: mcp_background.layers.clone(),
                 baseline_skills: skills.as_slice(),
-                config_text,
-                local_config_text,
+                config_text: config_text.as_deref(),
+                local_config_text: local_config_text.as_deref(),
+                hinted_config_text: hinted_config_text.as_deref(),
                 no_approve,
                 runtime_mode: *runtime_mode,
                 profile: command_profile,
@@ -5672,9 +5736,24 @@ async fn submit_route(
             }
             // The baseline advances ONLY with an applied class — a
             // rejected round keeps the previous definitions as the diff
-            // baseline (the auto arm takes the same discipline).
+            // baseline (the auto arm takes the same discipline). The
+            // config baselines advance over a clean apply round too, so a
+            // second `/reload` diffs against the last APPLIED state
+            // (2026-10-02 review fix).
             if let Some(applied) = outcome.applied_skills {
                 *skills = applied;
+            }
+            let applied_clean = outcome.applied_config_text.is_some();
+            if let Some(text) = outcome.applied_config_text {
+                *config_text = Some(text);
+            }
+            if let Some(text) = outcome.applied_local_config_text {
+                *local_config_text = Some(text);
+            }
+            if applied_clean {
+                // A clean apply consumed the drift: the hint latch opens
+                // for the next edit.
+                *hinted_config_text = None;
             }
             return RouteOutcome::Handled;
         }
@@ -19349,8 +19428,9 @@ mod tests {
             &mut rename_target,
             &mut rewind_checkpoints,
             &mut Vec::new(),
-            None,
-            None,
+            &mut None,
+            &mut None,
+            &mut None,
             false,
             false,
             &shadow_tui::render::PermissionMode::Ask,

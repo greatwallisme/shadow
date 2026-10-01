@@ -2595,6 +2595,31 @@ impl AgentLoop {
         serde_json::from_slice(schema_bytes).unwrap_or_else(|_| self.registry.schema())
     }
 
+    /// The reload face's warm-up request (contract 228): the live system
+    /// prompt and the FULL serialized tool table — the stable prefix real
+    /// turns reuse (the Anthropic cache order is tools → system → messages)
+    /// — closed by a synthetic trailing user message, which the 094 warm-up
+    /// truncation requires (`messages` must end on a user turn). A
+    /// system-only request would deterministically hit the provider's
+    /// no-legal-prefix zero-dispatch arm and never reach the wire, and a
+    /// tools-less one would warm a prefix no real turn shares.
+    #[must_use]
+    pub fn warm_up_request(&self) -> shadow_provider::ChatRequest {
+        let mut messages = Vec::new();
+        if let Some(prompt) = self.context_manager.system_prompt() {
+            messages.push(shadow_provider::ChatMessage::text("system", prompt));
+        }
+        messages.push(shadow_provider::ChatMessage::text("user", "warm-up"));
+        shadow_provider::ChatRequest {
+            model: self.provider.model().to_owned(),
+            messages,
+            tools: Some(self.tools_from_schema(&self.schema_bytes())),
+            max_tokens: None,
+            stream: false,
+            skip_cache_write: false,
+        }
+    }
+
     /// Fingerprints the wire prefix this turn's request extends, built from
     /// the same [`ContextManager`] prefix the request serializes (system
     /// prompt + current date + tool schema). The fingerprint and the wire

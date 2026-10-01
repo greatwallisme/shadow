@@ -28,8 +28,14 @@ pub(super) fn new_slot() -> HookSlot {
 }
 
 /// Clones the installed runner out of the slot, `None` when unconfigured.
+/// A poisoned lock RECOVERS through `into_inner` (the same discipline
+/// `SubagentRuntime::set_specs` uses): one panicked holder must never
+/// permanently disable the whole hook dispatch chain.
 fn slot_read(slot: &HookSlot) -> Option<Arc<shadow_hooks::HookRunner>> {
-    slot.read().ok().and_then(|guard| guard.clone())
+    slot.read().map_or_else(
+        |poisoned| poisoned.into_inner().clone(),
+        |guard| guard.clone(),
+    )
 }
 
 /// The shared trail handle: the `Arc` moves into spawned observability
@@ -752,8 +758,9 @@ impl AgentLoop {
     /// assembly owns the loop as `&mut`.
     pub fn enable_hooks(&mut self, runner: shadow_hooks::HookRunner) {
         let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        if let Ok(mut guard) = self.hooks.write() {
-            *guard = stored;
+        match self.hooks.write() {
+            Ok(mut guard) => *guard = stored,
+            Err(poisoned) => *poisoned.into_inner() = stored,
         }
     }
 
@@ -765,8 +772,9 @@ impl AgentLoop {
     /// holds the loop as an `Arc`.
     pub fn swap_hooks(&self, runner: shadow_hooks::HookRunner) {
         let stored = (!runner.is_empty()).then(|| Arc::new(runner));
-        if let Ok(mut guard) = self.hooks.write() {
-            *guard = stored;
+        match self.hooks.write() {
+            Ok(mut guard) => *guard = stored,
+            Err(poisoned) => *poisoned.into_inner() = stored,
         }
     }
 
@@ -781,8 +789,13 @@ impl AgentLoop {
     /// True when a runner is installed. The emit_event zero-overhead
     /// bypass reads this instead of the bare `Option` field — the swap
     /// slot's shared lock replaces the plain field read (contract 228).
+    /// Poison recovers (see [`slot_read`]): the bypass never degrades a
+    /// panicked-once slot into a permanent hook-less session.
     pub(super) fn hooks_installed(&self) -> bool {
-        self.hooks.read().is_ok_and(|guard| guard.is_some())
+        self.hooks.read().map_or_else(
+            |poisoned| poisoned.into_inner().is_some(),
+            |guard| guard.is_some(),
+        )
     }
 
     /// The exit reaper (contract 184 F4 revision): reaps completed AND

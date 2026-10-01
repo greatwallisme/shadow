@@ -11,8 +11,6 @@
 //! permission model, settings, hooks and commands only move through the
 //! operator's explicit `/reload`.
 
-use shadow_protocol::fnv1a;
-
 /// The reload outcome: operator-facing lines split by severity, the change
 /// summary headline and whether the system prompt moved (the warm-up gate).
 #[derive(Debug, Default)]
@@ -29,6 +27,22 @@ pub(crate) struct ReloadOutcome {
     /// or the class was REJECTED (an invalid candidate keeps the previous
     /// definitions — the caller keeps its baseline).
     pub applied_skills: Option<Vec<shadow_skills::Skill>>,
+    /// The config baselines to adopt after this round (2026-10-02 review
+    /// fix): `Some` ONLY when the MANUAL face cleanly applied the config
+    /// classes — the caller's baseline advances so a second `/reload`
+    /// diffs against the last APPLIED state. The AUTO face never adopts
+    /// (its observation must stay invisible to the diff, or the manual
+    /// route the hint points to would find nothing to apply — live-smoke
+    /// proven). `None` keeps the caller's baseline (broken document,
+    /// nothing changed).
+    pub applied_config_text: Option<String>,
+    /// The local-layer twin of [`Self::applied_config_text`].
+    pub applied_local_config_text: Option<String>,
+    /// The drift text the auto face just HINTED about (2026-10-02 smoke
+    /// fix): the caller latches it so the SAME drift text hints at most
+    /// once — a latch separate from the diff baseline, which must keep
+    /// seeing the drift until the manual route applies it.
+    pub hinted_config_text: Option<String>,
 }
 
 /// Everything the apply face needs from the live session. The route arm
@@ -49,6 +63,12 @@ pub(crate) struct ReloadFace<'a> {
     /// the trusted local layer, so the diff baseline must cover both files
     /// or a local-layer edit reads as invisible.
     pub local_config_text: Option<&'a str>,
+    /// The drift text the auto face last HINTED about (`None` = nothing
+    /// hinted yet): the same drift text never re-hints (the caller
+    /// latches through [`ReloadOutcome::hinted_config_text`]). A latch
+    /// ONLY — the diff baseline stays independent so the manual route can
+    /// always see the drift.
+    pub hinted_config_text: Option<&'a str>,
     /// The boot `--no-approve` fold, feeding the permission-model rebuild.
     pub no_approve: bool,
     /// The runtime display mode, mapped back to the approval-mode string
@@ -85,29 +105,6 @@ fn mode_string(mode: shadow_tui::render::PermissionMode) -> &'static str {
     }
 }
 
-/// Fingerprints one spawnable spec (contract 228): every field the spawn
-/// path consumes — an edit to any of them must register as a change. The
-/// same `fnv1a` single source the persisted fingerprints use.
-#[must_use]
-fn fingerprint_spec(spec: &shadow_core::subagent::SubagentSpec) -> u64 {
-    fnv1a(
-        format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
-            spec.name,
-            spec.description,
-            spec.allowed_tools.join(","),
-            spec.disallowed_tools.join(","),
-            spec.permission_mode,
-            spec.max_turns
-                .map(|turns| turns.to_string())
-                .unwrap_or_default(),
-            spec.required_mcp_servers.join(","),
-            spec.system_prompt.as_deref().unwrap_or("")
-        )
-        .as_bytes(),
-    )
-}
-
 /// Runs one `/reload` apply round.
 #[allow(
     clippy::too_many_lines,
@@ -118,14 +115,19 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     let cwd = face.tool_context.cwd.clone();
 
     // ---- rescan: skills -------------------------------------------------
-    let (skills_layer, skill_warnings, discovered_skills) =
-        crate::run::skills_layer_with_diagnostics(
-            &cwd,
-            face.global_skills_dir.clone(),
-            face.project_trusted,
-        );
-    for warning in &skill_warnings {
-        outcome.warnings.push(warning.clone());
+    // The typed rescan (2026-10-02 review fix): the class-rejection signal
+    // is the raw error channel — never a display-text match — and the
+    // trust-gated skip hint rides its own observability channel.
+    let crate::run::SkillsRescan {
+        skills: discovered_skills,
+        errors: skill_errors,
+        untrusted_hint: skill_hint,
+    } = crate::run::skills_rescan(&cwd, face.global_skills_dir.clone(), face.project_trusted);
+    for error in &skill_errors {
+        outcome.warnings.push(format!("skill skipped: {error}"));
+    }
+    if let Some(hint) = &skill_hint {
+        outcome.warnings.push(hint.clone());
     }
     let old_skills: Vec<(String, u64)> = face
         .baseline_skills
@@ -153,30 +155,59 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     );
 
     // ---- rescan: agents -------------------------------------------------
-    let (fresh_specs, agent_warnings) = crate::run::discover_agent_specs_for_profile(
+    // CUSTOMS-SCOPED diff (2026-10-02 review fix): the assembled catalogue
+    // carries the built-in default spec as its head (assembly-owned,
+    // `DEFAULT_SUBAGENT_NAME` reserved — discovery never yields it), so the
+    // unfiltered diff would phantom-report it deleted every round and the
+    // swap would evict it from the runtime. Both diff sides drop the
+    // reserved name, and the swap list preserves the assembly's default
+    // spec ahead of the re-scanned customs.
+    let crate::run::AgentsRescan {
+        specs: fresh_specs,
+        errors: agents_rescan_errors,
+        reserved_skips: agent_reserved_skips,
+    } = crate::run::discover_agent_specs_typed(
         &cwd,
         face.global_agents_dir.clone(),
         face.project_trusted,
         face.profile,
     );
-    for warning in &agent_warnings {
-        outcome.warnings.push(warning.clone());
+    for error in &agents_rescan_errors {
+        outcome.warnings.push(format!("agent definition: {error}"));
     }
-    let old_agents: Vec<(String, u64)> = face
+    for name in &agent_reserved_skips {
+        outcome.warnings.push(format!(
+            "agent `{name}` ignored (the built-in spec owns that name)"
+        ));
+    }
+    let snapshot_specs = face
         .tool_context
         .subagent
         .as_ref()
-        .map(|runner| {
-            runner
-                .specs_snapshot()
-                .iter()
-                .map(|spec| (spec.name.clone(), fingerprint_spec(spec)))
-                .collect()
-        })
+        .map(|runner| runner.specs_snapshot())
         .unwrap_or_default();
+    let default_head = snapshot_specs
+        .iter()
+        .find(|spec| spec.name == shadow_core::subagent::DEFAULT_SUBAGENT_NAME)
+        .cloned();
+    let old_agents: Vec<(String, u64)> = snapshot_specs
+        .iter()
+        .filter(|spec| spec.name != shadow_core::subagent::DEFAULT_SUBAGENT_NAME)
+        .map(|spec| {
+            (
+                spec.name.clone(),
+                shadow_core::subagent::fingerprint_spec(spec),
+            )
+        })
+        .collect();
     let new_agents: Vec<(String, u64)> = fresh_specs
         .iter()
-        .map(|spec| (spec.name.clone(), fingerprint_spec(spec)))
+        .map(|spec| {
+            (
+                spec.name.clone(),
+                shadow_core::subagent::fingerprint_spec(spec),
+            )
+        })
         .collect();
     let agent_changes = shadow_config::reload::compute_changes(
         shadow_config::reload::ReloadKind::Agent,
@@ -220,13 +251,19 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
             _ => Vec::new(),
         },
     );
-    if face.auto && !config_changes.is_empty() {
-        // The auto face never applies the config classes (the security
-        // gate); a changed document surfaces the manual-route hint instead.
+    // The auto face never applies the config classes (the security gate);
+    // a changed document surfaces the manual-route hint — latched on the
+    // OBSERVED TEXT (2026-10-02 smoke fix): the same drift never re-hints,
+    // while the DIFF BASELINE stays untouched so the manual route the hint
+    // points to still sees the drift. The manual face adopts at the end of
+    // a clean apply round.
+    let mut config_apply_clean = fresh_config.is_some();
+    if face.auto && !config_changes.is_empty() && face.hinted_config_text != fresh_text.as_deref() {
         outcome.infos.push(
             "config changed on disk; run /reload to apply settings, permissions and hooks"
                 .to_owned(),
         );
+        outcome.hinted_config_text = fresh_text.clone();
     }
     let permission_changed = config_changes
         .iter()
@@ -236,23 +273,18 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         .any(|change| change.kind == shadow_config::reload::ReloadKind::Hook);
 
     // ---- apply: skills (gate entries + listing layer) -------------------
-    // The rejection face (contract 228): a discovery skip means a candidate
-    // failed to parse — the whole class is REJECTED and the previous
-    // definitions stay effective (the same all-or-nothing the diff
-    // primitives pin). The untrusted hint names the same "skipped" token
-    // but never carries the "skill skipped:" error prefix, so it does not
-    // false-reject.
-    let skill_rejected = skill_warnings
-        .iter()
-        .any(|warning| warning.contains("skill skipped:"));
+    // The rejection face (contract 228, typed since 2026-10-02): any parse
+    // or unreadable failure in the error channel rejects the whole class —
+    // the previous definitions stay effective (the same all-or-nothing the
+    // diff primitives pin); the untrusted skip hint is observability, never
+    // a rejection. The reject fires even when the computed diff is empty:
+    // discovery dropped the broken file, so the diff cannot tell a broken
+    // NEW skill from a broken EDIT of an existing one.
+    let skill_rejected = !skill_errors.is_empty();
     let skills_changed = !skill_changes.is_empty() && !skill_rejected;
     if skill_rejected {
-        // The reject fires on ANY skipped candidate even when the computed
-        // diff is empty: discovery dropped the broken file, so the diff
-        // cannot tell a broken NEW skill from a broken EDIT of an existing
-        // one — the only safe reading is "the class is frozen".
         outcome.warnings.push(
-            "skills reload rejected; previous definitions kept (a candidate failed to parse)"
+            "skills reload rejected; previous definitions kept (a candidate failed to load)"
                 .to_owned(),
         );
     }
@@ -268,27 +300,32 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                 user_activatable: skill.user_invocable,
             })
             .collect();
-        if let Ok(mut state) = gate.lock() {
-            state.refresh_entries(entries);
+        match gate.lock() {
+            Ok(mut state) => state.refresh_entries(entries),
+            Err(poisoned) => poisoned.into_inner().refresh_entries(entries),
         }
     }
 
-    // ---- apply: agents (spec catalogue swap) ----------------------------
-    // Same rejection face as skills: a loader parse error rejects the whole
-    // class. Reserved-name skips are persistent boot conditions, not reload
-    // failures — they do not reject.
-    let agent_rejected = agent_warnings
-        .iter()
-        .any(|warning| !warning.contains("ignored (the built-in spec owns that name)"));
+    // ---- apply: agents (customs-scoped swap) ----------------------------
+    // Same rejection face as skills, typed: a loader parse error rejects
+    // the whole class; reserved-name skips are persistent boot conditions,
+    // not reload failures — they do not reject. The swap list preserves the
+    // assembly's built-in default spec ahead of the re-scanned customs.
+    let agent_rejected = !agents_rescan_errors.is_empty();
     let agents_changed = !agent_changes.is_empty() && !agent_rejected;
     if agent_rejected {
         outcome.warnings.push(
-            "agents reload rejected; previous definitions kept (a candidate failed to parse)"
+            "agents reload rejected; previous definitions kept (a candidate failed to load)"
                 .to_owned(),
         );
     }
     if agents_changed && let Some(runner) = face.tool_context.subagent.as_ref() {
-        runner.swap_specs(fresh_specs.clone());
+        let swapped: Vec<shadow_core::subagent::SubagentSpec> = default_head
+            .iter()
+            .cloned()
+            .chain(fresh_specs.iter().cloned())
+            .collect();
+        runner.swap_specs(swapped);
     }
 
     // ---- apply: permission model (manual face only) ---------------------
@@ -303,32 +340,45 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                     );
                     gate.swap_model(model);
                 }
-                Err(error) => outcome.warnings.push(format!(
-                    "permission reload skipped; rules files kept: {error}"
-                )),
+                Err(error) => {
+                    outcome.warnings.push(format!(
+                        "permission reload skipped; rules files kept: {error}"
+                    ));
+                    // A skipped class keeps the round dirty: the baseline
+                    // does not advance, so a retry re-runs this arm.
+                    config_apply_clean = false;
+                }
             },
             (Some(_), None) => {
                 outcome
                     .warnings
                     .push("permission reload skipped: no permission gate is installed".to_owned());
+                config_apply_clean = false;
             }
             _ => {}
         }
     }
 
-    // ---- apply: hooks snapshot + config_change fire ---------------------
-    let hooks_fire = hooks_changed;
+    // ---- apply: hooks snapshot + config_change fire gate ----------------
+    // The fire gate is the ACTUAL SWAP (2026-10-02 review fix): the event
+    // fires from the runner that was just installed — never from the stale
+    // boot snapshot when the section was rejected, and never on the auto
+    // face (which never swaps: the security gate).
+    let mut hooks_swapped = false;
     if hooks_changed && let Some(config) = fresh_config.as_ref() {
-        let entries = shadow_config::hooks_from_config(Some(config));
-        match entries {
+        match shadow_config::hooks_from_config(Some(config)) {
             Ok(entries) => {
                 let runner =
                     crate::run::build_hook_runner(&entries, face.tool_context, face.profile);
                 face.agent.swap_hooks(runner);
+                hooks_swapped = true;
             }
-            Err(error) => outcome.warnings.push(format!(
-                "hooks reload skipped; previous hooks kept: {error}"
-            )),
+            Err(error) => {
+                outcome.warnings.push(format!(
+                    "hooks reload skipped; previous hooks kept: {error}"
+                ));
+                config_apply_clean = false;
+            }
         }
     }
 
@@ -337,7 +387,7 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         match face.layers.clone() {
             Some(mut layers) => {
                 if skills_changed {
-                    layers.skills = skills_layer;
+                    layers.skills = crate::run::skills_listing_layer(&discovered_skills);
                 }
                 if agents_changed {
                     layers.agents = crate::run::agents_listing_layer(face.agent);
@@ -352,78 +402,82 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         }
     }
 
-    // ---- cache linkage: Anthropic background warm-up --------------------
+    // ---- cache linkage: Anthropic warm-up -------------------------------
     if outcome.prompt_changed {
         let provider = face.agent.provider_handle();
         if provider.warm_up_supported() {
-            let prompt = face
-                .agent
-                .context_manager()
-                .system_prompt()
-                .unwrap_or_default();
-            let request = shadow_provider::ChatRequest {
-                model: face.agent.model().to_owned(),
-                messages: vec![shadow_provider::ChatMessage::text("system", prompt)],
-                tools: None,
-                max_tokens: None,
-                stream: false,
-                skip_cache_write: false,
-            };
-            tokio::spawn(async move {
-                let _ = provider.warm_up(&request).await;
-            });
-            outcome
-                .infos
-                .push("cache prefix rebuilt; background warm-up started".to_owned());
+            // The legal prefix (2026-10-02 review fix): the live system
+            // prompt + the FULL tool table + a trailing user message — the
+            // shape real turns share (cache order tools → system →
+            // messages) and the 094 truncation accepts (a system-only
+            // request never reaches the wire). The call waits under a cap
+            // so its outcome surfaces as a line instead of vanishing with
+            // a discarded `let _` on the spawned task.
+            let request = face.agent.warm_up_request();
+            let run = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                provider.warm_up(&request),
+            )
+            .await;
+            match run {
+                Ok(Ok(())) => {
+                    outcome
+                        .infos
+                        .push("cache prefix rebuilt; warm-up completed".to_owned());
+                }
+                Ok(Err(error)) => outcome
+                    .warnings
+                    .push(format!("cache prefix rebuilt; warm-up failed: {error}")),
+                Err(_) => outcome
+                    .warnings
+                    .push("cache prefix rebuilt; warm-up timed out".to_owned()),
+            }
         } else {
             outcome.infos.push("cache prefix rebuilt".to_owned());
         }
     }
 
-    // ---- config_change hook (the 228 producer) --------------------------
-    // Payload note: the runner builds the hook's stdin JSON from the
-    // `HookContext` fields only — no free-text summary channel exists, so
-    // the hook observes the reload through its own config reads. The
-    // operator-facing summary is the reload face's own output lines.
-    if hooks_fire {
-        // The swapped runner already carries the new snapshot; the
-        // config_change entries (if any) fire against it. A missing runner
-        // means the reload rejected the hooks section — nothing to fire.
-        // Failures surface as warnings and never block the applied reload
-        // (the 184 F4 background-failure discipline).
-        if let Some(runner) = face.agent.hook_runner() {
-            let context = shadow_hooks::HookContext {
-                cwd: cwd.clone(),
-                ..shadow_hooks::HookContext::default()
-            };
-            let run = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                runner.run(shadow_hooks::HookEvent::ConfigChange, &context, None),
-            )
-            .await;
-            match run {
-                Ok(Ok(summary_run)) if summary_run.has_errors() => {
-                    for message in summary_run.error_messages() {
-                        outcome
-                            .warnings
-                            .push(format!("config_change hook failed: {message}"));
-                    }
-                }
-                Ok(Err(error)) => outcome
-                    .warnings
-                    .push(format!("config_change hook failed: {error}")),
-                Ok(_) => {}
-                Err(_) => outcome
-                    .warnings
-                    .push("config_change hook timed out; reload applied".to_owned()),
-            }
-        }
-    }
-    // ---- summary ---------------------------------------------------------
+    // ---- summary (built before the fire: the hook payload carries it) ---
     let mut changes = skill_changes;
     changes.extend(agent_changes);
     changes.extend(config_changes);
     let report = shadow_config::reload::ReloadReport { changes };
+
+    // ---- config_change hook (the 228 producer) --------------------------
+    // Fires ONLY behind the actual-swap gate above, from the NEW snapshot.
+    // The payload carries the change summary through `HookContext.message`
+    // (2026-10-02 review fix — the spec-decided "payload 携带变更摘要").
+    // Failures surface as warnings and never block the applied reload (the
+    // 184 F4 background-failure discipline).
+    if hooks_swapped && let Some(runner) = face.agent.hook_runner() {
+        let context = shadow_hooks::HookContext {
+            cwd: cwd.clone(),
+            message: Some(report.summary_text()),
+            ..shadow_hooks::HookContext::default()
+        };
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run(shadow_hooks::HookEvent::ConfigChange, &context, None),
+        )
+        .await;
+        match run {
+            Ok(Ok(summary_run)) if summary_run.has_errors() => {
+                for message in summary_run.error_messages() {
+                    outcome
+                        .warnings
+                        .push(format!("config_change hook failed: {message}"));
+                }
+            }
+            Ok(Err(error)) => outcome
+                .warnings
+                .push(format!("config_change hook failed: {error}")),
+            Ok(_) => {}
+            Err(_) => outcome
+                .warnings
+                .push("config_change hook timed out; reload applied".to_owned()),
+        }
+    }
+    // ---- operator-facing summary + baseline adoption --------------------
     outcome.infos.insert(0, report.summary_text());
     let restarts = report.restart_keys();
     if !restarts.is_empty() {
@@ -432,28 +486,64 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
             restarts.join(", ")
         ));
     }
+    // HotReload-scope settings keys have no apply arm this round: say so,
+    // instead of letting the summary counts read as "applied".
+    if report.changes.iter().any(|change| {
+        change.kind == shadow_config::reload::ReloadKind::Settings
+            && change.scope == shadow_config::reload::ReloadScope::HotReload
+    }) {
+        outcome.warnings.push(
+            "settings keys changed on disk; reported only this round (no apply face)".to_owned(),
+        );
+    }
+    // The manual face advances the config baselines over a CLEAN apply
+    // round only — a skipped class (rules-files failure, hooks rejection)
+    // or a broken document keeps the baseline, so a retry re-runs the arm
+    // (the same no-phantom discipline `applied_skills` carries).
+    if !face.auto && config_apply_clean {
+        outcome.applied_config_text = fresh_text;
+        outcome.applied_local_config_text = fresh_local_text;
+    }
     outcome
 }
 
 /// True when a coalesced watcher change is relevant to the extension
-/// auto-apply (contract 228): a `SKILL.md` under any skills tree, or a
-/// markdown file under an `agents` tree. Everything else — `shadow.toml`
-/// included — never triggers the restricted auto face (the security gate
-/// keeps the privileged classes manual-only).
+/// auto-apply (contract 228, scope narrowed 2026-10-02): a `SKILL.md`
+/// under the PROJECT skills tree, a markdown file under the PROJECT agents
+/// tree, or either config document (`shadow.toml`,
+/// `.shadow.local/shadow.toml`). Everything else — a `SKILL.md` or
+/// `agents/` directory anywhere else in the recursive watch, `target/`
+/// churn included — never triggers a round (zero-change notice noise).
+/// The config documents drive the manual-route hint ONLY: the auto face
+/// never applies them (the security gate keeps the privileged classes
+/// manual-only). Paths outside `cwd` (the global trees) are never observed
+/// — the watch root is the project directory, a documented v1 limit.
 #[must_use]
-pub(crate) fn watcher_relevant_path(path: &std::path::Path) -> bool {
-    path.file_name().is_some_and(|name| name == "SKILL.md")
-        || path.extension().is_some_and(|ext| ext == "md")
-            && path
-                .components()
-                .any(|component| component.as_os_str() == "agents")
+pub(crate) fn watcher_relevant_path(cwd: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(relative) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    if relative == std::path::Path::new("shadow.toml")
+        || relative == std::path::Path::new(".shadow.local").join("shadow.toml")
+    {
+        return true;
+    }
+    if relative.starts_with(std::path::Path::new(".shadow").join("skills")) {
+        return relative.file_name().is_some_and(|name| name == "SKILL.md");
+    }
+    if relative.starts_with(std::path::Path::new(".shadow").join("agents")) {
+        return relative.extension().is_some_and(|ext| ext == "md");
+    }
+    false
 }
 
 /// Spawns the extension watcher thread (contract 228): DETECT ONLY — the
 /// thread classifies coalesced changes and signals the channel; the
 /// consumer (the interactive idle arm / the rpc consumer task) runs the
 /// restricted auto-apply. Quiet and death stay apart (the 191 review
-/// discipline): a timeout re-arms, only a gone watcher ends the thread.
+/// discipline): a timeout re-arms, only a gone watcher ends the thread —
+/// and a gone thread closes the channel, which the consumer reads as the
+/// retire signal (one warning, arm disabled; never a hot select spin).
 /// Minimal never calls this (contract 207: zero background faces).
 pub(crate) fn spawn_extension_reload_watcher(
     cwd: std::path::PathBuf,
@@ -469,7 +559,7 @@ pub(crate) fn spawn_extension_reload_watcher(
         loop {
             match watcher.wait_change(std::time::Duration::from_secs(30)) {
                 Ok(path) => {
-                    if watcher_relevant_path(&path) && tx.send(()).is_err() {
+                    if watcher_relevant_path(&cwd, &path) && tx.send(()).is_err() {
                         return;
                     }
                 }
@@ -517,7 +607,7 @@ mod tests {
         std::fs::write(path, content).expect("file writes");
     }
 
-    /// A provider stub that RECORDS warm-up calls (contract 228): the
+    /// A provider double that RECORDS warm-up calls (contract 228): the
     /// reload face's warm-up gate and request shape pin against it. The
     /// record store is shared through [`Self::calls_handle`] so the test
     /// reads what the spawned warm-up task wrote.
@@ -594,8 +684,71 @@ mod tests {
         }
     }
 
-    /// Builds one session over `cwd`: ask-mode permission gate, an attached
-    /// (initially empty) skill gate, a live subagent runner and the loop.
+    /// A warm-capable provider whose warm-up ALWAYS fails: the reload
+    /// face must surface the failure as a warning line, never print a
+    /// success line (2026-10-02 review fix).
+    #[derive(Debug, Default)]
+    struct FailingWarmProvider;
+
+    impl shadow_provider::Provider for FailingWarmProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "failing-warm"
+        }
+
+        fn name(&self) -> &'static str {
+            "failing-warm"
+        }
+
+        fn warm_up_supported(&self) -> bool {
+            true
+        }
+
+        fn warm_up<'a>(
+            &'a self,
+            _request: &'a shadow_provider::ChatRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), shadow_provider::ProviderError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(shadow_provider::ProviderError::Upstream {
+                    status: 500,
+                    message: "warm-up refused".to_owned(),
+                })
+            })
+        }
+
+        fn stream_chat(
+            &self,
+            _request: shadow_provider::ChatRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
+        > {
+            Box::pin(async {
+                Err(shadow_provider::ProviderError::Upstream {
+                    status: 503,
+                    message: "not driven".to_owned(),
+                })
+            })
+        }
+    }
+
+    /// Builds one session over `cwd` through the PRODUCTION assembly face
+    /// (2026-10-02 review fix): `cli_runtime_tuned` — the catalogue carries
+    /// the built-in default spec as its head exactly like a live session,
+    /// so the reload diff runs against the real baseline shape (a bare
+    /// `SubagentRuntime::new` hid the phantom-default deletion the review
+    /// caught).
     fn build_session(cwd: &Path) -> (shadow_core::agent::AgentLoop, Arc<shadow_core::ToolContext>) {
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
             shadow_core::agent::ScriptedProvider::new("test-model", Vec::new()),
@@ -608,12 +761,15 @@ mod tests {
                 shadow_execpolicy::rules::RuleFile::default(),
             ),
         )));
-        let runtime = Arc::new(shadow_core::subagent::SubagentRuntime::new(
+        let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
             Arc::clone(&registry),
             Arc::new(context.clone()),
-        ));
-        context.subagent = Some(Arc::new(shadow_core::subagent::TaskRunner::new(runtime)));
+            shadow_core::subagent::ChildBoundary::default(),
+            Vec::new(),
+            shadow_config::AgentSettings::default(),
+        );
+        context.subagent = Some(Arc::new(runner));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         (agent, context)
@@ -641,6 +797,7 @@ mod tests {
                 &std::fs::read_to_string(context.cwd.join(".shadow.local").join("shadow.toml"))
                     .unwrap_or_default(),
             ),
+            hinted_config_text: None,
             no_approve: false,
             runtime_mode: shadow_tui::render::PermissionMode::Ask,
             profile: shadow_protocol::StartupProfile::Full,
@@ -672,6 +829,7 @@ mod tests {
             baseline_skills: baseline,
             config_text,
             local_config_text,
+            hinted_config_text: None,
             no_approve: false,
             runtime_mode: shadow_tui::render::PermissionMode::Ask,
             profile: shadow_protocol::StartupProfile::Full,
@@ -1108,21 +1266,26 @@ mod tests {
 
     #[tokio::test]
     async fn test_reload_triggers_anthropic_warmup() {
-        // A warm-capable provider receives the background warm-up with the
-        // REBUILT prompt; the info line names the warm-up.
+        // A warm-capable provider receives the warm-up with the REBUILT
+        // prompt; the info line names the completed warm-up (2026-10-02
+        // review fix: the call is awaited under a cap, so the outcome —
+        // and the recorded request — is observable without polling).
         let (cwd, _guard) = temp_root();
         write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
-        let stub = Arc::new(WarmRecordingProvider::default());
-        let warm = stub.calls_handle();
-        let provider: Arc<dyn shadow_provider::Provider> = Arc::clone(&stub) as _;
+        let recorder = Arc::new(WarmRecordingProvider::default());
+        let warm = recorder.calls_handle();
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::clone(&recorder) as _;
         let registry = Arc::new(shadow_core::tooling::builtin_registry());
         let mut context = shadow_core::ToolContext::new(cwd.clone(), std::env::temp_dir());
-        let runtime = Arc::new(shadow_core::subagent::SubagentRuntime::new(
+        let runner = shadow_core::subagent::cli_runtime_tuned(
             std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
             Arc::clone(&registry),
             Arc::new(context.clone()),
-        ));
-        context.subagent = Some(Arc::new(shadow_core::subagent::TaskRunner::new(runtime)));
+            shadow_core::subagent::ChildBoundary::default(),
+            Vec::new(),
+            shadow_config::AgentSettings::default(),
+        );
+        context.subagent = Some(Arc::new(runner));
         let context = Arc::new(context);
         let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
         let baseline = adopt_baseline(&agent, &context).await;
@@ -1133,17 +1296,10 @@ mod tests {
             outcome
                 .infos
                 .iter()
-                .any(|line| line.contains("background warm-up started")),
+                .any(|line| line.contains("warm-up completed")),
             "{:?}",
             outcome.infos
         );
-        // The spawned warm-up task is async — yield until the record lands.
-        for _ in 0..100 {
-            if !WarmRecordingProvider::recorded(&warm).is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
         let calls = WarmRecordingProvider::recorded(&warm);
         assert_eq!(calls.len(), 1, "one warm-up: {calls:?}");
         assert!(
@@ -1151,20 +1307,550 @@ mod tests {
             "the warm-up carries the REBUILT prompt: {:?}",
             calls[0]
         );
+        // The recorded REQUEST shape: the warm-up carried a system message
+        // (the rebuilt prompt) — the user-closing + tool-table halves of
+        // the legality contract pin at the provider layer
+        // (test_warmup_request_prefix_is_legal) and against the live loop
+        // below.
+        let request = agent.warm_up_request();
+        assert!(
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty()),
+            "the warm-up prefix carries the full tool table"
+        );
+        assert_eq!(
+            request.messages.last().map(|message| message.role.as_str()),
+            Some("user"),
+            "the warm-up messages end on a user turn (the 094 truncation contract)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_warmup_failure_surfaces_warning() {
+        // A warm-up failure surfaces as a warning line (2026-10-02 review
+        // fix): the swallowed `let _` on the spawned task is retired.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(FailingWarmProvider);
+        let registry = Arc::new(shadow_core::tooling::builtin_registry());
+        let mut context = shadow_core::ToolContext::new(cwd.clone(), std::env::temp_dir());
+        let runner = shadow_core::subagent::cli_runtime_tuned(
+            std::sync::Arc::<dyn shadow_provider::Provider>::clone(&provider),
+            Arc::clone(&registry),
+            Arc::new(context.clone()),
+            shadow_core::subagent::ChildBoundary::default(),
+            Vec::new(),
+            shadow_config::AgentSettings::default(),
+        );
+        context.subagent = Some(Arc::new(runner));
+        let context = Arc::new(context);
+        let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::clone(&context));
+        let baseline = adopt_baseline(&agent, &context).await;
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V2);
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("warm-up failed")),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(
+            !outcome.infos.iter().any(|line| line.contains("warm-up")),
+            "no success line accompanies a failed warm-up: {:?}",
+            outcome.infos
+        );
     }
 
     #[test]
     fn test_watcher_relevant_path() {
-        // The detection predicate: skills trees and agents trees only —
-        // shadow.toml and ordinary source files never signal the auto face.
-        assert!(watcher_relevant_path(Path::new(
-            "/w/.shadow/skills/x/SKILL.md"
-        )));
-        assert!(watcher_relevant_path(Path::new(
-            "/w/.shadow/agents/digger.md"
-        )));
-        assert!(!watcher_relevant_path(Path::new("/w/shadow.toml")));
-        assert!(!watcher_relevant_path(Path::new("/w/src/main.rs")));
-        assert!(!watcher_relevant_path(Path::new("/w/README.md")));
+        // The detection predicate (2026-10-02 review fix): ONLY the
+        // project skills tree, the project agents tree and the two config
+        // documents signal. A SKILL.md or an `agents/` directory anywhere
+        // else in the recursive watch (vendored docs, nested trees) never
+        // fires a round, and the config documents drive the hint — the
+        // spec's "permission-key edit surfaces the /reload hint" scenario
+        // is reachable through the real trigger face.
+        let cwd = Path::new("/w");
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow/skills/x/SKILL.md")
+        ));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow/skills/x/other.md")
+        ));
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow/agents/digger.md")
+        ));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow/agents-x/digger.md")
+        ));
+        assert!(watcher_relevant_path(cwd, Path::new("/w/shadow.toml")));
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow.local/shadow.toml")
+        ));
+        assert!(!watcher_relevant_path(cwd, Path::new("/w/other.toml")));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/docs/agents/design.md")
+        ));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/node_modules/pkg/SKILL.md")
+        ));
+        assert!(!watcher_relevant_path(cwd, Path::new("/w/src/main.rs")));
+        assert!(!watcher_relevant_path(cwd, Path::new("/w/README.md")));
+        // Outside the watch root: never relevant.
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/elsewhere/shadow.toml")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_reload_watcher_death_signals_closed_channel() {
+        // The death contract (2026-10-02 review fix): a detection thread
+        // that cannot start (the watch root is unobservable) exits and
+        // CLOSES the channel — the consumer reads the closed channel as
+        // the one-time retire signal. The closed channel produces no
+        // change signal and never re-fires (the select-arm hot-loop shape
+        // is retired at the source).
+        let (cwd, _guard) = temp_root();
+        let gone = cwd.join("does-not-exist");
+        let mut rx = spawn_extension_reload_watcher(gone);
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(
+            received.expect("the closed channel resolves promptly"),
+            None,
+            "a dead detection thread closes the channel (the retire signal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_agent_class_scoped_to_customs() {
+        // THE phantom-default contract (2026-10-02 review fix): the
+        // assembled catalogue's built-in default spec is never diffed and
+        // never evicted — a zero-change /reload reports zero (not
+        // "1 deleted"), a custom-only edit reports only the custom, and
+        // the default spec stays spawnable after every swap.
+        let (cwd, _guard) = temp_root();
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // Zero disk change: zero summary — the default spec does not
+        // phantom-report as deleted.
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let summary = &outcome.infos[0];
+        assert!(
+            summary.contains("0 added, 0 modified, 0 deleted"),
+            "zero-change reload stays zero: {summary}"
+        );
+        assert!(
+            context
+                .subagent
+                .as_ref()
+                .and_then(|runner| {
+                    runner
+                        .specs_snapshot()
+                        .into_iter()
+                        .find(|spec| spec.name == shadow_core::subagent::DEFAULT_SUBAGENT_NAME)
+                })
+                .is_some(),
+            "the built-in default spec survives a zero-change reload"
+        );
+
+        // One custom added: exactly the custom reports, the default stays
+        // the catalogue head.
+        write(
+            &cwd.join(".shadow/agents/digger.md"),
+            "---\nname: digger\ndescription: digs through archives\n---\nbody\n",
+        );
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let summary = &outcome.infos[0];
+        assert!(summary.contains("1 added"), "{summary}");
+        assert!(
+            !summary.contains("deleted") || summary.contains("0 deleted"),
+            "no deleted count accompanies a pure addition: {summary}"
+        );
+        let snapshot = context
+            .subagent
+            .as_ref()
+            .map(|runner| runner.specs_snapshot())
+            .unwrap_or_default();
+        assert_eq!(
+            snapshot.first().map(|spec| spec.name.as_str()),
+            Some(shadow_core::subagent::DEFAULT_SUBAGENT_NAME),
+            "the built-in default spec stays the catalogue head after the swap"
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|spec| spec.name == "digger" && spec.system_prompt.as_deref() == Some("body")),
+            "the custom spec joined the catalogue: {snapshot:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_config_baseline_advances_on_apply() {
+        // The config baselines advance over a clean apply round (2026-10-02
+        // review fix): a second /reload over unchanged disk reports ZERO —
+        // the permission model is not re-swapped (the session allowlist
+        // survives) and the config_change hook does not re-fire.
+        let (cwd, _guard) = temp_root();
+        let fired = cwd.join("fire-log");
+        write(&cwd.join("shadow.toml"), "");
+        let local = cwd.join(".shadow.local").join("shadow.toml");
+        write(
+            &local,
+            &format!(
+                "[hooks.config_change]\ncommand = \"echo applied >> {}\"\n",
+                fired.display()
+            ),
+        );
+        let (agent, context) = build_session(&cwd);
+        let gate = context.permission.as_ref().expect("gate installed");
+        let _ = agent;
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // First apply: hooks section added → swap + one fire.
+        let first =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, false)).await;
+        assert!(
+            first.warnings.iter().all(|line| !line.contains("rejected")),
+            "first apply is clean: {:?}",
+            first.warnings
+        );
+        let first_fires = fire_log_lines(&fired);
+        assert_eq!(first_fires, 1, "exactly one fire after the applied swap");
+
+        // Second apply over UNCHANGED disk (the arms adopt the outcome's
+        // applied baselines, exactly like the route/auto arms): zero
+        // everything, no re-swap, no re-fire.
+        let second = apply_session_reload(face(
+            &agent,
+            &context,
+            first
+                .applied_skills
+                .as_ref()
+                .map_or(&baseline, Vec::as_slice),
+            first.applied_config_text.as_deref().or(Some("")),
+            first.applied_local_config_text.as_deref(),
+            false,
+        ))
+        .await;
+        assert!(
+            second.infos[0].contains("0 added, 0 modified, 0 deleted"),
+            "the second reload diffs against the APPLIED state: {}",
+            second.infos[0]
+        );
+        assert_eq!(
+            fire_log_lines(&fired),
+            first_fires,
+            "no config_change re-fire without a new hooks change"
+        );
+        assert_eq!(
+            gate.evaluate("touch marker"),
+            gate.evaluate("touch marker2"),
+            "the gate verdicts stay stable across the no-op reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_revert_to_baseline_reapplies() {
+        // The inverse face of baseline advancement (2026-10-02 review
+        // fix): after an applied edit, reverting the disk to the pre-edit
+        // text diffs against the LAST APPLIED state — the permission
+        // model is rebuilt to the reverted rules, never silently stuck on
+        // the applied allow.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join("shadow.toml"), "");
+        let (agent, context) = build_session(&cwd);
+        let gate = context.permission.as_ref().expect("gate installed");
+        let before = gate.evaluate("touch marker");
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // Apply an allow rule from the local layer. The rules file uses a
+        // NON-conventional name on purpose: removing the `rules_files` key
+        // falls back to the conventional `shadow.rules`, and the revert
+        // half below must observe a rules-less model (the conventional
+        // file would silently re-arm the allow).
+        let local = cwd.join(".shadow.local").join("shadow.toml");
+        write(&local, "[permissions]\nrules_files = [\"extra.rules\"]\n");
+        write(&cwd.join("extra.rules"), "allow = [\"touch\"]\n");
+        let applied =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, false)).await;
+        assert_ne!(
+            gate.evaluate("touch marker"),
+            before,
+            "the allowed prefix applied"
+        );
+
+        // Revert the local layer to the pre-edit (empty) text.
+        write(&local, "");
+        let reverted = apply_session_reload(face(
+            &agent,
+            &context,
+            applied
+                .applied_skills
+                .as_ref()
+                .map_or(&baseline, Vec::as_slice),
+            Some(""),
+            Some("[permissions]\nrules_files = [\"shadow.rules\"]\n"),
+            false,
+        ))
+        .await;
+        assert_eq!(
+            gate.evaluate("touch marker"),
+            before,
+            "the revert re-applies the pre-edit rules: {:?}",
+            reverted.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watcher_config_hint_fires_once_per_edit() {
+        // The drift hint is latched on the OBSERVED TEXT (2026-10-02 smoke
+        // fix): the same drift never re-hints, while the DIFF BASELINE
+        // stays untouched — the manual route the hint points to still sees
+        // the drift and applies it, which opens the latch for the next
+        // edit.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join("shadow.toml"), "");
+        let (agent, context) = build_session(&cwd);
+        let gate = context.permission.as_ref().expect("gate installed");
+        let before = gate.evaluate("touch marker");
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // First signal: config drifted → the hint + the gate untouched.
+        write(&cwd.join("shadow.toml"), "[permissions]\nbash = \"ask\"\n");
+        let first =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, true)).await;
+        assert!(
+            first
+                .infos
+                .iter()
+                .any(|line| line.contains("run /reload to apply")),
+            "the drift hint lands: {:?}",
+            first.infos
+        );
+        assert_eq!(
+            gate.evaluate("touch marker"),
+            before,
+            "the auto face never touches the permission model"
+        );
+        let hinted = first
+            .hinted_config_text
+            .clone()
+            .expect("the hint latches its text");
+
+        // Second signal, SAME drift text: no re-hint.
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        let mut second_face = face(&agent, &context, &baseline, Some(""), None, true);
+        second_face.hinted_config_text = Some(&hinted);
+        let second = apply_session_reload(second_face).await;
+        assert!(
+            !second
+                .infos
+                .iter()
+                .any(|line| line.contains("run /reload to apply")),
+            "the same drift never re-hints: {:?}",
+            second.infos
+        );
+        assert!(
+            second.hinted_config_text.is_none(),
+            "the latch carries no new text"
+        );
+
+        // The DIFF BASELINE was untouched: a manual face over the same
+        // boot baseline still sees the drift and APPLIES it.
+        let manual =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, false)).await;
+        assert!(
+            manual.infos[0].contains("permissions 1+0-0"),
+            "the manual route still sees the drifted key: {}",
+            manual.infos[0]
+        );
+        assert!(
+            manual.applied_config_text.is_some(),
+            "a clean apply adopts the applied text"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watcher_signals_config_change_for_hint() {
+        // The spec's "permission-key edit surfaces the /reload hint"
+        // scenario through the REAL trigger face (2026-10-02 review fix):
+        // the detection thread signals on a shadow.toml edit (the
+        // predicate includes the two config documents), and the auto
+        // round that consumes the signal surfaces the hint while the
+        // permission model stays untouched (the security gate).
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join("shadow.toml"), "");
+        let (agent, context) = build_session(&cwd);
+        let gate = context.permission.as_ref().expect("gate installed");
+        let before = gate.evaluate("touch marker");
+        let baseline = adopt_baseline(&agent, &context).await;
+        let mut rx = spawn_extension_reload_watcher(cwd.clone());
+        // The detection thread registers its inotify watch asynchronously:
+        // settle past the spawn window so the edit lands on a live watch
+        // (the same within-window discipline the 019 wiring test uses).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        write(&cwd.join("shadow.toml"), "[permissions]\nbash = \"ask\"\n");
+        // The coalesced signal lands within the debounce window.
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the config edit signals within the debounce window")
+            .expect("the detection channel stays open");
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, true)).await;
+        assert!(
+            outcome
+                .infos
+                .iter()
+                .any(|line| line.contains("run /reload to apply")),
+            "the signal-driven round surfaces the manual-route hint: {:?}",
+            outcome.infos
+        );
+        assert_eq!(
+            gate.evaluate("touch marker"),
+            before,
+            "the auto face never touches the permission model"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_config_change_hook_fires_only_on_applied_swap() {
+        // The fire gate is the ACTUAL SWAP (2026-10-02 review fix): the
+        // auto face (which never swaps) and a rejected hooks section keep
+        // the old runner silent — the event never lies "reloaded".
+        let (cwd, _guard) = temp_root();
+        let fired = cwd.join("fire-log");
+        write(&cwd.join("shadow.toml"), "");
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        // AUTO face over a changed hooks section: diff sees it, no swap,
+        // NO fire.
+        let local = cwd.join(".shadow.local").join("shadow.toml");
+        write(
+            &local,
+            &format!(
+                "[hooks.config_change]\ncommand = \"echo applied >> {}\"\n",
+                fired.display()
+            ),
+        );
+        let auto =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, true)).await;
+        assert_eq!(
+            fire_log_lines(&fired),
+            0,
+            "the auto face never fires config_change: {:?}",
+            auto.warnings
+        );
+
+        // MANUAL face over the same change: swap → exactly one fire.
+        let manual =
+            apply_session_reload(face(&agent, &context, &baseline, Some(""), None, false)).await;
+        assert_eq!(
+            fire_log_lines(&fired),
+            1,
+            "the manual swap fires once: {:?}",
+            manual.warnings
+        );
+
+        // Broken TOML after an applied state: the section is rejected, the
+        // old runner stays, NO fire.
+        write(&local, "not toml at all [[");
+        let applied_local_text = manual
+            .applied_local_config_text
+            .clone()
+            .expect("the manual round adopted");
+        let broken = apply_session_reload(face(
+            &agent,
+            &context,
+            manual
+                .applied_skills
+                .as_ref()
+                .map_or(&baseline, Vec::as_slice),
+            Some(""),
+            Some(applied_local_text.as_str()),
+            false,
+        ))
+        .await;
+        assert!(
+            broken
+                .warnings
+                .iter()
+                .any(|line| line.contains("config re-read failed")),
+            "the broken document is reported: {:?}",
+            broken.warnings
+        );
+        assert_eq!(
+            fire_log_lines(&fired),
+            1,
+            "a rejected hooks section never fires"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_untrusted_hint_does_not_reject() {
+        // The typed rejection channel (2026-10-02 review fix): the
+        // trust-gated skip hint rides its own channel and NEVER reads as
+        // a class rejection — an untrusted project's reload stays clean.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join(".shadow/skills/secret/SKILL.md"), SKILL_V1);
+        let (agent, context) = build_session(&cwd);
+        let mut untrusted = face(&agent, &context, &[], None, None, false);
+        untrusted.project_trusted = false;
+        let outcome = apply_session_reload(untrusted).await;
+        assert!(
+            !outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("skills reload rejected")),
+            "the trust hint is not a rejection: {:?}",
+            outcome.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_unreadable_skill_rejects_class() {
+        // An unreadable candidate (IO failure family) rejects the class
+        // through the same TYPED error channel as a parse failure — no
+        // display-text matching in the judgment path.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+        // A DIRECTORY named SKILL.md: discovery lists the entry, the read
+        // fails on every platform.
+        std::fs::create_dir_all(cwd.join(".shadow/skills/gone/SKILL.md"))
+            .expect("unreadable fixture creates");
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("skills reload rejected")),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(outcome.applied_skills.is_none(), "the class was rejected");
+    }
+
+    /// Counts the config_change fire log's lines (`echo applied >> log`).
+    fn fire_log_lines(log: &Path) -> usize {
+        std::fs::read_to_string(log).map_or(0, |body| body.lines().count())
     }
 }

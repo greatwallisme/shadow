@@ -200,6 +200,23 @@ async fn dispatch_line(
     }
 }
 
+/// The rpc consumer's reload baselines (contract 228, 2026-10-02 review
+/// fix): the skills discovery plus the two raw config documents, all three
+/// advancing only with an APPLIED class or a CONSUMED drift observation —
+/// a `None` config baseline would diff every existing key as Added and
+/// phantom-report config drift on every watcher signal.
+#[derive(Clone)]
+struct ReloadBaselines {
+    skills: Vec<shadow_skills::Skill>,
+    config_text: Option<String>,
+    local_config_text: Option<String>,
+    /// The drift text the auto face last hinted about — a latch separate
+    /// from the diff baseline (the same drift never re-hints; a manual
+    /// apply would clear it, and the rpc face has no manual route, so the
+    /// latch persists for the session).
+    hinted_config_text: Option<String>,
+}
+
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
 #[allow(
     clippy::too_many_lines,
@@ -378,7 +395,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         wire_task_identity(&wired_context, &mut agent, config.as_ref(), &cwd).await;
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
-    if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref()) {
+    if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref(), true) {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }
@@ -429,32 +446,43 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     };
 
     // Contract 228: the rpc face arms the SAME extension watcher the
-    // interactive face does (the 191 debug watcher stays separate). The
+    // interactive face does (the 191 debug watcher stays separate). The    // interactive face does (the 191 debug watcher stays separate). The
     // consumer task runs the RESTRICTED auto-apply under the agent mutex —
     // an in-flight turn holds the lock, so a mid-turn signal applies after
     // the turn ends (the same idle-only discipline, enforced by ownership).
     // Reload lines ride stderr (the protocol diagnostics channel); the
     // JSON-RPC outbound lane never carries them.
-    let mut reload_rx = crate::reload::spawn_extension_reload_watcher(
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-    );
+    let rpc_reload_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut reload_rx = crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
     let reload_context = Arc::clone(&wired_context);
     let reload_layers = session_layers.clone();
     let reload_shared =
         std::sync::Arc::<tokio::sync::Mutex<shadow_core::agent::AgentLoop>>::clone(&shared.agent);
-    // The skills diff baseline starts at the session's own discovery
-    // face (the same loader the prompt assembly used) and advances only
-    // with an APPLIED class (the rejection face keeps it stale).
-    let initial_baseline = crate::run::skills_layer_with_diagnostics(
-        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    // The diff baselines start at the session's own boot state (2026-10-02
+    // review fix): the skills discovery — via the DISCOVERY-ONLY face, no
+    // duplicate prompt-text build — and the raw config documents as they
+    // read right now, boot-equivalent. A `None` baseline would diff every
+    // existing key as Added and phantom-report config drift on every
+    // signal. All three advance only with an APPLIED class or a CONSUMED
+    // drift observation (the rejection face keeps them stale).
+    let initial_skills = crate::run::skills_rescan(
+        &rpc_reload_cwd,
         crate::completion::global_skills_dir(),
         rpc_project_trusted,
     )
-    .2;
-    let reload_baseline = Arc::new(std::sync::RwLock::new(initial_baseline));
+    .skills;
+    let reload_baseline = Arc::new(std::sync::RwLock::new(ReloadBaselines {
+        skills: initial_skills,
+        config_text: std::fs::read_to_string(rpc_reload_cwd.join("shadow.toml")).ok(),
+        local_config_text: std::fs::read_to_string(
+            rpc_reload_cwd.join(".shadow.local").join("shadow.toml"),
+        )
+        .ok(),
+        hinted_config_text: None,
+    }));
     let reload_trusted = rpc_project_trusted;
     tokio::spawn(async move {
-        while reload_rx.recv().await.is_some() {
+        while let Some(()) = reload_rx.recv().await {
             let baseline = reload_baseline
                 .read()
                 .expect("reload baseline lock")
@@ -464,11 +492,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
                 agent: &guard,
                 tool_context: &reload_context,
                 layers: Some(reload_layers.clone()),
-                baseline_skills: &baseline,
-                // The auto face never applies the config classes, so
-                // the manual-face inputs are inert here.
-                config_text: None,
-                local_config_text: None,
+                baseline_skills: &baseline.skills,
+                // The auto face never applies the config classes — the
+                // real texts only feed the drift hint (once per edit).
+                config_text: baseline.config_text.as_deref(),
+                local_config_text: baseline.local_config_text.as_deref(),
+                hinted_config_text: baseline.hinted_config_text.as_deref(),
                 no_approve: false,
                 runtime_mode: shadow_tui::render::PermissionMode::Ask,
                 profile: shadow_protocol::StartupProfile::Full,
@@ -479,8 +508,20 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             };
             let outcome = crate::reload::apply_session_reload(face).await;
             drop(guard);
-            if let Some(applied) = outcome.applied_skills {
-                *reload_baseline.write().expect("reload baseline lock") = applied;
+            {
+                let mut baseline = reload_baseline.write().expect("reload baseline lock");
+                if let Some(applied) = outcome.applied_skills {
+                    baseline.skills = applied;
+                }
+                if let Some(text) = outcome.applied_config_text {
+                    baseline.config_text = Some(text);
+                }
+                if let Some(text) = outcome.applied_local_config_text {
+                    baseline.local_config_text = Some(text);
+                }
+                if let Some(text) = outcome.hinted_config_text {
+                    baseline.hinted_config_text = Some(text);
+                }
             }
             for line in outcome.warnings {
                 crate::err_out(format!("shadow: {line}"));
@@ -489,6 +530,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
                 crate::err_out(format!("shadow: {line}"));
             }
         }
+        // The detection thread is gone (creation failure or channel close):
+        // the auto-apply face is dead for the rest of the session — say so
+        // on the diagnostics channel instead of dying silently.
+        crate::err_out(
+            "shadow: extension watcher unavailable; skill/agent/config auto-apply disabled",
+        );
     });
 
     // Contract 189 mixed dispatch (2026-09-11 review fix): state methods
