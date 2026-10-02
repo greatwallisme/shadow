@@ -1,5 +1,7 @@
 # shadow-hooks — 生命周期钩子系统（013）
 
+> 使用者文档见同目录 [README.md](./README.md)（配置、事件词汇表、决策公告、示例与排错）。
+
 ## 模块
 
 - `event.rs` — 22 个 v1 核心 `HookEvent`（合约 229 词汇表扩容：+post_tool_batch/notification/task_created/task_completed/file_changed；合约 230：+cwd_changed（/cd 原语生产）；三分区 20 可达+2 宿主外生产+0 不可达）
