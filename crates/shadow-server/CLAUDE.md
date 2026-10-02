@@ -15,9 +15,20 @@ tokio + axum。暴露会话 over WebSocket + JSON：
   `shadow_sdk::AgentHarness`（128 嵌入者先例），回合真实驱动（162）、逐事件流式推送、
   权威批次落盘（先落盘后关流）
 - `driver.rs` 职责面：`ServeDriver` trait（对象安全，`submit` 收 TurnLease + prompt 文本，
-  返回 live `TurnStream`）、`TurnGuard` 原子 CAS 单飞 + owned RAII lease（lease 随回合任务
-  移交，回合+落盘全程持槽）、`SubmitError::{Busy,Invalid}` 两类（回合失败不再是提交错误类：
-  失败回合流内携带分类 error 事件 + `turn_completed` 终局边界，线面=盘面同一词汇）
+  返回 live `TurnStream`；`cancel_handle` 构造期预取）、`TurnGuard` 原子 CAS 单飞 + owned RAII
+  lease（lease 随回合任务移交，回合+落盘全程持槽）、`SubmitError::{Busy,Invalid}` 两类（回合
+  失败不再是提交错误类：失败回合流内携带分类 error 事件 + `turn_completed` 终局边界，
+  线面=盘面同一词汇）
+- 控制面（合约 231）：客户端帧词汇 `cancel` / `approval`，服务端摘要帧 `session_state`
+  （连接建立后先发，携带在飞标志与挂起审批/提问载荷——重连恢复的单一数据源）。
+  **使用语义两则**：
+  - steer（运行中 `user_input`）的注入点在**下一次 provider 请求前**（core 224 管线）——
+    模型一口气流完的单请求回合没有注入点，插话落到下一回合才生效（TUI 同语义）
+  - 审批门仅在 `permission_mode = "ask"` 时装配（`ParkApprovalGate`，core 同族挂起门）；
+    其余模式无门，走 153 headless 即时 Deny；断连与 cancel 的回退臂恒 Deny，绝不放行
+- 取消与断开：`cancel` 幂等（idle 真 no-op，不留陈旧标志——`ServeHarness` 回合收尾
+  auto-reset，防陈旧 cancel 误杀下一回合）；最后一条连接断开且回合在飞 → 取消
+  （多连接不误杀；`shutting_down` 标志豁免停机路径，D-2=a drain 语义不变）
 
 ## 边界
 

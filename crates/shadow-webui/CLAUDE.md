@@ -9,7 +9,16 @@
 ## 边界
 
 - 禁止引入任何构建工具链 / npm 依赖 / 前端框架——改 UI 直接改 `assets/` 三个文件
-- 客户端只消费 WS 事件流（`shadow-protocol` 事件 JSON 投影），不含业务决策
+- 客户端消费 WS 事件流并承载**控制面行为**（合约 231，视觉形态以用户批准的
+  `.planning/2026-10-02-serve-ws-control-face/ui-design.md` 为准）：
+  - 发送按钮四态：idle=`Send`（提交）/ running=`Stop`（发 `cancel` 帧，输入框仍可
+    打字=steer）/ stopping=`Stop…` 禁用（防连点）/ 断线禁用；状态骑 `turn_started`
+    / `turn_completed`，同一 `<button type=submit>` 原地转化（用户定夺形态）
+  - 审批=对话流内联卡片（非弹窗）：`permission_request`(decision=ask) 触发，No/Yes
+    发 `approval` 帧，裁决帧或回合终态翻转为 allowed/denied（卡片留存，审计观感）
+  - `session_state` 摘要帧（连接建立先发）：恢复按钮态、重建挂起审批卡、重开提问对话框
+  - 提交语义注意：运行中回车提交=steer 注入（在下一 provider 请求前生效；单请求
+    回合无注入点，插话落下一回合）
 
 ## 验证
 

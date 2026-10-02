@@ -13,7 +13,11 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 - `tools/` + `tooling/` — 工具注册表 + 四层编排（006）与工具实现（含 image 输入）；
   glob 遍历与 grep 同语义（218：ignore walker + globset，gitignore/hidden 剪枝、
   字面路径直查）；工具起跑有 wire 事件（219：`tool_call_started` + `tool_result.duration_ms`，
-  起跑点=segment permit 后 / barrier 前，计时不含排队）
+  起跑点=segment permit 后 / barrier 前，计时不含排队）；挂起门三族同纪律
+  （`ParkSlot`：陈旧替换即拒、解析者亡即拒）——`ParkQuestionGate`（189）、
+  `DialogApprovalGate`（153 TUI）、`ParkApprovalGate`（231 serve，全回退臂=Deny，
+  153「绝不静默放行」红线）；steer 注入点在**下一次 provider 请求前**
+  （`queued_prompts`，224——单请求回合无注入点）
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
 - `compaction/` — 压缩（027/178）：压缩作为一 turn 处理，压缩前后前缀不可混
 - `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99` 是 CI 硬门禁
