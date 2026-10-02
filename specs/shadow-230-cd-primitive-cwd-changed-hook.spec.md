@@ -71,7 +71,9 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
   出引导警告行；**task 存储根改会话锚定**（`ToolContext` 构造时快照 cwd，tasks 工具与
   CLI sweep 同读冻结根——与 resume 回启动 cwd 的会话纪律同族，tasks 不随 /cd 劈裂）；
   **memory store 保持会话锚定记档**（dream/extraction 读写启动工程 store，分歧档在案）；
-  `/cd` 在 `/reload` 之后不再回退提示清单（`shadow-228` 修订注的 layers 回写承载）。
+  `/cd` 在 `/reload` 之后不再回退提示清单（`shadow-228` 修订注的 layers 回写承载）；
+  **footer 根标签随 `/cd` 重算**（`current_branch_in` 以会话 cwd 派生——进程 cwd 在
+  不做 process.chdir 的纪律下永不移动，原一次性进程读把标签永久钉在启动目录）。
   新增 Rule: review-fix-230 钉新行为。
 
 ## 边界
@@ -389,6 +391,14 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
   假设 剥离助手收到 \\?\\C:\\proj 与 \\\\?\\UNC\\srv\\share 两种形态
   当 规整
   那么 分别得 C:\\proj 与 \\\\srv\\share（unix 输入原样返回）
+
+场景: footer 根标签随 /cd 重算
+  测试:
+    过滤: test_footer_root_label_follows_cd
+    层级: 单元
+  假设 会话 /cd 到新目录（非 git 树取短目录名、git 树取分支名）
+  当 footer 根标签重算
+  那么 标签以新目录派生（非启动目录的冻结值）
 
 场景: /reload 后 /cd 不回退提示清单
   测试:

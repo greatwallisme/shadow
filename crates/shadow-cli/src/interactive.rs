@@ -839,7 +839,7 @@ async fn run_tui(
     // (the /resume selector's existing no-title row shape).
     let title_pending = fresh_session && session_id.is_some() && !startup_profile.is_minimal();
     let mut session_id = session_id;
-    let branch = current_branch();
+    let branch = current_branch_in(&agent.tool_context().cwd.get());
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
     // assembly, where `--no-approve` was already folded into the display
@@ -1014,7 +1014,7 @@ async fn run_tui(
             session_id: &mut session_id,
             runtime_mode: &mut runtime_mode,
             runtime_effort: &mut runtime_effort,
-            branch: &branch,
+            branch,
             skills,
             config_text,
             local_config_text,
@@ -3469,7 +3469,7 @@ struct TuiLoop<'a> {
     /// arm.
     runtime_mode: &'a mut shadow_tui::render::PermissionMode,
     runtime_effort: &'a mut shadow_tui::render::EffortLevel,
-    branch: &'a str,
+    branch: String,
     skills: Vec<shadow_skills::Skill>,
     /// Contract 228 reload baselines: the raw `shadow.toml` text as read at
     /// boot (`None` when no project file existed), the boot `--no-approve`
@@ -3576,7 +3576,7 @@ async fn event_loop(
         session_id,
         runtime_mode,
         runtime_effort,
-        branch,
+        mut branch,
         mut skills,
         mut config_text,
         mut local_config_text,
@@ -3797,7 +3797,7 @@ async fn event_loop(
     let mut exec_counter: u64 = 0;
 
     loop {
-        refresh_stats(agent, model, branch);
+        refresh_stats(agent, model, &branch);
         if completion_dirty && last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
             completion_dirty = false;
             menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
@@ -4923,6 +4923,7 @@ async fn event_loop(
                     &mut reload_signal_rx,
                     &mut reload_watcher_stop,
                     !model.startup_profile.is_minimal(),
+                    &mut branch,
                 )
                 .await;
                 match outcome {
@@ -4972,7 +4973,7 @@ async fn event_loop(
                                 &renderer,
                                 store.as_ref(),
                                 session_id.as_deref(),
-                                branch,
+                                &branch,
                                 approval_gate,
                                 &mut notify_rx,
                                 question_gate,
@@ -5055,6 +5056,7 @@ async fn event_loop(
                                             &mut reload_signal_rx,
                                             &mut reload_watcher_stop,
                                             !model.startup_profile.is_minimal(),
+                                            &mut branch,
                                         )
                                         .await
                                         {
@@ -5369,6 +5371,7 @@ async fn submit_route(
     reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
     watcher_supported: bool,
+    branch: &mut String,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -5887,6 +5890,10 @@ async fn submit_route(
                             // tree against stale baselines). Discovery only:
                             // nothing applies, nothing fires — the
                             // application stays the /reload domain.
+                            // Contract 230 review fix: the footer root label
+                            // follows the session cwd (the branch/short-name
+                            // read runs over the NEW directory).
+                            *branch = current_branch_in(&outcome.dir);
                             let rescan =
                                 crate::run::skills_rescan(&outcome.dir, None, project_trusted);
                             *skills = rescan.skills;
@@ -8835,11 +8842,21 @@ fn is_bang_cancel_key(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
 }
 
-/// The current git branch short name, or the cwd short name outside a
-/// repository (for the footer stats; never fails).
-fn current_branch() -> String {
+/// The git branch short name of `cwd`, or its short directory name outside
+/// a repository (for the footer stats; never fails). Contract 230 review
+/// fix: the label derives from the SESSION cwd — the process cwd never
+/// moves in this codebase (no `process.chdir` discipline), so the pre-fix
+/// one-shot process read pinned the footer label to the launch directory
+/// forever, `/cd` invisible.
+fn current_branch_in(cwd: &std::path::Path) -> String {
     std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .args([
+            "-C",
+            &cwd.to_string_lossy(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -8847,9 +8864,8 @@ fn current_branch() -> String {
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+            cwd.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         })
 }
@@ -19635,6 +19651,7 @@ mod tests {
         let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
         let mut rename_target: Option<String> = None;
         let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let mut branch = String::from("proj");
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -19673,6 +19690,7 @@ mod tests {
             &mut None,
             &mut None,
             true,
+            &mut branch,
         )
         .await;
         assert!(
@@ -20471,6 +20489,7 @@ mod tests {
         let mut hinted_config_text: Option<String> = None;
         let mut reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
         let mut reload_watcher_stop: Option<crate::reload::WatcherStop> = None;
+        let mut branch = String::from("proj");
         let outcome = super::submit_route(
             line,
             &mut agent,
@@ -20509,6 +20528,7 @@ mod tests {
             &mut reload_signal_rx,
             &mut reload_watcher_stop,
             true,
+            &mut branch,
         )
         .await;
         assert!(
@@ -20530,6 +20550,58 @@ mod tests {
             skills,
             config_text,
         }
+    }
+
+    #[test]
+    fn test_footer_root_label_follows_cd() {
+        // Contract 230 review fix: the footer root label derives from the
+        // SESSION cwd — the pre-fix one-shot process read pinned the label
+        // to the launch directory forever (the process cwd never moves in
+        // this codebase), so /cd was invisible in the footer.
+        let (root, _guard) = temp_root_fixture();
+        let target = root.join("footer-tree");
+        std::fs::create_dir_all(&target).expect("target dir");
+        // Outside a git repository the label is the short directory name.
+        assert_eq!(super::current_branch_in(&target), "footer-tree");
+        // Inside one it is the branch name.
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&target)
+            .output()
+            .expect("git runs");
+        assert!(init.status.success(), "git init succeeds in the fixture");
+        // A commit so HEAD exists (an unborn branch has no abbrev-ref).
+        let steps: [&[&str]; 3] = [
+            &["config", "user.email", "smoke@test"],
+            &["config", "user.name", "smoke"],
+            &["commit", "--allow-empty", "-q", "-m", "fixture"],
+        ];
+        for args in steps {
+            let step = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&target)
+                .output()
+                .expect("git step runs");
+            assert!(step.status.success(), "git {args:?} succeeds");
+        }
+        assert_eq!(
+            super::current_branch_in(&target),
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    &target.to_string_lossy(),
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "HEAD"
+                ])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default(),
+            "the in-repo label is the branch"
+        );
     }
 
     #[tokio::test]

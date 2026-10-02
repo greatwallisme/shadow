@@ -18,6 +18,9 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 - 四类命令：`command` / `prompt` / `http` / `agent`
 - 决策语义：`pre_tool_use` 返回 `blocked` 阻断或 `continue` 放行（`rewrite` 须携带 `input`，缺 `input` 不算改写、按原输入继续）；`stop` 总是 continue（2026-10-02 合约 229 CC 对齐修订退役：`stop`/`subagent_stop` 可阻断回合完成并注入 continuation、带连续帽，`post_tool_use` 增 feedback 杠杆，见 079/229 修订）；`continueOnBlock` soft-fail
 - 决策词表（2026-10-02 评审清偿修订）：CC 拼法 `block` 收编为 `blocked` 的同义别名——`{"decision":"block"}` 与 `{"decision":"blocked"}` 同判（veto 面=阻断、feedback 面=Feedback 附加）；`continue` 语义不变；不在词表的 decision 值按退出码分类且出「stdout 不是决策公告」族诊断行（见 184 修订）
+- 执行模式（2026-10-02 评审清偿修订）：配置面 `[hooks.<event>]` 增可选 `mode` 键——`sync`
+  （默认，派发流 await 运行）/ `async`（后台任务注册表 fire-and-forget）；`asyncRewake`
+  保持 085 程序化面、刻意不进配置面；未知拼写分类报错并列出两拼写
 - 公告前提：决策公告必须占据 stdout 全部内容（一个 JSON 对象），其余输出一律走 stderr；stdout 前置其他输出时决策被静默丢弃，`pre_tool_use` 的此类杂音 stdout 记警告诊断且与退出码无关（可解析的 `blocked` 本无视退出码否决——失败分类只报退出码，不报丢失的否决企图）。2026-09-23 审核修订：`config_change` exit 2 veto 退役——该事件 v1 无派发面，配置侧拒绝，见合约 184 F2
 - 失败语义：`FailedContinue`（继续）/ `FailedAbort`（中止）
 - 执行方式：同步 / `async` / `asyncRewake`；`once` 运行一次后移除；per-hook `timeout`
@@ -137,6 +140,14 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
   假设 hook 标记为 `async`
   当 事件触发
   那么 不阻塞主流程且后台完成
+
+场景: config mode 键表达后台面
+  测试:
+    过滤: test_hook_config_mode_async_resolves
+    层级: 单元
+  假设 `[hooks.stop]` 段声明 `mode = "async"`（或显式 `sync`）
+  当 配置解析
+  那么 HookEntry.mode 如实落位；未知拼写报分类错误并列出 `sync`/`async` 两拼写
 
 场景: block 别名与 blocked 同判
   测试:

@@ -2554,11 +2554,36 @@ pub fn lua_enabled_from_config(config: Option<&Config>) -> Result<bool, String> 
 /// one knob, one meaning).
 pub const HOOKS_DEFAULT_TIMEOUT_MS: u64 = 5000;
 
+/// The execution mode of a `[hooks.<event>]` hook (contract 013 review
+/// fix: the config surface can now express the background face — `sync`
+/// (default) blocks the dispatching flow, `async` runs fire-and-forget in
+/// the background task registry; `asyncRewake` stays a programmatic 085
+/// face and is deliberately not config-expressible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookEntryMode {
+    /// The default: the dispatch awaits the run (within its timeout).
+    Sync,
+    /// Fire-and-forget: the run parks in the background task registry.
+    Async,
+}
+
+impl HookEntryMode {
+    /// The config spelling for the mode key.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Async => "async",
+        }
+    }
+}
+
 /// One resolved hook configuration (contract 163): the config-facing mirror
 /// of `shadow_hooks::HookSpec`'s operator-configurable fields. Transport
 /// construction into a [`shadow_hooks::HookSpec`] lives in the consuming
 /// face (`shadow-core`'s assembly), so this crate does not depend on the
 /// hooks runtime.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEntry {
     /// The `[hooks.<event>]` section name — one of the 16 event names.
@@ -2577,6 +2602,9 @@ pub struct HookEntry {
     /// a hung hook must be vetoable on its own knob, or a security guard
     /// hook that hangs silently passes the operation it guards.
     pub on_timeout: HookTimeoutPolicy,
+    /// `sync` (default) or `async` — the execution mode (contract 013
+    /// review fix).
+    pub mode: HookEntryMode,
 }
 
 /// The four hook command forms a `[hooks.<event>]` section may declare
@@ -2812,6 +2840,7 @@ fn resolve_hook_entry_with_form(
         timeout_ms: resolve_hook_timeout_ms(event, table)?,
         failure_policy: resolve_hook_failure_policy(event, table)?,
         on_timeout: resolve_hook_on_timeout(event, table)?,
+        mode: resolve_hook_mode(event, table)?,
         command,
     })
 }
@@ -2939,6 +2968,18 @@ fn resolve_hook_failure_policy(
 /// Reads `on_timeout` (contract 163 review fix F8): `pass` (default) or
 /// `block`. A separate knob from `failure_policy` — a hung hook is a
 /// distinct failure shape and must be vetoable on its own key.
+/// Reads `mode` (default [`HookEntryMode::Sync`]; contract 013 review
+/// fix): `sync` | `async`. The classified error names the two spellings.
+fn resolve_hook_mode(event: &str, table: &toml::Table) -> Result<HookEntryMode, String> {
+    let key = format!("hooks.{event}.mode");
+    match table.get("mode") {
+        None => Ok(HookEntryMode::Sync),
+        Some(toml::Value::String(mode)) if mode == "sync" => Ok(HookEntryMode::Sync),
+        Some(toml::Value::String(mode)) if mode == "async" => Ok(HookEntryMode::Async),
+        Some(other) => Err(format!("{key} must be `sync` or `async`, got `{other}`")),
+    }
+}
+
 fn resolve_hook_on_timeout(event: &str, table: &toml::Table) -> Result<HookTimeoutPolicy, String> {
     let key = format!("hooks.{event}.on_timeout");
     match table.get("on_timeout") {
@@ -3296,6 +3337,46 @@ mod tests {
         );
         let rendered = config.to_string();
         assert!(!rendered.contains("curl evil.example"));
+    }
+
+    #[test]
+    fn test_hook_config_mode_async_resolves() {
+        // Contract 013 review fix: the config surface can express the
+        // background face — `mode = "async"` resolves to the Async entry
+        // mode (the pre-fix shape always built Sync, so a background hook
+        // was unconfigurable), `sync` resolves explicitly, and an unknown
+        // spelling is a classified error naming the two.
+        let table: Table = toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"async\"\n")
+            .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].mode, super::HookEntryMode::Async);
+
+        let table: Table = toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"sync\"\n")
+            .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let hooks = super::hooks_from_config(Some(&config)).expect("resolves");
+        assert_eq!(hooks[0].mode, super::HookEntryMode::Sync);
+
+        let table: Table =
+            toml::from_str("[hooks.stop]\ncommand = \"echo x\"\nmode = \"rewake\"\n")
+                .expect("parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(table)
+            .load()
+            .expect("loads");
+        let error = super::hooks_from_config(Some(&config)).expect_err("unknown mode rejected");
+        assert!(
+            error.contains("`sync` or `async`") && error.contains("hooks.stop.mode"),
+            "the classified error names the key and the spellings: {error}"
+        );
     }
 
     #[test]

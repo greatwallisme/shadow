@@ -933,6 +933,7 @@ enabled = false
 # command = "python3 ~/.shadow/hooks/guard.py"
 # matcher = "bash*"
 # timeout_ms = 3000
+# mode = "async"                   # 可选：sync（默认，派发流等待）| async（后台执行）
 # [hooks.user_prompt_submit.http]
 # url = "https://audit.example/prompt"
 # method = "POST"

@@ -748,9 +748,7 @@ fn test_serve_reports_failed_session_end_hook() {
     // session_end and reports the failing run.
     // SAFETY: the child handle owns a live pid; SIGTERM is the documented
     // graceful-shutdown signal for the serve entry.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM)
-    };
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let output = child.wait_with_output().expect("serve exits");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert!(

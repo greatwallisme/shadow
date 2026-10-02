@@ -2196,6 +2196,12 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
         .failure(failure)
         .on_timeout(on_timeout)
         .labeled(format!("hooks.{}", entry.event));
+    // Contract 013 review fix: the config `mode` key reaches the registry —
+    // `async` parks the run in the background task registry (fire-and-
+    // forget), `sync` (default) keeps the awaited dispatch.
+    if entry.mode == shadow_config::HookEntryMode::Async {
+        spec = spec.mode(shadow_hooks::HookMode::Async);
+    }
     if let Some(matcher) = &entry.matcher {
         spec = spec.matching(matcher.clone());
     }
@@ -11119,7 +11125,7 @@ mod tests {
             format!("{entries:?}"),
             "[HookEntry { event: \"pre_tool_use\", matcher: None, command: \
              Shell(\"echo hooked\"), timeout_ms: 5000, failure_policy: Continue, \
-             on_timeout: Pass }]",
+             on_timeout: Pass, mode: Sync }]",
             "the Full hooks registration drifted"
         );
     }
