@@ -25,13 +25,25 @@ estimate: 3d
   中止，以既有 `interrupted` 分类 error 事件 + `turn_completed` 边界收尾
 - 取消释放挂起：回合因取消中止时，在场提问挂起按 `QuestionOutcome::Declined`
   释放（对齐 rpc cancel「解析在场 park 为 Declined」与 serve 断连三路径既有
-  语义），在场审批挂起按 `Approval::Deny` 释放——绝不悬空、绝不放行
+  语义），在场审批挂起按 `Approval::Deny` 释放——绝不悬空、绝不放行。
+  **2026-10-03 清偿修订**：(a) 取消标志清偿时序——per-turn auto-reset 自驱动
+  任务尾挪至 `ServeHarness::submit` 顶部（lease 持有下），陈旧取消在下一提交
+  入口清偿，reset 与 lease 释放之间不再留可插窗（F-11）；(b) 回合死亡（超时或
+  失败 unwind 未走 cancel/断开释放臂）遗留的挂起在驱动任务收尾统一释放——审批
+  `Deny`、提问 `Declined`，与回退臂同纪律，绝不悬空、绝不放行（F-4：幽灵挂起
+  此前会被 `session_state` 广播并被后续 approval 帧静默消费）
 - 断开取消：最后一条连接断开时取消在飞回合（由 `test_serve_last_disconnect_cancels_inflight_turn` 验证；修订 162「断开不打断回合」）——`ServeState` 持连接计数，断开出口四类同责（clean close / 协议错误 / 传输错误 / idle 超时）；多连接共存时任一连接断开不取消（仅最后一条触发）；停机臂不算断开——serve 关停前置 `shutting_down` 标记，停机关闭连接不触发取消，D-2=a drain 语义（等在飞回合收尾）原样保持
 - steer（修订 189 时代 serve 文本排队语义）：运行中到达的 `user_input` 文本经
   `QueuedPrompts`（224 既有管线，无锁 FIFO，帽 `QueuedPrompts::CAP`=32）mid-turn
   注入——回合下一次 provider 请求前 drain（`queued_prompts_before_request` 既有
-  出口），注入行以既有 `UserPrompt` 事件落当前回合流（零新 wire）；帽满 `push`
-  返回 false 时以既有 busy 类错误帧回客户端（对齐 TUI 帽语义，不静默丢）
+  出口，`after_tool_results` 门——回合首请求前不注入），注入行以既有 `UserPrompt`
+  事件落当前回合流（零新 wire）；帽满 `push` 返回 false 时以既有 busy 类错误帧回
+  客户端（对齐 TUI 帽语义，不静默丢）。**2026-10-03 清偿修订**：(a) 注入判定以
+  `turn_completed` 帧已转发为界——完成帧转发后、流关闭前尾窗到达的 `user_input`
+  不再注入，按回合后提交执行（恢复 189 时代排队语义的尾窗形状，评审 F-2：尾窗
+  注入会静默吞掉操作者下一条消息）；(b) 注入行经装配闭包逐行喂
+  `recaller.note_user_prompt`（160 prose 门与提交面同口径，交互面同族消费效果
+  对齐，F-14；196 prompt-history 为交互面独有 face，serve 无此面不补）
 - 图片提交不 steer：`user_input_image` 运行中到达维持「回合后排队」既有语义
   （`QueuedPrompts` 载荷为文本行，TUI 同限界）——修订注记档，非静默缺口
 - 审批交互（修订 162「即时 Deny」与 153 缺省 Deny 清单）：新 `ParkApprovalGate`
@@ -56,11 +68,14 @@ estimate: 3d
   "pending_question":{...}|null}`；前端据此恢复按钮态（turn_in_flight→Stop）、
   重建 pending 审批卡、重开提问对话框（189 对话框数据同源 call_id+questions）；
   `ParkApprovalGate`/`ParkQuestionGate` 增只读 pending 快照访问器供组帧；帧定义
-  在 shadow-server（非 Event 系控制帧，`deny_unknown_fields` 同纪律）
-- 协议面收敛：WS 客户端帧词汇 3→5（+`cancel`/`approval`，`deny_unknown_fields`
-  纪律随 `ClientMessage` 既有 derive），服务端→客户端 Event 零新增（控制帧
-  `session_state` 一帧除外）；rpc 冻结方法表（`RPC_METHODS`）与
-  docs/protocol/protocol.md 方法表不动
+  在 shadow-server（非 Event 系控制帧，无会话序号——2026-10-03 F-9 归真，前稿
+  「deny_unknown_fields 同纪律」系误记）
+- 协议面收敛：WS 客户端帧词汇 3→5（+`cancel`/`approval`），服务端→客户端
+  Event 零新增（控制帧 `session_state` 一帧除外）；rpc 冻结方法表（`RPC_METHODS`）与
+  docs/protocol/protocol.md 方法表不动。**2026-10-03 评审 F-9 归真**：未知 `type`
+  值经 serde internally-tagged enum 以 unknown variant 拒绝（`ws_protocol`
+  错误帧 + 关连接）；已知变体内的未知字段 serde 静默忽略——`deny_unknown_fields`
+  对 internally-tagged enum 结构性不可用，前稿两处「该纪律随既有 derive」系误记
 
 ## 边界
 
@@ -212,3 +227,33 @@ estimate: 3d
   假设 加载 app.js 资产
   当 检查 session_state 消费实现
   那么 前端据 turn_in_flight 置停止态、据 pending_approval 重建审批卡、据 pending_question 重开提问对话框
+
+场景: 完成帧后尾窗输入按回合执行
+  测试: test_serve_post_completion_input_runs_as_turn
+  假设 一回合已完成且 turn_completed 帧已转发、流尚未关闭
+  当 客户端发送 user_input
+  那么 该文本不进 steer 注入而是作为独立回合提交执行（2026-10-03 F-2 修订）
+
+场景: 摘要帧携带挂起提问载荷
+  测试: test_serve_session_state_reports_pending_question
+  假设 既有连接的会话停在 AskUserQuestion 提问挂起
+  当 新连接建立
+  那么 首帧 session_state 的 pending_question 携 call_id 与 questions 数组（F-10）
+
+场景: 回合死亡释放幽灵挂起
+  测试: test_serve_turn_death_releases_ghost_parks
+  假设 一挂起未经理应答即随回合收尾遗留
+  当 驱动任务收尾释放臂运行
+  那么 审批按 Deny、提问按 Declined 清空槽位且摘要帧不再携带幽灵载荷（F-4）
+
+场景: 装配仅在 ask 模式安装审批门
+  测试: test_serve_assembly_arms_approval_gate_only_in_ask_mode
+  假设 审查 shadow-cli serve 装配源
+  当 检查审批门安装点
+  那么 with_approval 仅在 mode=="ask" 分支且同一 Arc 供出 ServeState（F-5 结构守卫）
+
+场景: 装配接线 steer 注入源
+  测试: test_serve_assembly_wires_steer_source_into_loop
+  假设 审查 shadow-cli serve 装配源
+  当 检查 queued_prompt_source 装配点
+  那么 闭包携 QueuedPrompts 句柄 drain 注入并逐行喂 note_user_prompt（F-6/F-14 结构守卫）

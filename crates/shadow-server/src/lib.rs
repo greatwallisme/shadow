@@ -494,21 +494,14 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // `interrupted` error event and `turn_completed`
                         // boundary report the stop — nothing is sent here.
                         if state.driver.is_in_flight() {
-                            state.driver.cancel();
-                            decline_parked_question(&state);
-                            state.approvals.deny_pending();
+                            cancel_turn_and_release_asks(&state);
                         }
                     }
                     Ok(ClientMessage::Approval { allow }) => {
                         // Contract 231: the approval answer — resolves the
                         // parked ask; with nothing parked it is an error
                         // frame, never a session disturbance.
-                        let decision = if allow {
-                            shadow_core::tools::Approval::Allow
-                        } else {
-                            shadow_core::tools::Approval::Deny
-                        };
-                        if state.approvals.resolve(decision).is_none()
+                        if state.approvals.resolve(approval_decision(allow)).is_none()
                             && !emit_error(
                                 &mut socket,
                                 &state,
@@ -579,7 +572,7 @@ async fn handle_image_input(
     state: &ServeState,
     text: &str,
     images: Vec<ImagePart>,
-    queued: &mut Vec<QueuedImages>,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match validate_upload(&images) {
         Err(reason) => !emit_error(socket, state, "invalid_prompt", &reason).await,
@@ -587,12 +580,19 @@ async fn handle_image_input(
     }
 }
 
-/// An in-turn IMAGE submission parked for after the turn (contract 181,
-/// queue semantics preserved by the contract-231 revision): the steer face
-/// carries only TEXT (`QueuedPrompts` holds prompt lines), so an image
-/// submission arriving mid-turn is executed after the turn in arrival
-/// order, never silently dropped.
-type QueuedImages = (String, Vec<ImagePart>);
+/// An in-turn submission parked for after its turn. IMAGE submissions queue
+/// from the moment they arrive (contract 181); TEXT submissions queue only
+/// from the `turn_completed` boundary onward (the 2026-10-03 F-2 revision):
+/// before that boundary the line steers the live turn through the
+/// `QueuedPrompts` source, but after it the turn can never reach another
+/// provider request, so a queued line would strand there undrained — the
+/// tail-window line executes as its own turn instead (the 189-era post-turn
+/// semantics, restored for the tail window alone).
+#[derive(Debug, Clone)]
+enum QueuedSubmission {
+    Text(String),
+    Image(String, Vec<ImagePart>),
+}
 
 /// Declines any parked question (the serve face's cleanup arm,
 /// 2026-09-11 review fix): every disconnect path — close, transport error,
@@ -604,6 +604,27 @@ fn decline_parked_question(state: &ServeState) {
     let _resolved = state
         .questions
         .resolve(shadow_protocol::QuestionOutcome::Declined);
+}
+
+/// The cancel face single-sourced for both read loops (2026-10-03 review
+/// F-12): the flag flip and the two parked-ask releases are ONE invariant —
+/// every fallback arm denies, never allows (the contract-153 red line) — and
+/// must not drift between the idle loop and the forward loop.
+fn cancel_turn_and_release_asks(state: &ServeState) {
+    state.driver.cancel();
+    decline_parked_question(state);
+    state.approvals.deny_pending();
+}
+
+/// The operator's approval decision mapping (contract 231), single-sourced
+/// for both read loops (F-12): `true` lets the parked call proceed, `false`
+/// walks the existing `PermissionDenied` face.
+fn approval_decision(allow: bool) -> shadow_core::tools::Approval {
+    if allow {
+        shadow_core::tools::Approval::Allow
+    } else {
+        shadow_core::tools::Approval::Deny
+    }
 }
 
 /// One WS connection's lifetime guard (contract 231): counts the connection
@@ -654,11 +675,14 @@ impl Drop for ConnectionGuard {
 
 /// The contract-189 forward loop: streams the turn's events WHILE still
 /// reading the socket, so a `question_answer` frame reaches the parked
-/// question mid-turn. An in-turn `user_input` / image submission rides
-/// `queued` and is submitted after the turn (arrival order); a malformed
-/// frame keeps the malformed-frame discipline (error + close). Every
-/// client-gone path declines a parked question first. Returns `false`
-/// when the client is gone or the connection must close.
+/// question mid-turn. An in-turn image submission rides `queued` from
+/// arrival; an in-turn text submission steers the live turn (the
+/// contract-231 face) until the completion frame is forwarded, after which
+/// it rides `queued` too — the tail window can no longer reach a provider
+/// request, so steering there would strand the line undrained (2026-10-03
+/// F-2). A malformed frame keeps the malformed-frame discipline (error +
+/// close). Every client-gone path declines a parked question first.
+/// Returns `false` when the client is gone or the connection must close.
 #[allow(
     clippy::too_many_lines,
     reason = "one linear frame-dispatch script: each arm is one wire vocabulary entry (contract 189/231), and splitting them would scatter the table the transport reads top to bottom"
@@ -667,12 +691,18 @@ async fn forward_stream_and_answers(
     socket: &mut WebSocket,
     state: &ServeState,
     stream: &mut crate::driver::TurnStream,
-    queued: &mut Vec<QueuedImages>,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
+    // The steer/buffer boundary (2026-10-03 F-2): text arriving before the
+    // turn's completion frame steers the live turn; text arriving after it
+    // (the tail window before the stream closes) executes as its own turn.
+    let mut completed = false;
     loop {
         tokio::select! {
             maybe_event = stream.next() => match maybe_event {
                 Some(event) => {
+                    completed = completed
+                        || matches!(event.kind, EventKind::TurnCompleted { .. });
                     if !send_event(socket, renumber(event, state)).await {
                         decline_parked_question(state);
                         return false;
@@ -701,11 +731,17 @@ async fn forward_stream_and_answers(
                             }
                         }
                         Ok(ClientMessage::UserInput { text }) => {
-                            // Contract 231 steer: the text joins the queue the
-                            // loop's source drains at the next provider-request
-                            // boundary (224 pipeline); a full queue answers the
+                            // Contract 231 steer until the completion boundary
+                            // has been forwarded (the loop's source drains at
+                            // the next provider-request boundary, 224
+                            // pipeline); afterwards the line can never reach a
+                            // provider request again, so it executes as its
+                            // own turn instead of stranding undrained
+                            // (2026-10-03 F-2). A full queue answers the
                             // busy-class frame, never a silent drop.
-                            if !state.steer.push(text)
+                            if completed {
+                                queued.push(QueuedSubmission::Text(text));
+                            } else if !state.steer.push(text)
                                 && !emit_error(
                                     socket,
                                     state,
@@ -719,23 +755,16 @@ async fn forward_stream_and_answers(
                             }
                         }
                         Ok(ClientMessage::UserInputImage { text, images }) => {
-                            queued.push((text, images));
+                            queued.push(QueuedSubmission::Image(text, images));
                         }
                         Ok(ClientMessage::Cancel) => {
                             // Contract 231: the same cancel face the idle arm
                             // runs — a turn is definitionally in flight here,
                             // so the flip and the parked-ask releases apply.
-                            state.driver.cancel();
-                            decline_parked_question(state);
-                            state.approvals.deny_pending();
+                            cancel_turn_and_release_asks(state);
                         }
                         Ok(ClientMessage::Approval { allow }) => {
-                            let decision = if allow {
-                                shadow_core::tools::Approval::Allow
-                            } else {
-                                shadow_core::tools::Approval::Deny
-                            };
-                            if state.approvals.resolve(decision).is_none()
+                            if state.approvals.resolve(approval_decision(allow)).is_none()
                                 && !emit_error(socket, state, "approval", "no approval is pending")
                                     .await
                             {
@@ -778,21 +807,32 @@ async fn forward_stream_and_answers(
     }
 }
 
-/// Submits the queued in-turn image submissions after a turn completes
-/// (arrival order; a submission's own forward loop may queue more, so the
-/// drain walks a growing vec — the same queue semantics recursively). A
-/// Busy frame from a competing connection keeps the single-flight refusal
-/// semantics for that submission. Returns `false` when the client is gone.
+/// Submits the queued in-turn submissions after a turn completes (arrival
+/// order; a submission's own forward loop may queue more, so the drain walks
+/// a growing vec — the same queue semantics recursively). Images queue from
+/// arrival (contract 181); text entries only arise in the tail window after
+/// the completion frame was forwarded (the F-2 revision), where steering can
+/// no longer deliver them. A Busy frame from a competing connection keeps
+/// the single-flight refusal semantics for that submission. Returns `false`
+/// when the client is gone.
 async fn drain_queued_submissions(
     socket: &mut WebSocket,
     state: &ServeState,
-    queued: &mut Vec<QueuedImages>,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     let mut index = 0;
     while index < queued.len() {
-        let (text, images) = queued[index].clone();
+        let submission = queued[index].clone();
         index += 1;
-        if handle_image_input(socket, state, &text, images, queued).await {
+        let gone = match submission {
+            QueuedSubmission::Text(text) => {
+                submit_queued_text(socket, state, &text, Vec::new(), queued).await
+            }
+            QueuedSubmission::Image(text, images) => {
+                handle_image_input(socket, state, &text, images, queued).await
+            }
+        };
+        if gone {
             return false;
         }
     }
@@ -808,7 +848,7 @@ async fn submit_queued_text(
     state: &ServeState,
     text: &str,
     images: Vec<(String, String)>,
-    queued: &mut Vec<QueuedImages>,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match state.driver.try_submit(text, images).await {
         Ok(mut stream) => forward_stream_and_answers(socket, state, &mut stream, queued).await,

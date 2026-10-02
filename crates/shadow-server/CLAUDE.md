@@ -26,9 +26,13 @@ tokio + axum。暴露会话 over WebSocket + JSON：
     模型一口气流完的单请求回合没有注入点，插话落到下一回合才生效（TUI 同语义）
   - 审批门仅在 `permission_mode = "ask"` 时装配（`ParkApprovalGate`，core 同族挂起门）；
     其余模式无门，走 153 headless 即时 Deny；断连与 cancel 的回退臂恒 Deny，绝不放行
-- 取消与断开：`cancel` 幂等（idle 真 no-op，不留陈旧标志——`ServeHarness` 回合收尾
-  auto-reset，防陈旧 cancel 误杀下一回合）；最后一条连接断开且回合在飞 → 取消
-  （多连接不误杀；`shutting_down` 标志豁免停机路径，D-2=a drain 语义不变）
+- 取消与断开：`cancel` 幂等（idle 真 no-op，不留陈旧标志——auto-reset 在
+  `ServeHarness::submit` 顶部 lease 持有下清偿，reset 与 lease 释放间无可插窗）；
+  最后一条连接断开且回合在飞 → 取消（多连接不误杀；`shutting_down` 标志豁免停机
+  路径，D-2=a drain 语义不变）；驱动任务尾统一释放回合死亡遗留的挂起（审批
+  Deny / 提问 Declined，与回退臂同纪律——幽灵挂起不再被 session_state 广播）；
+  `turn_completed` 帧转发后、流关闭前尾窗到达的 `user_input` 不进 steer，按回合
+  后提交执行（steer 面只载能被注入的活回合文本）
 
 ## 边界
 

@@ -179,9 +179,11 @@
   // decision frame or the turn end flips it to its final state. The card
   // STAYS after the decision: the transcript keeps what was decided.
   function openApprovalCard(tool, permissionKind, text) {
-    if (pendingApproval && !pendingApproval.decided) {
+    if (pendingApproval && !pendingApproval.settled) {
       // Single flight means at most one open ask; a second request frame
-      // must never render a second undecided card.
+      // must never render a second undecided card. A SETTLED stale entry
+      // (the F-3 revision) no longer blocks: after a disconnect settle the
+      // slot is empty and a live pending ask re-renders a fresh card.
       return;
     }
     var card = document.createElement("div");
@@ -224,7 +226,12 @@
       tool: tool,
       status: status,
       actions: actions,
-      decided: false
+      // The 2026-10-03 F-1 revision: `sent` marks the answer frame going
+      // out (buttons lock), `settled` marks the authoritative terminal
+      // state. The decision frame settles a sent card too — with one
+      // `decided` flag a self-answered card stayed "pending" forever.
+      sent: false,
+      settled: false
     };
     pendingApproval = entry;
     deny.addEventListener("click", function () {
@@ -236,12 +243,12 @@
 
     // The answer frame goes out once; the buttons lock until the
     // authoritative decision frame (another tab may have answered first)
-    // flips the card to its final state.
+    // settles the card to its final state.
     function sendApprovalDecision(allowDecision) {
-      if (entry.decided || !ws || ws.readyState !== WebSocket.OPEN) {
+      if (entry.sent || entry.settled || !ws || ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      entry.decided = true;
+      entry.sent = true;
       Array.prototype.forEach.call(actions.querySelectorAll("button"), function (button) {
         button.disabled = true;
       });
@@ -249,32 +256,37 @@
     }
   }
 
-  // The decision frame (another tab's answer included) settles the card.
-  function resolveApprovalCard(tool, allowed) {
-    var entry = pendingApproval;
-    if (!entry || entry.decided || entry.tool !== tool) {
-      return;
-    }
-    entry.decided = true;
-    entry.status.textContent = allowed ? "allowed" : "denied";
-    entry.status.className = "approval-status " + (allowed ? "allowed" : "denied");
+  // Settles one card to its terminal state (single sink for the decision
+  // frame and the fallback arms — the F-1 revision).
+  function settleApprovalCard(entry, outcome) {
+    entry.settled = true;
+    entry.status.textContent = outcome;
+    entry.status.className = "approval-status " + outcome;
     entry.actions.remove();
     pendingApproval = null;
   }
 
-  // The turn ended with an undecided card: the server already denied the
-  // parked ask (the cancel / disconnect fallback arm), so the card settles
-  // to the same state the server took.
-  function expireApprovalCards() {
+  // The decision frame settles the card — this tab's own answer included
+  // (the F-1 revision; the frame is authoritative regardless of who sent
+  // the approval frame first).
+  function resolveApprovalCard(tool, allowed) {
     var entry = pendingApproval;
-    if (!entry || entry.decided) {
+    if (!entry || entry.settled || entry.tool !== tool) {
       return;
     }
-    entry.decided = true;
-    entry.status.textContent = "denied";
-    entry.status.className = "approval-status denied";
-    entry.actions.remove();
-    pendingApproval = null;
+    settleApprovalCard(entry, allowed ? "allowed" : "denied");
+  }
+
+  // The turn ended (or the connection dropped) with an unsettled card: the
+  // server already denied the parked ask (the cancel / disconnect fallback
+  // arm), so the card settles to the same state the server took. The
+  // disconnect arm is the contract's "对话框关闭" face (the F-3 revision).
+  function expireApprovalCards() {
+    var entry = pendingApproval;
+    if (!entry || entry.settled) {
+      return;
+    }
+    settleApprovalCard(entry, "denied");
   }
 
   // Contract 205: the session-meta face — show the minimal marker only
@@ -429,6 +441,11 @@
 
     ws.onclose = function () {
       setState("disconnected", false);
+      // Contract 231: an unsettled approval card closes with the
+      // connection (the 2026-10-03 F-3 revision) — the server's
+      // disconnect fallback denied the parked ask, and a stale entry must
+      // never block a live ask's card after the reconnect.
+      expireApprovalCards();
       renderSendButton();
       setTimeout(connect, reconnectDelayMs);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);

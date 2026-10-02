@@ -155,16 +155,13 @@ impl Fixture {
         let spill = TempDir::new().expect("temp spill dir");
         // The serve assembly shape under test (contract 162): the shared
         // permission gate attached, NO approval gate — ask verdicts deny at
-        // once through the headless arm (contract 153). An approval fixture
-        // (contract 231) runs its bash INSIDE the fixture's own temp work
-        // dir, so the allow arm's observable marker can never escape.
-        let mut context = if approvals.is_some() {
-            let work = dir.path().join("work");
-            std::fs::create_dir_all(&work).expect("work dir creates");
-            ToolContext::new(work, spill.path().to_path_buf())
-        } else {
-            ToolContext::new(PathBuf::from("."), spill.path().to_path_buf())
-        };
+        // once through the headless arm (contract 153). EVERY fixture's
+        // tools run inside its own temp work dir (2026-10-03 F-13 hygiene):
+        // a deny-arm regression that ever allows a bash call can never
+        // write into the repository working tree.
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir creates");
+        let mut context = ToolContext::new(work, spill.path().to_path_buf());
         context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::default(),
         )));
@@ -203,9 +200,15 @@ impl Fixture {
             &project_root,
             shadow_protocol::StartupProfile::Full,
         )
-        .expect("rollout session creates");
+        .expect("rollout session creates")
+        // Contract 231 revision (2026-10-03 F-4): the SAME gate arcs the
+        // Fixture exposes ride into the driver, so the turn task's tail
+        // releases what a dead turn left parked.
+        .with_park_gates(approvals.clone(), questions.clone());
         let session_id = serve_harness.session_id().to_owned();
-        let work_dir = approvals.is_some().then(|| dir.path().join("work"));
+        // Every fixture's work dir is exposed (2026-10-03 F-13): the deny
+        // scenarios assert the refused tool never created its marker there.
+        let work_dir = Some(dir.path().join("work"));
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
             questions,
@@ -667,33 +670,36 @@ async fn test_serve_ws_message_drives_real_turn() {
 
 #[tokio::test]
 async fn test_serve_tool_call_executes_and_streams_result() {
-    // The scripted model calls `read` on a file that exists in the cwd
-    // (this crate's own manifest); the server EXECUTES it through the real
-    // orchestrator — the ToolResult event carries the file's content — and
-    // the follow-up reply is the scripted second turn.
-    let manifest = std::fs::read_to_string("Cargo.toml").expect("manifest readable");
-    assert!(
-        manifest.contains("shadow-server"),
-        "fixture file content sanity"
-    );
+    // The scripted model calls `read` on a file the test plants in the
+    // fixture's own work dir (2026-10-03 F-13: every fixture's tools run
+    // inside their temp work dir, never the repository working tree); the
+    // server EXECUTES it through the real orchestrator — the ToolResult
+    // event carries the file's content — and the follow-up reply is the
+    // scripted second turn.
     let fixture = Arc::new(Fixture::with_turns(vec![
         vec![
             ProviderChunk::Text {
-                text: "reading the manifest".to_owned(),
+                text: "reading the note".to_owned(),
             },
             ProviderChunk::ToolCall {
                 call_id: "call-1".to_owned(),
                 tool_name: "read".to_owned(),
-                arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                arguments: serde_json::json!({ "path": "note.txt" }),
             },
         ],
         vec![ProviderChunk::Text {
-            text: "manifest read done".to_owned(),
+            text: "note read done".to_owned(),
         }],
     ]));
+    let work = fixture
+        .work_dir
+        .as_ref()
+        .expect("the fixture exposes its work dir")
+        .clone();
+    std::fs::write(work.join("note.txt"), "shadow-server fixture note").expect("the note writes");
     let addr = fixture.spawn("tools").await;
     let mut ws = connect(addr, "tools").await;
-    send_input(&mut ws, "read the manifest").await;
+    send_input(&mut ws, "read the note").await;
 
     let mut saw_tool_call = false;
     let mut saw_tool_result = false;
@@ -711,7 +717,7 @@ async fn test_serve_tool_call_executes_and_streams_result() {
                 // JSON string in the frame.
                 let content = value["kind"]["reference"].as_str().unwrap_or("");
                 assert!(
-                    content.contains("shadow-server"),
+                    content.contains("shadow-server fixture note"),
                     "tool result carries the REAL file content, got: {content}"
                 );
                 saw_tool_result = true;
@@ -2733,8 +2739,21 @@ async fn wait_for_frame(
 async fn test_serve_cancel_frame_interrupts_turn() {
     // Contract 231: a cancel frame with a plain in-flight turn aborts the
     // turn at its next checkpoint — the client sees the classified
-    // `interrupted` error event and the `turn_completed` boundary.
-    let fixture = Fixture::delayed_single(std::time::Duration::from_secs(2));
+    // `interrupted` error event and the `turn_completed` boundary. The
+    // follow-up submission (2026-10-03 F-11) runs clean: a cancel is
+    // per-turn, and a flag that leaked past this turn's end would burn the
+    // follow-up as an instant interrupted turn.
+    let fixture = Arc::new(Fixture::with_delayed_turns(
+        vec![
+            vec![ProviderChunk::Text {
+                text: "slow one".to_owned(),
+            }],
+            vec![ProviderChunk::Text {
+                text: "clean follow-up".to_owned(),
+            }],
+        ],
+        std::time::Duration::from_secs(2),
+    ));
     let addr = fixture.spawn("cancel").await;
     let mut ws = connect(addr, "cancel").await;
     send_input(&mut ws, "start the slow turn").await;
@@ -2755,6 +2774,15 @@ async fn test_serve_cancel_frame_interrupts_turn() {
     assert!(
         frames.iter().any(|frame| frame["type"] == "turn_completed"),
         "the turn ends at its boundary"
+    );
+    send_input(&mut ws, "the follow-up turn").await;
+    let followup = read_to_completion_231(&mut ws).await;
+    assert!(
+        !followup
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "the follow-up turn runs after a cancelled turn — no stale flag: {followup:?}"
     );
 }
 
@@ -2836,6 +2864,23 @@ async fn test_serve_last_disconnect_cancels_inflight_turn() {
         wait_until_idle(&fixture.runner, std::time::Duration::from_secs(10)).await,
         "the last disconnect cancelled the in-flight turn"
     );
+    // The DISCRIMINATING observation (2026-10-03 F-8): the persisted
+    // terminal class. A 2s provider turn settles naturally within the
+    // budget too — only the session file's interrupted classification
+    // tells cancelled from completed, so deleting the guard's cancel flip
+    // turns this assertion red instead of passing on the tautology.
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    assert!(
+        loaded.events.iter().any(|event| matches!(
+            &event.kind,
+            shadow_protocol::EventKind::TurnCompleted { failure: Some(failure), .. }
+                if failure == "interrupted"
+        )),
+        "the cancelled turn's interrupted class is persisted"
+    );
     // The reconnect's summary reports the settled session.
     let mut ws2 = connect(addr, "drop-cancel").await;
     let summary = next_any_json(&mut ws2).await.expect("summary frame");
@@ -2881,6 +2926,10 @@ async fn test_serve_remaining_connection_keeps_turn() {
                 && frame["kind"]["failure"] == "interrupted"),
         "the surviving connection's turn was never cancelled: {frames:?}"
     );
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the answer resolves the park and the turn completes normally (F-16)"
+    );
 }
 
 #[tokio::test]
@@ -2900,10 +2949,34 @@ async fn test_serve_shutdown_close_does_not_cancel_turn() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = ws.close(None).await;
     drop(ws);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The D-2=a drain waits the in-flight turn out: idle means it ENDED,
+    // and the session file must show the natural completion with no
+    // interrupted class anywhere. The old probe (`is_in_flight` at 500ms)
+    // was a tautology (2026-10-03 F-7): the 2s provider delay held the
+    // lease regardless of the cancel firing, so deleting the shutting_down
+    // exemption stayed green.
     assert!(
-        fixture.runner.is_in_flight(),
-        "the shutdown close must not cancel the in-flight turn"
+        wait_until_idle(&fixture.runner, std::time::Duration::from_secs(10)).await,
+        "the drained turn ended"
+    );
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    assert!(
+        !loaded.events.iter().any(|event| matches!(
+            &event.kind,
+            shadow_protocol::EventKind::TurnCompleted { failure: Some(failure), .. }
+                if failure == "interrupted"
+        )),
+        "a shutdown close never cancels the in-flight turn"
+    );
+    assert!(
+        loaded
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, shadow_protocol::EventKind::TurnCompleted { .. })),
+        "the turn reached its natural boundary"
     );
 }
 
@@ -2944,6 +3017,134 @@ async fn test_serve_session_state_idle_reports_no_pending() {
     assert_eq!(summary["turn_in_flight"], false);
     assert!(summary["pending_approval"].is_null());
     assert!(summary["pending_question"].is_null());
+}
+
+#[tokio::test]
+async fn test_serve_session_state_reports_pending_question() {
+    // Contract 231 (2026-10-03 F-10): the summary's pending_question face
+    // carries the parked dialog's data — call_id and the questions array —
+    // the exact fields the WebUI restore reads. Until this test the
+    // populated shape was only ever asserted null, so a renamed or dropped
+    // field would strand every reconnect dialog restore invisibly.
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("summary-question").await;
+    let mut ws1 = connect(addr, "summary-question").await;
+    send_input(&mut ws1, "pick a layout").await;
+    wait_for_frame(&mut ws1, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    let mut ws2 = connect(addr, "summary-question").await;
+    let summary = next_any_json(&mut ws2).await.expect("summary frame");
+    assert_eq!(summary["type"], "session_state");
+    let pending = summary["pending_question"]
+        .as_object()
+        .expect("the parked question rides the summary");
+    assert_eq!(pending["call_id"], "call-q");
+    let questions = pending["questions"].as_array().expect("questions array");
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0]["question"], "Which layout?");
+}
+
+#[tokio::test]
+async fn test_serve_post_completion_input_runs_as_turn() {
+    // Contract 231 revision (2026-10-03 F-2): a user_input arriving in the
+    // tail window — after the completion frame was forwarded, before the
+    // stream closes — executes as its own turn; steering there would
+    // strand the line in a queue the finished turn can never drain. Six
+    // sequential rounds compound the (narrow) window-hit probability for
+    // regression detection; the WITH-fix contract is deterministic — every
+    // prompt runs and the steer queue ends empty either way. A µs-wide
+    // server-internal window is not deterministically hittable from a
+    // black-box TCP test; the structural truth of the boundary lives in
+    // lib.rs's `completed` flag and this test pins its observable contract.
+    let turns: Vec<Vec<ProviderChunk>> = (0..6)
+        .map(|n| {
+            let mut chunks = Vec::with_capacity(501);
+            for i in 0..500 {
+                chunks.push(ProviderChunk::Text {
+                    text: format!("reply {n} piece {i} "),
+                });
+            }
+            chunks
+        })
+        .collect();
+    let steer = shadow_core::tools::QueuedPrompts::default();
+    let fixture = Arc::new(Fixture::with_control_faces(
+        turns,
+        None,
+        None,
+        Some(steer.clone()),
+    ));
+    let addr = fixture.spawn("tail-window").await;
+    let mut ws = connect(addr, "tail-window").await;
+    send_input(&mut ws, "turn 1").await;
+    for n in 2..=6 {
+        read_to_completion_231(&mut ws).await;
+        // The client saw the completion frame; the server is still in its
+        // persistence tail. This submission lands in the window or after
+        // it — either way it must RUN.
+        send_input(&mut ws, &format!("turn {n}")).await;
+    }
+    read_to_completion_231(&mut ws).await;
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    let prompts = loaded
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, shadow_protocol::EventKind::UserPrompt { .. }))
+        .count();
+    assert_eq!(prompts, 6, "every tail-window line ran as its own turn");
+    assert!(
+        steer.preview().is_none(),
+        "no line stranded in the steer queue"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_turn_death_releases_ghost_parks() {
+    // Contract 231 revision (2026-10-03 F-4): a turn that dies without
+    // walking a cancel/disconnect release path (the timeout unwind's
+    // shape) leaves its ask parked in the slot — the driver task's tail
+    // releases it, so no ghost is advertised by a reconnect summary or
+    // silently consumed by a later approval frame. The test plants the
+    // ghost exactly the way a dead resolver leaves one (park, then drop
+    // the awaiter) and lets a plain turn's tail sweep it.
+    use shadow_core::tools::ApprovalGate as _;
+    let gate = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+    let turns = vec![vec![ProviderChunk::Text {
+        text: "plain".to_owned(),
+    }]];
+    let fixture = Arc::new(Fixture::with_control_faces(
+        turns,
+        None,
+        Some(Arc::clone(&gate)),
+        None,
+    ));
+    let parked_gate = Arc::clone(&gate);
+    let parked =
+        tokio::spawn(async move { parked_gate.approve("command", "bash", "rm -rf /").await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    parked.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        gate.pending().is_some(),
+        "the ghost sits in the slot exactly as a dead turn leaves it"
+    );
+    let addr = fixture.spawn("ghost").await;
+    let mut ws = connect(addr, "ghost").await;
+    send_input(&mut ws, "plain turn").await;
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the plain turn completes: {frames:?}"
+    );
+    assert!(
+        gate.pending().is_none(),
+        "the tail release swept the ghost — the slot is empty"
+    );
 }
 
 #[tokio::test]
@@ -3000,11 +3201,11 @@ async fn test_serve_in_turn_text_injects_mid_turn() {
 #[tokio::test]
 async fn test_serve_steer_cap_full_rejects() {
     // Contract 231: a full steer queue answers the busy-class frame — the
-    // line stays with the client, never silently dropped.
+    // line stays with the client, never silently dropped. The queue fills
+    // through 32 REAL ws pushes (2026-10-03 F-16: the park holds the turn
+    // so no provider boundary drains them), and the busy frame carries the
+    // session seq (the crate's hard rule for every WS error frame).
     let steer = shadow_core::tools::QueuedPrompts::default();
-    for n in 0..shadow_core::tools::QueuedPrompts::CAP {
-        assert!(steer.push(format!("pre {n}")), "prefill pushes");
-    }
     let turns = vec![
         vec![ProviderChunk::ToolCall {
             call_id: "call-q".to_owned(),
@@ -3036,15 +3237,38 @@ async fn test_serve_steer_cap_full_rejects() {
     let addr = fixture.spawn("steer-cap").await;
     let mut ws = connect(addr, "steer-cap").await;
     send_input(&mut ws, "pick a layout").await;
-    wait_for_frame(&mut ws, |frame| {
+    let ask = wait_for_frame(&mut ws, |frame| {
         frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
     })
     .await;
+    let last_seq = ask["seq"].as_u64().expect("frames carry the session seq");
+    for n in 0..shadow_core::tools::QueuedPrompts::CAP {
+        send_input(&mut ws, &format!("filler {n}")).await;
+    }
+    assert!(
+        wait_for_steer(
+            fixture
+                .steer
+                .as_ref()
+                .expect("the fixture carries the steer handle"),
+            shadow_core::tools::QueuedPrompts::CAP,
+            std::time::Duration::from_secs(5),
+        )
+        .await,
+        "all 32 real pushes landed in the queue"
+    );
     send_input(&mut ws, "溢出行").await;
     let frame = wait_for_frame(&mut ws, |frame| frame["type"] == "error").await;
     assert_eq!(
         frame["kind"]["kind"], "busy",
         "the cap refusal is busy-class"
+    );
+    let busy_seq = frame["seq"]
+        .as_u64()
+        .expect("error frames carry the session seq");
+    assert!(
+        busy_seq > last_seq,
+        "the busy frame shares the session order (seq {busy_seq} must exceed the last frame's {last_seq})"
     );
     assert_eq!(
         steer.preview().map(|(len, _)| len),
@@ -3286,11 +3510,19 @@ async fn test_serve_non_ask_mode_denies_immediately() {
             .any(|frame| frame["type"] == "permission_denied"),
         "the headless arm denies at once: {frames:?}"
     );
+    // The 2026-10-03 F-13 revision: the WIRE is the observable — the
+    // request frame is the audit record (it fires in every mode), so the
+    // headless shape is the instant denial RIDING it: the denied verdict,
+    // the boundary with no failure class, and a tool that never ran. The
+    // old `approvals.is_none_or(...)` probe was vacuously true (the
+    // fixture carries no gate at all); a wrongly-installed gate instead
+    // wedges the turn on the park and the completion read below times out.
+    let work = fixture
+        .work_dir
+        .as_ref()
+        .expect("the fixture exposes its work dir");
     assert!(
-        fixture
-            .approvals
-            .as_ref()
-            .is_none_or(|gate| gate.pending().is_none()),
-        "no park ever formed"
+        !work.join("approval-marker").exists(),
+        "the denied tool never ran"
     );
 }

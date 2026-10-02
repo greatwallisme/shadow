@@ -15,7 +15,9 @@
     打字=steer）/ stopping=`Stop…` 禁用（防连点）/ 断线禁用；状态骑 `turn_started`
     / `turn_completed`，同一 `<button type=submit>` 原地转化（用户定夺形态）
   - 审批=对话流内联卡片（非弹窗）：`permission_request`(decision=ask) 触发，No/Yes
-    发 `approval` 帧，裁决帧或回合终态翻转为 allowed/denied（卡片留存，审计观感）
+    发 `approval` 帧，裁决帧或回合终态翻转为 allowed/denied（卡片留存，审计观感；
+    sent/settled 分离——本页自答的卡片由裁决帧结算，未决卡随断线结算 denied，
+    stale 项不阻塞重连后的新卡渲染）
   - `session_state` 摘要帧（连接建立先发）：恢复按钮态、重建挂起审批卡、重开提问对话框
   - 提交语义注意：运行中回车提交=steer 注入（在下一 provider 请求前生效；单请求
     回合无注入点，插话落下一回合）

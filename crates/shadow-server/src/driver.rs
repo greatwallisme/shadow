@@ -266,6 +266,13 @@ pub struct ServeHarness {
     /// construction — before the harness ever enters its mutex — so the
     /// cancel faces never contend for the lock the turn holds.
     cancel_handle: shadow_core::agent::CancelHandle,
+    /// The parked-approval gate (2026-10-03 F-4), shared with the
+    /// transport's ServeState when the assembly installs it: the turn
+    /// task's tail releases whatever a dead turn left parked there.
+    approval_gate: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+    /// The parked-question gate (F-4), same discipline as the approval
+    /// side. Unset gates simply have nothing to release.
+    question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
 }
 
 /// Builds one serve session's audit file path (contract 165): the audit
@@ -344,6 +351,8 @@ impl ServeHarness {
             session_id,
             recaller,
             audit,
+            approval_gate: None,
+            question_gate: None,
         })
     }
 
@@ -351,6 +360,23 @@ impl ServeHarness {
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Shares the parked-ask gates with the driver (contract 231 revision,
+    /// 2026-10-03 F-4): the CLI assembly and the transport fixtures call
+    /// this once at construction so the turn task's tail release meets the
+    /// exact slots the tools park on. A face may exist without the other
+    /// (question-only fixtures), so each side is optional; `None` leaves
+    /// that side's release a no-op.
+    #[must_use]
+    pub fn with_park_gates(
+        mut self,
+        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    ) -> Self {
+        self.approval_gate = approvals;
+        self.question_gate = questions;
+        self
     }
 }
 
@@ -423,6 +449,16 @@ impl ServeDriver for ServeHarness {
             // single-flight lease already guarantees one submit at a time,
             // so this lock is contention-free in the honest path.
             let mut guard = self.harness.lock().await;
+            // Contract 231 revision (2026-10-03 F-11): the per-turn cancel
+            // reset lives HERE, under the single-flight lease, not at the
+            // turn task's tail. A cancel flipped after the previous turn
+            // ended is by definition an idle no-op (every cancel face gates
+            // on the in-flight slot), so clearing it at the next submit
+            // entry leaves no window between a reset and the lease release
+            // where a stale flag could survive into the next turn; the
+            // epoch guard inside `reset` covers the races that reach it
+            // mid-clear.
+            guard.reset();
             // The prompt event rides the same turn id the turn produces
             // (contract 076 single entry), so the persisted prompt and the
             // turn events read as one turn in the session file. The image
@@ -448,6 +484,11 @@ impl ServeDriver for ServeHarness {
             }
             let audit = self.audit.clone();
             let session_id = self.session_id.clone();
+            // Contract 231 revision (F-4): the parked-ask gates ride the
+            // task so its tail can release whatever a dead turn left
+            // parked.
+            let approval_gate = self.approval_gate.clone();
+            let question_gate = self.question_gate.clone();
             let (tx, rx) = mpsc::channel::<Event>(64);
             let prompt_for_persist = prompt_event.clone();
             // Contract 193 review: capture the turn's file checkpoint NOW —
@@ -573,12 +614,21 @@ impl ServeDriver for ServeHarness {
                     // nothing to persist beyond the prompt already sent.
                     None => {}
                 }
-                // Contract 231: every WS turn is standalone — the sticky
-                // cancel flag (epoch-guarded against racing a later cancel)
-                // resets HERE, where the turn's end is observable, so a
-                // cancel that killed this turn never leaks into the next
-                // submission (the rpc face leaves the reset to its client).
-                harness.lock().await.reset();
+                // Contract 231 revision (2026-10-03 F-4): a turn that died
+                // without walking a cancel / disconnect release path (a
+                // timeout unwind, a failure) leaves its ask parked in the
+                // gate slot — release it here with the fallback arms'
+                // discipline so no ghost ask survives to be advertised by a
+                // reconnect's session_state summary or silently consumed by
+                // a later approval frame. A properly answered turn has empty
+                // slots, making this a no-op there; the single-flight lease
+                // is still held, so the next turn cannot have parked yet.
+                if let Some(gate) = &approval_gate {
+                    gate.deny_pending();
+                }
+                if let Some(gate) = &question_gate {
+                    let _resolved = gate.resolve(shadow_protocol::QuestionOutcome::Declined);
+                }
                 // Drop the sender LAST so an exhausted stream implies the
                 // persistence settle above already happened (the reader's
                 // `None` is the "session file complete" signal).

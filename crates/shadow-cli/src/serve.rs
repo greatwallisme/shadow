@@ -402,9 +402,37 @@ async fn assemble_driver(
     // applies (the interactive face classifies, this one has nothing to
     // classify).
     let steer = shadow_core::tools::QueuedPrompts::default();
+    // Contract 231 revision (2026-10-03 F-14): each injected line feeds the
+    // 160 prose gate exactly like a submitted prompt (driver.rs notes only
+    // the submit face) — the interactive closure's consumption ritual,
+    // mirrored here. The recaller resolves LATER in this assembly (the
+    // memory block needs the wired provider), so the closure reads it
+    // through a set-once slot: by the first turn's injection the assembly
+    // has long completed, and with memory off the slot stays empty and the
+    // spawn arm never arms. The spawn rides the assembly runtime because
+    // the core invokes the source inline mid-loop (the interactive
+    // closure's same shape). The 196 prompt-history record stays
+    // interactive-only: serve has no prompt-history face at all.
+    let steer_recaller = std::sync::Arc::new(std::sync::OnceLock::<
+        std::sync::Arc<shadow_core::memory::MemoryRecaller>,
+    >::new());
+    let steer_runtime = tokio::runtime::Handle::current();
     context.queued_prompt_source.set(Some(std::sync::Arc::new({
         let steer = steer.clone();
-        move || steer.drain_while(|_| true)
+        let recaller_slot = std::sync::Arc::clone(&steer_recaller);
+        move || {
+            let lines = steer.drain_while(|_| true);
+            if let Some(recaller) = recaller_slot.get() {
+                for line in &lines {
+                    let recaller = std::sync::Arc::clone(recaller);
+                    let line = line.clone();
+                    steer_runtime.spawn(async move {
+                        recaller.note_user_prompt(&line).await;
+                    });
+                }
+            }
+            lines
+        }
     })));
     // Contract-156 registration rides the resolved context; contract 206
     // keeps both web tools outside the Minimal core six — the registration
@@ -524,6 +552,12 @@ async fn assemble_driver(
             boundary,
         ))
     });
+    // Contract 231 revision (F-14): fill the steer closure's set-once slot
+    // now that the recaller resolved — memory off leaves it empty and the
+    // closure's prose-gate arm stays dormant.
+    if let Some(recaller) = recaller.as_ref() {
+        let _slotted = steer_recaller.set(Arc::clone(recaller));
+    }
     let harness = shadow_sdk::AgentHarness::from_assembled(agent);
     // Contract 189: the gate learns each park's call_id from the event bus
     // (the ToolCall id the client's answer frame carries).
@@ -540,6 +574,9 @@ async fn assemble_driver(
     // cwd already resolved for the assembly (review fix: one cwd per
     // session, passed structurally instead of re-resolved in the driver).
     let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;
+    // Contract 231 revision (2026-10-03 F-4): the SAME gate arcs the
+    // transport's ServeState carries ride into the driver, so the turn
+    // task's tail can release what a dead turn left parked.
     let serve_harness = ServeHarness::new(
         harness,
         Arc::clone(&store),
@@ -547,7 +584,8 @@ async fn assemble_driver(
         audit_enabled,
         &cwd,
         startup_profile,
-    )?;
+    )?
+    .with_park_gates(Some(Arc::clone(&approvals)), Some(Arc::clone(&questions)));
     // The turn-end dream arm's gate inputs and lifecycle sink ride the one
     // serve session through the shared wiring point (97afaf5 review F6:
     // neither setter was reached on this face, so the arm stayed
@@ -802,6 +840,65 @@ mod tests {
             "the pair reads began-then-ended: {:?} vs {:?}",
             started[0].ts,
             finished[0].ts
+        );
+    }
+
+    #[test]
+    fn test_serve_assembly_arms_approval_gate_only_in_ask_mode() {
+        // Contract 231 revision (2026-10-03 review F-5): the approval-gate
+        // install is the contract-153 boundary — ask mode parks, every
+        // other mode keeps the headless instant deny — and the SAME arc
+        // must ride out to the ServeState so an `approval` frame resolves
+        // the exact ask the tools park on. The full assembly needs a
+        // provider chain a unit test cannot resolve, so the structural
+        // guard pins the install's shape (the interactive injection
+        // closure's guard idiom; concat splits keep the needles from
+        // matching this test's own source).
+        let source = include_str!("serve.rs");
+        let ask_arm = concat!("if mode ==", " \"ask\"");
+        let gate_install = concat!("with_approval(Arc", "::clone(&approvals)");
+        let gate_share = concat!("Some(Arc", "::clone(&approvals))");
+        let ask_pos = source
+            .find(ask_arm)
+            .expect("the ask-mode conditional exists in the assembly");
+        let install_pos = source
+            .find(gate_install)
+            .expect("the approval-gate install exists in the assembly");
+        assert!(
+            install_pos > ask_pos,
+            "the approval gate installs inside the ask-mode arm only"
+        );
+        assert_eq!(
+            source.matches(gate_install).count(),
+            1,
+            "exactly one gate install — a second gate would split the approval frame face from the tools"
+        );
+        assert!(
+            source.contains(gate_share),
+            "the driver receives the same arc the transport state carries"
+        );
+    }
+
+    #[test]
+    fn test_serve_assembly_wires_steer_source_into_loop() {
+        // Contract 231 revision (2026-10-03 review F-6/F-14): the loop's
+        // queued-prompt source must be THE queue handle the WS sessions
+        // push to, and each injected line feeds the 160 prose gate — a
+        // refactor that drops the wiring leaves remote steer a silent
+        // no-op while every transport fixture (which installs its own
+        // faces) stays green.
+        let source = include_str!("serve.rs");
+        assert!(
+            source.contains(concat!("queued_prompt_", "source.set(Some(")),
+            "the assembly points the loop's injection source"
+        );
+        assert!(
+            source.contains(concat!("drain_while(|_", "| true)")),
+            "the serve source drains the queue the transport pushes"
+        );
+        assert!(
+            source.contains(concat!("note_user_", "prompt(&line)")),
+            "each injected line feeds the 160 prose gate (F-14)"
         );
     }
 }

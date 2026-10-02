@@ -187,7 +187,12 @@ mod control_face_tests {
     // under test (the same include_str! source the server embeds), so the
     // assertions pin the behavior-bearing markers of the approved UI design:
     // the send/stop button four-state machine, the inline approval card,
-    // and the session-state restore face.
+    // and the session-state restore face. These are STRUCTURAL pins —
+    // refactor-breakers, not behavior proofs (2026-10-03 review F-15): the
+    // JS never executes here, which is exactly how the F-1 defect (a
+    // self-answered card never settling) shipped green. The pins below are
+    // scoped to the markers whose silent removal would regress a contract
+    // behavior; broader behavior stays with the server-side wire tests.
 
     #[test]
     fn test_app_js_stop_state_sends_cancel_frame() {
@@ -244,6 +249,30 @@ mod control_face_tests {
             app_js.contains("event.type === \"permission_granted\"")
                 && app_js.contains("event.type === \"permission_denied\""),
             "the decision frames settle the card"
+        );
+        // The 2026-10-03 F-1/F-3 revision markers: the sent/settled split
+        // (a self-answered card must still settle on its decision frame),
+        // the single settle sink, and BOTH fallback arms (turn end AND
+        // connection close) settling an unsettled card.
+        assert!(
+            app_js.contains("entry.sent = true") && app_js.contains("entry.settled = true"),
+            "the card carries the sent/settled split (F-1)"
+        );
+        assert!(
+            app_js.contains("function settleApprovalCard("),
+            "one settle sink for the decision frame and the fallback arms (F-1)"
+        );
+        assert!(
+            app_js.contains("entry.sent || entry.settled || !ws"),
+            "the answer frame goes out exactly once under the split (F-1)"
+        );
+        assert!(
+            app_js.contains("!pendingApproval.settled"),
+            "a settled stale entry no longer blocks a live ask's card (F-3)"
+        );
+        assert!(
+            app_js.matches("expireApprovalCards()").count() >= 2,
+            "the turn-end arm AND the disconnect arm both settle an unsettled card (F-3)"
         );
         assert!(
             !app_js.contains("innerHTML"),
