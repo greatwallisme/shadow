@@ -30,6 +30,13 @@ async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
 /// of a wedged child.
 const CANCEL_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Contract 229: the per-turn consecutive stop-block cap. A stop hook may
+/// force continuation at most this many times within one turn; the next
+/// blocked verdict is recorded as a warning and the turn completes.
+/// Claude-code has no cap — a hook could pin the loop forever — and shadow
+/// refuses that failure mode by construction.
+pub(super) const STOP_CONTINUATION_CAP: usize = 5;
+
 /// Builds the interrupted round's outcome list (contract 197): a call whose
 /// real outcome the witness captured keeps it; every UNCOMPLETED announced
 /// call gets the failed placeholder — the provider wire never sees an
@@ -340,6 +347,28 @@ impl AgentLoop {
         // 172/174 tail-reminder channel, so the text face, the parts face
         // and the resumed replay all carry the same conversation.
         if let Some(prompt) = self.take_pending_prompt_hook_text() {
+            // Contract 229: an expanded submission (MCP prompt / slash
+            // command) fires the expansion face FIRST, with the final
+            // prompt as the message payload; a plain submission never
+            // arms the flag, so it never fires the face.
+            if self.take_pending_prompt_expansion() && self.hooks_installed() {
+                let context = shadow_hooks::HookContext {
+                    message: Some(prompt.clone()),
+                    cwd: self.context.cwd.clone(),
+                    ..shadow_hooks::HookContext::default()
+                };
+                // AWAITED, not background: the expansion face is ordered
+                // before the submit face deterministically (the spec pins
+                // the order), and the run is bounded by the hook timeout.
+                let _unused = self
+                    .fire_face_awaited(
+                        super::hooks::HookFace::UserPromptExpansion,
+                        context,
+                        &mut events,
+                        &turn_id,
+                    )
+                    .await;
+            }
             let prompt_kind = EventKind::UserPrompt {
                 text: prompt,
                 images: Vec::new(),
@@ -720,6 +749,8 @@ impl AgentLoop {
         turn_id: &str,
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
+        // Contract 229: the consecutive stop-block count is per turn.
+        self.stop_continuation_count = 0;
         let mut text_index = 0u32;
         // One backoff instance across the turn's stream retries (contract
         // 216, codex `ResponsesStreamRetryState` shape): consecutive stalls
@@ -928,6 +959,57 @@ impl AgentLoop {
                     // Track the assistant timestamp for the time-based
                     // micro-compaction idle check (contract 102).
                     self.last_assistant_at = Some(self.clock.now());
+                }
+                // Contract 229: the stop face runs AWAITED at the pure-text
+                // completion exit — BEFORE the turn can finalize. A blocked
+                // verdict injects the announced reason as a continuation and
+                // re-enters the provider loop (claude-code loop semantics),
+                // bounded by `STOP_CONTINUATION_CAP` per turn.
+                let continuation = if self.hooks_installed() {
+                    let context = shadow_hooks::HookContext {
+                        cwd: self.context.cwd.clone(),
+                        ..shadow_hooks::HookContext::default()
+                    };
+                    match self
+                        .fire_face_awaited(super::hooks::HookFace::Stop, context, events, turn_id)
+                        .await
+                    {
+                        HookVerdict::StopContinuation { reason }
+                            if self.stop_continuation_count < STOP_CONTINUATION_CAP =>
+                        {
+                            self.stop_continuation_count += 1;
+                            Some(reason)
+                        }
+                        HookVerdict::StopContinuation { .. } => {
+                            // Cap reached: force the completion with an
+                            // observable warning — a hook cannot pin the
+                            // loop forever on its own.
+                            let cap_event = Event {
+                                seq: next_seq(events),
+                                ts: self.clock.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::HookFailed {
+                                    hook: "stop-continuation-cap".to_owned(),
+                                    event: "stop".to_owned(),
+                                    reason: format!(
+                                        "continuation cap {STOP_CONTINUATION_CAP} reached; the turn completes"
+                                    ),
+                                },
+                                origin: None,
+                            };
+                            self.emit_event_unhooked(events, cap_event);
+                            None
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(reason) = continuation {
+                    self.inject_hook_continuation("stop", &reason, events, turn_id);
+                    // The loop re-enters the provider: the continuation is
+                    // the last tail message the next request reads.
+                    continue;
                 }
                 return Ok(());
             }
@@ -1352,7 +1434,12 @@ impl AgentLoop {
             )
             .await;
         match verdict {
-            HookVerdict::Deny(_) | HookVerdict::ContextInjected { .. } => Some(verdict),
+            HookVerdict::Deny(_)
+            | HookVerdict::ContextInjected { .. }
+            | HookVerdict::Feedback(_)
+            // Contract 229: a stop verdict cannot arise at the tool-call
+            // anchor — the stop face fires only at the completion exit.
+            | HookVerdict::StopContinuation { .. } => Some(verdict),
             // The rewrite is wire-visible (163 review fix F3): the
             // rewritten arguments ride a follow-up ToolCall event with the
             // SAME call id, so every consumer sees the input the tool will
@@ -1722,6 +1809,47 @@ impl AgentLoop {
                 task_mutation = true;
                 self.record_todo_touch();
             }
+            // Contract 229: the task faces fire on the built-in mutation
+            // arms only — an extension tool sharing the name never fires
+            // them (the 206 boundary discipline), and only a `TaskUpdate`
+            // that reached `completed` counts as a completion.
+            if builtin_mutation && self.hooks_installed() {
+                let context = shadow_hooks::HookContext {
+                    tool_name: Some(call.tool_name.clone()),
+                    cwd: self.context.cwd.clone(),
+                    ..shadow_hooks::HookContext::default()
+                };
+                match call.tool_name.as_str() {
+                    "TaskCreate" => {
+                        self.fire_face_background(super::hooks::HookFace::TaskCreated, context);
+                    }
+                    "TaskUpdate"
+                        if call
+                            .arguments
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("completed") =>
+                    {
+                        self.fire_face_background(super::hooks::HookFace::TaskCompleted, context);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Contract 229: post_tool_batch fires ONCE per resolved batch, after
+        // every call settled and before the next model request assembles.
+        if !tool_calls.is_empty() && self.hooks_installed() {
+            let names = tool_calls
+                .iter()
+                .map(|call| call.tool_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let context = shadow_hooks::HookContext {
+                message: Some(names),
+                cwd: self.context.cwd.clone(),
+                ..shadow_hooks::HookContext::default()
+            };
+            self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
         }
         if task_mutation {
             self.emit_todo_updated(turn_id, events).await;
@@ -1744,7 +1872,13 @@ impl AgentLoop {
                     continue;
                 }
                 event.seq = next_seq(events);
-                self.emit_event(events, event).await;
+                let verdict = self.emit_event(events, event).await;
+                // Contract 229: a blocked subagent_stop feeds the parent a
+                // feedback injection — the child is gone, so nothing is
+                // resurrected; the parent can re-delegate from the reason.
+                if let HookVerdict::Feedback(reason) = verdict {
+                    self.inject_hook_continuation("subagent_stop", &reason, events, turn_id);
+                }
             }
         }
         self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
@@ -1791,6 +1925,13 @@ impl AgentLoop {
     /// single message-shaping source shared by the normal completion face
     /// and the interrupt salvage face — spill paths and image parts never
     /// diverge between the two.
+    // One emission walk per outcome batch (result event, feedback capture,
+    // ask backfill, lua report, skill denial, message assembly) — splitting
+    // it would scatter the ordering the 229 feedback attachment depends on.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the per-outcome emission order IS the contract; helpers would hide it"
+    )]
     async fn emit_outcome_results(
         &mut self,
         tool_calls: &[ToolCallRequest],
@@ -1805,26 +1946,43 @@ impl AgentLoop {
                 .find(|call| call.call_id == outcome.call_id)
                 .map(|call| call.tool_name.clone());
             let denied_by_skill = outcome.denied_by_skill.clone();
-            self.emit_event(
-                events,
-                Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::ToolResult {
-                        call_id: outcome.call_id.clone(),
-                        ok: outcome.ok,
-                        tool_name,
-                        budget_kind: Some(outcome.budget_kind.clone()),
-                        reference: outcome.reference.clone(),
-                        duration_ms: outcome
-                            .duration
-                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            let verdict = self
+                .emit_event(
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::ToolResult {
+                            call_id: outcome.call_id.clone(),
+                            ok: outcome.ok,
+                            tool_name,
+                            budget_kind: Some(outcome.budget_kind.clone()),
+                            reference: outcome.reference.clone(),
+                            duration_ms: outcome
+                                .duration
+                                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                        },
+                        origin: None,
                     },
-                    origin: None,
-                },
-            )
-            .await;
+                )
+                .await;
+            // Contract 229: a post_tool_use hook's feedback attaches to the
+            // model-visible tool result — sanitized, reminder-wrapped, and
+            // APPENDED (claude-code additionalContext parity: never a
+            // replacement of the real output).
+            let hook_feedback = match verdict {
+                HookVerdict::Feedback(text) => {
+                    let cleaned = shadow_sanitize::sanitize_trusted_content(&text);
+                    Some(format!(
+                        "{}hook feedback from post_tool_use hook:{}{}",
+                        shadow_instructions::REMINDER_OPEN,
+                        cleaned,
+                        shadow_instructions::REMINDER_CLOSE,
+                    ))
+                }
+                _ => None,
+            };
             self.backfill_ask_decision(asked_calls, outcome, turn_id, events)
                 .await;
             // Contract 227: the Lua sandbox run report rides the outcome —
@@ -1896,6 +2054,10 @@ impl AgentLoop {
                     let mut parts = Vec::new();
                     if !text.is_empty() {
                         parts.push(shadow_provider::ContentPart::Text { text: text.clone() });
+                    } else if let Some(feedback) = &hook_feedback {
+                        parts.push(shadow_provider::ContentPart::Text {
+                            text: feedback.clone(),
+                        });
                     }
                     parts.push(shadow_provider::ContentPart::Image {
                         media_type: media_type.clone(),
@@ -1906,9 +2068,26 @@ impl AgentLoop {
                         width: *width,
                         height: *height,
                     });
+                    if !text.is_empty()
+                        && let Some(feedback) = &hook_feedback
+                        && let Some(shadow_provider::ContentPart::Text { text: part }) =
+                            parts.first_mut()
+                    {
+                        part.push_str("\n\n");
+                        part.push_str(feedback);
+                    }
                     ChatMessage::tool_result_parts(outcome.call_id.clone(), parts)
                 }
-                other => ChatMessage::tool_result(outcome.call_id.clone(), other.display_text()),
+                other => {
+                    let base = other.display_text();
+                    ChatMessage::tool_result(
+                        outcome.call_id.clone(),
+                        match &hook_feedback {
+                            Some(feedback) => format!("{base}\n\n{feedback}"),
+                            None => base,
+                        },
+                    )
+                }
             };
             self.messages.push(message);
         }
@@ -2344,6 +2523,16 @@ impl AgentLoop {
                 content: body.clone(),
             };
             self.emit_tail_injection(events, turn_id, body, kind);
+            // Contract 229: the file_changed face rides each notice — one
+            // fire per externally changed file the scan surfaced.
+            if self.hooks_installed() {
+                let context = shadow_hooks::HookContext {
+                    message: Some(file.path.display().to_string()),
+                    cwd: self.context.cwd.clone(),
+                    ..shadow_hooks::HookContext::default()
+                };
+                self.fire_face_background(super::hooks::HookFace::FileChanged, context);
+            }
         }
     }
 
@@ -2401,6 +2590,33 @@ impl AgentLoop {
                 origin: None,
             },
         );
+    }
+
+    /// Contract 229: the shared hook-continuation injection — the stop
+    /// continuation and the subagent_stop parent feedback ride the SAME
+    /// sanitized, reminder-wrapped tail face (`HookContextInjected`). A
+    /// hook script's output is not operator text: the trusted-content
+    /// cleaner runs before the wrap (033 discipline, prompt-arm parity).
+    pub(super) fn inject_hook_continuation(
+        &mut self,
+        label: &str,
+        reason: &str,
+        events: &mut Vec<Event>,
+        turn_id: &str,
+    ) {
+        let cleaned = shadow_sanitize::sanitize_trusted_content(reason);
+        let wrapped = format!(
+            "{}hook context from {label} hook:{}{}",
+            shadow_instructions::REMINDER_OPEN,
+            cleaned,
+            shadow_instructions::REMINDER_CLOSE,
+        );
+        let kind = EventKind::HookContextInjected {
+            hook: label.to_owned(),
+            event: label.to_owned(),
+            content: wrapped.clone(),
+        };
+        self.emit_tail_injection(events, turn_id, wrapped, kind);
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume
@@ -2491,6 +2707,17 @@ impl AgentLoop {
             },
         )
         .await;
+        // Contract 229: the harness is about to park waiting for the
+        // operator — the notification face fires once per ask.
+        if asked && self.hooks_installed() {
+            let context = shadow_hooks::HookContext {
+                message: Some(text.clone()),
+                command: Some(text.clone()),
+                cwd: self.context.cwd.clone(),
+                ..shadow_hooks::HookContext::default()
+            };
+            self.fire_face_background(super::hooks::HookFace::Notification, context);
+        }
         asked
     }
 

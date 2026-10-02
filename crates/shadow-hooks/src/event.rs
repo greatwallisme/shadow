@@ -40,6 +40,19 @@ pub enum HookEvent {
     StopFailure,
     /// The configuration changed.
     ConfigChange,
+    /// Every tool call in a parallel batch resolved, before the next model
+    /// request (contract 229, claude-code parity).
+    PostToolBatch,
+    /// The harness raised an operator-facing notification (contract 229:
+    /// the approval-request wait; claude-code parity).
+    Notification,
+    /// A task was created on the session task list (contract 229).
+    TaskCreated,
+    /// A task was marked completed on the session task list (contract 229).
+    TaskCompleted,
+    /// A watched file changed outside the agent (contract 229, backed by
+    /// the read-before-write ledger scan).
+    FileChanged,
 }
 
 impl HookEvent {
@@ -63,12 +76,17 @@ impl HookEvent {
             Self::Stop => "stop",
             Self::StopFailure => "stop_failure",
             Self::ConfigChange => "config_change",
+            Self::PostToolBatch => "post_tool_batch",
+            Self::Notification => "notification",
+            Self::TaskCreated => "task_created",
+            Self::TaskCompleted => "task_completed",
+            Self::FileChanged => "file_changed",
         }
     }
 
     /// All v1 core events in declaration order.
     #[must_use]
-    pub fn all() -> [Self; 16] {
+    pub fn all() -> [Self; 21] {
         [
             Self::SessionStart,
             Self::SessionEnd,
@@ -86,6 +104,11 @@ impl HookEvent {
             Self::Stop,
             Self::StopFailure,
             Self::ConfigChange,
+            Self::PostToolBatch,
+            Self::Notification,
+            Self::TaskCreated,
+            Self::TaskCompleted,
+            Self::FileChanged,
         ]
     }
 }
@@ -100,20 +123,27 @@ impl HookEvent {
 /// beside [`HookEvent::all`] (same module-level convention as
 /// `allowed_decisions`).
 #[must_use]
-pub fn reachable_events() -> [HookEvent; 12] {
+pub fn reachable_events() -> [HookEvent; 19] {
     [
         HookEvent::SessionStart,
         HookEvent::UserPromptSubmit,
+        HookEvent::UserPromptExpansion,
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
         HookEvent::PermissionRequest,
         HookEvent::PermissionDenied,
+        HookEvent::PreCompact,
         HookEvent::PostCompact,
         HookEvent::SubagentStart,
         HookEvent::SubagentStop,
         HookEvent::Stop,
         HookEvent::StopFailure,
+        HookEvent::PostToolBatch,
+        HookEvent::Notification,
+        HookEvent::TaskCreated,
+        HookEvent::TaskCompleted,
+        HookEvent::FileChanged,
     ]
 }
 
@@ -127,8 +157,8 @@ pub fn reachable_events() -> [HookEvent; 12] {
 /// unreachable from the IN-LOOP anchor). A free function beside
 /// [`reachable_events`], same single-source convention.
 #[must_use]
-pub fn externally_produced_events() -> [HookEvent; 1] {
-    [HookEvent::ConfigChange]
+pub fn externally_produced_events() -> [HookEvent; 2] {
+    [HookEvent::ConfigChange, HookEvent::SessionEnd]
 }
 
 impl std::str::FromStr for HookEvent {
@@ -265,7 +295,8 @@ pub struct HookContext {
 }
 
 /// Which decision levers an event offers to its hooks (contract 079
-/// single-source decision matrix). Every event×decision rule lives HERE —
+/// single-source decision matrix; 2026-10-02 contract 229 revision adds
+/// the feedback lever). Every event×decision rule lives HERE —
 /// the runner must not special-case event names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecisionSet {
@@ -273,29 +304,50 @@ pub struct DecisionSet {
     pub can_block: bool,
     /// A `pre_tool_use` hook may rewrite the tool input.
     pub can_rewrite: bool,
+    /// A `post_tool_use` hook's blocked announcement carries feedback text
+    /// that is attached to the model-visible tool result (contract 229,
+    /// claude-code additionalContext parity — the tool already ran, so
+    /// this is an attachment, never a veto).
+    pub can_feedback: bool,
 }
 
 /// The decision semantics for `event`: the single source consumed by both
-/// `interpret` and `apply_decision` (contract 079).
+/// `interpret` and `apply_decision` (contract 079; 2026-10-02 contract 229
+/// revision).
 ///
 /// - `pre_tool_use` may block or rewrite.
-/// - `stop` / `stop_failure` are never vetoable: contract 013 pins them to
-///   always-continue, so a `blocked` announcement is recorded as `Ran` and
-///   changes nothing.
+/// - `stop` / `subagent_stop` may block (contract 229, claude-code parity):
+///   a blocked announcement feeds the continuation loop — the turn does not
+///   complete, the announced reason re-enters as a continuation instruction,
+///   bounded by the consumer's consecutive-block cap. `stop_failure` stays
+///   non-vetoable (a failed stop has nothing to continue from).
+/// - `post_tool_use` may attach feedback (the blocked announcement's reason
+///   rides to the model-visible tool result).
 /// - Every other event records announcements but cannot block or rewrite —
 ///   `config_change` included: its exit-2 veto lever is retired (2026-09-23
-///   audit fix). The event has no dispatch face in v1 (contract 184 F2
-///   rejects its config section), so the lever was test-only.
+///   audit fix).
 #[must_use]
 pub fn allowed_decisions(event: HookEvent) -> DecisionSet {
     match event {
         HookEvent::PreToolUse => DecisionSet {
             can_block: true,
             can_rewrite: true,
+            can_feedback: false,
+        },
+        HookEvent::Stop | HookEvent::SubagentStop => DecisionSet {
+            can_block: true,
+            can_rewrite: false,
+            can_feedback: false,
+        },
+        HookEvent::PostToolUse => DecisionSet {
+            can_block: false,
+            can_rewrite: false,
+            can_feedback: true,
         },
         _ => DecisionSet {
             can_block: false,
             can_rewrite: false,
+            can_feedback: false,
         },
     }
 }

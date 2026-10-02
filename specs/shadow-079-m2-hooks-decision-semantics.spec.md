@@ -44,7 +44,11 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
   可 rewrite / 恒 continue）：`stop`/`stop_failure` 恒 continue（公告 blocked 也按
   Ran 记录、决策不变）；`pre_tool_use` 可 block/rewrite。[2026-09-23 审核修订]
   `config_change` exit 2 veto 杠杆退役（该事件 v1 无派发面、配置侧拒绝，杠杆系
-  测试专用——见 013 与 184 F2），`DecisionSet` 不再携带该字段。`interpret`/
+  测试专用——见 013 与 184 F2），`DecisionSet` 不再携带该字段。[2026-10-02 合约 229
+  修订，用户定夺 CC 对齐]：`stop`/`subagent_stop` 获 `can_block=true`（continuation
+  语义+连续帽，见 229——「恒 continue」语义随之退役，`stop_failure` 保持不可阻断）；
+  `post_tool_use` 获第四杠杆 `can_feedback=true`（`DecisionSet` 增字段，block 公告
+  解析为 `HookDecision::Feedback`）。`interpret`/
   `apply_decision` 消费 `allowed_decisions` 表，禁止事件名散落的 if 特判。
 - **http 公告与传输元数据分离**：http hook 的 `HttpResponse.status` 不再拼进 stdout；
   stdout 恒为响应 body 本身（2xx 时 body 可为 JSON 公告，`parse_announcement` 可达）；
@@ -87,14 +91,15 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
 
 ### Rule: decision-matrix — 决策语义事件对称
 
-场景: stop hook 公告 blocked 不否决（critical）
+场景: stop hook 公告 blocked 产出阻断（229 修订后语义，critical）
   标签: critical
   测试:
-    过滤: test_stop_hook_blocked_announcement_still_continues
+    过滤: test_stop_blocked_announcement_yields_block_decision
     层级: 单元
   假设 一个 sync stop hook 输出 `{"decision":"blocked"}`
   当 stop 事件触发该 hook
-  那么 `allowed_decisions` 判定 stop 恒 continue，汇总决策仍为 continue
+  那么 `allowed_decisions` 判定 stop 可阻断（2026-10-02 合约 229 CC 对齐修订），
+    汇总决策为 Block
   并且 公告记录在执行结果里（表驱动单源，无事件名 if 特判）
 
 场景: http hook 公告 blocked 可阻断（critical）

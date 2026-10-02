@@ -3866,6 +3866,15 @@ pub async fn run(
     if let Some(sid) = &session_id {
         crate::interactive::sweep_session_tasks(&cwd, sid);
     }
+    // Contract 229: the host-produced session_end hook for the headless
+    // run's session. A failure is a warning line, never a blocked exit.
+    if session_id.is_some()
+        && let Err(reason) = agent
+            .fire_host_event(shadow_hooks::HookEvent::SessionEnd)
+            .await
+    {
+        err_out(format!("shadow: warning: session_end hook: {reason}"));
+    }
     // Contract 160 exit arm (180 revision): drain in-flight extractions
     // under the configured deadline (surfacing the session's gate-denial
     // diagnostics), then run the LLM dream reflection when the operator
@@ -5187,40 +5196,34 @@ mod tests {
 
     #[test]
     fn test_unreachable_hook_event_rejected() {
-        // Contract 184 F2: a producer-less hook event is a classified
-        // startup error naming the event and the reachable vocabulary.
+        // Contract 184 F2 (229 evolution): the producer-less rejection is
+        // VACUOUS — every vocabulary event has a producer (`session_end` is
+        // host-produced beside `config_change` since 229), so the formerly
+        // rejected name resolves and the unreachable set derives empty. The
+        // classified-error face stays wired to the single source for any
+        // future producer-less addition; nothing hand-maintained remains.
+        assert!(shadow_config::hooks_unreachable_events().is_empty());
         let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
             .with_global(
                 toml::from_str("[hooks.session_end]\ncommand = \"echo x\"\n").expect("parses"),
             )
             .load()
             .expect("loads");
-        let err = shadow_config::hooks_from_config(Some(&config))
-            .expect_err("unreachable event rejected");
-        assert!(
-            err.contains("session_end") && err.contains("would never fire"),
-            "the error names the event: {err}"
-        );
+        let hooks = shadow_config::hooks_from_config(Some(&config))
+            .expect("session_end resolves — it has a producer now");
+        assert_eq!(hooks.len(), 1);
     }
 
     #[test]
     fn test_reachable_hook_events_still_accepted() {
-        // Contract 184 F2: the twelve reachable events resolve; the
-        // rejection set covers exactly the other four.
-        let reachable = [
-            "session_start",
-            "user_prompt_submit",
-            "pre_tool_use",
-            "post_tool_use",
-            "post_tool_use_failure",
-            "permission_request",
-            "permission_denied",
-            "post_compact",
-            "subagent_start",
-            "subagent_stop",
-            "stop",
-            "stop_failure",
-        ];
+        // Contract 184 F2 (229 evolution): the WHOLE vocabulary resolves —
+        // nineteen reachable events plus the two externally produced ones
+        // (the rejection set is empty).
+        let reachable: Vec<&str> = shadow_hooks::HookEvent::all()
+            .into_iter()
+            .map(shadow_hooks::HookEvent::as_str)
+            .collect();
+        assert_eq!(reachable.len(), 21);
         for event in reachable {
             let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
                 .with_global(
@@ -5298,20 +5301,28 @@ mod tests {
         // Contract 184 F2 revision: the classified error's reachable list is
         // DERIVED from `shadow_hooks::reachable_events` — the twelve names
         // quoted match the single source exactly, so the message can never
-        // disagree with the rejection behavior.
+        // disagree with the rejection behavior. (229 evolution: the
+        // rejection face is vacuous — the reachable+external single sources
+        // cover the whole vocabulary, so this pins the three sets stay in
+        // lockstep instead of asserting an error that can no longer fire.)
         let expected: Vec<&str> = shadow_hooks::reachable_events()
             .into_iter()
             .map(shadow_hooks::HookEvent::as_str)
             .collect();
-        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
-            .with_global(
-                toml::from_str("[hooks.session_end]\ncommand = \"echo x\"\n").expect("parses"),
-            )
-            .load()
-            .expect("loads");
-        let err = shadow_config::hooks_from_config(Some(&config)).expect_err("rejected");
-        for name in expected {
-            assert!(err.contains(name), "the message lists {name}: {err}");
+        let external: Vec<&str> = shadow_hooks::externally_produced_events()
+            .into_iter()
+            .map(shadow_hooks::HookEvent::as_str)
+            .collect();
+        let all: Vec<&str> = shadow_hooks::HookEvent::all()
+            .into_iter()
+            .map(shadow_hooks::HookEvent::as_str)
+            .collect();
+        assert_eq!(expected.len() + external.len(), all.len());
+        for name in &all {
+            assert!(
+                expected.contains(name) || external.contains(name),
+                "{name} sits in exactly one producer set"
+            );
         }
     }
 

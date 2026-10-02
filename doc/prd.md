@@ -446,8 +446,9 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 | `pre_compact` / `post_compact` | 上下文压缩（§7.6） | v1 |
 | `subagent_start` / `subagent_stop` | 子代理生命周期 | v1 |
 | `stop` / `stop_failure` | 回合停止 | v1 |
-| `config_change` | 配置变更（v1 无派发面，钩子配置段被拒绝，veto 已退役） | v1 |
-| `notification` / `task_created` / `task_completed` / `cwd_changed` / `file_changed` | 通知与工作区 | M2+ |
+| `config_change` | 配置变更（生产者由合约 228 建立——reload 应用面 fire；veto 已退役） | v1 |
+| `notification` / `task_created` / `task_completed` / `file_changed` | 通知与工作区（合约 229 兑现：notification 挂审批点、task_created/completed 挂任务工具臂、file_changed 挂写前必读扫描） | v1（229） |
+| `cwd_changed` | 工作区（CC 有 `/cd` 原语+CwdChanged hook；shadow 需先建 `/cd`，另立合约 230） | 230 |
 | `worktree_create` / `worktree_remove` / `setup` / `teammate_idle` / `elicitation` / `elicitation_result` / `instructions_loaded` | 对齐 claude-code 扩展事件 | roadmap |
 
 #### 6.9.2 定义与匹配
@@ -468,9 +469,9 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 #### 6.9.4 决策语义
 
 - **`pre_tool_use`**：`blocked`（阻断工具）/ `continue`（放行，可改写工具输入；`rewrite` 须携带 `input`，缺 `input` 不算改写）。
-- **`post_tool_use`**：可改写模型可见的工具输出（feedback text）。
-- **`stop` / `subagent_stop`**：可阻断回合完成并追加 continuation；**总是 continue**（loop 语义，对齐 claude-code）。
-- **`config_change`**：v1 无派发面，钩子配置段被拒绝（合约 184 F2）；原「hook 返回 exit 2 → 变更不生效」veto 语义已退役（2026-09-23 审核清偿：该杠杆此前只有测试可驱动）。
+- **`post_tool_use`**：可附加 feedback（additionalContext）到模型可见的工具结果尾部（033 清洗+reminder wrap，不替换原文；合约 229）。
+- **`stop` / `subagent_stop`**：可阻断回合完成并追加 continuation（blocked+reason 注入续跑；同回合连续帽 STOP_CONTINUATION_CAP=5，帽到放行完成；对齐 claude-code，合约 229）；`subagent_stop` 阻断注入父回合 feedback。
+- **`config_change`**：生产者由合约 228 建立（reload 应用面 fire，core 循环外派发）；原「hook 返回 exit 2 → 变更不生效」veto 语义已退役（2026-09-23 审核清偿：该杠杆此前只有测试可驱动）。
 - **失败语义**（对齐 codex `HookResult`）：`Success` / `FailedContinue`（其他 hook 继续、操作继续）/ `FailedAbort`（中止操作）。
 - **超时**：per-hook timeout，超时按配置视为放行或阻断。
 
@@ -494,7 +495,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 #### 6.9.8 热加载与验收
 
 - hooks 配置变更**即时生效**（§9.3 已含）。
-- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation；`async`/`asyncRewake`；失败语义（FailedContinue / FailedAbort）。
+- **验收**：四类命令可在关键事件触发；`pre_tool_use` 可阻断/改写输入；`continueOnBlock` soft-fail；`stop` continuation（连续帽，合约 229）；`post_tool_use` feedback（合约 229）；`async`/`asyncRewake`；失败语义（FailedContinue / FailedAbort）。
 
 ### 6.10 推理控制（Effort / Fast Mode / Thinking）
 

@@ -554,6 +554,13 @@ pub struct AgentLoop {
     /// steering instruction. Consumed (taken) at the next turn's prompt
     /// face; `None` after resume.
     pending_prompt_hook_text: Option<String>,
+    /// Contract 229: set by `submit_expanded_prompt`, taken at the turn
+    /// head — the expanded prompt fires the `user_prompt_expansion` face
+    /// before the `user_prompt_submit` face, exactly once.
+    pending_prompt_expansion: bool,
+    /// Contract 229: consecutive stop-block count within the CURRENT turn,
+    /// bounded by [`STOP_CONTINUATION_CAP`]; reset at every turn head.
+    stop_continuation_count: usize,
     /// True once the `session_start` hook face has fired in this session
     /// (163 review fix F7): the face is session-scoped, so it fires on the
     /// FIRST turn only, not on every `TurnStarted`. An atomic because the
@@ -735,6 +742,8 @@ impl AgentLoop {
             hooks: hooks::new_slot(),
             hook_engine: HookEngine::default(),
             pending_prompt_hook_text: None,
+            pending_prompt_expansion: false,
+            stop_continuation_count: 0,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
             hit_rate_snapshot: HitRateSnapshot::new(),
@@ -8465,6 +8474,756 @@ mod tests {
         );
     }
 
+    // ---- contract 229: the event faces + the continuation loop ----------
+
+    /// Polls for a background hook's marker file (contract 229): the
+    /// background faces spawn their hook run — the test polls instead of
+    /// racing the scheduler, the same discipline the 184 F4 tests use.
+    async fn wait_for_marker(marker: &std::path::Path, want_lines: usize) -> String {
+        for _ in 0..300 {
+            if let Ok(recorded) = std::fs::read_to_string(marker)
+                && recorded.lines().count() >= want_lines
+            {
+                return recorded;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "marker {} never reached {want_lines} lines: {:?}",
+            marker.display(),
+            std::fs::read_to_string(marker)
+        );
+    }
+
+    fn stop_hook_cmd(marker: &std::path::Path, once: bool) -> shadow_hooks::HookSpec {
+        let body = if once {
+            format!(
+                "if [ -f {m} ]; then echo ok; else touch {m}; echo '{{\"decision\":\"blocked\",\"reason\":\"run the tests\"}}'; fi",
+                m = marker.display()
+            )
+        } else {
+            "echo '{\"decision\":\"blocked\",\"reason\":\"run the tests\"}'".to_owned()
+        };
+        shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::Stop,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&body)),
+        )
+    }
+
+    fn text_phase_agent(
+        spec: impl FnOnce(&std::path::Path) -> shadow_hooks::HookSpec,
+        phases: Vec<Vec<ProviderChunk>>,
+    ) -> (
+        AgentLoop,
+        crate::agent::testutil::TempDirGuard,
+        std::path::PathBuf,
+    ) {
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec(&cwd)));
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new("hooked", phases));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        (agent, guard, cwd)
+    }
+
+    #[tokio::test]
+    async fn test_stop_continuation_injects_reason_and_continues_turn() {
+        // Contract 229: a blocked stop verdict injects the announced reason
+        // as a continuation and the SAME turn re-enters the provider; the
+        // turn finalizes exactly once, after the hook allows it.
+        let (_cwd, _guard) = temp_cwd();
+        let (mut agent, _g, _p) = text_phase_agent(
+            |cwd| stop_hook_cmd(&cwd.join("stop-blocked-once"), true),
+            vec![vec![text_chunk("first")], vec![text_chunk("second")]],
+        );
+        agent.submit_prompt("go").expect("submits");
+        let events = agent.run_turn().await.expect("turn runs");
+        let injected: Vec<&Event> = events
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EventKind::HookContextInjected { ref hook, .. } if hook == "stop")
+            })
+            .collect();
+        assert_eq!(injected.len(), 1, "one continuation injection");
+        assert!(
+            injected[0].kind.type_name() == "hook_context_injected"
+                && matches!(
+                    &injected[0].kind,
+                    EventKind::HookContextInjected { content, .. } if content.contains("run the tests")
+                ),
+            "the announced reason rides the injection"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+                .count(),
+            1,
+            "the turn finalizes once"
+        );
+        assert!(
+            injected[0].seq
+                < events
+                    .iter()
+                    .find(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+                    .expect("completes")
+                    .seq,
+            "the injection precedes the completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_continuation_cap_forces_completion_with_warning() {
+        // Contract 229: after STOP_CONTINUATION_CAP consecutive blocks the
+        // loop forces the completion with an observable warning — a hook
+        // cannot pin the turn forever.
+        let (mut agent, _g, _p) = text_phase_agent(
+            |cwd| stop_hook_cmd(&cwd.join("never"), false),
+            vec![
+                vec![text_chunk("1")],
+                vec![text_chunk("2")],
+                vec![text_chunk("3")],
+                vec![text_chunk("4")],
+                vec![text_chunk("5")],
+                vec![text_chunk("6")],
+            ],
+        );
+        agent.submit_prompt("go").expect("submits");
+        let events = agent.run_turn().await.expect("turn runs");
+        let injected = events
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EventKind::HookContextInjected { ref hook, .. } if hook == "stop")
+            })
+            .count();
+        assert_eq!(
+            injected,
+            super::turn::STOP_CONTINUATION_CAP,
+            "five continuations"
+        );
+        let warnings = events
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EventKind::HookFailed { ref hook, ref reason, .. }
+                    if hook == "stop-continuation-cap" && reason.contains("cap 5"))
+            })
+            .count();
+        assert_eq!(warnings, 1, "exactly one cap warning: {events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+                .count(),
+            1,
+            "the turn still completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_continuation_reset_each_turn() {
+        // Contract 229: the consecutive-block count resets at every turn
+        // head — turn 2's first block injects again instead of tripping the
+        // cap turn 1 already reached.
+        let (mut agent, _g, _p) = text_phase_agent(
+            |cwd| stop_hook_cmd(&cwd.join("never"), false),
+            vec![
+                vec![text_chunk("1")],
+                vec![text_chunk("2")],
+                vec![text_chunk("3")],
+                vec![text_chunk("4")],
+                vec![text_chunk("5")],
+                vec![text_chunk("6")],
+                vec![text_chunk("7")],
+                vec![text_chunk("8")],
+                vec![text_chunk("9")],
+                vec![text_chunk("10")],
+                vec![text_chunk("11")],
+                vec![text_chunk("12")],
+            ],
+        );
+        agent.submit_prompt("turn one").expect("submits");
+        let first = agent.run_turn().await.expect("turn 1 runs");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|e| {
+                    matches!(e.kind, EventKind::HookContextInjected { ref hook, .. } if hook == "stop")
+                })
+                .count(),
+            super::turn::STOP_CONTINUATION_CAP,
+            "turn 1 rides the cap"
+        );
+        agent.submit_prompt("turn two").expect("submits");
+        let second = agent.run_turn().await.expect("turn 2 runs");
+        assert_eq!(
+            second
+                .iter()
+                .filter(|e| {
+                    matches!(e.kind, EventKind::HookContextInjected { ref hook, .. } if hook == "stop")
+                })
+                .count(),
+            super::turn::STOP_CONTINUATION_CAP,
+            "turn 2 injects from a zeroed count (no reset would cap-warn at the first block)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_continuation_suppressed_on_context_recovery_exhaustion() {
+        // Contract 198 keeps priority over the 229 continuation: with the
+        // suppression flag live (the reactive-recovery exhaustion arm sets
+        // it mid-turn — run_turn's head reset keeps the flag out of external
+        // reach, so the unit drives the awaited face directly) the stop
+        // family dispatches NOTHING and returns no verdict. The unsuppressed
+        // contrast on the same fixture proves the gate is the flag itself.
+        let (mut agent, guard, _p) = text_phase_agent(
+            |cwd| {
+                let body = format!(
+                    "touch {m}; echo '{{\"decision\":\"blocked\",\"reason\":\"run the tests\"}}'",
+                    m = cwd.join("stop-never-ran").display()
+                );
+                shadow_hooks::HookSpec::new(
+                    shadow_hooks::HookEvent::Stop,
+                    shadow_hooks::HookCommand::Command(hook_shell_argv(&body)),
+                )
+            },
+            vec![vec![text_chunk("only")]],
+        );
+        let marker = guard.path().join("stop-never-ran");
+        // Unsuppressed contrast: the face runs, the hook fires.
+        let mut sink = Vec::new();
+        let verdict = agent
+            .fire_face_awaited(
+                super::hooks::HookFace::Stop,
+                shadow_hooks::HookContext {
+                    cwd: guard.path().to_path_buf(),
+                    ..shadow_hooks::HookContext::default()
+                },
+                &mut sink,
+                "turn-1",
+            )
+            .await;
+        assert!(
+            matches!(verdict, crate::agent::HookVerdict::StopContinuation { .. }),
+            "without suppression the blocked verdict surfaces: {verdict:?}"
+        );
+        for _ in 0..300 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists(), "the unsuppressed stop hook ran");
+        // Suppressed: no dispatch, no marker growth.
+        agent.suppress_stop_hooks = true;
+        let before = std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let mut sink = Vec::new();
+        let verdict = agent
+            .fire_face_awaited(
+                super::hooks::HookFace::Stop,
+                shadow_hooks::HookContext {
+                    cwd: guard.path().to_path_buf(),
+                    ..shadow_hooks::HookContext::default()
+                },
+                &mut sink,
+                "turn-1",
+            )
+            .await;
+        assert_eq!(verdict, crate::agent::HookVerdict::None);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(before, after, "the suppressed stop hook never ran");
+    }
+
+    #[tokio::test]
+    async fn test_subagent_stop_block_injects_parent_feedback() {
+        // Contract 229: a blocked subagent_stop feeds the parent a feedback
+        // injection — the awaited face returns the verdict and the shared
+        // injection helper lands the sanitized wrap on the parent tail.
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::SubagentStop,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"verify the output\"}'",
+            )),
+        );
+        let (mut agent, guard, _p) = text_phase_agent(|_| spec, vec![vec![text_chunk("done")]]);
+        let mut sink = Vec::new();
+        let verdict = agent
+            .fire_face_awaited(
+                super::hooks::HookFace::SubagentStop,
+                shadow_hooks::HookContext {
+                    cwd: guard.path().to_path_buf(),
+                    ..shadow_hooks::HookContext::default()
+                },
+                &mut sink,
+                "turn-1",
+            )
+            .await;
+        let reason = match verdict {
+            crate::agent::HookVerdict::Feedback(reason) => reason,
+            other => panic!(
+                "expected a feedback verdict, got {other:?}; trail={:?}",
+                agent.hook_diagnostics()
+            ),
+        };
+        assert!(reason.contains("verify the output"), "{reason}");
+        let mut events = Vec::new();
+        agent.inject_hook_continuation("subagent_stop", &reason, &mut events, "turn-1");
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::HookContextInjected { hook, content, .. }
+                if hook == "subagent_stop" && content.contains("verify the output")
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_post_tool_use_feedback_attaches_to_tool_result() {
+        // Contract 229: a post_tool_use hook's blocked announcement carries
+        // feedback — the model-visible tool result gains the sanitized wrap
+        // APPENDED to the real output (never a replacement).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "hooked",
+            vec![vec![bash_command("echo hi")], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PostToolUse,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
+            )),
+        )));
+        let mut agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.inject("go").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        let captured = provider.requests();
+        assert!(captured.len() >= 2, "the loop re-entered after the tool");
+        let tool_messages: Vec<String> = captured[1]
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| message.content.clone())
+            .collect();
+        let joined = tool_messages.join("\n");
+        assert!(joined.contains("hi"), "the real output stays: {joined}");
+        assert!(
+            joined.contains("hook feedback from post_tool_use hook")
+                && joined.contains("check the diff"),
+            "the feedback rides the same tool result: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_tool_use_zero_cost_without_hooks() {
+        // Contract 229: without a runner the awaited post_tool_use arm is a
+        // no-op — the tool path gains no hook work (the is_empty bypass).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![bash_command("echo hi")], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.inject("go").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        assert!(agent.hook_diagnostics().is_empty(), "no hook trail lines");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::ToolResult { ok: true, .. })),
+            "the tool result still emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pre_compact_fires_at_auto_and_manual_compaction() {
+        // Contract 229: the pre_compact face announces a round BEFORE it
+        // runs — the auto threshold arm and the manual round each fire once.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("pre-compact-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PreCompact,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "echo fired >> {}",
+                marker.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
+            1,
+            crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
+        ));
+        let mut agent = AgentLoop::new(provider, registry, context).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new({
+            let mut registry_hooks = shadow_hooks::HookRegistry::new();
+            registry_hooks.add(shadow_hooks::Hook::new(spec));
+            registry_hooks
+        })));
+        agent.inject("seed the window").expect("injects");
+        // AUTO: the threshold arm (window 1 forces should_compact true).
+        let mut events = Vec::new();
+        agent.compact_for_turn(&mut events).await;
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "the auto threshold arm fired pre_compact once"
+        );
+        // MANUAL: the round entry fires beside the auto arm.
+        let _unused = agent.manual_compaction_round().await.expect("compacts");
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .expect("marker persists")
+                .lines()
+                .count(),
+            2,
+            "the manual round fired pre_compact once more"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_tool_batch_fires_once_per_batch_with_tool_names() {
+        // Contract 229: one batch of parallel calls fires post_tool_batch
+        // exactly once, after the batch resolves and before the next
+        // request, with the batch's tool names as the message.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("batch-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PostToolBatch,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let (mut agent, _g, _p) = text_phase_agent(
+            |_| spec,
+            vec![
+                vec![bash_command("echo a"), bash_command("echo b")],
+                vec![text_chunk("done")],
+            ],
+        );
+        agent.inject("go").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        let recorded = wait_for_marker(&marker, 1).await;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 1, "exactly one fire for the batch: {recorded}");
+        assert!(
+            lines[0].contains("bash, bash"),
+            "the message carries the joined tool names: {}",
+            lines[0]
+        );
+        let batch_seq = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::ToolResult { .. }))
+            .map(|e| e.seq);
+        let _ = batch_seq;
+    }
+
+    #[tokio::test]
+    async fn test_post_tool_batch_skipped_for_empty_batch() {
+        // Contract 229: a pure-text round has no batch — the face never
+        // fires.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("batch-absent");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PostToolBatch,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let (mut agent, _g, _p) = text_phase_agent(
+            |_| spec,
+            vec![vec![text_chunk("plain")], vec![text_chunk("done")]],
+        );
+        agent.inject("go").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        assert!(!marker.exists(), "no batch, no fire");
+    }
+
+    #[tokio::test]
+    async fn test_notification_fires_at_approval_request() {
+        // Contract 229: the notification face fires when the harness parks
+        // on an approval — one fire per ask, message carrying the command.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("notify-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::Notification,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![bash_command("npm install lodash")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let gate = Arc::new(crate::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        ));
+        let context =
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()).with_permission(gate));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.inject("install").expect("injects");
+        let events = agent.run_turn().await.expect("turn succeeds");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionRequest { .. })),
+            "the ask happened"
+        );
+        let recorded = wait_for_marker(&marker, 1).await;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 1, "one fire per ask: {recorded}");
+        assert!(
+            lines[0].contains("npm install lodash"),
+            "the message carries the command text"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_created_fires_on_task_create() {
+        // Contract 229: the built-in TaskCreate success arm fires
+        // task_created with the tool name.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("task-created-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::TaskCreated,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![task_create_call("call-1")], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("task-hooks".to_owned()));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.inject("go").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        let recorded = wait_for_marker(&marker, 1).await;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 1, "one fire: {recorded}");
+        assert!(
+            lines[0].contains("TaskCreate"),
+            "tool name rides: {}",
+            lines[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_task_completed_fires_only_on_completed_status() {
+        // Contract 229: only a TaskUpdate that reached `completed` fires
+        // task_completed — an in_progress update stays silent.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("task-completed-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::TaskCompleted,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![
+                vec![task_create_call("call-1")],
+                vec![task_update_call("call-2", "1", "in_progress")],
+                vec![task_update_call("call-3", "1", "completed")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        context.set_session_id(Some("task-hooks-2".to_owned()));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.inject("go").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        let recorded = wait_for_marker(&marker, 1).await;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly the completed arm fired: {recorded}"
+        );
+        assert!(lines[0].contains("TaskUpdate"));
+    }
+
+    #[tokio::test]
+    async fn test_file_changed_fires_per_changed_file() {
+        // Contract 229: the freshness scan fires file_changed once per
+        // externally changed file the request head surfaced.
+        let (cwd, _guard) = temp_cwd();
+        std::fs::write(cwd.join("a.txt"), "one").expect("seeds a");
+        std::fs::write(cwd.join("b.txt"), "two").expect("seeds b");
+        let marker = cwd.join("file-changed-marker");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::FileChanged,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat >> {m}; echo >> {m}",
+                m = marker.display()
+            ))),
+        );
+        let tracker = crate::tools::read_state::ReadStateTracker::new_shared();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![
+                vec![
+                    lazy_read_call("call-1", "a.txt"),
+                    lazy_read_call("call-2", "b.txt"),
+                ],
+                vec![text_chunk("turn one done")],
+                vec![text_chunk("turn two done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(cwd.clone(), std::env::temp_dir())
+                .with_read_state(Arc::clone(&tracker)),
+        );
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.inject("read both").expect("injects");
+        agent.run_turn().await.expect("turn 1 reads");
+        // External modifications after the reads — past the ledger's mtime
+        // granularity (a same-instant rewrite is indistinguishable).
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(cwd.join("a.txt"), "one changed").expect("edits a");
+        std::fs::write(cwd.join("b.txt"), "two changed").expect("edits b");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        agent.inject("next").expect("injects");
+        agent.run_turn().await.expect("turn 2 runs");
+        let recorded = wait_for_marker(&marker, 2).await;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 2, "one fire per changed file: {recorded}");
+        assert!(
+            lines.iter().any(|line| line.contains("a.txt"))
+                && lines.iter().any(|line| line.contains("b.txt")),
+            "one fire per changed file: {recorded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_user_prompt_expansion_fires_before_submit_face() {
+        // Contract 229: an expanded submission fires the expansion face
+        // FIRST, then the submit face — each exactly once, in order.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("expansion-order");
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        for (event, word) in [
+            (shadow_hooks::HookEvent::UserPromptExpansion, "expansion"),
+            (shadow_hooks::HookEvent::UserPromptSubmit, "submit"),
+        ] {
+            registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+                event,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                    "echo {word} >> {}",
+                    marker.display()
+                ))),
+            )));
+        }
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent
+            .submit_expanded_prompt("final prompt")
+            .expect("submits");
+        agent.run_turn().await.expect("turn runs");
+        let recorded = std::fs::read_to_string(&marker).expect("both faces fired");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["expansion", "submit"],
+            "the expansion face precedes the submit face: {recorded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_user_prompt_expansion_not_fired_on_plain_submit() {
+        // Contract 229: a plain submission never arms the expansion flag —
+        // the face stays silent while the submit face fires.
+        let (cwd, _guard) = temp_cwd();
+        let marker = cwd.join("expansion-absent");
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        for (event, word) in [
+            (shadow_hooks::HookEvent::UserPromptExpansion, "expansion"),
+            (shadow_hooks::HookEvent::UserPromptSubmit, "submit"),
+        ] {
+            registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+                event,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                    "echo {word} >> {}",
+                    marker.display()
+                ))),
+            )));
+        }
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        agent.submit_prompt("plain").expect("submits");
+        agent.run_turn().await.expect("turn runs");
+        let recorded = std::fs::read_to_string(&marker).expect("the submit face fired");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["submit"],
+            "no expansion fire on a plain submission: {recorded}"
+        );
+    }
+
     #[tokio::test]
     async fn test_lsp_diagnostics_injected_after_edit() {
         // Contract 204, core face (2026-09-17 修订): the round armed by the
@@ -12733,7 +13492,9 @@ mod tests {
         // reachable from at least one EventKind, the mapping is total over
         // EventKind (no panic arms), and the streaming/bookkeeping kinds
         // intentionally map to no hook.
-        // Every face's event() resolves into the 16-event vocabulary.
+        // Every core face's event() resolves into the 21-event vocabulary
+        // (contract 229: the face enum carries all NINETEEN reachable
+        // events, direct-fired ones included).
         let faces = [
             super::hooks::HookFace::SessionStart,
             super::hooks::HookFace::UserPromptSubmit,
@@ -12747,28 +13508,26 @@ mod tests {
             super::hooks::HookFace::SubagentStop,
             super::hooks::HookFace::Stop,
             super::hooks::HookFace::StopFailure,
+            super::hooks::HookFace::UserPromptExpansion,
+            super::hooks::HookFace::PreCompact,
+            super::hooks::HookFace::PostToolBatch,
+            super::hooks::HookFace::Notification,
+            super::hooks::HookFace::TaskCreated,
+            super::hooks::HookFace::TaskCompleted,
+            super::hooks::HookFace::FileChanged,
         ];
         let produced: std::collections::HashSet<&'static str> =
             faces.iter().map(|face| face.event().as_str()).collect();
         for event in shadow_hooks::HookEvent::all() {
             let name = event.as_str();
-            // Not every v1 hook event has a protocol producer in the v1
-            // core loop; the unreachable set is explicit and documented:
-            // `session_end` / `stop` (no session/turn end-of-life protocol
-            // event fires hooks yet — the serve/CLI exit face is a later
-            // contract), `user_prompt_expansion` (no expansion producer),
-            // `pre_compact` (compaction fires post-hoc as `post_compact`),
-            // `config_change` (produced OUTSIDE core since contract 228: the
-            // reload apply face dispatches it through `shadow_hooks`'s
-            // `externally_produced_events` — still no in-loop face).
-            let unreachable = [
-                "session_end",
-                "stop",
-                "user_prompt_expansion",
-                "pre_compact",
-                "config_change",
-            ];
-            let reachable = produced.contains(name) || unreachable.contains(&name);
+            // Contract 229: every vocabulary event has a producer. The
+            // nineteen reachable events each carry a core face; the two
+            // externally produced ones (`config_change` since contract 228's
+            // reload apply face, `session_end` since 229's host exit
+            // funnels) fire through `shadow_hooks`'s
+            // `externally_produced_events` outside the core face enum.
+            let external = shadow_hooks::externally_produced_events().contains(&event);
+            let reachable = produced.contains(name) || external;
             assert!(
                 reachable,
                 "hook event {name} is unreachable from the dispatch table"
@@ -13072,22 +13831,36 @@ mod tests {
 
     #[tokio::test]
     async fn test_stop_hook_awaited_before_turn_returns() {
-        // Contract 184 F1: the stop face runs AWAITED — a turn-end hook's
-        // marker file exists by the time `run_turn` returns, instead of
-        // racing the process exit on headless runs.
-        let (mut agent, _guard) = hooked_agent(
+        // Contract 184 F1 (229 evolution): the stop face runs AWAITED — a
+        // turn-end hook's marker file exists by the time `run_turn` returns,
+        // instead of racing the process exit on headless runs. Contract 229
+        // moved the face off the `TurnCompleted` anchor to the completion
+        // exit (`fire_face_awaited`), so the continuation loop can decide
+        // before the completion record exists.
+        let (mut agent, guard) = hooked_agent(
             shadow_hooks::HookSpec::new(
                 shadow_hooks::HookEvent::Stop,
                 shadow_hooks::HookCommand::Command(hook_shell_argv("sleep 1; echo awaited")),
             ),
             vec![],
         );
-        let marker = EventKind::TurnCompleted {
-            usage: None,
-            failure: None,
-        };
         let mut sink = Vec::new();
-        let _unused = agent.dispatch_hooks(&mut sink, &marker, "turn-1").await;
+        let verdict = agent
+            .fire_face_awaited(
+                super::hooks::HookFace::Stop,
+                shadow_hooks::HookContext {
+                    cwd: guard.path().to_path_buf(),
+                    ..shadow_hooks::HookContext::default()
+                },
+                &mut sink,
+                "turn-1",
+            )
+            .await;
+        assert_eq!(
+            verdict,
+            crate::agent::HookVerdict::None,
+            "echo output is no decision"
+        );
         // The hook slept a full second; if the dispatch were fire-and-forget
         // the trail would still be empty right here.
         let trail = agent.hook_diagnostics();
@@ -13350,12 +14123,15 @@ mod tests {
         // broadcast ONLY through the boundary drain's real envelope — no
         // synthetic seq-0 event reaches the bus, and the bus sees exactly
         // one copy per failure.
+        // Contract 229 moved `post_tool_use` to the awaited feedback arm —
+        // the canonical BACKGROUND face for this pin is now
+        // `post_tool_use_failure`, driven by a failing bash call.
         let (mut agent, _guard) = hooked_agent(
             shadow_hooks::HookSpec::new(
-                shadow_hooks::HookEvent::PostToolUse,
+                shadow_hooks::HookEvent::PostToolUseFailure,
                 shadow_hooks::HookCommand::Command(hook_shell_argv("exit 7")),
             ),
-            vec![bash_command("echo hi"), text_chunk("turn-ok")],
+            vec![bash_command("exit 7"), text_chunk("turn-ok")],
         );
         // (hooked_agent appends the terminal "done" text group; one tool
         // round means ONE background failure to observe on later boundaries.)
@@ -13450,14 +14226,16 @@ mod tests {
         // Contract 184 F4 revision: the exit reaper folds completed (and
         // cancelled) background dispatches into the pending queue so the
         // exit persistence never loses them.
+        // Contract 229: `post_tool_use_failure` (failing bash) is the
+        // canonical background face here — `post_tool_use` is awaited now.
         let (mut agent, _guard) = hooked_agent(
             shadow_hooks::HookSpec::new(
-                shadow_hooks::HookEvent::PostToolUse,
+                shadow_hooks::HookEvent::PostToolUseFailure,
                 shadow_hooks::HookCommand::Command(hook_shell_argv("exit 7")),
             )
             .matching("bash")
             .mode(shadow_hooks::HookMode::Async),
-            vec![bash_command("echo hi")],
+            vec![bash_command("exit 7")],
         );
         agent.inject("do it").expect("injects");
         let _unused = agent.run_turn().await.expect("turn runs");
@@ -13820,18 +14598,34 @@ mod tests {
     )]
     #[test]
     fn test_hook_event_unreachable_set_matches_rejection() {
-        // Contract 184 (review revision; 228 evolution): the vocabulary
-        // partitions into THREE single-sourced sets — in-loop dispatch faces
-        // (`reachable_events`, a hook configured there actually fires from
-        // the core anchor), externally produced events
+        // Contract 184 (review revision; 228/229 evolution): the vocabulary
+        // partitions into THREE single-sourced sets — in-loop faces
+        // (`reachable_events`), externally produced events
         // (`externally_produced_events`; `config_change` fires from the
-        // contract-228 reload apply face OUTSIDE the core dispatch table),
-        // and the config resolver's rejection set (an event in neither
-        // producer set must be rejected, never silently dead). The sets
-        // neither overlap nor leave a name out. The config side derives from
-        // the shadow-hooks single sources; this side reads the actual
-        // `hook_face_for` mapping, so the guard pins REAL complements
-        // against each other instead of a constant against its own copy.
+        // contract-228 reload apply face, `session_end` from the
+        // contract-229 host exit funnels — both OUTSIDE the core dispatch
+        // table), and the config resolver's rejection set (contract 229:
+        // empty — every vocabulary event has a producer). The sets neither
+        // overlap nor leave a name out. Within the reachable set a face is
+        // either ANCHOR-MAPPED (an emitted EventKind dispatches through
+        // `hook_face_for`) or DIRECT-FIRED (contract 229: the face fires at
+        // its production site — stop/subagent_stop/post_tool_use consume
+        // their emission anchors' verdicts; the observability faces have no
+        // natural session event at all). The config side derives from the
+        // shadow-hooks single sources; this side reads the actual
+        // `hook_face_for` mapping plus the direct-fire roster, so the guard
+        // pins REAL complements against each other instead of a constant
+        // against its own copy.
+        const DIRECT_FIRED: &[shadow_hooks::HookEvent] = &[
+            shadow_hooks::HookEvent::Stop,
+            shadow_hooks::HookEvent::UserPromptExpansion,
+            shadow_hooks::HookEvent::PreCompact,
+            shadow_hooks::HookEvent::PostToolBatch,
+            shadow_hooks::HookEvent::Notification,
+            shadow_hooks::HookEvent::TaskCreated,
+            shadow_hooks::HookEvent::TaskCompleted,
+            shadow_hooks::HookEvent::FileChanged,
+        ];
         let all: Vec<&'static str> = shadow_hooks::HookEvent::all()
             .into_iter()
             .map(shadow_hooks::HookEvent::as_str)
@@ -13856,7 +14650,13 @@ mod tests {
         }
         for name in &all {
             let parsed: shadow_hooks::HookEvent = (*name).parse().expect("a known event name");
-            let has_face = {
+            let direct = DIRECT_FIRED.contains(&parsed);
+            let has_face = if direct {
+                // Contract 229: a direct-fired face must NOT appear in the
+                // emit-anchor table — its production site is the single
+                // dispatch path, and a mapping here would double-fire.
+                false
+            } else {
                 let kind = match parsed {
                     shadow_hooks::HookEvent::SessionStart => EventKind::TurnStarted {
                         model: "m".to_owned(),
@@ -13925,17 +14725,34 @@ mod tests {
                         kind: "interrupted".to_owned(),
                         message: "m".to_owned(),
                     },
+                    // The remainder never reaches synthesis in practice —
+                    // the direct-fired roster shortcuts the branch — but the
+                    // match stays exhaustive over the whole vocabulary.
                     shadow_hooks::HookEvent::SessionEnd
                     | shadow_hooks::HookEvent::UserPromptExpansion
                     | shadow_hooks::HookEvent::PreCompact
-                    | shadow_hooks::HookEvent::ConfigChange => EventKind::Steer {
+                    | shadow_hooks::HookEvent::ConfigChange
+                    | shadow_hooks::HookEvent::PostToolBatch
+                    | shadow_hooks::HookEvent::Notification
+                    | shadow_hooks::HookEvent::TaskCreated
+                    | shadow_hooks::HookEvent::TaskCompleted
+                    | shadow_hooks::HookEvent::FileChanged => EventKind::Steer {
                         instruction: "x".to_owned(),
                     },
                 };
                 super::hooks::hook_face_for(&kind).is_some()
             };
             let external = external.contains(name);
-            if reachable.contains(&parsed) {
+            if direct {
+                assert!(
+                    reachable.contains(&parsed),
+                    "{name} is direct-fired but the reachable set omits it"
+                );
+                assert!(
+                    !unreachable.contains(name),
+                    "{name} is direct-fired but the config resolver rejects it"
+                );
+            } else if reachable.contains(&parsed) {
                 assert!(
                     has_face,
                     "{name} is reachable but the dispatch table has no face for it"
@@ -13945,9 +14762,9 @@ mod tests {
                     "{name} is reachable but the config resolver rejects it"
                 );
             } else if external {
-                // Contract 228: an externally produced event fires OUTSIDE
-                // the core dispatch table — the config resolver accepts it,
-                // and the in-loop face count stays 12.
+                // Contract 228/229: an externally produced event fires
+                // OUTSIDE the core dispatch table — the config resolver
+                // accepts it.
                 assert!(
                     !has_face,
                     "{name} is external but the core dispatch table grew a face"

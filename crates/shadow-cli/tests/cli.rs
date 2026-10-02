@@ -58,20 +58,104 @@ fn temp_root_with_config(config: &str) -> (PathBuf, TempGuard) {
 }
 
 #[test]
-fn test_unreachable_hook_event_rejected_before_provider() {
-    // Contract 184 F5: a misconfigured hook section fails the launch with
-    // the classified hook error, never the downstream "no API key" mask.
+fn test_session_end_hook_config_accepted() {
+    // Contract 229: `session_end` gained its producer (the host exit
+    // funnel), so the 184 F5 producer-less rejection no longer fires for
+    // it — the launch proceeds past hook validation (it fails later, at
+    // the provider credential gate, with an error that is NOT the hook
+    // rejection; the rejection set itself is empty).
     let (dir, _guard) = temp_root_with_config("[hooks.session_end]\ncommand = \"echo x\"\n");
     let output = sandboxed_shadow(&dir, &["run", "hi", "--json"])
         .output()
         .expect("shadow run spawns");
-    assert_eq!(output.status.code(), Some(2), "classified exit");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("session_end"),
-        "the hook error names the event: {combined}"
+        !combined.contains("would never fire") && !combined.contains("hooks.session_end"),
+        "the producer-less rejection stays retired: {combined}"
+    );
+}
+
+/// Polls for a spawned hook's marker file (contract 229): the hook process
+/// races the parent's exit, so the test polls instead of assuming order.
+fn poll_marker(marker: &Path, want_lines: usize) -> String {
+    for _ in 0..200 {
+        if let Ok(recorded) = std::fs::read_to_string(marker)
+            && recorded.lines().count() >= want_lines
+        {
+            return recorded;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!(
+        "marker {} never reached {want_lines} lines: {:?}",
+        marker.display(),
+        std::fs::read_to_string(marker)
+    );
+}
+
+#[test]
+fn test_session_end_fires_on_headless_run_exit() {
+    // Contract 229: the host-produced session_end hook fires once when the
+    // headless run's session closes cleanly — even on the fixture face
+    // (no provider), which still owns a session id.
+    let (dir, _guard) = temp_root();
+    let marker = dir.join("session-end-marker");
+    std::fs::create_dir_all(dir.join(".shadow")).expect("shadow dir");
+    std::fs::write(
+        dir.join(".shadow/shadow.toml"),
+        format!(
+            "[hooks.session_end]\ncommand = \"echo fired >> {}\"\n",
+            marker.display()
+        ),
+    )
+    .expect("writes global layer");
+    let fixture = write_fixture(&dir);
+    let output = sandboxed_shadow(&dir, &["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(
+        output.status.success(),
+        "the fixture run succeeds: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = poll_marker(&marker, 1);
+    assert_eq!(
+        recorded.lines().count(),
+        1,
+        "one fire for the one clean exit: {recorded}"
+    );
+}
+
+#[test]
+fn test_session_end_not_fired_in_rpc_mode() {
+    // Contract 229: rpc keeps zero session JSONL (065) — the
+    // host-produced session_end has no face here: EOF closes the process
+    // and no hook ever runs.
+    let (dir, _guard) = temp_root();
+    let marker = dir.join("rpc-session-end-marker");
+    std::fs::create_dir_all(dir.join(".shadow")).expect("shadow dir");
+    std::fs::write(
+        dir.join(".shadow/shadow.toml"),
+        format!(
+            "[hooks.session_end]\ncommand = \"echo fired >> {}\"\n",
+            marker.display()
+        ),
+    )
+    .expect("writes global layer");
+    let mut child = sandboxed_shadow(&dir, &["rpc"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("shadow rpc spawns");
+    drop(child.stdin.take());
+    let _unused = child.wait().expect("rpc exits on EOF");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !marker.exists(),
+        "rpc never fires the host-produced session_end"
     );
 }
 

@@ -139,6 +139,18 @@ pub(super) enum HookFace {
     SubagentStop,
     Stop,
     StopFailure,
+    // Contract 229: the direct-fired faces. These have no emit-anchor
+    // event mapping — each fires at its production site through
+    // [`AgentLoop::fire_face_awaited`] / [`AgentLoop::fire_face_background`]
+    // (Stop moved off the `TurnCompleted` mapping for the same reason: the
+    // continuation loop must decide BEFORE the completion record exists).
+    UserPromptExpansion,
+    PreCompact,
+    PostToolBatch,
+    Notification,
+    TaskCreated,
+    TaskCompleted,
+    FileChanged,
 }
 
 impl HookFace {
@@ -157,6 +169,13 @@ impl HookFace {
             Self::SubagentStop => shadow_hooks::HookEvent::SubagentStop,
             Self::Stop => shadow_hooks::HookEvent::Stop,
             Self::StopFailure => shadow_hooks::HookEvent::StopFailure,
+            Self::UserPromptExpansion => shadow_hooks::HookEvent::UserPromptExpansion,
+            Self::PreCompact => shadow_hooks::HookEvent::PreCompact,
+            Self::PostToolBatch => shadow_hooks::HookEvent::PostToolBatch,
+            Self::Notification => shadow_hooks::HookEvent::Notification,
+            Self::TaskCreated => shadow_hooks::HookEvent::TaskCreated,
+            Self::TaskCompleted => shadow_hooks::HookEvent::TaskCompleted,
+            Self::FileChanged => shadow_hooks::HookEvent::FileChanged,
         }
     }
 
@@ -207,7 +226,6 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         EventKind::SubagentStart { .. } => Some(HookFace::SubagentStart),
         EventKind::SubagentStop { .. } => Some(HookFace::SubagentStop),
         EventKind::Error { .. } => Some(HookFace::StopFailure),
-        EventKind::TurnCompleted { .. } => Some(HookFace::Stop),
         EventKind::TextDelta { .. }
         // A tool-start record is frame-shaped bookkeeping (contract 219):
         // the pre/post tool-use faces own the veto and outcome surfaces — a
@@ -278,6 +296,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // (contract 193) rides the same discipline: it is host-written
         // recoverability bookkeeping appended around the turn boundary,
         // never a lifecycle boundary of its own.
+        // The stop face is fired DIRECTLY at the pure-text completion exit
+        // (contract 229): the continuation loop must decide before the
+        // completion record exists, so a `turn_completed` emission carries
+        // no face — the direct fire keeps this table double-fire-free.
+        | EventKind::TurnCompleted { .. }
         | EventKind::DebugTrace { .. }
         | EventKind::SessionTitleSet { .. }
         | EventKind::SessionClosed { .. }
@@ -312,6 +335,14 @@ pub(super) enum HookVerdict {
     /// `<system-reminder>`-wrapped body appended after the submitted
     /// prompt (contract 184 F6 revision — injection, never replacement).
     ContextInjected { kind: EventKind, content: String },
+    /// A `post_tool_use` hook's blocked announcement carries feedback text
+    /// for the model-visible tool result (contract 229, claude-code
+    /// additionalContext parity — attachment, never replacement).
+    Feedback(String),
+    /// A `stop` hook blocked the completion (contract 229): the turn does
+    /// not finalize; the announced reason re-enters as a continuation
+    /// instruction, bounded by the consumer's consecutive-block cap.
+    StopContinuation { reason: String },
     /// No decision — proceed unchanged.
     None,
 }
@@ -350,7 +381,7 @@ fn render_hook_line(execution: &shadow_hooks::HookExecution) -> String {
     let label = execution_label(execution, execution.event);
     let status = match &execution.status {
         shadow_hooks::HookStatus::Ran { exit_code, .. } => format!("exit={exit_code:?}"),
-        shadow_hooks::HookStatus::Blocked => "blocked".to_owned(),
+        shadow_hooks::HookStatus::Blocked { .. } => "blocked".to_owned(),
         shadow_hooks::HookStatus::TimedOut => "timed_out".to_owned(),
         shadow_hooks::HookStatus::Failed { message } => format!("failed: {message}"),
         shadow_hooks::HookStatus::SpawnedAsync => "async".to_owned(),
@@ -376,11 +407,20 @@ fn denial_reason(
     let blocker = summary
         .executions
         .iter()
-        .find(|execution| execution.status == shadow_hooks::HookStatus::Blocked);
+        .find(|execution| matches!(execution.status, shadow_hooks::HookStatus::Blocked { .. }));
     let label = blocker.map_or_else(
         || hook_event.as_str(),
         |execution| execution_label(execution, hook_event),
     );
+    // Contract 229: an announced `reason` rides the blocked status — the
+    // continuation loop re-injects it verbatim (claude-code parity), so it
+    // outranks the label-only fallback text.
+    if let Some(reason) = blocker.and_then(|execution| match &execution.status {
+        shadow_hooks::HookStatus::Blocked { reason } => reason.clone(),
+        _ => None,
+    }) {
+        return reason;
+    }
     format!("blocked by {} hook {label}", hook_event.as_str())
 }
 
@@ -406,7 +446,8 @@ fn hook_failure_events(
                     None => "died to a signal (no exit code)".to_owned(),
                     Some(code) => format!("non-zero exit {code}"),
                 },
-                shadow_hooks::HookStatus::Blocked | shadow_hooks::HookStatus::SpawnedAsync => {
+                shadow_hooks::HookStatus::Blocked { .. }
+                | shadow_hooks::HookStatus::SpawnedAsync => {
                     return None;
                 }
                 shadow_hooks::HookStatus::TimedOut => "timed out".to_owned(),
@@ -454,6 +495,13 @@ impl AgentLoop {
         self.pending_prompt_hook_text.take()
     }
 
+    /// Contract 229: takes the expansion flag armed by
+    /// `submit_expanded_prompt` — one shot per submission, like the pending
+    /// prompt text beside it.
+    pub(super) fn take_pending_prompt_expansion(&mut self) -> bool {
+        std::mem::take(&mut self.pending_prompt_expansion)
+    }
+
     /// The hook dispatch arm of the emit anchor (contract 163): maps the
     /// event through [`hook_face_for`] and runs the configured hooks.
     ///
@@ -485,7 +533,12 @@ impl AgentLoop {
         // overflow re-injects tokens into an already-full context — the
         // error → hook → retry → error death spiral claude-code guards at
         // query.ts:1143-1147.
-        if self.suppress_stop_hooks && matches!(face, HookFace::Stop | HookFace::StopFailure) {
+        if self.suppress_stop_hooks
+            && matches!(
+                face,
+                HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
+            )
+        {
             return HookVerdict::None;
         }
         // SessionStart is session-scoped (163 review fix F7): the
@@ -535,6 +588,9 @@ impl AgentLoop {
                         shadow_hooks::HookDecision::Rewrite(input) => {
                             return HookVerdict::Rewrite(input);
                         }
+                        shadow_hooks::HookDecision::Feedback(text) => {
+                            return HookVerdict::Feedback(text);
+                        }
                         shadow_hooks::HookDecision::Continue => {}
                     }
                 }
@@ -545,19 +601,44 @@ impl AgentLoop {
             }
             return HookVerdict::None;
         }
-        // The stop face runs AWAITED (contract 184 F1): its fire-and-forget
-        // dispatch raced process exit on headless runs — a turn-end audit
-        // hook randomly lost its run when the host returned before the
-        // spawned task finished. The per-hook timeout inside the runner
-        // stays the only bound, so the turn's tail at most gains one hook
-        // timeout, never an unbounded wait.
-        if face == HookFace::Stop {
+        // The post_tool_use face runs AWAITED (contract 229): its Feedback
+        // verdict attaches to the model-visible tool result at the outcome
+        // emission site — the tool already ran, so this is an attachment,
+        // never a veto. The per-hook timeout inside the runner stays the
+        // only bound (184 F1 discipline): the tool tail gains at most one
+        // hook timeout, never an unbounded wait.
+        if face == HookFace::PostToolUse {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
                         self.hook_engine.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
+                    if let shadow_hooks::HookDecision::Feedback(text) = summary.decision {
+                        return HookVerdict::Feedback(text);
+                    }
+                }
+                Err(error) => {
+                    self.hook_engine
+                        .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
+                }
+            }
+            return HookVerdict::None;
+        }
+        // The subagent_stop face runs AWAITED (contract 229): a blocked
+        // verdict feeds the parent's feedback injection at the child-event
+        // forwarding site — the child is already gone, so nothing is
+        // resurrected; the parent can re-delegate from the feedback.
+        if face == HookFace::SubagentStop {
+            match runner.run(hook_event, &context, matcher.as_deref()).await {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        self.hook_engine.push_trail(render_hook_line(execution));
+                    }
+                    self.append_hook_failures(events, hook_event, &summary, turn_id);
+                    if summary.decision == shadow_hooks::HookDecision::Block {
+                        return HookVerdict::Feedback(denial_reason(&summary, hook_event));
+                    }
                 }
                 Err(error) => {
                     self.hook_engine
@@ -721,6 +802,128 @@ impl AgentLoop {
             let _unused = self.event_bus.send(event.clone());
             events.push(event);
         }
+    }
+
+    /// Direct-fires one face AWAITED at its production site (contract 229).
+    /// The direct-fired faces have no emit-anchor mapping; this is their
+    /// single dispatch body — same trail/failure ritual as the map-driven
+    /// awaited arms, per-hook timeout as the only bound. `stop` maps its
+    /// Block verdict to [`HookVerdict::StopContinuation`] (the completion
+    /// exit owns the cap); `subagent_stop` maps it to a parent feedback.
+    pub(super) async fn fire_face_awaited(
+        &mut self,
+        face: HookFace,
+        context: shadow_hooks::HookContext,
+        events: &mut Vec<Event>,
+        turn_id: &str,
+    ) -> HookVerdict {
+        let Some(runner) = slot_read(&self.hooks) else {
+            return HookVerdict::None;
+        };
+        // The 198 suppression covers the whole stop family on the direct
+        // path too: a context-overflow recovery must not re-inject anything,
+        // continuation included.
+        if self.suppress_stop_hooks
+            && matches!(
+                face,
+                HookFace::Stop | HookFace::StopFailure | HookFace::SubagentStop
+            )
+        {
+            return HookVerdict::None;
+        }
+        let hook_event = face.event();
+        match runner.run(hook_event, &context, None).await {
+            Ok(summary) => {
+                for execution in &summary.executions {
+                    self.hook_engine.push_trail(render_hook_line(execution));
+                }
+                self.append_hook_failures(events, hook_event, &summary, turn_id);
+                if summary.decision == shadow_hooks::HookDecision::Block {
+                    let reason = denial_reason(&summary, hook_event);
+                    if face == HookFace::Stop {
+                        return HookVerdict::StopContinuation { reason };
+                    }
+                    if face == HookFace::SubagentStop {
+                        return HookVerdict::Feedback(reason);
+                    }
+                }
+            }
+            Err(error) => {
+                self.hook_engine
+                    .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
+            }
+        }
+        HookVerdict::None
+    }
+
+    /// Fires one host-produced hook event (contract 229: `session_end`
+    /// from the CLI exit funnels). Awaited under a 10s cap — the host's own
+    /// exit path waits at most that long, and a failure (failed run or cap)
+    /// is REPORTED for a warning line, never blocking the exit itself. A
+    /// session without hooks is a no-op `Ok`.
+    ///
+    /// The trail still records the runs, so `--debug` and the exit-time
+    /// diagnostics see the fire exactly like every awaited face.
+    pub async fn fire_host_event(&self, event: shadow_hooks::HookEvent) -> Result<(), String> {
+        let Some(runner) = slot_read(&self.hooks) else {
+            return Ok(());
+        };
+        let context = shadow_hooks::HookContext {
+            cwd: self.context.cwd.clone(),
+            ..shadow_hooks::HookContext::default()
+        };
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run(event, &context, None),
+        )
+        .await;
+        match run {
+            Ok(Ok(summary)) => {
+                for execution in &summary.executions {
+                    self.hook_engine.push_trail(render_hook_line(execution));
+                }
+                for execution in &summary.executions {
+                    if let shadow_hooks::HookStatus::Failed { message } = &execution.status {
+                        return Err(message.clone());
+                    }
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_elapsed) => Err(format!("{} hook exceeded the 10s cap", event.as_str())),
+        }
+    }
+
+    /// Direct-fires one observability face to the background (contract
+    /// 229): the same shape as the map-driven background arm — trail lines
+    /// render inside the spawned task, failures queue for the nearest
+    /// boundary drain, and the caller never awaits the run.
+    pub(super) fn fire_face_background(&self, face: HookFace, context: shadow_hooks::HookContext) {
+        let Some(runner) = slot_read(&self.hooks) else {
+            return;
+        };
+        let hook_event = face.event();
+        let (trail, pending) = self.hook_engine.handles();
+        tokio::spawn(async move {
+            match runner.run(hook_event, &context, None).await {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        push_hook_trail(&trail, render_hook_line(execution));
+                    }
+                    if let Ok(mut queue) = pending.lock() {
+                        for kind in hook_failure_events(hook_event, &summary) {
+                            queue.push(kind);
+                        }
+                    }
+                }
+                Err(error) => {
+                    push_hook_trail(
+                        &trail,
+                        format!("{} dispatch failed: {error}", hook_event.as_str()),
+                    );
+                }
+            }
+        });
     }
 
     /// Drains the shared queue of background hook-failure kinds (contract

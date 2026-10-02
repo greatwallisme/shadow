@@ -479,6 +479,23 @@ impl AgentLoop {
         Ok(self.user_prompt_event(text, Vec::new()))
     }
 
+    /// Submits a prompt that is the product of an expansion (contract 229,
+    /// claude-code parity): a slash-command or MCP prompt expansion whose
+    /// output IS this turn's operator input. Arms the
+    /// `user_prompt_expansion` face beside the regular `user_prompt_submit`
+    /// face — at the turn head the expansion face fires first, with the
+    /// final (expanded) prompt as the message payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] under the same conditions as
+    /// [`Self::submit_prompt`].
+    pub fn submit_expanded_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
+        let event = self.submit_prompt(text)?;
+        self.pending_prompt_expansion = true;
+        Ok(event)
+    }
+
     /// Submits a prompt carrying image parts (contract 181) — the image
     /// upload entry (server/WebUI). The text and the images form ONE user
     /// message with a parts face; an empty image list degenerates to

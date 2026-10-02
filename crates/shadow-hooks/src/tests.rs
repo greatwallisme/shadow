@@ -68,7 +68,10 @@ async fn test_pre_tool_use_blocked() {
         .expect("runs");
     assert_eq!(summary.decision, HookDecision::Block);
     assert_eq!(summary.executions.len(), 1);
-    assert_eq!(summary.executions[0].status, HookStatus::Blocked);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Blocked { .. }
+    ));
 }
 
 #[tokio::test]
@@ -323,7 +326,10 @@ async fn test_continue_on_block_soft_fail() {
         HookDecision::Continue,
         "continueOnBlock soft-fails the block"
     );
-    assert_eq!(summary.executions[0].status, HookStatus::Blocked);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Blocked { .. }
+    ));
 }
 
 #[tokio::test]
@@ -788,14 +794,18 @@ async fn test_hook_matcher_narrows_even_without_caller_candidate() {
 }
 
 #[tokio::test]
-async fn test_stop_hook_blocked_announcement_still_continues() {
-    // `stop` is pinned to always-continue (contract 013); a `blocked`
-    // announcement must be recorded as a plain run and never veto the stop
-    // (contract 079 decision matrix — no event-name special case).
+async fn test_stop_blocked_announcement_yields_block_decision() {
+    // Contract 229 (claude-code parity, 2026-10-02 user decision): `stop`
+    // may block — a `blocked` announcement produces `HookDecision::Block`
+    // and the announcement's `reason` rides in the status for the
+    // continuation loop to re-inject. The old always-continue semantics
+    // (079) are retired by the 229 revision of the decision matrix.
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(HookSpec::new(
         HookEvent::Stop,
-        HookCommand::Command(shell_argv("echo '{\"decision\":\"blocked\"}'")),
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"run the tests\"}'",
+        )),
     )));
     let runner = runner_with_env(registry, BTreeMap::new());
     let summary = runner
@@ -804,24 +814,140 @@ async fn test_stop_hook_blocked_announcement_still_continues() {
         .expect("runs");
     assert_eq!(
         summary.decision,
-        HookDecision::Continue,
-        "stop cannot be vetoed"
+        HookDecision::Block,
+        "stop blocks on a blocked announcement (contract 229)"
     );
-    // The announcement is still recorded in the execution result.
-    let ran_stdout = match &summary.executions[0].status {
-        HookStatus::Ran { stdout, .. } => stdout.as_str(),
-        _ => "",
-    };
-    assert!(
-        ran_stdout.contains("blocked"),
-        "announcement recorded as a plain run: {:?}",
-        summary.executions[0].status
+    assert_eq!(
+        summary.executions[0].status,
+        HookStatus::Blocked {
+            reason: Some("run the tests".to_owned()),
+        },
+        "the announcement reason rides the status"
     );
-    // The matrix is the single source: stop/stop_failure have no leverage.
-    for event in [HookEvent::Stop, HookEvent::StopFailure] {
+    // The matrix is the single source: `stop`/`subagent_stop` gained the
+    // block lever (no rewrite); `stop_failure` stays non-vetoable.
+    for event in [HookEvent::Stop, HookEvent::SubagentStop] {
         let decisions = crate::event::allowed_decisions(event);
-        assert!(!decisions.can_block && !decisions.can_rewrite);
+        assert!(decisions.can_block && !decisions.can_rewrite);
     }
+    assert!(
+        !crate::event::allowed_decisions(HookEvent::StopFailure).can_block,
+        "a failed stop has nothing to continue from"
+    );
+}
+
+#[tokio::test]
+async fn test_hook_event_vocabulary_is_twenty_one() {
+    // Contract 229: the vocabulary grows 16 → 21 — post_tool_batch,
+    // notification, task_created, task_completed, file_changed join (each
+    // with a real trigger face; see the core dispatch-table guard).
+    let all = HookEvent::all();
+    assert_eq!(all.len(), 21);
+    let names: Vec<&str> = all.iter().map(|event| event.as_str()).collect();
+    for name in [
+        "post_tool_batch",
+        "notification",
+        "task_created",
+        "task_completed",
+        "file_changed",
+    ] {
+        assert!(names.contains(&name), "missing {name}");
+    }
+}
+
+#[tokio::test]
+async fn test_partition_is_nineteen_reachable_two_external_zero_unreachable() {
+    // Contract 229: three-way partition 19+2+0 — session_end moves to the
+    // host-produced set beside config_change; the three formerly
+    // unreachable events gain real trigger faces; the unreachable set is
+    // empty (the shadow-config rejection list derives from this).
+    let all = HookEvent::all();
+    let reachable = crate::event::reachable_events();
+    let external = crate::event::externally_produced_events();
+    assert_eq!(reachable.len(), 19);
+    assert_eq!(external, [HookEvent::ConfigChange, HookEvent::SessionEnd]);
+    for event in all {
+        let in_reachable = reachable.contains(&event);
+        let in_external = external.contains(&event);
+        assert!(
+            in_reachable ^ in_external,
+            "{event:?} must sit in exactly one partition"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_allowed_decisions_stop_and_subagent_stop_can_block() {
+    // Contract 229: the two continuation-capable faces gain can_block.
+    for event in [HookEvent::Stop, HookEvent::SubagentStop] {
+        let decisions = crate::event::allowed_decisions(event);
+        assert!(decisions.can_block, "{event:?} must be blockable");
+        assert!(!decisions.can_rewrite);
+        assert!(!decisions.can_feedback);
+    }
+}
+
+#[tokio::test]
+async fn test_allowed_decisions_post_tool_use_can_feedback() {
+    // Contract 229: post_tool_use gains the feedback lever only.
+    let decisions = crate::event::allowed_decisions(HookEvent::PostToolUse);
+    assert!(decisions.can_feedback);
+    assert!(!decisions.can_block && !decisions.can_rewrite);
+    // Every other event stays feedback-free.
+    for event in HookEvent::all() {
+        if event == HookEvent::PostToolUse {
+            continue;
+        }
+        assert!(
+            !crate::event::allowed_decisions(event).can_feedback,
+            "{event:?} must not carry the feedback lever"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_post_tool_use_block_reason_becomes_feedback_decision() {
+    // Contract 229: a post_tool_use blocked announcement with a reason is
+    // an attachment (claude-code additionalContext parity), not a veto.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PostToolUse,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Feedback("check the diff".to_owned()),
+        "block+reason on a feedback face is Feedback"
+    );
+}
+
+#[tokio::test]
+async fn test_post_tool_use_without_feedback_lever_records_ran() {
+    // Contract 079 (kept by 229): an event without the lever records the
+    // blocked announcement as a plain run — post_compact has no decision
+    // leverage at all.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PostCompact,
+        HookCommand::Command(shell_argv("echo '{\"decision\":\"blocked\"}'")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostCompact, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Ran { .. }
+    ));
 }
 
 #[tokio::test]
@@ -859,7 +985,10 @@ async fn test_http_hook_decision_can_block() {
         "the http announcement blocks like a command hook: {:?}",
         summary.executions[0].status
     );
-    assert_eq!(summary.executions[0].status, HookStatus::Blocked);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Blocked { .. }
+    ));
 }
 
 #[tokio::test]

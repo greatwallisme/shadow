@@ -3299,49 +3299,32 @@ mod tests {
     }
 
     #[test]
-    fn test_hook_unreachable_events_rejected() {
-        // Contract 184 F2: the four producer-less events are a classified
-        // startup error — a section that parses but can never fire is worse
-        // than a rejection naming the reachable vocabulary. Every reachable
-        // event still resolves.
-        let reachable = [
-            "session_start",
-            "user_prompt_submit",
-            "pre_tool_use",
-            "post_tool_use",
-            "post_tool_use_failure",
-            "permission_request",
-            "permission_denied",
-            "post_compact",
-            "subagent_start",
-            "subagent_stop",
-            "stop",
-            "stop_failure",
-        ];
-        for event in super::hooks_unreachable_events() {
-            let table: Table = toml::from_str(&format!("[hooks.{event}]\ncommand = \"echo x\"\n"))
-                .expect("parses");
+    fn test_hooks_config_accepts_all_twenty_one_events() {
+        // Contract 229: every vocabulary event resolves — the three
+        // formerly producer-less events gained real trigger faces
+        // (session_end is host-produced beside config_change), so the
+        // classified rejection never fires again. All 21 names, declaration
+        // order.
+        for event in shadow_hooks::HookEvent::all() {
+            let name = event.as_str();
+            let table: Table =
+                toml::from_str(&format!("[hooks.{name}]\ncommand = \"echo x\"\n")).expect("parses");
             let config = loader_with(BTreeMap::new())
                 .with_global(table)
                 .load()
                 .expect("loads");
-            let err =
-                super::hooks_from_config(Some(&config)).expect_err("unreachable event rejected");
-            assert!(
-                err.contains(event) && err.contains("would never fire"),
-                "the error names the event and the remedy: {err}"
-            );
+            let hooks = super::hooks_from_config(Some(&config)).expect("event resolves");
+            assert_eq!(hooks.len(), 1, "{name} resolves to one hook");
         }
-        for event in reachable {
-            let table: Table = toml::from_str(&format!("[hooks.{event}]\ncommand = \"echo x\"\n"))
-                .expect("parses");
-            let config = loader_with(BTreeMap::new())
-                .with_global(table)
-                .load()
-                .expect("loads");
-            let hooks = super::hooks_from_config(Some(&config)).expect("reachable event resolves");
-            assert_eq!(hooks.len(), 1);
-        }
+    }
+
+    #[test]
+    fn test_hooks_unreachable_events_is_empty() {
+        // Contract 229: the three-way partition is 19+2+0 — every
+        // vocabulary event is either core-reachable or host-produced, so
+        // the rejection set derives empty and the reachable-vocabulary
+        // error text is dead in practice.
+        assert!(super::hooks_unreachable_events().is_empty());
     }
 
     #[test]

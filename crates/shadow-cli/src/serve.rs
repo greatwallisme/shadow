@@ -58,7 +58,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions, recaller, serve_session_id, serve_cwd) =
+    let (driver, questions, recaller, serve_session_id, serve_cwd, session_end_runner) =
         match assemble_driver(startup_profile).await {
             Ok(assembled) => assembled,
             Err(e) => {
@@ -139,6 +139,26 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
         },
         () = shutdown_signal() => {
             shutdown_drain(recaller.as_deref(), &turn_guard).await;
+            // Contract 229: the host-produced session_end hook for the
+            // serve session — fired through the runner the assembly
+            // prepared (boot entries + wired context; serve has no hot
+            // reload, so boot config IS the live hooks; the agent handle
+            // is gone with the server future). A failure is a warning
+            // line, never a blocked exit.
+            let context = shadow_hooks::HookContext {
+                cwd: serve_cwd.clone(),
+                ..shadow_hooks::HookContext::default()
+            };
+            let fire = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                session_end_runner.run(shadow_hooks::HookEvent::SessionEnd, &context, None),
+            )
+            .await;
+            match fire {
+                Ok(Ok(_summary)) => {}
+                Ok(Err(e)) => err_out(format!("shadow: warning: session_end hook: {e}")),
+                Err(_) => err_out("shadow: warning: session_end hook exceeded the 10s cap"),
+            }
             ExitCode::SUCCESS
         }
     };
@@ -226,6 +246,7 @@ async fn assemble_driver(
         Option<Arc<shadow_core::memory::MemoryRecaller>>,
         String,
         std::path::PathBuf,
+        std::sync::Arc<shadow_hooks::HookRunner>,
     ),
     String,
 > {
@@ -458,12 +479,26 @@ async fn assemble_driver(
     // must hit the SAME root the store was created under, not a re-read of
     // the process cwd (2026-09-25 review fix F-8).
     let serve_session_id = serve_harness.session_id().to_owned();
+    // Contract 229: the session_end runner rides out of the assembly —
+    // the shutdown drain fires it after the server future is gone (the
+    // agent handle lives and dies inside the driver). Boot entries + the
+    // wired context: serve has no hot reload, so boot config IS the live
+    // hooks. The boot precheck already validated the hook section, so a
+    // parse failure here is unreachable in practice — degrade to an empty
+    // registry (a no-op fire) rather than a panic at exit.
+    let entries = shadow_config::hooks_from_config(config.as_ref()).unwrap_or_default();
+    let session_end_runner = std::sync::Arc::new(crate::run::build_hook_runner(
+        &entries,
+        &wired_context,
+        startup_profile,
+    ));
     Ok((
         ServeRunner::new(Box::new(serve_harness)),
         questions,
         recaller,
         serve_session_id,
         cwd,
+        session_end_runner,
     ))
 }
 

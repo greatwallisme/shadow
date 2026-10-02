@@ -1832,6 +1832,11 @@ impl EffortLevel {
     reason = "Model accumulates orthogonal UI flags (help/exit/dreaming/follow...) from six event families; an enum would collapse independently toggled states"
 )]
 pub struct Model {
+    /// Contract 229 loop state: the CLI expansion-interception arms set it
+    /// when the submitted line is an expansion product (skill line / MCP
+    /// prompt); the submit path consumes it into
+    /// `AgentLoop::submit_expanded_prompt` — one shot per submission.
+    pub pending_expanded_submission: bool,
     /// Streamed assistant text (archive; contract 010 semantics preserved).
     pub text: TextBuffer,
     /// Render timeline: user blocks, assistant markdown blocks, notices.
@@ -2547,6 +2552,7 @@ impl Model {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            pending_expanded_submission: false,
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
             blocks: VecDeque::new(),
             turn: None,

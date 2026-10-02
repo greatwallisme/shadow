@@ -24,12 +24,16 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 
 - F1 stop 竞态：turn 收尾（`TurnCompleted` 发出之后）对 stop face 同步 `await`，
   每钩子自身 `timeout_ms` 是唯一上界；turn 内其余 face 保持 fire-and-forget 不变
+  （2026-10-02 合约 229 修订：awaited stop 臂开始消费 verdict 作 continuation 注入；
+  `post_tool_use` 面升级 awaited 作 feedback 通道——见该约）
 - F2 无生产者事件拒配（2026-10-01 修订：`config_change` 自拒配清单退役——其生产者由合约 228 建立，`hooks_from_config` 对其放行；`session_end` / `user_prompt_expansion` / `pre_compact` 拒配保持。原文：`hooks_from_config` 对 `session_end` / `user_prompt_expansion` /
   `pre_compact` / `config_change` 返回错误（exit 2），消息列出该事件名并给出当前
   可触发事件全集；`shadow.toml.example` 词汇表同步标注这四个名字「暂不支持」。
   [184 评审修订] 可触发事件全集由 shadow-hooks 单源导出，错误文案与两侧测试数组
   同源派生，禁止第 N 份手抄；形状检查（数组形态）先于可达性检查，
-  `[[hooks.<不可达事件>]]` 报数组指引而非可达性指引
+  `[[hooks.<不可达事件>]]` 报数组指引而非可达性指引。2026-10-02 合约 229 修订：
+  三事件接入真实触发面（`session_end` 转宿主外生产、`user_prompt_expansion`/
+  `pre_compact` 入 core 可达面），拒配清单单源派生为空集、可达性检查对全词汇放行）
 - F3 手动压缩过锚：`compact_session` 返回的 `Compaction` 事件在 rpc / TUI 两个
   调用方处经 `dispatch_hooks`（post_compact face）派发后再对外返回。
   [184 评审修订] 接线下沉 core 单点：core 提供压缩+过锚一体的入口方法，
@@ -116,7 +120,8 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 ### 禁止做
 - 禁止修改 16 事件词汇表的既有触发语义（session_start 每会话一次、
   pre_tool_use 唯一 decision face 等）
-- 禁止给 fire-and-forget face 增加同步等待（只有 F1 的 stop face 例外；
+- 禁止给 fire-and-forget face 增加同步等待（只有 F1 的 stop face 与合约 229 的
+  post_tool_use face 例外；
   F4 的退出收割发生在回合之外、且对飞行中钩子只 abort 不等待，不构成例外）
 - 禁止引入新外部依赖
 - 禁止把钩子 stdout 未经边界标记直接送入模型上下文——附加上下文必须经
@@ -144,14 +149,15 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   当 一次回合完成
   那么 钩子文件在该回合返回前已存在
 
-场景: 无生产者事件配置被拒绝
+场景: 无生产者事件配置被拒绝（229 修订后为空集虚位）
   测试: test_unreachable_hook_event_rejected
   当 配置 hooks.session_end
-  那么 启动失败且错误消息含 "session_end"
+  那么 不再拒绝（session_end 自 229 起有宿主生产者），不可达集单源派生为空，
+    拒绝面仍由单一来源驱动以待未来之需
 
-场景: 其余 12 个合法事件配置仍被接受
+场景: 全部 21 个合法事件配置仍被接受
   测试: test_reachable_hook_events_still_accepted
-  当 逐个配置 12 个可触发事件
+  当 逐个配置 21 个词汇事件
   那么 全部解析成功
 
 场景: 数组形态优先于可达性检查

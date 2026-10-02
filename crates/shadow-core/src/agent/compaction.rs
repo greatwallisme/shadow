@@ -326,6 +326,23 @@ impl AgentLoop {
     ///
     /// Returns [`LoopError::CompactionFailed`] when the round cannot run.
     pub async fn manual_compaction_round(&mut self) -> Result<Vec<Event>, LoopError> {
+        // Contract 229: the manual round announces itself before it runs —
+        // the awaited pre_compact fire orders the face before the summary
+        // request; its failure records (if any) lead the returned stream.
+        let mut pre = Vec::new();
+        let pre_turn = self.compaction_turn_id();
+        let context = shadow_hooks::HookContext {
+            message: Some("manual".to_owned()),
+            cwd: self.context.cwd.clone(),
+            ..shadow_hooks::HookContext::default()
+        };
+        self.fire_face_awaited(
+            super::hooks::HookFace::PreCompact,
+            context,
+            &mut pre,
+            &pre_turn,
+        )
+        .await;
         let compactor = self.production_compactor();
         let events = self
             .compact_session(
@@ -335,7 +352,8 @@ impl AgentLoop {
                 None,
             )
             .await?;
-        let mut wired = Vec::with_capacity(events.len());
+        let mut wired = Vec::with_capacity(events.len() + pre.len());
+        wired.extend(pre);
         self.emit_events_through_anchor(&mut wired, events).await;
         Ok(wired)
     }
@@ -518,6 +536,20 @@ impl AgentLoop {
         if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
             self.notice_breaker_open(events).await;
             return;
+        }
+        // Contract 229: the round WILL run (threshold passed, breaker
+        // closed) — announce it before the summary request. Micro
+        // housekeeping (drop-stale-tails) deliberately has no pre face:
+        // hooks attach to real compaction rounds.
+        if self.hooks_installed() {
+            let context = shadow_hooks::HookContext {
+                message: Some("auto threshold".to_owned()),
+                cwd: self.context.cwd.clone(),
+                ..shadow_hooks::HookContext::default()
+            };
+            let turn = self.compaction_turn_id();
+            self.fire_face_awaited(super::hooks::HookFace::PreCompact, context, events, &turn)
+                .await;
         }
         let round = {
             // The live feedback face (contract 027 revision 2026-09-29b):

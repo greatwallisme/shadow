@@ -1077,6 +1077,16 @@ async fn run_tui(
     // the resume command prints for the next shell line (the CC
     // printResumeHint face — the id, not the title: titles can collide,
     // the id never does).
+    // Contract 229: the host-produced session_end hook — fired once at the
+    // exit funnel for the session the loop actually ended on. A failure is
+    // a warning line, never a blocked exit.
+    if session_id.as_deref().is_some()
+        && let Err(reason) = agent
+            .fire_host_event(shadow_hooks::HookEvent::SessionEnd)
+            .await
+    {
+        err_out(format!("shadow: warning: session_end hook: {reason}"));
+    }
     if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_deref()) {
         match store.session_event_count(sid) {
             Ok(count) if count > 0 => {
@@ -5643,6 +5653,11 @@ async fn submit_route(
                     model.apply(event);
                     model.flush_text();
                 }
+                // Contract 229: the skill line IS an expansion — the
+                // submit path routes the effective text through
+                // `submit_expanded_prompt` so the expansion face fires at
+                // the turn head before `user_prompt_submit`.
+                model.pending_expanded_submission = true;
                 return RouteOutcome::Turn(expanded);
             }
             // Contract 183 revision: a host-only command submitted WITH
@@ -5665,6 +5680,11 @@ async fn submit_route(
             )
             .await
             {
+                // Contract 229: an MCP prompt expansion IS an expansion —
+                // the same one-shot flag the skill arm arms.
+                if matches!(outcome, RouteOutcome::Turn(_)) {
+                    model.pending_expanded_submission = true;
+                }
                 return outcome;
             }
             match dispatcher.dispatch_line(&line) {
@@ -6257,7 +6277,16 @@ async fn drive_turn(
     if let Some(r) = recaller.as_deref() {
         r.note_user_prompt(line).await;
     }
-    let prompt_event = match agent.submit_prompt(line) {
+    // Contract 229: an expansion-product submission enters through
+    // `submit_expanded_prompt` (the flag the interception arms set), so the
+    // turn head fires `user_prompt_expansion` before `user_prompt_submit`.
+    let submit_result = if model.pending_expanded_submission {
+        model.pending_expanded_submission = false;
+        agent.submit_expanded_prompt(line)
+    } else {
+        agent.submit_prompt(line)
+    };
+    let prompt_event = match submit_result {
         Ok(event) => event,
         Err(e) => {
             model.error_notice(format!("{e}"));

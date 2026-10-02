@@ -66,7 +66,8 @@ satisfies: [REQ-SHADOW-012]
   `错误行进摘要且会话继续可用`；shadow.toml 重读失败（破损 TOML）→ `权限模型、hooks 快照、settings 均保持旧值`
 - **config_change 生产者**：shadow-config hooks 解析放行该事件段（184 F2 拒绝语义
   演进为 16 词汇全放行）；重载应用点经 shadow-hooks runner 派发（core 循环外，HookFace
-  12 面不变；core unreachable 清单注释语义演进为「由 228 reload face 在 core 外派发」
+  12 面不变——2026-10-02 合约 229 修订：词汇表 16→21、HookFace 随可达面扩至 19、
+  三分区演进 19+2+0，本句「12 面不变」为 228 时点真值；core unreachable 清单注释语义演进为「由 228 reload face 在 core 外派发」
   且自此为真）；派发走后台臂（184 F4 同形），钩子失败不阻塞重载应用、失败行进摘要；
   payload 携带变更摘要
 - **缓存联动**：skills/agents 层变更经提示重组装自然进入前缀指纹，`归因为 system-prompt 变更而非 server-side eviction`；

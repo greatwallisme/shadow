@@ -565,6 +565,67 @@ fn test_pty_quit_exits_without_stray_input() {
 }
 
 #[test]
+fn test_session_end_fires_on_interactive_exit() {
+    // Contract 229: the interactive exit funnel fires the host-produced
+    // session_end hook for the session the loop ended on — the marker
+    // lands by the time the process is gone. Failure of the hook itself
+    // never blocks the exit (the process must still terminate cleanly).
+    let (dir, guard) = temp_project_dir("session-end-pty");
+    std::fs::create_dir_all(&dir).expect("project dir creates");
+    let marker = dir.join("session-end-marker");
+    // The LOCAL layer is the security-key home (hooks commands are stripped
+    // from the project layer by design — contract 008/228): the marker hook
+    // lives in `.shadow.local/shadow.toml`, the gitignored operator layer.
+    std::fs::create_dir_all(dir.join(".shadow.local")).expect("local layer dir");
+    std::fs::write(
+        dir.join(".shadow.local/shadow.toml"),
+        format!(
+            "[hooks.session_end]\ncommand = \"echo fired >> {}\"\n",
+            marker.display()
+        ),
+    )
+    .expect("writes local layer");
+    let (child, reader) = spawn_shadow_in(&dir, true);
+    let pgid = child.id() as libc::pid_t;
+    let mut guard_child = ChildGuard(Some(child));
+    wait_for(&reader, "default", Duration::from_secs(15));
+    let stdin = guard_child
+        .0
+        .as_mut()
+        .expect("child")
+        .stdin
+        .as_mut()
+        .expect("stdin");
+    stdin.write_all(b"/quit\r").expect("quit written");
+    stdin.flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !tree_has_shadow_binary(pgid) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the process exits after /quit");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut recorded = String::new();
+    for _ in 0..150 {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && !text.is_empty()
+        {
+            recorded = text;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        recorded.lines().count(),
+        1,
+        "one session_end fire for one clean interactive exit: {recorded:?}"
+    );
+    drop(guard_child);
+    drop(guard);
+}
+
+#[test]
 fn test_pty_completion_menu_renders_live() {
     // Contract 142 LIVE detection (the surface its first delivery left
     // uncovered): typing a slash prefix must render the fuzzy-filtered menu

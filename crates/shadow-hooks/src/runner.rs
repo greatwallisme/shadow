@@ -64,6 +64,10 @@ pub enum HookDecision {
     Block,
     /// A `pre_tool_use` hook rewrote the tool input.
     Rewrite(serde_json::Value),
+    /// A `post_tool_use` hook's blocked announcement carries feedback text
+    /// for the model-visible tool result (contract 229, claude-code
+    /// additionalContext parity — an attachment, never a veto).
+    Feedback(String),
 }
 
 /// How one hook execution ended.
@@ -74,8 +78,10 @@ pub enum HookStatus {
         exit_code: Option<i32>,
         stdout: String,
     },
-    /// The hook asked to block the operation.
-    Blocked,
+    /// The hook asked to block the operation. The announcement's `reason`
+    /// rides along when present — the stop/subagent-stop continuation loop
+    /// (contract 229) re-injects it, and the deny face names it.
+    Blocked { reason: Option<String> },
     /// The hook exceeded its timeout.
     TimedOut,
     /// The hook failed (spawn / non-zero exit / transport).
@@ -256,6 +262,8 @@ struct HookAnnouncement {
     decision: Option<String>,
     #[serde(default)]
     input: Option<serde_json::Value>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// Runs registered hooks for events (contract 013).
@@ -641,19 +649,29 @@ fn exit_failure_message(exit_code: Option<i32>, stderr: &str) -> String {
 /// a successful run, so `FailedAbort` semantics can actually fire.
 fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &str) -> HookStatus {
     // The decision matrix is the single source of event×decision semantics:
-    // which events may block on an announcement. No event-name special cases
-    // live here (contract 079).
+    // which events may block on an announcement, which may attach feedback.
+    // No event-name special cases live here (contract 079; 229 adds the
+    // feedback lever).
     let decisions = allowed_decisions(event);
     if let Some(announcement) = parse_announcement(&stdout)
-        && decisions.can_block
-        // A `blocked` announcement vetoes REGARDLESS of the exit code; a
+        && (decisions.can_block || decisions.can_feedback)
+        // A `blocked` announcement decides REGARDLESS of the exit code; a
         // `continue` announcement can only SOFTEN a zero exit — it never
         // whitewashes a signal death (F10: `None` exit code is a failure,
         // so it falls through to the exit-code match below).
         && exit_code.is_some()
     {
+        // Non-empty announcement text only: a `blocked` without a usable
+        // reason on a feedback face has nothing to attach, so it falls
+        // through to the plain exit-code classification.
+        let reason = announcement.reason.filter(|text| !text.trim().is_empty());
         match announcement.decision.as_deref() {
-            Some("blocked") => return HookStatus::Blocked,
+            Some("blocked") if decisions.can_feedback && reason.is_some() => {
+                return HookStatus::Blocked { reason };
+            }
+            Some("blocked") if decisions.can_block => {
+                return HookStatus::Blocked { reason };
+            }
             Some("continue") if exit_code == Some(0) => {
                 return HookStatus::Ran { exit_code, stdout };
             }
@@ -714,10 +732,21 @@ fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
 fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision) {
     let decisions = allowed_decisions(hook.spec.event);
     match status {
-        HookStatus::Blocked if hook.spec.continue_on_block => {
+        HookStatus::Blocked { .. } if hook.spec.continue_on_block => {
             // Soft-fail: the operation continues.
         }
-        HookStatus::Blocked => *decision = HookDecision::Block,
+        HookStatus::Blocked {
+            reason: Some(reason),
+        } if decisions.can_feedback => {
+            // Contract 229: on a feedback face the blocked announcement is
+            // an attachment, not a veto — the reason rides to the
+            // model-visible tool result. `interpret` only classifies
+            // feedback when the reason is non-empty, so the fallback arm
+            // below keeps a reasonless announcement a plain veto (which a
+            // feedback face can never produce).
+            *decision = HookDecision::Feedback(reason.clone());
+        }
+        HookStatus::Blocked { .. } => *decision = HookDecision::Block,
         HookStatus::TimedOut if hook.spec.on_timeout == TimeoutPolicy::Block => {
             *decision = HookDecision::Block;
         }
@@ -732,9 +761,9 @@ fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision)
         _ => {}
     }
 }
-// `decisions` is consumed above only for `can_rewrite`; `can_block` and the
-// veto flag are enforced earlier, in `interpret`, so no event-name special
-// case exists in either function.
+// `decisions` is consumed above for `can_rewrite` and `can_feedback`;
+// `can_block` and the veto flag are enforced earlier, in `interpret`, so no
+// event-name special case exists in either function.
 
 /// Parses a `pre_tool_use` rewrite announcement into the rewritten input.
 ///

@@ -2134,3 +2134,46 @@ fn test_minimal_session_never_arms_reload_watcher() {
         "the rpc consumer retires with a stderr line, never silently"
     );
 }
+
+#[test]
+fn test_prd_and_contract_notes_match_229_semantics() {
+    // Contract 229: the PRD §6.9 归真 and the four touched contracts'
+    // revision notes are part of the deliverable — a doc drift back to the
+    // pre-229 wording (config_change "无派发面", post_tool_use "改写",
+    // stop "恒 continue") fails this guard like any code regression.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let prd = std::fs::read_to_string(root.join("doc/prd.md")).expect("prd reads");
+    assert!(
+        prd.contains("生产者由合约 228 建立"),
+        "the config_change note names the 228 producer"
+    );
+    assert!(
+        prd.contains("可附加 feedback"),
+        "post_tool_use wording is the feedback attachment (229)"
+    );
+    assert!(
+        prd.contains("STOP_CONTINUATION_CAP"),
+        "the stop continuation documents the consecutive cap"
+    );
+    for name in [
+        "shadow-013-hooks-system",
+        "shadow-079-m2-hooks-decision-semantics",
+        "shadow-184-hooks-robustness-observability",
+        "shadow-228-hot-reload-wiring",
+    ] {
+        let path = root.join("specs").join(format!("{name}.spec.md"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+        // Whitespace-flattened match: the revision marker must survive any
+        // line wrap the prose takes (a hard-wrapped needle is a false red).
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("2026-10-02 合约 229 修订"),
+            "{name} carries the 229 revision note"
+        );
+    }
+}
