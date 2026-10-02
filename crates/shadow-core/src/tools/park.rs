@@ -151,6 +151,20 @@ impl<P, O> ParkSlot<P, O> {
     pub fn is_empty(&self) -> bool {
         self.slot.lock().expect("park slot lock").is_none()
     }
+
+    /// The snapshot face (contract 231): the parked ask's correlation id
+    /// and payload, if any, WITHOUT resolving it — the serve session-state
+    /// summary reads this to describe a pending ask to a reconnecting
+    /// client. Requires `P: Clone`.
+    #[must_use]
+    pub fn pending(&self) -> Option<(String, P)>
+    where
+        P: Clone,
+    {
+        let slot = self.slot.lock().expect("park slot lock");
+        slot.as_ref()
+            .map(|parked| (parked.id.clone(), parked.payload.clone()))
+    }
 }
 
 impl<P, O> std::fmt::Debug for ParkSlot<P, O> {

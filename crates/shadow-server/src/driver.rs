@@ -164,6 +164,10 @@ impl Drop for TurnGuardLease {
 pub struct ServeRunner {
     guard: Arc<TurnGuard>,
     driver: tokio::sync::Mutex<Box<dyn ServeDriver>>,
+    /// The cancellation handle prefetched from the driver at construction
+    /// (contract 231): cancel is a synchronous flag flip, never a wait on
+    /// the driver mutex or the harness mutex the turn holds.
+    cancel: shadow_core::agent::CancelHandle,
 }
 
 impl ServeRunner {
@@ -172,8 +176,17 @@ impl ServeRunner {
     pub fn new(driver: Box<dyn ServeDriver>) -> Self {
         Self {
             guard: Arc::new(TurnGuard::default()),
+            cancel: driver.cancel_handle(),
             driver: tokio::sync::Mutex::new(driver),
         }
+    }
+
+    /// Requests cancellation of the in-flight turn (contract 231): the
+    /// synchronous flag flip — idempotent, a no-op with no turn in flight.
+    /// The turn ends at its next checkpoint with the classified
+    /// `interrupted` error event and its `turn_completed` boundary.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     /// Claims the slot and opens one turn stream.
@@ -249,6 +262,10 @@ pub struct ServeHarness {
     session_id: String,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     audit: Option<AuditLog>,
+    /// The turn-cancellation handle (contract 231), prefetched at
+    /// construction — before the harness ever enters its mutex — so the
+    /// cancel faces never contend for the lock the turn holds.
+    cancel_handle: shadow_core::agent::CancelHandle,
 }
 
 /// Builds one serve session's audit file path (contract 165): the audit
@@ -321,6 +338,7 @@ impl ServeHarness {
             log
         });
         Ok(Self {
+            cancel_handle: harness.agent_ref().cancel_handle(),
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
             session_id,
@@ -385,6 +403,14 @@ fn warn_audit_failure(session_id: &str, error: &str, batch_index: usize) {
 }
 
 impl ServeDriver for ServeHarness {
+    fn cancel_handle(&self) -> shadow_core::agent::CancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one submit script: inject → subscribe → spawn → drive → persist in the order the contract-162 stream semantics demand; splitting it would hide the ordering constraints the wire and the session file share"
+    )]
     fn submit<'a>(
         &'a mut self,
         lease: &'a mut TurnLease,
@@ -547,6 +573,12 @@ impl ServeDriver for ServeHarness {
                     // nothing to persist beyond the prompt already sent.
                     None => {}
                 }
+                // Contract 231: every WS turn is standalone — the sticky
+                // cancel flag (epoch-guarded against racing a later cancel)
+                // resets HERE, where the turn's end is observable, so a
+                // cancel that killed this turn never leaks into the next
+                // submission (the rpc face leaves the reset to its client).
+                harness.lock().await.reset();
                 // Drop the sender LAST so an exhausted stream implies the
                 // persistence settle above already happened (the reader's
                 // `None` is the "session file complete" signal).
@@ -580,4 +612,12 @@ pub trait ServeDriver: Send + std::fmt::Debug {
         text: &'a str,
         images: Vec<(String, String)>,
     ) -> DriverFuture<'a>;
+
+    /// The turn-cancellation handle (contract 231): prefetched at
+    /// construction so a `cancel` frame or a last-connection drop can flip
+    /// the flag WITHOUT contending for the harness mutex the in-flight turn
+    /// holds across its whole body (the rpc transport's immediate-arm
+    /// discipline, mirrored here). Idempotent: no in-flight turn makes it a
+    /// harmless no-op.
+    fn cancel_handle(&self) -> shadow_core::agent::CancelHandle;
 }

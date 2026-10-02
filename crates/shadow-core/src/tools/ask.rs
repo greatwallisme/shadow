@@ -312,6 +312,15 @@ impl ParkQuestionGate {
             }
         }
     }
+
+    /// The session-state snapshot face (contract 231): the parked ask's
+    /// correlation id and payload, if any, WITHOUT resolving it — the serve
+    /// session-state summary reads this so a reconnecting client re-opens
+    /// the question dialog from the same data the park holds.
+    #[must_use]
+    pub fn pending(&self) -> Option<(String, QuestionPayload)> {
+        self.slot.pending()
+    }
 }
 
 impl QuestionGate for ParkQuestionGate {

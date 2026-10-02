@@ -1,5 +1,6 @@
 //! Tool system (contract 006): tool definitions, registry and orchestration.
 
+pub mod approval_park;
 pub mod ask;
 pub mod orchestrator;
 pub mod park;
@@ -7,6 +8,7 @@ pub mod queued_prompts;
 pub mod read_state;
 pub mod skillgate;
 
+pub use approval_park::{ParkApprovalGate, ParkedApproval};
 pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
     QuestionNotify, answered_text, build_outcome, clarify_feedback,

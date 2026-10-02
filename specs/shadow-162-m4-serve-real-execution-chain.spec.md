@@ -57,13 +57,20 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
   mode) 默认 ask 下 ask 类调用走 153 headless 臂即时 Deny（context.approval
   恒 None，ParkedGate 形挂起不存在），绝不静默放行；PermissionDenied 事件
   即拒绝原因帧
+  ；**2026-10-02 合约 231 修订（用户定夺）**：前句作废——serve 在
+  permission_mode=ask 时装配 `ParkApprovalGate` 挂起审批门（`ParkQuestionGate`
+  同族），ask 调用经 WS `approval` 帧往返交互（allow 放行 / deny 走本句既有
+  PermissionDenied 拒绝面），153「绝不静默放行」红线原样；非 ask 模式与无门
+  装配点仍走本句 headless 即时 Deny
 <!-- lint-ack: decision-coverage — 由 ask 拒绝场景覆盖 -->
 - 会话持久化：每连接一个 rollout 会话（ServeHarness::new 内 store.create，
   以 driver.model() 盖头），prompt 事件 + 回合权威批次 append_batch 落盘
   （先落盘后关流：流耗尽即盘面完整；155 投影单点自动生效）；断线后会话
   文件保留可 resume（持久层能力既有，serve 侧不再新建通道；同进程重连
-  共享同一 ServeState 即同一会话延续；客户端断开不打断回合——回合任务
-  继续跑到完成并落盘）
+  共享同一 ServeState 即同一会话延续；客户端断开语义经 2026-10-02 合约 231
+  修订（用户定夺）：原句「断开不打断回合」作废——最后一条连接断开且回合在飞
+  时取消在飞回合（`CancelHandle`，多连接时任一断开不取消；停机关闭不算断开，
+  D-2=a drain 原样），已产出事件与 turn_completed 照常落盘、会话文件仍可 resume）
 - 并发模型：单 harness 串行驱动（同一时刻至多一回合在飞），并发请求返回
   忙帧；不做多代理并发面。忙判定 = runner 的原子 Acquire/Release 标志 +
   compare_exchange 单次抢占，胜者 lease 为 owned `Arc` 形态随回合任务

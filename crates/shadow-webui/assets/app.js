@@ -9,6 +9,7 @@
   var transcript = document.getElementById("transcript");
   var form = document.getElementById("composer");
   var input = document.getElementById("message");
+  var sendButton = document.querySelector("#composer button[type=submit]");
   var ws = null;
   var pendingImages = [];
   var MAX_IMAGES = 4;
@@ -21,6 +22,41 @@
   // The open AskUserQuestion dialog (contract 189): rendered from the
   // streamed tool_call frame, answered with a question_answer frame.
   var questionDialog = null;
+  // Contract 231 control-plane state: the turn-in-flight flag rides
+  // turn_started / turn_completed, the stopping flag debounces a double
+  // Stop click, and the pending approval card is the single open ask.
+  var turnRunning = false;
+  var stopPending = false;
+  var pendingApproval = null;
+
+  // Contract 231: the send/stop button is ONE element with four states —
+  // idle (Send), running (Stop), stopping (Stop… disabled), disconnected
+  // (Send disabled). The state rides the event stream and the connection;
+  // the input stays editable in every state (an in-turn submit is a steer).
+  function renderSendButton() {
+    var connected = ws && ws.readyState === WebSocket.OPEN;
+    if (!connected) {
+      sendButton.textContent = "Send";
+      sendButton.disabled = true;
+      sendButton.setAttribute("aria-label", "Send message");
+      return;
+    }
+    if (stopPending) {
+      sendButton.textContent = "Stop…";
+      sendButton.disabled = true;
+      sendButton.setAttribute("aria-label", "Stopping");
+      return;
+    }
+    if (turnRunning) {
+      sendButton.textContent = "Stop";
+      sendButton.disabled = false;
+      sendButton.setAttribute("aria-label", "Stop generating");
+      return;
+    }
+    sendButton.textContent = "Send";
+    sendButton.disabled = false;
+    sendButton.setAttribute("aria-label", "Send message");
+  }
 
   // Renders the question dialog from the tool_call frame's arguments. Each
   // question lists its options (radio for single-select, checkbox for
@@ -138,6 +174,109 @@
     }
   }
 
+  // Contract 231: the inline approval card — inserted at the transcript end
+  // (the request frame's arrival position), No / Yes buttons, and the
+  // decision frame or the turn end flips it to its final state. The card
+  // STAYS after the decision: the transcript keeps what was decided.
+  function openApprovalCard(tool, permissionKind, text) {
+    if (pendingApproval && !pendingApproval.decided) {
+      // Single flight means at most one open ask; a second request frame
+      // must never render a second undecided card.
+      return;
+    }
+    var card = document.createElement("div");
+    card.className = "approval-card pending";
+    var head = document.createElement("div");
+    head.className = "approval-head";
+    var name = document.createElement("span");
+    name.className = "approval-tool";
+    name.textContent = tool;
+    var kindLabel = document.createElement("span");
+    kindLabel.className = "approval-kind";
+    kindLabel.textContent = permissionKind;
+    var status = document.createElement("span");
+    status.className = "approval-status";
+    status.textContent = "pending";
+    head.appendChild(name);
+    head.appendChild(kindLabel);
+    head.appendChild(status);
+    var body = document.createElement("pre");
+    body.className = "approval-text";
+    body.textContent = text;
+    var actions = document.createElement("div");
+    actions.className = "approval-actions";
+    var deny = document.createElement("button");
+    deny.type = "button";
+    deny.className = "approval-deny";
+    deny.textContent = "No";
+    var allow = document.createElement("button");
+    allow.type = "button";
+    allow.textContent = "Yes";
+    actions.appendChild(deny);
+    actions.appendChild(allow);
+    card.appendChild(head);
+    card.appendChild(body);
+    card.appendChild(actions);
+    transcript.appendChild(card);
+    trimTranscript();
+    transcript.scrollTop = transcript.scrollHeight;
+    var entry = {
+      tool: tool,
+      status: status,
+      actions: actions,
+      decided: false
+    };
+    pendingApproval = entry;
+    deny.addEventListener("click", function () {
+      sendApprovalDecision(false);
+    });
+    allow.addEventListener("click", function () {
+      sendApprovalDecision(true);
+    });
+
+    // The answer frame goes out once; the buttons lock until the
+    // authoritative decision frame (another tab may have answered first)
+    // flips the card to its final state.
+    function sendApprovalDecision(allowDecision) {
+      if (entry.decided || !ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      entry.decided = true;
+      Array.prototype.forEach.call(actions.querySelectorAll("button"), function (button) {
+        button.disabled = true;
+      });
+      ws.send(JSON.stringify({ type: "approval", allow: allowDecision }));
+    }
+  }
+
+  // The decision frame (another tab's answer included) settles the card.
+  function resolveApprovalCard(tool, allowed) {
+    var entry = pendingApproval;
+    if (!entry || entry.decided || entry.tool !== tool) {
+      return;
+    }
+    entry.decided = true;
+    entry.status.textContent = allowed ? "allowed" : "denied";
+    entry.status.className = "approval-status " + (allowed ? "allowed" : "denied");
+    entry.actions.remove();
+    pendingApproval = null;
+  }
+
+  // The turn ended with an undecided card: the server already denied the
+  // parked ask (the cancel / disconnect fallback arm), so the card settles
+  // to the same state the server took.
+  function expireApprovalCards() {
+    var entry = pendingApproval;
+    if (!entry || entry.decided) {
+      return;
+    }
+    entry.decided = true;
+    entry.status.textContent = "denied";
+    entry.status.className = "approval-status denied";
+    entry.actions.remove();
+    pendingApproval = null;
+  }
+
   // Contract 205: the session-meta face — show the minimal marker only
   // when the serve process runs the Minimal startup profile.
   function loadProfileMarker() {
@@ -205,6 +344,7 @@
     ws.onopen = function () {
       setState("connected", true);
       reconnectDelayMs = 1000;
+      renderSendButton();
     };
 
     ws.onmessage = function (frame) {
@@ -214,10 +354,51 @@
       } catch (err) {
         return;
       }
+      // Contract 231: the session-state summary frame — a control frame
+      // (no seq, not an Event) sent once per connection. It restores the
+      // button state and re-renders a pending ask the connection missed.
+      if (event.type === "session_state") {
+        turnRunning = event.turn_in_flight === true;
+        stopPending = false;
+        renderSendButton();
+        if (event.pending_approval) {
+          openApprovalCard(
+            event.pending_approval.tool,
+            event.pending_approval.permission_kind,
+            event.pending_approval.text
+          );
+        }
+        if (event.pending_question && event.pending_question.questions) {
+          openQuestionDialog(event.pending_question.call_id, event.pending_question.questions);
+        }
+        return;
+      }
       // Frames carry the discriminator at the top level (`type`) and the
       // payload nested under `kind` (the protocol Event shape).
       var kind = event.kind || {};
-      if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
+      if (event.type === "turn_started") {
+        // Contract 231: the running button state. The raw event line the
+        // unlisted-type fallback used to render stays — only the CONTROL
+        // face is new, the stream display is unchanged.
+        turnRunning = true;
+        stopPending = false;
+        renderSendButton();
+        appendEvent("info", "[" + event.seq + "] " + event.type);
+      } else if (event.type === "turn_completed") {
+        turnRunning = false;
+        stopPending = false;
+        renderSendButton();
+        expireApprovalCards();
+        appendEvent("info", "[" + event.seq + "] " + event.type);
+      } else if (event.type === "permission_request" && kind.decision === "ask") {
+        // Contract 231: the ask renders as an inline approval card.
+        openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
+        appendEvent("info", "waiting for your approval: " + (kind.tool || "?"));
+      } else if (event.type === "permission_granted") {
+        resolveApprovalCard(kind.tool || "?", true);
+      } else if (event.type === "permission_denied") {
+        resolveApprovalCard(kind.tool || "?", false);
+      } else if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
         // The question dialog renders from the ordinary tool_call frame —
         // zero dedicated downstream frames (contract 189).
         openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
@@ -248,6 +429,7 @@
 
     ws.onclose = function () {
       setState("disconnected", false);
+      renderSendButton();
       setTimeout(connect, reconnectDelayMs);
       reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
     };
@@ -314,6 +496,19 @@
     }
   });
 
+  // Contract 231: the running button is Stop — its click sends the cancel
+  // frame INSTEAD of submitting (the input keeps steering through the form
+  // path). The transient stopping state debounces a double click; the
+  // server side is idempotent anyway (the rpc agent.cancel discipline).
+  sendButton.addEventListener("click", function (ev) {
+    if (ws && ws.readyState === WebSocket.OPEN && turnRunning && !stopPending) {
+      ev.preventDefault();
+      ws.send(JSON.stringify({ type: "cancel" }));
+      stopPending = true;
+      renderSendButton();
+    }
+  });
+
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
     var text = input.value.trim();
@@ -338,5 +533,8 @@
     input.value = "";
   });
 
+  // Initial button state: not connected yet (connect() opens the socket
+  // and onopen flips it back).
+  renderSendButton();
   connect();
 })();

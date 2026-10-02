@@ -180,3 +180,98 @@ mod upload_dom_safety_tests {
         false
     }
 }
+
+#[cfg(test)]
+mod control_face_tests {
+    // Contract 231: the control-plane asset guards. The asset is the unit
+    // under test (the same include_str! source the server embeds), so the
+    // assertions pin the behavior-bearing markers of the approved UI design:
+    // the send/stop button four-state machine, the inline approval card,
+    // and the session-state restore face.
+
+    #[test]
+    fn test_app_js_stop_state_sends_cancel_frame() {
+        let app_js = include_str!("../assets/app.js");
+        // The running state arms on the turn events and renders the Stop
+        // label; the stopping state is a disabled debounce; the click sends
+        // the cancel frame instead of submitting.
+        assert!(
+            app_js.contains("event.type === \"turn_started\"")
+                && app_js.contains("event.type === \"turn_completed\""),
+            "the button state rides the turn lifecycle events"
+        );
+        assert!(
+            app_js.contains("sendButton.textContent = \"Stop\"")
+                && app_js.contains("sendButton.textContent = \"Stop…\"")
+                && app_js.contains("sendButton.textContent = \"Send\""),
+            "the button is one element with the Send/Stop/Stopping labels"
+        );
+        assert!(
+            app_js.contains("sendButton.disabled = true"),
+            "the stopping and disconnected states disable the button"
+        );
+        assert!(
+            app_js.contains("ws.send(JSON.stringify({ type: \"cancel\" }))"),
+            "the running click sends the cancel frame"
+        );
+        assert!(
+            app_js.contains("ev.preventDefault()"),
+            "the running click suppresses the form submit path"
+        );
+    }
+
+    #[test]
+    fn test_app_js_permission_dialog_sends_approval_frame() {
+        let app_js = include_str!("../assets/app.js");
+        // The ask renders as an inline card with No / Yes buttons; each
+        // answer sends the approval frame with its boolean.
+        assert!(
+            app_js.contains("event.type === \"permission_request\" && kind.decision === \"ask\""),
+            "the ask state rides the permission_request frame"
+        );
+        assert!(
+            app_js.contains("openApprovalCard(")
+                && app_js.contains("deny.textContent = \"No\"")
+                && app_js.contains("allow.textContent = \"Yes\""),
+            "the card renders No / Yes buttons (CC option syntax)"
+        );
+        assert!(
+            app_js
+                .contains("ws.send(JSON.stringify({ type: \"approval\", allow: allowDecision }))"),
+            "the card answer sends the approval frame"
+        );
+        assert!(
+            app_js.contains("event.type === \"permission_granted\"")
+                && app_js.contains("event.type === \"permission_denied\""),
+            "the decision frames settle the card"
+        );
+        assert!(
+            !app_js.contains("innerHTML"),
+            "card content (model/policy produced) enters the DOM via textContent only"
+        );
+    }
+
+    #[test]
+    fn test_app_js_session_state_restores_controls() {
+        let app_js = include_str!("../assets/app.js");
+        // The session-state summary frame restores the desynced faces: the
+        // button state, a pending approval card, and the question dialog.
+        assert!(
+            app_js.contains("event.type === \"session_state\""),
+            "the summary frame is consumed as a control frame"
+        );
+        assert!(
+            app_js.contains("turnRunning = event.turn_in_flight === true"),
+            "the button state restores from turn_in_flight"
+        );
+        assert!(
+            app_js.contains("event.pending_approval") && app_js.contains("openApprovalCard("),
+            "a pending approval re-renders the card"
+        );
+        assert!(
+            app_js.contains("event.pending_question")
+                && app_js.contains("openQuestionDialog(event.pending_question.call_id"),
+            "a pending question re-opens the dialog from the same data"
+        );
+    }
+}

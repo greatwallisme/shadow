@@ -29,6 +29,10 @@ TUI 呈现审批框并接受 y/n/esc 裁决、SDK/run/headless 路径以策略�
   BoxFuture<Approval>`（枚举 Allow/Deny），AgentLoop 构造期注入；缺省实现
   立即 Deny——SDK `AgentHarness`、run 一次性模式、rpc/serve 等 headless
   装配点全部使用缺省 Deny（现状语义保持，无 UI 面零回归）
+  ；**2026-10-02 合约 231 修订（用户定夺）**：serve 装配点自此移出本缺省
+  清单——permission_mode=ask 时 serve 装挂起审批门（`ParkApprovalGate`，
+  经 WS `approval` 帧应答 allow/deny，断连与 cancel 两回退臂均按 Deny
+  释放），SDK/run/rpc 装配点缺省 Deny 语义原样
 <!-- lint-ack: decision-coverage — 由 ask-headless-default 规则场景覆盖 -->
 - TUI 审批框：PermissionRequest 事件（149 实时总线送达）驱动渲染居中审批框
   ——呈现 permission_kind、工具名、判定依据摘要与命令/路径文本；键位

@@ -42,6 +42,22 @@ use crate::out;
 /// Environment variable carrying a pre-configured serve token.
 const TOKEN_ENV: &str = "SHADOW_SERVE_TOKEN";
 
+/// The assembled serve faces (contract 231 revision): everything the run
+/// loop needs after assembly, named instead of a growing position tuple.
+/// The transport faces (`questions` / `approvals` / `steer`) are the SAME
+/// handles the assembly baked into the tool context, so a frame resolves
+/// or injects against exactly what the running turn sees.
+struct AssembledServe {
+    runner: ServeRunner,
+    questions: Arc<shadow_core::tools::ParkQuestionGate>,
+    approvals: Arc<shadow_core::tools::ParkApprovalGate>,
+    steer: shadow_core::tools::QueuedPrompts,
+    recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+    session_id: String,
+    cwd: std::path::PathBuf,
+    session_end_runner: std::sync::Arc<shadow_hooks::HookRunner>,
+}
+
 /// Runs the remote server until interrupted.
 pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProfile) -> ExitCode {
     let auth = match std::env::var(TOKEN_ENV) {
@@ -58,14 +74,23 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let (driver, questions, recaller, serve_session_id, serve_cwd, session_end_runner) =
-        match assemble_driver(startup_profile).await {
-            Ok(assembled) => assembled,
-            Err(e) => {
-                err_out(format!("shadow: {e}"));
-                return ExitCode::from(2);
-            }
-        };
+    let assembled = match assemble_driver(startup_profile).await {
+        Ok(assembled) => assembled,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let AssembledServe {
+        runner,
+        questions,
+        approvals,
+        steer,
+        recaller,
+        session_id: serve_session_id,
+        cwd: serve_cwd,
+        session_end_runner,
+    } = assembled;
     // Contract 174 revision (2026-09-25 review fix F-8): retention is a
     // PROCESS-LIFETIME duty, not a startup-only chore — a serve that runs
     // for months must still retire expired companion stores (other
@@ -98,18 +123,31 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // The single-flight guard is cloned out BEFORE the runner moves into
     // the server state: the shutdown arm reads the already-admitted turn's
     // occupancy after the server future (and the runner with it) is gone.
-    let turn_guard = driver.turn_guard();
+    let turn_guard = runner.turn_guard();
+    // The shutdown marker (contract 231): raised INSIDE the shutdown-signal
+    // future, BEFORE it resolves — select! drops the server future the
+    // moment the winner completes, and the connection guards run their drop
+    // during that drop, so the flag must already be set for them to spare
+    // the in-flight turn (the D-2=a drain owns the shutdown path, not the
+    // disconnect-cancels face).
+    let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = ServeState {
         auth,
         assets: WebAssets::embedded(),
         // Contract 189: the parked-question gate the session's ToolContext
         // carries — a `question_answer` frame resolves the live park.
         questions,
+        // Contract 231: the parked-approval gate and the steer queue are
+        // the SAME handles the assembly baked into the tool context.
+        approvals,
+        steer,
+        connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutting_down: Arc::clone(&shutting_down),
         // Contract 205: the profile every session this process creates
         // records — the WebUI meta face renders it.
         startup_profile,
         event_seq: Arc::new(AtomicU64::new(0)),
-        driver: Arc::new(driver),
+        driver: Arc::new(runner),
     };
     // The token is the only credential for the WS surface: surface it once
     // at startup (generated tokens are never printed again).
@@ -144,7 +182,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
                 }
             }
         }
-        () = shutdown_signal() => {
+        () = shutdown_signal(Arc::clone(&shutting_down)) => {
             shutdown_drain(recaller.as_deref(), &turn_guard).await;
             // Contract 229: the host-produced session_end hook for the
             // serve session — fired through the runner the assembly
@@ -168,19 +206,28 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
 
 /// Resolves when the operator asks the serve process to stop: Ctrl-C
 /// (SIGINT) on every platform, SIGTERM additionally on Unix (contract 162
-/// graceful-shutdown arm). A failed SIGTERM registration (an
-/// effectively-unreachable OS error) degrades LOUDLY to the Ctrl-C-only
-/// arm — never a silent regression to the kill_on_drop shape.
-async fn shutdown_signal() {
+/// graceful-shutdown arm). The shutdown marker (contract 231) is raised as
+/// the future's FINAL poll — before it resolves — so the connection guards
+/// (whose drop runs when select! discards the server future) observe the
+/// shutdown and spare the in-flight turn for the drain. A failed SIGTERM
+/// registration (an effectively-unreachable OS error) degrades LOUDLY to
+/// the Ctrl-C-only arm — never a silent regression to the kill_on_drop
+/// shape.
+async fn shutdown_signal(shutting_down: Arc<std::sync::atomic::AtomicBool>) {
     #[cfg(unix)]
     {
         match signal(SignalKind::terminate()) {
             Ok(mut term) => {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    _ = term.recv() => {
+                        shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
                 }
-                return;
             }
             Err(e) => err_out(format!(
                 "shadow: SIGTERM listener unavailable ({e}); Ctrl-C remains the shutdown path"
@@ -188,6 +235,7 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The signal arm's drain sequence (contract 162, decision D-2=a): the
@@ -270,17 +318,7 @@ async fn fire_serve_session_end(
 )]
 async fn assemble_driver(
     startup_profile: shadow_protocol::StartupProfile,
-) -> Result<
-    (
-        ServeRunner,
-        Arc<shadow_core::tools::ParkQuestionGate>,
-        Option<Arc<shadow_core::memory::MemoryRecaller>>,
-        String,
-        std::path::PathBuf,
-        std::sync::Arc<shadow_hooks::HookRunner>,
-    ),
-    String,
-> {
+) -> Result<AssembledServe, String> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     // The Err is bare at the source (77ec1b2 review F-1/F-2); the caller's
@@ -345,6 +383,29 @@ async fn assemble_driver(
         accepts_images,
     )
     .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::tools::QuestionGate>);
+    // Contract 231: the parked-approval gate — ONLY in ask mode. The 153
+    // red line keeps every other mode on its existing path (no gate, the
+    // headless instant deny); with the gate the ask PARKS and the client's
+    // `approval` frame resolves it. The SAME Arc rides out to the
+    // ServeState, so the frame and the tools meet on one gate.
+    let approvals = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+    let context = if mode == "ask" {
+        context.with_approval(Arc::clone(&approvals) as Arc<dyn shadow_core::tools::ApprovalGate>)
+    } else {
+        context
+    };
+    // Contract 231: the mid-turn steer queue — the WS session pushes
+    // in-turn text here and the loop's queued-prompt source drains it at
+    // the NEXT provider-request boundary (the 224 pipeline; the context
+    // slot is the loop's read face). Serve hands out every queued line:
+    // the queue only ever receives `user_input` text, so no route filter
+    // applies (the interactive face classifies, this one has nothing to
+    // classify).
+    let steer = shadow_core::tools::QueuedPrompts::default();
+    context.queued_prompt_source.set(Some(std::sync::Arc::new({
+        let steer = steer.clone();
+        move || steer.drain_while(|_| true)
+    })));
     // Contract-156 registration rides the resolved context; contract 206
     // keeps both web tools outside the Minimal core six — the registration
     // face stays Full-only.
@@ -523,14 +584,16 @@ async fn assemble_driver(
         &wired_context,
         startup_profile,
     ));
-    Ok((
-        ServeRunner::new(Box::new(serve_harness)),
+    Ok(AssembledServe {
+        runner: ServeRunner::new(Box::new(serve_harness)),
         questions,
+        approvals,
+        steer,
         recaller,
-        serve_session_id,
+        session_id: serve_session_id,
         cwd,
         session_end_runner,
-    ))
+    })
 }
 
 #[cfg(test)]

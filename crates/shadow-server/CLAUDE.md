@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-# shadow-server — `shadow serve` 远程服务器（合约 029/031/162）
+# shadow-server — `shadow serve` 远程服务器（合约 029/031/162/231）
 
 tokio + axum。暴露会话 over WebSocket + JSON：
 

@@ -38,24 +38,10 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),
-        startup_profile: shadow_protocol::StartupProfile::Full,
-        event_seq: Arc::new(AtomicU64::new(0)),
-        driver,
-    }
-}
-
-/// A serve state over a real scripted driver AND its question gate
-/// (contract 189): the gate is the same one the session's ToolContext
-/// carries, so the question scenarios resolve the real park.
-fn state_with_questions(
-    auth: TokenAuth,
-    driver: Arc<ServeRunner>,
-    questions: Arc<shadow_core::tools::ParkQuestionGate>,
-) -> ServeState {
-    ServeState {
-        auth,
-        assets: WebAssets::embedded(),
-        questions,
+        approvals: Arc::new(shadow_core::tools::ParkApprovalGate::new()),
+        steer: shadow_core::tools::QueuedPrompts::default(),
+        connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Full,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
@@ -73,11 +59,23 @@ struct Fixture {
     /// The question gate this fixture's ToolContext carries (contract 189);
     /// `None` for fixtures built without one (the legacy constructors).
     questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    /// The approval gate (contract 231): `Some` when the fixture's context
+    /// installs it, so the `approval` frame and the park meet on one gate.
+    approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+    /// The steer queue handle (contract 231): the SAME queue the spawned
+    /// state carries, so a test observes an in-turn submission landing.
+    steer: Option<shadow_core::tools::QueuedPrompts>,
+    /// The shutdown marker the spawned state carries (contract 231): the
+    /// shutdown scenarios raise it exactly like the CLI stop arm does.
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     store: Arc<SessionStore>,
     session_id: String,
     /// The project root the audit path resolved against (exposed so the
     /// audit scenarios compute the exact file the driver writes).
     project_root: std::path::PathBuf,
+    /// The work dir an approval fixture's bash runs in (contract 231): the
+    /// allow arm's observable marker lands here and nowhere else.
+    work_dir: Option<std::path::PathBuf>,
     _dir: TempDir,
     _spill: TempDir,
 }
@@ -103,13 +101,70 @@ impl Fixture {
         accepts_images: bool,
         questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
     ) -> Self {
-        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
+        Self::build(
+            turns,
+            audit_enabled,
+            accepts_images,
+            questions,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// The control-face constructor (contract 231): optional question gate,
+    /// approval gate and steer queue, wired into the context and carried out
+    /// so a test resolves / observes the SAME faces the frames hit.
+    fn with_control_faces(
+        turns: Vec<Vec<ProviderChunk>>,
+        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+        steer: Option<shadow_core::tools::QueuedPrompts>,
+    ) -> Self {
+        Self::build(turns, false, false, questions, approvals, steer, None)
+    }
+
+    /// The delayed constructor (contract 231): every provider request holds
+    /// for `delay` before streaming, so a plain text turn has a deterministic
+    /// in-flight window for the cancel / disconnect faces.
+    fn with_delayed_turns(turns: Vec<Vec<ProviderChunk>>, delay: std::time::Duration) -> Self {
+        Self::build(turns, false, false, None, None, None, Some(delay))
+    }
+
+    /// The one constructor every variant routes through.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each option is a distinct test face (gates, steer, delay, audit, images); a params struct would relabel the same seven fixture knobs the scenarios set individually"
+    )]
+    fn build(
+        turns: Vec<Vec<ProviderChunk>>,
+        audit_enabled: bool,
+        accepts_images: bool,
+        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+        approvals: Option<Arc<shadow_core::tools::ParkApprovalGate>>,
+        steer: Option<shadow_core::tools::QueuedPrompts>,
+        delay: Option<std::time::Duration>,
+    ) -> Self {
+        let scripted = ScriptedProvider::new("serve-fixture", turns);
+        let scripted = match delay {
+            Some(delay) => scripted.with_delay(delay),
+            None => scripted,
+        };
+        let provider: Arc<dyn Provider> = Arc::new(scripted);
         let dir = TempDir::new().expect("temp store dir");
         let spill = TempDir::new().expect("temp spill dir");
         // The serve assembly shape under test (contract 162): the shared
         // permission gate attached, NO approval gate — ask verdicts deny at
-        // once through the headless arm (contract 153).
-        let mut context = ToolContext::new(PathBuf::from("."), spill.path().to_path_buf());
+        // once through the headless arm (contract 153). An approval fixture
+        // (contract 231) runs its bash INSIDE the fixture's own temp work
+        // dir, so the allow arm's observable marker can never escape.
+        let mut context = if approvals.is_some() {
+            let work = dir.path().join("work");
+            std::fs::create_dir_all(&work).expect("work dir creates");
+            ToolContext::new(work, spill.path().to_path_buf())
+        } else {
+            ToolContext::new(PathBuf::from("."), spill.path().to_path_buf())
+        };
         context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::default(),
         )));
@@ -119,6 +174,15 @@ impl Fixture {
         if let Some(gate) = &questions {
             context = context
                 .with_question(Arc::clone(gate) as Arc<dyn shadow_core::tools::QuestionGate>);
+        }
+        // Contract 231: fixtures may carry the approval gate — the SAME Arc
+        // rides out on the Fixture, so the test and the tools meet on one
+        // gate. The steer handle, when present, is the queue the spawned
+        // state carries (the loop's slot is a context face; the wiring the
+        // scenarios pin is the frame-to-queue push).
+        if let Some(gate) = &approvals {
+            context = context
+                .with_approval(Arc::clone(gate) as Arc<dyn shadow_core::tools::ApprovalGate>);
         }
         let context = Arc::new(context);
         let harness = shadow_sdk::AgentHarness::new(
@@ -141,12 +205,17 @@ impl Fixture {
         )
         .expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
+        let work_dir = approvals.is_some().then(|| dir.path().join("work"));
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
             questions,
+            approvals,
+            steer,
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             store,
             session_id,
             project_root,
+            work_dir,
             _dir: dir,
             _spill: spill,
         }
@@ -231,6 +300,54 @@ impl Fixture {
         Self::with_turns_and_audit(turns, false)
     }
 
+    /// The approval fixture (contract 231): turn 1 parks an approval ask on
+    /// `mkdir approval-marker` — an unknown command under the default model
+    /// (neither safe-listed nor dangerous), so the verdict is deterministically
+    /// ask; turn 2 answers after the verdict. The marker directory exists
+    /// afterwards ONLY when the verdict was Allow AND the tool really
+    /// executed. Returns the fixture, the gate the session parks on, and the
+    /// work dir the bash tool runs in.
+    fn asking_approval() -> (
+        Arc<Self>,
+        Arc<shadow_core::tools::ParkApprovalGate>,
+        std::path::PathBuf,
+    ) {
+        let gate = Arc::new(shadow_core::tools::ParkApprovalGate::new());
+        let turns = vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-bash".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "mkdir approval-marker" }),
+            }],
+            vec![ProviderChunk::Text {
+                text: "done".to_owned(),
+            }],
+        ];
+        let fixture = Arc::new(Self::with_control_faces(
+            turns,
+            None,
+            Some(Arc::clone(&gate)),
+            None,
+        ));
+        let work = fixture
+            .work_dir
+            .clone()
+            .expect("approval fixture carries its work dir");
+        (fixture, gate, work)
+    }
+
+    /// The delayed fixture (contract 231): one plain text turn whose provider
+    /// request holds for `delay` — a deterministic in-flight window with NO
+    /// park, the cancel face's cleanest shape.
+    fn delayed_single(delay: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self::with_delayed_turns(
+            vec![vec![ProviderChunk::Text {
+                text: "slow answer".to_owned(),
+            }]],
+            delay,
+        ))
+    }
+
     /// Builds the fixture with the given provider turns, audit off.
     fn with_turns_and_audit(turns: Vec<Vec<ProviderChunk>>, audit_enabled: bool) -> Self {
         Self::with_turns_and_audit_accepting(turns, audit_enabled, false)
@@ -263,13 +380,29 @@ impl Fixture {
             .await
             .expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
-        let state = match &self.questions {
-            Some(gate) => state_with_questions(
-                configured(token),
-                Arc::clone(&self.runner),
-                Arc::clone(gate),
-            ),
-            None => state_with(configured(token), Arc::clone(&self.runner)),
+        // The control faces (contract 231) ride the state whenever the
+        // fixture carries them; legacy fixtures get fresh empty ones.
+        let approvals = self
+            .approvals
+            .clone()
+            .unwrap_or_else(|| Arc::new(shadow_core::tools::ParkApprovalGate::new()));
+        let steer = self.steer.clone().unwrap_or_default();
+        let state = ServeState {
+            auth: configured(token),
+            assets: WebAssets::embedded(),
+            questions: match &self.questions {
+                Some(gate) => Arc::clone(gate),
+                None => Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+                    |_payload, _call_id| {},
+                ))),
+            },
+            approvals,
+            steer,
+            connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shutting_down: Arc::clone(&self.shutting_down),
+            startup_profile: shadow_protocol::StartupProfile::Full,
+            event_seq: Arc::new(AtomicU64::new(0)),
+            driver: Arc::clone(&self.runner),
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -291,7 +424,9 @@ async fn connect(
 }
 
 /// Reads the next text frame as JSON. `Err(())` marks the stream's end —
-/// callers assert on the frames they require.
+/// callers assert on the frames they require. The session-state summary
+/// frame (contract 231) is a per-connection control frame, not a session
+/// event, so it is consumed here: tests assert on the event stream.
 async fn next_json(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -299,7 +434,11 @@ async fn next_json(
 ) -> Result<serde_json::Value, ()> {
     while let Some(Ok(frame)) = ws.next().await {
         if let Message::Text(text) = frame {
-            return serde_json::from_str(&text).ok().ok_or(());
+            let value: serde_json::Value = serde_json::from_str(&text).ok().ok_or(())?;
+            if value["type"].as_str() == Some("session_state") {
+                continue;
+            }
+            return Ok(value);
         }
     }
     Err(())
@@ -971,11 +1110,17 @@ async fn test_serve_image_turn_question_answer() {
 
 #[tokio::test]
 async fn test_serve_inturn_input_queued_after_turn() {
-    // Contract 189 revision: an input arriving mid-turn (during a question
-    // park) rides the session queue and is submitted after the turn, in
-    // arrival order — the serial-era semantics restored; no busy frame, no
-    // silent drop (2026-09-11 review finding C5).
-    let (fixture, _gate) = Fixture::asking();
+    // Contract 189 revision, rebound by the contract-231 revision (user
+    // decision 2026-10-02): an in-turn TEXT submission now steers (the
+    // mid-turn injection face), so the after-turn queue semantics this
+    // scenario pins live on the IMAGE path — an image submission arriving
+    // mid-turn (during a question park) rides the session queue and is
+    // submitted after the turn, in arrival order; no busy frame, no silent
+    // drop (the 2026-09-11 review finding C5 semantics, images only). The
+    // vision fixture: the queued submission must actually RUN as the second
+    // turn (a non-accepting session rejects the image outright, contract 181
+    // — a different face than the queue one this scenario pins).
+    let (fixture, _gate) = Fixture::asking_vision();
     let addr = fixture.spawn("ask").await;
     let mut ws = connect(addr, "ask").await;
     send_input(&mut ws, "pick a layout").await;
@@ -989,8 +1134,16 @@ async fn test_serve_inturn_input_queued_after_turn() {
         }
     }
     assert!(!call_id.is_empty(), "the question presented");
-    // The follow-up arrives WHILE the turn is parked on the question.
-    send_input(&mut ws, "and then summarize").await;
+    // The image follow-up arrives WHILE the turn is parked on the question.
+    send_input_image(
+        &mut ws,
+        "and annotate this screenshot",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": "aW1hZ2UtaTI="
+        })],
+    )
+    .await;
     ws.send(Message::text(
         serde_json::json!({
             "type": "question_answer",
@@ -1004,7 +1157,7 @@ async fn test_serve_inturn_input_queued_after_turn() {
     .await
     .expect("answer sends");
     // TWO turn_completed frames follow: the asking turn, then the queued
-    // follow-up — and no busy error frame ever appears.
+    // image follow-up — and no busy error frame ever appears.
     let mut completions = 0usize;
     let mut saw_busy = false;
     let started = std::time::Instant::now();
@@ -1706,7 +1859,8 @@ async fn test_invalid_ws_frame() {
 
 // --- Contract 123: session-level WS seq ---
 
-/// Reads the next text frame's `seq` (skips non-text frames).
+/// Reads the next text frame's `seq` (skips non-text frames and the
+/// session-state summary — a control frame carries no seq, contract 231).
 async fn next_seq(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1715,6 +1869,9 @@ async fn next_seq(
     while let Some(Ok(frame)) = ws.next().await {
         if let Message::Text(text) = frame {
             let value: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
+            if value["type"].as_str() == Some("session_state") {
+                continue;
+            }
             return value["seq"].as_u64();
         }
     }
@@ -2407,6 +2564,10 @@ async fn test_minimal_webui_shows_marker() {
         questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
             |_payload, _call_id| {},
         ))),
+        approvals: Arc::new(shadow_core::tools::ParkApprovalGate::new()),
+        steer: shadow_core::tools::QueuedPrompts::default(),
+        connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         startup_profile: shadow_protocol::StartupProfile::Minimal,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
@@ -2476,5 +2637,660 @@ async fn test_minimal_webui_shows_marker() {
     assert_eq!(
         meta2["startup_profile"], "full",
         "the full profile serves the zero-mark value"
+    );
+}
+
+// --- Contract 231: serve WS control face (cancel / disconnect / steer /
+// approval / session-state) ---
+
+/// Reads the next text frame as JSON WITHOUT skipping the session-state
+/// summary — the contract-231 scenarios assert on the summary itself.
+async fn next_any_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Result<serde_json::Value, ()> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(text) = frame {
+            return serde_json::from_str(&text).ok().ok_or(());
+        }
+    }
+    Err(())
+}
+
+/// Bounded wait for the single-flight slot to clear: the disconnect-cancel
+/// convergence is asynchronous, so the poll replaces a guessy sleep.
+async fn wait_until_idle(runner: &ServeRunner, budget: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < budget {
+        if !runner.is_in_flight() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    !runner.is_in_flight()
+}
+
+/// Bounded wait until the steer queue holds `count` lines.
+async fn wait_for_steer(
+    queue: &shadow_core::tools::QueuedPrompts,
+    count: usize,
+    budget: std::time::Duration,
+) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < budget {
+        if queue.preview().is_some_and(|(len, _)| len >= count) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    queue.preview().is_some_and(|(len, _)| len >= count)
+}
+
+/// Reads frames until `turn_completed`, returning them (the contract-231
+/// shape of the existing bounded read).
+async fn read_to_completion_231(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Vec<serde_json::Value> {
+    let mut frames = Vec::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(15) {
+        match next_json(ws).await {
+            Ok(frame) => {
+                let done = frame["type"] == "turn_completed";
+                frames.push(frame);
+                if done {
+                    return frames;
+                }
+            }
+            Err(()) => panic!("the turn stream ended before its completion frame"),
+        }
+    }
+    panic!("the turn never completed within the bound");
+}
+
+/// Drives a submission to the first frame matching `want` (the park/ask
+/// wait shapes), returning every frame seen on the way.
+async fn wait_for_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    want: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        let frame = next_json(ws).await.expect("frame");
+        if want(&frame) {
+            return frame;
+        }
+    }
+    panic!("the wanted frame never arrived within the bound");
+}
+
+#[tokio::test]
+async fn test_serve_cancel_frame_interrupts_turn() {
+    // Contract 231: a cancel frame with a plain in-flight turn aborts the
+    // turn at its next checkpoint — the client sees the classified
+    // `interrupted` error event and the `turn_completed` boundary.
+    let fixture = Fixture::delayed_single(std::time::Duration::from_secs(2));
+    let addr = fixture.spawn("cancel").await;
+    let mut ws = connect(addr, "cancel").await;
+    send_input(&mut ws, "start the slow turn").await;
+    wait_for_frame(&mut ws, |frame| frame["type"] == "turn_started").await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "cancel" }).to_string(),
+    ))
+    .await
+    .expect("cancel sends");
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "the cancelled turn reports its interrupted class: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the turn ends at its boundary"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_cancel_when_idle_is_noop() {
+    // Contract 231: cancel with no turn in flight is a silent no-op — no
+    // error frame, the connection stays, and a later submission runs clean
+    // (the flag never flipped, the turn never inherits a stale cancel).
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("idle-cancel").await;
+    let mut ws = connect(addr, "idle-cancel").await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "cancel" }).to_string(),
+    ))
+    .await
+    .expect("idle cancel sends");
+    // The next frame after the summary is the NORMAL turn — no error frame
+    // intervenes and the turn runs to its natural completion.
+    send_input(&mut ws, "hello after idle cancel").await;
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "an idle cancel must not poison the next turn: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_cancel_resolves_parked_question_declined() {
+    // Contract 231: cancel while the turn parks on a question releases the
+    // park as Declined and aborts the turn — never a wedge, never an allow.
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("cancel-park").await;
+    let mut ws = connect(addr, "cancel-park").await;
+    send_input(&mut ws, "pick a layout").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "cancel" }).to_string(),
+    ))
+    .await
+    .expect("cancel sends");
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "the cancelled turn reports its interrupted class: {frames:?}"
+    );
+    assert!(
+        fixture
+            .questions
+            .as_ref()
+            .expect("gate")
+            .pending()
+            .is_none(),
+        "the park emptied"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_last_disconnect_cancels_inflight_turn() {
+    // Contract 231: the LAST connection dropping mid-turn cancels the
+    // in-flight turn; a reconnect observes the settled session through the
+    // summary frame.
+    let fixture = Fixture::delayed_single(std::time::Duration::from_secs(2));
+    let addr = fixture.spawn("drop-cancel").await;
+    let mut ws = connect(addr, "drop-cancel").await;
+    send_input(&mut ws, "start the slow turn").await;
+    wait_for_frame(&mut ws, |frame| frame["type"] == "turn_started").await;
+    let _ = ws.close(None).await;
+    drop(ws);
+    assert!(
+        wait_until_idle(&fixture.runner, std::time::Duration::from_secs(10)).await,
+        "the last disconnect cancelled the in-flight turn"
+    );
+    // The reconnect's summary reports the settled session.
+    let mut ws2 = connect(addr, "drop-cancel").await;
+    let summary = next_any_json(&mut ws2).await.expect("summary frame");
+    assert_eq!(summary["type"], "session_state");
+    assert_eq!(summary["turn_in_flight"], false, "the turn is gone");
+}
+
+#[tokio::test]
+async fn test_serve_remaining_connection_keeps_turn() {
+    // Contract 231: one tab closing must never kill the turn another tab is
+    // watching — the cancel fires only when the LAST connection leaves.
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("multi").await;
+    let mut ws_a = connect(addr, "multi").await;
+    let mut ws_b = connect(addr, "multi").await;
+    send_input(&mut ws_a, "pick a layout").await;
+    wait_for_frame(&mut ws_a, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    let _ = ws_b.close(None).await;
+    drop(ws_b);
+    // Give the guard a beat to (not) fire, then answer on the survivor: the
+    // turn completes NORMALLY, no interrupted class anywhere.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    ws_a.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": "call-q",
+            "answers": [
+                { "question": "Which layout?", "selected": ["tabs"] }
+            ]
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("answer sends");
+    let frames = read_to_completion_231(&mut ws_a).await;
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "the surviving connection's turn was never cancelled: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_shutdown_close_does_not_cancel_turn() {
+    // Contract 231: the shutdown marker exempts the process-stop path —
+    // closing the connections during shutdown leaves the in-flight turn to
+    // the D-2=a drain, not to the disconnect-cancel face.
+    let fixture = Fixture::delayed_single(std::time::Duration::from_secs(2));
+    let addr = fixture.spawn("shutdown").await;
+    let mut ws = connect(addr, "shutdown").await;
+    send_input(&mut ws, "start the slow turn").await;
+    wait_for_frame(&mut ws, |frame| frame["type"] == "turn_started").await;
+    // The stop arm raises the marker BEFORE the server future drops (the
+    // CLI raises it inside the signal future; the fixture raises it here).
+    fixture
+        .shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = ws.close(None).await;
+    drop(ws);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        fixture.runner.is_in_flight(),
+        "the shutdown close must not cancel the in-flight turn"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_session_state_reports_inflight_and_pending_approval() {
+    // Contract 231: a reconnecting client's FIRST frame is the summary —
+    // the in-flight flag and the parked ask's payload restore the UI.
+    let (fixture, _gate, _work) = Fixture::asking_approval();
+    let addr = fixture.spawn("summary").await;
+    let mut ws1 = connect(addr, "summary").await;
+    send_input(&mut ws1, "make the marker dir").await;
+    let ask = wait_for_frame(&mut ws1, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    assert_eq!(ask["kind"]["tool"], "bash", "the ask names the tool");
+    let mut ws2 = connect(addr, "summary").await;
+    let summary = next_any_json(&mut ws2).await.expect("summary frame");
+    assert_eq!(summary["type"], "session_state");
+    assert_eq!(summary["turn_in_flight"], true);
+    let pending = summary["pending_approval"]
+        .as_object()
+        .expect("pending ask");
+    assert_eq!(pending["tool"], "bash");
+    assert_eq!(pending["permission_kind"], "command");
+    assert_eq!(pending["text"], "mkdir approval-marker");
+}
+
+#[tokio::test]
+async fn test_serve_session_state_idle_reports_no_pending() {
+    // Contract 231: an idle session's summary carries the false flag and
+    // both pending faces null.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("idle-summary").await;
+    let mut ws = connect(addr, "idle-summary").await;
+    let summary = next_any_json(&mut ws).await.expect("summary frame");
+    assert_eq!(summary["type"], "session_state");
+    assert_eq!(summary["turn_in_flight"], false);
+    assert!(summary["pending_approval"].is_null());
+    assert!(summary["pending_question"].is_null());
+}
+
+#[tokio::test]
+async fn test_serve_in_turn_text_injects_mid_turn() {
+    // Contract 231 steer: an in-turn text submission lands in the steer
+    // queue the context's source drains at the next provider-request
+    // boundary — the frame-to-queue wiring this face owns.
+    let steer = shadow_core::tools::QueuedPrompts::default();
+    let turns = vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "call-q".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            arguments: serde_json::json!({
+                "questions": [{
+                    "question": "Which layout?",
+                    "header": "layout",
+                    "options": [
+                        { "label": "sidebar", "description": "left list" },
+                        { "label": "tabs", "description": "top tabs" }
+                    ]
+                }]
+            }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }],
+    ];
+    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        |_payload, _call_id| {},
+    )));
+    let fixture = Arc::new(Fixture::with_control_faces(
+        turns,
+        Some(Arc::clone(&gate)),
+        None,
+        Some(steer.clone()),
+    ));
+    let addr = fixture.spawn("steer").await;
+    let mut ws = connect(addr, "steer").await;
+    send_input(&mut ws, "pick a layout").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    send_input(&mut ws, "转向提示").await;
+    assert!(
+        wait_for_steer(&steer, 1, std::time::Duration::from_secs(5)).await,
+        "the in-turn text landed in the steer queue"
+    );
+    let (len, head) = steer.preview().expect("the queued line");
+    assert_eq!(len, 1);
+    assert_eq!(head, "转向提示");
+}
+
+#[tokio::test]
+async fn test_serve_steer_cap_full_rejects() {
+    // Contract 231: a full steer queue answers the busy-class frame — the
+    // line stays with the client, never silently dropped.
+    let steer = shadow_core::tools::QueuedPrompts::default();
+    for n in 0..shadow_core::tools::QueuedPrompts::CAP {
+        assert!(steer.push(format!("pre {n}")), "prefill pushes");
+    }
+    let turns = vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "call-q".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            arguments: serde_json::json!({
+                "questions": [{
+                    "question": "Which layout?",
+                    "header": "layout",
+                    "options": [
+                        { "label": "sidebar", "description": "left list" },
+                        { "label": "tabs", "description": "top tabs" }
+                    ]
+                }]
+            }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }],
+    ];
+    let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        |_payload, _call_id| {},
+    )));
+    let fixture = Arc::new(Fixture::with_control_faces(
+        turns,
+        Some(gate),
+        None,
+        Some(steer.clone()),
+    ));
+    let addr = fixture.spawn("steer-cap").await;
+    let mut ws = connect(addr, "steer-cap").await;
+    send_input(&mut ws, "pick a layout").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    send_input(&mut ws, "溢出行").await;
+    let frame = wait_for_frame(&mut ws, |frame| frame["type"] == "error").await;
+    assert_eq!(
+        frame["kind"]["kind"], "busy",
+        "the cap refusal is busy-class"
+    );
+    assert_eq!(
+        steer.preview().map(|(len, _)| len),
+        Some(shadow_core::tools::QueuedPrompts::CAP),
+        "the refused line never entered the queue"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_in_turn_image_submission_queues() {
+    // Contract 231 (the 189 revision rebound): an in-turn IMAGE submission
+    // keeps the after-turn queue semantics — it executes after the turn in
+    // arrival order. The vision fixture so the queued submission runs as a
+    // real second turn.
+    let (fixture, _gate) = Fixture::asking_vision();
+    let addr = fixture.spawn("img-queue").await;
+    let mut ws = connect(addr, "img-queue").await;
+    send_input(&mut ws, "pick a layout").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion"
+    })
+    .await;
+    send_input_image(
+        &mut ws,
+        "and annotate this",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": "aW1hZ2UtaTM="
+        })],
+    )
+    .await;
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": "call-q",
+            "answers": [
+                { "question": "Which layout?", "selected": ["tabs"] }
+            ]
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("answer sends");
+    // Two completions: the asking turn, then the queued image turn — the
+    // submission executed after the turn, in arrival order (the prompt
+    // frame's own projection for an image submission is the contract-181
+    // face, not the queue face this scenario pins).
+    let mut completions = 0usize;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(10) && completions < 2 {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "turn_completed" {
+            completions += 1;
+        }
+    }
+    assert_eq!(
+        completions, 2,
+        "the queued image submission ran after the turn"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_approval_parks_turn() {
+    // Contract 231: an ask-mode session parks the tool call on the approval
+    // gate — the client sees the permission_request frame and the tool does
+    // not run.
+    let (fixture, gate, work) = Fixture::asking_approval();
+    let addr = fixture.spawn("approval").await;
+    let mut ws = connect(addr, "approval").await;
+    send_input(&mut ws, "make the marker dir").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    assert!(gate.pending().is_some(), "the ask parks on the gate");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !work.join("approval-marker").exists(),
+        "a parked ask never executes the tool"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_approval_allow_executes_tool() {
+    // Contract 231: the approval frame with allow=true resolves the park —
+    // the tool executes and the turn continues to its completion.
+    let (fixture, gate, work) = Fixture::asking_approval();
+    let addr = fixture.spawn("allow").await;
+    let mut ws = connect(addr, "allow").await;
+    send_input(&mut ws, "make the marker dir").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "approval", "allow": true }).to_string(),
+    ))
+    .await
+    .expect("approval sends");
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "permission_granted"),
+        "the allow verdict rides the granted event: {frames:?}"
+    );
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5)
+        && !work.join("approval-marker").exists()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        work.join("approval-marker").exists(),
+        "the allowed tool really executed"
+    );
+    assert!(gate.pending().is_none(), "the gate emptied");
+}
+
+#[tokio::test]
+async fn test_serve_approval_deny_denies_tool() {
+    // Contract 231: the approval frame with allow=false denies through the
+    // existing PermissionDenied face — the tool never runs, the turn
+    // continues with the refusal.
+    let (fixture, gate, work) = Fixture::asking_approval();
+    let addr = fixture.spawn("deny").await;
+    let mut ws = connect(addr, "deny").await;
+    send_input(&mut ws, "make the marker dir").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "approval", "allow": false }).to_string(),
+    ))
+    .await
+    .expect("denial sends");
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "permission_denied"),
+        "the deny verdict rides the denied event: {frames:?}"
+    );
+    assert!(
+        !work.join("approval-marker").exists(),
+        "the denied tool never executed"
+    );
+    assert!(gate.pending().is_none(), "the gate emptied");
+}
+
+#[tokio::test]
+async fn test_serve_approval_disconnect_falls_back_deny() {
+    // Contract 231: the last connection dropping while an ask is parked
+    // resolves it as Deny — never a silent allow — and the disconnect-cancel
+    // face ends the turn.
+    let (fixture, gate, work) = Fixture::asking_approval();
+    let addr = fixture.spawn("approval-drop").await;
+    let mut ws = connect(addr, "approval-drop").await;
+    send_input(&mut ws, "make the marker dir").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    let _ = ws.close(None).await;
+    drop(ws);
+    assert!(
+        wait_until_idle(&fixture.runner, std::time::Duration::from_secs(10)).await,
+        "the disconnect-cancel face ended the parked turn"
+    );
+    assert!(
+        gate.pending().is_none(),
+        "the fallback arm released the park"
+    );
+    assert!(
+        !work.join("approval-marker").exists(),
+        "the fallback is Deny, never an allow"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_approval_cancel_falls_back_deny() {
+    // Contract 231: cancel while an ask is parked releases it as Deny and
+    // aborts the turn.
+    let (fixture, gate, work) = Fixture::asking_approval();
+    let addr = fixture.spawn("approval-cancel").await;
+    let mut ws = connect(addr, "approval-cancel").await;
+    send_input(&mut ws, "make the marker dir").await;
+    wait_for_frame(&mut ws, |frame| {
+        frame["type"] == "permission_request" && frame["kind"]["decision"] == "ask"
+    })
+    .await;
+    ws.send(Message::text(
+        serde_json::json!({ "type": "cancel" }).to_string(),
+    ))
+    .await
+    .expect("cancel sends");
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"
+                && frame["kind"]["failure"] == "interrupted"),
+        "the cancelled turn reports its interrupted class: {frames:?}"
+    );
+    assert!(
+        gate.pending().is_none(),
+        "the fallback arm released the park"
+    );
+    assert!(
+        !work.join("approval-marker").exists(),
+        "the fallback is Deny, never an allow"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_non_ask_mode_denies_immediately() {
+    // Contract 231: without the gate (the mode non-ask / headless shape),
+    // the ask denies at once through the 153 arm — no park, no approval
+    // frame needed, the turn continues with the refusal.
+    let turns = vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "call-bash".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "mkdir approval-marker" }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }],
+    ];
+    let fixture = Arc::new(Fixture::with_control_faces(turns, None, None, None));
+    let addr = fixture.spawn("headless").await;
+    let mut ws = connect(addr, "headless").await;
+    send_input(&mut ws, "make the marker dir").await;
+    let frames = read_to_completion_231(&mut ws).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "permission_denied"),
+        "the headless arm denies at once: {frames:?}"
+    );
+    assert!(
+        fixture
+            .approvals
+            .as_ref()
+            .is_none_or(|gate| gate.pending().is_none()),
+        "no park ever formed"
     );
 }
