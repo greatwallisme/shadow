@@ -1704,7 +1704,7 @@ impl MemoryRecaller {
         let tool_context = agent.tool_context();
         Self {
             facts: ExtractionFacts {
-                cwd: tool_context.cwd.clone(),
+                cwd: tool_context.cwd.get(),
                 spill_dir: tool_context.spill_dir.clone(),
                 timeout: tool_context.timeout,
                 boundary,

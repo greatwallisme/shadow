@@ -448,7 +448,7 @@ v1 = 里程碑 M1-M4 的合集，对外一个 v1 版本号；内部按里程碑�
 | `stop` / `stop_failure` | 回合停止 | v1 |
 | `config_change` | 配置变更（生产者由合约 228 建立——reload 应用面 fire；veto 已退役） | v1 |
 | `notification` / `task_created` / `task_completed` / `file_changed` | 通知与工作区（合约 229 兑现：notification 挂审批点、task_created/completed 挂任务工具臂、file_changed 挂写前必读扫描） | v1（229） |
-| `cwd_changed` | 工作区（CC 有 `/cd` 原语+CwdChanged hook；shadow 需先建 `/cd`，另立合约 230） | 230 |
+| `cwd_changed` | 工作区（合约 230 兑现：`/cd` 原语成功臂生产，old_cwd/new_cwd payload、await 语义 CC 对齐） | v1（230） |
 | `worktree_create` / `worktree_remove` / `setup` / `teammate_idle` / `elicitation` / `elicitation_result` / `instructions_loaded` | 对齐 claude-code 扩展事件 | roadmap |
 
 #### 6.9.2 定义与匹配

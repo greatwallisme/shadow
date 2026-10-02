@@ -453,7 +453,8 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // Reload lines ride stderr (the protocol diagnostics channel); the
     // JSON-RPC outbound lane never carries them.
     let rpc_reload_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let mut reload_rx = crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
+    let (mut reload_rx, _reload_watcher_stop) =
+        crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
     let reload_context = Arc::clone(&wired_context);
     let reload_layers = session_layers.clone();
     let reload_shared =

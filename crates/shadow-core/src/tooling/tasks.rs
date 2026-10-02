@@ -424,7 +424,7 @@ fn require_session(ctx: &ToolContext, tool: &str) -> Result<PathBuf, ToolError> 
         tool: tool.to_owned(),
         message: e.to_string(),
     })?;
-    Ok(TaskStore::path(&ctx.cwd, &session_id))
+    Ok(TaskStore::path(&ctx.cwd.get(), &session_id))
 }
 
 fn args_of<T: for<'de> Deserialize<'de>>(

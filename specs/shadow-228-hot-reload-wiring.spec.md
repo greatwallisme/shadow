@@ -68,7 +68,10 @@ satisfies: [REQ-SHADOW-012]
   演进为 16 词汇全放行）；重载应用点经 shadow-hooks runner 派发（core 循环外，HookFace
   12 面不变——2026-10-02 合约 229 修订：词汇表 16→21、HookFace 随可达面扩至 19、
   三分区演进 19+2+0，本句「12 面不变」为 228 时点真值；core unreachable 清单注释语义演进为「由 228 reload face 在 core 外派发」
-  且自此为真）；派发走后台臂（184 F4 同形），钩子失败不阻塞重载应用、失败行进摘要；
+  且自此为真——2026-10-02 合约 230 修订：词汇表 21→22（增 `cwd_changed`，core
+  `set_working_dir` 单点生产）、三分区演进 20+2+0、core 直 fire 名册 8→9（无
+  `HookFace` 枚举变体，`fire_host_event` 派发）；/cd 成功臂对 extension watcher 重挂根
+  （旧 watcher 退役、新根重臂，根路径不再固定于启动目录））；派发走后台臂（184 F4 同形），钩子失败不阻塞重载应用、失败行进摘要；
   payload 携带变更摘要
 - **缓存联动**：skills/agents 层变更经提示重组装自然进入前缀指纹，`归因为 system-prompt 变更而非 server-side eviction`；
   Anthropic 预热走 provider 既有 `warm_up` API 首次生产接线（`warm_up_supported` 能力门），

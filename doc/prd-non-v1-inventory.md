@@ -27,7 +27,7 @@
 | 9b | 自定义 provider 扩展（Lua `registerProvider`：代理路由/自托管端点/OAuth-SSO/自定义流式 API） | §7.9:625 | 零实现 |
 | 9c | 网络代理（corporate proxy / API gateway，对齐 codex network proxy） | §7.9:627 | 零实现（provider 层无 proxy 配置；代码中 proxy 字样仅超时注释） |
 | 10 | SDK Python / TypeScript | §11.4:800 | 社区主导模式，官方不实现；官方提供物=协议规范（`docs/protocol/protocol.md` 已有）+ conformance 套件（Rust 侧已有 `shadow-sdk/src/conformance.rs`） |
-| 11 | Hooks 扩展事件两批 | §6.9.1:450-451 | M2+ 批 5 事件（notification/task_created/task_completed/cwd_changed/file_changed）与 roadmap 批 7 事件（worktree_create/worktree_remove/setup/teammate_idle/elicitation/elicitation_result/instructions_loaded）均未实现（shadow-hooks/shadow-protocol 无对应事件，代码核实） |
+| 11 | Hooks 扩展事件两批 | §6.9.1:450-451 | M2+ 批 5 事件已兑现：229 兑现 4 件（notification/task_created/task_completed/file_changed）、230 兑现 `cwd_changed`（随 `/cd` 原语）；roadmap 批 7 事件（worktree_create/worktree_remove/setup/teammate_idle/elicitation/elicitation_result/instructions_loaded）未实现（保持 roadmap） |
 | 12 | 全 provider Thinking 对齐 | §6.10:507 | 现状=v1 仅 DeepSeek 按 provider 能力（无显式 thinking 参数则忽略）；其余 provider 未对齐 |
 
 ## 三、明确不做（排除项）

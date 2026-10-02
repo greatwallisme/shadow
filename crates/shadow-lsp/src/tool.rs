@@ -410,7 +410,7 @@ fn resolve_path(ctx: &ToolContext, path: &str) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
-        ctx.cwd.join(path)
+        ctx.cwd.get().join(path)
     }
 }
 
@@ -737,7 +737,7 @@ async fn git_ignored_paths(
     if paths.is_empty() {
         return Some(std::collections::HashSet::new());
     }
-    let cwd = ctx.cwd.clone();
+    let cwd = ctx.cwd.get();
     let work = async move {
         // (original, canonical) pairs: the feed (and the partition's
         // classification) run on the canonical form, the caller's strings

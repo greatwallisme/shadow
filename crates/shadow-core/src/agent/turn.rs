@@ -354,7 +354,7 @@ impl AgentLoop {
             if self.take_pending_prompt_expansion() && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     message: Some(prompt.clone()),
-                    cwd: self.context.cwd.clone(),
+                    cwd: self.context.cwd.get(),
                     ..shadow_hooks::HookContext::default()
                 };
                 // AWAITED, not background: the expansion face is ordered
@@ -967,7 +967,7 @@ impl AgentLoop {
                 // bounded by `STOP_CONTINUATION_CAP` per turn.
                 let continuation = if self.hooks_installed() {
                     let context = shadow_hooks::HookContext {
-                        cwd: self.context.cwd.clone(),
+                        cwd: self.context.cwd.get(),
                         ..shadow_hooks::HookContext::default()
                     };
                     match self
@@ -1537,7 +1537,7 @@ impl AgentLoop {
                     let mut state = gate
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.activate_by_model_read(path, &self.context.cwd)
+                    state.activate_by_model_read(path, &self.context.cwd.get())
                 });
                 // The slot destructures by value: the event takes the fields
                 // without a second copy of each.
@@ -1816,7 +1816,7 @@ impl AgentLoop {
             if builtin_mutation && self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     tool_name: Some(call.tool_name.clone()),
-                    cwd: self.context.cwd.clone(),
+                    cwd: self.context.cwd.get(),
                     ..shadow_hooks::HookContext::default()
                 };
                 match call.tool_name.as_str() {
@@ -1846,7 +1846,7 @@ impl AgentLoop {
                 .join(", ");
             let context = shadow_hooks::HookContext {
                 message: Some(names),
-                cwd: self.context.cwd.clone(),
+                cwd: self.context.cwd.get(),
                 ..shadow_hooks::HookContext::default()
             };
             self.fire_face_background(super::hooks::HookFace::PostToolBatch, context);
@@ -2120,7 +2120,7 @@ impl AgentLoop {
         // The canonical cwd: `context.cwd` is trusted assembly input, but
         // the chain walk compares paths byte-wise, so both sides of the
         // comparison go through the same canonicalization (159 discipline).
-        let Ok(cwd) = std::fs::canonicalize(&self.context.cwd) else {
+        let Ok(cwd) = std::fs::canonicalize(self.context.cwd.get()) else {
             return;
         };
         for call in calls {
@@ -2195,7 +2195,7 @@ impl AgentLoop {
         let Some(tracker) = self.lazy_instructions.clone() else {
             return;
         };
-        let cwd = self.context.cwd.clone();
+        let cwd = self.context.cwd.get();
         // The chain collection is filesystem I/O (read_dir + reads): off
         // the async worker (contract 052's spawn_blocking discipline). The
         // tracker lock is taken INSIDE the blocking closure — a
@@ -2307,7 +2307,7 @@ impl AgentLoop {
         if !TaskStore::valid_session_id(&session_id) {
             return;
         }
-        let cwd = self.context.cwd.clone();
+        let cwd = self.context.cwd.get();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
             TaskStore::load(&TaskStore::path(&cwd, &session_id))
@@ -2378,7 +2378,7 @@ impl AgentLoop {
         if !self.registry.is_builtin("TaskCreate") {
             return;
         }
-        let cwd = self.context.cwd.clone();
+        let cwd = self.context.cwd.get();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2425,7 +2425,7 @@ impl AgentLoop {
         if !self.registry.is_builtin("TaskCreate") {
             return;
         }
-        let cwd = self.context.cwd.clone();
+        let cwd = self.context.cwd.get();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2528,7 +2528,7 @@ impl AgentLoop {
             if self.hooks_installed() {
                 let context = shadow_hooks::HookContext {
                     message: Some(file.path.display().to_string()),
-                    cwd: self.context.cwd.clone(),
+                    cwd: self.context.cwd.get(),
                     ..shadow_hooks::HookContext::default()
                 };
                 self.fire_face_background(super::hooks::HookFace::FileChanged, context);
@@ -2713,7 +2713,7 @@ impl AgentLoop {
             let context = shadow_hooks::HookContext {
                 message: Some(text.clone()),
                 command: Some(text.clone()),
-                cwd: self.context.cwd.clone(),
+                cwd: self.context.cwd.get(),
                 ..shadow_hooks::HookContext::default()
             };
             self.fire_face_background(super::hooks::HookFace::Notification, context);

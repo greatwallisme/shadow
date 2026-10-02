@@ -53,6 +53,10 @@ pub enum HookEvent {
     /// A watched file changed outside the agent (contract 229, backed by
     /// the read-before-write ledger scan).
     FileChanged,
+    /// The session working directory changed (contract 230, claude-code
+    /// parity: the `/cd` primitive is the single producer; the payload
+    /// carries the old and new directory).
+    CwdChanged,
 }
 
 impl HookEvent {
@@ -81,12 +85,13 @@ impl HookEvent {
             Self::TaskCreated => "task_created",
             Self::TaskCompleted => "task_completed",
             Self::FileChanged => "file_changed",
+            Self::CwdChanged => "cwd_changed",
         }
     }
 
     /// All v1 core events in declaration order.
     #[must_use]
-    pub fn all() -> [Self; 21] {
+    pub fn all() -> [Self; 22] {
         [
             Self::SessionStart,
             Self::SessionEnd,
@@ -109,6 +114,7 @@ impl HookEvent {
             Self::TaskCreated,
             Self::TaskCompleted,
             Self::FileChanged,
+            Self::CwdChanged,
         ]
     }
 }
@@ -123,7 +129,7 @@ impl HookEvent {
 /// beside [`HookEvent::all`] (same module-level convention as
 /// `allowed_decisions`).
 #[must_use]
-pub fn reachable_events() -> [HookEvent; 19] {
+pub fn reachable_events() -> [HookEvent; 20] {
     [
         HookEvent::SessionStart,
         HookEvent::UserPromptSubmit,
@@ -144,6 +150,7 @@ pub fn reachable_events() -> [HookEvent; 19] {
         HookEvent::TaskCreated,
         HookEvent::TaskCompleted,
         HookEvent::FileChanged,
+        HookEvent::CwdChanged,
     ]
 }
 
@@ -292,6 +299,12 @@ pub struct HookContext {
     pub command: Option<String>,
     /// Working directory for spawned hook processes.
     pub cwd: PathBuf,
+    /// The directory the session moved FROM (contract 230 `cwd_changed`
+    /// payload; `None` on every other event).
+    pub old_cwd: Option<PathBuf>,
+    /// The directory the session moved TO (contract 230 `cwd_changed`
+    /// payload; `None` on every other event).
+    pub new_cwd: Option<PathBuf>,
 }
 
 /// Which decision levers an event offers to its hooks (contract 079

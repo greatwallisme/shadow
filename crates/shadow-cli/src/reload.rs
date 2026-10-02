@@ -112,7 +112,7 @@ fn mode_string(mode: shadow_tui::render::PermissionMode) -> &'static str {
 )]
 pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome {
     let mut outcome = ReloadOutcome::default();
-    let cwd = face.tool_context.cwd.clone();
+    let cwd = face.tool_context.cwd.get();
 
     // ---- rescan: skills -------------------------------------------------
     // The typed rescan (2026-10-02 review fix): the class-rejection signal
@@ -404,37 +404,9 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
 
     // ---- cache linkage: Anthropic warm-up -------------------------------
     if outcome.prompt_changed {
-        let provider = face.agent.provider_handle();
-        if provider.warm_up_supported() {
-            // The legal prefix (2026-10-02 review fix): the live system
-            // prompt + the FULL tool table + a trailing user message — the
-            // shape real turns share (cache order tools → system →
-            // messages) and the 094 truncation accepts (a system-only
-            // request never reaches the wire). The call waits under a cap
-            // so its outcome surfaces as a line instead of vanishing with
-            // a discarded `let _` on the spawned task.
-            let request = face.agent.warm_up_request();
-            let run = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                provider.warm_up(&request),
-            )
-            .await;
-            match run {
-                Ok(Ok(())) => {
-                    outcome
-                        .infos
-                        .push("cache prefix rebuilt; warm-up completed".to_owned());
-                }
-                Ok(Err(error)) => outcome
-                    .warnings
-                    .push(format!("cache prefix rebuilt; warm-up failed: {error}")),
-                Err(_) => outcome
-                    .warnings
-                    .push("cache prefix rebuilt; warm-up timed out".to_owned()),
-            }
-        } else {
-            outcome.infos.push("cache prefix rebuilt".to_owned());
-        }
+        let (infos, warnings) = crate::run::warm_up_rebuilt_prefix(face.agent).await;
+        outcome.infos.extend(infos);
+        outcome.warnings.extend(warnings);
     }
 
     // ---- summary (built before the fire: the hook payload carries it) ---
@@ -545,10 +517,28 @@ pub(crate) fn watcher_relevant_path(cwd: &std::path::Path, path: &std::path::Pat
 /// and a gone thread closes the channel, which the consumer reads as the
 /// retire signal (one warning, arm disabled; never a hot select spin).
 /// Minimal never calls this (contract 207: zero background faces).
+/// The retire handle for one extension watcher (contract 230): `/cd`
+/// re-roots the watcher, and the OLD thread must stop watching the old
+/// tree — a lingering watcher would surface old-project changes as
+/// phantom reload signals against the NEW session root. Setting the flag
+/// retires the thread within one wait tick (≤30s); the channel-send
+/// failure path still retires it immediately when the receiver drops.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WatcherStop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl WatcherStop {
+    /// Retires the watched thread at its next loop check.
+    pub(crate) fn retire(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn spawn_extension_reload_watcher(
     cwd: std::path::PathBuf,
-) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+) -> (tokio::sync::mpsc::UnboundedReceiver<()>, WatcherStop) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = WatcherStop::default();
+    let flag = std::sync::Arc::clone(&stop.0);
     std::thread::spawn(move || {
         let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
             &cwd,
@@ -557,8 +547,16 @@ pub(crate) fn spawn_extension_reload_watcher(
             return;
         };
         loop {
+            // The retire check rides the same wait-tick cadence as the
+            // send-failure exit: one thread, one exit discipline.
+            if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             match watcher.wait_change(std::time::Duration::from_secs(30)) {
                 Ok(path) => {
+                    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     if watcher_relevant_path(&cwd, &path) && tx.send(()).is_err() {
                         return;
                     }
@@ -570,7 +568,7 @@ pub(crate) fn spawn_extension_reload_watcher(
             }
         }
     });
-    rx
+    (rx, stop)
 }
 
 #[cfg(test)]
@@ -791,11 +789,13 @@ mod tests {
             layers: None,
             baseline_skills: &[],
             config_text: Some(
-                &std::fs::read_to_string(context.cwd.join("shadow.toml")).unwrap_or_default(),
+                &std::fs::read_to_string(context.cwd.get().join("shadow.toml")).unwrap_or_default(),
             ),
             local_config_text: Some(
-                &std::fs::read_to_string(context.cwd.join(".shadow.local").join("shadow.toml"))
-                    .unwrap_or_default(),
+                &std::fs::read_to_string(
+                    context.cwd.get().join(".shadow.local").join("shadow.toml"),
+                )
+                .unwrap_or_default(),
             ),
             hinted_config_text: None,
             no_approve: false,
@@ -873,6 +873,77 @@ mod tests {
             prompt.contains("digs through archives"),
             "the rebuilt prompt carries the new agent listing: {prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reload_after_cd_scans_new_tree() {
+        // Contract 230: the reload face reads its scan root from the SHARED
+        // cwd slot — after a /cd move the rescan walks the NEW tree (the
+        // old tree's skill leaves the discovery set, the new tree's skill
+        // joins it).
+        const SKILL_FRESH: &str =
+            "---\nname: fresh-skill\ndescription: fresh description\n---\nbody\n";
+        let (old_root, _guard) = temp_root();
+        write(&old_root.join(".shadow/skills/stale/SKILL.md"), SKILL_V1);
+        let (agent, context) = build_session(&old_root);
+        let baseline = adopt_baseline(&agent, &context).await;
+        let (new_root, _guard2) = temp_root();
+        write(&new_root.join(".shadow/skills/fresh/SKILL.md"), SKILL_FRESH);
+        agent
+            .set_working_dir(new_root.clone())
+            .await
+            .expect("moves without hooks");
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let summary = &outcome.infos[0];
+        assert!(summary.contains("1 added"), "{summary}");
+        let applied = outcome.applied_skills.as_ref().expect("the class applies");
+        let names: Vec<&str> = applied.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(names.contains(&"fresh-skill"), "{names:?}");
+        assert!(
+            !names.contains(&"review-skill"),
+            "the old tree leaves the discovery set: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_reroots_extension_watcher() {
+        // Contract 230: the /cd move re-roots the extension watcher — the
+        // retired OLD watcher surfaces no signal for an old-tree event,
+        // while the NEW watcher signals for a new-tree event. Both trees
+        // and files exist BEFORE the spawns: an event raised on a directory
+        // notify has not subscribed yet would never surface (the fresh-dir
+        // create races the inotify registration).
+        const SKILL_FRESH: &str =
+            "---\nname: fresh-skill\ndescription: fresh description\n---\nbody\n";
+        const SKILL_FRESH_V2: &str =
+            "---\nname: fresh-skill\ndescription: v2 fresh description\n---\nbody\n";
+        let (old_root, _guard) = temp_root();
+        write(&old_root.join(".shadow/skills/stale/SKILL.md"), SKILL_V1);
+        let (new_root, _guard2) = temp_root();
+        write(&new_root.join(".shadow/skills/fresh/SKILL.md"), SKILL_FRESH);
+        let (mut old_rx, old_stop) = spawn_extension_reload_watcher(old_root.clone());
+        old_stop.retire();
+        let (mut new_rx, _new_stop) = spawn_extension_reload_watcher(new_root.clone());
+        // The detection thread registers its inotify watch asynchronously:
+        // settle past the spawn window (the same discipline the 019 wiring
+        // test uses).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // An old-tree event wakes the retired thread, which exits on its
+        // flag check WITHOUT sending.
+        write(&old_root.join(".shadow/skills/stale/SKILL.md"), SKILL_V1);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(
+            old_rx.try_recv().is_err(),
+            "the retired watcher stays silent for old-tree events"
+        );
+        // The new-root watcher signals for a new-tree edit.
+        write(
+            &new_root.join(".shadow/skills/fresh/SKILL.md"),
+            SKILL_FRESH_V2,
+        );
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(10), new_rx.recv()).await;
+        assert_eq!(signal, Ok(Some(())), "the new root watches its tree");
     }
 
     #[tokio::test]
@@ -1425,7 +1496,7 @@ mod tests {
         // is retired at the source).
         let (cwd, _guard) = temp_root();
         let gone = cwd.join("does-not-exist");
-        let mut rx = spawn_extension_reload_watcher(gone);
+        let (mut rx, _stop) = spawn_extension_reload_watcher(gone);
         let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
         assert_eq!(
             received.expect("the closed channel resolves promptly"),
@@ -1700,7 +1771,7 @@ mod tests {
         let gate = context.permission.as_ref().expect("gate installed");
         let before = gate.evaluate("touch marker");
         let baseline = adopt_baseline(&agent, &context).await;
-        let mut rx = spawn_extension_reload_watcher(cwd.clone());
+        let (mut rx, _stop) = spawn_extension_reload_watcher(cwd.clone());
         // The detection thread registers its inotify watch asynchronously:
         // settle past the spawn window so the edit lands on a live watch
         // (the same within-window discipline the 019 wiring test uses).

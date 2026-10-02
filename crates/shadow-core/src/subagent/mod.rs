@@ -531,7 +531,7 @@ impl SubagentRuntime {
             &spec.permission_mode,
         ));
         let mut child_context =
-            ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
+            ToolContext::new(self.context.cwd.get(), self.context.spill_dir.clone());
         child_context.permission = Some(gate);
         child_context.approval.clone_from(&self.context.approval);
         child_context.sandbox.clone_from(&self.context.sandbox);
@@ -1135,7 +1135,8 @@ impl SubagentRuntime {
             .map(|(n, d)| (n.as_str(), d.as_str()))
             .collect();
         let agents_listing = crate::prompt::agents_listing_layer(&agent_refs);
-        let cwd = self.context.cwd.to_string_lossy();
+        let cwd_path = self.context.cwd.get();
+        let cwd = cwd_path.to_string_lossy();
         // The definition body rides the composer's own content-layer slot
         // (the trusted-instructions layer, boundary-wrapped by the markers
         // like any injected text) — no side composition rule is invented.

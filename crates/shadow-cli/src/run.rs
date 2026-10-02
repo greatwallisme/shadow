@@ -2897,6 +2897,40 @@ pub(crate) fn rebuild_prompt_for_late_toolset(
     )
 }
 
+/// The cache-linkage warm-up after a rebuilt prefix (contract 228 face,
+/// shared by `/reload` and `/cd` — 2026-10-02 contract 230 extraction):
+/// the legal prefix request (live system prompt + FULL tool table + a
+/// trailing user message — the shape real turns share and the 094
+/// truncation accepts) under a 10s cap, the outcome surfaced as lines
+/// instead of vanishing with a discarded `let _`. Returns
+/// `(infos, warnings)` for the caller's timeline notices.
+pub(crate) async fn warm_up_rebuilt_prefix(agent: &AgentLoop) -> (Vec<String>, Vec<String>) {
+    let provider = agent.provider_handle();
+    if !provider.warm_up_supported() {
+        return (vec!["cache prefix rebuilt".to_owned()], Vec::new());
+    }
+    let request = agent.warm_up_request();
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.warm_up(&request),
+    )
+    .await;
+    match run {
+        Ok(Ok(())) => (
+            vec!["cache prefix rebuilt; warm-up completed".to_owned()],
+            Vec::new(),
+        ),
+        Ok(Err(error)) => (
+            Vec::new(),
+            vec![format!("cache prefix rebuilt; warm-up failed: {error}")],
+        ),
+        Err(_) => (
+            Vec::new(),
+            vec!["cache prefix rebuilt; warm-up timed out".to_owned()],
+        ),
+    }
+}
+
 /// Composes the session system prompt over an already-resolved layer triple
 /// (the trusted `[project] instructions` text, the rendered AGENTS.md chain,
 /// and the memory index layer — contract 160's compose parameter, the ONLY
@@ -2934,7 +2968,12 @@ fn compose_session_prompt(
     let full_snapshot;
     let minimal_cwd;
     let (cwd, date, environment) = if minimal {
-        minimal_cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+        minimal_cwd = agent
+            .tool_context()
+            .cwd
+            .get()
+            .to_string_lossy()
+            .into_owned();
         (minimal_cwd.as_str(), agent.frozen_session_date(), None)
     } else {
         full_snapshot = agent.frozen_prompt_context();
@@ -3017,7 +3056,7 @@ pub(crate) fn apply_project_instructions_with_globals(
         )));
     }
     let project_context =
-        project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
+        project_context_layer_or_warn(&agent.tool_context().cwd.get(), global_dir, trusted);
     // 用户定夺·CC 对齐 (contract 023/159, 2026-09-27): freeze the SAME
     // composed string into the tool context's shared slot so every
     // subagent child prefix renders the project instructions the parent
@@ -3027,7 +3066,7 @@ pub(crate) fn apply_project_instructions_with_globals(
         .tool_context()
         .set_project_context(project_context.clone());
     let (skills, skill_warnings, discovered) =
-        skills_layer_with_diagnostics(&agent.tool_context().cwd, skills_global_dir, trusted);
+        skills_layer_with_diagnostics(&agent.tool_context().cwd.get(), skills_global_dir, trusted);
     for warning in &skill_warnings {
         err_out(warning);
     }
@@ -3870,7 +3909,13 @@ pub async fn run(
     // run's session. A failure is a warning line, never a blocked exit.
     if session_id.is_some()
         && let Err(reason) = agent
-            .fire_host_event(shadow_hooks::HookEvent::SessionEnd)
+            .fire_host_event(
+                shadow_hooks::HookEvent::SessionEnd,
+                shadow_hooks::HookContext {
+                    cwd: agent.tool_context().cwd.get(),
+                    ..shadow_hooks::HookContext::default()
+                },
+            )
             .await
     {
         err_out(format!("shadow: warning: session_end hook: {reason}"));
@@ -5216,14 +5261,14 @@ mod tests {
 
     #[test]
     fn test_reachable_hook_events_still_accepted() {
-        // Contract 184 F2 (229 evolution): the WHOLE vocabulary resolves —
-        // nineteen reachable events plus the two externally produced ones
+        // Contract 184 F2 (230 evolution): the WHOLE vocabulary resolves —
+        // twenty reachable events plus the two externally produced ones
         // (the rejection set is empty).
         let reachable: Vec<&str> = shadow_hooks::HookEvent::all()
             .into_iter()
             .map(shadow_hooks::HookEvent::as_str)
             .collect();
-        assert_eq!(reachable.len(), 21);
+        assert_eq!(reachable.len(), 22);
         for event in reachable {
             let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
                 .with_global(

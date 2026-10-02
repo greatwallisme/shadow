@@ -127,6 +127,13 @@ pub enum Builtin {
     /// primitive with no production rescan); this builtin only serves
     /// non-interactive dispatchers with the usage summary.
     Reload,
+    /// `/cd <path>`: change the session working directory (contract 230,
+    /// claude-code parity). Host-driven like `/effort` — the interactive
+    /// loop intercepts the line at `route_submit`, validates and applies
+    /// the move through the shared cwd slot and fires `cwd_changed`; this
+    /// builtin only serves non-interactive dispatchers with the usage
+    /// summary.
+    Cd,
 }
 
 impl Builtin {
@@ -145,6 +152,7 @@ impl Builtin {
             Self::Rewind => "Rewind files and/or conversation to a checkpoint",
             Self::Experimental => "Browse and toggle experimental feature flags",
             Self::Reload => "Rescan skills, agents, permissions and hooks",
+            Self::Cd => "Change the session working directory",
         }
     }
 }
@@ -169,6 +177,7 @@ impl CommandDispatcher {
         dispatcher.register("rewind", Command::Builtin(Builtin::Rewind));
         dispatcher.register("experimental", Command::Builtin(Builtin::Experimental));
         dispatcher.register("reload", Command::Builtin(Builtin::Reload));
+        dispatcher.register("cd", Command::Builtin(Builtin::Cd));
         dispatcher
     }
 
@@ -324,6 +333,13 @@ impl CommandDispatcher {
                 // interactive loop (it holds the session handles); a
                 // non-interactive dispatcher has nothing to reload into.
                 "reload: interactive only — run /reload in the session to rescan skills, agents, permissions and hooks"
+                    .to_owned(),
+            ),
+            Builtin::Cd => CommandResult::Output(
+                // Contract 230: the cwd slot lives on the interactive
+                // session's tool context; a non-interactive dispatcher has
+                // no session directory to move.
+                "cd: interactive only — run /cd <path> in the session to change the working directory; /cd alone shows the current one"
                     .to_owned(),
             ),
         }

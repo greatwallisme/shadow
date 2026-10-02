@@ -2105,7 +2105,9 @@ fn test_minimal_session_never_arms_reload_watcher() {
     )
     .expect("interactive source reads");
     assert!(
-        source.contains("let reload_signal_rx = if startup_profile.is_minimal() {"),
+        source.contains(
+            "let (reload_signal_rx, reload_watcher_stop) = if startup_profile.is_minimal() {"
+        ),
         "the watcher spawn is gated on the Minimal profile"
     );
     assert!(
@@ -2174,6 +2176,46 @@ fn test_prd_and_contract_notes_match_229_semantics() {
         assert!(
             flat.contains("2026-10-02 合约 229 修订"),
             "{name} carries the 229 revision note"
+        );
+    }
+}
+
+#[test]
+fn test_prd_and_inventory_notes_match_230_semantics() {
+    // Contract 230: the PRD §6.9.1 cwd_changed row and the non-v1
+    // inventory's M2+ batch row tell the POST-230 truth, and the touched
+    // contracts carry the revision notes — a doc drift back to the
+    // "另立合约 230" pending wording fails this guard like any code
+    // regression.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let prd = std::fs::read_to_string(root.join("doc/prd.md")).expect("prd reads");
+    assert!(
+        prd.contains("合约 230 兑现：`/cd` 原语成功臂生产"),
+        "the cwd_changed row names the 230 producer"
+    );
+    let inventory =
+        std::fs::read_to_string(root.join("doc/prd-non-v1-inventory.md")).expect("inventory reads");
+    let flat = inventory.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("230 兑现 `cwd_changed`"),
+        "the inventory marks the cwd_changed delivery"
+    );
+    assert!(
+        flat.contains("roadmap 批 7 事件"),
+        "the roadmap batch stays honestly unimplemented"
+    );
+    for name in ["shadow-013-hooks-system", "shadow-228-hot-reload-wiring"] {
+        let path = root.join("specs").join(format!("{name}.spec.md"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("2026-10-02 合约 230 修订"),
+            "{name} carries the 230 revision note"
         );
     }
 }

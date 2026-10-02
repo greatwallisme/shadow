@@ -841,6 +841,12 @@ async fn run_process(
     if let Some(cmd) = &context.command {
         command.env("SHADOW_COMMAND", cmd);
     }
+    if let Some(old) = &context.old_cwd {
+        command.env("SHADOW_OLD_CWD", old);
+    }
+    if let Some(new) = &context.new_cwd {
+        command.env("SHADOW_NEW_CWD", new);
+    }
     // The env whitelist: only the listed variables from the parent process.
     for name in allowed_env_vars {
         if let Some(value) = env.get(name) {
@@ -854,6 +860,8 @@ async fn run_process(
         "message": context.message,
         "command": context.command,
         "cwd": context.cwd,
+        "old_cwd": context.old_cwd,
+        "new_cwd": context.new_cwd,
     });
     let mut child = command
         .spawn()
@@ -1053,6 +1061,8 @@ impl AsyncTask {
             message: self.message.clone(),
             command: self.command.clone(),
             cwd: self.cwd.clone(),
+            old_cwd: None,
+            new_cwd: None,
         };
         let (exit_code, _stdout, stderr) = run_command_kind(
             &self.command_kind,

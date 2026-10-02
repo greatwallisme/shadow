@@ -322,7 +322,9 @@ pub struct AgentLoop {
     /// every recomposition (the 062/159 fingerprint rebuild re-composes the
     /// prompt but must never re-collect — re-collection would let an
     /// on-disk change like a removed `.git` flip a session-stable field
-    /// mid-session and break the frozen prefix).
+    /// mid-session and break the frozen prefix). The ONE sanctioned
+    /// overwrite is contract 230's `set_working_dir`: the operator moved
+    /// the session, so the snapshot rebuilds for the new directory.
     environment_memo: Arc<RwLock<Option<crate::prompt::SessionPromptContext>>>,
     /// The session-frozen LOCAL calendar day (review fix PR-3): read once
     /// at the first prompt composition and reused verbatim — the prompt
@@ -987,7 +989,7 @@ impl AgentLoop {
             .write()
             .expect("environment memo lock");
         memo.get_or_insert_with(|| {
-            let mut context = crate::prompt::collect_context(self.context.cwd.as_path());
+            let mut context = crate::prompt::collect_context(&self.context.cwd.get());
             // The date stamp lives INSIDE the insertion closure (review
             // round fix): the collect_context clock read is overwritten once
             // at insert and never again — the memo keeps write-once
@@ -1006,6 +1008,46 @@ impl AgentLoop {
     pub fn frozen_session_date(&self) -> chrono::NaiveDate {
         let mut memo = self.date_memo.write().expect("date memo lock");
         *memo.get_or_insert_with(crate::prompt::assembly_local_date)
+    }
+
+    /// Re-points the session working directory (contract 230, the core half
+    /// of the `/cd` apply face): the shared cwd slot flips — every
+    /// outstanding `ToolContext` clone sees the new directory at its next
+    /// read — and the frozen environment memo RE-COLLECTS for the new
+    /// directory. The re-collection is the one sanctioned exception to the
+    /// write-once memo: the operator explicitly moved the session, so the
+    /// prompt tail's session-stable facts (cwd render, git-repository flag,
+    /// tool hints) are rebuilt on purpose and the next composed prompt
+    /// re-stabilizes on the new prefix. The LOCAL date stays session-frozen
+    /// (one clock read per session, review fix PR-3 — the memo is stamped
+    /// from [`Self::frozen_session_date`], never a fresh read).
+    ///
+    /// Returns the old directory on success. The `cwd_changed` face fires
+    /// awaited with the old/new payload and the hook process rooted at the
+    /// NEW directory (CC `await onCwdChangedForHooks`); a hook failure or
+    /// the 10s cap returns `Err` AFTER the swap is durable — the caller
+    /// renders the warning, the directory change is never rolled back.
+    pub async fn set_working_dir(
+        &self,
+        dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, String> {
+        let old = self.context.cwd.get();
+        self.context.cwd.set(dir.clone());
+        let mut context = crate::prompt::collect_context(&dir);
+        context.date = self.frozen_session_date();
+        *self
+            .environment_memo
+            .write()
+            .expect("environment memo lock") = Some(context);
+        let hook_context = shadow_hooks::HookContext {
+            cwd: dir.clone(),
+            old_cwd: Some(old.clone()),
+            new_cwd: Some(dir),
+            ..shadow_hooks::HookContext::default()
+        };
+        self.fire_host_event(shadow_hooks::HookEvent::CwdChanged, hook_context)
+            .await?;
+        Ok(old)
     }
 
     /// The session-date slot itself (review round fix): production wiring
@@ -8909,6 +8951,278 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_set_working_dir_swaps_cwd_for_tool_execution() {
+        // Contract 230: the /cd move re-points the shared cwd slot — tools
+        // execute against the NEW directory (claude-code parity: the tools
+        // follow the session cwd).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("elsewhere");
+        std::fs::create_dir(&target).expect("target dir");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "moved",
+            vec![vec![text_chunk("x")]],
+        ));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        let old = agent
+            .set_working_dir(target.clone())
+            .await
+            .expect("moves without hooks");
+        assert_eq!(old, cwd, "the old directory rides back");
+        assert_eq!(agent.tool_context().cwd.get(), target);
+        let bash = agent.registry().get("bash").expect("bash registered");
+        let out = bash
+            .run(
+                agent.tool_context(),
+                serde_json::json!({ "command": "pwd" }),
+            )
+            .await
+            .expect("pwd runs");
+        assert!(
+            out.text.contains(target.to_string_lossy().as_ref()),
+            "the tool executes in the NEW directory: {}",
+            out.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_child_context_after_cd_uses_new_cwd() {
+        // Contract 230: child_context_for reads the SHARED slot — a spawn
+        // after the move roots the child in the new directory (a move
+        // mid-child never retro-affects a running one: the child context is
+        // a spawn-time snapshot).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("after");
+        std::fs::create_dir(&target).expect("target dir");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let base = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let runtime = crate::subagent::SubagentRuntime::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::clone(&base),
+        );
+        let spec = crate::subagent::SubagentSpec::new("general-purpose");
+        let before = runtime.child_context_for(&spec, 0);
+        assert_eq!(before.cwd.get(), cwd);
+        base.cwd.set(target.clone());
+        let after = runtime.child_context_for(&spec, 0);
+        assert_eq!(after.cwd.get(), target, "the child spawn reads the slot");
+    }
+
+    #[tokio::test]
+    async fn test_cd_rebuilds_frozen_prompt_context() {
+        // Contract 230: the move RE-COLLECTS the frozen environment memo —
+        // the one sanctioned overwrite. The cwd render follows the new
+        // directory and the environment block re-reads its facts (a git
+        // repository flag flips with the move).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("repo");
+        std::fs::create_dir(&target).expect("target dir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&target)
+            .output()
+            .expect("git runs");
+        assert!(init.status.success(), "git init succeeds in the fixture");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "moved",
+            vec![vec![text_chunk("x")]],
+        ));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        let before = agent.frozen_prompt_context();
+        assert!(!before.environment.is_git_repository);
+        agent
+            .set_working_dir(target.clone())
+            .await
+            .expect("moves without hooks");
+        let after = agent.frozen_prompt_context();
+        assert_eq!(after.cwd, target.to_string_lossy().as_ref());
+        assert!(
+            after.environment.is_git_repository,
+            "the environment block re-collected for the new directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_rebuild_marks_system_prompt_changed() {
+        // Contract 230: after the move and re-assembly, the prefix
+        // fingerprint's system-prompt section moves while the conversation
+        // stays put — the attribution face a cache break reports is
+        // SystemPromptChanged, never a conversation drift.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("moved");
+        std::fs::create_dir(&target).expect("target dir");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "moved",
+            vec![vec![text_chunk("x")]],
+        ));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.toolset_changed_rebuild(format!(
+            "session base\nCurrent working directory: {}",
+            cwd.display()
+        ));
+        let before = agent.prefix_fingerprint(&[]);
+        agent
+            .set_working_dir(target.clone())
+            .await
+            .expect("moves without hooks");
+        agent.toolset_changed_rebuild(format!(
+            "session base\nCurrent working directory: {}",
+            target.display()
+        ));
+        let after = agent.prefix_fingerprint(&[]);
+        assert_ne!(
+            before.system_prompt, after.system_prompt,
+            "the rebuilt prompt moves the system-prompt section"
+        );
+        assert_eq!(
+            before.conversation, after.conversation,
+            "the move alone never drifts the conversation tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_fires_cwd_changed_once_with_old_new_payload() {
+        // Contract 230: the move fires cwd_changed AWAITED exactly once —
+        // the hook stdin JSON carries the old/new payload and the hook
+        // process runs rooted at the NEW directory.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("there");
+        std::fs::create_dir(&target).expect("target dir");
+        let record = cwd.join("cwd-changed.json");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::CwdChanged,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat > {}",
+                record.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new({
+            let mut registry_hooks = shadow_hooks::HookRegistry::new();
+            registry_hooks.add(shadow_hooks::Hook::new(spec));
+            registry_hooks
+        })));
+        agent
+            .set_working_dir(target.clone())
+            .await
+            .expect("the move succeeds when the hook succeeds");
+        let recorded = wait_for_marker(&record, 1).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(recorded.trim()).expect("one JSON document");
+        assert_eq!(payload["event"], "cwd_changed");
+        assert_eq!(payload["old_cwd"], cwd.to_string_lossy().as_ref());
+        assert_eq!(payload["new_cwd"], target.to_string_lossy().as_ref());
+        assert_eq!(
+            payload["cwd"],
+            target.to_string_lossy().as_ref(),
+            "the hook process is rooted at the NEW directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_succeeds_when_cwd_changed_hook_fails() {
+        // Contract 230: a failing cwd_changed hook never rolls the move
+        // back — the swap is durable and the failure surfaces through the
+        // return value (the route arm's warning line).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("still-there");
+        std::fs::create_dir(&target).expect("target dir");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::CwdChanged,
+            shadow_hooks::HookCommand::Command(hook_shell_argv("exit 1")),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new({
+            let mut registry_hooks = shadow_hooks::HookRegistry::new();
+            registry_hooks.add(shadow_hooks::Hook::new(spec));
+            registry_hooks
+        })));
+        let result = agent.set_working_dir(target.clone()).await;
+        assert!(result.is_err(), "the hook failure rides the return value");
+        assert_eq!(
+            agent.tool_context().cwd.get(),
+            target,
+            "the failed hook never rolls the move back"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_without_hooks_skips_cwd_changed_fire() {
+        // Contract 230: no hooks installed — the fire is a slot-empty
+        // bypass and the move completes unchanged.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("plain");
+        std::fs::create_dir(&target).expect("target dir");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "plain",
+            vec![vec![text_chunk("x")]],
+        ));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        assert!(agent.hook_runner().is_none(), "no hooks armed");
+        agent
+            .set_working_dir(target.clone())
+            .await
+            .expect("moves without hooks");
+        assert_eq!(agent.tool_context().cwd.get(), target);
+    }
+
+    #[test]
+    fn test_hook_face_partitions_match_cwd_changed_addition() {
+        // Contract 230: cwd_changed joins the reachable set through the
+        // direct-fire roster — a core production site (`set_working_dir`),
+        // no anchor mapping (no EventKind exists for it), and the config
+        // resolver accepts the section.
+        assert!(shadow_hooks::reachable_events().contains(&shadow_hooks::HookEvent::CwdChanged));
+        assert!(
+            !shadow_config::hooks_unreachable_events().contains(&"cwd_changed"),
+            "the config resolver accepts cwd_changed"
+        );
+        let kind = EventKind::Steer {
+            instruction: "x".to_owned(),
+        };
+        assert_eq!(
+            super::hooks::hook_face_for(&kind),
+            None,
+            "no EventKind maps to the direct-fired face"
+        );
+    }
+
+    #[tokio::test]
     async fn test_post_tool_batch_fires_once_per_batch_with_tool_names() {
         // Contract 229: one batch of parallel calls fires post_tool_batch
         // exactly once, after the batch resolves and before the next
@@ -13492,7 +13806,7 @@ mod tests {
         // reachable from at least one EventKind, the mapping is total over
         // EventKind (no panic arms), and the streaming/bookkeeping kinds
         // intentionally map to no hook.
-        // Every core face's event() resolves into the 21-event vocabulary
+        // Every core face's event() resolves into the 22-event vocabulary
         // (contract 229: the face enum carries all NINETEEN reachable
         // events, direct-fired ones included).
         let faces = [
@@ -13516,12 +13830,20 @@ mod tests {
             super::hooks::HookFace::TaskCompleted,
             super::hooks::HookFace::FileChanged,
         ];
-        let produced: std::collections::HashSet<&'static str> =
-            faces.iter().map(|face| face.event().as_str()).collect();
+        // Contract 230: `cwd_changed` is direct-fired from core's
+        // `set_working_dir` through `fire_host_event` (the session_end
+        // family) — no `HookFace` variant, no anchor mapping; the face IS
+        // the core production site.
+        let direct_host_fired = ["cwd_changed"];
+        let produced: std::collections::HashSet<&'static str> = faces
+            .iter()
+            .map(|face| face.event().as_str())
+            .chain(direct_host_fired)
+            .collect();
         for event in shadow_hooks::HookEvent::all() {
             let name = event.as_str();
-            // Contract 229: every vocabulary event has a producer. The
-            // nineteen reachable events each carry a core face; the two
+            // Contract 229/230: every vocabulary event has a producer. The
+            // twenty reachable events each carry a core face; the two
             // externally produced ones (`config_change` since contract 228's
             // reload apply face, `session_end` since 229's host exit
             // funnels) fire through `shadow_hooks`'s
@@ -14625,6 +14947,7 @@ mod tests {
             shadow_hooks::HookEvent::TaskCreated,
             shadow_hooks::HookEvent::TaskCompleted,
             shadow_hooks::HookEvent::FileChanged,
+            shadow_hooks::HookEvent::CwdChanged,
         ];
         let all: Vec<&'static str> = shadow_hooks::HookEvent::all()
             .into_iter()
@@ -14736,7 +15059,8 @@ mod tests {
                     | shadow_hooks::HookEvent::Notification
                     | shadow_hooks::HookEvent::TaskCreated
                     | shadow_hooks::HookEvent::TaskCompleted
-                    | shadow_hooks::HookEvent::FileChanged => EventKind::Steer {
+                    | shadow_hooks::HookEvent::FileChanged
+                    | shadow_hooks::HookEvent::CwdChanged => EventKind::Steer {
                         instruction: "x".to_owned(),
                     },
                 };

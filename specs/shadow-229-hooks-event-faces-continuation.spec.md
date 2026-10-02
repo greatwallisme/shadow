@@ -63,6 +63,12 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
   §6.9.1 事件表状态注记 v1 面兑现与 M2+ 五事件于 229 兑现（`cwd_changed` 待 230）；
   §6.9.4 `post_tool_use` 措辞改 additionalContext feedback、`stop` 语义补 continuation
   与连续帽；§6.9.8 验收行同步。
+- **2026-10-02 合约 230 修订注**：词汇表随 `cwd_changed` 演进 21→22（三分区 20+2+0，
+  `/cd` 原语生产）；本约三个计数场景的选择器随词汇表换绑——
+  `test_hook_event_vocabulary_is_twenty_two`、
+  `test_partition_is_twenty_reachable_two_external_zero_unreachable`、
+  `test_hooks_config_accepts_all_twenty_two_events`——场景正文里的 21/19 计数为
+  229 时点真值，兑现断言以换绑后测试为准。
 - **触达合约修订注**：`shadow-013`（事件集 21+stop 语义演进）、`shadow-079`（决策矩阵：
   stop 可阻断、post_tool_use `can_feedback`、DecisionSet 第四字段——推翻「stop 恒
   continue」）、`shadow-184`（F1 awaited stop 臂消费 verdict 演进）、`shadow-228`
@@ -101,7 +107,7 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
 场景: 词汇表恰 21 个事件
   标签: critical
   测试:
-    过滤: test_hook_event_vocabulary_is_twenty_one
+    过滤: test_hook_event_vocabulary_is_twenty_two
     层级: 单元
   假设 `HookEvent` 枚举
   当 取 `all()` 全表并逐一 `as_str`
@@ -110,7 +116,7 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
 
 场景: 三分区 19+2+0 零重叠
   测试:
-    过滤: test_partition_is_nineteen_reachable_two_external_zero_unreachable
+    过滤: test_partition_is_twenty_reachable_two_external_zero_unreachable
     层级: 单元
   假设 词汇表 21 事件
   当 取 `reachable_events` 与 `externally_produced_events` 两集
@@ -173,7 +179,7 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
 
 场景: 全部 21 事件可配置
   测试:
-    过滤: test_hooks_config_accepts_all_twenty_one_events
+    过滤: test_hooks_config_accepts_all_twenty_two_events
     层级: 单元
   假设 shadow-config 装载器
   当 对 21 个事件逐一解析 `[hooks.<event>]` 段

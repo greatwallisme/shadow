@@ -8,6 +8,7 @@
 //!
 //! stdout keeps data; progress and interactive output go to stderr.
 
+mod cd;
 mod completion;
 pub mod editing;
 pub mod history;

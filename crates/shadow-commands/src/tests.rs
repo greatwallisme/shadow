@@ -213,16 +213,22 @@ fn test_prompt_command_carries_description_and_required() {
         )),
         "the menu entry carries the description: {entries:?}"
     );
-    let Some(Command::McpPrompt {
-        arg_names,
-        required_names,
-        ..
-    }) = dispatcher.get(&mcp_prompt_command_name("docs", "translate"))
-    else {
-        unreachable!("the prompt node resolves");
-    };
-    assert_eq!(arg_names.len(), 2, "both declared arguments ride the node");
-    assert_eq!(required_names, &vec!["text".to_owned()]);
+    match dispatcher.get(&mcp_prompt_command_name("docs", "translate")) {
+        Some(Command::McpPrompt {
+            arg_names,
+            required_names,
+            ..
+        }) => {
+            assert_eq!(arg_names.len(), 2, "both declared arguments ride the node");
+            assert_eq!(required_names, &vec!["text".to_owned()]);
+        }
+        // The assertion above pins the entry's presence, so this arm is
+        // only reachable if that pin itself broke — fail through it.
+        other => assert!(
+            matches!(other, Some(Command::McpPrompt { .. })),
+            "the prompt node resolves: {other:?}"
+        ),
+    }
 }
 
 #[test]
@@ -260,4 +266,17 @@ fn test_reload_t0_reports_usage_contract() {
         .output()
         .expect("the usage contract is an Output result");
     assert!(text.contains("reload: interactive only"), "{text}");
+}
+
+#[test]
+fn test_cd_builtin_reports_usage_contract() {
+    // Contract 230: the cwd slot lives on the interactive session's tool
+    // context — a non-interactive dispatcher reports the usage contract and
+    // never moves a directory (the /reload sibling shape).
+    let dispatcher = CommandDispatcher::new();
+    let result = dispatcher.dispatch_line("/cd /tmp");
+    let text = result
+        .output()
+        .expect("the usage contract is an Output result");
+    assert!(text.contains("cd: interactive only"), "{text}");
 }

@@ -558,7 +558,9 @@ impl AgentLoop {
             tool_input: kind.tool_call_arguments().cloned(),
             message: None,
             command: None,
-            cwd: self.context.cwd.clone(),
+            cwd: self.context.cwd.get(),
+            old_cwd: None,
+            new_cwd: None,
         };
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
@@ -857,20 +859,23 @@ impl AgentLoop {
     }
 
     /// Fires one host-produced hook event (contract 229: `session_end`
-    /// from the CLI exit funnels). Awaited under a 10s cap — the host's own
+    /// from the CLI exit funnels; contract 230: `cwd_changed` from the
+    /// `/cd` apply face). Awaited under a 10s cap — the host's own
     /// exit path waits at most that long, and a failure (failed run or cap)
-    /// is REPORTED for a warning line, never blocking the exit itself. A
+    /// is REPORTED for a warning line, never blocking the exit itself. The
+    /// caller builds the context (the payload fields are event-specific —
+    /// `cwd_changed` carries `old_cwd`/`new_cwd`). A
     /// session without hooks is a no-op `Ok`.
     ///
     /// The trail still records the runs, so `--debug` and the exit-time
     /// diagnostics see the fire exactly like every awaited face.
-    pub async fn fire_host_event(&self, event: shadow_hooks::HookEvent) -> Result<(), String> {
+    pub async fn fire_host_event(
+        &self,
+        event: shadow_hooks::HookEvent,
+        context: shadow_hooks::HookContext,
+    ) -> Result<(), String> {
         let Some(runner) = slot_read(&self.hooks) else {
             return Ok(());
-        };
-        let context = shadow_hooks::HookContext {
-            cwd: self.context.cwd.clone(),
-            ..shadow_hooks::HookContext::default()
         };
         let run = tokio::time::timeout(
             std::time::Duration::from_secs(10),

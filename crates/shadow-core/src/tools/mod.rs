@@ -536,10 +536,46 @@ pub struct WebSearchTarget {
     pub base_url: String,
 }
 
+/// The shared working-directory slot (contract 230): an `Arc<RwLock<PathBuf>>`
+/// so the `/cd` apply face re-points the directory ONCE and every outstanding
+/// [`ToolContext`] clone (orchestrator per-call clones, the subagent runtime's
+/// base, the CLI's reload face) reads the CURRENT value at call time — the
+/// `session_id` cell discipline applied to the last plain session field.
+#[derive(Debug, Clone)]
+pub struct CwdSlot(Arc<std::sync::RwLock<PathBuf>>);
+
+impl CwdSlot {
+    /// A slot rooted at `dir`.
+    #[must_use]
+    pub fn new(dir: PathBuf) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(dir)))
+    }
+
+    /// The current directory snapshot (clone, so the read never holds the
+    /// lock across the caller's work).
+    #[must_use]
+    pub fn get(&self) -> PathBuf {
+        self.0.read().map_or_else(
+            |poisoned| poisoned.into_inner().clone(),
+            |guard| guard.clone(),
+        )
+    }
+
+    /// Re-points the directory (contract 230 `/cd`; the caller is the
+    /// idle-only apply face). A poisoned lock RECOVERS through `into_inner`
+    /// — the same one-panicked-holder discipline as the hook slot.
+    pub fn set(&self, dir: PathBuf) {
+        match self.0.write() {
+            Ok(mut guard) => *guard = dir,
+            Err(poisoned) => *poisoned.into_inner() = dir,
+        }
+    }
+}
+
 /// Shared context handed to every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
-    pub cwd: PathBuf,
+    pub cwd: CwdSlot,
     pub spill_dir: PathBuf,
     pub permission: Option<Arc<dyn PermissionGate>>,
     /// Interactive approval gate for ask verdicts (contract 153): `None`
@@ -801,7 +837,7 @@ impl ToolContext {
     #[must_use]
     pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
         Self {
-            cwd,
+            cwd: CwdSlot::new(cwd),
             spill_dir,
             permission: None,
             approval: None,

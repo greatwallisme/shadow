@@ -3299,12 +3299,11 @@ mod tests {
     }
 
     #[test]
-    fn test_hooks_config_accepts_all_twenty_one_events() {
-        // Contract 229: every vocabulary event resolves — the three
-        // formerly producer-less events gained real trigger faces
-        // (session_end is host-produced beside config_change), so the
-        // classified rejection never fires again. All 21 names, declaration
-        // order.
+    fn test_hooks_config_accepts_all_twenty_two_events() {
+        // Contract 230: every vocabulary event resolves — cwd_changed joins
+        // beside the 229 faces (contract 229 retired the three
+        // producer-less rejections), so the classified rejection never
+        // fires again. All 22 names, declaration order.
         for event in shadow_hooks::HookEvent::all() {
             let name = event.as_str();
             let table: Table =
@@ -3320,7 +3319,7 @@ mod tests {
 
     #[test]
     fn test_hooks_unreachable_events_is_empty() {
-        // Contract 229: the three-way partition is 19+2+0 — every
+        // Contract 230: the three-way partition is 20+2+0 — every
         // vocabulary event is either core-reachable or host-produced, so
         // the rejection set derives empty and the reachable-vocabulary
         // error text is dead in practice.

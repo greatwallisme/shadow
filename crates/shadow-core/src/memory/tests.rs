@@ -1933,7 +1933,7 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         "user-role",
     )]));
     let (agent, registry, context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
-    let session_cwd = context.cwd.clone();
+    let session_cwd = context.cwd.get();
     assert!(
         session_cwd != std::env::current_dir().expect("process cwd"),
         "fixture requires a session cwd distinct from the process cwd"

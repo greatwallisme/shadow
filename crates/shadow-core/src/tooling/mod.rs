@@ -176,7 +176,7 @@ pub(crate) fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
 /// [`SandboxGate::check_path`] before any I/O, so a boundary escape is
 /// rejected up front instead of reaching the filesystem.
 fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
-    let path = resolve_path(&ctx.cwd, raw);
+    let path = resolve_path(&ctx.cwd.get(), raw);
     if let Some(sandbox) = &ctx.sandbox {
         sandbox
             .check_path(&path)
@@ -1689,7 +1689,11 @@ impl Tool for GlobTool {
             // never prefix the walker's resolved paths and every relative
             // pattern would degrade to the absolute fallback face (2026-09-22
             // review fix).
-            let base = ctx.cwd.canonicalize().unwrap_or_else(|_| ctx.cwd.clone());
+            let base = ctx
+                .cwd
+                .get()
+                .canonicalize()
+                .unwrap_or_else(|_| ctx.cwd.get());
             let absolute = pattern.starts_with('/');
             let (root, sub) = split_glob_root(&full);
             // Symlink-root safety (the contract 157 review-fix shape): the
@@ -2905,7 +2909,7 @@ impl Tool for BashTool {
             };
             let (text, success) = if let Some(sandbox) = &ctx.sandbox {
                 let outcome = sandbox
-                    .exec(&input, &ctx.cwd, per_call_timeout)
+                    .exec(&input, &ctx.cwd.get(), per_call_timeout)
                     .await
                     .map_err(|e| ToolError::Execution {
                         tool: "bash".to_owned(),
@@ -2913,7 +2917,8 @@ impl Tool for BashTool {
                     })?;
                 (outcome.output, outcome.success)
             } else {
-                let collected = Box::pin(local_shell(&input, &ctx.cwd, per_call_timeout)).await?;
+                let collected =
+                    Box::pin(local_shell(&input, &ctx.cwd.get(), per_call_timeout)).await?;
                 (collected.output, collected.success)
             };
             // Command output is untrusted external input (contract 033): it

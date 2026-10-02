@@ -881,7 +881,7 @@ async fn run_tui(
     // and disk leave the startup path in lockstep (a corrupt store skips
     // the fold, same face as the mid-session reconcile).
     if let Some(id) = session_id.as_deref() {
-        let cwd = agent.tool_context().cwd.clone();
+        let cwd = agent.tool_context().cwd.get();
         reconcile_task_display(&cwd, &mut model, id);
     }
     // Stripped security keys land on the timeline, not stderr: inside the
@@ -964,20 +964,25 @@ async fn run_tui(
     // read at reload time compares against THIS snapshot, never against a
     // re-derived view). Both baselines ADVANCE with a clean apply round
     // (2026-10-02 review fix), so they stay mutable loop state.
-    let config_text = std::fs::read_to_string(tool_context.cwd.join("shadow.toml")).ok();
-    let local_config_text =
-        std::fs::read_to_string(tool_context.cwd.join(".shadow.local").join("shadow.toml")).ok();
+    let config_text = std::fs::read_to_string(tool_context.cwd.get().join("shadow.toml")).ok();
+    let local_config_text = std::fs::read_to_string(
+        tool_context
+            .cwd
+            .get()
+            .join(".shadow.local")
+            .join("shadow.toml"),
+    )
+    .ok();
     let (skills, skill_errors) = discover_skills(startup_profile, project_trusted);
     // Contract 207 Minimal gate (2026-10-02 review fix): a Minimal session
     // starts ZERO background faces, so the extension watcher is never
     // armed — the `Option` also carries the retire signal for the select
     // arm below (a closed channel disables it after one warning).
-    let reload_signal_rx = if startup_profile.is_minimal() {
-        None
+    let (reload_signal_rx, reload_watcher_stop) = if startup_profile.is_minimal() {
+        (None, None)
     } else {
-        Some(crate::reload::spawn_extension_reload_watcher(
-            tool_context.cwd.clone(),
-        ))
+        let (rx, stop) = crate::reload::spawn_extension_reload_watcher(tool_context.cwd.get());
+        (Some(rx), Some(stop))
     };
     let hinted_config_text = None;
     for error in skill_errors {
@@ -1014,6 +1019,7 @@ async fn run_tui(
             no_approve,
             project_trusted,
             reload_signal_rx,
+            reload_watcher_stop,
             hinted_config_text,
             flags: flags.as_deref(),
             recaller_shared: recaller.clone(),
@@ -1066,7 +1072,7 @@ async fn run_tui(
     // per-arm sweep missed the keyboard and signal exits, and a completed
     // list quit past the slash arm lingered until the 30-day retention.
     if let Some(sid) = session_id.as_deref() {
-        let cwd = agent.tool_context().cwd.clone();
+        let cwd = agent.tool_context().cwd.get();
         sweep_session_tasks(&cwd, sid);
     }
     // The contract-192 clean-close face (the orderly funnel covers every
@@ -1082,7 +1088,13 @@ async fn run_tui(
     // a warning line, never a blocked exit.
     if session_id.as_deref().is_some()
         && let Err(reason) = agent
-            .fire_host_event(shadow_hooks::HookEvent::SessionEnd)
+            .fire_host_event(
+                shadow_hooks::HookEvent::SessionEnd,
+                shadow_hooks::HookContext {
+                    cwd: agent.tool_context().cwd.get(),
+                    ..shadow_hooks::HookContext::default()
+                },
+            )
             .await
     {
         err_out(format!("shadow: warning: session_end hook: {reason}"));
@@ -1419,7 +1431,7 @@ pub(crate) async fn run_compact_command(
     // child's store while persistence stayed on the parent.
     let mut task_carry_warning = None;
     if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref())
-        && let Err(e) = carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, child)
+        && let Err(e) = carry_over_and_repoint(agent, &agent.tool_context().cwd.get(), sid, child)
     {
         task_carry_warning = Some(e.to_string());
     } else {
@@ -1615,7 +1627,7 @@ pub(crate) async fn run_partial_compact_command(
     // rides out structurally so the caller folds the child's on-disk truth
     // (display and store in lockstep) alongside the operator notice.
     let task_carry_warning: Option<String> =
-        match carry_over_and_repoint(agent, &agent.tool_context().cwd.clone(), sid, &child) {
+        match carry_over_and_repoint(agent, &agent.tool_context().cwd.get(), sid, &child) {
             // Contract 225 fork disposition: old freshness observations are
             // void on the switched identity (contract 073 keeps the parent
             // — and its ledger — on a failed round).
@@ -1677,7 +1689,7 @@ fn reconcile_task_display(cwd: &std::path::Path, model: &mut Model, session_id: 
 /// store, an invalid id) surfaces as an operator notice instead of being
 /// swallowed.
 fn carry_then_refold(agent: &mut AgentLoop, model: &mut Model, from: &str, to: &str, label: &str) {
-    let cwd = agent.tool_context().cwd.clone();
+    let cwd = agent.tool_context().cwd.get();
     match carry_over_and_repoint(agent, &cwd, from, to) {
         Ok(()) => reconcile_task_display(&cwd, model, to),
         Err(e) => model.error_notice(format!("task list did not move to {label}: {e}")),
@@ -2439,7 +2451,7 @@ pub(crate) fn resume_into_session(
     // the fold (the replayed rows stay) instead of a parse failure wiping
     // the panel. Continuation-fork arms carry the store AFTER this fn
     // returns and re-reconcile there (display and store leave in lockstep).
-    let cwd = agent.tool_context().cwd.clone();
+    let cwd = agent.tool_context().cwd.get();
     reconcile_task_display(&cwd, model, target);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
@@ -2464,6 +2476,9 @@ pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
     match route_submit(line) {
         SubmitRoute::Resume(_) => Some("resume waits for the current turn to finish".to_owned()),
         SubmitRoute::Rewind => Some("rewind waits for the current turn to finish".to_owned()),
+        // Contract 230: the cwd move is idle-only — a mid-turn swap would
+        // race the in-flight tool calls rooted at the old directory.
+        SubmitRoute::Cd(_) => Some("cd waits for the current turn to finish".to_owned()),
         // Contract 223 2026-09-29b revision (review F-12): the pivot picker
         // is a host modal (contract 199) — the same idle-only family as the
         // resume/rewind pickers, so it refuses at enqueue time instead of
@@ -3457,6 +3472,10 @@ struct TuiLoop<'a> {
     /// otherwise resolve instantly and win every select, the 97afaf5 F2
     /// hot-loop shape).
     reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    /// Contract 230: the retire handle for the armed watcher — `/cd`
+    /// re-roots by retiring the old thread and re-spawning over the new
+    /// directory. `None` mirrors `reload_signal_rx` (Minimal, or retired).
+    reload_watcher_stop: Option<crate::reload::WatcherStop>,
     /// Contract 228 (2026-10-02 smoke fix): the config drift text the auto
     /// face last hinted about — the same drift never re-hints, while the
     /// diff baseline stays independent so `/reload` can still apply it.
@@ -3547,6 +3566,7 @@ async fn event_loop(
         no_approve,
         project_trusted,
         mut reload_signal_rx,
+        mut reload_watcher_stop,
         mut hinted_config_text,
         recaller_shared,
         memory_arms,
@@ -4256,7 +4276,7 @@ async fn event_loop(
                             if outcome.task_carry_warning.is_some()
                                 && let Some(active_id) = session_id.as_deref()
                             {
-                                let cwd = agent.tool_context().cwd.clone();
+                                let cwd = agent.tool_context().cwd.get();
                                 reconcile_task_display(&cwd, model, active_id);
                             }
                             shadow_tui::render::insert_pivot_notice(
@@ -4876,6 +4896,8 @@ async fn event_loop(
                     no_approve,
                     project_trusted,
                     runtime_mode,
+                    &mut reload_signal_rx,
+                    &mut reload_watcher_stop,
                 )
                 .await;
                 match outcome {
@@ -5005,6 +5027,8 @@ async fn event_loop(
                                             no_approve,
                                             project_trusted,
                                             runtime_mode,
+                                            &mut reload_signal_rx,
+                                            &mut reload_watcher_stop,
                                         )
                                         .await
                                         {
@@ -5316,6 +5340,8 @@ async fn submit_route(
     no_approve: bool,
     project_trusted: bool,
     runtime_mode: &shadow_tui::render::PermissionMode,
+    reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -5450,7 +5476,7 @@ async fn submit_route(
                         // (contract 174 revision); the notice reports that
                         // the list did not move.
                         if let Some(active_id) = session_id.as_deref() {
-                            let cwd = agent.tool_context().cwd.clone();
+                            let cwd = agent.tool_context().cwd.get();
                             reconcile_task_display(&cwd, model, active_id);
                         }
                         model.error_notice(format!(
@@ -5774,6 +5800,56 @@ async fn submit_route(
                 // A clean apply consumed the drift: the hint latch opens
                 // for the next edit.
                 *hinted_config_text = None;
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 230: the /cd apply face. Validation and the move run
+        // inline (a stat and an in-process slot swap; the awaited hook fire
+        // is timeout-capped); the lines land as timeline notices — no
+        // provider round, no session event. Under Minimal the command stays
+        // available (a primitive, not a background face) but the watcher is
+        // never armed, so no re-root happens and the /reload hint (a
+        // filtered command there) is skipped.
+        SubmitRoute::Cd(arg) => {
+            let session_cwd = agent.tool_context().cwd.get();
+            match arg {
+                None => {
+                    model.info_notice(format!("cwd: {}", session_cwd.display()));
+                }
+                Some(arg) => match crate::cd::resolve_cd_target(&session_cwd, &arg) {
+                    Ok(target) => {
+                        let outcome = crate::cd::apply_session_cd(
+                            agent,
+                            target,
+                            mcp_background.layers.as_ref(),
+                        )
+                        .await;
+                        if outcome.reroot_watcher && reload_signal_rx.is_some() {
+                            if let Some(stop) = reload_watcher_stop.as_ref() {
+                                stop.retire();
+                            }
+                            let (rx, stop) =
+                                crate::reload::spawn_extension_reload_watcher(outcome.dir.clone());
+                            *reload_signal_rx = Some(rx);
+                            *reload_watcher_stop = Some(stop);
+                        }
+                        for line in outcome.notices {
+                            model.info_notice(line);
+                        }
+                        for line in outcome.warnings {
+                            model.warn_notice(line);
+                        }
+                        if !command_profile.is_minimal() {
+                            model.info_notice(
+                                "run /reload to rescan skills, agents, permissions and hooks for the new directory"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        model.error_notice(format!("cd: {}", error.message()));
+                    }
+                },
             }
             return RouteOutcome::Handled;
         }
@@ -7872,6 +7948,7 @@ pub(crate) fn dispatcher_for_profile(
         ("effort", shadow_commands::Builtin::Effort),
         ("rewind", shadow_commands::Builtin::Rewind),
         ("experimental", shadow_commands::Builtin::Experimental),
+        ("cd", shadow_commands::Builtin::Cd),
     ] {
         if !builtin_command_allowed(profile, name) {
             continue;
@@ -8066,6 +8143,15 @@ pub enum SubmitRoute {
     /// turn, no session event. Carries the parsed action or the usage
     /// error text; the host arm holds the session's flag state.
     Experimental(Result<ExperimentalAction, String>),
+    /// The cd command (contract 230): move the session working directory
+    /// through the shared slot, re-assemble the prompt and re-root the
+    /// extension watcher. `None` is the bare show-current form; the
+    /// argument resolves at the apply arm (a bad path is an arm-level
+    /// error). Idle-only like `/reload`.
+    Cd(
+        /// The text after `/cd` (`None` when absent).
+        Option<String>,
+    ),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -8358,6 +8444,16 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // command. No argument form (the reload face takes none).
         let _ = rest;
         return SubmitRoute::Reload;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/cd")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 230: same word-boundary rule — "/cdir" is NOT this
+        // command. `None` is the bare show-current form; the argument
+        // resolves at the apply arm.
+        let arg = rest.trim();
+        return SubmitRoute::Cd((!arg.is_empty()).then(|| arg.to_owned()));
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -19463,6 +19559,8 @@ mod tests {
             false,
             false,
             &shadow_tui::render::PermissionMode::Ask,
+            &mut None,
+            &mut None,
         )
         .await;
         assert!(
@@ -20175,6 +20273,78 @@ mod tests {
         // A custom-instruction /compact is NOT a host modal: it queues and
         // runs its round at drain time like any other command.
         assert_eq!(super::busy_refusal_for("/compact tidy the notes"), None);
+    }
+
+    #[test]
+    fn test_cd_midturn_refused_with_notice() {
+        // Contract 230: the cwd move is idle-only — a mid-turn submission
+        // refuses with the notice (a swap would race the in-flight tool
+        // calls rooted at the old directory), and the word-boundary rule
+        // keeps "/cdir" a generic slash line.
+        assert_eq!(
+            super::busy_refusal_for("/cd somewhere"),
+            Some("cd waits for the current turn to finish".to_owned())
+        );
+        assert_eq!(
+            super::busy_refusal_for("/cd"),
+            Some("cd waits for the current turn to finish".to_owned())
+        );
+        assert_eq!(super::busy_refusal_for("/cdir"), None);
+    }
+
+    #[test]
+    fn test_cd_allowed_under_minimal_profile() {
+        // Contract 230: /cd is a primitive, not a background face — it
+        // stays registered under Minimal (out of the filter list, present
+        // in the lockstep table).
+        let minimal = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
+        assert!(
+            minimal.names().any(|name| name == "cd"),
+            "cd stays registered under Minimal"
+        );
+        assert!(
+            !super::MINIMAL_FILTERED_BUILTINS.contains(&"cd"),
+            "the filter list does not carry cd"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_route_bare_shows_current_directory() {
+        // Contract 230: the bare form is the show-current grammar (the
+        // /effort /rename sibling shape) — a notice with the session cwd,
+        // no move, no fire.
+        let notices = submit_slash_with(
+            "/cd",
+            shadow_protocol::StartupProfile::Full,
+            shadow_protocol::StartupProfile::Full,
+        )
+        .await;
+        let cwd = std::env::temp_dir();
+        assert!(
+            notices
+                .iter()
+                .any(|line| line.contains("cwd:") && line.contains(cwd.to_string_lossy().as_ref())),
+            "the bare form shows the current directory: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_route_rejects_missing_target() {
+        // Contract 230: a bad target renders the classified error as a
+        // notice; the session cwd is untouched (the arm never reaches the
+        // apply face) and no cwd_changed fire happens.
+        let notices = submit_slash_with(
+            "/cd does-not-exist-230",
+            shadow_protocol::StartupProfile::Full,
+            shadow_protocol::StartupProfile::Full,
+        )
+        .await;
+        assert!(
+            notices
+                .iter()
+                .any(|line| line.contains("cd: no such directory:")),
+            "the classified error renders: {notices:?}"
+        );
     }
 
     #[test]

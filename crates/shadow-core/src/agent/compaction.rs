@@ -333,7 +333,7 @@ impl AgentLoop {
         let pre_turn = self.compaction_turn_id();
         let context = shadow_hooks::HookContext {
             message: Some("manual".to_owned()),
-            cwd: self.context.cwd.clone(),
+            cwd: self.context.cwd.get(),
             ..shadow_hooks::HookContext::default()
         };
         self.fire_face_awaited(
@@ -544,7 +544,7 @@ impl AgentLoop {
         if self.hooks_installed() {
             let context = shadow_hooks::HookContext {
                 message: Some("auto threshold".to_owned()),
-                cwd: self.context.cwd.clone(),
+                cwd: self.context.cwd.get(),
                 ..shadow_hooks::HookContext::default()
             };
             let turn = self.compaction_turn_id();

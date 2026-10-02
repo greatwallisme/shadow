@@ -837,12 +837,12 @@ async fn test_stop_blocked_announcement_yields_block_decision() {
 }
 
 #[tokio::test]
-async fn test_hook_event_vocabulary_is_twenty_one() {
-    // Contract 229: the vocabulary grows 16 → 21 — post_tool_batch,
-    // notification, task_created, task_completed, file_changed join (each
-    // with a real trigger face; see the core dispatch-table guard).
+async fn test_hook_event_vocabulary_is_twenty_two() {
+    // Contract 230: the vocabulary grows 21 → 22 — cwd_changed joins (the
+    // /cd primitive is its single producer; see the core dispatch-table
+    // guard). Contract 229 grew 16 → 21.
     let all = HookEvent::all();
-    assert_eq!(all.len(), 21);
+    assert_eq!(all.len(), 22);
     let names: Vec<&str> = all.iter().map(|event| event.as_str()).collect();
     for name in [
         "post_tool_batch",
@@ -850,21 +850,21 @@ async fn test_hook_event_vocabulary_is_twenty_one() {
         "task_created",
         "task_completed",
         "file_changed",
+        "cwd_changed",
     ] {
         assert!(names.contains(&name), "missing {name}");
     }
 }
 
 #[tokio::test]
-async fn test_partition_is_nineteen_reachable_two_external_zero_unreachable() {
-    // Contract 229: three-way partition 19+2+0 — session_end moves to the
-    // host-produced set beside config_change; the three formerly
-    // unreachable events gain real trigger faces; the unreachable set is
-    // empty (the shadow-config rejection list derives from this).
+async fn test_partition_is_twenty_reachable_two_external_zero_unreachable() {
+    // Contract 230: three-way partition 20+2+0 — cwd_changed joins the
+    // reachable set (its /cd producer lives in the core apply face); the
+    // host-produced pair is unchanged and the unreachable set stays empty.
     let all = HookEvent::all();
     let reachable = crate::event::reachable_events();
     let external = crate::event::externally_produced_events();
-    assert_eq!(reachable.len(), 19);
+    assert_eq!(reachable.len(), 20);
     assert_eq!(external, [HookEvent::ConfigChange, HookEvent::SessionEnd]);
     for event in all {
         let in_reachable = reachable.contains(&event);
@@ -941,6 +941,37 @@ async fn test_post_tool_use_without_feedback_lever_records_ran() {
     let runner = runner_with_env(registry, BTreeMap::new());
     let summary = runner
         .run(HookEvent::PostCompact, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    assert!(matches!(
+        summary.executions[0].status,
+        HookStatus::Ran { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_allowed_decisions_cwd_changed_has_no_levers() {
+    // Contract 230: cwd_changed records announcements only — the claude-code
+    // output face (watchPaths) has no consumer here and no veto exists.
+    let decisions = crate::event::allowed_decisions(HookEvent::CwdChanged);
+    assert!(!decisions.can_block);
+    assert!(!decisions.can_rewrite);
+    assert!(!decisions.can_feedback);
+}
+
+#[tokio::test]
+async fn test_cwd_changed_block_announcement_records_ran() {
+    // Contract 230: a blocked announcement on the lever-free cwd_changed
+    // face keeps the 079 semantics — Continue decision, plain Ran record.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::CwdChanged,
+        HookCommand::Command(shell_argv("echo '{\"decision\":\"blocked\"}'")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::CwdChanged, &ctx(), None)
         .await
         .expect("runs");
     assert_eq!(summary.decision, HookDecision::Continue);
