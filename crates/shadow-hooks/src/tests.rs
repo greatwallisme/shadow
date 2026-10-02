@@ -1474,3 +1474,237 @@ async fn test_signal_death_with_continue_announcement_is_failure() {
         summary.executions[0].status
     );
 }
+
+#[tokio::test]
+async fn test_block_alias_accepted_as_blocked() {
+    // Contract 013 review fix: `block` is claude-code's announcement
+    // spelling — an alias of `blocked`, same judgment on every face. The
+    // pre-fix shape classified a CC-shaped stop hook as a plain Ran (exit
+    // 0) with zero diagnostics, so the continuation never fired.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::Stop,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"block\",\"reason\":\"run tests\"}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::Stop, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Block,
+        "the CC spelling blocks like `blocked`"
+    );
+    let blocked = summary
+        .executions
+        .iter()
+        .any(|execution| matches!(execution.status, HookStatus::Blocked { .. }));
+    assert!(blocked, "the status carries the blocked classification");
+
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PostToolUse,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"block\",\"reason\":\"check the diff\"}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        matches!(&summary.decision, HookDecision::Feedback(reason) if reason == "check the diff"),
+        "the CC spelling attaches feedback on the feedback face: {:?}",
+        summary.decision
+    );
+}
+
+#[tokio::test]
+async fn test_multiple_feedback_hooks_accumulate() {
+    // Contract 079 review fix: multiple post_tool_use hooks' feedbacks
+    // ACCUMULATE — the pre-fix single-value overwrite silently dropped
+    // every earlier hook's reason (CC additionalContext attaches all).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PostToolUse,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
+        )),
+    )));
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PostToolUse,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"run the tests\"}'",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        matches!(
+            &summary.decision,
+            HookDecision::Feedback(reason)
+                if reason.contains("check the diff") && reason.contains("run the tests")
+        ),
+        "both reasons ride the aggregated decision: {:?}",
+        summary.decision
+    );
+}
+
+#[tokio::test]
+async fn test_continue_on_block_keeps_feedback() {
+    // Contract 079 review fix (arm order): the feedback arm outranks the
+    // soft-fail arm — on a can_feedback face the attachment is not a veto,
+    // so a continueOnBlock config must not swallow it.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
+            )),
+        )
+        .continue_on_block(),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        matches!(
+            &summary.decision,
+            HookDecision::Feedback(reason) if reason == "check the diff"
+        ),
+        "the attachment survives continueOnBlock: {:?}",
+        summary.decision
+    );
+}
+
+#[tokio::test]
+async fn test_block_decision_sticky_across_hooks() {
+    // Contract 079 review fix: Block is sticky — the first hook's block
+    // survives a later hook that decides nothing (the overwrite shape could
+    // soften a veto depending on arm order).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::Stop,
+        HookCommand::Command(shell_argv(
+            "echo '{\"decision\":\"blocked\",\"reason\":\"run tests\"}'",
+        )),
+    )));
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::Stop,
+        HookCommand::Command(shell_argv("echo plain")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::Stop, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Block);
+}
+
+#[test]
+fn test_post_tool_use_unparseable_stdout_diagnosed() {
+    // Contract 184 review fix: the diagnosis predicate covers the feedback
+    // lever — a post_tool_use hook's noisy stdout can bury an attachment
+    // exactly like a veto attempt gets buried on the block faces.
+    assert!(crate::runner::announcement_diagnosis_needed(
+        HookEvent::PostToolUse,
+        "human readable noise\n{\"decision\":\"blocked\"}"
+    ));
+    assert!(crate::runner::announcement_diagnosis_needed(
+        HookEvent::Stop,
+        "noise only"
+    ));
+    assert!(
+        !crate::runner::announcement_diagnosis_needed(HookEvent::PostCompact, "noise only"),
+        "a zero-leverage face has nothing to diagnose"
+    );
+    assert!(
+        !crate::runner::announcement_diagnosis_needed(
+            HookEvent::Stop,
+            "{\"decision\":\"blocked\"}"
+        ),
+        "a parseable announcement needs no diagnosis"
+    );
+}
+
+#[test]
+fn test_unknown_decision_value_diagnosed() {
+    // Contract 184 review fix: an announcement whose decision value sits
+    // outside the vocabulary surfaces for diagnosis instead of silently
+    // falling through to the exit-code classification.
+    assert!(crate::runner::announcement_decision_unknown(
+        HookEvent::Stop,
+        "{\"decision\":\"deny\",\"reason\":\"x\"}"
+    ));
+    assert!(
+        !crate::runner::announcement_decision_unknown(
+            HookEvent::Stop,
+            "{\"decision\":\"blocked\"}"
+        ),
+        "the shadow spelling is in the vocabulary"
+    );
+    assert!(
+        !crate::runner::announcement_decision_unknown(HookEvent::Stop, "{\"decision\":\"block\"}"),
+        "the CC alias is in the vocabulary"
+    );
+    assert!(
+        !crate::runner::announcement_decision_unknown(
+            HookEvent::PostCompact,
+            "{\"decision\":\"deny\"}"
+        ),
+        "a zero-leverage face ignores decisions entirely"
+    );
+    assert!(
+        !crate::runner::announcement_decision_unknown(HookEvent::Stop, "not json at all"),
+        "an unparseable stdout belongs to the noisy-stdout diagnosis"
+    );
+}
+
+#[tokio::test]
+async fn test_async_cwd_changed_carries_payload() {
+    // Contract 230 review fix: the async task rebuild carries the old/new
+    // payload — the pre-fix shape hardcoded None for both, so an async-mode
+    // cwd_changed hook saw null keys and no env.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let marker =
+        std::env::temp_dir().join(format!("shadow-hook-async-cwd-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::CwdChanged,
+            HookCommand::Command(shell_argv(&format!("cat > {}", marker.display()))),
+        )
+        .mode(HookMode::Async),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let mut context = ctx();
+    context.old_cwd = Some(std::path::PathBuf::from("/from"));
+    context.new_cwd = Some(std::path::PathBuf::from("/to"));
+    let _summary = runner
+        .run(HookEvent::CwdChanged, &context, None)
+        .await
+        .expect("dispatches");
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recorded = std::fs::read_to_string(&marker).expect("the async hook wrote the payload");
+    let payload: serde_json::Value = serde_json::from_str(recorded.trim()).expect("one document");
+    assert_eq!(payload["old_cwd"], "/from", "old_cwd rides: {payload}");
+    assert_eq!(payload["new_cwd"], "/to", "new_cwd rides: {payload}");
+}

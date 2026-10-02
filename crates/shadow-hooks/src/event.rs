@@ -123,8 +123,9 @@ impl HookEvent {
 /// revision): the vocabulary a `hooks.<event>` section can actually fire on.
 /// THE single source — the rejection set in shadow-config, the classified
 /// error message text, the example-file vocabulary note and both sides'
-/// guard tests all derive from this, so a 17th event joining the table
-/// extends every face at once. Kept in sync with shadow-core's
+/// guard tests all derive from this, so any event joining the table
+/// extends every face at once (22 events since contract 230; the era-count
+/// wording retired — the count drifts, the single-source property does not). Kept in sync with shadow-core's
 /// `hook_face_for` by the dispatch-table guard test there. A free function
 /// beside [`HookEvent::all`] (same module-level convention as
 /// `allowed_decisions`).
@@ -159,9 +160,10 @@ pub fn reachable_events() -> [HookEvent; 20] {
 /// reload applies, through the same [`HookRunner`] the in-loop faces use.
 /// The hooks-config rejection set derives from [`reachable_events`] PLUS
 /// this list, so a `hooks.config_change` section parses, loads and fires —
-/// while `reachable_events` itself stays the 12-face core dispatch table
-/// (shadow-core's dispatch-table guard keeps pinning `config_change` as
-/// unreachable from the IN-LOOP anchor). A free function beside
+/// the two sets stay disjoint: `reachable_events` is the in-loop core
+/// dispatch table (20 faces since contract 230), this list never joins it,
+/// and shadow-core's dispatch-table guard keeps pinning `config_change` as
+/// unreachable from the IN-LOOP anchor. A free function beside
 /// [`reachable_events`], same single-source convention.
 #[must_use]
 pub fn externally_produced_events() -> [HookEvent; 2] {

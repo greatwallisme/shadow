@@ -61,6 +61,18 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
   doc/prd-non-v1-inventory.md M2+ 批 5 事件行归真（229 兑现 4 件、230 兑现 `cwd_changed`，
   roadmap 批 7 事件保持未实现如实标注）；`shadow-013` 修订注（事件集 22）；
   `shadow-228` 修订注（HookFace 20 面时点+watcher 重挂根收尾）。
+- **2026-10-02 评审清偿修订注（34 findings 批）**：`/cd` 校验面补齐——bare `~` 过公共
+  **is_dir 门**、`~\` 反斜缀展开（Windows 分隔符族）、canonicalize 非 ENOENT 错误改
+  **cannot access** 分类（NotFound 才报 no such directory）、Windows `\\?\` verbatim
+  前缀剥离；同目标 `/cd` **零变化短路**（零 fire 零 rebuild 零 warmup）；watcher 死亡后
+  `/cd` **可重臂**（watcher_supported 旗标门替代 is_some 门）；重挂根随根做
+  **discovery-only 重基线**（skills/config 基线随新根换，不应用不 fire——首个新树事件
+  不再对旧基线整树换装，应用仍留 `/reload` 域）；sandbox 隔离 stance 下目标出 mounts
+  出引导警告行；**task 存储根改会话锚定**（`ToolContext` 构造时快照 cwd，tasks 工具与
+  CLI sweep 同读冻结根——与 resume 回启动 cwd 的会话纪律同族，tasks 不随 /cd 劈裂）；
+  **memory store 保持会话锚定记档**（dream/extraction 读写启动工程 store，分歧档在案）；
+  `/cd` 在 `/reload` 之后不再回退提示清单（`shadow-228` 修订注的 layers 回写承载）。
+  新增 Rule: review-fix-230 钉新行为。
 
 ## 边界
 
@@ -302,6 +314,89 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
   那么 PRD `cwd_changed` 行注记 230 兑现；清单 M2+ 批行标注 229 兑现 4 件与 230 兑现
     `cwd_changed`、roadmap 批 7 事件保持未实现；013 含事件集 22 修订注；228 含
     HookFace 20 面与 watcher 重挂根修订注
+
+### Rule: review-fix-230 — /cd 校验与重挂根清偿
+
+场景: bare ~ 过目录门
+  测试:
+    过滤: test_cd_bare_tilde_requires_directory
+    层级: 单元
+  假设 HOME 指向一个普通文件
+  当 /cd ~（bare 形式）
+  那么 拒绝且报 Not a directory（与常规路径同门），会话 cwd 不动
+
+场景: ~\ 反斜缀按平台展开
+  测试:
+    过滤: test_cd_tilde_backslash_expansion_helper
+    层级: 单元
+  假设 home 相对前缀判别助手收到 `~\x` 与 windows 旗标
+  当 判别展开
+  那么 windows 旗标下按家目录相对处理、unix 下保持字面路径
+
+场景: 非 ENOENT 访问错误改分类
+  测试:
+    过滤: test_cd_access_error_classification
+    层级: 单元
+  假设 目标以普通文件为父路径（canonicalize 产 ENOTDIR，非 NotFound）
+  当 /cd 该目标
+  那么 错误行为 cannot access 分类（no such directory 前缀只属 NotFound）
+
+场景: 同目标 /cd 零变化短路
+  测试:
+    过滤: test_cd_same_target_noop
+    层级: 单元
+  假设 目标 canonicalize 后与当前会话 cwd 相同
+  当 /cd 该目标
+  那么 出提示、零 cwd_changed fire、零提示重组装、零 warm-up 请求
+
+场景: watcher 死亡后 /cd 重臂
+  测试:
+    过滤: test_cd_rearms_dead_watcher
+    层级: 单元
+  假设 非 Minimal 会话的 watcher 已死亡（信号通道关闭退役）
+  当 /cd 到新目录
+  那么 重臂成立（新 rx/stop 在位）而非被 is_some 门短路
+
+场景: 重挂根 discovery-only 重基线
+  测试:
+    过滤: test_cd_reroot_rebaselines_discovery_only
+    层级: 单元
+  假设 A 树有 skill 的会话 /cd 到含不同 skill 的 B 树
+  当 重挂根执行
+  那么 基线随 B 树重发现（不应用、不 fire、零时间线 reload 行）；B 树首事件 diff 不再
+    对 A 基线整树换装
+
+场景: sandbox 出 mounts 出引导行
+  测试:
+    过滤: test_cd_sandbox_outside_mounts_warns
+    层级: 单元
+  假设 隔离沙箱 stance 的会话 /cd 到 mounts 之外目标
+  当 换目录完成
+  那么 出引导警告行（工具将 boundary 拒绝与去向提示），换目录本身不阻塞
+
+场景: task 存储根会话锚定
+  测试:
+    过滤: test_task_store_session_root_anchored
+    层级: 单元
+  假设 会话构造于 A 后 set_working_dir 到 B
+  当 任务工具解析存储路径、CLI sweep 取 cwd
+  那么 两侧均读构造时冻结的 A 根（task store 不随 /cd 劈裂）
+
+场景: Windows verbatim 前缀剥离
+  测试:
+    过滤: test_windows_verbatim_prefix_stripped
+    层级: 单元
+  假设 剥离助手收到 \\?\\C:\\proj 与 \\\\?\\UNC\\srv\\share 两种形态
+  当 规整
+  那么 分别得 C:\\proj 与 \\\\srv\\share（unix 输入原样返回）
+
+场景: /reload 后 /cd 不回退提示清单
+  测试:
+    过滤: test_cd_after_reload_keeps_listing
+    层级: 单元
+  假设 /reload 已应用新 skills 清单（live layers 回写，见 shadow-228 修订注）
+  当 /cd 到新目录触发重组装
+  那么 重组装后的提示仍列 /reload 后的清单（gate 与提示面不分叉）
 
 ## 排除范围
 

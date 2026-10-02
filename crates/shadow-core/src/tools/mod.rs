@@ -576,6 +576,12 @@ impl CwdSlot {
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub cwd: CwdSlot,
+    /// The session-anchored task-store root (contract 230 review fix):
+    /// frozen at construction — the task list belongs to the SESSION (the
+    /// same startup-anchored discipline as the session JSONL and the
+    /// resume-at-launch cwd), so a `/cd` move splits neither the store nor
+    /// the exit sweep.
+    pub task_root: PathBuf,
     pub spill_dir: PathBuf,
     pub permission: Option<Arc<dyn PermissionGate>>,
     /// Interactive approval gate for ask verdicts (contract 153): `None`
@@ -837,7 +843,8 @@ impl ToolContext {
     #[must_use]
     pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
         Self {
-            cwd: CwdSlot::new(cwd),
+            cwd: CwdSlot::new(cwd.clone()),
+            task_root: cwd,
             spill_dir,
             permission: None,
             approval: None,

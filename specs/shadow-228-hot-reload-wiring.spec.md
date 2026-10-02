@@ -119,7 +119,12 @@ satisfies: [REQ-SHADOW-012]
     discovery-only 面（不重复构建提示层文本）
   - `槽位 poison 恢复式`：hooks 槽与 skill gate 锁 poison 走 `into_inner` 恢复
     （不静默禁用、不引入 panic 新模态）
-
+- **2026-10-02 评审清偿修订（34 findings 批）**：`/reload` 在 clone 上补丁 skills/agents
+  listing 后，**补丁结果经 `ReloadOutcome` 回写调用面的 live layers 快照**
+  （`applied_layers` 字段；interactive `/reload` 臂与 rpc 调用点回写
+  `mcp_background.layers`）——`/reload` 之后的任何 `rebuild_prompt_for_late_toolset`
+  消费者（`/cd` 重组装、MCP 晚接线重组装）不再拿装配期陈旧清单覆盖活提示，
+  提示面与激活面（skill gate）不再分叉
 
 ## 边界
 
@@ -222,6 +227,15 @@ satisfies: [REQ-SHADOW-012]
   假设 非交互 dispatcher（T0 帧面）
   当 提交 /reload
   那么 返回 usage 契约文本且不触发重载（/effort /rewind 同形）
+
+场景: /reload 回写 live layers 快照
+  测试:
+    过滤: test_reload_writeback_updates_layers_snapshot
+    层级: 单元
+  假设 应用回合补丁了 skills/agents listing（prompt_changed）
+  当 `ReloadOutcome` 返回、调用面回写
+  那么 live layers 快照持补丁后清单（后续 `rebuild_prompt_for_late_toolset`
+    消费者读到新清单，不再回退装配期值）
 
 ### Rule: reload-auto — watcher 自动应用（非安全面）
 

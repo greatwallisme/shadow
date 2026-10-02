@@ -378,7 +378,15 @@ impl HookRunner {
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context).await {
                     Ok(execution) => {
-                        apply_decision(hook, &execution.status, &mut summary.decision);
+                        // Contract 229 review fix (multi-hook aggregation):
+                        // decide THIS hook into a neutral carrier, then merge
+                        // — Block stays sticky, Feedback accumulates (CC
+                        // additionalContext semantics), the pre-fix shape
+                        // overwrote and silently dropped every earlier
+                        // hook's feedback.
+                        let mut next = HookDecision::Continue;
+                        apply_decision(hook, &execution.status, &mut next);
+                        summary.decision = aggregate_decision(summary.decision.clone(), next);
                         execution
                     }
                     Err(error) => {
@@ -463,6 +471,8 @@ impl HookRunner {
             message: context.message.clone(),
             command: context.command.clone(),
             cwd: context.cwd.clone(),
+            old_cwd: context.old_cwd.clone(),
+            new_cwd: context.new_cwd.clone(),
             allowed_env_vars: hook.spec.allowed_env_vars.clone(),
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
@@ -666,10 +676,14 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
         // through to the plain exit-code classification.
         let reason = announcement.reason.filter(|text| !text.trim().is_empty());
         match announcement.decision.as_deref() {
-            Some("blocked") if decisions.can_feedback && reason.is_some() => {
+            // Contract 013 review fix: `block` is claude-code's announcement
+            // spelling — an alias of `blocked`, same judgment on every face.
+            // The `rewrite` decision classifies through the dedicated
+            // rewrite-extraction path, never this arm.
+            Some("blocked" | "block") if decisions.can_feedback && reason.is_some() => {
                 return HookStatus::Blocked { reason };
             }
-            Some("blocked") if decisions.can_block => {
+            Some("blocked" | "block") if decisions.can_block => {
                 return HookStatus::Blocked { reason };
             }
             Some("continue") if exit_code == Some(0) => {
@@ -677,6 +691,21 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
             }
             _ => {}
         }
+    }
+    // Contract 184 review fix: a PARSEABLE announcement whose decision value
+    // sits outside the vocabulary (`deny`, `allow`, ...) fell through to the
+    // exit-code classification with zero trace — a CC-shaped or typoed hook
+    // looked like a plain no-op run. The classification keeps the strict
+    // vocabulary; the diagnosis surfaces the drop.
+    if announcement_decision_unknown(event, &stdout) {
+        tracing::warn!(
+            event = event.as_str(),
+            decision = announcement_decided_value(&stdout)
+                .as_deref()
+                .unwrap_or("?"),
+            "hook announcement carries an unknown decision value; it is ignored and the \
+             run classifies by exit code"
+        );
     }
     // A decision-carrying face whose stdout could have held a decision but
     // does not parse as one is the silent-veto hazard: the run classifies by
@@ -711,7 +740,11 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
 /// a signal death) may still have buried a lost veto attempt — the failure
 /// message reports the exit status, never the decision-contract violation.
 pub(crate) fn announcement_diagnosis_needed(event: HookEvent, stdout: &str) -> bool {
-    allowed_decisions(event).can_block
+    // Contract 184 review fix: the feedback lever joins the veto lever — a
+    // post_tool_use hook's noisy stdout can bury a feedback attachment the
+    // same way a veto attempt gets buried on the block faces.
+    let decisions = allowed_decisions(event);
+    (decisions.can_block || decisions.can_feedback)
         && !stdout.trim().is_empty()
         && parse_announcement(stdout).is_none()
 }
@@ -726,15 +759,40 @@ fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
     serde_json::from_str::<HookAnnouncement>(trimmed).ok()
 }
 
+/// Merges one hook's decision into the running summary (contract 079
+/// review fix): Block is STICKY (once any hook blocks, later soft decisions
+/// cannot un-block the run); Feedback ACCUMULATES (multiple post_tool_use
+/// hooks attach their reasons together, joined by newlines); `Continue` is
+/// the no-op carrier; a Rewrite replaces unless blocked.
+fn aggregate_decision(current: HookDecision, next: HookDecision) -> HookDecision {
+    match next {
+        HookDecision::Block => HookDecision::Block,
+        HookDecision::Continue => current,
+        HookDecision::Feedback(reason) => match current {
+            HookDecision::Block => HookDecision::Block,
+            HookDecision::Feedback(existing) => {
+                HookDecision::Feedback(format!("{existing}\n{reason}"))
+            }
+            _ => HookDecision::Feedback(reason),
+        },
+        HookDecision::Rewrite(input) => match current {
+            HookDecision::Block => HookDecision::Block,
+            _ => HookDecision::Rewrite(input),
+        },
+    }
+}
+
 /// Turns a hook status into the aggregated decision, honoring
 /// `continue_on_block`. Event×decision leverage comes from the single-source
 /// matrix (`allowed_decisions`), not event-name special cases (contract 079).
 fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision) {
     let decisions = allowed_decisions(hook.spec.event);
     match status {
-        HookStatus::Blocked { .. } if hook.spec.continue_on_block => {
-            // Soft-fail: the operation continues.
-        }
+        // Contract 229 review fix (arm order): the feedback arm outranks the
+        // soft-fail arm — on a `can_feedback` face the blocked announcement
+        // is an ATTACHMENT (the tool already ran; nothing is vetoed), so a
+        // `continueOnBlock` config must not swallow it. The soft-fail
+        // semantic for veto faces is unchanged (the next arm).
         HookStatus::Blocked {
             reason: Some(reason),
         } if decisions.can_feedback => {
@@ -745,6 +803,9 @@ fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision)
             // below keeps a reasonless announcement a plain veto (which a
             // feedback face can never produce).
             *decision = HookDecision::Feedback(reason.clone());
+        }
+        HookStatus::Blocked { .. } if hook.spec.continue_on_block => {
+            // Soft-fail: the operation continues.
         }
         HookStatus::Blocked { .. } => *decision = HookDecision::Block,
         HookStatus::TimedOut if hook.spec.on_timeout == TimeoutPolicy::Block => {
@@ -764,6 +825,42 @@ fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision)
 // `decisions` is consumed above for `can_rewrite` and `can_feedback`;
 // `can_block` and the veto flag are enforced earlier, in `interpret`, so no
 // event-name special case exists in either function.
+
+/// Re-reads the announcement's decision value for diagnosis lines (the
+/// interpret path already consumed the parse; this is the log-face twin).
+fn announcement_decided_value(stdout: &str) -> Option<String> {
+    parse_announcement(stdout)
+        .and_then(|announcement| announcement.decision)
+        .filter(|value| !decision_in_vocabulary(value))
+}
+
+/// The decision vocabulary (contract 013): `blocked` is shadow's spelling,
+/// `block` the claude-code alias, `continue` softens a clean exit, `rewrite`
+/// carries the pre-tool-use input patch. The single source both `interpret`
+/// and the unknown-value diagnosis consume.
+#[must_use]
+pub fn decision_in_vocabulary(value: &str) -> bool {
+    matches!(value, "blocked" | "block" | "continue" | "rewrite")
+}
+
+/// Whether the announcement (if any) carries a decision value OUTSIDE the
+/// vocabulary on a decision-carrying face — the silent-drop hazard: the
+/// pre-fix shape classified such runs by exit code with no trace of the
+/// dropped value (contract 184 review fix).
+#[must_use]
+pub fn announcement_decision_unknown(event: HookEvent, stdout: &str) -> bool {
+    let decisions = allowed_decisions(event);
+    if !(decisions.can_block || decisions.can_feedback) {
+        return false;
+    }
+    match parse_announcement(stdout) {
+        Some(announcement) => matches!(
+            announcement.decision.as_deref(),
+            Some(value) if !decision_in_vocabulary(value)
+        ),
+        None => false,
+    }
+}
 
 /// Parses a `pre_tool_use` rewrite announcement into the rewritten input.
 ///
@@ -1040,6 +1137,12 @@ struct AsyncTask {
     message: Option<String>,
     command: Option<String>,
     cwd: PathBuf,
+    // Contract 230 review fix: the cwd_changed payload rides the async task
+    // — the pre-fix rebuild hardcoded `None` for both, so an async-mode
+    // cwd_changed hook saw null payload keys and no SHADOW_OLD_CWD /
+    // SHADOW_NEW_CWD env while the sync face carried real values.
+    old_cwd: Option<PathBuf>,
+    new_cwd: Option<PathBuf>,
     allowed_env_vars: Vec<String>,
     timeout: std::time::Duration,
     command_kind: HookCommand,
@@ -1061,8 +1164,8 @@ impl AsyncTask {
             message: self.message.clone(),
             command: self.command.clone(),
             cwd: self.cwd.clone(),
-            old_cwd: None,
-            new_cwd: None,
+            old_cwd: self.old_cwd.clone(),
+            new_cwd: self.new_cwd.clone(),
         };
         let (exit_code, _stdout, stderr) = run_command_kind(
             &self.command_kind,

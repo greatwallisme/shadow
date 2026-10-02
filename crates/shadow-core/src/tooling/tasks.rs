@@ -424,7 +424,9 @@ fn require_session(ctx: &ToolContext, tool: &str) -> Result<PathBuf, ToolError> 
         tool: tool.to_owned(),
         message: e.to_string(),
     })?;
-    Ok(TaskStore::path(&ctx.cwd.get(), &session_id))
+    // Contract 230 review fix: the store root is the SESSION anchor, not a
+    // live cwd read — a `/cd` move cannot fork the task list into two trees.
+    Ok(TaskStore::path(&ctx.task_root, &session_id))
 }
 
 fn args_of<T: for<'de> Deserialize<'de>>(

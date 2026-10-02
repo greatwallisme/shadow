@@ -130,13 +130,20 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // file (the drain's close-out pairs an abandoned DreamStarted, the H-3
     // revision).
     let exit_code = tokio::select! {
-        result = shadow_server::serve(addr, state) => match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                err_out(format!("shadow: {e}"));
-                ExitCode::from(2)
+        result = shadow_server::serve(addr, state) => {
+            // Contract 229 review fix: the server-future exit arms fire the
+            // SAME session_end funnel as the signal arm — the session exists
+            // (the assembly created it) even when the listener dies (bind /
+            // accept failure), and the pre-fix shape exited without the fire.
+            fire_serve_session_end(&session_end_runner, &serve_cwd).await;
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    err_out(format!("shadow: {e}"));
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         () = shutdown_signal() => {
             shutdown_drain(recaller.as_deref(), &turn_guard).await;
             // Contract 229: the host-produced session_end hook for the
@@ -145,20 +152,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
             // reload, so boot config IS the live hooks; the agent handle
             // is gone with the server future). A failure is a warning
             // line, never a blocked exit.
-            let context = shadow_hooks::HookContext {
-                cwd: serve_cwd.clone(),
-                ..shadow_hooks::HookContext::default()
-            };
-            let fire = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                session_end_runner.run(shadow_hooks::HookEvent::SessionEnd, &context, None),
-            )
-            .await;
-            match fire {
-                Ok(Ok(_summary)) => {}
-                Ok(Err(e)) => err_out(format!("shadow: warning: session_end hook: {e}")),
-                Err(_) => err_out("shadow: warning: session_end hook exceeded the 10s cap"),
-            }
+            fire_serve_session_end(&session_end_runner, &serve_cwd).await;
             ExitCode::SUCCESS
         }
     };
@@ -233,6 +227,43 @@ async fn shutdown_drain(
 /// adopts it — the composed-prompt discipline (158) and the memory/single
 /// resolution (160) are shared verbatim, so a serve session sees the same
 /// system prompt a `shadow run` session would.
+/// The serve session's host-produced `session_end` fire (contract 229;
+/// review fix: the single body both exit arms run). The summary's
+/// execution-level failures surface exactly like `fire_host_event` does for
+/// the interactive/run funnels — the pre-fix `Ok(Ok(_)) => {}` arm swallowed
+/// them, so a failing hook was invisible on this funnel alone.
+async fn fire_serve_session_end(
+    runner: &std::sync::Arc<shadow_hooks::HookRunner>,
+    cwd: &std::path::Path,
+) {
+    let context = shadow_hooks::HookContext {
+        cwd: cwd.to_path_buf(),
+        ..shadow_hooks::HookContext::default()
+    };
+    let fire = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        runner.run(shadow_hooks::HookEvent::SessionEnd, &context, None),
+    )
+    .await;
+    match fire {
+        Ok(Ok(summary)) => {
+            for execution in &summary.executions {
+                match &execution.status {
+                    shadow_hooks::HookStatus::Failed { message } => {
+                        err_out(format!("shadow: warning: session_end hook: {message}"));
+                    }
+                    shadow_hooks::HookStatus::TimedOut => {
+                        err_out("shadow: warning: session_end hook timed out");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Err(e)) => err_out(format!("shadow: warning: session_end hook: {e}")),
+        Err(_) => err_out("shadow: warning: session_end hook exceeded the 10s cap"),
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one-shot assembly: the profile gates read as one linear script beside the faces they guard (contract 207); splitting them would hide the ordering constraints the run/interactive assemblies share"

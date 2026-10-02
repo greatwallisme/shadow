@@ -73,6 +73,23 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
   stop 可阻断、post_tool_use `can_feedback`、DecisionSet 第四字段——推翻「stop 恒
   continue」）、`shadow-184`（F1 awaited stop 臂消费 verdict 演进）、`shadow-228`
   （词汇表三分守卫 19+2+0、拒配清单=∅）。
+- **2026-10-02 评审清偿修订注（34 findings 批）**：subagent_stop 的 blocked feedback
+  **verdict 三投递面（live relay / 回合头 drain / 批尾 drain）都消费**，注入统一延迟到
+  `emit_outcome_results` 之后（tool_result 配对不被打断），父回合 feedback 计入每回合帽
+  （与 `STOP_CONTINUATION_CAP` 同族、超帽出一次警告行）；post_tool_use feedback 附加落
+  `HookContextInjected`（hook=`post_tool_use`）事件面——持久+审计+resume 重建，零新 wire
+  变体；deny 拒绝文本（`backfill_hook_denials`）的 hook 公告 reason 过
+  `sanitize_trusted_content`（033 面补齐）；decision 词表收编 CC 拼法 `block`（=`blocked`
+  别名，`shadow-013` 修订注承载）；多 hook 的 Feedback 累积合并且 Block 粘滞、
+  `apply_decision` 的 feedback 臂先于 `continue_on_block` 软化臂（软失败语义本身不变，
+  `shadow-079` 修订注承载）；`TaskCompleted` 改按状态迁移判定（批前快照，仅
+  pre!=completed 且成功臂 fire）；`announcement_diagnosis_needed` 扩 `can_feedback` 杠杆、
+  未知 decision 值出诊断行、`fire_host_event` 上浮 `TimedOut`（`shadow-184` 修订注承载）；
+  198 恢复压缩轮 fire `pre_compact`；`compact-<n>` turn id 单源（pre 面与 Compaction
+  事件同 id）；`manual_compaction_round` 失败路径保留 pre 失败记录、返回批 seq 全批唯一；
+  TUI `/compact` 入口与 rpc 同面 fire；宿主 `session_end` fire 收敛单源助手、serve
+  关停/server 出口两臂同面（执行级 Failed/TimedOut 出警告行、server future 出口不漏
+  fire）。新增 Rule: review-fix-229 钉新行为。
 
 ## 边界
 
@@ -370,6 +387,114 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
   当 文本守卫扫描归真标记
   那么 PRD 的 `config_change` 注记为「228 已建生产者」、`post_tool_use` 措辞含
     feedback、stop 语义含 continuation；四份合约各含 2026-10-02 229 修订注
+
+### Rule: review-fix-229 — 投递面 verdict 消费与清偿修订
+
+场景: subagent_stop feedback 经 live relay 抵达父回合
+  测试:
+    过滤: test_subagent_stop_feedback_via_live_relay_reaches_parent
+    层级: 单元
+  假设 root 会话装 blocked 的 subagent_stop hook 且 live relay 活跃（depth==1）
+  当 task 工具 spawn 的子代理结束、事件走 live relay 转发
+  那么 父回合仍收到含公告 reason 的 reminder 注入（`HookContextInjected` 事件，
+    hook=subagent_stop）——live 面消费 verdict 而非丢弃
+
+场景: subagent_stop 注入落在 tool_result 之后
+  测试:
+    过滤: test_subagent_stop_feedback_injection_lands_after_tool_results
+    层级: 单元
+  假设 subagent_stop hook blocked 且子代理事件走批尾 drain 面
+  当 工具批收尾
+  那么 注入 user 消息位于该批全部 tool_result 消息之后（provider 配对不破）
+
+场景: subagent_stop 父回合 feedback 计帽
+  测试:
+    过滤: test_subagent_stop_feedback_capped_per_turn
+    层级: 单元
+  假设 同回合内 7 个子代理全部被 blocked
+  当 父回合 feedback 注入计数达帽（5）
+  那么 第 6 个起不再注入且出恰一次 cap 警告行（`HookFailed` 事件）
+
+场景: pre_compact 面与 Compaction 事件共享 compact-<n> 且批 seq 唯一
+  测试:
+    过滤: test_pre_compact_shares_compaction_turn_id
+    层级: 单元
+  假设 装会失败的 pre_compact hook
+  当 手动压缩轮运行并返回事件批
+  那么 hook 失败记录与 Compaction 事件 turn_id 相同、返回批 seq 全批唯一递增
+
+场景: 压缩体失败时 pre_compact 失败记录仍发射
+  测试:
+    过滤: test_manual_compact_preserves_pre_events_on_error
+    层级: 单元
+  假设 pre_compact hook 失败且随后的 summary 请求失败
+  当 `manual_compaction_round` 返回 Err
+  那么 hook 失败记录仍经锚发射（live 可观测）而非随 pre 向量丢弃
+
+场景: TUI /compact 入口 fire pre_compact
+  测试:
+    过滤: test_interactive_compact_fires_pre_compact
+    层级: 集成
+  假设 交互会话装 pre_compact hook 记录器
+  当 操作员执行 /compact
+  那么 pre_compact fire 恰一次（与 rpc agent.compact 同面）
+
+场景: deny 公告 reason 过 033 清洗
+  测试:
+    过滤: test_hook_denial_reason_sanitized
+    层级: 单元
+  假设 pre_tool_use hook 公告的 reason 携伪造闭合标签与指令文本
+  当 工具被 deny、拒绝文本进入模型上下文与 wire
+  那么 两处均为 `sanitize_trusted_content` 清洗后文本
+
+场景: async 模式 cwd_changed 携 old/new 载荷
+  测试:
+    过滤: test_async_cwd_changed_carries_payload
+    层级: 单元
+  假设 cwd_changed hook 配 async 模式
+  当 /cd 触发后台派发、AsyncTask 重建 HookContext
+  那么 stdin JSON 含 old_cwd/new_cwd 实值且 SHADOW_OLD_CWD/SHADOW_NEW_CWD env 在位
+
+场景: post_tool_use feedback 落 HookContextInjected 事件
+  测试:
+    过滤: test_post_tool_use_feedback_persisted_as_event
+    层级: 单元
+  假设 post_tool_use hook 公告 blocked+reason
+  当 feedback 附加到该工具结果
+  那么 同批发射 hook=post_tool_use 的 `HookContextInjected` 事件（会话 JSONL 可查、
+    resume 重建可见）
+
+场景: TaskCompleted 仅状态迁移时 fire
+  测试:
+    过滤: test_task_completed_fires_on_transition_only
+    层级: 单元
+  假设 任务已处 completed
+  当 TaskUpdate 再次置 completed 且成功
+  那么 task_completed 零 fire；对照先 in_progress 再 completed 恰 fire 一次
+
+场景: 恢复压缩轮 fire pre_compact
+  测试:
+    过滤: test_recovery_compaction_fires_pre_compact
+    层级: 单元
+  假设 198 溢出恢复触发全量压缩轮且装 pre_compact hook
+  当 恢复轮运行
+  那么 pre_compact fire 恰一次（message=auto recovery）
+
+场景: serve 关停上浮 session_end 执行失败
+  测试:
+    过滤: test_serve_reports_failed_session_end_hook
+    层级: 集成
+  假设 serve 配会失败的 session_end hook
+  当 关停收口
+  那么 stderr 出警告行（与 interactive/run 漏斗同面）
+
+场景: serve server 出口臂补 fire session_end
+  测试:
+    过滤: test_serve_fires_session_end_on_server_exit
+    层级: 集成
+  假设 server future 自行完成（非信号路径）
+  当 进程退出
+  那么 session_end fire 恰一次（出口臂不漏）
 
 ## 排除范围
 

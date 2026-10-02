@@ -456,7 +456,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     let (mut reload_rx, _reload_watcher_stop) =
         crate::reload::spawn_extension_reload_watcher(rpc_reload_cwd.clone());
     let reload_context = Arc::clone(&wired_context);
-    let reload_layers = session_layers.clone();
+    // Contract 229 review fix: the layers live in a shared slot so a
+    // /reload round's patched listing (ReloadOutcome::applied_layers)
+    // writes back — later rebuild consumers (/cd face in serve/rpc shapes,
+    // MCP late wiring) compose the reloaded listing, never the boot-time
+    // stale one.
+    let reload_layers = std::sync::Arc::new(std::sync::Mutex::new(session_layers));
     let reload_shared =
         std::sync::Arc::<tokio::sync::Mutex<shadow_core::agent::AgentLoop>>::clone(&shared.agent);
     // The diff baselines start at the session's own boot state (2026-10-02
@@ -492,7 +497,10 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             let face = crate::reload::ReloadFace {
                 agent: &guard,
                 tool_context: &reload_context,
-                layers: Some(reload_layers.clone()),
+                layers: Some(match reload_layers.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                }),
                 baseline_skills: &baseline.skills,
                 // The auto face never applies the config classes — the
                 // real texts only feed the drift hint (once per edit).
@@ -522,6 +530,12 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
                 }
                 if let Some(text) = outcome.hinted_config_text {
                     baseline.hinted_config_text = Some(text);
+                }
+                if let Some(layers) = outcome.applied_layers {
+                    match reload_layers.lock() {
+                        Ok(mut guard) => *guard = layers,
+                        Err(poisoned) => *poisoned.into_inner() = layers,
+                    }
                 }
             }
             for line in outcome.warnings {

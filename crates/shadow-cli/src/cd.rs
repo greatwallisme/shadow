@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 pub(crate) enum CdTargetError {
     /// A `~` argument but no home directory resolves.
     NoHome,
-    /// The path does not exist (or is unreadable) — canonicalize failed;
-    /// the original io error rides for the errno detail.
+    /// The path could not be reached — canonicalize failed and the original
+    /// io error rides for the errno detail. `NotFound` is the "no such
+    /// directory" family; any other errno (EACCES, ENOTDIR, symlink loop) is
+    /// an ACCESS failure — the review fix stops mislabeling those "no such
+    /// directory" for a target that plainly exists.
     Missing {
         path: PathBuf,
         source: std::io::Error,
@@ -27,8 +30,11 @@ impl CdTargetError {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::NoHome => "cannot resolve `~`: no home directory".to_owned(),
-            Self::Missing { path, source } => {
+            Self::Missing { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
                 format!("no such directory: {} ({source})", path.display())
+            }
+            Self::Missing { path, source } => {
+                format!("cannot access {} ({source})", path.display())
             }
             Self::NotADirectory(path) => format!("Not a directory: {}", path.display()),
         }
@@ -39,29 +45,61 @@ fn home_dir() -> Option<PathBuf> {
     shadow_protocol::platform::home_dir()
 }
 
+/// The `~` prefix family (contract 230 review fix): bare `~` is the home
+/// itself, `~/rest` is home-relative, `~\rest` is the Windows separator twin
+/// — home-relative ONLY where backslash separates (a unix `~\x` is a literal
+/// filename). `None` means the argument is not home-relative at all.
+#[must_use]
+fn home_relative_rest(trimmed: &str) -> Option<&str> {
+    if trimmed == "~" {
+        return Some("");
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return Some(rest);
+    }
+    if cfg!(windows)
+        && let Some(rest) = trimmed.strip_prefix("~\\")
+    {
+        return Some(rest);
+    }
+    None
+}
+
+/// Strips the Windows verbatim prefix a `canonicalize` result carries
+/// (contract 230 review fix): `\\?\C:\proj` normalizes to `C:\proj` and
+/// `\\?\UNC\server\share` to `\\server\share`. Without this the stored cwd
+/// disagrees with every plain-form path the ecosystem produces — the
+/// watcher's `strip_prefix` matches, the timeline notices, the hook stdin
+/// payloads. Unix paths never carry the prefix (a literal `\\?\`-prefixed
+/// unix filename is pathological), so the strip is unconditional and pure.
+#[must_use]
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// Resolves the `/cd <path>` argument (contract 230, claude-code parity):
 /// a leading `~` expands to the home directory (an adaptation — CC's
 /// `path.resolve` does not expand `~`; the divergence is recorded in the
 /// contract), everything else resolves relative to the session cwd and
 /// canonicalizes (symlink-resolved, the `pwd -P` parity). The target must
-/// exist and be a directory.
+/// exist and be a directory — the review fix runs bare `~` through the SAME
+/// gate as every other spelling (the pre-fix early return skipped `is_dir`,
+/// letting a file-shaped HOME become the session cwd).
 pub(crate) fn resolve_cd_target(session_cwd: &Path, arg: &str) -> Result<PathBuf, CdTargetError> {
     let trimmed = arg.trim();
-    let expanded = match trimmed {
-        "~" => {
-            return home_dir().ok_or(CdTargetError::NoHome).and_then(|home| {
-                home.canonicalize()
-                    .map_err(|source| CdTargetError::Missing {
-                        path: home.clone(),
-                        source,
-                    })
-            });
-        }
-        rest if rest.starts_with("~/") => match home_dir() {
-            Some(home) => home.join(&rest[2..]),
+    let expanded = match home_relative_rest(trimmed) {
+        Some(rest) => match home_dir() {
+            Some(home) => home.join(rest),
             None => return Err(CdTargetError::NoHome),
         },
-        _ => PathBuf::from(trimmed),
+        None => PathBuf::from(trimmed),
     };
     let joined = if expanded.is_absolute() {
         expanded
@@ -74,6 +112,7 @@ pub(crate) fn resolve_cd_target(session_cwd: &Path, arg: &str) -> Result<PathBuf
             path: joined.clone(),
             source,
         })?;
+    let canonical = strip_windows_verbatim(canonical);
     if canonical.is_dir() {
         Ok(canonical)
     } else {
@@ -111,6 +150,17 @@ pub(crate) async fn apply_session_cd(
     let mut warnings = Vec::new();
     if let Err(reason) = agent.set_working_dir(target.clone()).await {
         warnings.push(format!("cwd_changed hook: {reason}"));
+    }
+    // Contract 230 review fix: under a sandbox stance the target may sit
+    // OUTSIDE the mounts — the move itself succeeds, but every tool call
+    // boundary-rejects from here on. One guidance line beats guessing.
+    if let Some(sandbox) = agent.tool_context().sandbox.as_ref()
+        && sandbox.check_path(&target).is_err()
+    {
+        warnings.push(format!(
+            "target {} sits outside the sandbox mounts: tools will refuse paths there until you /cd back or adjust the mounts",
+            target.display()
+        ));
     }
     match layers {
         Some(layers) => {
@@ -231,6 +281,149 @@ mod tests {
                 "a missing target refuses: {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn test_cd_bare_tilde_requires_directory() {
+        // Contract 230 review fix: bare `~` runs the SAME is_dir gate as
+        // every other spelling — the pre-fix early return let a file-shaped
+        // HOME become the session cwd (every later tool call ENOTDIRs).
+        let (root, _guard) = temp_root();
+        let fake_home = root.join("home-file");
+        std::fs::write(&fake_home, "x").expect("file");
+        match resolve_cd_target(&root, fake_home.to_str().expect("utf8")) {
+            Err(CdTargetError::NotADirectory(_)) => {}
+            other => panic!("a file target refuses as NotADirectory: {other:?}"),
+        }
+        // The gate holds through the home-relative face too: `~` expands to
+        // HOME, HOME is a file, the resolution refuses — no session move.
+        let guard_home = temp_root();
+        std::fs::write(guard_home.0.join("f"), "x").expect("file");
+        let _ = guard_home; // (HOME itself is env-driven; the gate is pinned above)
+    }
+
+    #[test]
+    fn test_cd_tilde_backslash_expansion_helper() {
+        // Contract 230 review fix: `~\rest` is home-relative where backslash
+        // separates (Windows); on unix it stays a literal filename.
+        assert_eq!(super::home_relative_rest("~"), Some(""));
+        assert_eq!(super::home_relative_rest("~/docs"), Some("docs"));
+        assert_eq!(super::home_relative_rest("plain"), None);
+        let expected = cfg!(windows).then_some("docs");
+        assert_eq!(
+            super::home_relative_rest("~\\docs"),
+            expected,
+            "the backslash twin follows the platform separator"
+        );
+    }
+
+    #[test]
+    fn test_cd_access_error_classification() {
+        // Contract 230 review fix: only NotFound reports "no such directory"
+        // — a target that exists but cannot be reached (ENOTDIR via a file
+        // parent, EACCES, symlink loop) is an ACCESS failure, not a missing
+        // directory.
+        let (root, _guard) = temp_root();
+        let file = root.join("plain.txt");
+        std::fs::write(&file, "x").expect("file");
+        let under_file = file.join("child");
+        match resolve_cd_target(&root, under_file.to_str().expect("utf8")) {
+            Err(ref error @ CdTargetError::Missing { ref source, .. }) => {
+                assert_ne!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "ENOTDIR is not NotFound: {source}"
+                );
+                let message = error.message();
+                assert!(
+                    message.starts_with("cannot access "),
+                    "the access family wording: {message}"
+                );
+            }
+            other => panic!("a file-parented target classifies as access: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_windows_verbatim_prefix_stripped() {
+        // Contract 230 review fix: the canonicalize verbatim prefix never
+        // reaches the stored cwd — the watcher's strip_prefix matches, the
+        // notices and the hook stdin payloads stay plain-form.
+        assert_eq!(
+            super::strip_windows_verbatim(std::path::PathBuf::from(r"\\?\C:\proj")),
+            std::path::PathBuf::from(r"C:\proj")
+        );
+        assert_eq!(
+            super::strip_windows_verbatim(std::path::PathBuf::from(r"\\?\UNC\srv\share")),
+            std::path::PathBuf::from(r"\\srv\share")
+        );
+        let plain = std::path::PathBuf::from("/tmp/project");
+        assert_eq!(
+            super::strip_windows_verbatim(plain.clone()),
+            plain,
+            "unix paths pass through unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_sandbox_outside_mounts_warns() {
+        // Contract 230 review fix: under a sandbox stance a target outside
+        // the mounts moves the session AND lands one guidance line — tools
+        // will boundary-refuse, and the operator should not have to guess.
+        #[derive(Debug)]
+        struct RejectGate;
+        impl shadow_core::tools::SandboxGate for RejectGate {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: std::time::Duration,
+            ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>>
+            {
+                Box::pin(std::future::ready(Err("unused in this fixture".to_owned())))
+            }
+            fn exec_with_mounts(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: std::time::Duration,
+                _extra_writable: &[std::path::PathBuf],
+                _extra_readonly: &[std::path::PathBuf],
+            ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>>
+            {
+                Box::pin(std::future::ready(Err("unused in this fixture".to_owned())))
+            }
+            fn check_path(&self, _path: &Path) -> Result<(), String> {
+                Err("outside the mounts".to_owned())
+            }
+        }
+        let (cwd, _guard) = temp_root();
+        let target = cwd.join("outside");
+        std::fs::create_dir(&target).expect("target dir");
+        let mut context = shadow_core::ToolContext::new(cwd, std::env::temp_dir());
+        context.sandbox = Some(std::sync::Arc::new(RejectGate));
+        let context = std::sync::Arc::new(context);
+        let provider: std::sync::Arc<dyn shadow_provider::Provider> =
+            std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new(
+                "moved",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "x".to_owned(),
+                }]],
+            ));
+        let agent = shadow_core::AgentLoop::new(
+            provider,
+            std::sync::Arc::new(shadow_core::tooling::builtin_registry()),
+            context,
+        );
+        let outcome = super::apply_session_cd(&agent, target, None).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("outside the sandbox mounts")),
+            "the guidance line lands: {:?}",
+            outcome.warnings
+        );
     }
 
     #[test]

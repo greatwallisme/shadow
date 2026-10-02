@@ -299,6 +299,12 @@ impl AgentLoop {
         self.stream_retry_remaining = STREAM_RETRY_BUDGET;
         self.strip_images_in_request = false;
         self.suppress_stop_hooks = false;
+        // Contract 229 review fix: the subagent feedback cap is per turn, and
+        // the reset sits HERE (before the head drain) — not in `drive_turn` —
+        // because a head-drain injection must count toward the cap, and
+        // `drive_turn`'s head is reached only after this point.
+        self.subagent_feedback_count = 0;
+        self.subagent_feedback_cap_warned = false;
         self.collapse_drained_this_turn = false;
         self.collapse_summary_failures = 0;
         self.turn_counter += 1;
@@ -333,7 +339,15 @@ impl AgentLoop {
                     continue;
                 }
                 event.seq = next_seq(&events);
-                self.emit_event(&mut events, event).await;
+                let verdict = self.emit_event(&mut events, event).await;
+                // Contract 229 review fix: the head face consumes the verdict
+                // too. At the turn head no tool_result messages are pending,
+                // so the injection is immediately order-safe (the 172/174
+                // tail shape — consecutive user messages are an accepted
+                // face here).
+                if let HookVerdict::Feedback(reason) = verdict {
+                    self.inject_subagent_feedback(&reason, &mut events, &turn_id);
+                }
             }
         }
         // The prompt face (contract 163): the `UserPrompt` event itself was
@@ -1372,7 +1386,14 @@ impl AgentLoop {
         }
         let mut denied_results: Vec<(usize, String, Option<String>, bool, String)> = Vec::new();
         for (call_id, reason) in hook_denials.iter() {
-            let text = format!("tool denied: {reason}");
+            // Contract 033 / 229 review fix: the reason is hook-script
+            // output (not operator text) — the same trusted-content cleaner
+            // the stop/subagent_stop/post_tool_use injection paths run. The
+            // 229 reason-priority change (denial_reason prefers the
+            // announcement's reason) made this the one remaining unsanitized
+            // hook-text entry into the model context and the wire.
+            let cleaned = shadow_sanitize::sanitize_trusted_content(reason);
+            let text = format!("tool denied: {cleaned}");
             self.messages
                 .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
             if let Some(call) = tool_calls.iter().find(|call| &call.call_id == call_id) {
@@ -1436,9 +1457,14 @@ impl AgentLoop {
         match verdict {
             HookVerdict::Deny(_)
             | HookVerdict::ContextInjected { .. }
+            // Contract 229 review fix (dead-arm discipline): the Feedback /
+            // StopContinuation arms are TOTALITY, not reachability — the
+            // decision matrix gives pre_tool_use no feedback lever
+            // (`allowed_decisions`, pinned by
+            // test_pre_tool_anchor_verdicts_stay_matrix_gated) and the stop
+            // face fires only at the completion exit. The arms stay so a
+            // future matrix widening cannot silently drop a verdict here.
             | HookVerdict::Feedback(_)
-            // Contract 229: a stop verdict cannot arise at the tool-call
-            // anchor — the stop face fires only at the completion exit.
             | HookVerdict::StopContinuation { .. } => Some(verdict),
             // The rewrite is wire-visible (163 review fix F3): the
             // rewritten arguments ride a follow-up ToolCall event with the
@@ -1607,6 +1633,19 @@ impl AgentLoop {
         // matter which face delivered it. A runner without a channel (test
         // doubles, the hook bridge) returns `None` and the drain stays the
         // only face — the pre-187 shape.
+        // Contract 229 review fix: the completion face gates on the
+        // TRANSITION — snapshot the targeted tasks' statuses BEFORE any call
+        // executes (None when no TaskUpdate can reach completed: zero store
+        // reads on the common path).
+        let pre_task_statuses = self.snapshot_task_statuses(&tool_calls).await;
+        // Contract 229 review fix: subagent_stop feedback verdicts are
+        // collected from EVERY delivery face (the live-relay arms below, the
+        // interrupt salvage tail, the batch-tail drain) and injected AFTER
+        // `emit_outcome_results` — the injection is a user message and must
+        // never land between the assistant tool_calls message and the batch's
+        // tool_result messages (provider pairing, contract 044's no-orphan
+        // rule at the wire level).
+        let mut deferred_subagent_feedback: Vec<String> = Vec::new();
         let live_receiver = self
             .context
             .subagent
@@ -1643,7 +1682,10 @@ impl AgentLoop {
                 maybe_event = live_next(live.as_mut()) => {
                     match maybe_event {
                         Some(event) => {
-                            self.forward_live_event(events, event).await;
+                            let verdict = self.forward_live_event(events, event).await;
+                            if let HookVerdict::Feedback(reason) = verdict {
+                                deferred_subagent_feedback.push(reason);
+                            }
                         }
                         None => {
                             // The channel closed: this segment's senders are
@@ -1679,7 +1721,11 @@ impl AgentLoop {
                             // executed calls' start records).
                             if let Some(mut receiver) = live.take() {
                                 while let Ok(event) = receiver.try_recv() {
-                                    self.forward_live_event(events, event).await;
+                                    let verdict =
+                                        self.forward_live_event(events, event).await;
+                                    if let HookVerdict::Feedback(reason) = verdict {
+                                        deferred_subagent_feedback.push(reason);
+                                    }
                                 }
                             }
                             while let Ok(call_id) = started_rx.try_recv() {
@@ -1712,7 +1758,10 @@ impl AgentLoop {
                     // needs them before the ToolResult events.
                     if let Some(mut receiver) = live.take() {
                         while let Ok(event) = receiver.try_recv() {
-                            self.forward_live_event(events, event).await;
+                            let verdict = self.forward_live_event(events, event).await;
+                            if let HookVerdict::Feedback(reason) = verdict {
+                                deferred_subagent_feedback.push(reason);
+                            }
                         }
                     }
                     // Contract 219: starts that raced the batch completion
@@ -1739,7 +1788,10 @@ impl AgentLoop {
             // ToolResult events.
             if let Some(mut receiver) = live.take() {
                 while let Ok(event) = receiver.try_recv() {
-                    self.forward_live_event(events, event).await;
+                    let verdict = self.forward_live_event(events, event).await;
+                    if let HookVerdict::Feedback(reason) = verdict {
+                        deferred_subagent_feedback.push(reason);
+                    }
                 }
             }
             if let Some(runner) = self.context.subagent.as_ref() {
@@ -1748,7 +1800,10 @@ impl AgentLoop {
                         continue;
                     }
                     event.seq = next_seq(events);
-                    self.emit_event(events, event).await;
+                    let verdict = self.emit_event(events, event).await;
+                    if let HookVerdict::Feedback(reason) = verdict {
+                        deferred_subagent_feedback.push(reason);
+                    }
                 }
             }
             // Contract 219: calls that started before the interrupt keep
@@ -1769,6 +1824,11 @@ impl AgentLoop {
             let outcomes = interrupted_outcomes(&self.orchestrator, &tool_calls, salvaged);
             self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
                 .await;
+            // Contract 229 (review fix): feedbacks collected from the salvage
+            // arms inject here too — same after-outcomes ordering, same cap.
+            for reason in &deferred_subagent_feedback {
+                self.inject_subagent_feedback(reason, events, turn_id);
+            }
             self.messages.mark_sent();
             self.publish_ctx_snapshot();
             return Err(LoopError::Cancelled);
@@ -1800,6 +1860,10 @@ impl AgentLoop {
             if !outcome.ok {
                 continue;
             }
+            let task_id = call
+                .arguments
+                .get("task_id")
+                .and_then(serde_json::Value::as_str);
             let builtin_mutation = match call.tool_name.as_str() {
                 "TaskCreate" => self.registry.is_builtin("TaskCreate"),
                 "TaskUpdate" => self.registry.is_builtin("TaskUpdate"),
@@ -1830,7 +1894,22 @@ impl AgentLoop {
                             .and_then(serde_json::Value::as_str)
                             == Some("completed") =>
                     {
-                        self.fire_face_background(super::hooks::HookFace::TaskCompleted, context);
+                        // Contract 229 review fix: the face fires on the
+                        // STATUS TRANSITION, not the request arguments — an
+                        // idempotent re-update of an already-completed task
+                        // stays silent (downstream automation consumes the
+                        // event as a completion).
+                        let already_completed = task_id.is_some_and(|id| {
+                            pre_task_statuses.as_ref().is_some_and(|statuses| {
+                                statuses.get(id) == Some(&"completed".to_owned())
+                            })
+                        });
+                        if !already_completed {
+                            self.fire_face_background(
+                                super::hooks::HookFace::TaskCompleted,
+                                context,
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1873,16 +1952,25 @@ impl AgentLoop {
                 }
                 event.seq = next_seq(events);
                 let verdict = self.emit_event(events, event).await;
-                // Contract 229: a blocked subagent_stop feeds the parent a
-                // feedback injection — the child is gone, so nothing is
-                // resurrected; the parent can re-delegate from the reason.
+                // Contract 229 (review fix): a blocked subagent_stop feeds the
+                // parent a feedback injection — the child is gone, so nothing
+                // is resurrected; the parent can re-delegate from the reason.
+                // The reason is COLLECTED here, not injected: the tool_result
+                // messages for this batch are pushed by emit_outcome_results
+                // below, and a user message between the assistant tool_calls
+                // message and them breaks provider pairing (400).
                 if let HookVerdict::Feedback(reason) = verdict {
-                    self.inject_hook_continuation("subagent_stop", &reason, events, turn_id);
+                    deferred_subagent_feedback.push(reason);
                 }
             }
         }
         self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
             .await;
+        // Contract 229 (review fix): the collected feedbacks inject HERE —
+        // after the tool_result messages — under the per-turn cap.
+        for reason in &deferred_subagent_feedback {
+            self.inject_subagent_feedback(reason, events, turn_id);
+        }
         Ok(())
     }
 
@@ -1925,6 +2013,45 @@ impl AgentLoop {
     /// single message-shaping source shared by the normal completion face
     /// and the interrupt salvage face — spill paths and image parts never
     /// diverge between the two.
+    /// The pre-batch task statuses for the completion-face transition gate
+    /// (contract 229 review fix): `None` when no builtin `TaskUpdate` in the
+    /// batch can reach `completed` — zero store reads on the common path.
+    async fn snapshot_task_statuses(
+        &self,
+        tool_calls: &[ToolCallRequest],
+    ) -> Option<std::collections::HashMap<String, String>> {
+        if !self.hooks_installed() || !self.registry.is_builtin("TaskUpdate") {
+            return None;
+        }
+        let ids: Vec<String> = tool_calls
+            .iter()
+            .filter(|call| call.tool_name == "TaskUpdate")
+            .filter_map(|call| {
+                call.arguments
+                    .get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let session_id = self.session_id_snapshot()?;
+        let path = TaskStore::path(&self.context.task_root, &session_id);
+        let store = tokio::task::spawn_blocking(move || TaskStore::load(&path))
+            .await
+            .ok()?
+            .ok()?;
+        Some(
+            store
+                .tasks
+                .into_iter()
+                .filter(|task| ids.contains(&task.id))
+                .map(|task| (task.id, task.status.as_str().to_owned()))
+                .collect(),
+        )
+    }
+
     // One emission walk per outcome batch (result event, feedback capture,
     // ask backfill, lua report, skill denial, message assembly) — splitting
     // it would scatter the ordering the 229 feedback attachment depends on.
@@ -1974,12 +2101,35 @@ impl AgentLoop {
             let hook_feedback = match verdict {
                 HookVerdict::Feedback(text) => {
                     let cleaned = shadow_sanitize::sanitize_trusted_content(&text);
-                    Some(format!(
+                    let wrapped = format!(
                         "{}hook feedback from post_tool_use hook:{}{}",
                         shadow_instructions::REMINDER_OPEN,
                         cleaned,
                         shadow_instructions::REMINDER_CLOSE,
-                    ))
+                    );
+                    // Contract 229 review fix: the attachment PERSISTS — a
+                    // `HookContextInjected` record (hook=post_tool_use) rides
+                    // the stream, so the session JSONL and the audit carry
+                    // what the hook said and the resume replay reconstructs
+                    // the feedback (as the tail-injection family's user face;
+                    // the live shape stays the tool-attached one — the
+                    // recorded divergence). Zero wire change: the event kind
+                    // exists since v10.
+                    self.emit_event_unhooked(
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::HookContextInjected {
+                                hook: "post_tool_use".to_owned(),
+                                event: "post_tool_use".to_owned(),
+                                content: wrapped.clone(),
+                            },
+                            origin: None,
+                        },
+                    );
+                    Some(wrapped)
                 }
                 _ => None,
             };
@@ -2307,7 +2457,8 @@ impl AgentLoop {
         if !TaskStore::valid_session_id(&session_id) {
             return;
         }
-        let cwd = self.context.cwd.get();
+        // The store root is the session anchor (contract 230 review fix).
+        let cwd = self.context.task_root.clone();
         // The pure store read: a corrupt file reads as empty, zero writes.
         let items = tokio::task::spawn_blocking(move || {
             TaskStore::load(&TaskStore::path(&cwd, &session_id))
@@ -2378,7 +2529,8 @@ impl AgentLoop {
         if !self.registry.is_builtin("TaskCreate") {
             return;
         }
-        let cwd = self.context.cwd.get();
+        // The store root is the session anchor (contract 230 review fix).
+        let cwd = self.context.task_root.clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2425,7 +2577,8 @@ impl AgentLoop {
         if !self.registry.is_builtin("TaskCreate") {
             return;
         }
-        let cwd = self.context.cwd.get();
+        // The store root is the session anchor (contract 230 review fix).
+        let cwd = self.context.task_root.clone();
         let Some(session_id) = self.session_id_snapshot() else {
             return;
         };
@@ -2597,6 +2750,42 @@ impl AgentLoop {
     /// sanitized, reminder-wrapped tail face (`HookContextInjected`). A
     /// hook script's output is not operator text: the trusted-content
     /// cleaner runs before the wrap (033 discipline, prompt-arm parity).
+    /// Contract 229 review fix: one parent-facing subagent feedback
+    /// injection, bounded by [`STOP_CONTINUATION_CAP`] per turn — a batch of
+    /// many blocked children must not balloon the parent context linearly.
+    /// The cap warns exactly ONCE (the first dropped injection records it;
+    /// the rest stay silent), mirroring the stop-continuation cap's
+    /// observable-warning discipline.
+    pub(super) fn inject_subagent_feedback(
+        &mut self,
+        reason: &str,
+        events: &mut Vec<Event>,
+        turn_id: &str,
+    ) {
+        if self.subagent_feedback_count >= STOP_CONTINUATION_CAP {
+            if !self.subagent_feedback_cap_warned {
+                self.subagent_feedback_cap_warned = true;
+                let cap_event = Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::HookFailed {
+                        hook: "subagent-feedback-cap".to_owned(),
+                        event: "subagent_stop".to_owned(),
+                        reason: format!(
+                            "feedback cap {STOP_CONTINUATION_CAP} reached; further parent injections are dropped this turn"
+                        ),
+                    },
+                    origin: None,
+                };
+                self.emit_event_unhooked(events, cap_event);
+            }
+            return;
+        }
+        self.subagent_feedback_count += 1;
+        self.inject_hook_continuation("subagent_stop", reason, events, turn_id);
+    }
+
     pub(super) fn inject_hook_continuation(
         &mut self,
         label: &str,

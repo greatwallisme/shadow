@@ -2931,6 +2931,25 @@ pub(crate) async fn warm_up_rebuilt_prefix(agent: &AgentLoop) -> (Vec<String>, V
     }
 }
 
+/// The host-produced `session_end` fire for one exit funnel (contract 229;
+/// single source for the interactive exit funnel and the headless run's
+/// clean exit — serve fires through its own runner after the agent handle
+/// is gone). A failure is a warning line, never a blocked exit.
+pub(crate) async fn fire_session_end_hook(agent: &AgentLoop) {
+    if let Err(reason) = agent
+        .fire_host_event(
+            shadow_hooks::HookEvent::SessionEnd,
+            shadow_hooks::HookContext {
+                cwd: agent.tool_context().cwd.get(),
+                ..shadow_hooks::HookContext::default()
+            },
+        )
+        .await
+    {
+        err_out(format!("shadow: warning: session_end hook: {reason}"));
+    }
+}
+
 /// Composes the session system prompt over an already-resolved layer triple
 /// (the trusted `[project] instructions` text, the rendered AGENTS.md chain,
 /// and the memory index layer — contract 160's compose parameter, the ONLY
@@ -3903,22 +3922,13 @@ pub async fn run(
     // sweep+path composition is the interactive helper (one close-arm
     // source for both entries).
     if let Some(sid) = &session_id {
-        crate::interactive::sweep_session_tasks(&cwd, sid);
+        // Contract 230 review fix: the sweep anchors at the session root.
+        crate::interactive::sweep_session_tasks(&agent.tool_context().task_root, sid);
     }
     // Contract 229: the host-produced session_end hook for the headless
-    // run's session. A failure is a warning line, never a blocked exit.
-    if session_id.is_some()
-        && let Err(reason) = agent
-            .fire_host_event(
-                shadow_hooks::HookEvent::SessionEnd,
-                shadow_hooks::HookContext {
-                    cwd: agent.tool_context().cwd.get(),
-                    ..shadow_hooks::HookContext::default()
-                },
-            )
-            .await
-    {
-        err_out(format!("shadow: warning: session_end hook: {reason}"));
+    // run's session (the interactive funnel shares this helper).
+    if session_id.is_some() {
+        crate::run::fire_session_end_hook(&agent).await;
     }
     // Contract 160 exit arm (180 revision): drain in-flight extractions
     // under the configured deadline (surfacing the session's gate-denial

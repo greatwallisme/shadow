@@ -93,6 +93,12 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 - F11 [184 评审修订] 诊断 trail 纪律：`hook_failed` trail 行字段次序与事件
   序列化一致（event=生命周期事件、hook=钩子标签）；「label 为空回退事件名」
   的回退逻辑单源，trail 行 / deny 理由 / 失败事件三个观测面共用
+- F12 [2026-10-02 评审清偿修订] 诊断与宿主上浮补齐：`announcement_diagnosis_needed`
+  谓词从 `can_block` 单杠杆扩到 `can_feedback`（post_tool_use 的杂音 stdout 与 veto
+  面同享「stdout 不是决策公告」诊断）；公告 decision 值不在词表（`blocked`/`block`
+  别名/`continue`/`rewrite` 之外）时按退出码分类且出诊断行——静默丢弃退役；
+  `fire_host_event` 对 summary 内 `TimedOut` 执行同样上浮 Err（此前仅 `Failed` 浮出，
+  per-hook 帽小于 10s 外帽的超时 hook 全部静默）
 
 ## 边界
 
@@ -298,3 +304,29 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   当 跑词表守卫测试
   那么 12 个可触发事件逐一有 dispatch face、4 个不可达事件逐一被拒配，
        两集不相交且并集等于全 16 事件
+
+场景: feedback 面杂音 stdout 出公告诊断
+  测试:
+    过滤: test_post_tool_use_unparseable_stdout_diagnosed
+    层级: 单元
+  假设 post_tool_use hook 的 stdout 前置人类可读文本、决策 JSON 不可解析
+  当 诊断谓词评估
+  那么 诊断告警触发（can_feedback 面与 veto 面同享「stdout 不是决策公告」族，
+    tracing 面与既有杂音 stdout 诊断同族）
+
+场景: 词表外 decision 值出诊断
+  测试:
+    过滤: test_unknown_decision_value_diagnosed
+    层级: 单元
+  假设 veto 面 hook 输出 `{"decision":"deny"}`（词表外）
+  当 interpret 按退出码分类为 Ran
+  那么 诊断告警触发（tracing 面，静默丢弃退役；shadow 拼法/CC 别名不触发、
+    零杠杆面不触发）
+
+场景: 宿主 fire 上浮 TimedOut
+  测试:
+    过滤: test_host_event_surfaces_timed_out_hook
+    层级: 单元
+  假设 session_end hook 配 3s per-hook 帽且脚本 sleep 更久
+  当 `fire_host_event` fire
+  那么 返回 Err 携超时语义（trail 全记、调用方出警告行）

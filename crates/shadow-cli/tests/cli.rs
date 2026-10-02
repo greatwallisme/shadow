@@ -670,6 +670,96 @@ fn test_serve_no_approve_not_silently_dropped() {
 }
 
 #[test]
+fn test_serve_fires_session_end_on_server_exit() {
+    // Contract 229 review fix: the server-future exit arm fires the same
+    // session_end funnel — a bind failure (the occupied port) exits through
+    // it, and the pre-fix shape left the session without the fire.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".shadow.local")).expect("local layer");
+    let marker = dir.join("session-end-marker");
+    std::fs::write(
+        dir.join(".shadow.local/shadow.toml"),
+        format!(
+            "[hooks.session_end]\ncommand = \"echo fired >> {}\"\n",
+            marker.display()
+        ),
+    )
+    .expect("writes local layer");
+    // Occupy the port: the serve future fails its bind and exits through
+    // the server-future arm.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("occupies a port");
+    let port = listener.local_addr().expect("addr").port();
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
+        .env("SHADOW_TRUST_PROJECT", "1")
+        .env("DEEPSEEK_API_KEY", "dummy-key-for-bind-test")
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow serve spawns");
+    drop(listener);
+    assert!(
+        !output.status.success(),
+        "a bind failure exits non-zero: {:?}",
+        output.status.code()
+    );
+    let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(
+        recorded.contains("fired"),
+        "the session_end fire rides the server-exit arm: {recorded:?}"
+    );
+}
+
+#[test]
+fn test_serve_reports_failed_session_end_hook() {
+    // Contract 229 review fix: the funnel surfaces execution-level failures
+    // — the pre-fix `Ok(Ok(_)) => {}` arm swallowed them, so a failing
+    // session_end hook was invisible on the serve funnel alone.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".shadow.local")).expect("local layer");
+    std::fs::write(
+        dir.join(".shadow.local/shadow.toml"),
+        "[hooks.session_end]\ncommand = \"exit 2\"\n",
+    )
+    .expect("writes local layer");
+    // A FREE port: the server binds and runs until the SIGTERM shutdown.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserves a port");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let child = Command::new(binary())
+        .current_dir(&dir)
+        .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
+        .env("SHADOW_TRUST_PROJECT", "1")
+        .env("DEEPSEEK_API_KEY", "dummy-key-for-hook-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("shadow serve spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the server binds");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The graceful shutdown: SIGTERM reaches the signal arm, which fires
+    // session_end and reports the failing run.
+    // SAFETY: the child handle owns a live pid; SIGTERM is the documented
+    // graceful-shutdown signal for the serve entry.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM)
+    };
+    let output = child.wait_with_output().expect("serve exits");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("session_end hook"),
+        "the failing run surfaces as a warning line: {stderr}"
+    );
+}
+
+#[test]
 fn test_plain_stdout_clean() {
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);

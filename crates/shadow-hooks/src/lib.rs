@@ -22,6 +22,7 @@ mod http;
 mod registry;
 mod runner;
 
+pub use event::allowed_decisions;
 pub use event::externally_produced_events;
 pub use event::reachable_events;
 pub use event::{

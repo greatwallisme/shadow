@@ -888,8 +888,18 @@ impl AgentLoop {
                     self.hook_engine.push_trail(render_hook_line(execution));
                 }
                 for execution in &summary.executions {
-                    if let shadow_hooks::HookStatus::Failed { message } = &execution.status {
-                        return Err(message.clone());
+                    match &execution.status {
+                        shadow_hooks::HookStatus::Failed { message } => {
+                            return Err(message.clone());
+                        }
+                        // Contract 184 review fix: a per-hook timeout under
+                        // the host's outer cap classified TimedOut — the
+                        // pre-fix shape returned Ok and every host funnel
+                        // stayed silent (the operator believed the hook ran).
+                        shadow_hooks::HookStatus::TimedOut => {
+                            return Err(format!("{} hook timed out", event.as_str()));
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())

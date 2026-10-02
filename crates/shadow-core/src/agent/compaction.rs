@@ -295,7 +295,13 @@ impl AgentLoop {
         // the next real turn's id (contract 075). Its seq comes from the
         // event-stream allocation: this round's returned stream starts empty,
         // so the first (and only) event takes seq 1 (contract 106).
-        let turn_id = self.compaction_turn_id();
+        // Contract 229 review fix: a pending MANUAL announcement takes
+        // precedence — the pre_compact face and this event share the one
+        // id; a fresh allocation otherwise.
+        let turn_id = self
+            .pending_compaction_turn
+            .take()
+            .unwrap_or_else(|| self.compaction_turn_id());
         let events = crate::compaction::compaction_events(
             next_seq(&[]),
             &turn_id,
@@ -330,7 +336,56 @@ impl AgentLoop {
         // the awaited pre_compact fire orders the face before the summary
         // request; its failure records (if any) lead the returned stream.
         let mut pre = Vec::new();
+        self.announce_manual_compaction(&mut pre).await;
+        let compactor = self.production_compactor();
+        let result = self
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await;
+        let mut wired = Vec::with_capacity(pre.len() + 4);
+        wired.extend(pre);
+        match result {
+            Ok(events) => {
+                // Contract 229 review fix: the Compaction events were
+                // allocated against an EMPTY stream inside compact_session
+                // (seq from 1) while the pre-face records already occupy
+                // that range — renumber the tail against `wired` so the
+                // returned batch stays unique and ascending.
+                let base = next_seq(&wired);
+                let mut renumbered = events;
+                for (index, event) in renumbered.iter_mut().enumerate() {
+                    event.seq = base.saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
+                }
+                self.emit_events_through_anchor(&mut wired, renumbered)
+                    .await;
+                Ok(wired)
+            }
+            // Contract 229 review fix (error face): the pre-face records
+            // still go through the anchor — the pre-fix `?` discarded the
+            // whole vector, so a failed round lost the hook-failure records
+            // both live and persisted.
+            Err(error) => {
+                let batch = std::mem::take(&mut wired);
+                self.emit_events_through_anchor(&mut wired, batch).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Contract 229: announces a MANUAL grade compaction round — the awaited
+    /// `pre_compact` fire, with the round's `compact-<n>` id stashed so the
+    /// upcoming `compact_session` reuses it (single-source id, review fix).
+    /// `manual_compaction_round` runs this internally; the interactive
+    /// `/compact` face — which drives `compact_session` directly (the 184 F3
+    /// production-caller pin) — arms the announcement through here, so every
+    /// manual entry fires the same face on the same id.
+    pub async fn announce_manual_compaction(&mut self, events: &mut Vec<Event>) {
         let pre_turn = self.compaction_turn_id();
+        self.pending_compaction_turn = Some(pre_turn.clone());
         let context = shadow_hooks::HookContext {
             message: Some("manual".to_owned()),
             cwd: self.context.cwd.get(),
@@ -339,23 +394,10 @@ impl AgentLoop {
         self.fire_face_awaited(
             super::hooks::HookFace::PreCompact,
             context,
-            &mut pre,
+            events,
             &pre_turn,
         )
         .await;
-        let compactor = self.production_compactor();
-        let events = self
-            .compact_session(
-                &compactor,
-                &crate::compaction::FileState::default(),
-                None,
-                None,
-            )
-            .await?;
-        let mut wired = Vec::with_capacity(events.len() + pre.len());
-        wired.extend(pre);
-        self.emit_events_through_anchor(&mut wired, events).await;
-        Ok(wired)
     }
 
     /// The production compaction round's compactor (contract 027 revision):
@@ -474,6 +516,10 @@ impl AgentLoop {
     /// The Compaction event's `seq` comes from the turn stream's own
     /// allocation and its `turn_id` from the dedicated `compact-<n>` family
     /// (contract 106).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the arm order (micro housekeeping → breaker gate → threshold announce → round → outcome match) is the contract's boundary sequence; splitting it would hide the ordering the auto driver pins"
+    )]
     pub(super) async fn compact_for_turn(&mut self, events: &mut Vec<Event>) {
         let Some(compactor) = self.compactor.clone() else {
             return;
@@ -548,6 +594,10 @@ impl AgentLoop {
                 ..shadow_hooks::HookContext::default()
             };
             let turn = self.compaction_turn_id();
+            // Contract 229 review fix: the SAME id rides the round's
+            // Compaction events below (pending slot — the round here builds
+            // its events inline, so the local carries it).
+            self.pending_compaction_turn = Some(turn.clone());
             self.fire_face_awaited(super::hooks::HookFace::PreCompact, context, events, &turn)
                 .await;
         }
@@ -578,9 +628,15 @@ impl AgentLoop {
                 let unsent = self.messages.unsent().to_vec();
                 self.apply_compaction_outcome(&outcome);
                 self.restore_unsent(unsent);
+                // Contract 229 review fix: consume the announced id — the
+                // pre_compact face and the Compaction events share it.
+                let turn_id = self
+                    .pending_compaction_turn
+                    .take()
+                    .unwrap_or_else(|| self.compaction_turn_id());
                 for event in crate::compaction::compaction_events(
                     next_seq(events),
-                    &self.compaction_turn_id(),
+                    &turn_id,
                     self.clock.now(),
                     &outcome,
                     crate::compaction::CompactionReason::Threshold,
@@ -996,6 +1052,25 @@ impl AgentLoop {
             .await;
             return RecoveryCompaction::Exhausted(false);
         };
+        // Contract 229 review fix: the recovery arm IS a real compaction
+        // round — the pre_compact face announces it (message=auto recovery)
+        // under the SAME `compact-<n>` id the round's Compaction events take
+        // (the pre-fix shape fired no face and burned its id at emission).
+        let turn_id = self.compaction_turn_id();
+        if self.hooks_installed() {
+            let context = shadow_hooks::HookContext {
+                message: Some("auto recovery".to_owned()),
+                cwd: self.context.cwd.get(),
+                ..shadow_hooks::HookContext::default()
+            };
+            self.fire_face_awaited(
+                super::hooks::HookFace::PreCompact,
+                context,
+                events,
+                &turn_id,
+            )
+            .await;
+        }
         let round = {
             // The WHOLE store goes in (manual-grade, compact_session
             // semantics): the overflowed request contained the unsent live
@@ -1016,7 +1091,7 @@ impl AgentLoop {
                 self.apply_compaction_outcome(&outcome);
                 for event in crate::compaction::compaction_events(
                     next_seq(events),
-                    &self.compaction_turn_id(),
+                    &turn_id,
                     self.clock.now(),
                     &outcome,
                     crate::compaction::CompactionReason::Manual,

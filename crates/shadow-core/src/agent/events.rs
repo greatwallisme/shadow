@@ -187,15 +187,19 @@ impl AgentLoop {
     /// wins and every re-offer, on any face, is consumed — and the set
     /// clears at each turn start (spawns never outlive the turn that
     /// spawned them), so keys cannot accumulate across a session.
-    pub(super) async fn forward_live_event(&mut self, events: &mut Vec<Event>, event: Event) {
+    pub(super) async fn forward_live_event(
+        &mut self,
+        events: &mut Vec<Event>,
+        event: Event,
+    ) -> HookVerdict {
         if let Some(key) = shadow_protocol::subagent_record_key(&event)
             && !self.live_forwarded.insert(key)
         {
-            return;
+            return HookVerdict::None;
         }
         let mut event = event;
         event.seq = next_seq(events);
-        self.emit_event(events, event).await;
+        self.emit_event(events, event).await
     }
 
     /// The drain-face dedup check (review fix 187-F7 / 188-F6; 2026-09-25

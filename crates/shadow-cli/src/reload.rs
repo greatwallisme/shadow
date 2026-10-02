@@ -43,6 +43,13 @@ pub(crate) struct ReloadOutcome {
     /// once — a latch separate from the diff baseline, which must keep
     /// seeing the drift until the manual route applies it.
     pub hinted_config_text: Option<String>,
+    /// The patched prompt layers to adopt after this round (contract 229
+    /// review fix): `Some` when the face patched the skills/agents listing
+    /// over a caller snapshot — the caller writes it back into its LIVE
+    /// layers so later `rebuild_prompt_for_late_toolset` consumers (`/cd`,
+    /// MCP late wiring) compose the reloaded listing instead of the
+    /// assembly-time stale one. `None` keeps the caller's snapshot.
+    pub applied_layers: Option<crate::run::SessionPromptLayers>,
 }
 
 /// Everything the apply face needs from the live session. The route arm
@@ -395,6 +402,11 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
                 let rebuilt = crate::run::rebuild_prompt_for_late_toolset(face.agent, &layers);
                 face.agent.toolset_changed_rebuild(rebuilt);
                 outcome.prompt_changed = true;
+                // Contract 229 review fix: the PATCHED layers ride the
+                // outcome — the caller's live snapshot adopts them, so a
+                // later /cd rebuild cannot revert the listing to the
+                // assembly-time state while the gate holds the reloaded set.
+                outcome.applied_layers = Some(layers);
             }
             None => outcome
                 .warnings
@@ -944,6 +956,74 @@ mod tests {
         );
         let signal = tokio::time::timeout(std::time::Duration::from_secs(10), new_rx.recv()).await;
         assert_eq!(signal, Ok(Some(())), "the new root watches its tree");
+    }
+
+    #[tokio::test]
+    async fn test_cd_after_reload_keeps_listing() {
+        // Contract 230 review fix: after /reload applies the new listing and
+        // the caller adopts the patched layers (write-back), a /cd rebuild
+        // composes the RELOADED listing — the prompt face and the gate stay
+        // one truth (the pre-fix shape reverted the prompt to the assembly
+        // snapshot while the gate held the reloaded set).
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V2);
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let applied = outcome.applied_layers.as_ref().expect("the patched layers");
+        let (target, _guard2) = temp_root();
+        let cd_outcome = crate::cd::apply_session_cd(&agent, target, Some(applied)).await;
+        assert!(
+            !cd_outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("prompt rebuild skipped")),
+            "the rebuild runs over the adopted layers: {:?}",
+            cd_outcome.warnings
+        );
+        let prompt = agent.context_manager().system_prompt().unwrap_or_default();
+        assert!(
+            prompt.contains("v2 description"),
+            "the rebuilt prompt keeps the reloaded listing: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reload_writeback_updates_layers_snapshot() {
+        // Contract 229 review fix: the patched layers ride ReloadOutcome —
+        // the caller's LIVE snapshot adopts them, so a later /cd rebuild
+        // cannot revert the listing to the assembly-time state while the
+        // gate holds the reloaded set (the prompt face and the activation
+        // face stay one truth).
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V2);
+        let stale = crate::run::SessionPromptLayers {
+            skills: "STALE-ASSEMBLY-LISTING".to_owned(),
+            ..crate::run::SessionPromptLayers::default()
+        };
+        let mut reloaded = face(&agent, &context, &baseline, None, None, false);
+        reloaded.layers = Some(stale);
+        let outcome = apply_session_reload(reloaded).await;
+        assert!(outcome.prompt_changed, "the listing moved");
+        let applied = outcome
+            .applied_layers
+            .expect("the patched layers ride the outcome");
+        assert!(
+            applied.skills.contains("v2 description"),
+            "the applied snapshot is the reloaded listing: {:?}",
+            applied.skills
+        );
+        assert!(
+            !applied.skills.contains("STALE-ASSEMBLY-LISTING"),
+            "the stale assembly listing never survives the patch: {:?}",
+            applied.skills
+        );
     }
 
     #[tokio::test]

@@ -68,6 +68,12 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
   `test_hook_timeout_policy`、`test_allowed_env_vars_whitelist`（除 PATH 种子新增外
   断言不削弱）均不回归。[2026-09-23 审核修订] `test_config_change_veto` 随 veto
   退役删除，由 `test_config_change_exit_two_is_plain_failure` 接替钉新语义。
+- **多 hook 决策聚合与臂序（2026-10-02 评审清偿修订）**：`HookRunSummary.decision`
+  对多个 hook 的聚合改为**Feedback 累积合并**（同面多 hook 各公告 reason 时全部附加、
+  不再末者覆盖静默丢失）且 **Block 粘滞**（已产出 Block 不被后续软决策覆盖）；
+  `apply_decision` 的 feedback 臂排到 `continueOnBlock` 软化臂**之前**——
+  `can_feedback` 面（post_tool_use）的 blocked+reason 附加不受软失败配置吞没，
+  软失败语义本身（veto 面配置 continueOnBlock 时操作继续）零变化。
 
 ## 边界
 
@@ -125,6 +131,30 @@ runner 单源、四类命令（command/prompt/http/agent）与全部 16 事件�
     层级: 单元
   当 既有 command hook 阻断用例运行
   那么 通过（013 冻结行为零变化）
+
+场景: 多 post_tool_use hook 的 feedback 累积
+  测试:
+    过滤: test_multiple_feedback_hooks_accumulate
+    层级: 单元
+  假设 两个 post_tool_use hook 各公告不同 reason（blocked+reason）
+  当 面派发收尾聚合决策
+  那么 汇总决策携带两条 reason（累积合并，无静默丢失）
+
+场景: continueOnBlock 不吞 feedback 附加
+  测试:
+    过滤: test_continue_on_block_keeps_feedback
+    层级: 单元
+  假设 post_tool_use hook 配置 `continueOnBlock=true` 且公告 blocked+reason
+  当 feedback 臂与软化臂排序生效
+  那么 Feedback 附加照常产出（软化臂只作用于 veto 面的 Block）
+
+场景: Block 粘滞不被后续覆盖
+  测试:
+    过滤: test_block_decision_sticky_across_hooks
+    层级: 单元
+  假设 veto 面第一个 hook 公告 blocked、第二个 hook 无公告
+  当 聚合决策
+  那么 汇总决策保持 Block（后续软决策不覆盖）
 
 ### Rule: rewake-signal — asyncRewake 与 Async 可区分
 

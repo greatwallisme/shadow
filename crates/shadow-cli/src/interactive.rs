@@ -881,7 +881,9 @@ async fn run_tui(
     // and disk leave the startup path in lockstep (a corrupt store skips
     // the fold, same face as the mid-session reconcile).
     if let Some(id) = session_id.as_deref() {
-        let cwd = agent.tool_context().cwd.get();
+        // Contract 230 review fix: the task faces read the SESSION-anchored
+        // store root, not the live cwd — a /cd move cannot fork the list.
+        let cwd = agent.tool_context().task_root.clone();
         reconcile_task_display(&cwd, &mut model, id);
     }
     // Stripped security keys land on the timeline, not stderr: inside the
@@ -1072,7 +1074,8 @@ async fn run_tui(
     // per-arm sweep missed the keyboard and signal exits, and a completed
     // list quit past the slash arm lingered until the 30-day retention.
     if let Some(sid) = session_id.as_deref() {
-        let cwd = agent.tool_context().cwd.get();
+        // Contract 230 review fix: the sweep anchors at the session root.
+        let cwd = agent.tool_context().task_root.clone();
         sweep_session_tasks(&cwd, sid);
     }
     // The contract-192 clean-close face (the orderly funnel covers every
@@ -1086,18 +1089,10 @@ async fn run_tui(
     // Contract 229: the host-produced session_end hook — fired once at the
     // exit funnel for the session the loop actually ended on. A failure is
     // a warning line, never a blocked exit.
-    if session_id.as_deref().is_some()
-        && let Err(reason) = agent
-            .fire_host_event(
-                shadow_hooks::HookEvent::SessionEnd,
-                shadow_hooks::HookContext {
-                    cwd: agent.tool_context().cwd.get(),
-                    ..shadow_hooks::HookContext::default()
-                },
-            )
-            .await
-    {
-        err_out(format!("shadow: warning: session_end hook: {reason}"));
+    if session_id.as_deref().is_some() {
+        // Contract 229 (review fix): the funnel rides the shared helper —
+        // the run exit keeps the exact same face.
+        crate::run::fire_session_end_hook(&agent).await;
     }
     if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_deref()) {
         match store.session_event_count(sid) {
@@ -1397,7 +1392,12 @@ pub(crate) async fn run_compact_command(
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
     }
-    let events = agent
+    // Contract 229 review fix: the TUI face announces the manual round —
+    // the awaited `pre_compact` fire plus the pending `compact-<n>` id the
+    // round's events reuse, the same face the rpc/SDK manual round runs.
+    let mut pre_events = Vec::new();
+    agent.announce_manual_compaction(&mut pre_events).await;
+    let round_events = agent
         .compact_session(
             compactor,
             &file_state,
@@ -1406,12 +1406,26 @@ pub(crate) async fn run_compact_command(
         )
         .await
         .map_err(|e| e.to_string())?;
+    // Contract 229 review fix: the pre-face records lead the batch — the
+    // round's events renumber behind them (compact_session allocated its
+    // seqs from an empty stream; the pre records occupy that range).
+    let mut events = pre_events;
+    let base = events.len() as u64 + 1;
+    let mut renumbered = round_events;
+    for (index, event) in renumbered.iter_mut().enumerate() {
+        event.seq = base.saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
+    }
     // Contract 184 F3: the manual compaction face dispatches hooks too — the
     // round's `Compaction` events run through the emit anchor so a
     // `post_compact` hook fires exactly as on the automatic rounds. The
     // anchor's additions (hook failure records) join the persisted batch.
-    let mut wired = Vec::with_capacity(events.len());
-    agent.emit_events_through_anchor(&mut wired, events).await;
+    let mut wired = Vec::with_capacity(events.len() + renumbered.len());
+    agent
+        .emit_events_through_anchor(&mut wired, std::mem::take(&mut events))
+        .await;
+    agent
+        .emit_events_through_anchor(&mut wired, renumbered)
+        .await;
     let events = wired;
     // Persist the compaction events into the child BEFORE the caller's
     // pointer switches: on failure the pointer stays on the parent, so no
@@ -1431,7 +1445,8 @@ pub(crate) async fn run_compact_command(
     // child's store while persistence stayed on the parent.
     let mut task_carry_warning = None;
     if let (Some(sid), Some(child)) = (session_id, forked_child.as_deref())
-        && let Err(e) = carry_over_and_repoint(agent, &agent.tool_context().cwd.get(), sid, child)
+        && let Err(e) =
+            carry_over_and_repoint(agent, &agent.tool_context().task_root.clone(), sid, child)
     {
         task_carry_warning = Some(e.to_string());
     } else {
@@ -1627,7 +1642,7 @@ pub(crate) async fn run_partial_compact_command(
     // rides out structurally so the caller folds the child's on-disk truth
     // (display and store in lockstep) alongside the operator notice.
     let task_carry_warning: Option<String> =
-        match carry_over_and_repoint(agent, &agent.tool_context().cwd.get(), sid, &child) {
+        match carry_over_and_repoint(agent, &agent.tool_context().task_root.clone(), sid, &child) {
             // Contract 225 fork disposition: old freshness observations are
             // void on the switched identity (contract 073 keeps the parent
             // — and its ledger — on a failed round).
@@ -1689,7 +1704,8 @@ fn reconcile_task_display(cwd: &std::path::Path, model: &mut Model, session_id: 
 /// store, an invalid id) surfaces as an operator notice instead of being
 /// swallowed.
 fn carry_then_refold(agent: &mut AgentLoop, model: &mut Model, from: &str, to: &str, label: &str) {
-    let cwd = agent.tool_context().cwd.get();
+    // Contract 230 review fix: the carry and the refold read the frozen root.
+    let cwd = agent.tool_context().task_root.clone();
     match carry_over_and_repoint(agent, &cwd, from, to) {
         Ok(()) => reconcile_task_display(&cwd, model, to),
         Err(e) => model.error_notice(format!("task list did not move to {label}: {e}")),
@@ -2451,7 +2467,8 @@ pub(crate) fn resume_into_session(
     // the fold (the replayed rows stay) instead of a parse failure wiping
     // the panel. Continuation-fork arms carry the store AFTER this fn
     // returns and re-reconcile there (display and store leave in lockstep).
-    let cwd = agent.tool_context().cwd.get();
+    // Contract 230 review fix: the display folds the SESSION-anchored store.
+    let cwd = agent.tool_context().task_root.clone();
     reconcile_task_display(&cwd, model, target);
     let id8: String = target.chars().take(8).collect();
     let title_note = store
@@ -4014,6 +4031,12 @@ async fn event_loop(
                 for line in outcome.infos {
                     model.info_notice(line);
                 }
+                // Contract 229 review fix: the patched layers adopt into the
+                // live snapshot — the auto face's skills/agents swap must be
+                // visible to later /cd and MCP-late-wiring rebuilds.
+                if let Some(layers) = outcome.applied_layers {
+                    mcp_background.layers = Some(layers);
+                }
                 // The baseline advances ONLY with an applied class
                 // (contract 228): a rejected round keeps the previous
                 // definitions, so the next detection must still diff
@@ -4276,7 +4299,8 @@ async fn event_loop(
                             if outcome.task_carry_warning.is_some()
                                 && let Some(active_id) = session_id.as_deref()
                             {
-                                let cwd = agent.tool_context().cwd.get();
+                                // Contract 230 review fix: session-anchored root.
+                                let cwd = agent.tool_context().task_root.clone();
                                 reconcile_task_display(&cwd, model, active_id);
                             }
                             shadow_tui::render::insert_pivot_notice(
@@ -4882,7 +4906,7 @@ async fn event_loop(
                     flags,
                     command_profile,
                     &sources,
-                    &mcp_background,
+                    &mut mcp_background,
                     &mcp_reports,
                     &mcp_failed,
                     &mcp_face,
@@ -4898,6 +4922,7 @@ async fn event_loop(
                     runtime_mode,
                     &mut reload_signal_rx,
                     &mut reload_watcher_stop,
+                    !model.startup_profile.is_minimal(),
                 )
                 .await;
                 match outcome {
@@ -5013,7 +5038,7 @@ async fn event_loop(
                                             flags,
                                             command_profile,
                                             &sources,
-                                            &mcp_background,
+                                            &mut mcp_background,
                                             &mcp_reports,
                                             &mcp_failed,
                                             &mcp_face,
@@ -5029,6 +5054,7 @@ async fn event_loop(
                                             runtime_mode,
                                             &mut reload_signal_rx,
                                             &mut reload_watcher_stop,
+                                            !model.startup_profile.is_minimal(),
                                         )
                                         .await
                                         {
@@ -5326,7 +5352,7 @@ async fn submit_route(
     flags: Option<&shadow_flags::FlagState>,
     command_profile: shadow_protocol::StartupProfile,
     sources: &crate::completion::CompletionSources,
-    mcp_background: &crate::run::McpBackgroundWiring,
+    mcp_background: &mut crate::run::McpBackgroundWiring,
     mcp_reports: &[shadow_mcp::McpServerReport],
     mcp_failed: &[String],
     mcp_face: &shadow_mcp::McpCapabilityFace,
@@ -5342,6 +5368,7 @@ async fn submit_route(
     runtime_mode: &shadow_tui::render::PermissionMode,
     reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
+    watcher_supported: bool,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -5476,7 +5503,8 @@ async fn submit_route(
                         // (contract 174 revision); the notice reports that
                         // the list did not move.
                         if let Some(active_id) = session_id.as_deref() {
-                            let cwd = agent.tool_context().cwd.get();
+                            // Contract 230 review fix: session-anchored root.
+                            let cwd = agent.tool_context().task_root.clone();
                             reconcile_task_display(&cwd, model, active_id);
                         }
                         model.error_notice(format!(
@@ -5780,6 +5808,13 @@ async fn submit_route(
             for line in outcome.infos {
                 model.info_notice(line);
             }
+            // Contract 229 review fix: the patched layers adopt into the
+            // live snapshot — without this, a later /cd rebuild recomposes
+            // from the assembly-time listing while the gate holds the
+            // reloaded set (the prompt face and the activation face fork).
+            if let Some(layers) = outcome.applied_layers {
+                mcp_background.layers = Some(layers);
+            }
             // The baseline advances ONLY with an applied class — a
             // rejected round keeps the previous definitions as the diff
             // baseline (the auto arm takes the same discipline). The
@@ -5817,6 +5852,13 @@ async fn submit_route(
                     model.info_notice(format!("cwd: {}", session_cwd.display()));
                 }
                 Some(arg) => match crate::cd::resolve_cd_target(&session_cwd, &arg) {
+                    // Contract 230 review fix: the same-target spelling is a
+                    // no-op — zero fire, zero prompt rebuild, zero warm-up
+                    // (a billed warm-up request for zero change misreported
+                    // "rebuilt" to the operator).
+                    Ok(target) if target == session_cwd => {
+                        model.info_notice(format!("already in {}", session_cwd.display()));
+                    }
                     Ok(target) => {
                         let outcome = crate::cd::apply_session_cd(
                             agent,
@@ -5824,7 +5866,12 @@ async fn submit_route(
                             mcp_background.layers.as_ref(),
                         )
                         .await;
-                        if outcome.reroot_watcher && reload_signal_rx.is_some() {
+                        // Contract 230 review fix: the re-arm gate is the
+                        // PROFILE (the watcher belongs to the session shape),
+                        // not the liveness slot — a dead watcher retires with
+                        // its slot at None, and the pre-fix is_some() gate
+                        // then never re-armed for the new root.
+                        if outcome.reroot_watcher && watcher_supported {
                             if let Some(stop) = reload_watcher_stop.as_ref() {
                                 stop.retire();
                             }
@@ -5832,6 +5879,24 @@ async fn submit_route(
                                 crate::reload::spawn_extension_reload_watcher(outcome.dir.clone());
                             *reload_signal_rx = Some(rx);
                             *reload_watcher_stop = Some(stop);
+                            // Contract 230 review fix (discovery-only
+                            // re-baseline): the drift baselines re-root with
+                            // the watcher — the next new-tree event diffs
+                            // against the NEW tree, not the startup one (a
+                            // first touch would otherwise mass-swap the whole
+                            // tree against stale baselines). Discovery only:
+                            // nothing applies, nothing fires — the
+                            // application stays the /reload domain.
+                            let rescan =
+                                crate::run::skills_rescan(&outcome.dir, None, project_trusted);
+                            *skills = rescan.skills;
+                            *config_text =
+                                std::fs::read_to_string(outcome.dir.join("shadow.toml")).ok();
+                            *local_config_text = std::fs::read_to_string(
+                                outcome.dir.join(".shadow.local").join("shadow.toml"),
+                            )
+                            .ok();
+                            *hinted_config_text = None;
                         }
                         for line in outcome.notices {
                             model.info_notice(line);
@@ -14878,6 +14943,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_interactive_compact_fires_pre_compact() {
+        // Contract 229 review fix: the TUI /compact face announces the
+        // manual round — the awaited pre_compact fire, the same face the
+        // rpc/SDK manual round runs (the pre-fix shape wired only the
+        // rpc/SDK entry; the TUI entry stayed silent).
+        let marker_dir = std::env::temp_dir().join(format!(
+            "shadow-tui-precompact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&marker_dir).expect("marker dir");
+        let marker = marker_dir.join("pre-compact-marker");
+        let mut agent = compactable_agent(40);
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PreCompact,
+            shadow_hooks::HookCommand::Command(vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("echo fired >> {}", marker.display()),
+            ]),
+        )));
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(
+            agent.context_window(),
+            agent.resolved_max_output_tokens(),
+        );
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
+            .await
+            .expect("compacts");
+        let recorded = std::fs::read_to_string(&marker).expect("the TUI face announced itself");
+        assert_eq!(recorded.lines().count(), 1, "exactly one fire: {recorded}");
+        assert!(
+            outcome
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, shadow_protocol::EventKind::Compaction { .. })),
+            "the round still produced its Compaction event"
+        );
+        let _unused = std::fs::remove_dir_all(&marker_dir);
+    }
+
+    #[tokio::test]
     async fn test_interactive_compact_command_wires_compact_session() {
         // The interactive /compact entry drives the compaction path (produces
         // Compaction events), not a prompt injection (contract 066). Without a
@@ -19511,7 +19622,7 @@ mod tests {
         let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let dispatcher = super::dispatcher_for_profile(command_face);
         let sources = crate::completion::build_sources(&[], &[]);
-        let mcp_background = crate::run::McpBackgroundWiring {
+        let mut mcp_background = crate::run::McpBackgroundWiring {
             servers: Vec::new(),
             outcomes: None,
             layers: None,
@@ -19545,7 +19656,7 @@ mod tests {
             None,
             command_face,
             &sources,
-            &mcp_background,
+            &mut mcp_background,
             &mcp_reports,
             &mcp_failed,
             &shadow_mcp::McpCapabilityFace::default(),
@@ -19561,6 +19672,7 @@ mod tests {
             &shadow_tui::render::PermissionMode::Ask,
             &mut None,
             &mut None,
+            true,
         )
         .await;
         assert!(
@@ -20273,6 +20385,243 @@ mod tests {
         // A custom-instruction /compact is NOT a host modal: it queues and
         // runs its round at drain time like any other command.
         assert_eq!(super::busy_refusal_for("/compact tidy the notes"), None);
+    }
+
+    /// Removes the fixture root on drop (the cd.rs guard shape, local to
+    /// the /cd route tests).
+    struct CdRootGuard(std::path::PathBuf);
+
+    impl Drop for CdRootGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_root_fixture() -> (std::path::PathBuf, CdRootGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-cd-route-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp root");
+        (dir.clone(), CdRootGuard(dir))
+    }
+
+    /// The route-level /cd fixture: a full submit_route call over a real
+    /// agent whose cwd hosts the target, with the caller-owned reload slots
+    /// and drift baselines exposed for assertion.
+    struct CdRouteFixture {
+        notices: Vec<String>,
+        reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+        reload_watcher_stop: Option<crate::reload::WatcherStop>,
+        skills: Vec<shadow_skills::Skill>,
+        config_text: Option<String>,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fixture spells the full production submit_route argument surface so a signature drift fails here first, not in a caller"
+    )]
+    async fn submit_cd_route(line: &str, cwd: &std::path::Path) -> CdRouteFixture {
+        let mut agent = resume_test_agent();
+        agent
+            .set_working_dir(cwd.to_path_buf())
+            .await
+            .expect("fixture roots the session cwd");
+        let mut model = Model::new();
+        model.startup_profile = shadow_protocol::StartupProfile::Full;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+                .expect("test terminal");
+        let renderer = shadow_tui::render::Renderer::new(
+            shadow_tui::render::Palette::default(),
+            shadow_tui::env::ColorMode::None,
+        );
+        let mut session_id: Option<String> = None;
+        let mut runtime_effort = shadow_tui::render::EffortLevel::Default;
+        let mut prompt = crate::editing::LineEdit::new();
+        let mut router = RouterState {
+            exit_pending: false,
+        };
+        let mut exec_counter = 0u64;
+        let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tool_context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let dispatcher = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Full);
+        let sources = crate::completion::build_sources(&[], &[]);
+        let mut mcp_background = crate::run::McpBackgroundWiring {
+            servers: Vec::new(),
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+            agent_specs: Vec::new(),
+            t0_hub: None,
+        };
+        let mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+        let mcp_failed: Vec<String> = Vec::new();
+        let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+        let mut rename_target: Option<String> = None;
+        let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
+        let mut skills: Vec<shadow_skills::Skill> = Vec::new();
+        let mut config_text: Option<String> = None;
+        let mut local_config_text: Option<String> = None;
+        let mut hinted_config_text: Option<String> = None;
+        let mut reload_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
+        let mut reload_watcher_stop: Option<crate::reload::WatcherStop> = None;
+        let outcome = super::submit_route(
+            line,
+            &mut agent,
+            &mut model,
+            &mut terminal,
+            &renderer,
+            None,
+            &mut session_id,
+            &mut runtime_effort,
+            &mut prompt,
+            &mut router,
+            &mut exec_counter,
+            &mut rx,
+            shutdown_rx,
+            &tool_context,
+            None,
+            None,
+            &dispatcher,
+            None,
+            shadow_protocol::StartupProfile::Full,
+            &sources,
+            &mut mcp_background,
+            &mcp_reports,
+            &mcp_failed,
+            &shadow_mcp::McpCapabilityFace::default(),
+            &mut resume_all,
+            &mut rename_target,
+            &mut rewind_checkpoints,
+            &mut skills,
+            &mut config_text,
+            &mut local_config_text,
+            &mut hinted_config_text,
+            false,
+            true,
+            &shadow_tui::render::PermissionMode::Ask,
+            &mut reload_signal_rx,
+            &mut reload_watcher_stop,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(outcome, super::RouteOutcome::Handled),
+            "the /cd route stays host-handled"
+        );
+        let notices = model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        CdRouteFixture {
+            notices,
+            reload_signal_rx,
+            reload_watcher_stop,
+            skills,
+            config_text,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cd_same_target_noop() {
+        // Contract 230 review fix: the same-target spelling short-circuits —
+        // one notice, zero fire, zero rebuild, zero warm-up (the pre-fix
+        // shape billed a warm-up request and reported "rebuilt" for nothing).
+        let (root, _guard) = temp_root_fixture();
+        let fixture = submit_cd_route("/cd .", &root).await;
+        assert!(
+            fixture
+                .notices
+                .iter()
+                .any(|line| line.contains("already in")),
+            "the noop notice lands: {:?}",
+            fixture.notices
+        );
+        assert!(
+            fixture.reload_signal_rx.is_none(),
+            "the noop never re-roots the watcher"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cd_rearms_dead_watcher() {
+        // Contract 230 review fix: the re-arm gate is the session profile,
+        // not the liveness slot — a dead watcher (its slot None after the
+        // death arm retired it) re-arms for the new root instead of staying
+        // short-circuited forever.
+        let (root, _guard) = temp_root_fixture();
+        let target = root.join("rearm-target");
+        std::fs::create_dir_all(&target).expect("target dir");
+        let fixture = submit_cd_route("/cd rearm-target", &root).await;
+        assert!(
+            fixture.reload_signal_rx.is_some(),
+            "the dead watcher re-arms for the new root"
+        );
+        assert!(fixture.reload_watcher_stop.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cd_reroot_rebaselines_discovery_only() {
+        // Contract 230 review fix (discovery-only re-baseline): the drift
+        // baselines re-root with the watcher — the baseline carries the NEW
+        // tree's discovery and the fresh config documents, with nothing
+        // applied and nothing fired (the application stays the /reload
+        // domain). A first new-tree event now diffs sanely instead of
+        // mass-swapping the whole tree against the startup baselines.
+        let (root, _guard) = temp_root_fixture();
+        // SIBLING trees: the project discovery walks UP to the git /
+        // filesystem root, so a child directory would legitimately see the
+        // parent tree's skills — the re-baseline test needs two separate
+        // project lineages.
+        let old_tree = root.join("old-tree");
+        let skills_dir = old_tree.join(".shadow/skills/stale");
+        std::fs::create_dir_all(&skills_dir).expect("old tree skills dir");
+        std::fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: stale-skill\ndescription: from the old tree\n---\nbody\n",
+        )
+        .expect("old skill");
+        let target = root.join("new-tree");
+        let fresh_dir = target.join(".shadow/skills/fresh");
+        std::fs::create_dir_all(&fresh_dir).expect("new tree skills dir");
+        std::fs::write(
+            fresh_dir.join("SKILL.md"),
+            "---\nname: fresh-skill\ndescription: from the new tree\n---\nbody\n",
+        )
+        .expect("new skill");
+        std::fs::write(target.join("shadow.toml"), "[agent]\nmodel = \"m\"\n").expect("new config");
+        let fixture = submit_cd_route("/cd ../new-tree", &old_tree).await;
+        let names: Vec<&str> = fixture
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"fresh-skill") && !names.contains(&"stale-skill"),
+            "the baseline carries the NEW tree's discovery: {names:?}"
+        );
+        assert!(
+            fixture
+                .config_text
+                .as_deref()
+                .is_some_and(|text| text.contains("[agent]")),
+            "the config baseline re-reads the new root: {:?}",
+            fixture.config_text
+        );
+        assert!(
+            fixture.reload_signal_rx.is_some(),
+            "the watcher re-roots beside the re-baseline"
+        );
     }
 
     #[test]
