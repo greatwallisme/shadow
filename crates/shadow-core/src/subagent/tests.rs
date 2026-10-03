@@ -7135,3 +7135,39 @@ fn test_reload_running_subagent_keeps_spec() {
         "the next spawn uses the swapped definition"
     );
 }
+
+#[tokio::test]
+async fn test_child_prefix_carries_additional_layer() {
+    // Contract 232: the child prefix rides the additional directories'
+    // instruction layer AFTER the frozen snapshot — the additive tail is
+    // runtime-extensible (set via the context slot), the frozen main chain
+    // stays byte-identical, and an EMPTY slot leaves the prefix exactly the
+    // pre-232 composition.
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("read")));
+    let context = temp_context();
+    context.set_project_context("FROZEN-MAIN".to_owned());
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), Arc::clone(&context))
+        .with_specs(vec![SubagentSpec {
+            system_prompt: Some("child identity".to_owned()),
+            ..SubagentSpec::new("layered")
+        }]);
+    let spec = runtime.spec("layered").expect("spec registered").clone();
+    let before = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(
+        before.contains("FROZEN-MAIN") && !before.contains("ADDITIONAL-232"),
+        "the empty slot keeps the frozen-only prefix"
+    );
+    context.additional_context.set("ADDITIONAL-232".to_owned());
+    let after = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(after.contains("FROZEN-MAIN"), "the main chain rides");
+    assert!(
+        after.contains("ADDITIONAL-232"),
+        "the additional layer rides after it"
+    );
+    assert!(
+        context.project_context() == "FROZEN-MAIN",
+        "the frozen snapshot is never rewritten"
+    );
+}

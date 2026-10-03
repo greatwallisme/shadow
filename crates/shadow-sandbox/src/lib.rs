@@ -661,13 +661,42 @@ pub fn apply_no_approve(ask_decision: bool, no_approve: bool) -> bool {
 #[derive(Debug, Clone)]
 pub struct CoreSandboxGate {
     sandbox: Sandbox,
+    /// The session's additional working directories (contract 232): the
+    /// `/add-dir` apply face extends the boundary at runtime — the roots
+    /// join `check_path`'s admission set and every execution's writable
+    /// mounts. A shared cell, so the gate behind `Arc<dyn SandboxGate>`
+    /// and the assembly-held concrete handle see one set (the `CwdSlot`
+    /// family discipline). The frozen `SandboxConfig` is untouched: the
+    /// boot mounts keep their construction-time shape.
+    additional: std::sync::Arc<std::sync::RwLock<Vec<PathBuf>>>,
 }
 
 impl CoreSandboxGate {
     /// Wraps an initialized sandbox.
     #[must_use]
     pub fn new(sandbox: Sandbox) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            additional: std::sync::Arc::default(),
+        }
+    }
+
+    /// Joins a canonicalized directory to the boundary's additional root
+    /// set (contract 232; the caller is the idle-only apply face). The
+    /// inherent face behind the [`shadow_core::tools::SandboxGate::
+    /// add_working_root`] override, so the assembly-held concrete handle
+    /// and the wired `Arc<dyn SandboxGate>` drive one set.
+    pub fn add_root(&self, dir: PathBuf) {
+        let mut guard = self
+            .additional
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard
+            .iter()
+            .any(|held| held.to_string_lossy() == dir.to_string_lossy())
+        {
+            guard.push(dir);
+        }
     }
 }
 
@@ -714,9 +743,14 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
         // command AND every borrowed list are owned before the future so
         // nothing outlives the borrow; the mounts ride into
         // `Sandbox::exec_with_mounts` (contract 032 exec-mount injection).
+        // Contract 232: the additional root set rides EVERY execution as
+        // writable mounts, concatenated after the caller's own declared
+        // mounts — a caller's declaration is never dropped or narrowed
+        // (the 032 discipline the memory-store wrapper pins).
         let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
         let owned_cwd = cwd.to_owned();
-        let owned_writable = extra_writable.to_vec();
+        let mut owned_writable = extra_writable.to_vec();
+        owned_writable.extend(self.additional_roots());
         let owned_readonly = extra_readonly.to_vec();
         Box::pin(async move {
             let outcome = self
@@ -732,6 +766,42 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
     }
 
     fn check_path(&self, path: &Path) -> Result<(), String> {
-        self.sandbox.check_path(path).map_err(|e| e.to_string())
+        // Contract 232: the additional roots join the admission set — the
+        // boot mounts are consulted first (their verdict is authoritative
+        // for them), an escape then checks the additional set lexically,
+        // and only a miss on BOTH is a boundary violation. The
+        // `LocalDirect` pass-through face is untouched: the gate's inner
+        // `Ok` short-circuits before the additional set is ever read (the
+        // 权限域扩张 stance — added directories never CREATE a wall).
+        match self.sandbox.check_path(path) {
+            Ok(()) => Ok(()),
+            Err(boundary) => {
+                let normalized = lexically_normalize(path);
+                if self
+                    .additional_roots()
+                    .iter()
+                    .any(|root| normalized.starts_with(lexically_normalize(root).as_path()))
+                {
+                    Ok(())
+                } else {
+                    Err(boundary.to_string())
+                }
+            }
+        }
+    }
+
+    fn add_working_root(&self, dir: &PathBuf) {
+        Self::add_root(self, dir.clone());
+    }
+}
+
+impl CoreSandboxGate {
+    /// The additional root set snapshot (the lock-recovery discipline of
+    /// the slot family).
+    fn additional_roots(&self) -> Vec<PathBuf> {
+        match self.additional.read() {
+            Ok(roots) => roots.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 }

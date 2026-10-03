@@ -315,7 +315,13 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // the post_tool_use_failure face — neither dispatches hooks again.
         | EventKind::SkillActivated { .. }
         | EventKind::SkillToolDenied { .. }
-        | EventKind::FileCheckpoint { .. } => None,
+        // A file checkpoint (contract 193) and a workspace-dirs snapshot
+        // (contract 232) are host-written bookkeeping appended around the
+        // turn boundary / apply face — the dir_added face fires DIRECTLY
+        // from the apply face (fire_host_event, the cwd_changed shape), so
+        // an emission through this anchor can never carry the kind.
+        | EventKind::FileCheckpoint { .. }
+        | EventKind::WorkspaceDirsChanged { .. } => None,
     }
 }
 
@@ -561,6 +567,8 @@ impl AgentLoop {
             cwd: self.context.cwd.get(),
             old_cwd: None,
             new_cwd: None,
+            added_dir: None,
+            dirs: Vec::new(),
         };
         match kind {
             EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),

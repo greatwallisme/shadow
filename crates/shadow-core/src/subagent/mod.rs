@@ -1137,6 +1137,21 @@ impl SubagentRuntime {
         let agents_listing = crate::prompt::agents_listing_layer(&agent_refs);
         let cwd_path = self.context.cwd.get();
         let cwd = cwd_path.to_string_lossy();
+        // Contract 232: the additional directories' instruction layer rides
+        // AFTER the frozen snapshot — the 159/171 first-set-wins discipline
+        // freezes the MAIN chain, the additive tail is runtime-extensible.
+        // The empty-slot gate keeps a feature-less session byte-identical.
+        let frozen_context = self.context.project_context();
+        let project_context = if self.context.additional_context.is_empty() {
+            frozen_context.to_owned()
+        } else {
+            format!(
+                "{}\n\n{}",
+                frozen_context,
+                self.context.additional_context.get()
+            )
+        };
+        let project_context = project_context.as_str();
         // The definition body rides the composer's own content-layer slot
         // (the trusted-instructions layer, boundary-wrapped by the markers
         // like any injected text) — no side composition rule is invented.
@@ -1150,7 +1165,9 @@ impl SubagentRuntime {
             // include the claudeMd hierarchy by default, only read-only
             // built-ins opt out; a shadow child that edits and writes is
             // the acting-agent analog, so the drop rationale cannot apply.
-            project_context: self.context.project_context(),
+            // Contract 232: the additional directories' layer rides after
+            // it (the additive tail, never a rewrite of the frozen text).
+            project_context,
             memory: "",
             skills: "",
             agents: agents_listing.as_str(),

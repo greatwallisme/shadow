@@ -209,12 +209,17 @@ blob 池 = `<项目>/.shadow/file-history/{sha256}`（与 `.shadow/sessions` 同
 
 | 项 | 常数 | 语义 |
 | --- | --- | --- |
-| 会话保留期 | `SESSION_RETENTION_DAYS = 30` | mtime 早于保留期的会话文件删除；活动会话豁免；存活会话的 fork 祖先闭包保护（resume 沿父链拼接事件，删祖即断链） |
-| blob 孤儿宽限 | `BLOB_ORPHAN_GRACE_HOURS = 24` | 不在存活会话引用集内且早于宽限期的项目池 blob 删除（保护写前备份落盘到下条快照引用之间的窗口） |
-| 项目池软帽 | `BLOB_POOL_SOFT_CAP_MB = 1024` | 超帽自最老 mtime 起删至帽下；引用内 blob 也可删（rewind 降级 skipped+MISSING_BLOB，会话无损） |
+| 会话保留期 | `SESSION_RETENTION_DAYS = 30` | mtime 早于保留期的会话文件删除；活动会话豁免；fork 祖先闭包保护——存活会话与活动会话（即便其自身已过期）的 parent_id 链上任一会话不删（resume 沿父链拼接事件，删祖即断链）；存活线=mtime 且 `resume`/`create` 即刷新（会话回到使用即在一切进程眼里退出过期集，并发清扫删不掉他进程正驱动的链）；会话删除连带回收 `.facts.json` sidecar 与 `<id>/subagents/` 树 |
+| blob 孤儿宽限 | `BLOB_ORPHAN_GRACE_HOURS = 24` | 不在存活会话引用集内且早于宽限期的项目池 blob 删除（保护写前备份落盘到下条快照引用之间的窗口）；引用集=逐会话自有文件 FileCheckpoint 行扫（不要求祖先链可读，经 034 同一迁移变换，skip 集排除将删会话使 dry-run 与湿跑同候选集） |
+| 项目池软帽 | `BLOB_POOL_SOFT_CAP_MB = 1024` | 超帽自最老 mtime 起删至帽下；引用内 blob 也可删（rewind 降级 skipped+MISSING_BLOB，会话无损）；删除失败 blob 的字节留在容量账（帽相按盘上现状继续逐出） |
+
+派生常数 `SESSION_RETENTION_SECS` / `BLOB_ORPHAN_GRACE_SECS` / `BLOB_POOL_SOFT_CAP_BYTES`
+随母常数同栖（消费面不重推单位算术）；池无 blob 形条目时 gc 跳过 mark 全扫；
+报告人脸唯一为 `GcOutcome::report_line`。
 
 触发面：启动自动清扫（run / interactive / serve 三装配面，会话打开前执行，先 sessions 后
-blob，rpc 豁免）+ `shadow gc [--dry-run]` 手动命令（CLI v6）。
+blob，rpc 豁免；interactive 的 unclean 提示在清扫后对账——候选被删即撤提示）+
+`shadow gc [--dry-run]` 手动命令（CLI v6）。
 
 ## 8. 与合约的对应与更新
 

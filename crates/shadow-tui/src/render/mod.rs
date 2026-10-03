@@ -2935,6 +2935,12 @@ impl Model {
             | EventKind::SessionTitleSet { .. }
             | EventKind::SessionClosed { .. }
             | EventKind::FileCheckpoint { .. }
+            // Contract 232 rides the same group: a workspace-dirs snapshot
+            // is session-state bookkeeping — the resume face reads the set
+            // through the store, and the operator-visible confirmation is
+            // the apply face's notice line, never a timeline fold of the
+            // wire record.
+            | EventKind::WorkspaceDirsChanged { .. }
             | EventKind::SkillToolDenied { .. } => {
                 // Harness/audit surfaces with no render-side fold.
             }

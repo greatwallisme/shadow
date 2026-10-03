@@ -57,6 +57,10 @@ pub enum HookEvent {
     /// parity: the `/cd` primitive is the single producer; the payload
     /// carries the old and new directory).
     CwdChanged,
+    /// A directory joined the session's additional working-directory set
+    /// (contract 232: the `/add-dir` apply face is the single producer; the
+    /// payload carries the added path and the full current set).
+    DirAdded,
 }
 
 impl HookEvent {
@@ -86,12 +90,13 @@ impl HookEvent {
             Self::TaskCompleted => "task_completed",
             Self::FileChanged => "file_changed",
             Self::CwdChanged => "cwd_changed",
+            Self::DirAdded => "dir_added",
         }
     }
 
     /// All v1 core events in declaration order.
     #[must_use]
-    pub fn all() -> [Self; 22] {
+    pub fn all() -> [Self; 23] {
         [
             Self::SessionStart,
             Self::SessionEnd,
@@ -115,6 +120,7 @@ impl HookEvent {
             Self::TaskCompleted,
             Self::FileChanged,
             Self::CwdChanged,
+            Self::DirAdded,
         ]
     }
 }
@@ -124,13 +130,13 @@ impl HookEvent {
 /// THE single source — the rejection set in shadow-config, the classified
 /// error message text, the example-file vocabulary note and both sides'
 /// guard tests all derive from this, so any event joining the table
-/// extends every face at once (22 events since contract 230; the era-count
+/// extends every face at once (23 events since contract 232; the era-count
 /// wording retired — the count drifts, the single-source property does not). Kept in sync with shadow-core's
 /// `hook_face_for` by the dispatch-table guard test there. A free function
 /// beside [`HookEvent::all`] (same module-level convention as
 /// `allowed_decisions`).
 #[must_use]
-pub fn reachable_events() -> [HookEvent; 20] {
+pub fn reachable_events() -> [HookEvent; 21] {
     [
         HookEvent::SessionStart,
         HookEvent::UserPromptSubmit,
@@ -152,6 +158,7 @@ pub fn reachable_events() -> [HookEvent; 20] {
         HookEvent::TaskCompleted,
         HookEvent::FileChanged,
         HookEvent::CwdChanged,
+        HookEvent::DirAdded,
     ]
 }
 
@@ -307,6 +314,12 @@ pub struct HookContext {
     /// The directory the session moved TO (contract 230 `cwd_changed`
     /// payload; `None` on every other event).
     pub new_cwd: Option<PathBuf>,
+    /// The directory that joined the set (contract 232 `dir_added`
+    /// payload; `None` on every other event).
+    pub added_dir: Option<PathBuf>,
+    /// The full additional-directory set after the join (contract 232
+    /// `dir_added` payload; empty on every other event).
+    pub dirs: Vec<String>,
 }
 
 /// Which decision levers an event offers to its hooks (contract 079

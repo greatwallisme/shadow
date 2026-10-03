@@ -639,6 +639,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v27 migration registers");
+    // Contract 232 (the additional working-dirs revision): the
+    // `workspace_dirs_changed` event kind joins the vocabulary — the
+    // full-set snapshot the assembly seed face and the `/add-dir` apply
+    // face append. Additive on EVENT lines only, header identity, no data
+    // migration (older files never contain the kind).
+    log.register(
+        BreakingChange {
+            version: 28,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains the workspace_dirs_changed kind (additional working dirs)"
+                    .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v28 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.
@@ -682,6 +698,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive command only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli v6 registration registers");
+    // The v6→v7 CLI surface extension really shipped (contract 232,
+    // 2026-10-03): the global flag set gains `--add-dir` (the additional
+    // working directories; accepted on the session modes, refused on the
+    // non-session faces and rpc by the NO_FLAGS discipline). Additive flag
+    // only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 7,
+            surface: Surface::Cli,
+            description: "global `--add-dir` flag (contract 232)".to_owned(),
+        },
+        "cli: additive flag only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v7 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

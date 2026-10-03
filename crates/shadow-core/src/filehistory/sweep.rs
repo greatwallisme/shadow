@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
-use super::FileHistory;
+use super::{FileHistory, is_blob_name};
 
 /// The orphan grace window in hours (`BLOB_ORPHAN_GRACE_HOURS`): an
 /// unreferenced blob younger than this is never swept — the write-before-edit
@@ -14,15 +14,26 @@ use super::FileHistory;
 /// session's freshest backups are legitimately unreferenced for a while.
 pub const BLOB_ORPHAN_GRACE_HOURS: u64 = 24;
 
+/// The grace window in seconds, derived at the constant's own site (the
+/// 2026-10-03 review F-14 altitude fix): consumers take this instead of
+/// re-deriving the hour→second math at every call site.
+pub const BLOB_ORPHAN_GRACE_SECS: u64 = BLOB_ORPHAN_GRACE_HOURS * 3600;
+
 /// The soft capacity cap in megabytes (`BLOB_POOL_SOFT_CAP_MB`): past it the
 /// sweep evicts oldest-mtime blobs (referenced ones included — a lost blob
 /// degrades one rewind path to the counted `MISSING_BLOB` skip, the session
 /// itself stays intact) until the pool fits again.
 pub const BLOB_POOL_SOFT_CAP_MB: u64 = 1024;
 
+/// The cap in bytes, derived beside the megabyte constant for the same
+/// reason as [`BLOB_ORPHAN_GRACE_SECS`].
+pub const BLOB_POOL_SOFT_CAP_BYTES: u64 = BLOB_POOL_SOFT_CAP_MB * 1024 * 1024;
+
 /// The sweep outcome: the deleted blob names with the bytes reclaimed, plus
 /// the per-file deletion failures (counted, never fatal — the session-sweep
-/// fail-open symmetry).
+/// fail-open symmetry). The report face is the CLI's `GcOutcome::report_line`
+/// — the single human formatting site (2026-10-03 review F-9: no per-report
+/// format copies).
 #[derive(Debug, Default)]
 pub struct SweepReport {
     /// Names of the blobs this sweep removed (or would remove, dry-run).
@@ -33,32 +44,56 @@ pub struct SweepReport {
     pub skipped: usize,
 }
 
-impl SweepReport {
-    /// The one-line human face the gc report consumes.
-    #[must_use]
-    pub fn notice_text(&self) -> String {
-        format!(
-            "pruned {} blobs ({bytes} bytes), {skipped} skipped",
-            self.deleted.len(),
-            bytes = self.bytes,
-            skipped = self.skipped
-        )
+/// Records one sweep outcome into `report` (2026-10-03 review F-12: the
+/// delete-and-report bookkeeping has exactly this one implementation across
+/// both phases). Dry-run pushes the candidate and reports it as gone;
+/// commit runs `remove` and accounts the result. Returns true when the entry
+/// counts as gone — deleted, or reported as would-delete.
+fn record_removal(
+    report: &mut SweepReport,
+    name: &str,
+    size: u64,
+    commit: bool,
+    remove: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    if !commit {
+        report.deleted.push(name.to_owned());
+        report.bytes += size;
+        return true;
+    }
+    if let Ok(()) = remove() {
+        report.deleted.push(name.to_owned());
+        report.bytes += size;
+        true
+    } else {
+        report.skipped += 1;
+        false
     }
 }
 
-/// True for a 64-char lowercase-hex file name — the only pool entries the
-/// sweep may touch. Subdirectories and anything else in the pool directory
-/// are untouchable user data as far as this face is concerned.
-fn is_blob_name(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 impl FileHistory {
+    /// True when the project pool holds at least one blob-shaped entry —
+    /// the cheap gate that lets the gc face skip the mark build (a full
+    /// session scan) for pools with nothing to sweep (2026-10-03 review
+    /// F-11).
+    #[must_use]
+    pub fn has_sweep_candidates(&self) -> bool {
+        self.fs
+            .list_pool(&self.root)
+            .iter()
+            .any(|entry| is_blob_name(&entry.name))
+    }
+
     /// Sweeps the project pool (contract 193 cleanup): pool entries outside
     /// `referenced` whose mtime predates `now - grace` go first, then
     /// oldest-mtime eviction until the pool fits `soft_cap` bytes. With
     /// `commit` false the identical candidate set is computed and reported
     /// while nothing is deleted (the gc `--dry-run` face).
+    ///
+    /// A failed deletion keeps the blob's bytes in the capacity accounting
+    /// (2026-10-03 review F-10): the blob is still on disk, so the cap phase
+    /// sees the pool as it IS — otherwise a batch of undeletable blobs
+    /// would let the sweep declare victory over a pool still past its cap.
     #[must_use]
     pub fn sweep(
         &self,
@@ -77,47 +112,36 @@ impl FileHistory {
             .collect();
         // Orphan phase: unreferenced and older than the grace window.
         let cutoff = now.checked_sub(grace);
+        let mut stuck_bytes: u64 = 0;
         entries.retain_mut(|entry| {
             let orphan = cutoff.is_some_and(|cutoff| entry.mtime < cutoff)
                 && !referenced.contains(&entry.name);
             if !orphan {
                 return true;
             }
-            if !commit {
-                report.deleted.push(entry.name.clone());
-                report.bytes += entry.size;
-                return false;
-            }
-            match self.fs.remove_blob(&self.root, &entry.name) {
-                Ok(()) => {
-                    report.deleted.push(entry.name.clone());
-                    report.bytes += entry.size;
-                }
-                Err(_) => report.skipped += 1,
+            let gone = record_removal(&mut report, &entry.name, entry.size, commit, || {
+                self.fs.remove_blob(&self.root, &entry.name)
+            });
+            if !gone {
+                stuck_bytes += entry.size;
             }
             false
         });
         // Capacity phase: oldest first, referenced blobs included — the cap
-        // is a backstop, not a reference-preserving guarantee.
+        // is a backstop, not a reference-preserving guarantee. `total` is
+        // the on-disk truth: survivors plus every blob the orphan phase
+        // could not remove.
         entries.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.name.cmp(&b.name)));
-        let mut total: u64 = entries.iter().map(|entry| entry.size).sum();
+        let mut total: u64 = entries.iter().map(|entry| entry.size).sum::<u64>() + stuck_bytes;
         for entry in &entries {
             if total <= soft_cap {
                 break;
             }
-            if !commit {
-                report.deleted.push(entry.name.clone());
-                report.bytes += entry.size;
+            let gone = record_removal(&mut report, &entry.name, entry.size, commit, || {
+                self.fs.remove_blob(&self.root, &entry.name)
+            });
+            if gone {
                 total -= entry.size;
-                continue;
-            }
-            match self.fs.remove_blob(&self.root, &entry.name) {
-                Ok(()) => {
-                    report.deleted.push(entry.name.clone());
-                    report.bytes += entry.size;
-                    total -= entry.size;
-                }
-                Err(_) => report.skipped += 1,
             }
         }
         report

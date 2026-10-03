@@ -389,6 +389,15 @@ pub trait SandboxGate: Send + Sync + std::fmt::Debug {
     /// Resolves a path a tool wants to touch against the sandbox boundary.
     /// `Err` carries the boundary-violation description.
     fn check_path(&self, path: &Path) -> Result<(), String>;
+
+    /// Joins a canonicalized directory to the boundary's additional root
+    /// set (contract 232): the isolated modes admit the root in
+    /// `check_path` and mount it read-write on every execution; the
+    /// pass-through mode (LocalDirect) ignores the call — added directories
+    /// never CREATE a wall (the 权限域扩张 stance). Default no-op: gates
+    /// without a runtime-extensible root set (test doubles, wrappers) keep
+    /// their shape.
+    fn add_working_root(&self, _dir: &PathBuf) {}
 }
 
 /// The outcome of one sandboxed command execution.
@@ -574,10 +583,114 @@ impl CwdSlot {
     }
 }
 
+/// The session's additional working directories (contract 232): a shared
+/// cell the `/add-dir` apply face appends to and every consumer (the
+/// sandbox root extension, the skills discovery union, the child-context
+/// builder) reads CURRENT — the `CwdSlot` family (`Arc<RwLock<…>>`, clone
+/// shares, read at call time). Canonicalized absolute paths, first-seen
+/// order; `insert` is the single dedup point.
+#[derive(Debug, Clone, Default)]
+pub struct AdditionalDirsSlot(Arc<std::sync::RwLock<Vec<PathBuf>>>);
+
+impl AdditionalDirsSlot {
+    /// True when `dir` (compared as a normalized string) is already held.
+    #[must_use]
+    pub fn contains(&self, dir: &Path) -> bool {
+        let text = dir.to_string_lossy();
+        self.0.read().is_ok_and(|guard| {
+            guard
+                .iter()
+                .any(|held| held.to_string_lossy() == text.as_ref())
+        })
+    }
+
+    /// Appends `dir` when new (string-normalized dedup), returning the set
+    /// after the join. A poisoned lock RECOVERS through `into_inner` — the
+    /// same one-panicked-holder discipline as the cwd slot.
+    pub fn insert(&self, dir: PathBuf) -> Vec<PathBuf> {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard
+            .iter()
+            .any(|held| held.to_string_lossy() == dir.to_string_lossy())
+        {
+            guard.push(dir);
+        }
+        guard.clone()
+    }
+
+    /// The current set snapshot (clone, so the read never holds the lock
+    /// across the caller's work).
+    #[must_use]
+    pub fn get(&self) -> Vec<PathBuf> {
+        match self.0.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+/// The additional directories' composed instruction text (contract 232):
+/// the AGENTS.md/CLAUDE.md chain of the additional working directories,
+/// appended AFTER the frozen assembly-time project chain at every
+/// composition face. The 159/171 first-set-wins freeze discipline applies
+/// to the MAIN chain only — this additive layer is the runtime-extensible
+/// tail, so a mid-session `/add-dir` reaches the next rebuild and the
+/// child prefix without ever rewriting the frozen snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct AdditionalContextSlot(Arc<std::sync::RwLock<String>>);
+
+impl AdditionalContextSlot {
+    /// The current layer text (empty until an apply face sets it).
+    #[must_use]
+    pub fn get(&self) -> String {
+        match self.0.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replaces the layer text (the apply face re-composes over the whole
+    /// additional set; the poisoned-lock recovery is the slot family
+    /// discipline).
+    pub fn set(&self, text: String) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = text;
+    }
+
+    /// True when no additional text is held — the byte-identity gate every
+    /// composition face reads so an unused feature changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self.0.read() {
+            Ok(guard) => guard.is_empty(),
+            Err(poisoned) => poisoned.into_inner().is_empty(),
+        }
+    }
+}
+
 /// Shared context handed to every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub cwd: CwdSlot,
+    /// The session's additional working directories (contract 232): empty
+    /// unless the host seeds it (`--add-dir` flag / the
+    /// `[workspace] additional_directories` key) or the operator runs
+    /// `/add-dir`. A shared cell, not a plain field: the subagent context
+    /// builder and the sandbox root extension read the CURRENT set at call
+    /// time, so a mid-session join reaches every consumer without a
+    /// re-wire.
+    pub additional_dirs: AdditionalDirsSlot,
+    /// The additional directories' instruction layer (contract 232): the
+    /// composed project-instruction text of the additional set, appended
+    /// after the frozen main chain at every composition face. Empty until
+    /// an apply face sets it (the byte-identity gate).
+    pub additional_context: AdditionalContextSlot,
     /// The session-anchored task-store root (contract 230 review fix):
     /// frozen at construction — the task list belongs to the SESSION (the
     /// same startup-anchored discipline as the session JSONL and the
@@ -846,6 +959,8 @@ impl ToolContext {
     pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
         Self {
             cwd: CwdSlot::new(cwd.clone()),
+            additional_dirs: AdditionalDirsSlot::default(),
+            additional_context: AdditionalContextSlot::default(),
             task_root: cwd,
             spill_dir,
             permission: None,

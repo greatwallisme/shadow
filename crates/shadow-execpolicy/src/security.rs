@@ -65,6 +65,14 @@ pub enum SecurityKey {
     /// operator's own `~/.config/shadow.toml` keeps working while a hostile
     /// checkout's `[lsp.servers]` is stripped with a recorded violation.
     LspServer,
+    /// The additional working-directory family `workspace.additional_directories`
+    /// (contract 232): the directories that join the session's tool-reach
+    /// set and the isolated sandbox's writable mounts. A project-layer
+    /// `shadow.toml` must not be able to widen the session's own reachable
+    /// scope silently — a hostile checkout would enroll its own directories
+    /// into the tool domain — so only global/env/trusted-local layers may
+    /// set it.
+    WorkspaceDirs,
 }
 
 /// Policy over security-sensitive keys.
@@ -92,6 +100,11 @@ impl SecurityKeyPolicy {
         // layer can never stand the write-before-edit safety net down.
         if k == "features.checkpointing" {
             return Some(SecurityKey::Checkpointing);
+        }
+        // The additional working directories (contract 232): a project layer
+        // can never widen the session's own tool-reach set.
+        if k == "workspace.additional_directories" {
+            return Some(SecurityKey::WorkspaceDirs);
         }
         // The hooks executable-shell family (contract 163, 163 review fix):
         // `hooks.<event>.command` AND `hooks.<event>.prompt` — both compile

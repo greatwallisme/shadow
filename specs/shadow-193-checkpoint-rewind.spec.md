@@ -83,15 +83,38 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
 - 清理-sessions 老化：mtime 早于 30 天保留期（常数 SESSION_RETENTION_DAYS=30）的会话文件删除，
   活动会话 id 豁免，单文件失败跳过计数不中断；报告删除数与字节；fork 祖先闭包保护——存活会话
   的 parent_id 链上任一会话不删（resume/checkpoint_facts 沿父链拼接事件，删祖即断链）
+  （2026-10-03 评审修订注 F-1：活动会话即便自身已过期也无条件入祖先闭包行走——resume 一个
+  30 天+的 fork 子代不得删掉其父链；F-4 修订注：存活线=mtime 且 resume/create 即刷新——
+  会话回到使用的瞬间在一切进程眼里退出过期集，并发实例与手动 gc 均无从删掉他进程正在驱动的链；
+  F-13 修订注：清扫单趟枚举携带 mtime/size，stat 失败计入失败账不逃逸）
+- 清理-工件同收（2026-10-03 评审修订注 F-5）：会话删除连带回收其 companion 工件——194 facts
+  sidecar（`<id>.facts.json`）与 211 子代理运行日志树（`<id>/subagents/`）；两者均不在 `.jsonl`
+  枚举形内，无人回收即永久泄漏；字节计入报告（dry-run 同账）
+- 清理-mark 单源：存活会话引用集由 shadow-rollout Store 面供给（扫描 sessions 目录全部会话文件的
+  FileCheckpoint 哈希并集），shadow-core 清扫接口只接收集合参数（依赖方向不反转：core 不依赖 rollout）
+  （2026-10-03 评审修订注 F-2：mark 逐会话扫「自有文件」的 FileCheckpoint 行——不要求祖先链可读，
+  断链后代的自有引用照样入 mark；行级损坏跳过不致命，过标只是多留，漏标即销毁；继承引用经祖先
+  自身行的并集覆盖；F-6 修订注：扫描为自有文件行扫+034 同一迁移变换，不再经 resume 全量装载；
+  F-3 修订注：接口携带 skip 集——gc pass 传入 sessions 清扫的（将）删 id 集，dry-run 与湿跑
+  同候选集；F-11 修订注：池无 blob 形条目时跳过 mark 全扫）
 - 清理-孤儿宽限与容量帽：不在引用集内且 mtime 早于 24 小时宽限期（BLOB_ORPHAN_GRACE_HOURS=24，
   保护写前备份落盘到下条快照引用之间的窗口）的项目池 blob 删除；项目池总量超 1024MB 软帽
   （BLOB_POOL_SOFT_CAP_MB=1024）时自最老 mtime 起删至帽下——引用集内 blob 也可被帽删除，
   rewind 降级为 skipped+MISSING_BLOB（本约既有回退臂），会话本体无损；三个清理常数 v1 均为
   记档常数不进配置键（008 合并面不动，值同步记档 doc/hld.md），未来配置化另议
+  （2026-10-03 评审修订注 F-10：删除失败 blob 的字节留在容量账——帽相看的是盘上现状，
+  否则一批删不掉的旧 blob 让清扫对仍超帽的池宣布达标；F-14 修订注：派生常数
+  SESSION_RETENTION_SECS / BLOB_ORPHAN_GRACE_SECS / BLOB_POOL_SOFT_CAP_BYTES 随母常数同栖，
+  消费面不重推单位算术；F-16 修订注：is_blob_name 与 blob_path 同栖 fs.rs 为命名语法单源）
 - 清理-自动清扫：run / interactive / serve 三装配面在会话打开前执行一轮（先 sessions 后 blob，
   引用集随会话清理收缩）；rpc 不装配（不持久会话文件）
+  （2026-10-03 评审修订注 F-8：interactive 的 unclean-exit 提示在清扫前计算，候选被清扫删除
+  即对账撤提示——提示不得指向已被本次清扫删除的会话）
 - 清理-手动命令：`shadow gc [--dry-run]` 对当前项目执行同规则清扫并输出文本报告（sessions 与
   blob 各自删除数/字节与跳过数）；`--dry-run` 只报告零删除
+  （2026-10-03 评审修订注 F-15：项目根由 `SessionStore::project_root()` 单源供给，CLI 不重推
+  `<project>/.shadow` 布局知识；F-9 修订注：报告人脸唯一=GcOutcome::report_line，per-report
+  格式副本退役；F-12 修订注：删除记账块每报告类型恰一份实现）
 
 ## 边界
 
@@ -446,10 +469,11 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   测试:
     过滤: test_blob_sweep_spares_fresh_orphans
     层级: 单元
-    替身: 可回拨 mtime 的临时项目池
-  假设 某 blob 落盘不足 24 小时且尚无任何 FileCheckpoint 引用（写前备份到下条快照之间的窗口形态）
-  当 执行 blob 清扫
-  那么 该 blob 保留
+    替身: 时钟远超宽限期的可推进临时项目池
+  假设 某 blob 落盘不足 24 小时且尚无任何 FileCheckpoint 引用，时钟已远离纪元使 cutoff 在场
+    （2026-10-03 评审修订注 F-7：豁免必须经 mtime<cutoff 真比较臂——下溢臂恒真不可作判别）
+  当 执行 blob 清扫后再推进 2 小时重扫
+  那么 窗口内 1 小时处的 blob 保留且越窗后的同一 blob 被删（比较反置即红）
 
 场景: 会话清理收缩 blob 引用集
   测试:
@@ -495,6 +519,78 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   假设 两个过期会话中其一删除失败
   当 执行 sessions 清扫
   那么 其余照删且失败计入跳过计数
+
+场景: 过期活动会话的祖先豁免清扫
+  测试:
+    过滤: test_session_sweep_spares_stale_active_ancestors
+    层级: 单元
+    替身: 父子皆回拨超保留期的临时 store
+  假设 活动会话自身 mtime 超保留期且由同为过期的会话 fork 派生
+  当 执行 sessions 清扫（活动会话为该子代）
+  那么 父链全保留且子代可正常 resume 拼接父前缀
+
+场景: resume 刷新存活线跨进程生效
+  测试:
+    过滤: test_resume_touch_keeps_resumed_chain_out_of_sweep
+    层级: 单元
+    替身: 回拨后经真实 resume 的临时 store
+  假设 过期链经 resume 装载且无任何活动豁免参数
+  当 执行 sessions 清扫
+  那么 链上文件因 mtime 被刷新全部豁免（并发进程同视野）
+
+场景: 会话清扫连带回收工件
+  测试:
+    过滤: test_session_sweep_removes_sidecar_and_subagent_tree
+    层级: 单元
+    替身: 预置 facts sidecar 与 subagents 树的临时 store
+  假设 过期会话伴存 facts sidecar 与子代理日志树
+  当 执行 sessions 清扫
+  那么 工件随会话删除且字节计入报告（dry-run 同账不落盘）
+
+场景: mark 容忍断裂祖先链
+  测试:
+    过滤: test_checkpoint_referenced_hashes_reads_own_lines_past_broken_chain
+    层级: 单元
+    替身: 手工删除父文件的 fork 夹具
+  假设 后代会话的祖先文件已被删除且其自有 FileCheckpoint 在场
+  当 构建 blob 引用集
+  那么 后代自有引用照常入 mark（祖先缺失不使后代失明）
+
+场景: mark 排除将删会话使 dry-run 对账
+  测试:
+    过滤: test_checkpoint_referenced_hashes_skips_excluded_sessions
+    层级: 单元
+    替身: 双会话双检查点夹具
+  假设 skip 集含其一会话 id
+  当 构建 blob 引用集
+  那么 被排除会话的哈希不入 mark 而其余照入
+
+场景: dry-run 与湿跑计数一致
+  测试:
+    过滤: test_gc_dry_run_counts_match_wet
+    层级: 集成
+    替身: 过期会话引用 blob 的临时项目
+  假设 仅过期会话引用某 blob 且无人引用它
+  当 先后执行 dry-run 与湿跑 gc pass
+  那么 两面报告同一 blob 删除集且湿跑实删
+
+场景: 失败删除计入容量账
+  测试:
+    过滤: test_blob_sweep_counts_failed_removal_toward_cap
+    层级: 单元
+    替身: 注入删除失败的临时项目池
+  假设 卡死 blob 字节使幸存者总额被顶过软帽
+  当 执行 blob 清扫
+  那么 帽相按盘上现状继续逐出最老幸存者（无修复时提前停手即红）
+
+场景: unclean 提示与清扫对账
+  测试:
+    过滤: test_unclean_notice_reconciled_after_sweep
+    层级: 单元
+    替身: 临时 store 加回拨会话
+  假设 unclean 提示所指候选被启动清扫删除
+  当 清扫落地后执行对账
+  那么 指向已删候选的提示撤销而幸存候选的提示保留
 
 ## 问题
 

@@ -223,6 +223,17 @@ pub fn blob_path(dir: &Path, hash: &str) -> PathBuf {
     dir.join(hash)
 }
 
+/// True for a 64-char lowercase-hex file name — the pool-entry naming
+/// grammar, living beside [`blob_path`] as its read-side twin (2026-10-03
+/// review F-16: one home for the naming rule, so no face hand-rolls a
+/// drifting copy). Only entries this shape are sweep candidates;
+/// subdirectories and anything else in the pool directory are untouchable
+/// user data as far as the cleanup face is concerned.
+#[must_use]
+pub fn is_blob_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Captures the permission word of `metadata` — the capture face of the
 /// permission accessor pair (unix: full bits; windows: the read-only bit
 /// projected onto 0o444/0o644).

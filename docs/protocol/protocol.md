@@ -127,6 +127,7 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 | `tool_result` | `call_id`, `ok`, `budget_kind`, `reference` | 工具结果 |
 | `bash_exec` | `command`, `output`, `exit_code`, `excluded`, `timed_out` | 用户 `!` 直执行终态（不经审批/沙箱；`exit_code: null` 且 `timed_out` 区分超时与取消；`excluded` 的输出不进入模型上下文重建；命令与终态入审计投影） |
 | `error` | `kind`, `message` | 中断 / 故障 |
+| `workspace_dirs_changed` | `dirs` | 附加工作目录全集合快照（合约 232，wire v28）：`--add-dir`/`[workspace] additional_directories` 种子非空时与每次 `/add-dir` 成功臂各落一条；resume 取最后一条恢复集合，fork 经父前缀继承 |
 
 `agent.cancel` 之后：
 - 若取消落在在飞回合上，该次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`（该臂不携 `events` 数组——2026-09-28 修订，形状归真）。

@@ -27,7 +27,7 @@ matcher = "bash"
 | 私有层 `.shadow.local/shadow.toml` | 可以 | 需本项目受信（`SHADOW_TRUST_PROJECT=1`），未受信时被剥掉并出警告行 |
 | 全局层 `~/.config/shadow/shadow.toml` | 可以 | 对本机所有项目生效 |
 
-## 事件词汇表（22 个，全部可配置）
+## 事件词汇表（23 个，全部可配置）
 
 | 事件名 | 触发点 | 决策杠杆 |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ matcher = "bash"
 | `task_completed` | 任务状态迁移到 completed | 无 |
 | `file_changed` | 外部修改了模型读过的文件（每文件一次） | 无 |
 | `cwd_changed` | `/cd` 换目录成功 | 无 |
+| `dir_added` | `/add-dir` 加目录成功（合约 232） | 无 |
 
 ## 四种命令形态（一段只写一种）
 

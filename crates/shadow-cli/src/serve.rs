@@ -59,7 +59,11 @@ struct AssembledServe {
 }
 
 /// Runs the remote server until interrupted.
-pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProfile) -> ExitCode {
+pub async fn run(
+    addr: SocketAddr,
+    startup_profile: shadow_protocol::StartupProfile,
+    add_dirs: Vec<String>,
+) -> ExitCode {
     let auth = match std::env::var(TOKEN_ENV) {
         Ok(configured) => match TokenAuth::from_config(configured) {
             Ok(auth) => auth,
@@ -74,7 +78,7 @@ pub async fn run(addr: SocketAddr, startup_profile: shadow_protocol::StartupProf
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let assembled = match assemble_driver(startup_profile).await {
+    let assembled = match assemble_driver(startup_profile, add_dirs).await {
         Ok(assembled) => assembled,
         Err(e) => {
             err_out(format!("shadow: {e}"));
@@ -318,6 +322,7 @@ async fn fire_serve_session_end(
 )]
 async fn assemble_driver(
     startup_profile: shadow_protocol::StartupProfile,
+    add_dirs: Vec<String>,
 ) -> Result<AssembledServe, String> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
@@ -383,6 +388,27 @@ async fn assemble_driver(
         accepts_images,
     )
     .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::tools::QuestionGate>);
+    // Contract 232: the seed face rides the SHARED tool context at driver
+    // assembly — every session cloned from it inherits the set (tool
+    // reach, sandbox mounts, child-prefix layer). Bad entries warn and
+    // never block startup.
+    {
+        let trusted = config
+            .as_ref()
+            .is_some_and(shadow_config::Config::project_trusted);
+        let warnings = crate::add_dir::seed_additional_dirs_ctx(
+            &context,
+            &add_dirs,
+            &config.as_ref().map_or_else(
+                Vec::new,
+                shadow_config::Config::workspace_additional_directories,
+            ),
+            trusted,
+        );
+        for line in &warnings {
+            err_out(format!("shadow: warning: {line}"));
+        }
+    }
     // Contract 231: the parked-approval gate — ONLY in ask mode. The 153
     // red line keeps every other mode on its existing path (no gate, the
     // headless instant deny); with the gate the ask PARKS and the client's

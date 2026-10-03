@@ -54,9 +54,14 @@ use sha2::Digest as _;
 use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
 use std::fmt::Write as _;
 
-pub use fs::{CheckpointFs, FileStat, PoolEntry, RealFs, apply_mode, blob_path, mode_of};
+pub use fs::{
+    CheckpointFs, FileStat, PoolEntry, RealFs, apply_mode, blob_path, is_blob_name, mode_of,
+};
 pub use restore::{RestoreReport, SkipReason, skip_labels};
-pub use sweep::{BLOB_ORPHAN_GRACE_HOURS, BLOB_POOL_SOFT_CAP_MB, SweepReport};
+pub use sweep::{
+    BLOB_ORPHAN_GRACE_HOURS, BLOB_ORPHAN_GRACE_SECS, BLOB_POOL_SOFT_CAP_BYTES,
+    BLOB_POOL_SOFT_CAP_MB, SweepReport,
+};
 
 /// The SHA-256 content hash of `bytes`, lowercase hex (the blob key).
 #[must_use]

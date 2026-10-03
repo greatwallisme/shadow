@@ -843,6 +843,22 @@ pub enum EventKind {
         /// conversation restore point).
         files: Vec<FileCheckpointEntry>,
     },
+    /// The session's additional working-directory set changed (contract
+    /// 232): one FULL-set snapshot appended by the assembly face (when the
+    /// `--add-dir` flag or the `[workspace] additional_directories` key
+    /// seeds a non-empty set) and by every successful `/add-dir` apply.
+    /// Session state, the same category as `session_title_set`: readers
+    /// take the LAST line in append order as the single truth, so a resume
+    /// restores the set and a fork inherits it through its parent prefix.
+    /// Not an audit event — configuration bookkeeping, not an execution
+    /// fact.
+    WorkspaceDirsChanged {
+        /// The full additional-directory set at this point (canonicalized
+        /// absolute paths, first-seen order preserved). The emit faces
+        /// never write an empty snapshot: the assembly face only writes
+        /// when a seed exists, and the apply face fires after an append.
+        dirs: Vec<String>,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -980,6 +996,7 @@ impl EventKind {
             Self::SessionTitleSet { .. } => "session_title_set",
             Self::SessionClosed { .. } => "session_closed",
             Self::FileCheckpoint { .. } => "file_checkpoint",
+            Self::WorkspaceDirsChanged { .. } => "workspace_dirs_changed",
         }
     }
 
@@ -1125,6 +1142,12 @@ impl EventKind {
             // discipline — a bounded recoverability loss) instead of
             // emitting a shape an older reader would reject.
             Self::FileCheckpoint { .. } => 15,
+            // A workspace-dirs snapshot is v28 vocabulary (contract 232):
+            // the assembly seed face and the `/add-dir` apply face write
+            // it. Writing into a pre-v28 header file OMITS the line (the
+            // established downgrade discipline — a bounded state loss)
+            // instead of emitting a shape an older reader would reject.
+            Self::WorkspaceDirsChanged { .. } => 28,
             // A mid-stream idle retry face is v21 vocabulary (contract
             // 216): the kind appears only when the retry loop re-sent a
             // stalled request. Writing into a pre-v21 header file OMITS
@@ -2941,7 +2964,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 27);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 28);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.

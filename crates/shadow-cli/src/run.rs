@@ -488,6 +488,19 @@ pub(crate) fn seed_from_store(
         .max()
         .unwrap_or(0);
     agent.restore_messages(reconstruct_messages(&loaded.events));
+    // Contract 232: the additional working-directory set restores from the
+    // LAST `workspace_dirs_changed` snapshot — the resume-time single
+    // truth. The trust-dependent instruction-layer recomposition belongs
+    // to the CALLER (each resume face carries its own project_trusted
+    // stance); this face restores the pure state only, and only the
+    // root-join consumers the trust gate never touches (the slot and the
+    // sandbox boundary).
+    for dir in crate::add_dir::restore_workspace_dirs(&loaded.events) {
+        agent.tool_context().additional_dirs.insert(dir.clone());
+        if let Some(gate) = agent.tool_context().sandbox.as_ref() {
+            gate.add_working_root(&dir);
+        }
+    }
     // Re-seed the lazy dedup set from the persisted injection events
     // (contract 172 review fix F3): the reminders replay above, and their
     // paths must re-enter the non-evicting set so the resumed session never
@@ -2586,6 +2599,10 @@ pub(crate) fn effective_startup_profile(
 /// file behind (205 review F3) — and a resume replays under its OWN
 /// header's profile, the resume-time single source (folded upstream in
 /// [`effective_startup_profile`], before the assembly faces).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the resolution face threads the assembly inputs one-to-one (the 205 ordering discipline)"
+)]
 fn resolve_session(
     store: &shadow_rollout::SessionStore,
     agent: &mut AgentLoop,
@@ -2594,6 +2611,7 @@ fn resolve_session(
     resume: Option<&String>,
     persisted: &mut bool,
     json: bool,
+    project_trusted: bool,
 ) -> Option<(String, Vec<Event>)> {
     // Contract 193 cleanup (2026-10-03): the startup auto-sweep rides the
     // resolution — the resume target (if any) is exempt, and the sweep
@@ -2612,6 +2630,9 @@ fn resolve_session(
                 agent.set_compact_counter(shadow_core::compaction::last_compact_index(
                     &loaded.events,
                 ));
+                // Contract 232: the additional set rejoins slot, boundary
+                // and instruction layer under THIS assembly's trust stance.
+                crate::add_dir::restore_additional_dirs(agent, &loaded.events, project_trusted);
                 Some((id.clone(), loaded.events))
             }
             Err(e) => {
@@ -2650,7 +2671,7 @@ fn resolve_session(
 /// lazy-channel material (contract 172), not this layer's scope. `trusted`
 /// rides the config trust gate (008/042) unchanged: an untrusted project
 /// never has its instruction files read.
-fn discover_project_context(
+pub(crate) fn discover_project_context(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
@@ -3026,6 +3047,18 @@ fn compose_session_prompt(
         .iter()
         .map(|(name, usage)| (name.as_str(), usage.as_str()))
         .collect();
+    // Contract 232: the additional directories' instruction layer rides
+    // AFTER the assembly-time chain — the additive tail the `/add-dir`
+    // apply face extends, never a rewrite of the frozen text. The
+    // empty-slot gate keeps a feature-less session byte-identical.
+    let additional = agent.tool_context().additional_context.get();
+    let combined;
+    let project_context = if additional.is_empty() {
+        project_context
+    } else {
+        combined = format!("{project_context}\n\n{additional}");
+        combined.as_str()
+    };
     let layers = shadow_core::prompt::PromptLayers {
         user_instructions,
         project_context,
@@ -3253,6 +3286,36 @@ pub(crate) fn skills_rescan(
     }
 }
 
+/// The root-set variant (contract 232): one scan per root (the session cwd
+/// first), name-level dedup with FIRST SEEN winning — a cwd-tree skill
+/// outranks a same-named additional-root skill by construction. Errors
+/// accumulate across roots; the trust hint rides the FIRST root only (one
+/// operator line, not one per root).
+pub(crate) fn skills_rescan_roots(
+    roots: &[std::path::PathBuf],
+    global_dir: Option<&std::path::PathBuf>,
+    trusted: bool,
+) -> SkillsRescan {
+    let mut merged = Vec::new();
+    let mut errors = Vec::new();
+    let mut untrusted_hint = None;
+    for (index, root) in roots.iter().enumerate() {
+        let rescan = skills_rescan(root, global_dir.cloned(), trusted);
+        merged.extend(rescan.skills);
+        errors.extend(rescan.errors);
+        if index == 0 {
+            untrusted_hint = rescan.untrusted_hint;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    merged.retain(|skill| seen.insert(skill.name.clone()));
+    SkillsRescan {
+        skills: merged,
+        errors,
+        untrusted_hint,
+    }
+}
+
 /// The model-facing skills listing layer (only model-invocable skills
 /// enter the listing), extracted so the reload face rebuilds it exactly
 /// when the class applied — never eagerly per rescan.
@@ -3439,6 +3502,10 @@ pub(crate) fn spawn_config_reload_debug_watcher_for_profile(
     clippy::too_many_lines,
     reason = "one-shot assembly: provider, session limits, persistence and the report loop read as one linear script; splitting it would hide the ordering constraints (shadow-147 limits land before prompt seeding)"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the entry threads the dispatch inputs one-to-one (the GlobalSwitches precedent: a params struct would hide which caller passes which)"
+)]
 pub async fn run(
     prompt: String,
     json: bool,
@@ -3447,6 +3514,7 @@ pub async fn run(
     no_approve: bool,
     debug: bool,
     startup_profile: shadow_protocol::StartupProfile,
+    add_dirs: Vec<String>,
 ) -> ExitCode {
     // Contract 184 F5 (revision): the single precheck runs FIRST — config
     // load errors (broken TOML included) and hook-section errors both
@@ -3710,7 +3778,7 @@ pub async fn run(
     // fail the run here — a zero cadence is a classified startup error, never
     // a silent default), render the index layer over it, and let the same
     // store feed the turn-end recaller below.
-    let (memory_store, memory_settings, _) =
+    let (memory_store, memory_settings, prompt_layers) =
         match apply_memory_instructions_for_profile(&mut agent, config.as_ref(), effective_profile)
         {
             Ok(triple) => triple,
@@ -3755,11 +3823,44 @@ pub async fn run(
         resume.as_ref(),
         &mut persisted,
         json,
+        trusted,
     );
     let (session_id, session_events) = match resolved {
         Some((id, events)) => (Some(id), Some(events)),
         None => (None, None),
     };
+    // Contract 232: the seed face — the `--add-dir` flag values and the
+    // `[workspace] additional_directories` key, one dedup'd set. The
+    // resume arm above already restored a session's own set into the slot;
+    // the seed unions on top. When the final set is non-empty the frozen
+    // prompt re-composes so the additional instruction layer rides it from
+    // turn one (an empty set leaves the freeze byte-identical). Bad seed
+    // entries warn and never block startup.
+    let seed_warnings = crate::add_dir::seed_additional_dirs(
+        &agent,
+        &add_dirs,
+        &config.as_ref().map_or_else(
+            Vec::new,
+            shadow_config::Config::workspace_additional_directories,
+        ),
+        trusted,
+    );
+    for line in &seed_warnings {
+        err_out(format!("shadow: warning: {line}"));
+    }
+    let seeded_dirs = agent.tool_context().additional_dirs.get();
+    if !seeded_dirs.is_empty() {
+        let prompt = rebuild_prompt_for_late_toolset(&agent, &prompt_layers);
+        agent.toolset_changed_rebuild(prompt);
+        if let Some(sid) = &session_id {
+            let last = crate::add_dir::last_workspace_dirs_snapshot(&store, sid);
+            if let Err(e) =
+                crate::add_dir::maybe_persist_snapshot(&store, sid, &seeded_dirs, last.as_deref())
+            {
+                err_out(format!("shadow: warning: {e}"));
+            }
+        }
+    }
     // Contract 012 事件流 (review finding MC-4): the wiring failures ride
     // into the session as soon as it exists — before the prompt batch, so a
     // resume reconstructs the failure ahead of the turn. rpc/serve have no
@@ -4619,11 +4720,13 @@ mod tests {
         }
     }
 
+    /// The stale-fixture ages, in seconds: the day math lives in plain
+    /// integer consts so the `Duration` constructors take named paths —
+    /// the readable form the units-choice lint asks for.
+    const GC_STALE_SESSION_AGE_SECS: u64 = 40 * 24 * 60 * 60;
+    const GC_STALE_BLOB_AGE_SECS: u64 = 48 * 60 * 60;
+
     #[test]
-    #[expect(
-        clippy::duration_suboptimal_units,
-        reason = "day-scale fixtures read as 40 * 24 * 3600 / 48 * 3600; from_days/from_hours are unstable"
-    )]
     fn test_gc_mark_shrinks_after_session_sweep() {
         // Contract 193 cleanup (2026-10-03): a blob referenced ONLY by an
         // expired session goes WITH the session — sessions sweep first, the
@@ -4682,7 +4785,8 @@ mod tests {
             .expect("opens session for times");
         session_file
             .set_times(std::fs::FileTimes::new().set_modified(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600),
+                std::time::SystemTime::now()
+                    - std::time::Duration::from_secs(GC_STALE_SESSION_AGE_SECS),
             ))
             .expect("backdates the expired session");
         let pool = shadow.join("file-history");
@@ -4693,7 +4797,8 @@ mod tests {
             let blob_file = std::fs::File::open(&path).expect("opens the blob");
             blob_file
                 .set_times(std::fs::FileTimes::new().set_modified(
-                    std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600),
+                    std::time::SystemTime::now()
+                        - std::time::Duration::from_secs(GC_STALE_BLOB_AGE_SECS),
                 ))
                 .expect("backdates the blob");
         }
@@ -4707,6 +4812,74 @@ mod tests {
             pool.join("e".repeat(64)).exists(),
             "the active session's blob survives"
         );
+    }
+
+    #[test]
+    fn test_gc_dry_run_counts_match_wet() {
+        // Contract 193 cleanup (2026-10-03 review F-3): the dry-run face
+        // excludes the sessions it WOULD delete from the blob mark, so it
+        // reports the same candidate set the wet run acts on — a stale
+        // session's checkpoint blob is "would prune" material, not hidden
+        // behind its still-present referrer.
+        let (dir, _guard) = temp_dir();
+        let shadow = dir.join(".shadow");
+        let store = shadow_rollout::SessionStore::new(shadow.clone());
+        let expired = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates expired");
+        store
+            .append(
+                &expired,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::FileCheckpoint {
+                        source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                        files: vec![shadow_protocol::FileCheckpointEntry {
+                            path: "src/doomed.rs".to_owned(),
+                            hash: Some("f".repeat(64)),
+                            mode: Some(0o644),
+                        }],
+                    },
+                ),
+            )
+            .expect("checkpoint");
+        let session_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(
+                shadow
+                    .join("sessions")
+                    .join(shadow_rollout::session_file_name(&expired)),
+            )
+            .expect("opens session for times");
+        session_file
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now()
+                    - std::time::Duration::from_secs(GC_STALE_SESSION_AGE_SECS),
+            ))
+            .expect("backdates the expired session");
+        let pool = shadow.join("file-history");
+        std::fs::create_dir_all(&pool).expect("pool dir");
+        let doomed = pool.join("f".repeat(64));
+        std::fs::write(&doomed, vec![0u8; 64]).expect("blob stub");
+        let blob_file = std::fs::File::open(&doomed).expect("opens the blob");
+        blob_file
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now()
+                    - std::time::Duration::from_secs(GC_STALE_BLOB_AGE_SECS),
+            ))
+            .expect("backdates the blob");
+        let dry = crate::run_gc_pass(&store, None, false);
+        assert_eq!(dry.sessions.deleted, vec![expired.clone()]);
+        assert_eq!(
+            dry.blobs.deleted,
+            vec!["f".repeat(64)],
+            "the doomed session's blob is reported, not spared: {dry:?}"
+        );
+        assert!(doomed.exists(), "the dry run deletes nothing");
+        let wet = crate::run_gc_pass(&store, None, true);
+        assert_eq!(dry.blobs.deleted, wet.blobs.deleted, "identical counts");
+        assert!(!doomed.exists(), "the wet run removes it");
     }
 
     #[test]
@@ -5375,14 +5548,14 @@ mod tests {
 
     #[test]
     fn test_reachable_hook_events_still_accepted() {
-        // Contract 184 F2 (230 evolution): the WHOLE vocabulary resolves —
-        // twenty reachable events plus the two externally produced ones
-        // (the rejection set is empty).
+        // Contract 184 F2 (230 evolution, 232 revision): the WHOLE
+        // vocabulary resolves — twenty-one reachable events plus the two
+        // externally produced ones (the rejection set is empty).
         let reachable: Vec<&str> = shadow_hooks::HookEvent::all()
             .into_iter()
             .map(shadow_hooks::HookEvent::as_str)
             .collect();
-        assert_eq!(reachable.len(), 22);
+        assert_eq!(reachable.len(), 23);
         for event in reachable {
             let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
                 .with_global(
@@ -11013,6 +11186,7 @@ mod tests {
             Some(&id),
             &mut persisted,
             false,
+            true,
         );
         let (resolved_id, _events) = resolved.expect("resume resolves");
         assert_eq!(resolved_id, id, "the same session resumes");
@@ -11080,6 +11254,7 @@ mod tests {
             Some(&id),
             &mut persisted,
             false,
+            true,
         )
         .expect("resume resolves");
         assert_eq!(

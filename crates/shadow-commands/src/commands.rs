@@ -134,6 +134,13 @@ pub enum Builtin {
     /// builtin only serves non-interactive dispatchers with the usage
     /// summary.
     Cd,
+    /// `/add-dir <path>`: join a directory to the session's additional
+    /// working-directory set (contract 232, claude-code parity).
+    /// Host-driven like `/cd` — the interactive loop intercepts the line
+    /// at `route_submit`, validates and applies the join through the
+    /// shared additional-dirs slot and fires `dir_added`; this builtin
+    /// only serves non-interactive dispatchers with the usage summary.
+    AddDir,
 }
 
 impl Builtin {
@@ -153,6 +160,7 @@ impl Builtin {
             Self::Experimental => "Browse and toggle experimental feature flags",
             Self::Reload => "Rescan skills, agents, permissions and hooks",
             Self::Cd => "Change the session working directory",
+            Self::AddDir => "Add a new working directory",
         }
     }
 }
@@ -178,6 +186,7 @@ impl CommandDispatcher {
         dispatcher.register("experimental", Command::Builtin(Builtin::Experimental));
         dispatcher.register("reload", Command::Builtin(Builtin::Reload));
         dispatcher.register("cd", Command::Builtin(Builtin::Cd));
+        dispatcher.register("add-dir", Command::Builtin(Builtin::AddDir));
         dispatcher
     }
 
@@ -342,6 +351,13 @@ impl CommandDispatcher {
                 "cd: interactive only — run /cd <path> in the session to change the working directory; /cd alone shows the current one"
                     .to_owned(),
             ),
+            Builtin::AddDir => CommandResult::Output(
+                // Contract 232: the additional-dirs slot lives on the
+                // interactive session's tool context; a non-interactive
+                // dispatcher has no session set to extend.
+                "add-dir: interactive only — run /add-dir <path> in the session to add a working directory; /add-dir alone shows the current list"
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -479,5 +495,38 @@ mod effort_tests {
                 "builtin `{name}` needs a menu description"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod add_dir_tests {
+    use super::*;
+
+    #[test]
+    fn test_add_dir_builtin_reports_usage_contract() {
+        // Contract 232: the non-interactive face is the usage summary (the
+        // /cd discipline — the slot lives on the interactive session's tool
+        // context, a bare dispatcher has no session set to extend), and the
+        // stock table registers `add-dir` with the CC-worded description.
+        let dispatcher = CommandDispatcher::new();
+        assert!(dispatcher.names().any(|name| name == "add-dir"));
+        let result = dispatcher.dispatch_line("/add-dir /tmp");
+        match result {
+            CommandResult::Output(text) => {
+                assert!(
+                    text.contains("add-dir: interactive only")
+                        && text.contains("/add-dir alone shows the current list"),
+                    "{text}"
+                );
+            }
+            other @ CommandResult::Error(_) => {
+                panic!("the usage contract renders as output: {other:?}")
+            }
+        }
+        assert_eq!(
+            Builtin::AddDir.description(),
+            "Add a new working directory",
+            "the CC-worded description"
+        );
     }
 }

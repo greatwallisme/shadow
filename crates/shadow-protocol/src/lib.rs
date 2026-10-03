@@ -207,7 +207,24 @@ pub use uri::{file_path, file_url};
 /// migration chain (header identity), so an older reader refuses a v27
 /// file as version-too-new — a classified rejection, never a mid-stream
 /// deserialize failure.
-pub const CURRENT_SESSION_VERSION: u32 = 27;
+/// v27 -> v28 (contract 232, the additional-working-dirs revision) is
+/// purely additive: the `workspace_dirs_changed` EVENT kind joins the
+/// vocabulary — the full-set snapshot the assembly seed face and the
+/// `/add-dir` apply face append, the resume-time single truth for the
+/// session's additional working directories (its snake_case serde tag is
+/// the wire word). The HEADER is untouched and every v1..=27 file reads
+/// unchanged (older files simply never contain the kind). The step is
+/// registered in shadow-contract's ledger and migration chain (header
+/// identity), so an older reader refuses a v28 file as version-too-new —
+/// a classified rejection, never a mid-stream deserialize failure.
+pub const CURRENT_SESSION_VERSION: u32 = 28;
+
+/// The wire version that introduced the workspace-dirs snapshot kind
+/// (contract 232): `workspace_dirs_changed`. NEW vocabulary, not an
+/// additive field: an older file simply never contains it, so readers need
+/// no vintage gate for correctness. The constant documents the surface
+/// boundary and anchors the migration registration and tests.
+pub const SESSION_VERSION_WORKSPACE_DIRS: u32 = 28;
 
 /// The wire version that introduced the Lua sandbox run-report kind
 /// (contract 227): `lua_run_report`. NEW vocabulary, not an additive field:

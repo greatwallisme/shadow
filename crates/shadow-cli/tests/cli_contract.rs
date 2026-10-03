@@ -34,7 +34,7 @@ fn live_surface() -> shadow_contract::CliContract {
         // v8 (contract 193 cleanup): the command set gains `gc` (project
         // sessions + checkpoint-blob sweep); kept in lockstep with
         // `shadow_contract::cli_surface`.
-        snapshot_version: 8,
+        snapshot_version: 9,
         global_flags,
         commands,
     }
@@ -53,5 +53,20 @@ fn test_cli_contract_stable() {
         report.compatible,
         "live CLI drifted from the frozen contract: {:?}",
         report.drift
+    );
+}
+
+#[test]
+fn test_cli_contract_snapshot_covers_add_dir_flag() {
+    // Contract 232: the frozen CLI surface carries the global `--add-dir`
+    // flag at snapshot v9 — the regression face (test_cli_contract_stable)
+    // compares the LIVE clap surface against this snapshot, so the flag
+    // cannot drift out of the frozen set unnoticed.
+    let snapshot = shadow_contract::cli_surface();
+    assert_eq!(snapshot.snapshot_version, 9);
+    assert!(
+        snapshot.global_flags.iter().any(|flag| flag == "--add-dir"),
+        "the frozen global flags carry --add-dir: {:?}",
+        snapshot.global_flags
     );
 }

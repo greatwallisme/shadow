@@ -1068,6 +1068,33 @@ impl AgentLoop {
         Ok(old)
     }
 
+    /// Joins a canonicalized directory to the session's additional
+    /// working-directory set (contract 232; the caller is the idle-only
+    /// apply face, which owns validation, the sandbox root extension, the
+    /// prompt rebuild and the wire snapshot). The set append happens
+    /// FIRST, then the `dir_added` face fires awaited with the full set —
+    /// the same shape as [`Self::set_working_dir`]: the hook failure
+    /// surfaces through the `Err` arm as a warning-line source while the
+    /// join itself stands.
+    pub async fn add_working_dir(
+        &self,
+        dir: std::path::PathBuf,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let dirs = self.context.additional_dirs.insert(dir.clone());
+        let hook_context = shadow_hooks::HookContext {
+            cwd: self.context.cwd.get(),
+            added_dir: Some(dir),
+            dirs: dirs
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            ..shadow_hooks::HookContext::default()
+        };
+        self.fire_host_event(shadow_hooks::HookEvent::DirAdded, hook_context)
+            .await?;
+        Ok(dirs)
+    }
+
     /// The session-date slot itself (review round fix): production wiring
     /// hands this SAME slot to the subagent runtime
     /// (`SubagentRuntime::install_session_date_slot`), so the parent prompt
@@ -9668,6 +9695,208 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_add_dir_fires_dir_added_once_with_payload() {
+        // Contract 232: the join fires dir_added AWAITED exactly once — the
+        // hook stdin JSON carries the added path and the full set, and the
+        // hook process runs rooted at the session cwd (no chdir).
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("extra");
+        std::fs::create_dir(&target).expect("target dir");
+        let held = cwd.join("held");
+        std::fs::create_dir(&held).expect("held dir");
+        let record = cwd.join("dir-added.json");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::DirAdded,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                "cat > {}",
+                record.display()
+            ))),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new({
+            let mut registry_hooks = shadow_hooks::HookRegistry::new();
+            registry_hooks.add(shadow_hooks::Hook::new(spec));
+            registry_hooks
+        })));
+        // One prior join so the payload's `dirs` proves the FULL set.
+        agent
+            .add_working_dir(held.clone())
+            .await
+            .expect("the first join lands");
+        let _ = std::fs::remove_file(&record);
+        let dirs = agent
+            .add_working_dir(target.clone())
+            .await
+            .expect("the join succeeds when the hook succeeds");
+        let recorded = wait_for_marker(&record, 1).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(recorded.trim()).expect("one JSON document");
+        assert_eq!(payload["event"], "dir_added");
+        assert_eq!(payload["added_dir"], target.to_string_lossy().as_ref());
+        assert_eq!(
+            payload["dirs"],
+            serde_json::json!([
+                held.to_string_lossy().as_ref(),
+                target.to_string_lossy().as_ref()
+            ]),
+            "the payload carries the full set"
+        );
+        assert_eq!(payload["cwd"], cwd.to_string_lossy().as_ref());
+        assert_eq!(dirs.len(), 2, "the slot holds both roots");
+        assert_eq!(
+            agent.tool_context().cwd.get(),
+            cwd,
+            "the join never moves the session cwd"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_dir_succeeds_when_dir_added_hook_fails() {
+        // Contract 232: a failing dir_added hook NEVER rolls the join back —
+        // the failure surfaces through the Err arm as the warning-line
+        // source while the slot keeps the directory.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("extra");
+        std::fs::create_dir(&target).expect("target dir");
+        let spec = shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::DirAdded,
+            shadow_hooks::HookCommand::Command(hook_shell_argv("exit 3")),
+        );
+        let provider = Arc::new(super::ScriptedProvider::new("hooked", Vec::new()));
+        let mut agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new({
+            let mut registry_hooks = shadow_hooks::HookRegistry::new();
+            registry_hooks.add(shadow_hooks::Hook::new(spec));
+            registry_hooks
+        })));
+        let error = agent
+            .add_working_dir(target.clone())
+            .await
+            .expect_err("the hook failure surfaces");
+        assert!(!error.is_empty(), "the failure carries the message");
+        let dirs = agent.tool_context().additional_dirs.get();
+        assert_eq!(dirs, vec![target], "the join stands");
+    }
+
+    #[tokio::test]
+    async fn test_add_dir_without_hooks_skips_dir_added_fire() {
+        // Contract 232: no hooks wired — zero dispatch (the slot-empty
+        // bypass) and the join completes.
+        let (cwd, _guard) = temp_cwd();
+        let target = cwd.join("extra");
+        std::fs::create_dir(&target).expect("target dir");
+        let provider = Arc::new(super::ScriptedProvider::new("plain", Vec::new()));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
+        );
+        let dirs = agent.add_working_dir(target).await.expect("joins");
+        assert_eq!(dirs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cd_keeps_additional_dirs() {
+        // Contract 232: the additional set is INDEPENDENT of the cwd — a
+        // /cd move leaves it untouched (CC additionalDirectories semantics).
+        let (cwd, _guard) = temp_cwd();
+        let extra = cwd.join("extra");
+        std::fs::create_dir(&extra).expect("extra dir");
+        let other = cwd.join("other");
+        std::fs::create_dir(&other).expect("other dir");
+        let provider = Arc::new(super::ScriptedProvider::new("mover", Vec::new()));
+        let agent = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
+        );
+        agent
+            .add_working_dir(extra.clone())
+            .await
+            .expect("the join lands");
+        agent.set_working_dir(other).await.expect("the move lands");
+        assert_eq!(
+            agent.tool_context().additional_dirs.get(),
+            vec![extra],
+            "the set survives the move"
+        );
+    }
+
+    #[test]
+    fn test_child_context_sees_additional_dirs() {
+        // Contract 232: the slot is SHARED across context clones — the
+        // subagent context builder reads the CURRENT set at call time, so a
+        // mid-session join reaches children without a re-wire.
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        let clone = context.clone();
+        let dir = std::env::temp_dir().join("shadow-child-sees");
+        context.additional_dirs.insert(dir.clone());
+        assert!(
+            clone.additional_dirs.get().iter().any(|held| held == &dir),
+            "the clone reads the live set"
+        );
+    }
+
+    #[test]
+    fn test_main_instruction_chain_stays_first_set_wins() {
+        // Contract 232: the /add-dir additive layer never rewrites the
+        // frozen main chain — the 159/171 first-set-wins discipline holds
+        // (a second freeze attempt is refused and the bytes stand).
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        assert!(
+            context.set_project_context("FROZEN-MAIN-CHAIN".to_owned()),
+            "the first freeze wins"
+        );
+        assert!(
+            !context.set_project_context("REWRITE".to_owned()),
+            "the second freeze is refused"
+        );
+        assert_eq!(context.project_context(), "FROZEN-MAIN-CHAIN");
+        // The additive layer rides the SEPARATE slot.
+        context
+            .additional_context
+            .set("ADDITIONAL-LAYER".to_owned());
+        assert_eq!(context.project_context(), "FROZEN-MAIN-CHAIN");
+        assert_eq!(context.additional_context.get(), "ADDITIONAL-LAYER");
+    }
+
+    #[test]
+    fn test_hook_face_partitions_match_dir_added_addition() {
+        // Contract 232: DirAdded sits in the direct-fire roster and the
+        // reachable set, takes no anchor mapping (hook_face_for answers
+        // None for the workspace_dirs_changed emission), and stays in the
+        // zero-lever default arm.
+        assert!(
+            shadow_hooks::reachable_events().contains(&shadow_hooks::HookEvent::DirAdded),
+            "dir_added is reachable"
+        );
+        assert!(
+            !shadow_hooks::externally_produced_events()
+                .contains(&shadow_hooks::HookEvent::DirAdded),
+            "dir_added is core-produced, never externally produced"
+        );
+        assert!(
+            super::hooks::hook_face_for(&EventKind::WorkspaceDirsChanged { dirs: Vec::new() })
+                .is_none(),
+            "the wire kind never maps to a hook face (the apply face direct-fires)"
+        );
+        let decisions = shadow_hooks::allowed_decisions(shadow_hooks::HookEvent::DirAdded);
+        assert!(!decisions.can_block && !decisions.can_rewrite && !decisions.can_feedback);
+    }
+
+    #[tokio::test]
     async fn test_cd_succeeds_when_cwd_changed_hook_fails() {
         // Contract 230: a failing cwd_changed hook never rolls the move
         // back — the swap is durable and the failure surfaces through the
@@ -12677,8 +12906,9 @@ mod tests {
         // contract 180's 2026-09-23 revision, and the task-snapshot kind at
         // v25 / contract 174's 2026-09-24 revision, and the
         // file_change_notice kind at v26 / contract 225, and the
-        // lua_run_report kind at v27 / contract 227).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 27);
+        // lua_run_report kind at v27 / contract 227, and the
+        // workspace_dirs_changed kind at v28 / contract 232).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 28);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -12850,7 +13080,7 @@ mod tests {
         // v18 / contract 204's 2026-09-17 revision, and the
         // tool_call_started record at v22 / contract 219). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 27);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 28);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -14438,7 +14668,7 @@ mod tests {
         // `set_working_dir` through `fire_host_event` (the session_end
         // family) — no `HookFace` variant, no anchor mapping; the face IS
         // the core production site.
-        let direct_host_fired = ["cwd_changed"];
+        let direct_host_fired = ["cwd_changed", "dir_added"];
         let produced: std::collections::HashSet<&'static str> = faces
             .iter()
             .map(|face| face.event().as_str())
@@ -15552,6 +15782,7 @@ mod tests {
             shadow_hooks::HookEvent::TaskCompleted,
             shadow_hooks::HookEvent::FileChanged,
             shadow_hooks::HookEvent::CwdChanged,
+            shadow_hooks::HookEvent::DirAdded,
         ];
         let all: Vec<&'static str> = shadow_hooks::HookEvent::all()
             .into_iter()
@@ -15664,7 +15895,10 @@ mod tests {
                     | shadow_hooks::HookEvent::TaskCreated
                     | shadow_hooks::HookEvent::TaskCompleted
                     | shadow_hooks::HookEvent::FileChanged
-                    | shadow_hooks::HookEvent::CwdChanged => EventKind::Steer {
+                    | shadow_hooks::HookEvent::CwdChanged
+                    // Contract 232: the direct-fired face — no anchor
+                    // mapping, the cwd_changed shape.
+                    | shadow_hooks::HookEvent::DirAdded => EventKind::Steer {
                         instruction: "x".to_owned(),
                     },
                 };

@@ -325,6 +325,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "lua sandbox run report: lua_run_report kind (contract 227)",
             "header unchanged; event lines gain the additive lua_run_report kind",
         ),
+        // v27 -> v28 is purely additive (contract 232, the additional
+        // working-dirs revision): the `workspace_dirs_changed` EVENT kind
+        // joins the vocabulary (the full-set snapshot the assembly seed
+        // face and the `/add-dir` apply face append — the resume-time
+        // single truth for the session's additional working directories).
+        // The HEADER shape is unchanged, and older files never contain the
+        // kind — the step is an identity on the header.
+        step(
+            28,
+            "workspace dirs snapshot: workspace_dirs_changed kind (contract 232)",
+            "header unchanged; event lines gain the additive workspace_dirs_changed kind",
+        ),
     ]
 }
 

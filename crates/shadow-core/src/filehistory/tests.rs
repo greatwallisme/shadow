@@ -17,15 +17,11 @@ use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSourc
 
 use super::{BackupOutcome, CheckpointFs, FileHistory, RealFs, content_hash};
 
-/// The 24-hour orphan grace window as the tests pass it. Written as the
-/// explicit seconds product on purpose: `Duration::from_days`/`from_hours`
-/// are still unstable constructors (rustc 1.96), so the readable form trips
-/// `duration_suboptimal_units` — acknowledged here once, at the const.
-#[expect(
-    clippy::duration_suboptimal_units,
-    reason = "day-scale test fixtures read as 24 * 3600; the stable from_days/from_hours constructors do not exist yet"
-)]
-const TEST_ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);
+/// The 24-hour orphan grace window in seconds: the day math lives in the
+/// plain-integer const, so the `Duration` constructor takes a named path
+/// and needs no lint suppression for its units choice.
+const TEST_ORPHAN_GRACE_SECS: u64 = 24 * 60 * 60;
+const TEST_ORPHAN_GRACE: Duration = Duration::from_secs(TEST_ORPHAN_GRACE_SECS);
 
 /// The seam stand-in: real files and blobs, but every stat reports the
 /// controllable test clock as the mtime (so tests can produce the
@@ -38,6 +34,9 @@ struct TestFs {
     now: std::sync::Mutex<SystemTime>,
     fail_blob_writes: AtomicBool,
     births: std::sync::Mutex<std::collections::BTreeMap<String, SystemTime>>,
+    /// Blob names whose removal fails (the sweep face's failure injection —
+    /// the 2026-10-03 review F-10 accounting shape needs a stuck blob).
+    fail_removals: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl TestFs {
@@ -47,6 +46,7 @@ impl TestFs {
             now: std::sync::Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)),
             fail_blob_writes: AtomicBool::new(false),
             births: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            fail_removals: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -68,6 +68,14 @@ impl TestFs {
 
     fn set_failing(&self, failing: bool) {
         self.fail_blob_writes.store(failing, Ordering::SeqCst);
+    }
+
+    /// Makes `remove_blob` fail for one blob name (the stuck-blob shape the
+    /// capacity accounting must survive).
+    fn fail_removal(&self, hash: &str) {
+        if let Ok(mut names) = self.fail_removals.lock() {
+            names.insert(hash.to_owned());
+        }
     }
 
     fn now(&self) -> SystemTime {
@@ -133,6 +141,14 @@ impl CheckpointFs for TestFs {
     }
 
     fn remove_blob(&self, dir: &Path, name: &str) -> io::Result<()> {
+        if self
+            .fail_removals
+            .lock()
+            .ok()
+            .is_some_and(|names| names.contains(name))
+        {
+            return Err(io::Error::other("injected blob-removal failure"));
+        }
         self.inner.remove_blob(dir, name)?;
         if let Ok(mut births) = self.births.lock() {
             births.remove(name);
@@ -809,23 +825,90 @@ fn test_blob_sweep_spares_referenced_blobs() {
 fn test_blob_sweep_spares_fresh_orphans() {
     // Contract 193 cleanup: an unreferenced blob inside the grace window
     // stays — the write-before-edit backup is legitimately unreferenced
-    // until the next checkpoint event lands.
+    // until the next checkpoint event lands. The clock sits far past the
+    // grace so the cutoff EXISTS and the `mtime < cutoff` comparison is
+    // what spares the blob (2026-10-03 review F-7: spared via the
+    // underflow arm proves nothing) — and crossing the window flips the
+    // verdict, so an inverted comparison turns this test red.
     let fixture = Fixture::new();
     let fresh = content_hash(b"fresh backup");
+    fixture.fs.advance(10 * 24 * 3600);
     fixture
         .fs
         .write_blob(fixture.blobs.path(), &fresh, b"fresh backup")
         .expect("seed fresh");
-    fixture.fs.advance(3600);
-    let report = fixture.engine.sweep(
+    fixture.fs.advance(23 * 3600);
+    let inside = fixture.engine.sweep(
         &std::collections::HashSet::new(),
         fixture.fs.now(),
         TEST_ORPHAN_GRACE,
         u64::MAX,
         true,
     );
-    assert!(report.deleted.is_empty());
-    assert!(fixture.blobs.path().join(fresh).exists());
+    assert!(
+        inside.deleted.is_empty(),
+        "one hour inside the grace window stays: {inside:?}"
+    );
+    assert!(fixture.blobs.path().join(&fresh).exists());
+    fixture.fs.advance(2 * 3600);
+    let outside = fixture.engine.sweep(
+        &std::collections::HashSet::new(),
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert_eq!(
+        outside.deleted,
+        vec![fresh.clone()],
+        "one hour past the window goes: {outside:?}"
+    );
+    assert!(!fixture.blobs.path().join(&fresh).exists());
+}
+
+#[test]
+fn test_blob_sweep_counts_failed_removal_toward_cap() {
+    // Contract 193 cleanup (2026-10-03 review F-10): a blob whose orphan
+    // deletion fails is still on disk, so its bytes stay in the capacity
+    // total — the cap phase sees the pool AS IT IS. The fixture is the
+    // discriminating shape: survivors alone (10 bytes) fit the 15-byte
+    // cap, but `survivors + stuck` (20) does not, so the stuck bytes MUST
+    // flush one more eviction; a sweep that loses the failed bytes stops
+    // early and this test turns red.
+    let fixture = Fixture::new();
+    let stuck = content_hash(b"0123456789");
+    let first = content_hash(b"first");
+    let second = content_hash(b"secon");
+    for (hash, body) in [
+        (&stuck, &b"0123456789"[..]),
+        (&first, &b"first"[..]),
+        (&second, &b"secon"[..]),
+    ] {
+        fixture
+            .fs
+            .write_blob(fixture.blobs.path(), hash, body)
+            .expect("seed blob");
+        fixture.fs.advance(10);
+    }
+    fixture.fs.fail_removal(&stuck);
+    let referenced: std::collections::HashSet<String> = [first.clone(), second.clone()].into();
+    let report = fixture
+        .engine
+        .sweep(&referenced, fixture.fs.now(), TEST_ORPHAN_GRACE, 15, true);
+    assert_eq!(report.skipped, 1, "the stuck blob counts as one failure");
+    assert_eq!(
+        report.deleted,
+        vec![first.clone()],
+        "the stuck bytes flush the oldest survivor: {report:?}"
+    );
+    assert!(
+        fixture.blobs.path().join(&stuck).exists(),
+        "the stuck blob itself stays"
+    );
+    assert!(
+        fixture.blobs.path().join(&second).exists(),
+        "the cap stops once the pool as it is fits"
+    );
 }
 
 #[test]
@@ -934,4 +1017,30 @@ fn test_blob_sweep_noop_when_pool_missing() {
     assert!(report.deleted.is_empty());
     assert_eq!(report.skipped, 0);
     assert!(!pool.exists(), "the sweep must not create the pool");
+}
+
+#[test]
+fn test_additional_dir_edit_backs_up_verbatim() {
+    // Contract 232: an edit in an ADDITIONAL working directory stores its
+    // path VERBATIM (absolute) — the 193 relativization anchor is the
+    // session cwd only, so additional-root files round-trip through the
+    // absolute branch with zero file-history changes.
+    let fixture = Fixture::new();
+    let additional = tempfile::tempdir().expect("additional tree");
+    let outside = additional.path().join("note.txt");
+    assert_eq!(
+        fixture.engine.storage_path(&outside),
+        outside.to_string_lossy(),
+        "cwd-external paths store verbatim"
+    );
+    assert_eq!(
+        fixture
+            .engine
+            .resolve_path(&fixture.engine.storage_path(&outside)),
+        outside,
+        "the round trip resolves back"
+    );
+    // The in-cwd branch is unchanged for contrast.
+    let inside = fixture.dir.path().join("inside.txt");
+    assert_eq!(fixture.engine.storage_path(&inside), "inside.txt");
 }

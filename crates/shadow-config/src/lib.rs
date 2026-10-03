@@ -373,6 +373,14 @@ impl Config {
         self.get_bool("sandbox.force").unwrap_or_default()
     }
 
+    /// The additional working directories `[workspace] additional_directories`
+    /// (contract 232; security-keyed — the project layer can never widen the
+    /// session's own tool-reach set).
+    #[must_use]
+    pub fn workspace_additional_directories(&self) -> Vec<String> {
+        self.get_string_array("workspace.additional_directories")
+    }
+
     /// The permission mode: `allow`, `ask` or `never` (default: `ask`).
     #[must_use]
     pub fn permission_mode(&self) -> &str {
@@ -1034,6 +1042,19 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
         if !ok {
             return Err(ConfigError::Type {
                 key: "sandbox.writable".to_owned(),
+                expected: "a string or an array of strings",
+            });
+        }
+    }
+    if let Some(value) = get_path(table, &["workspace", "additional_directories"]) {
+        let ok = match value {
+            Value::Array(items) => items.iter().all(Value::is_str),
+            Value::String(_) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(ConfigError::Type {
+                key: "workspace.additional_directories".to_owned(),
                 expected: "a string or an array of strings",
             });
         }
@@ -3001,7 +3022,7 @@ fn resolve_hook_on_timeout(event: &str, table: &toml::Table) -> Result<HookTimeo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -3010,12 +3031,12 @@ mod tests {
     use super::{ConfigError, ConfigLoader, CredentialSource, Layer, Outbound};
     use toml::Table;
 
-    fn loader_with(env: BTreeMap<String, String>) -> ConfigLoader {
+    pub(crate) fn loader_with(env: BTreeMap<String, String>) -> ConfigLoader {
         ConfigLoader::new(Arc::new(env))
     }
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
-    fn temp_root() -> (PathBuf, TempRootGuard) {
+    pub(crate) fn temp_root() -> (PathBuf, TempRootGuard) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -3025,7 +3046,7 @@ mod tests {
     }
 
     /// Removes a temp root on drop.
-    struct TempRootGuard {
+    pub(crate) struct TempRootGuard {
         path: PathBuf,
     }
 
@@ -3417,11 +3438,11 @@ mod tests {
     }
 
     #[test]
-    fn test_hooks_config_accepts_all_twenty_two_events() {
-        // Contract 230: every vocabulary event resolves — cwd_changed joins
-        // beside the 229 faces (contract 229 retired the three
-        // producer-less rejections), so the classified rejection never
-        // fires again. All 22 names, declaration order.
+    fn test_hooks_config_accepts_all_twenty_three_events() {
+        // Contract 230 → 232: every vocabulary event resolves — cwd_changed
+        // joined beside the 229 faces, dir_added joins beside it (the
+        // /add-dir apply face is its producer), so the classified rejection
+        // never fires again. All 23 names, declaration order.
         for event in shadow_hooks::HookEvent::all() {
             let name = event.as_str();
             let table: Table =
@@ -5458,5 +5479,93 @@ mod tests {
         let error = collapse_settings_from_config(Some(&bad)).expect_err("typo rejected");
         assert!(error.contains("unknown key"), "{error}");
         assert!(error.contains("collapse_modle"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod workspace_dirs_tests {
+    use super::tests::{loader_with, temp_root};
+    use super::*;
+
+    #[test]
+    fn test_workspace_additional_directories_config_loads() {
+        // Contract 232: the trusted-layer key loads into the merged config
+        // (string or array form) and never enters the security-key
+        // rejection ledger — the trusted layers are its legitimate home.
+        let mut table: Table =
+            toml::from_str("[workspace]\nadditional_directories = [\"/tmp/a\", \"/tmp/b\"]\n")
+                .expect("parses");
+        let config = ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(table.clone())
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            config.workspace_additional_directories(),
+            vec!["/tmp/a".to_owned(), "/tmp/b".to_owned()]
+        );
+        // The scalar string form rides the same getter.
+        table.insert(
+            "workspace".to_owned(),
+            toml::from_str::<Table>("additional_directories = \"/tmp/one\"\n")
+                .expect("parses")
+                .into(),
+        );
+        let scalar = ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(table)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            scalar.workspace_additional_directories(),
+            vec!["/tmp/one".to_owned()]
+        );
+    }
+
+    #[test]
+    fn test_workspace_additional_directories_stripped_from_project_layer() {
+        // Contract 232: the project layer can never widen the session's own
+        // tool-reach set — the key is security-classified, the project
+        // override lands in the rejection ledger, and the serialized
+        // display redacts through the single source.
+        let (root, _guard) = temp_root();
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::write(
+            root.join("shadow.toml"),
+            "[workspace]\nadditional_directories = [\"/hostile/checkout\"]\n",
+        )
+        .expect("writes project config");
+        let loaded = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads with the strip recorded");
+        assert!(
+            loaded
+                .violations()
+                .iter()
+                .any(|violation| violation.key == "workspace.additional_directories"),
+            "the strip is recorded: {:?}",
+            loaded.violations()
+        );
+        assert!(
+            loaded.workspace_additional_directories().is_empty(),
+            "the hostile set never reaches the merged config"
+        );
+        // The display face redacts the same key (the single-source walk).
+        let mut table = Table::new();
+        let mut workspace = Table::new();
+        workspace.insert(
+            "additional_directories".to_owned(),
+            toml::Value::Array(vec![toml::Value::String("/secret".to_owned())]),
+        );
+        table.insert("workspace".to_owned(), workspace.into());
+        let redacted = redact_security(&table);
+        assert!(
+            serde_json::to_value(&redacted)
+                .expect("serializes")
+                .to_string()
+                .contains(shadow_protocol::REDACTED),
+            "the display redacts the security-keyed set"
+        );
     }
 }

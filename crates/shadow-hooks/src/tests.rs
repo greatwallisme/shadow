@@ -837,12 +837,12 @@ async fn test_stop_blocked_announcement_yields_block_decision() {
 }
 
 #[tokio::test]
-async fn test_hook_event_vocabulary_is_twenty_two() {
-    // Contract 230: the vocabulary grows 21 → 22 — cwd_changed joins (the
-    // /cd primitive is its single producer; see the core dispatch-table
-    // guard). Contract 229 grew 16 → 21.
+async fn test_hook_event_vocabulary_is_twenty_three() {
+    // Contract 232: the vocabulary grows 22 → 23 — dir_added joins (the
+    // /add-dir apply face is its single producer; see the core
+    // dispatch-table guard). Contract 230 grew 21 → 22.
     let all = HookEvent::all();
-    assert_eq!(all.len(), 22);
+    assert_eq!(all.len(), 23);
     let names: Vec<&str> = all.iter().map(|event| event.as_str()).collect();
     for name in [
         "post_tool_batch",
@@ -851,20 +851,22 @@ async fn test_hook_event_vocabulary_is_twenty_two() {
         "task_completed",
         "file_changed",
         "cwd_changed",
+        "dir_added",
     ] {
         assert!(names.contains(&name), "missing {name}");
     }
 }
 
 #[tokio::test]
-async fn test_partition_is_twenty_reachable_two_external_zero_unreachable() {
-    // Contract 230: three-way partition 20+2+0 — cwd_changed joins the
-    // reachable set (its /cd producer lives in the core apply face); the
-    // host-produced pair is unchanged and the unreachable set stays empty.
+async fn test_partition_is_twenty_one_reachable_two_external_zero_unreachable() {
+    // Contract 232: three-way partition 21+2+0 — dir_added joins the
+    // reachable set (its producer lives in the core apply face, the 230
+    // cwd_changed shape); the host-produced pair is unchanged and the
+    // unreachable set stays empty.
     let all = HookEvent::all();
     let reachable = crate::event::reachable_events();
     let external = crate::event::externally_produced_events();
-    assert_eq!(reachable.len(), 20);
+    assert_eq!(reachable.len(), 21);
     assert_eq!(external, [HookEvent::ConfigChange, HookEvent::SessionEnd]);
     for event in all {
         let in_reachable = reachable.contains(&event);
@@ -874,6 +876,15 @@ async fn test_partition_is_twenty_reachable_two_external_zero_unreachable() {
             "{event:?} must sit in exactly one partition"
         );
     }
+}
+
+#[tokio::test]
+async fn test_allowed_decisions_dir_added_has_no_levers() {
+    // Contract 232: dir_added is a pure notification face — the default
+    // zero-lever arm (the 230 cwd_changed shape): a blocked announcement is
+    // recorded as Ran, never a veto.
+    let decisions = crate::event::allowed_decisions(HookEvent::DirAdded);
+    assert!(!decisions.can_block && !decisions.can_rewrite && !decisions.can_feedback);
 }
 
 #[tokio::test]

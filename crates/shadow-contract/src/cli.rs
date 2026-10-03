@@ -34,7 +34,7 @@ pub struct CliContract {
 /// The v6-frozen CLI surface (contract 009 + contract 029 `serve` + contract
 /// 134 `config --init` + contract 165 `audit` + contract 186 revision `mcp`
 /// + contract 192 revision `resume` + contract 205 revision `minimal`
-/// + contract 193 revision `gc`).
+/// + contract 193 revision `gc` + contract 232 revision `--add-dir`).
 ///
 /// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
 /// the enum's flags or semantics must bump the contract snapshot through a
@@ -42,8 +42,9 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 8,
+        snapshot_version: 9,
         global_flags: vec![
+            "--add-dir".to_owned(),
             "--continue".to_owned(),
             "--debug".to_owned(),
             "--minimal".to_owned(),

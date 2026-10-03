@@ -71,7 +71,11 @@ satisfies: [REQ-SHADOW-012]
   且自此为真——2026-10-02 合约 230 修订：词汇表 21→22（增 `cwd_changed`，core
   `set_working_dir` 单点生产）、三分区演进 20+2+0、core 直 fire 名册 8→9（无
   `HookFace` 枚举变体，`fire_host_event` 派发）；/cd 成功臂对 extension watcher 重挂根
-  （旧 watcher 退役、新根重臂，根路径不再固定于启动目录））；派发走后台臂（184 F4 同形），钩子失败不阻塞重载应用、失败行进摘要；
+  （旧 watcher 退役、新根重臂，根路径不再固定于启动目录）——2026-10-03 合约 232 修订：
+  词汇表 22→23（增 `dir_added`，/add-dir 应用面单点生产）、三分区演进 21+2+0、直 fire
+  名册 9→10；`/reload` 与 auto-reload 的 skills 扫描根集扩为 cwd+附加目录集并集
+  （`skills_rescan_roots`，cwd 先扫先赢，附加根由 `/add-dir` 臂与 resume 恢复臂挂
+  watcher 并入同一组合信号））；派发走后台臂（184 F4 同形），钩子失败不阻塞重载应用、失败行进摘要；
   payload 携带变更摘要
 - **缓存联动**：skills/agents 层变更经提示重组装自然进入前缀指纹，`归因为 system-prompt 变更而非 server-side eviction`；
   Anthropic 预热走 provider 既有 `warm_up` API 首次生产接线（`warm_up_supported` 能力门），

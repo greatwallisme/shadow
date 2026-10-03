@@ -1,6 +1,6 @@
 //! Contract 032 scenarios: enforcement, configuration, trust overrides.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use shadow_core::tools::SandboxGate as _;
 use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig, apply_no_approve};
@@ -1088,4 +1088,96 @@ fn test_sandbox_guard_kills_via_libc_no_subprocess() {
         guard_drop.contains("libc::kill"),
         "the guard must use a direct libc group kill"
     );
+}
+
+#[tokio::test]
+async fn test_sandbox_check_path_admits_additional_root() {
+    // Contract 232: the additional roots join the admission set — a path
+    // under an added root passes `check_path` on an isolated gate, while a
+    // path outside BOTH the boot mounts and the additional set stays a
+    // boundary violation.
+    let boot = tempfile::tempdir().expect("boot mount");
+    let extra = tempfile::tempdir().expect("additional root");
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![boot.path().to_path_buf()],
+        readonly: vec![],
+        image: None,
+        no_approve: false,
+    };
+    // Init succeeds only when bwrap exists; the boundary check is
+    // config-driven, so construct the scenario for both host states.
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let gate = CoreSandboxGate::new(sandbox);
+        assert!(
+            gate.check_path(&extra.path().join("f")).is_err(),
+            "before the join the additional root is outside the mounts"
+        );
+        gate.add_root(extra.path().to_path_buf());
+        assert!(
+            gate.check_path(&extra.path().join("f")).is_ok(),
+            "the added root admits its own paths"
+        );
+        assert!(
+            gate.check_path(&PathBuf::from("/etc/passwd")).is_err(),
+            "an unrelated escape stays a violation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_exec_declares_additional_root_mounts() {
+    // Contract 232: the additional roots ride EVERY execution as writable
+    // mounts — a file seeded in an additional root is readable from inside
+    // the jail without being on the boot mounts, and the caller's own
+    // declared mounts are forwarded beside them (the 032 discipline).
+    let boot = tempfile::tempdir().expect("boot mount");
+    let extra = tempfile::tempdir().expect("additional root");
+    std::fs::write(extra.path().join("note.txt"), "232").expect("seed file");
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![boot.path().to_path_buf()],
+        readonly: system_readonly_mounts(),
+        image: None,
+        no_approve: false,
+    };
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let gate = CoreSandboxGate::new(sandbox);
+        gate.add_root(extra.path().to_path_buf());
+        let note = extra.path().join("note.txt");
+        let outcome = gate
+            .exec_with_mounts(
+                &format!("cat {}", note.display()),
+                boot.path(),
+                std::time::Duration::from_secs(10),
+                &[],
+                &[],
+            )
+            .await
+            .expect("the additional-root read executes");
+        assert!(outcome.success, "exit 0: {outcome:?}");
+        assert_eq!(outcome.output.trim(), "232", "the mounted file reads");
+    }
+}
+
+#[tokio::test]
+async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
+    // Contract 232 (the 权限域扩张 stance): LocalDirect never grows a wall —
+    // the pass-through check admits everything before AND after a root
+    // joins, so `/add-dir` neither restricts nor pretends to restrict.
+    let sandbox = Sandbox::init(SandboxConfig {
+        mode: Mode::LocalDirect,
+        writable: vec![],
+        readonly: vec![],
+        image: None,
+        no_approve: false,
+    })
+    .await
+    .expect("local direct inits");
+    let gate = CoreSandboxGate::new(sandbox);
+    gate.check_path(Path::new("/etc/passwd"))
+        .expect("the pass-through face admits");
+    gate.add_working_root(&tempfile::tempdir().expect("root").path().to_path_buf());
+    gate.check_path(Path::new("/"))
+        .expect("the pass-through face admits");
 }

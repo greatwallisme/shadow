@@ -125,11 +125,20 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     // The typed rescan (2026-10-02 review fix): the class-rejection signal
     // is the raw error channel — never a display-text match — and the
     // trust-gated skip hint rides its own observability channel.
+    // Contract 232: the scan root set is the session cwd PLUS the
+    // additional working directories (the cwd tree first — it outranks a
+    // shadowing additional root at the name-level dedup).
+    let mut scan_roots = vec![cwd.clone()];
+    scan_roots.extend(face.tool_context.additional_dirs.get());
     let crate::run::SkillsRescan {
         skills: discovered_skills,
         errors: skill_errors,
         untrusted_hint: skill_hint,
-    } = crate::run::skills_rescan(&cwd, face.global_skills_dir.clone(), face.project_trusted);
+    } = crate::run::skills_rescan_roots(
+        &scan_roots,
+        face.global_skills_dir.as_ref(),
+        face.project_trusted,
+    );
     for error in &skill_errors {
         outcome.warnings.push(format!("skill skipped: {error}"));
     }
@@ -2003,5 +2012,41 @@ mod tests {
     /// Counts the config_change fire log's lines (`echo applied >> log`).
     fn fire_log_lines(log: &Path) -> usize {
         std::fs::read_to_string(log).map_or(0, |body| body.lines().count())
+    }
+
+    #[tokio::test]
+    async fn test_reload_scans_additional_roots() {
+        // Contract 232: the reload scan root set is the session cwd PLUS the
+        // additional working directories — a late skill placed in an added
+        // tree joins the applied set (the cwd tree stays scanned first).
+        const SKILL_LATE: &str =
+            "---\nname: late-skill\ndescription: late description\n---\nbody\n";
+        let (cwd, _guard) = temp_root();
+        let additional = tempfile::tempdir().expect("additional root");
+        write(&cwd.join(".shadow/skills/review/SKILL.md"), SKILL_V1);
+        write(
+            &additional.path().join(".shadow/skills/late/SKILL.md"),
+            SKILL_LATE,
+        );
+        let (agent, context) = build_session(&cwd);
+        // The baseline adopts the CWD-ONLY scan first (the assembly shape);
+        // the additional root joins the shared slot AFTER, so this reload
+        // round sees the late skill as an addition.
+        let baseline = adopt_baseline(&agent, &context).await;
+        context
+            .additional_dirs
+            .insert(additional.path().to_path_buf());
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let applied = outcome.applied_skills.as_ref().expect("the class applies");
+        let names: Vec<&str> = applied.iter().map(|skill| skill.name.as_str()).collect();
+        assert!(
+            names.contains(&"late-skill"),
+            "the additional-root skill joins: {names:?}"
+        );
+        assert!(
+            names.contains(&"review-skill"),
+            "the cwd tree stays scanned: {names:?}"
+        );
     }
 }

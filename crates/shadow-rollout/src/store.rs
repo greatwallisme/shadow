@@ -69,29 +69,25 @@ pub const SESSION_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
 /// fork-ancestor closure. A recorded constant, not a config key.
 pub const SESSION_RETENTION_DAYS: u64 = 30;
 
+/// The retention window in seconds, derived at the constant's own site (the
+/// 2026-10-03 review F-14 altitude fix): the gc face consumes this instead
+/// of re-deriving the day→second math in the CLI layer.
+pub const SESSION_RETENTION_SECS: u64 = SESSION_RETENTION_DAYS * 24 * 3600;
+
 /// The expired-session sweep outcome (contract 193 cleanup): what went,
-/// how many bytes it freed, and which deletions failed.
+/// how many bytes it freed, and which deletions failed. The report face is
+/// the CLI's `GcOutcome::report_line` — the single human formatting site
+/// (2026-10-03 review F-9: no per-report format copies).
 #[derive(Debug, Default)]
 pub struct SessionSweepReport {
     /// Ids of the sessions this sweep removed (or would remove, dry-run).
     pub deleted: Vec<String>,
-    /// Total bytes reclaimed by `deleted`.
+    /// Total bytes reclaimed by `deleted` (session files plus the facts
+    /// sidecar and subagent tree each deletion reaps).
     pub bytes: u64,
-    /// Sessions that were candidates but whose deletion failed.
+    /// Sessions that were candidates but whose deletion failed, plus
+    /// entries whose stat failed mid-enumeration.
     pub skipped: usize,
-}
-
-impl SessionSweepReport {
-    /// The one-line human face the gc report consumes.
-    #[must_use]
-    pub fn notice_text(&self) -> String {
-        format!(
-            "pruned {} sessions ({bytes} bytes), {skipped} skipped",
-            self.deleted.len(),
-            bytes = self.bytes,
-            skipped = self.skipped
-        )
-    }
 }
 
 /// A session plus its header, loaded for resume.
@@ -332,12 +328,20 @@ impl SessionStore {
 
     /// Sweeps expired session files (contract 193 cleanup, 2026-10-03): a
     /// `.jsonl` whose mtime predates `now - retention` is deleted unless it
-    /// is `active` or sits on a SURVIVING session's fork-ancestor chain —
-    /// resume and checkpoint_facts splice parent files' events, so deleting
-    /// an ancestor breaks every descendant. Per-file failures count into
+    /// is `active`, sits on a SURVIVING session's fork-ancestor chain, or is
+    /// the chain of the active session itself — `resume` splices parent
+    /// files' events, so deleting an ancestor breaks every descendant, and
+    /// the exemption must hold when the resumed session is itself stale
+    /// (2026-10-03 review F-1: the active session joins the ancestor walk
+    /// regardless of its own staleness). Per-file failures count into
     /// `skipped` and never abort the sweep. With `commit` false the same
     /// candidate set is computed and reported while nothing is deleted (the
     /// gc `--dry-run` face).
+    ///
+    /// Liveness reads mtime, and `resume`/`create` freshen it (review F-4):
+    /// the moment a session returns to use it leaves the stale set in EVERY
+    /// process, so a concurrent sweep or a manual `shadow gc` cannot delete
+    /// a session another instance is driving out from under it.
     #[must_use]
     pub fn sweep_expired_sessions(
         &self,
@@ -346,38 +350,64 @@ impl SessionStore {
         active: Option<&str>,
         commit: bool,
     ) -> SessionSweepReport {
+        struct Candidate {
+            id: String,
+            stale: bool,
+            size: u64,
+        }
         let Some(cutoff) = now.checked_sub(retention) else {
             return SessionSweepReport::default();
         };
+        let mut report = SessionSweepReport::default();
         // The sweep lists RAW `.jsonl`-named entries rather than
         // `session_ids` (the 165 single-list-face) on purpose: a
         // pathological non-file squatting on a session name must land in
         // the sweep's failure accounting, never silently escape cleanup.
-        let ids: Vec<String> = fs::read_dir(self.sessions_dir())
+        // Each candidate carries its stat out of this ONE pass (review
+        // F-13) — staleness, the survivor walk and the byte total reuse it
+        // instead of re-statting per loop — and a stat failure is failure
+        // accounting too, not a silent escape.
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for entry in fs::read_dir(self.sessions_dir())
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.strip_suffix(".jsonl").map(ToOwned::to_owned)
-            })
-            .collect();
-        let is_stale = |id: &str| {
-            self.session_file_mtime(id)
-                .is_some_and(|mtime| mtime < cutoff)
-        };
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_suffix(".jsonl").map(ToOwned::to_owned) else {
+                continue;
+            };
+            let Ok(metadata) = entry.metadata() else {
+                report.skipped += 1;
+                continue;
+            };
+            let Ok(mtime) = metadata.modified() else {
+                report.skipped += 1;
+                continue;
+            };
+            candidates.push(Candidate {
+                id,
+                stale: mtime < cutoff,
+                size: metadata.len(),
+            });
+        }
         // The protected set: the active session, plus every fork ANCESTOR
         // of a surviving session (resume/checkpoint_facts splice parent
         // files' events, so deleting an ancestor breaks the descendant).
-        // The walk starts at each survivor's parent and the insert-guard
-        // short-circuits shared chains already walked.
+        // The active session joins the walk EVEN when it is itself stale —
+        // its exemption without the walk is what deleted its ancestors
+        // under a resuming user (review F-1). The walk starts at each
+        // survivor's parent and the insert-guard short-circuits shared
+        // chains already walked.
         let mut protected: HashSet<String> = HashSet::new();
         if let Some(active) = active {
             protected.insert(active.to_owned());
         }
-        for survivor in ids.iter().filter(|id| !is_stale(id)) {
+        let survivor =
+            |candidate: &Candidate| !candidate.stale || active == Some(candidate.id.as_str());
+        for candidate in candidates.iter().filter(|candidate| survivor(candidate)) {
             let mut cursor = self
-                .header(survivor)
+                .header(&candidate.id)
                 .ok()
                 .and_then(|header| header.parent_id);
             while let Some(id) = cursor
@@ -386,22 +416,22 @@ impl SessionStore {
                 cursor = self.header(&id).ok().and_then(|header| header.parent_id);
             }
         }
-        let mut report = SessionSweepReport::default();
-        for id in ids {
-            if protected.contains(&id) || !is_stale(&id) {
+        for candidate in candidates {
+            if protected.contains(&candidate.id) || !candidate.stale {
                 continue;
             }
-            let path = self.sessions_dir().join(session_file_name(&id));
-            let bytes = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+            let path = self.sessions_dir().join(session_file_name(&candidate.id));
             if !commit {
-                report.deleted.push(id);
-                report.bytes += bytes;
+                let artifacts = self.session_artifact_bytes(&candidate.id);
+                report.deleted.push(candidate.id);
+                report.bytes += candidate.size + artifacts;
                 continue;
             }
             match fs::remove_file(&path) {
                 Ok(()) => {
-                    report.deleted.push(id);
-                    report.bytes += bytes;
+                    self.reap_session_artifacts(&candidate.id, &mut report);
+                    report.deleted.push(candidate.id);
+                    report.bytes += candidate.size;
                 }
                 Err(_) => report.skipped += 1,
             }
@@ -409,36 +439,171 @@ impl SessionStore {
         report
     }
 
-    /// The union of every checkpoint-referenced blob hash across all
-    /// sessions (contract 193 cleanup): the mark set the blob sweep spares.
-    /// A fork child's facts include the inherited parent checkpoints, so
-    /// ancestor-referenced blobs come along through the same projection the
-    /// rewind picker reads. Unreadable sessions contribute nothing — the
-    /// same fail-open reading the summaries face uses.
+    /// The byte size of one session's companion artifacts (the contract-194
+    /// facts sidecar plus the contract-211 subagent tree): the dry-run face
+    /// counts them into the report so it states the same reclaim total the
+    /// wet run delivers (review F-3 parity). The id is validated first — a
+    /// pathological name must never widen into a directory walk.
+    fn session_artifact_bytes(&self, session_id: &str) -> u64 {
+        if self.session_path(session_id).is_err() {
+            return 0;
+        }
+        let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
+        let tree = self.sessions_dir().join(session_id);
+        fs::metadata(&sidecar).map_or(0, |metadata| metadata.len()) + tree_bytes(&tree)
+    }
+
+    /// Reaps one deleted session's companion artifacts: the facts sidecar
+    /// and the subagent run-log tree. The `.jsonl` enumeration never matched
+    /// either shape, so without this the cleanup face leaked exactly the
+    /// data it reaps (review F-5). Failures count into `skipped` and never
+    /// abort; only successful removals add to the byte total.
+    fn reap_session_artifacts(&self, session_id: &str, report: &mut SessionSweepReport) {
+        if self.session_path(session_id).is_err() {
+            return;
+        }
+        let sidecar = self.sessions_dir().join(format!("{session_id}.facts.json"));
+        let tree = self.sessions_dir().join(session_id);
+        let sidecar_bytes = fs::metadata(&sidecar).map_or(0, |metadata| metadata.len());
+        let tree_size = tree_bytes(&tree);
+        let mut reclaimed = 0;
+        match fs::remove_file(&sidecar) {
+            Ok(()) => reclaimed += sidecar_bytes,
+            Err(_) if sidecar.exists() => report.skipped += 1,
+            Err(_) => {}
+        }
+        if tree.is_dir() {
+            if fs::remove_dir_all(&tree).is_ok() {
+                reclaimed += tree_size;
+            } else {
+                report.skipped += 1;
+            }
+        }
+        report.bytes += reclaimed;
+    }
+
+    /// The union of every checkpoint-referenced blob hash across the
+    /// surviving sessions (contract 193 cleanup): the mark set the blob
+    /// sweep spares. Each session contributes its OWN file's checkpoint
+    /// lines — no ancestor chain is required, so a descendant whose parent
+    /// file is missing or unreadable still marks its own references (review
+    /// F-2; the inherited references arrive through the ancestor's own row
+    /// in the union, the same shape the rewind projection splices). Rows in
+    /// `skip` are ignored — the gc pass passes the session sweep's deleted
+    /// ids so the dry-run face reports the same candidate set the wet run
+    /// acts on (review F-3). The scan routes every line through the SAME
+    /// migration transform `read_session`/`read_list_facts` use (034
+    /// discipline); a line that refuses to parse is skipped, never fatal —
+    /// an over-marked blob is merely kept longer, an unmarked one is
+    /// destroyed.
     #[must_use]
-    pub fn checkpoint_referenced_hashes(&self) -> HashSet<String> {
+    pub fn checkpoint_referenced_hashes(&self, skip: &HashSet<String>) -> HashSet<String> {
         let mut hashes = HashSet::new();
         for id in self.session_ids() {
-            let Ok(facts) = self.checkpoint_facts(&id) else {
+            if skip.contains(&id) {
                 continue;
-            };
-            for fact in facts {
-                for entry in fact.files {
-                    if let Some(hash) = entry.hash {
-                        hashes.insert(hash);
-                    }
-                }
             }
+            // Direct join, not `session_path`: the id came FROM this
+            // directory listing, so the roundtrip must be the exact file
+            // the mark covers — a strict validation would silently drop
+            // pathological-but-listed names out of the accounting.
+            let path = self.sessions_dir().join(session_file_name(&id));
+            Self::collect_own_checkpoint_hashes(&id, &path, &mut hashes);
         }
         hashes
     }
 
-    /// The session file's mtime, or `None` when it cannot be stat'd (the
-    /// sweep treats an unreadable file as absent-by-accident and skips it).
-    fn session_file_mtime(&self, session_id: &str) -> Option<SystemTime> {
-        fs::metadata(self.sessions_dir().join(session_file_name(session_id)))
+    /// Collects one session file's own checkpoint hashes. Files within the
+    /// size ceiling go through the full transform; an oversized file
+    /// (rejected by every loader) still gets a raw streaming pass — the
+    /// over-mark is the safe direction, the ceiling is only about not
+    /// doubling the file in memory.
+    fn collect_own_checkpoint_hashes(session_id: &str, path: &Path, hashes: &mut HashSet<String>) {
+        let Ok(metadata) = fs::metadata(path) else {
+            return;
+        };
+        if metadata.len() > SESSION_SIZE_LIMIT {
+            let Ok(file) = fs::File::open(path) else {
+                return;
+            };
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                collect_line_hashes(&line, hashes);
+            }
+            return;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = content.lines().collect();
+        let Some((header_line, event_lines)) = lines.split_first() else {
+            return;
+        };
+        let migrated = gate_version(header_line, session_id)
             .ok()
-            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|_| shadow_contract::migrate_session(&lines).ok());
+        match migrated {
+            Some(migrated) => {
+                for line in migrated.lines.iter().skip(1) {
+                    collect_line_hashes(line, hashes);
+                }
+            }
+            // Untransformable (too new, corrupt header): the raw pass keeps
+            // whatever still parses in the wire shape.
+            None => {
+                for line in event_lines.iter().copied() {
+                    collect_line_hashes(line, hashes);
+                }
+            }
+        }
+    }
+
+    /// The project root this store lives under — the inverse of the layout
+    /// fact `<project>/.shadow` (review F-15): the gc face derives the blob
+    /// pool from this instead of re-deriving the layout in the CLI.
+    #[must_use]
+    pub fn project_root(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
+    /// True when the session file exists on disk — the cheap presence probe
+    /// the startup faces reconcile their notices against after the sweep
+    /// (review F-8).
+    #[must_use]
+    pub fn session_exists(&self, session_id: &str) -> bool {
+        self.session_path(session_id)
+            .is_ok_and(|path| path.is_file())
+    }
+
+    /// Freshens a session file's mtime to `now` (review F-4): resume is the
+    /// moment a stale session returns to use, and the freshen makes mtime
+    /// the cross-process liveness signal the sweep reads — the resumed
+    /// session and every chain file leave the stale set in every process,
+    /// not just the one holding the exemption. Best-effort: a read-only
+    /// store resumes without the touch.
+    fn touch_session(&self, session_id: &str) {
+        let Ok(path) = self.session_path(session_id) else {
+            return;
+        };
+        // Only a file the sweep would call stale needs the liveness touch:
+        // fresh files keep their mtime — and the append count-cache stamp
+        // that rides it (a gratuitous touch would demote every subsequent
+        // append to a full recount).
+        let stale = fs::metadata(&path).ok().is_some_and(|metadata| {
+            metadata.modified().ok().is_some_and(|mtime| {
+                std::time::SystemTime::now()
+                    .duration_since(mtime)
+                    .is_ok_and(|age| age >= Duration::from_secs(SESSION_RETENTION_SECS))
+            })
+        });
+        if !stale {
+            return;
+        }
+        let Ok(file) = OpenOptions::new().write(true).open(&path) else {
+            return;
+        };
+        let _ =
+            file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
     }
 
     /// The session ids present in the store, sorted (contract 165 review
@@ -1332,6 +1497,12 @@ impl SessionStore {
                     session_id: session_id.to_owned(),
                 });
             }
+            // The liveness touch (review F-4): every file this resume loads
+            // is in active use — freshening its mtime moves it out of the
+            // sweep's stale set in EVERY process, so a concurrent instance's
+            // or a manual gc's sweep cannot delete a chain this process is
+            // driving out from under it.
+            self.touch_session(&current);
             let (h, evs, applied, raw) = self.read_session(&current)?;
             if header.is_none() {
                 header = Some(h.clone());
@@ -2114,6 +2285,45 @@ fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
 ///
 /// Returns [`SessionError::TooLarge`] / [`SessionError::Io`] /
 /// [`SessionError::Corrupt`] exactly as `read_session` does.
+/// Sums a directory tree's file sizes (the sweep's artifact accounting).
+/// Unreadable entries contribute what their siblings report — the number
+/// feeds a report, never a decision.
+fn tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            total += tree_bytes(&entry.path());
+        } else {
+            total += metadata.len();
+        }
+    }
+    total
+}
+
+/// Harvests the checkpoint-referenced blob hashes out of ONE event line.
+/// A line that refuses to parse is skipped — the mark scan is the safe
+/// over-mark face (2026-10-03 review F-2): an extra hash only keeps a blob
+/// longer, a missing one destroys it.
+fn collect_line_hashes(line: &str, hashes: &mut HashSet<String>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
+        return;
+    };
+    if let EventKind::FileCheckpoint { files, .. } = event.kind {
+        for entry in files {
+            if let Some(hash) = entry.hash {
+                hashes.insert(hash);
+            }
+        }
+    }
+}
+
 fn read_list_facts(session_id: &str, path: &Path) -> Result<SessionFacts, SessionError> {
     if fs::metadata(path)
         .map_err(|source| SessionError::Io {
@@ -2876,7 +3086,12 @@ fn redact_event(event: &Event) -> Event {
         | EventKind::ToolResult { .. }
         | EventKind::TurnCompleted { .. }
         | EventKind::TurnStarted { .. }
-        | EventKind::TurnUsage { .. } => event.kind.clone(),
+        | EventKind::TurnUsage { .. }
+        // Contract 232: operator-configured absolute directory paths —
+        // identifier data, the same pass-through family as the file
+        // checkpoint's path list (not free text; the export filter already
+        // excludes the non-audit family before redaction runs).
+        | EventKind::WorkspaceDirsChanged { .. } => event.kind.clone(),
     };
     redacted
 }
@@ -4174,12 +4389,17 @@ mod tests {
         assert_eq!(loaded.header.parent_id.as_deref(), Some(parent.as_str()));
     }
 
+    /// The retention window and the stale-fixture age, in seconds: the day
+    /// math lives in plain integer consts so every `Duration` constructor
+    /// takes a named path — the readable form the units-choice lint asks
+    /// for, with no suppression attribute anywhere.
+    const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+    const STALE_AGE_SECS: u64 = 40 * 24 * 60 * 60;
+
     /// Backdates a session file's mtime so sweep tests can age one file
     /// without touching the others (std FileTimes — unix and windows both).
     fn backdate(path: &Path, days: u64) {
-        // A variable product never trips duration_suboptimal_units (the
-        // lint is literal-shaped), so no expectation is needed here.
-        let ago = Duration::from_secs(days * 24 * 3600);
+        let ago = Duration::from_secs(days * 24 * 60 * 60);
         let file = OpenOptions::new()
             .write(true)
             .open(path)
@@ -4203,11 +4423,7 @@ mod tests {
             .expect("creates active");
         backdate(&store.session_path(&stale).expect("stale path"), 40);
         backdate(&store.session_path(&active).expect("active path"), 40);
-        #[expect(
-            clippy::duration_suboptimal_units,
-            reason = "the 30-day retention constant reads as 30 * 24 * 3600; from_days is unstable"
-        )]
-        let retention = Duration::from_secs(30 * 24 * 3600);
+        let retention = Duration::from_secs(RETENTION_SECS);
         let dry = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&active), false);
         assert_eq!(dry.deleted, vec![stale.clone()]);
         assert!(dry.bytes > 0);
@@ -4235,11 +4451,7 @@ mod tests {
             .fork(&parent, "deepseek-v4-flash", Some(1))
             .expect("forks");
         backdate(&store.session_path(&parent).expect("parent path"), 40);
-        #[expect(
-            clippy::duration_suboptimal_units,
-            reason = "the 30-day retention constant reads as 30 * 24 * 3600; from_days is unstable"
-        )]
-        let retention = Duration::from_secs(30 * 24 * 3600);
+        let retention = Duration::from_secs(RETENTION_SECS);
         let report = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&child), true);
         assert!(
             report.deleted.is_empty(),
@@ -4276,13 +4488,9 @@ mod tests {
         std::fs::remove_file(&squat).expect("removes the real file");
         std::fs::create_dir(&squat).expect("squatting directory");
         std::fs::write(squat.join("inner"), b"x").expect("keeps the directory non-empty");
-        #[expect(
-            clippy::duration_suboptimal_units,
-            reason = "day-scale fixtures read as 40 * 24 * 3600 / 30 * 24 * 3600; from_days is unstable"
-        )]
         let (backdated_squat, retention) = (
-            Duration::from_secs(40 * 24 * 3600),
-            Duration::from_secs(30 * 24 * 3600),
+            Duration::from_secs(STALE_AGE_SECS),
+            Duration::from_secs(RETENTION_SECS),
         );
         let dir_file = std::fs::File::open(&squat).expect("opens the directory");
         dir_file
@@ -4317,14 +4525,172 @@ mod tests {
             child_facts.iter().any(|fact| !fact.files.is_empty()),
             "the child inherits the checkpoint through the fork chain"
         );
-        let hashes = store.checkpoint_referenced_hashes();
+        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new());
         assert!(
             hashes.contains("aa"),
             "the inherited checkpoint hash is in the mark: {hashes:?}"
         );
     }
 
+    #[test]
+    fn test_checkpoint_referenced_hashes_reads_own_lines_past_broken_chain() {
+        // Contract 193 cleanup (2026-10-03 review F-2): the mark reads each
+        // session's OWN checkpoint lines and never demands an ancestor
+        // chain — a descendant whose parent file is gone still marks its
+        // own references, so its blobs are not orphaned by the break.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store
+            .append(&parent, &checkpoint_line(1, "src/a.rs"))
+            .expect("checkpoint");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        store
+            .append(
+                &child,
+                &checkpoint_line_with_hash(1, "src/b.rs", &"bb".repeat(32)),
+            )
+            .expect("child checkpoint");
+        std::fs::remove_file(store.session_path(&parent).expect("parent path"))
+            .expect("breaks the chain by hand");
+        assert!(store.resume(&child).is_err(), "the chain is broken");
+        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new());
+        assert!(
+            hashes.contains(&"bb".repeat(32)),
+            "the surviving descendant's own reference is marked: {hashes:?}"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_referenced_hashes_skips_excluded_sessions() {
+        // Contract 193 cleanup (2026-10-03 review F-3): the gc pass excludes
+        // the session sweep's (would-be) deleted ids, so the dry-run mark is
+        // the mark the wet run acts on.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let first = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates first");
+        store
+            .append(&first, &checkpoint_line(1, "src/a.rs"))
+            .expect("checkpoint");
+        let second = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates second");
+        store
+            .append(
+                &second,
+                &checkpoint_line_with_hash(1, "src/b.rs", &"bb".repeat(32)),
+            )
+            .expect("checkpoint");
+        let skip: std::collections::HashSet<String> = [first.clone()].into();
+        let hashes = store.checkpoint_referenced_hashes(&skip);
+        assert!(
+            !hashes.contains("aa") && hashes.contains(&"bb".repeat(32)),
+            "the excluded session's hashes stay out of the mark: {hashes:?}"
+        );
+    }
+
+    #[test]
+    fn test_session_sweep_spares_stale_active_ancestors() {
+        // Contract 193 cleanup (2026-10-03 review F-1): the ACTIVE session
+        // joins the fork-ancestor walk even when it is itself stale — a
+        // resumed 40-day-old fork child must not have its parent deleted by
+        // the very startup that resumes it.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store.append(&parent, &prompt_line(1, "parent")).expect("1");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        store.append(&child, &prompt_line(1, "child")).expect("2");
+        backdate(&store.session_path(&parent).expect("parent path"), 45);
+        backdate(&store.session_path(&child).expect("child path"), 40);
+        let retention = Duration::from_secs(RETENTION_SECS);
+        let report = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&child), true);
+        assert!(
+            report.deleted.is_empty(),
+            "the resumed stale chain survives: {report:?}"
+        );
+        let loaded = store.resume(&child).expect("the resumed chain still loads");
+        assert_eq!(loaded.events.len(), 2, "parent prefix + child event");
+    }
+
+    #[test]
+    fn test_resume_touch_keeps_resumed_chain_out_of_sweep() {
+        // Contract 193 cleanup (2026-10-03 review F-4): resume freshens the
+        // mtime of every file it loads, so a session another process is
+        // driving leaves the stale set everywhere — a concurrent sweep or a
+        // manual gc cannot delete it out from under the holder.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store.append(&parent, &prompt_line(1, "parent")).expect("1");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        backdate(&store.session_path(&parent).expect("parent path"), 45);
+        backdate(&store.session_path(&child).expect("child path"), 40);
+        let _loaded = store.resume(&child).expect("resumes");
+        let retention = Duration::from_secs(RETENTION_SECS);
+        // No active exemption at all: the freshened mtimes are the only
+        // protection, exactly the shape a second process sees.
+        let report = store.sweep_expired_sessions(retention, SystemTime::now(), None, true);
+        assert!(
+            report.deleted.is_empty(),
+            "the touched chain is not stale: {report:?}"
+        );
+    }
+
+    #[test]
+    fn test_session_sweep_removes_sidecar_and_subagent_tree() {
+        // Contract 193 cleanup (2026-10-03 review F-5): a swept session's
+        // facts sidecar and subagent run-log tree go WITH it — the `.jsonl`
+        // enumeration never matched either shape, and the cleanup face must
+        // not leak the debris it exists to reap. Dry-run counts their bytes
+        // while keeping them on disk.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &prompt_line(1, "hi")).expect("appends");
+        let sidecar = store.sessions_dir().join(format!("{id}.facts.json"));
+        std::fs::write(&sidecar, "{\"event_count\":1}").expect("sidecar stub");
+        let tree = store.sessions_dir().join(&id).join("subagents");
+        std::fs::create_dir_all(&tree).expect("subagent tree");
+        std::fs::write(tree.join("child.jsonl"), "{\"x\":1}").expect("run log");
+        backdate(&store.session_path(&id).expect("path"), 40);
+        let retention = Duration::from_secs(RETENTION_SECS);
+        let dry = store.sweep_expired_sessions(retention, SystemTime::now(), None, false);
+        assert_eq!(dry.deleted, vec![id.clone()]);
+        assert!(
+            dry.bytes > 20,
+            "artifact bytes ride the dry report: {dry:?}"
+        );
+        assert!(sidecar.exists() && tree.exists(), "dry run deletes nothing");
+        let wet = store.sweep_expired_sessions(retention, SystemTime::now(), None, true);
+        assert_eq!(wet.deleted, vec![id.clone()]);
+        assert!(wet.bytes >= dry.bytes, "wet reclaims what dry reported");
+        assert!(!sidecar.exists(), "the facts sidecar goes with the session");
+        assert!(!tree.exists(), "the subagent tree goes with the session");
+        assert_eq!(wet.skipped, 0, "no failures: {wet:?}");
+    }
+
     fn checkpoint_line(seq: u64, path: &str) -> Event {
+        checkpoint_line_with_hash(seq, path, "aa")
+    }
+
+    fn checkpoint_line_with_hash(seq: u64, path: &str, hash: &str) -> Event {
         Event {
             seq,
             ts: Utc::now(),
@@ -4333,7 +4699,7 @@ mod tests {
                 source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
                 files: vec![shadow_protocol::FileCheckpointEntry {
                     path: path.to_owned(),
-                    hash: Some("aa".to_owned()),
+                    hash: Some(hash.to_owned()),
                     mode: Some(0o644),
                 }],
             },
@@ -7401,8 +7767,8 @@ mod tests {
         // header-identity.
         assert_eq!(
             loaded.migrated,
-            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
-            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 identity steps apply"
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+            "exactly the v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 + v28 identity steps apply"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -7441,8 +7807,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 16, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
-            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v27 identity steps apply"
+            vec![17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+            "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v27 + v28 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -7492,8 +7858,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 17, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
-            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 identity steps apply"
+            vec![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+            "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -7569,8 +7935,8 @@ mod tests {
         assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
         assert_eq!(
             loaded.migrated,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
-            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 identity steps apply"
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+            "exactly the v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v27 + v28 identity steps apply"
         );
         assert_eq!(
             loaded.header.version.0,

@@ -8,6 +8,7 @@
 //!
 //! stdout keeps data; progress and interactive output go to stderr.
 
+mod add_dir;
 mod cd;
 mod completion;
 pub mod editing;
@@ -140,6 +141,15 @@ pub struct Cli {
     /// reduced discovery, prompt and tool faces land in contracts 206/207.
     #[arg(long, global = true)]
     minimal: bool,
+
+    /// Join a directory to the session's additional working directories
+    /// (contract 232, claude-code parity): the set drives the isolated
+    /// sandbox mounts, the additional instruction layer and the skills
+    /// discovery union. Repeatable; persisted per session and restored on
+    /// resume. `rpc` refuses it (the `/cd` discipline); `serve` accepts it
+    /// for its remote sessions.
+    #[arg(long = "add-dir", value_name = "DIRECTORY", global = true)]
+    add_dir: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -308,6 +318,7 @@ struct GlobalSwitches {
     no_approve: bool,
     debug: bool,
     minimal: bool,
+    add_dirs: Vec<String>,
 }
 
 /// The resolved session-start selection (contract 192): the `--resume` /
@@ -352,6 +363,7 @@ fn reject_unsupported_flags(
             "--no-approve" => switches.no_approve,
             "--debug" => switches.debug,
             "--minimal" => switches.minimal,
+            "--add-dir" => !switches.add_dirs.is_empty(),
             _ => false,
         })
         .collect();
@@ -383,20 +395,26 @@ pub fn fold_startup_profile(flag: bool, env_value: Option<&str>) -> StartupProfi
 
 /// Dispatches one parsed invocation. The binary `main` delegates here so
 /// integration tests can drive the same dispatch path.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one flat match over the subcommands: every arm is the same guard-then-delegate pair, and splitting the arms would scatter the dispatch table"
-)]
 /// The commands that honor neither global trust flag. `--minimal` joins
 /// them (205 review F9): a minimal profile is meaningless on the
 /// non-session faces, and the --debug precedent refuses it loudly instead
 /// of silently ignoring the switch.
-const NO_FLAGS: &[&str] = &["--resume", "--continue", "--no-approve", "--minimal"];
+const NO_FLAGS: &[&str] = &[
+    "--resume",
+    "--continue",
+    "--no-approve",
+    "--minimal",
+    "--add-dir",
+];
 /// serve additionally refuses --debug (contract 191: no session event
 /// channel on the remote face). `--minimal` is NOT here: a serve instance
 /// runs every remote session under its startup profile (contract 205).
 const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--continue", "--no-approve", "--debug"];
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat match over the subcommands: every arm is the same guard-then-delegate pair, and splitting the arms would scatter the dispatch table"
+)]
 pub async fn dispatch(cli: Cli) -> ExitCode {
     let switches = GlobalSwitches {
         resume_present: cli.resume.is_some(),
@@ -404,6 +422,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         no_approve: cli.no_approve,
         debug: cli.debug,
         minimal: cli.minimal,
+        add_dirs: cli.add_dir.clone(),
     };
     // The startup profile folds ONCE here (contract 205): the flag OR the
     // environment — and no assembly point re-reads the variable.
@@ -424,7 +443,16 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         (false, None) => ResumeSelection::Fresh,
     };
     match cli.command {
-        None => interactive::run(selection, cli.no_approve, cli.debug, startup_profile).await,
+        None => {
+            interactive::run(
+                selection,
+                cli.no_approve,
+                cli.debug,
+                startup_profile,
+                cli.add_dir,
+            )
+            .await
+        }
         Some(Command::Run {
             prompt,
             json,
@@ -453,6 +481,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 cli.no_approve,
                 cli.debug,
                 startup_profile,
+                cli.add_dir,
             )
             .await
         }
@@ -460,7 +489,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             // rpc accepts --no-approve (the one-shot trust override rides
             // the stdio session); only --resume is refused (contract 048).
             if let Some(code) =
-                reject_unsupported_flags(&switches, "rpc", &["--resume", "--continue"])
+                reject_unsupported_flags(&switches, "rpc", &["--resume", "--continue", "--add-dir"])
             {
                 return code;
             }
@@ -473,7 +502,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             if let Some(code) = reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG) {
                 return code;
             }
-            serve::run(addr, startup_profile).await
+            serve::run(addr, startup_profile, cli.add_dir).await
         }
         Some(Command::Config { init }) => {
             if let Some(code) = reject_unsupported_flags(&switches, "config", NO_FLAGS) {
@@ -522,6 +551,7 @@ async fn mcp_cmd(action: McpAction) -> ExitCode {
 /// 2026-10-03): sessions first, then the blob sweep against the
 /// post-session-sweep mark — blobs only a swept session referenced go with
 /// it. Both faces carry the retention constants recorded in contract 193.
+#[derive(Debug)]
 pub(crate) struct GcOutcome {
     /// The expired-session sweep report.
     pub sessions: shadow_rollout::SessionSweepReport,
@@ -555,30 +585,38 @@ pub(crate) fn run_gc_pass(
 ) -> GcOutcome {
     let now = std::time::SystemTime::now();
     let sessions = store.sweep_expired_sessions(
-        std::time::Duration::from_secs(shadow_rollout::SESSION_RETENTION_DAYS * 24 * 3600),
+        std::time::Duration::from_secs(shadow_rollout::SESSION_RETENTION_SECS),
         now,
         active,
         commit,
     );
-    // The pool sits beside the sessions dir inside `<project>/.shadow`;
-    // the store root IS that dot-directory, so its parent is the project
-    // root the config single source expects.
-    let project_root = store
-        .root()
-        .parent()
-        .map_or_else(|| store.root().to_path_buf(), std::path::Path::to_path_buf);
+    // The pool root rides the store's own layout fact (2026-10-03 review
+    // F-15): `project_root()` is the single place that knows
+    // `<project>/.shadow`, so the CLI never re-derives it.
+    let project_root = store.project_root().to_path_buf();
     let engine = shadow_core::filehistory::FileHistory::new(
         shadow_config::file_history_dir(&project_root),
         project_root,
     );
-    let mark = store.checkpoint_referenced_hashes();
-    let blobs = engine.sweep(
-        &mark,
-        now,
-        std::time::Duration::from_secs(shadow_core::filehistory::BLOB_ORPHAN_GRACE_HOURS * 3600),
-        shadow_core::filehistory::BLOB_POOL_SOFT_CAP_MB * 1024 * 1024,
-        commit,
-    );
+    // Dry-run parity (2026-10-03 review F-3): the mark reads the POST-sweep
+    // session set in BOTH faces — sessions the sweep deleted (or would
+    // delete) are excluded from the mark, so their blobs report as
+    // reclaimable exactly when the wet run would reclaim them.
+    let skip: std::collections::HashSet<String> = sessions.deleted.iter().cloned().collect();
+    // The mark build is a full session scan; a pool with no blob-shaped
+    // entry can never delete anything, so it skips the scan entirely
+    // (2026-10-03 review F-11).
+    let mut blobs = shadow_core::filehistory::SweepReport::default();
+    if engine.has_sweep_candidates() {
+        let mark = store.checkpoint_referenced_hashes(&skip);
+        blobs = engine.sweep(
+            &mark,
+            now,
+            std::time::Duration::from_secs(shadow_core::filehistory::BLOB_ORPHAN_GRACE_SECS),
+            shadow_core::filehistory::BLOB_POOL_SOFT_CAP_BYTES,
+            commit,
+        );
+    }
     GcOutcome { sessions, blobs }
 }
 
@@ -1426,6 +1464,7 @@ mod tests {
             no_approve: false,
             debug: false,
             minimal: true,
+            add_dirs: Vec::new(),
         };
         assert!(
             reject_unsupported_flags(&switches, "config", NO_FLAGS).is_some(),
@@ -1447,6 +1486,7 @@ mod tests {
                     no_approve: false,
                     debug: false,
                     minimal: false,
+                    add_dirs: Vec::new(),
                 },
                 "config",
                 NO_FLAGS

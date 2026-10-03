@@ -174,6 +174,19 @@ impl DialogApprovalGate {
 pub(crate) const CONTINUE_NO_SESSION: &str =
     "--continue found no resumable session in this project";
 
+/// Reconciles the unclean-exit notice with the sweep (2026-10-03 review
+/// F-8): the notice is computed before the startup auto-sweep runs, and the
+/// sweep may delete the stale candidate it names — a notice pointing at a
+/// session that no longer exists is a lie, so the candidate's presence is
+/// re-checked once the sweep has landed.
+fn reconcile_unclean_notice(store: &shadow_rollout::SessionStore, startup: &mut StartupFace) {
+    if let Some(id) = startup.unclean_candidate.take()
+        && !store.session_exists(&id)
+    {
+        startup.unclean_notice = None;
+    }
+}
+
 /// The contract-192 startup faces, resolved before the assembly: which
 /// session (if any) to resume, whether the picker pre-opens, and the
 /// unclean-exit notice — every selection reads the store through exactly
@@ -227,6 +240,7 @@ fn resolve_startup_faces(
                 && latest.is_unclean_candidate()
             {
                 let id8: String = latest.session_id.chars().take(8).collect();
+                startup.unclean_candidate = Some(latest.session_id.clone());
                 startup.unclean_notice = Some(format!(
                     "session {id8} may not have closed cleanly — /resume to recover it"
                 ));
@@ -236,11 +250,20 @@ fn resolve_startup_faces(
     Ok(startup)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the entry folds startup faces in one linear script (the run-face ordering discipline); splitting the arms would scatter the ordering constraints"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the entry threads the assembly inputs one-to-one; a params struct would hide which caller passes which"
+)]
 pub async fn run(
     selection: crate::ResumeSelection,
     no_approve: bool,
     debug: bool,
     startup_profile: shadow_protocol::StartupProfile,
+    add_dirs: Vec<String>,
 ) -> ExitCode {
     let mut session_id: Option<String> = None;
     let store = crate::run::session_store();
@@ -260,7 +283,7 @@ pub async fn run(
     };
     // The contract-192 startup faces resolve BEFORE the assembly (one
     // summaries pass per face — see [`resolve_startup_faces`]).
-    let startup = match resolve_startup_faces(&selection, &store) {
+    let mut startup = match resolve_startup_faces(&selection, &store) {
         Ok(faces) => faces,
         Err(message) => {
             err_out(format!("shadow: {message}"));
@@ -271,6 +294,7 @@ pub async fn run(
     // resolved selection — the resumed id (if any) is exempt, and the sweep
     // lands before build_agent opens or creates any session file.
     crate::startup_gc_sweep(&store, startup.resume_id.as_deref());
+    reconcile_unclean_notice(&store, &mut startup);
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
     // outside `build_agent` so the receiver belongs to the loop task alone.
@@ -291,6 +315,15 @@ pub async fn run(
     // The --debug pair (contract 191): the sink rides the provider; the
     // slot and the live-only handle fill right after the assembly lands.
     let debug_pair = crate::debug_assembly_pair(debug);
+    // Contract 232: the seed inputs read BEFORE the assembly (build_agent
+    // consumes the config); the seed itself runs right after it.
+    let project_trusted_seed = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let seed_config_dirs = config.as_ref().map_or_else(
+        Vec::new,
+        shadow_config::Config::workspace_additional_directories,
+    );
     let assembled = match build_agent(
         startup,
         config,
@@ -324,6 +357,39 @@ pub async fn run(
             tx.clone(),
             assembled.startup_profile,
         );
+    }
+    // Contract 232: the interactive seed face — the same discipline as the
+    // run mode (flag + config key, one set, rebuild + snapshot when
+    // non-empty). The prompt freeze already happened inside the assembly,
+    // so a non-empty set re-composes through the late-toolset face with the
+    // SAME layers the `/add-dir` arm later uses.
+    {
+        let seed_warnings = crate::add_dir::seed_additional_dirs(
+            &assembled.agent,
+            &add_dirs,
+            &seed_config_dirs,
+            project_trusted_seed,
+        );
+        for line in &seed_warnings {
+            err_out(format!("shadow: warning: {line}"));
+        }
+        let seeded = assembled.agent.tool_context().additional_dirs.get();
+        if !seeded.is_empty()
+            && let Some(layers) = assembled.mcp_background.layers.as_ref()
+        {
+            let prompt = crate::run::rebuild_prompt_for_late_toolset(&assembled.agent, layers);
+            assembled.agent.toolset_changed_rebuild(prompt);
+        }
+        if !seeded.is_empty()
+            && let Some(sid) = session_id.as_deref()
+        {
+            let last = crate::add_dir::last_workspace_dirs_snapshot(&store, sid);
+            if let Err(e) =
+                crate::add_dir::maybe_persist_snapshot(&store, sid, &seeded, last.as_deref())
+            {
+                err_out(format!("shadow: warning: {e}"));
+            }
+        }
     }
     let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
@@ -373,6 +439,11 @@ struct StartupFace {
     resume_id: Option<String>,
     picker_prefill: Option<String>,
     unclean_notice: Option<String>,
+    /// The session the unclean notice names (2026-10-03 review F-8): the
+    /// notice is computed BEFORE the startup sweep runs, and the sweep may
+    /// delete the stale candidate — the id lets the notice be reconciled
+    /// against reality once the sweep has landed.
+    unclean_candidate: Option<String>,
 }
 
 /// The interactive session assembly result: everything `build_agent`
@@ -990,6 +1061,16 @@ async fn run_tui(
         let (rx, stop) = crate::reload::spawn_extension_reload_watcher(tool_context.cwd.get());
         (Some(rx), Some(stop))
     };
+    // Contract 232: the additional roots' combiner channel — the receiver
+    // joins the idle select and the sender rides every per-root forwarder
+    // task (one watcher per `/add-dir` root, one shared signal).
+    let (additional_signal_tx, additional_signal_rx) = if startup_profile.is_minimal() {
+        (None, None)
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Some(tx), Some(rx))
+    };
+    let additional_watcher_stops = Vec::new();
     let hinted_config_text = None;
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
@@ -1026,6 +1107,9 @@ async fn run_tui(
             project_trusted,
             reload_signal_rx,
             reload_watcher_stop,
+            additional_signal_tx,
+            additional_signal_rx,
+            additional_watcher_stops,
             hinted_config_text,
             flags: flags.as_deref(),
             recaller_shared: recaller.clone(),
@@ -2287,6 +2371,7 @@ fn execute_rewind(
     mode: RewindMode,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
+    project_trusted: bool,
 ) -> Option<String> {
     let want_code = matches!(mode, RewindMode::Code | RewindMode::CodeAndConversation);
     let want_conversation = matches!(
@@ -2359,10 +2444,19 @@ fn execute_rewind(
             .fork(&sid, agent.model(), Some(target_seq))
             .map_err(|e| e.to_string())
             .and_then(|child| {
-                resume_into_session(agent, store, session_id, model, &child, recaller, memory_tx)
-                    .map(|_notice| {
-                        carry_then_refold(agent, model, &sid, &child, "the rewound session");
-                    })
+                resume_into_session(
+                    agent,
+                    store,
+                    session_id,
+                    model,
+                    &child,
+                    recaller,
+                    memory_tx,
+                    project_trusted,
+                )
+                .map(|_notice| {
+                    carry_then_refold(agent, model, &sid, &child, "the rewound session");
+                })
             });
         match forked {
             Ok(()) => {
@@ -2422,6 +2516,10 @@ pub(crate) fn resume_tail_interrupted(events: &[shadow_protocol::Event]) -> bool
 /// # Errors
 ///
 /// Returns the store's error text when the resume read fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared resume face threads the loop handles one-to-one (the 192 face family shape)"
+)]
 pub(crate) fn resume_into_session(
     agent: &mut AgentLoop,
     store: &shadow_rollout::SessionStore,
@@ -2430,8 +2528,13 @@ pub(crate) fn resume_into_session(
     target: &str,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
+    project_trusted: bool,
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
+    // Contract 232: the additional set rejoins the instruction layer under
+    // THIS session's trust stance (the store-facing seed restored the slot
+    // and the boundary).
+    crate::add_dir::restore_additional_dirs(agent, &loaded.events, project_trusted);
     *session_id = Some(target.to_owned());
     // Contract 174 revision: the identity cell follows the switch (same id
     // continues — no fork, no store carry needed).
@@ -2500,6 +2603,9 @@ pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
         // Contract 230: the cwd move is idle-only — a mid-turn swap would
         // race the in-flight tool calls rooted at the old directory.
         SubmitRoute::Cd(_) => Some("cd waits for the current turn to finish".to_owned()),
+        // Contract 232: the same idle-only family — a mid-turn join would
+        // race the in-flight tool calls against a moving tool domain.
+        SubmitRoute::AddDir(_) => Some("add-dir waits for the current turn to finish".to_owned()),
         // Contract 223 2026-09-29b revision (review F-12): the pivot picker
         // is a host modal (contract 199) — the same idle-only family as the
         // resume/rewind pickers, so it refuses at enqueue time instead of
@@ -3497,6 +3603,15 @@ struct TuiLoop<'a> {
     /// re-roots by retiring the old thread and re-spawning over the new
     /// directory. `None` mirrors `reload_signal_rx` (Minimal, or retired).
     reload_watcher_stop: Option<crate::reload::WatcherStop>,
+    /// Contract 232: the additional roots' combiner channel — the sender
+    /// every per-root forwarder task feeds, the receiver the select arm
+    /// consumes. `None` under Minimal (never armed). Created at loop
+    /// startup, so the FIRST `/add-dir` needs no channel construction.
+    additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    additional_signal_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    /// Contract 232: the per-root retire handles, one per armed additional
+    /// watcher. Session teardown retires the whole set.
+    additional_watcher_stops: Vec<crate::reload::WatcherStop>,
     /// Contract 228 (2026-10-02 smoke fix): the config drift text the auto
     /// face last hinted about — the same drift never re-hints, while the
     /// diff baseline stays independent so `/reload` can still apply it.
@@ -3588,6 +3703,9 @@ async fn event_loop(
         project_trusted,
         mut reload_signal_rx,
         mut reload_watcher_stop,
+        additional_signal_tx,
+        mut additional_signal_rx,
+        mut additional_watcher_stops,
         mut hinted_config_text,
         recaller_shared,
         memory_arms,
@@ -3973,6 +4091,24 @@ async fn event_loop(
                             .to_owned(),
                     );
                     reload_signal_rx = None;
+                    IdleWake::Debounce
+                } else {
+                    IdleWake::AutoReload
+                }
+            }
+            // Contract 232: the additional roots' combined signal — any
+            // per-root watcher forwards into one channel, so ONE arm wakes
+            // the same auto-apply face no matter how many roots joined.
+            additional_signal = async {
+                match additional_signal_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if additional_signal_rx.is_some() => {
+                if additional_signal.is_none() {
+                    // Every forwarder is gone (all senders dropped with the
+                    // loop): retire the arm rather than spin.
+                    additional_signal_rx = None;
                     IdleWake::Debounce
                 } else {
                     IdleWake::AutoReload
@@ -4396,6 +4532,7 @@ async fn event_loop(
                             mode,
                             recaller,
                             memory_tx.as_ref(),
+                            project_trusted,
                         );
                         if let Some(text) = refill {
                             prompt.clear();
@@ -4553,6 +4690,7 @@ async fn event_loop(
                                     &child,
                                     recaller,
                                     memory_tx.as_ref(),
+                                    project_trusted,
                                 )
                                 .map(|notice| {
                                     // Contract 174 revision: resuming
@@ -4603,6 +4741,7 @@ async fn event_loop(
                                 &id,
                                 recaller,
                                 memory_tx.as_ref(),
+                                project_trusted,
                             ) {
                                 Ok(notice) => {
                                     // Contract 225 fork disposition (the
@@ -4926,6 +5065,8 @@ async fn event_loop(
                     runtime_mode,
                     &mut reload_signal_rx,
                     &mut reload_watcher_stop,
+                    additional_signal_tx.clone(),
+                    &mut additional_watcher_stops,
                     !model.startup_profile.is_minimal(),
                     &mut branch,
                 )
@@ -5059,6 +5200,8 @@ async fn event_loop(
                                             runtime_mode,
                                             &mut reload_signal_rx,
                                             &mut reload_watcher_stop,
+                                            additional_signal_tx.clone(),
+                                            &mut additional_watcher_stops,
                                             !model.startup_profile.is_minimal(),
                                             &mut branch,
                                         )
@@ -5374,6 +5517,8 @@ async fn submit_route(
     runtime_mode: &shadow_tui::render::PermissionMode,
     reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
+    mut additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    additional_watcher_stops: &mut Vec<crate::reload::WatcherStop>,
     watcher_supported: bool,
     branch: &mut String,
 ) -> RouteOutcome {
@@ -5929,6 +6074,80 @@ async fn submit_route(
             }
             return RouteOutcome::Handled;
         }
+        // Contract 232: the /add-dir apply face. Validation and the join
+        // run inline (a stat, an in-process slot append, the awaited
+        // dir_added fire, the sandbox root extension and the additional
+        // instruction layer); the lines land as timeline notices — no
+        // provider round beyond the rebuild warm-up, no session event
+        // besides the wire snapshot. Under Minimal the command stays
+        // available but no watcher is armed (the combiner channel is
+        // None there).
+        SubmitRoute::AddDir(arg) => {
+            let session_cwd = agent.tool_context().cwd.get();
+            match arg {
+                None => {
+                    let held = agent.tool_context().additional_dirs.get();
+                    for line in crate::add_dir::working_dirs_lines(&session_cwd, &held) {
+                        model.info_notice(line);
+                    }
+                }
+                Some(arg) => {
+                    let held = agent.tool_context().additional_dirs.get();
+                    match crate::add_dir::resolve_add_dir_target(&session_cwd, &held, &arg) {
+                        Ok(target) => {
+                            let outcome = crate::add_dir::apply_session_add_dir(
+                                agent,
+                                target,
+                                mcp_background.layers.as_ref(),
+                                project_trusted,
+                            )
+                            .await;
+                            // The wire snapshot is the resume-time truth; a
+                            // persistence failure is a warning, never a
+                            // rollback (the in-memory set is already live).
+                            if let (Some(store), Some(sid)) = (store, session_id.as_deref()) {
+                                let last = crate::add_dir::last_workspace_dirs_snapshot(store, sid);
+                                if let Err(e) = crate::add_dir::maybe_persist_snapshot(
+                                    store,
+                                    sid,
+                                    &outcome.dirs,
+                                    last.as_deref(),
+                                ) {
+                                    model.warn_notice(e);
+                                }
+                            }
+                            // One extension watcher per added root; each
+                            // forwarder feeds the shared combiner channel.
+                            if outcome.arm_watcher
+                                && watcher_supported
+                                && let Some(tx) = additional_signal_tx.take()
+                            {
+                                let (rx, stop) = crate::reload::spawn_extension_reload_watcher(
+                                    outcome.dir.clone(),
+                                );
+                                additional_watcher_stops.push(stop);
+                                tokio::spawn(async move {
+                                    let mut rx = rx;
+                                    while rx.recv().await.is_some() {
+                                        let _ = tx.send(());
+                                    }
+                                });
+                            }
+                            for line in outcome.notices {
+                                model.info_notice(line);
+                            }
+                            for line in outcome.warnings {
+                                model.warn_notice(line);
+                            }
+                        }
+                        Err(error) => {
+                            model.error_notice(format!("add-dir: {}", error.message()));
+                        }
+                    }
+                }
+            }
+            return RouteOutcome::Handled;
+        }
         // Contract 190: the cache-diagnostics panel — a purely local
         // floating-card snapshot fed by the live window's `status_text`
         // (steady hit rate plus the latest alert attribution). No provider
@@ -5954,7 +6173,14 @@ async fn submit_route(
                 }
                 Some((_, ResumeMatch::Exact(id))) => {
                     match resume_into_session(
-                        agent, store, session_id, model, &id, recaller, memory_tx,
+                        agent,
+                        store,
+                        session_id,
+                        model,
+                        &id,
+                        recaller,
+                        memory_tx,
+                        project_trusted,
                     ) {
                         Ok(notice) => model.info_notice(notice),
                         Err(e) => model.error_notice(format!("Error resuming: {e}")),
@@ -8025,6 +8251,7 @@ pub(crate) fn dispatcher_for_profile(
         ("rewind", shadow_commands::Builtin::Rewind),
         ("experimental", shadow_commands::Builtin::Experimental),
         ("cd", shadow_commands::Builtin::Cd),
+        ("add-dir", shadow_commands::Builtin::AddDir),
     ] {
         if !builtin_command_allowed(profile, name) {
             continue;
@@ -8226,6 +8453,16 @@ pub enum SubmitRoute {
     /// error). Idle-only like `/reload`.
     Cd(
         /// The text after `/cd` (`None` when absent).
+        Option<String>,
+    ),
+    /// The add-dir command (contract 232): join a directory to the
+    /// session's additional working-directory set through the shared slot,
+    /// extend the sandbox boundary, re-assemble the prompt and arm an
+    /// extension watcher for the new root. `None` is the bare show-list
+    /// form; the argument resolves at the apply arm (a bad path is an
+    /// arm-level error). Idle-only like `/cd`.
+    AddDir(
+        /// The text after `/add-dir` (`None` when absent).
         Option<String>,
     ),
     /// An ordinary prompt (the only route that can reach the provider).
@@ -8530,6 +8767,16 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // resolves at the apply arm.
         let arg = rest.trim();
         return SubmitRoute::Cd((!arg.is_empty()).then(|| arg.to_owned()));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/add-dir")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 232: the same word-boundary rule — "/add-dirs" is NOT
+        // this command. `None` is the bare show-list form; the argument
+        // resolves at the apply arm.
+        let arg = rest.trim();
+        return SubmitRoute::AddDir((!arg.is_empty()).then(|| arg.to_owned()));
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -8990,7 +9237,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        completion_slash_entries, host_args_notice, mcp_pending_count, toolset_changed_notices,
+        StartupFace, completion_slash_entries, host_args_notice, mcp_pending_count,
+        reconcile_unclean_notice, toolset_changed_notices,
     };
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
@@ -11725,6 +11973,7 @@ mod tests {
             super::RewindMode::Code,
             None,
             None,
+            true,
         );
         assert!(refill.is_none(), "no prompt refill on the code-only arm");
         assert_eq!(
@@ -11795,6 +12044,7 @@ mod tests {
             super::RewindMode::Code,
             None,
             None,
+            true,
         );
         assert!(refill.is_none(), "the code arm never refills");
         assert_eq!(
@@ -11847,6 +12097,7 @@ mod tests {
             super::RewindMode::Conversation,
             None,
             None,
+            true,
         );
         assert_eq!(
             refill.as_deref(),
@@ -11918,6 +12169,7 @@ mod tests {
             super::RewindMode::CodeAndConversation,
             None,
             None,
+            true,
         );
         assert_eq!(refill.as_deref(), Some("tweak src/lib.rs again"));
         let child = session_id.expect("active session switched");
@@ -11962,6 +12214,7 @@ mod tests {
             super::RewindMode::Code,
             None,
             None,
+            true,
         );
         // The parent stream gained the restore-safety line.
         let parent = store.resume(&id).expect("resumes");
@@ -15252,6 +15505,7 @@ mod tests {
             &id,
             None,
             None,
+            true,
         )
         .expect("resumes");
         assert!(
@@ -19523,6 +19777,7 @@ mod tests {
             &id,
             None,
             None,
+            true,
         )
         .expect("resumes");
         assert_eq!(session_id.as_deref(), Some(id.as_str()), "same id in place");
@@ -19558,6 +19813,7 @@ mod tests {
             &minimal_id,
             None,
             None,
+            true,
         )
         .expect("resumes");
         assert_eq!(
@@ -19602,6 +19858,7 @@ mod tests {
             &id,
             None,
             None,
+            true,
         )
         .expect("resumes");
         assert_eq!(
@@ -19693,6 +19950,8 @@ mod tests {
             &shadow_tui::render::PermissionMode::Ask,
             &mut None,
             &mut None,
+            None,
+            &mut Vec::new(),
             true,
             &mut branch,
         )
@@ -20531,6 +20790,8 @@ mod tests {
             &shadow_tui::render::PermissionMode::Ask,
             &mut reload_signal_rx,
             &mut reload_watcher_stop,
+            None,
+            &mut Vec::new(),
             true,
             &mut branch,
         )
@@ -20733,6 +20994,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_add_dir_allowed_under_minimal_profile() {
+        // Contract 232: /add-dir is a primitive (CC minimal names --add-dir
+        // the explicit context entry) — it stays registered under Minimal
+        // (out of the filter list, present in the lockstep table).
+        let minimal = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
+        assert!(
+            minimal.names().any(|name| name == "add-dir"),
+            "add-dir stays registered under Minimal"
+        );
+        assert!(
+            !super::MINIMAL_FILTERED_BUILTINS.contains(&"add-dir"),
+            "the filter list does not carry add-dir"
+        );
+    }
+
+    #[test]
+    fn test_add_dir_midturn_refused_with_notice() {
+        // Contract 232: the join is idle-only (the /cd family) — a mid-turn
+        // submission renders the refusal notice and changes nothing.
+        assert_eq!(
+            super::busy_refusal_for("/add-dir /tmp"),
+            Some("add-dir waits for the current turn to finish".to_owned())
+        );
+        // The word-boundary rule: a lookalike is not this command.
+        assert_eq!(super::busy_refusal_for("/add-dirs /tmp"), None);
+    }
+
     #[tokio::test]
     async fn test_cd_route_bare_shows_current_directory() {
         // Contract 230: the bare form is the show-current grammar (the
@@ -20814,6 +21103,58 @@ mod tests {
         picker.move_up();
         picker.move_down();
         assert_eq!(picker.selected, 0);
+    }
+
+    /// The stale-fixture age, in seconds: the day math lives in a plain
+    /// integer const so the `Duration` constructor takes a named path.
+    const STALE_NOTICE_AGE_SECS: u64 = 40 * 24 * 60 * 60;
+
+    #[test]
+    fn test_unclean_notice_reconciled_after_sweep() {
+        // Contract 193 cleanup (2026-10-03 review F-8): the unclean notice
+        // is computed BEFORE the startup sweep runs — when the sweep
+        // deletes the stale candidate it names, the notice goes with it;
+        // a candidate the sweep spares keeps its notice.
+        let (store, _dir) = temp_store();
+        let stale = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates stale");
+        store
+            .append_batch(&stale, &[prompt_event("kept"), completion_event()])
+            .expect("appends");
+        let path = store.sessions_dir().join(format!("{stale}.jsonl"));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("opens for times");
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(STALE_NOTICE_AGE_SECS),
+        ))
+        .expect("backdates the stale session");
+        let mut startup = StartupFace {
+            unclean_notice: Some("session gone may not have closed cleanly".to_owned()),
+            unclean_candidate: Some(stale),
+            ..StartupFace::default()
+        };
+        crate::startup_gc_sweep(&store, None);
+        reconcile_unclean_notice(&store, &mut startup);
+        assert!(
+            startup.unclean_notice.is_none(),
+            "the swept candidate's notice goes with it: {startup:?}"
+        );
+        let fresh = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates fresh");
+        let mut startup = StartupFace {
+            unclean_notice: Some("session alive may not have closed cleanly".to_owned()),
+            unclean_candidate: Some(fresh),
+            ..StartupFace::default()
+        };
+        reconcile_unclean_notice(&store, &mut startup);
+        assert!(
+            startup.unclean_notice.is_some(),
+            "a surviving candidate keeps its notice"
+        );
     }
 
     #[test]

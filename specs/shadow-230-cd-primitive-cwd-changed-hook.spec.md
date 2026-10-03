@@ -42,6 +42,9 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
   的宿主漏斗同族但生产面在 core，故可达而非外生产；无 `HookFace` 枚举变体，不经
   锚映射）；决策矩阵 `cwd_changed` 零杠杆（CC 输出面仅 watchPaths，shadow 无
   env-hook 消费者=丢弃记分歧）；shadow-config 拒配派生面自动=∅、全 22 放行。
+  。 [2026-10-03 修订（随 232）] 全 23 放行计数随 232 的 `DirAdded` 入表演进，
+  「全部 22 事件可配置」场景选择器换绑 `test_hooks_config_accepts_all_twenty_three_events`；「词汇表恰 22 个事件」换绑 `test_hook_event_vocabulary_is_twenty_three`、
+  「三分区 20+2+0 零重叠」换绑 `test_partition_is_twenty_one_reachable_two_external_zero_unreachable`。
 - **fire 语义**：`/cd` 成功臂 awaited 恰一次（CC `await onCwdChangedForHooks` + 229
   PreCompact manual 入口先例），经 `fire_host_event` 单点（10s 帽、失败返回由路由臂出
   警告行、不阻塞换目录）；payload 携 `old_cwd`/`new_cwd`（`HookContext` 增两个
@@ -227,7 +230,7 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
 场景: 词汇表恰 22 个事件（critical）
   标签: critical
   测试:
-    过滤: test_hook_event_vocabulary_is_twenty_two
+    过滤: test_hook_event_vocabulary_is_twenty_three
     层级: 单元
   假设 `HookEvent` 枚举
   当 取 `all()` 全表并逐一 `as_str`
@@ -236,7 +239,7 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
 场景: 三分区 20+2+0 零重叠（critical）
   标签: critical
   测试:
-    过滤: test_partition_is_twenty_reachable_two_external_zero_unreachable
+    过滤: test_partition_is_twenty_one_reachable_two_external_zero_unreachable
     层级: 单元
   假设 词汇表 22 事件
   当 取 `reachable_events` 与 `externally_produced_events` 两集
@@ -263,7 +266,7 @@ chdir→清提示与记忆缓存→await hooks(old,new)；payload 仅 `{old_cwd,
 场景: 全部 22 事件可配置（critical）
   标签: critical
   测试:
-    过滤: test_hooks_config_accepts_all_twenty_two_events
+    过滤: test_hooks_config_accepts_all_twenty_three_events
     层级: 单元
   假设 shadow-config 装载器
   当 对 22 个事件逐一解析 `[hooks.<event>]` 段

@@ -473,6 +473,8 @@ impl HookRunner {
             cwd: context.cwd.clone(),
             old_cwd: context.old_cwd.clone(),
             new_cwd: context.new_cwd.clone(),
+            added_dir: context.added_dir.clone(),
+            dirs: context.dirs.clone(),
             allowed_env_vars: hook.spec.allowed_env_vars.clone(),
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
@@ -944,6 +946,14 @@ async fn run_process(
     if let Some(new) = &context.new_cwd {
         command.env("SHADOW_NEW_CWD", new);
     }
+    if let Some(added) = &context.added_dir {
+        command.env("SHADOW_ADDED_DIR", added);
+    }
+    if !context.dirs.is_empty()
+        && let Ok(joined) = std::env::join_paths(context.dirs.iter().map(std::path::Path::new))
+    {
+        command.env("SHADOW_DIRS", joined);
+    }
     // The env whitelist: only the listed variables from the parent process.
     for name in allowed_env_vars {
         if let Some(value) = env.get(name) {
@@ -959,6 +969,8 @@ async fn run_process(
         "cwd": context.cwd,
         "old_cwd": context.old_cwd,
         "new_cwd": context.new_cwd,
+        "added_dir": context.added_dir,
+        "dirs": context.dirs,
     });
     let mut child = command
         .spawn()
@@ -1138,11 +1150,13 @@ struct AsyncTask {
     command: Option<String>,
     cwd: PathBuf,
     // Contract 230 review fix: the cwd_changed payload rides the async task
-    // — the pre-fix rebuild hardcoded `None` for both, so an async-mode
+    // — the pre-fix rebuild wrote `None` for both, so an async-mode
     // cwd_changed hook saw null payload keys and no SHADOW_OLD_CWD /
     // SHADOW_NEW_CWD env while the sync face carried real values.
     old_cwd: Option<PathBuf>,
     new_cwd: Option<PathBuf>,
+    added_dir: Option<PathBuf>,
+    dirs: Vec<String>,
     allowed_env_vars: Vec<String>,
     timeout: std::time::Duration,
     command_kind: HookCommand,
@@ -1166,6 +1180,8 @@ impl AsyncTask {
             cwd: self.cwd.clone(),
             old_cwd: self.old_cwd.clone(),
             new_cwd: self.new_cwd.clone(),
+            added_dir: self.added_dir.clone(),
+            dirs: self.dirs.clone(),
         };
         let (exit_code, _stdout, stderr) = run_command_kind(
             &self.command_kind,
