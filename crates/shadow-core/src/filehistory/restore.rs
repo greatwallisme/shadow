@@ -147,7 +147,8 @@ impl FileHistory {
                 reason,
             });
         };
-        if !self.fs.blob_exists(self.root(), hash) {
+        let dir = self.source_dir(hash);
+        if !self.fs.blob_exists(&dir, hash) {
             skipped(skip_labels::MISSING_BLOB, report);
             return;
         }
@@ -157,7 +158,7 @@ impl FileHistory {
             skipped(skip_labels::IO, report);
             return;
         }
-        if self.fs.copy_blob(self.root(), hash, abs).is_err() {
+        if self.fs.copy_blob(&dir, hash, abs).is_err() {
             skipped(skip_labels::IO, report);
             return;
         }

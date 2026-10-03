@@ -1,9 +1,11 @@
 //! The on-disk session store: append-only JSONL, session tree and resume.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -60,6 +62,37 @@ pub enum SessionError {
 /// read fully into memory (contract 052): a runaway or corrupt session must
 /// not OOM the process.
 pub const SESSION_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// The session retention window in days (`SESSION_RETENTION_DAYS`,
+/// contract 193 cleanup, 2026-10-03): a session file older than this is a
+/// sweep candidate, protected only by the active-session exemption and the
+/// fork-ancestor closure. A recorded constant, not a config key.
+pub const SESSION_RETENTION_DAYS: u64 = 30;
+
+/// The expired-session sweep outcome (contract 193 cleanup): what went,
+/// how many bytes it freed, and which deletions failed.
+#[derive(Debug, Default)]
+pub struct SessionSweepReport {
+    /// Ids of the sessions this sweep removed (or would remove, dry-run).
+    pub deleted: Vec<String>,
+    /// Total bytes reclaimed by `deleted`.
+    pub bytes: u64,
+    /// Sessions that were candidates but whose deletion failed.
+    pub skipped: usize,
+}
+
+impl SessionSweepReport {
+    /// The one-line human face the gc report consumes.
+    #[must_use]
+    pub fn notice_text(&self) -> String {
+        format!(
+            "pruned {} sessions ({bytes} bytes), {skipped} skipped",
+            self.deleted.len(),
+            bytes = self.bytes,
+            skipped = self.skipped
+        )
+    }
+}
 
 /// A session plus its header, loaded for resume.
 /// One checkpoint fact (contract 193): the projection the rewind picker
@@ -295,6 +328,117 @@ impl SessionStore {
     #[must_use]
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
+    }
+
+    /// Sweeps expired session files (contract 193 cleanup, 2026-10-03): a
+    /// `.jsonl` whose mtime predates `now - retention` is deleted unless it
+    /// is `active` or sits on a SURVIVING session's fork-ancestor chain —
+    /// resume and checkpoint_facts splice parent files' events, so deleting
+    /// an ancestor breaks every descendant. Per-file failures count into
+    /// `skipped` and never abort the sweep. With `commit` false the same
+    /// candidate set is computed and reported while nothing is deleted (the
+    /// gc `--dry-run` face).
+    #[must_use]
+    pub fn sweep_expired_sessions(
+        &self,
+        retention: Duration,
+        now: SystemTime,
+        active: Option<&str>,
+        commit: bool,
+    ) -> SessionSweepReport {
+        let Some(cutoff) = now.checked_sub(retention) else {
+            return SessionSweepReport::default();
+        };
+        // The sweep lists RAW `.jsonl`-named entries rather than
+        // `session_ids` (the 165 single-list-face) on purpose: a
+        // pathological non-file squatting on a session name must land in
+        // the sweep's failure accounting, never silently escape cleanup.
+        let ids: Vec<String> = fs::read_dir(self.sessions_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".jsonl").map(ToOwned::to_owned)
+            })
+            .collect();
+        let is_stale = |id: &str| {
+            self.session_file_mtime(id)
+                .is_some_and(|mtime| mtime < cutoff)
+        };
+        // The protected set: the active session, plus every fork ANCESTOR
+        // of a surviving session (resume/checkpoint_facts splice parent
+        // files' events, so deleting an ancestor breaks the descendant).
+        // The walk starts at each survivor's parent and the insert-guard
+        // short-circuits shared chains already walked.
+        let mut protected: HashSet<String> = HashSet::new();
+        if let Some(active) = active {
+            protected.insert(active.to_owned());
+        }
+        for survivor in ids.iter().filter(|id| !is_stale(id)) {
+            let mut cursor = self
+                .header(survivor)
+                .ok()
+                .and_then(|header| header.parent_id);
+            while let Some(id) = cursor
+                && protected.insert(id.clone())
+            {
+                cursor = self.header(&id).ok().and_then(|header| header.parent_id);
+            }
+        }
+        let mut report = SessionSweepReport::default();
+        for id in ids {
+            if protected.contains(&id) || !is_stale(&id) {
+                continue;
+            }
+            let path = self.sessions_dir().join(session_file_name(&id));
+            let bytes = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+            if !commit {
+                report.deleted.push(id);
+                report.bytes += bytes;
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    report.deleted.push(id);
+                    report.bytes += bytes;
+                }
+                Err(_) => report.skipped += 1,
+            }
+        }
+        report
+    }
+
+    /// The union of every checkpoint-referenced blob hash across all
+    /// sessions (contract 193 cleanup): the mark set the blob sweep spares.
+    /// A fork child's facts include the inherited parent checkpoints, so
+    /// ancestor-referenced blobs come along through the same projection the
+    /// rewind picker reads. Unreadable sessions contribute nothing — the
+    /// same fail-open reading the summaries face uses.
+    #[must_use]
+    pub fn checkpoint_referenced_hashes(&self) -> HashSet<String> {
+        let mut hashes = HashSet::new();
+        for id in self.session_ids() {
+            let Ok(facts) = self.checkpoint_facts(&id) else {
+                continue;
+            };
+            for fact in facts {
+                for entry in fact.files {
+                    if let Some(hash) = entry.hash {
+                        hashes.insert(hash);
+                    }
+                }
+            }
+        }
+        hashes
+    }
+
+    /// The session file's mtime, or `None` when it cannot be stat'd (the
+    /// sweep treats an unreadable file as absent-by-accident and skips it).
+    fn session_file_mtime(&self, session_id: &str) -> Option<SystemTime> {
+        fs::metadata(self.sessions_dir().join(session_file_name(session_id)))
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
     }
 
     /// The session ids present in the store, sorted (contract 165 review
@@ -2766,7 +2910,8 @@ fn redact_tool_arguments(arguments: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use std::io::{Seek as _, Write as _};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -2781,7 +2926,7 @@ mod tests {
     use super::{
         ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
         SessionStore, TAIL_WINDOW, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, count_events,
-        redact_value,
+        redact_value, session_file_name,
     };
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -4027,6 +4172,156 @@ mod tests {
         assert_eq!(loaded.events[0].seq, 1);
         assert_eq!(loaded.events[2].seq, 3);
         assert_eq!(loaded.header.parent_id.as_deref(), Some(parent.as_str()));
+    }
+
+    /// Backdates a session file's mtime so sweep tests can age one file
+    /// without touching the others (std FileTimes — unix and windows both).
+    fn backdate(path: &Path, days: u64) {
+        // A variable product never trips duration_suboptimal_units (the
+        // lint is literal-shaped), so no expectation is needed here.
+        let ago = Duration::from_secs(days * 24 * 3600);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("opens the session file for times");
+        file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - ago))
+            .expect("backdates the mtime");
+    }
+
+    #[test]
+    fn test_session_sweep_deletes_expired_and_spares_active() {
+        // Contract 193 cleanup: a session past the retention window is a
+        // sweep candidate; the active session stays even when IT is stale;
+        // the dry-run face reports the same set without touching the disk.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let stale = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates stale");
+        let active = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates active");
+        backdate(&store.session_path(&stale).expect("stale path"), 40);
+        backdate(&store.session_path(&active).expect("active path"), 40);
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "the 30-day retention constant reads as 30 * 24 * 3600; from_days is unstable"
+        )]
+        let retention = Duration::from_secs(30 * 24 * 3600);
+        let dry = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&active), false);
+        assert_eq!(dry.deleted, vec![stale.clone()]);
+        assert!(dry.bytes > 0);
+        let wet = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&active), true);
+        assert_eq!(wet.deleted, vec![stale.clone()]);
+        assert!(
+            store.resume(&active).is_ok(),
+            "the active session survives even stale"
+        );
+        assert!(store.resume(&stale).is_err(), "the stale session is gone");
+    }
+
+    #[test]
+    fn test_session_sweep_spares_fork_ancestors() {
+        // Contract 193 cleanup: a stale fork ancestor of a surviving child
+        // is protected — resume and checkpoint_facts splice the parent
+        // file's events, so deleting the ancestor would break the child.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store.append(&parent, &event(1, "p1")).expect("appends");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        backdate(&store.session_path(&parent).expect("parent path"), 40);
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "the 30-day retention constant reads as 30 * 24 * 3600; from_days is unstable"
+        )]
+        let retention = Duration::from_secs(30 * 24 * 3600);
+        let report = store.sweep_expired_sessions(retention, SystemTime::now(), Some(&child), true);
+        assert!(
+            report.deleted.is_empty(),
+            "the fork ancestor is protected: {report:?}"
+        );
+        let loaded = store.resume(&child).expect("the child still resumes");
+        assert_eq!(loaded.events.len(), 1);
+        let _unused = store
+            .checkpoint_facts(&child)
+            .expect("child facts remain readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_sweep_counts_per_file_failures() {
+        // Contract 193 cleanup: a deletion failure counts into `skipped`
+        // and never aborts the sweep (the fail-open symmetry with restore).
+        // The injection is a non-empty directory squatting on a stale
+        // session's name — remove_file fails (EISDIR) for every user,
+        // including root, while the sibling stale file deletes normally.
+        // Unix-shaped: backdating a directory's mtime rides O_RDONLY
+        // open semantics this platform family guarantees.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let a = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates a");
+        let b = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates b");
+        backdate(&store.session_path(&a).expect("path a"), 40);
+        backdate(&store.session_path(&b).expect("path b"), 40);
+        let squat = store.sessions_dir().join(session_file_name(&a));
+        std::fs::remove_file(&squat).expect("removes the real file");
+        std::fs::create_dir(&squat).expect("squatting directory");
+        std::fs::write(squat.join("inner"), b"x").expect("keeps the directory non-empty");
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "day-scale fixtures read as 40 * 24 * 3600 / 30 * 24 * 3600; from_days is unstable"
+        )]
+        let (backdated_squat, retention) = (
+            Duration::from_secs(40 * 24 * 3600),
+            Duration::from_secs(30 * 24 * 3600),
+        );
+        let dir_file = std::fs::File::open(&squat).expect("opens the directory");
+        dir_file
+            .set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - backdated_squat))
+            .expect("backdates the squat directory");
+        let report = store.sweep_expired_sessions(retention, SystemTime::now(), None, true);
+        assert_eq!(report.deleted, vec![b.clone()], "the sibling still deletes");
+        assert_eq!(
+            report.skipped, 1,
+            "the squat counts as one failure: {report:?}"
+        );
+        assert!(squat.exists(), "the squat itself stays");
+    }
+
+    #[test]
+    fn test_checkpoint_referenced_hashes_unions_sessions() {
+        // Contract 193 cleanup: the blob-sweep mark set unions every
+        // session's checkpoint hashes, inherited fork checkpoints included.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        store
+            .append(&parent, &checkpoint_line(1, "src/a.rs"))
+            .expect("checkpoint");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(1))
+            .expect("forks");
+        let child_facts = store.checkpoint_facts(&child).expect("child facts");
+        assert!(
+            child_facts.iter().any(|fact| !fact.files.is_empty()),
+            "the child inherits the checkpoint through the fork chain"
+        );
+        let hashes = store.checkpoint_referenced_hashes();
+        assert!(
+            hashes.contains("aa"),
+            "the inherited checkpoint hash is in the mark: {hashes:?}"
+        );
     }
 
     fn checkpoint_line(seq: u64, path: &str) -> Event {

@@ -13,7 +13,8 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
 设计取自四家取证（doc/reference/checkpoint-rewind-mechanisms-comparison.md）：Claude Code 的
 触发骨架（每回合快照 + 写前备份）与内容寻址存储（codex-rewind）结合，对话回退复用
 `SessionStore::fork` 的任意 seq 分支能力而非截断会话文件。引擎为 shadow-core 子模块（compaction 先例），
-默认启用。
+默认启用。2026-10-03 用户定夺（原地修订）：blob 池迁项目级获得按项目清理粒度，sessions 与 blob
+双清理面（自动清扫+手动 `shadow gc`）并入本合约，旧全局池降级只读回退。
 
 ## 已定决策
 
@@ -28,6 +29,13 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   跨会话同内容天然共享）；哈希算法 SHA-256（新增 workspace 依赖 `sha2`，RustCrypto 纯 Rust，
   三平台同源），blob 文件名=小写 hex；同 hash 并发写以 tmp+rename 原子落盘幂等；不引入 git、
   不写用户 `.git`、不遍历项目树（跟踪集合 = 本会话编辑触碰过的文件，有界）
+  2026-10-03 修订注（用户定夺，旧合约原地修订——存储决策不合理即修本约，不立新约）：blob 目录
+  迁移为项目级 `<项目>/.shadow/file-history/{content_hash}`（与 `.shadow/sessions` 同层同纪律），
+  由 file_history_dir(project_root) 单源解析，装配不再依赖 HOME（「无 home 即停机」臂随项目级
+  退役）；旧全局池 `~/.shadow/file-history` 降级为只读回退源——restore 读侧未命中项目池时回退
+  旧池（老会话 rewind 不断），写路径只落项目池、清扫只清项目池；「跨会话同内容天然共享」属性
+  收窄为项目内共享；清理面（sessions 老化 + blob 孤儿清扫 + 容量帽 + `shadow gc`）并入本合约
+  （见下方清理决策族与清理场景族）
 - 快照时序：每回合在 `UserPrompt` 事件之前追加恰一条 `FileCheckpoint { source: "turn" }`，
   内容为当时全部已跟踪路径的 `{path, hash, mode}`；files 可为空（纯对话还原点）
 - 写前备份：edit/write/apply_patch 执行前，若当前回合 `FileCheckpoint` 未含该路径或该路径标记缺席：
@@ -68,6 +76,22 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   对 CLI host 暴露恢复接口；文件 IO 经注入 seam（179 RestoreReader 先例）供失败替身测试；
   多平台纪律：std::fs 同源实现，唯一 cfg 面=权限位访问器（unix `PermissionsExt` 完整权限位，
   windows 仅只读位），捕获与恢复对称
+- 清理-只读回退：restore 读侧 blob 探测与拷取先查项目池、未命中回退旧全局池
+  `~/.shadow/file-history`（只读——写路径只落项目池、清扫只清项目池），迁移期老会话 rewind 不断
+- 清理-mark 单源：存活会话引用集由 shadow-rollout Store 面供给（扫描 sessions 目录全部会话文件的
+  FileCheckpoint 哈希并集），shadow-core 清扫接口只接收集合参数（依赖方向不反转：core 不依赖 rollout）
+- 清理-sessions 老化：mtime 早于 30 天保留期（常数 SESSION_RETENTION_DAYS=30）的会话文件删除，
+  活动会话 id 豁免，单文件失败跳过计数不中断；报告删除数与字节；fork 祖先闭包保护——存活会话
+  的 parent_id 链上任一会话不删（resume/checkpoint_facts 沿父链拼接事件，删祖即断链）
+- 清理-孤儿宽限与容量帽：不在引用集内且 mtime 早于 24 小时宽限期（BLOB_ORPHAN_GRACE_HOURS=24，
+  保护写前备份落盘到下条快照引用之间的窗口）的项目池 blob 删除；项目池总量超 1024MB 软帽
+  （BLOB_POOL_SOFT_CAP_MB=1024）时自最老 mtime 起删至帽下——引用集内 blob 也可被帽删除，
+  rewind 降级为 skipped+MISSING_BLOB（本约既有回退臂），会话本体无损；三个清理常数 v1 均为
+  记档常数不进配置键（008 合并面不动，值同步记档 doc/hld.md），未来配置化另议
+- 清理-自动清扫：run / interactive / serve 三装配面在会话打开前执行一轮（先 sessions 后 blob，
+  引用集随会话清理收缩）；rpc 不装配（不持久会话文件）
+- 清理-手动命令：`shadow gc [--dry-run]` 对当前项目执行同规则清扫并输出文本报告（sessions 与
+  blob 各自删除数/字节与跳过数）；`--dry-run` 只报告零删除
 
 ## 边界
 
@@ -94,6 +118,7 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
 - **/Cargo.lock
 - **/shadow.toml.example
 - specs/shadow-193-checkpoint-rewind.spec.md
+- specs/shadow-009-cli-modes.spec.md
 - specs/shadow-192-tui-resume.spec.md
 - specs/assets/shadow-155-session-record-sample.jsonl
 - doc/hld.md
@@ -109,6 +134,9 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
 - 不把 rewind picker 的装载/选中/fork 决策逻辑放进 `shadow-tui`（TUI 只渲染）
 - 不截断或重写既有会话文件（对话回退只经 `store.fork` 派生新分支）
 - 不静默吞掉跳过的路径（跳过必须计数并进入恢复结果 notice）
+- 不向旧全局池 `~/.shadow/file-history` 写入（只读回退，清扫不触碰）
+- blob 清扫不删除项目池内子目录或非 64-hex 文件名条目
+- sessions 清扫不删除活动会话
 - 不硬编码模型名字面量（`model()` 单源纪律）
 - 不写占位/mock 实现
 
@@ -121,7 +149,8 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   不含父检查点，/rewind 空态属预期行为（CC 以「回退到 /clear 前会话」入口另解，后续立项）
 - 空输入双击 Esc 触发 rewind（Esc 为中断回合键，键位冲突面另立项）
 - CC「Summarize from here / up to here」式检查点压缩变体（shadow 已有 /compact 独立语义）
-- 快照 blob 的跨会话 GC sweep（量级=会话编辑文件，独立清理面后续立项）
+- 快照 blob 的跨会话 GC sweep——已解除排除（2026-10-03 用户定夺，原地修订）：清理面并入本合约，
+  见清理决策族（sessions 老化、blob 孤儿清扫与容量帽、`shadow gc` 命令、启动自动清扫）
 - serve/webui/rpc/SDK 侧 rewind 能力暴露
 - `.gitignore` 式独立忽略边界文件（codex-rewind `.codexsnapignore` 同型）
 
@@ -340,6 +369,132 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   假设 当前回合处于运行中
   当 回合运行中提交 rewind 命令
   那么 输出 notice 且 picker 不打开
+
+场景: 写前备份落项目级 blob 池
+  测试:
+    过滤: test_backup_lands_in_project_scoped_pool
+    层级: 集成
+    替身: 临时项目目录真实文件
+  假设 旧全局池 `~/.shadow/file-history` 在场且项目池为空
+  当 edit 工具对未跟踪路径执行写入
+  那么 blob 落在 `<项目>/.shadow/file-history/{content_hash}` 且旧全局池无新增文件
+
+场景: 项目池未命中回退旧池只读
+  测试:
+    过滤: test_restore_falls_back_to_legacy_pool
+    层级: 集成
+    替身: 临时项目目录加预置旧池
+  假设 目标快照引用的 blob 只存在于旧全局池 `~/.shadow/file-history`
+  当 执行文件恢复
+  那么 恢复成功且旧池该 blob 保持原样（未删除未改写）
+
+场景: shadow gc 实删并报告
+  测试:
+    过滤: test_gc_command_reports_cleanup
+    层级: 集成
+    替身: 临时项目目录加过期会话与孤儿 blob
+  假设 项目内存在超过保留期的会话文件与超过宽限期的孤儿 blob
+  当 执行 `shadow gc`
+  那么 两类文件被删除且报告分别含删除数与字节数
+
+场景: dry-run 只报告零删除
+  测试:
+    过滤: test_gc_dry_run_reports_without_deleting
+    层级: 集成
+    替身: 临时项目目录加过期会话与孤儿 blob
+  假设 项目内存在可清理对象
+  当 执行 `shadow gc --dry-run`
+  那么 报告同样计数且磁盘无任何删除
+
+场景: 快照引用的 blob 豁免清扫
+  测试:
+    过滤: test_blob_sweep_spares_referenced_blobs
+    层级: 单元
+    替身: 临时 store 真事件流加临时项目池
+  假设 存活会话 FileCheckpoint 引用某 blob 且其 mtime 早于孤儿宽限期
+  当 执行 blob 清扫
+  那么 该 blob 保留
+
+场景: 容量超帽最老先删
+  测试:
+    过滤: test_blob_sweep_cap_evicts_oldest_first
+    层级: 单元
+    替身: 注入 mtime 序的临时项目池
+  假设 项目池总量超过软帽且引用集内外并存多枚 blob
+  当 执行 blob 清扫
+  那么 自最老 mtime 起删除至帽下且删除序列按 mtime 最老在前
+
+场景: 启动自动清扫三面接线（结构守卫）
+  测试:
+    过滤: test_startup_sweep_wired_at_assembly
+    层级: 单元
+    命中: crates/shadow-cli/src
+  假设 源码树处于实现完成状态
+  当 扫描 run、interactive、serve 三装配面与 rpc 装配面
+  那么 三会话承载面均在会话打开前调用清扫且 rpc 装配面无清扫调用
+
+场景: 活动会话豁免老化清理
+  测试:
+    过滤: test_session_sweep_deletes_expired_and_spares_active
+    层级: 单元
+    替身: 回拨 mtime 的临时 store
+  假设 活动会话文件 mtime 早于 30 天保留期
+  当 执行 sessions 清扫
+  那么 活动会话文件保留
+
+场景: 新鲜孤儿受宽限保护
+  测试:
+    过滤: test_blob_sweep_spares_fresh_orphans
+    层级: 单元
+    替身: 可回拨 mtime 的临时项目池
+  假设 某 blob 落盘不足 24 小时且尚无任何 FileCheckpoint 引用（写前备份到下条快照之间的窗口形态）
+  当 执行 blob 清扫
+  那么 该 blob 保留
+
+场景: 会话清理收缩 blob 引用集
+  测试:
+    过滤: test_gc_mark_shrinks_after_session_sweep
+    层级: 集成
+    替身: 临时项目目录加仅过期会话引用的 blob
+  假设 某 blob 仅被一个超过保留期且无存活 fork 后代的会话 FileCheckpoint 引用
+  当 执行 `shadow gc`
+  那么 该会话先被删除且其引用的 blob 随后按孤儿规则删除
+
+场景: 存活 fork 后代保护过期祖先
+  测试:
+    过滤: test_session_sweep_spares_fork_ancestors
+    层级: 集成
+    替身: 临时 store 内 fork 父子夹具（父回拨超保留期）
+  假设 会话 B 由超过保留期的会话 A fork 派生且 B 为存活会话
+  当 执行 sessions 清扫（活动会话为 B）
+  那么 A 保留且 B 可正常 resume 与 checkpoint_facts
+
+场景: 无可清理对象时空跑不失败
+  测试:
+    过滤: test_gc_noop_when_nothing_to_clean
+    层级: 集成
+    替身: 无 .shadow 目录的临时项目
+  假设 项目目录不含 `.shadow`
+  当 执行 `shadow gc`
+  那么 退出码为 0 且报告计数为 0 且不创建目录
+
+场景: 非 blob 形态条目不碰
+  测试:
+    过滤: test_blob_sweep_ignores_non_hash_entries
+    层级: 单元
+    替身: 临时项目池预置子目录与杂名文件
+  假设 项目池内存在子目录与非 64-hex 文件名的条目
+  当 执行 blob 清扫
+  那么 二者原样保留
+
+场景: 单文件删除失败不中断清扫
+  测试:
+    过滤: test_session_sweep_counts_per_file_failures
+    层级: 单元
+    替身: 只读夹具制造单文件删除失败
+  假设 两个过期会话中其一删除失败
+  当 执行 sessions 清扫
+  那么 其余照删且失败计入跳过计数
 
 ## 问题
 

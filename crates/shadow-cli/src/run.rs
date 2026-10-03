@@ -1613,17 +1613,21 @@ pub(crate) fn gated_context(
     // File checkpointing (contract 193): assembled here so every host
     // face that routes through this factory shares one engine — the
     // write-before-edit backup single point AND the turn-snapshot source.
-    // Disabled by config or a missing home dir means no engine: the tools
-    // keep their exact pre-193 behavior. The rpc face stands the engine
-    // back down (`without_file_history`): it never persists a session
-    // file, so no checkpoint line could ever index the blobs.
+    // Disabled by config means no engine: the tools keep their exact
+    // pre-193 behavior. The pool is project-local (2026-10-03 revision) and
+    // assembly no longer depends on HOME; the legacy global pool rides
+    // along as a read-only fallback for pre-revision sessions. The rpc face
+    // stands the engine back down (`without_file_history`): it never
+    // persists a session file, so no checkpoint line could ever index the
+    // blobs.
     let checkpointing = shadow_config::checkpointing_from_config(config).unwrap_or_else(|error| {
         panic!("checkpointing config resolves before gated_context: {error}")
     });
-    if checkpointing && let Some(dir) = shadow_config::file_history_dir() {
-        context = context.with_file_history(std::sync::Arc::new(
-            shadow_core::filehistory::FileHistory::new(dir, cwd),
-        ));
+    if checkpointing {
+        let engine =
+            shadow_core::filehistory::FileHistory::new(shadow_config::file_history_dir(&cwd), cwd)
+                .with_legacy_root(shadow_config::legacy_file_history_dir());
+        context = context.with_file_history(std::sync::Arc::new(engine));
     }
     // Read-before-write freshness ledger (contract 225): ALWAYS wired —
     // unlike checkpointing it is not a config-gated capability but the
@@ -2591,6 +2595,10 @@ fn resolve_session(
     persisted: &mut bool,
     json: bool,
 ) -> Option<(String, Vec<Event>)> {
+    // Contract 193 cleanup (2026-10-03): the startup auto-sweep rides the
+    // resolution — the resume target (if any) is exempt, and the sweep
+    // lands before the session file opens.
+    crate::startup_gc_sweep(store, resume.map(String::as_str));
     match resume {
         // The resume seed reads the SAME store the create arm writes (the
         // caller passes the process store in production; tests pass a temp
@@ -4609,6 +4617,96 @@ mod tests {
             kind,
             origin: None,
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::duration_suboptimal_units,
+        reason = "day-scale fixtures read as 40 * 24 * 3600 / 48 * 3600; from_days/from_hours are unstable"
+    )]
+    fn test_gc_mark_shrinks_after_session_sweep() {
+        // Contract 193 cleanup (2026-10-03): a blob referenced ONLY by an
+        // expired session goes WITH the session — sessions sweep first, the
+        // mark shrinks, the blob sweep then evicts the orphan; a blob the
+        // ACTIVE session references survives the same pass.
+        let (dir, _guard) = temp_dir();
+        let shadow = dir.join(".shadow");
+        let store = shadow_rollout::SessionStore::new(shadow.clone());
+        let expired = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates expired");
+        store
+            .append(
+                &expired,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::FileCheckpoint {
+                        source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                        files: vec![shadow_protocol::FileCheckpointEntry {
+                            path: "src/doomed.rs".to_owned(),
+                            hash: Some("d".repeat(64)),
+                            mode: Some(0o644),
+                        }],
+                    },
+                ),
+            )
+            .expect("checkpoint doom");
+        let active = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates active");
+        store
+            .append(
+                &active,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::FileCheckpoint {
+                        source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                        files: vec![shadow_protocol::FileCheckpointEntry {
+                            path: "src/kept.rs".to_owned(),
+                            hash: Some("e".repeat(64)),
+                            mode: Some(0o644),
+                        }],
+                    },
+                ),
+            )
+            .expect("checkpoint keep");
+        let session_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(
+                shadow
+                    .join("sessions")
+                    .join(shadow_rollout::session_file_name(&expired)),
+            )
+            .expect("opens session for times");
+        session_file
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600),
+            ))
+            .expect("backdates the expired session");
+        let pool = shadow.join("file-history");
+        std::fs::create_dir_all(&pool).expect("pool dir");
+        for hash in ["d", "e"] {
+            let path = pool.join(hash.repeat(64));
+            std::fs::write(&path, vec![0u8; 64]).expect("blob stub");
+            let blob_file = std::fs::File::open(&path).expect("opens the blob");
+            blob_file
+                .set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600),
+                ))
+                .expect("backdates the blob");
+        }
+        let outcome = crate::run_gc_pass(&store, Some(&active), true);
+        assert_eq!(outcome.sessions.deleted, vec![expired.clone()]);
+        assert!(
+            !pool.join("d".repeat(64)).exists(),
+            "the expired session's blob goes with it"
+        );
+        assert!(
+            pool.join("e".repeat(64)).exists(),
+            "the active session's blob survives"
+        );
     }
 
     #[test]

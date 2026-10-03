@@ -10009,6 +10009,14 @@ mod tests {
             std::fs::remove_file(path)
         }
 
+        fn list_pool(&self, _dir: &std::path::Path) -> Vec<crate::filehistory::PoolEntry> {
+            Vec::new()
+        }
+
+        fn remove_blob(&self, _dir: &std::path::Path, _name: &str) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected blob-store outage"))
+        }
+
         fn create_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
             std::fs::create_dir_all(path)
         }

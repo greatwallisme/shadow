@@ -172,6 +172,13 @@ pub enum Command {
     },
     /// Run environment / configuration health checks.
     Doctor,
+    /// Sweep the current project's expired sessions and orphaned
+    /// checkpoint blobs (contract 193 cleanup, 2026-10-03).
+    Gc {
+        /// Report what would be removed without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Export a stored session's sanitized audit projection (contract 165).
     Audit {
         /// The session id to export.
@@ -480,6 +487,12 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             doctor_cmd()
         }
+        Some(Command::Gc { dry_run }) => {
+            if let Some(code) = reject_unsupported_flags(&switches, "gc", NO_FLAGS) {
+                return code;
+            }
+            gc_cmd(dry_run)
+        }
         Some(Command::Audit { session_id, out }) => {
             if let Some(code) = reject_unsupported_flags(&switches, "audit", NO_FLAGS) {
                 return code;
@@ -503,6 +516,88 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
 /// `crates/shadow-cli/src/mcp_cmd.rs`.
 async fn mcp_cmd(action: McpAction) -> ExitCode {
     crate::mcp_cmd::run(action).await
+}
+
+/// One pass of the gc rules over one store (contract 193 cleanup,
+/// 2026-10-03): sessions first, then the blob sweep against the
+/// post-session-sweep mark — blobs only a swept session referenced go with
+/// it. Both faces carry the retention constants recorded in contract 193.
+pub(crate) struct GcOutcome {
+    /// The expired-session sweep report.
+    pub sessions: shadow_rollout::SessionSweepReport,
+    /// The orphan-blob sweep report over the project pool.
+    pub blobs: shadow_core::filehistory::SweepReport,
+}
+
+impl GcOutcome {
+    /// The one-line human report (`shadow gc`'s stdout face).
+    #[must_use]
+    pub fn report_line(&self, dry_run: bool) -> String {
+        let verb = if dry_run { "would prune" } else { "pruned" };
+        format!(
+            "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped",
+            self.sessions.deleted.len(),
+            self.sessions.bytes,
+            self.blobs.deleted.len(),
+            self.blobs.bytes,
+            self.sessions.skipped + self.blobs.skipped,
+        )
+    }
+}
+
+/// Runs the gc rules (sessions retention sweep → mark → blob sweep) against
+/// `active`-aware store state. `commit` false makes both faces report-only
+/// (the gc `--dry-run` shape).
+pub(crate) fn run_gc_pass(
+    store: &shadow_rollout::SessionStore,
+    active: Option<&str>,
+    commit: bool,
+) -> GcOutcome {
+    let now = std::time::SystemTime::now();
+    let sessions = store.sweep_expired_sessions(
+        std::time::Duration::from_secs(shadow_rollout::SESSION_RETENTION_DAYS * 24 * 3600),
+        now,
+        active,
+        commit,
+    );
+    // The pool sits beside the sessions dir inside `<project>/.shadow`;
+    // the store root IS that dot-directory, so its parent is the project
+    // root the config single source expects.
+    let project_root = store
+        .root()
+        .parent()
+        .map_or_else(|| store.root().to_path_buf(), std::path::Path::to_path_buf);
+    let engine = shadow_core::filehistory::FileHistory::new(
+        shadow_config::file_history_dir(&project_root),
+        project_root,
+    );
+    let mark = store.checkpoint_referenced_hashes();
+    let blobs = engine.sweep(
+        &mark,
+        now,
+        std::time::Duration::from_secs(shadow_core::filehistory::BLOB_ORPHAN_GRACE_HOURS * 3600),
+        shadow_core::filehistory::BLOB_POOL_SOFT_CAP_MB * 1024 * 1024,
+        commit,
+    );
+    GcOutcome { sessions, blobs }
+}
+
+/// The startup auto-sweep (contract 193 cleanup): every session-bearing
+/// face calls this right before its session opens, with the resumed id (if
+/// any) exempt. Silent by design — `shadow gc` is the reporting face.
+pub(crate) fn startup_gc_sweep(store: &shadow_rollout::SessionStore, active: Option<&str>) {
+    let _unused = run_gc_pass(store, active, true);
+}
+
+/// The `shadow gc` entry (contract 193 cleanup): runs the same rules the
+/// startup auto-sweep executes, on demand, and reports the outcome. A
+/// missing store or pool directory is a zero-count success, never an
+/// error; `--dry-run` reports the identical counts while deleting nothing.
+fn gc_cmd(dry_run: bool) -> ExitCode {
+    let store = crate::run::session_store();
+    let outcome = run_gc_pass(&store, None, !dry_run);
+    out(outcome.report_line(dry_run));
+    ExitCode::SUCCESS
 }
 
 /// Builds the shared permission model for this invocation, applying the

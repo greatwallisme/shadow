@@ -33,7 +33,8 @@ pub struct CliContract {
 
 /// The v6-frozen CLI surface (contract 009 + contract 029 `serve` + contract
 /// 134 `config --init` + contract 165 `audit` + contract 186 revision `mcp`
-/// + contract 192 revision `resume` + contract 205 revision `minimal`).
+/// + contract 192 revision `resume` + contract 205 revision `minimal`
+/// + contract 193 revision `gc`).
 ///
 /// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
 /// the enum's flags or semantics must bump the contract snapshot through a
@@ -41,7 +42,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 7,
+        snapshot_version: 8,
         global_flags: vec![
             "--continue".to_owned(),
             "--debug".to_owned(),
@@ -69,6 +70,10 @@ pub fn cli_surface() -> CliContract {
             CliCommand {
                 name: "doctor".to_owned(),
                 flags: Vec::new(),
+            },
+            CliCommand {
+                name: "gc".to_owned(),
+                flags: vec!["--dry-run".to_owned()],
             },
             CliCommand {
                 name: "audit".to_owned(),

@@ -267,6 +267,10 @@ pub async fn run(
             return ExitCode::from(2);
         }
     };
+    // Contract 193 cleanup (2026-10-03): the startup auto-sweep rides the
+    // resolved selection — the resumed id (if any) is exempt, and the sweep
+    // lands before build_agent opens or creates any session file.
+    crate::startup_gc_sweep(&store, startup.resume_id.as_deref());
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
     // outside `build_agent` so the receiver belongs to the loop task alone.

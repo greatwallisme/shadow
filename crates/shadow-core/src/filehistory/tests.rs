@@ -17,15 +17,27 @@ use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSourc
 
 use super::{BackupOutcome, CheckpointFs, FileHistory, RealFs, content_hash};
 
+/// The 24-hour orphan grace window as the tests pass it. Written as the
+/// explicit seconds product on purpose: `Duration::from_days`/`from_hours`
+/// are still unstable constructors (rustc 1.96), so the readable form trips
+/// `duration_suboptimal_units` — acknowledged here once, at the const.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "day-scale test fixtures read as 24 * 3600; the stable from_days/from_hours constructors do not exist yet"
+)]
+const TEST_ORPHAN_GRACE: Duration = Duration::from_secs(24 * 3600);
+
 /// The seam stand-in: real files and blobs, but every stat reports the
 /// controllable test clock as the mtime (so tests can produce the
 /// externally-preserved-timestamp shape) and blob writes can be made to
-/// fail (the fail-open stand-in).
+/// fail (the fail-open stand-in). The sweep face reads each blob's birth
+/// clock as its mtime, so per-entry age ordering stays testable.
 #[derive(Debug)]
 struct TestFs {
     inner: RealFs,
     now: std::sync::Mutex<SystemTime>,
     fail_blob_writes: AtomicBool,
+    births: std::sync::Mutex<std::collections::BTreeMap<String, SystemTime>>,
 }
 
 impl TestFs {
@@ -34,6 +46,7 @@ impl TestFs {
             inner: RealFs,
             now: std::sync::Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)),
             fail_blob_writes: AtomicBool::new(false),
+            births: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -42,6 +55,14 @@ impl TestFs {
     fn rewind(&self, seconds: u64) {
         if let Ok(mut now) = self.now.lock() {
             *now -= Duration::from_secs(seconds);
+        }
+    }
+
+    /// Advances the test clock forward (the sweep tests age blobs past the
+    /// grace window this way).
+    fn advance(&self, seconds: u64) {
+        if let Ok(mut now) = self.now.lock() {
+            *now += Duration::from_secs(seconds);
         }
     }
 
@@ -76,7 +97,11 @@ impl CheckpointFs for TestFs {
         if self.fail_blob_writes.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected blob-write failure"));
         }
-        self.inner.write_blob(dir, hash, bytes)
+        self.inner.write_blob(dir, hash, bytes)?;
+        if let Ok(mut births) = self.births.lock() {
+            births.insert(hash.to_owned(), self.now());
+        }
+        Ok(())
     }
 
     fn blob_exists(&self, dir: &Path, hash: &str) -> bool {
@@ -89,6 +114,30 @@ impl CheckpointFs for TestFs {
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.inner.remove_file(path)
+    }
+
+    fn list_pool(&self, dir: &Path) -> Vec<super::PoolEntry> {
+        self.inner
+            .list_pool(dir)
+            .into_iter()
+            .map(|entry| super::PoolEntry {
+                mtime: self
+                    .births
+                    .lock()
+                    .ok()
+                    .and_then(|births| births.get(&entry.name).copied())
+                    .unwrap_or(entry.mtime),
+                ..entry
+            })
+            .collect()
+    }
+
+    fn remove_blob(&self, dir: &Path, name: &str) -> io::Result<()> {
+        self.inner.remove_blob(dir, name)?;
+        if let Ok(mut births) = self.births.lock() {
+            births.remove(name);
+        }
+        Ok(())
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -660,4 +709,229 @@ fn test_rewind_reports_restored_deleted_skipped() {
             && notice.contains("skipped 1"),
         "all three counts ride the notice: {notice}"
     );
+}
+
+#[test]
+fn test_backup_lands_in_project_scoped_pool() {
+    // Contract 193 (2026-10-03 storage revision): the pool is project-local
+    // — a backup lands under <project>/.shadow/file-history and the legacy
+    // global pool gains nothing.
+    let project = tempfile::tempdir().expect("temp project");
+    let legacy = tempfile::tempdir().expect("temp legacy pool");
+    let sentinel = "0".repeat(64);
+    std::fs::write(legacy.path().join(&sentinel), b"sentinel").expect("legacy sentinel");
+    let path = project.path().join("src/lib.rs");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dirs");
+    std::fs::write(&path, "changed").expect("current content");
+    let engine = FileHistory::new(
+        project.path().join(".shadow").join("file-history"),
+        project.path().to_path_buf(),
+    );
+    let outcome = engine.backup_before_write(&path).expect("backup");
+    assert_eq!(outcome, BackupOutcome::Recorded);
+    let pool = project.path().join(".shadow").join("file-history");
+    let names: Vec<String> = std::fs::read_dir(&pool)
+        .expect("pool exists")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec![content_hash(b"changed")]);
+    let legacy_count = std::fs::read_dir(legacy.path()).expect("legacy").count();
+    assert_eq!(legacy_count, 1, "legacy pool untouched by writes");
+}
+
+#[test]
+fn test_restore_falls_back_to_legacy_pool() {
+    // Contract 193 (2026-10-03 storage revision): a blob that only exists
+    // in the legacy global pool restores through the read-only fallback —
+    // and the legacy copy stays exactly where it is.
+    let project = tempfile::tempdir().expect("temp project");
+    let legacy = tempfile::tempdir().expect("temp legacy pool");
+    let blob_name = content_hash(b"original");
+    std::fs::write(legacy.path().join(&blob_name), b"original").expect("legacy blob");
+    let path = project.path().join("src/lib.rs");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dirs");
+    std::fs::write(&path, "diverged").expect("current content");
+    let engine = FileHistory::new(
+        project.path().join(".shadow").join("file-history"),
+        project.path().to_path_buf(),
+    )
+    .with_legacy_root(Some(legacy.path().to_path_buf()));
+    let target = vec![FileCheckpointEntry {
+        path: "src/lib.rs".to_owned(),
+        hash: Some(blob_name.clone()),
+        mode: None,
+    }];
+    let witnessed = std::collections::HashSet::new();
+    let report = engine.restore(&target, &witnessed);
+    assert_eq!(report.restored, vec!["src/lib.rs".to_owned()]);
+    assert_eq!(std::fs::read(&path).expect("read back"), b"original");
+    assert!(
+        legacy.path().join(&blob_name).exists(),
+        "the legacy blob is a read-only source"
+    );
+}
+
+#[test]
+fn test_blob_sweep_spares_referenced_blobs() {
+    // Contract 193 cleanup: a blob referenced by a surviving session stays
+    // even when its mtime is far past the orphan grace window.
+    let fixture = Fixture::new();
+    let keep = content_hash(b"keep me");
+    let drop = content_hash(b"drop me");
+    fixture
+        .fs
+        .write_blob(fixture.blobs.path(), &keep, b"keep me")
+        .expect("seed keep");
+    fixture
+        .fs
+        .write_blob(fixture.blobs.path(), &drop, b"drop me")
+        .expect("seed drop");
+    fixture.fs.advance(48 * 3600);
+    let referenced: std::collections::HashSet<String> = [keep.clone()].into();
+    let report = fixture.engine.sweep(
+        &referenced,
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert_eq!(report.deleted, vec![drop.clone()]);
+    assert_eq!(report.skipped, 0);
+    assert!(
+        fixture.blobs.path().join(&keep).exists(),
+        "the referenced blob survives"
+    );
+    assert!(!fixture.blobs.path().join(&drop).exists());
+}
+
+#[test]
+fn test_blob_sweep_spares_fresh_orphans() {
+    // Contract 193 cleanup: an unreferenced blob inside the grace window
+    // stays — the write-before-edit backup is legitimately unreferenced
+    // until the next checkpoint event lands.
+    let fixture = Fixture::new();
+    let fresh = content_hash(b"fresh backup");
+    fixture
+        .fs
+        .write_blob(fixture.blobs.path(), &fresh, b"fresh backup")
+        .expect("seed fresh");
+    fixture.fs.advance(3600);
+    let report = fixture.engine.sweep(
+        &std::collections::HashSet::new(),
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert!(report.deleted.is_empty());
+    assert!(fixture.blobs.path().join(fresh).exists());
+}
+
+#[test]
+fn test_blob_sweep_cap_evicts_oldest_first() {
+    // Contract 193 cleanup: past the soft cap the sweep evicts oldest
+    // mtime first — referenced blobs included, the cap is a backstop.
+    let fixture = Fixture::new();
+    let old = content_hash(b"old-content");
+    let mid = content_hash(b"mid-content");
+    let new = content_hash(b"new-content");
+    for (hash, body) in [
+        (&old, &b"old-content"[..]),
+        (&mid, b"mid-content"),
+        (&new, b"new-content"),
+    ] {
+        fixture
+            .fs
+            .write_blob(fixture.blobs.path(), hash, body)
+            .expect("seed blob");
+        fixture.fs.advance(10);
+    }
+    let referenced: std::collections::HashSet<String> =
+        [old.clone(), mid.clone(), new.clone()].into();
+    // The grace is inert here — every blob is referenced, so the orphan
+    // phase never fires and the cap phase is what this test isolates.
+    let report = fixture
+        .engine
+        .sweep(&referenced, fixture.fs.now(), TEST_ORPHAN_GRACE, 22, true);
+    assert_eq!(report.deleted, vec![old.clone()], "oldest evicted first");
+    assert_eq!(report.bytes, 11);
+    assert!(fixture.blobs.path().join(mid).exists());
+    assert!(fixture.blobs.path().join(new).exists());
+}
+
+#[test]
+fn test_blob_sweep_ignores_non_hash_entries() {
+    // Contract 193 cleanup: subdirectories and non-hex names in the pool
+    // directory are untouchable — only 64-char lowercase-hex entries are
+    // sweep candidates.
+    let fixture = Fixture::new();
+    let pool = fixture.blobs.path().to_path_buf();
+    std::fs::create_dir_all(pool.join("subdir")).expect("subdir");
+    std::fs::write(pool.join("junk.txt"), b"junk").expect("junk file");
+    std::fs::write(pool.join("NOT-VALID-NAME"), b"x").expect("odd name");
+    fixture.fs.advance(48 * 3600);
+    let report = fixture.engine.sweep(
+        &std::collections::HashSet::new(),
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert!(report.deleted.is_empty());
+    assert!(pool.join("subdir").exists());
+    assert!(pool.join("junk.txt").exists());
+    assert!(pool.join("NOT-VALID-NAME").exists());
+}
+
+#[test]
+fn test_blob_sweep_dry_run_reports_without_deleting() {
+    // Contract 193 cleanup: the dry-run face computes and reports the
+    // identical candidate set while the pool stays byte-for-byte intact.
+    let fixture = Fixture::new();
+    let gone = content_hash(b"doomed");
+    fixture
+        .fs
+        .write_blob(fixture.blobs.path(), &gone, b"doomed")
+        .expect("seed doomed");
+    fixture.fs.advance(48 * 3600);
+    let dry = fixture.engine.sweep(
+        &std::collections::HashSet::new(),
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        false,
+    );
+    let wet = fixture.engine.sweep(
+        &std::collections::HashSet::new(),
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert_eq!(dry.deleted, wet.deleted);
+    assert_eq!(dry.bytes, wet.bytes);
+    assert!(
+        !fixture.blobs.path().join(gone).exists(),
+        "wet run removed it"
+    );
+}
+
+#[test]
+fn test_blob_sweep_noop_when_pool_missing() {
+    // Contract 193 cleanup: a missing pool directory is an empty no-op —
+    // never an error, and the sweep must not create the directory.
+    let missing = tempfile::tempdir().expect("temp root");
+    let pool = missing.path().join("never-created");
+    let engine = FileHistory::new(pool.clone(), missing.path().to_path_buf());
+    let report = engine.sweep(
+        &std::collections::HashSet::new(),
+        SystemTime::now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert!(report.deleted.is_empty());
+    assert_eq!(report.skipped, 0);
+    assert!(!pool.exists(), "the sweep must not create the pool");
 }

@@ -185,9 +185,9 @@ fn test_shipped_changelog_registered() {
         log.latest_version(shadow_contract::Surface::Session),
         CURRENT_SESSION_VERSION
     );
-    // Contract 165: the CLI surface is at v3 — the shipped log registers
-    // the `audit` command extension (additive, v2→v3).
-    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 5);
+    // Contract 165 registered the CLI v3 extension (`audit`); contract 193
+    // cleanup registered v6 (`gc`, additive with `--dry-run`).
+    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 6);
     assert!(
         log.steps()
             .iter()

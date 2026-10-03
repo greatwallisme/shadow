@@ -2,11 +2,14 @@
 //! backing per-turn file snapshots, write-before-edit backups and the
 //! file half of `/rewind`.
 //!
-//! Shape (contract 193 decisions):
-//! - Content-addressed blob store under the shadow home
-//!   (`~/.shadow/file-history/{sha256}`), flat and global — a fork- or
-//!   resume-derived session id restores through the same pool, identical
-//!   content is stored once.
+//! Shape (contract 193 decisions, storage revised 2026-10-03):
+//! - Content-addressed blob store under the PROJECT directory
+//!   (`<project>/.shadow/file-history/{sha256}`), flat — a fork- or
+//!   resume-derived session id restores through the same project pool,
+//!   identical content is stored once per project. The pre-revision global
+//!   pool (`~/.shadow/file-history`) is a READ-ONLY fallback source:
+//!   restore reads miss the project pool fall back to it; writes and the
+//!   sweep never touch it.
 //! - Per-turn snapshot: before each turn's `UserPrompt` line the host
 //!   appends one `FileCheckpoint { source: "turn" }` carrying every
 //!   tracked path's `{path, hash, mode}`.
@@ -34,6 +37,7 @@
 
 mod fs;
 mod restore;
+mod sweep;
 #[cfg(test)]
 mod tests;
 
@@ -50,8 +54,9 @@ use sha2::Digest as _;
 use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
 use std::fmt::Write as _;
 
-pub use fs::{CheckpointFs, FileStat, RealFs, apply_mode, blob_path, mode_of};
+pub use fs::{CheckpointFs, FileStat, PoolEntry, RealFs, apply_mode, blob_path, mode_of};
 pub use restore::{RestoreReport, SkipReason, skip_labels};
+pub use sweep::{BLOB_ORPHAN_GRACE_HOURS, BLOB_POOL_SOFT_CAP_MB, SweepReport};
 
 /// The SHA-256 content hash of `bytes`, lowercase hex (the blob key).
 #[must_use]
@@ -101,6 +106,7 @@ pub enum BackupOutcome {
 /// section [`Mutex`] with no await inside.
 pub struct FileHistory {
     root: PathBuf,
+    legacy_root: Option<PathBuf>,
     cwd: PathBuf,
     fs: Arc<dyn CheckpointFs>,
     state: Mutex<BTreeMap<String, Tracked>>,
@@ -135,11 +141,37 @@ impl FileHistory {
     pub fn with_fs(root: PathBuf, cwd: PathBuf, fs: Arc<dyn CheckpointFs>) -> Self {
         Self {
             root,
+            legacy_root: None,
             cwd,
             fs,
             state: Mutex::new(BTreeMap::new()),
             enabled: AtomicBool::new(true),
         }
+    }
+
+    /// Sets the legacy read-only fallback pool (the pre-revision global
+    /// `~/.shadow/file-history`): restore reads that miss the project pool
+    /// fall back to it so pre-revision sessions keep rewinding, while
+    /// writes and the sweep never touch it (2026-10-03 revision).
+    #[must_use]
+    pub fn with_legacy_root(mut self, legacy_root: Option<PathBuf>) -> Self {
+        self.legacy_root = legacy_root;
+        self
+    }
+
+    /// The pool directory that currently holds `hash`: the project pool,
+    /// else the legacy fallback when it has the blob, else the project pool
+    /// again (the missing-blob arm then reports against the primary).
+    fn source_dir(&self, hash: &str) -> PathBuf {
+        if self.fs.blob_exists(&self.root, hash) {
+            return self.root.clone();
+        }
+        if let Some(legacy) = &self.legacy_root
+            && self.fs.blob_exists(legacy, hash)
+        {
+            return legacy.clone();
+        }
+        self.root.clone()
     }
 
     /// Stands the engine up or down for the current session (contract 193

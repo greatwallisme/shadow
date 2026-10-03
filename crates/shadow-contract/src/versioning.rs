@@ -667,6 +667,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: command removal — scripts invoking `shadow reload` move to the in-session /reload",
     )
     .expect("shipped cli v5 registration registers");
+    // The v5→v6 CLI surface extension really shipped (contract 193
+    // cleanup, 2026-10-03): the command set gains `gc` (the project
+    // sessions + checkpoint-blob sweep, `--dry-run` reports without
+    // deleting). Additive command only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 6,
+            surface: Surface::Cli,
+            description:
+                "`gc` command added (project sessions + file-history sweep with --dry-run)"
+                    .to_owned(),
+        },
+        "cli: additive command only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v6 registration registers");
     // The v1 frozen configuration schema baseline really shipped (contract
     // 008): the ledger starts at v1 = the frozen baseline, the same target-
     // schema-version reading as the session and cli ledgers.

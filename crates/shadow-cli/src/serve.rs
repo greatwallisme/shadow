@@ -562,6 +562,9 @@ async fn assemble_driver(
     // Contract 189: the gate learns each park's call_id from the event bus
     // (the ToolCall id the client's answer frame carries).
     let store = Arc::new(crate::run::session_store());
+    // Contract 193 cleanup (2026-10-03): the startup auto-sweep lands
+    // before the server accepts connections — no session is active yet.
+    crate::startup_gc_sweep(&store, None);
     // Contract 165: the serve audit trail rides the same assembly. The
     // single-source switch read lives in run.rs's shared helper
     // (`resolve_serve_audit_enabled`): the trail itself is written INSIDE

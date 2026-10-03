@@ -31,10 +31,10 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v7 (contract 228): the standalone `reload` subcommand retires —
-        // the in-session `/reload` apply face replaces it; kept in lockstep
-        // with `shadow_contract::cli_surface`.
-        snapshot_version: 7,
+        // v8 (contract 193 cleanup): the command set gains `gc` (project
+        // sessions + checkpoint-blob sweep); kept in lockstep with
+        // `shadow_contract::cli_surface`.
+        snapshot_version: 8,
         global_flags,
         commands,
     }

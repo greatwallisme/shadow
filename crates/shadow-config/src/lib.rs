@@ -1150,16 +1150,26 @@ pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
     shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
-/// The checkpoint blob store directory (contract 193):
-/// `<HOME>/.shadow/file-history` (`<USERPROFILE>\.shadow\file-history` on
-/// windows) — the same dedicated dot-directory discipline as
-/// [`platform_global_config_path`] (XDG/APPDATA deliberately not
-/// consulted) and the same empty-home unset rule, resolved from the same
-/// platform single source. `None` when the home is unset or empty:
-/// checkpointing then assembles off (no home, no blob store — the
-/// fail-open shape at the assembly face).
+/// The checkpoint blob store directory for a project (contract 193, storage
+/// revised 2026-10-03): `<project>/.shadow/file-history` — the project-local
+/// pool next to `.shadow/sessions`, so cleanup gets a per-project face
+/// (delete the pool directory = forget the project's checkpoint history).
+/// Assembly no longer depends on HOME: an unset home no longer stands
+/// checkpointing down (the pre-revision fail-open arm retired).
 #[must_use]
-pub fn file_history_dir() -> Option<std::path::PathBuf> {
+pub fn file_history_dir(project_root: &std::path::Path) -> std::path::PathBuf {
+    project_root.join(".shadow").join("file-history")
+}
+
+/// The pre-revision global pool `<HOME>/.shadow/file-history`
+/// (`<USERPROFILE>\.shadow\file-history` on windows): a READ-ONLY fallback
+/// source for restore reads (contract 193, 2026-10-03 revision) so sessions
+/// recorded before the migration keep rewinding. Writes and sweeps never
+/// touch it. `None` when the home is unset or empty — the same
+/// unset-discipline rule as the global config resolvers; a read-only miss is
+/// the correct answer either way.
+#[must_use]
+pub fn legacy_file_history_dir() -> Option<std::path::PathBuf> {
     shadow_protocol::platform::home_dir().map(|home| home.join(".shadow").join("file-history"))
 }
 
@@ -3212,6 +3222,33 @@ mod tests {
             super::checkpointing_from_config(Some(&config)).expect("resolves"),
             "the stripped project stand-down never disables checkpointing"
         );
+    }
+
+    #[test]
+    fn test_file_history_dir_is_project_scoped() {
+        // Contract 193 (2026-10-03 storage revision): the blob pool is the
+        // project's own `.shadow/file-history`, next to `.shadow/sessions` —
+        // cleanup gets a per-project face and assembly loses the HOME
+        // dependency.
+        let dir = super::file_history_dir(std::path::Path::new("/any/project"));
+        assert!(
+            dir.ends_with(std::path::Path::new(".shadow").join("file-history")),
+            "the pool sits under the project dot-directory: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn test_legacy_file_history_dir_is_read_only_fallback() {
+        // Contract 193 (2026-10-03 storage revision): the pre-revision
+        // global pool resolves under the user home and serves as the
+        // read-only restore fallback; None (unset home) is a legitimate
+        // read-only miss.
+        if let Some(dir) = super::legacy_file_history_dir() {
+            assert!(
+                dir.ends_with(std::path::Path::new(".shadow").join("file-history")),
+                "the legacy pool sits under the home dot-directory: {dir:?}"
+            );
+        }
     }
 
     #[test]

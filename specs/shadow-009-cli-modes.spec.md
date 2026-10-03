@@ -18,6 +18,9 @@ headless 既是产品功能，也是核心的测试逃生口与 SDK 铺垫。
 - `--json` 输出可被 `serde_json` 解析且不含日志污染
 - `--resume <session_id>` 恢复既有会话
 - 辅助命令：`shadow reload` / `shadow config` / `shadow doctor`
+  （2026-10-03 修订注（193 原地修订，清理面）：新增 `shadow gc [--dry-run]`——Config/Doctor
+  同型薄分发，对当前项目执行 sessions 与 blob 双清扫并输出文本报告；CLI 冻结面随
+  shadow-contract 快照同步版本化）
 - 非 TTY 自动降级 headless 或明确提示
 - rpc 面 wire 单源随迁（2026-09-28 修订注，SD-1/SD-3/SD-5 定夺）：`shadow rpc` 的信封解析/批请求帧/方法词表/钉定错误文本改消费 shadow-protocol `rpc` 单源模块（本 crate 手抄信封退役）；取消中断标记改真 `Event` 构造器单源（含 `seq`/`ts`/`type` 判别的合法事件形状，手搓裸对象退役，既有测试断言随迁）；conformance 套件以适用面标注驱动真实 `shadow rpc` 二进制（免 provider 用例全集按行序串行，通知零响应 live 证实）
 - rpc 面 wire 单源再收敛（2026-09-28 二轮复审修订注）：未知方法钉定文本与 `agent.debug` 出站帧改消费协议单源（`unknown_method_message` / `notification_envelope`，手抄副本退役）；即时臂改按词表 `RpcImmediateArm` 类别执行（方法名硬编码退役，语义不变）；`agent.compact` 臂改消费 core `AgentLoop::manual_compaction_round` 单源面（与 SDK harness 同配方）；真二进制套件驱动补 `transport` 轴适用面过滤（未来非 rpc 面用例不再误判）且收尾 `child.wait` 有界（满载纪律）；两真二进制测试沙箱收敛单 helper

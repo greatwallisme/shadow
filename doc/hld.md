@@ -201,6 +201,21 @@ checkpointing = true         # 文件快照与 /rewind（合约 193）；false �
 | 请求超时 | 默认 60s；流式 idle 阈值 60s 判断流（三适配器同值，216 修订）；流中段 idle 由回合层重发同请求（预算 3 次 + 指数退避，`stream_retried` 事件面，216） |
 | OpenAI 命中计 TPM | 预留配额预算，429 含 TPM 时按退避重试 |
 
+## 7.9 checkpoint 清理常数（合约 193，2026-10-03 修订：blob 池项目级 + 双清理面）
+
+blob 池 = `<项目>/.shadow/file-history/{sha256}`（与 `.shadow/sessions` 同层；旧全局池
+`~/.shadow/file-history` 降级只读回退，写与清扫永不触碰）。三个清理常数为记档常数，
+不进配置键（008 冻结面不动；未来配置化另议）：
+
+| 项 | 常数 | 语义 |
+| --- | --- | --- |
+| 会话保留期 | `SESSION_RETENTION_DAYS = 30` | mtime 早于保留期的会话文件删除；活动会话豁免；存活会话的 fork 祖先闭包保护（resume 沿父链拼接事件，删祖即断链） |
+| blob 孤儿宽限 | `BLOB_ORPHAN_GRACE_HOURS = 24` | 不在存活会话引用集内且早于宽限期的项目池 blob 删除（保护写前备份落盘到下条快照引用之间的窗口） |
+| 项目池软帽 | `BLOB_POOL_SOFT_CAP_MB = 1024` | 超帽自最老 mtime 起删至帽下；引用内 blob 也可删（rewind 降级 skipped+MISSING_BLOB，会话无损） |
+
+触发面：启动自动清扫（run / interactive / serve 三装配面，会话打开前执行，先 sessions 后
+blob，rpc 豁免）+ `shadow gc [--dry-run]` 手动命令（CLI v6）。
+
 ## 8. 与合约的对应与更新
 
 | 决策 | 生效合约 | 更新 |

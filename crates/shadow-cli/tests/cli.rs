@@ -586,7 +586,7 @@ fn test_doctor_reports_contract_status() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains(&format!(
-            "contract: cli v5, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
+            "contract: cli v6, config v2, session v{CURRENT_SESSION_VERSION}, sdk v3"
         )),
         "the frozen-surface versions are reported — sdk's ledger entry included \
          (contract 034 SD-7): {stdout}"
@@ -1791,4 +1791,132 @@ async fn test_rpc_client_drives_real_shadow_rpc() {
         .await
         .expect("close finishes in time")
         .expect("closes cleanly");
+}
+
+// ---- Contract 193 cleanup: `shadow gc` + the startup auto-sweep ----
+
+/// Seeds one stub session file aged past the 30-day retention window.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "day-scale fixtures read as 40 * 24 * 3600 / 48 * 3600; from_days/from_hours are unstable"
+)]
+fn seed_stale_session(dir: &Path, name: &str) -> PathBuf {
+    let sessions = dir.join(".shadow").join("sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    let path = sessions.join(format!("{name}.jsonl"));
+    std::fs::write(&path, "stub header\nstub event\n").expect("session stub");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("opens for times");
+    file.set_times(std::fs::FileTimes::new().set_modified(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600),
+    ))
+    .expect("backdates the session");
+    path
+}
+
+/// Seeds one pool blob aged past the 24-hour orphan grace window.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "day-scale fixtures read as 40 * 24 * 3600 / 48 * 3600; from_days/from_hours are unstable"
+)]
+fn seed_pool_blob(dir: &Path, name: &str) -> PathBuf {
+    let pool = dir.join(".shadow").join("file-history");
+    std::fs::create_dir_all(&pool).expect("pool dir");
+    let path = pool.join(name);
+    std::fs::write(&path, vec![0u8; 4096]).expect("blob stub");
+    let file = std::fs::File::open(&path).expect("opens the blob");
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600)),
+    )
+    .expect("backdates the blob");
+    path
+}
+
+#[test]
+fn test_gc_command_reports_cleanup() {
+    // Contract 193 cleanup: `shadow gc` deletes the expired session and
+    // the orphaned blob and reports both counts with byte totals.
+    let (dir, _guard) = temp_root();
+    let session = seed_stale_session(&dir, "00000000-0000-7000-8000-000000000001");
+    let blob = seed_pool_blob(&dir, &"a".repeat(64));
+    let output = Command::new(binary())
+        .arg("gc")
+        .current_dir(&dir)
+        .output()
+        .expect("gc runs");
+    assert!(output.status.success(), "gc exits 0");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("pruned 1 sessions") && stdout.contains("and 1 blobs"),
+        "both counts ride the report: {stdout}"
+    );
+    assert!(!session.exists(), "the expired session is gone");
+    assert!(!blob.exists(), "the orphan blob is gone");
+}
+
+#[test]
+fn test_gc_dry_run_reports_without_deleting() {
+    // Contract 193 cleanup: `--dry-run` reports the identical counts
+    // while the disk stays byte-for-byte intact.
+    let (dir, _guard) = temp_root();
+    let session = seed_stale_session(&dir, "00000000-0000-7000-8000-000000000002");
+    let blob = seed_pool_blob(&dir, &"b".repeat(64));
+    let output = Command::new(binary())
+        .args(["gc", "--dry-run"])
+        .current_dir(&dir)
+        .output()
+        .expect("gc dry-run runs");
+    assert!(output.status.success(), "gc exits 0");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("would prune 1 sessions") && stdout.contains("and 1 blobs"),
+        "the same counts under the dry-run verb: {stdout}"
+    );
+    assert!(session.exists(), "dry run deletes nothing");
+    assert!(blob.exists(), "dry run deletes nothing");
+}
+
+#[test]
+fn test_gc_noop_when_nothing_to_clean() {
+    // Contract 193 cleanup: a project without `.shadow` is a zero-count
+    // success — never an error, and the sweep must not create the store.
+    let (dir, _guard) = temp_root();
+    let output = Command::new(binary())
+        .arg("gc")
+        .current_dir(&dir)
+        .output()
+        .expect("gc runs");
+    assert!(output.status.success(), "gc exits 0 on an empty project");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("pruned 0 sessions") && stdout.contains("0 blobs"),
+        "zero counts: {stdout}"
+    );
+    assert!(!dir.join(".shadow").exists(), "the sweep creates nothing");
+}
+
+#[test]
+fn test_startup_sweep_wired_at_assembly() {
+    // Contract 193 cleanup: the auto-sweep is wired at exactly the three
+    // session-bearing assembly faces, and the rpc face — which persists no
+    // session file — carries no sweep call.
+    for (file, must_contain) in [
+        ("run.rs", true),
+        ("interactive.rs", true),
+        ("serve.rs", true),
+        ("rpc.rs", false),
+    ] {
+        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert_eq!(
+            non_test.contains("startup_gc_sweep("),
+            must_contain,
+            "{file} startup-sweep wiring {must_contain}-shaped"
+        );
+    }
 }

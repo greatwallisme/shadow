@@ -30,6 +30,18 @@ pub struct FileStat {
     pub mode: u32,
 }
 
+/// One pool entry as the sweep face sees it (contract 193 cleanup): the
+/// file name plus its mtime and size in bytes.
+#[derive(Debug, Clone)]
+pub struct PoolEntry {
+    /// The file name inside the pool directory.
+    pub name: String,
+    /// The last-modification time.
+    pub mtime: SystemTime,
+    /// Length in bytes.
+    pub size: u64,
+}
+
 /// The engine's file-system boundary (contract 193 injection seam).
 pub trait CheckpointFs: Send + Sync + std::fmt::Debug {
     /// Followed stat for size / mtime / mode probes.
@@ -78,6 +90,19 @@ pub trait CheckpointFs: Send + Sync + std::fmt::Debug {
     ///
     /// Propagates IO errors verbatim.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Lists the pool directory's regular-file entries (contract 193
+    /// cleanup). A missing directory yields an empty list — the sweep is a
+    /// no-op there, never an error.
+    fn list_pool(&self, dir: &Path) -> Vec<PoolEntry>;
+
+    /// Deletes the pool file `{dir}/{name}` (the sweep face; the sweep only
+    /// ever targets entries it listed from the same directory).
+    ///
+    /// # Errors
+    ///
+    /// Propagates IO errors verbatim.
+    fn remove_blob(&self, dir: &Path, name: &str) -> io::Result<()>;
 
     /// Creates `path` and every missing parent.
     ///
@@ -158,6 +183,29 @@ impl CheckpointFs for RealFs {
         std::fs::remove_file(path)
     }
 
+    fn list_pool(&self, dir: &Path) -> Vec<PoolEntry> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let metadata = entry.metadata().ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
+                Some(PoolEntry {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    mtime: metadata.modified().ok()?,
+                    size: metadata.len(),
+                })
+            })
+            .collect()
+    }
+
+    fn remove_blob(&self, dir: &Path, name: &str) -> io::Result<()> {
+        std::fs::remove_file(dir.join(name))
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir_all(path)
     }
@@ -169,7 +217,7 @@ impl CheckpointFs for RealFs {
 
 /// The blob file name for a content hash (lowercase hex, flat directory —
 /// contract 193: no per-session subdirectories, fork/resume-derived
-/// session ids restore through the same global pool).
+/// session ids restore through the same project pool).
 #[must_use]
 pub fn blob_path(dir: &Path, hash: &str) -> PathBuf {
     dir.join(hash)
