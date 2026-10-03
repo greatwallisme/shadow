@@ -106,7 +106,7 @@ async fn test_core_gate_routes_through_sandbox() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox);
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
     let outcome = gate
         .exec(
             "echo gate-ok",
@@ -132,7 +132,7 @@ async fn test_sandbox_child_env_strips_shadow_minimal() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox);
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
     // SAFETY: test process; matches the env-mutation discipline the
     // shadow-mcp / shadow-ssh / shadow-lua test suites already use. The
     // std unsafe contract on `set_var` excludes CONCURRENT env access —
@@ -894,7 +894,7 @@ async fn test_gate_exec_timeout_injectable() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox);
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
     let started = std::time::Instant::now();
     let result = gate
         .exec(
@@ -1017,7 +1017,7 @@ async fn test_sandbox_gate_honors_cwd() {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
-    let gate = CoreSandboxGate::new(sandbox);
+    let gate = CoreSandboxGate::new(sandbox, shadow_core::tools::AdditionalDirsSlot::default());
     let cwd = std::env::temp_dir();
     let outcome = gate
         .exec("pwd", &cwd, std::time::Duration::from_secs(5))
@@ -1108,12 +1108,13 @@ async fn test_sandbox_check_path_admits_additional_root() {
     // Init succeeds only when bwrap exists; the boundary check is
     // config-driven, so construct the scenario for both host states.
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let gate = CoreSandboxGate::new(sandbox);
+        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let gate = CoreSandboxGate::new(sandbox, additional.clone());
         assert!(
             gate.check_path(&extra.path().join("f")).is_err(),
             "before the join the additional root is outside the mounts"
         );
-        gate.add_root(extra.path().to_path_buf());
+        additional.insert(extra.path().to_path_buf());
         assert!(
             gate.check_path(&extra.path().join("f")).is_ok(),
             "the added root admits its own paths"
@@ -1142,8 +1143,9 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
         no_approve: false,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
-        let gate = CoreSandboxGate::new(sandbox);
-        gate.add_root(extra.path().to_path_buf());
+        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let gate = CoreSandboxGate::new(sandbox, additional.clone());
+        additional.insert(extra.path().to_path_buf());
         let note = extra.path().join("note.txt");
         let outcome = gate
             .exec_with_mounts(
@@ -1161,6 +1163,52 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
 }
 
 #[tokio::test]
+async fn test_exec_skips_additional_root_deleted_mid_session() {
+    // 2026-10-03 review F-5: an additional root that disappears mid-session
+    // (tmp cleaners, unmounted volumes) must degrade to "not mounted" —
+    // never poison EVERY execution with a `--bind` source that no longer
+    // exists. The exec stays green after the deletion; check_path keeps its
+    // lexical admission (the root is gone, so no real path under it can be
+    // touched anyway).
+    let boot = tempfile::tempdir().expect("boot mount");
+    let extra = tempfile::tempdir().expect("additional root");
+    let extra_path = extra.path().to_path_buf();
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![boot.path().to_path_buf()],
+        readonly: system_readonly_mounts(),
+        image: None,
+        no_approve: false,
+    };
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let gate = CoreSandboxGate::new(sandbox, additional.clone());
+        additional.insert(extra_path.clone());
+        drop(extra); // The root is deleted out from under the live session.
+        assert!(
+            !extra_path.is_dir(),
+            "test precondition: the additional root is really gone"
+        );
+        let outcome = gate
+            .exec_with_mounts(
+                "echo still-alive",
+                boot.path(),
+                std::time::Duration::from_secs(10),
+                &[],
+                &[],
+            )
+            .await
+            .expect("the execution survives the deleted root");
+        assert!(outcome.success, "exit 0: {outcome:?}");
+        assert_eq!(
+            outcome.output.trim(),
+            "still-alive",
+            "the tool domain is not taken down by the deletion"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
     // Contract 232 (the 权限域扩张 stance): LocalDirect never grows a wall —
     // the pass-through check admits everything before AND after a root
@@ -1174,10 +1222,11 @@ async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
     })
     .await
     .expect("local direct inits");
-    let gate = CoreSandboxGate::new(sandbox);
+    let additional = shadow_core::tools::AdditionalDirsSlot::default();
+    let gate = CoreSandboxGate::new(sandbox, additional.clone());
     gate.check_path(Path::new("/etc/passwd"))
         .expect("the pass-through face admits");
-    gate.add_working_root(&tempfile::tempdir().expect("root").path().to_path_buf());
+    additional.insert(tempfile::tempdir().expect("root").path().to_path_buf());
     gate.check_path(Path::new("/"))
         .expect("the pass-through face admits");
 }

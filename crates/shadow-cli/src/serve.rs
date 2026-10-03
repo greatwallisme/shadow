@@ -354,7 +354,10 @@ async fn assemble_driver(
         startup_profile,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
-    let sandbox = crate::sandbox_gate(config.as_ref()).await?;
+    // One slot for the driver: threaded to the sandbox gate AND the tool
+    // context every session clones (2026-10-03 review F-8).
+    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
@@ -383,6 +386,7 @@ async fn assemble_driver(
         mode,
         rules,
         sandbox,
+        additional_dirs,
         config.as_ref(),
         web_search,
         accepts_images,

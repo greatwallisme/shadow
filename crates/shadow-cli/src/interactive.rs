@@ -382,13 +382,9 @@ pub async fn run(
         }
         if !seeded.is_empty()
             && let Some(sid) = session_id.as_deref()
+            && let Err(e) = crate::add_dir::persist_workspace_dirs_snapshot(&store, sid, &seeded)
         {
-            let last = crate::add_dir::last_workspace_dirs_snapshot(&store, sid);
-            if let Err(e) =
-                crate::add_dir::maybe_persist_snapshot(&store, sid, &seeded, last.as_deref())
-            {
-                err_out(format!("shadow: warning: {e}"));
-            }
+            err_out(format!("shadow: warning: {e}"));
         }
     }
     let TuiAssembly { restored, .. } = &assembled;
@@ -566,7 +562,10 @@ async fn build_agent(
         effective_profile,
     );
     crate::run::report_agent_spec_warnings(&agent_warnings);
-    let sandbox = crate::sandbox_gate(config.as_ref()).await?;
+    // One slot for the session: threaded to the sandbox gate AND the tool
+    // context (2026-10-03 review F-8 — the compiler forces the sharing).
+    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let sandbox = crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await?;
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
@@ -588,6 +587,7 @@ async fn build_agent(
         mode,
         rules,
         sandbox,
+        additional_dirs,
         config.as_ref(),
         web_search,
         accepts_images,
@@ -2372,6 +2372,7 @@ fn execute_rewind(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
     project_trusted: bool,
+    layers: Option<&crate::run::SessionPromptLayers>,
 ) -> Option<String> {
     let want_code = matches!(mode, RewindMode::Code | RewindMode::CodeAndConversation);
     let want_conversation = matches!(
@@ -2453,6 +2454,7 @@ fn execute_rewind(
                     recaller,
                     memory_tx,
                     project_trusted,
+                    layers,
                 )
                 .map(|_notice| {
                     carry_then_refold(agent, model, &sid, &child, "the rewound session");
@@ -2529,12 +2531,24 @@ pub(crate) fn resume_into_session(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     memory_tx: Option<&tokio::sync::mpsc::UnboundedSender<shadow_protocol::Event>>,
     project_trusted: bool,
+    layers: Option<&crate::run::SessionPromptLayers>,
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
-    // Contract 232: the additional set rejoins the instruction layer under
-    // THIS session's trust stance (the store-facing seed restored the slot
-    // and the boundary).
-    crate::add_dir::restore_additional_dirs(agent, &loaded.events, project_trusted);
+    // Contract 232: the additional set REPLACES with the target session's
+    // recorded truth (2026-10-03 review F-1 — never a union with the
+    // previous session's leftovers) and the instruction layer recomposes
+    // under THIS session's trust stance, then the prompt recomposes over
+    // it (F-3 — the layer is slot text only until a rebuild flushes it;
+    // every mid-session switch lands through here, so the rebuild rides
+    // the same replace channel /cd and /add-dir use; the operator's next
+    // submission warms the new prefix, the seed face's own no-warm-up
+    // stance). Dropped roots surface as warning lines (F-6).
+    let warnings =
+        crate::add_dir::restore_additional_dirs(agent, &loaded.events, project_trusted, true);
+    if let Some(layers) = layers {
+        let prompt = crate::run::rebuild_prompt_for_late_toolset(agent, layers);
+        agent.toolset_changed_rebuild(prompt);
+    }
     *session_id = Some(target.to_owned());
     // Contract 174 revision: the identity cell follows the switch (same id
     // continues — no fork, no store carry needed).
@@ -2566,6 +2580,12 @@ pub(crate) fn resume_into_session(
     model.flush_text();
     model.archive_unstopped_subagent_rows();
     model.clear_live_tool_cards();
+    // The restore's dropped roots surface AFTER the timeline clear — a
+    // notice wiped by the replay is a notice that never happened
+    // (2026-10-03 review F-6).
+    for line in &warnings {
+        model.warn_notice(line.clone());
+    }
     // Contract 174 revision: the task display reconciles with the store on
     // disk (a pure read) — a close-arm sweep may have cleared the list
     // after the last snapshot event landed, and a store-less target must
@@ -4533,6 +4553,7 @@ async fn event_loop(
                             recaller,
                             memory_tx.as_ref(),
                             project_trusted,
+                            mcp_background.layers.as_ref(),
                         );
                         if let Some(text) = refill {
                             prompt.clear();
@@ -4691,6 +4712,7 @@ async fn event_loop(
                                     recaller,
                                     memory_tx.as_ref(),
                                     project_trusted,
+                                    mcp_background.layers.as_ref(),
                                 )
                                 .map(|notice| {
                                     // Contract 174 revision: resuming
@@ -4742,6 +4764,7 @@ async fn event_loop(
                                 recaller,
                                 memory_tx.as_ref(),
                                 project_trusted,
+                                mcp_background.layers.as_ref(),
                             ) {
                                 Ok(notice) => {
                                     // Contract 225 fork disposition (the
@@ -5065,7 +5088,7 @@ async fn event_loop(
                     runtime_mode,
                     &mut reload_signal_rx,
                     &mut reload_watcher_stop,
-                    additional_signal_tx.clone(),
+                    additional_signal_tx.as_ref(),
                     &mut additional_watcher_stops,
                     !model.startup_profile.is_minimal(),
                     &mut branch,
@@ -5200,7 +5223,7 @@ async fn event_loop(
                                             runtime_mode,
                                             &mut reload_signal_rx,
                                             &mut reload_watcher_stop,
-                                            additional_signal_tx.clone(),
+                                            additional_signal_tx.as_ref(),
                                             &mut additional_watcher_stops,
                                             !model.startup_profile.is_minimal(),
                                             &mut branch,
@@ -5259,6 +5282,14 @@ async fn event_loop(
                 completion_dirty = true;
             }
         }
+    }
+    // The extension watchers retire with the LOOP, not with the process
+    // (2026-10-03 review F-11): the field doc promises "session teardown
+    // retires the whole set" — the code now keeps that promise, so any
+    // future flow that rebuilds the loop without exiting the process
+    // cannot accumulate detection threads.
+    for stop in &additional_watcher_stops {
+        stop.retire();
     }
     Ok(())
 }
@@ -5517,7 +5548,7 @@ async fn submit_route(
     runtime_mode: &shadow_tui::render::PermissionMode,
     reload_signal_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     reload_watcher_stop: &mut Option<crate::reload::WatcherStop>,
-    mut additional_signal_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    additional_signal_tx: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
     additional_watcher_stops: &mut Vec<crate::reload::WatcherStop>,
     watcher_supported: bool,
     branch: &mut String,
@@ -6105,23 +6136,25 @@ async fn submit_route(
                             // The wire snapshot is the resume-time truth; a
                             // persistence failure is a warning, never a
                             // rollback (the in-memory set is already live).
-                            if let (Some(store), Some(sid)) = (store, session_id.as_deref()) {
-                                let last = crate::add_dir::last_workspace_dirs_snapshot(store, sid);
-                                if let Err(e) = crate::add_dir::maybe_persist_snapshot(
+                            // A pre-v28 header refuses with the reason
+                            // instead of a success the next resume will
+                            // not honor (2026-10-03 review F-2).
+                            if let (Some(store), Some(sid)) = (store, session_id.as_deref())
+                                && let Err(e) = crate::add_dir::persist_workspace_dirs_snapshot(
                                     store,
                                     sid,
                                     &outcome.dirs,
-                                    last.as_deref(),
-                                ) {
-                                    model.warn_notice(e);
-                                }
+                                )
+                            {
+                                model.warn_notice(e);
                             }
                             // One extension watcher per added root; each
                             // forwarder feeds the shared combiner channel.
-                            if outcome.arm_watcher
-                                && watcher_supported
-                                && let Some(tx) = additional_signal_tx.take()
-                            {
+                            // The sender is BORROWED, not consumed
+                            // (2026-10-03 review F-20): every join arms its
+                            // own forwarder from the loop-owned channel.
+                            if watcher_supported && let Some(tx) = additional_signal_tx {
+                                let tx = tx.clone();
                                 let (rx, stop) = crate::reload::spawn_extension_reload_watcher(
                                     outcome.dir.clone(),
                                 );
@@ -6181,6 +6214,7 @@ async fn submit_route(
                         recaller,
                         memory_tx,
                         project_trusted,
+                        mcp_background.layers.as_ref(),
                     ) {
                         Ok(notice) => model.info_notice(notice),
                         Err(e) => model.error_notice(format!("Error resuming: {e}")),
@@ -8758,25 +8792,23 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         let _ = rest;
         return SubmitRoute::Reload;
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("/cd")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 230: same word-boundary rule — "/cdir" is NOT this
-        // command. `None` is the bare show-current form; the argument
-        // resolves at the apply arm.
-        let arg = rest.trim();
-        return SubmitRoute::Cd((!arg.is_empty()).then(|| arg.to_owned()));
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/add-dir")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        // Contract 232: the same word-boundary rule — "/add-dirs" is NOT
-        // this command. `None` is the bare show-list form; the argument
-        // resolves at the apply arm.
-        let arg = rest.trim();
-        return SubmitRoute::AddDir((!arg.is_empty()).then(|| arg.to_owned()));
+    // The `/cd` family (2026-10-03 review F-21): one loop over the
+    // word-boundary commands — the 230 review flagged the boundary rule as
+    // the trap a second hand-rolled copy would diverge on. `None` is the
+    // bare form; the argument resolves at the apply arm.
+    for (word, is_cd) in [("/cd", true), ("/add-dir", false)] {
+        if let Some(rest) = trimmed
+            .strip_prefix(word)
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let arg = rest.trim();
+            let arg = (!arg.is_empty()).then(|| arg.to_owned());
+            return if is_cd {
+                SubmitRoute::Cd(arg)
+            } else {
+                SubmitRoute::AddDir(arg)
+            };
+        }
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -11588,6 +11620,7 @@ mod tests {
             "ask",
             rules,
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             None,
             None,
             false,
@@ -11974,6 +12007,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         );
         assert!(refill.is_none(), "no prompt refill on the code-only arm");
         assert_eq!(
@@ -12045,6 +12079,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         );
         assert!(refill.is_none(), "the code arm never refills");
         assert_eq!(
@@ -12098,6 +12133,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         );
         assert_eq!(
             refill.as_deref(),
@@ -12170,6 +12206,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         );
         assert_eq!(refill.as_deref(), Some("tweak src/lib.rs again"));
         let child = session_id.expect("active session switched");
@@ -12215,6 +12252,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         );
         // The parent stream gained the restore-safety line.
         let parent = store.resume(&id).expect("resumes");
@@ -14429,6 +14467,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             None,
             None,
             false,
@@ -15506,6 +15545,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("resumes");
         assert!(
@@ -19778,6 +19818,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("resumes");
         assert_eq!(session_id.as_deref(), Some(id.as_str()), "same id in place");
@@ -19786,6 +19827,98 @@ mod tests {
             "the notice names the resumed session: {notice}"
         );
         assert!(!notice.is_empty(), "the swap reports itself");
+    }
+
+    #[tokio::test]
+    async fn test_resume_switch_replaces_set_and_rebuilds_prompt() {
+        // 2026-10-03 review F-1 + F-3: a mid-session switch installs the
+        // TARGET session's recorded truth (never a union with the previous
+        // session's leftovers) and the prompt RECOMPOSES over the restored
+        // layer — slot text alone never reaches the model, and a stale
+        // layer cannot survive a switch.
+        let (store, dir) = temp_store();
+        let additional_tree = dir.join("resumed-tree");
+        std::fs::create_dir_all(&additional_tree).expect("tree dir");
+        std::fs::write(additional_tree.join("AGENTS.md"), "resumed-tree guidance\n")
+            .expect("guidance file");
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append_batch(
+                &id,
+                &[shadow_protocol::Event {
+                    seq: 0,
+                    ts: shadow_core::agent::session_clock().now(),
+                    turn_id: "workspace".to_owned(),
+                    kind: shadow_protocol::EventKind::WorkspaceDirsChanged {
+                        dirs: vec![additional_tree.to_string_lossy().into_owned()],
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("snapshot lands");
+        let leaked = dir.join("previous-session-tree");
+        std::fs::create_dir_all(&leaked).expect("leak dir");
+        let mut agent = resume_test_agent();
+        // The PREVIOUS session's tool domain, the shape the switch must
+        // replace rather than union.
+        agent.tool_context().additional_dirs.insert(leaked);
+        agent
+            .tool_context()
+            .additional_context
+            .set("STALE LAYER".to_owned());
+        let mut session_id: Option<String> = None;
+        let mut model = Model::new();
+        let layers = crate::run::SessionPromptLayers::default();
+        super::resume_into_session(
+            &mut agent,
+            &store,
+            &mut session_id,
+            &mut model,
+            &id,
+            None,
+            None,
+            true,
+            Some(&layers),
+        )
+        .expect("resumes");
+        assert_eq!(
+            agent.tool_context().additional_dirs.get(),
+            vec![additional_tree],
+            "the target session's set REPLACES"
+        );
+        let layer = agent.tool_context().additional_context.get();
+        assert!(
+            layer.contains("resumed-tree guidance"),
+            "the restored layer recomposes: {layer:?}"
+        );
+        assert!(
+            !layer.contains("STALE"),
+            "the stale layer is gone: {layer:?}"
+        );
+        let prompt = agent.context_manager().system_prompt().unwrap_or_default();
+        assert!(
+            prompt.contains("resumed-tree guidance"),
+            "the restored layer reaches the system prompt: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_loop_teardown_retires_additional_watchers_structural() {
+        // 2026-10-03 review F-11: the loop exit retires every additional
+        // watcher (the field doc's "session teardown retires the whole
+        // set" is a promise, not prose) — the guard pins the retirement
+        // into the production loop tail.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            production
+                .contains("for stop in &additional_watcher_stops {\n        stop.retire();\n    }"),
+            "the loop tail retires the additional watcher set"
+        );
     }
 
     #[test]
@@ -19814,6 +19947,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("resumes");
         assert_eq!(
@@ -19859,6 +19993,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("resumes");
         assert_eq!(

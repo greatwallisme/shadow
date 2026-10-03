@@ -40,22 +40,40 @@ flag（"Additional directories to allow tool access to"），配置键
 - **附加目录传递形状=共享槽**：`ToolContext` 增附加目录共享槽（`CwdSlot` 同族
   `Arc<RwLock<Vec<PathBuf>>>`，canonicalize 去重、追加单点）；子代理 `child_context_for`
   现读当前集合；`/cd` 换目录不清除附加目录集（CC additionalDirectories 独立于 cwd）；
-  附加目录不是 chdir——bash 工具 cwd 保持会话目录。
+  附加目录不是 chdir——bash 工具 cwd 保持会话目录。2026-10-03 评审修订：槽收敛为
+  全系统唯一真源——`CoreSandboxGate` 构造持同一槽的克隆（装配入口创建一份、编译器
+  强制双向注入），trait `add_working_root` 连同门自有 RwLock 副本退役（双真源四点
+  成对双写是静默漂移温床）；会话切换三面（`/resume` 拾取臂、fork 臂、rewind 臂）经
+  `resume_into_session` 以目标会话快照 REPLACE（非 union——前会话残留泄漏进后会话
+  工具域且会经下次快照写穿污染目标会话 JSONL）；空快照集同时清槽与指令层；切换后
+  prompt 经 `toolset_changed_rebuild` 重组装（恢复层只到槽不重组装则模型永不可见，
+  `--continue` 启动期由种子面重组装覆盖）。
 - **沙箱扩根（隔离模式生效面）**：`CoreSandboxGate` 增附加根共享槽；`check_path` 判定集
   并入附加根（writable 语义）；`exec_with_mounts` 每次执行把附加根并入 writable 挂载声明
   （032 exec-mount 面，memory store 先例）；LocalDirect 下 `check_path` 直通语义不变
-  （权限域扩张定夺，不设目录墙）；`SandboxConfig` 构造冻结面不动。
+  （权限域扩张定夺，不设目录墙）；`SandboxConfig` 构造冻结面不动。2026-10-03 评审
+  修订：执行声明并入附加根前做存在性过滤——根在会话中途被删（tmp 清理/网络卷卸载）
+  时降级为「未挂载」，绝不以缺失 `--bind` 源毒杀每一次执行（restore 存在性过滤只护
+  resume 路径，会话内删除的自愈在 exec 面）。
 - **项目指令加载=追加层**：主指令链 159/171 first-set-wins 冻结纪律不动；附加目录的
   AGENTS.md/CLAUDE.md 链进共享追加槽（prompt 组装面与 `compose_child_prefix` 同读）；
   启动面（`--add-dir` flag/配置键）在指令组装时并入，运行时 `/add-dir` 成功臂追加槽并经
   `toolset_changed_rebuild` 重组装（228 单点，230 `/cd` 重建同族），前缀漂移归因
-  `SystemPromptChanged`；附加根无指令文档时追加层为空串（零字节引入）。
+  `SystemPromptChanged`；附加根无指令文档时追加层为空串（零字节引入）。2026-10-03
+  评审修订：`/reload` 与附加根 watcher 触发的 auto-apply 每轮以当前根树重组装追加层
+  （重组装文本变化加入重建条件——附加根 watcher 存在的意义就是让编辑过的
+  AGENTS.md/CLAUDE.md 到达 prompt，只重扫 skills 层则槽文本冻结在 `/add-dir` 时刻）；
+  空主链取层文本 verbatim（无前导孤儿空行，`\n\n` 拼接仅用于非空主链）。
 - **skills 发现随附加根**：`.shadow/skills`/`.shadow/agents` 发现面扫描根集=会话 cwd+附加
   目录集（每根同形），结果并入 228 既有应用面（激活门与提示清单一真）；`/reload` 扫描面
-  同样覆盖附加根。
+  同样覆盖附加根。2026-10-03 评审修订：全局 skills 层只随首根（cwd）扫一次——全局层
+  对每根恒同，逐根重扫既倍增 I/O 也把同一坏技能的告警行按根数逐字复制。
 - **watcher 盯附加根**：附加目录各挂一个 extension watcher（230 spawn/retire 句柄机制，
   Model 持有句柄集）；`/add-dir` 成功臂为该根重臂 watcher 并做 discovery-only 重基线
-  （230 重挂根同款，不应用不 fire）；`/cd` 主根重挂不触碰附加根句柄；会话退出全句柄退役。
+  （230 重挂根同款，不应用不 fire）；`/cd` 主根重挂不触碰附加根句柄；会话退出全句柄
+  退役。2026-10-03 评审修订：退役面落事件循环出口本体（非进程退出隐式兜底），字段
+  文档与代码一致；combiner 发送端以借用形传入 apply 臂（每次 join 克隆自臂，无
+  「首目录用尽发送端」的假状态机形状）。
 - **词汇表 22→23**：`HookEvent` 增 `DirAdded`（as_str 蛇形 `dir_added`）；三分区
   **21+2+0**（可达 20+`DirAdded`，`externally_produced_events` 保持
   [`ConfigChange`,`SessionEnd`]，不可达集=∅）；`DirAdded` 生产者是 core
@@ -72,7 +90,12 @@ flag（"Additional directories to allow tool access to"），配置键
   header 不动，旧文件无该 kind 自然可读，shadow-contract ledger+迁移链登记，旧读者拒 v28
   文件为 version-too-new 分类拒绝）；装配面（flag/配置键种子非空时）与每次 `/add-dir`
   成功臂各落一条全集合快照；resume 取最后一条恢复全集（种子集含 flag/配置键贡献）；
-  fork 经父前缀重放自然继承；pre-v28 会话恢复为空集。
+  fork 经父前缀重放自然继承；pre-v28 会话恢复为空集。2026-10-03 评审修订：持久化
+  收敛单 helper（基线读+变更比对+落盘一点，写入点无法漏带基线）；基线读走 store
+  链式尾扫（逐文件原始行扫、后代优先，不做整会话 `resume` 加载）；文件头版本低于
+  v28 时持久化面**拒绝并告警**（append 投影会按文件自身版本静默 OMIT 该行，header
+  永不升级——不拒绝则操作者得到一次下次 resume 不兑现的假成功）；恢复面丢弃不可解析
+  根逐条出告警行（静默收缩工具域是操作者一次边界拒绝后才发现的谎言）。
 - **入口面**：CLI flag `--add-dir <directories...>`（多值，CC 同名 flag 同帮助文
   "Additional directories to allow tool access to"）在 run/interactive/serve 三装配面生效
   （装配期 canonicalize 校验，坏目录出警告行不阻塞启动）；rpc 不接（`/cd` 同纪律）；
@@ -132,6 +155,33 @@ flag（"Additional directories to allow tool access to"），配置键
   那么 输出含 `Added ` 与 `as a working directory for this session.`，列表含 A（标
     `(cwd)`）与 B，附加目录槽恰含 B 的规范路径
 
+场景: 会话切换以目标快照 REPLACE 非 union（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_replaces_set_never_unions_across_switch
+    层级: 单元
+  假设 槽持有前会话目录 X，目标会话快照为 {T}
+  当 经 restore 面切换会话
+  那么 槽恰为 {T}（X 不泄漏）；空快照目标同时清槽与指令层
+
+场景: 切换后 prompt 重组装且恢复层可见（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_switch_replaces_set_and_rebuilds_prompt
+    层级: 单元
+  假设 目标会话快照根 T 内有 AGENTS.md 指令，槽持前会话残留
+  当 经 `resume_into_session` 切换并携层快照
+  那么 槽 REPLACE、指令层重组装含 T 的指令、系统 prompt 同样可见且残留层消失
+
+场景: 附加根会话中途被删执行自愈（critical）
+  标签: critical
+  测试:
+    过滤: test_exec_skips_additional_root_deleted_mid_session
+    层级: 单元
+  假设 隔离沙箱会话已加目录 D，随后 D 自磁盘删除
+  当 任意 bash 执行
+  那么 执行成功（缺失 `--bind` 源被存在性过滤跳过，工具域不被毒杀）
+
 场景: 附加目录内文件工具可达（隔离沙箱）
   测试:
     过滤: test_add_dir_extends_tools_reach_in_sandbox
@@ -164,6 +214,16 @@ flag（"Additional directories to allow tool access to"），配置键
   假设 会话目录下不存在名为 missing 的路径
   当 提交 `/add-dir missing`
   那么 输出显式错误行，附加目录槽为空，`dir_added` 零 fire，零 wire 事件
+
+场景: 非 UTF-8 目标门拒（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_rejects_non_utf8_target
+    层级: 单元
+  假设 目录 A 下有非 UTF-8 名目录与指向它的符号链接 L
+  当 以 `L` 为参数解析 `/add-dir` 目标
+  那么 分类拒绝 `not a valid UTF-8 path: ` 且零登记（快照 ride JSONL 文本，有损记录
+    会在下次 restore 静默蒸发）
 
 场景: 文件目标拒绝
   测试:
@@ -273,6 +333,15 @@ flag（"Additional directories to allow tool access to"），配置键
   那么 blob 落项目池且存储路径为 f 的 verbatim 绝对路径（193 路径纪律，cwd 外不相对化）
 
 ### Rule: instructions-linkage — 项目指令追加层
+
+场景: /reload 以当前根树重组装附加层（critical）
+  标签: critical
+  测试:
+    过滤: test_reload_recomposes_additional_instruction_layer
+    层级: 单元
+  假设 附加根 R 的 AGENTS.md 已编辑为 v2 且 `/add-dir` 时层文本为 v1
+  当 `/reload`（含 watcher 触发的 auto-apply）执行
+  那么 层文本重组装为 v2 且 prompt_changed 成立（层变化加入重建条件；空根集同时清层）
 
 场景: 启动 flag 指令链并入
   测试:
@@ -433,6 +502,33 @@ flag（"Additional directories to allow tool access to"），配置键
   假设 旧版本会话文件（无 `workspace_dirs_changed` 行）
   当 resume
   那么 恢复集为空且零错误（纯新增 kind：旧文件不含该行，解析零失败）
+
+场景: pre-v28 头拒绝快照并告警（critical）
+  标签: critical
+  测试:
+    过滤: test_persist_refuses_pre_v28_header_with_reason
+    层级: 单元
+  假设 会话文件头版本为 27（append 投影会按文件版本静默 OMIT v28 行，header 永不
+    升级）
+  当 `/add-dir` 成功臂尝试落快照
+  那么 持久化面拒绝且告警行含 `wire v27`（绝不断言一个下次 resume 不兑现的成功）
+
+场景: 不变集合不重写快照
+  测试:
+    过滤: test_persist_idempotent_on_unchanged_set
+    层级: 单元
+  假设 会话已落快照 {B}
+  当 以同一集合再次持久化
+  那么 会话文件快照行数仍为 1（基线比对在单 helper 内，写入点无法漏带）
+
+场景: 恢复丢弃不可解析根逐条告警（critical）
+  标签: critical
+  测试:
+    过滤: test_restore_warns_on_unresolvable_root
+    层级: 单元
+  假设 快照记录 {gone, live}，其中 gone 已不在磁盘
+  当 restore
+  那么 恢复集为 {live} 且告警行恰一条、含 `no longer resolves`
 
 场景: v28 迁移链登记与旧读者拒绝
   测试:

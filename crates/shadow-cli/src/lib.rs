@@ -763,6 +763,7 @@ pub fn project_trusted_from_env(env: &dyn shadow_config::EnvSource) -> bool {
 /// sandbox never silently degrades to an unsafe mode.
 pub(crate) async fn sandbox_gate(
     config: Option<&shadow_config::Config>,
+    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
 ) -> Result<Option<std::sync::Arc<dyn shadow_core::tools::SandboxGate>>, String> {
     let Some(config) = config else {
         return Ok(None);
@@ -799,8 +800,13 @@ pub(crate) async fn sandbox_gate(
     let sandbox = shadow_sandbox::Sandbox::init(sandbox_config)
         .await
         .map_err(|e| e.to_string())?;
+    // The gate holds the SAME additional-dirs slot the session context
+    // will hold (2026-10-03 review F-8: one source — a slot join is the
+    // boundary extension, no paired second write). The slot is created by
+    // the entry point and threaded to both, so the compiler forces the
+    // sharing at every assembly.
     Ok(Some(std::sync::Arc::new(
-        shadow_sandbox::CoreSandboxGate::new(sandbox),
+        shadow_sandbox::CoreSandboxGate::new(sandbox, additional_dirs),
     )))
 }
 

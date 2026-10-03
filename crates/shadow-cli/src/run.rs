@@ -492,14 +492,18 @@ pub(crate) fn seed_from_store(
     // LAST `workspace_dirs_changed` snapshot — the resume-time single
     // truth. The trust-dependent instruction-layer recomposition belongs
     // to the CALLER (each resume face carries its own project_trusted
-    // stance); this face restores the pure state only, and only the
-    // root-join consumers the trust gate never touches (the slot and the
-    // sandbox boundary).
-    for dir in crate::add_dir::restore_workspace_dirs(&loaded.events) {
-        agent.tool_context().additional_dirs.insert(dir.clone());
-        if let Some(gate) = agent.tool_context().sandbox.as_ref() {
-            gate.add_working_root(&dir);
-        }
+    // stance); this face restores the pure state only (slot replace, the
+    // 2026-10-03 review F-1 semantics — the same shared helper the other
+    // resume faces run, F-15) and surfaces every dropped root as a warning
+    // line (F-6 — the boundary reads the slot, F-8).
+    let warnings = crate::add_dir::restore_additional_dirs_ctx(
+        agent.tool_context(),
+        &loaded.events,
+        false,
+        false,
+    );
+    for line in &warnings {
+        err_out(format!("shadow: warning: {line}"));
     }
     // Re-seed the lazy dedup set from the persisted injection events
     // (contract 172 review fix F3): the reminders replay above, and their
@@ -1561,6 +1565,7 @@ pub(crate) fn gated_context(
     mode: &str,
     rules: shadow_execpolicy::rules::RuleFile,
     sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
+    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
     config: Option<&shadow_config::Config>,
     web_search: Option<shadow_core::tools::WebSearchTarget>,
     accepts_images: bool,
@@ -1570,6 +1575,10 @@ pub(crate) fn gated_context(
         crate::permission_model(no_approve, mode, rules),
     )));
     context.sandbox = sandbox;
+    // The SAME slot the sandbox gate holds (2026-10-03 review F-8): the
+    // entry point created one slot and threaded it to both, so `/add-dir`
+    // and the boundary share a single source.
+    context.additional_dirs = additional_dirs;
     // [ssh] endpoint resolution (contract 121/125): absent when shadow.toml
     // has no [ssh] section — the ssh tool then reports its explicit
     // configuration error; a misconfigured section carries its classified
@@ -2557,9 +2566,10 @@ pub(crate) fn fail(json: bool, message: &str, code: u8) -> ExitCode {
 /// explicitly (contract 032: never silently degrade to an unsafe mode).
 async fn sandbox_or_exit(
     config: Option<&shadow_config::Config>,
+    additional_dirs: shadow_core::tools::AdditionalDirsSlot,
     json: bool,
 ) -> Result<Option<Arc<dyn shadow_core::tools::SandboxGate>>, ExitCode> {
-    match crate::sandbox_gate(config).await {
+    match crate::sandbox_gate(config, additional_dirs).await {
         Ok(sandbox) => Ok(sandbox),
         Err(e) => Err(fail(json, &e, 2)),
     }
@@ -2630,9 +2640,19 @@ fn resolve_session(
                 agent.set_compact_counter(shadow_core::compaction::last_compact_index(
                     &loaded.events,
                 ));
-                // Contract 232: the additional set rejoins slot, boundary
-                // and instruction layer under THIS assembly's trust stance.
-                crate::add_dir::restore_additional_dirs(agent, &loaded.events, project_trusted);
+                // Contract 232: the additional set REPLACES into slot and
+                // instruction layer under THIS assembly's trust stance
+                // (2026-10-03 review F-1 — the recorded truth, never a
+                // union); dropped roots surface as warnings (F-6).
+                let warnings = crate::add_dir::restore_additional_dirs(
+                    agent,
+                    &loaded.events,
+                    project_trusted,
+                    true,
+                );
+                for line in &warnings {
+                    err_out(format!("shadow: warning: {line}"));
+                }
                 Some((id.clone(), loaded.events))
             }
             Err(e) => {
@@ -3055,6 +3075,10 @@ fn compose_session_prompt(
     let combined;
     let project_context = if additional.is_empty() {
         project_context
+    } else if project_context.is_empty() {
+        // An empty frozen chain takes the additive tail verbatim (2026-10-03
+        // review F-22): no orphan blank line ahead of the layer.
+        additional.as_str()
     } else {
         combined = format!("{project_context}\n\n{additional}");
         combined.as_str()
@@ -3288,9 +3312,12 @@ pub(crate) fn skills_rescan(
 
 /// The root-set variant (contract 232): one scan per root (the session cwd
 /// first), name-level dedup with FIRST SEEN winning — a cwd-tree skill
-/// outranks a same-named additional-root skill by construction. Errors
-/// accumulate across roots; the trust hint rides the FIRST root only (one
-/// operator line, not one per root).
+/// outranks a same-named additional-root skill by construction. The GLOBAL
+/// skills directory rides the FIRST root only (2026-10-03 review F-7): the
+/// global tier is identical for every root, so re-scanning it per root
+/// multiplied both the I/O and the per-bad-skill warning lines by the root
+/// count. Errors accumulate across roots; the trust hint rides the FIRST
+/// root only (one operator line, not one per root).
 pub(crate) fn skills_rescan_roots(
     roots: &[std::path::PathBuf],
     global_dir: Option<&std::path::PathBuf>,
@@ -3300,7 +3327,12 @@ pub(crate) fn skills_rescan_roots(
     let mut errors = Vec::new();
     let mut untrusted_hint = None;
     for (index, root) in roots.iter().enumerate() {
-        let rescan = skills_rescan(root, global_dir.cloned(), trusted);
+        let global = if index == 0 {
+            global_dir.cloned()
+        } else {
+            None
+        };
+        let rescan = skills_rescan(root, global, trusted);
         merged.extend(rescan.skills);
         errors.extend(rescan.errors);
         if index == 0 {
@@ -3632,7 +3664,11 @@ pub async fn run(
     let (custom_specs, agent_warnings) =
         discover_agent_specs_for_profile(&cwd, global_agents_dir(), trusted, effective_profile);
     report_agent_spec_warnings(&agent_warnings);
-    let sandbox = match sandbox_or_exit(config.as_ref(), json).await {
+    // One slot for the session: created here and threaded to the sandbox
+    // gate AND the tool context (2026-10-03 review F-8 — the compiler
+    // forces the sharing at every assembly).
+    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let sandbox = match sandbox_or_exit(config.as_ref(), additional_dirs.clone(), json).await {
         Ok(sandbox) => sandbox,
         Err(code) => return code,
     };
@@ -3667,6 +3703,7 @@ pub async fn run(
         mode,
         rules,
         sandbox,
+        additional_dirs,
         config.as_ref(),
         web_search,
         accepts_images,
@@ -3852,13 +3889,11 @@ pub async fn run(
     if !seeded_dirs.is_empty() {
         let prompt = rebuild_prompt_for_late_toolset(&agent, &prompt_layers);
         agent.toolset_changed_rebuild(prompt);
-        if let Some(sid) = &session_id {
-            let last = crate::add_dir::last_workspace_dirs_snapshot(&store, sid);
-            if let Err(e) =
-                crate::add_dir::maybe_persist_snapshot(&store, sid, &seeded_dirs, last.as_deref())
-            {
-                err_out(format!("shadow: warning: {e}"));
-            }
+        if let Some(sid) = &session_id
+            && let Err(e) =
+                crate::add_dir::persist_workspace_dirs_snapshot(&store, sid, &seeded_dirs)
+        {
+            err_out(format!("shadow: warning: {e}"));
         }
     }
     // Contract 012 事件流 (review finding MC-4): the wiring failures ride
@@ -4443,6 +4478,82 @@ mod tests {
     fn temp_dir() -> (PathBuf, TempDirGuard) {
         let guard = TempDirGuard::new();
         (guard.path.clone(), guard)
+    }
+
+    #[test]
+    fn test_skills_rescan_roots_scan_global_tier_once() {
+        // 2026-10-03 review F-7: the global skills tier is identical for
+        // every root, so it rides the FIRST root only — the error count and
+        // the discovery set match the single-root scan exactly (the pre-fix
+        // shape multiplied both by the root count, one identical "skill
+        // skipped" line per root).
+        let (cwd, _guard) = temp_dir();
+        let extra = tempfile::tempdir().expect("additional root");
+        let global = tempfile::tempdir().expect("global dir");
+        let skill_dir = global.path().join("shared-skill");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: shared-skill\ndescription: shared\n---\nbody\n",
+        )
+        .expect("skill file");
+        // A BAD global skill: the per-root duplication the test must catch
+        // (an all-good fixture makes the error accounting vacuously equal).
+        let broken_dir = global.path().join("broken-skill");
+        std::fs::create_dir_all(&broken_dir).expect("broken skill dir");
+        std::fs::write(broken_dir.join("SKILL.md"), "no frontmatter here\n")
+            .expect("broken skill file");
+        let roots = [cwd.clone(), extra.path().to_path_buf()];
+        let global_path = global.path().to_path_buf();
+        let merged = super::skills_rescan_roots(&roots, Some(&global_path), true);
+        let single = super::skills_rescan(&cwd, Some(global_path), true);
+        assert_eq!(
+            merged.errors, single.errors,
+            "the global tier's errors appear once, not per root: {:?} vs {:?}",
+            merged.errors, single.errors
+        );
+        assert!(
+            !merged.errors.is_empty(),
+            "test precondition: the broken skill really errors (a vacuous \
+             fixture cannot catch per-root duplication)"
+        );
+        let shared: Vec<_> = merged
+            .skills
+            .iter()
+            .filter(|skill| skill.name == "shared-skill")
+            .collect();
+        assert_eq!(shared.len(), 1, "the global skill is discovered once");
+    }
+
+    #[test]
+    fn test_compose_prompt_empty_main_chain_takes_layer_verbatim() {
+        // 2026-10-03 review F-22: an empty frozen chain takes the additive
+        // tail verbatim — no orphan blank line ahead of the layer inside
+        // the <project-context> marker (the "\n\n" join is only for a
+        // NON-empty main chain).
+        let context = shadow_core::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        context
+            .additional_context
+            .set("# Project instructions from /added\n\nrule".to_owned());
+        let registry = std::sync::Arc::new(shadow_core::tooling::builtin_registry());
+        let provider: std::sync::Arc<dyn shadow_provider::Provider> =
+            std::sync::Arc::new(shadow_core::agent::ScriptedProvider::new("m", Vec::new()));
+        let agent = shadow_core::agent::AgentLoop::new(provider, registry, Arc::new(context));
+        let composed = super::compose_session_prompt(
+            &agent,
+            shadow_protocol::StartupProfile::Full,
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert!(
+            composed.contains(
+                "<project-context>\n# Project instructions from /added\n\nrule\n</project-context>"
+            ),
+            "the layer renders with no leading blank line: {composed}"
+        );
     }
 
     /// Loads a config from `dir`'s `shadow.toml` with an empty environment, so
@@ -7394,6 +7505,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&config),
             Some(web_search),
             false,
@@ -7432,6 +7544,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&config),
             web_search,
             false,
@@ -7516,6 +7629,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&config),
             None,
             false,
@@ -7537,6 +7651,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&project),
             None,
             false,
@@ -7561,6 +7676,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&invalid),
             None,
             false,
@@ -7578,6 +7694,7 @@ mod tests {
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
             None,
+            shadow_core::tools::AdditionalDirsSlot::default(),
             Some(&empty),
             None,
             false,

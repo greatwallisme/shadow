@@ -389,15 +389,6 @@ pub trait SandboxGate: Send + Sync + std::fmt::Debug {
     /// Resolves a path a tool wants to touch against the sandbox boundary.
     /// `Err` carries the boundary-violation description.
     fn check_path(&self, path: &Path) -> Result<(), String>;
-
-    /// Joins a canonicalized directory to the boundary's additional root
-    /// set (contract 232): the isolated modes admit the root in
-    /// `check_path` and mount it read-write on every execution; the
-    /// pass-through mode (LocalDirect) ignores the call — added directories
-    /// never CREATE a wall (the 权限域扩张 stance). Default no-op: gates
-    /// without a runtime-extensible root set (test doubles, wrappers) keep
-    /// their shape.
-    fn add_working_root(&self, _dir: &PathBuf) {}
 }
 
 /// The outcome of one sandboxed command execution.
@@ -593,17 +584,6 @@ impl CwdSlot {
 pub struct AdditionalDirsSlot(Arc<std::sync::RwLock<Vec<PathBuf>>>);
 
 impl AdditionalDirsSlot {
-    /// True when `dir` (compared as a normalized string) is already held.
-    #[must_use]
-    pub fn contains(&self, dir: &Path) -> bool {
-        let text = dir.to_string_lossy();
-        self.0.read().is_ok_and(|guard| {
-            guard
-                .iter()
-                .any(|held| held.to_string_lossy() == text.as_ref())
-        })
-    }
-
     /// Appends `dir` when new (string-normalized dedup), returning the set
     /// after the join. A poisoned lock RECOVERS through `into_inner` — the
     /// same one-panicked-holder discipline as the cwd slot.
@@ -621,6 +601,21 @@ impl AdditionalDirsSlot {
         guard.clone()
     }
 
+    /// Replaces the whole set (2026-10-03 review F-1): the restore face on
+    /// a session switch installs the TARGET session's recorded truth — a
+    /// union would leak the previous session's tool domain into the next
+    /// one, and there is no legitimate caller that wants keep-and-append
+    /// across a switch (the seed face unions onto a fresh assembly instead).
+    /// Returns the set after the replace.
+    pub fn replace(&self, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = dirs;
+        guard.clone()
+    }
+
     /// The current set snapshot (clone, so the read never holds the lock
     /// across the caller's work).
     #[must_use]
@@ -628,6 +623,17 @@ impl AdditionalDirsSlot {
         match self.0.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Runs `f` against the live set under the read lock (2026-10-03 review
+    /// F-19): hot-path consumers (the sandbox admission check runs on every
+    /// file-tool call) borrow instead of cloning. `f` must not write the
+    /// slot through another handle while borrowed.
+    pub fn read<R>(&self, f: impl FnOnce(&[PathBuf]) -> R) -> R {
+        match self.0.read() {
+            Ok(guard) => f(&guard),
+            Err(poisoned) => f(&poisoned.into_inner()),
         }
     }
 }

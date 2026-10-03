@@ -15,6 +15,7 @@ pub mod event;
 pub mod gitprobe;
 pub mod hashing;
 pub mod http;
+pub mod pathing;
 pub mod platform;
 pub mod question;
 pub mod redact;

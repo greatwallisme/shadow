@@ -1140,16 +1140,17 @@ impl SubagentRuntime {
         // Contract 232: the additional directories' instruction layer rides
         // AFTER the frozen snapshot — the 159/171 first-set-wins discipline
         // freezes the MAIN chain, the additive tail is runtime-extensible.
-        // The empty-slot gate keeps a feature-less session byte-identical.
+        // The empty-slot gate keeps a feature-less session byte-identical,
+        // and an empty main chain takes the layer verbatim (2026-10-03
+        // review F-22: no orphan blank line ahead of the additive tail).
         let frozen_context = self.context.project_context();
-        let project_context = if self.context.additional_context.is_empty() {
+        let additional = self.context.additional_context.get();
+        let project_context = if additional.is_empty() {
             frozen_context.to_owned()
+        } else if frozen_context.is_empty() {
+            additional
         } else {
-            format!(
-                "{}\n\n{}",
-                frozen_context,
-                self.context.additional_context.get()
-            )
+            format!("{frozen_context}\n\n{additional}")
         };
         let project_context = project_context.as_str();
         // The definition body rides the composer's own content-layer slot

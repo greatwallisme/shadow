@@ -575,6 +575,65 @@ impl SessionStore {
             .is_ok_and(|path| path.is_file())
     }
 
+    /// The wire version of one session's header (2026-10-03 review F-2
+    /// probe): persistence faces consult it so a snapshot the FILE cannot
+    /// speak (pre-v28 vocabulary — the append projection omits the line
+    /// for that file's version) surfaces as a warning instead of a silent
+    /// loss. A missing file (fresh session) reads as the current version,
+    /// the same default `header_version` uses for the append projection.
+    #[must_use]
+    pub fn session_wire_version(&self, session_id: &str) -> Option<u32> {
+        let path = self.session_path(session_id).ok()?;
+        Self::header_version(&path).ok()
+    }
+
+    /// The LAST `workspace_dirs_changed` snapshot across one session's
+    /// fork chain (2026-10-03 review F-10): the dedup baseline the
+    /// persistence faces compare against, without the full `resume` load
+    /// (chain splice, per-line migration, message reconstruction, mtime
+    /// touch). A raw per-file line scan, DESCENDANT-first — the chain
+    /// splice writes ancestor events ahead of the child's, so the nearest
+    /// file holding any snapshot wins with its own last line, the same
+    /// truth order `restore_workspace_dirs` reads. An unreadable file ends
+    /// the walk; a visited guard clamps a pathological self-parent cycle.
+    #[must_use]
+    pub fn last_workspace_dirs_snapshot(&self, session_id: &str) -> Option<Vec<String>> {
+        let mut cursor = Some(session_id.to_owned());
+        let mut visited = HashSet::new();
+        while let Some(id) = cursor {
+            if !visited.insert(id.clone()) {
+                break;
+            }
+            let path = self.sessions_dir().join(session_file_name(&id));
+            if let Some(found) = Self::scan_file_for_workspace_dirs(&path) {
+                return Some(found);
+            }
+            cursor = self.header(&id).ok().and_then(|header| header.parent_id);
+        }
+        None
+    }
+
+    /// The last `workspace_dirs_changed` line in ONE session file, parsed
+    /// raw (no migration transform — the kind is v28 vocabulary, so any
+    /// file containing it already speaks a shape this reader accepts).
+    fn scan_file_for_workspace_dirs(path: &Path) -> Option<Vec<String>> {
+        let file = fs::File::open(path).ok()?;
+        let mut last = None;
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
+                continue;
+            };
+            if let EventKind::WorkspaceDirsChanged { dirs } = event.kind {
+                last = Some(dirs);
+            }
+        }
+        last
+    }
+
     /// Freshens a session file's mtime to `now` (review F-4): resume is the
     /// moment a stale session returns to use, and the freshen makes mtime
     /// the cross-process liveness signal the sweep reads — the resumed
@@ -2269,22 +2328,6 @@ fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
     }
 }
 
-/// Scans one session file for the [`SessionFacts`] (contract 192).
-///
-/// The same read-side discipline as `read_session`: the size gate first, a
-/// torn trailing line (no closing newline, invalid JSON) is trimmed, and a
-/// mid-file invalid line is a genuine [`SessionError::Corrupt`]. Header AND
-/// event lines route through the contract's single migration transform
-/// ([`shadow_contract::migrate_session`], contract 034), so the list face
-/// and the load face can never disagree about an old file's lines. Since
-/// contract 194 the list face no longer hides a corrupt FILE — it lists it
-/// as a degraded row — but the scan still refuses to derive facts past the
-/// failing line, and mapping the error to the degraded row is the caller's.
-///
-/// # Errors
-///
-/// Returns [`SessionError::TooLarge`] / [`SessionError::Io`] /
-/// [`SessionError::Corrupt`] exactly as `read_session` does.
 /// Sums a directory tree's file sizes (the sweep's artifact accounting).
 /// Unreadable entries contribute what their siblings report — the number
 /// feeds a report, never a decision.
@@ -2324,6 +2367,22 @@ fn collect_line_hashes(line: &str, hashes: &mut HashSet<String>) {
     }
 }
 
+/// Scans one session file for the [`SessionFacts`] (contract 192).
+///
+/// The same read-side discipline as `read_session`: the size gate first, a
+/// torn trailing line (no closing newline, invalid JSON) is trimmed, and a
+/// mid-file invalid line is a genuine [`SessionError::Corrupt`]. Header AND
+/// event lines route through the contract's single migration transform
+/// ([`shadow_contract::migrate_session`], contract 034), so the list face
+/// and the load face can never disagree about an old file's lines. Since
+/// contract 194 the list face no longer hides a corrupt FILE — it lists it
+/// as a degraded row — but the scan still refuses to derive facts past the
+/// failing line, and mapping the error to the degraded row is the caller's.
+///
+/// # Errors
+///
+/// Returns [`SessionError::TooLarge`] / [`SessionError::Io`] /
+/// [`SessionError::Corrupt`] exactly as `read_session` does.
 fn read_list_facts(session_id: &str, path: &Path) -> Result<SessionFacts, SessionError> {
     if fs::metadata(path)
         .map_err(|source| SessionError::Io {
@@ -7045,6 +7104,105 @@ mod tests {
         assert_eq!(
             SessionStore::header_version(&missing).expect("reads"),
             shadow_protocol::CURRENT_SESSION_VERSION
+        );
+    }
+
+    #[test]
+    fn test_last_workspace_dirs_snapshot_scans_chain_descendant_first() {
+        // 2026-10-03 review F-10: the baseline read is a raw per-file scan,
+        // descendant-first — a fork child with no own snapshot answers with
+        // its parent's line (the chain splice puts ancestor events first,
+        // so the nearest file holding any snapshot wins), and a child with
+        // its OWN snapshot outranks the parent's.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates parent");
+        let dir_a = root.join("a");
+        std::fs::create_dir_all(&dir_a).expect("a");
+        store
+            .append_batch(
+                &parent,
+                &[Event {
+                    seq: 0,
+                    ts: chrono::Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::WorkspaceDirsChanged {
+                        dirs: vec![dir_a.to_string_lossy().into_owned()],
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("snapshot lands");
+        let fork_at = store
+            .resume(&parent)
+            .ok()
+            .and_then(|loaded| loaded.events.last().map(|event| event.seq));
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", fork_at)
+            .expect("forks");
+        assert_eq!(
+            store.last_workspace_dirs_snapshot(&child),
+            Some(vec![dir_a.to_string_lossy().into_owned()]),
+            "the child answers with the parent's snapshot"
+        );
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_b).expect("b");
+        store
+            .append_batch(
+                &child,
+                &[Event {
+                    seq: 0,
+                    ts: chrono::Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::WorkspaceDirsChanged {
+                        dirs: vec![dir_b.to_string_lossy().into_owned()],
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("child snapshot lands");
+        assert_eq!(
+            store.last_workspace_dirs_snapshot(&child),
+            Some(vec![dir_b.to_string_lossy().into_owned()]),
+            "the child's own snapshot outranks the parent's"
+        );
+        assert_eq!(
+            store.last_workspace_dirs_snapshot(&parent),
+            Some(vec![dir_a.to_string_lossy().into_owned()]),
+            "the parent still answers with its own line"
+        );
+    }
+
+    #[test]
+    fn test_session_wire_version_reads_the_real_header() {
+        // The F-2 probe: a real file answers with its own header version —
+        // a downgraded header reads as that vintage, not as current.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        assert_eq!(
+            store.session_wire_version(&id),
+            Some(shadow_protocol::CURRENT_SESSION_VERSION)
+        );
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let body = std::fs::read_to_string(&path).expect("reads");
+        let patched = body.replacen(
+            &format!("\"version\":{}", shadow_protocol::CURRENT_SESSION_VERSION),
+            "\"version\":27",
+            1,
+        );
+        std::fs::write(&path, patched).expect("writes the downgraded header");
+        assert_eq!(store.session_wire_version(&id), Some(27));
+        // A missing file defaults to CURRENT — the same append-projection
+        // default `header_version` documents (a fresh session's first
+        // batch is never downgraded).
+        assert_eq!(
+            store.session_wire_version("no-such-id"),
+            Some(shadow_protocol::CURRENT_SESSION_VERSION)
         );
     }
 

@@ -398,8 +398,24 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         }
     }
 
+    // ---- recompose: the additional directories' instruction layer ------
+    // 2026-10-03 review F-4: the added roots' watcher exists precisely so
+    // an edited AGENTS.md/CLAUDE.md reaches the prompt — a skills-only
+    // recompose left the slot text frozen at the `/add-dir` moment. The
+    // layer re-composes over the CURRENT root set on every apply round and
+    // a text change joins the rebuild condition (an empty set also clears
+    // a stale layer, the slot's own truth).
+    let additional_dirs = face.tool_context.additional_dirs.get();
+    let (additional_layer, layer_warnings) =
+        crate::add_dir::compose_additional_layer(&additional_dirs, face.project_trusted);
+    for warning in &layer_warnings {
+        outcome.warnings.push(warning.clone());
+    }
+    let additional_layer_changed = face.tool_context.additional_context.get() != additional_layer;
+    face.tool_context.additional_context.set(additional_layer);
+
     // ---- apply: prompt rebuild (skills / agents layers moved) -----------
-    if skills_changed || agents_changed {
+    if skills_changed || agents_changed || additional_layer_changed {
         match face.layers.clone() {
             Some(mut layers) => {
                 if skills_changed {
@@ -2048,5 +2064,51 @@ mod tests {
             names.contains(&"review-skill"),
             "the cwd tree stays scanned: {names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reload_recomposes_additional_instruction_layer() {
+        // 2026-10-03 review F-4: the added roots' watcher exists precisely
+        // so an edited AGENTS.md reaches the prompt — the apply round
+        // re-composes the layer from the CURRENT root trees and a text
+        // change joins the rebuild condition (prompt_changed), instead of
+        // leaving the slot text frozen at the /add-dir moment.
+        const GUIDANCE_V1: &str = "additional guidance v1\n";
+        const GUIDANCE_V2: &str = "additional guidance v2\n";
+        let (cwd, _guard) = temp_root();
+        let additional = tempfile::tempdir().expect("additional root");
+        write(&additional.path().join("AGENTS.md"), GUIDANCE_V1);
+        let (agent, context) = build_session(&cwd);
+        // The /add-dir shape: the join composes the layer over the roots.
+        context
+            .additional_dirs
+            .insert(additional.path().to_path_buf());
+        let (layer, warnings) =
+            crate::add_dir::compose_additional_layer(&context.additional_dirs.get(), true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        context.additional_context.set(layer);
+        let baseline = adopt_baseline(&agent, &context).await;
+        // The tree edit the watcher detects.
+        write(&additional.path().join("AGENTS.md"), GUIDANCE_V2);
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        let recomposed = context.additional_context.get();
+        assert!(
+            recomposed.contains("additional guidance v2"),
+            "the edited guidance reaches the slot: {recomposed:?}"
+        );
+        assert!(
+            !recomposed.contains("v1"),
+            "the stale text is gone: {recomposed:?}"
+        );
+        assert!(
+            outcome.prompt_changed,
+            "the layer change drives the rebuild: {outcome:?}"
+        );
+        // An empty root set also CLEARS the layer (the slot's own truth) —
+        // never a stale tail after the roots are gone.
+        let (empty_layer, _warnings) = crate::add_dir::compose_additional_layer(&[], true);
+        context.additional_context.set(empty_layer);
+        assert!(context.additional_context.get().is_empty());
     }
 }

@@ -267,7 +267,10 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // shared pipeline): the shared factory in `run` assembles the context
     // so this entry point cannot drift from `run`. Sandbox init failure
     // surfaces explicitly.
-    let sandbox = match crate::sandbox_gate(config.as_ref()).await {
+    // One slot for the session: threaded to the sandbox gate AND the tool
+    // context (2026-10-03 review F-8).
+    let additional_dirs = shadow_core::tools::AdditionalDirsSlot::default();
+    let sandbox = match crate::sandbox_gate(config.as_ref(), additional_dirs.clone()).await {
         Ok(sandbox) => sandbox,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));
@@ -312,6 +315,7 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         mode,
         rules,
         sandbox,
+        additional_dirs,
         config.as_ref(),
         web_search,
         accepts_images,

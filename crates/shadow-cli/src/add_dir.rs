@@ -24,6 +24,12 @@ pub(crate) enum AddDirError {
     /// additional directory (CC `alreadyInWorkingDirectory` — idempotent
     /// rejection, never a duplicate join).
     AlreadyInDomain(PathBuf),
+    /// The target's spelling is not representable as wire text
+    /// (2026-10-03 review F-12): the snapshot rides the session JSONL as
+    /// `Vec<String>`, so a lossy `to_string_lossy` join would corrupt the
+    /// recorded name and silently drop it on the next restore — a
+    /// classified rejection at the gate beats a lossy record.
+    NotUtf8(PathBuf),
 }
 
 impl AddDirError {
@@ -33,35 +39,32 @@ impl AddDirError {
             Self::AlreadyInDomain(path) => {
                 format!("Already within a working directory: {}", path.display())
             }
+            Self::NotUtf8(path) => format!("not a valid UTF-8 path: {}", path.display()),
         }
     }
 }
 
-/// True when `target` is `root` itself or lives underneath it (the CC
-/// `pathInWorkingPath` containment check, string-normalized).
-fn within(target: &Path, root: &Path) -> bool {
-    let target = target.to_string_lossy();
-    let mut root = root.to_string_lossy().into_owned();
-    if root.ends_with(std::path::MAIN_SEPARATOR) {
-        root.pop();
-    }
-    target.as_ref() == root.as_str()
-        || target
-            .strip_prefix(root.as_str())
-            .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
-}
-
 /// Resolves and validates one `/add-dir` argument (contract 232): the
 /// `/cd` resolution gate verbatim (`~` expansion, relative resolve,
-/// canonicalize, directory), then the domain checks — inside the session
-/// cwd or a held additional directory is an idempotent rejection.
+/// canonicalize, directory), the UTF-8 representability gate, then the
+/// domain checks — inside the session cwd or a held additional directory
+/// is an idempotent rejection. Containment is shadow-protocol's single
+/// lexical predicate (2026-10-03 review F-14: one shape for the CLI gate
+/// and the sandbox admission, never two verdicts for one boundary).
 pub(crate) fn resolve_add_dir_target(
     session_cwd: &Path,
     held: &[PathBuf],
     arg: &str,
 ) -> Result<PathBuf, AddDirError> {
     let target = crate::cd::resolve_cd_target(session_cwd, arg).map_err(AddDirError::Resolve)?;
-    if within(&target, session_cwd) || held.iter().any(|root| within(&target, root)) {
+    if target.to_str().is_none() {
+        return Err(AddDirError::NotUtf8(target));
+    }
+    let inside = shadow_protocol::pathing::path_within(&target, session_cwd)
+        || held
+            .iter()
+            .any(|root| shadow_protocol::pathing::path_within(&target, root));
+    if inside {
         return Err(AddDirError::AlreadyInDomain(target));
     }
     Ok(target)
@@ -109,10 +112,6 @@ pub(crate) struct AddDirOutcome {
     pub notices: Vec<String>,
     /// Warning lines (hook failure, instruction-load failure, warm-up).
     pub warnings: Vec<String>,
-    /// Whether the route arm must arm an extension watcher for the new
-    /// root (always true on a Full session; the caller skips under
-    /// Minimal, where no watcher machinery is armed).
-    pub arm_watcher: bool,
 }
 
 /// Applies one `/add-dir` round (contract 232): the slot join with the
@@ -139,9 +138,8 @@ pub(crate) async fn apply_session_add_dir(
             dirs
         }
     };
-    if let Some(gate) = agent.tool_context().sandbox.as_ref() {
-        gate.add_working_root(&target);
-    }
+    // The sandbox boundary reads the SAME slot (2026-10-03 review F-8: one
+    // source — the gate holds the slot clone, no paired second write).
     let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
     warnings.extend(layer_warnings);
     agent.tool_context().additional_context.set(layer);
@@ -165,7 +163,6 @@ pub(crate) async fn apply_session_add_dir(
         dirs,
         notices,
         warnings,
-        arm_watcher: true,
     }
 }
 
@@ -200,43 +197,47 @@ pub(crate) fn workspace_dirs_snapshot_event(dirs: &[PathBuf]) -> shadow_protocol
     }
 }
 
-/// Reads the LAST recorded snapshot for a session (the dedup baseline the
-/// apply face compares against, so an unchanged set never rewrites the same
-/// truth). `None` when the store cannot be read or no snapshot exists.
-#[must_use]
-pub(crate) fn last_workspace_dirs_snapshot(
-    store: &shadow_rollout::SessionStore,
-    session_id: &str,
-) -> Option<Vec<String>> {
-    let loaded = store.resume(session_id).ok()?;
-    loaded
-        .events
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            shadow_protocol::EventKind::WorkspaceDirsChanged { dirs } => Some(dirs.clone()),
-            _ => None,
-        })
-}
-
-/// Persists the snapshot when the set is non-empty and differs from the
-/// last recorded one (an unchanged set never rewrites the same truth). The
-/// failure is a warning, never a session error — the wire record is the
-/// RESUME convenience, the in-memory set is already live.
-pub(crate) fn maybe_persist_snapshot(
+/// Persists the full-set snapshot (2026-10-03 review F-16 fold): baseline
+/// read, change check and append in ONE face, so no write site can forget
+/// the dedup baseline — and the baseline read is the store's raw chain
+/// scan, not a full `resume` load (F-10). The failure is a warning, never
+/// a session error — the wire record is the RESUME convenience, the
+/// in-memory set is already live. One classified refusal (F-2): a file
+/// whose header predates the snapshot vocabulary would have the line
+/// silently omitted by the append projection, so the face refuses with the
+/// reason instead of reporting a success the next resume will not honor.
+pub(crate) fn persist_workspace_dirs_snapshot(
     store: &shadow_rollout::SessionStore,
     session_id: &str,
     dirs: &[PathBuf],
-    last_recorded: Option<&[String]>,
 ) -> Result<(), String> {
     if dirs.is_empty() {
         return Ok(());
+    }
+    match store.session_wire_version(session_id) {
+        Some(version) if version >= shadow_protocol::SESSION_VERSION_WORKSPACE_DIRS => {}
+        Some(version) => {
+            return Err(format!(
+                "session file speaks wire v{version}; the workspace-dirs snapshot needs \
+                 v{} — the set will not survive resume",
+                shadow_protocol::SESSION_VERSION_WORKSPACE_DIRS
+            ));
+        }
+        None => {
+            return Err(
+                "session file unreadable; the workspace-dirs snapshot cannot be recorded"
+                    .to_owned(),
+            );
+        }
     }
     let words: Vec<String> = dirs
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
-    if last_recorded.is_some_and(|recorded| recorded == words.as_slice()) {
+    if store
+        .last_workspace_dirs_snapshot(session_id)
+        .is_some_and(|recorded| recorded == words)
+    {
         return Ok(());
     }
     store
@@ -245,10 +246,11 @@ pub(crate) fn maybe_persist_snapshot(
 }
 
 /// Joins one raw entry (a flag value or a config-key value) into the set:
-/// resolution + domain validation, then the slot insert and the sandbox
-/// root extension. Returns the canonical target, or the operator-facing
-/// rejection (surfaced as a warning line — a bad seed never blocks
-/// startup).
+/// resolution + domain validation, then the slot insert. Returns the
+/// canonical target, or the operator-facing rejection (surfaced as a
+/// warning line — a bad seed never blocks startup). The sandbox boundary
+/// needs no separate write: it reads the same slot (2026-10-03 review
+/// F-8).
 pub(crate) fn join_seed_entry(
     context: &shadow_core::ToolContext,
     raw: &str,
@@ -257,9 +259,6 @@ pub(crate) fn join_seed_entry(
     let held = context.additional_dirs.get();
     let target = resolve_add_dir_target(&cwd, &held, raw).map_err(|e| e.message())?;
     context.additional_dirs.insert(target.clone());
-    if let Some(gate) = context.sandbox.as_ref() {
-        gate.add_working_root(&target);
-    }
     Ok(target)
 }
 
@@ -308,61 +307,70 @@ pub(crate) fn seed_additional_dirs(
 }
 
 /// Restores the additional set from a resume's loaded events (contract
-/// 232): slot + sandbox boundary re-join, then the instruction layer
-/// composed over the surviving roots with the caller's project-trust
-/// stance. The last-snapshot scan itself is [`restore_workspace_dirs`];
-/// this is the face every resume path calls so a resumed session's tool
-/// domain and prompt layer match the paused one.
+/// 232): slot REPLACE (2026-10-03 review F-1 — the target session's
+/// recorded truth, never a union with the previous session's leftovers),
+/// then the instruction layer composed over the surviving roots with the
+/// caller's project-trust stance (`compose_layer = false` for the
+/// pure-state faces whose caller recomposes over the seeded union). The
+/// layer is SET unconditionally — an empty restore must also clear a
+/// stale layer, the same truth the slot follows.
 pub(crate) fn restore_additional_dirs(
     agent: &AgentLoop,
     events: &[shadow_protocol::Event],
     project_trusted: bool,
-) -> Vec<PathBuf> {
-    restore_additional_dirs_ctx(agent.tool_context(), events, project_trusted)
+    compose_layer: bool,
+) -> Vec<String> {
+    restore_additional_dirs_ctx(agent.tool_context(), events, project_trusted, compose_layer)
 }
 
-/// The context-facing restore (the serve face): slot + boundary + layer
-/// over a bare tool context.
+/// The context-facing restore (the serve face): slot replace + layer over
+/// a bare tool context.
 pub(crate) fn restore_additional_dirs_ctx(
     context: &shadow_core::ToolContext,
     events: &[shadow_protocol::Event],
     project_trusted: bool,
-) -> Vec<PathBuf> {
-    let restored = restore_workspace_dirs(events);
-    for dir in &restored {
-        context.additional_dirs.insert(dir.clone());
-        if let Some(gate) = context.sandbox.as_ref() {
-            gate.add_working_root(dir);
-        }
-    }
-    if !restored.is_empty() {
-        let (layer, _warnings) = compose_additional_layer(&restored, project_trusted);
+    compose_layer: bool,
+) -> Vec<String> {
+    let (dirs, mut warnings) = restore_workspace_dirs(events);
+    // The boundary reads the same slot (F-8) — no paired gate write.
+    context.additional_dirs.replace(dirs.clone());
+    if compose_layer {
+        let (layer, layer_warnings) = compose_additional_layer(&dirs, project_trusted);
+        warnings.extend(layer_warnings);
         context.additional_context.set(layer);
     }
-    restored
+    warnings
 }
 
 /// Restores the additional set from a session's event stream (contract
 /// 232): the LAST `workspace_dirs_changed` snapshot is the single truth.
 /// Entries that no longer resolve on disk are dropped (a deleted directory
-/// cannot mount and every tool call would boundary-reject); the caller
-/// surfaces the surviving set. Pre-v28 sessions carry no snapshot and
-/// restore empty — the pure-additive kind needs no vintage gate.
+/// cannot mount and every tool call would boundary-reject) — each drop
+/// lands in the returned warning lines (2026-10-03 review F-6). Pre-v28
+/// sessions carry no snapshot and restore empty — the pure-additive kind
+/// needs no vintage gate.
 #[must_use]
-pub(crate) fn restore_workspace_dirs(events: &[shadow_protocol::Event]) -> Vec<PathBuf> {
+pub(crate) fn restore_workspace_dirs(
+    events: &[shadow_protocol::Event],
+) -> (Vec<PathBuf>, Vec<String>) {
     let last = events.iter().rev().find_map(|event| match &event.kind {
         shadow_protocol::EventKind::WorkspaceDirsChanged { dirs } => Some(dirs),
         _ => None,
     });
-    last.map_or_else(Vec::new, |words| {
-        words
-            .iter()
-            .filter_map(|word| match Path::new(word).canonicalize() {
-                Ok(path) => Some(crate::cd::strip_windows_verbatim(path)),
-                Err(_) => None,
-            })
-            .collect()
-    })
+    let Some(words) = last else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut dirs = Vec::new();
+    let mut warnings = Vec::new();
+    for word in words {
+        match Path::new(word).canonicalize() {
+            Ok(path) => dirs.push(crate::cd::strip_windows_verbatim(path)),
+            Err(_) => warnings.push(format!(
+                "additional directory dropped on resume: {word} no longer resolves"
+            )),
+        }
+    }
+    (dirs, warnings)
 }
 
 #[cfg(test)]
@@ -615,8 +623,12 @@ mod tests {
         if let Ok(sandbox) = shadow_sandbox::Sandbox::init(config).await {
             let mut context =
                 shadow_core::ToolContext::new(boot.path().to_path_buf(), std::env::temp_dir());
-            let gate: std::sync::Arc<shadow_sandbox::CoreSandboxGate> =
-                std::sync::Arc::new(shadow_sandbox::CoreSandboxGate::new(sandbox));
+            // The gate holds the CONTEXT's slot (2026-10-03 review F-8): a
+            // plain slot insert IS the boundary extension — no second write
+            // face exists to forget.
+            let gate: std::sync::Arc<shadow_sandbox::CoreSandboxGate> = std::sync::Arc::new(
+                shadow_sandbox::CoreSandboxGate::new(sandbox, context.additional_dirs.clone()),
+            );
             context.sandbox =
                 Some(std::sync::Arc::clone(&gate)
                     as std::sync::Arc<dyn shadow_core::tools::SandboxGate>);
@@ -631,10 +643,8 @@ mod tests {
                 "before the join the additional tree is outside the mounts"
             );
             context
-                .sandbox
-                .as_ref()
-                .expect("gate")
-                .add_working_root(&additional.path().to_path_buf());
+                .additional_dirs
+                .insert(additional.path().to_path_buf());
             assert!(
                 context
                     .sandbox
@@ -766,12 +776,13 @@ mod tests {
         let b = root.join("b");
         std::fs::create_dir_all(&a).expect("a");
         std::fs::create_dir_all(&b).expect("b");
-        maybe_persist_snapshot(&store, &session_id, std::slice::from_ref(&a), None)
+        persist_workspace_dirs_snapshot(&store, &session_id, std::slice::from_ref(&a))
             .expect("the first snapshot lands");
-        maybe_persist_snapshot(&store, &session_id, &[a.clone(), b.clone()], None)
+        persist_workspace_dirs_snapshot(&store, &session_id, &[a.clone(), b.clone()])
             .expect("the second snapshot lands");
         let loaded = store.resume(&session_id).expect("resumes");
-        let restored = restore_workspace_dirs(&loaded.events);
+        let (restored, warnings) = restore_workspace_dirs(&loaded.events);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(restored, vec![a, b], "the last snapshot is the truth");
     }
 
@@ -787,14 +798,16 @@ mod tests {
             .expect("creates");
         let dir = root.join("inherited");
         std::fs::create_dir_all(&dir).expect("dir");
-        maybe_persist_snapshot(&store, &parent, std::slice::from_ref(&dir), None)
+        persist_workspace_dirs_snapshot(&store, &parent, std::slice::from_ref(&dir))
             .expect("the snapshot lands");
         let parent_loaded = store.resume(&parent).expect("parent resumes");
         let fork_at = parent_loaded.events.last().map(|event| event.seq);
         let child = store.fork(&parent, "m", fork_at).expect("forks");
         let loaded = store.resume(&child).expect("child resumes");
+        let (restored, warnings) = restore_workspace_dirs(&loaded.events);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
-            restore_workspace_dirs(&loaded.events),
+            restored,
             vec![dir],
             "the parent prefix carries the snapshot into the child"
         );
@@ -814,7 +827,175 @@ mod tests {
             },
             origin: None,
         }];
-        assert!(restore_workspace_dirs(&events).is_empty());
+        let (restored, warnings) = restore_workspace_dirs(&events);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn test_resume_replaces_set_never_unions_across_switch() {
+        // 2026-10-03 review F-1: a session switch installs the TARGET
+        // session's recorded truth — the previous session's roots never
+        // leak into the next one, and an empty target clears both the slot
+        // and the layer.
+        let context = shadow_core::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        let previous = std::env::temp_dir().join("shadow-switch-previous");
+        context.additional_dirs.insert(previous.clone());
+        context.additional_context.set("STALE LAYER".to_owned());
+        let (kept, _guard) = temp_root("switch");
+        let target = kept.join("target-tree");
+        std::fs::create_dir_all(&target).expect("target dir");
+        let snapshot = shadow_protocol::Event {
+            seq: 1,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "workspace".to_owned(),
+            kind: shadow_protocol::EventKind::WorkspaceDirsChanged {
+                dirs: vec![target.to_string_lossy().into_owned()],
+            },
+            origin: None,
+        };
+        let warnings =
+            restore_additional_dirs_ctx(&context, std::slice::from_ref(&snapshot), true, true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            context.additional_dirs.get(),
+            vec![target],
+            "the target session's set REPLACES, never unions"
+        );
+        // The empty recorded set clears BOTH faces — the stale layer cannot
+        // survive a switch into a snapshot-less session.
+        context.additional_dirs.insert(previous.clone());
+        context.additional_context.set("STALE LAYER".to_owned());
+        let warnings = restore_additional_dirs_ctx(&context, &[], true, true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            context.additional_dirs.get().is_empty(),
+            "an empty restore empties the slot"
+        );
+        assert!(
+            context.additional_context.get().is_empty(),
+            "an empty restore clears the layer"
+        );
+    }
+
+    #[test]
+    fn test_restore_warns_on_unresolvable_root() {
+        // 2026-10-03 review F-6: a dropped root is an operator-facing
+        // warning line, never a silent shrink of the tool domain.
+        let (kept, _guard) = temp_root("warn");
+        let live = kept.join("live");
+        std::fs::create_dir_all(&live).expect("live dir");
+        let snapshot = shadow_protocol::Event {
+            seq: 1,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "workspace".to_owned(),
+            kind: shadow_protocol::EventKind::WorkspaceDirsChanged {
+                dirs: vec![
+                    kept.join("vanished").to_string_lossy().into_owned(),
+                    live.to_string_lossy().into_owned(),
+                ],
+            },
+            origin: None,
+        };
+        let (restored, warnings) = restore_workspace_dirs(std::slice::from_ref(&snapshot));
+        assert_eq!(restored, vec![live], "the resolvable root survives");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the vanished root warns once: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("no longer resolves"),
+            "the warning names the failure: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_persist_refuses_pre_v28_header_with_reason() {
+        // 2026-10-03 review F-2: a file whose header predates the snapshot
+        // vocabulary would have the line silently omitted by the append
+        // projection — the persist face refuses with the reason instead of
+        // reporting a success the next resume will not honor.
+        let (root, _guard) = temp_root("vintage");
+        let store = shadow_rollout::SessionStore::new(root.join(".shadow"));
+        let session_id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let path = store
+            .sessions_dir()
+            .join(shadow_rollout::session_file_name(&session_id));
+        let body = std::fs::read_to_string(&path).expect("reads");
+        std::fs::write(
+            &path,
+            body.replacen(
+                &format!("\"version\":{}", shadow_protocol::CURRENT_SESSION_VERSION),
+                "\"version\":27",
+                1,
+            ),
+        )
+        .expect("downgrades the header");
+        let dir = root.join("late-tree");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let error =
+            persist_workspace_dirs_snapshot(&store, &session_id, std::slice::from_ref(&dir))
+                .expect_err("a pre-v28 file refuses the snapshot");
+        assert!(
+            error.contains("wire v27"),
+            "the refusal names the vintage: {error}"
+        );
+    }
+
+    #[test]
+    fn test_persist_idempotent_on_unchanged_set() {
+        // The F-16 fold keeps the dedup baseline: the same set never
+        // rewrites the same truth (one snapshot line, not two).
+        let (root, _guard) = temp_root("dedup");
+        let store = shadow_rollout::SessionStore::new(root.join(".shadow"));
+        let session_id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let dir = root.join("held");
+        std::fs::create_dir_all(&dir).expect("dir");
+        persist_workspace_dirs_snapshot(&store, &session_id, std::slice::from_ref(&dir))
+            .expect("the first write lands");
+        persist_workspace_dirs_snapshot(&store, &session_id, std::slice::from_ref(&dir))
+            .expect("the unchanged set is a no-op");
+        let loaded = store.resume(&session_id).expect("resumes");
+        let snapshots = loaded
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    shadow_protocol::EventKind::WorkspaceDirsChanged { .. }
+                )
+            })
+            .count();
+        assert_eq!(snapshots, 1, "one truth line, not two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_add_dir_rejects_non_utf8_target() {
+        // 2026-10-03 review F-12: the snapshot rides the JSONL as text, so
+        // a non-UTF-8 directory is a classified rejection at the gate —
+        // never a lossy record that silently vanishes on the next restore.
+        // The raw bytes reach the gate through a symlink: the ARG is wire
+        // text, but `canonicalize` resolves through the link into an
+        // OsString the JSONL could not faithfully carry.
+        use std::os::unix::ffi::OsStrExt;
+        let (root, _guard) = temp_root("utf8");
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name"));
+        std::fs::create_dir_all(&raw).expect("creates the raw-named dir");
+        std::os::unix::fs::symlink(&raw, root.join("link")).expect("symlink creates");
+        let error = resolve_add_dir_target(&root, &[], "link")
+            .err()
+            .unwrap_or_else(|| panic!("the raw target rejects"));
+        assert!(
+            error.message().contains("not a valid UTF-8 path"),
+            "the gate names the failure: {}",
+            error.message()
+        );
     }
 
     #[test]

@@ -1070,12 +1070,12 @@ impl AgentLoop {
 
     /// Joins a canonicalized directory to the session's additional
     /// working-directory set (contract 232; the caller is the idle-only
-    /// apply face, which owns validation, the sandbox root extension, the
-    /// prompt rebuild and the wire snapshot). The set append happens
-    /// FIRST, then the `dir_added` face fires awaited with the full set —
-    /// the same shape as [`Self::set_working_dir`]: the hook failure
-    /// surfaces through the `Err` arm as a warning-line source while the
-    /// join itself stands.
+    /// apply face, which owns validation, the prompt rebuild and the wire
+    /// snapshot — the sandbox boundary reads the same slot, so the join
+    /// alone extends it). The set append happens FIRST, then the
+    /// `dir_added` face fires awaited with the full set — the same shape
+    /// as [`Self::set_working_dir`]: the hook failure surfaces through the
+    /// `Err` arm as a warning-line source while the join itself stands.
     pub async fn add_working_dir(
         &self,
         dir: std::path::PathBuf,
