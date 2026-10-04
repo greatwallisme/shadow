@@ -1,200 +1,153 @@
-# 审核报告：shadow-tui
+# 审核报告：shadow-tui（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-23 |
-| 审核方式 | 静态逐文件通读（生产代码全量 + 内联测试抽样核对）+ 全仓调用点计数（含 pub 面「crate 外零消费者」逐一核实）+ 运行验证：`cargo test -p shadow-tui`、`cargo clippy -p shadow-tui --all-targets`、`agent-spec lifecycle --code crates/shadow-tui specs/shadow-010-*.spec.md` 与 `specs/shadow-011-*.spec.md` |
-| crate 规模 | 19,256 LOC / 13 文件；`render/mod.rs` 单文件 14,175 行（生产 ~6.2k + 内联测试 ~8k），其余 12 文件合计 ~5.1k |
-| 依赖位置 | 仅依赖 `shadow-protocol`（已核实无 core/cli/server 反向依赖）；全仓唯一消费方是 **shadow-cli**，且只落在 `completion.rs` + `interactive.rs` 两个文件 |
-| 合约 | 010（框架）、011（环境适配）、189（AskUserQuestion 的 TUI 面）、219（queued/running 三态的 TUI 面）；另承载 131/137/141/142/151/153/169/183/190/192/193/199/204/212/213/214/217 等合约的渲染投影 |
-| 需求追溯 | REQ-SHADOW-009（010/011 `satisfies`）、REQ-SHADOW-004 |
-| 审核范围 | `src/**` 全部文件、crate `CLAUDE.md`、spec 010/011/189/219 的 TUI 场景、全仓消费点、shadow-cli 的接线面（`interactive.rs` / `completion.rs` / `lib.rs`） |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码 + 旧 finding 逐条复核 + shadow-cli 接线面核对；未跑 cargo） |
+| crate 规模 | 20,904 LOC / 12 文件；`render/mod.rs` 单文件 15,781 行（生产 ~6.4k + 内联测试 ~9.3k，369 个 `#[test]`，较旧报告 +30） |
+| 依赖位置 | 依赖 `shadow-protocol` + **`shadow-core`（新）** + ratatui/crossterm/tokio/chrono/pulldown-cmark/unicode-width/serde_json/thiserror/libc；全仓唯一消费方仍是 shadow-cli（`interactive.rs`/`completion.rs`） |
+| 参照合约 | 010/011（框架、环境适配）、130/131/132（键盘/视觉/输入）、140/141/142/149/151/152/167/169/174/175/176/177/182/183/185/189/192/195/196/212/213/214/219/232 的 TUI 渲染投影面 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁（test/clippy/fmt/lifecycle）；未做 tmux 实机渲染冒烟；未逐条跑 `agent-spec lifecycle`；未审 shadow-cli `interactive.rs` 11k 行事件循环的逐行语义（仅审其与 shadow-tui 的接线面）；未审 `render/markdown.rs`/`question.rs` 全部内联测试 |
 
-## 结论
+## 0. 结论摘要
 
-**分层本身是干净的、渲染主体的工程质量很高**：TUI 不做业务决策的边界守得住（无 core/cli/server 导入，`Model::apply` 是穷尽 match 的全量投影），生产代码零 `unwrap()/todo!()/unimplemented!()`，CJK 列宽、缓存失效、测高与绘制单源都有成体系的守卫测试；`cargo test -p shadow-tui` 339 passed/0 failed，clippy 零警告，010/011 两条 spec 的 lifecycle 全 pass。
+**渲染主体工程质量依旧很高，但工程债务几乎原样留存**：TUI 不决策的边界（`Model::apply` 无通配臂的穷尽 match，`render/mod.rs:2811` 起，末尾 `DebugTrace` 臂 `:3252`，无 `_ => {}`）、CJK 列宽、测高/绘制单源、缓存失效守卫、模态纪律、`TerminalGuard` 的 panic 恢复都经得起复核。但 2026-09-23 旧报告的 10 条 finding **全部仍然存在**（仅行号漂移），其中 TU-1/TU-3（011 三条 env-robustness 场景绑在零消费者 helper 上、三条「集成」场景以单元/代理测试冒充）性质最重——它们让「按 spec 评估 TUI 鲁棒性」系统性高估。本轮另发现两处**新**问题：crate 新增 `shadow-core` 依赖边（改变了旧报告的「仅依赖 shadow-protocol」结论与分层叙事），以及 213 子代理实时视图的**全缓冲每帧重建 + 松散内存上界**。
 
-问题集中在**「契约场景挂在生产不接线的抽象上」**与**「写而不读的残留状态」**两类，性质与 `doc/review/shadow-sanitize.md` 的 SN-1/SN-2 同型：
+| 编号 | 严重度 | 一句话 | 位置 | 状态 |
+| --- | --- | --- | --- | --- |
+| TU-1 | **P1** | 011 SIGHUP/SIGWINCH/EOF 三场景绑在生产零消费者的纯 helper 上，测试同义反复 | `env/signal.rs:23,31,40`；`shadow-cli/src/interactive.rs:1015` | 旧 finding，仍存在 |
+| TU-2 | P2 | `OutputRouter` 生产零消费者，011「交互输出走 stderr」实现面与决策面脱钩 | `env/mod.rs:191`；`shadow-cli/src/lib.rs:263` | 旧 finding，仍存在 |
+| TU-3 | P2 | 三条「集成」场景以单元/代理测试冒充（PTY e2e / 冷启动 300ms / 退出恢复终端） | `render/mod.rs:7979,8265,8308` | 旧 finding，仍存在 |
+| TU-4 | P2 | `Model` 四处写而不读状态，`tool_index` 随会话无界增长且文档与实现相反 | `render/mod.rs:1993,1841,1038,321` | 旧 finding，仍存在 |
+| TU-5 | P3 | 真死代码 `preview_report` / `caret_position` 仅测试引用 | `render/mod.rs:4263,149` | 旧 finding，仍存在 |
+| TU-6 | P3 | 未使用依赖 `serde`、`tracing` | `Cargo.toml:16,20` | 旧 finding，仍存在 |
+| TU-7 | P3 | 文档卫生：四处错挂/残留 doc 块（另见 NT-3 新增两处同类） | `render/mod.rs:2405,1832,1990,8578` | 旧 finding，仍存在 |
+| TU-8 | P3 | 结构守卫脆弱（全源 `Constraint::Length` 计数）；`#[allow]` 与 12 处 `#[expect]` 不一致 | `render/mod.rs:8594,5579` | 旧 finding，仍存在 |
+| TU-9 | P3 | `test_dialog_text_sanitized` 名不副实（TUI 层不清洗且未断言清洗） | `render/mod.rs:9079` | 旧 finding，仍存在 |
+| TU-10 | P3 | 对外 pub 面远超实际消费；`filter_commands` 无人用的平行实现；空 `tests/` 目录 | `lib.rs:21`；`complete.rs:187` | 旧 finding，仍存在 |
+| NT-1 | P3 | 新增 `shadow-core` 依赖边，改变旧报告分层结论；crate CLAUDE.md 未记录 | `Cargo.toml:28`；`render/mod.rs:1860,2563` | 本轮新发现 |
+| NT-2 | P3 | 213 子代理实时视图每帧重建**全缓冲**并双重折行，内存上界 4096×64KiB/子代理 | `render/mod.rs:4789,4813`；`subagent_view.rs:23,31` | 本轮新发现 |
+| NT-3 | P4 | `wrap_cells_prefix` / `caret_at_offset` 的 doc 粘连，`caret_position` 反而无 doc | `render/mod.rs:46,77,149` | 本轮新发现 |
+| NT-4 | P4 | 生产 `unreachable!` 从 2 处增至 5 处，新增 3 处无 justification 注释 | `render/mod.rs:945,964,3019,3385,3525` | 本轮新发现 |
+| NT-5 | P4 | `draw()` 内 `scroll` 与 `caret_scroll` 逐字重复计算 | `render/mod.rs:4663-4668` | 本轮新发现 |
 
-- 011 的 `env-robustness` 三条场景（SIGHUP / SIGWINCH / stdin EOF）所绑的 `on_sighup/on_sigwinch/on_stdin_eof` 是**纯 helper，生产零消费者**，其场景测试是「调用函数→断言传给它的闭包被执行」的同义反复；真正干活的是 `install_signal_loop` + shadow-cli 自己的 EOF/信号处理。lifecycle 报的 10/10 pass 只证明「测试存在且通过」，不证明机制接线。
-- 011 的「交互输出走 stderr」所绑的 `OutputRouter` 同样**生产零消费者**，生产路由是 shadow-cli 自建的一份实现（`shadow-cli/src/lib.rs:178`）。
-- 010/011 的若干「集成」场景由**单元/代理测试冒充**（PTY 端到端、release 冷启动 300ms、强制退出恢复终端），真正的 PTY e2e 在 `crates/shadow-cli/tests/pty_e2e.rs`（合约 131 名下）。
-- `Model` 里有四处**写而不读**的状态：`tool_index`（且无界增长，文档宣称的 O(1) 查找实际是线性扫描）、`Model::text` 文本归档（生产无读者）、`Activity::waiting_permission`、`Notice::rendered`。
+## 1. 旧 finding 复核
 
-| 编号 | 严重度 | 一句话 | 位置 |
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
 | --- | --- | --- | --- |
-| TU-1 | **P1** | 011 的 SIGHUP/SIGWINCH/EOF 三场景绑在生产零消费者的纯 helper 上，测试是同义反复；生产机制在别处（`install_signal_loop` + CLI） | `env/signal.rs:11,23,31,40`；`shadow-cli/src/interactive.rs:818` |
-| TU-2 | **P2** | `OutputRouter` 生产零消费者，011「交互输出走 stderr」的实现面与决策面脱钩 | `env/mod.rs:191,228,241`；`shadow-cli/src/lib.rs:178` |
-| TU-3 | P2 | 三个「集成」场景以单元/代理测试冒充（PTY e2e / release 冷启动 300ms / 强制退出恢复终端） | `render/mod.rs:7387,7673,7716` |
-| TU-4 | P2 | `Model` 四处写而不读状态，其中 `tool_index` 还会随会话无界增长 | `render/mod.rs:1954,1829,1030,328` |
-| TU-5 | P3 | 真死代码：`preview_report` 与 `caret_position` 仅测试引用 | `render/mod.rs:4005,149` |
-| TU-6 | P3 | 未使用依赖 `serde`、`tracing` | `Cargo.toml:16,20` |
-| TU-7 | P3 | 文档卫生：重复/错挂的 doc 块与残留句共四处 | `render/mod.rs:2329-2340,1832,1950-1954`；`render/mod.rs:7986` |
-| TU-8 | P3 | 结构守卫脆弱（统计全源 `Constraint::Length` 字面量）；`#[allow]` 与 12 处 `#[expect]` 不一致 | `render/mod.rs:7985`；`render/mod.rs:5067` |
-| TU-9 | P3 | `test_dialog_text_sanitized` 名不副实：TUI 层不做清洗，测试未断言任何清洗 | `render/mod.rs:8487` |
-| TU-10 | P3 | 对外 pub 面远大于实际消费：大量 pub 项 crate 外零消费者、`filter_commands` 是无人用的平行实现、`tests/` 空目录 | `lib.rs:20-28`；`complete.rs:187`；`render/mod.rs` 多处（详见正文） |
+| TU-1 | 011 三场景绑零消费者 helper | **仍存在** | `env/signal.rs:23`(`on_sighup`)/`:31`(`on_sigwinch`)/`:40`(`on_stdin_eof`) 函数体即调用传入闭包；全仓调用点仅定义 + 测试（`signal.rs:91-113`、`env/mod.rs:452`）；生产唯一 `install_signal_loop`（`signal.rs:54`）不调用三者；CLI 接线 `interactive.rs:1015` 的 resize 回调是 `|| {}`。`EofAction::Pause`（`signal.rs:15`）仍零构造点 |
+| TU-2 | `OutputRouter` 生产零消费者 | **仍存在** | `env/mod.rs:191` 定义、`:275` 测试自建；`lib.rs:22` 重导出；CLI 用自建 `err_out`（`lib.rs:263-267`）；TUI 主渲染走 **stdout**（`interactive.rs:1078`），与 `env/mod.rs:6`「always routed to stderr」及 CLAUDE.md 表述不符 |
+| TU-3 | 三集成场景以单元/代理冒充 | **仍存在** | `test_cold_start_to_first_frame`（`:7979`）仍是 TestBackend 单帧 `draw()` 计时；`test_pty_end_to_end_render`（`:8308`）仍是进程内 `CrosstermBackend`+`SharedSink`、无 PTY/子进程/按键；`test_exit_restores_terminal`（`:8265`）仅断言渲染不改 `model.text`（真实守卫在 `env/lifecycle.rs:444,475`） |
+| TU-4 | 四处写而不读 | **仍存在** | `tool_index`：声明 `:1993`、insert `:3698`、clear `:4114`，**无读点**（`apply_tool_result :3715` 仍线性扫描全部 blocks）；`Model::text`：`:1841` 写入 `:2651`、clear `:4110`，生产零读者（全仓读点均在测试模块，如 `interactive.rs:11152`）；`waiting_permission`：`:1038`+`:1061` 全仓仅 2 处；`Notice::rendered`：`:321` 字段 + `:373` 访问器，`.rendered()` 全仓 **0 调用**，`push_notice :4163` 丢弃该字段，绘制每帧 `format!` 重排（`render/mod.rs:6315` Notice 臂） |
+| TU-5 | 死代码 | **仍存在** | `preview_report`（`:4263`）仅测试（`:13591`）+ `shadow-core/src/prompt/texts.rs:199` 注释；`caret_position`（`:149`）生产零调用，引用只有测试（`:6854,13458-13493`） |
+| TU-6 | 未使用依赖 | **仍存在** | `Cargo.toml:16`(`serde`)、`:20`(`tracing`)；`grep tracing` 全 `src/` 0 命中，`serde::`/`Serialize`/`Deserialize` 0 命中（`:393` 的「Serialized」是散文） |
+| TU-7 | 文档卫生四处 | **仍存在** | ① `format_duration_ms`（`:2421`）doc 首段是卡片行族文字（`:2405` 起），`:2445` 又重复一遍；② `Model::turn`（`:1832`）「Tool invocation cards…(contract 052).」错挂；③ `tool_index`（`:1990-1993`）残留截断句「instead of a linear scan (contract 052).」；④ 结构守卫注释 `:8578`「six areas」vs `:8594` 断言 `10` |
+| TU-8 | 脆弱守卫 + allow/expect 不一致 | **仍存在** | `:8594` `prod.matches("Constraint::Length").count() == 10`（裸字面量计数）；`:5579` `draw_question_overlay` 用 `#[allow(clippy::too_many_lines)]`，全 crate 其余 12 处均为 `#[expect]`（`grep` 计数 12/1） |
+| TU-9 | 测试名不副实 | **仍存在** | `test_dialog_text_sanitized`（`:9079`）注释自认「singleline guarantee is enforced at the EVENT SOURCE」，仅断言命令文本渲染 + `rm -rf` 出现 ≤2 次 |
+| TU-10 | pub 面过宽 / `filter_commands` / 空 tests | **仍存在** | 逐一交叉核对（crates 外命中=0）：`TurnInfo/NoticeLevel/Subagent*/RenderedMarkdown/McpPanelRow/TextBuffer/ToolCard/ToolResultView/QuestionRow/StreamBlock/StreamFace/SubagentStream/caret_at_offset/activity_*/running_card_marker/tool_arg_summary/tool_display_name/...` 全零外部消费者；`filter_commands`（`complete.rs:187`）CLI 只用 `at_query/fuzzy_score/rank_files/slash_query`（`completion.rs:15`），`refresh` 内联 `fuzzy_score`+排序；`crates/shadow-tui/tests/` 仍为空目录且 `git ls-tree` 不存在 |
 
-## 详细发现
+## 2. 本轮新发现
 
-### TU-1（P1）011 `env-robustness` 三场景挂在生产零消费者的纯 helper 上，测试同义反复
+### NT-1（P3）新增 `shadow-core` 依赖边，未见文档同步
 
-`env/signal.rs` 定义了三个「处理器」：
+- 位置：`Cargo.toml:28`（`shadow-core = { path = "../shadow-core" }`）；消费点 `render/mod.rs:1860`、`:2563`（`Model.queued: shadow_core::tools::QueuedPrompts`）。
+- 旧报告明确核过「仅依赖 `shadow-protocol`，无 core/cli/server 反向依赖」。现 TUI 出现**表现层→领域层**依赖边（224 F-12 有意为之：「sdk/server 先例，无环」，已核实 `shadow-core` 不依赖 `shadow-tui`，无环）。
+- 问题不在依赖本身，而在**未登记**：`crates/shadow-tui/CLAUDE.md`「边界」节仍只写「TUI 只订阅类型化 `Event` 并渲染；业务逻辑在 `shadow-core`」，未记录这条依赖；根 `AGENTS.md` 的「依赖自下而上 / `shadow-protocol` 是最底层共享真源」叙事也被轻微突破。
+- 建议修法：在 crate CLAUDE.md 明记此边与理由；中期考虑把「宿主/注入共享的队列类型」下沉到 `shadow-protocol`（AGENTS.md 指定的共享真源），让 shadow-tui 回到「只协议 + 渲染」的分层。
 
-```rust
-pub fn on_sighup(cleanup: &mut dyn FnMut()) { cleanup(); }          // :23
-pub fn on_sigwinch(relayout: &mut dyn FnMut()) { relayout(); }      // :31
-pub fn on_stdin_eof(cleanup: &mut dyn FnMut()) -> EofAction { cleanup(); EofAction::Exit }  // :40
-```
+### NT-2（P3）213 子代理实时视图每帧全缓冲重建 + 双重折行 + 松散内存上界
 
-三者的函数体就是**调用自己的参数**。全仓调用点计数：
+- 位置：`render/mod.rs:4789`（`for block in &stream.blocks { push_stream_face }`）、`:4813`（`total_rows` 对全部行再 `wrap_rows_ratatui`），随后 `Paragraph::wrap().scroll()` 又折行一次；上界来源 `subagent_view.rs:23`(`SUBAGENT_STREAM_CAP=4096`)、`:31`(`SUBAGENT_TEXT_MERGE_MAX=64KiB`)，map 帽 `:37`(`=128`)。
+- 分析：主时间线已按 185 合约做**视口切片**（`viewport_lines :6139` 只建跨界 block），但子代理覆盖层不做任何切片——每帧把最多 4096 个 block 全部展开成行、再全量折行求 `total_rows`，然后交给 `Paragraph` 再折一次。内存上界按常量相乘为 4096×64KiB = **256 MiB/子代理**（map 再 ×128 = 32 GiB 理论上界），文档只以「实践数倍够用」定界。
+- 建议修法：给覆盖层补视口切片（镜像 185 的 offset 行走 + straddler 内偏移），保存每 block 行数缓存；`total_rows` 复用切片时已算出的行数，避免二次全量折行；把 `SUBAGENT_STREAM_CAP × SUBAGENT_TEXT_MERGE_MAX` 的乘积上界在文档中写明或收紧（例如总量帽）。
 
-| 符号 | crate 外调用点 | crate 内调用点 |
+### NT-3（P4）doc 粘连：`wrap_cells_prefix` / `caret_at_offset`，`caret_position` 反无 doc
+
+- 位置：`render/mod.rs:46-51`（描述一个**已不存在**的 `wrap_cells` 的段落在 `wrap_cells_prefix` 之上，`:52` 才是它自己的 doc）；`:77-81`（描述 `caret_position` 语义与「fallback chain」的段落在 `caret_at_offset` 之上，`:82` 才是它自己的 doc）；`:149` `caret_position` 本身**无任何 doc**。
+- 建议：把 `:46-51`、`:77-81` 两段归还/删除，给 `caret_position` 补 doc 或（更优）直接按 TU-5 删除它。
+
+### NT-4（P4）生产 `unreachable!` 从 2 处增至 5 处，3 处缺 justification 注释
+
+- 位置：`render/mod.rs:945`、`:964`（旧有，带「quality-gate justified-unreachable」注释）；新增 `:3019`、`:3385`、`:3525`（仅内联消息，无「quality-gate」注释）。
+- 分析：`:3385`/`:3525` 的 index 来自同源扫描，实际不可达；`:3019` 是「先按 enum guard 匹配、再 `match` 重取载荷」的借位写法，可用 `if let EventKind::Compaction{..} = &event.kind` 消掉该不可达臂。
+- 建议：`:3019` 改为 `if let` 提取；`:3385`/`:3525` 补上 crate 既有的 justification 注释（或在能证明不可达处改用 `let ... else` + 降级 notice），保持旧报告「生产路径无 panic 面」结论对 `unreachable!` 也成立。
+
+### NT-5（P4）`draw()` 内重复计算
+
+- 位置：`render/mod.rs:4663-4668`：`scroll` 与 `caret_scroll` 是**逐字相同**的表达式（`input_rows.len().saturating_sub(input_height)`）。二者值恒等，其一多余。
+- 建议：合并为一个变量，`caret_at_offset(...)` 与 `Paragraph::scroll(...)` 共用。
+
+## 3. 性能优化建议（渲染帧、重绘、分配、视口、markdown/表格）
+
+1. **子代理视图补视口切片**（见 NT-2）：当前 `render/mod.rs:4789/4813` 每帧全缓冲展开 + 全量折行；这是本 crate 目前唯一「无界于缓冲量」的绘制热路径，长委派下会线性拖慢每次 tick 帧。
+2. **assistant markdown 每变更帧渲染两遍**：`draw()` 先 `measured_content_height`（`:6034`）走 `block_rows` 的 Assistant 臂；缓存未命中时该臂用 `render_markdown_with(source, MdColors::default(), …)` 做一次**一次性渲染**（`:3893-3898`，刻意不落缓存以避免毒化调色板），随后 `content_paragraph`→`push_block_lines` 再用调色板版渲染一次（`:6056` 起）。即每个变更的助手块一帧内 markdown 解析两次。建议：把缓存键扩为 `(width, palette 指纹)` 或让测高路径以调色板版渲染并落缓存（消除「染色毒化」顾虑），使一次内容变更只解析一次。
+3. **`Model::text` 纯开销**（TU-4）：每个 `TextDelta` 既进时间线 block 又 `push_delta` 进归档（`flush_text :2651`），上限 5000 行 × 10000 字符且生产无读者——长会话下是翻倍的字符串内存与拼接成本。若确认无读者应删除或 `#[cfg(test)]` 化。
+4. **`tool_index` 无界增长**（TU-4）：`push_tool_card :3698` 只插不删，`MAX_TIMELINE_BLOCKS=200` 淘汰 block 时不同步移除 → 长会话每 tool_call 一条且永不回收。删除字段与注释里的 O(1) 宣称，或改成真正的索引并随淘汰同步。
+5. **footer/状态段每帧重建 String**：`stats_segments :6707` 每帧 `format!` 并 `stats.branch.clone()`，`footer_lines :6627` 每帧拼 `Vec<(String,Color)>`。回合一运行即 10fps 重绘，属小头；可用 `stats` 的世代号做缓存键（同 174 面板 `tasks_rows_cache` 的既有做法）。
+6. **可见性收敛本身也是性能面**（TU-10）：pub 面越宽，后续难以判断哪些行族/缓存是真正被消费的，容易再造平行实现（`filter_commands` 即例）。收敛后再谈逐帧分配更可控。
+7. 已在位的正例（无需改）：测高/绘制单源（`wrapped_height` 记忆化 :3800、`block_rows` 逐块缓存 :3828、`resolve_viewport` 单源 :6182）、主时间线视口切片（`:6139`）、`RenderedMarkdown` 按宽度缓存、`Footer` 贪心原子折行（212）、markdown 表格按宽度收缩（214）。
+
+## 4. 易用性优化建议（键位、补全、提示、窄屏、可发现性）
+
+1. **让 011 env-robustness 场景对得上真实行为**（TU-1/TU-3）：SIGHUP 断言「会话落盘 + `--resume` 可续」、SIGWINCH 断言 crossterm `Event::Resize` 驱动的重绘、EOF 断言 CLI 退出路径；`test_pty_end_to_end_render` 指向 `crates/shadow-cli/tests/pty_e2e.rs`，冷启动场景改为真进程计时或把 spec 假设改述为「单帧渲染耗时」。否则任何按 spec 阅读 TUI 鲁棒性的人都会误判。
+2. **`OutputRouter` 接线或删除**（TU-2）：接进 CLI 输出路径，或删字段/重导出并把 011 决策改述为「数据走 stdout、非 TUI 进度走 stderr（实现见 shadow-cli）」；同时澄清 TUI 主渲染走 stdout（`interactive.rs:1078`），修正 `env/mod.rs:6` 与 CLAUDE.md 的「always routed to stderr」。
+3. **删除零消费者 helper**：`on_sighup/on_sigwinch/on_stdin_eof/EofAction`（TU-1）与 `preview_report`/`caret_position`（TU-5）。当前 `EofAction::Pause` 无构造点，属「看似有能力的死面」，误导调用方以为存在暂停/恢复流程。
+4. **窄屏保持现有正确行为，仅补可发现性**：212 折行、214 表格收缩、`queued_preview_line`（`:6772`）截断均以显示宽度计（CJK 正确）。可补充 `?` help 里对「Esc 中断回填输入栏」「Ctrl+R 子代理视图」「@文件 /斜杠补全」的一行提示，降低键位发现成本。
+5. **补全菜单**：`CompletionState` 光标环绕、Esc 不改文本、Tab 只应用不提交都有测试；但 `filter_commands` 与 CLI 内联实现并存（TU-10）——两处排序若漂移会产生「菜单顺序与测试直觉不一致」。建议让 CLI 复用 `filter_commands`（把 `ItemKind` 作为闭包参）或删除它，消除第二实现。
+
+## 5. 稳定性优化建议（终端恢复、panic、事件总线、平台差异）
+
+1. **终端恢复链路稳健**（通过）：`TerminalGuard`（`env/lifecycle.rs`）RAII + `Drop` 恢复，覆盖 enable 失败回滚（`:528`）、panic 展开（`:475`）、鼠标/键盘增强对称 pop（`:405,573`）；`install_signal_loop`（`signal.rs:54`）监听 HUP/INT/TERM/WINCH，非 Unix 平台 no-op。
+2. **信号面冗余但无害**：`install_signal_loop` 注册了 SIGWINCH 却把 `on_resize` 丢弃（CLI 传空闭包 `interactive.rs:1015`），真实重绘来自 crossterm 自己的 SIGWINCH 管道（`interactive.rs:3843` 注释所述）。建议要么让 CLI 真正消费该回调，要么从 `install_signal_loop` 移除 WINCH 分支，消除「已实现重布局」的假象（与 TU-1 同源）。
+3. **生产 panic 面**：除 NT-4 的 `unreachable!` 外，`draw_question_overlay`（`:5583`）的 `self.pages[self.page]` 均有 `on_review()`/`cursor_on_other()`/`multi_select_current()` 前置守卫，`payload.questions[index]` 与 `pages[index]` 等长且不并发变更；生产段无 `unwrap`/`todo!`/`unimplemented!`（全 `src/` grep 0 命中，仅 5 处 `unreachable!`）。建议把 NT-4 三处补齐后恢复「生产无 panic」的严格表述。
+4. **`Model` 共享队列句柄的克隆语义**：`Model.queued` 是 `shadow_core::tools::QueuedPrompts`（`Arc<Mutex<VecDeque>>`，`queued_prompts.rs:23`），`Model::clone`（仅测试用，`:8272`）会**共享同一队列**而非深拷贝；若未来生产代码依赖 `clone` 做快照会与直觉不符。建议在 `Model::queued` 字段 doc 标注「clone 共享句柄」。
+5. **平台差异**：键盘增强探测在 Windows 直接返回 `false`（`keyboard.rs:155` 段），Unix 用 `fcntl` O_NONBLOCK + `libc::read`（`:121-146`），非阻塞失败即降级，无泄漏（探测结束恢复 flags）；`install_signal_loop` 非 Unix 为 no-op。均属已声明的平台门控，未见越界。
+6. **事件词汇表纪律**：`Model::apply` 对 `EventKind` 无通配臂、新词汇加入即编译失败（232 新增 `WorkspaceDirsChanged` 即并入 no-op 折叠组，`render/mod.rs:2943`）；TUI 未自造词汇，`render/subagent_view.rs` 的 `project_face` 是穷尽 `match` + `_ => None` 的**显式**投影白名单（非继承词汇表），合规。
+
+## 6. 通过的检查项
+
+- **红线**：无 SQLite/嵌入式库/向量检索/embedding/Responses API/本地模型；`Cargo.toml` 各依赖走 workspace 单源（`libc` 为平台特例直写 `0.2`）。
+- **TUI 只渲染不决策**：`src/` 不导入 shadow-cli/server/provider/rollout/config/execpolicy；唯一 shadow-\* 依赖是 `shadow-protocol` 与**新增的 `shadow-core`**（仅取 `QueuedPrompts` 数据句柄，NT-1）；`Model::apply` 无通配臂的全量投影。
+- **glyph 表**：219 三态 `queued=◌ 静态 / running=闪烁 / 终态`（`activity_glyph :2020`、`running_card_marker :2060`）；`◌ ● ✓ ✗ ⎿ •` 单源；绘制期只换 glyph 不改行文本（宽度恒 1，测高不失效）。
+- **无 `unwrap()/todo!()/unimplemented!()`**：生产段全量 grep 0 命中；`unreachable!` 5 处（NT-4）。
+- **无 file 级 `#![allow]`**；item 级 12 处 `#[expect]` + 1 处 `#[allow]`（TU-8 的不一致点）。
+- **渲染鲁棒性**：零宽/极窄/极矮/空提示均有显式用例（`test_render_zero_width_input_no_panic` 等），`draw_question_overlay` 有 `inner.width<4||height<2` 早退，`draw_floating_card` 有 `zone.height<2` 自隐（010 2026-09-29b）。
+- **测量/绘制单源（140/185/214）**：`wrapped_height`↔`push_block_lines` 共享行族；表格按宽度收缩；`BlockHeight` 按宽度键控且各变更点 `invalidate`。
+- **缓存前缀纪律**：TUI 只投影 `UiStats.cache_hit`（core 快照），未在本层做命中率计算或断点推断。
+
+## 7. 建议优先级
+
+1. **TU-1 / TU-3**（P1/P2）：先定「改绑真实路径 vs 改述场景」；这两条决定 010/011 里有多少「验收」是虚的，不处理则后续任何按 spec 评估 TUI 鲁棒性者都会误判。改绑成本低（`pty_e2e.rs`、`lifecycle.rs` 测试已在位）。
+2. **NT-1 / NT-2**（P3，本轮新增）：NT-1 补文档 + 中期把共享队列类型下沉 `shadow-protocol`；NT-2 给子代理视图补视口切片并收紧内存上界——这是当前唯一无界的绘制热路径。
+3. **TU-4**（P2）：唯一有实际运行影响的缺陷（`tool_index` 无界增长 + 文档与实现相反）；同批清掉 `Model::text`/`waiting_permission`/`Notice::rendered`，并修正 `Activity` 的 `#[expect]` 理由（其「四个 flag」引用含死字段）。
+4. **TU-2**（P2）：决定 `OutputRouter` 接线或删除，并同步 011 决策 / CLAUDE.md / `env/mod.rs` 的 stderr 表述（澄清主渲染走 stdout）。
+5. **TU-5 / TU-6 / TU-7 / NT-3 / NT-4 / NT-5**（P3/P4）：文档与死码收尾，成本最低、一次性可清。
+6. **TU-8 / TU-9 / TU-10**（P3）：结构守卫改对符号形状断言、`#[allow]`→`#[expect]`、`test_dialog_text_sanitized` 更名、pub 面可见性收敛（内部类型降 `pub(crate)`、删 `filter_commands` 平行实现与空 `tests/`）——机械量大，建议与下一次动 `render/` 的合约一起做。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+一句话结论：TUI 对设计面的渲染投射（resume/rewind picker、降级灰行、多行输入、CJK 列宽）均已落地；差距仅在 011 环境鲁棒性验收场景与生产路径脱钩（TU-1/TU-3）、`shadow-core` 新依赖边未登记，以及 L10n 等 roadmap 项。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| `doc/session-list-redesign.md:141`（D3） | 超限/损坏会话渲染为降级行并注记原因 | 已实现（dim 行；原因串由 host 提供） | 一致 | `crates/shadow-tui/src/render/mod.rs:1367-1382,5302-5308,14341`；`crates/shadow-cli/src/interactive.rs:2081-2091` |
+| `specs/shadow-192-tui-resume.spec.md:36-43` | picker 两条目行、fuzzy 过滤、Ctrl+V/R/F 键位 | 已实现 | 一致 | `crates/shadow-tui/src/render/mod.rs:1367-1497,5262` |
+| `specs/shadow-193-checkpoint-rewind.spec.md:69-73` | rewind picker 渲染（prompt 首行 + 相对时间 + 文件改动标记） | 已实现 | 一致 | `crates/shadow-tui/src/render/mod.rs:1499-1617,5336` |
+| `specs/shadow-195-tui-input-multiline-editing.spec.md:27` | 多行输入渲染零改动、行数上限滚动 | 已实现 | 一致 | `crates/shadow-tui/src/render/mod.rs:13369` |
+| `specs/shadow-010-tui-framework.spec.md` / `specs/shadow-011-tui-env-adaptation.spec.md` | 010 渲染只投影不决策；011 环境适配（SIGHUP/SIGWINCH/EOF） | 渲染边界守住（`Model::apply` 穷尽 match）；但 011 三场景绑在生产零消费者的 helper，测试同义反复（旧 TU-1/TU-3） | 偏离 | `crates/shadow-tui/src/env/signal.rs:23,31,40`；`crates/shadow-cli/src/interactive.rs:1015` |
+| `crates/shadow-tui/CLAUDE.md` 边界节 | 「TUI 只订阅 `shadow-protocol` 的 `Event` 并渲染」的分层叙事 | 新增 `shadow-core` 依赖边（`Model.queued: shadow_core::tools::QueuedPrompts`）未登记（本轮 NT-1） | 文档未回改 | `crates/shadow-tui/Cargo.toml:28`；`crates/shadow-tui/src/render/mod.rs:1860,2563` |
+| `doc/prd.md:279` | 英文 UI；L10n 进 roadmap | 仅英文 UI（v1 设计即英文） | 一致（v1） | `doc/prd.md:279,953` |
+
+明确 deferred / excluded（非差距）：
+
+| 设计项 | 出处 | 状态 |
 | --- | --- | --- |
-| `on_sighup` | **0** | 仅定义 + 测试（`signal.rs:94`） |
-| `on_sigwinch` | **0** | 仅定义 + 测试（`signal.rs:109`、`env/mod.rs` 的 `test_tmux_detach_reattach`） |
-| `on_stdin_eof` | **0** | 仅定义 + 测试（`signal.rs:101`） |
-| `EofAction` | **0** | 同上；且 `EofAction::Pause` **无任何构造点**（`rg 'EofAction::Pause'` 全仓 0 命中） |
+| 渐进装载（D4，首屏 stat 行 + 后台补 facts） | `doc/session-list-redesign.md:142`；`specs/shadow-194*.spec.md` 排除范围 | 定案不随首轮立项 |
+| L10n 中文 UI | `doc/prd.md:279,953` | roadmap，非 v1 |
+| picker 全文深搜（CC Fuse 同型） | `specs/shadow-192-tui-resume.spec.md:102` | 排除范围 |
+| 跨项目会话列举 / 会话删除归档 | `specs/shadow-192-tui-resume.spec.md:100-101` | 排除范围 |
+| 终端矩阵 tmux 实机冒烟 | `crates/shadow-tui/CLAUDE.md`「tmux 实机 TUI 调试法」节 | 调试手段，非设计缺口 |
 
-唯一接生产的是 `install_signal_loop`（`signal.rs:54`），它**不调用这三个 helper**——它自己 `signal(SignalKind::hangup())?` 等注册监听，然后把事件转给调用方传入的闭包。shadow-cli 的接线是：
-
-```rust
-// crates/shadow-cli/src/interactive.rs:818
-tokio::spawn(install_signal_loop(
-    move || { let _ = shutdown_tx.send(true); },
-    || {},                              // ← resize 回调是空闭包
-));
-```
-
-resize 回调是空闭包；实际的重绘来自 crossterm 自己的事件源（`interactive.rs:2990-3000`：`crossterm::event::poll` 监视 crossterm 的 SIGWINCH pipe 并产出 `Event::Resize`）。stdin EOF 也由 CLI 侧的输入循环自行处理，不经 `on_stdin_eof`。
-
-而三条场景测试是：
-
-```rust
-// env/signal.rs:94
-fn test_ssh_sighup_clean_exit() { let mut restored = false; on_sighup(&mut || restored = true); assert!(restored); }
-// env/signal.rs:101 / :109 同形
-```
-
-即「把闭包传进去，断言闭包被调用了」——`on_sighup` 的全部实现就是调用它，测试恒真，与「SSH 断开 → 终端恢复 raw mode 且会话可 resume」没有任何关系。
-
-`agent-spec lifecycle --code crates/shadow-tui specs/shadow-011-...spec.md` 对本 crate 输出 **10/10 pass、零 skip**，但 pass 的依据只是「按名字找到了测试且它通过」（工具输出的 `reason` 为 `covered by explicit test ...`）。这与 `shadow-sanitize` 审核中 SN-1/SN-2 的定性一致：**spec 与文档声称的机制不存在于生产路径**，任何按文档评估 011 鲁棒性的人都会高估一层。
-
-**建议**（二选一）：
-1. 把这三条场景改绑到真实路径：SIGHUP 断言会话落盘 + `--resume` 可续（在 shadow-cli 侧，`pty_e2e.rs:866 test_pty_hangup_exits_idle_tui` 已有同类实证）；SIGWINCH 断言 crossterm `Event::Resize` 驱动的重绘；stdin EOF 断言 CLI 的退出路径。同时删除 `on_sighup/on_sigwinch/on_stdin_eof`/`EofAction` 四个零消费者符号（或让 `install_signal_loop` 真正复用它们）。
-2. 若决定保留 helper 作为「可测试的组合点」，则把 spec 011 的场景改述为对 `install_signal_loop` 的断言，并至少在 crate 内给 helper 加一条「被 `install_signal_loop` 调用」的结构守卫——现状是 helper 与真路径之间连调用关系都不存在。
-
-### TU-2（P2）`OutputRouter` 生产零消费者，011 的 stderr 路由决策与实现脱钩
-
-`env/mod.rs:191` 的 `OutputRouter<D, I>`（`write_data`/`write_status`/`print_status`）是 spec 011 决策「交互输出走 stderr，stdout 保留数据」的**唯一落地物**，但：
-
-- 全仓 `shadow_tui::OutputRouter` 调用点 **0**（`env/mod.rs` 内 6 处引用全部是定义与测试；`lib.rs:23` 是一次 `pub use` 重导出，无人使用）。
-- 生产的 stderr 路由是 shadow-cli 自建的一份：`crates/shadow-cli/src/lib.rs:178-182`（`/// Writes a progress / diagnostic line to stderr`）。
-- 场景 `test_interactive_output_on_stderr`（`env/mod.rs:343`）在测试里 `OutputRouter::new(Vec::new(), Vec::new())` 自建实例再断言分流——**自证闭环**，与 CLI 的真实输出路径无关。
-- 附带事实：TUI 主渲染目标是 **stdout**（`interactive.rs:837` `CrosstermBackend::new(std::io::stdout())`），这与 spec 011「交互输出走 stderr」的字面表述也不一致（全屏 TUI 用 stdout 是惯例，但 spec 与 `CLAUDE.md` 的 env 条目都在描述 stderr 路由）。
-
-**建议**：把 `OutputRouter` 接进 shadow-cli 的输出路径（替换其自建 helper），或删除 `OutputRouter` 与 `lib.rs` 的重导出、把 011 决策改述为「数据走 stdout；非 TUI 面的进度/诊断走 stderr（实现见 shadow-cli）」，并让场景断言 CLI 的实际行为。
-
-### TU-3（P2）三个「集成」场景以单元/代理测试冒充
-
-| 场景（spec） | spec 的 `假设/当/那么` | 实际测试 |
-| --- | --- | --- |
-| `test_pty_end_to_end_render`（011，集成） | PTY 环境 spawn 真实二进制，喂按键，抓 ANSI 字节流 | `render/mod.rs:7716`：进程内 `CrosstermBackend` + 自建 `SharedSink` 字节缓冲，**无 PTY、无子进程、无按键**；测试自注「Hermetic PTY proxy」 |
-| `test_cold_start_to_first_frame`（010，集成） | release 二进制与基准环境，从进程启动到 TUI 首帧可交互 < 300ms | `render/mod.rs:7387`：`TestBackend` 上单帧 `draw()` 的耗时 < 300ms（进程已启动、编码已完成、无终端协商、无键盘探测） |
-| `test_exit_restores_terminal`（010，集成） | 一次强制退出 → 终端恢复 raw mode 且备用屏幕退出 | `render/mod.rs:7673`：只断言「渲染不改 `model.text`」；测试自注「that lifecycle lives in `env`, verified there」 |
-
-真正覆盖这些行为的是别处的测试：PTY 端到端在 `crates/shadow-cli/tests/pty_e2e.rs`（19 个 `test_pty_*`，合约 131 名下，用 util-linux `script` 起真 TTY、程序化抓屏）；终端恢复在 `env/lifecycle.rs:475 test_exit_restores_raw_mode`（011 名下，mock control 记录 enable/disable 序，含 panic 路径）。
-
-问题不是「没测」，而是**同名场景与测试语义不符**：`test_pty_end_to_end_render` 这个名字在 shadow-tui 下永真，而 spec 011 用它充当「PTY 端到端」的验收。shadow-sanitize 审核对同类现象（场景名对得上但断言的是别的机制）按 P1/P2 计。
-
-**建议**：把 010/011 的这三条场景改绑到真相：`test_pty_end_to_end_render` 指向 `shadow-cli/tests/pty_e2e.rs` 的实机用例（或把 spec 011 的 PTY 场景标注为跨 crate 实现，与 sanitize 审核里 `test_chokepoint_reapplication_single_layer` 跨 crate 绑定的做法一致）；冷启动场景要么改成真进程计时（放进 shadow-cli 的 CLI 契约测试），要么把 spec 的 `假设 release 二进制与基准环境` 改述为「单帧渲染耗时」。
-
-### TU-4（P2）`Model` 四处写而不读的状态
-
-| 状态 | 写入点 | 读取点 | 影响 |
-| --- | --- | --- | --- |
-| `tool_index: HashSet<String>`（`render/mod.rs:1954`） | `push_tool_card`（:3539，`:3541` 处 insert）插入；`clear_timeline`（:3875）清空 | **无** | 每产生一个 tool_call 就插入一条，`MAX_TIMELINE_BLOCKS` 淘汰 block 时**不删元素** → 长会话下无界增长。字段文档称「a `ToolResult` resolves its card in O(1) regardless of the flow's eviction」，但 `apply_tool_result`（:3558）实际是 `for block in &mut self.blocks` 线性扫描；`push_tool_card` 的注释同样宣称「the call-id set keeps the O(1) result lookup」。**文档与实现相反** |
-| `Model::text: TextBuffer`（:1829） | `flush_text`（:2560，`:2568` 处 push）每个 delta 都 push；`clear_timeline`（:3869，`:3871` 处清 text） | 仅测试（`render/mod.rs` 多处 + `shadow-cli/src/interactive.rs:8968,12667,12717` 全在测试模块内） | 生产无读者：渲染源已是 timeline blocks（131），这份「archive; contract 010 semantics preserved」是纯成本（≤5000 行 × 每行 ≤10000 字符，且每个 delta 双写） |
-| `Activity::waiting_permission`（:1030） | 仅 `Activity::idle()` 初始化一个 `false`（:1053） | **无**（全仓 2 处命中＝声明＋初始化） | 死字段；且 `#[expect(clippy::struct_excessive_bools, reason = "the four flags ARE the phase state (running/streaming/waiting/compacting)")]` 用它当豁免理由 |
-| `Notice::rendered`（:328）+ `Notice::rendered()`（:373） | `Notice::new` 构造 `format!("* {message}")` | **无**（`.rendered` 全仓仅 `render/mod.rs:374` 一处，即访问器自身） | 文档称「built once at construction so the per-frame loop does not re-format a fresh String（contract 071）」；`push_notice`（:3905）把 `levels/message/details` 搬进 `TimelineBlock::Notice` 后**丢弃 `rendered`**，绘制路径每帧 `format!("{}{message}", notice_prefix(*level))` 重新格式化——恰好是它声称要避免的事 |
-
-**建议**：`tool_index` 要么接成真正的索引（`apply_tool_result`/`apply_tool_call_started` 走它，并在 block 淘汰时同步移除），要么删除字段与相关注释；`Model::text` 若确无读者（除测试）则删或标注为 test-only（并同步 010 的 archive 表述）；`waiting_permission` 删除；`Notice::rendered` 要么让绘制路径真的消费它（`push_notice` 时把成品行带进 block），要么删字段/访问器并把 071 的表述改到实际机制上。
-
-### TU-5（P3）真死代码：`preview_report`、`caret_position`
-
-- `preview_report`（`render/mod.rs:4005`）：crate 外无代码消费者（`shadow-core/src/prompt/texts.rs:199` 只是一条注释提及，说明它「no production caller」）；crate 内只有定义 + 测试（:12025/:12029）。它是有意保留的人工评审产物（09-13/09-14 交付物），但确实以 pub API 形式随库发布。
-- `caret_position`（`render/mod.rs:149`）：生产零调用；引用只有测试模块的 import（:6262）与三个用例（:11895/:11905/:11918）。输入行的 caret 已由 `caret_at_offset`（:92，生产在用）承接。
-
-**建议**：`caret_position` 直接删除（被 `caret_at_offset` 取代）；`preview_report` 要么移进 `#[cfg(test)]` 或 `examples/`，要么保留但在 `CLAUDE.md` 里点明它是「非生产交付物」。
-
-### TU-6（P3）未使用依赖
-
-`crates/shadow-tui/Cargo.toml` 声明了 `serde`（:16）与 `tracing`（:20），全 `src/` 内 **0 处引用**（`rg 'tracing'` 无命中；`serde::`/`Serialize`/`Deserialize` 无命中，只有 `serde_json` 在用）。属清单面的死配置（与 shadow-sanitize 审核 SN-9 同型）。
-
-**建议**：删除这两行；`chrono`/`tokio`/`libc`/`pulldown-cmark`/`unicode-width`/`thiserror`/`serde_json`/`ratatui`/`crossterm`/`shadow-protocol` 均有实际使用，保留。
-
-### TU-7（P3）文档卫生：重复/错挂的 doc 块与残留句
-
-1. **`format_duration_ms` 与 `tool_card_row_texts` 的 doc 粘连**（`render/mod.rs:2329-2340`）：`tool_card_row_texts` 的整段文档（"One timeline tool card's display rows (contract 151)…by construction."）被拼到 `format_duration_ms` 的文档前面，随后又在 :2347-2356 原样重复一遍给 `tool_card_row_texts`。结果 `format_duration_ms` 的文档首段在描述卡片行族（与函数无关），而 `tool_card_row_texts` 是正常的一份。这是 746a304（「时长格式化单源」）落盘时的复制粘贴残留。
-2. **`Model::turn` 字段文档错挂**（:1831-1832）：首句 "Tool invocation cards keyed in arrival order (bounded, contract 052)." 描述的是已被移除的工具卡片侧栏（现存于 `blocks` 的注释），与实际字段「Active turn information, if any.」无关。
-3. **`tool_index` 字段文档残句**（:1950-1954）："…Replaced the former index map when cards left the side pane." 之后多出一句孤立的 "instead of a linear scan (contract 052)."，是被截断句子的尾巴。
-4. **结构守卫注释与断言不符**（:7986）：`test_no_separate_tools_pane_structural` 的注释写「the draw layout is six areas」，同一测试随后断言九个 `Constraint::Length`（并带注释「nine-area layout」）——7cc085a 把八带扩成九带时改了计数没改首句。
-
-**建议**：四处一次清掉；第 1 条建议同时把 `format_duration_ms` 的文档改成它自己的描述（现文档块里那段 219 duration face 文字是对的，只要去掉前面粘连的卡片行族段落）。
-
-### TU-8（P3）脆弱结构守卫 + `#[allow]`/`#[expect]` 不一致
-
-- `test_no_separate_tools_pane_structural`（:7985）用 `prod.matches("Constraint::Length").count() == 9` 守卫「没有独立工具面板」。这是个**全源字面量计数**而非结构断言：任何在别处新增 `Layout::vertical([Constraint::Length(n)])`（例如给某个 overlay 加一条定高行）都会让这条守卫误报，而它想守的「tools pane 不复存在」与该计数并无因果关系。同类守卫 `test_no_second_ctx_division_structural`（:11626）用「禁用串必须不出现」的负向断言，健壮得多。
-- crate 内 12 处 `#[expect(...)]`，唯独 `draw_question_overlay`（:5067）用 `#[allow(clippy::too_many_lines, reason = ...)]`。两者语义不同：`expect` 在 lint 不再触发时会报「unfulfilled expectation」从而暴露过期豁免；`allow` 不会。仓库纪律（`AGENTS.md`）要求 item 级豁免带 reason（已满足），但同一 crate 混用会让过期豁免静默留存。
-
-**建议**：把结构守卫改成对具体符号/调用形状的断言（例如断言生产段不含 `tools_height` / `fn tool_lines`——已有——再补一条覆盖区数来源的单源断言，而不是裸计数）；把 `#[allow]` 改成 `#[expect]`。
-
-### TU-9（P3）`test_dialog_text_sanitized` 名不副实
-
-`render/mod.rs:8487` 的 `test_dialog_text_sanitized` 只做两件事：断言审批框渲染出命令文本、断言 `"rm -rf"` 出现次数 ≤2。测试自己的注释就说明了「the singleline guarantee is enforced at the EVENT SOURCE (the core flattens control characters before emitting)」——也就是说，**TUI 层不做任何清洗**，而测试名却宣称「dialog text sanitized」。
-
-这不是缺陷（清洗确实在上游 core，符合 033 的单源纪律），但测试名会让后续评审误以为 TUI 侧有清洗守卫。另外 TUI 侧确实没有任何守卫能防止「上游退化后控制字符进入端到端绘制」——`draw_approval_overlay` 直接 `wrap_cells_prefix` 后进 Paragraph。
-
-**建议**：改名为 `test_dialog_text_renders_command_once` 之类；若认为 TUI 侧值得加一道纵深守卫，可补一条断言「审批文本中的 C0 控制字符不进入渲染行」并把上游单源纪律写进注释。
-
-### TU-10（P3）对外 pub 面远大于实际消费
-
-shadow-tui 以 `pub mod render/env/complete` 暴露公开面，模块内几乎所有 `pub` 项都对外可达。实际消费方只有 shadow-cli 的 `interactive.rs` + `completion.rs` 两个文件（`shadow_tui::xxx` 限定引用 140+ 处，另有 `use shadow_tui::{...}` 导入后的裸名使用）。
-
-以下 pub 项经全仓 `rg "\b<符号>\b" crates/ --glob '!crates/shadow-tui/**'` 逐一核实为**零外部消费者**（crate 内部仍在用，属对外冗余 API 面）：
-
-- render 类型/结构：`TurnInfo`、`Notice`、`NoticeLevel`、`SubagentRow`、`SubagentUsageFold`、`SubagentState`、`RenderedMarkdown`、`McpPanelRow`、`TextBuffer`、`ToolCard`、`ToolResultView`、`QuestionRow`、`QuestionPageState`、`StreamBlock`、`StreamFace`、`SubagentStream`。
-  （注：外部对 `Notice` 的命中全部是 `TimelineBlock::Notice` 变体与一条文档注释，不是 `Notice` 结构体；而 `TimelineBlock` 本身、`Activity`、`PermissionMode`、`EffortLevel`、`BlockHeight`、`Palette`、`UiStats`、各 Picker/Panel 类型与其余 Key 枚举则确有 shadow-cli 消费，不在此列。）
-- render 自由函数/常量：`caret_at_offset`、`activity_glyph`、`activity_label`、`activity_over_threshold`、`running_card_marker`、`tool_arg_summary`、`tool_display_name`、`command_row_family`、`bash_exec_row_texts`、`compact_direction_options`、`format_ctx_percent`、`ctx_permille`、`format_rate_percent`、`COMPLETION_MAX_VISIBLE`、`COMPLETION_POPUP_MIN_WIDTH`、`EXPANDED_COMMAND_ROWS_CAP`、`EXPANDED_RESULT_ROWS_CAP`、`DEFAULT_TEXT_LINE_CHARS`（`preview_report`、`caret_position` 同为零外部消费者，见 TU-5）。
-- render 子模块重导出：diff 的 `DiffLine`/`DiffLineKind`/`parse_unified_diff`；markdown 的 `MarkdownRender`/`MdColors`/`render_markdown`/`render_markdown_with`。
-- env：`OutputRouter`（见 TU-2）、`TerminalControl`（trait，仅作 `TerminalGuard` 的 bound 在内部使用）、`EofAction`/`on_sighup`/`on_sigwinch`/`on_stdin_eof`（见 TU-1）、`csi_u_response_supported`/`keyboard_probe_applicable`。
-- complete：`filter_commands`、`score_path`、`MAX_FILE_CANDIDATES`。
-- error：`TuiError`（CLI 只经 `TerminalGuard` 返回值的 `Display` 输出，未命名该类型）。
-
-其中 **`filter_commands`（`complete.rs:187`）是「无人用的平行实现」**：模块文档说命令/技能名走子序列模糊匹配，但 shadow-cli 的 `completion::refresh`（`completion.rs:304-320`）是内联 `fuzzy_score` + 自己排序（因为它需要同时携带 `ItemKind`），从未调用 `filter_commands`。也就是说同一个聚合有两份实现，导出的那份零消费者。
-
-另有 `crates/shadow-tui/tests/` 是一个**空目录**（`git ls-tree` 中不存在，仅存于工作树）——010 的「排除范围」把 PTY e2e 划给 011，011 的场景又都落在 `src/` 内联，该目录目前无内容。
-
-**建议**：给这层做一次可见性收敛——把纯内部类型（`TextBuffer`/`ToolCard`/`Notice`/`Subagent*`/`QuestionRow` 等）降为 `pub(crate)`，把 `lib.rs` 的重导出收缩到真实消费面；`filter_commands` 要么被 shadow-cli 采用（把 `ItemKind` 作为闭包参数传入），要么删除；空 `tests/` 目录删除。
-
-## 通过的检查项
-
-- **红线**：无 SQLite / 嵌入式库 / 向量检索 / embedding / Responses API / 本地模型；无 `unwrap()`/`todo!()`/`unimplemented!()`（生产段全量 grep，仅 2 处 `unreachable!` 且都带「quality-gate justified-unreachable」理由：`render/mod.rs:937,956`）；无 file 级 `#![allow]`；`Cargo.toml` 各依赖走 workspace 单源。
-- **边界（TUI 只渲染不决策）**：`crates/shadow-tui` 不导入 shadow-core/cli/server/provider/rollout/config/execpolicy（`rg 'shadow_(core|cli|server|provider|rollout|config|execpolicy)' src/` 零命中）；唯一外部 shadow-\* 引用是 `shadow-protocol`（`use shadow_protocol::{Event, EventKind, EventOrigin, ToolResultRef}`）。反向依赖干净。
-- **事件投影穷尽性**：`Model::apply` 对 `EventKind` 是**无通配臂**的穷尽 match（`:2727` 起），新增词汇会编译失败；malformed/out-of-order 载荷（未知 call_id 的结果、`arguments: null`）降级为 notice 而非 panic（`test_render_error_no_crash` :7686）。事件词汇表单源来自 `shadow-protocol`，TUI 未自造。
-- **渲染鲁棒性**：生产路径无 panic 面（无 unwrap/panic；`question.rs` 的 `self.pages[self.page]` 访问均被 `on_review()`/`current_spec()`/`cursor_on_other()` 前置守卫覆盖）；零宽/极窄/极矮终端有显式用例（`test_render_zero_width_input_no_panic`、`test_footer_extreme_short_frame_no_panic`、`test_rewind_choice_overlay_narrow_frame_no_panic`、`test_render_all_widths_no_panic`）。
-- **测量/绘制单源（140/185/214）**：`block_rows`（测高）与 `push_block_lines`（绘制）共享 `tool_card_row_texts`/`bash_exec_row_texts`/`reasoning_row_texts` 的行族；测高走 ratatui 自己的 `WordWrapper`（`wrap_rows_ratatui` → `Paragraph::line_count`），并有 `test_wrapped_height_matches_rendered_rows_all_blocks`、`test_viewport_slice_matches_full_build_bytes`、`test_measure_never_seeds_palette_less_cache` 等守卫；`BlockHeight` 按宽度键控、在每个变更点 `invalidate`（`test_block_cache_invalidated_on_all_mutation_sites`）。
-- **219 三态语义**：`ToolCard.started`（queued→running）由 `ToolCallStarted` fold 单独翻转；`styled_card_rows` 在绘制期做 queued=`◌` 静态 / running=闪烁 / 终态=静态的替换，且**不改行文本**（宽度恒 1，测高不失效）；回合终态与 resume 归档分别把 queued/running 退静态（`test_tui_queued_card_static_marker_while_running` critical、`test_tui_turn_end_archives_queued_cards`、`test_tui_resume_archives_queued_cards`、`test_stale_pending_card_stays_static_after_turn_end`）。耗时段 `format_duration_ms` 单源（1.5s / 870ms，字段缺席不显示）。
-- **189 对话框纪律**：视图层零业务语义（`raw_answers` 只投影，`build_outcome` 在 core 单源），键处理 `apply_key` 单源供 idle/回合中两站点复用；Other 行捕获空格与数字（`test_other_row_captures_space_and_digits`）、数字直选即选即交、复核屏部分提交、CJK 题头按显示宽度截断（`test_nav_chips_cjk_display_width`）均有对应用例；编辑器挂起/复原字节一致（`test_question_view_suspends_editor_restores_prompt`）。
-- **模态纪律**：审批框/`/mcp`/`/status`/`/resume`/`/rewind`/`/compact`/子代理视图/问题框共用一个 `editor_suspended` 判定与 `draw_modal_overlays` 栈序（子代理视图在栈底，保证 Esc 落到上层对话框），各 overlay 的 `inner.width < 4 || inner.height < 2` 早退防窄帧 panic。
-- **CJK 宽度**：`unicode-width` 贯穿 markdown 表格收缩、nav chip 截断、输入 caret 投影，且 VS16 emoji 序列按 2 格计（`markdown.rs` `char_pair_width`）；`test_wrap_cells_cjk_and_ascii`、`test_full_width_cjk_user_row_parity`、`test_markdown_table_streaming_narrow_reflow` 覆盖。
-- **缓存前缀纪律不越界**：TUI 只投影 `UiStats.cache_hit`（core 快照），未在本层做任何命中率计算或断点推断；`footer` 命中率段与 core 的「break 不同步」既定语义一致（`crates/shadow-core/CLAUDE.md`「已知设计语义」节）。
-- **测试基线**：`cargo test -p shadow-tui` → **339 passed / 0 failed**；`cargo clippy -p shadow-tui --all-targets` → **零警告**；`agent-spec lifecycle --code crates/shadow-tui specs/shadow-010-tui-framework.spec.md` → **7/7 pass**，`specs/shadow-011-tui-env-adaptation.spec.md` → **10/10 pass**（均零 skip/零 uncertain，但 TU-1/TU-3 指出其中部分 pass 的语义问题）。
-
-## 建议优先级
-
-1. **TU-1 / TU-3**：先定「改绑真实路径还是改述场景」——这两条决定 010/011 里有多少「验收」是虚的；不处理的话，后续任何按 spec 评估 TUI 端鲁棒性的人都会误判（与 shadow-sanitize 的 SN-1/SN-2 是同一类风险）。改绑成本低：`shadow-cli/tests/pty_e2e.rs` 与 `env/lifecycle.rs` 的测试都已在位。
-2. **TU-4**：唯一有实际运行影响的缺陷（`tool_index` 无界增长 + 文档与实现相反）；`Model::text`/`waiting_permission`/`Notice::rendered` 是同一次清理可以做掉的残留。
-3. **TU-2**：决定 `OutputRouter` 接线或删除，并同步 011 决策/CLAUDE.md 的 stderr 表述（顺带澄清 TUI 主渲染走 stdout）。
-4. **TU-6 / TU-7 / TU-8 / TU-9**：清单与文档收尾，成本最低、一次性可清。
-5. **TU-5 / TU-10**：可见性收敛（内部类型降 `pub(crate)`、收缩重导出、删 `filter_commands` 平行实现与空 `tests/`）——量比较大但机械，建议与下一次动 `render/` 的合约一起做。
-6. 结构性观察（非缺陷，供后续决策）：`render/mod.rs` 单文件 14,175 行（生产 ~6.2k），承载 17+ 合约的渲染投影；`render/` 下已拆出 diff/markdown/question/subagent_view 四个子模块，但 timeline/overlay/工具卡三大块仍集中在 `mod.rs`。若后续继续增面，建议按「timeline 投影 / overlay 家族 / 卡片行族」再拆一层。
+<!-- 清偿批注 2026-10-05（第三方复审修复战役批1）：TU-1 已修复（提交面=批1 commit）。三个零消费者 helper（on_sighup/on_sigwinch/on_stdin_eof/EofAction）整体退役，011 三场景重绑生产路径（挂断源汇流 shutdown watch 结构守卫 test_hangup_paths_converge_on_shutdown_watch + resize wake=crossterm SIGWINCH poll 结构守卫）；本文件行号与「仍存在」状态自此失效，以批1提交为准。 -->

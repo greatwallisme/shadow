@@ -132,17 +132,22 @@ impl DiagnosticsBuffer {
     /// pending entry set for the URI (a newer push supersedes an older
     /// pending one) and returns how many NEW entries were buffered.
     pub fn push(&mut self, server: &str, notification: &PublishDiagnostics) -> PushOutcome {
-        let fingerprints: HashSet<String> =
-            notification.diagnostics.iter().map(canonical).collect();
         // The delivered-set lookup for this URI (creating the slot also
         // refreshes LRU recency — a re-pushed URI is an active URI).
         let delivered_for_uri = self.delivered_entry(&notification.uri);
+        // LS-1 (2026-10-04 third-party review): membership is judged per
+        // diagnostic against its OWN fingerprint. The former shape built a
+        // HashSet of fingerprints and `zip`ped the diagnostics against its
+        // ITERATION order — a set order is hash-seed dependent, so a mixed
+        // push (some already-delivered, some new) could pair a new
+        // diagnostic with a delivered fingerprint (dropping it) or a
+        // delivered one with a fresh fingerprint (re-injecting it), the
+        // outcome varying run to run.
         let fresh: Vec<PendingEntry> = notification
             .diagnostics
             .iter()
-            .zip(fingerprints.iter())
-            .filter(|(_, fingerprint)| !delivered_for_uri.contains(*fingerprint))
-            .map(|(diagnostic, _)| PendingEntry {
+            .filter(|diagnostic| !delivered_for_uri.contains(&canonical(diagnostic)))
+            .map(|diagnostic| PendingEntry {
                 server: server.to_owned(),
                 diagnostic: diagnostic.clone(),
             })
@@ -1154,6 +1159,56 @@ mod tests {
             "the identical re-push dedups against the delivered set"
         );
         assert!(buffer.drain_block().is_none(), "nothing new to inject");
+    }
+
+    #[test]
+    fn test_lsp_mixed_push_judges_each_diagnostic_by_own_fingerprint() {
+        // LS-1 (2026-10-04 third-party review): a mixed push — one already
+        // delivered, one new — must inject EXACTLY the new one. The former
+        // zip-against-HashSet pairing made the outcome hash-seed dependent:
+        // a new diagnostic could pair with the delivered fingerprint (dropped)
+        // or the delivered one with a fresh fingerprint (re-injected). The
+        // discriminator uses two diagnostics with IDENTICAL text and
+        // severity on different lines: under the buggy pairing the mixed
+        // push would sometimes come out Unchanged (wrongly dropping the new
+        // one) or Buffered(2) (wrongly re-injecting the old one).
+        let mut buffer = DiagnosticsBuffer::new();
+        let uri = "file:///a.rs";
+        // Ten delivered entries (lines 1..=10) + one new (line 11): the
+        // buggy zip iterates the 11-fingerprint HashSet, whose order is
+        // hash-seed dependent — across the 11 shifted pairings the mixed
+        // push virtually always misjudges (dropping fresh entries and/or
+        // re-injecting delivered ones), and NEVER equals the correct
+        // Buffered(1) in more than a seed-lucky minority of builds. The
+        // correct implementation is order-independent: exactly Buffered(1).
+        let first: Vec<Diagnostic> = (1..=10)
+            .map(|line| diagnostic(line, Severity::Error, "same text"))
+            .collect();
+        push(&mut buffer, uri, first, 1);
+        buffer.drain_block().expect("first drain injects");
+        let mixed: Vec<Diagnostic> = (1..=11)
+            .map(|line| diagnostic(line, Severity::Error, "same text"))
+            .collect();
+        assert_eq!(
+            push(&mut buffer, uri, mixed, 2),
+            PushOutcome::Buffered(1),
+            "exactly the NEW diagnostic (line 11) is buffered, order-independent"
+        );
+        let round = buffer.drain_block().expect("the new entry injects");
+        assert!(
+            round.content.contains("same text"),
+            "the fresh diagnostic injects: {}",
+            round.content
+        );
+        // And a repeat of the same push is fully deduped.
+        let mixed: Vec<Diagnostic> = (1..=11)
+            .map(|line| diagnostic(line, Severity::Error, "same text"))
+            .collect();
+        assert_eq!(
+            push(&mut buffer, uri, mixed, 3),
+            PushOutcome::Unchanged,
+            "all are delivered now"
+        );
     }
 
     #[test]

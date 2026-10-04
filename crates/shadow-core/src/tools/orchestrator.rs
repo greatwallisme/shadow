@@ -75,6 +75,7 @@ fn skill_refusal_outcome(ctx: &ToolContext, call: &ToolCallRequest) -> Option<To
         duration: None,
         denied_by_skill: Some(active.name.clone()),
         lua_report: None,
+        ssh_warnings: Vec::new(),
     })
 }
 
@@ -114,6 +115,7 @@ fn validate_slots(
                 duration: None,
                 denied_by_skill: None,
                 lua_report: None,
+                ssh_warnings: Vec::new(),
             });
             continue;
         }
@@ -251,6 +253,7 @@ impl ToolOrchestrator {
                         duration: None,
                         denied_by_skill: None,
                         lua_report: None,
+                        ssh_warnings: Vec::new(),
                     };
                     witness_push(witness, &outcome);
                     outcomes[original_order] = Some(outcome);
@@ -453,6 +456,7 @@ fn panicked_outcome(call_id: String, detail: Option<String>) -> ToolCallOutcome 
         duration: None,
         denied_by_skill: None,
         lua_report: None,
+        ssh_warnings: Vec::new(),
     }
 }
 
@@ -520,6 +524,11 @@ async fn run_one(
     if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
         slot.take();
     }
+    // Contract 120 (SS-1): drain any stale SSH host-key warnings before
+    // dispatch — the same shared-slot discipline as the Lua report.
+    if let Ok(mut slot) = call_ctx.ssh_warnings.lock() {
+        slot.clear();
+    }
     // A tool-declared per-call outer-timeout argument (2026-09-01 CC
     // parity) must bound BOTH deadline layers: the outer drop here AND the
     // tool's inner graceful deadline. The argument KEY is declared on the
@@ -566,6 +575,7 @@ async fn run_one(
                 duration: None,
                 denied_by_skill: None,
                 lua_report: None,
+                ssh_warnings: Vec::new(),
             },
         }
     };
@@ -581,10 +591,66 @@ async fn run_one(
     if let Ok(mut slot) = call_ctx.lua_run_report.lock() {
         outcome.lua_report = slot.take();
     }
+    // Contract 120 (SS-1): attach the host-key warnings the ssh dial
+    // collected — drained again so they cannot leak into the next call.
+    if let Ok(mut slot) = call_ctx.ssh_warnings.lock() {
+        outcome.ssh_warnings = std::mem::take(&mut *slot);
+    }
     OrderedOutcome {
         original_order,
         outcome,
     }
+}
+
+/// The contract-181 image face: a parts output carrying an image
+/// materializes as an Image reference directly — the byte cap was already
+/// enforced by the tool's own pipeline, the base64 IS the payload, and the
+/// text face (the meta line) rides the message parts, so the text spill
+/// budget never applies. The Text segments ride the SAME Image reference
+/// (contract 181 revision): the model sees source path and dimensions in
+/// the tool message, and the meta text persists beside the bytes. `None`
+/// when the output carries no image (the text face handles it).
+fn image_parts_outcome(call_id: &str, output: &ToolOutput) -> Option<ToolCallOutcome> {
+    let parts = output.parts.as_ref()?;
+    if !parts.iter().any(|part| part.as_image().is_some()) {
+        return None;
+    }
+    let meta = parts
+        .iter()
+        .filter_map(shadow_provider::ContentPart::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let image = parts.iter().find_map(|part| match part {
+        shadow_provider::ContentPart::Image {
+            media_type,
+            data,
+            width,
+            height,
+        } => Some(ToolResultRef::Image {
+            kind: shadow_protocol::ImageRefKind::Image,
+            media_type: media_type.clone(),
+            data: data.clone(),
+            text: meta.clone(),
+            // Contract 181 revision: the dimensions the decode pipeline
+            // already knew ride the protocol reference — the ctx estimator
+            // prices the part at (w×h)/750 and resume replays them verbatim.
+            width: *width,
+            height: *height,
+        }),
+        shadow_provider::ContentPart::Text { .. } => None,
+    })?;
+    Some(ToolCallOutcome {
+        call_id: call_id.to_owned(),
+        ok: !output.is_error,
+        reference: image,
+        budget_kind: "image".to_owned(),
+        result_chars: None,
+        refused_by_gate: false,
+        duration: None,
+        denied_by_skill: None,
+        lua_report: None,
+        ssh_warnings: Vec::new(),
+    })
 }
 
 /// Converts an executed tool result into an outcome, applying the contract-033
@@ -601,57 +667,8 @@ fn finish_outcome(
 ) -> ToolCallOutcome {
     match executed {
         Ok(output) => {
-            // Contract 181: a parts-face output (the read image branch)
-            // materializes as an Image reference directly — the byte cap was
-            // already enforced by the tool's own pipeline, the base64 is the
-            // payload itself, and the text face (the meta line) rides the
-            // message parts, so the text spill budget never applies here.
-            if let Some(parts) = &output.parts
-                && parts.iter().any(|part| part.as_image().is_some())
-            {
-                // The Text segments (the meta line) ride the SAME Image
-                // reference (contract 181 revision): the model sees source
-                // path and dimensions in the tool message, and the meta text
-                // persists beside the bytes. Kept verbatim, never joined
-                // away.
-                let meta = parts
-                    .iter()
-                    .filter_map(shadow_provider::ContentPart::as_text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let image = parts.iter().find_map(|part| match part {
-                    shadow_provider::ContentPart::Image {
-                        media_type,
-                        data,
-                        width,
-                        height,
-                    } => Some(ToolResultRef::Image {
-                        kind: shadow_protocol::ImageRefKind::Image,
-                        media_type: media_type.clone(),
-                        data: data.clone(),
-                        text: meta.clone(),
-                        // Contract 181 revision: the dimensions the decode
-                        // pipeline already knew ride the protocol reference —
-                        // the ctx estimator prices the part at (w×h)/750 and
-                        // resume replays them verbatim.
-                        width: *width,
-                        height: *height,
-                    }),
-                    shadow_provider::ContentPart::Text { .. } => None,
-                });
-                if let Some(reference) = image {
-                    return ToolCallOutcome {
-                        call_id: call_id.to_owned(),
-                        ok: !output.is_error,
-                        reference,
-                        budget_kind: "image".to_owned(),
-                        result_chars: None,
-                        refused_by_gate: false,
-                        duration: None,
-                        denied_by_skill: None,
-                        lua_report: None,
-                    };
-                }
+            if let Some(outcome) = image_parts_outcome(call_id, &output) {
+                return outcome;
             }
             // Contract-033 chokepoint: results of tools that declare
             // external output are sanitized here, at the single dispatch
@@ -687,6 +704,7 @@ fn finish_outcome(
                         duration: None,
                         denied_by_skill: None,
                         lua_report: None,
+                        ssh_warnings: Vec::new(),
                     }
                 }
                 Err(e) => ToolCallOutcome {
@@ -699,6 +717,7 @@ fn finish_outcome(
                     duration: None,
                     denied_by_skill: None,
                     lua_report: None,
+                    ssh_warnings: Vec::new(),
                 },
             }
         }
@@ -726,6 +745,7 @@ fn finish_outcome(
                 duration: None,
                 denied_by_skill: None,
                 lua_report: None,
+                ssh_warnings: Vec::new(),
             }
         }
     }
@@ -1486,6 +1506,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         // A 30K cap is under the ~50K spill: the carried count meters the
         // spill from memory (the encoded path no longer needs decoding) and
@@ -1516,6 +1537,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -1530,6 +1552,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1570,6 +1593,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         let result = super::apply_aggregate_budget(vec![image], 200_000);
         assert_eq!(result[0].budget_kind, "image", "the image stays intact");
@@ -1599,6 +1623,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         let text = ToolCallOutcome {
             call_id: "txt".to_owned(),
@@ -1610,6 +1635,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         let result = super::apply_aggregate_budget(vec![image, text], 200_000);
         assert_eq!(result[1].budget_kind, "inline", "text after a huge image");
@@ -1627,6 +1653,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         let result = super::apply_aggregate_budget(vec![big_text], 200_000);
         assert_eq!(
@@ -2188,6 +2215,7 @@ mod tests {
             duration: None,
             denied_by_skill: None,
             lua_report: None,
+            ssh_warnings: Vec::new(),
         };
         // A 10K cap is far under the ~50K spill: the carried count meters the
         // spill even though its file is already gone (contract 068).

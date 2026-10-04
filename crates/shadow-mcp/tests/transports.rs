@@ -1794,6 +1794,76 @@ async fn test_post_json_timeout_follows_connect_timeout() {
 }
 
 #[tokio::test]
+async fn test_untrusted_mcp_findings_single_layer_through_orchestrator() {
+    // MF-1 (2026-10-04 third-party review): untrusted MCP output carrying
+    // invisible characters gets the canonical findings prefix OVER the
+    // wrapped block — ONE prefix line, ONE marker pair. The former
+    // two-line stack (MCP attribution line over the canonical prefix) was
+    // not recognized by the chokepoint's wrapped-shape guard and came out
+    // of the orchestrator under FOUR markers. Driven through the REAL
+    // orchestrator (the production chokepoint), mirroring the trusted
+    // sibling test below.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(serve_http(listener, 4));
+    let config = McpServerConfig::http(
+        "untrusted-srv",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let tools = client.list_tools().await.expect("lists tools");
+    let client = Arc::new(Mutex::new(client));
+    let registry = Arc::new(builtin_registry());
+    let report = register_mcp_tools(&registry, "untrusted-srv", &client, tools, false);
+    assert!(
+        report.skipped.is_empty() && report.replaced.is_empty(),
+        "the untrusted tool registers cleanly: {report:?}"
+    );
+    let orchestrator = shadow_core::tools::ToolOrchestrator::new(
+        Arc::clone(&registry),
+        shadow_core::tools::ResultLimits::default(),
+    );
+    let ctx = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    // The message carries an invisible format-control character so the
+    // findings face (and only the findings face — the attribution rides
+    // INSIDE the prefix line since MF-1) is exercised.
+    let outcomes = orchestrator
+        .execute(
+            Arc::clone(&ctx),
+            vec![shadow_core::tools::ToolCallRequest {
+                call_id: "c1".to_owned(),
+                tool_name: "echo_tool".to_owned(),
+                arguments: json!({ "message": "\u{200B}shadow" }),
+                original_order: 0,
+            }],
+        )
+        .await;
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        outcomes[0].ok,
+        "the call succeeds: {:?}",
+        outcomes[0].reference
+    );
+    let shadow_protocol::ToolResultRef::Inline(text) = &outcomes[0].reference else {
+        panic!("a small result stays inline: {:?}", outcomes[0].reference);
+    };
+    let marker = shadow_sanitize::EXTERNAL_DATA_BOUNDARY;
+    let pairs = text.lines().filter(|l| l.trim() == marker).count();
+    assert_eq!(
+        pairs, 2,
+        "exactly ONE wrapped block reaches the model context: {text:?}"
+    );
+    assert!(
+        text.starts_with("[suspicious content stripped: ")
+            && text.contains("(source: mcp:untrusted-srv)"),
+        "the canonical prefix carries the MCP attribution inside one line: {text:?}"
+    );
+    server.await.expect("server joins");
+}
+
+#[tokio::test]
 async fn test_trusted_mcp_output_still_boundary_wrapped() {
     // Contract 161 revision (review finding MC-5): trusted=true skips the
     // MCP-local sanitize pass and the attribution prefix — it is NOT a

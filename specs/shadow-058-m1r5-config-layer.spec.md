@@ -28,8 +28,9 @@ restart 清单覆盖全部凭据类、安全键清单单源收敛。
   load 期 schema 校验），不静默归默认
 - `lowercase_keys` 遇大小写变体冲突返回明确错误（不静默丢数据）或定义确定性的合并顺序并告警
 - watcher 防抖改「写静默窗」：末次事件后 N ms 无新事件才 flush，撕裂文件不触发 reload
-- `requires_restart` 覆盖全部凭据类：`provider.*.api_key|api_key_env|auth_file|keyring`；移除幻影
-  `.api_key_file` 分支
+- `requires_restart` 覆盖全部凭据类：`provider.*.api_key|api_key_env|auth_file|keyring|base_url`
+  （2026-10-04 批1修订 EP-1：base_url 入凭据类——端点覆盖改写携凭据请求去向，项目层剥离）；
+  移除幻影 `.api_key_file` 分支
 - 安全键清单单源：`layers.rs:is_security_key` 委托 `shadow_execpolicy::security::SecurityKeyPolicy`
   （或 shadow-protocol），消除第三份自建清单；补 SecurityKeyPolicy 生产消费者
 

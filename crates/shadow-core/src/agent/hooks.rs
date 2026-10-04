@@ -239,7 +239,6 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::Steer { .. }
         | EventKind::BashExec { .. }
         | EventKind::MemoryUpdated { .. }
-        | EventKind::SuspiciousContent { .. }
         | EventKind::LazyInstructionInjected { .. }
         | EventKind::LazyInstructionSkipped { .. }
         | EventKind::TodoReminderInjected { .. }
@@ -1038,6 +1037,17 @@ impl AgentLoop {
         };
         let reaped = runner.reap_at_exit();
         for (label, event, reason) in reaped {
+            // NF-1 (2026-10-04 third-party review): a dispatch that
+            // COMPLETED successfully is stamped "ok" by the runner task —
+            // reaping it must not manufacture a `hook_failed` record. Only
+            // real failure reasons (`failed: …` / `timeout …`) and the
+            // loud `cancelled` marker (a still-running dispatch that the
+            // exit reaper killed) are persisted as failures; the JSONL,
+            // audit and TUI faces then tell the truth about hooks that
+            // ran clean.
+            if reason == "ok" {
+                continue;
+            }
             self.hook_engine.queue_event(EventKind::HookFailed {
                 hook: label,
                 event: event.as_str().to_owned(),

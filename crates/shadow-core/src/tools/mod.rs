@@ -834,7 +834,18 @@ pub struct ToolContext {
     /// wire event. Non-Lua tools never touch it — the drain discipline
     /// keeps a stale report from one call leaking into the next.
     pub lua_run_report: LuaRunReportSlot,
+    /// The SSH host-key warning sink (contract 120, SS-1): the `ssh` tool's
+    /// dial collects the handshake's warnings here; the turn loop reads them
+    /// off the outcome and emits the `ssh_host_key` error events. Shared
+    /// `Arc` (clones see the same cell), drained per call like the Lua
+    /// report slot.
+    pub ssh_warnings: SshWarningSlot,
 }
+
+/// The SSH host-key warning slot: messages cross the tool channel as raw
+/// strings; the turn loop owns the event coordinates (seq/turn_id) and
+/// renders them through `shadow_ssh::ssh_warning_event`'s kind spelling.
+pub type SshWarningSlot = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// One Lua run-report slot (contract 227): the `Arc` keeps the slot
 /// shareable across `ToolContext` clones (the orchestrator's per-call clone
@@ -991,6 +1002,7 @@ impl ToolContext {
             project_context: std::sync::Arc::new(std::sync::OnceLock::new()),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
             lua_run_report: LuaRunReportSlot::default(),
+            ssh_warnings: SshWarningSlot::default(),
         }
     }
 
@@ -1665,6 +1677,13 @@ pub struct ToolCallOutcome {
     /// loop emits it as the `lua_run_report` wire event. `None` for every
     /// other tool and for calls that never ran (refusals, unknown tools).
     pub lua_report: Option<LuaRunReport>,
+    /// Host-key warnings collected by THIS call's SSH dial (contract 120,
+    /// SS-1 2026-10-04 third-party review): the tool drops them into the
+    /// context slot; the turn loop emits each as the `ssh_host_key` error
+    /// event. Warnings are data, not pre-forged events — the event
+    /// coordinates (seq/turn_id) are the turn loop's. `None` for every
+    /// other tool.
+    pub ssh_warnings: Vec<String>,
 }
 
 /// Default single-result spill threshold (contract 006).

@@ -95,6 +95,7 @@ fn interrupted_outcomes(
                     duration: None,
                     denied_by_skill: None,
                     lua_report: None,
+                    ssh_warnings: Vec::new(),
                 })
         })
         .collect()
@@ -2162,10 +2163,30 @@ impl AgentLoop {
                 )
                 .await;
             }
-            // Contract 217: the whitelist-refusal record rides its error
-            // tool_result — the model reads the named constraint from the
-            // result text, and the session carries the structured
-            // enforcement fact (audit-in, the permission-denied face).
+            // Contract 120 (SS-1): the ssh dial's host-key warnings ride the
+            // outcome — each becomes an `ssh_host_key` error event with the
+            // turn loop's event coordinates (the warnings are data, the
+            // event shape lives in `shadow_ssh::ssh_warning_event`'s kind
+            // spelling). Live-only like the Lua report: a resumed session
+            // reconstructs no dials.
+            if !outcome.ssh_warnings.is_empty() {
+                for warning in &outcome.ssh_warnings {
+                    self.emit_event(
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::Error {
+                                kind: "ssh_host_key".to_owned(),
+                                message: warning.clone(),
+                            },
+                            origin: None,
+                        },
+                    )
+                    .await;
+                }
+            }
             if let Some(skill) = &denied_by_skill {
                 self.emit_event(
                     events,
@@ -3108,6 +3129,7 @@ mod tests {
                 duration: None,
                 denied_by_skill: None,
                 lua_report: None,
+                ssh_warnings: Vec::new(),
             })
             .collect();
         let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);
@@ -3159,6 +3181,7 @@ mod tests {
                 duration: None,
                 denied_by_skill: None,
                 lua_report: None,
+                ssh_warnings: Vec::new(),
             })
             .collect();
         let outcomes = interrupted_outcomes(&orchestrator, &calls, salvaged);

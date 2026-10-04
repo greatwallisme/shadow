@@ -443,13 +443,6 @@ pub enum EventKind {
     },
     /// A nested subagent finished.
     SubagentStop { subagent_id: String, ok: bool },
-    /// Suspicious external content was detected and neutralized before
-    /// entering the model context (contract 033): hidden characters or
-    /// instruction-shaped patterns found in tool/MCP/file output.
-    SuspiciousContent {
-        source: String,
-        findings: Vec<String>,
-    },
     /// The provider's terminal usage report for one request round
     /// (contract 150): prompt-side cache hit/miss plus the completion
     /// (output) count. Emitted at the same point the cache-diagnostics
@@ -971,7 +964,6 @@ impl EventKind {
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::SubagentStart { .. } => "subagent_start",
             Self::SubagentStop { .. } => "subagent_stop",
-            Self::SuspiciousContent { .. } => "suspicious_content",
             Self::Error { .. } => "error",
             Self::StreamRetried { .. } => "stream_retried",
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
@@ -1202,7 +1194,6 @@ impl EventKind {
             | Self::MemoryUpdated { .. }
             | Self::SubagentStart { .. }
             | Self::SubagentStop { .. }
-            | Self::SuspiciousContent { .. }
             | Self::Error { .. }
             | Self::LazyInstructionInjected { .. }
             | Self::LazyInstructionSkipped { .. }

@@ -1,199 +1,207 @@
-# 审核报告：shadow-protocol
+# 审核报告：shadow-protocol（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-20 |
-| 审核方式 | 静态审查（逐行读码 + 全仓消费点计数 + 跨 crate 单源扫描）+ 机械复现（`/tmp/ptcheck` 以 path 依赖直接调用本 crate 的 `parse_http_response` / `request` / `abandoned_stream_indices`，真实 socket 验证）；另跑 `cargo test -p shadow-protocol`（83 passed）与 `cargo clippy -p shadow-protocol --all-targets`（零警告） |
-| crate 规模 | 6060 LOC（生产 3044 + 测试 3016；`event.rs` 3542、`http.rs` 949、`question.rs` 505、`lib.rs` 227、`redact.rs` 219、`uri.rs` 158、`session.rs` 147、`subagent_log.rs` 114、`gitprobe.rs` 107、`hashing.rs` 61、`text.rs` 31） |
-| 依赖位置 | 仅 `serde`/`serde_json`/`thiserror`/`chrono`/`uuid` + `rustls`/`webpki-roots`（http 单源例外）；被全部 25 个兄弟 crate 消费 |
-| 合约 | 081/082（http 单源本体）+ 001/041（单源纪律）+ 049/191（脱敏、调试面）+ 027/155/181/184/187/190/192/193/199/204/205/211/216（事件词汇表与版本链） |
-| 需求追溯 | HLD §2.1–§2.5；REQ-SHADOW 事件契约族 |
-| 审核范围 | 全部 11 个源码文件（含全部内联测试）、crate `CLAUDE.md`、spec 081/082 全文（含「边界 / 禁止做」与场景清单）、以及全仓单源旁路扫描（fnv1a / HTTP 解析 / file:// / .git walk / 敏感键清单） |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前 14 个源文件 + 旧 finding 逐条复核 + 全仓单源旁路扫描；未跑 cargo） |
+| crate 规模 | 8015 LOC / 14 源文件（生产段 ~4080 + 测试段 ~3935）；`event.rs` 4244、`http.rs` 1124、`rpc.rs` 694、`question.rs` 505、`lib.rs` 330、`redact.rs` 256、`uri.rs` 158、`session.rs` 147、`platform.rs` 138、`subagent_log.rs` 114、`gitprobe.rs` 107、`pathing.rs` 88、`hashing.rs` 79、`text.rs` 31 |
+| 依赖位置 | 依赖图最底层共享真源，被全部其他 crate 消费 |
+| 参照合约 | 081/082（http 单源本体）；041（fnv1a/redact 单源）；022（rpc）；034（schema 冻结）；186（platform 家目录单源）；202/203（file:// 单源）；211（subagent run-log）；189（question）；155/184/187/190/192/193/199/204/205/216/217/219/174/180/225/227/232（事件词汇表与版本链） |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁（test / clippy / fmt）；未审 shadow-contract 迁移实现细节 |
 
-## 结论
+## 0. 结论摘要
 
-这是全仓最底层的共享真源，**骨架是健康的**：`type_name` 是穷尽 match（新增变体必然编译失败，强制作者落笔）、`min_session_version` / `is_audit_event` / `persists_mid_turn` 三个词汇表谓词各自带跨 crate 断言测试、`Event` 全程 `skip_serializing_if` 做到「旧读者字节不变」、版本链 21 步在 `lib.rs` 有逐版本记账且被 `test_session_version6_registration_and_roundtrip` 钉死、`http.rs` 的 chunk 算术全 `checked_*`（082 的恶意 size 打穿面确实封死）、redaction 遍历与 `SENSITIVE_KEYS` 是全仓唯一一份（audit/config/rollout/ssh 全部 re-export）。
+旧报告（2026-09-20）的 7 条 finding **全部已处置**：PT-1（fnv1a 单源）改为「常数针 + 全 workspace 递归扫描」，两份旁路副本已改调 `shadow_protocol::fnv1a`；PT-2（明文截断静默返回 Ok）把 `validate_response_framing` 提到 `read_bounded` 的唯一退出路径；PT-3（`abandoned_stream_indices` 抛弃窗口）补上 `turn_id` 比对；PT-4（`min_session_version` 的 `_ => 1`）改成穷尽臂并有结构测试禁止通配；PT-5/PT-6/PT-7 分别以「删除死面 + 文档写实」「控制字符具名拒绝」「`PROVIDER_CREDENTIAL_LEAVES` 谓词下沉」收口。骨架依旧健康（`type_name` / `min_session_version` 穷尽 match、`skip_serializing_if` 向后兼容、chunk 算术全 `checked_*`）。
 
-但有三处**「机制存在、守卫失效」**的实质缺陷，都是本系列反复出现的同一形态：
-
-1. **041「fnv1a 单源」在实践上已被旁路**——`shadow-skills` 与 `shadow-config` 各有一份逐字节相同的 FNV-1a 私有实现，而 `hashing.rs` 的单源守卫既不扫这两个文件、其检测针（`"fn fnv1a"`）也匹配不到它们（两份副本都叫 `fingerprint`）。守卫**双重失效**，是「守卫文件清单 + 针形随实现漂移」的教科书案例。
-2. **http 单源的响应定界校验只长在 TLS 分支上**——`validate_response_framing` 仅在 `UnexpectedEof`（rustls 严格关流）时运行；明文路径读到干净 EOF 直接放行。实测：声明 `Content-Length: 1000` 却只发 5 字节就关连接的明文服务器，`request()` 返回 **Ok(5 字节 body)**；chunked 在块边界截断同样静默通过。而 mcp / hooks / lua 三消费方走的正是明文路径。
-3. **`abandoned_stream_indices` 的「抛弃窗口」不看 turn_id**——文档明写「abandons the streamed fragment run **of its own turn_id**」，实现却抛弃「当前打开的那个 run」。在 187 附录 A #1 处理过的那种 live 交错（父/子 delta 相邻）下，结果是**恰好反过来**：丢弃另一 turn 的合法文本、保留本 turn 被废弃的半截文本。该函数被 resume 前缀重建（`cli/run.rs:756`）与子代理报告预算（`core/subagent/mod.rs:1156`）消费，前者正是缓存前缀律的面。
-
-另有一处结构性隐患：`min_session_version` 用 `_ => 1` 兜底，**新增事件变体不会编译失败**，而是静默被当作 v1 词汇写进任意旧头文件——这正是该机制存在的唯一目的（防旧读者 `Corrupt`）。
+本轮新发现 1 条 P2、2 条 P3、3 条 P4。**P2 是版本降级投影的真实缺陷**：`consolidate_deltas_for_version` 在 `header_version < 6` 时**绕过** pass-3 omission，导致 v9+ 词汇（HookFailed、CacheBreakAlert、SkillActivated、…）被写进 pre-v6 头文件，旧读者会 `Corrupt`——这正是 omission pass 存在的唯一目的，且现有测试只覆盖 `header_version >= 8`。其余为：lib.rs 版本链漏记两步（v22→v23、v26→v27）并含一处 off-by-one 文案；platform 单源守卫的检测针比其宣称的窄（漏掉 config 经 `EnvSource` 的 HOME 读）；以及 `MAX_HEAD_BYTES` 未在网络单源路径强制、chunk 帧走查与 redact 递归各有一份重复实现等收尾项。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| PT-1 | **P2** | 041 fnv1a 单源已被 skills/config 旁路；守卫的文件清单与检测针双重失效 | `hashing.rs:40-61`，副本 `skills/manager.rs:112`、`config/reload/report.rs:178` |
-| PT-2 | **P2** | 明文路径无响应定界校验 → 声明长度不足/chunk 截断静默返回 Ok（截断的 body） | `http.rs:205`、`http.rs:320`、`http.rs:382` |
-| PT-3 | **P2** | `abandoned_stream_indices` 抛弃窗口不校验 turn_id，与文档相反：丢合法文本、留废弃文本 | `event.rs:1511-1543` |
-| PT-4 | **P2** | `min_session_version` 的 `_ => 1` 兜底关掉了新增变体的编译期护栏 | `event.rs:868` |
-| PT-5 | P3 | `CLOSE_REASONS` 全仓零引用（含测试）；`DEBUG_CATEGORIES` 仅自身测试引用；`SUBAGENT_LOG_FORMAT_ID/VERSION` 只写不校验 | `event.rs:115,85`；`subagent_log.rs:16,22` + `rollout/subagent_log.rs:80-103` |
-| PT-6 | P3 | `request` 对「自管帧键」与「含控制字符的头」一律静默丢弃，调用方无从得知 | `http.rs:131-136` |
-| PT-7 | P3 | `provider.*` 凭据后缀清单在 config 与 execpolicy 各一份（协议 `SENSITIVE_KEYS` 之外的同类清单） | `config/reload/report.rs:167-172`、`execpolicy/security.rs:129-133` |
+| PT-1 | 已消除 | fnv1a 单源改为常数针 + 全 workspace 扫描，旁路副本已收编 | `hashing.rs:40-69` |
+| PT-2 | 已消除 | 明文截断校验提到两条退出路径 | `http.rs:191-218` |
+| PT-3 | 已消除 | 抛弃窗口补 `turn_id` 比对 | `event.rs:1914-1953` |
+| PT-4 | 已消除 | `min_session_version` 穷尽臂 + 禁通配测试 | `event.rs:1068-1227, 2826-2846` |
+| PT-5 | 已消除 | `CLOSE_REASONS` 删除；format id 已校验；version 文档写实 | `event.rs`、`subagent_log.rs:16-22`、`rollout/subagent_log.rs:80-103` |
+| PT-6 | 已消除 | 控制字符请求头具名拒绝 | `http.rs:139-146` |
+| PT-7 | 已消除 | `PROVIDER_CREDENTIAL_LEAVES` + 谓词下沉，双消费方改调 | `lib.rs:316-330`、`redact.rs:147-196` |
+| **PR-1** | **P2（新）** | `header_version < 6` 时 omission pass 被绕过 → 新词汇写进 pre-v6 文件 | `event.rs:1855-1883` |
+| PR-2 | P3（新） | 版本链文档漏记 v22→v23、v26→v27，且 v25→v26 段写「refuses a v27 file」off-by-one | `lib.rs:182-210` |
+| PR-3 | P3（新） | platform 单源守卫的针只扫 `var_os`，漏掉 config 经 `EnvSource` 的 `env.get("HOME")` 两份副本 | `platform.rs:81-83`、`config/lib.rs:212-217, 1135-1157` |
+| PR-4 | P4（新） | `MAX_HEAD_BYTES` 声明为响应头上限，但单源 `request`/`read_bounded` 从不强制 | `http.rs:30, 191-218` |
+| PR-5 | P4（新） | chunked 帧走查与 redact 递归各有第二份实现，存在漂移面 | `http.rs:257 vs 415`、`redact.rs:33 vs 82-83` |
+| PR-6 | P4（新） | `HTTPS_DEFAULT_PORT` 的文档描述 `parse_url` 旧行为（已过期） | `http.rs:555-558` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### PT-1（P2）041「fnv1a 单源」已被两个 crate 旁路，且守卫结构上抓不到
-
-`hashing.rs` 的模块文档写着「Every crate that fingerprints a cache prefix or instruction set uses this one implementation, so the algorithm, offset basis and prime cannot drift between copies」，并配了守卫：
-
-```rust
-// crates/shadow-protocol/src/hashing.rs:47-58
-for rel in [
-    "crates/shadow-core/src/agent/mod.rs",
-    "crates/shadow-flags/src/registry.rs",
-    "crates/shadow-instructions/src/loader.rs",
-    "crates/shadow-lua/stdlib/text.rs",
-] {
-    let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
-    let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-    assert!(!non_test.contains("fn fnv1a"), "{rel} must not define its own fnv1a");
-}
-```
-
-实际存在的旁路副本（全仓扫 `0xcbf2_9ce4_8422_2325` 常数，命中即 FNV-1a 实现）：
-
-| 副本 | 签名 | 是否在守卫清单里 | 是否命中 `"fn fnv1a"` 针 |
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
 | --- | --- | --- | --- |
-| `crates/shadow-skills/src/manager.rs:112` | `fn fingerprint(body: &str) -> u64` | ❌ | ❌（叫 `fingerprint`） |
-| `crates/shadow-config/src/reload/report.rs:178` | `pub fn fingerprint(bytes: &[u8]) -> u64` | ❌ | ❌（同上，且是 `pub`） |
+| PT-1 | 041 fnv1a 单源被 skills/config 旁路；守卫文件清单 + `fn fnv1a` 针双重失效 | **已消除**。守卫改为扫描 `crates/**/*.rs` 非测试段、检测针为算法常数 `0xcbf2_9ce4_8422_2325` / `0x0000_0100_0000_01b3`；全仓仅 `hashing.rs` 生产段携带常数（grep 确认）。`config/reload/report.rs:227` 的 `fingerprint` 改为 `shadow_protocol::fnv1a(bytes)`；`instructions/loader.rs:622`、`lua/stdlib/text.rs:116`、`core/subagent/mod.rs:2106` 等全部改调单源 | `hashing.rs:40-69`；`config/reload/report.rs:222-228` |
+| PT-2 | 明文路径无响应定界校验，截断 body 静默返回 Ok | **已消除**。`read_bounded` 循环后**无条件**调用 `validate_response_framing(&raw, url)?`（位于干净 EOF 与 `UnexpectedEof` 的共同出口），新增 `test_plaintext_truncation_rejected_on_clean_close` 与 `test_plaintext_truncated_chunked_rejected_on_clean_close` | `http.rs:191-218`、`http.rs:624-690` |
+| PT-3 | `abandoned_stream_indices` 抛弃窗口不校验 turn_id | **已消除**。抛弃分支改为 `if let Some((turn_id, run)) = open.take() && turn_id == event.turn_id`；新增 `test_abandoned_stream_indices_cross_turn_retry_keeps_foreign_run` | `event.rs:1934-1953`、`event.rs:2039` |
+| PT-4 | `min_session_version` 的 `_ => 1` 关掉编译期护栏 | **已消除**。全部变体逐个/成组列出、无通配（`Self::StreamRetried => 21`、`SkillActivated|SkillToolDenied => 23`、`WorkspaceDirsChanged => 28` 等）；`test_min_session_version_exhaustive_arms` 断言函数体不含 `_ =>` | `event.rs:1068-1227`、`event.rs:2826-2846` |
+| PT-5 | `CLOSE_REASONS` 零引用、`DEBUG_CATEGORIES` 仅自测、`SUBAGENT_LOG_FORMAT_ID` 只写不校验 | **已消除（按 025「死面退役」+ 写实纪律）**。`CLOSE_REASONS` 已从 `event.rs`/`lib.rs` 删除（grep 全仓零命中，仅留 `CLOSE_REASON_QUIT/HANGUP` 两个有生产消费的单值）；`DEBUG_CATEGORIES` 文档改为「No runtime consumer matches on this array today … declaration-order face」如实写实现；`rollout/subagent_log.rs:80-103` 读侧新增 `header.format == SUBAGENT_LOG_FORMAT_ID` 校验，`version` 明确降级为 diagnostic label | `event.rs:140-160`、`subagent_log.rs:16-22`、`rollout/subagent_log.rs:80-103` |
+| PT-6 | 请求头自管帧键与控制字符一律静默丢弃 | **已消除**。自管帧键保留「单源契约式静默派生」；控制字符改为 `return Err("... header ... contains a control character; refused")`；新增 `test_request_header_control_chars_named_rejected` | `http.rs:131-152`、`http.rs:735-783` |
+| PT-7 | `provider.*` 凭据后缀清单在 config 与 execpolicy 各一份 | **已消除**。`PROVIDER_CREDENTIAL_LEAVES` 与 `is_provider_credential_key` 落 `lib.rs` 单源，`execpolicy/security.rs:144`、`config/reload/report.rs:217` 双双改调；`redact.rs:151-196` 加结构守卫禁止私有 `auth_file`/`keyring` 字面量 | `lib.rs:316-330`、`redact.rs:151-196` |
 
-两份副本当前与 `fnv1a` **逐字节等价**（同一 offset basis `0xcbf2_9ce4_8422_2325`、同一 prime `0x0000_0100_0000_01b3`），所以今天没有活漂移；但 041 的承诺是「algorithm, offset basis and prime cannot drift」，而这两个 crate 恰恰可以漂移而不被任何守卫拦下。`shadow-core` 另有一份**独立**的同型守卫（`core/agent/mod.rs:5176` 的 `!non_test.contains("fn fnv1a")`），同样是「私有清单 + 窄针」，三处守卫彼此不知情。
+## 2. 本轮新发现
 
-**建议**：把检测针从 `fn fnv1a` 换成 FNV-1a 的**常数**（`0xcbf2_9ce4_8422_2325`），并改为**全 workspace 递归扫描**（`rust_sources_under` 已有现成实现，见 `event.rs` 的 `test_debug_categories_single_source`），排除 `shadow-protocol/src/hashing.rs` 自身与测试段。这样新增第四份副本（无论叫什么名字）都会红，且不再需要维护文件清单。两份副本改为调用 `shadow_protocol::fnv1a`。
+### P2
 
-### PT-2（P2）明文路径无响应定界校验：截断的响应被静默当作完整 body
+#### PR-1（P2）`consolidate_deltas_for_version` 在 pre-v6 头文件上绕过 omission pass
 
-`read_bounded`（`http.rs:183-208`）的收尾是：
+**位置**：`crates/shadow-protocol/src/event.rs:1855-1883`
+
+**详细分析**：函数结构为「pass 1 图像降级（`header_version < 8`）→ 若 `header_version >= whole_block_version`（=6）则 filter-return → 否则 pass 2 把整块形态降级为 delta」。真正的 pass-3 omission（`filter(min_session_version() <= header_version)`）**只写在 `header_version >= 6` 的 early-return 分支里**：
 
 ```rust
-    if saw_unexpected_eof {
-        validate_response_framing(&raw, url)?;
+// event.rs:1855-1866
+    if header_version >= whole_block_version {
+        // Pass 3 (contract 184 F9) — omit kinds the header predates ...
+        return merged
+            .into_iter()
+            .filter(|event| event.kind.min_session_version() <= header_version)
+            .collect();
     }
-    Ok(raw)
-```
-
-`saw_unexpected_eof` 只在 `UnexpectedEof` 分支置位（rustls 在 peer 未发 `close_notify` 时的严格关流）。**干净 EOF（`read` 返回 0，即 TCP FIN）不置位**，于是明文路径不做任何定界校验，直接进 `parse_http_response`，而后者对不足的 body 是**宽容截断**：
-
-```rust
-// http.rs:320
-body_raw[..length.min(body_raw.len())].to_vec()
-```
-
-`read_bounded` 的注释为「只在 UnexpectedEof 时校验」给的辩护是「a clean EOF close means the server framed the response by closing, which is the legitimate 'no Content-Length, no chunked' read-to-close family」——这句只覆盖「无 CL、无 chunked」的情形；当响应**声明了** CL 或 chunked 时，干净关闭同样是一次截断，而代码不查。
-
-机械复现（`/tmp/ptcheck`，path 依赖直调单源；三个用例都是「服务器写完即关」的真实 socket）：
-
-```
-[plaintext CL-truncated ] Ok(status=200, body="short", body_len=5)      // 声明 Content-Length: 1000，实发 5 字节
-[plaintext chunk-truncated] Ok(status=200, body="hello", body_len=5)    // 5\r\nhello\r\n 后即关，无 0\r\n\r\n 终止块
-[plaintext CL-complete  ] Ok(status=200, body="hello", body_len=5)
-```
-
-同形输入在 TLS 分支（`UnexpectedEof` + `validate_response_framing`）**会**报 `connection closed after 5 of 1000 declared body bytes` / `chunked body truncated`。即：**同一个单源，两条路径对同一截断给出不同结论**，而三消费方（mcp `transport.rs:1043`、hooks `http.rs:40`+`runner.rs:549`、lua `stdlib/http.rs:122`）走的全是明文路径。
-
-`decode_chunked` 侧的宽容是**刻意**的（`http.rs:382` 注释「Consumed exactly to the end without a terminating zero chunk: tolerate a truncated final boundary as-is」），对「纯函数可被喂部分缓冲」的定位合理；问题在于**网络路径把部分缓冲当成了完整响应**——`request()` 明明读到了 EOF，却没有像 TLS 分支那样在把字节交给消费方之前校验一次。
-
-**建议**：把 `validate_response_framing(&raw, url)?` 提到 `read_bounded` 的**两条退出路径**上（干净 EOF 与 UnexpectedEof 都校验）；「无 CL 无 chunked 读到关」本身会被该函数判为 Ok（它只在「声明了 CL 且不足」或「chunked 无终止块」时报错），所以不会误伤 read-to-close 家族。补一条明文截断的回归测试（现有 `test_minimal_http_body_bounded` 只测封顶）。
-
-### PT-3（P2）`abandoned_stream_indices` 的抛弃窗口不校验 turn_id
-
-文档（`event.rs:1496-1509`）写的是：
-
-> a `StreamRetried` supersedes the streamed fragment run **of its own `turn_id`** that immediately precedes it
-
-实现（`event.rs:1511-1543`）里 run 是按 turn_id 分组的，但 StreamRetried 的抛弃分支**不比对**：
-
-```rust
-if matches!(event.kind, EventKind::StreamRetried { .. }) {
-    if let Some((_, run)) = open.take() {
-        abandoned.extend(run);
-    }
-    continue;
+    // Pass 2 — pre-v6 headers additionally downgrade the whole-block kinds
+    merged.into_iter().map(|event| { /* ReasoningText→ReasoningDelta, AssistantText→TextDelta */ }).collect()
 }
 ```
 
-复现（`/tmp/ptcheck`）：
+因此 `header_version ∈ 1..=5` 时，pass 2 的最后一条 `return` **不带任何 filter**。后果：`HookFailed`(9)、`Compaction{summary:Some}`(7)、`ToolResultRef::Image`(8，pass 1 已转 Inline 除外)、`SubagentUsage`(12)、`CacheBreakAlert`(13)、`SessionTitleSet`/`SessionClosed`(14)、`FileCheckpoint`(15)、`Compaction{mode}`(16)、`LspDiagnosticsInjected`(17)、`StreamRetried`(21)、`ToolCallStarted`(22)、`SkillActivated`/`SkillToolDenied`(23)、`TodoUpdated`(25)、`FileChangeNotice`(26)、`LuaRunReport`(27)、`WorkspaceDirsChanged`(28) 全部原样写入 pre-v6 文件。旧读者遇到这些「其 schema 从未定义」的行就是 `Corrupt`——恰是 omission pass 唯一要防的面。
 
-```
-事件：TextDelta(turn-A,"legit ") → TextDelta(sub-1,"child-legit") → StreamRetried(turn-1)
-输出：abandoned={1} retained=["parent-partial"]
-```
+可达性确认：`shadow-rollout/src/store.rs:1019` 的 append 路径传入的正是 `Self::header_version(&path)?`，而它（`store.rs:2081-2091`）读的是**磁盘头原始 version**（缺失则 `unwrap_or_default()` = 0），文件头在 append 时**永不重写**；`store.rs:997-1003` 的注释本身也以「resume-and-append on a pre-v6 session」为前提。现有测试 `test_append_batch_to_old_header_keeps_old_vocabulary`（`store.rs:6994+`）与 `test_consolidate_for_version_omits_newer_vocabulary`（`event.rs:2778`）分别只覆盖「v5 × 纯 delta」与「v8/v9/v10 × 新词汇」，**没有一条覆盖「pre-v6 × 新词汇」**，缺陷因此长期不可见。
 
-即：**本 turn 被废弃的半截文本被保留，另一 turn 的合法文本被丢弃**，与意图完全相反。可达路径正是 187 附录 A #1 处理过的 live 交错——`consolidate_deltas` 为同一场景专门加了 `head.turn_id == event.turn_id` 的 run 延续条件（`event.rs:1290-1305`），`abandoned_stream_indices` 是同一族的投影却**没有同步加**。
+**建议修法**：把 omission filter 提取为独立闭包/函数，让 pass 2 的返回值也走一遍（或在 pass 2 之后统一 `filter`）。等价写法：将 early-return 的 filter 应用到 `merged` 的两个分支。补一条 `consolidate_deltas_for_version(&[HookFailed], 5)` 断言产出为空的测试。
 
-消费方：`cli/run.rs:756`（resume 时的 provider 前缀重建，注释自称「the rebuilt prefix matches the live message store (the cache-prefix law)」）与 `core/subagent/mod.rs:1156`（子代理报告预算计费）、`core/memory/mod.rs:759/1489`（记忆摘要）。前缀重建面出错即前缀与实时 store 分叉，属缓存前缀律。
+### P3
 
-**建议**：抛弃分支加 `if run_turn_id == event.turn_id`（run 的 turn_id 需要随 `open` 一起带出，当前 `open.take()` 里已有该字段）；补一条「跨 turn 的 StreamRetried 不抛弃前一 turn 文本」的测试，与 `test_abandoned_stream_indices_phase_boundary_anchors_retention` 并列。
+#### PR-2（P3）版本链文档漏记 v22→v23、v26→v27，且 v25→v26 段 off-by-one
 
-### PT-4（P2）`min_session_version` 的 `_ => 1` 关掉了编译期护栏
+**位置**：`crates/shadow-protocol/src/lib.rs:176-220`
 
-`EventKind` **不是** `#[non_exhaustive]`，所以穷尽 match 可以把「新增变体必须补臂」变成编译错误。`type_name`（`event.rs:695-739`）正是这么写的——38 个变体逐一列出、无通配，是干净的护栏。但同族的 `min_session_version`（`event.rs:798-881`）以
+**详细分析**：`CURRENT_SESSION_VERSION` 的 doc block 自述「逐版本记录」，但相邻两步缺失：
+
+- `lib.rs:182` 从 `v21 -> v22 (contract 219)` 直接跳到 `v23 -> v24 (contract 180)`，**缺 `v22 -> v23`**——即 contract 217 的 `skill_activated` / `skill_tool_denied`（`event.rs` 的 `min_session_version` 明确给这两变体返回 23）。
+- `lib.rs:201-210` 的 `v25 -> v26 (contract 225)` 之后直接是 `v27 -> v28 (contract 232)`，**缺 `v26 -> v27`**——即 contract 227 的 `lua_run_report`（`min_session_version` 返回 27，且 `lib.rs:235` 定义了 `SESSION_VERSION_LUA_RUN_REPORT: u32 = 27`）。
+- 同段 `lib.rs:208` 写「an older reader refuses a **v27** file as version-too-new」，但该段描述的是 v25→v26，应为 **v26**（off-by-one 复制粘贴）。
+
+`shadow-contract/src/migration.rs:274-337` 与 `versioning.rs:562-657` 两个 step **都有**登记，说明缺陷仅在协议侧这份「权威记账」文档，属文档-实现不同步。
+
+**建议修法**：补写 v22→v23、v26→v27 两段，并把 `lib.rs:208` 的 `v27` 改为 `v26`；`v24->v25` 段与 `v25->v26` 段之间补空行。可考虑加一条与 `shadow-contract` 迁移表的交叉断言测试，防止未来再漏。
+
+#### PR-3（P3）platform 单源守卫的检测针过窄，漏掉 config 的 `EnvSource` HOME 读
+
+**位置**：`crates/shadow-protocol/src/platform.rs:81-83`；副本 `crates/shadow-config/src/lib.rs:212-217, 1135-1157`
+
+**详细分析**：守卫 `no_local_home_reads_outside_the_single_source` 宣称「no non-test src file outside the allowlist may read `HOME` / `USERPROFILE` directly」，但检测针是精确字符串：
 
 ```rust
-            _ => 1,
+// platform.rs:81-82
+let hits_local_read = non_test.contains("var_os(\"HOME\")")
+    || non_test.contains("var_os(\"USERPROFILE\")");
 ```
 
-收尾，覆盖了剩下约 24 个变体。后果：作者新增一个 v22 词汇的 kind、忘了加臂，`min_session_version()` 返回 1，`consolidate_deltas_for_version` 的 omission pass 便**不会**拦它，该 kind 会被写进任意旧头文件——正是 184 F9 / 187-F23 建立该机制要防的「旧读者 `Corrupt`」。今天 21 个版本的实际行为都正确（测试逐 kind 钉了 6/7/8/9/10/11/12/13/14/15/16/17/21），缺的是**未来**的那一步。
+而 `shadow-config` 的家目录解析经其可注入的 `EnvSource` 抽象，生产实装 `SystemEnv::get` 用 `std::env::var(name)`（`config/lib.rs:132-134`），因此 `platform_global_config`（`config/lib.rs:1135-1157` 双 `#[cfg]` 孪生）与 `Config::home_dir`（`config/lib.rs:212-217`）里的 `env.get("HOME")` / `env.get("USERPROFILE")` **不被针命中**。这形成三份同一机制的副本：`platform::home_dir`（进程 env）、`platform_global_config`（EnvSource env，`config/lib.rs:490` 的 `Loader::system()` 生产使用）、以及 `platform_global_config_path`（`config/lib.rs:1170-1172` 又改回 `platform::home_dir()`）。三者的平台 split（HOME/USERPROFILE）与「空值视为未设置」纪律各自维护。
 
-对照：`is_audit_event`（`event.rs:960-1035`）与 `persists_mid_turn`（`event.rs:1037-1061`）也用 `matches!` 隐式兜底，但它们的兜底方向是**安全**的（新 kind 默认不进审计、子代理来源默认 live-only）；`min_session_version` 的兜底方向是**不安全**的。
+`platform.rs:4-8` 的模块头确实提到「the config face documented for its own copy」，故 config 留存 EnvSource 副本**可能**是被允许的例外——但守卫的措辞与检测范围不匹配，无法对这类 `var()`/`env.get()` 读施加约束。**合约解释待核实**（186 是否允许 `EnvSource` 分支绕开单源）。
 
-**建议**：把 `_ => 1` 展开为逐变体臂（v1 家族可以合并成若干 `Self::A {..} | Self::B {..} => 1` 的组，成本可控），删掉通配；这样新增变体时编译器直接点名。若嫌臂表冗长，至少在 `lib.rs` 加一条「新增变体必须同步 `min_session_version`」的硬性说明并配一条枚举全变体的测试（枚举本身要手写，但比静默兜底强）。
+**建议修法**：把针扩为 `var("HOME")` / `var("USERPROFILE")` / `.get("HOME")` / `.get("USERPROFILE")` 的族，或在 `platform.rs` 提供 `home_from_env(&dyn EnvSource)` 供注入式面复用同一 split + 空值 discipline；若确为允许例外，则在守卫里把 config 显式加白并写明理由。
 
-### PT-5（P3）三个「只写不读」的公开面
+### P4
 
-| 符号 | 全仓引用 | 说明 |
+#### PR-4（P4）`MAX_HEAD_BYTES` 声明为响应头上限，但网络单源路径不强制
+
+**位置**：`crates/shadow-protocol/src/http.rs:30, 191-218`
+
+**详细分析**：`MAX_HEAD_BYTES` 的文档写「Upper bound on one HTTP response head (64 KiB), same rationale」，且被 `shadow-mcp/src/transport.rs:1374` 的 SSE 行读路径真正使用。但单源同步 `request`/`read_bounded` 只对「头 + body」合计有 `MAX_BODY_BYTES`(16 MiB) 上限（`http.rs:214`），**从不单独校验响应头**。一个发送 16 MiB 头的服务器会被接受。这与文档措辞不符。
+
+**建议修法**：`read_bounded` 读到完整 `\r\n\r\n` 后即可校验头长 ≤ `MAX_HEAD_BYTES`（或把该常量从 http 路径真正接上），否则修正文档说「头仅受 16 MiB 总上限约束」。
+
+#### PR-5（P4）chunked 帧走查与 redact 递归各存在第二份实现
+
+**位置**：`crates/shadow-protocol/src/http.rs:257`（`chunked_body_terminated`）vs `http.rs:415`（`decode_chunked`）；`crates/shadow-protocol/src/redact.rs:33`（`redact_impl`）vs `redact.rs:82-83`（`strip_sensitive_leaves::walk`）
+
+**详细分析**：两块都是「同一机制的第二个实现」，与 041/081 反复退役的形态同族。（a）`validate_response_framing` 用 `chunked_body_terminated` 独立走一遍 chunk 帧，`parse_http_response` 又用 `decode_chunked` 走一遍；两者对 `;` 扩展、CRLF、size 进制的规则虽当前一致，但任一处改动都可能只改一边。（b）`strip_sensitive_leaves` 的 `walk` 与 `redact_impl` 结构几乎相同，模块文档自称「Same traversal and case discipline as [`redact_tree`]」，却是独立实现。
+
+**建议修法**：chunk 走查抽为单个 `chunk_frames()` 迭代器两侧共用；redact 侧把 `strip` 表达为 `redact_tree` 的一个「删除而非替换」策略参数。低优先，但属「守卫文外漂移面」。
+
+#### PR-6（P4）`HTTPS_DEFAULT_PORT` 文档描述的是 `parse_url` 旧行为
+
+**位置**：`crates/shadow-protocol/src/http.rs:555-558`
+
+**详细分析**：文档写「[`parse_url`] keeps the scheme-agnostic port default at 80; … so the caller applies this override」。但 `parse_url` 现已 `parse_url_with_scheme_default(url, parse_url_scheme(url)?)`（`http.rs:439-441`），https 缺省端口就是 443，不再需要「caller override」。文案过期。
+
+**建议修法**：更新为「https 默认 443 由 `parse_url` 经 scheme 直出」并说明显式 `:80` 保持 80。
+
+## 3. 性能优化建议
+
+1. **`consolidate_deltas` 对整批事件深拷贝**（`event.rs:1624-1740`）：函数签名取 `&[Event]`，对每个事件 `event.clone()`，包括图像 `ToolResultRef::Image.data`（base64，可达数 MB）与整块文本。持久化边界每批一次，图像会话下是一次显著的整块复制。建议增加 `consolidate_deltas_owned(events: Vec<Event>) -> Vec<Event>` 或让 store 传入 owned Vec，pass-through 分支直接 `move` 而非 `clone`。证据：`event.rs:1677, 1706, 1731`。
+2. **`redact_impl` 每个节点 `path.join(".")` 分配**（`redact.rs:39`）：对大 tool 参数树，每键一次 O(depth) 字符串拼接 + `to_ascii_lowercase()`（`redact.rs:69`）。可在遍历时携带预拼前缀（`String` 追加/截断）复用缓冲，避免每节点新串。
+3. **`subagent_record_key` 每次投递重序列化 kind**（`event.rs:96-116`）：文档已如实记档「2-3 recomputations per record per turn」为 accepted cost，但三个投递面对同一记录会各算一遍；若投递层能缓存 key（不入 wire），可省。属已权衡项，列出备查。
+4. **`read_bounded` 无预分配**（`http.rs:192`）：`Vec::new()` 逐块增长，16 MiB 上限下会多次 realloc。可在解析出 head 的 `Content-Length` 后 `reserve`，或初始 `with_capacity` 一个合理值。
+
+## 4. 易用性优化建议
+
+1. **HTTP 错误是 `Result<_, String>`**（`http.rs:74-84, 343-350`）：调用方（mcp/hooks/lua）只能字符串匹配错误族，难做分类重试。建议加一个 `HttpError` 枚举（Resolve/Connect/Timeout/Framing/Truncated/Tls），`Display` 保留现有文本，消费方按 variant 决策。
+2. **`request` 头参数为 `&[(&str, &str)]`**（`http.rs:74`）：调用方需自行组 Vec；可提供 `Header` newtype 或 builder，便于类型化构造与文档化自管帧键行为。
+3. **`is_https_url` 返回 `Result<bool, String>`**（`http.rs:452-456`）：对只想判 scheme 的调用方，bool 语义被 scheme 校验错误复杂化；可拆为 `scheme_of(url) -> Result<Scheme>` + `is_https` 便捷判定。
+4. **`parse_http_response` 不校验状态行 HTTP 版本/原因短语**（`http.rs:351-359`）：仅取第二个空白分隔 token；遇到 `HTTP/9` 或缺 reason 的畸形行仍返回 Ok。建议至少校验 `HTTP/1.x` 前缀。
+5. **`count_phrase(count, singular, plural)` 需调用方同时传单复数**（`text.rs:12-18`）：由 `definition/results` 这类不规则复数证明必要，但常见情形重复。可在调用侧提供 `count_phrase_s(count, "error")` 便捷函数（`s` 规则）。
+
+## 5. 稳定性优化建议
+
+1. **优先修 PR-1**：这是本 crate 唯一会导致「旧读者 Corrupt」的实际缺陷，且现无测试覆盖 pre-v6 × 新词汇组合；修复即回归测试。
+2. **`min_session_version` 护栏的实际强度**：`test_min_session_version_exhaustive_arms`（`event.rs:2826-2846`）只禁止 `_ =>` 字面量；新增变体若被直接塞进末尾 v1 复合臂（`event.rs:1212-1227`），编译器与测试都不会红。文档（`event.rs:1062-1067`）称「fails to compile until its vocabulary version is declared」，措辞强于机制。建议改文档为「必须落笔声明（可为 v1 组）」，或把 v1 组拆成逐个变体臂以真正强制。属护栏措辞与实现一致性问题。
+3. **`parse_url` 对空 authority / userinfo 无拒绝**（`http.rs:463-508`）：`http:///path` 得 host=""，随后 connect 失败为运行期字符串错误而非分类的 URL 错误；`http://user@host/x` 会把 `user@host` 当主机名。建议在 scheme 解析处拒绝空 authority 与含 `@` 的 authority（或明确支持 userinfo）。
+4. **`file_url` 只编码 ` #%?` 与空格**（`uri.rs:31-38`）：路径含换行、`"`、`<`、`>` 或非 ASCII 时产出非严格 URI（非 ASCII 已文档化为「passes through」，但控制字符会使 LSP URI 非法）。建议对 ASCII 控制字符一并百分号编码。
+5. **`git_repository_root` 用 `.exists()`**（`gitprobe.rs:36`）：跟随符号链接且不区分 `.git` 是文件/目录/坏链接；worktree 断链时当前会继续向上走（行为可接受），但可加 `.symlink_metadata` 判型以更精确。
+6. **测试段 `unsafe`（edition 2024 的 `set_var`）**（`platform.rs:117,125,130,134`）：生产段零 `unsafe` 仍成立，但旧报告「零 unsafe」的表述已不再字面成立；已带 `SAFETY` 注释与 `HOME_LOCK`，建议在 crate 文档/审查清单中注明该测试例外，避免后续审查误判。
+
+## 6. 通过的检查项
+
+- **红线核对**：本 crate 纯数据契约 + 单源 HTTP，无 SQLite/嵌入库、无向量/embedding、无 Responses API、无 Ollama/llama.cpp 引用（grep 全 crate 零命中）。
+- **代码纪律（生产段）**：非测试区零 `unwrap()` / `todo!()` / `unimplemented!()` / `panic!` / `unsafe` / file 级 `#[allow]`（`#[x]` 脚本化扫描 14 文件全部为空）；`unsafe` 仅出现在 `platform.rs` 测试段的 `set_var`（edition 2024 要求，带 SAFETY + 锁）。
+- **零内部依赖**：`Cargo.toml` 仅 serde/serde_json/thiserror/chrono/uuid + rustls/webpki-roots；无 `shadow-*` 依赖。`rustls` 仅 `http.rs` 引用，`gitprobe`/`hashing`/`text`/`uri`/`redact`/`session` 纯数据类型。
+- **单源纪律（fnv1a）**：常数针 + 全 workspace 递归扫描成立；副本全清（grep `0xcbf2_9ce4_8422_2325` 仅 `hashing.rs`）。
+- **单源纪律（HTTP 解析 / TLS 信任面 / 依赖）**：`test_single_http_client_source`（禁 `read_to_end` + head 手劈）、`test_tls_trust_face_single_source`（禁消费方自建 `RootCertStore`/`ClientConfig::builder()`；mcp 的副本位于 `#[cfg(test)]` 段，`transport.rs:1612-1636` 生产臂取单源）、`test_http_consumers_no_new_dependencies`（禁 reqwest）三守卫均在；mcp/hooks/lua 三消费方实调 `shadow_protocol::http::request`（`transport.rs:1541`、`hooks/http.rs:40`、`lua/stdlib/http.rs:148`）。
+- **单源纪律（file:// / .git walk / 家目录 / 敏感键）**：`uri.rs` 被 core/lsp 全量委托（`lsp/manager.rs:963`、`core/tools/mod.rs:1787`）；`git_repository_root` 为 `.git` walk 单源（消费方无第二份 walk-up）；`platform::home_dir` 被 mcp/instructions/config/cli 消费；`SENSITIVE_KEYS`(18) + `redact_tree` 被 audit/config/rollout 委托，`PROVIDER_CREDENTIAL_LEAVES` 双消费方改调（详见 PR-3 的残留副本）。
+- **向后兼容**：`Event` 无 `deny_unknown_fields`；`origin`/`duration_ms`/`mode`/`pivot_seq`/`width`/`height`/`is_first` 等全 `#[serde(default)]` + `skip_serializing_if`；`question.rs` 结构体层全 `deny_unknown_fields` 并如实记档内标签枚举的 serde 限制（`question.rs:9-20`）。
+- **082 硬化**：`decode_chunked` 全 `checked_add`、超 16 位十六进制先行拒绝、大小写不敏感头匹配、表驱动边界族测试齐备（`http.rs:415-470, 895-970`）。
+- **版本锚点**：`SESSION_VERSION_RESUME_SURFACE/FILE_CHECKPOINT/TURN_USAGE_DIAGNOSTICS/WORKSPACE_DIRS/LUA_RUN_REPORT/FILE_CHANGE_NOTICE` 与 `CURRENT_SESSION_VERSION=28` 一致；`test_session_version6_registration_and_roundtrip` 与 shadow-contract 迁移表对齐（除 PR-2 的两处文档缺记）。
+
+## 7. 建议优先级
+
+1. **PR-1（P2）**：唯一会造成旧读者 `Corrupt` 的真实缺陷；改动小（把 omission filter 复用到 pass 2 出口）+ 一条回归测试。
+2. **PR-2（P3）**：schema 权威文档漏两步 + off-by-one，属长期演进安全网；补文即可，建议配交叉断言。
+3. **PR-3（P3）**：单源守卫的检测范围与宣称不符；先核实 186 是否允许 EnvSource 分支，再决定「扩针」还是「加白 + 写实」。
+4. **PR-4 / PR-5 / PR-6（P4）**：收尾。PR-4 若认 `MAX_HEAD_BYTES` 为契约常量则应真正接上，否则改文档；PR-5 的两处第二实现是漂移面，低优先；PR-6 纯文案。
+5. **性能 / 易用性建议**：`consolidate_deltas` owned 入口（图像大 payload 深拷贝）与 `HttpError` 枚举两项收益最高，可在下一次触碰对应模块时顺手落地。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：HLD §2 会话/审计事件 schema 的实体面已落地且为设计超集（header 八字段、12 类基础事件、`is_audit_event` 投影单源、迁移链），但「审计导出 CLI 形态 `--audit-export <id> [--format jsonl|csv]`」与「`error.message` 脱敏入投影」两项设计**未实现**，且 HLD §2.2 的 `payload` 包裹形状、§2.3 `tool_result.ref` 字段名均为文档未回改；pre-v6 版本降级投影绕过 omission（PR-1）是 §2.5「禁止写旧读者不识别的行」的唯一真实偏离。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| HLD §2.1（hld.md:78-86） | 首行 header 携 `format/version/session_id/created_at/parent_id/model`，路径 `.shadow/sessions/<uuidv7>.jsonl` | `SessionHeader` 含全部字段并新增 `startup_profile`（默认 Full）；session_id 为 uuidv7 | 一致（超集） | `crates/shadow-protocol/src/session.rs:67-81`、`crates/shadow-rollout/src/store.rs:291` |
+| HLD §2.2（hld.md:90-92） | 事件基元 `{seq,ts,type,turn_id,payload:{...}}`（`payload` 包裹变体） | `Event{seq,ts,turn_id,kind}` + `EventKind` 内部标签 `#[serde(tag="type")]`，变体字段**扁平**挂在 `type` 旁，无 `payload` 包裹 | 文档未回改 | `crates/shadow-protocol/src/event.rs:30-44, 226`；`docs/protocol/protocol.md:118-130` |
+| HLD §2.3（hld.md:98-100） | `turn_started{model,provider}` / `text_delta{index,text}` / `tool_call{call_id,tool_name,arguments}` | 三变体字段逐字一致 | 一致 | `crates/shadow-protocol/src/event.rs:229, 232, 253-257` |
+| HLD §2.3（hld.md:101） | `tool_result{call_id,ok,budget_kind,ref}`，`ref` 为内联或 `file://` 落盘路径 | 实现 `{call_id,ok,tool_name?,budget_kind?,reference,duration_ms?}`，字段名 **`ref`→`reference`**，且追加 `tool_name`/`duration_ms` | 文档未回改（字段更名） | `crates/shadow-protocol/src/event.rs:259-281`；`docs/protocol/protocol.md:127` |
+| HLD §2.3（hld.md:102-103） | `permission_request{permission_kind,tool,decision}` / `permission_denied{permission_kind,tool,reason}` | 逐字一致（`text` 为 153 追加字段） | 一致 | `crates/shadow-protocol/src/event.rs:291-300, 343-347` |
+| HLD §2.3（hld.md:104-109） | `user_prompt{text}` / `compaction{reason,strategy,tokens_before,tokens_after}` / `memory_updated{action,memory_path}` / `subagent_start{agent_name,subagent_id}` / `subagent_stop{subagent_id,ok}` / `error{kind,message}` | 全部存在，字段一致（各带 additive 字段） | 一致 | `crates/shadow-protocol/src/event.rs:354-359, 399-418, 420, 422-445, 484` |
+| HLD §2.4（hld.md:113-114） | 审计投影保留 `tool_call/permission_request/permission_denied/user_prompt/error/subagent_*`，丢弃 `text_delta/turn_started`（可留摘要） | `is_audit_event` 为投影集合单源，是设计**超集**（含 `bash_exec`/注入族/`compaction`/dream 等，contract 141/049/160/172/174/180/184/204/217/225/227 演进），显式排除 `tool_result`（049） | 一致（演进超集） | `crates/shadow-protocol/src/event.rs:1312-1407`；`crates/shadow-audit/src/lib.rs:58-66` |
+| HLD §2.4（hld.md:115） | 导出前 `error.message` 与 `tool_call.arguments` 敏感键脱敏（替换 `<redacted>`） | `tool_call.arguments` 经 `sanitize_value` 脱敏；但 `project` 的 summary match **无 `EventKind::Error` 臂**，error 记录命中 `_ => String::new()`，message 直接落空（既未脱敏也未保留摘要） | 未实现 / 偏离 | `crates/shadow-audit/src/lib.rs:79-84`（ToolCall 脱敏）、`:79-297`（无 Error 臂）、`:297`（`_ => String::new()`） |
+| HLD §2.4（hld.md:116） | 导出格式 JSONL（原样投影）或 CSV 摘要；命令 `--audit-export <session_id> [--format jsonl|csv]` | 实现为 `shadow audit <session_id> [--out <path>]` 子命令，**仅 JSONL**；无 `--format`、无 CSV 分支；flag/子命令命名与设计不符 | 未实现（CSV）/ 文档未回改（命令形态） | `crates/shadow-cli/src/lib.rs:192-199, 1162-1164`；`crates/shadow-cli/src/run.rs:421-440`；`crates/shadow-contract/src/cli.rs:80` |
+| HLD §2.5（hld.md:118-121） | header `version` 字段 + 加载时按迁移链 `v(n)→v(n+1)` 逐级升级 | `migrate_session` 单变换 + `CURRENT_SESSION_VERSION = 28`，`shadow-rollout` 双读路径接线 | 一致（实现机制缺口见 shadow-contract 报告 §8 N-1） | `crates/shadow-protocol/src/lib.rs:221`；`crates/shadow-contract/src/migration.rs:471-490` |
+| HLD §2.5（hld.md:120-121） | 破坏性变更 `version+1` + 迁移函数，禁止静默替换（对齐 §13.5） | `consolidate_deltas_for_version` 在 `header_version < 6` 时**绕过** pass-3 omission，v9+ 新词汇被写进 pre-v6 文件头（旧读者 `Corrupt`）——PR-1 | 偏离 | `crates/shadow-protocol/src/event.rs:1855-1883` |
+| HLD §2.5（hld.md:120）/PRD §13.5（prd.md:894） | 会话格式版本化，加载自动迁移 | `lib.rs` 版本链 doc block 漏记 `v22→v23`、`v26→v27` 且 `lib.rs:208` off-by-one（PR-2），属权威记账文档未回改 | 文档未回改 | `crates/shadow-protocol/src/lib.rs:176-220` |
+
+**明确 deferred / excluded（非差距）**
+
+| 项 | 设计出处 | 定性 |
 | --- | --- | --- |
-| `CLOSE_REASONS`（`event.rs:115`） | **0**（除定义与 `lib.rs` re-export） | `TITLE_SOURCES` 有 3 处消费、`CLOSE_REASONS` 一处都没有——连测试都不枚举它。`CLOSE_REASON_QUIT/HANGUP` 两个**单值**常量有生产消费（`cli/interactive.rs:890,16471`），只有数组面是死的 |
-| `DEBUG_CATEGORIES`（`event.rs:85`） | 仅本 crate 的 `test_debug_categories_single_source` | 文档称「tests and consumers enumerate the vocabulary HERE」，实际无外部消费者 |
-| `SUBAGENT_LOG_FORMAT_ID` / `SUBAGENT_LOG_VERSION`（`subagent_log.rs:16,22`） | 仅本 crate 的构造器与测试 | 读侧 `rollout::read_run_log`（`rollout/subagent_log.rs:80-103`）只做 `serde_json::from_str::<SubagentLogHeader>`，**既不比对 `format` 也不比对 `version`** |
-
-第三项值得单列：`subagent_log.rs` 的模块文档论证该文件族「deliberately NOT the session-file format … a child run log must never be readable as a forked session — hence its own format id」。实践中这条不变量是靠**字段形状**（`parent_session_id` / `subagent_id` / `agent_name` 是会话头没有的必填字段）而不是靠 format id 成立的；一个 `format: "shadow-session"` 或任意垃圾串的头行照样被读成 `SubagentRunLog`。仓库对这类「声明了但无人执行」的形态一贯要求写实（187-F18 的「requires a v11 writer 无机制」就是先例）。建议：`read_run_log` 补一次 `header.format == SUBAGENT_LOG_FORMAT_ID` 的校验（version 同理），或把文档改写成「靠字段形状区分」并说明 format id 是诊断标签。
-
-按 025 的「死面随退役删除，不留零调用 API」纪律，`CLOSE_REASONS` 建议删除或改为在测试里真正枚举（例如断言 `CLOSE_REASONS` 覆盖所有 `SessionClosed` reason 生产者用到的常量）。
-
-### PT-6（P3）`request` 静默丢弃调用方请求头
-
-`http.rs:131-136`：
-
-```rust
-        if is_managed_header(name)
-            || name.chars().any(is_ctl_char)
-            || value.chars().any(is_ctl_char)
-        {
-            continue;
-        }
-```
-
-三类情况（自管帧键、头名含控制字符、头值含控制字符）一律**静默跳过**，调用方拿不到任何反馈。安全上「丢弃」是正确方向（082/081 的红线是别让它们上到 wire），但「静默」让一个拼错 `Content-Length` 的 Lua 脚本以为自己设了头。spec 081 对 lua 面的要求是「脚本重名即**具名拒绝**」——那层拒绝在 lua 桥接侧，单源这一层没有。建议：至少对「自管帧键」保持现状并在文档里明确「静默丢弃是单源契约」，对控制字符则返回 `Err`（这是纯粹的调用方 bug，不是配置分歧）。
-
-### PT-7（P3）`provider.*` 凭据后缀清单的第二份
-
-`config/reload/report.rs:167-172` 与 `execpolicy/security.rs:129-133` 各有一份 `["api_key", "api_key_env", "auth_file", "keyring"]`（后者还有一份 `["api_key", "api_key_env", "base_url"]`）。两者语义都是「provider 凭据类」，且 execpolicy 那份**同时**委托了 `shadow_protocol::SENSITIVE_KEYS`（`security.rs:137-143`），说明作者知道单源在哪——只是这类清单没被 `SENSITIVE_KEYS` 覆盖（`SENSITIVE_KEYS` 是叶子名集合，`api_key_env` / `auth_file` / `keyring` 是 provider 专有类）。属于协议单源**边界之外**的同类清单，建议下沉到 protocol（例如 `PROVIDER_CREDENTIAL_LEAVES`）或至少在两处注释里互相指认。
-
-## 通过的检查项
-
-- **代码纪律**：全 crate 零 `unwrap()` / `todo!()` / `unimplemented!()` / `panic!`（生产段；测试段用 `expect("…")` 带理由）；零 `unsafe`；零 `#[allow]` / `#[expect]`（file 级与 item 级都没有）——`cargo clippy -p shadow-protocol --all-targets` 零警告零错误。
-- **零内部依赖**：`Cargo.toml` 无任何 `shadow-*` 依赖；唯一非数据契约依赖是 `rustls` + `webpki-roots`，落在 `http.rs`（081 第三轮修订授权的唯一例外），且未向其他模块扩散（`gitprobe` 纯 `std::fs`、`hashing`/`text`/`uri`/`redact`/`session` 纯数据类型）。
-- **版本链记账完整**：`lib.rs` 的 `CURRENT_SESSION_VERSION` 文档逐版本（v6…v21）记录了「什么变体/字段、谁引入、旧文件如何读」；三个锚点常量（`SESSION_VERSION_RESUME_SURFACE=14` / `SESSION_VERSION_FILE_CHECKPOINT=15` / `SESSION_VERSION_TURN_USAGE_DIAGNOSTICS=13`）在 `test_session_version6_registration_and_roundtrip` 里与 21 一同钉死，且各自的**陈旧陷阱**都写进了文档（190 的「header 版本永远是当前版本，只有 pre-migration 值能当闸门」是这类文档的范例）。
-- **词汇表谓词的跨 crate 契约**：`is_audit_event` 的集合与 `shadow-audit` 的投影臂有一致性测试（049 侧）；`persists_mid_turn` 是「四个入口模式共用 `SessionStore::append_batch` 单一执行点」的声明源；`min_session_version` 被 `consolidate_deltas_for_version` 的 omission pass 直接消费（184 F9 的「加变体自动扩展降级」设计，除 PT-4 的兜底外成立）。
-- **序列化向后兼容**：所有加法字段都 `#[serde(default)]`，可选字段 `skip_serializing_if`，`Event` 无 `deny_unknown_fields`（有意，为旧读者容忍新键）；v6/v15/v17/v19/v11-legacy 五种「旧字节」都有逐字面量测试（`v6_line` / `v15_line` / `v17_line` / `v19_line` / 带 `subagent_id`+`agent_name` 的 v11 usage 行）；冻结样本 `specs/assets/*.v10/v11.jsonl` 有版本号与 kind 序列双重钉死（187-F17：历史证据不许原地重写）。
-- **`ToolResultRef` 的 untagged 三形态**：`Inline`（字符串）/ `Spilled`（含 `path` 的对象）/ `Image`（`type:"image"` 判别符 + 必填 `media_type`/`data`）三者在 serde untagged 下按形状可区分，有往返测试；`display_text` 对 image **只输出字节数、绝不带 base64**（181 的「会话 JSONL 是唯一落盘图像面」）。
-- **`consolidate_deltas` 的边界规则完整**：同 index 与 index+1 都续 run、跳号/回退切断、`turn_id` 变化切断（187 附录 A #1 的 live 交错）、空 delta 不产生行、整函数幂等（`test_consolidate_idempotent`）、1000 个 delta 塌成 1 行（155 的真实动机场景）。`consolidate_deltas_for_version` 三 pass 的顺序有注释论证（先转换后省略，否则会把将要降级的 run 杀掉）。
-- **`http.rs` 的 082 硬化确实生效**：`decode_chunked` 全程 `checked_add` + 超 16 位十六进制先行拒绝（`0xffffffffffffff9c` 落到错误家族而非 panic，`test_chunked_oversize_size_rejected` + 表驱动 `test_chunked_size_boundary_family`）；头匹配走 `header_value_contains` 的大小写不敏感单源（`test_transfer_encoding_case_insensitive` 覆盖代理发小写头）；`Host` 携带 authority 原样（含显式端口与 IPv6 方括号，`test_host_header_includes_port` 用真实回环记录请求行）；`MAX_BODY_BYTES` 16MiB 封顶有真 socket 测试。
-- **`http.rs` 的单源守卫组**：`test_single_http_client_source`（禁 `read_to_end` + `split_once("\r\n\r\n")`）、`test_tls_trust_face_single_source`（禁消费方自建 `RootCertStore` / `ClientConfig::builder()`）、`test_http_consumers_no_new_dependencies`（禁 reqwest）三者都扫代码结构而非注释，与 spec 081/082 的「禁止做」逐条对应；`tls_client_config` 的 `OnceLock<Arc<ClientConfig>>` 摊销与 `MANAGED_HEADERS` / `is_https_url` 的导出都落在单源。
-- **spec 场景 ↔ 测试对齐**：081 的 10 个过滤名（`test_single_http_client_source` / `test_minimal_http_parses_chunked_and_status` / `test_minimal_http_delimiting_precedence` / `test_minimal_http_body_bounded` / `test_http_consumers_no_new_dependencies` / `test_tls_trust_face_single_source` / `test_https_request_round_trip` / `test_parse_url_https_default_port` + 跨 crate 的 `test_http_hook_kind_label`、`test_all_stdlib_modules_available`）与 082 的 7 个过滤名**全部可解析且通过**（`cargo test -p shadow-protocol` 83 passed）。081/082 的「禁止做」逐条核对：无 reqwest、无系统 OpenSSL、TLS 只落单源一处、未改 `MinimalHttpResponse` 形状、未在消费方做本地再防御。
-- **`question.rs` 的严格性分层**：四个结构体全 `deny_unknown_fields`，内标签枚举的 serde 限制（变体内容里的可选键 typo 被忽略）在**模块头如实记档**并说明依赖上层的结构体层补足——这是「已知限制写实」的正例。校验规则（1..4 问 / 2..4 项 / header≤12 **字符**而非字节 / 问题文本唯一 / 选项标签唯一）逐条有拒绝测试并断言错误文本具名。
-- **`redact.rs` 是真正的单源**：`SENSITIVE_KEYS`（18 项）与 `redact_tree` 被 audit / config / rollout / ssh 全部 re-export 消费，`test_redaction_traversal_single_source` 断言 config 与 audit 都含 `shadow_protocol::redact_tree`；`redact_sensitive_leaves`（值替换）与 `strip_sensitive_leaves`（字段整体移除）是 191 的两个强度档，各自有测试且文档说明「为什么显示面保留键名、trace 面不保留」。
-- **`uri.rs` 的三平台同源**：`file_url` 归一化分隔符、补前导斜杠、对 `#`/`%`/`?`/空格做百分号编码（`#` 不编码会把 URI 截成 fragment 的坑有注释与测试），`file_path` 是逆运算（Windows 盘符还原 + 百分号解码，坏 hex / 截断 `%` 不 panic），往返测试覆盖非 ASCII 与 URL 敏感字符；Windows 专属分支用 `#[cfg(windows)]` 门控。
-- **`gitprobe.rs` 的三处私有副本已收敛**（2026-09-03 评审）：`git_repository_root` 是 `.git` walk-up 的单源（12 处消费），`.git` 文件形态（worktree/submodule）与相对路径对进程 cwd 归一化都有测试。
-- **`text.rs` / `hashing.rs` 的小面质量**：`count_phrase` 的「1 error / N errors」单源（7 处消费，含「复数词不是后缀」的泛型形态测试）；`fnv1a` 的输出值被 `test_fnv1a_output_unchanged` 钉在字节稳定性契约上（持久化指纹与 Lua 脚本依赖）。
-
-## 建议优先级
-
-1. **PT-2**：明文截断静默返回 Ok，是三消费方（mcp/hooks/lua）**当下就会踩到**的路径，且修复只需把一次 `validate_response_framing` 调用挪到两条退出路径上。
-2. **PT-3**：抛弃窗口反向工作，直接影响 resume 前缀重建（缓存前缀律面）与子代理报告计费；修复是一个 turn_id 比对。
-3. **PT-1**：041 的单源承诺已在两个 crate 失效，守卫的针与清单都要改（换成常数针 + 全 workspace 递归扫描），否则第三、第四份副本会继续被漏掉。
-4. **PT-4**：把 `_ => 1` 换成穷尽臂，让编译器守住未来每一次词汇表扩展——这是本 crate 唯一一处「新变体静默降级」的口子。
-5. **PT-5 / PT-6 / PT-7**：收尾。其中 PT-5 的 `read_run_log` 校验若不补，建议至少把模块文档改成与实现一致（字段形状区分），避免继续用「format id」为一条无人执行的不变量背书。
+| Python/TypeScript SDK 官方实现 | PRD §11.4（prd.md:801-802）、prd-non-v1-inventory 第 10 项 | 排除项（社区主导）；官方交付=协议规范 + conformance 套件，均已提供，非差距 |
+| 向量/embedding 语义检索、SQLite/嵌入式库、本地模型、OpenAI Responses API | PRD §1.3（prd.md:51-61）、prd-non-v1-inventory 三 | 硬约束排除项，本 crate grep 零命中，非差距 |
+| SSE/流式 HTTP 之外的传输 | 081 单源边界 | 设计未要求，非差距 |

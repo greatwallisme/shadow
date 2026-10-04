@@ -1163,6 +1163,42 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
 }
 
 #[tokio::test]
+async fn test_sandbox_exec_rides_additional_root_mounts() {
+    // SB-6 (2026-10-04 third-party review): the plain `exec` face is what
+    // the production bash tool calls (`SandboxGate::exec`, no extra
+    // mounts), so the contract-232 additional-root join must ride THAT
+    // face too — before the fix `exec` routed to `run_with_timeout` with
+    // empty mounts and the file admitted by `check_path` was unreachable
+    // from the jailed process (admitted-but-unreadable split).
+    let boot = tempfile::tempdir().expect("boot mount");
+    let extra = tempfile::tempdir().expect("additional root");
+    std::fs::write(extra.path().join("note.txt"), "sb6").expect("seed file");
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![boot.path().to_path_buf()],
+        readonly: system_readonly_mounts(),
+        image: None,
+        no_approve: false,
+    };
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let additional = shadow_core::tools::AdditionalDirsSlot::default();
+        let gate = CoreSandboxGate::new(sandbox, additional.clone());
+        additional.insert(extra.path().to_path_buf());
+        let note = extra.path().join("note.txt");
+        let outcome = gate
+            .exec(
+                &format!("cat {}", note.display()),
+                boot.path(),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("the plain-exec additional-root read executes");
+        assert!(outcome.success, "exit 0: {outcome:?}");
+        assert_eq!(outcome.output.trim(), "sb6", "the mounted file reads");
+    }
+}
+
+#[tokio::test]
 async fn test_exec_skips_additional_root_deleted_mid_session() {
     // 2026-10-03 review F-5: an additional root that disappears mid-session
     // (tmp cleaners, unmounted volumes) must degrade to "not mounted" —

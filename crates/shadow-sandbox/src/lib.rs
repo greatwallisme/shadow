@@ -668,19 +668,14 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
         // the caller's injected timeout, not a fixed sandbox constant, so
         // the bash tool's configured deadline is honoured on the sandbox
         // path too (contract 127 R8 gate wiring).
-        let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
-        let owned_cwd = cwd.to_owned();
-        Box::pin(async move {
-            let outcome = self
-                .sandbox
-                .run_with_timeout(&argv, timeout, &owned_cwd)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(shadow_core::tools::SandboxedOutput {
-                output: outcome.output,
-                success: outcome.exit_code == Some(0),
-            })
-        })
+        // SB-6 (2026-10-04 third-party review): the no-mounts face
+        // delegates to `exec_with_mounts` instead of `run_with_timeout` —
+        // the mount-joining face is where the contract-232 additional
+        // roots are appended, so an `exec` call must ride the same join or
+        // the added directories would be invisible to plain bash
+        // execution while `check_path` admits them (an admitted-but-
+        // unreachable split).
+        self.exec_with_mounts(command, cwd, timeout, &[], &[])
     }
 
     fn exec_with_mounts(

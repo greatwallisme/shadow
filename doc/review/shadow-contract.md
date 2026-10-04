@@ -1,147 +1,169 @@
-# 审核报告：shadow-contract
+# 审核报告：shadow-contract（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-20 |
-| 审核方式 | 静态审查（逐行读码 + 全仓调用点计数 + 活表面/台账/迁移表三方交叉核对 + spec 034/022 比对；未跑编译/测试） |
-| crate 规模 | 1742 LOC（`versioning.rs` 517 + `migration.rs` 348 + `cli.rs` 157 + `upstream.rs` 101 + `lib.rs` 34 + `tests/contract.rs` 585） |
-| 依赖位置 | 仅依赖 `shadow-protocol`；被 `shadow-rollout`（resume 读路径的 `migrate_header`）消费；CLI 冻结门在 `shadow-cli/tests/cli_contract.rs` |
-| 合约 | 034（契约稳定性，8 场景）+ 022（SDK conformance）+ 各版本引入合约（134/137/141/150/155/165/169/181/184/187/190/192/193/199/204/205/216） |
-| 需求追溯 | REQ-SHADOW-023 |
-| 审核范围 | 全部源码与测试、crate `CLAUDE.md`、spec 034/022、生产调用链（`rollout/store.rs:917-980`、`cli/tests/cli_contract.rs`）、以及 `Surface::Sdk/Permission/Mcp` 三面的守卫存在性核查 |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码与冻结快照 + 旧 finding 逐条复核 + 生产调用链核对；未跑 cargo） |
+| crate 规模 | 2599 LOC / 6 个 .rs（`cli.rs` 162 + `lib.rs` 46 + `migration.rs` 521 + `upstream.rs` 125 + `versioning.rs` 767 + `tests/contract.rs` 978） |
+| 依赖位置 | 仅依赖 `shadow-protocol`；被 `shadow-rollout`（`read_session` / `read_list_facts` / `collect_own_checkpoint_hashes` 的读路径）、`shadow-cli`（`doctor` 面 + CLI 冻结门 `tests/cli_contract.rs`）、`shadow-sdk`（`tests/sdk_surface.rs` 结构守卫）消费；permission/MCP 守卫由 `shadow-execpolicy` / `shadow-config` 各自持有 |
+| 参照合约 | 034（主，2026-09-28 多轮 SC/SD 清偿修订）+ 022（SDK）；另涉及引入合约 009/029/134/165/186/192/205/193/232/228/216/219/217/180/174/225/227/190/199/204/137/141/150/155/169/181/184/187 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未跑 `agent-spec lifecycle`；未审其它 crate 守卫的内部实现（仅核对存在性与接线位置） |
 
-## 结论
+## 0. 结论摘要
 
-这个 crate 的**核心机制是真接线、真守门的**，而且规避了同类守卫最常见的自证陷阱：
-
-- CLI 冻结门从 `clap::CommandFactory` 提取**活表面**再与快照比对（`shadow-cli/tests/cli_contract.rs:13-45`，注释明写「comparing it to itself would be a tautology」）——这是冻结类守卫的正确形态；
-- 变更台账被**钉在协议常量上**：`test_shipped_changelog_registered` 断言 `latest_version(Session) == CURRENT_SESSION_VERSION`，所以「改了 `CURRENT_SESSION_VERSION` 却不登记」必然红；
-- 迁移链用**字面量 `applied` 数组**钉住（`[3,4,…,21]`），任何一步漏加都会让断言失败；
-- 未知未来版本拒绝有精确错误形状断言；`migrate_header` 连「present-but-null `model` 不受 `#[serde(default)]` 保护」这个 serde 陷阱都处理了。
-
-问题集中在**覆盖面**：034 声明冻结六个表面，但只有 CLI 面有机械守卫；会话面的文件级迁移（`migrate_session_lines`）在生产零接线；另有 5 处文档/实现不一致。
+本轮逐条复核旧 9 条 finding：**8 条已解决**（SC-3 截断、SC-4 excluded、SC-7 台账起点、SC-8 doctor 可见面、SC-9 空行措辞均已落地并有守卫/测试），**SC-6 部分残留**（两本台账的版本集合与 `StepKind` 已加守门，但描述文本仍可静默分叉，且实际已分叉）。守卫齐备性显著提升：六面现均存在具名守卫（旧 SC-1 的"零守卫"已解决）。本轮新发现集中在 **`StepKind::EventRewrite` 机制未真正接线**——文档/spec 宣称"事件级步按构造成效"，但 `apply_step` 只作用于 header、`migrate_session` 对事件行无条件逐字透传，`EventRewrite` 匹配臂为空实现；以及台账描述单源缺失、CLI 面三重版本标签、上游适配器覆盖硬编码等。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| SC-1 | **P2** | 六个「冻结表面」只有 CLI 有快照+回归；SDK/permission/MCP 三面零守卫、台账零条目 | `cli.rs`（唯一快照），`versioning.rs:16-29` |
-| SC-2 | **P2** | 生产只调 `migrate_header`，`migrate_session_lines` 零消费者；模块文档却声称「没有绕过迁移的直读路径」 | `migration.rs:1-9,296-320`，`rollout/store.rs:978` |
-| SC-3 | P2 | `version` 的 `as u32` 截断：≥2^32 的未来版本被静默当成旧版本迁移，绕过「未来版本拒绝」 | `migration.rs:252-256` |
-| SC-4 | P3 | `UpstreamBaseline.excluded` 从未被读，文档声称「excluded 区域报为有意忽略」 | `upstream.rs:24,60-66` |
-| SC-5 | P3 | `CliContract.commands` 文档说「stable registration order」，比对却按名字（顺序不敏感） | `cli.rs:26-30,105-125` |
-| SC-6 | P3 | 两本并行会话台账（changelog / migration table），测试只校验版本号存在、不比对文本 | `versioning.rs:150-460` vs `migration.rs:38-260` |
-| SC-7 | P3 | 台账起点不一致：Session 从 1 起、Cli/Config 从 2 起（无 v1 条目），`latest_version` 语义三面不同 | `versioning.rs` |
-| SC-8 | P3 | 台账与上游门禁零用户可见面（`shadow doctor` 不打印契约状态），产出只能读源码 | 全 crate |
-| SC-9 | P3 | `migrate_session_lines` 静默丢弃空行，与「事件不丢失」的措辞需要对齐 | `migration.rs:312-316` |
+| N-1 | **P2** | `EventRewrite` 迁移步机制未接线：`apply_step` 只吃 header，事件行在 `migrate_session` 里无条件借用透传，`EventRewrite` 臂是空实现——"按构造成效"不成立 | `migration.rs:415-443,471-487` |
+| N-2 | P3 | 会话双台账只守 `(version, kind)`，描述文本仍可静默分叉且已分叉（v4 等） | `versioning.rs:298` vs `migration.rs:98`；守卫 `contract.rs:829` |
+| N-3 | P3 | CLI 面三个互不校验的版本标签：快照 `snapshot_version=9`、台账 cli v7、文档写"v6-frozen" | `cli.rs:34,45`；`versioning.rs:194,710`；`cli_contract.rs:34` |
+| N-4 | P3 | 上游基线"适配器全覆盖"测试硬编码三元组，新增适配器目录不会被发现 | `contract.rs:311-334` |
+| N-5 | P4 | 登记/基线唯一性与连续性无结构守卫（版本跳号、重复 provider/命令名均静默通过） | `versioning.rs:104-143`；`upstream.rs:78-107`；`cli.rs:105-146` |
+| 旧-SC-1 | — | 已解决（六面具名守卫齐备）；附注：Permission/Mcp 台账仍 0 条 | 见 §1 |
+| 旧-SC-6 | P3 | 部分残留（版本集合+kind 已守，描述文本未守）——即 N-2 | 见 §1 |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### SC-1（P2）六个「冻结表面」中只有 CLI 有守卫
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
+| --- | --- | --- | --- |
+| SC-1 | 六冻结面只有 CLI 有守卫，SDK/permission/MCP 零守卫、台账零条目 | **已解决**（守卫齐备；Permission/Mcp 台账仍 0 条属合法登记空白） | SDK 守卫 `shadow-sdk/tests/sdk_surface.rs:117` + 台账 `versioning.rs:1,205-263`；permission 守卫 `shadow-execpolicy/src/model.rs:2274`；MCP 守卫 `shadow-config/src/lib.rs:4757`；config 未知键硬报错 `shadow-config/src/lib.rs:2527-2545`；三面 doc 已归真 `lib.rs:6-20`、`versioning.rs:20-40` |
+| SC-2 | 生产只调 `migrate_header`，`migrate_session_lines` 零消费者；模块文档谎称无绕过路径 | **已解决** | `shadow-rollout/src/store.rs:1447`（`read_session`）、`:2445`（`read_list_facts`）、`:544`（checkpoint 扫描）均走 `migrate_session`；模块 doc `migration.rs:11-16` 与事实一致；`migrate_session_lines` 仅测试用，但生产入口是 `migrate_session`，无绕过 |
+| SC-3 | `as u32` 截断绕过未来版本拒绝 | **已解决** | `migration.rs:383-390` 改 `u32::try_from(...)` + `UnknownVersion{found: u64 全宽}`；回归 `tests/contract.rs:749`（`test_header_version_truncation_rejected`）断言 `found == 2^32/2^32+1` |
+| SC-4 | `excluded` 从未被读 | **已解决** | `upstream.rs:110-125` `excluded_reason` 取首个冒号前缀匹配；`upstream.rs:88-95` 输出 `intentionally ignored` 且不影响 `passed`；测试 `tests/contract.rs:856`（`test_upstream_excluded_area_reported_ignored`） |
+| SC-5 | `commands` 文档写"stable registration order"但比对顺序不敏感 | **已解决**（文档归真为 ORDER-INSENSITIVE） | `cli.rs:27-30`；比对实现 `cli.rs:131-159` |
+| SC-6 | 两本并行会话台账，测试只校验版本号存在、不比对文本 | **部分解决**（版本集合 + `StepKind` 已守；描述文本仍无守卫且已分叉） | 守卫 `tests/contract.rs:829-867`；文本分叉实证 `versioning.rs:298`（"turn_usage + permission_granted"）vs `migration.rs:98`（仅"turn_usage"）；v1 两处亦不同（`versioning.rs:174-182` vs `migration.rs:78-83`） |
+| SC-7 | 台账起点不一致（Session 从 1 起、Cli/Config 从 2 起） | **已解决** | Cli v1 基线 `versioning.rs:186-199`；Config v1 基线 `versioning.rs:684-696`；Sdk v1 基线 `versioning.rs:205-217`；语义已在模块 doc 钉死 `versioning.rs:6-8` |
+| SC-8 | 台账/上游门禁零用户可见面（doctor 不打印） | **已解决** | `shadow-cli/src/lib.rs:1271-1289` 打印 contract 版本 + 上游基线条目；测试 `shadow-cli/tests/cli.rs:575`（`test_doctor_reports_contract_status`） |
+| SC-9 | `migrate_session_lines` 静默丢弃空行，与"事件不丢失"措辞需对齐 | **已解决** | 模块 doc `migration.rs:7-9` 明写"blank lines — which are not events — are not preserved"；函数 doc `migration.rs:458-460` |
 
-`lib.rs:4-10` 与 `CLAUDE.md` 都写「After v1 the following surfaces are frozen … CLI flags and command semantics / SDK type surface / session JSONL format / configuration schema / permission flow semantics / MCP configuration format」，`Surface` 枚举也照抄了这六项。但逐项核查守卫：
+## 2. 本轮新发现
 
-| 表面 | 机械守卫 | 台账条目 |
+### N-1（P2）`StepKind::EventRewrite` 机制未接线，文档与 spec 的"按构造成效"不成立
+
+**位置**：`crates/shadow-contract/src/migration.rs:415-443`、`:471-487`、`:11-16`、`:34-38`
+
+**详细分析**：034 及 `CLAUDE.md` 声称"事件级步必须随 `apply_step` 穷尽臂落变换，rollout 接线后按构造生效"。但实际代码路径是：
+
+- `migrate_session`（`migration.rs:471`）只对**头行**调用 `migrate_header`，随后对每个事件行无条件 `out.push(Cow::Borrowed(*line))`（`migration.rs:481-486`）；事件行从不经过任何 step 变换。
+- `apply_step(header: &mut Value, step)`（`migration.rs:415`）只有一个调用点：`migrate_header` 内 `apply_step(&mut header, &step)`（`migration.rs:401`），入参永远是**header**。
+- 即便将来 `EventRewrite` 臂被填上"具体变换"，也不会有事件行流经它——该臂当前是空实现 `StepKind::EventRewrite => {}`（`migration.rs:442`），与紧邻注释"an unhandled kind is a compile error, not a silent skip"（`migration.rs:416-419`）**直接矛盾**：`EventRewrite` 属于已处理但什么都不做的臂，新增 `EventRewrite` 步不会产生任何编译错误。
+
+因此 `migration.rs:14-16`（"a StepKind::EventRewrite step may only ship together with its event transform in apply_step, which those read paths then apply by construction"）、`migration.rs:36-38`、`versioning.rs:132-140` 的机制性承诺目前**无法兑现**。缓解措施确实存在：`shadow-rollout/src/store.rs:4996-5002` 与 `:5006-5055` 两条读路径测试各有一枚"绊线钉"（断言当前无 `EventRewrite` 步），首个 `EventRewrite` 步一落地即红，会迫使作者回到读路径——但作者若只按注释"在 `apply_step` 里补变换"，仍不会生效，因为没有事件行会到达 `apply_step`。
+
+**建议修法**：把事件变换做成真正的构造。二选一：(a) 让 `migrate_session` 的事件循环调用一个 `apply_event_step(line, &step)`（对新引入的 `StepKind::EventRewrite` 步逐行调用），并把 `apply_step` 的 `EventRewrite` 臂改为 `unreachable!()` 或直接删除该臂使"新增 kind 即编译错误"成立；(b) 让 `StepKind::EventRewrite` 承载变换函数指针，使"标记即实现"由类型系统保证。无论哪种，都应同步把 `migration.rs:14-16` / `:36-38` / `versioning.rs:136-140` 的措辞改为与实现一致。
+
+### N-2（P3）会话双台账描述文本无守卫且已分叉（旧 SC-6 残留）
+
+**位置**：`crates/shadow-contract/src/versioning.rs:298`、`crates/shadow-contract/src/migration.rs:98`；守卫 `crates/shadow-contract/tests/contract.rs:829-867`
+
+**详细分析**：守卫 `test_shipped_changelog_matches_migration_registry` 比对的是 `(version, kind)` 二元组（`contract.rs:837-846`），不含 `description`。同一版本在两本台账里的描述可长期分叉而无人察觉，且现在就已不同：v4 迁移表写 `"event vocabulary gains turn_usage (contract 150)"`（`migration.rs:98`），changelog 写 `"event vocabulary gains turn_usage + permission_granted (contract 150/153)"`（`versioning.rs:298`）；v1 亦不同（`migration.rs:78-83` "initial session JSONL schema" vs `versioning.rs:174-182` "session header gains schema_version + model fields"）。用户读 changelog 与读迁移表会得到不一致的历史。
+
+**建议修法**：让 `shipped_changelog()` 的 Session 部分从 `session_migrations()` 派生（`MigrationStep.change.description` 单源），或在守卫中增加 `(version, description)` 断言，把分叉变成红灯。
+
+### N-3（P3）CLI 面三个互不校验的版本标签
+
+**位置**：`crates/shadow-contract/src/cli.rs:34,45`；`crates/shadow-contract/src/versioning.rs:194,710`；`crates/shadow-cli/tests/cli_contract.rs:34,37`
+
+**详细分析**：同一条 CLI 表面存在三个独立计数，且措辞互相打架：
+
+- 快照结构体 `snapshot_version: 9`（`cli.rs:45`），其上方注释却写 "The **v6-frozen** CLI surface"（`cli.rs:34`）；
+- 台账 `Surface::Cli` 最新版本是 **7**（`versioning.rs:186-199` 的 v1 起，v7 = `versioning.rs:710` 的 `--add-dir`）；
+- `shadow-cli/tests/cli_contract.rs:34` 的注释又写 "// **v8** (contract 193 cleanup)"，而同一函数 `:37` 赋值 `snapshot_version: 9`。
+
+三个数字（9 / 7 / 写 6 或 8）没有任何交叉校验或文档说明其关系（快照修订号 vs 破坏性变更序号）。读者与维护者极易误判"当前 CLI 契约是第几版"。
+
+**建议修法**：在 `CliContract`/`Snapshot` 文档中明确 `snapshot_version`（快照自身修订）与 `Surface::Cli` 台账版本（目标 schema 版本）的区别与派生关系；删除 `cli.rs:34` 的"v6-frozen"、`cli_contract.rs:34` 的"v8"等陈旧标签，或改用不含数字的措辞。
+
+### N-4（P3）上游基线"适配器全覆盖"测试硬编码三元组
+
+**位置**：`crates/shadow-contract/tests/contract.rs:311-334`；基线 `crates/shadow-contract/src/upstream.rs:31-66`
+
+**详细分析**：`test_upstream_baseline_owners_exist_and_cover_adapters` 用字面量 `for adapter in ["deepseek", "openai", "anthropic"]`（`contract.rs:330`）校验覆盖。它能抓"基线指向不存在的模块"，但**抓不到"新适配器目录已落地却没有基线条目"**——因为候选集是硬编码的，不从 `crates/shadow-provider/src/` 目录派生。任何第四个 provider 适配器（当前目录仅 `anthropic/`、`deepseek/`、`openai/`）都会静默处于"未追踪漂移"状态，与测试注释"an adapter without a baseline entry is untracked drift by definition"（`contract.rs:313-315`）不符。
+
+**建议修法**：从文件系统枚举 `crates/shadow-provider/src/*/`（过滤非适配器文件如 `backoff.rs` 等，可用约定或显式白/黑名单），断言每个适配器目录都有基线条目，使"全覆盖"由数据而非字面量保证。配套测试需保留对 owner 路径存在的校验。
+
+### N-5（P4）登记/基线唯一性与连续性无结构守卫
+
+**位置**：`crates/shadow-contract/src/versioning.rs:104-143`；`crates/shadow-contract/src/upstream.rs:78-107`；`crates/shadow-contract/src/cli.rs:105-146`
+
+**详细分析**：
+
+- `ChangeLog::register` 只拒绝"非严格递增"（`versioning.rs:124-136`），不拒绝跳号。Session 面因 `tests/contract.rs:856`（`registry_versions == (1..=CURRENT)`）被钉满，但 Cli/Config/Sdk 三面**无任何连续性守卫**——例如 Cli 从 v7 直接跳到 v9 会静默通过。`latest_version` 用于 doctor 展示，跳号不会被发现。
+- `upstream::regression`（`upstream.rs:78-107`）用 `baselines.iter().find(|b| b.provider == change.provider)`：若基线出现重复 provider，第一条静默胜出，其余被忽略；无唯一性检查。
+- `regression_report`（`cli.rs:105-146`）以名字集合比对，重复命令名同样被 set 语义吞掉。
+
+均为低概率腐化路径，但都属于"守卫应覆盖却未覆盖"的登记纪律空白。
+
+**建议修法**：`register` 增加 `version == last + 1`（或 v1 起点）连续性校验；对 `baseline()` 与 `cli_surface()` 各加一条"名字唯一"断言；或用 `#[non_exhaustive]`/专用构造器集中登记。
+
+## 3. 性能优化建议
+
+- **P-1 `session_migrations()` 每次重建 28 步并分配 28 个 `String`**（`migration.rs:68-320`）。它被 `migrate_header` 每次调用（`migration.rs:396`），而 `migrate_header` 又被 `migrate_session` 在每个会话加载（`store.rs:1447`）、每个列表事实扫描（`store.rs:2445`）以及 fork 祖先链逐文件遍历（`store.rs:1540-1565`）调用。目录里 N 个会话即 N 次 28 步重建。建议改为 `static MIGRATIONS: LazyLock<Vec<MigrationStep>>`（描述改 `&'static str` 后可用 `const`/`static` 数组），签名返回 `&'static [MigrationStep]`。
+- **P-2 已是最新版本的文件仍重序列化 header**（`migration.rs:476-479`）：`out.push(Cow::Owned(serde_json::to_string(&migrated.header)?))` 无条件执行，即便 `applied.is_empty()`。对大量当前版本会话的列表扫描，每文件都多一次 JSON 序列化 + String 分配。建议在 `applied.is_empty()` 时直接 `Cow::Borrowed(header_line)`，既省 CPU/分配，又保持原始 header 字节不被规范化（见 S-4）。
+- **P-3 `shipped_changelog()` / `baseline()` 每次调用重建全部条目**（`versioning.rs:171-717`、`upstream.rs:31-66`）。doctor 单次调用无碍，但若未来把契约状态接入更多只读面，建议同样 `LazyLock` 化。优先级低于 P-1。
+
+## 4. 易用性优化建议
+
+- **U-1 doctor 契约面无未打印的字段**：`shadow-cli/src/lib.rs:1272-1289` 只打印 cli/config/session/sdk 四面的已登记版本，未打印 `snapshot_version`（CLI 快照修订号），也未列出 Permission/MCP 两面的守卫状态（仅在文案尾括注）。spec 034 场景"doctor 契约可见面"措辞为"各冻结面已登记版本"，建议补打印 permission/mcp 的守卫位置或"未登记变更"状态，使六面信息对用户对称。
+- **U-2 三重 CLI 版本标签**（见 N-3）：给用户与维护者一个可读的版本关系说明，避免"cli v7 / snapshot v9 / doc v6"的困惑。
+- **U-3 `latest_version` 返回 0 的歧义**（`versioning.rs:153-161`）：未登记的表面（Permission/Mcp）与"尚未登记任何变更"都返回 0，用户无法区分"冻结基线未登记"与"该面从未变更"。建议返回 `Option<u32>` 或提供"已知面清单 + 是否登记"查询。
+- **U-4 两本台账描述不一致对读者可见**（见 N-2）：changelog 与迁移表应给出一致的历史说明，否则 `doctor`/文档面向用户展示哪一本会成为偶然。
+
+## 5. 稳定性优化建议
+
+- **S-1 接线 `EventRewrite` 机制**（见 N-1）：这是本轮最重要的稳定性缺口。当前"绊线钉"（`store.rs:4996-5002`）能提醒作者，但机制本身不成立；应让事件行真正流经 step 变换，使"漏接事件级变换"成为编译或测试红灯。
+- **S-2 Surface 穷尽性守卫**：`versioning.rs:11-40` 的 `Surface` 有 6 个变体，但无测试断言"每个变体要么已登记、要么显式声明为空"。建议加一条穷尽 match（无通配）的测试，新增 surface 即编译红，并同时校验各面台账起点语义一致。
+- **S-3 台账单源**（见 N-2）：以 `session_migrations()` 为 Session 单一真源派生 changelog，消除双份手写历史。
+- **S-4 保持无变更文件的字节稳定**（与 P-2 相关）：`migrate_session` 当下对已最新文件重写 header 的 JSON 序列化形式；若任何持久化面日后回写迁移结果，会导致 key 顺序/空白变化。`applied.is_empty()` 时返回原 header 行可同时获得性能与字节稳定性收益。
+- **S-5 上游适配器覆盖派生自文件系统**（见 N-4）：把"全覆盖"从字面量变为目录事实，防止新增适配器静默脱离基线。
+- **S-6 登记连续性/唯一性**（见 N-5）：补 `register` 连续性校验与 `baseline`/`cli_surface` 唯一性断言。
+
+## 6. 通过的检查项
+
+- **红线核对**：无 SQLite / 嵌入式库、无向量 / embedding、无 OpenAI Responses API（`upstream.rs:47-50` 反把 `/v1/responses` 列为 PRD §1.3 non-goal 并入台账）；无 `unwrap()` / `todo!()` / `unimplemented!()` / `panic!`（全 crate grep 命中为空）；无 `unsafe`。
+- **lint 纪律**：无 file 级 `#![allow]`/`#![expect]`；三处 `#[allow]` 均为 item 级且带 `reason`（`versioning.rs:168-171`、`migration.rs:64-67` 的 `too_many_lines`，`tests/contract.rs:504-507`）。
+- **CLI 冻结面一致性**：`regression_report` 从 clap 活表面比对（`cli_contract.rs:13-45` 提取活表面 + `:53-60` 跑门），非自证；`test_cli_contract_snapshot_covers_add_dir_flag`（`:62-73`）钉 `snapshot_version == 9` 与 `--add-dir` 在列。
+- **快照与实现不漂移**：`snapshot_version` 在冻结快照（`cli.rs:45`）与活表面提取处（`cli_contract.rs:37`）分别写死后由 `cli.rs:117-121` 比对兜住；改一处即红。
+- **迁移链钉死**：`test_shipped_changelog_matches_migration_registry`（`contract.rs:829-867`）断言迁移表版本集恰为 `1..=CURRENT_SESSION_VERSION` 且与 changelog 的 `(version, kind)` 逐条相等；`test_session_version_three_registered_and_v2_loads`（`contract.rs:406-455`）用字面量 `applied` 数组钉满 3..=28。
+- **版本拒绝语义**：截断（`contract.rs:749`）与畸形版本（`contract.rs:783`）各有精确错误形状断言；`test_unknown_version_rejected`（`contract.rs:296`）断言 `UnknownVersion{found,current}`。
+- **`excluded` 判定与回归**：`upstream.rs:110-125` 实现 + `contract.rs:856-897` 双向验证（忽略区不进 passed、区外仍映射 owner）。
+- **守卫存在性（六面）**：CLI `shadow-cli/tests/cli_contract.rs:53`；SDK wire 022 conformance + Rust 类型面 `shadow-sdk/tests/sdk_surface.rs:117`（含签名钉 `:39-104`）；Session 本 crate 迁移链；Config 未知键硬报错 `shadow-config/src/lib.rs:2527-2545`；permission `shadow-execpolicy/src/model.rs:2274`；MCP `shadow-config/src/lib.rs:4757`。`Surface::Sdk` v1/v2/v3 已入台账（`versioning.rs:205-263`）。
+- **生产接线（034「不绕过迁移直读」）**：`read_session`（`store.rs:1447`）与 `read_list_facts`（`store.rs:2445`）均以 `migrate_session` 为唯一变换，事件行借入零拷贝（`migration.rs:481-486`）。
+
+## 7. 建议优先级
+
+1. **N-1 / S-1**：`EventRewrite` 机制接线与文档归真——这是 034 唯一的机制性缺口，虽当前无 `EventRewrite` 步、无实时数据损失（有绊线钉兜底），但首个事件级破坏性变更一落地即触发静默跳过风险。
+2. **N-2 / S-3**：台账描述单源（消除已存在的 v4/v1 文本分叉）。
+3. **N-4 / S-5**：上游适配器覆盖派生自文件系统，堵住新增 provider 静默脱离基线。
+4. **N-3 / U-2**：清理 CLI 三重版本标签并写明关系。
+5. **P-1 / P-2**：迁移表 `LazyLock` 与"无变更借用原 header"（性能 + 字节稳定性）。
+6. **N-5 / S-2 / S-6 / U-1 / U-3 / U-4**：登记连续性、唯一性、Surface 穷尽性与 doctor 面收尾。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：034 的六冻结面守卫、迁移链钉死、上游基线、doctor 可见面均已落地，但「事件级迁移步（`StepKind::EventRewrite`）必须随 `apply_step` 穷尽臂落变换、rollout 接线后按构造成效」这一**机制性设计承诺当前无法兑现**（`apply_step` 只吃 header，事件行无条件透传，`EventRewrite` 臂为空实现），是本节最高影响项；其余为上游「适配器全覆盖」以硬编码三元组代替目录事实、CLI 三处版本标签互不校验、登记连续性/唯一性无守卫、双台账描述文本已分叉。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| 034 已定决策（specs/shadow-034…:24-27） | 迁移步携 `StepKind`（`HeaderIdentity`\|`EventRewrite`），「事件级步必须随 `apply_step` 穷尽臂落变换，rollout `read_session` 接线后按构造生效」 | `apply_step` 唯一调用点在 `migrate_header` 内、入参恒为 header；`migrate_session` 事件行 `Cow::Borrowed` 无条件透传；`EventRewrite` 臂空实现 `{}` | 未实现 | `crates/shadow-contract/src/migration.rs:415-443, 471-487, 11-16, 34-38` |
+| 034 已定决策（:16） | 六冻结面各注守卫（CLI/SDK/会话/配置/权限/MCP） | 六面具名守卫齐备（SDK 结构守卫 + conformance、config 未知键硬报错、permission 冻结流、MCP 词表快照） | 一致 | `tests/contract.rs:829`；`shadow-sdk/tests/sdk_surface.rs:117`；`shadow-execpolicy/src/model.rs:2274`；`shadow-config/src/lib.rs:2527-2545, 4757`；`shadow-cli/tests/cli_contract.rs:53` |
+| 034 已定决策（:22） | 上游兼容性基线：固定 provider SDK/API 版本，映射 owner 模块，port 行为并测试；有意排除项记录 | `baseline()` 三条目（deepseek/openai/anthropic）+ `regression` 判定 + `excluded` 忽略区 | 部分实现（"适配器全覆盖"测试硬编码三元组，不从 provider 目录派生；新增适配器静默脱管） | `crates/shadow-contract/src/upstream.rs:37-58, 78-110`；`tests/contract.rs:311-334` |
+| 034 已定决策（:23） | 契约回归扩展为「外部契约回归」，变更前跑兼容快照 | `regression_report` 从 clap 活表面比对（名字集合） | 一致 | `crates/shadow-contract/src/cli.rs:105-146`；`shadow-cli/tests/cli_contract.rs:13-60` |
+| 034 已定决策（:53） | 会话双台账以 `(version, kind)` 对相等守卫防静默分叉 | 守卫只比 `(version, kind)`，**描述文本未守且已分叉**（v4：`migration.rs:98` vs `versioning.rs:298`；v1 亦不同） | 部分实现 | `tests/contract.rs:829-867`；`crates/shadow-contract/src/migration.rs:98`；`versioning.rs:298` |
+| 034 已定决策（:54,57-58） | 版本越界拒绝不截断（`u32::try_from`→`UnknownVersion` 全宽）；畸形 version 报 `BadHeader` 不折叠 v0 | 两臂均实现并有精确错误断言 | 一致 | `crates/shadow-contract/src/migration.rs:383-390, 57-58`；`tests/contract.rs:749, 783` |
+| 034 已定决策（:59） | `doctor` 打印冻结面版本与上游基线（只读可见面） | 实现打印四面已登记版本 + 上游基线条目 | 一致 | `crates/shadow-cli/src/lib.rs:1271-1289` |
+| 034 已定决策（:24-27,53）/CLAUDE.md:8-9 | 「首个 `EventRewrite` 步须同步扩登记面」 | `ChangeLog::register` 恒定记 `StepKind::HeaderIdentity`；机制未接线前该承诺无落地路径 | 部分实现 / 待定夺 | `crates/shadow-contract/src/versioning.rs:130-141`；`crates/shadow-contract/src/migration.rs:415-443` |
+| 034 CLI 冻结快照版本语义（cli.rs:34-45, versioning.rs:194,710） | CLI 冻结面单一、可读的版本标识 | 三处互不校验：`snapshot_version=9`、注释 "v6-frozen"、台账 `Surface::Cli` 最新 7、测试注释 "v8" | 偏离（文档-实现不同步） | `crates/shadow-contract/src/cli.rs:34, 45`；`crates/shadow-contract/src/versioning.rs:194, 710`；`shadow-cli/tests/cli_contract.rs:34, 37` |
+| 034 上游/登记纪律（:22,53） | 基线/登记应具唯一性与连续性 | `register` 只拒非严格递增不拒跳号；`regression` 重复 provider 首条静默胜出；`regression_report` 重复命令名被 set 吞 | 部分实现 | `crates/shadow-contract/src/versioning.rs:104-143`；`crates/shadow-contract/src/upstream.rs:86`；`crates/shadow-contract/src/cli.rs:105-146` |
+
+**明确 deferred / excluded（非差距）**
+
+| 项 | 设计出处 | 定性 |
 | --- | --- | --- |
-| CLI | ✔ 快照 + `test_cli_contract_stable`（活表面来自 clap） | 3 条（v2/v3/v4） |
-| Session | ✔ `session_migrations()` 链 + 字面量 `applied` 断言 + `CURRENT_SESSION_VERSION` 钉死 | 21 条 |
-| Config | ⚠️ 无快照；仅靠 `[features]` 目录的「未知键硬报错」间接守（`shadow-config` 侧） | 1 条（v2，无 v1） |
-| **SDK** | ❌ 本 crate 无快照/回归；协议层由 022 的 conformance 套件守（`shadow-sdk/tests/sdk.rs:165,178`） | **0 条** |
-| **Permission** | ❌ 全仓无 frozen/snapshot 守卫（`grep` execpolicy 零命中） | **0 条** |
-| **MCP** | ❌ 同上（mcp 的 snapshot 指 TUI 面板快照，非格式冻结） | **0 条** |
-
-`Surface::Sdk` / `Surface::Permission` / `Surface::Mcp` 三个变体**从未被 `register` 调用**（全仓 `surface: Surface::` 统计：Cli 3、Config 1、Session 21）。
-
-「台账零条目」本身是合法的（没坏就不用登记），问题在于**没有任何东西会在这些面被破坏时提醒**：`ChangeLog` 只是登记簿，不是检测器；CLI 面之所以有效，靠的是 `shadow-cli` 里那份活表面对比。所以文档把六面并列为「frozen」会让读者高估后三面的保障强度——尤其 permission 流语义（安全相关）。
-
-**建议**：二选一——(a) 为 permission / MCP 各补一份最小快照 + 回归（permission 可钉 `Decision` 词表与 `ApprovalPolicy` 语义表；MCP 可钉 `plugin.json`/server 配置键白名单），SDK 面则在文档里明确「由 022 conformance 套件守，本 crate 只登记」；(b) 把 `lib.rs` 的措辞从「六面冻结」改为「六面冻结，其中 CLI/Session 有机械守卫，其余靠登记纪律」，并在 `Surface` 各变体上注明守卫位置。
-
-### SC-2（P2）文件级迁移零接线，而文档声称没有绕过路径
-
-`migration.rs:1-9` 的模块文档：
-
-> Loading a file older than `CURRENT_SESSION_VERSION` migrates it forward automatically, **event-by-event**, with nothing dropped … **There is no direct-read path around migration by construction: these helpers are the only transform**, and they never drop events.
-
-生产接线只有一处：`rollout/store.rs:978` 调 `shadow_contract::migrate_header(&header_line)`——**只迁移头行**。`migrate_session_lines`（头 + 事件行）全仓零消费者（`grep shadow_contract::migrate_session_lines` = 0，唯一使用是 `tests/contract.rs`）。事件行由 rollout 直接 `serde_json::from_str` 反序列化。
-
-今天这不产生差异，因为**每一个 step 都是 header-identity**（`apply_step` 只对 `version == 1` 做 `model` 默认填充，其余 20 步是空操作，注释也逐条说明「header unchanged」）。但：
-
-- 文档的「event-by-event 迁移」与「没有直读路径」与事实不符——事件行确实在没有任何 transform 的情况下被读；
-- 一旦出现需要**改写事件行**的破坏性变更（例如某 kind 的字段重命名，这类变更在本仓库的 21 步历史里已经出现过形态：187-F23 删过 `subagent_usage` 的 kind 内字段，当时靠「未知键反序列化为忽略」侥幸双向兼容），只接线头行的读路径会**静默跳过**事件级迁移——正是 034 的「禁止做：不绕过 `version` 迁移直接读取旧格式」想防的事。
-
-**建议**：补一条结构守卫比补接线更划算——在 `shadow-rollout` 的读路径测试里断言「当 `session_migrations()` 中出现非 header-identity 的 step 时，读路径必须调用 `migrate_session_lines`」（可用一个显式的 `StepKind::HeaderIdentity | EventRewrite` 标记让判定机械化，而不是靠文本扫描）。同时把模块文档改成与事实一致（「当前全部 step 为 header-identity，事件行按设计直读；出现事件级 step 时必须接线」）。
-
-### SC-3（P2）`version` 截断绕过未来版本拒绝
-
-`migrate_header`（`migration.rs:252-256`）：
-
-```rust
-let from = obj.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
-if from > CURRENT_SESSION_VERSION {
-    return Err(MigrationError::UnknownVersion { found: from, current: CURRENT_SESSION_VERSION });
-}
-```
-
-`as u32` 是**截断转换**：`version: 4294967296`（2^32）→ `from = 0` → 被当作 v0 走「补 `model`」迁移并把 version 重写成 21；`4294967297` → 1 → 同样放行。也就是说一个「未来版本」文件只要版本号 ≥ 2^32 就会被**静默当作旧文件加载**，而这条 guard 的存在意义正是「拒绝读不懂的未来格式以免丢数据」。触发需要损坏/伪造的头行（低概率），但后果是静默的错误加载，且修复成本极低。
-
-注意 workspace 的 lint 配置显式放行了截断类 cast（`cast_possible_truncation = "allow"`，理由写的是「Numeric code … provably safely」）——这里是**不**安全的一处反例。
-
-**建议**：`u32::try_from(raw)`，失败即 `UnknownVersion`（或先按 u64 比较再转换），并补一条 `version: 4294967296` 的回归用例。
-
-### SC-4（P3）`excluded` 字段从未被读
-
-`UpstreamBaseline.excluded`（`upstream.rs:24`，注释「Areas intentionally excluded from tracking, with reasons」）在 `regression()`（`upstream.rs:74-95`）里**完全没有参与判定**——只按 `provider` 找 owner，找到就 `mapped` + `passed = true`。而 `regression` 的文档写：
-
-> Changes on **excluded areas** are reported as intentionally ignored; changes on untracked providers are unmapped drift and fail the gate.
-
-于是 `{provider: "openai", detail: "/v1/responses added"}`（基线里明确列为 non-goal）会被报成 `mapped: … -> crates/shadow-provider/src/openai`，而按文档应当是「intentionally ignored」。字段与文档都承诺了一件事，实现没做。
-
-**建议**：要么实现（按 `detail` 与 `excluded` 文案的匹配判定，输出 `ignored: …` 且不影响 `passed`），要么删字段并把文档改成「excluded 只是台账备注，不参与判定」。
-
-### SC-5（P3）命令顺序声明与实际比对不一致
-
-`CliContract.commands` 的字段文档写「Commands in **stable registration order**」，但 `regression_report`（`cli.rs:105-125`）只做名字集合比对与逐命令 flag 集合比对——**顺序完全不参与**。活表面来自 clap 的 `get_subcommands()`（注册顺序），所以重排 CLI 命令顺序不会被判为漂移。顺序对用户可见（`--help` 列表顺序），算不算冻结面是个决定，但文档与实现得一致。
-
-### SC-6（P3）两本并行会话台账
-
-同一段 v1→v21 的历史写了两遍：
-
-- `versioning::shipped_changelog()`：21 条 `BreakingChange`（描述如「event vocabulary gains reasoning_delta (thinking-mode replay)」）；
-- `migration::session_migrations()`：21 条 `MigrationStep`（描述如「event vocabulary gains reasoning_delta (contract 137)」）。
-
-测试只断言「两处都含版本 N」（`tests/contract.rs` 里一长串 `migrations.iter().any(|s| s.change.version == N)`），**不比对文本**，所以两处的描述可以静默分叉（187-F23 那两条的措辞就已经不同）。版本集合目前是一致的（我逐条核对 1..21 两侧齐备）。
-
-**建议**：让一处引用另一处（如 `shipped_changelog` 从 `session_migrations()` 派生 Session 部分，只额外挂 `automatic` 文案），或在测试里断言两侧的 `(version, surface)` 集合相等——后者更便宜。
-
-### SC-7（P3）台账起点不一致
-
-`Session` 的首条是 `version: 1`（v0→v1 step，语义是「目标 schema 版本」）；`Cli` 的首条是 `version: 2`、`Config` 的首条是 `version: 2`（语义是「第 2 次变更」）。`register` 只校验单调性（`change.version <= last` 即拒绝），所以两种语义混用不会被发现，而 `latest_version(Cli) == 4` 这种读数在「目标版本」语义下会误导（CLI 并没有 v1 条目，读者无法判断 v1 是否存在过）。
-
-**建议**：在 `ChangeLog`/`Surface` 文档里把版本号语义写死（推荐「该表面的目标 schema 版本，v1 = 冻结基线」），并给 Cli/Config 各补一条 v1 基线条目。
-
-### SC-8（P3）台账与上游门禁没有用户可见面
-
-`shipped_changelog` / `session_migrations` / `baseline` / `upstream_regression` / `ChangeLog` 的 crate 外调用点均为 **0**（唯一例外是生产用的 `migrate_header`）。台账里的 `automatic` 迁移文案（写给用户看的「会怎么迁移」）没有任何出口，上游基线也只能靠读源码。`shadow doctor` 子命令存在，但不打印契约状态。
-
-**建议**：把「冻结面 + 各自当前版本 + 上游基线」接到 `shadow doctor`（只读输出，零风险），让升级前的用户能自查契约状态；这同时会让台账的文本质量有真实读者。
-
-### SC-9（P3）空行被静默丢弃
-
-`migrate_session_lines`（`migration.rs:312-316`）只保留非空行：`if !line.trim().is_empty() { out.push(...) }`。迁移后文件行数可能与源文件不同（尾部空行、中间空行都会被丢）。空行不是事件，无数据损失，但模块文档的「event-by-event … with nothing dropped」宜改为「所有事件行原样保留，空行不保留」。
-
-## 通过的检查项
-
-- **CLI 冻结门是真守门**：活表面从 `clap::CommandFactory` 提取（`shadow-cli/tests/cli_contract.rs:13-45`），并与 `shadow_contract::cli_surface()` 比对；注释明确「comparing it to itself would be a tautology」，且 `snapshot_version` 这个无法从 clap 派生的字段被两边各自写死后由比对兜住（改一处即红）。冻结门覆盖命令名 + 顶层 long flags（嵌套子命令如 `mcp add` 明确声明不在冻结内，注释交代了理由——诚实）。
-- **台账钉在协议常量上**：`test_shipped_changelog_registered` 断言 `latest_version(Session) == CURRENT_SESSION_VERSION`（`tests/contract.rs:40-46`），`test_session_version6_registration_and_roundtrip` / `test_session_version_v13` 里还有 `assert_eq!(CURRENT_SESSION_VERSION, 21)` 的显式钉——「升版本号不登记」必然失败。这是 034 最关键的一条自动守卫，形态正确。
-- **迁移链逐版本钉死**：`applied` 用字面量数组断言（`vec![13,14,…,21]`、`vec![3,4,…,21]`），漏一步或加一步都会红；`test_unknown_version_rejected` 断言拒绝的错误形状（`UnknownVersion { found, current }`），不是只断言「出错了」。
-- **`migrate_header` 的细节处理**：v0→v1 对 `None | Some(Value::Null)` 都补 `model` 默认值——注释指出「`#[serde(default)]` 不适用于 present-but-null」，这是真实且容易漏的 serde 陷阱；未知字段在 `Value` 往返中保留（不会被静默剥离）；`version` 被重写为当前值。
-- **事件保全语义**：`migrate_session_lines` 对事件行**逐字保留**（不重新序列化），有测试断言 `migrated[1] == event_line`（v7 / v10 两个 vintage 各一条）。
-- **上游基线有结构性守卫**：`test_upstream_baseline_owners_exist_and_cover_adapters` 校验每个 owner 路径**真实存在**，并断言 deepseek/openai/anthropic 三个适配器目录都有基线条目且目录存在——「台账指向不存在的模块」这类腐化会被抓到。
-- **登记纪律可执行**：`ChangeLog::register` 拒绝空迁移文案（`MissingMigration`）与同 surface 版本回退（`VersionRegression`），有测试；「每个破坏性变更必须带迁移路径」这条 034 决策是机械的。
-- **红线核对**：无 SQLite/向量/Responses API（`upstream.rs:40-48` 还把 `/v1/responses` 显式列为 PRD §1.3 的 non-goal 并进了基线台账）；无 `unwrap()`/`todo!()`/`unimplemented!()`（`expect("… registers")` 在构建 shipped 台账处，属常量数据的启动期断言）；无 `unsafe`；两处 `#[allow(clippy::too_many_lines)]` 均带 reason；未放宽 lint。
-- **spec 过滤名**：034 的 8 个场景过滤名全部可解析（`test_cli_contract_stable` 在 `shadow-cli/tests/cli_contract.rs`，其余在 `tests/contract.rs`）。
-
-## 建议优先级
-
-1. **SC-1**：覆盖面问题，决定「补守卫还是改措辞」。三面零守卫里 permission 是安全相关，建议优先。
-2. **SC-2 / SC-3**：都在迁移读路径上——SC-3 是修法极小的真漏洞（截断绕过拒绝），SC-2 是给未来事件级变更留的陷阱（建议用 `StepKind` 标记把它机械化）。
-3. **SC-4**：字段与文档二选一，成本都低。
-4. **SC-5 / SC-6 / SC-7 / SC-8 / SC-9**：文档与台账收尾；其中 SC-8 若做（接 `shadow doctor`）会顺带提升台账质量。
+| SDK 协议规范本体 | 034 排除范围（specs/shadow-034…:238） | 归 022 管辖，非本 crate 差距 |
+| 配置热加载 | 034 排除范围（:239） | 归合约 019，非差距 |
+| OAuth 订阅类 provider、自定义 provider 扩展、网络代理 | PRD §7.9（prd.md:624-627）、prd-non-v1-inventory 第 9a/9b/9c 项 | roadmap 零实现；非 034 差距 |
+| `shadow-219` 等既有词汇迁移步 | 034 已定决策（:19-21） | 已登记（`HeaderIdentity`），非差距 |

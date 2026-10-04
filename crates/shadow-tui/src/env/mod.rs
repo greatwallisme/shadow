@@ -16,7 +16,7 @@ pub use keyboard::{
     csi_u_response_supported, keyboard_probe_applicable, probe_keyboard_enhancement,
 };
 pub use lifecycle::{CrosstermControl, TerminalControl, TerminalGuard};
-pub use signal::{EofAction, install_signal_loop, on_sighup, on_sigwinch, on_stdin_eof};
+pub use signal::install_signal_loop;
 
 /// How the harness presents itself to the surrounding environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,11 +446,24 @@ mod tests {
         assert!(!bare.is_nested());
         assert!(bare.use_alternate_screen());
 
-        // A SIGWINCH relayout must reach the renderer; the handler runs the
-        // registered relayout routine (see signal.rs).
-        let mut relaid_out = false;
-        super::signal::on_sigwinch(&mut || relaid_out = true);
-        assert!(relaid_out, "SIGWINCH handler did not run the relayout");
+        // TU-1 (2026-10-04 third-party review): the SIGWINCH relayout arm
+        // is a production-consumer check, not a helper invocation — the
+        // resize redraw path is crossterm's own SIGWINCH pipe delivering
+        // Event::Resize (drained by the interactive loop's poll) plus the
+        // head-of-loop draw; `install_signal_loop`'s resize callback stays
+        // wired for the signal face. Pinned structurally: the loop's poll
+        // is the resize wake source (shadow-146).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let cli = std::fs::read_to_string(root.join("crates/shadow-cli/src/interactive.rs"))
+            .expect("interactive source readable");
+        let non_test = cli.split("#[cfg(test)]").next().unwrap_or(&cli);
+        assert!(
+            non_test.contains("crossterm::event::poll"),
+            "the idle loop drains crossterm's SIGWINCH-sourced events (the resize wake)"
+        );
     }
 }
 

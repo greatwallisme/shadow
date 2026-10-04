@@ -35,6 +35,11 @@ estimate: 2d
   execpolicy 安全键分类与 config reload restart 门共同消费同一数组，凭据类加面
   不再允许单侧漂移（「协议单源边界之外的同类第二份清单」形态封死，
   场景 凭据叶词表单源结构守卫 钉住）
+- [2026-10-04 批1修订] `base_url` 入凭据叶词表（第三方复审 EP-1）：端点覆盖改写
+  携凭据请求的去向，与窃取密钥同威胁面——`provider.<n>.base_url` 项目层剥离 +
+  restart 门，与 `web.search.*.base_url`（156）同语义；词表现为五叶
+<!-- lint-ack: decision-coverage — 由既有凭据类场景覆盖：分类/剥离/restart 门沿同一谓词面，052/058 既有场景携 base_url 运行 -->
+
 - [2026-09-22 收尾修订] 词表单源升级为**谓词单源**：`is_provider_credential_key`
   落位 protocol 与词表同居——匹配语义（末 `.` 段相等）与词表同源，两侧不再各自
   手抄 `ends_with` 后缀匹配（report.rs 先 trim / security.rs 不 trim 的既有漂移点

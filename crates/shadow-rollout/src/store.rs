@@ -3138,7 +3138,6 @@ fn redact_event(event: &Event) -> Event {
         | EventKind::SkillActivated { .. }
         | EventKind::Steer { .. }
         | EventKind::StreamRetried { .. }
-        | EventKind::SuspiciousContent { .. }
         | EventKind::TextDelta { .. }
         | EventKind::TodoUpdated { .. }
         | EventKind::ToolCallStarted { .. }

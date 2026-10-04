@@ -162,22 +162,31 @@ impl Tool for McpTool {
                 // surface in the wrapper so the neutralized content stays
                 // observable in the model context and every tool_result
                 // audit projection.
-                let sanitized = shadow_sanitize::sanitize_for_model_context(&text);
-                if shadow_sanitize::strip_invisible(&text)
-                    .finding_labels()
-                    .is_empty()
-                {
-                    sanitized
-                } else {
-                    // The attribution prefix shares the shadow-sanitize
-                    // findings stem, so the wrapped-shape guard recognizes
-                    // this shape at the orchestrator chokepoint.
-                    format!(
-                        "{}from mcp:{}]\n{sanitized}",
-                        shadow_sanitize::SUSPICIOUS_CONTENT_PREFIX,
-                        self.server_name
-                    )
+                let report = shadow_sanitize::strip_invisible(&text);
+                let labels = report.finding_labels();
+                let mut sanitized = shadow_sanitize::wrap_for_model_context(&report.clean, &labels);
+                if !labels.is_empty() {
+                    // MF-1 (2026-10-04 third-party review): the MCP
+                    // attribution rides INSIDE the canonical findings
+                    // prefix line — one prefix line, one wrapped block.
+                    // The former shape prepended an attribution LINE over
+                    // the canonical prefix line; the two-line stack was
+                    // not recognized by the orchestrator chokepoint's
+                    // wrapped-shape guard and re-wrapped to four markers,
+                    // reproducing the 2026-09-12 double-wrap defect.
+                    // `sanitized` here starts with the canonical prefix
+                    // line (non-empty labels), so the server name is
+                    // injected before its closing bracket — the resulting
+                    // first line still starts with
+                    // `SUSPICIOUS_CONTENT_PREFIX` and the second line is
+                    // the boundary marker, exactly the shape the guard
+                    // recognizes.
+                    let attribution = format!(" (source: mcp:{})", self.server_name);
+                    if let Some(closing) = sanitized.find("]\n") {
+                        sanitized.insert_str(closing, &attribution);
+                    }
                 }
+                sanitized
             };
             Ok(ToolOutput::ok(text))
         })

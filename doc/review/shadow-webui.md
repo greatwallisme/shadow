@@ -1,166 +1,178 @@
-# 审核报告：shadow-webui
+# 审核报告：shadow-webui（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-20 |
-| 审核方式 | 静态审查（逐行读 `lib.rs` + 三个资产文件 + 全仓调用点计数 + `shadow-server` 帧形状与路由对照 + `shadow-protocol`/`shadow-core` 回答契约对照；`addFiles` 上限失效已在 node 中逐字复刻复现） |
-| crate 规模 | 182 LOC（`src/lib.rs` 182）+ 495 行资产（`app.js` 342 / `style.css` 126 / `index.html` 27） |
-| 依赖位置 | 无内部依赖；被 `shadow-server`（`ServeState.assets` + 三个路由 + `/meta` 消费方）与 `shadow-cli`（`serve.rs:67` 装配）消费 |
-| 合约 | 029（内建 Web UI 本体）+ 123（WS seq 会话级，重连语义）+ 181（图片上传）+ 189（AskUserQuestion 对话框）+ 205（minimal 剖面标记） |
-| 需求追溯 | REQ-SHADOW-016；HLD §5（Web UI 选型，用户定案） |
-| 审核范围 | `crates/shadow-webui/**` 全部源码与资产、`shadow-server/src/lib.rs` 的 `ServerFrame`/路由/`renumber`、`shadow-server/tests/serve.rs` 的 6 个 webui 相关测试、`shadow-core/src/tools/ask.rs:151-211`（`build_outcome`）、HLD §5、spec 029/123 |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码/资产 + 旧 finding 逐条复核 + server 对接面核对；未跑 cargo） |
+| crate 规模 | 1041 LOC：`src/lib.rs` 306 + 资产 735（`assets/app.js` 557 / `assets/style.css` 151 / `assets/index.html` 27） |
+| 依赖位置 | 无内部依赖（`Cargo.toml` 仅 `thiserror`）；被 `shadow-server`（`ServeState.assets` + `/`、`/app.js`、`/style.css`、`/meta` 路由）与 `shadow-cli`（`serve.rs:140` `WebAssets::embedded()`）消费 |
+| 参照合约 | 029 / 123 / 181 / 189 / 205 / 231 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo/浏览器实测；未审 `shadow-server` driver 并发内部、SSH/rpc 图片输入面、TUI 对话框面 |
 
-## 结论
+## 0. 结论摘要
 
-这是一个**形状对得上、但能力只兑现了一部分**的 crate。我把客户端与服务端的帧契约逐字核对过：`ServerFrame` 是 `#[serde(flatten)] Event` + `#[serde(rename = "type")] type_name`，所以帧上同时存在顶层 `type`（判别符镜像）与嵌套 `kind`（`EventKind` 内部标签对象），客户端 `event.type` 取判别符、`event.kind.*` 取载荷——**两边一致，不是 bug**。上传白名单在 `index.html` 的 `accept`、`app.js` 的正则、服务端 `UPLOAD_MEDIA_TYPES` 三处一致；`question_answer` 帧的四个字段与 `RawQuestionAnswer`（`deny_unknown_fields`）逐字匹配，且 `other_text: ""` 经 core 的 `build_outcome` trim 语义不会产生幽灵 annotation。XSS 面也守住了（资产零 `innerHTML`，由 crate 内测试钉死）。
+旧报告写于 2026-09-20，其后 231 控制面大改（发送按钮四态、内联审批卡、`session_state` 摘要帧、`/meta` 标记）确实落地，本 crate 6 条资产字符串守卫也已补齐，控制面在客户端一侧**接线正确**。但**旧 9 条 finding 全部未闭环**：WU-1（工具卡片缺失）仍是 P2 未决——231 只加了控制面，HLD §5 定案的「工具卡片」依旧无实现，且 HLD 仍写「单文件 `webui/index.html`（内联 CSS+JS，ES modules）」与实际三文件 + IIFE 相左；WU-2..WU-8 逐条可复现（图片上限同步/异步竞态、`embedded()` 假 `# Errors`、`Asset.path` 死字段、`questions` 无守卫、对话框不检查 `readyState`、`--bg` 未定义、`get()` 零单元测试 + spec 029 层级标注错位）；WU-9 属**部分修复**（`session_state` 恢复了按钮态/挂起卡，但 transcript 仍不回放）。本轮另发现：231 把 `turn_completed`/`turn_started` 从兜底分支改为显式分支后**丢掉了 `closeAssistantBlock()`**（潜在跨回合文本合并回归，NU-1）；客户端 MIME 门比服务端白名单宽、无字节上限（NU-3）；提问对话框无 role/焦点/Escape 且断线不关闭（NU-2）；资源无缓存/压缩头（NU-8）。无 P1。
 
-**但 HLD §5 定案的「按 §2.3 事件协议渲染流式文本 / 工具卡片 / 状态」里，「工具卡片」没有实现**：客户端只显式处理 `text_delta` / `user_prompt` / `error` / `suspicious_content` / `tool_call`（且仅 `AskUserQuestion`）/ `tool_result`（且仅对话框开启时），**其余全部事件类型**——`turn_started`、`tool_call`（其他工具）、`tool_result`（无对话框）、`reasoning_delta`、`turn_usage`、`subagent_*`、`compaction`、`memory_updated`、`permission_*`——落进 `event.seq !== undefined` 的兜底分支，渲染成一行原始文本 `[N] type`。spec 029 的 webui 场景只钉了 `text_delta` 与资产存在性（`app.contains("/ws")`、`app.contains("user_input")`），所以 `agent-spec lifecycle` 全绿也看不出这个缺口。
-
-另外 HLD §5 写的形态是「**单文件** `webui/index.html`（内联 CSS+JS，**ES modules**）」，实现是三文件 + 普通 IIFE（`(function(){...})()`），且 spec 123 的意图段已按 `app.js` 命名——属 HLD 未回填的漂移，不是实现擅自偏离，但两份"定案"仍互相矛盾。
+严重度定义：P1=合约违反/崩溃/数据错误且生产路径可达；P2=明确缺陷；P3=健壮性/合约-实现漂移/边界待定夺；P4=卫生。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| WU-1 | **P2** | HLD §5 定案的「工具卡片」渲染缺失：除 6 个类型外，全部事件落兜底分支渲染为 `[N] type` 原始行；spec 029 只钉 `text_delta` 故查不出 | `assets/app.js:196-221` |
-| WU-2 | P3 | 客户端 4 张图片上限在批量选择/拖放时**失效**（同步长度检查 + 异步 `FileReader`）：实测一次拖 10 张全部入队、零提示 | `assets/app.js:262-286` |
-| WU-3 | P3 | `WebAssets::embedded()` 文档写 `# Errors` 会返回 `MissingAsset`，签名却是 `-> Self`（结构上不可能失败）；`#[must_use]` 同属 Result 形态的照搬 | `src/lib.rs:26-32` |
-| WU-4 | P3 | `Asset.path` 字段全仓零读取（server 只用 `mime`/`body`，查找键是 map key）——重复真源 + 死公开字段 | `src/lib.rs:12-21` |
-| WU-5 | P3 | `openQuestionDialog` 对模型形状参数无守卫：`questions` 若为非数组真值则 `.forEach` 抛 TypeError，整个 `onmessage` 中断，对话框不渲染 | `assets/app.js:32-40` |
-| WU-6 | P3 | 对话框 Submit/Decline 不检查 `ws.readyState`（composer 的 submit 检查了）→ 断线期间点击抛 `InvalidStateError`，且对话框不关闭 | `assets/app.js:103-119` |
-| WU-7 | P3 | `.qdialog` 用 `var(--bg, #1e1e2e)`，而 `--bg` 全仓未定义 → 浅色主题下对话框恒为深色；`#attachments` 作为 row-flex 子项带 `margin-bottom`/`flex-wrap`，chips 挤进输入行 | `assets/style.css:116`、`:74-80` |
-| WU-8 | P3 | crate 内零测试覆盖 `WebAssets::get` 的 `/index.html` 归一化与 `MissingAsset` 臂；spec 029 标 `层级: 单元` 的 `test_webui_asset_load_failure` 实际在 `shadow-server/tests/serve.rs`（集成层） | `src/lib.rs:64-72`；`specs/shadow-029-remote-server.spec.md` |
-| WU-9 | P3 | 断线重连后 transcript 全丢：客户端只把状态改回 connected，服务端不回放历史，也没有任何面用会话级 seq 做续传 | `assets/app.js:222-227` |
+| WU-1（旧，仍存在） | P2 | HLD §5 定案的「工具卡片」渲染缺失，除 11 个显式类型外全部事件落兜底成 `[N] type` 原始行 | `assets/app.js:436-438` |
+| WU-2（旧，仍存在） | P3 | 图片上限同步检查 + 异步 push，批量拖放一次全入队 | `assets/app.js:478-497` |
+| WU-3（旧，仍存在） | P3 | `embedded()` 文档写 `# Errors`/`MissingAsset`，签名 `-> Self` 走不到 | `src/lib.rs:26-35` |
+| WU-4（旧，仍存在） | P3 | `Asset.path` 全仓零读取（server 只用 `mime`/`body`） | `src/lib.rs:12-21` |
+| WU-5（旧，仍存在） | P3 | `openQuestionDialog` 对非数组 `questions` 直接 `forEach` 抛 TypeError | `assets/app.js:69,76,416` |
+| WU-6（旧，仍存在） | P3 | 提问对话框 Submit/Decline 不检查 `ws.readyState`（composer 检查了） | `assets/app.js:149-167` |
+| WU-7（旧，仍存在） | P3 | `var(--bg, #1e1e2e)` 的 `--bg` 全仓未定义；`#attachments` 挤在 `#composer` 行内 | `assets/style.css:116,73-90` |
+| WU-8（旧，仍存在） | P3 | crate 零覆盖 `get()` 归一化/`MissingAsset`；spec 029 标「单元」的测试实为集成层 | `src/lib.rs:64-72`；`specs/shadow-029-remote-server.spec.md:70` |
+| WU-9（旧，部分修复） | P3 | `session_state` 恢复控制面，但重连后 transcript 仍不回放 | `assets/app.js:442-452` |
+| NU-1（新） | P3 | 231 后 `turn_completed` 不再关闭 assistant 块（潜在跨回合文本合并） | `assets/app.js:399-404` |
+| NU-2（新） | P3 | 提问对话框无 `role`/焦点管理/Escape，断线不关闭 | `assets/app.js:65-168,442-452` |
+| NU-3（新） | P3 | 客户端 MIME 门比服务端白名单宽且无字节上限，拖放后才被服务端拒 | `assets/app.js:484`；`index.html:20`；`server/src/lib.rs:280,287` |
+| NU-4（新） | P4 | 错误帧不关闭提问对话框（spec 189 明列「作答错误帧关闭」） | `assets/app.js:429-430` |
+| NU-5（新） | P4 | `FileReader` 无 `onerror`，读取失败静默丢弃 | `assets/app.js:488-495` |
+| NU-6（新） | P4 | 审批卡 settle 后 `pending` class 未移除；重复 request 帧仍追加信息行 | `assets/app.js:190,261-267,405-408` |
+| NU-7（新） | P4 | `#message` 只有 placeholder 无 label；`#conn-state` 非 live region；`.qdialog` 无 dialog 语义 | `index.html:13,19`；`assets/app.js:65-116` |
+| NU-8（新） | P4 | 静态资源无 `Cache-Control`/压缩，只发 `Content-Type` | `server/src/lib.rs:190-196` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### WU-1（P2）HLD 定案的工具卡片渲染缺失，兜底分支吞掉整个事件面
+| 旧编号 | 旧结论 | 当前状态 | 证据 |
+| --- | --- | --- | --- |
+| WU-1 | 工具卡片缺失，兜底吞整个事件面 | **仍存在** | `app.js:391-439` 仍只显式处理 `turn_started`/`turn_completed`/`permission_request`/`permission_granted`/`permission_denied`/`tool_call`(AskUserQuestion)/`tool_result`(对话框)/`text_delta`/`user_prompt`/`error`/`suspicious_content`；`event.rs:229-855` 的 MCP/TUI 变体（`tool_call_started`、`reasoning_delta`、`turn_usage`、`subagent_*`、`compaction`、`memory_*`、`permission_*`(非 ask)、`hook_failed` 等）无一有专门渲染，`else if (event.seq !== undefined)` 恒真 |
+| WU-2 | 图片上限批量失效 | **仍存在** | `app.js:480` 同步 `pendingImages.length >= MAX_IMAGES` 检查，`app.js:492` 异步 `reader.onload` 里 push；同批迭代期间 `length` 不变 |
+| WU-3 | `embedded()` 文档描述走不到的错误路径 | **仍存在** | `lib.rs:26-34` `# Errors` 段 + `lib.rs:35` `#[must_use]`，签名 `lib.rs:36` `pub fn embedded() -> Self` |
+| WU-4 | `Asset.path` 零读取 | **仍存在** | `lib.rs:15,41,49,57` 声明/赋值；全仓读取点只有 `server/src/lib.rs:194` `asset.mime`、`:195` `asset.body`（`grep asset.path` 仅命中 doc 注释） |
+| WU-5 | 对话框对模型形状无守卫 | **仍存在** | `app.js:416` `openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || [])`；`app.js:69` `questions.forEach`、`:76` `q.options.forEach` 均无 `Array.isArray` 守卫；`session_state` 路径 `app.js:383` 仅做真值判断 |
+| WU-6 | 对话框发送不检查连接态 | **仍存在** | `app.js:151` 与 `:160` 直接 `ws.send(...)`，无 `ws.readyState` 判断；对照 `app.js:532` composer 的 `ws.readyState !== WebSocket.OPEN` 检查 |
+| WU-7 | 未定义 `--bg` + 附件行 flex 归属 | **仍存在** | `style.css:116` `background: var(--bg, #1e1e2e);`（全仓 `grep --bg` 仅此一处）；`style.css:73-78` `#composer { display:flex; gap }` 行方向，`style.css:85-90` `#attachments` 作为其子项写 `flex-wrap`/`margin-bottom` |
+| WU-8 | crate 零覆盖 + spec 层级错位 | **仍存在** | `src/lib.rs:94-286` 仅 5 个资产字符串守卫（2+3），无 `get()`/`MissingAsset`/MIME 单测；`specs/shadow-029-remote-server.spec.md:70` `层级: 单元`，实际测试在 `crates/shadow-server/tests/serve.rs:535`（集成） |
+| WU-9 | 重连后 transcript 全丢 | **部分修复** | `app.js:372-386` 新增 `session_state` 恢复按钮态/挂起审批卡/挂起提问对话框；但 `app.js:442-452` `ws.onclose` 仍只重连、服务端 `server/src/lib.rs:392-411` 摘要帧不含历史，`send_event`（`server/src/lib.rs:865`）只写单 socket，transcript 无回放/去重 |
 
-客户端的事件分派（`app.js:196-221`）：
+## 2. 本轮新发现
+
+### P1
+无。
+
+### P2
+无（WU-1 为唯一 P2，已在旧 finding 表）。
+
+### P3
+
+**NU-1（P3）231 显式分支丢失 `closeAssistantBlock()`——潜在跨回合文本合并**
+旧代码里 `turn_started`/`turn_completed` 落兜底分支，而兜底调用 `closeAssistantBlock()`（`app.js:438`）。231 把它们改成显式分支后不再关闭 assistant 块：
 
 ```js
-if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") { ... }
-else if (event.type === "tool_result" && questionDialog && kind.call_id === questionDialog.callId) { ... }
-else if (event.type === "text_delta") { appendDelta(kind.text || ""); }
-else if (event.type === "user_prompt") { closeAssistantBlock(); }
-else if (event.type === "error") { ... }
-else if (event.type === "suspicious_content") { ... }
-else if (event.seq !== undefined) {
+} else if (event.type === "turn_completed") {
+  turnRunning = false;
+  stopPending = false;
+  renderSendButton();
+  expireApprovalCards();
   appendEvent("info", "[" + event.seq + "] " + event.type);
-  closeAssistantBlock();
 }
 ```
 
-最后那个 `else if (event.seq !== undefined)` 在 `ServerFrame` 形状下**恒真**（`seq` 是 envelope 的必填字段），所以它是「所有未列类型」的兜底。我按 `shadow-protocol/src/event.rs` 的变体表逐条比对，落进兜底的有：
+`app.js:399-404`。当前之所以未显形，是因为每回合前必有 `user_prompt`（`app.js:426-428` 关闭块）；一旦出现不经 `user_prompt` 的回合（或将来新增的回合触发源），上一回合的 `text_delta` 会与新回合合并进同一 DOM 节点。**修法**：`turn_completed` 分支补 `closeAssistantBlock();`；`turn_started` 亦建议对称补上。
 
-| 事件类型 | 浏览器表现 |
-| --- | --- |
-| `tool_call`（非 AskUserQuestion） | `[42] tool_call` |
-| `tool_result`（无对话框开启） | `[43] tool_result` |
-| `reasoning_delta` | `[N] reasoning_delta`（且不参与 assistant 块） |
-| `turn_started` / `turn_completed` | `[N] turn_started` / `[N] turn_completed` |
-| `turn_usage` | `[N] turn_usage` |
-| `subagent_start` / `subagent_stop` | `[N] subagent_start` |
-| `compaction` / `memory_updated` / `permission_request` / … | 同上 |
+**NU-2（P3）提问对话框缺语义、焦点与生命周期**
+`openQuestionDialog`（`app.js:65-168`）把 `.qdialog`（`app.js:67-68`）直接 `document.body.appendChild`（`:116`），全程无 `role="dialog"`/`aria-modal`/`tabindex`，无打开时聚焦、无 Escape 关闭、无焦点陷阱；`ws.onclose`（`app.js:442-452`）只 `expireApprovalCards()`，**不** `closeQuestionDialog()`，断线后对话框悬留，用户在新 socket 上点 Submit 会把答案发给已 Declined 的 park（服务端回错误帧）。**修法**：加 `role="dialog"` + `aria-modal` + 打开即 `focus()` 首个选项、Escape 走 Decline；`onclose` 里 `closeQuestionDialog()`。
 
-HLD §5 的定案句是「直连 `ws://<addr>/ws`，按 §2.3 事件协议渲染**流式文本 / 工具卡片 / 状态**」——工具卡片是明确列出的三项之一，实现只有流式文本与连接状态（`conn-state` pill），工具卡零实现。同一节还有「Web UI 仅作远程查看/轻交互，完整能力以 CLI / SDK 为准」的定位，**这是我不把 WU-1 判 P1 的唯一理由**：定位句给了「轻交互」的余地。但「工具卡片」既然被写进定案，就应当要么实现、要么按 025 的纪律把它从 HLD 移除并记录修订——现状是定案与实现相左且无修订痕迹。
+**NU-3（P3）客户端图片门比服务端白名单宽，且无字节上限**
+客户端 `app.js:484` 用 `/^image\//.test(file.type || "")`，服务端 `server/src/lib.rs:287` 只收 `["image/png","image/jpeg","image/gif","image/webp"]`；`index.html:20` 的 `accept` 只约束文件选择器，**拖放路径**（`app.js:509-514`）完全绕过。于是拖入一张 `image/bmp`：客户端通过、显示 chip，提交后由 `validate_upload`（`server/src/lib.rs:302`）拒绝为错误帧。客户端也**无** `UPLOAD_MAX_BYTES`（`server/src/lib.rs:280`）对应的体积预检，大图会在浏览器内 base64 编码后整包发出再被拒。**修法**：客户端以允许列表（4 种）替代 `/^image\//`，`addFiles` 里加 `file.size` 上限预检与提示。
 
-同节还有第二处漂移：「**单文件** `webui/index.html`（内联 CSS+JS，**ES modules**，无外部 CDN 依赖）」。实现是 `index.html` + `<link rel=stylesheet href=/style.css>` + `<script src=/app.js>`（非内联、非 ES modules、普通 IIFE），服务端为此多了两个路由（`server/lib.rs:110-111`）。这一处**有授权痕迹**（spec 123 的意图段写「WebUI 断线自动重连（app.js 指数退避）」，crate `CLAUDE.md` 也写「改 UI 直接改 `assets/` 三个文件」），属 HLD 未回填；两处漂移应一并回填 HLD §5。
+### P4
 
-**复现**：静态可判定（分派链的兜底条件恒真 + 变体表比对），无需运行。
+**NU-4（P4）错误帧不关闭提问对话框**
+spec 189 明写「对话框随对应回合的 ToolResult 帧或**作答错误帧**关闭（多标签页不留陈旧对话框）」（`specs/shadow-189-askuserquestion-tool.spec.md:26`），但 `app.js:429-430` 的 `error` 分支只 `appendEvent`，不 `closeQuestionDialog()`。可达性取决于错误帧路由到哪个连接（服务端 `send_event` 只写提交连接，`server/src/lib.rs:865`），**本页提交路径已本地关闭**，故实际影响低——属契约-实现漂移，标记「待核实可达性」。**修法**：`error` 且 `kind.kind === "question"` 时关闭对话框。
 
-### WU-2（P3）客户端图片上限在批量选择/拖放时失效
+**NU-5（P4）`FileReader` 无错误处理**
+`app.js:488-495` 只设 `reader.onload`，无 `reader.onerror`；读取失败的图片静默消失，用户无感。**修法**：补 `reader.onerror` 提示。
 
-`addFiles`（`app.js:262-286`）：
+**NU-6（P4）审批卡残留 `pending` class 与重复信息行**
+`openApprovalCard` 建的卡片 class 为 `"approval-card pending"`（`app.js:190`），`settleApprovalCard`（`app.js:261-267`）只改 `status` 的 class，不移除卡片上的 `pending`（CSS 未定义该 class，暂无视觉影响，属卫生）。另 `app.js:405-408`：当已有未决卡时 `openApprovalCard` 早返（`:182-188`），但 `appendEvent("info","waiting for your approval: ...")` 仍照发，第二次 request 会留下重复信息行。**修法**：settle 时 `entry.root.classList.remove("pending")`；信息行改在 `openApprovalCard` 返回是否新建后再发。
 
-```js
-function addFiles(files) {
-  Array.prototype.forEach.call(files, function (file) {
-    if (pendingImages.length >= MAX_IMAGES) { appendEvent("notice", "at most " + MAX_IMAGES + " images per message"); return; }
-    ...
-    var reader = new FileReader();
-    reader.onload = function () { ...; pendingImages.push({...}); renderAttachments(); };
-    reader.readAsDataURL(file);
-  });
-}
-```
+**NU-7（P4）无障碍/语义缺口**
+`index.html:19` 的 `#message` 仅有 `placeholder`、无可访问名称；`index.html:13` 的 `#conn-state` 非 live region，连接状态变化不被读屏播报；`.qdialog`（见 NU-2）无 dialog 语义。**修法**：`#message` 加 `aria-label`；`#conn-state` 加 `role="status"`。
 
-长度检查是**同步**的，`pendingImages.push` 在 `reader.onload` 里**异步**发生。同一次 `forEach` 里 `pendingImages.length` 恒为进入时的值，所以「选 10 张」的每一次迭代都通过检查，10 个 `onload` 全部 push。
+**NU-8（P4）静态资源无缓存与压缩**
+`asset_response`（`server/src/lib.rs:190-196`）只设 `Content-Type`，无 `Cache-Control`/`ETag`，也未挂压缩层（`router` `server/src/lib.rs:123-140` 无 `CompressionLayer`）。`app.js` 557 行、`style.css` 151 行每次加载全文重传。**修法**：资源由 `include_str!` 编译期内嵌，可为每份内容算 ETag/带内容 hash 的缓存头；挂 `tower_http::compression::CompressionLayer`。
 
-**复现**（node 中逐字复刻 `addFiles` + 桩 `FileReader`）：
+## 3. 性能优化建议
 
-```
-MAX_IMAGES = 4
-pendingImages after one 10-file batch = 10
-notices = []
-```
+1. **流式渲染强制回流**：`appendDelta`（`app.js:335`）与 `appendEvent`（`app.js:322`）、`openApprovalCard`（`app.js:224`）在每个 delta/事件后同步写 `transcript.scrollTop = transcript.scrollHeight`，每次都触发强制布局。高频 `text_delta` 下这是最热路径。建议用 `requestAnimationFrame` 合并滚动（一个待处理标志 + 帧末统一 `scrollTop`），delta 路径只做 `appendChild`。
+2. **未识别事件逐条建 DOM**：兜底分支（`app.js:436-438`）对 `reasoning_delta`、`stream_retried`、`turn_usage`、`subagent_*` 等每条建一个节点并回流。建议对非关键类型聚合（如按类型累加计数）或默认不渲染，仅提供 debug 视窗；`text_delta` 已有合块，可作为参考模型（`app.js:327-336`）。
+3. **静态资源传输**：见 NU-8。`include_str!` 内容在构建期固定，可给 `/app.js`、`/style.css` 设长 `max-age` + 内容 ETag，并启用 gzip/brotli；这是 `shadow serve` 页面加载的关键路径（`server/src/lib.rs:190-201`）。
+4. **`trimTranscript` 逐条删除**：`app.js:310-314` 每次 append 都 `while` 单个 `removeChild`；在 500 节点上限下通常只删 1 个，成本可忽略，但可与 rAF 批处理合并，避免在每 delta 路径上触碰 children 长度。
+5. **附件重建**：`renderAttachments`（`app.js:458-476`）每次 `textContent = ""` 全量重建，4 张上限下影响极小，保持现状即可。
 
-服务端 `validate_upload` 的 `UPLOAD_MAX_COUNT = 4` 会兜住（返回 `too many images: 10 attached, at most 4 per message` 错误帧），所以后果是**客户端提示缺失 + 整批提交被拒**，而不是越权上传。修法：把检查改到 `onload` 里（push 前再判一次并提示），或用一个同步的 `inFlight` 计数。
+## 4. 易用性优化建议
 
-### WU-3（P3）`embedded()` 的文档描述了一条走不到的错误路径
+1. **无早期校验反馈**（NU-3）：客户端放行 `image/bmp` 或超限大图，用户要等提交后从服务端错误帧才知道被拒。把允许列表与体积上限前置到 `addFiles`（`app.js:478-497`），就地提示。
+2. **未知事件可读性**（NU-1 同源）：`[42] tool_call`、`[43] turn_usage` 对用户无意义（`app.js:437`）。至少给常见类型友好摘要（工具名、usage 数字），或把原始行收进默认折叠的 debug 面板。
+3. **断线状态不可感知**：`#conn-state` 非 live region（NU-7）；重连（`app.js:450-451`）期间也无「重连中/第 N 次」文案，用户看到 disable 的 Send 却不知原因。建议状态 pill 文案细化 + `aria-live`。
+4. **对话框键盘与关闭**（NU-2）：无 Escape、无焦点管理，键盘用户需 Tab 遍历整页；Submit 前也不校验「是否每问都答」（`collectAnswers` 见未答即跳过，`app.js:137`），建议未答项就地高亮。
+5. **错误文案**（`app.js:430`）：`error` 帧渲染为 `kind + ": " + message`，无恢复建议。可对 `busy`/`invalid_prompt`/`question` 等分类给出「可重试/需修正」提示。
+6. **重连接续**（WU-9）：重连后屏幕空白，用户误以为会话被清空。短期可在 UI 顶部提示「已重连，历史不再回放」，长期见 §7。
 
-```rust
-    /// # Errors
-    ///
-    /// Returns [`WebUiError::MissingAsset`] only if the compile-time asset
-    /// table is inconsistent (cannot happen with the static table below).
-    #[must_use]
-    pub fn embedded() -> Self {
-```
+## 5. 稳定性优化建议
 
-签名 `-> Self`，无法返回 `WebUiError`；`# Errors` 段落（含 intra-doc link）是死文档，`#[must_use]` 亦是从 `Result<Self, _>` 形态照搬。真正的错误臂在 `get()`（`src/lib.rs:64-72`，文档正确）。这是"文档描述了一个不存在的契约"，与上一轮 AU-2（`_ => String::new()` 掩盖臂表失同步）同族但更轻。
+1. **对话框发送无连接保护**（WU-6）：`app.js:151,160` 直发 `ws.send`，断线窗口内点击抛 `InvalidStateError` 且对话框不关闭。补 `ws.readyState !== WebSocket.OPEN` 判断（失败保留对话框待重连）。
+2. **对话框形状无守卫**（WU-5）：`questions`/`options` 非数组时 `forEach` 抛异常，中断整个 `onmessage`，对话框与提示行都不渲染。补 `Array.isArray(questions) ? questions : []` 与 `q.options`/`opt.label` 守卫（`app.js:69,76`）。
+3. **断线不清理对话框**（NU-2）：`onclose` 应关闭提问对话框；否则陈旧对话框在新 socket 上提交，换来一个必然失败的 `question` 错误帧。
+4. **文件读取无失败臂**（NU-5）：补 `reader.onerror`，并对超限文件在读取前拒绝，避免把整个大文件读入内存做 base64。
+5. **退避在成功即归零**（`app.js:358`）：`ws.onopen` 把 `reconnectDelayMs` 重置为 1000，服务端「接受后立即断开」的抖动场景会以 1s 无限重连。建议仅在连接稳定一段时间后才归零，或给重连次数上限/告警。
+6. **裁剪可吞挂起卡**：`trimTranscript`（`app.js:310-314`）可能移除仍在 `pendingApproval` 中的审批卡 DOM；`settleApprovalCard`（`:261-267`）随后操作的是已分离节点，用户看不到结算翻转。建议对含 `pendingApproval`/`questionDialog` 的节点免裁剪。
+7. **发送失败无处理**：全 crate 无 `ws.onerror`，`ws.send` 在 half-closed socket 上静默丢弃。可保留待发队列或在 `onclose` 统一提示。
+8. **`stopPending` 可能挂死**：`app.js:44-49` 仅在 `turn_started`/`turn_completed`/`session_state` 复位；若取消后 `turn_completed` 丢失（且不再重连），按钮停在 `Stop…` 禁用态。
 
-### WU-4（P3）`Asset.path` 是零读取的重复真源
+## 6. 通过的检查项
 
-`Asset` 同时有 map key（`&'static str`）和 `pub path: &'static str`，两者在 `embedded()` 里逐字重复写两遍（`("/", Asset { path: "/", ... })`）。全仓 grep 的读取点只有两处：`asset.mime` 与 `asset.body`（`server/lib.rs:172-173`）；`Asset.path` 零读取。要么删字段（key 已是真源），要么让 `get()` 返回 `(key, asset)` 二者取一。仓库有「不留零调用公开 API」纪律（上一轮 AU-4/FL-2 同族）。
+- **帧契约一致（核对通过）**：`ServerFrame` 为 `#[serde(flatten)] Event` + `#[serde(rename = "type")] type_name`（`server/src/lib.rs:338-350`），与客户端「顶层 `type` 判别符 + 嵌套 `kind` 载荷」读法（`app.js:388-390`）逐字对应；`text_delta.text`、`error.kind`/`message`（`app.js:425,430`；`event.rs:484`）、`permission_request.{tool,permission_kind,text,decision}`、`tool_call.arguments`、`tool_result.call_id`、`suspicious_content.{source,findings}` 字段名全部正确。
+- **`session_state` 控制面契约（231）**：服务端摘要帧字段（`server/src/lib.rs:393-411`）与客户端消费（`app.js:372-386`）字段名一致；`pending_question.questions` 由已校验的 `QuestionPayload::questions`（`question.rs:65,74` 的 `multiSelect` 重命名）序列化，与客户端 `q.multiSelect`/`q.question`/`q.options` 读取匹配。
+- **回答帧契约**：客户端发的 `{question, selected, other_selected, other_text}`（`app.js:138-143`）与 `RawQuestionAnswer`（`question.rs:96-116`，`deny_unknown_fields`）逐字匹配；答案组装全部交服务端 core `build_outcome`，客户端不旁路自建文案（单源纪律守住）。
+- **上传白名单（服务端）**：`index.html:20` `accept` 与服务端 `UPLOAD_MEDIA_TYPES`（`server/src/lib.rs:287`）一致；服务端另有 `UPLOAD_MAX_BYTES`（`:280`）与 `UPLOAD_MAX_COUNT`（`:283`）兜底。客户端更宽的问题已单列 NU-3。
+- **XSS 面**：三份资产零 `innerHTML`，外源字符串一律 `textContent`/`createTextNode`；由 `lib.rs:124`、`lib.rs:278` 两条测试钉死。
+- **代码纪律**：`src/lib.rs` 全文件零 `unwrap()` / `todo!()` / `unimplemented!()` / `unsafe` / 文件级 `#![allow]`/`#![expect]`（grep 仅命中注释与测试断言字符串）；`WebUiError` 用 `thiserror`（`lib.rs:85-92`）。
+- **零构建纪律**：`Cargo.toml` 唯一依赖 `thiserror`，无 bundler/npm/CDN；`lib.rs` 仅 `include_str!` + 静态 `BTreeMap`。
+- **服务端路由面**：`/`、`/app.js`、`/style.css` 三路由与资产表一一对应（`server/src/lib.rs:132-133`、`lib.rs:37-62`）；`/index.html` 经 `get()` 归一化到 `/`（`lib.rs:77`）；`/meta` 不鉴权且只回 `startup_profile`（`server/src/lib.rs:175-179`）不泄会话内容；`/ws` 走 `ws_auth_middleware`（`server/src/lib.rs:127-131`）。
+- **crate 内测试**：5 条资产字符串守卫均针对 `include_str!` 的真源（`lib.rs:94-286`），231 场景（`specs/shadow-231-serve-ws-control-face.spec.md:201-229`）有对应钉点。
 
-### WU-5（P3）对话框对模型形状参数无守卫
+## 7. 建议优先级
 
-```js
-openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
-```
+1. **WU-1 + HLD 回填**：决定「工具卡片」是补实现还是按修订纪律移出 HLD §5，同时把「单文件 `webui/index.html`（内联 CSS+JS，ES modules）」回填为实际三文件 + IIFE，并给 spec 029 补一条工具帧渲染的资产契约场景。
+2. **NU-1**：`turn_completed`/`turn_started` 分支补 `closeAssistantBlock()`（一行级回归修复）。
+3. **WU-2 + NU-3 + NU-5**：上传门与上限一致化（允许列表、体积预检、`onerror`），20 行内且可资产字符串测试覆盖。
+4. **WU-5 + NU-2 + 稳定性 1/3**：提问对话框的 `Array.isArray`/`readyState`/断线关闭/role+焦点守卫，一处集中修。
+5. **WU-3 + WU-4**：删 `embedded()` 的假 `# Errors` 与 `#[must_use]` 照搬；`Asset.path` 与 map key 二选一，消除重复真源。
+6. **WU-7 + NU-7 + NU-4**：CSS 两处（`--bg`、附件行 flex 归属）与无障碍/错误帧关闭收尾。
+7. **WU-8**：补 `get()` 归一化与 `MissingAsset` 的 crate 内单元测试；把 spec 029「Web UI 资源加载失败」的 `层级` 归位为集成。
+8. **WU-9 + NU-8 + 稳定性 5**：transcript 回放属跨 crate 决策（建议单独立合约），与资源缓存头、重连退避独立推进。
+9. **AU/NU-6 + 稳定性 6/7/8**：`pending` class、信息行去重、裁剪免吞挂起卡、`onerror`/`stopPending` 长尾。
 
-`arguments` 是模型产出的 JSON。若 `questions` 是**非数组真值**（对象、字符串、数字），`|| []` 不会兜住，`openQuestionDialog` 内的 `questions.forEach` 抛 `TypeError`；异常从 `ws.onmessage` 抛出，对话框不渲染、`appendEvent("info", "the assistant is asking you a question")` 也不执行（它在该调用之后），而用户看到的是一个"什么也没发生"的回合。缺 `Array.isArray(questions) ? questions : []` 与同级的 `q.options`/`opt.label` 守卫。
+## 8. 设计与实现差距（2026-10-04 补审）
 
-需要注意 AskUserQuestion 的载荷校验在 core（`QuestionPayload::validate`），而 `tool_call` 事件携带的是**模型原始 arguments**——校验发生在工具执行阶段，晚于事件发射，所以这条路径确实可达。
+**一句话结论**：HLD §5 的「零构建 Vanilla JS + WebSocket / `include_str!` 内嵌 / 直连 `/ws` / 无外部 CDN / 无 node 构建链」全部落地，231 控制面行为也已按合约接线；差距是 HLD §5 的三项**选型措辞与实现不符**（「单文件 `index.html`（内联 CSS+JS）」→ 实际三文件分文件、`ES modules` → 实际 IIFE + `<script src>`）与 HLD §5「渲染流式文本/**工具卡片**/状态」中**工具卡片至今未实现**（WU-1，唯一 P2）；另有 HLD §5「仅作远程查看/轻交互」定位与 231 扩展成完整控制面之间的措辞漂移。
 
-### WU-6（P3）对话框的发送不做连接态检查
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| HLD §5（hld.md:178） | 单文件 `webui/index.html`（内联 CSS+JS） | 实际为三文件 `assets/index.html` + `assets/app.js` + `assets/style.css`，各自 `include_str!` | 文档未回改 | `crates/shadow-webui/src/lib.rs:37-62`；`crates/shadow-webui/assets/index.html:7,25` |
+| HLD §5（hld.md:178） | ES modules | `app.js` 为 IIFE（`(function(){...})()`），经普通 `<script src="/app.js">` 加载，非 `type="module"` | 文档未回改 | `crates/shadow-webui/assets/app.js:4`；`crates/shadow-webui/assets/index.html:25` |
+| HLD §5（hld.md:178） | 经 `include_str!` 嵌入 shadow-server 二进制 | `shadow-webui` 用三处 `include_str!` 静态表，`shadow-server` 经 `WebAssets::embedded()` 消费 | 一致 | `crates/shadow-webui/src/lib.rs:42,50,58`；`crates/shadow-cli/src/serve.rs:140` |
+| HLD §5（hld.md:179） | 直连 `ws://<addr>/ws`，按 §2.3 事件协议渲染 | 客户端以 `location.host` + `/ws` 构造 URL，消费顶层 `type` + `kind` 事件形状 | 一致 | `crates/shadow-webui/assets/app.js:349-354, 388-390` |
+| HLD §5（hld.md:178,180） | 无外部 CDN 依赖 / 无 node 构建链 | `index.html` 无外链（仅本地 `/style.css`、`/app.js`）；`Cargo.toml` 唯一依赖 `thiserror` | 一致 | `crates/shadow-webui/assets/index.html:7,25`；`crates/shadow-webui/Cargo.toml` |
+| HLD §5（hld.md:179） | 渲染流式文本 / **工具卡片** / 状态 | 流式文本（`text_delta`→`appendDelta`）与连接状态（`conn-state`）实现；**通用工具卡片未实现**——普通 `tool_call`（非 AskUserQuestion）落兜底 `[N] tool_call` 原始行，`tool_result` 仅用于关闭提问对话框 | 未实现 | `crates/shadow-webui/assets/app.js:391-439`（尤其 `:436-438` 兜底） |
+| HLD §5（hld.md:181） | 「Web UI 仅作远程查看/轻交互，完整能力以 CLI / SDK 为准」 | 231 把 WebUI 扩为完整控制面（发送/停止、审批 Allow/Deny、提问作答、steer），超出「轻交互」 | 偏离（HLD 未回改）/ 与 231 一致 | `specs/shadow-231-serve-ws-control-face.spec.md:60-72`；`crates/shadow-webui/assets/app.js:36-168` |
+| 231 已定决策（spec:60-65） | 发送按钮两态/（前稿）→ 用户批准四态；`permission_request`(ask) 触发审批对话框，Allow/Deny 发 `approval` 帧 | 实现为同一 `<button type=submit>` 原地四态（Send/Stop/Stop…/禁用）+ 对话流内联审批卡 | 一致 | `crates/shadow-webui/assets/app.js:36-168`；`crates/shadow-webui/src/lib.rs:197-281`（资产守卫） |
+| 231 已定决策（spec:66-72） | `session_state` 摘要帧恢复按钮态、重建 pending 审批卡、重开提问对话框 | 客户端消费 `turn_in_flight`/`pending_approval`/`pending_question` 并恢复三面 | 一致 | `crates/shadow-webui/assets/app.js:372-386`；`crates/shadow-webui/src/lib.rs:283-305` |
+| 029 已定决策（spec:23）/WU-9 | 「浏览器面以资产契约钉住」 | 6 条资产字符串守卫针对 `include_str!` 真源；但重连后 transcript 不回放（WU-9 部分修复）、`get()` 归一化/`MissingAsset` 无 crate 内单测 | 部分实现 | `crates/shadow-webui/src/lib.rs:94-305`；`crates/shadow-webui/assets/app.js:442-452`；`specs/shadow-029-remote-server.spec.md:70` |
 
-composer 的 submit 有 `if ((!text && !pendingImages.length) || !ws || ws.readyState !== WebSocket.OPEN) { return; }`（`app.js:295`），而对话框的两个按钮直接 `ws.send(...)`（`app.js:104,112`）。`onclose` 只把状态改回 disconnected 并排重连，**不关闭 `questionDialog`**，所以断线窗口内点击 Submit 会抛 `InvalidStateError`，对话框留在屏幕上、答案丢失。修法：发送前同款 `readyState` 检查（失败则提示并把对话框保留到重连）。
+**明确 deferred / excluded（非差距）**
 
-### WU-7（P3）CSS 两处：未定义的 `--bg`、附件行的 flex 归属
-
-- `style.css:116` `background: var(--bg, #1e1e2e);`——全仓（资产 + Rust + 文档）grep `--bg` 只有这一处，`:root` 只定义了 `color-scheme: light dark`，所以永远走 `#1e1e2e` 深色回退。`color-scheme: light dark` 下浅色系统的用户会看到一个深色对话框。
-- `style.css:74-80`：`#composer { display: flex; gap: .5rem; }` 是**行**方向，`#attachments` 作为其子项被写成块级容器（`flex-wrap: wrap; margin-bottom: 6px`）。附件 chips 会挤在输入框同一行而不是独占一行；`margin-bottom` 也无效果。若要 chips 在上方，`#composer` 需要 `flex-wrap: wrap` + `#attachments { flex-basis: 100% }` 或把 `#attachments` 移出 composer。
-
-### WU-8（P3）测试面：crate 内零覆盖 + spec 层级标注与实际不符
-
-crate 内只有 `upload_dom_safety_tests`（2 个资产字符串断言，均已通过）。以下三条生产逻辑在 crate 内无测试：
-
-1. `get()` 的 `/index.html` → `/` 归一化（`src/lib.rs:66`）；
-2. `MissingAsset` 错误臂与 `path` 回填；
-3. 三个资产的 MIME 值（`text/html; charset=utf-8` 等）——只在 `shadow-server` 的集成测试里被间接断言。
-
-另：spec 029 的 `Web UI 资源加载失败` 场景标 `层级: 单元`，实际测试 `test_webui_asset_load_failure` 位于 `crates/shadow-server/tests/serve.rs:393`（集成层）。spec 的层级元数据与实际不符。
-
-### WU-9（P3）重连后 transcript 清空
-
-`ws.onclose` 只做 `setState("disconnected")` + 指数退避重连（`app.js:222-227`）；服务端 `ws_session` 不向新连接回放任何历史（我读了 `server/lib.rs:345-420` 的收帧循环，唯一的状态是会话级 seq 计数器）。于是：网络闪断 → 自动重连成功 → 状态灯变绿 → **但屏幕上此前所有内容都是空的**，用户视角是"对话被清空"，而服务端会话其实完好。
-
-spec 123 的意图段提到「以 seq 做去重/排序/**断点续传**的消费方」，但实现里没有任何面消费 seq 做续传。这是"能力没接线"，不是形状错误；判 P3 是因为 spec 029/123 都没有把"重连回放"列为场景，且 HLD §5 给了"仅作远程查看"的定位。
-
-## 通过的检查项
-
-- **帧契约一致（重点核对）**：`ServerFrame` 的 `#[serde(flatten)] Event` + `#[serde(rename = "type")] type_name` 与客户端「顶层 `type` 判别符 + 嵌套 `kind` 载荷」的读法逐字对应；`tool_call.call_id` / `tool_result.call_id` / `text_delta.text` / `error.kind`+`error.message` / `suspicious_content.source`+`findings` 字段名全部正确。
-- **上传白名单三处一致**：`index.html` 的 `accept="image/png,image/jpeg,image/gif,image/webp"`、`app.js` 的 `/^image\//`、服务端 `UPLOAD_MEDIA_TYPES`；服务端另有 base64 预检长度上限（`div_ceil(3)*4`）与解码后字节上限，客户端只做提示性拦截。
-- **回答帧契约**：客户端发的 `{question, selected, other_selected, other_text}` 与 `RawQuestionAnswer`（`deny_unknown_fields`）字段名/类型逐字匹配；`other_text: ""` 与 `other_selected: false` 的组合经 `build_outcome` 的 `map_or("", str::trim)` 语义落空，不产生幽灵 annotation、不污染 answer。
-- **XSS 面**：三个资产零 `innerHTML`（`test_app_js_renders_external_strings_text_only` 钉死），文件名/正文/事件文本一律 `textContent` 或 `createTextNode`；`test_app_js_mime_check_is_regex_test_call_form` 用状态机钉住「正则字面量不得当函数调用」这一历史上真出过的 TypeError 形态（该检测器我逐分支走过，对 `"//" + location.host`、`"https:"` 等含斜杠字面量不会误报）。
-- **零构建纪律**：无 bundler / npm / 前端框架 / 外部 CDN；`Cargo.toml` 唯一依赖 `thiserror`；`lib.rs` 只有 `include_str!` 与一张静态表。
-- **服务端路由面**：`/`、`/app.js`、`/style.css` 三路由与资产表一一对应；`/index.html` 与 `/` 同文档；`/meta`（205 的 minimal 标记来源）刻意不鉴权且只回 `startup_profile` 一个词，不泄会话内容；`/ws` 走 `ws_auth_middleware`。
-- **代码纪律**：零 `unwrap()` / `todo!()` / `unimplemented!()` / `unsafe` / `#![allow]`；`WebUiError` 用 `thiserror` 且 item 级 allow 带 reason（`src/lib.rs:76-77`）。
-- **验证**：`cargo test -p shadow-webui` **2 passed**；`cargo clippy -p shadow-webui --all-targets` **零警告**。
-
-## 建议优先级
-
-1. **WU-1**：先做决策——实现工具卡（至少 `tool_call`/`tool_result` 的一行摘要 + 三态状态符，与 TUI 131 的观感对齐）或修订 HLD §5 并把「工具卡片」移出定案。同时把「单文件/ES modules」一并回填为三文件形态，消除 HLD 与 spec 123 / crate CLAUDE.md 的矛盾。顺带给 spec 029 补一条覆盖工具帧渲染的资产契约场景（否则这类缺口下次仍然查不出）。
-2. **WU-2 / WU-5 / WU-6**：三个客户端健壮性小修，合计改动量在 20 行内，且都能用资产字符串测试或 node 桩覆盖。
-3. **WU-3 / WU-4**：`embedded()` 的假 `# Errors` + `Asset.path` 死字段，一次删干净。
-4. **WU-7 / WU-8 / WU-9**：样式与测试面收尾；WU-9 若要修需在服务端加"连接时回放当前 turn 之后的事件"，属跨 crate 决策，建议单独立合约而不是在本 crate 里打补丁。
+| 项 | 设计出处 | 定性 |
+| --- | --- | --- |
+| WebUI 完整能力对标 CLI/SDK | HLD §5（hld.md:181） | 定位声明；231 已把控制面扩展成合约行为，属设计演进，非缺陷 |
+| 无头浏览器端到端测试 | 029 修订注（specs/shadow-029…:23） | v1 明示不在范围，浏览器面以资产契约钉住，非差距 |
+| 前端构建工具 / npm / 框架 / 外部 CDN | 231 Forbidden（specs/shadow-231…:97） | 硬约束，实现零命中（`Cargo.toml` 仅 `thiserror`），非差距 |
+| `WebUI 页面功能扩展（资源托管不变）` 以外的服务侧前端改造 | 162 排除范围（specs/shadow-162…:126,267） | 明示排除，非差距 |

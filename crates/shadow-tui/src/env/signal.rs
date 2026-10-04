@@ -1,46 +1,20 @@
-//! Signal and stdin-EOF handling (contract 011 env robustness).
+//! Signal handling (contract 011 env robustness).
 //!
-//! The handlers are plain functions so tests can invoke them hermetically;
-//! [`install_signal_loop`] wires them to real OS signals on a tokio runtime.
+//! The production surface is [`install_signal_loop`]: shutdown signals
+//! (`SIGHUP` / `SIGINT` / `SIGTERM`) flip the caller-provided callback (the
+//! interactive loop's shutdown watch), and `SIGWINCH` runs the resize
+//! callback. Resize REDRAW is owned by crossterm's event source — it
+//! registers its own SIGWINCH pipe and delivers `Event::Resize` — so the
+//! loop's head-of-loop draw relayouts at the new size without a second
+//! signal listener (TU-1, 2026-10-04 third-party review: the former
+//! `on_sighup` / `on_sigwinch` / `on_stdin_eof` helpers were plain
+//! invoke-the-callback functions with zero production consumers; they are
+//! retired and the contract-011 scenarios bind the production path).
+//! stdin EOF likewise never routes through here: the tty watchdog flips
+//! the same shutdown watch (shadow-145).
 
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-
-/// How the interactive loop should react to an external shutdown cue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EofAction {
-    /// Leave the interactive loop and exit cleanly.
-    Exit,
-    /// Pause the loop (reserved for session pause/resume flows).
-    Pause,
-}
-
-/// Handles a `SIGHUP` (SSH disconnect): runs the cleanup routine.
-///
-/// The session store persists events continuously, so after cleanup the
-/// session is already resumable with `--resume`; this handler only needs to
-/// restore the terminal and let the caller exit.
-pub fn on_sighup(cleanup: &mut dyn FnMut()) {
-    cleanup();
-}
-
-/// Handles a `SIGWINCH` (terminal resize): runs the relayout routine.
-///
-/// tmux/screen forward resize events to attached clients; relaying them to the
-/// renderer keeps the view consistent across detach/reattach cycles.
-pub fn on_sigwinch(relayout: &mut dyn FnMut()) {
-    relayout();
-}
-
-/// Handles stdin EOF (piped input closing or Ctrl-D).
-///
-/// Restores the terminal and signals a clean exit so no half-entered state is
-/// left behind.
-#[must_use]
-pub fn on_stdin_eof(cleanup: &mut dyn FnMut()) -> EofAction {
-    cleanup();
-    EofAction::Exit
-}
 
 /// Listens for shutdown and resize signals on a tokio runtime.
 ///
@@ -81,34 +55,101 @@ pub async fn install_signal_loop(
     }
     #[cfg(not(unix))]
     {
-        let _ = (on_shutdown, on_resize);
+        let _ = (&mut on_shutdown, &mut on_resize);
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EofAction, on_sighup, on_sigwinch, on_stdin_eof};
-
+    /// TU-1 (2026-10-04 third-party review): the retired per-signal helpers
+    /// (`on_sighup` / `on_sigwinch` / `on_stdin_eof` / `EofAction`) must not
+    /// come back — production routes every cue through `install_signal_loop`
+    /// (shutdown signals and SIGWINCH) plus crossterm's own SIGWINCH pipe
+    /// (resize redraws) plus the tty watchdog (stdin EOF / hangup). The
+    /// dead-layer shape was three functions that only invoked the callback
+    /// the test passed in — assertions on a tautology.
     #[test]
-    fn test_ssh_sighup_clean_exit() {
-        let mut restored = false;
-        on_sighup(&mut || restored = true);
-        assert!(restored, "SIGHUP cleanup routine must run");
+    fn test_signal_helper_dead_layer_stays_retired() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-tui/src/env/signal.rs"))
+            .expect("signal source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        for retired in [
+            "fn on_sighup",
+            "fn on_sigwinch",
+            "fn on_stdin_eof",
+            "EofAction",
+        ] {
+            assert!(
+                !non_test.contains(retired),
+                "{retired} is retired (TU-1): no re-introduction without a production consumer"
+            );
+        }
+        assert!(
+            non_test.contains("pub async fn install_signal_loop"),
+            "the production signal loop stays"
+        );
     }
 
+    /// Contract 011 (SIGHUP / stdin-EOF clean-exit face, rebound from the
+    /// retired helper): the PRODUCTION hangup path converges on the
+    /// shutdown watch — the signal loop's shutdown callback, the torn-tty
+    /// watchdog and the reader-thread death all flip `hangup_tx`, and the
+    /// interactive loop observes the flip through `shutdown_rx` on every
+    /// path (idle select arm + post-draw check). Pinned structurally over
+    /// the interactive assembly: every flip source must feed the SAME
+    /// watch, and the loop must consult it.
     #[test]
-    fn test_stdin_eof_clean_exit() {
-        let mut cleaned = false;
-        let action = on_stdin_eof(&mut || cleaned = true);
-        assert_eq!(action, EofAction::Exit);
-        assert!(cleaned, "EOF cleanup routine must run");
-    }
-
-    #[test]
-    fn test_sigwinch_runs_relayout() {
-        let mut resized = false;
-        on_sigwinch(&mut || resized = true);
-        assert!(resized, "SIGWINCH relayout routine must run");
+    fn test_hangup_paths_converge_on_shutdown_watch() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let cli = std::fs::read_to_string(root.join("crates/shadow-cli/src/interactive.rs"))
+            .expect("interactive source readable");
+        let non_test = cli.split("#[cfg(test)]").next().unwrap_or(&cli);
+        // The signal loop is spawned with a shutdown-watch flip.
+        assert!(
+            non_test.contains("install_signal_loop("),
+            "the signal loop is wired at assembly"
+        );
+        // The tty watchdog (hangup / EOF last resort) flips the SAME watch.
+        assert!(
+            non_test.contains("spawn_torn_tty_watchdog"),
+            "the torn-tty watchdog is wired (hangup/EOF converge on the watch)"
+        );
+        // The reader death path flips it too.
+        assert!(
+            non_test.contains("Terminal died between poll and read"),
+            "reader death flips the hangup watch"
+        );
+        // The idle loop observes the watch (the shutdown select arm) and
+        // the post-draw liveness check reads it — POSITIONALLY inside the
+        // loop body (F8: a needle without position also matches setup
+        // text, so deleting the in-loop check would stay green).
+        assert!(
+            non_test.contains("shutdown_rx.changed()"),
+            "the idle loop parks on the shutdown watch"
+        );
+        let loop_start = non_test
+            .find("async fn event_loop")
+            .map(|fn_start| {
+                non_test[fn_start..]
+                    .find("loop {")
+                    .map(|rel| fn_start + rel)
+                    .expect("event_loop contains its select loop")
+            })
+            .expect("event_loop exists");
+        let borrow_check = non_test
+            .find("if *shutdown_rx.borrow()")
+            .expect("the post-draw liveness check exists (contract 050)");
+        assert!(
+            borrow_check > loop_start,
+            "the liveness check must sit inside event_loop's loop body, not the setup region"
+        );
     }
 }

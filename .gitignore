@@ -3,6 +3,7 @@
 .env
 
 .agent-spec/runs/
+.agent-spec/checkpoint.json
 .agent-spec/trace/
 .agent-spec/worktrees/
 .agent-spec/wiki/

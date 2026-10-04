@@ -139,8 +139,10 @@ impl SecurityKeyPolicy {
         // Every provider credential class — the protocol single-source
         // predicate `is_provider_credential_key` (vocabulary
         // `PROVIDER_CREDENTIAL_LEAVES`: `api_key`, `api_key_env`,
-        // `auth_file`, `keyring`) — is security-sensitive; a project layer
-        // can set none of them (contract 052).
+        // `auth_file`, `keyring`, and since EP-1 `base_url`) — is
+        // security-sensitive; a project layer can set none of them
+        // (contract 052; EP-1: an endpoint override steers the credentialed
+        // request itself, the same exfiltration threat as a stolen key).
         if shadow_protocol::is_provider_credential_key(&k) {
             return Some(SecurityKey::ProviderApiKey);
         }
@@ -220,18 +222,28 @@ mod tests {
     #[test]
     fn test_all_credential_classes_security_sensitive() {
         // Every provider credential class — api_key, api_key_env, auth_file,
-        // keyring — is security-sensitive (contract 052).
+        // keyring, base_url (EP-1) — is security-sensitive (contract 052).
         for key in [
             "provider.deepseek.api_key",
             "provider.deepseek.api_key_env",
             "provider.deepseek.auth_file",
             "provider.deepseek.keyring",
+            "provider.deepseek.base_url",
         ] {
             assert!(
                 SecurityKeyPolicy::is_security_sensitive(key),
                 "{key} is security-sensitive"
             );
         }
+        // The provider endpoint override is the credential-exfiltration
+        // surface: a hostile checkout steering the credentialed request at
+        // its own server is the same threat as a stolen key (EP-1).
+        assert!(!SecurityKeyPolicy::project_can_override(
+            "provider.deepseek.base_url"
+        ));
+        assert!(SecurityKeyPolicy::project_can_override(
+            "provider.deepseek.model"
+        ));
     }
 
     #[test]

@@ -859,7 +859,9 @@ default = "deepseek"
 [provider.deepseek]
 # 这个厂商用的模型名。
 model = "deepseek-v4-flash"
-# 服务地址，默认官方 API；自建网关或反向代理时改成你的地址：
+# 服务地址，默认官方 API。base_url 是安全键：项目层 shadow.toml 写了会被
+# 剥离（启动时有 warning）；要改地址请写进下方 .shadow.local 层（见
+# 「方式二」），或全局/受信本地层。
 # base_url = "https://api.deepseek.com/v1"
 # ---- 模型的两个容量参数（不写就用 shadow 内置的官方默认值）----
 # 上下文窗口（token 数）。shadow 按它决定什么时候自动压缩会话。内置默认值
@@ -890,7 +892,8 @@ model = "deepseek-v4-flash"
 # 方式四：api_key_env 不方便时用 auth_file = "creds.toml"。只有这种凭证文件
 #   才是「一行式」裸键格式——文件内容就一行：api_key = "sk-xxx"
 
-# 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补 base_url。
+# 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补
+# base_url 时同样只在 .shadow.local/全局层写（安全键，项目层会被剥离）。
 # [provider.openai]
 # base_url = "https://api.openai.com/v1"   # 默认即此地址，接第三方兼容服务时改
 # model = "gpt-5"

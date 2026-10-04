@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use shadow_protocol::{Event, EventKind};
-use shadow_provider::ChatMessage;
+use shadow_provider::{ChatMessage, ContentPart};
 use thiserror::Error;
 
 use crate::context::ContextBudget;
@@ -807,11 +807,68 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         }
         let kept = if cost > budget_left {
             // The boundary message carries only its remaining-budget prefix.
+            // C-1 (2026-10-04 third-party review): the truncation follows the
+            // message's OWN face — a parts message is rebuilt as parts, a
+            // plain-text message keeps the plain-text face. Setting `content`
+            // while LEAVING `content_parts` in place made the two faces
+            // disagree: the wire serializer prefers the parts face, so the
+            // truncation silently vanished and the keep region blew through
+            // its budget (the auto-compaction breaker). F5 (2026-10-05 review
+            // of this batch): the parts rebuild meters in TOKENS — the same
+            // currency as the selection budget — with each image part priced
+            // at its full `image_token_estimate` and admitted whole or not
+            // at all, so the rebuild's real spend matches the meter the
+            // selection loop used (the character-based first cut silently
+            // dropped images that fit or kept them without charging the
+            // budget). F7: an empty rebuild degrades to the plain-text face
+            // instead of a zero-parts message (an empty text block is a
+            // provider 400).
             let fitted = truncate_tokens(&text, budget_left);
             budget_left = 0;
-            ChatMessage {
-                content: Some(fitted),
-                ..message.clone()
+            match &message.content_parts {
+                None => ChatMessage {
+                    content: Some(fitted),
+                    ..message.clone()
+                },
+                Some(parts) => {
+                    let mut budget = budget_left;
+                    let mut rebuilt: Vec<ContentPart> = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        let part_cost = image_token_estimate(part);
+                        if part_cost <= budget {
+                            budget -= part_cost;
+                            rebuilt.push(part.clone());
+                        } else if let ContentPart::Text { text } = part {
+                            // The boundary text part takes what remains of the
+                            // budget (the ellipsis may exceed it at a tiny
+                            // residual — the next loop iteration's budget check
+                            // ends selection either way).
+                            let slice = truncate_tokens(text, budget);
+                            if !slice.is_empty() {
+                                rebuilt.push(ContentPart::Text { text: slice });
+                            }
+                            budget = 0;
+                        } else {
+                            budget = 0;
+                        }
+                        if budget == 0 {
+                            break;
+                        }
+                    }
+                    if rebuilt.is_empty() {
+                        ChatMessage {
+                            content: Some(String::new()),
+                            content_parts: None,
+                            ..message.clone()
+                        }
+                    } else {
+                        ChatMessage {
+                            content: None,
+                            content_parts: Some(rebuilt),
+                            ..message.clone()
+                        }
+                    }
+                }
             }
         } else {
             budget_left -= cost;

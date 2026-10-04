@@ -1,254 +1,191 @@
-# 审核报告：shadow-mcp
+# 审核报告：shadow-mcp（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-23 |
-| 审核方式 | 静态审查（逐文件读码 + 逐符号全仓调用点计数 + spec 场景名逐条对照）+ 实跑验证（`cargo test -p shadow-mcp`、`cargo clippy -p shadow-mcp --all-targets`） |
-| crate 规模 | 2764 LOC 生产码（`transport.rs` 1134 + `wiring.rs` 534 + `client.rs` 248 + `catalog.rs` 245 + `tool.rs` 229 + `protocol.rs` 105 + `error.rs` 67 + `lib.rs` 32 + `bin/mock_server.rs` 170）+ 测试 3492 LOC（`tests/transports.rs` 1712 + `tests/wiring.rs` 1282 + `src/tests.rs` 498） |
-| 依赖位置 | 依赖 `shadow-core`（Tool/schema/审批门/types）、`shadow-protocol`（HTTP 单源、`EventKind`）、`shadow-execpolicy`（`Decision`）、`shadow-sanitize`（清洗单源）；被 `shadow-cli`（三入口接线 + `mcp` 子命令）、`shadow-tui`（面板快照）消费 |
-| 合约 | `shadow-012`（6 场景）、`078`（11）、`083`（6）、`087`（10）、`089`（15）、`161`（13）、`183`（18）、`186`（35） |
-| 需求追溯 | REQ-SHADOW-013（status: **proposed**）；PRD §6.2 / §6.7.1 / §12.7 |
-| 审核范围 | 本 crate 全部源码与测试、crate `CLAUDE.md`、上述 8 份 spec、生产调用点（`cli/src/run.rs` 的 `resolve_mcp_servers`/`wire_mcp_into_registry`/`land_mcp_wiring`/`start_mcp_background_wiring`、`cli/src/serve.rs`/`rpc.rs`/`interactive.rs`/`mcp_cmd.rs`）、编排器咽喉点（`core/tools/orchestrator.rs:537,578`）、`shadow-config` 的 `[mcp.servers]` 解析面与家目录单源 |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码与测试 + 旧 finding 逐条复核 + 生产调用点核对；未跑 cargo） |
+| crate 规模 | 生产码 ~4862 行（`transport.rs` 1669 + `wiring.rs` 916 + `client.rs` 465 + `bin/mock_server.rs` 445 + `resource_tool.rs` 421 + `catalog.rs` 296 + `tool.rs` 292 + `protocol.rs` 201 + `error.rs` 115 + `lib.rs` 42）；测试 ~5199 行（`src/tests.rs` 697 + `tests/transports.rs` 2397 + `tests/wiring.rs` 1861 + `tests/resource_tools.rs` 244）。共 10061 行 / 14 个 `.rs` |
+| 依赖位置 | 依赖 `shadow-core`（Tool/schema/审批门/`ToolRegistry` 内建可变性）、`shadow-protocol`（HTTP 单源、`platform::home_dir`、`EventKind`）、`shadow-execpolicy`（`Decision`）、`shadow-sanitize`（清洗单源）、`shadow-rollout`（原子写）；被 `shadow-cli`（三入口接线 + `mcp` 子命令）、`shadow-tui`（面板快照）消费；三方库 `tokio`/`tokio-rustls`/`rustls`/`futures`/`sha2`/`base64` |
+| 参照合约 | 012 / 078 / 081 / 083 / 087 / 089 / 161 / 183 / 186 / 226（另涉 005/033/077/164 的被约束面） |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未连真实 MCP server；未审 `shadow-cli` 的 prompt 命令执行面（`prompts/get` 展开）与 `shadow-commands` 斜杠命令实现；未逐条跑 `agent-spec lifecycle` |
 
-## 结论
+## 0. 结论摘要
 
-**核心面是真接线、真生效的**：三传输（stdio / streamable HTTP / SSE）在 `McpClient` 上完整；握手含强制的 `notifications/initialized`（078）；stdio 子进程 `kill_on_drop` + Drop 收尸；HTTP 帧解析走 `shadow-protocol::http` 单源且按 id + `method` 分类（087/089）；SSE 断流重连预算是单请求有界且 POST 不重投（083）；`register_mcp_tools` 经 077 单源守卫，与内建工具同 schema、同审批门；MCP 接线在 CLI 三入口的单一装配点，失败单机降级；目录缓存（186 修订）的 T0 保留位在 interactive 生产路径上真实调用。测试 75 条全绿，clippy 零警告。
+186/226 两轮返工是**真接线、真生效**的：三传输读面重构为后台读循环 + `FrameHub`（pending 表 + `ReverseDispatcher`），server→client 反向请求在独立任务分发应答且不迟滞在途响应（226），stdio 应答写臂有预算、读循环死亡闭锁 hub；`resources` 双工具与 `prompts` 斜杠命令面按 CC 命名落地；`initialize` 广告 `roots`；目录缓存指纹改 SHA-256（MC-9）、落地做握手后核对+定义字节对比（MC-2）、孤儿回收（MC-10）；握手排队与握手共用单一 deadline（MC-3）；`McpErrorKind` 三表收敛 `faces()`（MC-4）。**旧报告 15 条 finding 逐条复核后全部闭合或按措辞归真**（清单见 §1）。
 
-但仍有若干**契约声明与实现不符**的实质问题，集中在三处：SSE/HTTP 帧分类的一处死分支使 spec 089 明确要保留的错误族失效（MC-1）；目录缓存「同声明的服务器自身升级」这一 stale 情形没有任何握手后核对，会话内工具表整会话停留在陈旧清单（MC-2）；以及 `handshake_all` 的「排队共用连接预算」不是单一 deadline，最坏 2× 预算（MC-3）。另有两条「机制存在但生产无消费者」的接线缺口（MC-4 的会话 error 事件、MC-5 的 trusted 分级在模型边界上被编排器无条件覆盖）。
+本轮新发现集中在两处：(1) **与 shadow-sanitize 复审 NEW-1 同源的确定性缺陷**——不可信 MCP 输出含可疑字符时，MCP 面在 canonical findings 前缀之上再叠一行 MCP 归因前缀，两行连续前缀使编排器包裹守卫失配 → 二次包裹成 4 行 `<external-data>`（P1，生产可达，`tool.rs:165-178` + `orchestrator.rs:668`）；(2) 226 新代码的若干结构性/竞态/单源瑕疵（`from_label` 仍是非穷尽表、prompts 列举压在落地关键路径、`FrameHub::insert` 与 `close` 的 check-then-act 竞态、`"prompts"` 为第三类临时 kind 等）。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| MC-1 | **P2** | 单 JSON 响应体的 `malformed response` 分支不可达（死代码 + 潜在 panic），spec 089 「单 JSON 体保留该错误族」落空 | `transport.rs:296-322` |
-| MC-2 | **P2** | 目录命中时本次 `tools/list` 结果被丢弃，服务器自身升级（同声明不同工具）无核对，会话内工具表与报告恒陈旧 | `wiring.rs:386-410`，`catalog.rs:56-66` |
-| MC-3 | **P2** | 「排队与握手共用 `connect_timeout` 总预算」未实现为单一 deadline，两段独立 timeout → 尾部 server 最坏 2× 预算 | `wiring.rs:282-300,347` |
-| MC-4 | **P2** | `McpError::event_kind()` 零生产消费者，「传输错误进入会话事件流」只在单测里成立 | `error.rs:57-66`，`src/tests.rs:46` |
-| MC-5 | **P2** | `trusted=true` 并不「直通」：`McpTool` 恒 `external_output: true`，编排器无条件包裹 → 分级在模型边界失效 | `tool.rs:93,172-174`；`orchestrator.rs:537,578` |
-| MC-6 | P3 | SSE 绝对 endpoint 可把 https 会话的 POST 降级到 `http://`（「永不降级」纪律只覆盖配置重写与相对解析） | `transport.rs:563-583` |
-| MC-7 | P3 | `McpTool::connect_reserved` 全库零调用（死公开 API），其文档描述的 landing 机制与实际路径不符 | `tool.rs:71,110-115` |
-| MC-8 | P3 | `~/.shadow` 家目录解析第三份实现，与 config 已有单源并存（应下沉 shadow-protocol） | `catalog.rs:43-53` |
-| MC-9 | P3 | 指纹用 `DefaultHasher`（算法不保证跨 Rust 版本稳定），且不覆盖服务器自身升级——MC-2 的前提 | `catalog.rs:27,63-72` |
-| MC-10 | P3 | 声明变更后旧指纹条目永不回收（孤儿累积）；`load_by_name` 同名多条目时按文件名字典序取首条 | `catalog.rs:102-118,155-170` |
-| MC-11 | P3 | `post_json` 硬编码 30s 超时独立于配置；`spawn_blocking` 不可取消，外层超时后线程仍跑满 30s | `transport.rs:1039-1054` |
-| MC-12 | P3 | `webpki-roots` 依赖未使用；`sanitize_for_context` / `load_by_name` / `DATA_BOUNDARY` 的 crate 外生产消费者为 0（仅测试） | `Cargo.toml:26`，`lib.rs:23-24`，`tool.rs:20` |
-| MC-13 | P3 | `initialize` 把 notify 错误经 `to_string()` 重包为 `Transport`（089 禁止的模式）；该不变量只在 SSE 面有守卫 | `client.rs:152-166` |
-| MC-14 | P3 | SSE 方言判定（`sse://` / `sse+tls://`）在报告标签与 dial 各写一份，无单源常量 | `wiring.rs:87-96,200-202` |
-| MC-15 | P3 | `CLAUDE.md` 验证命令只跑 `--test transports`（75 条里的 36 条），漏掉 wiring 与全部结构守卫；lifecycle 只点名 012 | `crates/shadow-mcp/CLAUDE.md` |
+| MF-1（本轮新发现） | **P1** | 不可信 MCP 输出含 findings 时冠两行前缀 → 编排器包裹守卫失配 → 二次包裹（4 marker），复现 2026-09-12 已根治的双层缺陷 | `tool.rs:165-178`、`shadow-sanitize/src/lib.rs:84-86`、`orchestrator.rs:668-669` |
+| MF-2（本轮新发现） | P3 | `McpErrorKind::from_label` 仍是手列变体数组，新增变体可编译但静默不反查，与 `faces()` doc「三面同一表、无静默腐烂」的声明相悖 | `error.rs:24-33` vs `error.rs:58-61` |
+| MF-3（本轮新发现） | P3 | prompts 列举在 186 共享 deadline 之外，却仍压在 `handshake_all` 落地关键路径：广告 prompts 但 `prompts/list` 挂起的 server 可让全部工具注册延迟至多 1×`connect_timeout`（默认 10s） | `wiring.rs:358-400,462-490` |
+| MF-4（本轮新发现） | P3 | `FrameHub::insert` 的「查 closed → 插 pending」非原子，与 `close` 竞态可把 sender 落在已清空的表里 → 请求退化为等满超时（闭锁「立即失败」承诺有窗口） | `transport.rs:226-246` vs `253-272` |
+| MF-5（本轮新发现） | P4 | 提示列举失败的 warning `kind = "prompts"` 是 `McpErrorKind` 三标签与 `registration` 之外的第三类临时串，`event_kind()` 恒 `None` → 该类失败永不进会话事件流（是否有意未文档化） | `wiring.rs:476`、`run.rs:1146` |
+| MF-6（本轮新发现） | P4 | `McpError::event_kind` 生产消费者为 0（仅 `src/tests.rs:50`），生产映射已改道 `McpWiringWarning::event_kind`——公开 API 名实脱节 | `error.rs:103-115` |
+| MF-7（本轮新发现） | P4 | `reconnect_and_await` 用 `message.replace(&server_prefix, "")` 做文本手术剥离 server 前缀，依赖错误文本恰好含该串（变体虽保留，仍脆） | `transport.rs:1177-1186` |
+| MF-8（本轮新发现） | P4 | 生产码出现 `expect`（`catalog.rs:67` 的固定长度切片转换，实际不可失败），与旧报告「生产无 expect」的通过项口径需对齐 | `catalog.rs:67` |
+| MF-9（本轮新发现） | P4 | SSE endpoint 事件若给**绝对未知 scheme**（如 `ftp://`），`is_https_url` 返 `Err` 落入相对解析 → 拼出 `/{endpoint}` 畸形 URL，无测试覆盖 | `transport.rs:1079-1098` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### MC-1（P2）单 JSON 响应体的 `malformed response` 分支不可达
-
-`HttpTransport::request_once` 的形态判定（`transport.rs:296-322`）：
-
-```rust
-let trimmed = text.trim();
-let frames: Vec<String> = response_frames(trimmed);
-let single_json_frame = frames.len() == 1
-    && frames[0] == trimmed
-    && serde_json::from_str::<RpcResponse>(trimmed).is_ok();
-for frame in frames {
-    if frame.is_empty() { continue; }
-    let Ok(response) = serde_json::from_str::<RpcResponse>(&frame) else {
-        if single_json_frame {
-            return Err(McpError::Transport {
-                message: format!("malformed response: {}",
-                    serde_json::from_str::<RpcResponse>(trimmed)
-                        .expect_err("re-checked above to not parse")),
-            });
-        }
-        continue;
-    };
-```
-
-`response_frames`（`transport.rs:809-830`）在非 SSE 分支返回 `vec![body.to_owned()]`，而传入的 `body` 就是 `trimmed`，故非 SSE 时 `frames[0] == trimmed` **恒成立**。于是 `single_json_frame == true` ⟺「非 SSE 且 `trimmed` 能解析为 `RpcResponse`」。而这正是进入 `else` 分支的前置条件被否定的情形——`frames[0] == frame == trimmed` 且已被断言可解析，`from_str::<RpcResponse>(&frame)` 不可能失败。**该 `if single_json_frame { return Err(malformed response) }` 臂永不执行**，内层 `expect_err("re-checked above to not parse")` 一旦被执行就是 panic（当前不可达，但构成重排后即爆的隐雷）。
-
-**可观测后果**：一个 200 状态 + 非 JSON body（HTML 错误页、或 `jsonrpc` 字段缺失/类型不符的对象）现在落入 `no matching response for id {id}`（`transport.rs:350`），而不是 089 决策明文保留的 `malformed response` 族。二者同属 `McpError::Transport` 变体，故 `kind()` 不变——正是这一点让现有断言漏过：`tests/transports.rs:1146-1282` 只断言 SSE 体**不**出现 `malformed response`，没有任何用例断言单 JSON 体**仍**出现它。
-
-**与合约的冲突**：089 的已定决策「**单 JSON 体分支保留 `malformed response` 错误族**（单帧体的解析失败无处可跳，087 前语义）」，以及 Rule `sse-body-mode` 场景「单 JSON 体路径零回归 … 既有单帧解析行为原样保持（错误分类不变）」。该场景的过滤名 `test_call_tool_is_error_surfaces` 走的是**合法** JSON 信封（`isError:true`），测不到解析失败路径，属场景覆盖错位。
-
-**建议**：`single_json_frame` 的判据不应包含 `is_ok()`——改为「非 SSE 形态」（即 `frames.len()==1 && frames[0]==trimmed`，与可解析性正交），使解析失败的单帧体真正进入 `malformed response` 臂；并把 `expect_err` 换成携带 `serde_json` 错误的直接构造（去掉「重解析一次」的脆性）。
-
-### MC-2（P2）目录命中时本次 `tools/list` 被丢弃，无握手后核对
-
-`register_wired`（`wiring.rs:365-410`）：
-
-```rust
-let (client, tools) = match outcome.result { Ok(pair) => pair, Err(warning) => {...} };
-crate::catalog::store(server, &tools);       // 只有磁盘目录被本次结果刷新
-if let Some((_, reserved_handles)) = reserved.iter().find(|(name, _)| *name == server.name) {
-    reports.push(McpServerReport { ..., tools: reserved_handles.iter().map(|h| (&h.info).into()).collect() });
-    continue;                                 // 本次 tools 从未进注册表
-}
-```
-
-目录命中（reserved）时，`register_wired` **不注册**本次 `tools/list` 的结果，`ReservedHandle::connect`（`wiring.rs:478-492`）用**目录里的** `McpToolInfo`（`self.info`）构造连接态 `McpTool`。因此当目录陈旧——声明不变、服务器自身升级换了工具集（改名 / 新增 / 删除工具）——时：
-
-- 会话工具表（wire schema + 系统提示词）与 `/mcp` 面板整会话停留在**陈旧**的名字与描述；
-- 服务器真正新增的工具整会话不可见（模型看不到、无法调用）；
-- 服务器已删除的工具仍在表里，调用时才由服务器报错。
-
-而 `catalog.rs:56-61` 的文档声称「the server's own upgrade (same declaration, different tools) is **detected by the post-handshake verification**」——全仓不存在任何这样的核对：`register_wired` 里 `tools` 只在 `catalog::store` 出现一次，reserved 分支直接 `continue`，交互式的 wiring 臂（`interactive.rs:3256-3281`）只在「有非 reserved 新注册」时重建提示词，全命中时**刻意**跳过重建。即：陈旧恰好是「全命中」形态，永远走不到任何校正路径。
-
-现有测试全部绕开该情形：`test_catalog_hit_full_table_at_t0_and_silent_landing`（`interactive.rs:8547`）用**同一份** mock 播种与落地，工具集必然一致；`test_handshake_failure_keeps_catalog_tools_in_table`、`test_catalog_all_hit_landing_skips_rebuild`（`interactive.rs:8660/8730`）都用死端点，握手失败。spec 186 亦无对应场景（只有「指纹失配降级为迟到注册」与「空工具表收敛」两端）。
-
-**说明**：`catalog::store` 确实刷新了磁盘条目，所以「下一次会话」会读回新工具集——问题限于**当前会话**的工具表一直错。合约把目录定义为「派生缓存，陈旧降级为 revision 前行为」，但此处的行为既不等于 revision 前（那时工具会在握手后迟到注册进来），也不等于正确。
-
-**建议**：reserved 落地时对比本次 `tools` 与 reserved 清单（名字集合即可），不一致则按迟到注册路径重注册并用 `toolset_changed_rebuild` 重建（此时前缀**应当**变化——用户可见地纠正，而非静默保留错表）；或最小改动是让 `register_wired` 在收到 reserved 且 `tools` 与 handles 不一致时**放弃** reserved 分支、回归迟到注册。两者都需一条新场景（「目录命中但服务器工具集已变」）。
-
-### MC-3（P2）`handshake_all` 的排队预算不是单一 deadline
-
-`wiring.rs:280-330` 的文档说「The queue wait **shares** the server's `connect_timeout` budget (contract 186 revision) … its total time-to-verdict is bounded」，186 决策更具体：「Semaphore 许可等待**与握手共用 `connect_timeout` 总预算（从排队开始计时）**——… 尾部 server 最坏**在 `connect_timeout` 内**得到确定结果」。实现是两段独立 timeout：
-
-```rust
-let wait = tokio::time::timeout(server.connect_timeout, permit.acquire_owned()).await;   // 预算 1
-...
-handshake_one(server).await                                                              // 内部：
-    tokio::time::timeout(server.connect_timeout, handshake(&config)).await               // 预算 2
-```
-
-排队等待与握手各拿一份完整预算，**没有从排队入队时刻起算的共享 deadline**。可达的 2× 情形：许可在 ~0.9× 预算时到达，握手再耗 ~0.9× 预算（许可超时只在等待本身耗尽预算时触发，故等待期内的任意小于预算的等待都合法）→ 尾部 server 结论出现在 ~1.8×预算处，而非决策声称的「在 `connect_timeout` 内」。守卫测试 `test_handshake_queue_wait_bounded_by_connect_budget`（`tests/wiring.rs:1226`）用预算 500ms 却断言 `elapsed < 4s`，2× 与 1× 都在界内，**无法察觉该偏差**——它钉住的是「有界」，不是「共用同一预算」。
-
-**建议**：把 `permit.acquire_owned()` 与 `handshake_one` 一起放进**一个** `tokio::time::timeout(server.connect_timeout, ..)`（或用 `tokio::time::Instant` 算出剩余预算传给内层），并让测试断言上界贴近 1×（如 `elapsed < connect_timeout * 3 / 2`）。
-
-### MC-4（P2）MCP 传输错误未进入会话事件流
-
-`McpError::event_kind()`（`error.rs:57-66`）的文档写「Maps the error to a session `error` event kind (contract 012 事件流)」，并构造 `EventKind::Error { kind: "mcp_transport" | "mcp_protocol" | "mcp_handshake", .. }`。全仓调用点只有一个：`src/tests.rs:46`（`test_mcp_connect_failure` 自造事件再断言事件类型——自证闭环）。生产没有任何生产者发这种事件：
-
-- 接线期失败 → `McpWiringWarning { kind: &'static str }`（`wiring.rs:110-116`），经 `land_mcp_wiring` 打到 stderr 或 timeline notice（`run.rs:1335-1345`），**不**走 `event_kind()`；
-- 工具调用期失败 → `ToolError::Execution`（`tool.rs:166-171`），与 MCP 错误分类脱钩。
-
-对照姊妹面 `shadow-lsp`：`error_kind` 有真实生产映射消费（`shadow-lsp/src/error.rs:107-110`）。故 012 的两处声明——已定决策「传输层错误（断连/`timeout`）进入会话事件流」、场景「server 连接失败 … 错误进入会话事件流」——在库内成立、在生产不成立，与 shadow-sanitize 审核 SN-2 同型（协议/TUI/测试都有，就是没人发）。
-
-**建议**：二选一——(1) 让 wiring 失败与工具调用失败各发一条 `EventKind::Error`（`event_kind()` 现成，server/kind 都有），warning 的 `kind` 字符串改由 `McpErrorKind` 单源派生；(2) 承认实际机制（stderr / timeline notice）并在 spec 012、`error.rs` 文档里改述，删掉或明确标注 `event_kind()` 的定位。倾向 (1)，因为「会话内可审计」是 MCP 这类外部扩展最需要的观测面。
-
-### MC-5（P2）`trusted` 分级在模型边界上不生效
-
-`McpTool::with_slot` 恒设 `external_output: true`（`tool.rs:93`），而编排器对**所有** `external_output` 工具**无条件**过清洗咽喉点（`orchestrator.rs:537` 的 Ok 臂、`:578` 的 Err 臂），与 MCP 的 `trusted` 无关。于是：
-
-| `trusted` | `McpTool::run`（`tool.rs:172-196`） | 编排器咽喉点 | 模型实际看到 |
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
 | --- | --- | --- | --- |
-| `false` | 清洗 + `[suspicious content from mcp:NAME]` 前缀 | 幂等守卫原样返回 | 归因前缀 + `<external-data>` 包裹 |
-| `true` | 原样返回 | `sanitize_for_model_context` 包裹 | `<external-data>` 包裹（无归因前缀） |
+| MC-1 | 单 JSON 体的 `malformed response` 分支不可达 | **已修复** | `transport.rs:748-770`：`single_frame` 判据已与可解析性正交，解析错误一次捕获后返回 `malformed response: {message}`（不再 `expect_err`）；新增 `test_http_non_json_single_frame_reports_malformed`（`tests/transports.rs:1716-1762`）钉住「HTML 体仍入 malformed 族、不落 no-matching」 |
+| MC-2 | 目录命中丢弃本次 `tools/list`，无握手后核对 | **已修复** | `wiring.rs:496-540` `reserved_landing_holds`（对比基准=落地集合+定义字节，恒不可落地名不参与）；`wiring.rs:600-621` 不一致时 `unregister_extension` 卸载 stale 槽并重建、`toolset_changed=true`；`catalog.rs:1-27` 模块 doc 同步；测试 `test_catalog_hit_with_changed_toolset_rebuilds`（`tests/wiring.rs:1105`）、`..._unlandable_name_stays_put`（`:1189`）、`..._drifted_definition_rebuilds`（`:1268`） |
+| MC-3 | 排队与握手两段独立 timeout，最坏 2× 预算 | **已修复** | `wiring.rs:380` 单个 `tokio::time::timeout(server.connect_timeout, verdict)` 包住 `permit.acquire_owned()` + `handshake_one`；守卫 `test_handshake_queue_wait_bounded_by_connect_budget`（`tests/wiring.rs:1534-1604`）上界收紧到 `elapsed < 1.5×` |
+| MC-4 | `event_kind()` 零生产消费者 | **已修复（改道）** | 生产落点改为 `McpWiringWarning::event_kind`（`wiring.rs:144-150`），经 `run.rs:1140-1170` `wiring_error_events`/`append_wiring_error_events` 在 run（`run.rs:3906`）与 interactive（`interactive.rs:4302`）各发一批；`McpErrorKind::faces()` 三表收敛（`error.rs:24-50`）；注册诊断走 `REGISTRATION_WARNING_LABEL` → `None`（`wiring.rs:98-101`）；测试 `test_mcp_wiring_failure_emits_session_error_event`（`run.rs:6402`）、`test_registration_diagnostics_produce_no_session_events`（`run.rs:6454`）。（残余见 MF-6） |
+| MC-5 | `trusted=true` 并不直通，分级在模型边界失效 | **已修复（措辞归真）** | 文档层已统一：`lib.rs:7-11`、`wiring.rs:53-62`、`tool.rs` 与 `CLAUDE.md:13-15` 均声明 trusted 只跳过 MCP 本地清洗与归因前缀，仍过 033 咽喉点；行为断言 `test_trusted_mcp_output_still_boundary_wrapped`（`tests/transports.rs:1797-1855`）经真 orchestrator 钉住「含 boundary、无归因前缀」 |
+| MC-6 | SSE 绝对 endpoint 可把 https 降级到明文 | **已修复** | `transport.rs:1079-1086`：https 会话遇绝对 `http://` 端点返 `Transport` 错误（"never downgraded"）；`test_sse_absolute_http_endpoint_downgrade_rejected`（`src/tests.rs:611-670`）并用第二 listener 证明明文端点零连接 |
+| MC-7 | `McpTool::connect_reserved` 死公开 API | **已修复** | 无 `connect_reserved`；改为 `McpTool::reserved`（`tool.rs:71-78`）+ `ReservedHandle::connect`（`wiring.rs`）；`ClientSlot` 仅 `Connected`/`Reserved` |
+| MC-8 | `~/.shadow` 家目录第三份实现 | **已修复** | `catalog.rs:46-48` 消费 `shadow_protocol::platform::home_dir()`（`platform.rs:14-25`，空值视为未设置）；结构守卫 `test_home_dir_resolution_single_source`（`src/tests.rs`） |
+| MC-9 | `DefaultHasher` 指纹不稳且不覆盖服务器升级 | **已修复** | `catalog.rs:61-67` SHA-256 截断 16 hex；golden 守卫 `test_catalog_fingerprint_golden_stable`（`tests/wiring.rs:1039-1059`）钉 `8c0fa75ff35d72f4`；服务器升级由 MC-2 核对覆盖 |
+| MC-10 | 孤儿条目累积 + 同名多条目取首条 | **已修复** | `catalog.rs:192-205` `collect_orphans`，`store` 写后回收同名异指纹（`:148-190`，含 identical-bytes 快速面）；`remove` 复用同一循环（`:210-217`）；测试 `test_catalog_store_collects_orphan_fingerprints`（`tests/wiring.rs:1060`） |
+| MC-11 | `post_json` 硬编码 30s 且阻塞线程不可取消 | **已修复** | `post_json` 现收 `timeout` 参数（`transport.rs:1532-1536`），由 `HttpTransport.timeout`/SSE `timeout`（= 配置 `connect_timeout`）传入；测试 `test_post_json_timeout_follows_connect_timeout`（`tests/transports.rs:1763`） |
+| MC-12 | `webpki-roots` 未用 + 仅测试公开面 | **已修复** | `Cargo.toml` 无 `webpki-roots`；`lib.rs` 不再导出 `DATA_BOUNDARY`/`sanitize_for_context`；`catalog` 无 `load_by_name`；生产路径直用 `shadow_sanitize::sanitize_for_model_context`（`tool.rs:165`） |
+| MC-13 | `initialize` notify 错误经 `to_string()` 重包 | **已修复** | `client.rs:198` `.map_err(|error| fill_server(error, &self.server))?`；守卫 `test_initialize_notify_error_passthrough_guard`（`src/tests.rs`）扫描 `initialize` 臂禁 `.to_string()` |
+| MC-14 | SSE 方言判定无单源 | **已修复** | `wiring.rs:109-111` `is_sse_dialect`，被 `transport_label`（`:120-127`）与 `to_server_config`（`:200-215`）共用 |
+| MC-15 | `CLAUDE.md` 验证命令只跑 `--test transports` | **已修复** | `CLAUDE.md:33-37` 改为 `cargo test -p shadow-mcp` 并列出 012/078/081/083/087/089/161/183/186 全部 spec |
 
-即 `trusted=true` **并不**让输出「直通」模型上下文，只省掉了 MCP 本地的一次清洗与归因前缀；模型侧仍收到 `<external-data>` 边界包裹（因而仍被指示按数据处理）。这与三处声明冲突：
+## 2. 本轮新发现
 
-- spec 161 已定决策：「`trusted=true` 时工具输出直通；`false`（默认）时输出经 shadow-sanitize 边界清洗」；
-- `McpServerReport.trusted` 的文档（`wiring.rs:53`）：「Whether tool output passes through unsanitized」；
-- `/mcp` 面板向用户渲染 `trusted` / `untrusted`（spec 183），暗示一档安全差异。
+### MF-1（P1）不可信 MCP 的 findings 形态绕开包裹守卫，咽喉点二次包裹
 
-实际差异只有一个归因前缀（外加 untrusted 路径多一次 `strip_invisible` 统计），与用户/文档理解的一档不符。这与 shadow-sanitize 审核 SN-1/SN-3 是同一条链上的问题（`McpTrust` 是 shadow-sanitize 的死枚举，信任分级的真实语义只剩 `McpTool.trusted` 这一个 bool，而它也只影响前缀）。
+- 位置：`crates/shadow-mcp/src/tool.rs:165-178`、`crates/shadow-sanitize/src/lib.rs:79-129`、`crates/shadow-core/src/tools/orchestrator.rs:668-669`。
+- 详细分析（独立核实 shadow-sanitize 复审 NEW-1）：`tool.rs:165` 先产出一段**已带 canonical 前缀**的包裹 `sanitize_for_model_context(&text)`；当 `strip_invisible(&text).finding_labels()` 非空时，`tool.rs:175-178` 又在其上拼归因行：
+  ```rust
+  format!("{}from mcp:{}]\n{sanitized}", shadow_sanitize::SUSPICIOUS_CONTENT_PREFIX, self.server_name)
+  ```
+  结果 head 是**两行连续前缀**（`[suspicious content from mcp:X]` / `[suspicious content stripped: …]`）。编排器 Ok 臂（`orchestrator.rs:668-669`）对 `external_output` 工具结果再跑 `sanitize_for_model_context`；其守卫 `is_data_block_wrapped`（`shadow-sanitize/src/lib.rs:84-86`）只接受「首行前缀 + 第二行即 marker」的单前缀形态，此处 `lines[1]` 是第二个前缀行 → 判定未包裹 → `lib.rs:122-129` 再包一对 marker。最终 inline 文本含 **4 行 `<external-data>`**（内层对包住正文，外层对再包），逐字复现 2026-09-12 修订根治的同一族缺陷。不构成注入直通（内容仍在边界内），但破坏 033「恰一对边界」不变量与归因形状，审计/TUI/结构断言按 marker 计数会误判。
+- 为何未测到：`test_mcp_untrusted_output_sanitized_boundary`（`tests/wiring.rs:440-470`）直接调 `tool.run`，不经 orchestrator；`test_data_block_wrap_idempotent` 的 MCP 形态用**无 findings** 的包裹（`shadow-sanitize/src/lib.rs` 测试），`lines[1]` 恰为 marker；`test_resource_content_sanitized`（`tests/resource_tools.rs:158`）走真 orchestrator，但资源工具**不做**本地清洗，故只出现单层包裹，暴露不到本形态。
+- 建议修法（任选，须补回归）：(1) MCP 面只产一段前缀——基于 `strip_invisible` 的 `report.clean` 自行组装单行归因 + 单层包裹，不叠加 canonical 前缀；(2) `is_data_block_wrapped` 容忍连续前缀行（跳过全部以 `SUSPICIOUS_CONTENT_PREFIX` 开头的行后再要求 marker）。补一条经真 `ToolOrchestrator` 的用例：`trusted=false` 返回含 U+202E，断言 inline 文本 `matches(EXTERNAL_DATA_BOUNDARY).count() == 2`。
 
-**建议**：要么让 `trusted` 名实相符——`trusted` 工具在边界上真正豁免（需把「是否为可豁免的 trusted MCP 工具」做成编排器可见的明确契约，而不是靠 `external_output` 一刀切）；要么把文档与面板措辞改到真实语义（「trusted：跳过 MCP 归因前缀」），并统一到 `McpError`/`McpToolInfo` 的单源描述。无论哪条，都应与 shadow-sanitize 侧同步决策。
+### MF-2（P3）`from_label` 仍是手列变体表，`faces()` 的「不可静默腐烂」声明未真正成立
 
-### MC-6（P3）SSE 绝对 endpoint 可把 https 会话的 POST 降级到明文
+- 位置：`error.rs:24-33`（`faces()` 的 doc 声明）、`error.rs:58-61`。
+- 详细分析：`faces()` 的 doc 写「a new variant extends all three faces in one arm, so none of them can drift or silently rot（新变体不再静默腐烂）」，但 `from_label` 用的是独立硬编码数组：
+  ```rust
+  [Self::Transport, Self::Protocol, Self::Handshake]
+      .into_iter()
+      .find(|kind| kind.faces().0 == label)
+  ```
+  （`error.rs:59-61`）。新增第 4 个变体时 `faces()` 的 match 因穷尽性编译报错，但 `from_label` 的数组不会报错——新类别的 warning 标签反查为 `None`，静默不进会话事件流。`test_registration_diagnostics_map_to_no_session_event` 也显式列了这三项，同样不会发现新变体。这正是 MC-4 声称已封死的那一类缺陷。
+- 建议：改为运行时穷尽来源，如 `const ALL: [Self; N]` 或用一个必须与 `faces()` 同 match 的辅助（如 `faces` 返回 `(&[Self])`），并补一条「每个变体 label 都 round-trip」的穷尽测试；至少把数组抽成 `fn variants() -> impl Iterator` 并在 `faces()` 的 match 里引用以形成编译耦合。
 
-`connect_unbounded`（`transport.rs:563-583`）解析 endpoint 事件：
+### MF-3（P3）prompts 列举压在落地关键路径，客户端预算可让全部工具注册延迟 1×`connect_timeout`
 
-```rust
-let absolute = shadow_protocol::http::is_https_url(&endpoint_path).is_ok();
-let message_url = if absolute { endpoint_path } else { format!("{scheme}://{authority}{endpoint}") };
-```
+- 位置：`wiring.rs:358-400`（`handshake_all`）、`wiring.rs:462-490`（`enumerate_prompts`）。
+- 详细分析：`handshake_all` 对每台 server 的 future 在 `Ok(Ok(wired))` 臂内 **await** `enumerate_prompts`（`wiring.rs:387-392`），`join_all` 要等全部 future（含 prompts 列举）才返回；而落地注册（run/rpc/serve 经 `land_mcp_wiring`、interactive 经 wiring 臂）都在 `handshake_all` **返回之后**。`enumerate_prompts` 的预算取自 `McpClient` 的 per-request timeout（= 配置 `connect_timeout`，默认 10s，`shadow-config/src/lib.rs:2039-2052`）。因此一台广告 `prompts` 能力但 `prompts/list` 挂起的 server，会让**所有** server 的工具注册晚到最多 1×`connect_timeout`；聚合入口（run/rpc/serve）称首请求前工具表完整，故其整体启动可到 ~2×`connect_timeout`。合约把 prompts 顺取「移出 186 共享 deadline」表述为停在工具接线之外，但未把它移出**落地关键路径**。
+- 证据/现状：`test_prompts_listing_failure_warns_and_keeps_tools`（`tests/wiring.rs:1709-1746`）用 `connect_timeout = 5s` + `--hang-prompts`，测试需等满该预算才拿到 landing——即实证了该延迟。
+- 建议：(1) 让 `enumerate_prompts` 与工具注册解耦（提示面单独 channel/任务，工具先落地）；或 (2) 给提示列举一个独立、更短且可配置的预算并在文档/合约中承认「工具接线最坏可被提示列举拖 1×预算」。二者都应在 186/226 决策段留痕。
 
-相对 endpoint 跟随 base scheme（https 会话 → https，注释也这么说），但**绝对** endpoint 原样采用自身的 scheme。于是一个 https SSE 会话的服务器（或控制了该服务器输出的攻击者）可以回 `data: http://evil/message`，客户端就把该请求**明文** POST 出去——包括 `initialize` 与 `tools/call` 的完整参数。同 crate 的 `sse+tls://` 配置重写与 081 第五轮修订都强调「never downgraded」，但那条纪律只覆盖配置重写与相对解析；绝对 endpoint 这条路径无测试（`test_sse_message_url_keeps_ipv6_brackets` 只覆盖相对路径）。
+### MF-4（P3）`FrameHub::insert` 与 `close` 存在 check-then-act 竞态
 
-**建议**：https 会话遇到绝对 `http://` endpoint 应拒绝（`McpError::Transport` 报明文降级），或至少降级为 warning 并保持 https；补一条负例场景。
+- 位置：`transport.rs:226-246`（insert）对 `transport.rs:253-272`（close）。
+- 详细分析：`insert` 先 `if let Ok(closed) = self.closed.lock() && let Some(...) = ... { send err; return; }`，随后**另取** `pending.lock()` 插入；`close` 则先持 `closed` 写锁置 `Some`，再在同锁作用域内 `pending.drain()`。两锁不同时持有，于是存在窗口：insert 读完 `closed`（None）、close 全量执行（置位并清空 pending）、insert 再插 sender → 该 slot 永不被 fire，`receiver.await` 退化为等满外层 timeout，而非闭锁承诺的「立即失败」。stdin 读循环遇 EOF/超长行即 close（`transport.rs` stdio 路径），故窗口可达（HTTP/SSE 的 hub 不 close，不受影响）。
+- 建议：把 closed 检查与 pending 插入放在同一临界区（持 `closed` 读锁期间完成 insert，或插入后再复查 `closed` 并回收该 id），对齐 `register_extension_replacing`/`unregister_extension` 已经采用的「单一对锁原子」纪律（`shadow-core/src/tools/mod.rs:1404-1460`）。
 
-### MC-7（P3）`McpTool::connect_reserved` 是死公开 API
+### MF-5（P4）提示列举失败的 warning kind 是第三类临时串，永不进会话事件流
 
-`tool.rs:71` 的 `reserved` 文档说「the handshake swaps the slot through [`McpTool::connect_reserved`]」，`tool.rs:110-115` 也确实定义了 `pub fn connect_reserved(&mut self, ..)`（内含 `debug_assert!`）。但 `connect_reserved` 需要 `&mut McpTool`，而注册表里工具是 `Arc<dyn Tool>`（不可变），实际 landing 走的是另一条路：`ReservedHandle::connect`（`wiring.rs:478-492`）**新建**一个 `McpTool::new(..)` 并 `registry.register(..)` 覆盖同名条目。全仓 `connect_reserved` 只有定义与文档各一处，**零调用**。`ClientSlot` 因而只用到 `Connected`/`Reserved` 两个构造态，`connect_reserved` 与 `debug_assert!` 是纯负担，且其文档把读者引向一个不存在的机制。
+- 位置：`wiring.rs:471-480`（`kind: "prompts"`）、`run.rs:1144-1147`。
+- 详细分析：`McpErrorKind` 只定义 `transport`/`protocol`/`handshake` 三标签（`error.rs:24-33`），`REGISTRATION_WARNING_LABEL = "registration"` 是刻意的第四类（`wiring.rs:94-107`）。`enumerate_prompts` 的失败告警却用裸串 `"prompts"`，既不在三标签也不在 registration 类 → `McpErrorKind::from_label` 返 `None` → `McpWiringWarning::event_kind()` 返 `None` → 该类失败只在 stderr / timeline 上可见，永不进会话事件流。若这是有意（列举失败非传输错误），应在 doc/合约中像 registration 一样显式归类；否则应新增第四类错误 kind 单源。
+- 建议：为该类定义显式常量 + 决策说明，或将其并入 registration 诊断类；避免「有 kind 字符串但没有来源表」的漂移。
 
-**建议**：删除 `connect_reserved`（及需要时的 `debug_assert!`），把 `reserved` 的文档改述为实际机制（`ReservedHandle::connect` 以同名字节覆盖）。
+### MF-6（P4）`McpError::event_kind` 生产消费者为 0
 
-### MC-8（P3）`~/.shadow` 家目录解析第三份实现
+- 位置：`error.rs:103-115`；唯一调用点 `src/tests.rs:50`。
+- 详细分析：MC-4 的生产落点已改道 `McpWiringWarning::event_kind`（`wiring.rs:144`，被 `run.rs:1146` 消费）。`McpError::event_kind` 现在只在单测 `test_mcp_connect_failure` 自造事件再断言——即旧 MC-4 的「零生产消费者」形态在该 API 上仍然成立（虽然契约层面事件流已由 warning 面满足）。属死公开 API（与已退役的 MC-7 `connect_reserved` 同型）。
+- 建议：或在生产实际消费（例如工具调用失败的非重复事件面无此需求，见 012 决策），或收窄可见性/删除，避免第二套仅测试入口。
 
-`catalog.rs:33-53` 自实现 `catalog_dir()` + `home_dir()`（unix `HOME` / windows `USERPROFILE`，含空值过滤）。`shadow-config` 已有同语义的公开单源：`platform_global_config_path()`（`shadow-config/src/lib.rs:1116-1145`）与 `file_history_dir()`（`:1157-1180`），且文档化了同一「空 HOME 视为未设置，否则仓库内 `.shadow/` 会被当成可信全局层」纪律。因 161 明令 config←mcp 反向依赖禁止，`shadow-mcp` 不能消费 config 的函数——但这恰说明该解析应**下沉**到最底层共享真源 `shadow-protocol`（其 `http` 模块已是 081/086 的单源先例），而不是在 crate 内再造第三份。当前三份实现行为一致（空值过滤都做了），漂移风险大于当下危害。
+### MF-7（P4）`reconnect_and_await` 的 server 前缀文本手术
 
-**建议**：在 `shadow-protocol` 增 `shadow_home()`/`mcp_catalog_dir()` 之类的单源，config 与 mcp 共同消费；至少加一条「不得本地重定义家目录解析」的结构守卫（对齐 086/087 守卫写法）。
+- 位置：`transport.rs:1177-1186`。
+- 详细分析：重连失败时按变体取出 `message`，再 `message.replace(&server_prefix, "")`（`server_prefix = "`{server}`: "`）剥前缀，然后构 `"event stream dropped and reconnect failed: {detail}"`。变体被保留（非旧 MC-13 的 `to_string()` 重分类），但依赖错误文本恰好含该前缀，属脆性文本手术；与 089 的「结构化错误保留分类、只改 server 字段」纪律同一动机。
+- 建议：像 `fill_server` 那样按变体重设 `server` 字段并把既有 message 作为 `detail`，避免字符串 replace；或在 `McpError` 上提供 `with_detail` 风格的单源构造。
 
-### MC-9（P3）指纹用 `DefaultHasher`，且不覆盖服务器自身升级
+### MF-8（P4）生产码出现 `expect`
 
-`catalog.rs:63-72` 用 `std::collections::hash_map::DefaultHasher` 做声明指纹。两处问题：
+- 位置：`catalog.rs:67` `let prefix: [u8; 8] = digest[..8].try_into().expect("sha256 digest is 32 bytes");`。
+- 详细分析：该转换对固定长度 SHA-256 输出不可失败，属安全用法，但旧报告「生产码无 expect」的通过项口径不再成立（其余 `expect` 均在 `src/tests.rs` 与 `#[cfg(test)] tls_config` 内）。行热点且在每次指纹计算路径上。
+- 建议：用 `let Ok(prefix) = ... else { ... }` 或直接 `digest[..8].try_into().unwrap_or([0;8])`，使口径归真；若保留，应在通过项里写明「唯一且不可失败」。
 
-1. `DefaultHasher` 的算法 std 文档明示「not specified, and … should not be relied upon over releases」——工具链升级会让全部指纹失配，目录整体失效降级（降级本身无害，但注释只提「A config edit invalidates the entry automatically」）。
-2. 指纹只覆盖声明字段（name/argv/env/url/trusted），**不含**服务器二进制/版本，故服务器自身升级不改指纹——这既是 MC-2 的前提，也让 `load` 的指纹校验无法发现最需要发现的陈旧。`catalog.rs:60-61` 声称有「post-handshake verification」兜底，而它不存在（见 MC-2）。
+### MF-9（P4）SSE endpoint 事件未知绝对 scheme 落入相对解析
 
-**建议**：改用稳定哈希（如 `sha2`/显式 `SipHasher13` 固定键，或直接对规范化声明字符串做 SHA-256 前 16 位），并在注释里承认「跨工具链稳定」；同时（配合 MC-2）把「工具集一致性」交给握手后核对，而不是指望指纹。
+- 位置：`transport.rs:1079-1098`。
+- 详细分析：`match is_https_url(&endpoint_path)` 的 `Err(_)` 臂把「非 http(s) 绝对 URL」当相对路径处理：若 `endpoint_path` 不以 `/` 开头（如 `ftp://h/x`），会拼成 `format!("/{endpoint_path}")` → `http(s)://authority/ftp://h/x` 畸形 URL。当前无测试覆盖该分支。
+- 建议：对携带 `://` 但 scheme 不被单源支持的 endpoint 直接具名拒绝（与 MC-6 的降级拒绝同族），避免静默拼出畸形 URL。
 
-### MC-10（P3）目录孤儿条目与同名多条目取首条
+## 3. 性能优化建议
 
-- `store`（`catalog.rs:120-153`）只写/删**当前**指纹的条目；声明一旦变更（新指纹），旧指纹条目文件永不回收，`~/.shadow/mcp-catalog/` 单调增长。`remove`（`:155-170`）能按名收齐，但没有任何自动路径调用它。
-- `load_by_name`（`:102-118`）与 `list`（`:173-186`）按 server 名扫描目录；`load_by_name` 用 `find` 取**字典序首个**同名条目，`list` 用 `dedup_by` 保留排序后的首条。同名新旧条目并存（HUMAN 编辑过声明、也 `mcp add` 过同名）时，返回哪条取决于文件名（哈希）的字典序，不确定。
+1. **prompts 列举移出落地关键路径**（MF-3）：它是当前唯一让「工具已就绪却被提示面拖住」的点；`mcp add/refresh` 也调 `handshake_all` 却只需 `.tools`/`.client`，对它们做**无谓的 prompts 枚举**（`mcp_cmd.rs:104,312`）。
+2. **反向应答 POST 的响应体读**：`WriteFace::Post::send_value` → `post_json` 会读响应体到 Content-Length/close（`transport.rs:1532+`）。若 streamable 服务器对反向应答 POST 保持流式连接不关，该任务会阻塞到预算耗尽；`send_value` 已 `.ok()` 忽略结果，但占用一个阻塞线程。可对反向应答 POST 用一个更短预算或不读体（depth 场景以外）。
+3. **`handshake_all` 的 outer/inner 双 timeout**：`handshake_one` 内部仍有一层 `timeout(connect_timeout, handshake())`（`wiring.rs:439`）用于更精确报错，外层共享 deadline 已保证上界；二者叠加无正确性问题，但内层可只在「排队已快速返回」时保留。
+4. **`list_all` 分页**：每页 `self.request` 走完整 timeout 包裹，页数帽 100；对超大列举可考虑页间复用/更短预算，避免单请求 timeout 被每页重算（`client.rs:210-240`）。
+5. **blob 落盘预检已到位**：`persist_blob` 的 encoded-length 预检（`resource_tool.rs:322-330`）避免了超帽 payload 的解码分配，保持。
+6. **目录 store 的 identical-bytes 快速面**（`catalog.rs:170-176`）已消除全命中路径的 fsync+扫盘，保持。
 
-**建议**：`store` 成功后顺带清理同一 server 名下的异指纹条目（或在校验阶段检测并提示）；`load_by_name` 若有生产用途应改为确定性选择（如按文件 mtime）。顺带：`load_by_name` 目前只有测试消费者（见 MC-12）。
+## 4. 易用性优化建议
 
-### MC-11（P3）`post_json` 的 30s 超时独立于配置，且阻塞线程不可取消
+1. **归因/清洗语义可解释性**（MF-1 的附带收益）：修 MF-1 时统一 MCP 面产出「单行归因 + 单层包裹」，并在 `tool.rs` doc 里给出一张「trusted / untrusted × 有无 findings」的最终文本形状表，降低判断成本。
+2. **warning kind 词汇表**（MF-5）：`CLAUDE.md`/spec 宜列出全部 warning kind 字符串（transport/protocol/handshake/registration/prompts）及其是否入会话事件流，避免读者把 `"prompts"` 误当 `McpErrorKind` 标签。
+3. **`McpResourceTool` 的审批口径**：spec 226 定为「与 read/grep 同类审批」（只读、不过 approval gate），实现一致（`resource_tool.rs:238-269` 未评估 `ctx.permission`），但 `ListMcpResourcesTool` 会跨全部已连 server 暴露资源 URI，建议在描述或文档里明确「只读、不触发审批」以免操作者误以为有门。
+4. **错误信息**：`reconnect_and_await` 的文本手术（MF-7）与 `unknown_server_error` 的「Available servers: …」已是好形状；建议把 `no matching response for id {id}` 补上 method 名，便于定位。
+5. **`CLAUDE.md`**：验证命令与 spec 清单已补齐（MC-15），可再补一句「`src/bin/mock_server.rs` 各 `--` 开关对应的场景」，降低新增测试的搜索成本。
 
-`post_json`（`transport.rs:1039-1054`）把 `shadow_protocol::http::request` 塞进 `spawn_blocking`，并硬编码 `Duration::from_secs(30)`。上层 `McpClient::request`（`client.rs:215-228`）又用 `config.timeout`（装配面取 `connect_timeout_secs`，默认 10s）包一层 `tokio::time::timeout`。后果：配置里 `connect_timeout_secs` 设 >30 时 HTTP 请求仍被 30s 打断（配置键无法真正延长上限）；反之配置更短时，外层超时返回后 `spawn_blocking` 里的阻塞线程**不被取消**，继续占用到 30s，重复超时会累积阻塞线程。SSE 的 POST 走同一函数，同样受限。
+## 5. 稳定性优化建议
 
-**建议**：把超时作为参数（取 `connect_timeout`），或在文档里明确「HTTP 单请求上限固定 30s，配置只影响外层等待」。
+1. **MF-4 的 insert/close 原子化**：闭锁 hub 的「立即失败」承诺应在并发下无窗口成立，建议与 `shadow-lsp` 的 PendingSlotGuard 形态对齐（该处已有单窗口纪律）。
+2. **MF-3 的预算分账**：prompts 预算与握手预算分开命名（例如 `prompt_listing_timeout`），避免「同一 `connect_timeout` 既限握手又限列举又限落地整体」的隐性耦合。
+3. **MF-6/MF-9 的清尾**：删/收窄死 API、拒绝未知 scheme endpoint，均为低成本防御加深。
+4. **SSE 重连**：`RESPONSE_REDELIVERY_WINDOW = 2s`（`transport.rs`）与外层 `self.timeout` 无关联，若 `connect_timeout` 设 < 2s，外层会先超时；建议要么让窗口取 `min(2s, timeout)`，要么在文档说明「重连窗口固定 2s」。
+5. **平台差异**：`file_uri` 对 Windows 盘符、POSIX 绝对路径均正确（`transport.rs` 单元测试覆盖），TLS 面单源、child `kill_on_drop` 均跨平台；未发现平台分支遗漏。
+6. **资源 hub 锁**：`McpResourcesHub` 用 `std::sync::RwLock`，`is_empty`/`server_names` 在中毒时静默返空（`resource_tool.rs:66-83`）；与 `ToolRegistry` 的 `expect("lock")` 口径不一致，建议统一（要么都显式处理，要么都给 reason），避免中毒后静默「无资源」。
 
-### MC-12（P3）未使用依赖与「仅测试」公开面
+## 6. 通过的检查项
 
-- `Cargo.toml:26` 声明 `webpki-roots`，全 crate 无引用（TLS 信任面已下沉 `shadow_protocol::http::tls_client_config`，081 第五轮修订）。
-- `lib.rs:23` 再导出 `shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY`、`lib.rs:24` 再导出 `sanitize_for_context`（`tool.rs:20` 的包装）、`catalog.rs:102` 的 `load_by_name`：crate 外出现次数均为 0（仅 crate 内测试用；`McpTool::run` 直接调 `shadow_sanitize::sanitize_for_model_context`，绕过 `sanitize_for_context`）。spec 161 把 `sanitize_for_context` 写作「库内单源」，但真正的生产路径并未经过它——命名与实际消费者脱节。
+- **红线核对**：无 SQLite/嵌入式库、无向量/embedding/语义检索、无 Responses API、无 Ollama/llama.cpp；生产码无 `unwrap()`/`todo!`/`unimplemented!`（`expect` 仅 `catalog.rs:67` 一处不可失败转换，见 MF-8）；`unsafe` 仅 `tests/wiring.rs:1018,1029` 的 HOME 交换（有静态锁串行化 + SAFETY 注释）；`#[allow]` 仅 `wiring.rs:547`、`mock_server.rs:229` 两条 item 级且带 reason，无 file 级放宽；未放宽 lint。
+- **三传输**：stdio / streamable HTTP / SSE 均在 `McpClient` 上完整，握手含强制 `notifications/initialized`（`client.rs:182-200`）；stdio `kill_on_drop` + Drop 收尸（`transport.rs`）；HTTP 解析/常量/URL 全消费 `shadow-protocol` 单源并有 086/087 结构守卫（`src/tests.rs`）。
+- **033 咽喉点**：`orchestrator.rs:668-669`（Ok 臂）与 `:711-712`（Err 臂）对 `external_output` 工具无条件清洗；`McpTool`/`McpResourceTool` 均声明 `external_output: true`（`tool.rs:88`、`resource_tool.rs:111,144`）。
+- **单源 HTTP**：SSE TLS 信任面走 `shadow_protocol::http::tls_client_config()`（`#[cfg(not(test))]`，`transport.rs`），无第二份 `ClientConfig`。
+- **077/164 咽喉点**：`register_mcp_tools`/`register_from_catalog`/`register_mcp_resource_tools` 全走 `register_extension_replacing`；内建拒名、低层接管具名上报（`test_collision_does_not_overwrite_builtin`、`test_resource_tool_name_collision_warns`）。
+- **审批管线**：`McpTool::run` 在任何 server 请求前评估 `PermissionGate`（`tool.rs:117-135`），Deny/Ask 均阻断；测试 `test_mcp_tool_uses_permission_pipeline`/`test_mcp_tool_call_permission_gated`。资源双工具按 226 决策为只读面（同 read/grep），不过门。
+- **226 反向分发**：`FrameHub::route_frame` 单点路由（带 `method` 帧分发、响应帧按 id），结构守卫 `test_frame_classification_single_source` 钉三读点；`test_stdio/http/sse_roots_list_answered`、`test_unknown_server_request_method_not_found`、`test_stdio_roots_list_string_id_answered`、`test_http_answer_post_stall_does_not_delay_response`、`test_http_answer_body_frames_routed` 全部覆盖。
+- **目录与 186**：并发上限常量 4、注册序=声明序、单一 deadline、T0 保留位、指纹 golden、孤儿回收、握手后核对（含不可落地名/定义漂移两收严面）均有测试见证。
+- **失败降级**：单 server 连不上/超时/握手失败只产一条 warning 并跳过（`test_mcp_single_server_failure_degrades`、`test_concurrent_wiring_degrades_failed_server_only`）；未配置零开销（`declared_mcp_servers` 返 `None`）。
+- **测试质量**：`src/tests.rs` 结构守卫切分 needle 真实、断言具体；集成测试用真 `TcpListener` 回放真实字节（含 chunked、IPv6、自签 TLS 往返），非 mock-only。
 
-**建议**：删 `webpki-roots`；对只供测试的再导出，或删（测试直接引 `shadow_sanitize`），或让生产路径真正消费（`McpTool::run` 改调 `sanitize_for_context`），避免出现「有名字没消费者」的第二套入口。
+## 7. 建议优先级
 
-### MC-13（P3）`initialize` 的 notify 错误重包，且该守卫不覆盖 client.rs
+1. **MF-1**：先修（P1，生产可达、违反 033「恰一对边界」），与 shadow-sanitize 复审 NEW-1 合并决策；补真 orchestrator 回归。
+2. **MF-3 + MF-4**：226 新代码的两处实质稳健性问题——落地关键路径延迟与闭锁竞态；MF-4 修法小而确定，MF-3 需契约留痕。
+3. **MF-2**：`from_label` 穷尽化，闭合 MC-4 声称已封死但实际未封死的静默腐烂面。
+4. **MF-5 + MF-6 + MF-7**：warning kind 单源/文档、死 API 收窄、去文本手术，一次做完。
+5. **MF-8 + MF-9**：生产 `expect` 口径归真、未知 scheme endpoint 具名拒绝。
+6. 第 3/4/5 节其余优化（按收益）：prompts 预算分账、反向应答 POST 读体、`McpResourcesHub` 锁口径统一。
 
-`client.rs:152-166`：
+## 8. 设计与实现差距（2026-10-04 补审）
 
-```rust
-self.transport.notify(&self.server, &notification).await
-    .map_err(|error| McpError::Transport {
-        server: self.server.clone(),
-        message: format!("sending `{NOTIFICATION_INITIALIZED}` failed: {}",
-            error.to_string().replace(&format!("`{}`: ", self.server), "")),
-    })?;
-```
+**一句话结论**：012/226 的三传输、resources/prompts/roots、反向请求分发设计面已全部落地，sampling/elicitation 由设计显式另立（不属差距）；真正的设计-实现差距只有两处——MF-1 破坏 033「恰一对数据边界」不变量，MF-3 使 226「prompts 顺取不停摆工具接线」在落地关键路径上仍未兑现。
 
-这正是 089 明令封死的模式（「`error.to_string()` 塞回 `McpError::Transport` 的重包模式」），随后还有一次基于字符串的 server 前缀剥离。今日无害——notify 在三个传输上都只可能产出 `Transport` 类错误（stdio 写失败 / `post_json` 失败）——所以分类未被实际丢失；但 089 的结构守卫 `test_sse_error_pipe_no_rewrap`（`src/tests.rs:371-395`）只切 `impl SseTransport` 区段扫描，管不到 client.rs，于是「结构化错误保留分类」这条不变量只在 SSE 面有守卫。`error.to_string().replace(..)` 的文本手术也脆弱（依赖错误文本恰好含 `` `name`: ``）。
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| HLD §1.2 crate 表（`shadow-mcp`：MCP 客户端（3 传输））+ PRD §6.2:289 | stdio / streamable HTTP / SSE 三传输 | 三传输已实现（`transport.rs` 单文件），SSE 方言单源判定 | 一致 | `crates/shadow-mcp/CLAUDE.md:1`；`crates/shadow-mcp/src/wiring.rs:109` |
+| PRD §6.2:289；226 意图与已定决策 | resources 模型面双工具 `ListMcpResourcesTool` / `ReadMcpResourceTool`（CC 逐字命名、只读、server 能力门、blob 落盘帽） | 已实现 | 一致 | `crates/shadow-mcp/src/resource_tool.rs:187,218`；`crates/shadow-mcp/src/lib.rs:38` |
+| PRD §6.2:289；226 已定决策 | prompts 注册为 `mcp__<server>__<prompt>` 斜杠命令（能力门、分页、参数位次） | 已实现 | 一致 | `crates/shadow-mcp/src/wiring.rs:339,467`；`crates/shadow-mcp/src/client.rs:317-361` |
+| PRD §6.2:289；226 roots 已定决策 | `initialize` 广告 `roots`（`listChanged=false`）；`roots/list` 应答进程 cwd 的 `file://` URI | 已实现 | 一致 | `crates/shadow-mcp/src/transport.rs:1596`；`crates/shadow-mcp/src/transport.rs:86-101` |
+| 226 已定决策（三传输读架构重构） | server→client 反向请求分发，未知方法答 JSON-RPC `-32601` | 已实现（`FrameHub` + 独立任务分发应答，闭锁立即失败） | 一致 | `crates/shadow-mcp/src/transport.rs:86-101`；`crates/shadow-mcp/CLAUDE.md:8-14` |
+| PRD §6.2:289；226 意图/边界 | sampling 与 elicitation 明确排除、另立后续合约 | 未实现，且 client `initialize` 不广告 sampling/elicitation；mock 以 `sampling/createMessage` 探 `-32601` | 设计已排除（另立） | `specs/shadow-226-mcp-client-capabilities.spec.md:86,94`；`doc/prd.md:289`；`crates/shadow-mcp/src/transport.rs:1596`；`crates/shadow-mcp/src/bin/mock_server.rs:221,328` |
+| 226 已定决策（2026-10-01 修订） | prompts 顺取**移出** 186 共享 deadline、独立预算，「绝不停摆该 server 的工具接线」 | `enumerate_prompts` 仍在 `handshake_all` 的 `Ok(Ok(wired))` 臂内被 await，`join_all` 要等全部 future（含 prompts 列举）返回；广告 prompts 但 `prompts/list` 挂起的 server 可让**全部** server 的工具注册延迟至多 1×`connect_timeout` | 偏离/部分实现 | `crates/shadow-mcp/src/wiring.rs:385-387,462`；落地在其后：`crates/shadow-cli/src/run.rs:1363,1376` |
+| 226「清洗纪律」+ 033「恰一对数据边界」 | MCP 输出经 033 清洗后，编排器数据边界咽喉点幂等包裹、不豁免 | 不可信 MCP 输出含 findings 时 `tool.rs:176` 在 canonical 前缀之上再叠一行归因前缀 → `is_data_block_wrapped` 只认单前缀形态 → `orchestrator.rs:668` 二次包裹成 4 行 `<external-data>` | 偏离 | `crates/shadow-mcp/src/tool.rs:176`；`crates/shadow-sanitize/src/lib.rs:79-86`；`crates/shadow-core/src/tools/orchestrator.rs:668` |
 
-**建议**：这里直接透传 `error`（或派生 `Clone` 后改 server 字段，与 `fill_server` 同法），不要经 `to_string()`；若保留文本手术，至少把守卫扩到 `client.rs` 的 `initialize`。
+### 明确 deferred / excluded（非差距）
 
-### MC-14（P3）SSE 方言判定无单源
-
-`wiring.rs:87-96` 的 `McpServerReport::transport_label` 与 `wiring.rs:200-202` 的 `to_server_config` 各写一份 `url.starts_with("sse://") || url.starts_with("sse+tls://")`。前者决定 `/mcp` 面板与 rpc 报告里的 transport 标签，后者决定真实 dial 的传输种类；`transport_label` 的文档称「the same … split the dial itself uses, so the label can never disagree with the wire」——但**没有**共享常量或函数，两处漂移即标签与真实连接不一致（新增第 4 种方言时最容易漏改一处）。
-
-**建议**：抽 `fn is_sse_dialect(url: &str) -> bool` 单源，两处共用。
-
-### MC-15（P3）`CLAUDE.md` 验证命令覆盖不全
-
-```bash
-cargo test -p shadow-mcp --test transports      # 只跑 36/75
-cargo clippy -p shadow-mcp --all-targets
-agent-spec lifecycle --code crates/shadow-mcp specs/shadow-012-mcp-client.spec.md
-```
-
-`--test transports` 漏掉 `tests/wiring.rs`（25 条，覆盖 161/183/186 全部接线与目录缓存场景）与 `src/tests.rs` 内联单测（14 条，含全部结构守卫 `test_frame_classification_single_source` / `test_sse_error_pipe_no_rewrap` / `test_transport_url_parsing_single_source` / `test_sse_reconnect_budget_single_source` / `test_http_consts_single_source` 与 `test_response_frames_body_mode_family`）。即照文档跑，spec 089 的帧分类守卫一条都不会执行。另外 lifecycle 只点名 012，crate 实际承担 078/083/087/089/161/183/186。CLAUDE.md 的信任描述「`trusted` 输出仍过边界隔离（`McpTrust`）」里的 `McpTrust` 是 shadow-sanitize 的死枚举（见 shadow-sanitize 审核 SN-1），且与 MC-5 的真实语义不符。
-
-**建议**：改为 `cargo test -p shadow-mcp`（75 条全跑），lifecycle 列出本 crate 的全部 spec。
-
-## 通过的检查项
-
-- **红线**：无 SQLite / 向量检索 / Responses API / 本地模型；生产码无 `unwrap()` / `todo!()` / `unimplemented!()` / `expect()`（`expect`/`unwrap` 仅在 `src/tests.rs` 与 `tests/`）；`#[allow]`/`#[expect]` 零；`unsafe` 仅出现在 `tests/wiring.rs:1004,1015` 的 `HOME` 交换（有静态锁串行化 + SAFETY 注释，与 sanitize/ssh 测试同款纪律）。TLS 信任面单源走 `shadow_protocol::http::tls_client_config`，`#[cfg(not(test))]` 与测试注入分离干净（`transport.rs:1109-1130`）。
-- **实跑**：`cargo test -p shadow-mcp` = 14（lib 内联）+ 36（transports）+ 25（wiring）= **75 passed / 0 failed**；`cargo clippy -p shadow-mcp --all-targets` 零警告零错误。
-- **spec 场景名**：8 份 spec 的全部 `过滤:`/`测试:` 名（含跨 crate 的 `test_rpc_mcp_servers_increment`、`test_pty_mcp_panel_opens_navigates_and_closes`、`test_mcp_env_credentials_redacted_in_display` 等）在工作区**逐条命中**，无悬空。
-- **078 生命周期五缺陷**：`notifications/initialized` 握手（`client.rs:146-166`）、`kill_on_drop(true)` + `Drop` 收尸（`transport.rs:103,244-251`）、chunked/状态码/上限的 `post_json`（经 `shadow_protocol::http` 单源）、两条无界读路径封顶（`read_line_limited` / head 上限）、SSE 断流重连——全部在位且有对应测试。
-- **083/087/089 修复链**：单请求重连预算 1（签名携带 `budget`，有 `test_sse_reconnect_budget_single_source` 结构守卫）、POST 已发出不重投（`test_sse_no_duplicate_post_after_reconnect` 计数断言 POST=3）、重连全程单窗口有界（`test_sse_reconnect_hang_bounded`）、id + `method` 双条件跳过（三传输统一）、SSE 错误码保真（`fill_server` 只改 server 名，`test_sse_error_pipe_no_rewrap` 守卫）、authority verbatim（Host 头与 `message_url` 的 IPv6/端口用例）。
-- **单源纪律**：HTTP 解析/常量（`MAX_HEAD_BYTES`/`MAX_BODY_BYTES`）与 URL 解析（`parse_url`）全部消费 `shadow-protocol`，并有 086/087 两条「不得本地重定义」守卫；清洗走 `shadow_sanitize::sanitize_for_model_context`（`tool.rs:20` 的包装)；归因前缀复用 `SUSPICIOUS_CONTENT_PREFIX` 词干常量，与 shadow-sanitize 的包裹识别守卫拼写同源。
-- **077 注册守卫**：`register_mcp_tools` 只走 `register_extension`，冲突返回跳过的名字（`test_collision_does_not_overwrite_builtin` 断言内建 `read` 不被替换、guard 报回 `read`）；`register_from_catalog` 的 `is_none()` 判定与 `register_extension` 的 `Option<String>` 语义一致（读过 `shadow-core/src/tools/mod.rs:872-889` 核对）。
-- **审批管线**：`McpTool::run` 在任何服务器请求之前评估 `PermissionGate`，`Deny`/`Ask` 都以 `ToolError::PermissionRequired` 阻断（`tool.rs:133-146`），有 `test_mcp_tool_uses_permission_pipeline`（AskGate）与 `test_mcp_tool_call_permission_gated`（Deny）覆盖——不绕过审批这条 012 硬边界成立。
-- **失败降级**：单 server 连不上/超时/握手失败只产一条 `McpWiringWarning` 并跳过，其余照常（`test_mcp_single_server_failure_degrades`、`test_mcp_connect_timeout_classified`、`test_concurrent_wiring_degrades_failed_server_only`）；未配置零开销（`declared_mcp_servers` 返回 `None`）。
-- **186 并发面**：`Semaphore(MCP_CONNECT_CONCURRENCY=4)` + `join_all`，注册严格按声明序（`test_wire_mcp_servers_concurrent_declaration_order` 用 `--startup-delay` 让 s2 最后完成仍保序）、并发上限实测（`test_mcp_connect_semaphore_caps_concurrency` 断言 `PEAK <= 4` 且 `> 1`）、结构守卫（`test_guard_mcp_wiring_concurrency_limited`）——并发化本身干净。
-- **T0 目录保留位**：`start_mcp_background_wiring`（`run.rs:1428-1435`）在生产路径上真实读目录并 `register_from_catalog`；保留位工具的 `run` 在未落地时报「server X is not reachable yet (handshake pending or failed)」而非 panic（`test_reserved_tool_reports_unreachable_before_landing`）。
-- **测试质量**：`src/tests.rs` 的结构守卫（086 常量单源、087 URL 单源、089 首行嗅探封死 + method skip + 错误不重包、083 预算签名）切分 needle 真实、断言具体；SSE/HTTP/TLS 集成测试用真 `TcpListener` 回放真实字节（含 chunked 非 UTF-8 边界切分、`[::1]` IPv6、自签证书 TLS 往返），非 mock-only。
-
-## 建议优先级
-
-1. **MC-1**：先修——它是唯一「注释与决策都说保留了、实际分支不可达」的确定性缺陷，改法小（去掉判据里的 `is_ok()`），并要求一条「非 JSON 单帧体 → `malformed response`」的断言补齐 089 场景覆盖。
-2. **MC-2 + MC-9**：一起决定。目录缓存的陈旧面是当前最实质的正确性风险（整会话错工具表），需要么补握手后核对，要么在文档里把「detected by post-handshake verification」删掉并接受陈旧语义。指纹稳定性（MC-9）是同一决策的一半。
-3. **MC-3**：合并成一个 deadline；顺带把守卫测试的上界收紧到能区分 1× 与 2×。
-4. **MC-4 + MC-5**：两条都是「机制在、语义不在」的接线缺口，且**需要与 shadow-sanitize 的信任分级决策一起做**（MC-5 的修法取决于 `McpTrust` 的去向）。MC-4 若选「补生产者」，正好给 MCP 一个可审计的失败面。
-5. **MC-6**：安全向的防御加深，成本低（拒绝 https 会话下的绝对明文 endpoint）。
-6. MC-7 / MC-8 / MC-10 / MC-11 / MC-12 / MC-13 / MC-14 / MC-15：清尾，一次做完（死 API、家目录单源下沉、目录回收、超时可配置化、依赖与仅测试导出、错误透传、方言单源、CLAUDE.md 与 spec 清单）。
+| 设计出处 | 设计面 | 性质 |
+| --- | --- | --- |
+| 226 已定决策（2026-09-30 实证修订）：56 | GET 事件流面推迟，反向请求经 POST 响应体帧到达 | 明确 deferred（真流式 HTTP 客户端原语到位再落） |
+| 226 排除范围:95 | `notifications/roots/list_changed` 发送与 resources 变更订阅（`notifications/resources/updated`） | 明确 excluded |
+| 226 排除范围:96 | server prompts 会话内热刷新（list_changed 后重取） | 明确 excluded（与 012/186 会话内固定同形） |
+| 226 排除范围:97 | MCP resources LRU 缓存（CC fetchResourcesForClient 形态） | 明确 excluded（v1 每次调用现取） |
+| 226 边界 | 不新增 wire 事件词汇（会话 JSONL schema 不 bump） | 约束，非差距 |

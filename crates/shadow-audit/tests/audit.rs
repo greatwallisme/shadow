@@ -136,6 +136,82 @@ fn test_audit_sensitive_fields_sanitized() {
 }
 
 #[test]
+fn test_audit_inline_credentials_in_values_redacted() {
+    // AU-1 (2026-10-04 third-party review): an inline credential riding a
+    // NON-sensitive leaf key (a bash command under `args`, a header under
+    // `input`) previously reached the audit summary verbatim — the key walk
+    // only matched sensitive KEY names. The value-level pass (the same
+    // `sanitize_text` the rollout export applies to tool arguments) scrubs
+    // the credential fragment inside the string.
+    let args = json!({
+        "args": "curl -H 'Authorization: Bearer sk-live-secret' https://x",
+        "input": "api_key = sk-inline-secret",
+        "keep": "ordinary command -v bash"
+    });
+    let sanitized = sanitize_value(&args);
+    assert!(
+        !sanitized.to_string().contains("sk-live-secret"),
+        "the bearer token inside the command string is scrubbed: {sanitized}"
+    );
+    assert!(
+        !sanitized.to_string().contains("sk-inline-secret"),
+        "the inline key=value credential is scrubbed: {sanitized}"
+    );
+    assert_eq!(sanitized["keep"], json!("ordinary command -v bash"));
+
+    // The projection path: the summary never leaks the inline credential.
+    let call = event(
+        1,
+        EventKind::ToolCall {
+            call_id: "c1".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: args,
+        },
+    );
+    let record = project(&call).expect("audited");
+    assert!(
+        !record.summary.contains("sk-live-secret") && !record.summary.contains("sk-inline-secret"),
+        "the audit summary leaks an inline credential: {}",
+        record.summary
+    );
+}
+
+#[test]
+fn test_audit_error_event_summary_carries_kind_and_message() {
+    // AU-2 (2026-10-05 review of this batch): the Error family is
+    // audit-admitted but its summary used to be EMPTY — the SS-1
+    // `ssh_host_key` warnings exported with no message. The summary is the
+    // TUI/rollout spelling through value-level redaction.
+    let err = event(
+        1,
+        EventKind::Error {
+            kind: "ssh_host_key".to_owned(),
+            message: "unverified host key for prod-host".to_owned(),
+        },
+    );
+    let record = project(&err).expect("audited");
+    assert_eq!(
+        record.summary, "ssh_host_key: unverified host key for prod-host",
+        "the error summary carries kind and message: {}",
+        record.summary
+    );
+    // A credential fragment inside the message is redacted.
+    let leaky = event(
+        2,
+        EventKind::Error {
+            kind: "provider_auth".to_owned(),
+            message: "rejected api_key=sk-inline-secret".to_owned(),
+        },
+    );
+    let record = project(&leaky).expect("audited");
+    assert!(
+        !record.summary.contains("sk-inline-secret"),
+        "the error message is value-redacted: {}",
+        record.summary
+    );
+}
+
+#[test]
 fn test_audit_failure_non_blocking() {
     // A path that cannot be created (a file used as a directory component)
     // forces an append failure; the outcome carries the failure text and

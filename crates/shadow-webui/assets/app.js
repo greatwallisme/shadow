@@ -428,11 +428,6 @@
         closeAssistantBlock();
       } else if (event.type === "error") {
         appendEvent("error", (kind.kind || "error") + ": " + (kind.message || ""));
-      } else if (event.type === "suspicious_content") {
-        appendEvent(
-          "info",
-          "suspicious content from " + (kind.source || "?") + ": " + (kind.findings || []).join(", ")
-        );
       } else if (event.seq !== undefined) {
         appendEvent("info", "[" + event.seq + "] " + event.type);
         closeAssistantBlock();

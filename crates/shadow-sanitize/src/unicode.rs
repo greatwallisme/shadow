@@ -32,7 +32,7 @@ impl Report {
         self.findings.is_empty()
     }
 
-    /// Flat labels for event payloads (`suspicious_content.findings`).
+    /// Flat labels for findings prefixes (`[suspicious content stripped: …]`).
     #[must_use]
     pub fn finding_labels(&self) -> Vec<String> {
         self.findings
@@ -175,8 +175,8 @@ pub fn invisible_findings(text: &str) -> Vec<Finding> {
 /// Strips all invisible / deceptive characters from external text.
 ///
 /// Everything else passes through unchanged. The returned [`Report`]
-/// records what was removed so callers can emit `suspicious_content`
-/// events.
+/// records what was removed so callers can prefix the findings over the
+/// wrapped block.
 #[must_use]
 pub fn strip_invisible(text: &str) -> Report {
     let findings = invisible_findings(text);

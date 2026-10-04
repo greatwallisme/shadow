@@ -1,213 +1,250 @@
-# 审核报告：shadow-core / tooling 面（`src/tooling/`）
+# 审核报告：shadow-core / tooling 面（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-23 |
-| 审核方式 | 静态逐行审查（`tooling/mod.rs` 生产段 1–3486 行 + `image.rs` 全 203 行 + `search_hint.rs` 全 290 行）＋ 合约比对（006/052/122/127/133/156/157/181/206/218，及跨面 043/032/033）＋ 定点实证（`/tmp` 外部探针工程以 path 依赖调用 `shadow-core` 公开 API 复现，跑完即删；仓库内未写入任何代码）＋ 模块测试实跑 |
-| 审核范围 | `crates/shadow-core/src/tooling/`：`mod.rs`（生产 3486 行／共 8715，其中 3487 起为 `mod tests`）、`image.rs`（203）、`search_hint.rs`（290）。跨面只核对装配/消费点：`tools/mod.rs`（registry、`ToolContext`、预算常量）、`tools/orchestrator.rs`（sanitize chokepoint、image reference 投影）、`tools/ask.rs`（`AskUserQuestionTool` 注册位）、`shadow-sandbox`（`check_path`）、`shadow-sanitize` |
-| 参照合约 | 006（工具系统，本面主合约）+ 157（grep 内核）+ 218（glob 语义）+ 181（图片输入）+ 156（web 工具）+ 122/127/133（子进程输出/截止阀）+ 206（Minimal 工具面）+ 032/033/043/052 |
-| 测试基线 | `cargo test -p shadow-core --lib 'tooling::'` → **147 passed / 0 failed**（隔离单跑 9.91s）。本报告所有结论均在绿基线上成立 |
-| 未做 | 未跑全量 `cargo test`/`clippy`/`agent-spec lifecycle`；未审 `tools/` 编排本体与 `agent` 循环（仅核对其与 tooling 的接口）；未用真实 SSH/HTTP 上游（web/ssh 适配器以既有脚本会话/seam 断言为准）；sandbox 隔离模式的符号链接逃逸只做静态推断（TL-8 标"待核实"） |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前生产代码 + 旧 finding 逐条复核 + 跨面装配/消费点核对；未跑 cargo） |
+| 规模 | `tooling/mod.rs` 10159 行（生产 1–3813，`#[cfg(test)] mod tests` 3814–10159）＋ `image.rs` 226 ＋ `search_hint.rs` 313；生产合计约 4352 行。`tooling/tasks/`、`tooling/tasks.rs`（879）不在本轮范围 |
+| 参照合约 | 006（主）+ 157 / 218 / 181 / 156 / 122 / 127 / 133 / 206 / 032 / 033 / 043 / 052 + 232（/add-dir 沙箱扩根）；跨面 121/124（ssh）、204/225（写闸）随读 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁（build/clippy/test）与 `agent-spec lifecycle`；未审 `tooling/tasks*` 任务工具族本体、`tools/orchestrator.rs` 编排主体（仅核对其与 tooling 的接口：sanitize chokepoint、image reference 投影、spill 计数）、`agent` 主循环、shadow-cli 装配；未用真实 SSH/HTTP 上游（仅静态核对 seam）；未构造隔离沙箱环境实证 232 附加根与符号链接交互（仅静态） |
 
-**严重度定义**：P1 = 合约违反 / 崩溃 / 持久化数据错误，且已在生产装配路径上可达；P2 = 明确缺陷（行为错误、合约违背或内存/安全面缺口），有实证或强代码依据；P3 = 健壮性 / 合约-实现漂移 / 能力声明失真；P4 = 卫生 / 一致性 / 待定夺。
+## 0. 结论摘要
 
-## 结论
+工具实现的主干依旧扎实：注册序字节稳定由测试钉住；子进程收集仍单源 `collect_child_output`（cap latch 不杀、deadline 才杀、`drain_deadline` 先于 spawn 锚定，122/127/133 语义与注释一致）；四层编排公共面（`def`/`checked_path_in_bounds`/`gate_permission`/`sanitize_external`）收敛；`read` 图片三级防线与 181 逐条对得上；web 工具 scheme 前置拒绝、状态码先于 content-type、错误体有界。
 
-工具实现的**主干是扎实的**：注册顺序字节稳定由测试钉住（`test_builtin_tools_registered_in_order`/`test_registration_order_stable`）；四层编排的公共面（`def`/`checked_path`/`gate_permission`/`sanitize_external`）收敛得干净；子进程收集是单源 `collect_child_output`（cap latch 不杀、deadline 才杀、`drain_deadline` 先于 spawn 锚定，122/127/133 语义与注释一致）；SSH 走"先校验后拨号"，session 失败不缓存、坏连接驱逐；web 工具的 URL scheme 前置拒绝、状态码先于 content-type、错误体有界截断；图片管线与 181 的像素帽/字节帽/质量阶梯/preflight 逐条对得上；todo 的两格式迁移、原子写（temp+fsync+rename）、`read_todos_pure` 不写盘都到位。
-
-问题集中在两处**"量纲/边界"面**与若干**合约-实现漂移**：
-
-1. **grep 的"累积止损"预算是按文件而非全树累积**（TL-1）：合约 157 明文要求"命中收集到 `SINGLE_RESULT_LIMIT_CHARS` 即停……防大树宽 pattern 下工具返回前内存无界增长（OOM 前科）"，实现却每个文件新建一个满额 sink。实证：20 个文件各约 5 KB 命中 → 工具返回 **139872 字符**，既无截断尾注也远超 50 K 限额。覆盖该决策的测试只造了单文件，掩盖了多文件面。
-2. **`apply_patch` 把整文件 CRLF 归一化为 LF**（TL-2）：`apply_line_patch` 用 `content.lines()` 切分（`lines()` 会吞掉行尾 `\r`）再以 `"\n"` 回拼，未触及的行也被改。实证：`"alpha\r\nbeta\r\ngamma\r\n"` 经 `-beta/+BETA` 后落盘为 `"alpha\nBETA\ngamma\n"`。`edit` 面用 `replace` 保字节，两者不一致。
-
-其余为能力声明失真（TL-3：Minimal 剖面 `read` 的提示宣称存在"line range"参数，schema/实现都没有）、CRLF parity 缺口（TL-4）、`read` 缺体积上限（TL-5）与一致性/卫生项（TL-6～TL-10）。**未发现 P1**：无正常路径可达的 panic / 持久化损坏。（TL-2 若判为"改写用户文件内容"，可上调为 P1 边缘——见该条讨论。）
-
-本面**不存在缓存前缀稳定性类风险**：工具表顺序、描述文本（`search_hint` 只在 Minimal 换、Full 面字节稳定）都由固定插入序与守卫测试钉住。
+**旧报告 10 条 finding 本轮逐条复核，全部已修复（TL-5 主体修复，FIFO 面留一条新残留 N3）**：TL-1 预算已改为全树共享、TL-2 已按行保留 CRLF、TL-3 已补 `offset`/`limit` 并把 hint 对齐 schema、TL-4 转义改按奇偶、TL-5 已加文本读取帽并拒绝字符/块设备、TL-6 `ls` 已排序、TL-7 跳过项已携带成因、TL-8 已做 `resolve_for_boundary` + 沙箱复检、TL-9 已入合约并有用例、TL-10 图片 meta 已在构造点过 `sanitize_trusted_content`。**本轮未发现 P1/P2**：无正常路径可达的 panic / 持久化损坏 / 合约硬违反。新发现 9 条，集中在两处「无源头上限」（glob 结果、FIFO 读取）、一处 156 输出形状漂移与若干卫生/可诊断性项。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| TL-1 | **P2** | grep 目录模式的累积止损预算按文件重置，非全树累积：宽树 × 中等命中面下工具返回量无界（实证 20 文件 → 139872 字符、无截断尾注），违背 157 "累积止损防 OOM" 决策 | `tooling/mod.rs:749-758`、`:1011`、`:1062-1065` |
-| TL-2 | **P2** | `apply_patch` 经 `str::lines()` + `"\n"` 回拼，把**整文件** CRLF 归一化为 LF（含未触及行）；`edit` 面不如此，二者不一致（实证 `alpha\r\nbeta\r\ngamma\r\n` → `alpha\nBETA\ngamma\n`） | `tooling/mod.rs:1742-1791` |
-| TL-3 | P3 | Minimal 剖面 `read` 的 search hint 宣称 "optionally by line range"，但 read 的 schema 仅 `path`、全剖面描述与实现均无行范围语义——模型可见的错误能力声明 | `tooling/search_hint.rs:42`；`tooling/mod.rs:556-575` |
-| TL-4 | P3 | `adapt_pattern_anchors` 的转义态在连续两个反斜杠后不归零：`\\$`（"行尾反斜杠"的自然写法）不被改写为 `\\\r?$`，CRLF parity 缺口（实证 LF 命中 / CRLF 不命中）；锚点表测试未覆盖该形态 | `tooling/mod.rs:848-883`；测试 `:5723` |
-| TL-5 | P3 | `read` 文本路径无任何体积上限（图片路径有 64 MiB preflight 帽）：巨型文本文件整体读入内存可 OOM；非规则文件（字符设备）走专用线程 `read_to_end`，`Unblock` 对 `/dev/zero` 类设备无效 → 线程泄漏 + 内存持续增长 | `tooling/mod.rs:468-516` vs `:527-552` |
-| TL-6 | P4 | `ls` 输出未排序（`read_dir` 目录序随文件系统漂移），与 glob 2026-09-22 修订确立的确定性排序取向不一致，且无测试钉住 | `tooling/mod.rs:673-691` |
-| TL-7 | P4 | grep 单文件搜索错误降级为跳过时丢弃真实成因（`let _ = err;`）：尾注只标 `unreadable`，EACCES/EIO 无从区分，削弱 157 "跳过不致命" 的可诊断性 | `tooling/mod.rs:1018-1024` |
-| TL-8 | P4（待核实） | 符号链接边界不对称：grep/glob 已按 157/218 评审修订对根 `canonicalize` 并复检沙箱，read/edit/write/apply_patch 仍走词法 `checked_path` 后直接跟随符号链接。隔离模式（bwrap）有 OS 兜底，词法边界本身可被链接绕过——是否需对齐待定 | `tooling/mod.rs:164-181` vs `:1099`、`:1234` |
-| TL-9 | P4（待定夺） | 状态类文件工具（edit/write/apply_patch/todo）只把 `Deny` 当阻断，`Ask` 直接放行：默认 Ask 策略下模型可无审批改文件，而 bash/ssh 会 park。代码注释自认有意，但未见合约背书 | `tooling/mod.rs:174-199` vs `:1945-1960`、`:2224-2240` |
-| TL-10 | P4 | 图片分支的 meta 文本（含 `path.display()`）在 orchestrator 走 image reference 的 early-return 面，绕过 033 sanitize chokepoint（"kept verbatim"）；文本路径虽有下游清洗，narrative 上该面是唯一未过清洗的模型可见串 | `tooling/image.rs:139-150`；`tools/orchestrator.rs:476-525` |
+| N1 | P3 | 本轮新发现：`web_search` 多结果缺「条目间单空行」，与 156 明文形状漂移 | `tooling/mod.rs:3183-3193`；spec 156:100 |
+| N2 | P3 | 本轮新发现：`glob` 无源头累积止损，大树 `**` 下 `Vec<String>` 无界（grep 有同族帽，glob 没有） | `tooling/mod.rs:1871,1922` vs `:1242` |
+| N3 | P3 | 本轮新发现：FIFO 读取面（`read`）无字节帽，写者无穷时内存无界至工具超时；drop 解锁仅在无其他写者时产生 EOF | `tooling/mod.rs:618-635,770-771` |
+| N4 | P4 | 本轮新发现：`arg()` 硬编码 `tool: "?"`，模型可见 `invalid arguments for tool ?: …` | `tooling/mod.rs:156-162`；`tools/mod.rs:93` |
+| N5 | P4 | 本轮新发现：Minimal 剖面 edit/write 的 `search_hint` 丢掉「先 read」前置条件，模型首次报错才得知 | `search_hint.rs:66-74` vs `mod.rs:1976,2108` |
+| N6 | P4 | 本轮新发现：grep 的 TRUNCATION_NOTE / 跳过尾注不计入剩余预算，可与近满命中叠加越过 `SINGLE_RESULT_LIMIT_CHARS` 触发 spill | `tooling/mod.rs:1242` vs `:1592-1615` |
+| N7 | P4 | 本轮新发现：grep 单文件中途出错时，sink 里已收集的部分命中被丢弃（Err 臂直接 `continue`，不回写） | `tooling/mod.rs:1463,1471-1477` |
+| N8 | P4 | 本轮新发现：`probe_dimensions` 仅取前 88 base64 字符（≈66 字节），常见带 EXIF 的 JPEG 探测失败回落常数；仅 PNG 有用例 | `image.rs:78-79`（用例在 `agent/mod.rs:1925`） |
+| N9 | P4 | 本轮新发现：图片先全量 decode 再套像素帽，解码分配只受 image 默认 512 MiB `max_alloc`（非严格）兜底，未显式收紧 | `image.rs:94,104-109` |
 
-## 详细发现
+旧 finding：**仍存在 0 条**（详见 §1）。
 
-### TL-1（P2）grep 目录模式的"累积止损"实为按文件重置，全树返回量无界
+## 1. 旧 finding 复核
 
-合约 157 的对应用户决策原文（`specs/shadow-157-m4-grep-ripgrep-kernel.spec.md`）：
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
+| --- | --- | --- | --- |
+| TL-1 | grep 累积止损按文件重置，全树返回量无界 | **已修复** | `GrepSink` 持共享 `remaining: &'a mut usize`（`mod.rs:1190,1197-1201`）；扣除在 `:1242`；`grep_walk_sync` 单一份 `let mut remaining`（`:1429`），跨文件耗尽即 `break`（`:1516`）；用例 `test_grep_tree_wide_budget_stops_across_files`（`:6420`）——每文件均远低于限额、仅全树累计触发止损 |
+| TL-2 | `apply_patch` 把整文件 CRLF 归一化为 LF | **已修复** | 新 `split_file_lines` 保留每行终止符（`:2291`）、`resolve_line_endings` 左到右继承（`:2326`）、`apply_line_patch` 已不用 `str::lines` 回拼（`:2371`）；用例 `test_apply_line_patch_preserves_crlf_line_endings`（`:5622`）断言 `alpha\r\nbeta\r\ngamma\r\n` 保留 |
+| TL-3 | Minimal `read` hint 宣称不存在的 line range | **已修复** | `read` schema 增 `offset`/`limit`（`mod.rs:934`）、`optional_line_number`（`:683`）；hint 现与实现一致（`search_hint.rs:41-43`）；用例 `test_read_line_range_window`（`:6485`） |
+| TL-4 | `adapt_pattern_anchors` 连续反斜杠后转义态不归零，`\\$` CRLF parity 缺失 | **已修复** | 转义态改按奇偶：`prev_backslash = c == '\\' && !prev_backslash`（`:1299-1332` 内，具体 `:1327`）；锚点表补 `(r"\\$", r"\\\r?$")`（`:7189`） |
+| TL-5 | `read` 文本路径无体积上限；字符设备泄漏读线程 | **主体修复 / FIFO 面残留** | 新 `MAX_TEXT_READ_BYTES`（`:683`）、`read_text_bounded`（`:754-807`）元数据先拒超帽、字符/块设备显式拒绝（`:759-780`）、窗口字节预算（`:847-903`）；用例 `test_read_oversize_text_preflight_rejected`（`:6548`）、`test_read_char_device_rejected`（`:6583`）、`test_read_line_window_byte_budget`（`:6927`）。**残留**：FIFO 面 `read_file_cancellable` 仍 `read_to_end` 无帽（`:618-635`）——见 N3 |
+| TL-6 | `ls` 输出无序 | **已修复** | `names.sort()`（`:1119`）；用例 `test_ls_sorted_lexicographic`（`:6607`） |
+| TL-7 | grep 丢弃单文件错误成因 | **已修复** | Err 臂 push `format!("{}: {err}", …)`（`:1471-1477`）、walker 臂同形（`:1444-1451`）；用例 `test_grep_unreadable_file_skipped_not_fatal`（`:6336`）断言 `mem: ` 与 `(unreadable)` 并存 |
+| TL-8 | 文件工具符号链接边界不对称（词法检查后直接跟随） | **已修复** | 新 `checked_path_in_bounds`（`:280-305`）+ `resolve_for_boundary`（`:208-278`，含 dangling-link 追链与 hop 上限），read/ls/edit/write/apply_patch 全改用（`:948,1106,1985,2119,2213`）；用例 `test_file_tool_symlink_target_sandbox_rechecked`（`:6629`）、`test_write_dangling_symlink_target_boundary`（`:6771`）、`test_file_tools_keep_lexical_path_for_rules_and_hooks`（`:6827`）、`test_default_mode_dangling_symlink_write_unchanged`（`:6903`） |
+| TL-9 | 状态类文件工具忽略 `Ask` 判定 | **已修复（已入合约 + 用例）** | `gate_permission` 注释明确 deny-only 立场（`:306-323`，`Ask` 直接放行）；用例 `test_state_tools_ask_verdict_proceeds`（`:6722`）同时钉住 edit 放行、bash 同策略 park |
+| TL-10 | 图片 meta 绕过 033 sanitize chokepoint | **已修复** | `image_meta_line` 构造点过 `shadow_sanitize::sanitize_trusted_content`（`image.rs:139-165`）；用例 `test_image_meta_line_trusted_sanitized`（`:6994`）；orchestrator 图片 early-return 仍在（`tools/orchestrator.rs:604-651`）但已非未清洗串 |
 
-> 输出上限数值不自建：……工具内以同一常量做**累积止损**（命中收集到 `SINGLE_RESULT_LIMIT_CHARS` 即停，尾注 `TRUNCATION_NOTE` 标记），防大树宽 pattern 下工具返回前内存无界增长（OOM 前科）……
+## 2. 本轮新发现
 
-实现把预算挂在每个文件的 sink 上：
+### N1（P3）`web_search` 多结果渲染缺「条目间单空行」，与 156 精确形状漂移
+
+`render_search_rows` 在条目之间只 `out.push('\n')` 一次：
 
 ```rust
-// tooling/mod.rs:749-758
-fn new(cancel: Option<&'a Arc<...>>) -> Self {
-    Self { hits: Vec::new(), cancel,
-        budget: crate::tools::SINGLE_RESULT_LIMIT_CHARS,   // ← 每文件满额
-        cancelled: false, over_budget: false, utf8_broken: false }
+// tooling/mod.rs:3183-3193
+for (index, row) in rows.iter().enumerate() {
+    if index > 0 { out.push('\n'); }
+    let _ = writeln!(out, "{}. {}", index + 1, row.title);
+    let _ = writeln!(out, "  {}", row.url);
+    let _ = write!(out, "  {}", row.snippet);   // 无行尾
 }
 ```
+
+上一条的 snippet 行与下一条的序号行之间只有**一个** `\n`，即两条结果相邻成行，没有空行。合约 156 明文要求「条目间单空行」（`specs/shadow-156-m4-web-search-fetch-tools.spec.md:100`），代码注释 `mod.rs:3182` 也自称「one blank line between entries」，实现与之矛盾。现有适配器用例都只喂单条结果（`:9164,9205,9789`），多条面从未被钉住。**建议**：`push_str("\n\n")`（或条目渲染改为前置换行两次），并补一条两条有效结果的精确形状用例。
+
+### N2（P3）`glob` 无源头累积止损，大树 `**` 下结果 Vec 无界
+
+`glob_walk` 把所有命中行收集进 `Vec<String>` 后排序、join，全程无任何 cap：
+
 ```rust
-// tooling/mod.rs:1006-1065（grep_walk_sync 主循环）
-let mut sink = GrepSink::new(cancel);              // :1011 每个 entry 重建
+// tooling/mod.rs:1871
+let mut lines: Vec<String> = Vec::new();
+...
+// tooling/mod.rs:1922-1924
+lines.sort();
+let mut out = lines.join("\n");
+```
+
+grep 因 157 的「OOM 前科」有全树累计止损（`remaining`，`:1242`），glob 是同一 ignore walker 的姊妹工具却无同族帽。编排层 spill 只在工具**返回之后**发生，工具内部累积（尤其 `**` 遍历整仓）在超时前不受 `SINGLE_RESULT_LIMIT_CHARS` 约束；`glob` 走 `spawn_blocking`（`:1734`），per-call 超时丢弃 future 后该 blocking walk 仍继续跑并继续累积。**建议**：给 `glob_walk` 加与 grep 同族的累计止损（复用 `SINGLE_RESULT_LIMIT_CHARS` 与 `TRUNCATION_NOTE`），或据实把「glob 不设帽」写进 218 并说明理由。
+
+### N3（P3）FIFO 读取面（`read`）无字节帽，写者无穷时内存无界
+
+`read_text_bounded` 对非字符/块设备（FIFO 等）走 `read_file_cancellable`，后者在专用线程里 `read_to_end` 进 `Vec`，**无任何量纲上限**：
+
+```rust
+// tooling/mod.rs:618-627
+let _reader = std::thread::spawn(move || {
+    let result = (|| -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::OpenOptions::new().read(true).open(&reader_path)?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;   // 无 cap
+        Ok(out)
+    })();
+    ...
+});
+```
+
+注释（`:754-770`）自认「bounded by its writer」——但写者可以无界。`read <fifo>` 且后台进程持续写入时，内存随写者输出线性增长，直到工具超时丢 future 才由 `Unblock`（`:604-616`）打开 FIFO 结束读取；而 `Unblock` 仅在**没有其他写者**时才能让 reader 见 EOF，多写者场景下专用线程可能永久泄漏。旧 TL-5 已拒绝字符/块设备，FIFO 面是同类问题的残缺。**建议**：在专用线程内按 `MAX_TEXT_READ_BYTES` 有界读（`Read::take(budget)`），超帽即截断/报错；或把 FIFO 面收敛为拒绝（图片面已拒非普通文件）。
+
+### N4（P4）`arg()` 硬编码 `tool: "?"`，模型可见工具名为 `?`
+
+```rust
+// tooling/mod.rs:156-162
+fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, ToolError> {
+    args.get(key).and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "?".to_owned(),      // ← 真实工具名丢失
+            detail: format!("missing string `{key}`"),
+        })
+}
+```
+
+`ToolError::InvalidArguments` 的 Display 为 `invalid arguments for tool {tool}: {detail}`（`tools/mod.rs:93`），orchestrator 在 Err 臂直接 `error.to_string()` 送模型（`tools/orchestrator.rs:714`），于是缺参时模型看到的是 `invalid arguments for tool ?: missing string `path``。read/grep/glob/edit/write/apply_patch/bash/ssh/web_*/task 均经此 helper。**建议**：`arg` 增 `tool: &str` 形参（调用点已各自知道工具名），或在 orchestrator 侧按 `call.tool_name` 覆写 `ToolError::tool`。
+
+### N5（P4）Minimal 剖面 edit/write 的 hint 丢失「先 read」前置条件
+
+`edit`/`write` 的完整描述携带强制前置条件（`mod.rs:1976`、`:2108`），但 Minimal 下被单行 hint 顶替：
+
+```rust
+// search_hint.rs:66-74
+impl SearchHint for EditTool  { fn search_hint ... "Replace an exact string occurrence in a file." }
+impl SearchHint for WriteTool { fn search_hint ... "Write content to a file, overwriting it." }
+```
+
+Minimal 六件套含 edit/write（`search_hint.rs:193-200`），模型在工具表里看不到「先读」要求，直到首次调用被 `check_write` 拒绝（`read_state.rs:72` `File has not been read yet. Read it first before writing to it.`）才得知。206 要求 hint「语义完整可独立阅读」（spec 206 禁止做段）。**建议**：hint 补一句前置（如 `Replace an exact string occurrence in a file (read it first).`），并加一条「hint 覆盖工具强制前置」的守卫测试。
+
+### N6（P4）grep 尾注不计入剩余预算，可与近满命中叠加触发 spill
+
+命中按 `line.chars().count() + 16` 从共享 `remaining` 扣除（`:1242`），但 TRUNCATION_NOTE（`:1592-1595`）与跳过尾注（`:1596-1615`，上限 `cap/4 = 12500` 字符）是**追加**在 `out` 之后、不参与扣减。`+16` 的 over-count 通常留有 headroom（`test_grep_output_budget_via_existing_pipeline` 仅断言 `< limit + 2000`），但少数长命中行（如 10 行 × ~4980 字符）可使实际 `out` 逼近 50000，此时尾注可把结果推过 `SINGLE_RESULT_LIMIT_CHARS`，触发编排层 spill，与 157「源头钉在限额内、零 spill」的决策（spec 157:33-34,294-296）出现边界漂移。**建议**：把尾注字符并入同一预算（渲染尾注前先扣额度），或明确把「note 不占预算」写进 157。
+
+### N7（P4）grep 单文件中途出错时丢弃已收集的部分命中
+
+`sink.hits` 在文件搜索成功后才回写 `outcome.out`；若 `search_path` 返回 Err（读错误中途发生），Err 臂直接 `continue`，此前 `sink` 里的命中一并丢弃：
+
+```rust
+// tooling/mod.rs:1463,1471-1477
+let mut sink = GrepSink::new(cancel, &mut remaining);
 let search_result = searcher.search_path(&matcher, entry.path(), &mut sink);
-...
-for hit in sink.hits { writeln!(outcome.out, ...) } // 结果累加进全树的 outcome.out
-if sink.over_budget { outcome.over_budget = true; break; }  // :1062 只在"单文件"耗尽时止损
-```
-
-`outcome.out` 是跨文件累加的 `String`，唯一能让整树停下的条件是**某一个文件**在 `budget`（50 000 字符）耗尽（`sink.over_budget`）。因此"整树总量 ≤ 50 K"这一文档/合约承诺并不成立——`grep_walk_sync` 的函数注释（`:955-956`）写"Collection stops once `SINGLE_RESULT_LIMIT_CHARS` chars of hits have accumulated, so memory stays bounded no matter how wide the tree or pattern is"与此直接矛盾。
-
-**实证**（`/tmp` 探针，调 `builtin_registry().get("grep").run(ctx, {"pattern":"hit","path":<20 文件目录>})`，每文件 100 行命中，单文件约 5 KB ≪ 50 K）：
-
-```
-[A] grep dir-mode total chars = 139872 (SINGLE_RESULT_LIMIT_CHARS = 50000), truncation-note present = false
-```
-
-139872 字符既无 `TRUNCATION_NOTE`，也远超限额——即 20 个"各自合规"的文件把工具返回值放大到近 3 倍限额；文件数越多线性放大。下游 orchestrator 会把 >50 K 的结果 spill 到磁盘，所以并非端到端无界，但**工具返回前**的内存累积（合约要防的"OOM 前科"）没有被堵住。
-
-覆盖该决策的测试 `test_grep_collection_budget_stops_with_note`（`:5550`）注释声称"memory stays bounded no matter how wide the tree is"，但用例只写了一个 20000 行的大文件——单文件面必然触发 `over_budget`，多文件面从未被覆盖。
-
-**建议**：把预算改成跨文件的累计量（例如 sink 持一个 `&mut usize` 剩余额，或 `grep_walk_sync` 维护 `total` 并在 appending 后判断），并在 `test_..._stops_with_note` 之外补一个"多文件、单文件均不超限、总量超限"的用例；或据实把合约/注释收敛为"每文件止损"（但那与 157 的 OOM 论证不符，不推荐）。
-
-### TL-2（P2）`apply_patch` 抹平整文件行尾（CRLF → LF）
-
-`apply_line_patch` 以 `str::lines()` 切分文件、以 `"\n"` 回拼：
-
-```rust
-// tooling/mod.rs:1742-1791
-let file: Vec<&str> = content.lines().collect();   // :1743  lines() 吞掉行尾 `\r`
-...
-let mut result = out.join("\n");                    // :1784  统一以 LF 回拼
-if content.ends_with('\n') { result.push('\n'); }
-```
-
-`str::lines` 的定义会剥离 `\r\n` 中的 `\r`。于是即使补丁只触及一行，**整文件所有行**的行尾都会被改写为 LF。
-
-**实证**（探针调 `apply_patch` 工具，输入文件 `"alpha\r\nbeta\r\ngamma\r\n"`，补丁 `-beta\n+BETA\n`）：
-
-```
-[B] file bytes after patch = "alpha\nBETA\ngamma\n"  (CRLF preserved = false)
-```
-
-未被触及的 `alpha`、`gamma` 行也丢了 `\r`。这与 `EditTool` 的实现相冲突——`edit` 走 `content.replace(&old_string, &new_string)`，除替换串本身外逐字节保真（`:1564`），因此 **同一 workspace 内两个写工具对行尾的处理不一致**。对 CRLF 仓库（Windows 检出、或 `.gitattributes` 未强制 LF 的文件），`apply_patch` 会制造"整文件改动"的 diff。
-
-对比测试只覆盖 LF（`test_apply_line_patch_ordered`/`_unified_context`/`_rejects_malformed_lines`），无 CRLF 用例。
-
-**建议**：按行尾风格保真地切分/回拼（例如保留原行终止符，或检测文件是否 CRLF 后以 `\r\n` 回拼）；至少补一条 CRLF 用例把行为钉成"保真"。若判定"工具输出统一 LF 可接受"，应写进合约并同步 `edit` 的面（当前两面不一致本身就是缺陷）。
-
-### TL-3（P3）Minimal 剖面 `read` 的能力声明含不存在的参数
-
-`search_hint.rs:42`：
-
-```rust
-"Read the full contents of a file, optionally by line range; image files return as visual blocks."
-```
-
-但 `read` 的 schema 只有 `path`（`tooling/mod.rs:565`），`ReadTool::run` 也只读 `path`（`:572-620`），全剖面描述（`:561`）同样没有行范围语义，实现里也没有 offset/limit 参数：
-
-```
-[C] read schema properties = {"path":{"type":"string"}}
-[C] read MINIMAL description = "Read the full contents of a file, optionally by line range; image files return as visual blocks."
-```
-
-Minimal 剖面下这句话**直接进入模型可见的工具表**（206），描述了一个不存在的参数。与 TL-5（`read` 无体积上限）叠加时尤其有害：模型被告知可以按行读取来规避大文件，实际没有这个开关。`test_minimal_tool_schema_uses_search_hint` 只断言"hint 非空、单行、比全描述短"，不校验真伪。
-
-**建议**：删去 "optionally by line range"，或补齐 `read` 的行范围参数（更能顺带解决 TL-5）；若保留措辞，需要一个把 hint 与 schema 参数面对齐的守卫。
-
-### TL-4（P3）`adapt_pattern_anchors` 连续反斜杠后转义态不归零，`\\$` 的 CRLF parity 缺失
-
-```rust
-// tooling/mod.rs:854-877
-'$' if !prev_backslash && !in_class => { out.push_str("\\r?$"); }
-_ => { out.push(c); }
-}
-if c != '\\' { prev_backslash = false; }   // ← 只有"非反斜杠"才复位
-```
-
-当字符本身是 `\`（无论第几个）时，`prev_backslash` 保持 `true`。于是 `\\$`（正则里 = 字面反斜杠 + 锚点，也就是"行尾是反斜杠"的自然写法）在第二个 `\` 处把 `prev_backslash` 留在 `true`，紧接着的 `$` 被当作"被转义的字面美元"原样输出，**得不到 `\r?$` 改写**。
-
-**实证**（CRLF 与 LF 各一文件，内容 `a\` + 换行、`b` + 换行；pattern `\\$`）：
-
-```
-[anchor] LF  file pattern=\\$ -> Ok("...1:a\\ ...")     // 命中
-[anchor] CRLF file pattern=\\$ -> Ok("...(空)")          // 不命中
-```
-
-即 157 的"CRLF 锚点兼容"对 `\\$` 这一形态失效（LF 仍正确，故属 CRLF parity 缺口而非普遍错误）。锚点表测试（`test_grep_anchor_adaptation_table`，`:5723`）覆盖了 `\$`、`a\$b$`、`[\]]$` 等，但**没有 `\\$`**。
-
-修复方向：把复位条件改为"消费到非转义位置即复位"——最简即令 `\\` 对（成对反斜杠）之后的下一字符处于未转义态（等价于按奇偶而非布尔维护转义态）。
-
-### TL-5（P3）`read` 文本路径无体积上限；字符设备会泄漏读线程
-
-图片路径有清晰的三层防御（`read_bytes_cancellable`，`:527-552`）：`is_file()` 检查、以 metadata 长度先拒超 64 MiB（`MAX_SOURCE_FILE_BYTES`），再读。文本路径（`read_file_cancellable`，`:468-516`）没有任何对应上界：
-
-```rust
-if std::fs::metadata(path)?.file_type().is_file() {
-    return tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await...;  // :489 无 cap
-}
-```
-
-巨型文本文件（多 GB 日志）会被整体读进内存，`read_to_string` 在遇到无效字节前先按文件大小扩容——在 orchestrator 的 50 K spill 判定之前就已 OOM。工具超时只约束时间不约束内存。这与图片面"a multi-gigabyte file never enters memory just to be downscaled"的取向自相矛盾。
-
-次要面：非规则文件走专用线程 `read_to_end`（`:494-509`），`Unblock` 的 drop 守卫对 FIFO 有效（opening for write 让 reader 见 EOF），但对 `/dev/zero` 这类字符设备无效——`read_to_end` 永不结束、线程不被回收、内存持续增长，直到超时丢 future 也无法终止该 detached 线程。`read /dev/zero`（或任何无界设备）因此是"泄漏线程 + 无界内存"的形态。
-
-**建议**：给文本路径加与图片面同族的 preflight 体积帽（或行数帽），并让超长文件走显式截断/行范围（与 TL-3 联动）；字符设备路径补充显式拒绝或真正的可中断读。
-
-### TL-6（P4）`ls` 输出无序
-
-`LsTool` 直接按 `read_dir` 顺序拼接（`:673-691`），无排序。glob 在 2026-09-22 修订中特意"命中行一次字典序排序"以消除"目录序随文件系统漂移"的不确定性（218），`ls` 未跟进。工具描述未承诺顺序，但同一 workspace 的两个目录列举工具确定性取向不一致；无测试钉住。**建议**：对条目排序（或明示不承诺顺序并写入合约）。
-
-### TL-7（P4）grep 丢弃单文件错误成因
-
-```rust
-// tooling/mod.rs:1018-1024
 if let Err(err) = search_result {
-    outcome.skipped.push((entry.path().to_string_lossy().into_owned(), GrepSkipReason::Unreadable));
-    let _ = err;   // ← 真实错误被丢弃
-    continue;
+    outcome.skipped.push((format!("{}: {err}", …), GrepSkipReason::Unreadable));
+    continue;   // sink.hits 被 drop
 }
 ```
 
-跳过是 157 的既定语义（对齐 ripgrep），但把 `err` 直接丢掉后，尾注只有 `unreadable` 标签，无法区分 EACCES / EIO / ELOOP。既然已有 `[grep skipped: …]` 聚合面，携带成因成本极低。**建议**：把错误摘要并入 skip 条目（有界截断），或至少 `tracing::debug!` 记录。
+ripgrep 语义是「报错前已命中照常输出」。概率低（需同一文件先命中后读错），但属行为缺口。**建议**：Err 臂先回写 `sink.hits` 再 push skip。
 
-### TL-8（P4，待核实）文件工具的符号链接边界不对称
+### N8（P4）`probe_dimensions` 头部窗口太短，常见 JPEG 探测失败
 
-`checked_path`（`:164-181`）对 `ctx.sandbox.check_path` 的调用是**词法**的（`shadow-sandbox` 的 `lexically_normalize` 只处理 `.`/`..`，不解析符号链接）。grep/glob 已按 157/218 的评审修订先 `canonicalize` 再复检（`:1099`、`:1234`）：
+```rust
+// image.rs:78-86
+let head = base64_data.get(..88)                       // 88 base64 ≈ 66 原始字节
+    .and_then(|h| base64::...decode(h).ok());
+... ImageReader::new(...).with_guessed_format()?.into_dimensions()
+```
 
-> 根路径 canonicalize 后再走沙箱复检……词法边界检查被符号链接绕过的口子闭合
+PNG 的 IHDR（offset 16）与 WebP 的 VP8X（offset 12..30）在 66 字节内，JPEG 的 SOF 常位于带 EXIF 的 APP1（可数 KB）之后，超出窗口 → 探测失败 → ctx 估算回落常数（181 允许回落，spec 181:131「无尺寸回落保守常数」）。当前只有 PNG 用例（`agent/mod.rs:1925`），JPEG/WebP 无覆盖。这非合约违反，但让「上传面解析 header」对最常见的照片格式失效。**建议**：JPEG 分支扫描到 SOF（或在无限制时多读一段头），并补 JPEG/WebP 用例。
 
-而 read/edit/write/apply_patch 仍是"词法检查 → 直接跟随符号链接"。在 `Bubblewrap` 隔离模式下 OS 兜底（挂载约束），`LocalDirect` 无边界（检查本为空操作），因此**是否构成真实逃逸取决于 032 各模式的边界承载面**——本报告只做静态标注，未构造隔离环境实证。若 032 存在"以 `check_path` 为唯一边界"的模式，则应把 canonicalize+复检推广到四个文件工具；否则建议在注释里写明"词法检查是快路径，边界由 OS 承担"，避免读者按 grep 的措辞误判。
+### N9（P4）图片先全量 decode 再套像素帽，解码分配仅默认 512 MiB 兜底
 
-### TL-9（P4，待定夺）状态类文件工具忽略 `Ask` 判定
+```rust
+// image.rs:94
+let mut decoded = match image::load_from_memory(bytes) { … };
+...
+// image.rs:104-109 像素帽在 decode 之后才生效
+let scale = f64::from(MAX_PIXELS_PER_SIDE) / f64::from(original_w.max(original_h).max(1));
+if scale < 1.0 { decoded = decoded.resize_exact(…); }
+```
 
-`gate_permission`（`:174-199`）只对 `Decision::Deny` 短路，`Ask` 直接放行（注释：*Ask verdicts proceed — the operation is bounded to a path that is already sandbox-checked; explicit deny rules are the administrative backstop*）。而 `bash`（`:2224`）与 `ssh`（`:1945`）在 `Ask` 上 park 到审批门（153）。execpolicy 对 `write /path` 这类未知命令的默认判定正是 `Ask`（`shadow-execpolicy/src/model.rs:265`），因此**默认策略下模型可不经审批改写文件**。这是有意的设计（注释自陈），但现有测试只钉 `Deny` 面（`test_all_state_tools_honor_deny`），未见合约明文背书。**建议**：要么在合约里明示"文件工具为 deny-only 面，Ask 不 park"，要么让 edit/write/apply_patch/todo 与 bash/ssh 同走 park；现状是"行为已定、依据未记"。
+`MAX_PIXELS_PER_SIDE`（2000）只约束输出，解码期分配由 `image` 的 `ImageReader` 默认 `Limits` 兜底：width/height 默认**无上限**，`max_alloc` 默认 512 MiB（非严格，部分解码器可忽略）。即压缩炸弹（小体积、超大尺寸）在 64 MiB 源帽之内仍可能触发数百 MiB 的瞬时分配；`decode()` 会在 `limits.reserve(decoder.total_bytes())`（image 0.25.10 `io/image_reader_type.rs:319`）处按 max_alloc 提前失败，故**有界非无界**，但不以像素帽为界。**建议**：改用 `ImageReader::with_guessed_format()?.limits(Limits{ max_image_width: Some(2000), max_image_height: Some(2000), max_alloc: Some(…较小值) }).decode()`，让解码在源头按像素帽失败。
 
-### TL-10（P4）图片 meta 文本绕过 033 sanitize chokepoint
+## 3. 性能优化建议（工具执行、子进程、IO、正则/glob、分配）
 
-`finish_outcome`（`tools/orchestrator.rs:476-525`）对 parts-face 输出走 early-return 的 image reference 分支，meta 文本"kept verbatim, never joined away"。文本工具面（read/grep/bash/ssh/…）都过 `sanitize_for_model_context`，唯图片 meta 不过。meta 由 `tooling/image.rs:139-150` 构造，内嵌 `path.display()`（模型提供的路径，风险低）。属边界卫生项，记录以备契约面明确"图片 meta 是否需清洗"。**建议**：在合约 033/181 里写明该面的豁免或补清洗。
+- `line_diff_counts`（`mod.rs:86-113`）对每次 edit 的最坏分配是 `LINE_DIFF_LCS_CELL_CAP = 16_777_216` 个 `u32`（64 MiB）；超出即退化为 `bag_diff_counts`。常规编辑远低，但一次超长 `old_string`/`new_string` 会先分配 64 MiB 再算。可考虑更低的上限或 `O(min(n,m))` 的滚动数组，避免尖峰。
+- `resolve_for_boundary`（`:208-278`）+ 沙箱复检在**沙箱模式每次文件工具调用**都跑（`checked_path_in_bounds:280-305`），最多 16 次 `read_link`/`canonicalize` 组合 syscall。语义正确，但热路径成本存在；默认（无沙箱）模式已短路为 0，可接受。
+- `binary_read_fact`（`:718-752`）在 `read_to_string` 已读完整文件（≤64 MiB）并因非法 UTF-8 失败后，再 `std::fs::read` 读**第二次**只为拿字节数。可在首次读时保留长度（改走 `read` + `from_utf8`），省一次全量 IO。
+- grep 命中先存 `GrepHit{String}` 再 `writeln!` 进 `outcome.out`（`:1190,1503-1512`），存在一次逐行 String 分配+拷贝；预算下界已受控，可忽略。
+- `read_line_window_sync` 用 `BufReader` 默认 8 KiB 逐行推进，超大 `offset` 是 O(offset) 但内存有界；可接受。
 
-## 已验证正确的要点（供对照，非穷举）
+## 4. 易用性优化建议（工具描述、错误信息、搜索提示）
 
-- 注册序与工具表字节稳定：`test_builtin_tools_registered_in_order` / `test_registration_order_stable` 钉住 12 件内建序（含 189 的 `AskUserQuestion`）；`search_hint` 的 Minimal 六件套与全量清单由 `test_minimal_tool_registry_narrows_to_six_core` / `test_all_builtin_tools_have_single_line_search_hint` 钉住，`SearchHintTool` 保留全部编排属性。
-- 子进程收集单源与截止阀：cap latch 只截断不杀、deadline 才中止、`drain_deadline` 先于 spawn 锚定（133）、post-cap grace 杀 immortal producer、进程组守卫 RAII 群杀（043/122/126/127/128 R9），`reap_reserve` 有界（`test_reap_reserve_bounded`）。
-- 权限/边界：所有文件工具先 `checked_path`（043），状态类工具过 `gate_permission`（032/052）；ssh 校验先行、配置/误配置分类报错（121/124/125）、沙箱激活时拒绝（032）、失败驱逐缓存（124 R7）。
-- sanitize chokepoint：`external_output=true` 的工具在 orchestrator 单点清洗，成功/错误两臂都覆盖，且靠 wrapped-shape 守卫幂等（033）；`ls` 未自带清洗但有该 chokepoint 兜底。
-- 图片管线：扩展路由 + magic-byte 校验 + 会话能力门（非厂商名）；像素帽 2000、原始帽 3.75 MB、JPEG 阶梯 80/60/40/20、preflight 64 MiB、媒体类型取自实际编码产物（181 全条对齐）。
-- web 工具：`web_search` 仅在凭据解析后进表（绝不"注册但报错"）、`web_fetch` 恒注册且免凭据；scheme 前置拒绝、状态码先于 content-type、错误体有界、cancel 逐 chunk 检查（156）。
-- todo：两格式迁移（legacy 原地升级）、`read_todos_pure` 不写盘、temp+fsync+rename 原子写、单 in-progress 互斥、completed 不可复活（174）。
-- 无 `unwrap()`/`todo!()`/`unimplemented!()`；`expect` 均带 reason 或落在"不可能失败"处（如 `writeln!` 到 `String`）。
+- N1（web_search 空行）直接改善多结果可读性。
+- N4（`tool ?`）是模型可见的错误文案缺陷，修一次收益覆盖全部工具。
+- N5（Minimal hint 前置条件）避免极简剖面下模型「先撞墙再学」。
+- `read` 超帽错误已引导用 `offset`/`limit`（`:768-771`），良好；可在消息里带上文件实际字节数，便于模型判断窗口大小。
+- grep 的 `include` 非数组/非字符串、pattern 含换行都有可读的分类错误（`:1627-1655,1274-1298`）；`glob` 空 pattern、非法 glob 同理（`:1700-1710,1745-1756`）——保持。
+- `apply_patch` 的「line not found / context mismatch」信息清晰（`:2380-2428`）；`split_file_lines` 已消除 CRLF 噪声。
 
-## 未做 / 后续
+## 5. 稳定性优化建议（截止阀、资源上限、超时、沙箱边界、平台差异）
 
-- 未跑 `cargo clippy -p shadow-core --all-targets` 与 `agent-spec lifecycle`；本次为审核，未改任何代码，故未触发合约回归。
-- TL-8 的隔离模式逃逸、TL-9 是否符合 032/007 原意，需要项目方按合约立场定夺；本报告只给证据与建议，不擅自改行为。
-- 建议的修复顺序：TL-1（合约违背且有 OOM 论证）与 TL-2（静默改文件内容）优先；TL-3/TL-5 可一并做（二者互为补丁）；TL-4 补锚点表用例即可暴露；其余为一致性收尾。
+- N2（glob 无帽）与 N3（FIFO 无帽）是仅有的两处「源头上限缺失」，优先补。
+- N6（尾注越界 spill）、N7（部分命中丢失）为边界一致性。
+- N9（解码分配）把资源上界从「默认 512 MiB」收紧到显式像素帽，避免压缩炸弹的瞬时高水位。
+- 沙箱边界：`checked_path_in_bounds` 与 232 的 `CoreSandboxGate::check_path`（`shadow-sandbox/src/lib.rs:729-750`，附加根用 `path_within` 词法判定）组合正确；但附加根与符号链接的交互（附加根未 canonicalize、复检用 resolved 目标对词法根）本轮只做静态推断，未构造隔离环境实证——**待核实**：附加根为 symlink 时，resolved 目标是否仍被附加根集合接纳。
+- 平台门控齐全：`read_file_cancellable` unix/非 unix 双实现（`:591,637`）、字符/块设备拒绝包在 `#[cfg(unix)]`（`:759-780`）、`ProcessGroupGuard` 与 `local_shell` 的 windows 分支（`:2995-3060`）、`glob` 分隔符按 `std::path::is_separator` 折叠（`:1765-1804,1898-1902`）。
+
+## 6. 通过的检查项
+
+- **单源纪律**：`sanitize_external` 委托 `shadow_sanitize::sanitize_for_model_context`（`mod.rs:324-336`）；`CHILD_OUTPUT_CAP_BYTES` / `CHILD_OUTPUT_TRUNCATION_MARKER` 直接 re-export `shadow-protocol`（`:350,356`）；`collect_child_output` 是唯一子进程收集路径（`:464`）；`strip_session_env` 单一 env 剥离点（`:420`，sandbox `run_with_timeout` 同源）；图片全部决策单源在 `image.rs`；路径包含判定单源 `shadow-protocol::pathing`（`shadow-sandbox/src/lib.rs:290-305,729-750`）。
+- **无 `unwrap()` / `todo!()` / `unimplemented!()`**：生产段（1–3813）仅有带 reason 的 `expect`——`:512,530`（`stdout/stderr live`，由 `is_some()` 守卫）、`:1510,1513,1596,1615`（`writeln!` 到 `String` 不可能失败）。
+- **无 lint 放宽**：`mod.rs`/`image.rs`/`search_hint.rs` 均无 `#![allow]` / `#![expect]` / item 级 `#[allow]`。
+- **平台门控**：见 §5 末条，unix / windows 分支齐全且语义分明。
+- **注册序与提示面**：`test_builtin_tools_registered_in_order` / `test_registration_order_stable`（`:5543,5569`）钉住 15 件内建序；`search_hint.rs:184-232` 穷举校验 hint 非空单行且名字集等于注册表；`SearchHintTool` 保留全部编排属性（`search_hint.rs:257-283` 用例断言 `outer_timeout_arg` / `is_concurrency_safe` 存活）。
+- **权限/边界**：所有文件工具先 `checked_path_in_bounds`；状态类工具过 `gate_permission`（032/052）；ssh「先校验后拨号」、沙箱激活拒绝、失败驱逐缓存（`:2497-2631,2651-2660`）；bash 前缀在 gate 之后拼接、沙箱内执行（`:2860-2900`）。
+
+## 7. 建议优先级
+
+1. **N3**：FIFO 读取加字节帽（唯一可能在工具超时前把内存推向无界的读取面，且旧 TL-5 的残缺）。
+2. **N2**：glob 源头累积止损（与 grep 157 帽对齐，防大树 OOM 同型）。
+3. **N1**：web_search 条目间补空行（156 明文精确形状，有明确修复点）。
+4. **N6 / N7**：grep 尾注预算与部分命中的边界一致性。
+5. **N4 / N5**：错误文案 `tool ?` 与 Minimal hint 前置条件（模型可见面易用性）。
+6. **N9 / N8**：图片解码显式 limits 与 JPEG 尺寸探测窗口（资源与估算精度，非合约违反）。
+
+**覆盖边界**：本轮读遍 `tooling/` 生产段、`image.rs`、`search_hint.rs` 全量，并核对 `tools/mod.rs`（预算常量、spill、read_state 接线）、`tools/orchestrator.rs`（sanitize chokepoint、image reference、聚合预算）、`shadow-sandbox`（`check_path`、232 附加根）、`shadow-protocol::pathing`、`shadow-sanitize`（边界与幂等）。未覆盖：`tooling/tasks*`、`tools/` 编排主体与 `agent` 循环、真实 SSH/HTTP 上游、隔离沙箱 e2e。所有结论均以当前 HEAD `3cbe79e` 静态代码为据；标「待核实」处未做运行时实证。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：tooling 面的合约设计（157/218 内核语义、181 图片管线、156 web 工具、206 Minimal 面、122/127/133 子进程帽与期限）均已落地；差距一半来自「PRD §6.7 承诺、却无任何合约立约」的 v1 能力面（流式工具输出、按需/延迟工具、绝对上限），一半是四条实现级残缺（glob 无源头止损、图片探测/解码资源界、web_search 空行形状、Minimal hint 前置条件）。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| `doc/hld.md:58`（§1.3） | `tooling/` 承载工具实现（含 image 输入） | 已落 `tooling/{mod,image,search_hint,tasks}.rs` | 已实现 | `crates/shadow-core/src/tooling/mod.rs:1-22`；`tooling/image.rs:1`；`tooling/search_hint.rs:1` |
+| `specs/shadow-157-m4-grep-ripgrep-kernel.spec.md:20-105` | grep 内核（ignore walker + grep-regex）、全树累计止损、跳过尾注、CRLF 锚点 | 全部落地（N6/N7 为边界残留） | 已实现 | `tooling/mod.rs:1242`（共享 `remaining` 扣减）；`:7189`（锚点表）；`:1592-1615`（尾注） |
+| `specs/shadow-218-glob-ignore-semantics.spec.md:25-46` | glob 同款 walker/globset、字面直查、字典序、深度上限 | 全部落地 | 已实现 | `tooling/mod.rs:1871`、`:1922-1924`（排序）、`:1700-1756`（字面/空模式） |
+| `specs/shadow-157-m4-grep-ripgrep-kernel.spec.md:87-89`（止损先例） | grep 有全树累计止损，glob 为同 walker 姊妹 | glob 无同族帽，`Vec<String>` 无界（报告 N2） | 部分实现 | `tooling/mod.rs:1871,1922-1924` vs `:1242` |
+| `specs/shadow-181-m5-image-input-pipeline.spec.md:29-153` | read 图片分支 + 三级防线 + wire v8 + 上传 + 渲染 + 审计 + ctx 计量 | 全链落地 | 已实现 | `tools/orchestrator.rs:603-660`（Image 投影）；`tooling/image.rs:94-165`；`shadow-server/src/lib.rs:244-290`；`shadow-webui/assets/app.js:456-540`；`shadow-audit/src/lib.rs:116`；`shadow-tui/src/render/mod.rs:601-610` |
+| `specs/shadow-181-m5-image-input-pipeline.spec.md:120,131`（尺寸回落） | 上传面解析 header 得宽高，无尺寸回落常数 | 仅 PNG 有用例；JPEG/EXIF 超 66B 窗口探测失败（报告 N8） | 部分实现 | `tooling/image.rs:78-86` |
+| `specs/shadow-181-m5-image-input-pipeline.spec.md:90`（三级防线·解码帽） | 解码帽 = image crate 分配预算 | 未显式按像素帽收紧解码分配（报告 N9） | 部分实现 | `tooling/image.rs:94,104-109` |
+| `specs/shadow-156-m4-web-search-fetch-tools.spec.md:22-118` | 密钥门控三层装配、反污染边界、web_fetch 行为 | 三入口解析上移 + 注册/挂 target 落地 | 已实现 | `shadow-cli/src/run.rs:1093,3735,3770`；`interactive.rs:575`；`rpc.rs:285` |
+| `specs/shadow-156-m4-web-search-fetch-tools.spec.md:98-100` | 每条结果三行、条目间单空行 | 条目间仅一个 `\n`，形状漂移（报告 N1） | 部分实现 | `tooling/mod.rs:3183-3193` vs `specs/shadow-156-m4-web-search-fetch-tools.spec.md:100` |
+| `specs/shadow-206-minimal-prompt-and-tools.spec.md:35-45,74` | `search_hint` 单行、六件套收窄、编排属性保留、禁占位 | 全部落地 | 已实现 | `tooling/search_hint.rs:184-201,232-275` |
+| `specs/shadow-206-minimal-prompt-and-tools.spec.md:74` | hint 语义完整可独立阅读 | edit/write hint 丢「先 read」前置（报告 N5） | 部分实现 | `tooling/search_hint.rs:66-74` vs `tooling/mod.rs:1976,2108` |
+| `specs/shadow-122-m4-subprocess-output-cap-class.spec.md:23-30` / `shadow-127-m4-child-output-cap-drain-semantics.spec.md:38-90` / `shadow-133-m4-tool-deadline-spawn-race-fix.spec.md:32-50` | 子进程 cap 单源、截断后排空、期限权威先于 spawn、hooks/lua 入家族 | 全部落地 | 已实现 | `tooling/mod.rs:340,369,464,517`；`shadow-hooks/src/runner.rs:1017,1029`；`shadow-lua/stdlib/process.rs:108,136` |
+| `specs/shadow-164-m4-lua-agents-flags-extension-wiring.spec.md:52-58,116-133` | lua 工具注册经层仲裁、全局入口 | 落地（`LuaGlobal < LuaProject < Mcp`） | 已实现 | `tools/mod.rs:1269-1311`；`shadow-mcp/src/wiring.rs:829`；`shadow-cli/src/run.rs:1827` |
+| `doc/prd.md:379`（§6.7.4） | 绝对上限 100K tokens / 400KB | 无独立常量与判定；仅 50K 单结果 + 200K 聚合（聚合严于该值，结构蕴含） | 部分实现 | `tools/mod.rs:1671,1675`（无绝对上限常量） |
+| `doc/prd.md:380`（§6.7.4） | 长输出（bash/进程）流式增量给 TUI / SDK | 无流式工具输出面（完成后一次性回填） | 未实现 | `tooling/mod.rs` 无 `on_progress`/accumulator（全仓 grep 零命中） |
+| `doc/prd.md:386-387`（§6.7.5） | 按需/延迟加载（`defer_loading`）+ `addedToolNames` 增补 | 无延迟工具机制，builtin 全量常驻 | 未实现 | `tools/mod.rs:43-79`（`ToolDefinition` 无该字段） |
+| `doc/prd.md:355`（§6.7.1） | 「`apply_patch / task / todo` 与 MCP/扩展按需激活」 | `builtin_registry` 无条件注册全 15 位 | 文档未回改 | `tooling/mod.rs:31-55` |
+| `doc/prd.md:350`（§6.7.1） | 内建 `todo` 工具 | 174 已由 `TaskCreate/Update/Get/List` 接替，PRD 未回改 | 文档未回改 | `tooling/mod.rs:44-48`；`specs/shadow-006-tool-system.spec.md:16` |
+
+**明确 deferred / excluded（非差距）**
+
+| 项 | 设计出处 | 性质 |
+| --- | --- | --- |
+| web_search / web_fetch | `doc/prd-non-v1-inventory.md:12` | 已被实现消耗（勾销） |
+| 结构化 JSON 输出、before/after 上下文行、多模式 OR、sed 替换 | `specs/shadow-157-m4-grep-ripgrep-kernel.spec.md:121-125` | 排除范围 |
+| no-ignore / hidden 开关 | `specs/shadow-157-m4-grep-ripgrep-kernel.spec.md:114-119`、`specs/shadow-218-glob-ignore-semantics.spec.md:59-64` | v1 冻结，禁参数 |
+| Tavily Extract/Crawl/Research、博查 AI Search/Reranker、图片/视频结果、搜索缓存去重 | `specs/shadow-156-m4-web-search-fetch-tools.spec.md:153-159` | 排除范围 |
+| OpenAI Responses API 传输 | `specs/shadow-181-m5-image-input-pipeline.spec.md:187` | 硬红线排除 |
+| 向量/embedding/语义检索、SQLite、本地模型 | `doc/prd-non-v1-inventory.md:44-49` | 硬约束（连 roadmap 也不考虑） |

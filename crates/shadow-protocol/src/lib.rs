@@ -306,15 +306,19 @@ pub const SENSITIVE_KEYS: [&str; 18] = [
 ];
 
 /// The provider credential-class leaf names (the 2026-09-22 review fix,
-/// contracts 052/019): a config key whose last segment is one of these under
+/// contracts 052/019; `base_url` joined in the 2026-10-04 third-party
+/// review fix EP-1): a config key whose last segment is one of these under
 /// a `provider.*` prefix is a credential — a project layer may set none of
 /// them, and every one of them takes effect only after a restart. This is
 /// the single source: execpolicy's security-key classification and config's
 /// reload-scope restart gate both consume THIS array instead of private
 /// literal lists, so a credential class cannot join one face and miss the
-/// other.
-pub const PROVIDER_CREDENTIAL_LEAVES: [&str; 4] =
-    ["api_key", "api_key_env", "auth_file", "keyring"];
+/// other. `base_url` rides the same class because an endpoint override
+/// steers the credentialed request itself — the credential-exfiltration
+/// threat, identical to the `web.search.*.base_url` treatment (contract
+/// 156).
+pub const PROVIDER_CREDENTIAL_LEAVES: [&str; 5] =
+    ["api_key", "api_key_env", "auth_file", "keyring", "base_url"];
 
 /// True when a settings key names a provider credential leaf under a
 /// `provider.*` prefix — the single match predicate over

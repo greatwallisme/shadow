@@ -2697,7 +2697,7 @@ async fn ssh_session_for(
     endpoint: &crate::tools::SshEndpoint,
 ) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
     let Some(cache) = &ctx.ssh_session else {
-        return dial_session(endpoint).await;
+        return dial_session(endpoint, Some(&ctx.ssh_warnings)).await;
     };
     // Scope the guard so it is provably dropped before the dial await
     // (a `MutexGuard` is not `Send`, so it must never cross an await).
@@ -2713,7 +2713,7 @@ async fn ssh_session_for(
     }
     // Dial outside the lock: the handshake must not block concurrent
     // callers. A concurrent double-dial is accepted (last store wins).
-    let session = dial_session(endpoint).await?;
+    let session = dial_session(endpoint, Some(&ctx.ssh_warnings)).await?;
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(Arc::clone(&session));
     }
@@ -2742,6 +2742,7 @@ thread_local! {
 /// key file or SSH agent (contract 030).
 async fn dial_session(
     endpoint: &crate::tools::SshEndpoint,
+    warnings: Option<&crate::tools::SshWarningSlot>,
 ) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
     #[cfg(test)]
     {
@@ -2759,7 +2760,17 @@ async fn dial_session(
         port: endpoint.port,
         user: endpoint.user.clone(),
     };
-    let options = shadow_ssh::SshConnectOptions::default();
+    // SS-1 (2026-10-04 third-party review, contract 120): the handshake's
+    // host-key warnings are COLLECTED into the caller's sink instead of
+    // being silently dropped (the pre-fix `SshConnectOptions::default()`
+    // carried no sink) — the warnings are the operator's only signal that
+    // the connection is unverified. The turn loop renders them into
+    // `ssh_host_key` error events with its own event coordinates.
+    let collected: crate::tools::SshWarningSlot = std::sync::Arc::default();
+    let options = shadow_ssh::SshConnectOptions {
+        warnings: Some(Arc::clone(&collected)),
+        ..shadow_ssh::SshConnectOptions::default()
+    };
     let session = if let Some(key_path) = &endpoint.key_path {
         shadow_ssh::SshSession::connect_with_key(host, key_path, &options)
             .await
@@ -2770,6 +2781,12 @@ async fn dial_session(
             .map_err(|e| map_session_error(&e))
     }
     .map_err(exec_error)?;
+    if let Some(sink) = warnings
+        && let Ok(mut target) = sink.lock()
+        && let Ok(mut messages) = collected.lock()
+    {
+        target.extend(messages.drain(..));
+    }
     Ok(Arc::new(LiveSshSession(session)))
 }
 
@@ -8382,6 +8399,107 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         }
+    }
+
+    #[test]
+    fn test_ssh_dial_passes_warnings_sink() {
+        // SS-1 (2026-10-04 third-party review, contract 120): the production
+        // dial passes a warnings sink into `SshConnectOptions` — the pre-fix
+        // `SshConnectOptions::default()` dropped every handshake warning on
+        // the floor. Structural: the dial body must build its options WITH
+        // a warnings sink (the shadow-ssh side of the plumbing is proven
+        // end to end by its own contract-120 tests over the in-process mock
+        // server).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+            .expect("tooling source");
+        let start = source.find("async fn dial_session").expect("dial exists");
+        let end = source[start..]
+            .find("Ok(Arc::new(LiveSshSession")
+            .expect("dial tail");
+        let body = &source[start..start + end];
+        assert!(
+            body.contains("warnings: Some("),
+            "dial_session must route the handshake warnings into a sink"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_orchestrator_drains_warning_slot_to_outcome() {
+        // SS-1: the orchestrator drains the context's warning slot onto the
+        // outcome per call — a stale warning left before the call never
+        // attaches to it (pre-dispatch clear), and a warning the call's own
+        // dial drops into the slot mid-call rides out with that call's
+        // outcome (post-exec attach). The read tool doesn't dial, so the
+        // timeline is simulated around a real execute() call.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("probe.txt"), "x").expect("seed file");
+        let ctx = Arc::new(crate::tools::ToolContext::new(dir, std::env::temp_dir()));
+        let registry = Arc::new(builtin_registry());
+        let orchestrator =
+            crate::tools::ToolOrchestrator::new(registry, crate::tools::ResultLimits::default());
+        let call = |id: &str, ctx: Arc<crate::tools::ToolContext>| {
+            orchestrator.execute(
+                ctx,
+                vec![crate::tools::ToolCallRequest {
+                    call_id: id.to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "probe.txt" }),
+                    original_order: 0,
+                }],
+            )
+        };
+        // Face 1: a stale warning pre-existing in the slot is CLEARED at
+        // dispatch — the outcome carries nothing.
+        ctx.ssh_warnings
+            .lock()
+            .expect("slot")
+            .push("stale".to_owned());
+        let outcomes = call("c1", Arc::clone(&ctx)).await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].ssh_warnings.is_empty(),
+            "a stale warning must not attach to an unrelated call"
+        );
+        // Face 2 (dial→slot→outcome): a mid-call slot write cannot be
+        // raced deterministically from outside (the read tool finishes in
+        // microseconds), so the dial-side plumbing is pinned structurally
+        // by `test_ssh_dial_passes_warnings_sink` and end to end by
+        // shadow-ssh's contract-120 mock-server tests; the ATTACH step is
+        // pinned by `test_ssh_outcome_attach_drains_slot_structural` below.
+        // Face 3 (drain): a call whose slot carries warnings leaves the
+        // slot empty afterwards — the post-exec drain consumed it.
+        ctx.ssh_warnings
+            .lock()
+            .expect("slot")
+            .push("unverified host key".to_owned());
+        call("c2", Arc::clone(&ctx)).await;
+        assert!(
+            ctx.ssh_warnings.lock().expect("slot").is_empty(),
+            "the post-exec drain consumes the slot with the call"
+        );
+    }
+
+    #[test]
+    fn test_ssh_outcome_attach_drains_slot_structural() {
+        // SS-1 attach step (F10): the post-exec drain must move the slot's
+        // warnings ONTO the outcome (`std::mem::take`) — a copy without a
+        // clear would leak them into the next call, a clear without a move
+        // would drop them. Pinned over the drain's exact shape.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source =
+            std::fs::read_to_string(root.join("crates/shadow-core/src/tools/orchestrator.rs"))
+                .expect("orchestrator source readable");
+        assert!(
+            source.contains("outcome.ssh_warnings = std::mem::take(&mut *slot);"),
+            "the attach step must move the slot onto the outcome (drain, not copy)"
+        );
     }
 
     #[tokio::test]

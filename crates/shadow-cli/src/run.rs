@@ -4619,6 +4619,22 @@ mod tests {
             .expect("config loads")
     }
 
+    /// EP-1 (2026-10-04 third-party review): the project layer can never
+    /// set security keys (contract 052/008 — only the trusted gitignored
+    /// `.shadow.local/`, managed, global and env layers can). Tests that
+    /// exercise a live provider endpoint override write the override into
+    /// the trusted local layer instead.
+    fn loader_trusted_local(dir: &Path, local_toml: &str) -> shadow_config::Config {
+        let local = dir.join(".shadow.local");
+        std::fs::create_dir_all(&local).expect("creates local dir");
+        std::fs::write(local.join("shadow.toml"), local_toml).expect("writes local toml");
+        shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads")
+    }
+
     #[test]
     fn test_resolve_effort_levels() {
         for (raw, expected) in [
@@ -5980,7 +5996,20 @@ mod tests {
                 format!("[provider.{name}]\nbase_url = \"http://127.0.0.1:9/v1\"\n"),
             )
             .expect("writes toml");
-            let config = loader(&dir);
+            // The project layer's override is STRIPPED (security key, EP-1);
+            // the same override via the trusted local layer is honored —
+            // both faces asserted per provider.
+            let stripped = loader(&dir);
+            assert!(
+                stripped
+                    .get_str(&format!("provider.{name}.base_url"))
+                    .is_none(),
+                "{name}: the project layer cannot set the endpoint override"
+            );
+            let config = loader_trusted_local(
+                &dir,
+                &format!("[provider.{name}]\nbase_url = \"http://127.0.0.1:9/v1\"\n"),
+            );
             let wired = match name {
                 "deepseek" => {
                     super::deepseek_config(

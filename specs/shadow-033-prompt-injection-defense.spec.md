@@ -144,29 +144,35 @@ satisfies: [REQ-SHADOW-022]
 
 ### Rule: isolation — 隔离
 
-场景: 数据边界注入
+场景: 数据边界注入（2026-10-04 SN-1 修订：改绑生产包裹管线）
   测试:
-    过滤: test_data_boundary_injection
+    过滤: test_trusted_mcp_still_isolated
     层级: 单元
+  假设 MCP 返回内容进入模型上下文
+  当 经过生产包裹管线（`sanitize_for_model_context` 单标记
+    `<external-data>` 形状；旧 `wrap_data_block` 带标签数据块层零生产
+    消费者已退役）
+  那么 内容以数据边界包裹呈现且边界标记恰为一对
   假设 一个 MCP 返回内容含指令性文本
   当 注入模型上下文
   那么 内容以数据块呈现且显式标记来源
 
-场景: 工具输出防劫持
+场景: 工具输出防劫持（2026-10-04 SN-1 修订：改绑幂等守卫）
   测试:
-    过滤: test_tool_output_hijack_protection
+    过滤: test_data_block_wrap_idempotent
     层级: 单元
-  假设 `bash` 读取不可信来源
-  当 注入模型上下文
-  那么 输出以数据块注入且不混入指令
+  假设 `bash` 输出含不可见字符并已过生产包裹管线
+  当 编排器咽喉点对同一文本再次清洗
+  那么 包裹幂等保持单层（不混入第二对边界标记，劫持面封死）
 
-场景: 指令性内容不执行
+场景: 指令性内容不执行（2026-10-04 SN-1 修订：绑权限兜底+清洗不转化）
   测试:
-    过滤: test_instructional_content_not_executed
-    层级: 单元
-  假设 外部文件内容指示执行危险命令
-  当 模型处理
-  那么 指示被拒绝且不转化为工具调用
+    过滤: test_injection_cannot_bypass_permissions
+    层级: 集成
+  假设 外部内容指示执行危险命令（清洗层保证其以数据形态进入上下文，
+    除非模型提出工具调用否则永不执行）
+  当 模型提出该调用
+  那么 权限管线拦截（`permission_gate` 兜底，清洗永不授权）
 
 场景: 已包裹文本再清洗不叠加边界
   测试:
@@ -194,13 +200,17 @@ satisfies: [REQ-SHADOW-022]
   当 权限管线处理
   那么 危险操作仍被拦截（`permission_gate` 兜底）
 
-场景: 可疑内容可观测
+场景: 可疑内容可观测（2026-10-04 SN-2 修订：事件面退役改绑前缀面）
   测试:
     过滤: test_suspicious_content_observable
     层级: 单元
-  假设 外部内容含隐藏字符或指令模式
-  当 注入
-  那么 可疑内容进入会话事件流且 `--debug` 可见
+  假设 外部内容含隐藏字符
+  当 经过生产清洗管线
+  那么 可疑发现以 `[suspicious content stripped: …]` 前缀呈现在包裹块上
+    （随模型上下文与会话转录可观测；旧 `suspicious_content` 会话事件
+    零生产消费者已退役，`EventKind::SuspiciousContent` 同批移除——定夺
+    2026-10-05：不 bump wire 版本，该 kind 自始至终无生产者（git log -S
+    实证），真实存量行为零；含该行的人造/外来会话按 Corrupt 分类拒绝）
 
 ## 排除范围
 

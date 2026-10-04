@@ -1,155 +1,176 @@
-# 审核报告：shadow-sdk
+# 审核报告：shadow-sdk（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-27 |
-| 审核方式 | 静态审查（逐行读码 + 全仓 grep 调用点/依赖 + 与 `docs/protocol/protocol.md`、合约 022/032/034/189 对照；**未跑编译/测试**——工作树有其它 agent 在途改动，遵守只读约定） |
-| crate 规模 | 1212 LOC（`src/lib.rs` 60 + `src/rpc.rs` 76 + `src/conformance.rs` 167 + `src/harness.rs` 623 + `src/bin/rpc_demo.rs` 51 + `tests/sdk.rs` 235） |
-| 依赖位置 | 依赖 `shadow-config / core / execpolicy / protocol / provider`；被 **`shadow-cli`（`src/serve.rs` 经 `from_assembled`）** 与 **`shadow-server`（`src/driver.rs`）** 生产消费 |
-| 合约 | `specs/shadow-022-sdk.spec.md`（6 场景）+ `docs/protocol/protocol.md`（022 交付物）；关联 `032/034/076/110/118/128/147/148/158/162/181/189` |
-| 需求追溯 | `knowledge/requirements/req-shadow-017.md`（双轨 SDK / 协议文档 / Rust 官方客户端 / conformance 套件） |
-| 审核范围 | `crates/shadow-sdk/**` 全部源码/测试/`conformance/cases.jsonl`/`CLAUDE.md` + `docs/protocol/protocol.md` + `crates/shadow-cli/src/rpc.rs`、`crates/shadow-server/src/driver.rs` 消费面 + `shadow-contract` 冻结面 |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码/测试/契约 + 旧 finding 逐条复核 + 消费面核对；未跑 cargo） |
+| crate 规模 | 3298 LOC / 8 个 `.rs`（`harness.rs` 660 + `client.rs` 407 + `conformance.rs` 276 + `rpc.rs` 234 + `lib.rs` 80 + `bin/rpc_demo.rs` 52 + `tests/sdk.rs` 1334 + `tests/sdk_surface.rs` 255；另 `conformance/cases.jsonl` 19 例、`CLAUDE.md`、`Cargo.toml`） |
+| 依赖位置 | 依赖 `shadow-config / core / execpolicy / hooks / protocol / provider`（+ `serde/serde_json/thiserror/tokio/chrono`）；被 `shadow-cli`（`src/serve.rs:591,697` 经 `from_assembled`；`tests/cli.rs:1649` conformance 真机驱动 + `RpcClient`）与 `shadow-server`（`src/driver.rs:260,324,465-469`）生产消费；dev-dep `shadow-contract`（`tests/sdk_surface.rs` 读 034 台账） |
+| 参照合约 | 022（SDK 本体/协议文档）、034（冻结台账）、189（混合分发）、027（compact）、076（单提示提交入口）、110/118（装配与执行上下文）、128（ssh 注入）、147/148（session limits）、158（提示基线）、162（serve driver）、181（图片提交）、232（附加目录） |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未审 `shadow-webui`/`shadow-tui` 对 SDK 的任何间接消费（grep 显示为零）；未逐条核对 spec 022 lifecycle skip 详情 |
 
-## 结论
+## 0. 结论摘要
 
-Track A（进程内 `AgentHarness`）是**生产关键路径**（`shadow-server` 的 serve driver 与 CLI `serve` 都靠它），代码本身干净：无 `unwrap`/`todo`/`unsafe`/占位，装配统一走 core 单点 `wire_runtime_capabilities(_tuned)`，prompt 基线走 `compose_system_prompt` 单源，与 110/118/144/147/148/158 的接线都对得上，未发现会掀翻回合的正确性缺陷。
+旧报告（2026-09-27）的 **11 条 finding 在 2026-09-28 那轮「wire 单源 + serve + client + 034 落地」修复中基本全数清偿**：Track B 不再是残编——`shadow_protocol::rpc` 成为信封/词表/错误码/钉定文本/应答策略的唯一真源，SDK 的 `handle_rpc`、`serve` 与 CLI 的 `shadow rpc` 都退化为薄消费；conformance 从「9 例 scripted demo 自洽」升级为「19 例 + `jsonrpc`/`ok`/`silent` 断言 + 真机 `shadow rpc` 驱动 + 两轴适用面」；中断标记、通知语义、inject 文本、`Option<String>` 签名、`serve` 混合分发、`Surface::Sdk` v1-v3 台账、`RpcClient` 客户端实体均落地。**本轮未发现 P1/P2**：无契约违反、无崩溃、无数据错误，wire 单源与冻结面红线均守住。
 
-问题**集中在 Track B（进程外协议面）及其合约声明**：SDK 自称「`shadow rpc` 说的同一协议」（`src/lib.rs:8`）与「Rust 官方客户端」（`protocol.md:3`），但它的 `handle_rpc` 只是冻结 v1 协议的一个**残编子集**，且与 CLI 的 `shadow rpc` 是**两份各自维护的实现、无单源**，已经实测漂移；而作为「SDK 类型表面守护」被点名的 conformance 套件（`shadow-contract/src/versioning.rs:19`）既**覆盖不到缺的那些方法**、也**从未对照真实的 `shadow rpc` 跑过**。此外有若干 doc/合约与实现不符（SandboxGate 声明、`Session/HookRegistry` 承诺、`Surface::Sdk` 冻结登记缺失）。
+新问题集中在「**声明与实现的最后一里**」与「**除零散边角**」：`serve` 参考面与 `shadow rpc` 在空行处理上漂移（而协议文档称二者同语义）；`AgentHarness` 的 `submit_prompt` 系绕过 `inject` 的取消守卫；`RpcClient` 的 teardown/超时无兜底；034 结构守卫对「签名冻结」的覆盖小于其自述；另有未用依赖、入站版本不校验、pending 槽泄漏等卫生项。均为 P3/P4。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| SD-1 | **P2** | Track B handler 只实现 5/9 方法与 0 通知、无批请求，自称「`shadow rpc` 同一协议」为假；两份 dispatch 实现无单源已漂移 | `src/rpc.rs:42-65` vs `shadow-cli/src/rpc.rs:519-771` |
-| SD-2 | **P2** | 官方 conformance 套件既覆盖不到上述缺口、断言又弱（不验 `ok`/`jsonrpc`），且从未跑真实 `shadow rpc`——被点名的「SDK 守护」落空 | `src/conformance.rs:80-146`、`conformance/cases.jsonl`、`shadow-contract/src/versioning.rs:19` |
-| SD-3 | P3 | 取消中断标记的 wire 形状两传输面不一致：SDK 是合法 `Event`，`shadow rpc` 是非 `Event` 的裸对象；`protocol.md` 承诺的同一 `Event` 契约被破坏 | `src/harness.rs:395-407` vs `shadow-cli/src/rpc.rs:812-818` |
-| SD-4 | P3 | JSON-RPC 2.0 通知语义分歧：SDK 对无 `id` 请求回响应，`shadow rpc` 不回 | `src/rpc.rs:18-75` vs `shadow-cli/src/rpc.rs:531-534` |
-| SD-5 | P3 | `inject` after cancel 的错误文本与 `protocol.md` 钉定的不一致（SDK 多出 `harness error: ` 前缀） | `src/harness.rs:15` + `src/rpc.rs:46-49` vs `protocol.md:115` |
-| SD-6 | P3 | `handle_rpc` 结构上无法表达 `protocol.md` 的「即时取消/混合分发」（合约 189）：`agent.run` await 期间读不到 `agent.cancel` | `src/rpc.rs:18,51` |
-| SD-7 | P4 | 「SDK 类型表面受 034 冻结、由 conformance 守护」不成立：`shipped_changelog` 无任何 `Surface::Sdk` 登记，套件只盖 wire 不盖 Rust API | `shadow-contract/src/versioning.rs:19`、`shipped_changelog()`、`CLAUDE.md` |
-| SD-8 | P4 | 合约 022 决策承诺公开 `Session`/`HookRegistry`/`ToolRegistry`，SDK 实际只暴露 `AgentHarness` + `ToolContext` | `specs/shadow-022-sdk.spec.md` 已定决策 vs `src/lib.rs:18-24` |
-| SD-9 | P4 | `CLAUDE.md` 称「SDK 入口同样过 SandboxGate」与实现不符：`gated_context` 只挂权限门，sandbox 恒 `None` | `crates/shadow-sdk/CLAUDE.md:18` vs `src/lib.rs:26-40` |
-| SD-10 | P4 | `start()` doc 与实现不符；`interrupt_event()` 伪造 `seq: 1`；`new_with_limits` 的 `# Panics` 漏掉空注册表 panic | `src/harness.rs:376-380,395-407,125-186` |
-| SD-11 | P4 | `"官方 Rust 客户端"` 名实：crate 内无任何「客户端」——只有服务端 dispatch 参考 + 套件，无连接/收发面 | `protocol.md:3`、`src/lib.rs:5-10` |
+| N-1（新） | P3 | `serve` 不跳过空行/纯空白行，答 `-32700`；`shadow rpc` 与 `rpc_demo` 静默跳过——协议文档称两传输面同语义 | `src/rpc.rs:184-192` vs `shadow-cli/src/rpc.rs:575` |
+| N-2（新） | P3 | `submit_prompt`/`submit_prompt_with_images` 绕过 `inject` 的 post-cancel 守卫，SDK 单提示入口取消语义自相矛盾 | `src/harness.rs:294,308` vs `358-368` |
+| N-3（新） | P3 | `RpcClient::close` 无界 `child.wait()`，无 kill/超时兜底；子进程卡在退出汇演则永久悬挂且 reader 未收停 | `src/client.rs:283-297` |
+| N-4（新） | P3 | 034 结构守卫自述「签名改即红」，实际只对少数 pub 面做了签名钉；`ConformanceSuite::run`（spec 明列 v2 变更）等零签名钉 | `tests/sdk_surface.rs:31-104` vs `170-206` |
+| N-5（新） | P4 | `shadow-sdk` 声明依赖 `chrono`，全 crate 无任何 `chrono::` 引用（死依赖） | `Cargo.toml:24` |
+| N-6（新） | P4 | 入站请求从不校验 `jsonrpc == "2.0"`；缺 `jsonrpc`/`1.0` 的请求照样被接受并执行 | `shadow-protocol/src/rpc.rs:195-207,241-249` |
+| N-7（新） | P4 | `RpcClient` 请求被超时/取消（future drop）时 pending 关联槽泄漏，直到回复到达或 `close()` | `src/client.rs:138-176` |
+| N-8（新） | P4 | `protocol.md` ↔ `RPC_METHODS` ↔ `cases.jsonl` 无任何同步守卫（SD-2 残留第 4 点） | 全仓无 `protocol.md` 守卫测试 |
+| N-9（新） | P4 | `serve` 参考面无任何生产消费者，也无真机/跨进程一致性覆盖（仅 in-process scripted provider） | `src/rpc.rs:152`；全仓 `shadow_sdk::serve` 仅测试 |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### SD-1（P2）Track B handler 是 v1 协议残编，且与 `shadow rpc` 二分无单源
+| 旧编号 | 旧结论 | 当前状态 | 证据 |
+| --- | --- | --- | --- |
+| SD-1 | Track B handler 残编、两份 dispatch 无单源已漂移 | **已修复** | 词表单源 `shadow-protocol/src/rpc.rs:83-120`（8 方法，Shared/RpcOnly 标注）；SDK `src/rpc.rs:82-121` 的 `dispatch_method` 只实现 Shared 面；`mcp.servers`/`agent.answer` 在文档标「仅 shadow rpc」`docs/protocol/protocol.md:58-59`；CLI 同消费 `shadow-cli/src/rpc.rs:31,122,171` |
+| SD-2 | conformance 覆盖不到缺口、断言弱、从未跑真实 `shadow rpc` | **部分修复** | 覆盖/断言/真机三面已修：`conformance/cases.jsonl` 19 例；`src/conformance.rs:243-276` 断言 `jsonrpc=="2.0"`/`ok`/`silent`；真机驱动 `shadow-cli/tests/cli.rs:1649`。**残留**：文档/词表/用例三份无同步守卫（见 N-8） |
+| SD-3 | 取消中断标记 wire 形状两传输面不一致 | **已修复** | 单源构造器 `shadow-protocol/src/event.rs:1993`；SDK `src/harness.rs:441` 与 CLI `shadow-cli/src/rpc.rs:867-872` 同调；CLI 测试改为真 `Event` 形状断言 `shadow-cli/src/rpc.rs:1182,1219-1227` |
+| SD-4 | 通知语义分歧（SDK 回、`shadow rpc` 不回） | **已修复** | `handle_rpc -> Option<String>` `src/rpc.rs:54`；通知臂只 dispatch 不应答 `shadow-protocol/src/rpc.rs:338-375`；文档归真 `docs/protocol/protocol.md:14` |
+| SD-5 | `inject` after cancel 文本多 `harness error: ` 前缀 | **已修复** | 钉定常量 `shadow-protocol/src/rpc.rs:30`；SDK `src/harness.rs:358-368` 用它、`src/rpc.rs:30-37` 剥库面前缀；CLI 同常量 `shadow-cli/src/rpc.rs:633` |
+| SD-6 | `handle_rpc` 结构上无法表达即时取消/混合分发 | **已修复** | 新增 `serve` 混合分发面 `src/rpc.rs:152`；`handle_rpc` 定位为串行子集并文档化 `docs/protocol/protocol.md:9-11`；即时臂类别随词表行 `shadow-protocol/src/rpc.rs:146` |
+| SD-7 | `Surface::Sdk` 冻结/守护声明不成立 | **已修复**（守卫覆盖有新的缺口，见 N-4） | v1/v2/v3 入台账 `shadow-contract/src/versioning.rs:230,244,260`；结构守卫 `tests/sdk_surface.rs:210-227`；doctor 文案 `shadow-cli/src/lib.rs:1276-1283` |
+| SD-8 | 合约承诺 `Session`/`ToolRegistry`/`HookRegistry` 未暴露 | **已修复** | `ToolRegistry` 门面再导出 `src/lib.rs:76`、`HookRegistry` `src/lib.rs:80`；`Session` 不存在已记档 `specs/shadow-022-sdk.spec.md:15` |
+| SD-9 | `CLAUDE.md` 称「同样过 SandboxGate」与实现不符 | **已修复** | 归真为「同过**权限管道**，沙箱经 `with_sandbox`」`crates/shadow-sdk/CLAUDE.md:48` |
+| SD-10 | `start()` doc、`interrupt_event()` seq、`new_with_limits` Panics 三则 | **已修复** | `start()` 两取消面文档 `src/harness.rs:404-412`；合成 seq 语义随构造器 doc `event.rs:1985-1991`；`new_with_limits` `# Panics` 含空注册表与退化窗 `src/harness.rs:119-135` |
+| SD-11 | 「官方 Rust 客户端」名实不符（无客户端实体） | **已修复** | 新增 `client.rs`：`spawn`/`over`/`request`/`request_batch`/`notifications`/`close` `src/client.rs:77,96,138,178,262,283`；协议文档措辞归真 `docs/protocol/protocol.md:3` |
 
-`docs/protocol/protocol.md` 列了 9 个方法（`ping` / `agent.inject` / `agent.run` / `agent.cancel` / `agent.reset` / `agent.compact` / `agent.answer` / `mcp.servers`）——其中只有 `agent.answer` 一行（`protocol.md:49`）注明「**仅 shadow rpc 传输面实现**」，`agent.compact`（`:48`）与 `mcp.servers`（`:50`）**没有任何 rpc-only 标注**，等于声明这两个方法属于通用契约、任何合规实现（含官方 Rust 客户端 `shadow-sdk`）都应提供。
+**旧 finding 仍存在：0 条；部分修复：1 条（SD-2，残留已并入 N-8）。**
 
-实际 `src/rpc.rs:42-65` 只实现 5 个方法：`ping` / `agent.inject` / `agent.run` / `agent.cancel` / `agent.reset`。对照 `shadow-cli/src/rpc.rs:519-771` 的真实 `shadow rpc`，缺：
+## 2. 本轮新发现
 
-- `agent.compact`（CLI `rpc.rs:730` 有：手动压缩回合）；
-- `mcp.servers`（CLI `rpc.rs:764` 有：MCP 接线报告）；
-- **批请求**（顶层数组，`protocol.md:64`「批请求整体排队，批内元素串行」；CLI `handle_batch`（`rpc.rs:482`）有）——SDK 把合法批请求当解析错误；
-- **全部通知面** `agent.question` / `agent.debug`。
+### N-1（P3）`serve` 与 `shadow rpc` 在空行处理上漂移
 
-漂移方向是结构性的：SDK 的 `handle_rpc` 与 CLI 的 `handle` 是同一份信封代码（`parsed → (id, method, params)`、`method.is_empty() → -32700`、`Ok→result / Err→-32000`）在两个 crate 里各抄一份，方法表没有单源（既不在 `shadow-protocol`，也无共享常量表）。项目红线要求「wire schema / 跨 crate HTTP 在 `shadow-protocol` 单源」，此处按 `src/rpc.rs:3` 自己声明的「与 `shadow rpc` 同一 wire contract」已经失守——两份实现各写各的，缺的三个方法就是漂移证据。
+- 位置：`crates/shadow-sdk/src/rpc.rs:184-192` vs `crates/shadow-cli/src/rpc.rs:575`。
+- 详细分析：`serve` 的读者循环 `read_line` 后**不做任何空白裁剪**即 `rpc::classify(&line)`；空行/纯空白行落入 `InboundLine::Malformed`，由 `respond` 答 `-32700`（`shadow-protocol/src/rpc.rs:338-341`）。而 CLI 的 rpc 生产面在 `shadow-cli/src/rpc.rs:575` 显式 `if line.trim().is_empty() { continue; }`，SDK 自带的 demo `src/bin/rpc_demo.rs:47-49` 也跳过空行。`docs/protocol/protocol.md:8-9` 明确写「`shadow-sdk` 参考传输面：`serve`（混合分发，**与 `shadow rpc` 同语义**）」——空行即反例。同源 `classify` 无法替调用方决定是否忽略空行，这是两个调用面的策略分叉。
+- 建议修法：在 `serve` 读者循环 `read_line` 之后加 `if line.trim().is_empty() { continue; }`（与 `rpc_demo`/CLI 同形），或在协议文档把空行行为钉成一节并写清两端一致。优先取前者（改动一行，收敛到已选语义）。
 
-**建议**：二选一并落地——
-1. 真单源：把 JSON-RPC 方法表与信封逻辑收进 `shadow-protocol`（或一个共享 `shadow-rpc` 模块），CLI 与 SDK 都调用它，`handle_rpc` 退化为薄封装；或
-2. 诚实收窄：在 `protocol.md` 把 `agent.compact` / `mcp.servers` / 批请求也标为「仅 `shadow rpc` 传输面」，并在 `src/lib.rs`/`src/rpc.rs` 的 doc 明确「SDK handler 是 v1 的**子集**参考」，删掉「`shadow rpc` 说的同一协议」的等号措辞，同时补一条守卫（SDK 方法表 ⊆ protocol.md 方法表，缺项必须有 rpc-only 标注）。
+### N-2（P3）`submit_prompt` 系绕过 `inject` 的取消守卫
 
-无论哪条，`src/lib.rs:8`（"the JSON-RPC 2.0 protocol over stdio that `shadow rpc` speaks"）这句必须归真——它不是同一份实现。
+- 位置：`crates/shadow-sdk/src/harness.rs:294-323`（`submit_prompt`/`submit_prompt_with_images`）vs `358-368`（`inject`）。
+- 详细分析：`inject` 先 `if self.is_cancelled()` 返回 `ERR_INJECT_AFTER_CANCEL`；`submit_prompt` 直接调 `self.agent.submit_prompt(text)`（core `agent/events.rs:474`，内部走 loop 的裸 `inject`，**无取消检查**），`submit_prompt_with_images` 空列表退化到 `submit_prompt` 亦然。于是「会话取消未 reset」时：走 `inject`/`steer`（`steer` 调 `inject`，`harness.rs:432-435`）会被拒；走 `submit_prompt` 却成功把用户消息压入历史，随后 `start()` 返回中断标记、该消息永不被回答并留在上下文中。生产消费方已知此坑：`shadow-server/src/driver.rs:461` 每回合先 `guard.reset()` 再 `submit_prompt_with_images`（`469`）。但 SDK 自述 `submit_prompt` 是「the single prompt-submission entry (contract 076)」，两个入口取消语义不一致，嵌入方易踩。
+- 建议修法：让 `submit_prompt`/`submit_prompt_with_images` 复用 `inject` 的取消守卫（先做同样的 `is_cancelled` 检查并返回钉定文本），或至少在 `submit_prompt` 的 doc 显式声明「不做 post-cancel 守卫，调用方须先 `reset`」并在 core 侧补测试钉死该约定。
 
-### SD-2（P2）conformance 套件发现不了 SD-1 的漂移，且被点名的守护落空
+### N-3（P3）`RpcClient::close` 的无界等待
 
-`shadow-contract/src/versioning.rs:19` 把 `Surface::Sdk` 的守护明确指向「the SDK conformance suite (contract 022, shadow-sdk)」，`shadow-cli` 的 `doctor` 也打印「sdk guarded by the sdk conformance suite」（`crates/shadow-cli/src/lib.rs:1145`）。但：
+- 位置：`crates/shadow-sdk/src/client.rs:283-297`。
+- 详细分析：`close(mut self)` 依次 `shutdown`+`drop(stdin)`、`child.wait().await?`、`reader.await`。`child.wait()` 无任何超时或 `kill` 兜底；若子进程卡在退出汇演（`shadow rpc` 的 EOF 出口会跑 memory drain/dream consolidation，`shadow-cli/src/rpc.rs:600-615`），`close()` 永久悬挂。此时 `self` 已被 move、函数未返回，`Drop for RpcClient`（`client.rs:300-310`）不会执行，读者任务与其持有的连接半体也不会被收停——「有序 teardown」反而比裸 drop 更脆弱。
+- 建议修法：给 `child.wait()` 包一层有界 `tokio::time::timeout`，超时则 `child.kill().await` 再报错；或暴露 `close_with_timeout(Duration)`。至少把「close 无界」写进 doc 的 `# Errors`/注释并提示调用方自行包超时。
 
-1. **覆盖缺口**：`conformance/cases.jsonl` 9 条用例只涉及 `ping` / `agent.inject` / `agent.run` / `agent.cancel` / `agent.reset`。`agent.compact` / `agent.answer` / `mcp.servers` / 通知 / 批请求 0 覆盖——SDK 上那些方法的缺失不会让套件变红，正是「守护盲区」。
-2. **断言强度弱**：`ExpectedOutcome::Result`（`src/conformance.rs:126-146`）只检查响应里有 `result`、且可选的 `result_field` 存在；**不验 `result.ok` 的值、不验 `jsonrpc == "2.0"`**。一个把每个请求都回成 `{"result":{}}` 的实现能通过全部 `expect:"result"` 用例（现有的 `test_protocol_drift_rejected` 只造了「全成功」漂移，所以恰能测出，但测不出更细的字段漂移）。
-3. **从不跑真实传输**：全仓 `default_suite` 只在 `crates/shadow-sdk/tests/sdk.rs:167,180` 出现，跑的是 `shadow-sdk-rpc-demo` 这个 scripted 子进程，**从未对 `shadow rpc` 二进制跑过**。也就是说「官方一致性套件」无法发现真实传输面（`shadow-cli/src/rpc.rs`）与规范漂移；CLI 自己的 `test_rpc_over_stdio` 只发一个 `ping`。SD-3/SD-4 恰好是这类真实传输漂移，而套件与 CLI 测试都放过了。
-4. 另外，fixture 与 `protocol.md` 方法表之间**没有任何同步守卫**：往文档加一个方法（或删一个）不会让任何测试变红。
+### N-4（P3）034 结构守卫的「签名冻结」覆盖小于其自述
 
-**建议**：
-- 给 `cases.jsonl` 补齐 `agent.compact`（可断言 result 含 `events`）、`mcp.servers`（断言 `result_field: "servers"`）、以及 **cancel→run 的中断标记 case**、批请求 case、无 `id` 通知 case；
-- 强化 `ExpectedOutcome`（新增 `ok: bool` 断言与 `jsonrpc` 校验，或至少校验 `result.ok`）；
-- 关键：**让 CLI 的一个集成测试用同一个 `cases.jsonl` 去驱动真实 `shadow rpc` 子进程**（或在 `shadow-cli/tests` 里对这些方法跑同一对照），否则 §术语「语言无关一致性套件」只证明了 demo 自洽。
+- 位置：`crates/shadow-sdk/tests/sdk_surface.rs:31-104`（签名钉）vs `170-206`（仅按名钉的 pub 面）。
+- 详细分析：`signature_pins` 只对 `handle_rpc`/`serve`/`start`/`compact`/`request`/`request_batch`/`close`/`new`/`from_assembled`/`inject`/`cancel`/`reset`/`is_cancelled`/`interrupt_event`/`spawn`/`default_suite`/`evaluate_response` 做了签名级钉（fn 指针或 future `Output` 包装）。其余 pub 面——含 `AgentHarness::new_with_limits/context/system_prompt/model/last_events/subscribe/agent_ref/override_system_prompt/submit_prompt/submit_prompt_with_images/steer`、`ConformanceSuite::{from_jsonl,cases,run,run_with}`、`RpcClient::{over,notifications}`——只在 `170-206` 以 `let _ = Type::name;` 按**名字**钉，改签名不会红。而模块 doc 断言「a rename, removal, module move or **SIGNATURE** change breaks this guard」，`CLAUDE.md:53-54` 复述「pub 项改名/移除/签名改即红」。尤其 `ConformanceSuite::run` 是 `specs/shadow-022-sdk.spec.md:20` 明列登记 v2 的破坏性签名变更，却**零签名钉**（连按名钉都没有）。
+- 建议修法：给 `ConformanceSuite::run/run_with/from_jsonl/cases`、`RpcClient::over/notifications` 及 `AgentHarness` 的其余 pub 方法补签名钉，或把 doc/CLAUDE.md 的自述收窄为「重命名/移除/模块迁移 + 已列签名项」避免过度承诺。
 
-### SD-3（P3）取消中断标记的 wire 形状两传输面不一致
+### N-5（P4）未使用的 `chrono` 直接依赖
 
-`protocol.md:100`：「`agent.run` 的 `events` 数组复用 `shadow-protocol` 的 [`Event`] 类型化契约」；`:63`：cancel 语义「与 SDK 传输面一致」。
+- 位置：`crates/shadow-sdk/Cargo.toml:24`。
+- 详细分析：`chrono = { workspace = true }` 声明后，`src/`、`tests/`、`src/bin/` 全无 `chrono::` 引用（grep 零命中）。clippy 的 `cargo` 组不含未用依赖检测，故不会红，但属卫生债。
+- 建议修法：删除该依赖行；若为将来预留则不应保留（禁占位）。
 
-- SDK 侧：`src/harness.rs:395-407` 的 `interrupt_event()` 返回**真正的 `Event`**（`seq`/`ts`/`turn_id`/`kind: Error{kind:"interrupted"}`/`origin`），经 `json!` 序列化为 `{"seq":1,"ts":...,"turn_id":"interrupt","type":"error","kind":"interrupted","message":"turn cancelled by user"}`。
-- CLI 侧：`shadow-cli/src/rpc.rs:812-818` 的 `rpc` 版 `interrupt_event()` 返回**手搓的裸对象** `{"turn_id":"interrupt","kind":"error","error":{"kind":"interrupted","message":"turn cancelled by user"}}` —— 无 `seq`、无 `ts`、无 `type` 判别字段，它不是 `Event`。
+### N-6（P4）入站请求从不校验 `jsonrpc` 版本
 
-`shadow-cli/src/rpc.rs:1140`（`test_rpc_post_cancel_semantics_match_protocol`）甚至把这个**错误形状钉死在测试里**（`value["result"]["events"][0]["error"]["kind"]`），所以它是被刻意维持的，而非偶发。后果：一个把 `events` 反序列化为 `shadow_protocol::Event` 的语言无关客户端，在 `shadow rpc` 上 pre-cancelled run 会解析失败；而同一用例在 SDK handler 上能通过。`protocol.md` 的「两传输面一致」为假，且没有任何 conformance case 覆盖 cancel→run（见 SD-2）。
+- 位置：`crates/shadow-protocol/src/rpc.rs:195-207`（`classify`）与 `241-249`（`element_request`）。
+- 详细分析：`element_request` 只取 `id`/`method`/`params`，完全不读 `jsonrpc`；`respond` 的策略只覆盖「空 `method`/通知/批」，没有版本门。于是 `{"jsonrpc":"1.0","id":1,"method":"ping"}`、甚至完全缺 `jsonrpc` 的 `{"method":"agent.cancel"}` 都会被接受并执行。`docs/protocol/protocol.md:21-23` 的请求形状要求 `"jsonrpc":"2.0"`；conformance 只在**响应**侧断言版本（`src/conformance.rs:243-247`），入站侧无守卫。JSON-RPC 2.0 对错误版本的推荐行为是拒绝（`-32600`）。
+- 建议修法：在 `classify`/`element_request` 增加 `jsonrpc == "2.0"` 校验（严格拒绝或至少文档化「不校验、容忍错版本」），并补一条 conformance case 钉定选定的行为。
 
-**建议**：以 SDK 的合法 `Event` 形状为准，把 CLI 的 `interrupt_event()` 换成构造真 `Event`（内部复用共享构造函数），更新 CLI 测试断言为 `Event` 形状；补一条 conformance case（cancel 后 run，断言 events[0] 是 `type:error` 且含 `interrupted`）。这样 SD-3 才会被守护。
+### N-7（P4）超时/取消的请求泄漏 pending 关联槽
 
-### SD-4（P3）JSON-RPC 2.0 通知语义：SDK 回、`shadow rpc` 不回
+- 位置：`crates/shadow-sdk/src/client.rs:138-176`（`request`）与 `178-235`（`request_batch`）。
+- 详细分析：`request` 先 `pending.insert(id, tx)` 再等待 `rx`；若调用方用 `tokio::time::timeout` 包裹致 future 被 drop，`rx` drop 但 `pending` 中的槽与 `tx` 仍留到「服务端回复到达」或 `close()` 的 drain 才清除。长时间不回复的服务端会使关联表单调增长。`request_batch` 的逐元素等待同理。功能上无害（id 单调，不会误配），但属资源缓慢泄漏。
+- 建议修法：提供 RAII 守卫（drop 时清理自身槽位），或暴露带 timeout 的 `request_with_timeout` 在超时臂主动 `pending.remove(&id)`。
 
-`src/rpc.rs:18-75` 对任何行都产出响应字符串。对无 `id` 的通知（如 `{"jsonrpc":"2.0","method":"ping"}`），`id` 取到 `None`，最终回 `{"jsonrpc":"2.0","id":null,"result":{...}}`。JSON-RPC 2.0 规定通知**不得被应答**；`shadow rpc` 正是这么做的（`shadow-cli/src/rpc.rs:470-477` `process_single` 检测无 `id` 后返回 `None`，不写响应）。
+### N-8（P4）文档/词表/用例三份无同步守卫（SD-2 残留）
 
-SDK 自称「JSON-RPC 2.0 protocol handler」（`src/rpc.rs:1`），却违反其通知语义，且与 `shadow rpc` 分歧。`protocol.md` 没写通知语义（只写 `agent.question`/`agent.debug` 是无 `id` 的出站通知），所以这属于「文档缺口 + 实现分歧」双重问题。SDK 的公开签名 `handle_rpc(...) -> String`（非 `Option<String>`）本身就无法表达「不应答」——要修得先把签名改成 `Option<String>`（这是 **`Surface::Sdk` 冻结面**上的破坏性变更，按 034 需登记，见 SD-7）。
+- 位置：`docs/protocol/protocol.md`、`crates/shadow-protocol/src/rpc.rs:83-120`（`RPC_METHODS`）、`crates/shadow-sdk/conformance/cases.jsonl`。
+- 详细分析：旧 SD-2 的第 4 点（「fixture 与 `protocol.md` 方法表之间没有任何同步守卫」）仍未解决：全仓无任何测试读取 `protocol.md`，`cases.jsonl` 与 `RPC_METHODS` 之间也无「每个 Shared 方法至少一条用例」的断言（`tests/sdk.rs:293` 只对照词表自查实现集，不看文档也不看用例）。往 `RPC_METHODS` 增删方法时，文档与套件可静默失同步。
+- 建议修法：加一条守卫测试——解析 `docs/protocol/protocol.md` 方法表提取方法名集合，断言与 `RPC_METHODS` 名字集合相等；并断言每个 `Shared` 方法在 `cases.jsonl` 至少有 1 例。
 
-### SD-5（P3）`inject` after cancel 错误文本与文档钉定义不一致
+### N-9（P4）`serve` 无生产消费者、无真机覆盖
 
-`protocol.md:115` 明确钉定：`agent.inject` 返回 `-32000` 错误，文本为 ``cannot inject after cancel; call reset first``。`shadow rpc` 逐字返回该文本（`shadow-cli/src/rpc.rs:553`）。
+- 位置：`crates/shadow-sdk/src/rpc.rs:152`；全仓 `shadow_sdk::serve` 仅出现在 `crates/shadow-sdk/tests/sdk.rs`（`serve_setup` 等）。
+- 详细分析：协议文档把 `serve` 定位为「供嵌入方与套件驱动」的混合分发参考面，但当前无任何生产嵌入方调用它；conformance 真机驱动只跑 `shadow rpc` 二进制（`shadow-cli/tests/cli.rs:1649`），`serve` 仅以 in-process scripted provider 覆盖。结果是 `serve` 与 CLI 仍是**两条并行的手写 mixed-dispatch 实现**（共享词表降低漂移面，但循环/EOF/错误处置各写一份），N-1 正是这类分叉的实证。
+- 建议修法：或补一个 `serve` 的 stdio 二进制/driver 用同一 `cases.jsonl` 驱动（比照 `test_conformance_suite_drives_real_shadow_rpc`），或明确 `serve` 为「教学参考，不进生产」并在 CLAUDE.md/协议文档消解「嵌入方」承诺。
 
-SDK 侧：`harness.inject` 在 cancelled 时返回 `SdkError::Operation("cannot inject after cancel; call reset first")`（`src/harness.rs:347-352`），而 `SdkError::Operation` 的 `Display` 是 `"harness error: {0}"`（`src/harness.rs:15`）；`handle_rpc` 的 `agent.inject` 走 `.map_err(|e| e.to_string())`（`src/rpc.rs:46-49`），于是线上文本变成 `harness error: cannot inject after cancel; call reset first`。依赖错误文本匹配的客户端（协议把文本钉进文档就是这个用途）会在两个传输面之间看到不同结果。conformance 只查 `code:-32000`，所以套件照绿。
+## 3. 性能优化建议
 
-**建议**：`handle_rpc` 的错误面按 `SdkError` 变体映射到协议文本，或让 Operation 的 Display 在 RPC 出口剥掉 `harness error: ` 前缀（根因是「库错误语义」与「协议错误文本」被同一条 Display 承担）。
+1. **`serve` 每行取 agent 锁**：`src/rpc.rs:176-182` 的 worker 对每个入站行先 `harness.lock().await`，`ping`/未知方法等无状态请求也参与锁竞争。可在 dispatch 前先按 `method` 短路只读方法（`ping`）与 `RpcOnly` 拒绝，避免无谓排队/持锁。收益有限，标注为可选。
+2. **`serve`/`handle_rpc` 的 `respond` 逐元素 `serde_json` 重解析**：当前 `classify` 已只解析一次（旧双解析已退役），保持即可，勿再引入二次解析。
+3. **通知通道无背压**（`client.rs:104-110`，unbounded，设计取舍成文）：长会话/`--debug` 下会累积。建议提供 `drain_notifications()`/`try_recv` 批量助手，或在 doc 顶部给出「每回合 drain 一次」的推荐模式，降低嵌入方 OOM 风险。
+4. **`conformance` 用例全集每次 `include_str!` 后重新 `from_jsonl`**：`default_suite()` 每次调用重建 `Vec<ConformanceCase>`（`src/conformance.rs:200-205`）。测试/驱动里多次调用时可用 `OnceLock` 缓存；生产不涉及，属次要。
 
-### SD-6（P3）`handle_rpc` 无法表达 `protocol.md` 的即时取消/混合分发
+## 4. 易用性优化建议（API 人体工学、错误信息、文档、一致性）
 
-`protocol.md:56-65`（合约 189）规定：状态方法串行排队，`agent.cancel` / `agent.answer` 是**即时臂**——读入即处理，不排队、不取 agent 互斥，使回合 park/运行中也能即时取消；SDL/`shadow rpc` 用「读者任务 + 有序队列 + 独立 `CancelHandle`」实现。
+1. **`RpcClient` 缺超时/取消 API**：`request`/`request_batch` 本身无 timeout，`RpcClientError` 亦无 `Timeout` 变体（`client.rs:24-45`），调用方必须外裹 `tokio::time::timeout`（测试皆如此）。建议内置 `request_with_timeout` 并加 `Timeout` 变体，与 N-7 的槽位清理一并对齐。
+2. **协议错误以字符串直传**：`RpcMethodDispatch::dispatch -> Result<Value, String>`（`shadow-protocol/src/rpc.rs:335-345`）使「未知方法 / 不支持传输面 / 操作失败」在类型上不可区分，客户端只能靠文本或 code 猜。可引入 `enum DispatchError { UnknownMethod, UnsupportedFace, Message(String) }` 并映射到 code。
+3. **不可失败构造器 vs 空注册表 panic**：`AgentHarness::new`/`new_with_limits` 在空注册表时 panic（`harness.rs:226`），签名受 034 冻结无法加 `Result`。建议新增 `try_new`/`try_new_with_limits`（不改冻结面），把 panic 面留给误用者。
+4. **`interrupt_event()` 公开且硬编码合成 seq**：语义已写进 doc（`event.rs:1985-1991`），但公开 API 仍易被嵌入方误用（追加进真会话会破坏单调序）。可考虑 `#[doc(hidden)]` 或提供 `interrupt_event_with_seq(seq)`。
+5. **`serve` 的 sink 契约文档化**：`serve` 的 `sink: Arc<dyn Fn(&str)+Send+Sync>`（`rpc.rs:152-156`）要求调用方自行串行化（响应与即时臂可能并发写）。doc 已提「caller owns the serialization lane」，但未点明「sink 可能在多个任务上并发调用」，建议补一句与 CLI `LineSink` 锁的对照。
+6. **文档一致性**：`docs/protocol/protocol.md` 的「与 shadow rpc 同语义」与 N-1 的空行分叉需二选一收口。
 
-SDK 的 `handle_rpc(&mut AgentHarness, line)`（`src/rpc.rs:18`）在 `agent.run` 分支 `harness.start().await`（`src/rpc.rs:51`）期间**独占持有 `&mut harness`**，Rust 借用保证调用方无法在同一 harness 上并发调用 `cancel()`，因此**没有办法把 `agent.cancel` 请求送进来**——SDK 的 handler 结构上只支持「run 打完再读下一行」。这也顺带说明 `src/rpc.rs:53` 的 `Err(SdkError::Interrupted)` 分支为什么在协议路径上基本不可达：只有嵌入方**事先**取到 `agent_ref().cancel_handle()` 之类带外句柄才可能触发。
+## 5. 稳定性优化建议（协议一致性、并发、超时、恢复）
 
-`protocol.md:63` 却写「与 SDK 传输面一致」。要么 SDK handler 被定位为「教学级子集、不支持混合分发」并写明，要么实现要重构为「run 在 spawned task、cancel/answer 在读者侧」的混合分发（与 CLI 同构）。当前 doc 的等号是错的。
+1. **N-3 `close()` 有界化**（见上）；这是本轮最实际的稳定性风险点。
+2. **N-8 的 silent 用例判别确定化**：真机驱动对 `notification-not-answered` 用 250ms 定时探测判静默（`shadow-cli/tests/cli.rs:1690-1705`）。负载下该探测是概率性判别；可改为「发通知后紧跟一条带 `id` 的 `ping`，断言读到的第一条响应的 `id` 属于该 `ping`」——零定时、确定性证明通知未被应答。
+3. **N-6 入站版本门**：至少把「接受错版本」的语义写明并加用例，避免不同语言客户端对「版本不符」行为无预期。
+4. **N-9 `serve` 真机/跨进程覆盖**：与 N-1 同源——两条 mixed-dispatch 实现的并发/EOF/错误处置仍是各自手写，建议用同一 `cases.jsonl` 驱动 `serve` 以锁死一致性。
+5. **EOF 后仍写响应**：`serve` 的 worker 在 EOF 后可能为被取消的 `agent.run` 再写一行 `{"ok":false,"interrupted":true}`（`rpc.rs:220-224`）。协议允许（响应可晚于请求），但建议在 doc 明示「EOF 后仍可能有最后一帧」，供客户端 teardown 时决定是否丢弃。
 
-### SD-7（P4）`Surface::Sdk` 的冻结与守护声明不成立
+## 6. 通过的检查项
 
-`crates/shadow-sdk/CLAUDE.md` 写「SDK 类型表面受 shadow-034 契约冻结，破坏性变更须版本化登记」；`shadow-contract/src/versioning.rs:19` 写 `Surface::Sdk` 的守护是「SDK conformance suite」；`doctor` 也如此打印。
+- **wire 一致性/单源**：`RPC_METHODS`（`shadow-protocol/src/rpc.rs:83-120`）与 `respond`/`respond_line`（同文件 `338-379`）是唯一信封与应答策略源；SDK `src/rpc.rs` 与 CLI `shadow-cli/src/rpc.rs` 均薄封装；未发现第二份 JSON-RPC 信封/方法词表/钉定文本（全仓 grep `method_face`/`ERR_INJECT_AFTER_CANCEL` 命中唯一源）。
+- **conformance**：19 例覆盖全部 Shared 方法 + 批（含无非对象/无 method/空批）+ silent + rpc-only 两轴；断言 `jsonrpc`/`ok`/`silent`（`conformance.rs:243-276`）；真机 `shadow rpc` 驱动（`shadow-cli/tests/cli.rs:1649`，含 skip 报告与 250ms 静默探测的失败闭合）。
+- **取消/中断单源**：`shadow_protocol::interrupt_marker`（`event.rs:1993`）被 SDK 与 CLI 同调，wire 形状为真 `Event`。
+- **工具纪律**：`shadow-sdk` 全 crate 无 `unwrap()`/`todo!`/`unimplemented!`/`unsafe`（grep 零命中）；无 file 级 `#![allow]`/`#![expect]`；`#[expect(...)]` 仅 `client.rs:393` 与 `tests/sdk_surface.rs:31` 且带 `reason`。`expect` 仅用于不可失败/契约前提（`conformance.rs:204`、`harness.rs:144,226`、`client.rs:234,246`）。
+- **装配单源**：`AgentHarness::new`/`new_with_limits` 走 core `wire_runtime_capabilities(_tuned)`；基线提示走 `compose_system_prompt`（`harness.rs:188-227`）；`gated_context_with_model` 同时接权限门与读前写新鲜度台账（`lib.rs:44-62`）。
+- **034 冻结**：`Surface::Sdk` v1/v2/v3 入 `shipped_changelog`（`versioning.rs:230,244,260`），结构守卫读台账并断言 `latest_version == 3`（`tests/sdk_surface.rs:210-227`）；doctor 文案同步（`shadow-cli/src/lib.rs:1276-1283`）。
+- **依赖方向**：`shadow-sdk` 位于 `shadow-protocol` 之上、消费 core/cli/server，未反向被底层依赖；`mlua` 等无关。
 
-事实：
-- `shipped_changelog()`（`shadow-contract/src/versioning.rs`）里 `Session` / `Cli` / `Config` 各有 v1 基线，**没有任何 `Surface::Sdk` 条目**——尽管同文件模块文档说「every surface's ledger starts there [v1]」。`Surface::Sdk` 全仓只在 `versioning.rs` 定义处出现，无消费者、无断言。
-- conformance 套件守的是 **wire 行为**（JSON-RPC 响应），与 **Rust 类型表面**（`AgentHarness` 的 pub 方法/签名）毫无关系。所以 SD-4 里提到的「`handle_rpc` 改签名是破坏性变更」在现有守护下**不会触发任何失败**。
+## 7. 建议优先级
 
-**建议**：二选一——(a) 新增 SDK 类型表面的结构守卫（例如对关键 pub 项签名做快照/计数断言），并在 `shipped_changelog` 注册 `Surface::Sdk` v1 基线；(b) 若认定 SDK 类型表面不予冻结，则删掉 `CLAUDE.md`/`versioning.rs`/`doctor` 三处的「冻结/守护」声明，改为如实描述（conformance 只守 wire）。
+1. **N-1**（serve 空行）——一行修复，直接消除协议文档「同语义」的实证反例；连带 N-9 的覆盖补齐。
+2. **N-3**（`close()` 有界化）——唯一具「永久悬挂」面的稳定性项。
+3. **N-2**（`submit_prompt` 取消守卫）——in-process API 语义一致性，避免嵌入方静默注入。
+4. **N-4**（补签名钉）——恢复 034 冻结守卫的宣称能力，或收窄文档。
+5. **N-7**（pending 槽 RAII）——配合易用性建议 1 的超时 API 一起做。
+6. **N-6**（入站版本门）与 **N-8**（文档/词表/用例同步守卫）——协议健壮性与防漂移。
+7. **N-5**（删未用依赖）与第 3/4/5 节的其余建议——卫生与长期收益。
 
-### SD-8（P4）合约 022 承诺的公开类型与实现不符
+## 8. 设计与实现差距（2026-10-04 补审）
 
-`specs/shadow-022-sdk.spec.md` 已定决策：「(A) 进程内 Rust 库，公开 `AgentHarness` / `Session` / `ToolRegistry` / `HookRegistry` 与类型化事件流 API」。
+**一句话结论**：022 的双轨、wire 单源、conformance（19 例 + 真机驱动）、`Surface::Sdk` v1-v3 台账、`client` 实体均已落地，是「已按设计兑现」的模块；差距集中在「最后一里」——PRD §11.2 / spec 022 列出的控制面 `start`/`steer` 未进入进程外 RPC/WS 方法表（仅 in-process SDK 有 `steer`），`serve` 参考面零生产消费者且无真机覆盖，034「签名改即红」的结构守卫覆盖小于自述（`ConformanceSuite::run` 零签名钉），以及文档/词表/用例三份无同步守卫；roadmap 的 IDE 集成 app-server JSON-RPC、Python/TS SDK 均按设计 deferred/excluded，非差距。
 
-`src/lib.rs:18-24` 实际只 re-export：`ConformanceCase/Suite/ExpectedOutcome/SuiteReport/default_suite`、`AgentHarness/SdkError`、`handle_rpc`，外加 `shadow_core::tools::ToolContext`。**没有** `Session`、`HookRegistry`、`ToolRegistry`（`Session` 类型在 shadow-core 里也不存在；`HookRegistry` 在 `shadow-hooks`，SDK 未依赖该 crate 也未 re-export）。使用方要拿 `ToolRegistry`/`HookRegistry` 必须直接依赖 `shadow-core`/`shadow-hooks`。
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| 022 已定决策（specs/shadow-022-sdk.spec.md:17） | 双轨 (A) 进程内 Rust 库，公开 `AgentHarness`/`Session`/`ToolRegistry`/`HookRegistry` + 类型化事件流 | `AgentHarness` + `ToolRegistry`/`HookRegistry` 门面再导出；`Session` 类型不存在（spec:18 已记档作废）；事件流 `Vec<Event>` | 一致（`Session` 为已记档作废） | `crates/shadow-sdk/src/lib.rs:76, 80`；`specs/shadow-022-sdk.spec.md:18` |
+| 022 已定决策（:17,22）/PRD §11.2（prd.md:790） | 控制面 `start / inject / cancel / steer` 由 WS/JSON-RPC 覆盖 | `RPC_METHODS` 8 项：`ping/agent.inject/agent.run/agent.cancel/agent.reset/agent.compact/agent.answer/mcp.servers`——**无 `agent.start` / `agent.steer`**；in-process SDK 有 `start()`/`steer()`，进程外无对应方法（steer 在 serve 面经运行中 `user_input` 实现） | 部分实现 / 偏离（控制面词汇未 1:1 落到 wire） | `crates/shadow-protocol/src/rpc.rs:83-124`；`crates/shadow-sdk/src/harness.rs:428`；`docs/protocol/protocol.md:50-59` |
+| 022 已定决策（:17 (B)） | 进程外协议客户端 `shadow rpc`（JSON-RPC over stdio）+ `shadow serve`（WS）驱动同一 harness | `shadow rpc` 与 SDK `serve` 均实现，混合分发同构 | 一致 | `crates/shadow-sdk/src/rpc.rs:152`；`crates/shadow-cli/src/rpc.rs` |
+| 022 已定决策（:19）/PRD §11.3（prd.md:794-796） | 交付物：协议规范文档 + Rust 官方客户端 + 语言无关 conformance 套件 | `docs/protocol/protocol.md` + `client.rs`（spawn/over/request/request_batch/notifications/close）+ `conformance/cases.jsonl`（19 例） | 一致 | `docs/protocol/protocol.md`；`crates/shadow-sdk/src/client.rs:77-297`；`crates/shadow-sdk/conformance/cases.jsonl` |
+| PRD §11.3（prd.md:794） | 协议规范文档 = 「WS / JSON-RPC 的事件与控制契约（§10.1 协议的超集）」 | `protocol.md` 只记 `shadow rpc` 方法表与事件；**WS 五客户端帧（`user_input`/`question_answer`/`user_input_image`/`cancel`/`approval`）与控制帧 `session_state` 无文档** | 部分实现（文档未回改） | `docs/protocol/protocol.md`（无 WS 段）；`crates/shadow-server/src/lib.rs:222-273, 394-412` |
+| 022 已定决策（:23） | wire 单源：信封/批帧/词表/错误码/钉定文本/应答策略全在 shadow-protocol `rpc` | 单源成立，SDK/CLI 均薄封装 | 一致 | `crates/shadow-protocol/src/rpc.rs:83-124, 338-379` |
+| 022 已定决策（:30） | conformance 免 provider 用例全集经 shadow-cli 集成测试驱动真实 `shadow rpc` 二进制 | `test_conformance_suite_drives_real_shadow_rpc` 落地 | 一致 | `crates/shadow-cli/tests/cli.rs:1649` |
+| 022 已定决策（:31）/034（:45-50） | SDK pub 面结构守卫「pub 项改名/移除/签名改即红」 | v1/v2/v3 入台账；结构守卫存在，但**签名钉只覆盖少数 pub 面**，`ConformanceSuite::run`（spec:20 明列 v2 破坏性签名）零签名钉，`AgentHarness` 多个 pub 方法仅按名钉 | 部分实现（守卫覆盖面 < 自述） | `crates/shadow-sdk/tests/sdk_surface.rs:39-104`（签名钉）vs `:149, 170-206`（按名钉）；`specs/shadow-022-sdk.spec.md:20` |
+| 022 已定决策（:27） | `serve` 混合分发传输面「供嵌入方与套件驱动」 | `serve` 实现；但**无任何生产嵌入方调用**，conformance 真机驱动只跑 `shadow rpc`，`serve` 仅 in-process scripted 覆盖 | 部分实现（无生产消费者 / 无真机覆盖） | `crates/shadow-sdk/src/rpc.rs:152`；全仓 `shadow_sdk::serve` 仅 `crates/shadow-sdk/tests/sdk.rs` |
+| 022 已定决策（:30）/SD-2 | conformance 用例与协议文档/词表同步 | `cases.jsonl` ↔ `RPC_METHODS` ↔ `protocol.md` 三份**无同步守卫**（无测试读 `protocol.md`） | 部分实现（防漂移守卫缺失） | `crates/shadow-sdk/conformance/cases.jsonl`；`crates/shadow-protocol/src/rpc.rs:83-124`；全仓无 `protocol.md` 守卫测试 |
+| PRD §11.3（prd.md:797） | SDK 示例与文档 | `src/bin/rpc_demo.rs`（52 行 demo）+ 协议文档 | 一致 | `crates/shadow-sdk/src/bin/rpc_demo.rs` |
 
-**建议**：要么 SDK re-export 这些类型（`pub use shadow_core::tools::ToolRegistry;` 等，作为「官方库门面」），要么把 spec 决策行改成与实现一致的措辞（例如「公开 `AgentHarness` 与类型化事件流；工具/钩子注册表经 `shadow-core`/`shadow-hooks` 使用」）。不要让 MUST 级决策停在纸面。
+**明确 deferred / excluded（非差距）**
 
-### SD-9（P4）`SandboxGate` 声明与实现不符
-
-`crates/shadow-sdk/CLAUDE.md:18`：「SDK 入口同样过 SandboxGate / 权限管道（032 全入口接线不变量）」。
-
-`src/lib.rs:26-40` 的 `gated_context_with_model` / `gated_context` 只 `with_permission(PolicyGate)`，**不挂 SandboxGate**；`ToolContext.sandbox` 保持 `None`，要靠嵌入方自行 `with_sandbox`（`src/lib.rs:35` doc 也承认这点）。对照 CLI 的单一装配工厂 `crate::run::gated_context`（`shadow-cli/src/run.rs:1457`，`:1471` 显式 `context.sandbox = sandbox`）。032 的默认决策是「默认本地子进程直连」，所以默认行为等价，但 CLAUDE.md 的「同样过 SandboxGate」把「权限管道」与「沙箱门」混为一谈，措辞过头。
-
-**建议**：把该行改为「SDK 入口与 CLI 同样过**权限管道**；沙箱路由由嵌入方经 `with_sandbox` 附加（默认 `local_direct` 等价于不挂）」。
-
-### SD-10（P4）文档/常量细节三则
-
-1. `src/harness.rs:372-380` `start()` 的 `# Errors` 写「Returns `SdkError::Interrupted` when the turn was cancelled」；但 `self.cancelled` 分支实际返回 `Ok(vec![interrupt_event()])`，只有带外取消才走 `Err(Interrupted)`。措辞应区分「pre-cancelled → Ok(marker)」与「in-flight cancel → Err(Interrupted)」。
-2. `src/harness.rs:395-407` `interrupt_event()` 硬编码 `seq: 1`。`protocol.md` 定义 `seq` 为「会话文件内的单调追加序」。该方法 `#[must_use]` 且公开，嵌入方（如 serve 的持久化路径）若把该事件追加进已有序号的会话，会产生 **seq 重复/非单调行**。至少应把 `seq`/`turn_id` 的「合成事件」语义写进 doc（或改为不对外暴露的构造）。
-3. `src/harness.rs:125-186` `new_with_limits` 的 `# Panics` 只写了「窗口下限」panic；但同函数末尾 `assemble_default_prompt`（`:188-222`）在空注册表时也会 panic（`:221`）。应在 `# Panics` 补齐。
-
-### SD-11（P4）「官方 Rust 客户端」名实
-
-`protocol.md:3`：「语言无关……官方仅维护 Rust 客户端（`shadow-sdk`）」。但 `shadow-sdk` 内部**没有任何「客户端」实体**：`AgentHarness` 是进程内嵌库，`handle_rpc` 是**服务端 dispatch**（吃一行请求、吐一行响应），`ConformanceSuite` 是校验驱动。真正「说这个协议」的产品实现是 `shadow-cli/src/rpc.rs`（服务端）。即：REQ-017 的「进程外协议客户端」交付面名义存在、实体缺位——没有连接管理、没有 stdio/WS 收发、没有请求-响应关联的客户端库。
-
-**建议**：要么补一个最小的 Rust 协议客户端（spawn `shadow rpc` + 读写 JSONL + id 关联），要么把 `protocol.md`/`CLAUDE.md` 的「官方客户端」措辞改为如实（「官方 Rust 参考实现：进程内库 + 服务端 dispatch 参考 + 一致性套件」），并把「进程外协议客户端」的交付落点指向 `shadow rpc`。
-
-## 观察项（非缺陷，留档）
-
-- `src/rpc.rs:53` 的 `Err(SdkError::Interrupted) => { "ok": false, "interrupted": true }`：与 `shadow rpc`（`shadow-cli/src/rpc.rs:669`）形状一致，但两者都**省略 `events` 字段**，而 `protocol.md:114` 括注「事件流含 error/interrupted 标记」。因两实现一致且该臂在 SDK 协议路径近乎不可达，不单列；若将来补齐取消面 conformance case，需一并定夺 `ok:false` 时的 events 语义。
-- `src/conformance.rs:132-134` `default_suite()` 用 `.expect("embedded fixtures are valid")`：`include_str` 是编译期常量，panic 面可接受；但 `from_jsonl` 有 `Result`，`default_suite` 却吞掉错误——仅风格提示。
-- `conformance/cases.jsonl` 的用例是**有状态串联**（`cancel-accepted` 之后的 `inject-after-cancel-rejected` 依赖前序状态）。对语言无关客户端而言，应明确「套件必须在同一会话上下文、按行序运行」，否则客户端可能按单例重置而误判——doc 未写。
-- `src/bin/rpc_demo.rs`：scripted provider 只有 1 个回合，跑第二次 `agent.run` 会落到 provider 耗尽路径；作为 demo 可接受，但它同时是 SD-1/SD-2 里「唯一被套件驱动的服务端」，demo 与真实传输的能力差正好掩盖了漂移。
-
-## 建议处置顺序
-
-1. **SD-1/SD-2（P2）**：先定夺 Track B 的定位——「真单源」还是「诚实子集」。这是其余 Track B 项的总开关（选子集则 SD-3~SD-6 变成「把 CLI 拉回契约」的独立修复；选单源则一并收口）。
-2. **SD-3（P3）**：修 CLI 的中断标记为合法 `Event` + 补 conformance case（跨 crate，但 `protocol.md` 是 022 交付物，属本合约修订范围）。
-3. **SD-7/SD-8/SD-9（P4）**：合约/doc 归真批（`versioning.rs`、`CLAUDE.md`、`specs/shadow-022` 决策行、`doctor` 文案）。
-4. **SD-4/SD-5/SD-6/SD-10/SD-11（P4）**：按定位定夺后的收尾（签名变更须与 SD-7 的冻结登记配对）。
-
-## 验证边界（诚实声明）
-
-本次为**只读静态审查**：未执行 `cargo build/test/clippy/fmt`，未运行 `shadow rpc` 或 `shadow-sdk-rpc-demo` 做实测；SD-3/SD-4/SD-5 的形状差异均由逐行读码 + 现有测试断言（`shadow-cli/src/rpc.rs:1146`）交叉确认。工作树存在其它 agent 在途改动（`specs/shadow-012/033/081/089/161/183/186.spec.md` 与未跟踪 `doc/review/spec.md`），未触碰。
+| 项 | 设计出处 | 定性 |
+| --- | --- | --- |
+| Python / TypeScript 官方实现 | 022 排除范围（specs/shadow-022-sdk.spec.md:249）、PRD §11.4（prd.md:801-802） | 排除项（社区主导）；官方提供协议规范 + conformance，已兑现，非差距 |
+| 远程 serve / WS 服务端 | 022 排除范围（:248） | 归合约 029，非 022 差距 |
+| `agent.answer` 的 SDK gate 注入面 | 022 排除范围（:250） | 记档后续合约，当前 serve 面无 gate，非差距 |
+| `Session` 类型 | spec 022:18 修订注 | 纸面承诺作废记档（core 无此类型，会话面=类型化事件流），非差距 |
+| IDE 集成 app-server JSON-RPC | PRD §10.2（prd.md:762）、prd-non-v1-inventory 第 1 项 | roadmap 零实现；非 022 差距 |

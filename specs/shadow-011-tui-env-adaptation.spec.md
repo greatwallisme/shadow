@@ -79,13 +79,14 @@ satisfies: [REQ-SHADOW-009]
 
 ### Rule: env-robustness — 环境鲁棒性
 
-场景: SSH 断开干净退出
+场景: SSH 断开干净退出（2026-10-04 TU-1 修订：改绑生产汇流路径）
   测试:
-    过滤: test_ssh_sighup_clean_exit
+    过滤: test_hangup_paths_converge_on_shutdown_watch
     层级: 集成
-  假设 会话运行中收到 `SIGHUP`
+  假设 会话运行中收到 `SIGHUP`（或 tty 撕裂/读线程死亡）
   当 退出清理
-  那么 终端恢复原始模式且会话已持久化可 `--resume`
+  那么 全部挂断源汇流同一 shutdown watch 且循环即时观察到
+    （终端恢复与会话持久化由 050 退出面负责）
 
 场景: tmux 分离重附
   测试:
@@ -95,13 +96,13 @@ satisfies: [REQ-SHADOW-009]
   当 收到 `SIGWINCH` 并重附
   那么 重绘正常且不丢失内容
 
-场景: stdin EOF 干净退出
+场景: stdin EOF 干净退出（2026-10-04 TU-1 修订：挂断同路）
   测试:
-    过滤: test_stdin_eof_clean_exit
+    过滤: test_hangup_paths_converge_on_shutdown_watch
     层级: 集成
-  假设 stdin 关闭（管道结束/Ctrl-D）
-  当 处理 EOF
-  那么 会话暂停或干净退出，不留坏状态
+  假设 stdin 关闭（管道结束/Ctrl-D 撕裂 tty）
+  当 看门狗翻转 shutdown watch
+  那么 交互循环即时退出且不留坏状态（同 SIGHUP 汇流面）
 
 场景: 退出恢复 raw mode
   测试:

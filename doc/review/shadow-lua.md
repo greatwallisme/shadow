@@ -1,182 +1,207 @@
-# 审核报告：shadow-lua
+# 审核报告：shadow-lua（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-23 |
-| 审核方式 | 静态审查（逐行读 `src/lib.rs`、`src/register.rs`、`src/sandbox.rs`、`src/tool.rs`、`src/tests.rs` 与 `stdlib/{mod,fs,text,util,process,http}.rs`、`stdlib/tests.rs` 全部 38 个内联测试；spec 015/016/077/164 与实现三方比对，并交叉核对 014/081/127 的共享面；跟踪全仓生产调用点：`shadow-cli/src/run.rs`、`shadow-commands/src/commands.rs`、`shadow-core/src/tools/mod.rs`、`shadow-protocol/src/{http.rs,lib.rs}`、`shadow-execpolicy/src/security.rs`；跑 `cargo test/clippy/agent-spec`；未改动任何代码） |
-| crate 规模 | 2970 LOC（生产 ≈1848，测试 ≈1122）：`src/` 1448（`sandbox.rs` 528 + `tests.rs` 527 + `tool.rs` 300 + `register.rs` 58 + `lib.rs` 35）+ `stdlib/` 1522（`tests.rs` 595 + `process.rs` 254 + `util.rs` 188 + `text.rs` 173 + `http.rs` 131 + `fs.rs` 122 + `mod.rs` 59） |
-| 依赖位置 | **上游**：`shadow-core`（`Tool` trait / `ToolRegistry` / `ExtensionTier`）+ `shadow-protocol`（HTTP 单源 081、`SENSITIVE_KEYS`、`TRUNCATION_MARKER`、`CHILD_OUTPUT_CAP_BYTES`、`fnv1a`）+ `mlua 0.12`（`vendored`/`lua54`/`send`/`serde`）+ `flate2`/`glob`/`regex`/`chrono`/`futures`，`libc`（仅 unix，进程组 kill）。**反向依赖**：`shadow-cli`（`run.rs:1652` `wire_lua_into_registry*`）、`shadow-commands`（`commands.rs:285` `lua_command`）。 |
-| 合约 | 015（运行时）+ 016（stdlib）+ 077（信任加固）+ 164（生产接线）；交叉 014（Lua 斜杠命令）、081（HTTP 单源）、127 R8（子进程输出上限） |
-| 需求追溯 | REQ-SHADOW-012 |
-| 审核范围 | `crates/shadow-lua/**`（含 crate 根下的 `stdlib/`），以及其生产接线点 `shadow-cli/src/run.rs:1636-1756`、`shadow-commands/src/commands.rs`、`shadow-core/src/tools/mod.rs:780-960`、`shadow-protocol/src/http.rs` |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码 + 旧 finding 逐条复核 + 生产接线点核对；未跑 cargo） |
+| crate 规模 | 4243 行 / 12 文件（生产 ≈2352：`lib.rs`38 + `register.rs`58 + `sandbox.rs`915 + `tool.rs`416 + `stdlib/{mod,fs,text,util,process,http}.rs` 759；测试 ≈1891：`src/tests.rs`1169 + `stdlib/tests.rs`688 + `util.rs` 内联 34） |
+| 依赖位置 | **上游**：`shadow-core`（`Tool`/`ToolRegistry`/`ExtensionTier`/`LuaRunReport`）、`shadow-protocol`（HTTP 单源 081、`SENSITIVE_KEYS`、`CHILD_OUTPUT_CAP_BYTES`/`TRUNCATION_MARKER`、`fnv1a`）、`mlua 0.12`（workspace 钉 `vendored`/`lua54`/`send`/`serde`，见根 `Cargo.toml:74`）、`flate2`/`glob`/`regex`/`chrono`/`futures`；`libc`（仅 unix）、`windows-sys`（仅 windows）。**反向**：`shadow-cli/src/run.rs:1767` `wire_lua_into_registry*`、`shadow-commands`（`commands.rs`/`lib.rs:7`）。 |
+| 参照合约 | 015（运行时）/ 016（stdlib）/ 077（信任加固）/ 164（生产接线）/ 227（deadline 类级合约 + 宿主暴露面 + wire v27）；交叉 014、081、127 R8 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未跑真实脚本；未审 shadow-hooks 生产链路与 slash 命令装载器（crate 范围外），未审其它 crate 内部实现 |
 
-## 结论
+## 0. 结论摘要
 
-**这个 crate 的核心承诺——沙箱白名单、分级信任、资源限幅、单源复用——实现得扎实，四条合约在正确的作用域下全绿，我逐条核对了它们的"反例形状"，没有发现沙箱逃逸或越权的 P1。** 077 的三处 HIGH（env 任意读 / 脚本超时逃逸 / 工具名劫持）修得干净且带结构守卫；016 的 14 模块集与 HLD §4 逐字一致；`shadow.*` 白名单入口、symlink 逃逸（单层 + 嵌套链）、glob 穿链泄漏、pcall 超时逃逸、子进程进程组 kill、64 KiB 输出上限的严格 `>` 语义（含截断标记单源）、HTTP 单源（禁 `read_to_end` / 禁自建 root store / managed header 名单直取单源）都有可执行断言钉住。
+**227 的类级不变量在本 crate 内落地扎实、且经测试钉死：deadline 对主线程 / `coroutine.create` / `coroutine.wrap` / 嵌套协程 / 协程内 `pcall` 全部不可逃逸（逐线程 escalation），装载根白名单化，`LuaTool::run` 全程 `spawn_blocking` 不再钉 async worker，per-run `SandboxRunReport` 成败双排水并经 wire v27 落会话。旧报告最重的两条生产断链：LU-2（运行期 terminal 丢失）已彻底修复；LU-1（命令/hook 通道零生产消费）仍在，但 164 已把它从「静默」改写为「具名诊断的已知限界」——残留问题降级为 015 场景措辞与 164 决策之间的相互矛盾。**
 
-**但 crate 的两条垂直功能通道在生产是断的**，且两处都属于「合约宣称 + 生产静默 + 测试自证」的家族：
+**本轮新发现集中在「宿主侧资源面」与「原生阻塞调用不被 deadline 钳位」两条线上：** 227 给 `process`/`http` 显式传了 `sandbox_timeout`，却把同族的 `shadow.fs` 落在 deadline 覆盖之外（instruction hook 无法中断阻塞原生调用），根内 FIFO / 超大文件可永久挂住 VM Mutex；`shadow.terminal.write` 的 Collected 缓冲只在**排水时**截到 2048 字节，**写入时**无上限（Lua 内存上限不约束 Rust `String`）。另有 `script_timeout` 在 sandbox_timeout=0 时把任意正超时钳成 1ns、panic 路径 report=None 时 terminal 文本漏排水、`render_result` 对 Lua 字节串走 lossy 转换等 P3/P4。
 
-1. **`shadow.terminal` 桥在生产运行期是个黑洞**：164 把装载面的 `shadow.terminal.write` 收进 Collected 缓冲并作为诊断上浮（F3），但**运行期**（`LuaTool::run` / `LuaSandbox::call`）从不排空该缓冲——一个工具在运行中写出的用户可见文本被静默吞掉，且缓冲随每次调用无界增长。016 的「`shadow.terminal` 为脚本↔界面唯一通道」在装载期成立、运行期失效。
-2. **Lua 命令 / hook 通道生产零消费**：`shadow.register_command` / `shadow.register_hook` 的登记只被 `report_stored_registrations` 读一次用于「registered but ignored」告警；`shadow-commands::lua_command` 与 `Command::Lua` 这两个桥面**没有任何生产调用者**（仅 `shadow-commands/src/tests.rs`）。015 完成条件的「注册 hook」场景、014 的「Lua 命令执行」场景都只在本 crate / 自证层通过。
+| 编号 | 严重度 | 一句话 | 位置 | 类别 |
+| --- | --- | --- | --- | --- |
+| LU-1 | P2 | Lua 命令 / hook 通道仍零生产消费；015「注册 hook…与外部命令 hook 同序执行」场景与实现不符 | `tool.rs:277-291`；`shadow-commands/src/commands.rs:367`、`lib.rs:7` | 旧 finding 仍存在 |
+| LU-3 | P2/P3 | `spawn_blocking` 已不钉 async worker，但外层 `Cancel` 超时 drop future 无法取消已派发的阻塞任务（持 VM 锁跑到沙箱 deadline） | `tool.rs:85-95`；`orchestrator.rs:555-575` | 旧 finding 部分修复 |
+| L-1 | P2 | `shadow.fs` 原生调用不在 deadline 钳位内：根内 FIFO/超大/慢文件可永久阻塞，钳住 VM Mutex，阻塞池线程泄漏 | `stdlib/fs.rs:16-59`；`stdlib/text.rs:97-131` | 本轮新发现 |
+| L-2 | P3 | Collected terminal 缓冲写入侧无上限，227 字节帽只在排水施加 → 单次运行可撑大宿主内存 | `sandbox.rs:696-700` | 本轮新发现 |
+| LU-4 | P3 | `fs.read_file` / `gzip_decompress` 仍无宿主侧字节上限（Rust 侧分配，Lua 内存帽管不到） | `stdlib/fs.rs:17-20`；`stdlib/text.rs:165-175` | 旧 finding 仍存在 |
+| L-3 | P3 | `script_timeout` 在 `sandbox_timeout=0`（unbounded）时把任意正超时钳成 ~1ns，语义反转 | `stdlib/process.rs:201-209` | 本轮新发现 |
+| L-4 | P3 | `take_run_report` 当 report 为 `None`（panic 早于 finish_run）时不排水 terminal → 残留文本串入下一次报告 | `sandbox.rs:512-521`；`tool.rs:105-113` | 本轮新发现 |
+| LU-5 | P3 | doc 注释整体错位一个函数：`register_user_tools_ext` 零文档，陈旧「skipped tool names」仍在 | `tool.rs:189-198,205-226,265-293` | 旧 finding 仍存在 |
+| LU-7 | P3 | `PoisonError::into_inner` 恢复语义在 5 处 `.expect()` 下失效；Collected 闭包把 `MutexGuard` 当 `Display` | `sandbox.rs:400-407,516-518,692-700` 等 | 旧 finding 仍存在 |
+| LU-6 | P4 | 死/半死公开面：`tier()` 零调用者、`registration_summary` 仅测试、`register_user_tools` 静默丢弃 `overridden` | `sandbox.rs:410-413,459`；`tool.rs:226-235` | 旧 finding 部分修复 |
+| L-5 | P4 | `render_result` 对 Lua `String` 走 `to_string_lossy`，二进制返回值静默损坏 | `tool.rs:136-150` | 本轮新发现 |
+| L-6 | P4 | compression doc 声称 binary round-trip，但入参 `String`/出参 `read_to_string` 均要求 UTF-8，实为文本专用 | `stdlib/text.rs:150-153,165-175` | 本轮新发现 |
 
-另有若干 P3：`LuaTool::run` 是零 `await` 的同步 future（外层 per-call 超时与 `InterruptBehavior::Cancel` 无法中断它）、`shadow.fs.read_file` / `gzip_decompress` 缺宿主侧字节上限（资源面与 127 R8 / 081 不一致）、两处文档注释错位（doc 整体后移一个函数）、死公开面（`SandboxError::Path` / `LUA_VERSION` / `tier()` 等）、以及 `PoisonError::into_inner` 的两处错误用法。
+旧 finding 仍存在 5 条（LU-1/LU-4/LU-5/LU-6/LU-7，其中 LU-6 部分修复），旧 finding 部分修复 1 条（LU-3），已修复 1 条（LU-2）。本轮新发现 6 条。
 
-| 编号 | 严重度 | 一句话 | 位置 |
+## 1. 旧 finding 复核
+
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
 | --- | --- | --- | --- |
-| LU-1 | **P2** | Lua 命令 / hook 通道生产零消费：`register_command`/`register_hook` 登记存即弃，`lua_command`/`Command::Lua` 零生产调用者 → 015「注册 hook」/014「Lua 命令」只在本 crate/自证层为真 | `src/tool.rs:172-189`；`shadow-commands/src/commands.rs:285`、`lib.rs:6` |
-| LU-2 | **P2** | 运行期 `shadow.terminal.write` 静默丢失：Collected 缓冲只在装载期 `take_terminal_text` 排空一次，`LuaTool::run`/`call` 运行期从不排空且缓冲无界增长 → 016「唯一脚本↔界面通道」运行期是黑洞 | `src/tool.rs:243`（唯一排空点）；`src/sandbox.rs:186-195`、`251-259` |
-| LU-3 | P3 | `LuaTool::run` 是零 `await` 同步 future：编排器的 per-call 超时与 `Cancel` 语义无法中断它，唯一上界是沙箱 deadline；`SandboxLimits::timeout == 0` 时该路径无上界 | `src/tool.rs:61-90`；`shadow-core/src/tools/orchestrator.rs:429-441` |
-| LU-4 | P3 | `shadow.fs.read_file` / `gzip_decompress` 无宿主侧字节上限（Rust 侧分配不受 Lua 内存上限约束）→ 与 127 R8（64 KiB）/ 081（16 MiB）资源面不一致，超大文件 / 解压炸弹可 OOM 宿主 | `stdlib/fs.rs:14-21`；`stdlib/text.rs:160-170` |
-| LU-5 | P3 | 文档注释整体错位一个函数：`register_user_tools` 的 doc 实为目录加载器（ext）的 doc，被挂到 `lua_tool_error`；`register_user_tools_ext` 的 doc 被挂到 `report_stored_registrations`；`pub fn register_user_tools_ext` 自身零文档；且残留 077 前陈旧语义（"skipped tool names"） | `src/tool.rs:89-96`、`103-124`、`166-175`、`191` |
-| LU-6 | P3 | 死公开面：`SandboxError::Path` 变体零构造、`LUA_VERSION` 零引用、`LuaSandbox::tier()` 零调用者、`registration_summary`/`RegistrationSummary` 仅测试调用、`register_user_tools`（非 ext）生产零调用者 | `src/sandbox.rs:60,198`、`src/lib.rs:32`、`src/register.rs:51`；`src/tool.rs:124` |
-| LU-7 | P3 | `PoisonError::into_inner` 两处用法错误：`take_terminal_text` 里 `.map_err(into_inner).expect(...)` 的"恢复"被 `expect` 抵消（中毒仍 panic，且与 lua 锁的优雅错误策略不一致）；Collected 写闭包里 `.map_err(into_inner).map_err(\|e\| ...)` 把 `MutexGuard` 当 `Display` 塞进错误串 | `src/sandbox.rs:186-195`、`399-405` |
+| LU-1 | Lua 命令 / hook 通道生产零消费 | **仍存在（措辞已缓和）** | 生产仍只消费 `shadow.register_tool`；`report_stored_registrations` 仍对 hooks/commands 发「registered but ignored」诊断 `tool.rs:277-291`；`lua_command` 唯一调用者仍是 `shadow-commands/src/tests.rs:72`，`Command::Lua` 除自身定义/分发外无生产构造点 `commands.rs:56-58,269,367`；015 场景仍写「hook 与外部命令 hook 同序执行」`specs/shadow-015-lua-runtime.spec.md:87-93`，而 `test_lua_registers_hook` 只断言沙箱内注册序与可调用性 `src/tests.rs:212-247`。164 已把该状态具名化 `specs/shadow-164-...:303-312` |
+| LU-2 | 运行期 `shadow.terminal.write` 静默丢失 + 缓冲无界增长 | **已修复** | `LuaTool::run` 的 blocking 闭包内排空报告 `tool.rs:85-93`（`report: sandbox.take_run_report()`），`take_run_report` 经 `take_terminal_text` 收文本并 cap `sandbox.rs:512-521`，`channel_report` 投影 `terminal_output` `tool.rs:160-183`；成败双排水有测试钉住 `src/tests.rs:998-1108` |
+| LU-3 | `LuaTool::run` 零 await 同步 future 绕过外层超时 | **部分修复** | 已改 `spawn_blocking` `tool.rs:85`，结构守卫 `src/tests.rs:1110-1126`，并发不钉 worker 测试 `src/tests.rs:1131-1169`；**残留**：`spawn_blocking` 派发的任务不可取消，`tool.rs:41` 仍 `InterruptBehavior::Cancel` + `tool.rs:47` `self_bounded:false`，外层 `timeout` 只能 drop join 句柄，阻塞线程会持 VM Mutex 跑到沙箱 deadline（orchestrator 注释自认此取舍 `orchestrator.rs:576-579`） |
+| LU-4 | `fs.read_file` / `gzip_decompress` 无宿主侧字节上限 | **仍存在** | `stdlib/fs.rs:18` `std::fs::read_to_string(&target)` 无长度检查；`stdlib/text.rs:165-175` `GzDecoder::read_to_string(&mut out)` 无上限；二者分配在 Rust 侧，`lua.set_memory_limit` 不覆盖（`sandbox.rs:372-374`） |
+| LU-5 | doc 注释整体错位一个函数 | **仍存在** | register_user_tools 的 doc（含 077 前陈旧「Returns the skipped tool names」）仍挂在 `fn lua_tool_error` 头上 `tool.rs:189-198`；目录加载器 doc 挂在 `pub fn register_user_tools` 上 `tool.rs:205-226`；`_ext` 的 doc 与 F9 doc 挤在 `fn report_stored_registrations` 上 `tool.rs:265-277`；`pub fn register_user_tools_ext`（`:293`）零文档 |
+| LU-6 | 死公开面 | **部分修复** | `SandboxError::Path` 已删除（枚举仅 `Limit`/`Script` `sandbox.rs:76-84`，专门测试 `src/tests.rs:807`）；`LUA_VERSION` 现被版本断言消费 `lib.rs:35`+`src/tests.rs:269`（227 决策的单源化，判为合理保留）。**残留**：`tier()` 全仓零调用者 `sandbox.rs:410-413`；`registration_summary`/`RegistrationSummary` 仅测试 `sandbox.rs:459`+`src/tests.rs:180,222`；`pub fn register_user_tools` 生产零调用且丢弃 `UserToolsLoad.overridden` `tool.rs:226-235` |
+| LU-7 | `PoisonError::into_inner` 两处误用 | **仍存在（且由 2 处增至 5 处）** | `take_terminal_text` `.map_err(into_inner).expect("terminal text lock")` `sandbox.rs:400-407`；同形无效恢复另见 `sandbox.rs:516-518,563-566,590-593,611-614`；Collected 写闭包仍把恢复出的 `MutexGuard` 经 `e.to_string()` 塞进错误串 `sandbox.rs:692-700` |
 
-## 详细发现
+## 2. 本轮新发现
 
-### LU-1（P2）Lua 命令 / hook 通道生产零消费
+### L-1（P2）`shadow.fs` 原生调用不受 deadline 钳位，可永久挂住 VM
 
-015 的意图段写「脚本可注册工具 / 命令 / hooks」，完成条件含场景「注册 hook … hook 与外部命令 hook 同序执行」（`test_lua_registers_hook`）；014 的已定决策写「自定义命令以 markdown 文件或 Lua 脚本实现」，完成条件含「Lua 命令执行」（`test_lua_command_execution`）。crate 侧的桥面确实存在：`shadow-commands::lua_command(sandbox, RegisteredCommand)` 把登记包成 `Command::Lua`。
+**位置**：`stdlib/fs.rs:16-21`（`read_file`）、`:28-36`（`write_file`）、`:40-59`（`list_dir`）；同族 `stdlib/text.rs:97-131`（`glob::glob`）。
 
-问题在于**这两个场景的"end"都在测试自己**：
+227 的理由链明写「the instruction-hook watchdog cannot interrupt a native call」，因此给 `process`/`http` 显式传 `limits.timeout` 做墙钟钳位（`stdlib/mod.rs:51-53`、`process.rs:16-24`、`http.rs:180-186`）。但同属「阻塞原生调用」的 `shadow.fs` 三函数与 `glob.expand` 既无 deadline 也无线程/进程边界：
 
-- `test_lua_registers_hook`（`src/tests.rs:214-244`）只断言沙箱按登记序保存了两个 hook、且它们**可被本沙箱 `call`**——它没有、也无法触及 `shadow-hooks::HookRunner`。
-- `test_lua_command_execution`（`shadow-commands/src/tests.rs:53`）自己手工 `dispatcher.register("greet", lua_command(...))`，生产没有任何加载器做这件事。
+- `std::fs::read_to_string` 读一个根内 FIFO（用 `shadow.fs.write_file` 造不出 FIFO，但根内可存在既有 FIFO/命名管道/网络挂载上的慢文件）会**永久阻塞**；此时 instruction hook 不触发（不在 Lua 指令流上），watchdog 翻 `deadline` 旗标无人读，`call`/`exec` 持 `lua` Mutex 永不返回（`sandbox.rs:427-443,492-508`）。
+- 由于 `LuaTool::run` 走 `spawn_blocking`，外层 `tokio::time::timeout` 只能 drop 句柄，**阻塞池线程泄漏**（tokio 阻塞池有上限，重复触发可耗尽）；同一脚本的其它工具与 slash 命令全部排队挂死（与 227 意图段描述的 pre-227 协程挂死同形，只是入口换成 fs）。
+- 触发面：Project 脚本来自「受信项目」，Global 脚本来自操作员目录——非不可信输入，故非 P1；但一次误操作（脚本被指向根内 FIFO）即可冻结整个脚本工具的 VM，无自愈路径。
 
-全仓符号计数（`rg`，排除测试）：
+**建议修法**：与 `process`/`http` 同法——把 `sandbox_timeout` 传进 `fs`/`glob` 安装（`mod.rs` 已持有 `limits`），在 `read_file` 前用 `File::metadata().len()` 预检 + 非普通文件（`!is_file()`）直接拒绝，读路径改用「线程 + `recv_timeout`」或 `set_read_timeout` 类有界读；至少在 `# Known limit` 文档与 227 决策里显式登记「fs/glob 不在 deadline 覆盖内」，避免「deadline 不可逃逸」被读作对全部模块成立。
 
-| 符号 | 生产调用点 | 测试调用点 |
-| --- | --- | --- |
-| `RegisteredHook` | **0**（仅 `src/register.rs` 定义 + `sandbox.rs` 写入 + `report_stored_registrations` 读长度） | 无 |
-| `RegisteredCommand` | **0**（同上） | `shadow-commands/src/tests.rs:63` 经 `take_registrations` |
-| `lua_command` | **0** | `shadow-commands/src/tests.rs:69` |
-| `Command::Lua` | **0** | `shadow-commands/src/tests.rs:69` |
-| `shadow-hooks` 侧 lua 桥 | **0**（`runner.rs`/`tests.rs` 仅注释引用 "shadow-lua process module"） | — |
+### L-2（P3）Collected terminal 缓冲写入侧无上限
 
-生产唯一消费者是 `report_stored_registrations`（`src/tool.rs:175`），它对非空 hooks/commands 推一条 "registered but ignored — the tools channel consumes shadow.register_tool only" 的诊断。这条告警诚实地说明了"存即弃"，但**它只覆盖 tools 通道**；014 描述的"命令通道"（`lua_command`）从装配到分发**完全没接线**，是零生产调用者的公开 API——与 shadow-ssh 报告里 SS-2（`ssh_error_event` 死 API）同形。
-
-**修法（二选一，都需一条跨 crate 场景）**：
-1. 在某个装配点（如 014 的 user-command 加载器，若它本身存在）把脚本的 `take_registrations().commands` 经 `lua_command` 注入 `CommandDispatcher`，hook 同理经一条 `RegisteredHook → HookRunner` 桥注入；此时 164 的 F9 告警应改为"仅当通道缺席时"。
-2. 若 v1 决定不做命令/hook 通道，则删除 `lua_command` / `Command::Lua` / `register_command` / `register_hook`（或降为明确的 `unimplemented` 诊断），并同步修订 015 的「已定决策」与 014 的「Lua 命令执行」场景——不能维持"合约宣称 + 生产静默 + 测试自证"。注意 164 的「禁止做」明确要求"未启用时零开销"与"扩展工具只经 register_extension 通道"，删除桥面不与之冲突。
-
-### LU-2（P2）运行期 `shadow.terminal.write` 静默丢失
-
-164 评审修订 F3 定案：`register_user_tools` 用 `TerminalSink::Collected` 构建沙箱，`shadow.terminal.write` 文本"收集为逐脚本诊断、永不写进程 stdout"。装载面实现正确（`src/tool.rs:243` 在 `exec` 之后取 `take_terminal_text`，非空则入诊断）。
-
-但 **Collected 缓冲的唯一排空点就是装载期那一处**：
-
-```
-rg take_terminal_text  →  src/sandbox.rs:186（定义）  src/tool.rs:243（唯一次调用）
-```
-
-运行期路径——`LuaTool::run` → `LuaSandbox::call`（`src/sandbox.rs:276-283`）与 `shadow-commands` 的 `Command::Lua` 分发——**从不调用 `take_terminal_text`**。后果：
-
-1. **静默丢失**：一个已注册工具在运行中执行 `shadow.terminal.write("...")`，文本被 `push_str` 进 `terminal_text` 后再无人读取。016 的「脚本↔界面经 `shadow.terminal` 桥接，为唯一通道」在运行期失效（装载期是诊断，运行期是黑洞）。对比：内建 bash/read 工具的输出都经 `ToolOutput` 回到模型，而 lua 工具只有**返回值**可达模型——`shadow.terminal.write` 是脚本作者会自然使用的旁路，却无声无效。
-2. **无界增长**：`terminal_text: Arc<Mutex<String>>` 随沙箱与工具同寿，每次运行期写入 `push_str` 而无人排空（`call` 返回后也不清）。高频调用同一 lua 工具的会话会把该缓冲撑大——虽有沙箱 5s/32 MiB 限幅，但那是**单次** `exec` 分配的约束，Rust 侧 String 不受 `set_memory_limit` 约束（见 LU-4），跨调用累积。
-
-**修法**：在 `LuaTool::run`（以及命令分发）每次 `call` 返回后调 `take_terminal_text`，把非空文本并入 `ToolOutput`（或作为工具诊断事件上浮，方向与 164 F3 一致：绝不写 stdout）。补一条「工具运行期 terminal 写可见」的集成场景；016/164 的措辞应明确运行期语义。
-
-### LU-3（P3）`LuaTool::run` 的同步 future 绕过编排器超时
-
-编排器 `run_one`（`shadow-core/src/tools/orchestrator.rs:429-441`）对非 Block/非 ask-gated/非 parks 工具套 `tokio::time::timeout(per_call_timeout, tool.run(...))`，并在 `InterruptBehavior::Cancel` 下于超时 drop future。`LuaTool` 声明了 `interrupt_behavior: Cancel`、`self_bounded: false`。
-
-但 `LuaTool::run` 的 body **没有任何 `.await`**（`src/tool.rs:61-90` 全是同步 `json_to_lua` / `call` / `value_to_json`）：
+**位置**：`sandbox.rs:696-700`。
 
 ```rust
-Box::pin(async move {
-    let lua_value = self.sandbox.json_to_lua(&args)…?;   // sync
-    let result = self.sandbox.call(&self.function, lua_value)…?;  // sync, blocks
-    …
-})
+let mut guard = buffer.lock()...?;
+guard.push_str(&text);
+guard.push('\n');
 ```
 
-零 await 的 future 首次 `poll` 即 `Ready`，`tokio::time::timeout` **没有机会在其间插入计时器到期**——外层 per-call 预算对运行中的 lua 工具实际不生效。真正的上界是 `SandboxLimits::timeout`（默认 5 s）的 instruction-hook deadline。当 `limits.timeout == 0`（`SandboxLimits` 文档明示"0 = no timeout"，`spawn_watchdog` 返回 `None`、`process` 的 deadline 也变 unbounded）时，一个 `shadow.register_tool("x",…, function() while true do end end)` 的**运行期**调用会永久钉住调用线程，外层超时无法救场。
+227 的字节帽（`RUN_TERMINAL_DRAIN_CAP=2048`）在 `take_run_report` → `cap_terminal_text` **排水时**施加（`sandbox.rs:120-131,512-521`），写入侧只 `push_str`。单次运行的循环写（如 `for i=1,1e9 do shadow.terminal.write("x"*1024) end`）可在 5s deadline 内把宿主 `String` 撑到数百 MB：每次调用传入的 Lua 串受 32 MiB 内存帽约束并随即释放，**累积的宿主缓冲不受该帽约束**。测试 `test_runtime_terminal_output_drained_and_capped`（`src/tests.rs:998-1028`）只验证排水后 ≤ cap，无法捕获写入侧膨胀。
 
-生产默认 5 s，因此这不是现实缺陷；但它使「外层预算 = 最后防线」这一编排器不变量对 lua 工具失效。**修法**：或把 `LuaTool::run` 的阻塞体包进 `tokio::task::spawn_blocking`（与 164 F10 装载面同法）让外层 `timeout` 真正可 drop；或在定义里把该工具标为 `self_bounded: true` 并显式声明"预算由沙箱 deadline 拥有"，让语义诚实。任一都能消除"看似有外层预算、实则没有"的错觉。
+**建议修法**：在写闭包内维护 `guard.len()`，达 `RUN_TERMINAL_DRAIN_CAP` 后置一个 `truncated` 标志并停止追加（首次截断后丢弃），排水时按标志补 `(truncated)`；可复用 `cap_text_bytes` 的语义到写侧。
 
-### LU-4（P3）`shadow.fs` / `gzip` 缺宿主侧字节上限
+### L-3（P3）`script_timeout` 在 `sandbox_timeout == 0` 时反转语义
 
-`shadow.fs.read_file`（`stdlib/fs.rs:14-21`）直接 `std::fs::read_to_string(&target)`，无长度检查；`gzip_decompress`（`stdlib/text.rs:160-170`）`GzDecoder::read_to_string(&mut out)` 亦无上限。这两处的结果 String 在 **Rust 侧**分配，而 `lua.set_memory_limit` 只约束 Lua 分配器，**管不到它们**。对照同 crate/workspace 的其它资源面：
-
-| 面 | 上限 | 位置 |
-| --- | --- | --- |
-| 子进程 stdout/stderr | 单流 64 KiB（超限继续排空、盖截断标记） | `stdlib/process.rs`（`CHILD_OUTPUT_CAP_BYTES`，127 R8） |
-| HTTP 响应体 | 16 MiB（`MAX_BODY_BYTES`） | `shadow-protocol/src/http.rs` |
-| Lua 堆 | 32 MiB（`SandboxLimits::default`） | `src/sandbox.rs:40-45` |
-| **`fs.read_file` / `gzip_decompress`** | **无** | 本发现 |
-
-由于 `shadow.fs` 在 **Project tier 也装**（016 安全面），一个半可信插件只需沙箱根下存在一个巨大文件（或一个 gzip 炸弹，1 KB → 数十 GB）即可让宿主进程在 Lua 内存上限生效之前先行 OOM。**修法**：给 `read_file` 与 `gzip_decompress` 各设一条与 127 R8 同族的字节上限（并在超限时给出与 process 一致的截断/报错语义），常量若可复用则置于 `shadow-protocol` 单源。
-
-附带（不单列）：`stdlib/text.rs:147` 的 doc 宣称「binary content round-trips through `gzip_decompress` unmodified」，但 `gzip_compress(text: String)` 入参本就是 UTF-8 `String`、`gzip_decompress` 又走 `read_to_string`（非 UTF-8 解压数据会 `InvalidData` 报错）——即该模块两端其实**只支持文本**，文档与实现不符。测试 `test_shadow_compression_round_trip` 也只覆盖了 UTF-8 往返。
-
-### LU-5（P3）文档注释整体错位一个函数
-
-`src/tool.rs` 的文档与函数体错位（doc 描述的是**后一个**函数），左移一位后各归其位：
-
-- `src/tool.rs:89-95` 的「Registers every tool a sandbox script declared… Returns the skipped tool names.」——这段本属目录加载器语义、且 `register_extension`/"skipped tool names" 是 **077 之前的陈旧措辞**（077 起 lua 走 `register_extension_replacing`，返回的是 `UserToolsLoad` 而非跳过名）——现在挂在私有 `fn lua_tool_error`（`:96`）头上。
-- `src/tool.rs:103-123` 的「Loads every `*.lua` tool script…」描述的是**目录加载器**（`register_user_tools_ext`），却挂在薄包装 `pub fn register_user_tools`（`:124`）头上。
-- `src/tool.rs:166-174` 的「[`register_user_tools`] with tier-aware registration and attributed replacement reporting…」描述的是 `register_user_tools_ext`，却挂在私有 `fn report_stored_registrations`（`:175`）头上，并与 F9 那句解释挤在同一块。
-- 结果：`pub fn register_user_tools_ext`（`:191`）**没有任何文档**——一个对外公开、被生产唯一使用的入口反而零文档。
-
-`std::fs` 的手滑没被编译器接住（crate 未 `deny(missing_docs)`，rustdoc 也不会报"doc 张冠李戴"）。**修法**：把三段 doc 各归位、删掉 077 前的陈旧句、给 `register_user_tools_ext` 补 `# Errors`/语义文档。
-
-### LU-6（P3）死公开面
-
-| 符号 | 状态 | 位置 |
-| --- | --- | --- |
-| `SandboxError::Path(String)` | 变体零构造（fs 的越界一律返回 `mlua::Error::RuntimeError`，从不产 `SandboxError::Path`） | `src/sandbox.rs:58-61` |
-| `LUA_VERSION` | `pub const`，全仓零引用 | `src/lib.rs:32` |
-| `LuaSandbox::tier()` | `#[must_use] pub fn`，全仓零调用者（`root()` 仅测试用） | `src/sandbox.rs:196-200` |
-| `registration_summary` / `RegistrationSummary` | 仅 `src/tests.rs:179,221` 调用，生产零消费 | `src/sandbox.rs:243-259`；`src/register.rs:51-58` |
-| `register_user_tools`（非 ext） | 生产零调用者（`run.rs` 用的是 `_ext`；`run.rs:8910` 在测试模块内），且**静默丢弃** `UserToolsLoad.overridden` | `src/tool.rs:124-131` |
-
-仓库有「不留零调用公开 API」纪律（shadow-ssh 报告 AU-4 / FL-2 同族）。这些多数无害，但 `SandboxError::Path` 作为枚举公开变体而永不可达、`register_user_tools` 会吞掉 `overridden`（比 `_ext` 少一层信息，易被误用），建议清理或补 note。`LUA_VERSION`/`LUA_VENDORED` 属 crate 元数据常量，可保留但应在 `lib.rs` 注明用途。
-
-### LU-7（P3）`PoisonError::into_inner` 的两处错误用法
-
-两处 `.lock().map_err(std::sync::PoisonError::into_inner)` 的写法都没有达到"从中毒中恢复"的意图：
+**位置**：`stdlib/process.rs:201-209`。
 
 ```rust
-// src/sandbox.rs:186-195 —— take_terminal_text
-&mut self.terminal_text.lock()
-    .map_err(std::sync::PoisonError::into_inner)   // 得到 Result<Guard, Guard>
-    .expect("terminal text lock"),                 // 对 Err(Guard) 直接 panic —— 恢复失效
+let capped = secs.min(sandbox_timeout.as_secs_f64());
+Duration::from_secs_f64(capped.max(EPSILON))
 ```
 
-`expect` 对 `Err` 分支仍然 panic，`map_err(into_inner)` 因此**完全无效**；意图若是"中毒也要拿到 guard"，应为 `.unwrap_or_else(PoisonError::into_inner)`。对照 `exec`/`eval`/`call`/`value_to_json`/`json_to_lua` 对 **lua 锁**中毒一律优雅映射为 `SandboxError::Script("sandbox lock poisoned")`——同一 crate 内两套中毒策略（优雅 vs panic），且 `registration_summary`/`take_registrations` 用 `.expect("… not poisoned")` 属第三套。
+`sandbox_timeout=0` 表示 unbounded（`process.rs:48-52`、`sandbox.rs:52-55`）。此时任何正脚本超时 `secs` 被 `min(secs, 0.0)` 钳为 0，再 `.max(1e-9)` 得到 **1 纳秒**——「回退到沙箱上限」变成「立即超时」。默认 `SandboxLimits::default()` 为 5s（生产 `run.rs:1847,1857` 均传 default），故生产不可达；但这是公开 API 的语义缺陷：自建 embedder 设 `timeout: 0` 时，`run_with_timeout(cmd, 10)` 与 `run(cmd)` 行为背离。测试只覆盖有限 `sandbox_timeout`（`stdlib/tests.rs:455-507`）。
+
+**建议修法**：显式分支——`if sandbox_timeout.is_zero() { return Duration::from_secs_f64(secs.max(EPSILON)); }`（保持「无上限」），或与 `run` 的 `Duration::ZERO = unbounded` 语义对齐；补一条 `sandbox_timeout=0` 的测试。
+
+### L-4（P3）report 为 `None` 时 terminal 文本漏排水
+
+**位置**：`sandbox.rs:512-521`。
 
 ```rust
-// src/sandbox.rs:399-405 —— Collected 写闭包
-let mut guard = buffer.lock()
-    .map_err(std::sync::PoisonError::into_inner)      // Err(Guard)
-    .map_err(|e| mlua::Error::external(e.to_string()))?;  // 把 MutexGuard 当 Display 塞进错误串
+let mut report = self.report.lock()...take();
+if let Some(run) = report.as_mut() {
+    run.terminal = cap_terminal_text(&self.take_terminal_text());
+}
+report
 ```
 
-中毒时 `e` 是被恢复出来的 `MutexGuard`，`e.to_string()` 得到的是 `Mutex { data: ..., poisoned: true }` 的 Debug 串，作为终端写错误返回给脚本——非 panic（比上一处好），但错误信息无意义。
+`take_terminal_text` 仅在 `report` 为 `Some` 时执行。`tool.rs:110` 的 join-failure 臂在 `spawn_blocking` **panic** 时调用 `take_run_report`——若 panic 发生在 `finish_run` 之前（`report` 仍为上一轮已排空后的 `None`），该 run 已写入的 terminal 文本不会被清空，会**串入下一次成功运行的报告**（正是 227 review fix 声称消除的 bleed 类；`src/tests.rs:1030-1081` 的「second run 恰好一份」断言覆盖的是正常失败路径，非 panic）。同理，`exec`/`eval`/`call` 若在 `finish_run` 前 panic（`expect` 锁中毒），也会留下未排水的 terminal。
 
-实际影响低（中毒需先有线程 panic），但属"看着像恢复、实则没有"的误导性代码，且与 crate 内其它锁的策略不一致。**修法**：统一中毒策略（建议全部走 `unwrap_or_else(PoisonError::into_inner)` 或全部优雅错误），删掉无效的 `map_err`。
+**建议修法**：把 `take_terminal_text` 提到 `report` 的 `any` 之外无条件执行——先排水取文本，再决定是否挂到 report；这样 panic 路径也不残留。
 
-## 通过的检查项
+### L-5（P4）`render_result` 对 Lua 字符串做 lossy 转换
 
-- **四条合约全绿（正确作用域）**：`agent-spec lifecycle --code crates/shadow-lua` 015 **7/7**、016 **5/5**、077 **10 passed + 1 skipped**；该 skip 是 `test_collision_does_not_overwrite_builtin` 位于 `shadow-mcp`、被 crate 过滤器漏掉所致——按 AGENTS.md「跨 crate 用 `--code .`」重跑 077 即 **11/11**、164 亦 **19/19**（crate 作用域下 164 有 16 skip，同为过滤器跨 crate 现象，非缺陷）。
-- **测试与静态检查**：`cargo test -p shadow-lua` **38 passed / 0 failed**；`cargo clippy -p shadow-lua --all-targets` **零警告**；`cargo fmt` 干净。
-- **沙箱白名单入口唯一**：`install_shadow_with_sink` 把 `os/io/package/require/dofile/loadfile/load/debug/print` 全部置 `Nil`（`src/sandbox.rs`），`shadow.*` 为唯一系统入口；`test_direct_syscall_rejected` 断言 `os.execute`/`io.open` 被拒。补充观察：`mlua::Lua::new()` 实际加载的是 `StdLib::ALL_SAFE`（已排除 `debug`，但**含** `io`/`os`/`package`），`os`/`io` 是靠**事后 nil 掉全局**隐藏的——当前正确，但属"黑名单式"防御，未来新增模块时需保持同一纪律。
-- **分级信任不回归**：`process`/`http` 只在 `SandboxTier::Global` 安装（`stdlib/mod.rs:44-52`），`test_plugin_source_trust_tiering` 钉住"Project 无 process、Global 有"；`ExtensionTier` 的仲裁（`LuaGlobal < LuaProject < Mcp`）在 `shadow-core` 由**数据**而非调用序决定，`register_extension_replacing` 的 `Replaced/RefusedByBuiltIn/RefusedByTier` 三态穷举。
-- **077 三处 HIGH 修复复核通过**：
-  - **env 白名单**：`ENV_ALLOWLIST = [PATH, HOME, LANG, TMPDIR]` + `env_name_is_sensitive`（`stdlib/util.rs`）复用**真单源** `shadow_protocol::SENSITIVE_KEYS`（与 `shadow-execpolicy::SecurityKeyPolicy`、audit、rollout、ssh 同源）做词根子串排除；`test_env_get_rejects_credential_vars` / `_allows_whitelisted` / `_default_deny_unknown` 正负例齐备，另有 `test_env_allowlist_contains_no_credential_names` 兜底"清单永不含凭证名"。077 原文写"复用 `SecurityKeyPolicy`"，实现改用其底层 `SENSITIVE_KEYS`——对 env 名（非点号配置键）而言是更贴切的单源选择，判定为**可接受的等价落地**。
-  - **超时下限 + 溢出封死**：`script_timeout`（`stdlib/process.rs`）把非有限/≤ε 回退 `sandbox_timeout`、把超大有限值钳到 `sandbox_timeout`，`Duration::from_secs_f64` 输入恒有限且在 `[ε, sandbox_timeout]`；`test_run_with_timeout_negative_falls_back_to_sandbox` / `_huge_value_no_panic` 钉住，`Duration::ZERO = unbounded` 仅留给内部 `run`。
-  - **工具名冲突守卫单源**：lua 走 `register_extension_replacing`（`src/tool.rs`），`test_lua_tool_collision_does_not_overwrite_builtin` 断言内建 `bash` 幸存；`test_extension_registration_uses_guard` 结构守卫扫描 lua/mcp 两个 `tool.rs`，禁 `registry.register(` 直插并强制 lua 用 `_replacing` 变体。
-- **fs 越界防护（单层 + 嵌套链）**：`resolve` 先拒 `RootDir/ParentDir/Prefix`，再逐组件 `symlink_metadata` 走链、`canonicalize` 后必须 `starts_with(real_root)`，悬空 symlink 直接拒；`test_shadow_fs_symlink_escape_rejected` 与 `test_shadow_fs_nested_symlink_escape_rejected`（`vendor/a → vendor/real`（界内）+ `vendor/real/leak → 外部`）覆盖"第一跳界内、第二跳逃逸"的反例形状。**TOCTOU（检查后换链）已在 doc 显式声明为 v1 进程内沙箱的排除范围**，判定为已知取舍而非缺陷。
-- **glob 穿链不泄漏**：`stdlib/text.rs` 的 `expand` 对每个匹配 `canonicalize` 后过滤 `starts_with(real_root)`；`test_shadow_glob_symlink_leak_rejected` 用根内 symlink → 外部目录断言"无外部条目泄漏"。
-- **超时不可被 pcall 绕过**：`install_hooks` 首次到点即把 256 指令钩升级为逐指令钩（`escalated.swap`），使错误逃逸 `pcall`/`xpcall`；`test_timeout_not_bypassable_by_pcall` 用对抗脚本钉住。`debug` 已被移除，脚本亦无法 `sethook` 自行解除。
-- **子进程树 kill 与输出上限**：`shell_command` 在 unix 走 `process_group(0)`，超时 `kill_tree(-pgid, SIGKILL)`（`libc`，带 SAFETY 注释且 `unsafe` 块合规），windows 走 `taskkill /F /T`；`test_shadow_process_grandchild_killed_on_timeout`（`sleep 30 &` 立刻返回）、`test_shadow_process_timeout`、`_output_capped`（64 KiB + 标记）、`_output_exact_cap_no_marker`（严格 `>`，恰好 64 KiB 不打标记，对齐 128 R9 F4）、`_timeout_not_false_positive` 全绿。上限与标记常量单源 `shadow_protocol::{CHILD_OUTPUT_CAP_BYTES, TRUNCATION_MARKER}`。
-- **HTTP 单源（081）**：`stdlib/http.rs` 全部经 `shadow_protocol::http::request`，禁 `read_to_end` / 禁自建 `RootCertStore` / managed header 名单**直取** `is_managed_header`（第三修订）；`test_single_http_client_source` / `test_tls_trust_face_single_source` 结构守卫扫描本文件，`test_http_consumers_no_new_dependencies` 禁 `reqwest`。`test_shadow_http_post_with_body_and_headers`（本地 echo server 证 body/header 落到线上）与 `test_shadow_http_forbidden_headers_rejected` 齐备。
-- **代码纪律**：生产代码零 `unwrap()` / `todo!()` / `unimplemented!()` / `panic!`；唯一 `unsafe`（`libc::kill`）带 SAFETY 注释；无文件级 `#![allow]`/`#![expect]`；唯一 item 级 `#[expect]` 带 reason；依赖 `mlua vendored` 由 workspace 钉死（`test_vendored_runtime_consistent` 断言 `_VERSION == "Lua 5.4"` 且 `LUA_VENDORED` 为真）。
-- **三平台同源**：平台分支只落在 `process.rs`（cmd-vs-sh、`process_group`、`libc` 门控）与 `path`（分隔符）；`test_no_platform_specific_dep` 扫描 stdlib 非 process 源，禁 `/bin/`、`C:\`、`.exe`、`cmd /C`、`sh -c` 泄漏；`test_same_script_three_platforms` 用 `shadow.fs`+`shadow.path` 跑同一脚本。
-- **164 接线面**：`run.rs` 双闸（`[lua] enabled` + `experimental_lua`）零开销、全局/项目双层以 `SandboxTier::{Global,Project}` 分别装载、装载经 `spawn_blocking`（F10，move 出 registry）——`test_lua_tool_absent_when_flag_off` / `_registered_via_flags_and_config` 等 cli 集成测试在场；`SandboxLimits::default()` 在 cli 侧传入，与 crate 默认一致。
+**位置**：`tool.rs:136-150`。
 
-## 建议优先级
+```rust
+mlua::Value::String(value) => value.to_string_lossy(),
+```
 
-1. **LU-1 + LU-2**：两条都是「合约宣称、生产不通」的垂直通道，且都在测试层自证。建议合并处理：先决定 Lua 命令/hook 通道 v1 是否落地——落地则接线 `lua_command` + hook 桥并补跨 crate 场景；不落地则删桥面并修订 015/014。LU-2 独立且改动小（运行期补一次 `take_terminal_text` 并入工具输出），但需要 016/164 明确运行期语义，否则下次仍会漏排空。
-2. **LU-4**：给 `fs.read_file`/`gzip_decompress` 加宿主侧字节上限，是与 127 R8 同族的资源纪律缺口，属"先修先省事"；常量若可复用则进 `shadow-protocol` 单源。
-3. **LU-3 / LU-5**：LU-5 是纯文档归位（零风险，改完 rustdoc 即正确）；LU-3 需一个语义决定（`spawn_blocking` vs `self_bounded: true`），建议与 LU-1 的接线决定一并定——若命令/hook 通道确认不做，`LuaTool` 仍应让超时语义诚实。
-4. **LU-6 / LU-7**：清理死公开面 + 统一锁中毒策略，改动极小，适合与上面任一项合并提交。
+Lua 5.4 字符串是字节串；脚本返回含无效 UTF-8 的字节串（例如 `string.char(0xff)`，或 compression 承诺的「binary-safe bytes」）时 `to_string_lossy` 以 U+FFFD 静默替换，模型收到的是被篡改的文本。ToolOutput 是 `String`（UTF-8 约束）导致无法无损承载，但至少应在非 UTF-8 时给出具名提示而非静默替换。
+
+**建议修法**：`match value.to_str()`——合法 UTF-8 原样返回，否则走 JSON 序列化路径（字节数组）或加 `(non-UTF-8 bytes, lossy)` 标记。
+
+### L-6（P4）compression doc 与实现不符（文本专用却声称 binary round-trip）
+
+**位置**：`stdlib/text.rs:150-153`（doc）、`:158-175`（实现）；测试 `stdlib/tests.rs:384-406`。
+
+doc 写「`gzip_compress` returns a Lua byte string … so binary content round-trips through `gzip_decompress` unmodified」，但 `gzip_compress` 入参是 `text: String`（只能收合法 UTF-8），`gzip_decompress` 用 `read_to_string` 读回（非 UTF-8 解压结果会 `InvalidData` 报错）。测试只覆盖 UTF-8 输入（含 emoji），未覆盖任意字节。属文档漂移，脚本作者据 doc 传二进制串会踩坑。
+
+**建议修法**：把 doc 改为「UTF-8 文本往返」；若要真正 binary-safe，入参改 `Vec<u8>`、出参改 mlua 字节串。
+
+## 3. 性能优化建议
+
+1. **watchdog 线程每次运行创建 + 最长 10ms join 延迟**（`sandbox.rs:618-640,643-650`）：`spawn_watchdog` 每次 `exec`/`eval`/`call` 起一个 OS 线程，循环 `sleep(10ms)`，`finish_watchdog` 的 `join` 必须等其下一次醒来（`Ordering::Relaxed` + `cancel` 旗标）。快速调用（如 slash 命令、频繁工具调用）每次平白多一次线程创建/销毁 + 最多 10ms 结算延迟。建议改用 `std::sync::Condvar`/`mpsc::recv_timeout` 的「park 到 deadline 或被唤醒」，或复用一个 per-sandbox 定时线程，把结算延迟降到调度量级。
+2. **`shadow.regex` 每次调用重编译**（`stdlib/text.rs:45,52`）：`Regex::new(&pattern)` 无缓存，脚本在循环里按同一 pattern 调用会重复编译。可在模块表闭包内放一个 `Mutex<HashMap<String, Regex>>` LRU（小容量），或文档提示脚本自行缓存。
+3. **report/slot 分配**：每次成功运行都 `serde_json::to_string` + `cap_text_bytes` 分配（`tool.rs:147`、`sandbox.rs:128-136`）；对高频小结果可先判 `text.len()+... <= cap` 短路（`cap_text_bytes` 已短路），`channel_report` 无谓 `String` 克隆可再省。
+4. **VM 复用已到位**：同一脚本的多个工具共享一个 `LuaSandbox`（`tool.rs:34-46`），运行串行化在 VM Mutex 上（`is_concurrency_safe:false` `tool.rs:42`）——符合 015 设计，不建议改成多 VM（会破坏脚本内共享 `shadow.register_*` 状态与单源 discipline）。
+5. **CPU 采样**：`thread_cpu_time` 每 run 采两次（`sandbox.rs:562-568`）；linux `clock_gettime` 廉价，macOS 每次 `mach_thread_self`+`thread_info`+`mach_port_deallocate`（3 次 syscall）——量大时可只在 `wall` 超阈值时采样 CPU，或按 run 计费阈值采样。
+
+## 4. 易用性优化建议
+
+1. **补齐 `register_user_tools_ext` 文档**（见 LU-5）：这是生产唯一入口（`run.rs:1843,1852`），却零 rustdoc；同时把 `register_user_tools` 的「Returns the skipped tool names」（077 前语义，实际返回 `warnings`）改正。
+2. **stdlib 函数级 `# Errors` / 返回语义**：`fs.read_file`（缺失文件报错而非 nil）、`fs.write_file`（越界具名拒绝）、`http`（非 2xx 报错不返 body）、`json`（整数键拒绝 / `"10"` 键解码为 string）目前只散落在 README 与个别 doc，建议在各 Lua 面 doc comment 收敛一句，降低脚本作者试错成本。
+3. **错误信息统一前缀**：`SandboxError::Script` → `script error: {msg}`，`Limit` → `sandbox limit exceeded: {msg}`，工具层再包一层。建议保留一个稳定的机器可读 `error_kind`（已有）并在 README 给「脚本侧如何区分超时 vs 语法错」的示例（现有 README §6 只有现象表）。
+4. **`shadow.strings.split` 空分隔符语义**：Rust `str::split("")` 会产生首尾空串（`["","a","b",""]`），与 Lua 生态常见 split 直觉不同；建议文档注明或对齐。
+5. **`shadow.glob` 空 pattern / 元字符**：建议文档补「pattern 为相对路径、`*`/`**` 语义、越界条目被静默过滤」的说明（`stdlib/text.rs:97-131` 的过滤是静默的）。
+
+## 5. 稳定性优化建议
+
+1. **deadline 覆盖缺口**：`fs`/`glob` 的阻塞原生调用不在钳位内（L-1）；`process`/`http` 已钳。建议把「一切阻塞原生调用都传 `sandbox_timeout`」立为与 227 同形的**类级不变量**，并加一条结构守卫扫描 stdlib 中所有 `std::fs::` / `std::process::` 调用点，防止新模块再次旁路。
+2. **deadline 不可逃逸的剩余面**：`deadline_hook_body`（`sandbox.rs:806-836`）的 escalation 在 `set_hook` 失败时 `let _ =` 吞掉——此时若 pcall 循环捕获 count-hook 超时，理论上可回归挂死；现有测试覆盖了正常路径，建议在 `set_hook` 失败时改为「直接 `std::process::abort` 级 fail-closed」或至少记一条宿主诊断，避免「静默降级」。
+3. **取消语义诚实化**（承接 LU-3）：或把 `LuaTool` 标 `self_bounded: true` 并声明「预算由沙箱 deadline 拥有」，或在 `ToolDefinition` 增加「不可取消阻塞派发」语义位，让「Cancel」名实相符；当前 orchestrator 已注释此取舍，但工具定义面仍是 `Cancel`（`tool.rs:41`）。
+4. **锁中毒策略统一**（承接 LU-7）：`lua` 锁走优雅 `Script("sandbox lock poisoned")`（`sandbox.rs:429,455,494,526,534,547`），而 terminal/report/arm/registrations 锁走 `expect` panic（`sandbox.rs:400-407,463,482,516,565,591,613`）。建议统一为「`unwrap_or_else(PoisonError::into_inner)` 继续 + 一次性诊断」，删除无效的 `map_err(into_inner)`。
+5. **panic 路径排水**（承接 L-4）：`spawn_blocking` join 失败时确保 terminal/report 一定清空，防止跨 run 串线。
+6. **平台 FFI**：macOS `thread_info` 的完整 `ThreadBasicInfo` 布局已在 doc 说明并带结构测试（`src/tests.rs:845`）；windows `GetThreadTimes` 伪句柄用法正确。建议给 `thread_cpu_time` 各分支补一条「时钟不可用时返回 `None`」的显式测试（当前仅 `test_thread_cpu_time_sampling` 正例，`src/tests.rs:833`）。
+
+## 6. 通过的检查项
+
+- **红线：vendored mlua** — workspace `Cargo.toml:74` 钉 `mlua = { version="0.12.0", features=["lua54","vendored","send","serde"] }`，crate `Cargo.toml` `default=["vendored"]`；`LUA_VENDORED` 经 `cfg!(feature="vendored")`（`lib.rs:32`）并由 `test_vendored_runtime_consistent` 断言 `_VERSION == "Lua 5.4"`（`src/tests.rs:261-273`）。
+- **红线：沙箱白名单** — 装载根 `StdLib::TABLE|STRING|MATH|COROUTINE|UTF8`（`sandbox.rs:365-368`），io/os/package/require 从根不存在；hide-list 兜底 base 的 `print/dofile/load/loadfile`（`sandbox.rs:684-688`）；`shadow.*` 为唯一系统入口；`test_load_root_whitelist_excludes_io_os_package`/`_keeps_safe_globals`（`src/tests.rs:893-919`）钉住。
+- **红线：不绕过 provider 缓存 / 不新依赖** — 本 crate 不触碰 provider；HTTP 全程经 `shadow_protocol::http::request`（`stdlib/http.rs:186`），`is_forbidden_header` 直取单源 `is_managed_header`（`stdlib/http.rs:22-24`）无第二份 managed header 清单；`test_single_http_client_source`/`test_tls_trust_face_single_source`/`test_http_consumers_no_new_dependencies` 在场。
+- **红线：无 `unwrap()`/`todo!`/`unimplemented!`/`panic!`（生产）** — 生产仅锁 `expect(带消息)` 与 `unwrap_or`；`#[expect]` 仅 1 处 item 级且带 reason（`src/tests.rs:249-253`），无文件级 `#![allow]/#![expect]`。
+- **红线：不放宽 lint** — crate `[lints] workspace = true`，未见任何 lint 配置改动。
+- **077 三处 HIGH 复核通过**：env 白名单复用 `SENSITIVE_KEYS` 单源（`stdlib/util.rs:61-90`，测试 `:155-188` + `stdlib/tests.rs:409-453`）；timeout 下限/溢出封死（`process.rs:201-209`，除 L-3 的 0 边界）；工具名冲突经 `register_extension_replacing`（`tool.rs:410-431`）+ 结构守卫（`src/tests.rs:369-402`）。
+- **fs 越界（单层 + 嵌套链）与 glob 穿链**：`resolve`/`canonical_within`（`stdlib/fs.rs:96-152`）、glob 每匹配 `canonicalize` 后过滤（`stdlib/text.rs:122-129`）；测试 `stdlib/tests.rs:94-197`。
+- **227 deadline 类不变量**：协程 shadow + 逐线程 escalation（`sandbox.rs:751-836`），测试 `src/tests.rs:608-805`（含第二线程 pcall 循环、嵌套协程、wrap 错误对象保真）。
+- **227 宿主暴露面**：`SandboxRunReport` 墙钟先于 watchdog join（`sandbox.rs:571-616`）、per-thread CPU（`thread_cpu_time` 三平台）、`channel_report` 经 `ctx.lua_run_report` → `EventKind::LuaRunReport` wire v27（`shadow-protocol/src/event.rs:681,1132`）；成功/失败/join 三臂均排水（`tool.rs:85-113`）。
+- **164 接线**：双闸 `[lua] enabled` + `experimental_lua`、全局/项目双层 tier、`spawn_blocking` move 出 registry（`run.rs:1780-1866`）；装载 `TerminalSink::Collected` 不写 stdout（`tool.rs:302-307`）。
+
+## 7. 建议优先级
+
+1. **L-1**（P2）：把 `sandbox_timeout` 引入 `fs`/`glob` 或显式登记为已知限界——「deadline 不可逃逸」的类级承诺当前对 fs 不成立，且可冻结整个 VM。
+2. **LU-1**（P2）：先定夺 Lua 命令/hook 通道 v1 是否落地——落地则接线 `lua_command` + hook 桥并补跨 crate 场景；不落地则修订 015「注册 hook」场景措辞使之与 164 的「存即弃」决策一致，或删除 `lua_command`/`Command::Lua`/`register_hook`/`register_command` 桥面。
+3. **LU-3**（P2/P3）：让取消语义诚实（`self_bounded` 或语义位）——与 LU-1 的接线决定同批定夺。
+4. **L-2 / L-3 / L-4**（P3）：terminal 写侧截断、`script_timeout` 0 边界、panic 路径排水，三处均为小改动 + 一条测试。
+5. **LU-4**（P3）：给 `fs.read_file`/`gzip_decompress` 加与 127 R8 同族的字节帽（可与 L-1 同批，常量入 `shadow-protocol` 单源）。
+6. **LU-5 / LU-7 / LU-6**（P3/P4）：文档归位 + 锁策略统一 + 死面清理，零风险，适合同批提交。
+7. **L-5 / L-6**（P4）：返回值 lossy 转换与 compression doc 漂移，含 UX，随手修。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：HLD §4「14 模块全量保留」在**模块名层面**已兑现（`install_shadow_modules` 装载 14 个模块表），但 PRD §8.2 的**函数级能力表**大面积未实现（实际面即 README §3 的窄表）；015 的「工具 + 命令 + hooks」三扩展点只消费了工具；`registerProvider` roadmap 零实现；此外 227「deadline 对一切 Lua 执行路径不可逃逸」对 `shadow.fs`/`shadow.glob` 的原生阻塞调用不成立。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| HLD §4:169-171（O3/Q32） | 14 模块全量保留：`fs/path/process/http/json/regex/glob/time/env/terminal/hashing/strings/compression/os` | 14 个模块表全部装载（安全 12 + Global tier 特权 `process`/`http` 2） | 一致 | `crates/shadow-lua/stdlib/mod.rs:28-59`；`crates/shadow-lua/CLAUDE.md:24-28` |
+| PRD §8.2:651（`shadow.fs`） | 读写/追加/遍历/stat/exists/mkdir/remove/rename/copy | 仅 `read_file`/`write_file`/`list_dir` | 部分实现（缺 append/stat/exists/mkdir/remove/rename/copy） | `crates/shadow-lua/README.md:93`；`crates/shadow-lua/stdlib/fs.rs:11-59` |
+| PRD §8.2:652（`shadow.path`） | join/dirname/basename/ext/normalize/absolute/relative | 仅 `join`/`basename`/`dirname` | 部分实现（缺 ext/normalize/absolute/relative） | `crates/shadow-lua/README.md:94`；`crates/shadow-lua/stdlib/util.rs:12-41` |
+| PRD §8.2:653（`shadow.process`） | run(捕获)/run_stream/spawn/kill/exit code/信号/超时，cmd-vs-sh 抽象 | `run`/`run_with_timeout`（cmd-vs-sh 抽象在）；无 run_stream/spawn/kill/信号独立面 | 部分实现 | `crates/shadow-lua/README.md:105`；`crates/shadow-lua/stdlib/process.rs:31-46` |
+| PRD §8.2:654（`shadow.http`） | get/post/request/headers/body/json/TLS/重定向/超时 | get/post/request + headers/body/超时/TLS；无 json 便利面，重定向无显式设计兑现 | 部分实现 | `crates/shadow-lua/README.md:106,108-109`；`crates/shadow-lua/stdlib/http.rs:27-55` |
+| PRD §8.2:655（`shadow.json`） | parse/stringify/encode | `encode`/`decode`（语义等价，命名不同） | 部分实现（命名差异） | `crates/shadow-lua/README.md:95`；`crates/shadow-lua/stdlib/text.rs:19-38` |
+| PRD §8.2:656（`shadow.regex`） | match/find_all/replace/split/捕获组 | 仅 `is_match`/`find` | 部分实现（缺 find_all/replace/split/captures） | `crates/shadow-lua/README.md:96`；`crates/shadow-lua/stdlib/text.rs:40-58` |
+| PRD §8.2:657（`shadow.glob`） | 通配匹配/find by pattern | 仅 `expand` | 部分实现 | `crates/shadow-lua/README.md:97`；`crates/shadow-lua/stdlib/text.rs:60-105` |
+| PRD §8.2:658（`shadow.time`） | 时间戳/格式化/解析/duration/sleep | 仅 `now`/`epoch` | 部分实现（缺 format/parse/duration/sleep） | `crates/shadow-lua/README.md:98`；`crates/shadow-lua/stdlib/util.rs:43-59` |
+| PRD §8.2:659（`shadow.env`） | 环境变量 get/set/list、home/temp、平台只读信息 | 仅 `get`（白名单只读，凭据族永拒）；无 set/list/home/temp | 部分实现（set 属安全收窄，其余缺失） | `crates/shadow-lua/README.md:99`；`crates/shadow-lua/stdlib/util.rs:87-104` |
+| PRD §8.2:660（`shadow.terminal`） | 与父 TUI 桥接：print/status/confirm/ask——脚本 ↔ 界面唯一通道 | 仅 `write`；无 status/confirm/ask 交互面 | 部分实现（双向桥接面未实现） | `crates/shadow-lua/README.md:100`；`crates/shadow-lua/stdlib/util.rs:105-118` |
+| PRD §8.2:661（`shadow.hashing`） | sha256/sha1/md5/hmac、hex/base64 | 仅 `fnv1a`（16 位 hex） | 部分实现（密码学哈希与编码面全缺） | `crates/shadow-lua/README.md:101`；`crates/shadow-lua/stdlib/text.rs:111-121` |
+| PRD §8.2:662（`shadow.strings`） | 模板/trim/split/大小写/slug/escape | upper/lower/trim/split/join | 部分实现（缺模板/slug/escape） | `crates/shadow-lua/README.md:102`；`crates/shadow-lua/stdlib/text.rs:123-152` |
+| PRD §8.2:663（`shadow.compression`） | gzip/zlib | 仅 gzip | 部分实现（缺 zlib） | `crates/shadow-lua/README.md:103`；`crates/shadow-lua/stdlib/text.rs:154-176` |
+| PRD §8.2:664（`shadow.os`） | is_linux/is_macos/is_windows、默认 shell、路径分隔符 | 仅 `platform()` 返平台名 | 部分实现（缺谓词/默认 shell/分隔符） | `crates/shadow-lua/README.md:104`；`crates/shadow-lua/stdlib/util.rs:119-135` |
+| PRD §8.1:639,643（入口=注册工具/命令/hooks；扩展点）+ 015 spec:87-93 | 脚本可注册工具/命令/hooks，hooks 与外部命令 hook 同序执行 | 工具已消费；`register_hook`/`register_command`「registered but ignored」存即弃；`lua_command`/`Command::Lua` 除测试外零生产构造点 | 部分实现（命令/hooks 通道零生产消费） | `crates/shadow-lua/src/tool.rs:284`；`specs/shadow-164-...:49`；`crates/shadow-lua/README.md:84-85` |
+| 227 类级不变量（CLAUDE.md/227 spec） | deadline 对一切 Lua 执行路径不可逃逸 | `process`/`http` 显式传 `sandbox_timeout` 做墙钟钳位；`shadow.fs` 三函数与 `glob.expand` 的原生阻塞调用**不在** deadline 内，根内 FIFO/慢文件可永久持 VM Mutex | 偏离/部分实现 | `crates/shadow-lua/stdlib/mod.rs:51-57`；`crates/shadow-lua/stdlib/fs.rs:16-59`；`crates/shadow-lua/stdlib/text.rs:60-105`；`crates/shadow-lua/CLAUDE.md:5-9` |
+| PRD §7.9:626；inventory 9b:27 | Lua `registerProvider` 自定义 provider（代理路由/自托管端点/OAuth-SSO/自定义流式 API） | 全仓零实现；`register.rs` 仅 tool/hook/command | 未实现（roadmap） | `doc/prd.md:626`；`doc/prd-non-v1-inventory.md:27`；`crates/shadow-lua/src/register.rs:1-58` |
+
+### 明确 deferred / excluded（非差距）
+
+| 设计出处 | 设计面 | 性质 |
+| --- | --- | --- |
+| specs/shadow-016-lua-stdlib.spec.md:已定决策（227 修订） | `os.date`/`os.clock`/`os.getenv` 随装载根退役为已知限界（shadow.time/os/env 替代面既有） | 明确 retired/excluded |
+| specs/shadow-016-lua-stdlib.spec.md:已定决策 | 特权模块 `process`/`http` 仅 Global tier 可用 | 设计约束，实现一致 |
+| doc/prd.md:626 | `registerProvider` | roadmap（主表已列） |
+| specs/shadow-015-lua-runtime.spec.md:排除范围 | skills / agents 解析（017 / 018） | excluded |
+| specs/shadow-164-...:排除范围 | lua 工具热重载、脚本市场与签名校验 | excluded |

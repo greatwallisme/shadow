@@ -15415,6 +15415,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_exit_reap_swallows_successful_async_hook() {
+        // NF-1 (2026-10-04 third-party review): a background dispatch that
+        // COMPLETED successfully is stamped "ok" — the exit reaper must
+        // NOT persist it as a `hook_failed` record ("ok" was polluting the
+        // JSONL / audit / TUI failure faces with hooks that ran clean).
+        // Contrast with the sibling reaper test above: `exit 7` yields a
+        // real failure record, `exit 0` yields none.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PostToolUseFailure,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("exit 0")),
+            )
+            .matching("bash")
+            .mode(shadow_hooks::HookMode::Async),
+            vec![bash_command("exit 7")],
+        );
+        agent.inject("do it").expect("injects");
+        let _unused = agent.run_turn().await.expect("turn runs");
+        // Wait past the background completion so the "ok" stamp is on the
+        // dispatch, then reap — the queue must stay empty.
+        for _ in 0..50 {
+            agent.reap_background_hook_failures();
+            let failures = agent.take_pending_hook_failures();
+            assert!(
+                failures.is_empty(),
+                "a successful hook must not become a failure record: {failures:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn test_prompt_form_with_images_injects_context() {
         // Contract 184 F6 revision: the parts (image) face gets the SAME
         // injection semantics — the images stay verbatim, the context rides

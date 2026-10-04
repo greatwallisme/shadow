@@ -336,6 +336,44 @@ fn test_cache_prefix_rebuild_on_reload() {
 }
 
 #[test]
+fn test_fingerprint_skill_covers_gate_fields() {
+    // NEW-1 (2026-10-04 third-party review): the skill fingerprint must
+    // cover every field the skill gate consumes — `allowed-tools`,
+    // `user-invocable`, `disable-model-invocation` — not just the prose
+    // fields. A frontmatter-only gate edit has to show up as a skill
+    // diff, or the in-session gate silently keeps the stale whitelist
+    // while the file on disk says otherwise.
+    let base = "---\nname: gated\ndescription: gate probe\n---\nbody\n";
+    let path = PathBuf::from("gated/SKILL.md");
+    let parsed = |content: &str| shadow_skills::parse_skill(&path, content).expect("parses");
+    let base_fp = super::fingerprint_skill(&parsed(base));
+    // allowed-tools edit changes the fingerprint.
+    let at = super::fingerprint_skill(&parsed(
+        "---\nname: gated\ndescription: gate probe\nallowed-tools: [read]\n---\nbody\n",
+    ));
+    assert_ne!(
+        base_fp, at,
+        "allowed-tools edit must change the fingerprint"
+    );
+    // user-invocable: false changes the fingerprint.
+    let ui = super::fingerprint_skill(&parsed(
+        "---\nname: gated\ndescription: gate probe\nuser-invocable: false\n---\nbody\n",
+    ));
+    assert_ne!(
+        base_fp, ui,
+        "user-invocable edit must change the fingerprint"
+    );
+    // disable-model-invocation changes the fingerprint.
+    let dmi = super::fingerprint_skill(&parsed(
+        "---\nname: gated\ndescription: gate probe\ndisable-model-invocation: true\n---\nbody\n",
+    ));
+    assert_ne!(
+        base_fp, dmi,
+        "disable-model-invocation must change the fingerprint"
+    );
+}
+
+#[test]
 fn test_reload_change_summary() {
     let skill_added = compute_changes(
         ReloadKind::Skill,

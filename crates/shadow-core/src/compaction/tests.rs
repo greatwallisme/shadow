@@ -1437,6 +1437,135 @@ fn test_keep_boundary_message_truncated() {
 }
 
 #[test]
+fn test_keep_boundary_parts_message_stays_single_face() {
+    // C-1 (2026-10-04 third-party review): a parts (multimodal) message at
+    // the keep-budget boundary is rebuilt ON the parts face — text parts
+    // truncated, image parts beyond the prefix dropped — never as a
+    // plain-text `content` with the parts still attached. The dual-face
+    // state made the wire serializer (which prefers parts) ignore the
+    // truncation entirely: the region cost blew through the keep budget.
+    // The discriminator: the region's estimated cost must honor the budget
+    // AND the boundary message must carry exactly one face.
+    let body = "b".repeat(80_000);
+    let boundary = ChatMessage {
+        role: "user".to_owned(),
+        content: None,
+        content_parts: Some(vec![
+            shadow_provider::ContentPart::Text {
+                text: "part-a ".to_owned(),
+            },
+            shadow_provider::ContentPart::Text { text: body.clone() },
+        ]),
+        ..ChatMessage::text("user", "")
+    };
+    let newest = ChatMessage::text("user", format!("new {}", "c".repeat(4_000)));
+    let region = keep_region(&[boundary, newest]);
+    assert_eq!(region.len(), 2);
+    let boundary_kept = &region[0];
+    assert!(
+        boundary_kept.content.is_none(),
+        "no plain-text face may appear: {:?}",
+        boundary_kept.content
+    );
+    let parts = boundary_kept
+        .content_parts
+        .as_ref()
+        .expect("parts face kept");
+    assert!(
+        parts
+            .iter()
+            .all(|p| matches!(p, shadow_provider::ContentPart::Text { .. })),
+        "image parts beyond the budget are dropped, no dual face"
+    );
+    let shadow_provider::ContentPart::Text { text: first_text } = &parts[0] else {
+        panic!("first part is text: {:?}", &parts[0])
+    };
+    assert_eq!(first_text, "part-a ");
+    // The rebuilt region must satisfy the budget meter itself (F5: the
+    // rebuild meters in tokens — images priced at their estimate, text via
+    // the CJK-weighted fit — so the region's own estimate cannot disagree
+    // with the selection budget).
+    let cost = estimate_tokens_messages(&region);
+    assert!(
+        cost <= crate::compaction::COMPACT_KEEP_TOKENS,
+        "the region cost stays within the keep budget: {cost}"
+    );
+}
+
+#[test]
+fn test_keep_boundary_image_part_priced_whole() {
+    // F5: an image part is admitted whole or not at all, and its FULL token
+    // price is charged against the rebuild budget. An image-first parts list
+    // whose image fits leaves the remaining budget for the trailing text,
+    // metered correctly — the pre-fix character meter kept every part but
+    // never charged the image, so the region's real spend exceeded the
+    // meter by the image's token cost.
+    let body = "c".repeat(4_000); // ~1000 tokens of trailing text
+    let image = shadow_provider::ContentPart::Image {
+        media_type: "image/png".to_owned(),
+        data: "AAAA".to_owned(),
+        width: Some(800),
+        height: Some(600),
+    };
+    let boundary = ChatMessage {
+        role: "user".to_owned(),
+        content: None,
+        content_parts: Some(vec![
+            image,
+            shadow_provider::ContentPart::Text { text: body.clone() },
+        ]),
+        ..ChatMessage::text("user", "")
+    };
+    let newest = ChatMessage::text("user", "tail");
+    let region = keep_region(&[boundary, newest]);
+    let boundary_kept = &region[0];
+    let parts = boundary_kept.content_parts.as_ref().expect("parts kept");
+    assert_eq!(parts.len(), 2, "image fits and is kept whole with its text");
+    let image_cost = crate::compaction::image_token_estimate(&parts[0]);
+    assert_eq!(
+        image_cost, 640,
+        "800x600 = 640 tokens at the vision formula"
+    );
+    // The region estimate (which prices the image the same way) stays in
+    // budget — proving the rebuild charged the image.
+    let cost = estimate_tokens_messages(&region);
+    assert!(
+        cost <= crate::compaction::COMPACT_KEEP_TOKENS,
+        "region within budget with the image charged: {cost}"
+    );
+}
+
+#[test]
+fn test_keep_boundary_empty_parts_degrade_to_text_face() {
+    // F7: a boundary parts message whose residual budget rounds to zero
+    // chars degrades to the plain-text face — never a zero-parts message
+    // (an empty text block is a provider 400).
+    let oversized = ChatMessage::text("user", format!("old {}", "a".repeat(80_000)));
+    let boundary = ChatMessage {
+        role: "user".to_owned(),
+        content: None,
+        content_parts: Some(vec![shadow_provider::ContentPart::Text {
+            text: "x".repeat(80_000),
+        }]),
+        ..ChatMessage::text("user", "")
+    };
+    let newest = ChatMessage::text("user", format!("new {}", "c".repeat(72_000)));
+    let region = keep_region(&[oversized, boundary, newest]);
+    // The newest message fits (18001 ≤ 20000), the boundary truncates into
+    // the residual, the oversized head never enters.
+    assert_eq!(region.len(), 2);
+    let boundary_kept = &region[0];
+    // The boundary's own parts cost (~20001) exceeds the residual budget
+    // (~998): the text part truncates into the residual (non-empty), OR —
+    // at exactly-zero residual — the face degrades to plain text. Either
+    // way: no empty parts vec, no dual face.
+    match (&boundary_kept.content_parts, &boundary_kept.content) {
+        (Some(parts), _) => assert!(!parts.is_empty(), "no zero-parts message"),
+        (None, content) => assert!(content.is_some(), "degraded to the text face"),
+    }
+}
+
+#[test]
 fn test_tool_messages_excluded_from_keep() {
     // Tool announcements and tool results never enter the verbatim region:
     // only plain user/assistant text is eligible (contract 173 forbidden

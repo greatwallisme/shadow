@@ -1,269 +1,209 @@
-# 审核报告：shadow-core / agent 面（`src/agent/` + `src/subagent/`）
+# 审核报告：shadow-core / agent 面（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-22 |
-| 审核方式 | 静态审查（逐行读完全部生产代码 + 合约比对 + 跨 crate 装配/消费点核对）＋ 定点实证复现（临时单测注入 `agent/mod.rs`、`subagent/tests.rs`，跑完即删；两文件已核验与 HEAD 逐字节一致） |
-| 审核范围 | `crates/shadow-core/src/agent/`（mod/events/turn/compaction/hooks/title）+ `crates/shadow-core/src/subagent/`（mod）全部生产代码；`src/agent` 的测试与守卫仅作覆盖度核对；跨 crate 只核对装配/消费点 |
-| 规模 | 生产 ≈ 8000 行（agent 面 6000：mod 1347 / turn 2211 / compaction 1062 / hooks 750 / events 494 / title 136；subagent 1962）；测试 ≈ 18200 行（agent mod.rs 12870 + subagent/tests.rs 5330 + title 36） |
-| 参照合约 | 002/005/006/020/026/027（主干）+ 038/044/048/051/052/062/066/068/075/076/091/095/099/102/104/107/112/115/117/136/137/143/144/147/**148/149**/150/153/155/158/160/162/163/**169**/172/173/174/176/178/179/181/184/**187/188**/189/191/197/198/199/**200**/201/204/208/209/213/215/216/217/219 |
-| 需求追溯 | REQ-SHADOW-001/002/008/015/019；PRD §1.3、§7.1 |
-| 未做 | 未跑全量 `cargo test`/`clippy`/`agent-spec lifecycle`；未审 `src/tools`、`src/tooling`、`src/compaction`、`src/context` 本体（仅在 agent 行为依赖处引用其函数） |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前生产代码 + 旧 finding 逐条复核 + 跨 crate 装配/消费点核对；未跑 cargo） |
+| 规模 | agent 面生产 ≈ 7800 行（mod 1640 / turn 3072 / compaction 1295 / hooks 1065 / events 556 / title 143）；subagent 生产 2411 行（仅高层核对） |
+| 参照合约 | 002/005/006/020/026/027（主干）+ 036/038/143/149/163/**181**/187/200/213/224/**229**/**232**（本轮涉及）+ 197/216/217/225 |
+| 需求追溯 | REQ-SHADOW-001/002/008/015/019（本轮未重跑 `agent-spec trace`） |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未审 `src/tools`、`src/tooling`、`src/context`、`src/compaction` 本体（仅在 agent 行为依赖处引用）；`subagent/` 只做高层核对（详见独立报告）；未逐行读 mod.rs 全部 1.8 万行测试段，仅核对其守卫语义与位置 |
 
-**严重度定义**：P1 = 合约违反 / 崩溃 / 持久化数据错误，且已在生产装配路径上可达；P2 = 明确缺陷（行为错误或成本损失），有实证或强代码依据；P3 = 健壮性 / 文档-实现漂移 / 边界待定夺；P4 = 卫生问题。
+## 0. 结论摘要
 
-## 结论
+旧报告（2026-09-22）的 **12 条 finding（AG-1 ~ AG-12）本轮逐条复核，全部已修复或已归真，零残留**：AG-1 的 base 白名单已改为父上下文全量副本并补生产装配守卫；AG-2 的 relay origin 覆写已加 `origin.is_none()` 门、去重账本改为 `subagent_record_key` 插入即判并每回合清空；AG-3 抽出 `finish_store_replacement` 单点收尾 + `clamp_span_range` 越界降级；AG-4 加区间重叠跳过；AG-5 加 `remap_after_rebuild` / `shift_after_removals` 两向坐标维护；AG-6 死 API 退役且 026 措辞归真；AG-7 键改记录身份指纹；AG-8/AG-11 陈旧注释与死枚举删除；AG-9 `parent_envelope` 改用注入时钟；AG-10 四条注入通道全部过 `sanitize_trusted_content`；AG-12 标题输入改时序正序。
 
-主循环的**纪律面质量很高**：单源纪律（`next_seq` 事件序列、`prefix_fingerprint`、`compose_child_prefix`、`RestrictedGate`）、缓存前缀法（system prompt latch + schema memo + latch 哈希 + 只追加的尾部通道）、取消/超时的 epoch-guarded 协议与抢救面、子代理失败也带走完整记录集（`FailedWithRecords`）、结构守卫（148 裸构造守卫、155 delta 形态守卫、187/188 记录 harvest 测试）都在，且注释把「为什么」写得非常清楚——绝大多数可疑点读下去都有合约出处。
-
-问题集中在三个断面：
-
-1. **装配面的「字段裁剪」**：`wire_runtime_capabilities_tuned` 给子代理运行时发的 base context 只搬 6 个字段，而 `child_context_for` 会克隆 15 个字段——于是 ssh / web_search / 命令前缀 / 检查点引擎 / LSP edit 同步 / 审批 gate 在**所有生产入口**（interactive/run/rpc/serve/SDK）都到不了子代理，而 pin 这些继承的单元测试用「直连 `SubagentRuntime::new` + 全字段父上下文」构造，全部绿灯（AG-1）。
-2. **子代理记录转发面**：live relay 无条件改写 `origin`（把孙代理记录贴成子的身份），而父循环去重账本用 `(subagent_id, ts)` 且**命中即删除**——重放（harvest re-offer）一消耗 key，drain 面就会把已投递记录再发一次。误归因与重复行都已实证（AG-2）。
-3. **上下文塌缩的坐标生命周期**：会动 store 形状的路径有 6 条——整体替换 4 条（`clear_session` / 手动 `compact_session` / `compact_partial_session` / `apply_compaction_outcome`）、`collapse_drain` 自身提交、以及两条原地增删（`ensure_role_alternation` 插入、`prune_orphaned_tool_calls` 删除）——清理或重映射 staged span 坐标的只有前 4 条里的 3 条 + drain：手动 `/compact` 漏清了，下一回合请求视图就用陈旧 span 静默丢内容，甚至 `collapse.rs:188` 越界 panic（AG-3）；两条原地增删完全不维护坐标（AG-5）；而 staging 本身没有「已 stage」检查，每个回合边界都会把同一段重复 stage 一次并重复发摘要请求（AG-4）。
+本轮 NEW 的问题集中在新近接线面（163/229 hooks 反馈与会话恢复的交互）与几处文档-实现漂移，**未发现 P1**。最值得优先处理的是两条「live 消息序 / 事件序 / 恢复重建序三者不一致」缺陷（N1/N2），它们在 debug 构建下会触发 `reconstruct_messages_stamped` 的 `debug_assert`，在 release 下会产生前缀不一致甚至不合法的 wire。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| AG-1 | **P1** | 生产装配把子代理 base context 裁到 6 字段，ssh + ssh 会话槽 / web_search / bash 前缀 / file_history / lsp_edit / approval 全部丢失——违反 124 R7、156、193、169(critical)，而单测用直连构造全绿 | `subagent/mod.rs:1915-1919`（vs `child_context_for` `:462-560`） |
-| AG-2 | **P1** | 子代理 live relay 无条件覆写 `origin`（孙代理记录被贴成子代理身份，含 usage/stop），且 `(subagent_id, ts)` 去重账本「命中即删」使 drain 重复投递已发记录（父事件流/JSONL 双行）——违反 187 归因与「每记录恰一次」 | `subagent/mod.rs:1098-1126`、`agent/events.rs:166-200` |
-| AG-3 | **P1** | 手动 `/compact`（`compact_session`）不 `collapse_store.clear()`：下一请求把陈旧 span 投影成 marker → 静默丢弃重建后的摘要/keep 段；span 起点越过 store 长度时 `collapse.rs:188` panic（复现：`range end index 5 out of range for slice of length 2`） | `agent/compaction.rs:241-329`（姊妹路径 `:358`、`:998` 均有 clear）；`compaction/collapse.rs:172-200` |
-| AG-4 | **P2** | staging 无「该段已 stage」判定：同一 span 在每个回合边界重复 stage（实测 3 次 → 3 份 `(1,5)`，savings 24）→ 每回合多发一次摘要 API 请求、请求视图多枚 marker、ctx% 与 auto 触发被重复扣减 | `agent/compaction.rs:622-700`、`compaction/collapse.rs:72-76` |
-| AG-5 | **P2** | staged span 坐标只有「重建即清」没有「位移即改」：`ensure_role_alternation` 插入 filler、`prune_orphaned_tool_calls` 删除消息都不调整坐标 → 投影替换到错误区间（静默错内容） | `agent/turn.rs:509-616`、`context/mod.rs:213-261` |
-| AG-6 | **P2** | 026「结果以 **user 角色**消息注入主线」在生产不可达：`result_message` 只被测试调用，真实注入面是 `tool` 角色 tool_result（合约漂移 + 死公共 API） | `subagent/mod.rs:1689`、`agent/turn.rs:1717-1719` |
-| AG-7 | **P3** | 去重键与 relay 游标都用 `ts`：键不唯一（同 ts 两条记录互相吞/误判为重放），游标 `ts <= last_ts` 会整批跳过同 ts 记录；且两处注释仍写「(subagent id, seq) 对」 | `agent/events.rs:156-200`、`subagent/mod.rs:1110-1124`、`:1190`、`:1337` |
-| AG-8 | **P3** | `mod.rs:1026-1033` 是一段陈旧 doc 注释：`replace_last_user_message`（184 原地修订已删）的说明仍挂在 `ctx_snapshot` 之上 | `agent/mod.rs:1026-1040` |
-| AG-9 | **P3** | `parent_envelope` 用 `session_clock()`（新建 SystemClock）而非 loop 注入的 `self.clock`；`session_clock` 的 doc 声称「与 loop 自身事件同一时钟」——注入固定时钟时二者不同源 | `agent/events.rs:370-378`、`agent/mod.rs:49-56` |
-| AG-10 | **P3** | 172 惰性指令 / 184 F6 hook 附加上下文注入是「外部字节直进模型上下文」的通道，不经 `sanitize_for_model_context`（当前按「operator 可信」成立：hooks 命令为安全键、惰性通道仅受信项目开——政策一旦放宽即成注入面） | `agent/turn.rs:1806-1870`、`agent/hooks.rs:540-600` |
-| AG-11 | **P4** | `ControlCommand`（002 控制面词汇）零消费者，控制面实际由方法实现 | `agent/mod.rs:69-76`、`lib.rs:24` |
-| AG-12 | **P4** | `conversation_tail_text` 逆序拼接（最新在前），标题请求读到的对话是倒序文本 | `agent/title.rs:34-58` |
+| N1 | **P2** | `post_tool_use` feedback 作为 `HookContextInjected` 落在同一批多个 tool_result **中间**，恢复重建把 feedback 还原成 user 消息夹在 tool 结果之间 → `well_formed_tool_pairs` debug_assert 失败 / wire 配对破坏 | `agent/turn.rs:2115-2130` + `shadow-cli/src/run.rs:838,882` |
+| N2 | **P2** | `pre_tool_use` rewrite 会为同一 call_id 发**两条** `ToolCall` 事件；恢复重建 `push_tool_call` 不去重 → assistant 消息含重复 call_id（provider 400），且 live store（单条·原始参数）与恢复前缀（两条）不一致 | `agent/turn.rs:1473-1497`、`turn.rs:1032-1053` + `shadow-cli/src/run.rs:970-981` |
+| N3 | P3 | `backfill_hook_denials` 按 HashMap 迭代序 push 被拒 call 的 tool_result 消息（先于幸存者执行），与事件序（按 `original_order` 排序）不一致 → live 消息序/恢复序分叉，多 call 批中被拒 call 非末位时 tool_result 顺序与 assistant 公告顺序倒置 | `agent/turn.rs:1388-1420` |
+| N4 | P3 | turn 结束的 collapse staging 用**全新的** `turn_timeout` 窗口，而非首段 deadline 的剩余量 → 单回合最坏耗时达配置上限的 2 倍，与注释「never extends the turn past the configured limit」不符 | `agent/turn.rs:491-498`（对照 `:469-475`） |
+| N5 | P4 | `TurnStarted.ts` 用提前捕获的 `now`，而此前注入的 `MemoryStaleReminder` 用 `self.clock.now()` → 同回合 ts 非单调（系统时钟下 notice ts 可能大于 TurnStarted ts） | `agent/turn.rs:403` vs `:407-437` |
+| N6 | P4 | `child_context_for` 未克隆 232 新增的 `additional_dirs` / `additional_context` 槽；当前靠共享 sandbox gate 与 runtime base 兜住（行为 benign），但属 AG-1 同类的「新字段不回来加一行」结构缺口 | `subagent/mod.rs:528-604` |
+| N7 | P4 | `apply_compaction_outcome` 在 `finish_store_replacement` 之后再设一次 `request_cache = None`（重复）；且「pre 记录 + 轮次事件重编号」逻辑在 `manual_compaction_round` 与 interactive `/compact` 手工面**各写一份** | `agent/compaction.rs:1263,1273`、`:349-357` vs `shadow-cli/src/interactive.rs:1498-1515` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### AG-1（P1）子代理 base context 被裁成 6 字段，四份合约的可继承能力在生产路径上全部缺失
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
+| --- | --- | --- | --- |
+| AG-1 | P1 子代理 base 裁到 6 字段 | **已修复** | base 改全量副本：`subagent/mod.rs:2341-2357`（`let base = (**context).clone();` + 注释）；生产装配守卫 `subagent/tests.rs:2048`（`test_wire_assembly_child_context_carries_inherited_faces`，走 `cli_runtime_tuned`） |
+| AG-2 | P1 relay 覆写 origin + 命中即删账本 | **已修复** | relay 仅 `origin.is_none()` 才贴身份：`subagent/mod.rs:1429-1437`；账本插入即判 + 每回合清空：`agent/events.rs:190-218`、`agent/turn.rs:269`；键为记录身份指纹 `shadow-protocol/src/event.rs:95` |
+| AG-3 | P1 手动 `/compact` 漏清 collapse store / 越界 panic | **已修复** | 单点收尾 `finish_store_replacement`：`agent/compaction.rs:1206-1240`；调用点 manual `:289`、partial `:478`、drain `:932`、auto `:1263`、resume `events.rs:434`；越界降级 `clamp_span_range`：`compaction/collapse.rs:216-231`，投影/drain 同源消费（`collapse.rs:251`、`compaction.rs:901`）；守卫 `agent/mod.rs:17060`（`test_manual_compact_resets_collapse_store`）、`:17092` |
+| AG-4 | P2 staging 无「已 stage」判定 | **已修复** | 候选与已 staged 区间做重叠过滤：`agent/compaction.rs:782-800` |
+| AG-5 | P2 span 坐标只清不改 | **已修复** | `remap_after_rebuild`（`compaction/collapse.rs:100-118`，调用 `agent/turn.rs:722`）+ `shift_after_removals`（`collapse.rs:121-133`，调用 `agent/turn.rs:286`）；prune 现回传下标 `context/mod.rs:330` |
+| AG-6 | P2 026 user 角色注入不可达 / 死 API | **已变更（合约归真）** | 死 helper 退役：`subagent/mod.rs:2063-2069`；026 措辞改 tool 角色 tool_result：`specs/shadow-026-subagents.spec.md:12,27-32` |
+| AG-7 | P3 去重键/游标用 ts 且注释漂移 | **已修复** | 键改记录身份（attribution+ts+payload）：`shadow-protocol/src/event.rs:95-110`；relay 游标改严格 `<` 且以身份键判重：`subagent/mod.rs:1410-1450`；注释同源更新 `:1668-1675` |
+| AG-8 | P3 陈旧 doc 注释 | **已修复** | 全仓已无 `replace_last_user_message` / `replace_last_role_body` / “text body of the LAST” 字样；`ctx_snapshot` 文档干净（`agent/mod.rs:1283-1289`） |
+| AG-9 | P3 `parent_envelope` 时钟不同源 | **已修复** | 改用 `self.clock.now()`：`agent/events.rs:393-405`（注释显式记 AG-9） |
+| AG-10 | P3 注入通道未过 033 清洗 | **已修复** | hook stdout：`agent/hooks.rs:705`；stop/subagent_stop/post_tool_use 注入：`agent/turn.rs:2103,2796`；惰性指令：`shadow-instructions/src/lazy.rs:284,341`；记忆召回：`shadow-core/src/memory/mod.rs:129` |
+| AG-11 | P4 `ControlCommand` 零消费者 | **已修复** | 枚举退役：`agent/mod.rs:67-72`（附 002 退役说明） |
+| AG-12 | P4 标题输入逆序 | **已修复** | 改为时序正序 + 从头部截断：`agent/title.rs:34-58`（注释显式记 AG-12）；测试 `title.rs:158` |
 
-生产装配（interactive/run/rpc/serve/SDK 共用，`invariant_guards.rs:899-935` 钉死了「三入口只走这一个点」）：
+**旧 finding 仍存在：0 条**（AG-6 属「合约文本与实现归真」，非缺陷残留）。
 
-```rust
-// subagent/mod.rs:1915
-let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
-base.permission.clone_from(&context.permission);
-base.sandbox.clone_from(&context.sandbox);
-base.accepts_images = context.accepts_images;
-base.timeout = context.timeout;
-let runner = Arc::new(cli_runtime_tuned(..., Arc::new(base), ...));
-```
+## 2. 本轮新发现
 
-而运行时构造子上下文时是从 **base** 逐字段克隆（`child_context_for`，`:462-560`）：`ssh`、`ssh_session`、`bash_command_prefix`、`web_search`、`file_history`、`lsp_edit`、`approval` —— 这 7 个字段在 base 里恒为 `None`，克隆等于没克隆（`question` 不在克隆列表里，属**有意**不继承：`AskUserQuestion` 由 `main_agent_only` 结构性挡在子注册表之外）。
+### N1（P2）post_tool_use feedback 夹在批内 tool_result 之间 → 恢复重建破坏 tool 配对
 
-调用方（`shadow-cli/src/run.rs:1487 gated_context`）确实把它们都装配好了：`context.with_ssh(...)`、`with_bash_command_prefix(...)`、`with_web_search(...)`、`with_file_history(...)`、`attach_lsp_faces(...)`、`with_approval(...)`（interactive），随后**原样**传入 `wire_runtime_capabilities_tuned`（`run.rs:3228`、`interactive.rs:536`、`rpc.rs:318`、`serve.rs:235`、SDK `harness.rs:113`）。
+**位置**：`agent/turn.rs:2115-2130`（发射）+ `shadow-cli/src/run.rs:838`（还原）、`run.rs:880-883`（不变量断言）。
 
-被违反的合约条款（逐条原文）：
-
-- **124 R7**：「subagent 上下文复制 ssh：子代理内 ssh 工具可达，与父会话复用同一缓存槽；**漏复制 = 子代理内 ssh 恒报「no [ssh] section」的半完成形态**」（覆盖测试 `test_subagent_context_carries_ssh`）。生产现况正是这个半完成形态：`builtin_registry` 无条件注册 `ssh`（`tooling/mod.rs:36`），子注册表按 allow/deny 透传（`child_registry_at_depth`），子上下文 `ssh == None` → `tooling/mod.rs:1915-1926` 恒返回 `SshConfigError::Unconfigured`。
-- **156**：「子代理经 `child_context_for` 逐字段克隆新增 web target 字段自然继承」——父注册了 `web_search`（有搜索密钥时）时，子代理工具表里带着它却永远报未配置（`ctx.web_search == None`）。
-- **193**：「备份挂在 tooling 执行层单点，**188 subagent 扇出的编辑同点覆盖**」（场景 `test_subagent_edits_are_tracked`）——子代理的 `edit`/`write` 落不到 `file_history`，`/rewind`（193）无法覆盖子代理写过的文件。
-- **169（critical 场景 `test_shared_gate_park_emits_signal`）**：「subagent 的 ask 可见：task 子代理内的 bash 判 Ask 且子 loop event bus 无人订阅，当其 park 到共享 `DialogApprovalGate`，Opened 通知照发」——子上下文没有 `approval`，ask 判定走 `approve_or_cancelled` 的无 gate 分支**直接拒绝**，交互式 TUI 里子代理的待批命令静默变成 "denied by approval"，弹窗永不出现。
-
-**为什么单测全绿**：`subagent/tests.rs:152/194/219/1482` 等测试自己 `SubagentRuntime::new(provider, registry, Arc::new(parent_full_context))` 直连构造，父上下文是全字段的，于是 `child_context_for` 的克隆当然成立；而唯一走生产装配的测试（`:1845 test_wire_runtime_shares_resolved_window`）只断言 compactor 窗口，不断言任何继承字段。`invariant_guards.rs:899-935` 只检查 `shared.subagent = Some(` 与 `with_compactor(` 两个串。
-
-**影响**：子代理的 ssh / web_search 面在生产恒不可用（且错误信息指向「没配 [ssh]」——误导性归因）；子代理编辑不进检查点（193 的覆盖主张落空）；子代理编辑不同步 LSP（204 的 lsp_edit 继承注释、以及主循环随后基于陈旧 server 状态出诊断）；子代理 bash 丢 operator 前缀（129）；交互式下子代理待批命令直接拒绝（169）。这些能力全部**只有测试里存在**。
-
-**建议**：把 `base` 由「6 字段白名单」改为「父上下文副本」——`(**context).clone()`（`subagent` 槽随后由 `child_runner_for` 显式装配；子 context 的 `cancel` 是 `ToolContext::new` 给的新槽，不受 base 影响；`lsp_diagnostics` / `skill_gate` 本就在 `child_context_for` 的克隆列表之外，合约要求的「不继承」仍由结构性缺席保证）。白名单形态的根本问题是「新增可继承字段时不会有人回来加一行」，而副本形态把默认值改成「继承」，正好符合 124 R7 / 156 / 193 的表述。
-
-同时补一条**走生产装配**的守卫：用 `wire_runtime_capabilities_tuned` 构造 runtime，再断言 `child_context_for(spec, 1)` 携带 ssh / ssh_session / web_search / file_history / lsp_edit / approval（照 `test_subagent_context_carries_ssh` 的断言，但换成生产入口）——现有直连构造的测试保留，二者一起构成「字段映射」与「装配」两层覆盖。
-
-### AG-2（P1）live relay 覆写 origin + 「命中即删」账本：归因错乱与重复投递
-
-两条独立的机制在同一个「子代理记录 → 父事件流」管道里各自出错：
-
-**(a) relay 无条件改写身份**（`subagent/mod.rs:1098-1126`）：
+`emit_outcome_results` 对每个 outcome 先发 `ToolResult`，再在 hook 返回 `Feedback` 时用 `emit_event_unhooked` 发一条 `HookContextInjected { hook: "post_tool_use" }`：
 
 ```rust
-for record in snapshot.iter() {
-    if last_ts.is_some_and(|ts| record.ts <= ts) { continue; }
-    let mut event = record.clone();
-    event.turn_id.clone_from(&subagent_id);   // 子代理自己的 id
-    event.origin = Some(origin.clone());      // 无条件贴成子的 origin
+// turn.rs:2115-2130
+self.emit_event_unhooked(events, Event { kind: EventKind::HookContextInjected { hook: "post_tool_use"... } });
 ```
 
-同一文件的 `attribute_tail`（`:1320`）明确写着反规则：「events that ALREADY carry an origin —— 孙代理 spawn 的记录 —— keep their own identity. Stamping the child's origin over them would collapse the spawn tree back into the positional inference the contract-187 drain rewrite just removed.」——relay 恰恰做了这件事。
+live 侧 feedback 被**附加进 tool_result 消息正文**（`turn.rs:2195-2240`），store 合法；但事件序列里 `HookContextInjected` 落在同一批多个 `ToolResult` **中间**（1 个 call 一段：`ToolResult1, HookContextInjected, ToolResult2`）。恢复面 `reconstruct_messages_stamped` 通过通用访问器 `kind.injected_reminder_text()`（`run.rs:838`；实现含 `HookContextInjected`，`shadow-protocol/src/event.rs:1229-1237`）把它还原成一条 **user** 消息，于是重建出的消息序为 `assistant(tool_calls) → tool → user → tool`。`well_formed_tool_pairs`（`run.rs:999-1013`，用 `take_while(role=="tool")` 只认连续 tool 段）在第二个 tool 结果被 user 隔开时判定 call2 未配对 → `debug_assert!`（`run.rs:880-883`）在 debug 构建下 panic；release 下发出配对不合法的 wire。
 
-实证（临时 test，runtime 级，孙代理在中途 stream 一段后再停顿，使子的 relay 在自己的 100ms tick 上抓到孙代理记录）：
+**可达性**：需要 `post_tool_use` hook 返回 feedback，且一次 assistant 公告 ≥2 个工具调用、feedback 落在非末位 call。当前测试只覆盖「单段」注入（`run.rs:11109` `test_resume_replays_every_injected_channel` 全为独立注入事件，不含工具回合），故未暴露。发射点注释（`turn.rs:2111-2114`）已明确记「live 形状是 tool 附着、恢复形状是 user 面」的**形状**分叉，但未记录由此产生的**配对**后果。
 
-```
-live_channel_order:
-  d2 TextDelta(inner-a) ts=…368407
-  d2 TextDelta(inner-a) ts=…368407     ← 双份
-  d2 TextDelta(inner-b) ts=…869677
-  …
-  d1 TextDelta(inner-b) ts=…869677     ← 同一记录（同 ts）被贴成 d1
-  d1 TurnUsage  … / d1 TurnCompleted … / d1 Usage(rounds=1) … / d1 Stop(ok=true)   ← 孙代理的 usage/stop 被贴成子的
-```
+**建议**：post_tool_use 的 feedback 不进通用「注入提醒」还原臂——恢复时把它并入对应 tool_result 消息正文（与 live 同形），或将其 `HookContextInjected` 事件标注为「tool 附着面」而在 `injected_reminder_text` 中排除、由 `ToolResult` 重建时按 call_id 合并。二者取一，并把该恢复序纳入 `well_formed_tool_pairs` 的测试面。
 
-后果：父会话流里出现**假的子代理生命周期**（子代理 rounds 应为 2，却多出一条 rounds=1 的 usage 与一条与其无关的 stop），而 `SubagentUsage` 这一 kind 按 187-F23 刻意不携带 in-kind 归因（origin 是唯一归因面），所以这些行在 JSONL / `/status` / 211 run-log 上无法与真实记录区分。
+### N2（P2）pre_tool_use rewrite 双 ToolCall 事件 → 恢复出重复 call_id + 前缀分叉
 
-**(b) 账本 remove-on-match 使 drain 重复投递**（`agent/events.rs:166-200`）：relay 投递 → 插 key；harvest 把整批记录**再**推一次（`live_send`）→ 命中 → `remove` 并跳过；随后 drain 面（`runner.drain_events()`）看到同一记录 key 已不在集合 → **再发一次**。注释写的「每个 key 恰好被消费一次」假设只有两个投递面，实际有三个（relay / harvest re-offer / drain）。
+**位置**：`agent/turn.rs:1473-1497`（rewrite 补发事件）、`turn.rs:1032-1053`（assistant 消息用原始参数）+ `shadow-cli/src/run.rs:970-981`（`push_tool_call` 追加不去重）。
 
-实证（临时 test，父循环端到端，走 `wire_runtime_capabilities_tuned` 真装配）：
-
-```
-child_text_copies=1   child_turn_started=2   origin_records=7
-```
-
-子代理自己的 `TurnStarted` 在 `run_turn` 返回的事件向量里出现 **2 次**（该记录进了 relay 的窗口）；只在 relay 窗口之外产生的 `TextDelta(child reply)` 出现 1 次。runtime 级模型化账本也显示 drain 会重发 12 条记录（含孙代理的全部早期记录）。CLI 把 `run_turn` 的向量持久化进会话 JSONL、TUI 也按它渲染时间线，所以**重复行会落盘**；委托越长，被 relay 覆盖的记录越多，重复比例越高。
-
-**建议**：
-1. relay 复用 `attribute_tail` 的规则（仅当 `event.origin.is_none()` 才贴子身份，且不改 turn_id），或干脆不贴（保留记录自身 origin）；
-2. 账本改为「插入即判」语义（`if !set.insert(key) { return; }`），并按 spawn 生命周期清理（记录 key 时带上 subagent_id，在该 spawn 的 drain 完成后批量删除），这样重放被正确吞掉而 drain 仍能识别「已投递」；
-3. 补一条端到端守卫：嵌套委托（depth 2）+ live 通道 → 断言父 `events` 里每条 child/grandchild 记录的 `(origin, ts)` 唯一且 depth 正确（现有 `test_subagent_events_forwarded_live` 只在 runtime 层读通道，`test_grandchild_records_survive_parent_drain_without_rewind` 只走 drain 面，两个面从未同时激活）。
-
-### AG-3（P1）手动 `/compact` 漏清 collapse store：陈旧坐标静默丢内容 / 越界 panic
-
-store 重建共 6 条路径，清除坐标的有 4 条：`clear_session`（`mod.rs:992`）、`apply_compaction_outcome`（auto/micro/recovery，`compaction.rs:998`）、`compact_partial_session`（`compaction.rs:358`）、`collapse_drain`（自身提交）；**`compact_session`（手动 `/compact`，`:241-329`）没有**——而它与另外两条是同一段重建逻辑的**三份拷贝**（inline 重复），漏的正好是这一份。
-
-投影函数对越界不做防御（`compaction/collapse.rs:172-200`）：
+`emit_call_with_verdict` 对 rewrite 决策在同一 call_id 上补发第二条 `ToolCall`（契约 163 F3，wire 可见且持久化）：
 
 ```rust
-if start > cursor { projected.extend_from_slice(&messages[cursor..start]); }  // :188 直接切片
+// turn.rs:1473-1497
+HookVerdict::Rewrite(input) => { self.emit_event(events, Event { kind: EventKind::ToolCall { call_id: call.call_id.clone(), arguments: input.clone() ... } }).await; Some(HookVerdict::Rewrite(input)) }
 ```
 
-实证（临时 test，模拟手动压缩后的短 store）：
+live 侧 assistant 消息在 `drive_turn` 用 `phase.tool_calls` 的**原始参数**构造并 push（`turn.rs:1032-1053`），rewrite 只改执行用的副本；但恢复面把两条 `ToolCall` 都 `push_tool_call` 进同一 pending 段（`run.rs:970-981`），`resolved_call_ids` 只按 id 判「已解决」，不做去重（`run.rs:725`）→ 重建出的 `assistant_tool_calls` 含**两条同 id、不同参数**的调用。后果：(a) Anthropic/OpenAI 对同一 assistant 消息内重复 `tool_call` id 通常直接 400；(b) 即便 provider 容忍，恢复前缀与 live 前缀字节不一致（契约 036/005 缓存前缀法）。
 
-- 陈旧 span `(1,9)` + 重建后 2 条消息 → 请求变成 `["[summary of the session]", "[collapsed context]\nstale"]`：**重建出来的摘要之后的 keep 段被整段丢掉**，wire 上留一枚指向不存在内容的 marker（`build_request` 把 `cursor = max(cursor, end)` 推到 len 之外，尾部直接不追加）；
-- 陈旧 span `(5,9)` + 同一 store → `panicked at collapse.rs:188: range end index 5 out of range for slice of length 2`（`build_request` 在 `run_turn` 内被调用 → 整个回合 panic）。
+**建议**：rewrite 的补发事件应可被恢复面识别为「同一 call 的参数修订」——`push_tool_call` 按 id 覆盖（保留最后一条）而不是追加；或恢复时对同一 pending 段内重复 id 取末条。同时明确 live assistant 消息应携带**实际执行参数**还是原始参数，二者择一并让事件序与消息序一致。
 
-可达性核对：需要在手动 `/compact` **之前**存在 staged span（`collapse_enabled` 在生产装配恒开——`wire_runtime_capabilities_tuned` 调 `.with_collapse_enabled()`；默认 staging 阈值 = auto 阈值的 70%，长会话或调低 `collapse.stage_tokens` 即可触发）；然后 TUI `/compact`（`interactive.rs:1178`）或 rpc `agent.compact`（`rpc.rs:694`）都走 `compact_session`。作者已经意识到这个危险类：`test_clear_session_resets_collapse_store` 的注释写着「一个陈旧 span 会在下一回合切片越界」——只是同类守卫没有覆盖 `/compact`。
+### N3（P3）被拒 call 的 tool_result 消息按 HashMap 序 push，与事件序/恢复序分叉
 
-**建议**：
-1. 把「store 被替换的收尾动作」抽成单一 helper（清 collapse store / 丢 `usage_anchor` / 丢 `request_cache` / 记 `rebuild_head_len` / `mark_sent` / publish），三条重建路径共用——这正是本仓「单源纪律」的一贯做法，漏项也会被类型/结构守卫挡住；
-2. 投影函数对越界 span 加防御（`start > messages.len()` 或 `end > messages.len()` 时跳过该 span 并留一条诊断），把「坐标失效」从 panic 降级为可观测；
-3. 补 `test_manual_compact_resets_collapse_store`（与 `test_clear_session_resets_collapse_store` 同型）。
+**位置**：`agent/turn.rs:1388-1420`。
 
-### AG-4（P2）staging 无「已 stage」判定：每个回合边界重复 stage 同一 span
-
-`collapse_stage_at_boundary`（`compaction.rs:622-700`）每次都重新扫描 store 取**第一个**候选（`collapse_span_candidates(...).into_iter().next()`），既不排除已 staged 的区间，也不看 `collapse_store`：
+`backfill_hook_denials` 在幸存者执行**之前**就被调用；它对 `hook_denials`（`HashMap`）迭代 push 被拒 call 的 tool_result 消息（`turn.rs:1399-1401`），只有**事件**发射被 `sort_by_key(original_order)` 排过序（`turn.rs:1409`）：
 
 ```rust
-let Some((start, end)) = collapse_span_candidates(messages).into_iter().next() else { return; };
-…
-if span_tokens < threshold { return; }
-…
-self.collapse_store.stage(CollapseSpan { seq_range: (start, end), summary, savings });
+for (call_id, reason) in hook_denials.iter() { ... self.messages.push(ChatMessage::tool_result(call_id.clone(), text.clone())); ... }
 ```
 
-现场（临时 test，`collapse_stage_at_boundary` 连调 3 次）：
+于是当「被拒 call 在原序中位于某幸存 call 之后」时，live 消息序为 `[denied, survivor_result]` 而 assistant 公告序为 `[survivor, denied]`；恢复面按事件序（`original_order`，`run.rs:856` 的 `ToolResult` 臂）重建则得到相反顺序 → live/恢复前缀分叉。Anthropic 适配器把连续 tool 消息按**消息序**合成 tool_result 块（`shadow-provider/src/anthropic/mod.rs:1205-1226`），顺序敏感度需 provider 侧确认（**待核实**：是否 400）。现有测试 `test_pre_tool_use_hook_deny_keeps_surviving_batch`（`agent/mod.rs:14458`）恰好是「被拒在前」，未覆盖倒置。
 
-```
-TMP_A ranges=[(1, 5), (1, 5), (1, 5)] savings=24
-```
+**建议**：`backfill_hook_denials` 先收集被拒结果、按 `original_order` 排序后再 push 消息（与事件发射同序），或干脆把所有结果（含幸存者）在批尾统一按原序落消息。
 
-即：3 次边界 → 3 份同一区间 span。影响三层：
+### N4（P3）staging 用全新 timeout 窗口，单回合可跑到 turn_timeout 的 2 倍
 
-1. **成本**：每次边界都要为同一段发一次 staging 摘要请求（一段几十万 token 的正文 × 每回合一次），而 `COLLAPSE_MAX_SUMMARY_ATTEMPTS`/`collapse_summary_failures` 只在「本回合内」限流，跨回合没有上限；
-2. **请求视图**：投影对重叠区间会逐枚追加 marker（`cursor` 只在 `start > cursor` 时才推进），于是同一段内容在请求里出现多枚 `[collapsed context]`；
-3. **计量**：`collapse_savings` 把每份 span 的 savings 相加（`collapse_estimate_adjustment`），重复计数直接抬高「省下的 token」→ `projected_used_tokens` 被低估，ctx% 显示与 auto 压缩触发点（同源读取）都被拖后。
+**位置**：`agent/turn.rs:491-498`（对照 `:469-475`）。
 
-**建议**：staging 前过滤掉与已 staged 区间重叠的候选（或把候选区间与 `collapse_store` 做一次归并后再取）；savings 按区间去重求和。附一条守卫：连续 N 次边界调用后 `spans().len() == 1` 且摘要请求次数 == 1。
-
-### AG-5（P2）staged span 只有「重建即清」，没有「位移即改」
-
-span 是**消息下标**（`seq_range`），而 store 还有两条非重建型变更：
-
-- `ensure_role_alternation`（`turn.rs:509-616`）在 `[user,user]` 间隙插入 assistant filler（并把边界内的插入计入 `new_sent`）——坐标整体右移 k；
-- `prune_orphaned_tool_calls`（`context/mod.rs:213-261`）删除未发送的孤儿 `assistant_tool_calls`——坐标左移 k。
-
-两者都不碰 `collapse_store`，于是投影会把 marker 插在错位区间上：既不 panic（下标仍小于 len），也不报错，只是**把不该塌缩的消息换成摘要、把该塌缩的正文留在请求里**。测试面完全空白（`test_spans_never_cross_recent_keep_region` 只在候选计算时做静态判断，不涉及 store 变更后的重映射）。与 AG-3 同根：坐标协议缺一个「谁负责在 store 变更时维护坐标」的单点。修 AG-3 的 helper 应同时覆盖这两条路径（插入/删除后整体平移或直接清空）。
-
-### AG-6（P2）026 的「user 角色注入」在生产不可达，`result_message` 成为测试专用死面
-
-026 已定决策：「结果以 **user 角色消息**注入主线并 cap 1000 tokens」（完成条件同款措辞）。实现里唯一的载体是：
+`drive_turn` 被 `tokio::time::timeout(limit, ...)` 包裹一次；成功后 turn 结束前的 `collapse_stage_at_boundary` 又用**同一 `limit` 另起一个** `tokio::time::timeout`：
 
 ```rust
-// subagent/mod.rs:1689
-pub fn result_message(capped: &str) -> ChatMessage {
-    ChatMessage::text("user", format!("[subagent result] {capped}"))
-}
+// turn.rs:469-475
+Some(limit) => tokio::time::timeout(limit, self.drive_turn(...)).await,
+// turn.rs:491-498
+let staged = if let Some(limit) = self.turn_timeout { tokio::time::timeout(limit, self.collapse_stage_at_boundary()).await.is_ok() } else { ... };
 ```
 
-全 workspace 消费者只有 `subagent/tests.rs`（`:14` 引入、`:1006`/`:1363` 两处断言）。真实注入面是 `TaskTool::run` 返回 `ToolOutput::ok(result)`（`tooling/mod.rs:2510`），再由 `turn.rs:1717-1719` 塑成 **`tool` 角色**的 tool_result 消息（带 call_id）。
+第一段 deadline 的已耗时不参与第二段计算，故最坏总耗时 = 2×`turn_timeout`；注释「it sits INSIDE the same whole-turn wall clock … never extends the turn past the configured limit」与实际不符（契约 038/143/200 的意图是同一墙钟）。
 
-也就是说：`test_result_message_user_role` 测的是一个不在链路上的 helper，合约文本与 wire 事实分叉。功能上 tool 角色注入与 CC/codex 的现行形态一致（更合理），所以这是**合约文本漂移 + 死公共 API**，不是行为缺陷；但既然 026 仍是 task 工具的现行合约，二者必须择一对齐（改 026 措辞，或删掉 `result_message` 并让注入面显式化）。另外注意 097/105/113/208/215 已把「1000 tokens 单一预算」改写为「报告 8000 / 载荷 1000 双预算」，026 的 cap 措辞也就一并过期了。
+**建议**：用一个 deadline 贯穿 —— 记录 `drive_turn` 的剩余预算，或把 staging 放进同一 `timeout` 的 future 内（`async { drive_turn().await?; collapse_stage_at_boundary().await; }`）。
 
-### AG-7（P3）去重键与 relay 游标用 `ts`，且注释仍写 `(subagent id, seq)`
+### N5（P4）`TurnStarted.ts` 提前捕获导致同回合 ts 非单调
 
-`events.rs:156` 的注释自称「the dedup key rides the emit timestamp — stable across BOTH delivery faces」，但**stable ≠ unique**：同一 child 的任意两条记录只要 ts 相同就互相干扰（先到者插 key，后到者被 `remove` 判为重放而丢弃；随后真正的重放又因 key 已被删而被当新记录投递）。AG-2 的实证里已经出现同 ts 记录（`inner-b` 的 d1/d2 两份）被区别对待的情形。relay 的游标 `record.ts <= last_ts ⇒ continue`（`subagent/mod.rs:1110-1113`）同样以 ts 为序，同 ts 记录会被整批跳过（liveness 降级，正确性目前靠 harvest 兜住）。
+**位置**：`agent/turn.rs:403`（`let now = self.clock.now();`）vs `:407-437`。
 
-同时两处注释与实现漂移：`subagent/mod.rs:1190`（`renumber_tail` 的说明）与 `:1337`（`next_seq` 的说明）都写「the parent loop's live dedup key rides the **（subagent id, seq)** pair」——213 修订把键换成 ts 后注释没跟上。这正好说明该键换过一次、语义没被重新论证。
+`now` 在 memory stale notice 注入**之前**捕获，而 notice 走 `emit_tail_injection` 用 `self.clock.now()`（`:407-424`）；`TurnStarted` 随后用旧 `now`（`:425-437`）。事件 seq 递增（notice 在 TurnStarted 前），但 ts 在系统时钟下可能出现 notice.ts ≥ TurnStarted.ts（即序列上 ts 回跳）。AG-9 的修复正是为了同回合 ts 单调性（`events.rs:396-402`），此处与之相抵。
 
-**建议**：键改回**记录身份**（`renumber_tail` 后的 `(subagent_id, seq)` 或显式 `record_id`），并把注释统一；若坚持 ts，需要证明「一个 child 内 ts 唯一」（当前只有 SystemClock 的 ns 分辨率作保，注入时钟即失效）。
+**建议**：`TurnStarted` 直接用 `self.clock.now()`，或把 `let now` 移到 notice 注入之后。
 
-### AG-8（P3）陈旧 doc 注释挂在 `ctx_snapshot` 上
+### N6（P4）`child_context_for` 未克隆 232 的 `additional_dirs` / `additional_context` 槽
 
-`agent/mod.rs:1026-1033` 描述的是「Replaces the text body of the LAST user message (contract 184 F6)：a prompt-form `user_prompt_submit` hook expanded the turn prompt…」——该函数在 `a0966bf`（184 原地修订：改为**追加**上下文而非替换）被删除，`MessageStore::replace_last_role_body` 也一并消失（全仓零引用），但注释留了下来，并因 C1 拆分（`f08c225`）继续贴在 `ctx_snapshot` 的文档上方。读代码的人会把两个语义混在一起。
+**位置**：`subagent/mod.rs:528-604`。
 
-**建议**：删除这 8 行；若要保留「184 F6 是注入不是替换」的历史，挂到 `HookVerdict::ContextInjected`（`hooks.rs:267` 的枚举定义处）更合适。
+`base` 已改为父上下文全量副本（AG-1 修复），但 `child_context_for` 仍是**逐字段**克隆子 ToolContext；克隆列表含 ssh/web_search/file_history/lsp_edit/approval/project_context 等，**不含** 232 新增的 `additional_dirs` / `additional_context`（`subagent/mod.rs:534-600`）。当前行为 benign：子前缀由 `compose_child_prefix` 读 runtime `base.additional_context`（`:1147`，与父共享 Arc），沙箱准入由共享的 `CoreSandboxGate` 持有自己的槽（`shadow-cli/src/add_dir.rs:630`）。但 core 测试 `test_child_context_sees_additional_dirs`（`agent/mod.rs:9838`）只验证 `ToolContext::clone` 的共享语义，**未验证 `child_context_for`**，属 AG-1 同类「新字段不回来加一行」的结构缺口。
 
-### AG-9（P3）`parent_envelope` 的时钟与 loop 注入时钟不同源
+**建议**：`child_context_for` 显式克隆两槽（与其它会话能力同列），并补一条走 `child_context_for` 的断言，把「子代理槽现读」的承诺落到实际构造点。
 
-```rust
-// agent/events.rs:370
-pub fn parent_envelope(&self, seq: u64, kind: EventKind) -> Event {
-    Event { seq, ts: session_clock().now(), turn_id: self.last_turn_id(), kind, origin: None }
-}
-```
+### N7（P4）收尾/重编号逻辑重复
 
-`session_clock()`（`mod.rs:53`）每次新建一个 `SystemClock`，而 loop 自身的事件用 `self.clock`（可被 `with_clock` 注入）。生产里两者都是 SystemClock，所以没人发现；但：
+**位置**：`apply_compaction_outcome` 在 `finish_store_replacement`（`compaction.rs:1263`）之后又设一次 `request_cache = None`（`compaction.rs:1273`，helper `:1219` 已设）；且「pre 记录 + 轮次事件重编号」逻辑在 `manual_compaction_round`（`compaction.rs:349-357`）与 interactive `/compact`（`shadow-cli/src/interactive.rs:1498-1515`）各写一份。
 
-1. `session_clock` 的文档宣称「stamps from the SAME clock the loop's own events use」——在注入固定时钟的会话里这是**错的**（`parent_envelope` 会给出墙钟时间，与同一回合的事件差出很远，破坏确定性回放/diff 断言的可比性）；
-2. 调用面很广（`rpc.rs:574/756`、`run.rs:3382/3409/4341`、`interactive.rs:4047/4951` 等），任何依赖「同回合事件 ts 单调、同源」的消费面（211 run-log 排序、187 归因、213 展示）在注入时钟的测试/嵌入场景下会看到跳变。
+**建议**：抽一个 `renumber_behind(events, base)` 单源助手（与 229 的 `announce_manual_compaction` 同批纪律），interactive/rpc/sdk 三面共用；删掉多余的 `request_cache = None`。
 
-**建议**：`parent_envelope` 改用 `self.clock.now()`（loop 已有该字段，改动一行），`session_clock()` 仅保留给真正无 loop 的装配面（或给它加「loop 外的 SystemClock」措辞）。
+## 3. 性能优化建议（每回合循环、分配、clone、前缀指纹、IO）
 
-### AG-10（P3）惰性指令 / hook 附加上下文注入不过 033 清洗（当前可信，政策放宽即成注入面）
+1. **`emit_event` 在装了 hooks 时对每个事件克隆 `kind` + `turn_id`**（`events.rs:111-126`）。流式 `TextDelta`/`ReasoningDelta` 的 `hook_face_for` 恒为 `None`（`hooks.rs:229-280`），却仍付一次 `EventKind`（含 String）与 turn_id 克隆、一次 `dispatch_hooks` 读锁 + Arc 克隆。建议先对 `&event.kind` 做 `hook_face_for` 判定，`None` 则跳过克隆与派发——`test_wire_prefix_stable*` 不受影响，纯热路径收益。
+2. **`emit_event_unhooked` 每事件两次 `event.clone()`**（`events.rs:143-155`：bus 投影 clone + mirror clone）。无 bus 订阅者时（headless `run`）bus clone 纯浪费；可仿 `DebugTraceTx::send`（`events.rs:50-52`）在 `receiver_count()==0` 时跳过一次克隆。
+3. **`schema_bytes()` 每次调用克隆 memo Vec，`tools_from_schema` 每 provider 阶段 `serde_json::from_slice` 重新解析**（`turn.rs:1096,2917,2996-3008,3010-3012`）。工具表较大时每阶段 O(schema) 解析 + 克隆。建议 `schema_memo` 直接缓存**解析后的** `Vec<serde_json::Value>`（与序列化字节并列），`tools_from_schema` 克隆该 Vec 或按 `Arc<[Value]>` 共享。（`run_provider_phase` 取 schema：`turn.rs:1096`）
+4. **`subagent_record_key` 每个交付面重序列化 `EventKind`**（`shadow-protocol/src/event.rs:95-110`，注释自认 2-3 次/记录）。含大 tool_result 正文的记录会被反复 `serde_json::to_vec`。建议在首次交付时把 key 缓存进转发侧的 `HashSet`（键→记录），或协议层给子代理记录带一个进程内 `record_id`（不上升 wire schema）。
+5. **`conversation_tail_hash` 每次 `prefix_fingerprint` 对末条消息 `serde_json::to_vec`**（`turn.rs:3065-3070`）；末条常是大 tool_result / 图片 parts。可用其 `display_text()` 或长度+角色+首尾片段的轻量指纹替代（仍满足 051 的尾部漂移信号）。
+6. **`emit_tail_injection` 每次注入都 `publish_ctx_snapshot()`**（`turn.rs:2726-2746`）；一个回合的 LSP/文件变更/排队提示可能逐条触发全量 `estimate_tokens_messages`。可批量注入后发布一次。
 
-033 的边界面在编排层单点成立（`tools/orchestrator.rs:538/579` 对每个工具输出做 `sanitize_for_model_context`，MCP/ssh/工具实现各自也已过），但 agent 侧新增的两条**尾部注入通道**不过这一层：
+## 4. 易用性优化建议（中断、错误信息、诊断）
 
-- 172 惰性指令：`LazyTracker::reminder_message`（`shadow-instructions/src/lazy.rs:178`）直接 `path + 文件原文` 包 `<system-reminder>`，`read_lazy_doc` 只做大小/类型校验，不清洗不可见字符与结构标记；
-- 184 F6：hook 的 stdout 原样进 `<system-reminder>`（`agent/hooks.rs:540-600`，body 由 `REMINDER_OPEN/CLOSE` 包裹）；
-- 同族的 160 记忆召回 body（`core/memory/mod.rs:1200-1220`）走 `inject_memory_recall` 直接 push。
+1. N1/N2 若命中，恢复期是**静默错误或 debug panic**：建议在 `reconstruct_messages_stamped` 的 `well_formed_tool_pairs` 失败路径上，除 `debug_assert` 外补一条**可观测警告**（release 也能暴露），并把「重复 call_id」纳入同一守卫（`run.rs:999`）。
+2. N4 的 2× 墙钟会让 `turn_timeout` 的语义含糊；修好后建议在 `TurnCompleted.failure` 或诊断行里区分「provider 阶段超时」与「staging 超时」，当前二者都归为 `interrupted`（`turn.rs:502,506`），operator 无法定位。
+3. `tools_from_schema` 解析失败时静默回退 `self.registry.schema()`（`turn.rs:3011`）——应至少 `tracing::warn!`，否则 schema memo 损坏永远不可见。
+4. `fire_host_event` 只上报**首条**失败（`hooks.rs:898-916`），多 hook 同败时后续被吞。若为刻意（见 232 记录），建议把其余失败计入 trail 汇总，便于 `--debug` 定位。
 
-当前风险被两道信任门挡住：hook 的 `command` 是安全键（项目层被剥离，`config` `test_hooks_command_security_classified`）、惰性通道仅对受信项目开启（172 的「未受信项目零读零注入」绝对规则）。所以**这不是现行漏洞**，而是「政策一旦放宽（例如允许项目层 hook、或受信判定放宽）即成为注入面」的结构性缺口：注入体可以携带伪造的 `</system-reminder>`、不可见字符与假指令，且被模型当作系统级提示读取。080/159 的指令文件通道有同样的形态（设计上按可信内容对待），所以这一条需要的是**一次显式定夺**：要么把这三条通道也纳入 033 的单源清洗（只清不包裹），要么在合约里写明「operator/受信项目通道豁免清洗」并加守卫钉住信任分类。
+## 5. 稳定性优化建议（竞态、超时、恢复、平台差异）
 
-### AG-11（P4）`ControlCommand` 零消费者
+1. N2/N1 都是「恢复路径与 live 路径字节不一致」类缺陷：建议在 `seed_from_store`（`shadow-cli/src/run.rs:485-505`）对重建结果与事件序做一次一致性自检（工具配对 + 无重复 call_id + 无 user 夹层），失败即警告而非静默。
+2. `collapse_stage_at_boundary` 的 staging 请求未在流式循环中响应 cancel（`agent/compaction.rs:861-883` 的 `request_span_summary` 只在**每次尝试之间**检查 `is_cancelled`，`compaction.rs:835-836`）。长 streaming 摘要会拖住中断响应；建议在 chunk 循环内也加入取消检查（与 `run_provider_phase` 的 197 形状对齐）。
+3. `emit_event` 的 `hooks_installed()` 与 `dispatch_hooks` 内的 `slot_read` 是两次独立读锁（`events.rs:118`、`hooks.rs:531`）；虽然读锁重入无害，但 `swap_hooks`（写锁，`hooks.rs:999-1004`）与派发之间存在非原子窗口：一个事件可能用旧 runner 判定「有 hooks」却用新 runner 派发。幂等面（空 runner = no-op）使其当前无害，建议注释点明或单次持有。
+4. N5 的 ts 非单调会波及按 ts 排序/去重的消费面（211 run-log、187 归因展示）。修好即可消除隐患。
+5. `child_context_for`（N6）与 `additional_dirs` 的共享语义依赖「sandbox gate 自己持槽」这一间接耦合；若未来 gate 构造点变更，子代理隔离域会静默缩水。建议按 N6 显式克隆 + 断言。
 
-`agent/mod.rs:69-76` 定义 `Start/Inject/Cancel/Steer`，`lib.rs:24` 导出，全 workspace 无任何构造/匹配点（控制面由 `AgentLoop::inject/steer/cancel/reset` 方法实现）。002 的「控制面」决策已由方法面覆盖，枚举是纯文档面。建议要么接到 CLI 控制面（统一 start/inject/cancel/steer 入口），要么标注为「词汇表文档」并移出公共 API（093/118 的死面纪律）。
+## 6. 通过的检查项
 
-### AG-12（P4）标题输入是逆序文本
+- **红线：缓存前缀稳定（005/039/062/190）**：`set_system_prompt` 首写冻结（`context/mod.rs:461-467`），`toolset_changed_rebuild` 是唯一替换路径且同步清 schema memo（`agent/mod.rs:1270-1273`），`prefix_fingerprint` 五 section 与 wire 前缀同源（`turn.rs:3047-3062`），`request_cache` 每回合重置（`turn.rs:292`）。所有新增增量通道（172 惰性、174 todo、184 hook、204 LSP、225 文件变更、224 排队提示、180 stale）均为**尾部追加或显式重建**，无一条改动已冻结前缀；collapse 只投影请求视图不改 store（`collapse.rs:236-278`、`turn.rs:2968-2976`）。
+- **红线：单源纪律**：`next_seq`/`next_seq_at`（`mod.rs:669-680`）、`emit_event` 发射锚、`hook_face_for` 对 `EventKind` 穷尽 match（`hooks.rs:213-293`，新增 232 `WorkspaceDirsChanged`/227 `LuaRunReport`/232 `DirAdded` 映射均显式表态）、`finish_store_replacement`（AG-3 修复后的 store 替换单点）、`subagent_record_key` 去重键单源。
+- **红线：禁 unwrap/todo!/占位**：agent 生产段（mod 生产 1-1640、turn 1-3072、compaction/events/hooks/title 全部）零 `unwrap()`/`todo!()`/`unimplemented!()`；`panic!` 全部落在 `#[cfg(test)]`（`mod.rs:1642+`）；`expect` 仅锁获取与 `TempDirGuard::new`（测试工具）；subagent/mod.rs 生产段同样为零（仅锁 `expect`）。无 `unsafe`。
+- **红线：lint 不放宽**：agent 面**无 file 级 `#![allow]`/`#![expect]`**；item 级 `#[expect]/#[allow]` 均带 reason（`mod.rs:298` 结构守卫、`turn.rs:252/757/1086/1499/2058`、`hooks.rs:521`、`compaction.rs:519`）。
+- **中断/超时（048/153/197）**：`CancelFlag` epoch-guarded、`wait_cancelled`、`CANCEL_UNWIND_GRACE`、`CompletionWitness` 抢救、未完成调用回填 "interrupted by user"，`execute_tool_calls` 的 `select!{biased; wait_cancelled}` 保证中断优先于工具完成/启动事件。
+- **子代理边界与预算（148/187/188/208/209/215）**：`child_may_spawn` 单源、`FailedWithRecords`、`attribute_tail` 不覆写已有 origin、双预算（报告/载荷）、`live_forwarded` 每回合清空。
+- **压缩面（027/102/104/173/181/198/199/200/201）**：熔断、只压 sent 前缀 + `restore_unsent`、`rebuild_head_len`、`usage_anchor` 在重建/位移处丢弃、198 臂序、229 的 manual pre_compact 与 Compaction 事件同 id、`finish_store_replacement` 单点收尾、`clamp_span_range` 越界降级。
+- **hooks 面（163/184/229）**：`post_tool_use`/`subagent_stop` awaited 反馈、`stop` continuation 环路 + `STOP_CONTINUATION_CAP`、`post_tool_batch` 每批恰一次、`TaskCreated/TaskCompleted` 仅 built-in 且仅状态迁移、`FileChanged` 每变更文件、`UserPromptExpansion` 先于 `UserPromptSubmit`；注入体全部过 033 清洗。
 
-`conversation_tail_text`（`title.rs:34-58`）先把每条消息文本 `parts.reverse()` 再 `join(" ")`，得到**从新到旧**的拼接，再截断到 1000 字符。截断方向（保留最新）是对的，但送给模型的整段文本是倒序的（测试 `test_conversation_tail_keeps_the_tail_under_the_cap` 也钉了 `starts_with(newest)`）。192 只要求「tail-capped input」，没要求倒序；建议按时间正序拼接、从**头**截断以留住尾部（等价信息、可读性更好）。
+## 7. 建议优先级
 
-## 通过的检查项
+1. **N2**（P2）：rewrite 双 ToolCall → 恢复重复 call_id + 前缀分叉。修法小（`push_tool_call` 按 id 覆盖或恢复去重），影响 provider 400。
+2. **N1**（P2）：post_tool_use feedback 批内夹层 → 恢复配对破坏 / debug panic。修法与 N2 同族（恢复面按 call_id 归并 feedback）。
+3. **N3**（P3）：被拒 call 消息序 —— 按 `original_order` 排序后再 push，顺带补倒置序测试。
+4. **N4**（P3）：staging 共用 deadline，消除 2× 墙钟与注释漂移。
+5. **性能 1-4**（§3）：打点集中、收益随回合/事件数线性，建议合并成一小批（hooks 侧的 `hook_face_for` 预判 + `emit_event_unhooked` 跳空克隆最划算）。
+6. **N5 + N6 + N7**（P4）：ts 单调、子代理槽克隆、收尾/重编号单源，可与 §4/§5 的注释与自检项合并清理。
 
-- **缓存前缀第一法则（005/039/062/190）**：`set_system_prompt` 首写冻结（`context/mod.rs:311-320`）、`toolset_changed_rebuild` 是唯一替换路径且同步丢 schema memo、schema 会话内只序列化一次、`prefix_fingerprint` 的五个 section 与 wire 前缀同源、`latches_hash` 只指纹旗标名、`conversation_tail_hash` O(1)。所有增量通道（172 惰性指令、174 todo 提醒、184 hook 上下文、204 LSP 诊断、160 召回、099 失败占位、112 交替修复）都是**尾部追加或显式重建**，没有一条改动已冻结前缀；`test_wire_prefix_stable_across_turns` / `test_request_body_matches_full_rebuild_across_phases`（对照全量重建逐字节相等）钉住了增量请求 memo（068/076）。
-- **事件面单源**：`next_seq(events)` / `next_seq_at(count)` 是唯一 seq 分配（含子代理运行时，187-F20 修掉了 restart-at-1 与 len+1 两套序列的碰撞）；`emit_event` 是唯一发射锚（Vec + bus + mirror + hook 派发一次完成，无 hooks 时零开销旁路）；`hook_face_for` 对 `EventKind` 做穷尽 match（新增变体必须显式表态），并有 163 的双词汇表守卫。
-- **取消/中断（048/153/197）**：`CancelFlag` 的 epoch-guarded reset（cancel 与 reset 竞争时新 cancel 胜）、`wait_cancelled` 20ms 轮询把静默期中断压到一个 tick 内、`CANCEL_UNWIND_GRACE` 120ms 让 park 的审批与 mid-join 调用以**真实结果**落地、`CompletionWitness` 抢救已完成调用、未完成调用回填 "interrupted by user" 保证 wire 上 assistant_tool_calls 永远有配对结果、对应测试组（`test_cancel_salvages_completed_tool_outcomes` 等 7 条）覆盖。
-- **回合边界卫生（052/099/107/112）**：`prune_orphaned_tool_calls` + `ensure_role_alternation`（user/user 插 filler、assistant 串只 cull 未发送者）在每回合开头修 wire 合法性，且只在真的存在同角色对时才深拷贝（性能纪律）。
-- **子代理边界与预算（148/187/188/208/209/215）**：`build_child_loop_with` 是唯一天花板构造路径（窗口 + 同参 compactor + 输出上限 + opt-in 整轮时钟，且有裸构造结构守卫）；失败也带记录集（`FailedWithRecords`）、排队超时合成 stop(ok:false)、`MIN_QUEUE_BUDGET` 修掉「紧超时→无超时」反转；记录面全保真、注入面双预算（报告 8000 / 载荷 1000，CJK 按 token 计量）、截断 marker 至多一枚；`child_may_spawn` 单源驱动注册表过滤 + fingerprint 材料 + runner 装配三面一致。
-- **权限与 033 单源**：所有工具调用过编排层 gate（含子代理，经 `RestrictedGate` 只收紧不放松）；工具输出在 `orchestrator.rs:538/579` 单点清洗；`AskUserQuestion` 由工具定义属性 `main_agent_only` 结构性挡在子代理之外（不靠名字字面量）。
-- **压缩面（027/102/104/114/115/117/173/178/179/198/199/200/201）**：熔断（连续失败上限 + 一次性可观测 notice + manual 不受熔断）、`Busy` 不算失败、只压 sent 前缀并 `restore_unsent`、`rebuild_head_len` 记录头边界而非词法猜测、`usage_anchor` 在每次重建/位移处显式丢弃或前移（181 修订，注释说明「为什么不能沿用」）、198 恢复链的臂序与一次性预算、200 的作用域门控（仅主循环）/不落盘守卫/一次 drain、201 的隔离审计常量与报告交叉校验。
-- **代码纪律**：agent + subagent 生产段零 `unwrap()`/`todo!()`/`unimplemented!()`（仅 3 处 `expect("...lock")` 与 1 处可证 `unreachable!`）；`#[expect]`/`#[allow]` 全部带 reason；无 file 级 allow；`unsafe` 零出现；平台特例（killpg / named-pipe）在 `tools`/`ssh` 侧有门控（本轮未深查）。
-- **测试面**：大量结构守卫以「生产文本扫描」形式钉死易漂移点（155 delta 形态、148 裸构造、093 死面不得复活、187 归因不覆写、201 共享面清单、200 TUI 零 diff、`collapsing` 面单源计数等），方向正确；`subagent/tests.rs` 对失败/中断/排队/嵌套/并发五族的覆盖相当扎实。
+> 覆盖边界：`mod.rs` 生产段（1-1640）逐段读关键面，1.8 万行测试段仅核对守卫语义与位置；`subagent/mod.rs` 只做装配/转发/去重/预算的高层核对（结论已并入 AG-1/AG-2/AG-7）；`src/tools`、`src/context`、`src/compaction`、`src/prompt` 仅引用其被 agent 依赖的函数。N1/N2/N3 涉及 `shadow-cli/src/run.rs` 的恢复面（跨 crate 消费点），已按「只核对装配/消费点」口径纳入。
 
-> 本报告的三条 P1 恰好都落在「守卫只扫生产文本、不驱动真装配」和「同族路径只给一条加了收尾」这两类盲区上：**AG-1 是测试用直连构造代替生产装配**，**AG-2/AG-3 是同一语义的多份拷贝里漏了一份**。
+## 8. 设计与实现差距（2026-10-04 补审）
 
-## 建议优先级
+**一句话结论**：002 的事件模型/控制面、cancel epoch、compaction 驱动、hooks 派发四条主干与合约一致且生产可达；本模块的设计面差距只有两处「设计源有、实现无同名物」——prd §7.6 的 `InitialContextInjection` 语义全仓零术语（等价面待核实）、core/CLAUDE.md 登记的 footer break 即时反馈仍为「待定夺」；另 prd §1.3/roadmap 的并行扇出条目陈旧（与 subagent 面同一处，见该报告 §8）。
 
-1. **AG-1**：影响面最大（四份合约、五个入口），修法是「base 改为父上下文显式副本 + 三处有意清空」，并把 ssh/web_search/file_history/lsp_edit/approval 的继承断言搬到**生产装配**路径的测试上。
-2. **AG-2**：先修 relay 的 origin 覆写（一行判断），再把账本改成插入即判 + 按 spawn 清理；补一条「嵌套 + live 通道同时激活」的端到端唯一性守卫。
-3. **AG-3 + AG-5**：抽一个「store 替换/位移的收尾」单点 helper（含坐标清理与平移），三份拷贝合并；投影函数加越界防御；补手动压缩的守卫测试。
-4. **AG-4**：staging 去重（区间级），顺带修 savings 重复计数——这是每回合一次真实 API 请求的浪费，越早越省。
-5. **AG-6 / AG-7**：合约文本与键语义各自定夺一次（026 注入角色 + 去重键），把两处过时注释一起清掉。
-6. AG-8 ~ AG-12：文档与死面清理，可合并成一个小批次。
+### 8.1 逐条差距表
 
-## 附：实证方法（可复现）
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据（file:line） |
+| --- | --- | --- | --- | --- |
+| `specs/shadow-002-core-loop.spec.md:16` | 类型化事件流定义于 `shadow-protocol` | 已实现（`turn_started`/`text_delta`/`tool_call`/`tool_result`/`permission_request`/`compaction`/`subagent_start`/`subagent_stop` 均在 `EventKind`） | 一致 | `shadow-protocol/src/event.rs`（`EventKind` 全表）；`specs/shadow-002-core-loop.spec.md:16` |
+| `specs/shadow-002-core-loop.spec.md:17-19`（AG-11 修订） | 控制面 by 方法面：`inject` / `cancel` / `reset` / `steer` | 四方法均在：`inject`（`events.rs:268`）、`cancel`（`mod.rs:1154`）、`reset`（`mod.rs:1179`）、`steer`（`mod.rs:1205`） | 一致 | `agent/events.rs:268`；`agent/mod.rs:1154,1179,1205`；`specs/shadow-002-core-loop.spec.md:18-19` |
+| `specs/shadow-002-core-loop.spec.md:11-15` | 对话状态机 + 工具编排 + 流式事件；不感知厂商差异 | 已实现：`run_turn` / `drive_turn` / `run_provider_phase` | 一致 | `agent/turn.rs:256,761`；`specs/shadow-002-core-loop.spec.md:11` |
+| `specs/shadow-002-core-loop.spec.md:100-104`（048/153/197） | cancel 超时中止回合 + 中断标记 | 已实现：`CancelFlag` epoch-guarded + `select!{biased}` 中断优先 + `CANCEL_UNWIND_GRACE` 抢救 | 一致 | `agent/mod.rs:205,276`；`agent/turn.rs` `select!` 中断臂（`turn.rs:1123` 等）；`specs/shadow-002-core-loop.spec.md:100` |
+| `doc/prd.md:589`（§7.6 压缩驱动） | 压缩一等公民轮次 + Pre/PostCompact hooks + 分析事件（strategy/trigger/reason/phase） | 已实现（压缩回合、hooks、Compaction 事件、熔断/partial/auto 三臂） | 一致 | `agent/turn.rs:438-443`；`agent/compaction.rs`；`agent/hooks.rs:137,148,167,173` |
+| `doc/prd.md:589`（§7.6 `InitialContextInjection`） | 压缩前/手动 `DoNotInject`（下轮全量重建）与轮中 `BeforeLastUserMessage` 两语义 | 全仓无该术语 / 该枚举（`grep InitialContextInjection\|DoNotInject\|BeforeLastUserMessage` 仅命中 prd 两处）；shadow 以 collapse 投影 + 会话重建承载，是否等价**无法静态确认** | 待核实 | `doc/prd.md:173,589`；全仓 grep 零生产命中（对照 `compaction/collapse.rs` 投影面） |
+| `agent/hooks.rs:160-178`（163/184/229） | 全 `HookEvent` 穷尽映射 + awaited 反馈派发 | 已实现：枚举穷尽 `to_shadow_hooks` + `fire_face_awaited`（stop/post_tool_use/subagent_stop） | 一致 | `agent/hooks.rs:160-178,225`；`agent/turn.rs:368-392,982-988` |
+| `crates/shadow-core/CLAUDE.md:58`（footer break 即时反馈） | 「是否给 footer 提供 break 即时反馈（hit 段变色 / alert 标记）」——候选显示增强，触及 131/020/176 | **尚未立项**；当前 footer 数字与 `CacheBreakAlert` 独立通报面已落地，但「即时反馈」未实现 | 待定夺 | `crates/shadow-core/CLAUDE.md:37-59`（`已知设计语义` 节，`:58` 待定夺行） |
+| `doc/prd.md:55,301,953` | 并行子代理扇出列为 non-goal / roadmap | 188 已实现，prd 未回改 | 文档未回改 | `doc/prd.md:55,301,953`（与 `doc/review/shadow-core-subagent.md` §8 同源） |
+| `specs/shadow-002-core-loop.spec.md:18`（AG-11） | 进程内 `ControlCommand` 枚举零消费者 → 退役 | 已退役，公共导出同撤 | 一致 | `agent/mod.rs:67-72`；`specs/shadow-002-core-loop.spec.md:18-21` |
 
-三组临时单测（跑完即删，`crates/shadow-core/src/agent/mod.rs` 与 `crates/shadow-core/src/subagent/tests.rs` 已核验 `git diff --exit-code` 与 HEAD 一致）：
+### 8.2 明确 deferred / excluded（非差距）
 
-1. `zz_repro_tmp::tmp_a_repeat_staging` / `tmp_b_stale_span_drops_content` / `tmp_c_stale_span_panics`（agent 侧）——分别复现 AG-4、AG-3 的静默丢内容与 panic；构造方式：`AgentLoop::new(...).with_collapse_enabled()` + `set_collapse_config(None, Some(1))` + 手工 seed 四条完整工具回合。
-2. `zz_repro_tmp::tmp_live_forward_attribution`（subagent 侧）——runtime 级：provider 脚本化为「子代理发 task → 孙代理先流一段再停顿 → 子代理收尾」，`TaskRunner::new(runtime).take_live_receiver()` 收通道，按 `agent/events.rs` 的账本语义模型化父循环去重，观察重复与误归因。
-3. `zz_repro_live::tmp_parent_sees_child_records_once`（agent 侧，走生产装配 `wire_runtime_capabilities_tuned`）——父循环 `run_turn()` 返回的事件向量里数同一 child 记录的出现次数，得到 `TurnStarted` 2 次 / `TextDelta` 1 次。
+| 项 | 出处 | 说明 |
+| --- | --- | --- |
+| footer break 即时反馈 | `crates/shadow-core/CLAUDE.md:58` | 候选显示增强，未立项；动手前须走机制对比 + 用户定夺（登记为待定夺，非缺陷） |
+| `InitialContextInjection` 语义 | `doc/prd.md:589` | prd 描述 codex 语义，shadow 以 collapse 投影/重建承载；等价性待核实（登记为待核实） |
+| `ControlCommand` 进程内类型化壳 | `specs/shadow-002-core-loop.spec.md:18` | 死面已退役，非差距 |
+| prd roadmap（IDE/RBAC/插件市场等） | `doc/prd.md:953` | 远期范围，非本轮 |
+| 排空/轮次重编号单源清理（N7） | 本报告 §2 N7 | 卫生项，非设计缺口 |

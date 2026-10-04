@@ -1,243 +1,157 @@
-# 审核报告：shadow-provider
+# 审核报告：shadow-provider（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-22 |
-| 审核方式 | 静态审查（逐行读码 + 全仓消费点计数 + 跨 crate 单源扫描）+ 实时基线（`cargo test -p shadow-provider` 210 passed、`cargo clippy -p shadow-provider --all-targets --all-features` 零警告零错误、`agent-spec lifecycle --code crates/shadow-provider` 逐 spec 跑 12 份相关合约） |
-| crate 规模 | 11576 LOC（生产 4953 + 测试 6623；`anthropic/tests.rs` 2732、`openai/mod.rs` 1296、`anthropic/mod.rs` 1266、`deepseek/mod.rs` 1157、`chat_completions_sse.rs` 890、`anthropic/sse.rs` 837、`credential.rs` 631、`lib.rs` 536、`backoff.rs` 528、`provider.rs` 406、`reduce.rs` 385、`capability.rs` 255、`debug.rs` 223、`sse_frame.rs` 178、`deepseek/model_catalog.rs` 155、`error.rs` 58、两个 sse.rs 各 21/22） |
-| 依赖位置 | 唯一内部依赖 `shadow-protocol`（错误词汇/脱敏/DEBUG_CATEGORY 单源）；外部 `reqwest`（三适配器 HTTP 传输，非 081「明文最小 HTTP 单源」的消费方，见「通过的检查项」）+ `futures`/`tokio`/`serde`/`serde_json`/`thiserror`/`tracing`/`bytes`/`uuid`/`chrono`/`regex`/`toml`；`keyring` 为可选 feature |
-| 合约 | 004/021/028（三适配器本体）+ 037/045/055/056/080/084/091/095/108/216（可靠性、SSE、凭据、守卫修订链）+ 052/090/093/094/096/100/103/116（anthropic 断点/预热/形状）+ 136/138/144/150/181/182/190/191/198/207 |
-| 需求追溯 | REQ-SHADOW-007（provider 能力抽象与三适配器）/ REQ-SHADOW-021（凭据与可靠性）/ REQ-SHADOW-025 |
-| 审核范围 | 全部 17 个源码文件（含全部内联测试与 `anthropic/tests.rs`）、crate `CLAUDE.md`、12 份相关 spec 全文（含「边界 / 禁止做」与场景清单）、`shadow-contract/src/upstream.rs` 上游基线、CLI 侧 provider 装配（`shadow-cli/src/run.rs` 的 `build_provider` / `resolve_provider_key*`）与全仓单源旁路扫描（idle 常量 / 守卫清单 / 熔断中毒策略 / keyring 支路 / model_catalog 消费点） |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码与测试 + 旧 finding 逐条复核 + 上游基线/装配面核对；未跑 cargo） |
+| crate 规模 | 17 个 `.rs` 文件 / 11671 行（`anthropic/tests.rs` 2909、`anthropic/mod.rs` 1323、`openai/mod.rs` 1280、`deepseek/mod.rs` 1156、`chat_completions_sse.rs` 908、`anthropic/sse.rs` 863、`lib.rs` 570、`backoff.rs` 558、`credential.rs` 498、`provider.rs` 425、`reduce.rs` 385、`debug.rs` 262、`capability.rs` 255、`sse_frame.rs` 178、`error.rs` 58、两个 `sse.rs` 21/22） |
+| 依赖位置 | 唯一内部依赖 `shadow-protocol`（错误词汇/脱敏/`DEBUG_CATEGORY_*` 单源）；外部 `reqwest`（三适配器传输，非 081 明文 HTTP 单源消费方）+ `futures`/`tokio`/`serde`/`serde_json`/`thiserror`/`tracing`/`bytes`/`toml`；下游消费方 `shadow-cli`/`shadow-core`/`shadow-sdk`/`shadow-server`。`uuid`/`chrono`/`regex` 为**声明未用**依赖（见 PN-4） |
+| 参照合约 | 004/021/028（三适配器）、045/055/056/080/091/095/100/216（可靠性、SSE、凭据、idle/重试）、084/090/093/094/096（anthropic wire/断点/预热/工具）、116/136/137/138（reasoning 持久化/预算钳制）、181/190/198（图片管线/反污染/oversize）、144（能力表）；另核对 036/083 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁（test/clippy/fmt/lifecycle）；未连真实上游 API；未审 `shadow-config/src/lib.rs` 的 `CredentialSource` 实现细节与非 provider crate 的 spec 场景（仅做 provider↔spec 过滤名绑定核对）；未审 CLI 侧 `accept_images` 装配的完整链路 |
 
-## 结论
+## 0. 结论摘要
 
-这是全仓最成熟的一块：三适配器共享一套梳理得极细的可靠性外壳，**「同一不变量在兄弟面失效」这类历史缺陷基本已被 045/055/056/080/084/091/095/216 八轮修订清偿**——`is_retryable` / `is_permanent_client_error` / `ExponentialBackoff` / `CircuitBreaker` / `parse_retry_after` / `with_idle_timeout` / `STREAM_IDLE_MESSAGE` 全部单源且有结构守卫，`max_retries` 语义（重试数 = attempts−1）已对齐，429/503→`RateLimited`、4xx 不熔断、5xx 熔断、`Retry-After` 尊重、idle 唯一权威在 provider 层且读超时后备恒严大于空闲窗——这些都能从代码与守卫里逐条验证。Anthropic 侧的断点布局、预热截断、latch 语义与「12 个官方顶层参数」守卫也属同类高质量实现。
-
-本轮**未发现 P1**；找到 2 条 P2 与 8 条 P3，其中价值最高的两条是同一形态——**「声明面比实现面宽」**：
-
-1. **PR-1（P2）`keyring` 凭据腿全链零安装点**——spec 004/036 与 config 面（`credential = "keyring"`）都承诺「env → auth 文件 → keyring」的第三腿，但 `CredentialResolver::with_keyring` 在全仓**生产零调用**，`KeyringStore` 只在无人启用的 `keyring` feature 下编译。CLI 的 keyring 臂（`run.rs:366-370`）构造 resolver 时**不装 store**，因此即使显式 `--features keyring` 也永远读不到 OS keyring，`resolve()` 落 `NotFound` 并吐出**失真文案**「requires a build with the `keyring` feature」。
-2. **PR-2（P2）Anthropic 预热失败在生产路径被静默吞掉**——`anthropic/mod.rs:835` `let _ = self.warm_up(&request).await;` 丢弃错误；而 `warm_up` 的文档（`mod.rs:676-687`）与 spec 028 场景「预热失败回退 …错误进入事件流」都声称错误会上浮。绑定测试 `test_warmup_failure_fallback` 直接调 `warm_up()` 断言错误，**恰好绕开了生产调用点**，所以「静默」这一事实被测试形态掩盖。
-
-另有一族结构性问题（PR-4）与 protocol 的 PT-1 完全同形：**结构守卫用固定文件清单**，而 spec 084/216 明写该守卫要「封死第四适配器裸奔」——新增第四个 adapter 文件不会被任何守卫扫到。
+旧报告 10 条 finding（PR-1..PR-10）**本轮全部清偿，零挂账**：keyring 腿整体退役且 004/036/056 原地归真；预热失败经 `provider_warmup` 调试报告 + `tracing::warn!` 显式可诊断且新增生产路径测试；`deepseek::model_catalog` 死模块删除；家族守卫改为按内容（`impl Provider for`）派生；熔断锁中毒策略三面统一为失败关闭并加结构守卫；anthropic idle 常量改为 re-export；OpenAI `24h` 无条件下发且 021 文本归真；anthropic SSE 死分支 `ErrorEvent` 删除；084 的 `Network` 过时文本改正；`warmup_status` 获得生产消费者。本轮**未发现 P1/P2**。新发现 8 条（1 条 P3 语义面、2 条 P3 测试/文档/依赖卫生、5 条 P4），其中最值得处理的是 **PN-1（DeepSeek 适配器无 parts 投影，`content_parts` 可漏进其请求体）** 与 **PN-2/PN-4（截断语义测试空转 + 三个声明未用依赖）**。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| PR-1 | **P2** | `keyring` 凭据腿生产零安装点：`with_keyring` 全仓零调用，即使启用 feature 也不可达，且 Full profile 错误文案失真 | `credential.rs:215,301,346`；`shadow-cli/src/run.rs:360-380`；`shadow.toml.example:73` |
-| PR-2 | **P2** | 预热失败被 `let _ =` 吞掉，与 `warm_up` 文档及 spec 028「错误进入事件流」相反；绑定测试绕开生产调用点 | `anthropic/mod.rs:835`（对照 `:676-687`、`tests.rs:519-548`） |
-| PR-3 | P3 | `deepseek::model_catalog` 整模块生产零入口（死面），spec 004 的场景只覆盖它自己 | `deepseek/model_catalog.rs:1-155` |
-| PR-4 | P3 | 家族守卫写死 3 个（SSE 守卫 2 个）文件路径，spec 声称的「封死第四适配器」不成立 | `lib.rs:298-301,330-333`；`chat_completions_sse.rs:693` |
-| PR-5 | P3 | 三适配器熔断器锁中毒策略互不一致；openai 的 `.expect(...)` 与 crate 自身「poisoned locks recover」约定相反 | `openai/mod.rs:331,339,347`；`deepseek/mod.rs:179`；`anthropic/mod.rs:399` |
-| PR-6 | P3 | `anthropic::STREAM_IDLE_TIMEOUT` 是重复字面量而非 re-export；默认值测试与家族守卫都漏 anthropic | `anthropic/mod.rs:29`；`lib.rs:56,110-118` |
-| PR-7 | P3 | OpenAI 无条件发送 `prompt_cache_retention: "24h"`（spec 021 要求「对支持 24h retention 的模型」）；spec 021「idle 续命」无实现无测试 | `openai/mod.rs:306`；`openai/mod.rs:786-801` |
-| PR-8 | P3 | Anthropic SSE `ErrorEvent` 的 payload 分支不可达（被顶层 `error` 早退拦截） | `anthropic/sse.rs:153,246,342` |
-| PR-9 | P3 | spec 084 自相矛盾且与代码相反：决策/关键场景写 `ProviderError::Network`，负例场景与代码是 `Upstream` | `specs/shadow-084-...spec.md:30,35,61,83` vs `:112` |
-| PR-10 | P3 | `warmup_status` / `WarmupStatus` 生产零消费者（仅测试引用） | `anthropic/mod.rs:274,385`；`tests.rs:719-725` |
+| PR-1..PR-10 | 已清偿 | 旧 10 条全部修复/变更/删除（详见 §1） | — |
+| PN-1 | **P3** | DeepSeek `build_body` 不投影/剥离 `content_parts`，能力位被旁路（`accept_images` 覆盖或图片会话换 provider 续跑）时内部字段漏入请求体 | `deepseek/mod.rs:197` vs `openai/mod.rs:551`；`run.rs:808-818` |
+| PN-2 | **P3** | `test_max_tokens_zero_warmup_body` 仍按已退役的 `truncate(1)`「首条 user」语义构造并注释，夹具首/末 user 重合致断言空转，无法暴露截断策略回归 | `anthropic/tests.rs:691-726`；`specs/shadow-090:137-144` |
+| PN-3 | P4 | `test_warmup_comment_matches_behavior` 的失败文案仍引用已退役的 `truncate(1)` 行为 | `anthropic/tests.rs:905-918` |
+| PN-4 | **P3** | `uuid`/`chrono`/`regex` 三个声明未用依赖（疑似删除 `model_catalog` 的残留），增大编译面与供应链面 | `Cargo.toml:24-26` |
+| PN-5 | P4 | `--debug` 请求 trace 整包序列化消息，含图片 base64 `data`，trace 膨胀且与 181 审计投影口径不一致 | `debug.rs:75-79`；`provider.rs:36-49` |
+| PN-6 | P4 | chat-completions/anthropic 解析把「键存在即为错误」判定，`{"error":null}` 会被报成上游错误 | `chat_completions_sse.rs:272`；`anthropic/sse.rs:250` |
+| PN-7 | P4 | OpenAI 重试预算为私有常量，兄弟适配器可配 `max_retries`，`[provider.openai]` 无法覆盖 | `openai/mod.rs:182` |
+| PN-8 | P4 | OpenAI `project_messages` 序列化失败时静默产出 `{}`（丢弃该消息）而非上浮 | `openai/mod.rs:548` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### PR-1（P2）`keyring` 凭据腿：声明在 config 面，安装在仓库里不存在
-
-三份 spec 把凭据顺序钉成「env → auth 文件 → keyring」（004 已定决策、036、056 禁止做「不改变凭据来源优先级」），`shadow.toml.example:73` 也把 keyring 列为可选来源。实现侧：
-
-```rust
-// crates/shadow-provider/src/credential.rs:298-303
-/// Installs an OS-keyring-backed store (used by the CLI when the `keyring`
-/// feature is enabled).
-#[must_use]
-pub fn with_keyring(mut self, store: Arc<dyn SecretStore>) -> Self { ... }
-```
-
-全仓扫描结论（`rg -n 'with_keyring|KeyringStore'`）：两个符号的**唯一**调用点都在 `credential.rs` 自身的 `#[cfg(test)]` 里（`:510,533,538,546`）。CLI 的 keyring 臂是：
-
-```rust
-// crates/shadow-cli/src/run.rs:360-370
-// Keyring requires a build with the `keyring` feature; the env
-// fallback keeps the documented behavior.
-let resolver = CredentialResolver::new(provider_env_var(provider_name), None);
-match resolver.resolve() {
-    Err(CredentialError::NotFound { .. }) => Err(
-        "credential source `keyring` requires a build with the `keyring` feature; ..."),
-```
-
-即：**未装 store**。`CredentialResolver::resolve_keyring`（`:346-352`）在 `keyring_store: None` 时直接 `Ok(None)`，所以这条臂永远落 `NotFound` 分支；「requires a build with the `keyring` feature」这句在**特性已启用**的构建里是假陈述（真实原因是没人调用 `with_keyring`）。同时没有任何 crate 启用 `shadow-provider/keyring`（`crates/*/Cargo.toml` 无命中），所以 `KeyringStore`/`SecretStore for KeyringStore` 在任何 shipped 构建里都不编译。
-
-**后果**：`credential = "keyring"` 是 config schema 上合法、实现上永远失败的一项；用户按文档把 key 存进系统钥匙串后，得到的是一句把责任推给「构建特性」的错误。项目已在 `doc/dev-plan.md:235`（207 记录）实证过「CLI 从未安装 keyring store」，但 spec 未修订、config 面未退役、错误文案未校正——属「已知事实未收敛成合约语句」。
-
-**建议（二选一，按 025 纪律不留模糊态）**：①真接线——CLI 在启用 feature 时 `resolver.with_keyring(Arc::new(KeyringStore::new("shadow")))`，并把 004/036 的 keyring 腿与一个真能跑的集成测试（可用 `MemoryStore` 之外的 OS 无关替身）配对；②退役——删 `KeyringStore`/`with_keyring`/`SecretStore` 的 keyring 实现，config 面移除 `credential = "keyring"`，错误文案改为「本版本不提供 OS 钥匙串来源」。
-
-### PR-2（P2）Anthropic 预热失败在生产路径被丢弃，与自身文档和 spec 场景相反
-
-`warm_up` 的文档与签名都承诺错误可观测：
-
-```rust
-// crates/shadow-provider/src/anthropic/mod.rs:680-681
-/// On failure the provider falls back to un-warmed requests, the error enters
-/// the event stream, and the latch is released ...
-pub async fn warm_up(&self, request: &ChatRequest) -> Result<(), ProviderError> {
-```
-
-生产调用点：
-
-```rust
-// crates/shadow-provider/src/anthropic/mod.rs:834-836
-if should_warm {
-    let _ = self.warm_up(&request).await;
-}
-```
-
-`let _ =` 吞掉一切：Provider trait 只有一个 `Result<Streaming, _>` 出口，没有事件通道，`tracing` 也没有——所以「the error enters the event stream」在当前接口下**不可能成立**，实现选择了彻底静默（仅 `warmup_status()` 变了，而它又零消费者，见 PR-10）。spec 028 的绑定场景写明：
-
-> 场景: 预热失败回退 / 假设 预热请求失败 / 当 处理 / 那么 回退到无预热请求且**错误进入事件流**
-
-而绑定测试 `test_warmup_failure_fallback`（`tests.rs:519-548`）是这样取证的：
-
-```rust
-let error = provider.warm_up(&system_and_two_turns()).await
-    .expect_err("warm-up against a closed port fails");
-```
-
-它直接调 `warm_up()`，因此**结构上不可能发现生产调用点丢弃了返回值**。真实后果：首轮预热因网络抖动失败时，用户拿到的是一个「正常」的回合（只是缓存全 miss、成本变高），没有任何诊断线索；这正是本系列反复处理的「静默失败」形态（SUMMARY §D）。
-
-**建议**：给 `Provider` 家族加一条既有的注入面（与 `debug_sink`（191）同构）或在 `stream_chat` 的错误分类里把预热失败降级为一条 `tracing::warn!` + 一个可诊断计数；至少把 `let _ =` 改成带日志的显式忽略（`if let Err(e) = ... { tracing::warn!(...) }`），并把文档改成与实现一致。补一条「生产路径预热失败仍产出可诊断信号」的测试，替代目前只调 `warm_up()` 的形态。
-
-### PR-3（P3）`deepseek::model_catalog` 整模块生产零入口
-
-`deepseek/mod.rs:7` 只有一行 `pub mod model_catalog;`。全仓消费点计数（排除 provider 自身）：
-
-| 符号 | 全仓外部引用 | 生产引用 |
-| --- | --- | --- |
-| `ModelCatalog` | 2（均为 `shadow-config` 里**同名不同型**的 `Outbound::ModelCatalog`） | 0 |
-| `ModelInfo` / `load_offline` / `set_models` / `save` / `contains` | 0 | 0 |
-
-即模块的 155 行（含 `ModelCatalogError`、`ModelCatalogCache`）**只被自己的测试使用**，而 spec 004 的 `模型目录离线缓存` 场景绑定 `test_model_catalog_offline_cache`——正是「spec 场景只覆盖死代码」的组合（SUMMARY §A 的形态：过滤名可解析、测试通过、生产不可达）。按 025「死面随退役删除，不留零调用 API」，建议删除该模块并同步 004 的排除范围，或把它接到真实使用点（`build_provider` 的模型名校验/模型切换命令）后再保留。
-
-### PR-4（P3）家族守卫写死文件清单，「第四适配器」不受约束
-
-spec 084 明写该守卫的作用是「家族完备是结构事实，**未来第四适配器同样受约束**」，spec 216 也把「封死第四适配器裸奔」列为类级不变量。实际实现是三处**私有清单**：
-
-```rust
-// crates/shadow-provider/src/lib.rs:298-301（test_idle_timeout_family_guard）
-for rel in [
-    "crates/shadow-provider/src/deepseek/mod.rs",
-    "crates/shadow-provider/src/openai/mod.rs",
-    "crates/shadow-provider/src/anthropic/mod.rs",
-] {
-```
-
-`lib.rs:330-333`（`test_stream_read_timeout_backstop_exceeds_idle_window`）是同一份清单的第二个副本；`chat_completions_sse.rs:693` 的 `test_adapters_share_sse_parser` 写死 `["src/deepseek/sse.rs", "src/openai/sse.rs"]`。新增 `src/<vendor>/mod.rs` 时，这三个守卫**都不会报红**——清单漂移与 protocol PT-1（守卫文件清单 + 窄针双重失效）是同一形态。相对的正面例子是同 crate 的 `test_no_responses_api`（`lib.rs` 与 `openai/mod.rs` 各一份，但都 `walk(src_dir)` 递归扫全目录，新增适配器自动纳入；代价是同一守卫存在两份实现）。
-
-**建议**：把「适配器清单」改为**目录扫描**（`src/*/mod.rs` 里凡含 `stream_chat` 的实现体即须过守卫），或在 `capability.rs` 维护一份被三处守卫共同消费的 `ADAPTER_MODULES` 常量；同时把重复的 `test_no_responses_api` 收敛为一份（另一份改为引用）。
-
-### PR-5（P3）熔断器锁中毒：三适配器三种策略，其中一种与 crate 自己的约定相反
-
-| 适配器 | `breaker_is_open` | 记录路径 | 中毒时行为 |
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
 | --- | --- | --- | --- |
-| deepseek | `self.breaker.lock().map_or(true, \|b\| b.is_open())`（`mod.rs:179`） | `if let Ok(..)` | **失败关闭**（视为已跳闸） |
-| openai | `.expect("openai breaker lock not poisoned")`（`mod.rs:331,339,347`） | `.expect(..)` | **panic** |
-| anthropic | `.is_ok_and(\|b\| b.is_open())`（`mod.rs:399`） | `if let Ok(..)` | **失败打开**（放行请求） |
+| PR-1 | keyring 凭据腿生产零安装点、文案失真 | **已修复（整体退役）** | `Cargo.toml:30-31`（无 `keyring` feature）；`credential.rs:3-6`（链固定 env→auth file，注明退役）；`credential.rs:204-243`（`CredentialResolver` 仅 env_var/auth_file/env_reader 三字段，无 keyring 槽位）；`run.rs:343-356`（配置 keyring 来源显式报错，不指「构建特性」）；spec 004:20-21 / 036:22-24/36 / 056:41-42（均原地归真） |
+| PR-2 | 预热失败被 `let _ =` 静默吞掉 | **已修复** | `anthropic/mod.rs:874`（保存结果）、`:878-885`（`warmup_report` 经 `warmup_status()` 出口）、`:886-891`（`tracing::warn!`）；`warm_up` 零派发臂改为携带原因的 `InvalidRequest` Err（`anthropic/mod.rs:770-780`）；`debug.rs:113-126`；spec 028:106-124 新增「生产路径预热失败产出诊断信号」场景；测试 `anthropic/tests.rs:519`、`:624` |
+| PR-3 | `deepseek::model_catalog` 整模块生产零入口 | **已消失（删除）** | `crates/shadow-provider/src/deepseek/` 仅 `mod.rs`/`sse.rs`；全仓 `grep model_catalog` 零命中 |
+| PR-4 | 家族守卫写死文件清单 | **已修复** | `lib.rs:135-147` `adapter_sources()` 按内容（production 段含 `impl Provider for`）派生；`lib.rs:150-163` 唯一 Responses 扫描；`lib.rs:364`/`:382` 两守卫走该派生；`chat_completions_sse.rs:689-731` 家族改由 `"{}/chat/completions"` 引号字面量派生；`openai/mod.rs:745` 复用共享守卫 |
+| PR-5 | 熔断锁中毒策略三面不一致 | **已修复** | deepseek:178/183/190、openai:338-351、anthropic:405-418 统一 `map_or(true,..)`（失败关闭）+ 写路径 `if let Ok`；结构守卫 `backoff.rs:383-424` 断言三面同形且两臂均不 panic |
+| PR-6 | anthropic 第二份 idle 常量字面量 | **已修复** | `anthropic/mod.rs:27-31` 改 `pub use crate::STREAM_IDLE_TIMEOUT;`；`lib.rs:169-190` 默认值测试断言三适配器 + 结构守卫禁再定义 |
+| PR-7 | OpenAI 无条件 24h + 021「idle 续命」死决策 | **已修复（收口）** | `openai/mod.rs:6-8`（模块注释）、`:304-308`（无条件发送）；spec 021:24-26 原地修订（无条件发送、idle 续命退役）；测试 `test_prompt_cache_key_routing` 钉无条件 |
+| PR-8 | anthropic SSE `ErrorEvent` 分支不可达 | **已修复** | `anthropic/sse.rs:246-259` 单一错误入口（同时接住 `{"type":"error"}` 与顶层 `error`），死变体删除；测试 `test_error_frame_surfaces_upstream`（`anthropic/sse.rs:835`） |
+| PR-9 | spec 084 自相矛盾且与代码相反 | **已修复** | spec 084:30-33/65-66/88/117 已全改 `ProviderError::Upstream { status: 0 }` |
+| PR-10 | `warmup_status`/`WarmupStatus` 零消费者 | **已修复** | `debug.rs:113-126` `warmup_report` 消费 `WarmupStatus`；`anthropic/mod.rs:878-885` 为生产调用点（`stream_chat` 内）；测试 `anthropic/tests.rs:869` |
 
-openai 的写法与同文件 `set_effort` 的注释自相矛盾：
+**旧 finding 仍存在：0 条。**
 
-```rust
-// crates/shadow-provider/src/openai/mod.rs:243-245
-// Poisoned locks recover, never silently drop (the `PolicyGate`
-// convention): a silent no-op would report success while doing nothing
-```
+## 2. 本轮新发现
 
-同一适配器里 `effort_override` 走「恢复」、`breaker` 走 `.expect` 直接 panic。**可达性**：毒化只可能来自持锁 panic，而三个锁临界区都不含可 panic 语句，所以实际触发概率极低（这点在打分上已计入）；但「三适配器可靠性行为对称」是 045/080/091 反复确立的类级不变量，这里是该族最后一块未对齐的面。建议统一为 deepseek 的 `map_or` 形态（失败关闭 + 记录，且与「Poisoned locks recover」约定一致），并给 `test_breaker_predicate_single_source` 加一条中毒策略断言。
+### PN-1（P3）DeepSeek 适配器缺 parts 投影，`content_parts` 可漏入其请求体
 
-### PR-6（P3）`anthropic::STREAM_IDLE_TIMEOUT` 是第二个字面量，且默认值测试/家族守卫都漏了它
+`deepseek/mod.rs:197-203` 直接 `json!({ "messages": request.messages, ... })`，不投影、不剥离内部字段；OpenAI 兄弟面有 `project_messages`（`openai/mod.rs:533-551`，显式 `object.remove("content_parts")` 并把图片转 `image_url`）。spec 181:73-76 把「parts 面 ChatMessage 对 deepseek 请求体零可达」当作既定事实，但该保证只在**入图时**由 core 的能力位门 `submit_prompt_with_images`（`shadow-core/src/agent/events.rs:521`）兑现；`reconstruct_messages`（`shadow-cli/src/run.rs:808-818`）从会话重建图片 parts 时**不再过能力位**，`restore_messages`（`shadow-core/src/agent/events.rs:428`）也不门控。于是两条可达路径：(a) 图片会话（anthropic/openai 建）在配置切到 deepseek 后续跑；(b) CLI 的 `provider.<name>.accept_images` 布尔覆盖（`run.rs:187-205`，无能力位交叉校验）被设为 true。此时 deepseek 请求体携带 `content_parts`（含 `type:"image"` 与 base64），上游 400。`deepseek/mod.rs:1130-1149` 的测试注释声称「ANY session shape」，但夹具只有纯文本，覆盖不到。
 
-lib.rs 把该常量定义为 crate 级单源：
+**建议修法**：让 DeepSeek 也走一处消息投影（剥离 `content_parts`；遇图片按 Text-only 语义降级或显式 `InvalidRequest`），或在 core 恢复/装配面按能力位过滤 parts；二者取其一即可让 181 的「零可达」变成结构性事实，同时把该测试夹具补一条 parts 负例。
 
-```rust
-// crates/shadow-provider/src/lib.rs:50-56
-/// ... Crate-level single source for every chat adapter (HLD §7
-/// reliability-constant symmetry, contract 084); ...
-pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
-```
+### PN-2（P3）截断语义测试空转，与 100/116 定案相反
 
-deepseek 正确 re-export（`deepseek/mod.rs:26` `pub use crate::STREAM_IDLE_TIMEOUT;`），openai 直接引用 `crate::STREAM_IDLE_TIMEOUT`（`openai/mod.rs:138`）；而 anthropic 另起一份**同值字面量**：
+`anthropic/tests.rs:691-726` 手工复刻 `warm_up` 的 body 后写死 `messages.truncate(1)`，注释仍称「system blocks + the FIRST user message」「keeps exactly the first user turn」；而生产 `warm_up` 已改用 `warmup_message_prefix`（`anthropic/mod.rs:755-758`，保留到**最后一个** user），spec 100/116 明确「最后一 user 消息保留是 100 定案」。夹具 `system_and_two_turns()`（`tests.rs:60-66`）映射后只有 `[user, assistant]`，首 user 恰是末 user，故 `truncate(1)` 与生产结果巧合一致——该断言无法区分两种策略，会漏掉截断策略回归。spec 090 的 Rule `warmup-prefix-shape`（`specs/shadow-090:137-144`，绑定本测试）同样仍写「恰含 1 条消息（首条 user）」，90 未随 100/116 修订。
 
-```rust
-// crates/shadow-provider/src/anthropic/mod.rs:27-29
-/// Default stream idle timeout (60s, family-aligned with the crate default
-/// since contract 216; ...).
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
-```
+**建议修法**：把该测试夹具改成多 user 轮次（如 `[user, assistant, user]`），断言消息数为「到最后一个 user」而非 1；同步修订 090 的场景措辞（或标注由 100/116 取代），使其与生产 helper 和 116 的禁止项一致。
 
-今天值相同（都 `from_mins(1)`），但「三适配器同值」（084/216）这条不变量现在**没有任何守卫覆盖 anthropic**：`test_openai_stream_idle_timeout_default`（`lib.rs:110-118`）只断言 openai 与 deepseek 两个默认值——测试名与注释（「three adapters, one value」）和实际断言不符；`test_idle_timeout_family_guard` 只检查 `with_idle_timeout` 是否出现，不检查常量同源。改 crate 级常量为 30s 时 anthropic 保持 60s 且全绿。建议 anthropic 改为 `pub use crate::STREAM_IDLE_TIMEOUT;`（与 deepseek 同形），并把默认值断言补上第三个适配器。
+### PN-3（P4）`test_warmup_comment_matches_behavior` 文案仍指退役行为
 
-### PR-7（P3）OpenAI 无条件发送 24h 保留期；spec 021 的两个先决条件在实现里都不存在
+`anthropic/tests.rs:905-918` 仅断言生产注释不含 `carries no user-turn messages`，失败文案仍写「must match the truncate(1) behavior」——该表述本身已被 100/116 退役。断言可用但守卫语义/stale 文案会误导。建议改为断言注释描述「last user」保留语义。
 
-```rust
-// crates/shadow-provider/src/openai/mod.rs:303-306
-// Explicit cache control: exact full-auto cache prefix with a stable
-// key (clamped to 64 chars) and 24h retention for supporting models.
-body["prompt_cache_key"] = json!(cache_key(&request.model));
-body["prompt_cache_retention"] = json!("24h");
-```
+### PN-4（P3）三个声明未用的依赖
 
-注释写「for supporting models」，代码里**没有任何模型能力判定点**：`prompt_cache_retention` 对每个 model id、每个 base_url 都发。spec 021 的已定决策是「**对支持 24h retention 的模型**显式 `prompt_cache_retention: "24h"`；idle 续命（>5min 前置 warm 请求）」——前半句的先决条件未实现，后半句（idle 续命）**无实现、无测试、无能力位**（`capability.rs:159` 的 `warm_up_supported: false`）。绑定测试 `test_prompt_cache_key_routing` 反而把无条件发送**钉死**为期望行为（`assert_eq!(body["prompt_cache_retention"], json!("24h"))`）。
+`Cargo.toml:24-26`（`uuid`/`chrono`/`regex`）在 `src/**` 中零引用（`grep -rIn "Uuid|chrono|Regex|Utc|DateTime"` 零命中），疑似删除 `deepseek::model_catalog`（PR-3）后的残留。它们不产生编译警告，故门禁全绿也难以发现；后果是编译时长、依赖图与供应链面被无谓放大。建议直接从 `Cargo.toml` 删除（或引入 `cargo-machete`/`cargo-udeps` 类门禁防回归）。
 
-**精确的可证部分**：这是 spec 文本与生产/测试行为的分歧（可从仓库内证实）。**未证部分**：不支持该保留期的模型或第三方兼容端点收到 `"24h"` 时上游是否 400——仓库内没有该信息，`shadow-contract/src/upstream.rs` 的基线是 provider 粒度的（不记字段），我未做外网取证，故不在此断言。建议把两处收口成同一决策：要么按模型族条件发送并补场景，要么把 021 的决策文本改成「一律发送 24h」并删掉「idle 续命」行（死决策随实现退役）。
+### PN-5（P4）`--debug` 请求 trace 整包序列化，含图片 base64
 
-### PR-8（P3）Anthropic SSE 的 `ErrorEvent` payload 分支不可达
+`debug.rs:75-79` 的 `request_report` 对整份 `ChatRequest` 做 `serde_json::to_value` 后 `strip_sensitive_leaves`，而 `strip_sensitive_leaves` 只按凭证键名剥离（`shadow-protocol` `SENSITIVE_KEYS`），不识别 `ContentPart::Image.data`（`provider.rs:36-49`）。开启 `--debug` 时 live trace 会带整张图的 base64，与 spec 181 的审计投影口径（图片仅 `{media_type, byte_len}`）不一致，且显著放大 trace。建议在 `request_report` 里把 parts 面的 Image 归一为摘要（可直接复用 `ChatMessage::content_text()` 的 `[image …]` 形态）。
 
-```rust
-// crates/shadow-provider/src/anthropic/sse.rs:246-252
-if value.get("error").is_some() {
-    return Err(ProviderError::Upstream {
-        status: 200,
-        message: value.get("error").map_or_else(..., ToString::to_string),
-    });
-}
-```
+### PN-6（P4）`error` 键存在即判错（`null` 误报）
 
-这段早退在同一次调用的**前面**，而 Anthropic 的错误事件格式固定是 `{"type":"error","error":{...}}`（顶层必有 `error` 键）。因此 `AnthropicEvent::ErrorEvent { error: Option<Value> }`（`:153`）与它的处理臂（`:342`）只可能在**畸形**输入（`{"type":"error"}` 无 `error` 键）上被构造。行为上两条路径产出的都是 `Upstream { status: 200 }`，所以这不是功能缺陷，而是一条**永不执行的真分支**——与 095 处置的「重试循环死分支」同类（该轮的理由是「伪造错误类型会掩盖真实上抛错误误导诊断」）。建议删掉 `ErrorEvent` 变体（早退已覆盖），或把早退移进该变体，只保留一个错误入口。
+`chat_completions_sse.rs:272` 与 `anthropic/sse.rs:250` 用「键存在」判定上游错误；若上游发 `{"error":null}`，会被报成 `Upstream { status: 200, message: "null" }`。可达性极低，但语义上应判非 null。建议加 `!value["error"].is_null()` 条件（或在归一化时忽略空值）。
 
-### PR-9（P3）spec 084 内部自相矛盾，且与代码相反
+### PN-7（P4）OpenAI 重试预算不可配
 
-同一份 spec 里两种互斥说法并存：
+`openai/mod.rs:182` 为 `const OPENAI_MAX_RETRIES: u32 = 3`，而 deepseek/anthropic 均有 `config.max_retries`（`deepseek/mod.rs:36`、`anthropic/mod.rs:83`）。spec 080 只钉「与 deepseek 同常数」，未要求可配；但 `[provider.openai]` 无法覆盖重试数是三面唯一不对称的可靠性旋钮，属易用性缺口。建议补 `max_retries` 配置或显式在文档声明「OpenAI 固定 3 次」。
 
-- `:30`「**idle 错误家族单源**：超时错误归入 `ProviderError::Network` 家族」；`:35`「以 `ProviderError::Network` 家族错误结束流」；`:61` 禁止做「不新增 ProviderError 变体（idle 断流归 Network 家族，沿用 deepseek 映射）」；`:83` 关键场景「三面均在 2s 内以 `ProviderError::Network` 家族错误结束流」。
-- `:112` 负例场景「错误家族随共享单源 `with_idle_timeout` 保持 deepseek 既有 **`Upstream`** 映射」。
+### PN-8（P4）投影序列化失败静默产出空对象
 
-代码与测试站在后者：`lib.rs:91-96` 构造 `ProviderError::Upstream { status: 0, message: STREAM_IDLE_MESSAGE }`，`test_idle_timeout_family`（`lib.rs`）断言 `matches!(error, ProviderError::Upstream { .. })`，`deepseek` 的 `test_deepseek_idle_timeout_ends_stalled_stream` 同样断言 `Upstream`；spec 095 更把 `Upstream + STREAM_IDLE_MESSAGE` 明确裁定为「091 已裁决的机制，补编译期锚点，不是重新设计」。结论：084 的四处 `Network` 说法是 095/216 之前的过时文本，216 的「原地修订」只补了常量冻结条款，没改家族措辞——一份 spec 里 critical 场景与它的绑定测试断言相反，`agent-spec lifecycle` 因只做过滤名解析而不报错。建议 084 原地修订：把 `:30/:35/:61/:83` 的 `Network` 家族改为 `Upstream { status: 0, message == STREAM_IDLE_MESSAGE }`。
+`openai/mod.rs:548` `serde_json::to_value(message).unwrap_or_else(|_| json!({}))`：序列化失败时该消息被替换成 `{}` 静默丢弃。`ChatMessage` 的 `Serialize` 实际不会失败（可达性≈0），但「静默丢消息」是应避免的失败形态。建议改为 `expect("ChatMessage serializes")`（同 crate 对 `reqwest client builds` 的既有理由型写法）或显式上浮。
 
-### PR-10（P3）`warmup_status` / `WarmupStatus` 零消费者
+## 3. 性能优化建议
 
-`AnthropicProvider::warmup_status`（`mod.rs:385`）与 `WarmupStatus`（`:274`）的全仓引用只在 `anthropic/tests.rs`（`:539,719-725,1153,...`）。同 crate 的 `test_is_warmed_up_removed`（`tests.rs:706-716`）刚以「零生产消费者」为由删掉了 `is_warmed_up`/`latch_snapshot`，并留注释说明「`warmup_status` remains the public observability face（contract 103）」——即清理时**刻意留下**这一对。保留是可辩护的（它是未来 TUI/doctor 的观测口），但按 025 的「死面随退役删除、不留零调用 API」纪律，当前形态与刚被删掉的两个 API 同类；且 PR-2 的静默问题正需要这样一个出口。建议二选一：把它接到真实消费者（`doctor` 的凭据/缓存报告或 TUI 状态行），或与 `is_warmed_up` 一并退役。
+1. **重试时重建请求体（P3 级收益，改动小）**：`deepseek/mod.rs:234` 与 `openai/mod.rs:381` 都在 `attempt_once` 内 `build_body`，每次重试重新序列化整份 messages；anthropic 则在循环外构建一次（`anthropic/mod.rs:902` 传 `&Value`）。建议三面统一为「循环外 build 一次、`attempt_once` 收 `&Value`」，大历史下每次重试省一次 O(messages) 序列化。
+2. **`cache_key` 每次重建**：`openai/mod.rs:515-522` 每次 `build_body` 都 `format!` + `char_indices`；model 在 provider 生命周期内固定，可在构造时缓存。
+3. **debug trace 的重复序列化**：sink 挂接时，`request_report`（`debug.rs:75`）再序列化一遍刚 build 出的 body；可改为传入已构建 body 的引用。
+4. **SSE 每事件一次中间分配**：`sse_frame.rs:read_event` 用 `buffer.drain(..=pos).collect::<Vec<u8>>()` 复制事件再解析；小事件下无碍，超大流可考虑在原 buffer 切片上解析后统一 drain。
+5. **OpenAI 图片 trace**：见 PN-5，图片摘要化同时消除 trace 体积尖峰。
 
-## 通过的检查项
+## 4. 易用性优化建议
 
-- **代码纪律**：`cargo clippy -p shadow-provider --all-targets --all-features` 零警告零错误（含 `keyring` feature 编译）；全 crate 无 file 级 `#!\[allow\]`/`#!\[expect\]`，唯一 item 级属性是 `chat_completions_sse.rs:149` 的 `#\[expect(clippy::struct_excessive_bools, reason = "...")\]`（带理由）；生产段零 `unwrap()` / `todo!()` / `unimplemented!()` / `panic!`，仅 4 处带理由的 `expect`（三处 `expect("reqwest client builds")` + `model_catalog.rs:93`）+ 3 处 openai 熔断锁 `expect`（见 PR-5）；`panic!` 全部落在 `#[cfg(test)]` 段。
-- **无 Responses API（红线）**：`test_no_responses_api` 以运行时拼装 needle（`["v1","responses"].join("/")`）递归扫 `src/`，杜绝字面量自命中；三适配器端点分别为 `/chat/completions`（deepseek/openai）与 `/v1/messages`（anthropic），`to_string` 层面无 `responses` 传输。
-- **可靠性外壳单源且对称**：`backoff.rs` 是 `is_retryable`（`RateLimited | Network`）、`is_permanent_client_error`（`Auth | InvalidRequest | Upstream 4xx | PromptTooLong | RequestTooLarge`）、`ExponentialBackoff`（500ms×2ⁿ±20% 抖动、30s 封顶、**每实例种子**：`test_jitter_differs_across_instances`）、`CircuitBreaker`（5 次/30s、cooldown 后重置 streak）、`parse_retry_after`（秒数/HTTP-date 回落/120s 封顶）的唯一来源，`test_breaker_predicate_single_source` 与 `test_is_retryable_single_source` 双向扫源码防私有副本；三适配器的重试环**同型**（循环内 `Ok` 即返回流、耗尽即上抛末次真实错误，无伪造终分支——095 的收敛落在三处同型的 `stream_chat`（`deepseek/mod.rs:300`、`openai/mod.rs:423`、`anthropic/mod.rs:802`））。
-- **状态码语义**：429/503 → `RateLimited`（可重试 + 熔断计数），401 → `Auth`（零重试、零熔断），其余 4xx → `reduce_upstream_error` → `Upstream`（一律永久、不熔断），5xx → 熔断计数；`max_retries` 是**重试次数**（`attempts = max_retries + 1`，`max_retries = 0` 仍派发一次），`test_max_retries_zero_still_attempts` / `test_max_retries_one_allows_one_retry` / `test_default_max_retries_allows_three` 三面钉死。
-- **idle 家族**：`with_idle_timeout`（`lib.rs:75-102`）是唯一包装（`test_idle_timeout_family_guard` 扫三源），`STREAM_IDLE_MESSAGE` 单源且 core 经符号消费（095 的跨 crate 锚点，`test_with_idle_timeout_uses_shared_constant` 断言消息字节等于常量且生产源码字面量仅出现一次），错误走 `Upstream { status: 0 }`（与 095 裁定一致）；读超时后备恒 `request_timeout + stream_idle_timeout`（`test_stream_read_timeout_backstop_exceeds_idle_window`），保证 idle 唯一权威在任何配置下不被传输层抢先。
-- **SSE 帧层（sse_frame.rs）**：4 MiB 上限**在终止符判定之前**检查（055 的修复点，`test_sse_terminated_huge_event_capped` 用 5 MiB 单帧验证「带终止符也不能绕过」）；`scanned` 游标使扫描只覆盖新增尾部（不随未定格流二次方增长）；严格 UTF-8（坏字节报错而非 U+FFFD）；多行 `data:` 按 SSE 规范以 `\n` 重组；LF/CRLF 双分隔符取先到者；EOF 残留事件仍投递（`test_multi_line_data_reassembled` / `test_invalid_utf8_surfaces_error` / `test_unframed_stream_capped`）。
-- **Chat-Completions 解析单源（chat_completions_sse.rs）**：DeepSeek/OpenAI 共用 `parse_sse` + 参数化 usage mapper（`test_adapters_share_sse_parser` 断言两个 wrapper 都含 `shared_parse_sse(bytes, *_usage, true)` 且无 `SseState`/`parse_data`/`flush_tool_fragments` 副本）；坏帧报 `BadFrame`（不静默 `Ok(vec![])`）、非流响应报错（无 `data:` 载荷）、错误后流终止、usage 单帧去重、`MissingUsage` 上浮、同帧 `content`+`tool_calls`+`reasoning_content` 三者都不丢——055 列出的 7 条逐条有测试。`deepseek_usage` 的三级优先（原生命名对 → 网关 `cached_tokens` → `prompt_tokens` 兜底）与 `saturating_sub` 防下溢都有用例题。
-- **Anthropic 断点与 wire 形状**：断点 ≤4（`MAX_BREAKPOINTS` + `plan_breakpoints` 的 `debug_assert`）、identity 头不缓存而静态核心块带 1h TTL、tools marker 落在**翻译后**的最后一个工具（`translate_tools` 拒绝把 OpenAI `{type,function}` 包装直送 `tools`——096 的 400 面）、消息级 marker 与 `plan_breakpoints` 共享 `message_marker_placed` 单源（`debug_assert_eq!` 钉「声明布局 == wire 落点」）、`skipCacheWrite` 无消息级 marker、marker 永不落 thinking 块、`OFFICIAL_TOP_LEVEL_PARAMS` 12 键穷举守卫 + `reasoning_effort` 不得出现在生产源码守卫；并行 tool_result 合并为单条 user、相邻 plain user 合并（角色交替约束）、`tool_use`/`tool_result` 配对与热身截断（截到最后一个 user，保证 API「必须以 user 结尾」）都有测试。
-- **预热语义**：`max_tokens: 0` 预热同时去掉 `stream` 键（官方互斥）、thinking 会话短路为 `Inapplicable` **不发请求**（官方互斥）、无合法前缀时降级不发请求、失败释放 latch、latch 的 thinking/effort 快照一致性校验在（`test_warmup_body_omits_stream` / `test_thinking_session_skips_warmup` / `test_warmup_no_legal_prefix_degrades` / `test_failed_warmup_releases_latch_for_config_retry` / `test_effort_latch_flip_rejected`）；`test_anthropic_warm_up_invoked_production` 用**会校验 body** 的 stub（`max_tokens==0` 且无 `stream`/`thinking` 才回 200）确保不是空转。
-- **凭据纪律**：`Secret` 的 `Debug`/`Display` 固定输出 `Secret(redacted)`，三份 config（deepseek/openai/anthropic）派生 Debug 经 `Secret` 天然脱敏；`CredentialResolver` 手写 Debug 不含 secret；优先级 env → file → keyring 有 `test_credential_resolution_order`；空白 env/空 `api_key` 视为未配置并回退（052/056）；坏 auth 文件（坏 TOML / 错类型 / 缺键）显式上浮（`test_from_auth_file_malformed_errors`）；`set` 对 env/auth file 返回显式 `Unsupported`（045）；`test_credential_not_in_logs` 断言 `{:?}`/`{}`/resolver Debug 三路都不含明文。
-- **脱敏单源（191）**：`debug.rs` 经 `shadow_protocol::strip_sensitive_leaves` 产出 request trace，无 sink 时**绝不运行 builder**（`test_report_never_runs_builder_without_sink`）；`ReportingStream` 仅拦 `Usage` 喷一条 response trace，其余原样透传；`DebugSink` 的 Debug 打印 `DebugSink(..)`（不渲闭包）。
-- **缓存前缀纪律**：`ChatRequest`/`ChatMessage` 的加法字段全部 `serde(skip_serializing_if)`，181 的 parts 面与 plain 面互斥且 plain 序列化字节不变（`test_openai_projection_strips_internal_parts_field`、`test_anthropic_plain_text_session_bytes_unchanged`）；`cache_key` 的 64 字符截断按 `char_indices` 做边界安全（多字节模型名不 panic）；三适配器 base_url 均 `trim_end_matches('/')` 后再拼路径（052，`test_all_adapters_base_url_normalized` 用真实回环记录请求行）；OpenAI 对 parts 面的 `content_parts` 内部字段做投影剥离。
-- **类型化错误归约（reduce.rs）**：PTL 三家文案 + `context_length_exceeded` 代码锚、`RequestTooLarge`（413 / `request_too_large` / 媒体尺寸 family）、锚串具体到不误伤普通 400、截断正文「恰终于锚串」不 panic（b5a00b6 C3 的回归测试在列）、PTL 优先于 oversize 锚；`is_permanent_client_error` 已把两个新变体并入永久族（198 的「新变体必须枚举进所有既有 match 面」纪律）。
-- **spec 场景 ↔ 测试对齐**：12 份相关 spec 用 `agent-spec lifecycle --code crates/shadow-provider` 逐份跑（004/021/028/037/080/091/095/216 的 skip 全部是**跨 crate 绑定**：`test_provider_base_url_config_overrides_default` 在 `shadow-cli/src/run.rs:4967`、`test_phase_timeout_still_applies`/`test_core_no_outer_stream_timeout`/`test_stream_idle_timeout_kind_is_timeout` 在 `shadow-core/src/agent/mod.rs`、`test_reload_*` 在 `shadow-cli/tests/cli.rs`——已逐一 grep 确认存在，非空绑定；045/055/056/084 在本 crate 内全 pass 零 skip）。
+1. **Full profile 缺凭据文案不含变量名**：deferred 到首轮后错误是 `authentication failed: no API key configured`（`deepseek/mod.rs:239`、`openai/mod.rs:369`、`anthropic/mod.rs:645`）。建议携带 `provider_env_var(name)`（如 `DEEPSEEK_API_KEY`），与 Minimal profile 的启动期文案（`run.rs:362-368`）对齐。
+2. **显式 `credential = "file"` 路径不存在时静默降级**：`run.rs:334-342` 对 `NotFound` 返回 `Ok(None)`，问题被推到首轮 auth error；建议对「显式配置的来源」在启动期报错（与 048「分类启动错误」一致）。
+3. **`[provider.openai] max_retries` 缺失**：见 PN-7。
+4. **idle/超时错误无窗口信息**：idle 消息被 095 冻结为常量（正确，core 精确匹配），但用户看不到「多久没数据」；如需诊断，应把窗口经 `retry_backoff`/`StreamRetried`（216 core 面）携带，而非改错误串。
+5. **`accept_images` 覆盖无文档且无能力位交叉校验**（`run.rs:187-205`）：与 PN-1 联动。建议要么按能力位校验（Text-only family 拒绝开启），要么在 spec 中立项说明。
 
-## 建议优先级
+## 5. 稳定性优化建议
 
-1. **PR-1**：config 面承诺的凭据来源不可达、且错误文案在启用 feature 时失真——要么接线（一次 `with_keyring` + 一条真集成测试），要么退休（删 `KeyringStore`/`with_keyring` + 改 config/文案）。二者都小，模糊态成本最高。
-2. **PR-2**：静默失败，且「测试形态绕开生产调用点」是可复制的取证缺陷——顺手把 `let _ =` 换成带日志的忽略并补生产路径测试，能同时提升诊断面。
-3. **PR-4**：与 protocol PT-1 同形，修一次挡一类（守卫改目录扫描 / 共享适配器清单常量），是「未来第四个适配器」唯一的结构保障。
-4. **PR-9/PR-7**：两份 spec 的过时/矛盾文本（084 家族、021 条件式保留期 + idle 续命死决策），建议随下一次触碰这些文件时原地修订，避免继续用不存在的机制为守卫背书。
-5. **PR-3 / PR-10**：死面收敛（`model_catalog` 模块、`warmup_status` 对）——接线或按 025 退役，勿留零调用公开面。
-6. **PR-5 / PR-6 / PR-8**：三处小的一致性收口（熔断中毒策略统一为失败关闭、anthropic 常量改 re-export + 补第三个默认值断言、删 `ErrorEvent` 死分支）。
+1. **无总时长期限**：`read_timeout = request_timeout + idle`（三面 client builder）是「逐次读」上限，滴字节对端（<idle 间隔持续发字节）可同时避开 idle 与 read 超时，理论上可长时间挂住回合。这是 045/216 明示取舍（不打断流动流），但建议把「用户取消 / whole-turn 上限」作为唯一的兜底并显式记录。
+2. **一次性 `shadow run` 也跑预热**：`warm_up_supported()=true`（`anthropic/mod.rs:808`）使每次进程首请求都多一次 `max_tokens:0` 往返；单回合 CLI 场景纯增延迟。可按「将会话续用」的装配信息跳过一次性调用（需 spec 支持）。
+3. **三适配器重试环同型复制（~60 行 ×3）**：deepseek/openai/anthropic 的 `stream_chat` 重试骨架近乎逐字重复（差异只在 `provider =` 标签与结果构造）。结构守卫已保住语义对称，但漂移风险仍在；建议抽一层共享的「breaker 门 + 有界重试 + Retry-After 消费」泛型 helper。
+4. **熔断器为进程内状态**：重启清零属预期；冷却结束后的首次失败不立即重开（`backoff.rs:record_failure` 先重置 streak）已验证，无需改动。仅提示多进程/多实例下无共享熔断语义（当前架构单活跃 provider，非缺陷）。
 
-## 附注
+## 6. 通过的检查项
 
-- 本报告只覆盖 `shadow-provider` 一个 crate；CLI 侧的 `build_provider`/`resolve_provider_key*` 仅在 **PR-1 的接线事实**上被引用，未做完整审核（其 base_url 接线与 profile 闸门见 037/080/207 各自的报告范围）。
-- 各发现的置信度已按「可否自证」标注在正文中：PR-2/PR-3/PR-4/PR-9 为纯代码/文本事实（≥90）；PR-5/PR-6/PR-8 事实确凿但可达性低（80-85）；PR-7 的可证部分是 spec 分歧（85），上游是否 400 未取证（**不计入**），PR-10 可能属有意保留（70）。
-- 反证记录（未进入报告）：①provider 依赖 `reqwest` **不**违反 081「明文 HTTP 单源」——`shadow-protocol` 的 `test_http_consumers_no_new_dependencies` 显式只覆盖 mcp/hooks/lua 三个消费方，provider 是 LLM 传输层，081/082 未主张覆盖它；②`ChatRequest` 的字段序声明与适配器 `json!` 实际键序不一致（`serde_json::Map` 默认 BTreeMap，最终按字母序）不构成前缀不稳定——两种情况都跨轮确定；③`is_retryable` 不含 `Upstream { 5xx }` 是 216 的刻意收窄（流中 5xx 由 core 流相位重试环承担，dispatch 级集合不变），非缺陷；④`stream_options.include_usage` 与 `require_usage = true` 硬编码：spec 055 已判「流缺 usage 时上浮错误」为既定行为，非本轮新发现。
+- **红线（禁 Responses API）**：`lib.rs:150-163` 运行时拼装 needle 递归扫 `src/`，唯一实现；`openai/mod.rs:745` 复用；三适配器端点分别 `/chat/completions`、`/chat/completions`、`/v1/messages`。
+- **红线（禁 Ollama/llama.cpp、禁厂商分支）**：core 只读 `ProviderCapability`（`capability.rs`）；适配器无本地模型路径；`InputModality` 单源门控（`capability.rs:120-150`）。
+- **缓存前缀稳定**：`ChatMessage`/`ChatRequest` 加法字段全 `skip_serializing_if`（`provider.rs:82-105`、`:154-180`）；OpenAI 剥离内部 `content_parts`（`openai/mod.rs:548-550`）；anthropic 纯文本字节不变测试在（`anthropic/tests.rs` `test_anthropic_plain_text_session_bytes_unchanged`）；`FlagState` 未在本 crate。
+- **上游基线**：`shadow-contract/src/upstream.rs:38-63` 三 provider 的 pinned/owner 与适配器端点、owner 路径逐一对应。
+- **代码纪律（静态）**：生产段零 `unwrap()`/`todo!()`/`unimplemented!()`/`panic!`/`unsafe`；仅 3 处 `expect("reqwest client builds")`（三面 client builder）+ 1 处 item 级 `#[expect(clippy::struct_excessive_bools, reason=...)]`（`chat_completions_sse.rs:149`）；无 file 级 `#![allow]/#![expect]`；`to_string` 无 `unwrap` 滥用。**未跑 clippy**，零警告结论待门禁核实。
+- **可靠性单源**：`is_retryable`/`is_permanent_client_error`/`ExponentialBackoff`/`CircuitBreaker`/`parse_retry_after` 唯一定义于 `backoff.rs`（守卫 `test_breaker_predicate_single_source`、`test_is_retryable_single_source`）；429/503→`RateLimited`、401→`Auth`、其余 4xx→`Upstream`（永久、不熔断）、5xx 计数熔断；`max_retries`=重试数（0 仍派发一次）有 `test_max_retries_*` 三面钉死；`Retry-After` 120s 封顶（`backoff.rs:82-94`）。
+- **idle 家族**：`with_idle_timeout`/`STREAM_IDLE_MESSAGE` 单源（`lib.rs:33-102`），错误 `Upstream { status: 0 }`，读超时后备恒 `request_timeout + stream_idle_timeout`，结构守卫扫内容派生的适配器集（`lib.rs:364-400`）。
+- **凭据纪律**：`Secret` Debug/Display 固定 `Secret(redacted)`（`credential.rs:37-56`）；`CredentialResolver` 手写 Debug 不含密钥；空白 env/`api_key` 视为未配置回退；坏 auth 文件显式上浮；`set` 对 env/file 返回 `Unsupported`。
+- **181 wire 纪律（除 PN-1）**：OpenAI 工具消息图片拆分为后续 user `image_url`（`openai/mod.rs:533+`）；anthropic 图片 tool_result 不产生空 text 块、parts user 并入合并 run；`content_parts` 不外漏的断言在。
+
+## 7. 建议优先级
+
+1. **PN-1**：让 DeepSeek 也做消息投影（或在 core 恢复面按能力位过滤）——这是 181「零可达」从「靠入口门」升级为「结构性事实」的最小闭环，同时补 parts 负例测试。
+2. **PN-4**：删除 `uuid`/`chrono`/`regex` 三个未用依赖——零风险、立竿见影。
+3. **PN-2 + PN-3 + spec 090**：改多 user 夹具、纠正截断语义注释与 090 场景措辞，使测试不再空转。
+4. **PN-7 + 易用性 1/2**：OpenAI 重试可配、缺凭据/显式 file 来源的启动期报错，提升配置体验。
+5. **PN-5**：debug trace 图片摘要化，对齐 181 审计投影口径。
+6. **性能 1/2/3**：重试不再重建 body、缓存 `cache_key`、trace 复用已建 body。
+7. **稳定性 2/3**：一次性会话跳过预热、抽共享重试 helper（可选，属结构优化）。
+8. **PN-6/PN-8**：`error:null` 判错与投影静默丢消息两处小收口。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：OAuth 订阅类 provider（token 刷新 + keyring 落点）、Lua `registerProvider` 自定义 provider、corporate proxy / API gateway 三项 roadmap 能力全仓零实现；keyring 凭据腿已按 PR-1 退役（装配层显式报错）但配置/安全键/本地样例仍有 keyring 残留声明；三适配器能力模型结构对称，唯 OpenAI `fast`/`thinking` 与 Anthropic `thinking` 无生产接线（仅 builder/测试可达），使 Anthropic 的 `[effort]` 在生产为空转——归为「部分实现 + 文档未回改」。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| `doc/prd.md:625`；`doc/prd-non-v1-inventory.md:27`（9a） | OAuth 订阅类 provider：Claude Pro/Max、ChatGPT、GitHub Copilot、xAI、OpenRouter；token 自动刷新；凭据入 keyring | 全仓零实现：`grep -ri oauth crates/` 无命中；无 `/login` `/logout` 命令；无异构 token 刷新 | 未实现 | `crates/`（grep 无）；`doc/prd-non-v1-inventory.md:27`；`doc/prd.md:625` |
+| `doc/prd.md:624`；spec 004 已定决策；`doc/hld.md` §1.3 | keyring 作为 API-key 凭据来源（原第三来源） | 已退役：解析链固定 env → auth 文件；配置 `keyring` 来源在装配层显式报错；crate 无 `keyring` feature | 一致（退役） | `crates/shadow-provider/src/credential.rs:3-6`；`crates/shadow-cli/src/run.rs:342-356`；`crates/shadow-provider/Cargo.toml`（无 keyring feature） |
+| `doc/prd.md:624`/`doc/prd.md:845`（2026-09-25 修订） | keyring 退役应在配置面/文档面收敛 | 残留：`shadow-config` 仍声明 `CredentialSource::Keyring`；execpolicy 仍把 `provider.*.keyring` 列为安全键；本地 `shadow.toml:64` 仍写「另有 keyring（系统钥匙串），默认构建不带此功能」 | 文档/配置未回改（残留） | `crates/shadow-config/src/lib.rs:107-108,322-323`；`crates/shadow-execpolicy/src/security.rs:142,223,228`；`shadow.toml:64` |
+| `doc/prd.md:626`；inventory 9b:28 | Lua `registerProvider` 自定义 provider（代理路由/自托管端点/OAuth-SSO/自定义流式 API） | 全仓零实现：`shadow-lua` 无 `register_provider`，仅 PRD/盘点文档提及 | 未实现 | `crates/shadow-lua/src/`（grep 无）；`doc/prd-non-v1-inventory.md:28` |
+| `doc/prd.md:628`；inventory 9c:29 | corporate proxy / API gateway 配置（对齐 codex network proxy spec） | 零实现：无 proxy 配置键；provider 层仅一处 jdoc 以「proxy hang」描述 idle 语义；每 provider `base_url` 是自建端点替代而非代理 | 未实现 | `crates/shadow-provider/src/lib.rs:69`；`crates/shadow-config/src/lib.rs`（无 proxy 键） |
+| `doc/prd.md:508`（§6.10）；inventory 12:30 | 全 provider Thinking 对齐（v1 仅 DeepSeek，M2+ 全体） | 适配器层三家均实现推理参数（DeepSeek `reasoning_effort`；OpenAI `reasoning_effort`/`reasoning.fast`/`thinking`；Anthropic thinking budget 阶梯）；但 OpenAI `fast`/`thinking` 与 Anthropic `thinking` 仅 builder+测试可达，无配置键/命令/装配写入点，生产不可达；Anthropic `thinking` 默认 false 且 effort 只在 thinking 内上 wire，`[effort]` 对 Anthropic 生产无效果 | 部分实现 + 文档未回改 | `crates/shadow-provider/src/openai/mod.rs:116-120,161,168,323,326`；`crates/shadow-provider/src/anthropic/mod.rs:91,110,616-624`；`crates/shadow-provider/src/deepseek/mod.rs:220`；`crates/shadow-cli/src/run.rs:232,258,281`（唯一装配写入 `effort`） |
+| spec 004 已定决策；`doc/prd.md:532-556`（§7.2 能力表） | 核心只依赖能力模型，三适配器填同一 `ProviderCapability` | 对称：`capability.rs` 定义全字段（含 136/144/181 扩展），DeepSeek/OpenAI 在同文件填充，Anthropic 在本适配器填充，字段齐备 | 一致 | `crates/shadow-provider/src/capability.rs:79-186`；`crates/shadow-provider/src/anthropic/mod.rs:995-1030` |
+| spec 004 修订 PR-3；`doc/hld.md:144` | 模型目录 `[model] catalog_url` 离线缓存随 PR-3 退役，文档回改 | HLD/004/021 已回改；本地 `shadow.toml` 仍保留 `[model]` 段与 `# catalog_url` 注释（gitignore 私有文件） | 文档未回改（本地残留） | `doc/hld.md:144`；`shadow.toml:112-115` |
+| `doc/hld.md` §7.8（上限 3 次） | 三适配器可靠性旋钮对齐 | OpenAI 重试为私有常量不可配，deepseek/anthropic 可配 `max_retries`；HLD 定案同为 3 次，故非违约，属对称性/易用性小缺口（同报告 PN-7） | 部分实现（对称性） | `crates/shadow-provider/src/openai/mod.rs:182`；`crates/shadow-provider/src/deepseek/mod.rs:36`；`crates/shadow-provider/src/anthropic/mod.rs:83` |
+
+**明确 deferred / excluded（非差距）**
+
+| 项 | 设计出处 | 性质 |
+| --- | --- | --- |
+| OAuth 订阅类 provider（含 token 刷新 + keyring 落点） | `doc/prd.md:625`；inventory 9a:27 | roadmap，明确非 v1 |
+| Lua 自定义 provider 扩展（`registerProvider`） | `doc/prd.md:626`；inventory 9b:28 | roadmap |
+| 网络代理（corporate proxy / API gateway） | `doc/prd.md:628`；inventory 9c:29 | roadmap（M2+） |
+| OpenAI Responses API（`/v1/responses`） | `doc/prd.md:57`（§1.3） | 当前排除（唯一留重议口） |
+| 本地模型（Ollama / llama.cpp） | `doc/prd.md:56`（§1.3） | 硬排除 |
+| 向量 / embedding / 语义检索 | `doc/prd.md:53`（§1.3） | 硬排除 |
+| keyring 作为 API-key 第三来源 | `doc/prd.md:624` 修订 | 已退役（设计内变动，非差距） |

@@ -207,6 +207,14 @@ mod tests {
                     "{rel} must not carry a private credential-leaf literal ({leaf})"
                 );
             }
+            // EP-1 (2026-10-04 third-party review): `base_url` is a
+            // credential leaf under `provider.*`. A private `base_url`
+            // literal in a consumer cannot be blanket-banned because the
+            // `web.search.*` family legitimately quotes its own `base_url`
+            // leaf (contract 156, same prior as api_key/api_key_env above);
+            // the provider-family guarantee rides the positive predicate
+            // assertion plus the provider.classification tests in the
+            // consumers.
         }
     }
 

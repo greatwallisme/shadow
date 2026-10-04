@@ -258,13 +258,16 @@ pub fn reload_skills(
 pub fn fingerprint_skill(skill: &shadow_skills::Skill) -> u64 {
     fingerprint(
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             skill.name,
             skill.description,
             skill.when_to_use.as_deref().unwrap_or(""),
             skill.version.as_deref().unwrap_or(""),
             skill.source_path.display(),
             skill.paths.join(","),
+            skill.allowed_tools.join(","),
+            skill.user_invocable,
+            skill.disable_model_invocation,
             skill.body
         )
         .as_bytes(),
@@ -374,8 +377,9 @@ mod tests {
     #[test]
     fn test_all_credential_classes_require_restart() {
         // Every real provider credential class requires a restart (contract
-        // 052): none may be treated as hot-reloadable.
-        for suffix in ["api_key", "api_key_env", "auth_file", "keyring"] {
+        // 052): none may be treated as hot-reloadable. `base_url` rides the
+        // class since EP-1.
+        for suffix in ["api_key", "api_key_env", "auth_file", "keyring", "base_url"] {
             let key = format!("provider.deepseek.{suffix}");
             assert_eq!(
                 classify_scope(ReloadKind::Settings, &key),
@@ -387,12 +391,15 @@ mod tests {
 
     #[test]
     fn test_api_key_env_change_requires_restart() {
-        // api_key_env / auth_file / keyring changes are Restart, never
-        // HotReload (contract 052).
+        // api_key_env / auth_file / keyring / base_url changes are Restart,
+        // never HotReload (contract 052; base_url rides the credential
+        // class since EP-1 — an endpoint override steers the credentialed
+        // request itself).
         for key in [
             "provider.deepseek.api_key_env",
             "provider.deepseek.auth_file",
             "provider.deepseek.keyring",
+            "provider.deepseek.base_url",
         ] {
             assert_eq!(
                 classify_scope(ReloadKind::Settings, key),

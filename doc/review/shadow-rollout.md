@@ -1,222 +1,153 @@
-# 审核报告：shadow-rollout
+# 审核报告：shadow-rollout（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-27 |
-| 审核方式 | 静态审查（逐行读生产码 + 全仓 grep 调用点/依赖 + 与合约 003/046/052/194/211/213 及 `shadow-protocol` / `shadow-audit` 对照；**未跑编译/测试**——工作树有其它 agent 在途改动（`shadow-protocol`、`shadow-mcp` 等已修改/新增），遵守只读约定） |
-| 审核对象 | `crates/shadow-rollout/**`（`src/store.rs` 6,769 行 = 生产 ~2.5k + 测试 ~4.3k；`history.rs` 309；`subagent_log.rs` 269；`atomic.rs` 110；`lib.rs` 19；合计 7,476 行） |
-| 依赖位置 | 依赖 `shadow-protocol`（事件词汇/wire 单源）、`shadow-contract`（迁移单变换）、`shadow-audit`（清洗单源）；被 **`shadow-cli`（run / interactive / rpc / serve 装配与 sink）**、**`shadow-core`（subagent 落盘）**、**`shadow-server`（driver 落盘）**、`shadow-tui` 生产消费 |
-| 合约 | 主合约 `specs/shadow-003-session-persistence.spec.md`；关联 `046`（存储加固）、`052`（尺寸/锁/撕裂尾）、`155`（投影合并）、`187/211/213`（子代理 run log）、`192/193/194`（列表/签名/checkpoint/facts 侧车）、`196`（prompt 历史）、`049`（脱敏） |
-| 审核范围 | 上述 5 个源文件的全部生产码与测试 + `CLAUDE.md` + 消费面调用点（`shadow-cli/src/lib.rs`、`run.rs`、`interactive.rs`、`shadow-server/src/driver.rs`）+ `shadow-protocol` 的 `is_audit_event`/`persists_mid_turn` + `shadow-audit::project` |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前生产码 + 旧 finding 逐条复核 + 消费面核对；未跑 cargo） |
+| crate 规模 | 9,849 LOC / 6 个 `.rs`（`store.rs` 8,855 = 生产 ~3,183 + 测试 ~5,672；`history.rs` 480；`subagent_log.rs` 274；`atomic.rs` 118；`flock.rs` 102；`lib.rs` 20）+ `CLAUDE.md` 22 |
+| 依赖位置 | 依赖 `shadow-protocol`（事件词汇/wire 单源）、`shadow-contract`（迁移单变换）、`shadow-audit`（脱敏单源）+ libc/serde/serde_json/thiserror/tokio/uuid/chrono；被 `shadow-cli`（`run`/`interactive`/`rpc`/`serve`/`add_dir` 装配与 sink）、`shadow-server`（`driver` 落盘）、`shadow-core`（subagent/title 落盘助手）、`shadow-tui`（`read_run_log`）消费 |
+| 参照合约 | 003/034/046/049/052/057/064/118/178；关联 155/192/193/194/196/211/213/232（已核实 spec 决策与边界条款） |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未审 `shadow-tui` 渲染面、`shadow-core::filehistory` 清扫实现本体、`shadow-contract::migrate_session` 内部；测试仅抽查（RO-8 相关项，非逐条）；未跑 `agent-spec lifecycle` |
 
-## 结论
+## 0. 结论摘要
 
-模块**整体扎实**：append-only 纪律、flock + 进程内 Mutex 双保险的 seq 单调、撕裂尾修剪（≤256KB）、fork 链的 visited/深度双护栏、0700 会话目录、版本闸门先于迁移、facts 侧车"jsonl 为真源 + 盖章失效重扫"、子代理 run log 的内容级去重与逐子隔离——都能在代码里对上合约，且无 `unwrap`/`todo!`/`unimplemented!`/文件级 `allow`（全 crate 仅一处测试内 `panic!`）。
-
-跨 crate 合约比对（003/046/194/211/213 的"已定决策"+46 个场景 filter）**未发现决策违约**，所有声明的测试名都真实存在（004-052 号 spec 里 052 无本模块内容，属正常）。
-
-问题集中在**导出脱敏面**与**几处边界语义/注释与实现不符**：
+旧报告（2026-09-27，对 36f3c71）的 9 条 finding（RO-1~RO-9）**全部已修复**，且修法与合约一致（见 §1）。本轮复审的**唯一实质缺陷**在 facts 侧车的重扫写回路径：`scan_facts_writeback` 用「扫描之后」取的 stamp 落盘（`store.rs:1978`），并发 append 落在 scan 与 stamp 之间时，会产出「内容陈旧但 stamp 匹配」的缓存，且该错误注释（`store.rs:1965-1969`）恰把安全方向说反——这是本轮集中存储热路径的收获。其余为硬化/卫生级问题（OOM 闸门绕行、暂存残留无清扫、损坏头静默消失、全文件解析的性能面）。整体架构（append-only、flock+进程内 Mutex、迁移闸门、脱敏单源、fork 双护栏、facts「jsonl 为真源」）仍然扎实。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| RO-1 | **P2** | `redact_event` 落后于审计族：4 类审计事件无脱敏臂、导出原样落盘（`BashExec.output` 明文 / `HookContextInjected.content` / `PermissionRequest.text` / `HookFailed.reason`）；`shadow-protocol`、`shadow-audit` 两处注释宣称的"rollout 脱敏臂"不存在 | `store.rs:2288-2434` vs `shadow-protocol/src/event.rs:1227-1309`、`shadow-audit/src/lib.rs:261-268` |
-| RO-2 | P3 | `append` / `append_batch` 对未知（合法格式）session_id 报 `Corrupt`（文档承诺 `NotFound`），且先在盘上留下一个空 `.jsonl` 孤儿文件 | `store.rs:467-509`、`550-610`、`2206-2215` |
-| RO-3 | P3 | 撕裂尾 >256KB 时 `ensure_newline_terminated` 只补 `\n` 不截断，把**可恢复会话变成永久 `Corrupt`**（追加前 read 面本可修剪加载） | `store.rs:2151-2189` vs `1046-1056` |
-| RO-4 | P3 | `history.jsonl` 一旦满 100 条，**每次提交**都走整文件重写（注释称"rare trim path"失真）；并发提交存在丢条窗口，而并发测试只覆盖上限之下 | `history.rs:63-85`、`240-262` |
-| RO-5 | P3 | `test_concurrent_append_no_duplicate_seq` 用两个独立 store 实例断言"无重复 seq"，该保证只由 unix `flock` 提供，测试无平台门控（非 unix 有平台相关假失败风险） | `store.rs:4635-4668`、`2228-2235` |
-| RO-6 | P4 | 全 live-only 早退路径在 append 互斥**之外**调 `persist_subagent_logs`，与同函数"child locks 只在持父锁时获取"的注释矛盾；非 unix 下同进程同子日志 seq 可重复 | `store.rs:586-589` vs `604-610`、`696-708` |
-| RO-7 | P4 | `atomic::write_file` 的 staging 文件名只按 pid 唯一，同进程两个 store 实例（非 clone）会互相 truncate 同一 staging 文件；doc 的"two concurrent writers (this or another process) never truncate each other's staging file"过度 | `atomic.rs:48-51` |
-| RO-8 | P4 | 若干测试的**名字/注释大于实际见证**：`test_session_title_read_face_and_corrupt_file_skip` 从未造出损坏文件；`test_history_trimmed_to_100` 的 `!raw.contains("p0\n")` 恒真（"最旧一条被移除"未被见证）；fsync 类测试用 page cache 回读断言；`no_full_file_read` 只断言条数；`read_run_log` roundtrip 只断言条数不验 dense seq | `store.rs:5679`、`4441`、`4699`、`4342/4741`；`history.rs:180-198`；`subagent_log.rs:173` |
-| RO-9 | P4 | 列表面把"版本过新"折成 degraded `corrupt` 行（运维语义误导）；合约 194 自钉该映射，非违约，建议单列 reason | `store.rs:1875-1960`、`test_list_face_refuses_future_version_file` |
+| N-1（新） | **P2** | facts 重扫写回用「扫描后」stamp，并发 append 会产生「陈旧内容 + 匹配 stamp」的缓存并被当作权威读出 | `store.rs:1971-1984`、`read_facts_fresh:1953-1963` |
+| RO-1~RO-9（旧） | — | 9 条全部已修复 | 见 §1 |
+| N-2（新） | P3 | `last_workspace_dirs_snapshot` 每次 `/add-dir` 全文件逐行解析 `Event`，长会话 O(file) | `store.rs:600-641`、`add_dir.rs:238` |
+| N-3（新） | P3 | 列表面在读 header 行**之后**才做 `SESSION_SIZE_LIMIT` 闸；无换行的单行超大文件绕过 OOM 保护 | `store.rs:1672` vs `1693`、`read_header_line:2527` |
+| N-4（新） | P4 | `atomic::write_file` 的 `.tmp.*` 暂存崩溃残留无人清扫（sweep 只枚举 `.jsonl`） | `atomic.rs:39-76`、`store.rs:402-427,461-497` |
+| N-5（新） | P4 | header 行不可解析的会话被列表面静默跳过（无 degraded 行），与「中段损坏→degraded 行」不对称 | `store.rs:1672` vs `1701-1716` |
+| N-6（新） | P4 | `header_line` 用 `trim_end_matches('}')` 字符串手术拼 `fork_point`，对 header 末字段类型有隐式依赖 | `store.rs:2173-2181` |
 
-## 详细发现
+## 1. 旧 finding 复核
 
-### RO-1（P2）导出脱敏表落后于审计族：4 类审计事件原样导出，且有两处跨 crate 注释断言它已脱敏
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
+| --- | --- | --- | --- |
+| RO-1 | P2 导出脱敏表落后审计族，4 族原样导出 + 两处跨 crate 假声明 | **已修复** | `redact_event` 编译期穷尽（无 `other` 兜底）`store.rs:2866-3080`：`BashExec.command` 过 `sanitize_text`、`output: String::new()`；`HookContextInjected.content`/`PermissionRequest.text`/`HookFailed.reason` 过 `sanitize_text`。行为守卫 `test_export_covers_every_audit_family:6197` + `test_export_audit_family_redaction_shapes:6230`；`audit_family_cases():5899` 24 族齐全。`protocol/event.rs:1298-1301`、`audit/lib.rs:288-295` 的「rollout 导出边脱敏臂」现为真 |
+| RO-2 | P3 未知 id 报 `Corrupt` 且留 0 字节孤儿 `.jsonl` | **已修复** | `append` 取锁前 `if !path.exists() → NotFound`（`store.rs:852-861`）；`append_batch` 同检查在分流前（`store.rs:947-957`）；测试 `test_append_unknown_session_id_no_file_created:6331`（含 raw 目录零残留断言） |
+| RO-3 | P3 >256KB 撕裂尾被补 `\n` 钉成永久 Corrupt | **已修复** | `ensure_newline_terminated:2727-2804` 超窗时 `scan_back_line_start` 定位真实行首，按**读面谓词** `serde_json::from_slice::<Event>` 分类：合法→补 `\n`，撕裂→`set_len` 截断；`line_start==0`（整文件单行=header 位）豁免。测试 `6404/6439/6467` |
+| RO-4 | P3 history 满帽即全量重写 + 注释失真 + 并发丢条窗 | **已修复** | `history.rs:100-140` 每次提交持 `lock_history_best_effort`（锁打根目录 inode，rename 不失效）；注释已归真「every submission there is a locked read→rename rewrite」；unix 并发测试 `test_concurrent_full_history_appends_never_lose_entries`、`test_concurrent_mixed_history_appends_no_loss` |
+| RO-5 | P3 跨实例 seq 测试无平台门控 | **已修复** | `test_concurrent_append_no_duplicate_seq:6576` 改 `store.clone()` 同实例；跨实例语义单列 `#[cfg(unix)] test_concurrent_cross_instance_append_no_duplicate_seq:6615` |
+| RO-6 | P4 live-only 早退路径未持父互斥，与注释矛盾 | **已修复** | 早退分支在 `persist_subagent_logs` 前取 `_append_lock`（`store.rs:987-993`）；两条出函数路径都持互斥 |
+| RO-7 | P4 atomic staging 只按 pid 唯一 | **已修复** | `staging_path` = `pid` + 进程内 `AtomicU64`（`atomic.rs:50-54`）；失败注入测试改 rename-onto-directory（`atomic.rs:95-115`） |
+| RO-8 | P4 若干测试名大于实际见证 | **已修复** | 损坏文件真造夹具（`store.rs:7791-7798`）；history 修剪断言改解析条目 + 最旧移除（`history.rs:180-210`）；fsync 两测更名 `test_append_event_readable_after_write:5693`/`test_create_session_header_present_and_loadable:6687`；`test_appends_land_on_warm_count_cache:5527` 补稠密 seq；linux `rchar` 见证 `test_warm_cache_appends_do_not_reread_file:5562`；subagent roundtrip 补 dense seq（`subagent_log.rs:173-180`） |
+| RO-9 | P4 列表面把「版本过新」折成 corrupt | **已修复** | `SessionDegraded::TooNew`（`store.rs:144-172`）；`session_summary` 在 typed parse 前用原始 version 门禁（`store.rs:1680-1690`）+ `degraded_summary_raw`（`1780-1812`）；CLI 拒绝文案 `interactive.rs:1909-1913`「upgrade shadow to resume it」 |
 
-`SessionStore::export`（`store.rs:1627-1656`）的投影是 `is_audit_event(&e.kind)` 过滤 + 逐个 `redact_event`。**过滤用的是共享单源**（`EventKind::is_audit_event`，`shadow-protocol/src/event.rs:1227`），但**脱敏是一张手写 match 表**（`store.rs:2288-2434`），末尾是兜底：
+**旧 finding 仍存在：0 条。** 旧报告中列为「无问题面」的检查项（append-only/seq、迁移单源、fork 双护栏、facts 侧车、子代理 run log、脱敏单源、0700 权限）本轮抽查仍成立。
 
-```rust
-        other => other.clone(),          // store.rs:2434
-```
+## 2. 本轮新发现
 
-对照 `is_audit_event` 的 22 个族，`redact_event` 只给了 10 个族（`ToolCall`/`UserPrompt`/`LazyInstructionInjected`/`TodoReminderInjected`/`PermissionDenied`/`Error`/`Compaction`/`MemoryRecallInjected`/`LspDiagnosticsInjected`/`DreamFinished`/`MemoryStaleReminder`），**11 个族落进兜底**。其中 4 个族携带自由文本/正文，构成真实泄漏：
+### N-1（P2）facts 重扫写回：stamp 取在扫描之后，产出「陈旧内容 + 匹配 stamp」的缓存
 
-| 族 | 未脱敏的载荷 | 审计面（`shadow-audit::project`）的处理 |
+- 位置：`crates/shadow-rollout/src/store.rs:1971-1984`（`scan_facts_writeback`），判定点在 `read_facts_fresh:1953-1963`。
+- 详细分析：重扫路径先用 `read_list_facts` 读整个文件（得到 T0 时刻的 N 条事件），**之后**才 `Self::file_stamp(path)`（`store.rs:1978`）取 post-scan 的 `(len, mtime)` 并据此落盘。读路径（`session_summaries`/`strict_facts`）全程**不持** `append_lock` 或 flock，因此并发 append 可落在「读文件」与「取 stamp」之间：缓存内 `event_count=N`，但 `stamp` 指向已含第 N+1 条的当前文件。下一次 `read_facts_fresh` 的 `facts.stamp == stamp.to_facts()` 命中（append-only 下 len 必变，恰好相等即命中），于是把陈旧 facts 当权威返回。
+- 后果：列表面 event_count 少计一；`first_prompt`/`title`/`closed` 可能漏一条（若并发 append 恰是最后一条写入则**永不自愈**，因为此后无写入再推动 stamp）。极端可达面：扫描时 N=0、并发 append 首条事件 → 缓存 `event_count=0` 且 stamp 命中 → `session_summary` 走「header-only 无 fork 则跳过」（`store.rs:1725-1735`）→ **有内容的会话从选择器消失**。`maybe_auto_title`（`run.rs:4158`）在回合后调 `session_title`（→`strict_facts`），与 memory sink 的 `append_batch` 后台落盘存在真实并发窗口。
+- 根因判定纠偏：该处注释 `store.rs:1965-1969` 声称「stamping it with a stat taken AFTER the scan — a concurrent append during the scan must never leave the writeback born stale（a stale-born stamp would miss …）」。实际上「戳早于文件」只会导致一次**安全的重扫**；「戳晚于已读内容」才会产生**不安全的命中**。注释把安全方向说反，代码照此实现。
+- 建议修法：三选一——(a) 在扫描前先取 stamp、扫描后再取一次，两次相等才回写，否则放弃回写让下次重扫；(b) 读路径在重扫+写回期间持 `_append_lock`（跨进程仍需 flock，可在文件上取 flock）；(c) 将 `read_list_facts` 改为返回「所读字节对应的 stamp」（读前 stat），写回用该 stamp。并补一条「并发 append 落在扫描窗内，下一次列出必须看到新事件」的测试。
+
+### N-2（P3）`last_workspace_dirs_snapshot` 每次 `/add-dir` 全文件逐行解析
+
+- 位置：`store.rs:600-617`（`last_workspace_dirs_snapshot`）、`619-641`（`scan_file_for_workspace_dirs`）；消费点 `crates/shadow-cli/src/add_dir.rs:238`（`persist_workspace_dirs_snapshot`）与 `interactive.rs:6143`。
+- 详细分析：为判断「新集合是否与已记录快照相同」，每次 `/add-dir`/seed 都对链上每个文件从头 `BufReader::lines()` 读到尾，并对**每一行**做 `serde_json::from_str::<Event>` 全量解析，只为取最后一条 `WorkspaceDirsChanged`。文件无 size gate、无尾窗优化；对一条恢复来的数百 MB 会话，一次 `/add-dir` 即一次全文件解析。
+- 建议修法：快照事件是稀疏写（每次成功 add-dir 一次），可像 `child_log_last_ts` 那样从文件尾向前找最后一行（`store.rs:1156-1186` 已有尾窗范式），或维护一个 O(1) 的「最后快照」指针（facts 侧车可扩字段）。至少加 `SESSION_SIZE_LIMIT` gate，避免对巨文件做无谓解析。
+
+### N-3（P3）列表面 header 读取先于尺寸闸，单行超大文件绕过 OOM 保护
+
+- 位置：`store.rs:1672` `let raw = read_header_json(path).ok()?;` 在 `1693` 的 `if stamp.len > SESSION_SIZE_LIMIT` 之前；底层 `read_header_line:2527-2545` 用 `BufReader::read_line` 无上限读一行。
+- 详细分析：`read_session`/`count_events`/`read_list_facts` 都在读文件前做 `SESSION_SIZE_LIMIT`（512MB）闸以「不让失控/损坏会话 OOM 进程」（`store.rs:64` 注释、合约 052）。但 `session_summary` 先读 header 行；正常文件首行即 header（遇 `\n` 即停），代价极小；**唯无任何换行的单行文件**会令 `read_line` 把整文件读进 `String`——恰好绕过该闸。构造需 `sessions/<id>.jsonl` 为单行且 >512MB（本地可写即可造），故为硬化缺口而非直接可达的 P1。
+- 建议修法：`read_header_line` 加读上限（如读到 `\n` 或 64KB 上限即停，超出即判 corrupt），或把尺寸闸提到 header 读取之前。
+
+### N-4（P4）`atomic::write_file` 的 `.tmp.*` 崩溃残留无清扫
+
+- 位置：`atomic.rs:39-76`（staging 创建→写→sync→rename，仅失败时清 staging）；清扫面 `store.rs:402-427`（sweep 只认 `.jsonl` 后缀）、`461-497`（`reap_session_artifacts` 只删 `.facts.json` 与子代理树）。
+- 详细分析：在 create 与 rename 之间崩溃会留下 `<id>.facts.tmp.<pid>-<n>`（或在 `.shadow/` 下 `history.tmp.<pid>-<n>`）。`session_ids()`（`store.rs:673-692`）按 `.jsonl` 后缀过滤、`sweep_expired_sessions` 按 `.jsonl` 枚举，二者都不看 `.tmp.*`，`shadow gc` 也不覆盖。`write_facts` 在**每次 append** 后调用（`refresh_facts_after_append:2020`），残留概率非可忽略。
+- 建议修法：sweep 增加一个「陈旧 `.tmp.*` 暂存清理」臂（按 mtime 宽限，如 24h），或让 `atomic` 记录并在下次写同目标前清理。
+
+### N-5（P4）header 不可解析的会话被静默跳过，与中段损坏的降级行处理不对称
+
+- 位置：`store.rs:1672` `read_header_json(path).ok()?` 返回 `None` 即整行跳过；对照 `1701-1716`（中段损坏 → `SessionDegraded::Corrupt` 行）与 `1656-1663` 文档「the silent-skip face this replaces let a runaway session vanish」。
+- 详细分析：首行非 JSON（如 create 中途崩溃留下的残缺 header）或 JSON 合法但字段类型不符导致 `serde_json::from_value::<SessionHeader>(raw).ok()?`（`store.rs:1691`）失败时，该会话从选择器**彻底消失**，无任何 degraded 标记——这正是合约 194 想消除的「静默消失」形态，只是换到了 header 损坏这一子类。`session_ids()` 仍会列出该 `.jsonl`，故文件存在但用户不可见。
+- 建议修法：header 无法 type-parse 时也产出 degraded 行（可新增 `SessionDegraded::Unreadable`，或复用 `Corrupt` 并用 `degraded_summary_raw` 的宽容字段提取），使「存在即可见」。
+
+### N-6（P4）`header_line` 用字符串手术拼 `fork_point`
+
+- 位置：`store.rs:2173-2181`：`let trimmed = line.trim_end_matches('}'); format!("{trimmed},\"fork_point\":{seq}}}")`。
+- 详细分析：该拼接依赖「序列化后的 header 末尾恰有一个 `}`」。当前 `SessionHeader` 末字段是 `startup_profile`（字符串，`protocol/session.rs:87-91`），故暂时正确；但若未来在末尾追加一个序列化为对象/数组的字段，`trim_end_matches('}')` 会（对象尾 `}}`）多删或（数组尾 `]`）不删，产出非法/丢字段的 header。属隐式脆弱契约。
+- 建议修法：用 `#[serde(skip_serializing_if)]` 的包装结构或 `serde_json::Map` 插入 `fork_point` 字段，不要做字符串裁剪。
+
+## 3. 性能优化建议
+
+1. **N-2**：`scan_file_for_workspace_dirs` 全文件逐行 `Event` 解析（`store.rs:619-641`）——改尾窗扫最后一行，或 facts 侧车记录最后快照。
+2. **重扫写回的写放大**：`scan_facts_writeback` 每次缓存未命中都 `write_facts`→`atomic::write_file`（temp+fsync+rename，`store.rs:1971-1984`）。首次打开含 N 条未打戳会话的项目会付 N 次 fsync；可考虑批量/延迟（但需先解决 N-1）。
+3. **`checkpoint_referenced_hashes`**（`store.rs:500-519`）对每个会话 `fs::read` 整文件 + `migrate_session` + 逐行 parse（`collect_own_checkpoint_hashes:521-563`）。startup 已用 `has_sweep_candidates` 门控（`cli/lib.rs:609`）避免无条件全扫，但真跑时仍是 O(总字节)。可在 FileCheckpoint 稀疏性上考虑尾扫或索引侧车。
+4. **`append_batch` 对 `summary` 与 `consolidated` 各分配一份 Vec<Event>**（`store.rs:971-980`、`1035`），`export` 里 `redact_event` 先 `event.clone()` 再对透传族 `event.kind.clone()`（`store.rs:2867-2871`，双重分配，仅审计族受影响）。属可接受的常量级开销，长会话下 `consolidated` 的克隆值得留意。
+5. `history.jsonl` 满帽后每次提交仍整文件重写（`history.rs:113-120`），这是 196 合约固有的 read-modify-write；小文件（≤100 条）可接受，无需改。
+
+## 4. 易用性优化建议
+
+1. **`SessionDegraded::TooNew` 的 `reason()` 返回字符串 `"too-new"`**（`store.rs:166`），CLI 拒绝文案把它原样嵌进括号（`interactive.rs:1909-1913`）：「newer shadow (too-new)」语义重复；建议该分支直接写 operator 文案（如「wire v29」），或让 `degraded` 携原 version 值（当前 `SessionDegraded` 无载荷，`store.rs:144-156`）。
+2. **N-5**：header 损坏的会话无提示地不进列表；补 degraded 行可让用户知道「有个文件坏了」。
+3. **`shadow gc` 报告**只给总数/字节/跳过数（`cli/lib.rs:562-578`），未按原因分桶；清扫失败（`skipped`）无逐条线索，诊断困难。可加 `-v` 明细或把失败 id 写入 stderr。
+4. **unclean-exit 候选**在 `interactive.rs:239` 取「最新非 degraded 行」再判 `is_unclean_candidate()`；若最新会话已干净关闭，则更早的崩溃会话不再提示。注释（`interactive.rs:236-238`）写的是「newest session with content and no clean-close record」，措辞与实现略有落差；若产品意图是「只提示最近一次崩溃」则仅需归真注释，否则应改为在列表中 `find(is_unclean_candidate)`。
+
+## 5. 稳定性优化建议
+
+1. **N-1** 的 facts TOCTOU 是稳定性/正确性主项，优先修（见 §2）。
+2. **N-3** 的 header 读取无上限与尺寸闸顺序。
+3. **N-4** 的 `.tmp.*` 崩溃残留无清扫，长期运行会在 sessions 目录与 `.shadow/` 积累。
+4. **`fsync_dir` 硬失败不对称**：`write_header` 对目录 fsync 失败返回硬错误（`store.rs:806-810`），而 `append_child_log` 对同操作 `let _ = fsync_dir(...)` 容忍（`store.rs:1300-1312`）。在不支持目录 fsync 的文件系统（部分网络挂载）上，会话创建会失败而子日志会成功，行为不一致；建议统一为「目录 fsync 失败降级告警」或都硬失败。
+5. **非 unix 的 `FlockGuard` 为 no-op**（`flock.rs:76-102`）与 history 的锁降级（`history.rs:63-69`）均已如实记档；Windows 上跨进程并发写同一会话/子日志的 seq 唯一性、history 的丢条窗无契约保证——属已知限制，建议在 spec 边界再显式列一条。
+6. **N-6** 的 `header_line` 字符串手术，未来加字段时易静默破坏 fork header。
+7. `touch_session`（`store.rs:643-671`）仅对已达保留期的文件 set_times，且不回 fsync/目录 sync；若进程随后崩溃，touch 可能未落盘而 sweep 仍删链。概率极低，可记为已知边界。
+
+## 6. 通过的检查项
+
+- **禁 SQLite / 嵌入式库**：`Cargo.toml` 依赖表无相关项；`test_no_db_dependency`（`store.rs:5160`）扫描禁用词仍绿；存储纯文件（`lib.rs:1-8`）。
+- **append-only JSONL**：写入口用 `OpenOptions::append(true)`（`store.rs:979`、`1073`），唯一截断点是撕裂尾修复（`ensure_newline_terminated`）与 atomic rename（facts/history），均不与事件日志的追加语义冲突；`test_append_only_write`（`store.rs:4382`）。
+- **脱敏单源**：`redact_value`→`shadow_audit::sanitize_value`（`store.rs:3159-3165`）、`redact_tool_arguments` 值级 `sanitize_text`（`3170-3181`）；`redact_event` 编译期穷尽（无兜底），4 个自由文本审计族已补臂（RO-1 已闭合）。
+- **wire 版本迁移**：`gate_version_value`/`gate_version` 单源（`store.rs:2565-2594`），`read_session` 先门禁后 `migrate_session`（`1430-1447`）；`CURRENT_SESSION_VERSION=28`（`protocol/lib.rs:221`）；`test_version_auto_migration`（`store.rs:4906`）、`test_future_version_error_not_corrupt`（`5711`）。
+- **unwrap / todo! / unimplemented!**：生产码零命中（`store.rs` 仅测试内 `panic!`）；`expect` 仅用于 serde 不可失败点。
+- **lint 不放宽**：无 file 级 `#![allow]`/`#![expect]`；唯一生产码 item 级为 `#[expect(clippy::too_many_lines, reason=...)]`（`store.rs:2862`，脱敏表）；`#[allow(...)]` 只出现在 CLI 消费面且带 reason。
+
+## 7. 建议优先级
+
+1. **N-1**（P2）facts 重扫写回 TOCTOU——修注释 + 改 stamp 时序/加锁，补并发测试。
+2. **N-3**（P3）header 读取先于尺寸闸——加读上限或前移闸门。
+3. **N-2**（P3）workspace-dirs 全文件解析——尾窗/缓存化。
+4. **N-5**（P4）header 损坏静默跳过——补 degraded 行。
+5. **N-4**（P4）`.tmp.*` 残留——sweep 增清理臂。
+6. **N-6**（P4）`header_line` 字符串手术——改结构化插入。
+7. §4 易用性 / §5 稳定性中的文案与一致性项（`TooNew` 文案、`fsync_dir` 硬/软失败对称、Windows 限制显式入 spec）。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+一句话结论：facts sidecar（D1/D2/D5）与 003 的 JSONL / 会话树 / 迁移链均已按设计落地；差距为 D3「损坏文件保留呈现」未覆盖 header 不可解析子类、「对账戳」写回时序偏离「戳证明所读内容」的设计意图，以及调研文档状态行未回改。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| `doc/session-list-redesign.md:139`（D1）；`specs/shadow-194*.spec.md` 已定决策 | 每会话 `<id>.facts.json` 派生投影 + stamp 对账 + 缺失/不一致全扫描重建 | 已实现 | 一致 | `crates/shadow-rollout/src/store.rs:451,1953-1984,2042` |
+| `doc/session-list-redesign.md:140`（D2） | 条数无上限，mtime 降序 + UUIDv7 平手裁决 | 已实现（无扫描帽/分页） | 一致 | `crates/shadow-rollout/src/store.rs:1640-1661` |
+| `doc/session-list-redesign.md:141`（D3） | 超限（>512MB）/损坏文件保留为降级行并注记原因 | oversized / mid-file corrupt / too-new 已降级；header 不可解析（`read_header_json().ok()?` 或 typed 解析失败）仍静默剔除 | 部分实现 | `crates/shadow-rollout/src/store.rs:1672,1691`（静默 `?`）vs `:1698-1730,1766-1812`（降级臂）；复审 N-5 |
+| `doc/session-list-redesign.md:143`（D5） | 存量会话惰性重建：首次全扫描并写回 facts | 已实现（`scan_facts_writeback`） | 一致 | `crates/shadow-rollout/src/store.rs:1971-1984` |
+| `doc/session-list-redesign.md:139`；`specs/shadow-194*.spec.md` | 对账戳必须与「所读内容」一致，一致才可采信 facts | 写回用「扫描之后」的 stamp；并发 append 落在读与取戳之间会产出「陈旧内容 + 匹配 stamp」并被采信 | 偏离 | `crates/shadow-rollout/src/store.rs:1971-1984,1953-1963`；复审 N-1 |
+| `doc/session-list-redesign.md`（根治 P2）；`specs/shadow-194*.spec.md` | fork 子会话列表读 `inherited_count`，零事件 fork 不再全链 `resume()` | 已实现 | 一致 | `crates/shadow-rollout/src/store.rs:821,1739` |
+| `specs/shadow-003-session-persistence.spec.md:14-31` | JSONL append-only + 会话树 fork + resume + UUIDv7 + 版本迁移 | 已实现 | 一致 | `crates/shadow-rollout/src/store.rs:852-861,947-957,1430-1447,2565-2594` |
+| `doc/hld.md:100-116`（§2.3 schema v1，12 事件类型；§2.5 逐级迁移） | 会话 schema 定首版，实现期演进后回填（§9 开放项） | 实现词汇表远超 12 类（`CURRENT_SESSION_VERSION=28`），HLD §2 未回填 | 文档未回改 | `doc/hld.md:100-116` vs `crates/shadow-protocol/src/lib.rs:221` |
+| `doc/hld.md:118`（§2.5 破坏性变更必须配迁移函数，禁静默替换） | fork header 的 `fork_point` 注入应结构化 | `header_line` 用 `trim_end_matches('}')` 字符串手术，对 header 末字段类型有隐式依赖 | 部分实现/待定夺 | `crates/shadow-rollout/src/store.rs:2173-2181`；复审 N-6 |
+| `doc/session-list-redesign.md:3` | 文档状态反映立约/实现进度 | 状态行仍写「未立约、未改码」，但 194 已立约并实现 | 文档未回改 | `doc/session-list-redesign.md:3` vs `specs/shadow-194-session-list-facts-cache.spec.md:1` |
+
+明确 deferred / excluded（非差距）：
+
+| 设计项 | 出处 | 状态 |
 | --- | --- | --- |
-| `BashExec` | `command`（原文）+ **`output`（捕获的 stdout/stderr 全文）** | `crates/shadow-audit/src/lib.rs:199-220`：只入 `sanitize_text(command)` 与终态，注释明写 **"the output never does"** |
-| `HookContextInjected` | `content`（hook 注入进模型的对话正文） | `shadow-audit/src/lib.rs:261-268`：只入 `hook/event` 标识，正文不入摘要 |
-| `PermissionRequest` | `text`（"被审批的命令/操作原文"） | `shadow-audit/src/lib.rs:83-92`：只入 `sanitize_text(decision)`，原文不入 |
-| `HookFailed` | `reason` | `shadow-audit/src/lib.rs:260`：`sanitize_text(reason)` |
-
-两处**明确的假声明**（它们把脱敏责任推给了 rollout）：
-
-- `shadow-protocol/src/event.rs:1298-1301`（把 `HookContextInjected` 收进审计集的理由）："The body is redacted at the **export edge**, not dropped here."
-- `shadow-audit/src/lib.rs:264-267`："the body reaches the export through **the rollout redaction arm** if ever, not here."
-
-rollout 侧并不存在这个臂。同类漂移的判例是既有的 97afaf5 review F14（新增 `MemoryStaleReminder` 漏臂，让新 kind 绕过脱敏）。
-
-**可达性（如实标注）**：`SessionStore::export` 目前**全仓只有测试调用**（`grep -rn "\.export(" crates/` 命中全部在 `store.rs` 测试内）；生产 audit 导出走 `shadow_audit::AuditLog::export_bytes`（`shadow-cli/src/run.rs:423-441`，路径安全）。所以这是**契约面 + 公开 API 的潜在泄漏**，今天没有生产触发路径——但合约 003 的完成条件明确有"事件导出供审计"场景，且模块 `CLAUDE.md` 边界写死"会话导出必须过敏感键 redaction"，两条声明当前为假。
-
-**建议**（不在本次改动）：
-1. 给 `redact_event` 补齐 4 个文本族（`BashExec`：`command` 过 `sanitize_text`、**`output` 清空或脱敏**；`HookContextInjected.content`、`PermissionRequest.text`、`HookFailed.reason` 过 `sanitize_text`），其余 7 族（纯标识/数值）显式列臂并注明"无自由文本"。
-2. 加一道**表对齐守卫**：审计族集合 ⊆ 脱敏臂集合（用 `is_audit_event` 与一份显式族清单双向比对），否则下次新增审计 kind 又静默落兜底。
-3. 把兜底 `other => other.clone()` 收窄为"显式枚举 + 编译期穷尽"，让漏臂变成编译错误而非静默。
-
-### RO-2（P3）未知 session_id：报错类型不符文档，且留下空 jsonl 孤儿文件
-
-`append`（`store.rs:467-509`）的文档承诺：
-
-```rust
-    /// Returns an error when the session is unknown or the write fails.
-```
-
-实际顺序是 `session_path`（只校验字符集）→ `lock_file(&path)` → `ensure_newline_terminated` → `cached_count` → `fork_point`。而 `lock_file`（`store.rs:2206-2215`）用的是
-
-```rust
-    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?
-```
-
-**会把不存在的文件创建出来**。于是对未知 id：
-
-1. 盘上留下一个 0 字节 `sessions/<id>.jsonl`（孤儿，无人清理）；
-2. `cached_count` 把空文件数成 0（不报 NotFound）；
-3. 真正报错的是 `fork_point` → `read_header_json` → 空首行解析失败 → `SessionError::Corrupt`。
-
-`append_batch`（`store.rs:550-610`）同型：`lock_file` 建空文件后 `header_version(&path)` 因文件已存在而走 `read_header_json` → `Corrupt`。
-
-后果：一个"会话不存在"的调用被报成"文件损坏"，且**被拒绝的操作产生了磁盘副作用**；空文件随后会被 `session_ids()` 列出（`session_summary` 因 `read_header_json` 失败而静默跳过，所以永远看不见、也永远不消失）。
-
-顺带，同一模块对"未知 id"的词汇并不统一：`load/resume/session_title/session_event_count/session_last_seq` → `NotFound`（`store.rs:978,1394,1425,1443`），`header()` → `Io`（`store.rs:6705-6730` 的测试自己承认"a missing file fails the open, not the resume-face NotFound"），`append/append_batch` → `Corrupt`。
-
-**建议**：两个写入口在取锁前 `if !path.exists() { return Err(SessionError::NotFound { .. }) }`；补一条"未知 id 不产生任何文件"的测试（现有 `test_invalid_session_id_no_filesystem_side_effect` 只覆盖非法字符集）。
-
-### RO-3（P3）>256KB 撕裂尾：把可恢复会话改成永久损坏
-
-`ensure_newline_terminated`（`store.rs:2151-2189`）在文件尾部（256KB 窗口，`TAIL_WINDOW`）找不到换行时走：
-
-```rust
-    let Some(tail_start) = buf.iter().rposition(|&b| b == b'\n') else {
-        // No newline in the whole window: the file is one oversized line that
-        // we cannot safely classify — just terminate it ...
-        file.seek(SeekFrom::End(0))?;
-        return file.write_all(b"\n");
-    };
-```
-
-该分支对"合法但超长的无换行尾行"是正确的，但对"撕裂的非法超长尾行"会造成不可逆后果：补上 `\n` 之后，该残缺行成了**以换行结尾的非法行**，而 read 面只对"无换行结尾的非法行"做修剪（`store.rs:1046-1056`）：
-
-```rust
-        if !ends_with_newline
-            && event_lines.last().is_some_and(|line| serde_json::from_str::<Event>(line).is_err())
-        { event_lines.pop(); }
-```
-
-→ 变成 `Corrupt`，整个会话再也不能 resume/load。**追加之前**这个文件是可加载的（尾部被当作撕裂行修剪掉）。即"一次 append 把可恢复会话写成永久损坏"。
-
-触发条件：单条事件行 >256KB（大体量 `ToolResult` / `UserPrompt` / 注入块，均在既有预算内可达到）× 写该行途中崩溃留下撕裂尾。现有撕裂尾测试（`test_append_after_torn_tail_seq_continuous`、`test_torn_multibyte_tail_recoverable`、`test_count_events_skips_torn_tail`）全部使用小尾行，**该分支零覆盖**。
-
-**建议**：`rposition` 落空时按尾部文本是否合法 JSON 分流——非法则 `set_len(len - window + tail_start)`？窗口内无换行即无法定位行首，此时应保守地把"无换行结尾的非法尾"保持原样（不补换行，让 read 面继续修剪），或直接报错拒绝本次 append，而不是补一个把会话钉死的换行。补一条 >256KB 撕裂尾的测试。
-
-### RO-4（P3）history.jsonl 满员后每次提交都整文件重写；并发丢条窗口无测试
-
-`HistoryLog::append`（`history.rs:63-85`）：
-
-```rust
-        let entries = self.read_all();
-        if entries.len() < HISTORY_MAX_ENTRIES {
-            return self.append_line(&entry);
-        }
-        ...
-        entries.push(entry);
-        entries.drain(..drop);
-        self.write_all(&entries)
-```
-
-`entries.len()` 一旦达到 100 就**永不再下降**，所以上限之上的每一次提交都进入 read-modify-write 全量重写分支。而 doc 写的是：
-
-> the whole-file rewrite (temp + rename, the 194 facts shape) **stays on the rare trim path**, the only one where read-modify-write is unavoidable
-
-"rare" 与实际（稳态常态）不符；更重要，"concurrent sessions never rewrite each other's entries"只在上限之下成立：两个会话在 `read_all → rename` 窗口内交错时，后写者会把先写者的新条目覆盖掉（`test_concurrent_sessions_appends_never_lose_entries` 只跑 20 条，恰在安全侧，无法发现）。
-
-合约 196 只钉"追加后超 100 修剪最旧"（该行为正确），并**没有**承诺并发安全，所以这是**注释过度声明 + 覆盖盲区**（不是合约违约）。影响：同项目双 TUI 同时提交时可丢一条历史（低概率、可恢复性代价为零）。
-
-**建议**：注释归真（"上限之下 O_APPEND；上限之上每次提交都是全量重写"）；若要真并发安全，重写前 re-read 并按 (ts, session) 合并；补一条上限之上的并发用例（或明确记为已知限制）。
-
-### RO-5（P3）跨实例 seq 测试依赖 flock，缺平台门控
-
-`test_concurrent_append_no_duplicate_seq`（`store.rs:4635-4668`）用**两个各自 `SessionStore::new` 的实例**（`append_lock` 互不相干）在两线程里各 append 25 次，断言 50 个 seq 无重复。这依赖 `lock_file` 的 `flock`。而 `store.rs:2228-2235`：
-
-```rust
-#[cfg(not(unix))]
-fn lock_file(_path: &Path) -> std::io::Result<FileLock> { Ok(FileLock) }
-```
-
-非 unix 是 no-op；合约 003 的进程内互斥明文只覆盖"**同一 store 实例**"（生产 sink 正是 `store.clone()` 共享 `Arc<Mutex>`，`shadow-cli/src/lib.rs:48`），跨实例只由 flock 兜。所以该测试在 Windows 上断言的是**契约不提供的保证**，属平台相关假失败（AGENTS.md 三平台同源纪律）。测试也未标 `#[cfg(unix)]`。
-
-**建议**：改用 `store.clone()` 的同实例拓扑（与生产一致），或 `#[cfg(unix)]` 门控并注明跨实例在非 unix 属未定义。
-
-### RO-6（P4）全 live-only 早退路径与"子锁只在父锁下获取"的注释矛盾
-
-`append_batch` 在 `store.rs:696` 前写明：
-
-> Child locks are taken only while this session's parent lock is held exclusively, so at most one writer can sit in a child-log section for this session — no lock-order cycle exists.
-
-但同一函数的早退分支（`store.rs:583-589`，`summary.is_empty()`，即整批都是 live-only 的子代理增量）在 `_append_lock`（`store.rs:606`）**之前**就调了 `persist_subagent_logs`：
-
-```rust
-        if summary.is_empty() {
-            self.persist_subagent_logs(session_id, events);
-            return Ok(());
-        }
-```
-
-该路径下子日志写入只靠 `append_child_log` 自己的 `flock`；非 unix 上 flock 为 no-op、进程内互斥又未持，于是同一子日志的 count→write 临界区可被并发交叠（同一 store 实例的两写方）。合约 211 只钉顺序/跨实例密度，未承诺该路径的并发安全，故属**注释不实 + 一条窄并发洞**，非合约违约。
-
-**建议**：要么在早退分支也取 `_append_lock`，要么把注释限定到"父面落盘路径"。
-
-### RO-7（P4）atomic staging 唯一性只到 pid
-
-`atomic.rs:48-51`：
-
-```rust
-fn staging_path(path: &Path) -> PathBuf {
-    path.with_extension(format!("tmp.{}", std::process::id()))
-}
-```
-
-同进程内两个不同 `SessionStore` 实例（`SessionStore::new` 而非 `clone`）写同一 `<id>.facts.json` / `history.jsonl` 时共享同一 staging 路径，`File::create` 会互相 truncate；doc 的"two concurrent writers (this or another process) never truncate each other's staging file"只对跨进程成立。生产 sink 用 `clone` 共享互斥（`shadow-cli/src/lib.rs:48`）故当前无此并发形态，影响面是 facts 缓存（可重建）与 history（可能丢条，同 RO-4）。
-
-**建议**：staging 名加入进程内唯一序号（或 `O_EXCL` 重试），doc 归真。
-
-### RO-8（P4）测试名/注释大于实际见证（覆盖假象）
-
-只列真实发现的，均为"把该行为删掉测试仍绿"：
-
-1. `store.rs:5679 test_session_title_read_face_and_corrupt_file_skip`——注释称"a **corrupt file** is an Err (the picker skips…)"，但测试从未写出损坏文件，唯一错误断言是未知 id 的 `NotFound`（`store.rs:5703-5709`）。损坏文件面零见证。
-2. `history.rs:196`（`test_history_trimmed_to_100`）——`assert!(!raw.contains("p0\n"))` 恒真：条目序列化成 `{"ts":…,"display":"p0","session":"s1"}`，`p0` 后紧跟 `"` 而非 `\n`。合约 196 场景明写"最旧一条被移除"，实际只有行数断言在起效（错删最新一条也会通过）。
-3. `store.rs:4441 test_append_syncs_to_disk`、`4699 test_create_session_header_fsynced`——用读回内容断言 fsync 与"父目录 fsync"，回读走 page cache，删掉 `sync_all`/`fsync_dir` 仍绿。
-4. `store.rs:4342 test_consecutive_appends_no_full_file_read`、`4741 test_single_append_no_full_reread`——名字称"避免整文件重读"，只断言事件条数（性能属性未被见证，且两者近乎重复）。
-5. `subagent_log.rs:173 test_read_run_log_roundtrip_and_absent_file`——注释称读回"the typed header plus the **dense-seq** events"，只断言 `events.len()`，未断言 `seq`。
-
-**建议**：1、2 改成真造夹具并断言可失败的方向（损坏文件 → `Corrupt`；断言最旧条目的 display 不在、最新条目在尾）；3、4、5 改名/加注，或引入可观测的替换点（如 fsync 计数）后再断言。
-
-### RO-9（P4）列表面把"版本过新"显示为 corrupt
-
-`read_list_facts`（`store.rs:1875-1960`）把 `migrate_session` 的版本拒绝折成 `SessionError::Corrupt`，`session_summary` 再映射为 `SessionDegraded::Corrupt` 行；`test_list_face_refuses_future_version_file` 明确钉住这一映射。合约 194 自钉该行为，**非违约**，但运维语义上"文件比本二进制新"被呈现为"损坏"，容易误导（load 面同一文件给的是 `VersionTooNew`，两侧 reason 不同）。**建议**：`SessionDegraded` 增一个 `TooNew` reason（或行内附原 version），供 picker 提示"升级 shadow"。
-
-## 无问题面（已核对，无需动作）
-
-- append-only 与 seq 分配：`count_events` 与 `read_session` 的空白行/撕裂尾口径一致（`store.rs:2052-2131` vs `1046`），单写路径 seq = inherited + own + 1，`bump_count` 在成功后刷新 stamp，O(1) 热路径成立；`test_external_writer_appended_seq_no_collision` 真造外部写入见证重扫。
-- 锁与崩溃安全：`flock` + 进程内 Mutex + `ensure_newline_terminated`（≤256KB 面）+ header 后 `fsync_dir`；0700 目录 `test_sessions_dir_permissions_0700`。
-- 迁移单源：`load`/`resume`/fork 前缀/列表事实扫描全部经 `shadow_contract::migrate_session`（`store.rs:1075`、`1912`），`VersionTooNew` 先于迁移且 `version: u64` 不截断（合约 034/046）。
-- fork 树：`resume` 的 visited + `MAX_FORK_DEPTH=32` 双护栏、`inherited_upto` 取 `min` 防曾孙越权包含；`checkpoint_facts` 逆序遍历取"checkpoint 之后第一条 UserPrompt"语义正确。
-- facts 侧车（194）：jsonl 为真源、盖章不匹配即重扫并**扫描后**再取 stamp、写回走共享原子面、`.facts.json` 后缀天然不被 `session_ids` 枚举、超限文件不走缓存（`read_facts_fresh` 的尺寸闸）。
-- 子代理 run log（211/213）：按 `origin.subagent_id` 分组、DebugTrace 双面排除、`child_id_is_path_safe`（含 Windows 保留设备名、非 ASCII 大小写）、fresheness 按"长度而非存在"判、一次 append 写 header+事件、逐子 best-effort 隔离、`read_run_log` 用 `SUBAGENT_LOG_FORMAT_ID` 做格式闸（"永不读成一个 fork 会话"由格式 id 而非字段形状保证）。
-- 脱敏单源：`redact_value`/`redact_tool_arguments` 全部委托 `shadow_audit::sanitize_value`/`sanitize_text`（`shadow-protocol::redact_tree` + `SENSITIVE_KEYS`），`ToolCall.arguments` 的**值内**凭据串（如 bash 命令内 `Authorization: Bearer …`）有专门递归清洗与测试。
-- 代码纪律：全 crate 无 `unwrap()`/`todo!()`/`unimplemented!()`/文件级 `allow`/`expect`；`expect` 仅用于 serde 序列化不可失败点；跨平台分支（`flock`/`fsync_dir`/`DirBuilder::mode`）均有 `cfg` 门控。
-
-## 未验证事项
-
-- **未编译、未跑测试、未跑 clippy**：工作树存在其它 agent 的在途改动（`crates/shadow-protocol/src/lib.rs`、新增 `platform.rs`、`shadow-mcp/**`、多个 spec），跑 cargo 会与并发任务争锁并可能因他人在途代码而失败，故本轮全部结论为静态审读所得。RO-1~RO-9 的代码引用均已逐行核对，但"测试是否绿/是否平台相关失败"（尤其 RO-5）需在干净工作树上复验。
-- RO-1 的泄漏**未做端到端复现**（`SessionStore::export` 无生产入口，未构造含 `BashExec`/`HookContextInjected` 的会话实跑导出）。
-- 未审计 `shadow-rollout` 的下游消费语义（如 TUI 如何渲染 degraded 行、`shadow-cli` 的 resume 错误文案）——超出本模块边界。
+| 渐进装载（D4） | `doc/session-list-redesign.md:142`；`specs/shadow-194*.spec.md` 排除范围 | 不随首轮立项 |
+| 跨项目会话列举、会话删除/归档 | `specs/shadow-194*.spec.md` 排除范围 | 排除范围 |
+| serve/webui/rpc 侧 resume 面 | `specs/shadow-194*.spec.md` 排除范围 | 排除范围 |
+| 超限阈值调整（`SESSION_SIZE_LIMIT` 维持 512MB） | `specs/shadow-194*.spec.md` 排除范围 | 排除范围 |
+| 全局 blob 池写路径（旧池只读回退） | `doc/hld.md:130-146`（§7.9）；`specs/shadow-193*.spec.md` 修订注 | 193 已迁移为项目级，旧池只读 |

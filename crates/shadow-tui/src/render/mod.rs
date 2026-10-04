@@ -2722,15 +2722,6 @@ impl Model {
         self.invalidate_wrapped_height();
     }
 
-    /// Debug-visibility surface for injection defense (contract 033): one
-    /// notice per finding keeps the stream observable without flooding.
-    fn apply_suspicious_content(&mut self, source: &str, findings: &[String]) {
-        self.push_notice(Notice::info(format!(
-            "suspicious content from {source}: {}",
-            findings.join("; ")
-        )));
-    }
-
     /// Folds a PermissionRequest (contract 153, 169 revision): the dialog is
     /// owned by the gate park signal, NOT by this event — the event is audit
     /// surface only (JSONL/hooks/serve) and folds to an observability notice.
@@ -3075,9 +3066,6 @@ impl Model {
             } => self.push_notice(Notice::warn(format!(
                 "Subagent {agent_name}: prefix fingerprint drifted ({previous:#x} -> {current:#x}), cache will miss"
             ))),
-            EventKind::SuspiciousContent { source, findings } => {
-                self.apply_suspicious_content(&source, &findings);
-            }
             EventKind::Error { kind, message } => {
                 self.push_notice(Notice::error(format!("{kind}: {message}")));
             }

@@ -39,14 +39,31 @@ pub struct AuditRecord {
     pub summary: String,
 }
 
-/// Sanitizes a JSON value tree: sensitive keys become `<redacted>`.
+/// Sanitizes a JSON value tree: sensitive keys become `<redacted>`, and
+/// credential-shaped fragments INSIDE the string values (`api_key=…`,
+/// `"api_key": "…"`, `token: …`) are scrubbed too.
 ///
 /// The recursive key-matching walk is owned by `shadow-protocol` (contract
 /// 041): every redaction surface (audit, config display guard, session export)
 /// delegates here, so the traversal structure cannot drift between copies.
+/// AU-1 (2026-10-04 third-party review): key-name redaction alone leaked
+/// inline credentials riding under a NON-sensitive leaf key (e.g. a bash
+/// command string under `args`) into the audit summary — the value-level
+/// pass is the same `sanitize_text` single source the rollout export face
+/// applies to tool arguments, so both faces redact identically.
 #[must_use]
 pub fn sanitize_value(value: &Value) -> Value {
-    shadow_protocol::redact_tree(value, &sensitive_leaf)
+    let redacted = shadow_protocol::redact_tree(value, &sensitive_leaf);
+    match redacted {
+        Value::String(text) => Value::String(sanitize_text(&text)),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, sanitize_value(&value)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
@@ -293,6 +310,16 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // the body reaches the export through the rollout redaction arm
             // if ever, not here).
             format!("hook_context_injected {hook} on {event}")
+        }
+        EventKind::Error { kind, message } => {
+            // AU-2 (2026-10-05 review of this batch): the Error family IS
+            // audit-admitted (`is_audit_event`) but had no summary arm —
+            // every error exported with an EMPTY summary, and the SS-1
+            // `ssh_host_key` warnings rode that hole (the compliance face
+            // recorded the unverified-host-key signal with no message).
+            // The summary is the TUI/rollout spelling (`{kind}: {message}`)
+            // through the value-level redaction.
+            format!("{kind}: {}", sanitize_text(message))
         }
         _ => String::new(),
     };

@@ -1,180 +1,164 @@
-# 审核报告：shadow-skills
+# 审核报告：shadow-skills（2026-10-04 复审）
 
 | 字段 | 内容 |
 | --- | --- |
-| 审核日期 | 2026-09-20 |
-| 审核方式 | 静态审查（逐符号全仓调用点计数 + 字段级消费点 grep + spec/PRD 交叉核对；未跑编译/测试） |
-| crate 规模 | 916 LOC（`skill.rs` 238 + `tests.rs` 434 + `manager.rs` 119 + `discovery.rs` 108 + `lib.rs` 17） |
-| 依赖位置 | 依赖 `shadow-frontmatter` + `shadow-protocol`；被 `shadow-cli`（discovery/清单/补全）、`shadow-config`（reload 报告）消费 |
-| 合约 | `specs/shadow-017-skills.spec.md`（6 场景）+ 171（M4 清单形态定案）+ 080/086/142/159 的相关面 |
-| 需求追溯 | REQ-SHADOW-012；PRD §8.3 |
-| 审核范围 | 全部源码与测试、crate `CLAUDE.md`、spec 017/171/080、生产调用链（`cli/run.rs:2735-2830`、`cli/completion.rs:40-100`、`core/prompt/mod.rs:344-372`、`core/prompt/texts.rs:156-168`）、字段级消费点全仓 grep |
+| 审核日期 | 2026-10-04 |
+| 审核方式 | 静态复审（逐行读当前源码 + 旧 finding 逐条复核 + 生产调用点核对；未跑 cargo） |
+| crate 规模 | 1333 LOC / 4 个 rs 文件（`skill.rs` 302 + `discovery.rs` 291 + `tests.rs` 723 + `lib.rs` 17） |
+| 依赖位置 | 依赖 `shadow-frontmatter`（`split`/`parse_list`/`parse_bool`）+ `shadow-protocol`（`git_repository_root`）+ `glob 0.3` + `ignore`；被 `shadow-cli`（装配/补全/斜杠激活/清单）+ `shadow-config`（reload 报告 `fingerprint_skill`）消费；`shadow-core` 经 CLI 桥接的 `SkillGateEntry`/`SkillListingEntry` 间接消费 |
+| 参照合约 | 017（主）+ 171 + 217；关联 080/086/142/159/228/232 |
+| HEAD | 3cbe79e |
+| 本轮重点 | 正确性复核 + 性能 / 易用性 / 稳定性优化建议 |
+| 未做 | 未跑 cargo 全量门禁；未审 `shadow-core` orchestrator/turn 的完整实现（只核对桥接点）、未审 agents/instructions 的同类匹配语义 |
 
-## 结论
+## 0. 结论摘要
 
-**解析层（`skill.rs`）与发现层（`discovery.rs`）质量好**：frontmatter 单源、错误面完整（缺字段/非法布尔/缺 frontmatter 分别报错）、git root 探测单源（2026-09-03 评审已收敛）、信任门控按 080/159 的定案真正消费、逐 manifest 的 IO 失败有诊断（086）。
+旧报告（2026-09-20）的十条 finding 已被 2026-09-21/09-22/09-23 三轮修订实质性清偿：`manager.rs` 整块死代码与手写 FNV-1a 副本已删除（文件不存在），同名解析与 `paths` 条件激活已在生产发现路径 `discover()` 上落地（先激活过滤、后 keep-first 去重），`when_to_use`/`version`/`load` 路径已进入 171 清单行，`allowed-tools` 已由 spec 217 真实强制（`shadow-core/src/tools/skillgate.rs` + 编排单点过滤）。本 crate 当前质量高：解析/发现层无 `unwrap`/`todo!`/`unsafe`，frontmatter 与 git root 单源，信任门控与 IO 诊断完整。
 
-问题全部集中在**「库能力 vs 生产接线」的错位**，而且其中一条有安全含义：
-
-- `manager.rs` 整块（增量 `skill_listing` 注入 + `sentSkillNames` 去重 + 双门控判定）**零生产消费者**；spec 017 的 injection 规则与「禁止做」条目描述的是这块死代码，而 171 已把清单改成系统提示词的静态第六层。**017 的「不把 skill 描述写入静态 system prompt」与现行生产直接相反**。
-- 生产清单**不做同名去重**，而「同名项目胜出」的保证只存在于死类型里 → 同名 skill 会重复进清单，且**项目侧 `disable-model-invocation` 锁不住全局同名 skill**（安全方向）。
-- 条件 skill（`paths`）、`allowed-tools`、`when_to_use` 三处能力在生产零接线。
+本轮唯一 P1 不在 shadow-skills 内部，而在它的**生产消费桥接**上：reload 面用于判定「skills 类是否有变更」的 `fingerprint_skill` 漏掉了 `allowed-tools` / `user-invocable` / `disable-model-invocation` 三个字段（`shadow-config/src/reload/report.rs:259-271`），导致 `/reload` 与 watcher 自动重载在编辑这三个字段时不刷新 `SkillGateState` 与清单——正是旧 SK-10「指纹覆盖不全」的缺陷形态迁址复现于生产。其余为可达性/可观测性/文档漂移类（P3/P4）。
 
 | 编号 | 严重度 | 一句话 | 位置 |
 | --- | --- | --- | --- |
-| SK-1 | **P1** | 生产清单不按名去重：同名 skill 重复出现，且项目侧 `disable-model-invocation` 无法屏蔽全局同名 skill | `cli/run.rs:2811-2815`，`cli/completion.rs:72-88` |
-| SK-2 | **P1** | `SkillManager` 全块零消费者；spec 017 的 injection 规则与「禁止做」与生产（171 静态层）相反 | `manager.rs` 全文，`specs/shadow-017:12,36,60-70` |
-| SK-3 | P2 | 条件 skill（`paths`）未接线，`active_for` 只在测试里被调用 | `skill.rs:66-84` |
-| SK-4 | P2 | `allowed-tools` / `when_to_use` / `version` 零消费者（`allowed-tools` 是安全相关字段） | `skill.rs:31-40`，`parse_fields` |
-| SK-5 | P2 | 全局 tier skill 无路径线索：清单只渲染 name+description，模型无从定位 `~/.shadow/skills/.../SKILL.md` | `core/prompt/mod.rs:344-372`，`core/prompt/texts.rs:166-168` |
-| SK-6 | P3 | `manager.rs` 手写 FNV-1a 副本，与 `shadow_protocol::fnv1a` 单源重复 | `manager.rs:112-119` |
-| SK-7 | P3 | `parse_list` 与 `shadow-agents` 的 `list` 语义分歧（空白分隔 vs 逗号分隔），静默 | `skill.rs:203-228` vs `agents/agent.rs:238-250` |
-| SK-8 | P3 | `paths` 的「gitignore 式」声明过度承诺：无 `**` / `!`，`/docs` 锚定形式永不匹配 | `skill.rs:78-100` |
-| SK-9 | P3 | `discovery.rs` 目录级 `read_dir` 失败静默（manifest 级有诊断），同 crate 内不一致 | `discovery.rs:62-66` |
-| SK-10 | P3 | 指纹只含 name/description/body，`paths`/`disable-model-invocation` 等 frontmatter 变更不触发重新宣告（死代码内的问题，复活前需修） | `manager.rs:76-82` |
+| NEW-1 | **P1** | reload 指纹漏 `allowed-tools`/`user-invocable`/`disable-model-invocation`，编辑这三个字段后 `/reload` 不刷新 gate 与清单 | `shadow-config/src/reload/report.rs:259-271` + `shadow-cli/src/reload.rs:300-321` |
+| NEW-2 | P3 | skill 自身 manifest 可自证 `paths`：scope 等于自身目录名时无条件激活 | `shadow-skills/src/discovery.rs:214-232` + `skill.rs:131-145` |
+| NEW-3 | P3 | 受信项目下 scoped skill 因无树证据被静默丢弃，无任何诊断（未受信面却逐个点名） | `shadow-skills/src/discovery.rs:157-169` |
+| NEW-4 | P3 | `!` 取反 pattern 经解析但永不命中且不报错（文档说「勿用」，非强制） | `shadow-skills/src/skill.rs:131-143,290-299` |
+| NEW-5 | P3 | crate `CLAUDE.md` 与 spec 017 决策仍称 `allowed-tools`「未施加」，与 217 已实现矛盾 | `crates/shadow-skills/CLAUDE.md`（已知设计语义）+ `specs/shadow-017-skills.spec.md:54` |
+| NEW-6 | P4 | `serde`/`serde_json` 为未使用直接依赖；Cargo `description` 仍写已删除的 `skill_listing injection` | `crates/shadow-skills/Cargo.toml:11,23-24` |
+| NEW-7 | P4 | `skillgate::normalize_path` 的字典序归一与 232 新单源 `shadow_protocol::pathing::lexically_normalize` 重复实现 | `shadow-core/src/tools/skillgate.rs:172-186` vs `shadow-protocol/src/pathing.rs:17` |
+| NEW-8 | P3 | 激活走树的 IO 错误与 5 万条帽命中均静默，证据可能被少计而无诊断 | `shadow-skills/src/discovery.rs:221-224` |
 
-## 详细发现
+旧 finding 复核：10 条中 9 条已修复/已消失，1 条（SK-10）形态迁址复现（见 NEW-1）。
 
-### SK-1（P1）同名去重与「项目胜出」在生产不存在，且项目的锁锁不住全局双胞胎
+## 1. 旧 finding 复核
 
-`SkillLoader::discover` 的文档（`discovery.rs:35-40`）写：
+| 旧编号 | 旧结论 | 当前状态 | 证据（file:line） |
+| --- | --- | --- | --- |
+| SK-1 | 生产清单不按名去重、项目锁不住全局同名 | 已修复 | `discovery.rs:74-87`（discover 内 `apply_path_activation` 后 `dedup_by_name`）、`discovery.rs:196-199`（keep-first）；测试 `tests.rs:268-357` |
+| SK-2 | `manager.rs` 死代码 + spec 017 与生产相反 | 已修复 | `manager.rs` 已删除（crate 仅 4 文件）；`lib.rs:7-9` 声明「无增量注入通道」；017 已原地修订（`specs/shadow-017-skills.spec.md:5-11,42-49`） |
+| SK-3 | 条件 skill（`paths`）未接线 | 已修复 | `discovery.rs:85,153-170`（`apply_path_activation`）；测试 `tests.rs:420-472,633-654` |
+| SK-4 | `allowed-tools`/`when_to_use`/`version` 零消费者 | 已修复 | `when_to_use`/`version` 入清单 `shadow-core/src/prompt/mod.rs:486-497`；`allowed-tools` 由 217 强制 `shadow-core/src/tools/skillgate.rs:56-60`、桥接 `shadow-cli/src/run.rs:3174` |
+| SK-5 | 全局 tier 无路径线索 | 已修复 | 清单行尾 `load: {source_path}` `shadow-core/src/prompt/mod.rs:498-501` |
+| SK-6 | 手写 FNV-1a 副本 | 已消失 | `manager.rs` 删除，全 crate 无 fnv 定义（grep 无命中） |
+| SK-7 | skills/agents 列表语法分歧 | 已修复 | `skill.rs:253,291` 与 `shadow-agents/src/agent.rs:260-262` 同走 `shadow_frontmatter::parse_list` |
+| SK-8 | 「gitignore 式」过度承诺，`/docs` 永不匹配 | 已（大部）修复 | 前导 `/` 归一 `skill.rs:124-125,139-142`；`**` 递归 + 单 `*` 锁分量 `skill.rs:144-152`；文档改写 `skill.rs:110-143`。残留 `!` 见 NEW-4 |
+| SK-9 | 目录级 `read_dir` 失败静默 | 已修复 | `discovery.rs:246-251`（NotFound 正常跳过、其他 IO 错误上诊断） |
+| SK-10 | 指纹只含 name/description/body | 部分修复（形态迁址复现） | 死代码版随 `manager.rs` 消失；同类缺陷在生产 reload 指纹复现——`shadow-config/src/reload/report.rs:259-271` 仍漏 `allowed_tools`/`user_invocable`/`disable_model_invocation`，见 NEW-1 |
 
-> Collection order makes project skills win over global ones for the same name: **`SkillManager::get` resolves the first same-name match**, so the project tier … is collected first.
+## 2. 本轮新发现
 
-而 `SkillManager` 在生产**零消费者**（见 SK-2）。生产两条消费路径都不做同名解析：
+### P1
 
-- 系统提示词清单（`cli/run.rs:2811-2815`）：
-  ```rust
-  let pairs: Vec<(&str, &str)> = skills.iter()
-      .filter(|skill| skill.model_invocable())
-      .map(|skill| (skill.name.as_str(), skill.description.as_str()))
-      .collect();
-  ```
-  逐 skill 过滤后**全量**喂给 `core::prompt::skill_listing_layer`；
-- 斜杠补全（`cli/completion.rs:72-88`）：`skills.iter().filter(|s| s.user_invocable)` 全量 push。
+| 编号 | 严重度 | 一句话 | 位置 |
+| --- | --- | --- | --- |
+| NEW-1 | **P1** | reload 指纹漏掉 217 门控字段，`/reload` 与 watcher 重载在这些字段变更时不生效 | `shadow-config/src/reload/report.rs:259-271`；`shadow-cli/src/reload.rs:300-321` |
 
-`discover()` 返回的是「项目层在前 + 全局层在后」的**全量 Vec**，去重责任被文档指给了一个没人用的类型。后果：
+**详细分析**：`fingerprint_skill` 只拼 `name|description|when_to_use|version|source_path|paths|body`（`report.rs:259-271`），未含 `allowed_tools`（`skill.rs:47`）、`user_invocable`（`skill.rs:53`）、`disable_model_invocation`（`skill.rs:55`）。而 `SkillGateEntry` 正是携带这三个字段（`shadow-cli/src/run.rs:3174-3175`），且 reload 的 gate 刷新与清单重建都被 `skills_changed` 门控——`skills_changed = !skill_changes.is_empty() && !skill_rejected`（`reload.rs:300`），`applied_skills` 与 `refresh_entries` 均在其内（`reload.rs:307-321`）。spec 228 明定「重扫 → diff（复用 `reload_skills` 的指纹面）→ 重建 `SkillGateState` entries 与 `available_skills` 提示层」（`specs/shadow-228-hot-reload-wiring.spec.md:61-63`）。后果：把某 SKILL.md 的 `disable-model-invocation` 由 false 改为 true 后 `/reload` 或 watcher 重载，指纹不变 → 清单不重建、`model_activatable` 不更新，模型仍能激活该 skill；`allowed-tools` 白名单编辑同样不生效，直到下一会话。frontmatter 改动不影响 `body`（只取闭合 `---` 之后），故无法借 body 间接感知。这是安全门控的静默漂移。
 
-1. **清单重复**：项目与全局各有一个 `review` → `<available_skills>` 里出现两行 `- review: …`（描述不同），模型无法判断该读哪一个（并见 SK-5：清单里没有路径）；
-2. **斜杠菜单重复**：菜单里两个 `/review`（`ItemKind::Skill` 各自携带不同 body），`expand_skill_line` 只能按序取首个；
-3. **安全方向的问题**：项目 skill 声明 `disable-model-invocation: true` 想锁住这个名字时，**全局同名 skill 不在过滤之列**——`model_invocable()` 是逐 skill 判定的，全局那份没有该标记 → 照样进清单、照样可被模型调用。项目以为锁住了，实际没有。
+**建议修法**：把 `allowed_tools.join(",")`、`user_invocable`、`disable_model_invocation` 追加进 `fingerprint_skill` 的格式串（`report.rs:259-271`），与 `paths`/`body` 同级；同时在 `shadow-config/src/reload/tests.rs` 增一条「仅编辑 `allowed-tools` 触发 Skill diff」的回归，并在 `shadow-cli/src/reload.rs` 测试里补一条「编辑 `disable-model-invocation` 后 gate entry 的 `model_activatable` 随 `/reload` 更新」。
 
-spec 017 的证据测试 `test_project_skill_wins_over_global_same_name`（`tests.rs:331-367`）恰恰断言的是这条不成立的性质，而它通过 `SkillManager::get` + `model_can_invoke` 断言（两处都是死代码），最后一句断言写着「the project gate is honoured, **not bypassed by the global twin**」——**生产里正是被 bypass 的**。同一 crate 的 `test_same_name_different_source_not_reannounced` 还明确断言「both tiers announced once」，把这个行为当成了正确语义。
+### P3
 
-**建议**：把同名解析放到生产消费路径上（`discover()` 内按名去重并保留项目层，或让 `skills_layer_with_diagnostics` / `build_sources` 走一个共用的「按名解析」函数），并把 `test_project_skill_wins_over_global_same_name` 改为断言生产清单（而非死类型），同时把 `test_same_name_different_source_not_reannounced` 的语义与之一并对齐。
+| 编号 | 严重度 | 一句话 | 位置 |
+| --- | --- | --- | --- |
+| NEW-2 | P3 | skill 自身 manifest 可自证 `paths` | `discovery.rs:214-232`、`skill.rs:131-145` |
+| NEW-3 | P3 | 受信项目 scoped skill 未激活无诊断 | `discovery.rs:157-169` |
+| NEW-4 | P3 | `!` pattern 解析通过但永不命中 | `skill.rs:131-143,290-299` |
+| NEW-5 | P3 | 文档称 `allowed-tools` 未施加 | `crates/shadow-skills/CLAUDE.md`、`specs/shadow-017-skills.spec.md:54` |
+| NEW-8 | P3 | 走树 IO 错误/帽命中静默 | `discovery.rs:221-224` |
 
-### SK-2（P1）`manager.rs` 是死代码，而 spec 017 的「禁止做」与生产相反
+**NEW-2 详细分析**：`collect_tree_files` 只剪掉 `.git`（`discovery.rs:219`），把 `.shadow/skills/<name>/SKILL.md` 也收作证据；而裸前缀分支按「任意深度同名 component」匹配（`skill.rs:131-145`）。于是 `name: docs` + `paths: [docs]` 的 skill 会被自己的 `.shadow/skills/docs/SKILL.md` 无条件激活，条件语义失效。`tests.rs:678-682` 的测试注释已察觉该风险，特意换用不冲突的 scope 名规避，但缺陷仍在。**建议**：走树时剪掉 `<root>/.shadow/skills`（激活证据是项目内容，非 skill 元数据），或在 `active_for` 前剔除 skill 自身 `source_path`。
 
-逐符号在 crate 外的调用点计数（`grep` 全仓）：
+**NEW-3 详细分析**：未受信分支对每个被丢弃的 scoped skill 逐个 push 诊断（`discovery.rs:157-166`）；受信分支只 `retain`（`discovery.rs:167-169`），树内无匹配条目时不产生任何输出。用户在受信仓库写 `paths: [src/**]` 但仓库暂无 `src`，skill 会从清单消失且无解释。**建议**：受信分支同样对被丢弃的 scoped skill 记一条诊断（`skill name` + scope + 「no matching file in project tree」），保持两面观测量对称（086 语义）。
 
-| 符号 | crate 外调用点 |
-| --- | --- |
-| `SkillManager` | **0** |
-| `inject_skill_listing` | **0** |
-| `reset_sent_skill_names` | **0** |
-| `model_can_invoke` | **0** |
-| `SkillListing` / `LISTING_MARKER` | **0** |
-| `Skill::active_for` | **0**（9 处调用全在 `tests.rs`） |
-| `parse_skill` | 1（本 crate 的 `discovery.rs`；另 1 处在 `shadow-config/reload/report.rs`） |
+**NEW-4 详细分析**：`path_in_scope` 的元字符集合为 `['*','?','[',']']`（`skill.rs:131`），不含 `!`；`!test` 走裸前缀分支，按字面 component 比较，永不相等（`skill.rs:132-145`）。`parse_paths` 只用 `glob::Pattern::new` 判合法（`skill.rs:290-299`），而 `Pattern::new("!test")` 返回 `Ok`，故不会被拒。文档在 `skill.rs:139-143` 说「不要用」，但这不是强制；从 gitignore 迁移而来的用户会得到一个静默永不激活的 skill，与 086「no silent never-match」（正是 `parse_paths` 拒绝 `[` 的初衷）矛盾。**建议**：在 `parse_paths` 里对 `starts_with('!')` 的 pattern 直接返回 `InvalidValue`，与非法 glob 同等对待。
 
-生产实际是 171 定案的形态（`specs/shadow-171` 意图段：「本合约取 pi 形：skills 清单作为 `compose_system_prompt` **第六层（快照）**」）：清单在启动时一次性渲染进系统提示词（`cli/run.rs:2735` → `compose_session_prompt(..., &skills, ...)`），`<available_skills>` 块常驻稳定前缀——这与 005 的前缀稳定纪律是一致的，也正是 017 当年的「附件注入 user 轮」方案被换掉的原因。
+**NEW-5 详细分析**：`crates/shadow-skills/CLAUDE.md`「已知设计语义」仍写「**`allowed-tools` 解析未施加**……施加前是咨询性文本非安全属性」，而 `skill.rs:41-46` 明确「ENFORCED since contract 217」，spec 217 亦标注「已实现（2026-09-22）」。spec 017 的决策 bullet（`shadow-017-skills.spec.md:54`）同样停留在「暂不施加」。CLAUDE.md 是注入式指令文件，陈旧会误导后续改动。**建议**：更新 CLAUDE.md 该条为「217 已强制：激活期编排单点过滤，未激活不收窄」；017 决策 bullet 补一行修订注指向 217。
 
-于是 spec 017 现状：
+**NEW-8 详细分析**：`walker.flatten()` 静默丢弃遍历错误（`discovery.rs:221`），`files.len() >= MAX_ACTIVATION_SCAN_ENTRIES` 时 `break` 也无诊断（`discovery.rs:222-224`）。前者在权限异常时少收证据，后者在超大树上截断证据，二者都让 scoped skill 静默失活。**建议**：至少统计并上报一次「activation scan truncated at 50000 entries」/「walk error」诊断，复用 086 观测通道。
 
-| 017 文本 | 生产事实 |
-| --- | --- |
-| 意图：「skill 描述以附件注入 user 轮**而非静态 system prompt**」 | 清单就是静态 system prompt 的一层 |
-| 禁止做：「**不把 skill 描述写入静态 system prompt**」 | 生产正是这么做的 |
-| 已定决策：「`sentSkillNames` 去重防重发」「变更后 `resetSentSkillNames()` 让下一轮增量宣告新增/变更」 | 无增量注入，无去重状态 |
-| `Rule: injection` 两场景（`test_skill_listing_incremental_inject` / `test_skill_change_incremental_announce`） | 只覆盖死代码，且过滤名都能解析 → lifecycle 校验发现不了 |
+### P4
 
-仓库的合约纪律要求「动合约代码前先读其边界区，禁止做是绝对规则」，而这里出现的是**合约本身与实现相反却无人修订**。171 也没有回头修订 017（只在自己的意图段说明取 pi 形）。**建议**：像 017 自己 2026-09-12 那次修订一样原地修订——删掉「不把 skill 描述写入静态 system prompt」与「附件注入」两条，把 injection 规则改写为「清单作为 `compose_system_prompt` 的快照层（171）」，并把两个场景的过滤名指向生产测试；同时删掉 `manager.rs`（连同它的 6 个测试），或明确标注为「保留能力、当前无消费者」并加结构守卫防止误用（core 里已有「生产消费者」结构守卫的先例，如 `run.rs:8856-8873`）。
+| 编号 | 严重度 | 一句话 | 位置 |
+| --- | --- | --- | --- |
+| NEW-6 | P4 | `serde`/`serde_json` 未使用直接依赖；Cargo description 陈旧 | `crates/shadow-skills/Cargo.toml:11,23-24` |
+| NEW-7 | P4 | `normalize_path` 与 232 单源词法归一重复 | `shadow-core/src/tools/skillgate.rs:172-186` vs `shadow-protocol/src/pathing.rs:17` |
 
-### SK-3（P2）条件 skill（`paths`）未接线
+**NEW-6 详细分析**：全 crate `src/` grep 无 `serde`/`serde_json` 命中（`Skill` 仅 derive `Debug, Clone, PartialEq, Eq`），`Cargo.toml:23-24` 的两条直接依赖为死依赖；`description`（`Cargo.toml:11`）仍写 "skill_listing injection"，而注入通道已于 2026-09-21 删除。**建议**：删两条依赖、改写 description。
 
-`Skill::active_for` + `path_in_scope`（`skill.rs:66-100`）实现 gitignore 式的路径激活，9 处调用点全在 `tests.rs`（含 spec 场景 `test_conditional_skill_paths`）。生产清单不按 paths 过滤（`run.rs:2811` 只过滤 `model_invocable`）。PRD §8.3「条件 skill：`paths`（gitignore 式）使 skill 成为条件式——文件匹配才激活」与 017 的对应场景在生产不成立；用户写 `paths: [src/**]` 期待「只在碰 src 时激活」，实际是常驻清单。
+**NEW-7 详细分析**：`skillgate::normalize_path`（`skillgate.rs:172-186`）先 `cwd.join` 再做 `.`/`..` 字典序折叠；232 F-14 已把「词法归一」收敛为 `shadow_protocol::pathing::lexically_normalize`（`pathing.rs:17`）。两处对 `..` 越过根的钳位处理存在细节差异，未来若只修一处会造成激活匹配与其它路径判定分叉。**建议**：`cwd.join` 之后委托 `lexically_normalize`，只保留「相对→绝对」的 skillgate 专属部分。
 
-**建议**：要么接线（在装配清单时按当前 cwd/会话触及路径做一次过滤——注意这会让清单随会话变化，需与 005 的前缀稳定纪律对齐：更可能是「按 paths 决定是否进快照」而非每轮重算），要么把 `paths` 从 017/PRD 的字段表里摘掉。这类「解析了但从不生效」的字段在用户面最容易被误信。
+## 3. 性能优化建议
 
-### SK-4（P2）`allowed-tools` / `when_to_use` / `version` 零消费者
+- **P-1 预编译 glob pattern（收益最直接）**：`path_in_scope` 对每个 (skill, pattern, candidate) 组合都调用一次 `glob::Pattern::new`（`skill.rs:147`）。50k 文件 × 多 pattern × 多 scoped skill 会产生数十万次 pattern 编译（pattern 在解析期已校验合法，见 `skill.rs:290-299`）。建议在 `apply_path_activation` 内按 skill 一次性把 `paths` 编译为 `Vec<glob::Pattern>`，循环内只做 `matches_with`。证据：`discovery.rs:167-169` + `skill.rs:147`。
+- **P-2 走树产物与匹配的叉积**：`collect_tree_files` 先物化最多 5 万个 `PathBuf`（`discovery.rs:214-232`），再对每个 scoped skill 做线性 `any`（`skill.rs:81-87`）。当一个 scoped skill 永不匹配时，每个候选都全量重扫。建议改为「边走树边匹配」并在所有 scoped skill 都已满足证据时提前结束，或把候选按 component 建索引减少 `path_in_scope` 调用；至少把 `active_for_any` 的循环倒置为「对每个候选测所有 skill」以提升缓存局部性。
+- **P-3 去重的名字克隆**：`dedup_by_name` 用 `BTreeSet<String>` 并对每个 skill `clone` name（`discovery.rs:196-199`）。可改用 `HashSet<&str>`（借用 skill 名，免 clone）——注意 `retain` 借用冲突需两趟，收益较小但零分配。
+- **P-4 未受信面的重复 `read_dir`**：`discover()` 在未受信时跳过 `collect_dir`（`discovery.rs:76-81`），随后 `untrusted_skip_diagnostic` 又对同一批 `project_skill_dirs` 重新 `read_dir`（`discovery.rs:116-135`）。一次会话两次目录扫描，可接受；若调用密集可在同一次 `discover` 内合并统计。
 
-| 字段 | 解析 | 生产消费 |
+## 4. 易用性优化建议
+
+- **U-1 补上受信面的「未激活」诊断**：即 NEW-3，用户在受信仓库最容易误以为 `paths` 生效，却是静默消失。建议按 `skill`+scope 点名一次。
+- **U-2 多行 YAML 列表不支持且报错费解**：`parse_fields` 逐行 `split_once(':')`（`skill.rs:223-235`），标准 Agent Skills 中常见的块状列表（`paths:` 换行后 `  - src`）会命中 `- src` 无冒号 → `InvalidValue{field:"- src", detail:"expected key: value"}`。建议要么支持块状列表，要么把错误文案改成「`paths`/`allowed-tools` 只支持单行方括号列表」。
+- **U-3 `!` 取反应显式拒绝**：即 NEW-4，把它从「文档劝阻」升级为解析期错误，用户可立即纠错而非排障。
+- **U-4 清单截断对操作者不可见**：`MAX_SKILL_LISTING_LINES=50` 截断只在提示词内尾注 `[skills listing truncated]`（`shadow-core/src/prompt/mod.rs:502-510` 附近的 `push_truncation_note` + `SKILL_LISTING_TRUNCATION_NOTE`），`skills_layer_with_diagnostics` 不返回对应警告（`run.rs:3253-3271`）。建议像 memory 截断那样向 stderr 补一条 operator 可见的 warning。
+- **U-5 文档/Cargo 元数据陈旧**：`Cargo.toml:11` 与 CLAUDE.md（NEW-5）是操作者与后续 agent 的第一入口，应同步到 217 现实。
+
+## 5. 稳定性优化建议
+
+- **S-1 消除 reload 门控漂移**：即 NEW-1（P1），是当前唯一的会话内状态分叉源。修指纹即可，且顺带覆盖 `user-invocable` 的斜杠菜单刷新。
+- **S-2 走树失败与帽截断可观测**：即 NEW-8。静默少计证据会让「条件激活」在某些环境下表现不稳定（权限、超大仓库）。
+- **S-3 非仓库回退到文件系统根**：`project_skill_dirs` 在无 git 仓库时以 `filesystem_root` 为界向上收集（`discovery.rs:177-190,285-291`），理论上会把 `/` 或盘根下的 `.shadow/skills` 当作项目层。受信项目下这是可控的（需写盘根权限），但建议明确一个更近的边界或至少在诊断中提示收集到的 tier 路径，避免「系统级 skill 暗中进入项目层」。
+- **S-4 符号链接目录不被遍历**：`ignore::WalkBuilder` 默认 `follow_links(false)`（`discovery.rs:216-220`），若项目用 symlink 组织源码，匹配证据可能扫不到，scoped skill 静默失活。建议显式记录 `follow_links` 决策（用或不用），若启用需带环检测。
+- **S-5 统一词法归一单源**：即 NEW-7，避免 217 激活匹配与 232 路径判定各自演化。
+- **S-6 激活证据排除自身 `.shadow/skills`**：即 NEW-2，同时消除自证与「另一个 skill 的目录名恰好是某 scope」的偶发误激活。
+
+## 6. 通过的检查项
+
+- **红线与纪律**：`crates/shadow-skills/` 无 `unwrap()`/`todo!`/`unimplemented!`/`unsafe`/`#![allow]`/`#![expect]`（全目录 grep "NONE"）；无 SQLite；无向量/语义检索（激活仅由 `paths` 与显式调用决定）。
+- **单源纪律**：frontmatter 切分走 `shadow_frontmatter::split`（`skill.rs:213`）；列表值语法走 `parse_list`（`skill.rs:253,291`，agents 面同源 `agent.rs:260-262`）；布尔走 `parse_bool`（`skill.rs:255-268`）；git root 走 `shadow_protocol::git_repository_root`（`discovery.rs:5,178`）；清单渲染单点 `shadow_core::prompt::skill_listing_layer`（`run.rs:3354-3367`），CLI 不自拼。
+- **信任门控（080/159 语义族）**：项目层受 `if self.trusted` 约束（`discovery.rs:76-81`）；`global_dir=None` 结构跳过全局 tier 而非 CWD 相对替身（`discovery.rs:60-72,82-84`）；未受信不读树、不产生激活证据（`discovery.rs:157-166`）；测试 `tests.rs:232-266`。
+- **同名解析与条件激活在生产路径**：`discover()` 先激活过滤后 keep-first 去重（`discovery.rs:85-86`），项目层先收集整体胜出含门控（`discovery.rs:196-199`）；斜杠菜单与模型清单同过 `discover()`（`interactive.rs:8923-8947`、`run.rs:3298-3310`）。
+- **IO 可观测（086）**：目录级（`discovery.rs:246-251`）与 manifest 级（`discovery.rs:258-276`）失败均有诊断；未受信跳过提示单源 `untrusted_skip_diagnostic`（`discovery.rs:100-113`）。
+- **解析严格性**：缺 name/description、缺 frontmatter、非法布尔、非法 glob 各自报不同错误（`skill.rs:15-26,290-299`；`tests.rs:105-180`、`tests.rs:592-604`）。
+- **合约场景落地**：抽查 15 个 017/171/217 过滤名全部有对应测试（如 `test_project_skill_discovery`、`test_paths_activation_is_trust_gated`、`test_skills_snapshot_stable_within_session`、`test_allowed_tools_narrow_orchestration`、`test_subagent_does_not_inherit_activation`），无悬空。
+- **217 门控实现（旁证）**：`ActiveSkill::allows` 精确匹配、模式条目永不命中（`skillgate.rs:56-60`）；编排单点过滤 `skill_refusal_outcome`（`orchestrator.rs:55-78`）；子代理上下文不克隆 gate（`subagent/mod.rs:590-597`）。
+- **待核实**：未跑 `cargo clippy`/`cargo test`/`agent-spec lifecycle`，零警告零失败结论未在本轮独立验证（受并发 agent 与「不跑 cargo」纪律限制）。
+
+## 7. 建议优先级
+
+1. **NEW-1（P1）**：修 `fingerprint_skill` 覆盖 217 门控字段，消除 reload 静默漂移。
+2. **NEW-2（P3）**：激活证据排除 `.shadow/skills`，恢复条件语义正确性。
+3. **NEW-3（P3）**：受信面补 scoped skill 未激活诊断，对齐未受信面。
+4. **NEW-4（P3）**：解析期拒绝 `!` pattern，兑现 086 无静默永不命中。
+5. **P-1（性能）**：预编译 glob pattern，消除每候选重编译。
+6. **NEW-5（P3）**：同步 CLAUDE.md / spec 017 的 `allowed-tools` 状态。
+7. **NEW-8（P3）**：走树错误与帽截断补可观测诊断。
+8. **NEW-7（P4）**：`normalize_path` 委托 protocol 单源。
+9. **U-2 / U-4（易用性）**：块状列表错误文案、清单截断 operator 警告。
+10. **NEW-6（P4）**：清理未用依赖与陈旧 Cargo `description`。
+11. **S-3 / S-4（稳定性）**：非仓库回退边界与 symlink 决策显式化。
+
+## 8. 设计与实现差距（2026-10-04 补审）
+
+**一句话结论**：017/171 的项目层 + 全局层两级发现、同名解析、`paths` 条件激活、双门控与静态清单快照均已落地；`skill_listing` 增量注入是**已废弃面**（171 静态层原地替代、代码已删，仅 Cargo `description` 未回改）；marketplace 第三级 roadmap 零实现；另有两处文档未回改——PRD §8.3:677 与 crate `CLAUDE.md` 仍称 `allowed-tools`「未施加」，而 217 已强制。
+
+| 设计出处 | 设计要求 | 现状 | 差距类型 | 证据(file:line) |
+| --- | --- | --- | --- | --- |
+| PRD §8.3:672；017 spec:已定决策 | frontmatter 封闭字段集 `name`/`description`/`when_to_use`/`version`/`allowed-tools`/`paths`/`user-invocable`/`disable-model-invocation` | 全部解析（多词键中横线/下划线双拼写） | 一致 | `crates/shadow-skills/src/skill.rs:40-47,252-253`；`specs/shadow-017-skills.spec.md:21-27` |
+| PRD §8.3:672 | `argument-hint`/`arguments`/`model`/`context`/`agent`/`effort`/`shell`/`hooks` 为预留未解析 | 未知键静默忽略 | 一致（设计预留） | `doc/prd.md:672`；`crates/shadow-skills/src/skill.rs`（未知键忽略） |
+| PRD §8.3:673；017 spec:已定决策 | 发现 = 项目级 `.shadow/skills/`（cwd→git root）+ 全局 `~/.shadow/skills/` | 实现（trusted 门控项目层、全局层 Option 化） | 一致 | `crates/shadow-skills/src/discovery.rs:78-84` |
+| PRD §8.3:673；017 spec:同名解析 | 同名 skill 项目层整体胜出（含 `disable-model-invocation` 锁全局同名）；激活过滤先于去重 | 实现（keep-first 在 `apply_path_activation` 之后） | 一致 | `crates/shadow-skills/src/discovery.rs:85-87,153,196-199` |
+| PRD §8.3:676；017 spec:条件 skill | `paths` 非空时受信项目树一次走树，匹配才激活；无效 glob 解析期拒绝；未受信零树读 | 实现 | 一致 | `crates/shadow-skills/src/discovery.rs:153-170`；`crates/shadow-skills/src/skill.rs:290-299` |
+| PRD §8.3:674；171 spec（清单形态） | 清单由 `shadow-core::prompt::skill_listing_layer` 渲染为**静态**系统提示词快照层（171） | 实现；171 静态层**替代** 017 原「`skill_listing` 附件注入 user 轮 + `sentSkillNames` 去重」设计，增量注入类型已删除 | 一致（原设计已废弃） | `crates/shadow-core/src/prompt/mod.rs:475,76`；`crates/shadow-skills/src/lib.rs:7-9`；`specs/shadow-017-skills.spec.md:14-16,49` |
+| 017 spec:49（原注入设计删除后遗留） | 删除后 Cargo 元数据应同步 | `crates/shadow-skills/Cargo.toml` 的 `description` 仍写 "Agent Skills specification and skill_listing injection." | 文档未回改 | `crates/shadow-skills/Cargo.toml:11` |
+| PRD §8.3:677；017 spec:54 | `allowed-tools`「保留解析、暂不施加」（consultive） | 217 已于 2026-09-22 强制（激活边界 + 编排单点过滤 + wire v23）；PRD 与 crate `CLAUDE.md` 未回改 | 文档未回改 | `doc/prd.md:677`；`specs/shadow-217-skill-allowed-tools-enforcement.spec.md:13-14`；`crates/shadow-skills/src/skill.rs:40-41`；`crates/shadow-skills/CLAUDE.md:26-27`；`specs/shadow-017-skills.spec.md:54` |
+| PRD §8.6:703；inventory #6:23 | 发现 = 项目级 + 全局 + marketplace 分发（roadmap） | 仅项目级 + 全局级两级；marketplace 第三级零实现 | 未实现（roadmap） | `doc/prd.md:703`；`doc/prd-non-v1-inventory.md:23`；`crates/shadow-skills/src/discovery.rs:78-84` |
+
+### 明确 deferred / excluded（非差距）
+
+| 设计出处 | 设计面 | 性质 |
 | --- | --- | --- |
-| `allowed-tools` | ✅ | ❌（全仓 `skill.allowed_tools` 零命中；4 处 `.allowed_tools` 命中都是 `SubagentSpec`） |
-| `when_to_use` | ✅ | ❌（清单只渲染 name+description，`skill_listing_layer(&[(name, description)])`） |
-| `version` | ✅ | ❌ |
-
-`allowed-tools` 是安全相关的一条：Agent Skills 规范里它是 skill 激活期间的工具白名单，用户据此以为「这个 skill 只能读文件」，而 shadow 从不施加该限制——**承诺比实际更窄**，方向与 SK-1 相反但同属「字段面纸面化」。`when_to_use` 在 PRD/017 里是触发提示，171 的 pi 形清单也不用它，导致该字段完全没有出口。
-
-**建议**：`allowed-tools` 要么接线（激活期收窄工具集），要么从文档与 frontmatter 字段表里删除并在用户面明确「不支持」；`when_to_use`/`version` 同理。
-
-### SK-5（P2）全局 tier skill 无路径线索，模型取不到
-
-清单渲染（`core/prompt/mod.rs:344-372`）只有 `- {name}: {description}` 加两行指引（`core/prompt/texts.rs:166-168`）：
-
-> Use the read tool to load a skill's SKILL.md when the task matches its description.
-
-`Skill.source_path` 从不出现在提示里。对项目 skill，模型可以按 `.shadow/skills/<name>/SKILL.md` 猜；对全局 skill（`~/.shadow/skills/<name>/SKILL.md`），提示里没有任何线索，而 171 特意让全局 tier 在未受信项目里也保持可见（080/159 的信任语义族）。对照仓库其它清单的做法：instructions 的 header 带 `from {source_path}`（`instructions/loader.rs:182`），memory 索引行带 `(name.md)` 链接——**skills 是唯一不给定位线索的清单**。结果：全局 skill「被宣告但不可加载」。
-
-**建议**：在清单行里带上可解析的定位（如 `- {name}: {description} (read {source_path})`），或让指引说明全局目录的位置。注意清单是稳定前缀的一部分，改动需与 005 的字节稳定纪律一起评估（这属于一次性格式变更，不是每轮漂移）。
-
-### SK-6（P3）手写 FNV-1a 副本
-
-`manager.rs:112-119`：
-
-```rust
-let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-for byte in body.as_bytes() { hash ^= u64::from(*byte); hash = hash.wrapping_mul(0x0000_0100_0000_01b3); }
-```
-
-这正是 `shadow_protocol::fnv1a`（本 crate 已依赖 `shadow-protocol`）的实现。core 有一条结构守卫断言 core 内不存在 standalone fnv1a 定义（`core/agent/mod.rs:5177-5179`），但守卫范围不覆盖 shadow-skills → 副本存活。建议改为调用单源（若按 SK-2 删掉 `manager.rs`，此项自然消失）。
-
-### SK-7（P3）列表语法在 skills 与 agents 两面含义不同
-
-`shadow-skills::parse_list`（`skill.rs:203-228`）：无逗号时按**空白**切分，`paths: [src lib]` → 两个模式（有测试 `test_bare_scope_matches_any_depth_and_space_list_parses`）。
-`shadow-agents::list`（`agents/agent.rs:238-250`）：只按**逗号**切分，`tools: [read write]` → 一个条目 `"read write"`，与任何工具名都不匹配 → 子代理零工具（见 agents 报告的 AG-3）。
-
-同一份「方括号列表」语法在两处 frontmatter 里含义不同，且两处都静默。建议收敛为一个共享的列表解析（单源），并让无法解析的条目产生诊断。
-
-### SK-8（P3）「gitignore 式」声明过度承诺
-
-`path_in_scope`（`skill.rs:78-100`）分两支：
-
-- 无 glob 元字符：裸前缀匹配「本体 / 子树 / 任意深度的同名目录」——这条实现正确且有测试；
-- 含 glob 元字符：交给 `glob::Pattern::matches_path`。而 `glob` crate **不是 gitignore 语义**：不支持 `**` 递归、不支持 `!` 取反、`.` 开头文件的处理也不同。`paths: [**/*.rs]`、`paths: [!test]` 这类写法会静默失效（后者被当字面模式，永不匹配）。
-- 另外 `/docs`（gitignore 的前导斜杠=锚定根）会走「无元字符」支：`Path::new("/docs")` 与相对 candidate 既不等也不 `starts_with`，components 比较也永不相等 → **永不匹配且无任何提示**。Windows 上 gitignore 默认大小写不敏感，而这里是 `Path`/`glob` 的字节比较（大小写敏感），跨平台语义不同。
-
-建议：把文档从「gitignore 式」改成准确描述（「裸前缀 + 有限 glob」），或换用真正的 gitignore 匹配实现（仓库已依赖 `ignore` crate——`shadow-core` 的 grep 内核用的是 `ignore`/`grep-*`，语义一致性问题可以顺带解决）。
-
-### SK-9（P3）目录级 IO 失败静默
-
-`discovery.rs:62-66`：
-
-```rust
-let Ok(entries) = std::fs::read_dir(dir) else {
-    return;                       // 目录不可读 → 静默当空
-};
-```
-
-而 manifest 级失败**有**诊断（`discovery.rs:76-84`，注释明确引用 contract 086「reload IO observability」）。同一个函数里两种 IO 失败的处理不一致：`.shadow/skills/` 权限不对时用户零线索。对照 shadow-agents 的 `collect_dir`（连 manifest 级都静默，见 agents 报告 AG-4）——**本 crate 的做法是对的，应当推广到 agents**，只差把目录级也补上。
-
-### SK-10（P3）指纹覆盖不全
-
-`inject_skill_listing` 的指纹是 `name|description|body`（`manager.rs:76-82`）。frontmatter 里 `paths` / `allowed-tools` / `user-invocable` / `disable-model-invocation` / `when_to_use` / `version` 的变更**不触发重新宣告**。当前无生产影响（整块死代码），但若按 SK-2 复活该机制，这里必须先修——`disable-model-invocation` 从 true 改成 false 而清单不刷新，正是 SK-1 那类「锁不住」的翻版。
-
-## 通过的检查项
-
-- **红线核对**：无向量检索/语义匹配（`CLAUDE.md` 明确「激活只由 `paths` 与显式调用决定」，实现确实只有 `active_for` 与名字匹配）；无 SQLite；无 `unwrap()`/`todo!()`/`unimplemented!()`（`tests.rs:75` 的 `unwrap()` 在测试内，`expect` 均带说明）；无 `unsafe`；无 `#![allow]`；未放宽 lint。
-- **单源纪律（除 SK-6 外）**：frontmatter 切分走 `shadow_frontmatter::split`（`skill.rs:149`），未旁路；git root 探测走 `shadow_protocol::git_repository_root`（`discovery.rs:4`，2026-09-03 评审把本 crate 的私有 walk-up 副本删掉并入 protocol）；清单渲染单源在 `core::prompt::skill_listing_layer`（171 定案的唯一渲染点），CLI 不自拼。
-- **信任门控（080/159 的定案）**：`SkillLoader::new(cwd, Option<PathBuf>, trusted)`；`global_dir: None` 时**跳过全局 tier 而非回退 CWD 相对路径**（注释写明了 159 的冒充缺陷形态）；未受信项目不扫项目树但全局照常（有测试 `tests.rs:316-320` 覆盖「untrusted 项目 + None global = 零 skill」）；`trusted` 由 `Config::project_trusted()` 决定而非硬编码（080 修的缺陷保持修好状态）。
-- **发现顺序与边界**：从 cwd 逐级向上到 git root（含），项目层在前；`filesystem_root` 兜底非 git 目录；`manifest.exists()` + 读失败诊断正确处理 TOCTOU（注释显式说明「存在但读不了」必须上报）。
-- **解析严格性与错误面**：缺 `name`/`description`、缺 frontmatter、非法布尔分别报不同错误（`test_invalid_frontmatter_rejected`）；frontmatter 空白行跳过、非法行报错而非静默丢字段；CRLF 与 EOF 无尾换行都能解析（`test_crlf_frontmatter_parses`、`test_frontmatter_close_at_eof_without_trailing_newline`）——注意这些用例同样受 shadow-frontmatter FM-1（混合行尾吞正文）影响，本 crate 的样例都没覆盖正文含 `---` 的情形。
-- **门控字段的语义方向**：`user_invocable` 默认 true（`unwrap_or(true)`）、`disable_model_invocation` 默认 false——默认值方向与「不误伤」一致，且非法值报错而不是静默取默认。
-- **spec 过滤名**：6 个场景的过滤名与实现中的测试函数名全部对得上（无悬空），但其中 4 个指向的是死代码路径（SK-1/SK-2/SK-3）。
-
-## 建议优先级
-
-1. **SK-1**：唯一有安全含义的一条（项目的锁被全局双胞胎绕过），且修法直接——把同名解析放到生产清单/菜单路径上。
-2. **SK-2**：合约与实现相反的治理问题。先定「删 `manager.rs` 还是标注保留」，再原地修订 017（含那条与生产冲突的「禁止做」）——否则 017 会持续误导评审。
-3. **SK-3 / SK-4 / SK-5**：三处「字段/能力面纸面化」。建议一次性决定每个字段是接线还是摘除，别继续让 PRD/017 承诺它们。
-4. **SK-6**（随 SK-2 自然解决）、**SK-9**（把 agents 的同类缺陷一起修）、**SK-7 / SK-8 / SK-10**：收尾。
+| specs/shadow-171-...:100-106 排除范围 | Skill 专用调用工具（CC SkillTool）、按需发现提醒、清单动态预算与单条描述截断、MCP skills 并入清单 | 明确 excluded |
+| specs/shadow-017-skills.spec.md:14-16 | 原 `skill_listing` 增量注入 + `sentSkillNames` | 已废弃（被 171 静态快照层替代） |
+| doc/prd.md:703 | marketplace 分发第三级 | roadmap（主表已列） |
+| specs/shadow-017-skills.spec.md:禁止做 | 不在会话中期回灌磁盘 skill 变更 | 快照纪律约束，实现一致 |

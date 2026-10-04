@@ -81,8 +81,9 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
 <!-- lint-ack: decision-coverage — 由认证失败与限频余额两场景覆盖 -->
 - 反污染边界（PRD §7.6/033）：搜索结果与抓取正文一律先经
   shadow-sanitize::sanitize_for_model_context 清洗并以 wrap_for_model_context
-  加数据边界标注后进入 ToolOutput；SuspiciousContent 事件复用既有 report→event
-  单源，不自建第二套判定
+  加数据边界标注后进入 ToolOutput；可疑发现以 `[suspicious content stripped: …]`
+  前缀呈现在包裹块上（2026-10-04 批1修订：SuspiciousContent 会话事件零生产者
+  已退役，可观测面=前缀，033 同批）
 <!-- lint-ack: observable-decision-coverage — 由反污染边界场景覆盖 -->
 - web_fetch 行为：GET 仅接受 http/https scheme；重定向上限 5；**HTTP status
   先行**——非 2xx 立即返回 http error 分类（不读响应体，错误页不占带宽、
@@ -291,8 +292,9 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
     层级: 单元
   假设 mock 结果正文内嵌指令样式文本
   当 结果进入 ToolOutput
-  那么 文本先经清洗且输出携带数据边界标注，可疑内容路径触发既有
-  SuspiciousContent 事件单源
+  那么 文本先经清洗且输出携带数据边界标注，可疑发现以
+  `[suspicious content stripped: …]` 前缀可观测（2026-10-04 批1修订：
+  SuspiciousContent 事件退役，前缀即单源面）
 
 ### Rule: fetch-tool — 网页抓取行为
 
