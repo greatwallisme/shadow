@@ -185,7 +185,7 @@ checkpointing = true         # 文件快照与 /rewind（合约 193）；false �
 | 指标 | 基准环境 | 测量口径 |
 | --- | --- | --- |
 | 冷启动 < 300ms | Apple M3 (24GB) / Intel i7-13700K 二选一并记录 | 进程启动至 TUI 首帧可交互；`time` 实测，取 5 次中位数 |
-| 空闲内存 < 80MB | 同上 | 空闲会话 RSS（`/proc/<pid>/status` VmRSS / ps），无网络活动 |
+| 稳态内存 ≤ 50MB | 同上 | 会话稳态 RSS（`/proc/<pid>/status` VmRSS / ps），空闲与工作稳态同判，测量协议=shadow-233 profile soak |
 | 每请求框架开销 < 20ms | 同上 | mock provider 下单请求除模型网络外的框架处理耗时 |
 | 稳态命中率 ≥ 99% | provider 真机 + 录制转录 | §7.7 口径，CI 守卫断言 |
 

@@ -70,7 +70,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 
 | 维度 | 对齐对象 | shadow 的差异化承诺 |
 | --- | --- | --- |
-| 轻量 | pi | 单静态二进制，空闲内存 < 80MB，冷启动 < 300ms |
+| 轻量 | pi | 单静态二进制，稳态内存 ≤ 50MB，冷启动 < 300ms |
 | 极速 | pi / claude-code（基准） | 前缀纪律 + 缓存预热 + 压缩共享缓存，稳态缓存命中率 ≥ 99% |
 | 模块化 | 无对标 | core / provider / view / server / sdk 严格分层，全部可替换 |
 | 可扩展 | Claude Code | Rust 核心 + Lua 脚本 + Agent Skills + 自定义 Agents，配置与扩展**热加载** |
@@ -864,12 +864,12 @@ invalidationCauses: [...]                 # 归因诊断用
 | 指标 | 目标 | 状态 |
 | --- | --- | --- |
 | 冷启动到可交互 | < 300ms | 硬性 |
-| 空闲内存 | < 80MB | 硬性 |
+| 稳态内存 | ≤ 50MB | 硬性 |
 | 每请求框架开销（不含模型网络） | < 20ms | 硬性 |
 | 静态二进制体积 | 不设硬性门槛（尽力 < 30MB） | 宽松（体积放宽决策） |
 | **稳态缓存命中率** | **≥ 99%**（§7.0） | **硬性** |
 
-> **测量协议与基准环境**：基准 = 主流 M-series Mac / 同代 x86（具体机型入 HLD）；冷启动 = 进程启动至 TUI 首帧可交互；空闲内存 = 空闲会话 RSS（`/proc` / `ps` 口径）；框架开销 = mock provider 下单请求除模型网络外的框架处理耗时；缓存命中率 = §7.0 口径（按 §7.2 usage 字段映射）。
+> **测量协议与基准环境**：基准 = 主流 M-series Mac / 同代 x86（具体机型入 HLD）；冷启动 = 进程启动至 TUI 首帧可交互；稳态内存 = 会话稳态 RSS（空闲与工作稳态同判；测量协议=shadow-233 profile soak，`/proc` / `ps` 口径）；框架开销 = mock provider 下单请求除模型网络外的框架处理耗时；缓存命中率 = §7.0 口径（按 §7.2 usage 字段映射）。
 
 ### 13.2 多平台
 
@@ -965,7 +965,7 @@ invalidationCauses: [...]                 # 归因诊断用
 | 指标 | 验收线 |
 | --- | --- |
 | 冷启动 | < 300ms |
-| 空闲内存 | < 80MB |
+| 稳态内存 | ≤ 50MB |
 | 每请求框架开销 | < 20ms |
 | **稳态缓存命中率** | **≥ 99%**（定义见 §7.0） |
 | 零警告零错误 | 构建 + 全部测试 + CI 通过 |
@@ -1152,12 +1152,12 @@ entities:
     - id: REQ-SHADOW-005
       class: non_functional
       title: 内存占用
-      statement: 空闲内存占用小于 80MB。
+      statement: 稳态内存占用不高于 50MB（空闲与工作会话稳态同判）。
       priority: P0
       status: proposed
       scope: in
       acceptance_criteria:
-        - 空闲会话 RSS < 80MB（测量协议 §13.1）
+        - 稳态会话 RSS ≤ 50MB（测量协议=shadow-233 profile 机制）
       dependencies: []
       source_refs:
         - artifact_id: PRD-SHADOW-001

@@ -41,6 +41,8 @@ rust-version = "1.96"
 authors = ["greatwallisme"]
 
 [workspace.dependencies]
+mimalloc = "0.1.52"
+libmimalloc-sys = "0.1.49"
 base64 = "0.23.1"
 # Pure-Rust TLS for the single-source HTTP client (contract 081 revision): no
 # system OpenSSL — the same rustls + ring stack reqwest already pulls in.

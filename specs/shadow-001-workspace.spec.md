@@ -52,13 +52,13 @@ satisfies: [REQ-SHADOW-003, REQ-SHADOW-005]
   当 检查 release 目录下的构建产物
   那么 存在名为 shadow 的可执行文件
 
-场景: 空闲内存基线
+场景: 稳态内存基线
   测试:
-    过滤: test_idle_rss_under_80mb
+    过滤: test_idle_rss_under_50mb
     层级: 集成
-  假设 一个空闲会话
+  假设 一个稳态会话（空闲与工作稳态同判）
   当 按 /proc 或 ps 口径测量 RSS
-  那么 RSS 小于 80MB
+  那么 稳态 RSS 不高于 50MB
 
 场景: 三平台构建
   测试:

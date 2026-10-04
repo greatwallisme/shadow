@@ -17,6 +17,11 @@ name = "shadow"
 path = "src/main.rs"
 
 [dependencies]
+# Contract 233 (2026-10-04, user decision B): mimalloc's decay returns
+# arena pages the system allocator ratcheted up during concurrent
+# subagent waves (live-observed 441MB retained after work ended).
+mimalloc = { workspace = true }
+libmimalloc-sys = { workspace = true, features = ["extended"] }
 futures = { workspace = true }
 
 # PTY hangup detection (shadow-145, unix reader) and the e2e harness's

@@ -596,6 +596,10 @@ struct ReconState {
     has_tools: bool,
     reasoning: String,
     resolved: std::collections::HashSet<String>,
+    /// Injected-reminder bodies deferred while a tool run is open (the
+    /// contract-225 tail-injection discipline — see
+    /// [`ReconState::push_injected_user_deferred`]).
+    deferred_reminders: Vec<String>,
 }
 
 impl ReconState {
@@ -615,6 +619,31 @@ impl ReconState {
     fn push_injected_user(&mut self, content: &str) {
         self.flush_pending_assistant();
         self.push_stamped(shadow_provider::ChatMessage::text("user", content));
+    }
+
+    /// Lands one injected-reminder family body (172/174/184/160/204/180 plus
+    /// the 225 change notice). Inside an OPEN tool run the push defers: a
+    /// user message between the assistant's tool_calls and their tool
+    /// messages splits the contract-064 adjacency and the provider rejects
+    /// the resumed prefix outright (the 2026-10-04 upstream 400). The live
+    /// turn never produced that wire shape — the tail injection assembles at
+    /// the next request boundary, after the run's results — so the deferred
+    /// flush both restores the pairing and keeps the rebuilt prefix inside
+    /// the shapes the provider already accepted.
+    fn push_injected_user_deferred(&mut self, content: &str) {
+        if self.tool_calls.is_empty() {
+            self.push_injected_user(content);
+        } else {
+            self.deferred_reminders.push(content.to_owned());
+        }
+    }
+
+    /// Surfaces the reminders a closed tool run deferred (tail user
+    /// messages, the live assembly order).
+    fn drain_deferred_reminders(&mut self) {
+        for body in std::mem::take(&mut self.deferred_reminders) {
+            self.push_injected_user(&body);
+        }
     }
 
     /// The `from`-mode compaction transform (contract 199): the pending
@@ -784,6 +813,7 @@ pub(crate) fn reconstruct_messages_stamped(
         has_tools: false,
         reasoning: String::new(),
         resolved: resolved_call_ids(events),
+        deferred_reminders: Vec::new(),
     };
     // Contract 216 revision: fragments a mid-stream retry abandoned never
     // entered any provider context — the folds skip them so the rebuilt
@@ -797,6 +827,7 @@ pub(crate) fn reconstruct_messages_stamped(
         match &event.kind {
             EventKind::UserPrompt { text, images } => {
                 state.flush_pending_assistant();
+                state.drain_deferred_reminders();
                 if images.is_empty() {
                     state.push_stamped(shadow_provider::ChatMessage::text("user", text));
                 } else {
@@ -819,11 +850,7 @@ pub(crate) fn reconstruct_messages_stamped(
                 }
             }
             EventKind::Steer { instruction } => {
-                state.flush_pending_assistant();
-                state.push_stamped(shadow_provider::ChatMessage::text(
-                    "user",
-                    format!("[system instruction] {instruction}"),
-                ));
+                state.push_injected_user_deferred(&format!("[system instruction] {instruction}"));
             }
             // The injected reminder family replays verbatim through the
             // protocol's single dual-side accessor (the lazy 172 / todo 174 /
@@ -836,7 +863,7 @@ pub(crate) fn reconstruct_messages_stamped(
             // not named `*Injected`) falling into `_ => {}` here, and the
             // accessor's own doc forbids re-enumerating the family by hand.
             kind if let Some(content) = kind.injected_reminder_text() => {
-                state.push_injected_user(content);
+                state.push_injected_user_deferred(content);
             }
             EventKind::BashExec {
                 command,
@@ -873,14 +900,17 @@ pub(crate) fn reconstruct_messages_stamped(
         }
     }
     state.flush_pending_assistant();
+    state.drain_deferred_reminders();
     // Well-formedness invariant (contract 064): every assistant message that
     // carries tool calls is immediately followed by the tool messages
     // answering all of them. The resolution filter maintains this for any
-    // event tail; the debug assertion catches a future event shape that
-    // violates it instead of waiting for the next review round.
-    debug_assert!(
+    // event tail. The guard is a HARD assert in every profile: a release
+    // build once sent the broken history to the provider as an upstream 400
+    // (the debug_assert vanished exactly where the operator lived).
+    assert!(
         well_formed_tool_pairs(&state.messages),
-        "reconstructed messages must pair every assistant tool call with its results"
+        "reconstructed messages must pair every assistant tool call with its results; unpaired: {}",
+        unpaired_tool_calls(&state.messages)
     );
     (state.messages, state.seqs)
 }
@@ -1012,6 +1042,30 @@ pub fn well_formed_tool_pairs(messages: &[shadow_provider::ChatMessage]) -> bool
         }
     }
     true
+}
+
+/// The unpaired tool-call ids, in order — the diagnostic face of the
+/// contract-064 pairing invariant.
+#[must_use]
+pub fn unpaired_tool_calls(messages: &[shadow_provider::ChatMessage]) -> String {
+    let mut unpaired: Vec<String> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(calls) = &message.tool_calls
+            && !calls.is_empty()
+        {
+            let answered: std::collections::HashSet<&str> = messages[index + 1..]
+                .iter()
+                .take_while(|m| m.role == "tool")
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect();
+            for call in calls {
+                if !answered.contains(call.id.as_str()) {
+                    unpaired.push(call.id.clone());
+                }
+            }
+        }
+    }
+    unpaired.join(", ")
 }
 
 /// Parses the numeric suffix of a `turn-<n>` id.
@@ -5098,6 +5152,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_reconstruct_defers_change_notice_inside_tool_run() {
+        // Contract 225 + 064: a change notice RECORDED mid-tool-run (the
+        // event stream's emission order) must not replay as a user message
+        // between the assistant's tool_calls and their results — that split
+        // adjacency shipped an unpaired history to the provider as an
+        // upstream 400 (2026-10-04). The notice defers and surfaces after
+        // the run's last tool message: the live assembly shape.
+        let body = format!(
+            "{open}target.txt was modified, either by the user or by a linter.{close}",
+            open = shadow_instructions::REMINDER_OPEN,
+            close = shadow_instructions::REMINDER_CLOSE
+        );
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                    images: Vec::new(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "call_1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "echo" }),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::FileChangeNotice {
+                    path: "target.txt".to_owned(),
+                    content: body.clone(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "call_1".to_owned(),
+                    ok: true,
+                    tool_name: Some("bash".to_owned()),
+                    budget_kind: Some("inline".to_owned()),
+                    reference: shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+                    duration_ms: None,
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert!(
+            super::well_formed_tool_pairs(&messages),
+            "the notice must not split the tool-run adjacency: {}",
+            super::unpaired_tool_calls(&messages)
+        );
+        assert_eq!(
+            messages.len(),
+            4,
+            "prompt + assistant + tool + the deferred notice"
+        );
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(
+            messages[3].role, "user",
+            "the notice surfaces after the run's last tool message"
+        );
+        assert_eq!(
+            messages[3].content.as_deref(),
+            Some(body.as_str()),
+            "byte-for-byte replay of the deferred notice body"
+        );
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -7092,16 +7222,19 @@ mod tests {
         // The production path carries a built-in well-formedness assertion:
         // any future event shape violating the pairing invariant is caught at
         // reconstruction time, not by waiting for the next review (contract
-        // 064 structural guard).
+        // 064 structural guard). 2026-10-04: the guard upgraded from
+        // debug_assert to a HARD assert — a release build once sent the
+        // broken history to the provider as an upstream 400 because the
+        // debug_assert vanished exactly where the operator lived.
         let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
             .expect("run.rs readable");
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
             non_test.contains(
-                "debug_assert!(
+                "assert!(
         well_formed_tool_pairs"
             ),
-            "reconstruct_messages asserts the pairing invariant inline"
+            "reconstruct_messages asserts the pairing invariant inline (hard, all profiles)"
         );
     }
 
