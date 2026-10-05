@@ -767,3 +767,143 @@ fn test_dream_agent_tool_surface_restricted() {
         Some("bash-injection".to_owned())
     );
 }
+
+// ---------------------------------------------------------------------------
+// Third-party review 2026-10-05 (MEM-N3 / MEM-N8): durable writes, bounded
+// index reads, O(n) prune.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_store_writes_are_atomic_structural() {
+    // Batch-review pin (2026-10-05): the atomic-write discipline cannot be
+    // observed behaviorally on the success path (plain `fs::write` leaves
+    // no residue either), so the wiring is pinned structurally: both write
+    // faces route through `atomic_write`, and the prune is a head DRAIN,
+    // never a `remove(0)` shift loop.
+    let source = include_str!("lib.rs");
+    let append = source.find("pub fn append(").expect("append fn");
+    let capped = source
+        .find("pub fn write_index_capped(")
+        .expect("capped fn");
+    let capped_end = source[capped..]
+        .find("/// Lists topic files")
+        .expect("the next fn bounds the body");
+    let capped_body = &source[capped..capped + capped_end];
+    let append_body = &source[append..capped];
+    assert!(
+        append_body.contains("atomic_write(&topic"),
+        "the topic file write goes through atomic_write"
+    );
+    assert!(
+        capped_body.contains("atomic_write(&self.index_path()"),
+        "the index write goes through atomic_write"
+    );
+    assert!(
+        capped_body.contains("drain(..drop_total)"),
+        "the prune is a single head drain"
+    );
+    assert!(
+        !capped_body.contains("remove(0)"),
+        "the prune never shifts the tail per line"
+    );
+}
+
+#[test]
+fn test_append_leaves_no_staging_residue() {
+    // MEM-N3: the topic file and index are written through the atomic
+    // tmp+rename face — a completed append leaves no `.tmp` sibling beside
+    // the target, and the file is fully-formed (rename publishes complete
+    // bytes only).
+    let store = store();
+    store
+        .append(&entry("durable-topic", "hook", MemoryType::Project, "body"))
+        .expect("append");
+    let residue: Vec<_> = std::fs::read_dir(store.dir())
+        .expect("dir reads")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "no staging sibling survives a completed append: {residue:?}"
+    );
+    assert!(store.dir().join("durable-topic.md").exists());
+    assert!(store.index_path().exists());
+}
+
+#[test]
+fn test_oversized_index_cjk_cut_still_reads_lines() {
+    // Batch-review fix (2026-10-05): the byte cap cuts MID-CHARACTER on a
+    // CJK index — the former `read_to_string` turned that into InvalidData,
+    // an EMPTY read, and an `append` that wrote the empty index back
+    // (every topic line wiped). The lossy byte decode keeps the lines
+    // before the cut, and an append after the read preserves them.
+    let store = store();
+    let line = format!("- [主题]({}) — 中文描述钩子\n", "cjk-topic");
+    // The 1-byte prefix shifts the cap cut INTO a multi-byte character —
+    // an aligned cut lands between characters and never reproduces the
+    // InvalidData face this test exists for (the read_to_string sabotage
+    // stayed green until this offset was added).
+    let oversized = format!("x{}", line.repeat(2_000)); // ~78KB, cut mid-char
+    std::fs::write(store.index_path(), oversized).expect("writes");
+    let index = store.read_index();
+    assert!(
+        !index.is_empty(),
+        "the CJK index cut still yields the lines within the cap"
+    );
+    // The dangerous face: an append on top of the cut read must not wipe
+    // the previously indexed lines.
+    store
+        .append(&entry("after-cut", "hook", MemoryType::Project, "body"))
+        .expect("append");
+    let index = store.read_index();
+    assert!(
+        index.iter().any(|l| l.contains("after-cut")),
+        "the new line lands"
+    );
+    assert!(
+        index.len() > 1,
+        "the pre-cut lines survive the append (no empty-index wipe)"
+    );
+}
+
+#[test]
+fn test_oversized_index_read_is_bounded() {
+    // MEM-N8 read side: an externally oversized index does not load
+    // unboundedly — the reader stops at the write-side byte cap. The
+    // store is NOT required to behave as if the file were absent (the
+    // lines within the cap are real), only the load must be bounded.
+    let store = store();
+    let oversized = "x".repeat(super::INDEX_MAX_BYTES * 4);
+    std::fs::write(store.index_path(), oversized).expect("writes");
+    let index = store.read_index();
+    assert!(
+        index.iter().map(String::len).sum::<usize>() <= super::INDEX_MAX_BYTES * 2,
+        "the index read stops near the byte cap instead of loading 100KiB"
+    );
+}
+
+#[test]
+fn test_write_index_capped_prunes_oldest_first() {
+    // MEM-N8 write side: pruning a large input keeps the oldest lines'
+    // ORDER (the head drains first) and the result respects both caps.
+    // The O(n) complexity face is pinned structurally below (a behavioral
+    // probe at this size cannot tell a drain from a remove(0) loop).
+    let store = store();
+    let lines: Vec<String> = (0..INDEX_MAX_LINES * 5)
+        .map(|i| index_line(&format!("topic-{i:04}"), "hook"))
+        .collect();
+    let pruned = store.write_index_capped(&lines).expect("write");
+    assert_eq!(
+        pruned,
+        lines.len() - INDEX_MAX_LINES,
+        "excess lines are pruned oldest-first"
+    );
+    let index = store.read_index();
+    assert_eq!(index.len(), INDEX_MAX_LINES);
+    assert!(
+        index[0].contains("topic-0800"),
+        "the first surviving line is the oldest non-pruned one: {}",
+        index[0]
+    );
+}

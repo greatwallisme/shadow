@@ -117,6 +117,13 @@ pub struct SandboxRunReport {
 /// never grow unbounded with a chatty script (contract 227).
 const RUN_TERMINAL_DRAIN_CAP: usize = 2048;
 
+/// The write-side cap on the collected terminal buffer (third-party review
+/// 2026-10-05, lua L-2): the Collected sink stops buffering once this is
+/// spent, so a run that keeps writing cannot grow the host allocation
+/// between drains. Comfortably above the drain cap, so a well-behaved run
+/// never notices it.
+const TERMINAL_BUFFER_CAP: usize = 64 * 1024;
+
 /// The byte cap for the classified error message a run report carries
 /// (contract 227 review fix): a script raising `error(string.rep(...))` must
 /// not ride an unbounded string onto the wire, same shape as the terminal
@@ -695,8 +702,34 @@ fn install_shadow_with_sink(
                     .lock()
                     .map_err(std::sync::PoisonError::into_inner)
                     .map_err(|e| mlua::Error::external(e.to_string()))?;
-                guard.push_str(&text);
-                guard.push('\n');
+                // Write-side cap (third-party review 2026-10-05, lua L-2):
+                // the drain cap (RUN_TERMINAL_DRAIN_CAP) only bounds what a
+                // finished run hands over — without a bound HERE one run
+                // keeps appending until the deadline and the host buffer
+                // grows unboundedly between drains. The write is CLAMPED to
+                // the remaining room (batch-review fix: a single write of a
+                // 32 MiB string used to land whole, one check before the
+                // push admitted it); past the cap writes are dropped, and
+                // the drain face keeps the head, which is the readable part
+                // anyway.
+                let remaining = TERMINAL_BUFFER_CAP.saturating_sub(guard.len());
+                if remaining > 0 {
+                    // Whole text fits: take it all (the char-boundary walk
+                    // below yields a CHAR-START index and would silently
+                    // drop the final character on an ordinary fit).
+                    if text.len() <= remaining {
+                        guard.push_str(&text);
+                    } else {
+                        let boundary = text
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .take_while(|i| *i <= remaining)
+                            .last()
+                            .unwrap_or(0);
+                        guard.push_str(&text[..boundary]);
+                    }
+                    guard.push('\n');
+                }
                 Ok(())
             })?,
         )?;

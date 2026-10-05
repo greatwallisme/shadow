@@ -1397,7 +1397,7 @@ impl SubagentRuntime {
                 let subagent_id = origin.subagent_id.clone();
                 let origin = origin.clone();
                 sender.map(|sender| {
-                    tokio::spawn(async move {
+                    AbortOnDrop(tokio::spawn(async move {
                         let mut last_ts: Option<chrono::DateTime<chrono::Utc>> = None;
                         // 2026-09-26 review fix (AG-7 cursor revision): the
                         // strict-`<` ts cursor alone re-sends the same-ts
@@ -1465,15 +1465,13 @@ impl SubagentRuntime {
                                 }
                             }
                         }
-                    })
+                    }))
                 })
             } else {
                 None
             };
             let turn_outcome = child.run_turn().await;
-            if let Some(handle) = relay {
-                handle.abort();
-            }
+            drop(relay);
             match turn_outcome {
                 Ok(mut turn_events) => {
                     if turn_events
@@ -2055,6 +2053,21 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
         }
     }
     (hit, miss, completion, rounds)
+}
+
+/// A relay task's join handle that aborts the task when dropped (third-party
+/// review 2026-10-05, subagent N-1): a panicking or cancelled child exits
+/// through paths that never reach the explicit `abort()` after `run_turn`,
+/// and a bare `JoinHandle` drop only DETACHES the task — one leaked 100ms
+/// ticker per interrupted delegation. Wrapping the spawn makes the abort
+/// unconditional on every exit path; the explicit abort after a completed
+/// turn remains (same behavior, just the handle in a guard now).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A panic payload as a readable string (review fix F-5): the delegation

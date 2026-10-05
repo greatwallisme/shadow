@@ -3404,6 +3404,67 @@ async fn test_stale_notice_injected_at_next_turn_head() {
 }
 
 #[tokio::test]
+async fn test_turn_started_ts_not_earlier_than_stale_notice() {
+    // Third-party review 2026-10-05 (core-agent N5): TurnStarted's ts is
+    // sampled at the event itself, AFTER the stale-notice injections —
+    // under a system clock the notices' ts (clock.now() at injection) used
+    // to be able to land AFTER TurnStarted's, making the same turn's
+    // records non-monotonic. Discriminator: an ADVANCING clock makes the
+    // post-capture TurnStarted ts strictly greater than the pre-capture one
+    // would have been.
+    let (store, _guard) = guarded_store("stale-ts");
+    let provider = Arc::new(Scripted::new(vec![Scripted::quiet("done")]));
+    let (mut agent, registry, _context) =
+        assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut cfg = settings(1);
+    cfg.auto_extract = false;
+    let recaller = MemoryRecaller::new(
+        store,
+        cfg,
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    )
+    .with_interactive(true);
+    let notice = super::MemoryStaleNotice {
+        topics: vec!["user-role".to_owned()],
+        inner: "Background memory consolidation updated your memory directory: improved 1 \
+                memories."
+            .to_owned(),
+    };
+    recaller
+        .pending_stale
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(notice);
+    recaller
+        .note_user_prompt("a prompt with several words here")
+        .await;
+    recaller.observe(&agent, &quiet_turn_events(1, "x")).await;
+    let events = agent.run_turn().await.expect("the turn runs");
+    let reminder_ts = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::MemoryStaleReminder { .. } => Some(event.ts),
+            _ => None,
+        })
+        .expect("the stale reminder rides this turn");
+    let started_ts = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStarted { .. } => Some(event.ts),
+            _ => None,
+        })
+        .expect("the turn started");
+    assert!(
+        started_ts >= reminder_ts,
+        "TurnStarted's ts must not precede the stale notice's (same turn): \
+         started={started_ts} reminder={reminder_ts}"
+    );
+}
+
+#[tokio::test]
 async fn test_manual_dream_parks_stale_notice_on_real_rewrite() {
     // 97afaf5 review F13: the manual/exit body parks the model face when
     // the pass actually REWROTE topic files — keyed on the pre-pass /

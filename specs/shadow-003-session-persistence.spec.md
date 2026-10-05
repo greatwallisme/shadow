@@ -43,6 +43,10 @@ satisfies: [REQ-SHADOW-011]
 - 不引入 SQLite / 任何嵌入式数据库
 - 不覆盖既有事件（`append-only`）
 - 不在会话文件中记录明文凭据
+- [2026-10-05 批3修订 rollout N-1/N-3] facts 重扫写回的 stamp 取在扫描**之前**——
+  扫描期间并发 append 不再产出「陈旧内容+匹配 stamp」被严格面采信（旧 stamp 取在
+  扫描后；现在 stamp 描述扫描实际读到的状态，竞窗后下次严格读 miss 即重扫）；
+  header 首行读取加 1MiB 界——无换行的巨型单行文件不再整读入内存（超界=Corrupt）
 
 ## 完成条件
 

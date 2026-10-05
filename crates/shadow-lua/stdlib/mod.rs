@@ -11,7 +11,7 @@
 //! every tier; the privileged `process` and `http` modules only exist in a
 //! global-tier sandbox.
 
-mod fs;
+pub(super) mod fs;
 mod http;
 mod process;
 mod text;
@@ -33,17 +33,24 @@ pub(crate) fn install_shadow_modules(
     limits: &SandboxLimits,
 ) -> Result<(), SandboxError> {
     let root = Arc::new(root.to_path_buf());
-    shadow.set("fs", fs::install(lua, &root)?)?;
+    // Every blocking native face carries the sandbox timeout (third-party
+    // review L-1: the instruction hook cannot fire inside a native call, so
+    // fs/glob/compression were a deadline gap — the same discipline the
+    // privileged process/http modules already follow).
+    shadow.set("fs", fs::install(lua, &root, limits.timeout)?)?;
     shadow.set("path", util::install_path(lua)?)?;
     shadow.set("json", text::install_json(lua)?)?;
     shadow.set("regex", text::install_regex(lua)?)?;
-    shadow.set("glob", text::install_glob(lua, &root)?)?;
+    shadow.set("glob", text::install_glob(lua, &root, limits.timeout)?)?;
     shadow.set("time", util::install_time(lua)?)?;
     shadow.set("env", util::install_env(lua)?)?;
     shadow.set("terminal", util::install_terminal(lua)?)?;
     shadow.set("hashing", text::install_hashing(lua)?)?;
     shadow.set("strings", text::install_strings(lua)?)?;
-    shadow.set("compression", text::install_compression(lua)?)?;
+    shadow.set(
+        "compression",
+        text::install_compression(lua, limits.timeout)?,
+    )?;
     shadow.set("os", util::install_os(lua)?)?;
     if tier == SandboxTier::Global {
         // The privileged modules are bounded by the sandbox timeout too, so a

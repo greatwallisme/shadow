@@ -161,6 +161,11 @@ impl ClientHandler {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default exec deadline.
 const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
+/// The deadline one write_file call (stdin write + remote drain) is bounded
+/// by: the same value as the exec deadline today, now enforced as ONE bound
+/// over the whole call instead of only the drain (third-party review
+/// 2026-10-05, ssh SS-6).
+const WRITE_DEADLINE: Duration = Duration::from_mins(2);
 /// Hard cap on remote output collected into memory during one exec /
 /// read_file call (contract 120): past this the output is truncated with an
 /// explicit marker. The budget point lives inside the collection loop — a
@@ -169,6 +174,34 @@ const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
 pub const SSH_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 /// Marker appended when collected output is truncated at the cap.
 pub const SSH_TRUNCATED_MARKER: &str = "[truncated]";
+
+/// A task join handle that aborts on drop (batch-review fix, 2026-10-05):
+/// the `write_file` stdin writer is spawned detached — if the CALLER's
+/// future is dropped mid-await (an orchestrator timeout, a session cancel),
+/// the function never reaches its own unconditional `abort()`, and a bare
+/// `JoinHandle` drop only DETACHES the writer, which keeps pumping stdin
+/// past the call. Wrapping the handle makes the abort unconditional on
+/// every exit path, the same discipline the subagent relay guard pins.
+struct AbortOnDrop(tokio::task::JoinHandle<Result<(), String>>);
+
+impl AbortOnDrop {
+    /// Awaits the task through the guard: the write deadline races this
+    /// future, and the guard's Drop covers the caller-cancelled path where
+    /// the await never completes.
+    async fn join(&mut self) -> Result<(), String> {
+        let join = async { (&mut self.0).await };
+        match join.await {
+            Ok(outcome) => outcome,
+            Err(join_error) => Err(join_error.to_string()),
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Resolves when `deadline` arrives; pends forever when `None` (the
 /// pre-latch phase — the grace timer only runs after the cap latched).
@@ -552,6 +585,22 @@ impl SshSession {
     /// Propagates [`SshError::Exec`] when `path` is empty, on pipeline
     /// failure, or on verification mismatch.
     pub async fn write_file(&self, path: &str, contents: &str) -> Result<(), SshError> {
+        self.write_file_bounded(path, contents, WRITE_DEADLINE)
+            .await
+    }
+
+    /// The bounded body behind [`Self::write_file`] (third-party review
+    /// 2026-10-05, ssh SS-6): `deadline` bounds the WHOLE call — stdin
+    /// write AND remote drain race it, and the write task is aborted
+    /// unconditionally on the way out, so no writer outlives the call.
+    /// The test surface passes a short deadline; production passes
+    /// [`WRITE_DEADLINE`].
+    pub async fn write_file_bounded(
+        &self,
+        path: &str,
+        contents: &str,
+        deadline: Duration,
+    ) -> Result<(), SshError> {
         if path.is_empty() {
             // Same immediate rejection as read_file (contract 120).
             return Err(SshError::Exec("empty remote path".to_owned()));
@@ -570,7 +619,7 @@ impl SshSession {
         let writer = writer_half.make_writer();
 
         let contents_bytes = contents.as_bytes().to_owned();
-        let write_task = tokio::spawn(async move {
+        let mut write_task = AbortOnDrop(tokio::spawn(async move {
             let mut writer = writer;
             let outcome = async {
                 writer
@@ -585,10 +634,10 @@ impl SshSession {
             .await;
             drop(writer);
             outcome
-        });
+        }));
 
         let mut status = None;
-        let drain = tokio::time::timeout(EXEC_TIMEOUT, async {
+        let drain = tokio::time::timeout(deadline, async {
             loop {
                 match reader.wait().await {
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
@@ -602,25 +651,45 @@ impl SshSession {
                 }
             }
         });
-        let (drain_result, write_result) = tokio::join!(drain, write_task);
+        // Both faces are bounded by the SAME deadline (third-party review
+        // 2026-10-05, ssh SS-6/SS-N3): the write task rode the join with no
+        // timeout of its own, so a stalled stdin write stretched the call
+        // past the exec deadline with no bound — and, on a cancel, dropping
+        // the join handle only DETACHED the writer, which kept writing past
+        // the call. Now the writer races the same EXEC_TIMEOUT and the
+        // handle is ABORTED unconditionally below: the whole call stays
+        // inside one deadline and no writer outlives it.
+        let (drain_result, write_result) =
+            tokio::join!(drain, tokio::time::timeout(deadline, write_task.join()),);
+        // Unconditional abort (SS-N3): a completed task ignores it; a task
+        // that outlived one of the two deadlines above is torn down here —
+        // and the AbortOnDrop guard covers the caller-cancelled path where
+        // this line is never reached at all.
+        write_task.0.abort();
         if drain_result.is_err() {
-            // Drain timed out but the write side is joined, so no writer
-            // outlives this call; the channel tears down with the function.
-            // Attach the stdin state so callers can distinguish a partial
-            // write from a clean cancel (the error Display carries it into
-            // the session event stream, contract 030).
+            // Drain timed out. Attach the stdin state so callers can
+            // distinguish a partial write from a clean cancel (the error
+            // Display carries it into the session event stream, contract
+            // 030).
             let write_note = match write_result {
                 Ok(Ok(())) => ", stdin fully written".to_owned(),
                 Ok(Err(e)) => format!(", stdin write state: {e}"),
-                Err(_) => ", stdin write task lost".to_owned(),
+                Err(_) => ", stdin write timed out".to_owned(),
             };
             let mut message = SshError::Timeout.to_string();
             message.push_str(&write_note);
             return Err(SshError::Exec(message));
         }
-        write_result
-            .map_err(|e| SshError::Exec(format!("stdin write task: {e}")))?
-            .map_err(|e| SshError::Exec(format!("stdin write: {e}")))?;
+        match write_result {
+            // The write face itself timed out (drain finished first).
+            Err(_) => {
+                return Err(SshError::Exec(format!(
+                    "stdin write exceeded the {deadline:?} deadline"
+                )));
+            }
+            Ok(Err(e)) => return Err(SshError::Exec(format!("stdin write: {e}"))),
+            Ok(Ok(())) => {}
+        }
         if status != Some(0) {
             return Err(SshError::Exec(format!(
                 "write to {path} failed with status {status:?}"

@@ -9,7 +9,6 @@
 
 use shadow_provider::ChatMessage;
 
-use super::keep_region;
 use crate::prompt::texts::COLLAPSE_MARKER;
 
 /// How many requests one span summary may use (contract 200): three
@@ -183,7 +182,9 @@ pub fn collapse_span_candidates(messages: &[ChatMessage]) -> Vec<(usize, usize)>
     // The keep region is selected from the tail; its OLDEST member sits at
     // `len - kept_len` or later, so a span ending at or below that index can
     // never overlap a kept message (the conservative boundary).
-    let keep_start = messages.len().saturating_sub(keep_region(messages).len());
+    let keep_start = messages
+        .len()
+        .saturating_sub(crate::compaction::keep_region_count(messages));
     let mut candidates = Vec::new();
     // Only the AGED groups stage: the newest COLLAPSE_AGE_ROUNDS groups stay
     // verbatim whatever their size.
@@ -353,7 +354,9 @@ mod tests {
         messages.extend(tool_round("d", "ok"));
         messages.push(ChatMessage::text("user", "latest"));
         let candidates = collapse_span_candidates(&messages);
-        let keep_start = messages.len().saturating_sub(keep_region(&messages).len());
+        let keep_start = messages
+            .len()
+            .saturating_sub(crate::compaction::keep_region_count(&messages));
         for (start, end) in &candidates {
             assert!(
                 *end <= keep_start,

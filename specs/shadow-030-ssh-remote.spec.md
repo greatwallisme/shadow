@@ -26,6 +26,12 @@ satisfies: [REQ-SHADOW-016]
 - 不在磁盘落盘 SSH 口令
 - 不把远端命令绕过权限审批
 - 不硬编码平台特定 SSH 实现
+- [2026-10-05 批3修订 ssh SS-6/SS-N3] `write_file` 全调用（stdin 写+远端排水）受
+  单一 deadline 界定（WRITE_DEADLINE，现值同 exec 2min）：写任务同跑该 deadline、
+  join 后无条件 abort，且写任务经 abort-on-drop guard 包裹——调用方 future 被丢弃
+  （orchestrator 超时/会话取消）时写任务同样被摘除，最坏耗时<=1×deadline 且写任务
+  任何退出路径都不越界存活；判别测试=短 deadline 注入下 Stalling mock 携 deadline
+  错误面在秒级内返回（<2s 断言，旧无界 join 需 2min）
 
 ## 完成条件
 

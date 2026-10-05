@@ -1963,19 +1963,25 @@ impl SessionStore {
     }
 
     /// The ONE full-scan rebuild behind every facts face (contract 194
-    /// review fix): scans the jsonl and writes the result back, stamping it
-    /// with a stat taken AFTER the scan — a concurrent append during the
-    /// scan must never leave the writeback born stale (a stale-born stamp
-    /// would miss on its very next read and pay another full scan). The
-    /// error vocabulary (`TooLarge` / `Corrupt` / I/O) stays the callers'.
+    /// review fix): scans the jsonl and writes the result back. The stamp
+    /// is taken BEFORE the scan (third-party review 2026-10-05, rollout
+    /// N-1): the former post-scan stat paired the SCANNED content with a
+    /// stamp describing a LATER state of the file — a concurrent append
+    /// landing between the two produced a sidecar carrying stale facts and
+    /// a matching stamp, which every strict face then accepted as
+    /// authoritative. A pre-scan stamp describes what the scan actually
+    /// read: an append racing the scan leaves the stamp behind the file, so
+    /// the next strict read misses and rescans — one wasted scan instead of
+    /// silently serving stale facts. The error vocabulary (`TooLarge` /
+    /// `Corrupt` / I/O) stays the callers'.
     fn scan_facts_writeback(
         &self,
         session_id: &str,
         path: &Path,
         fork_point: Option<u64>,
     ) -> Result<FactsFile, SessionError> {
-        let scanned = read_list_facts(session_id, path)?;
         let stamp = Self::file_stamp(path).unwrap_or_default();
+        let scanned = read_list_facts(session_id, path)?;
         let file = facts_file_from_facts(&scanned, fork_point, stamp);
         self.write_facts(session_id, &file);
         Ok(file)
@@ -2525,18 +2531,32 @@ fn collapse_prompt_text(text: &str) -> String {
 /// probes, so neither walks the whole JSONL (contract 046
 /// single-first-line discipline).
 fn read_header_line(path: &Path) -> Result<String, SessionError> {
+    // The header line is bounded (third-party review 2026-10-05, rollout
+    // N-3): `read_line` is unbounded, so a file with no newline at all —
+    // one giant line — would stream the WHOLE file into this String before
+    // any size gate had a chance to run. The header is a small JSON object;
+    // a first line past the bound is a malformed header (or an attack
+    // shape), either way unreadable as a header.
+    const HEADER_LINE_MAX_BYTES: u64 = 1024 * 1024;
     let file = fs::File::open(path).map_err(|source| SessionError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut reader = BufReader::new(file);
+    let reader = BufReader::new(file);
     let mut first = String::new();
-    reader
+    let mut bounded = reader.take(HEADER_LINE_MAX_BYTES);
+    bounded
         .read_line(&mut first)
         .map_err(|source| SessionError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+    if first.len() as u64 >= HEADER_LINE_MAX_BYTES && !first.ends_with('\n') {
+        return Err(SessionError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("header line exceeds the {HEADER_LINE_MAX_BYTES}-byte bound"),
+        });
+    }
     Ok(first.trim_end().to_owned())
 }
 
@@ -8171,6 +8191,91 @@ mod tests {
             summaries[0].title.as_ref().expect("forged title").title,
             "forged 99",
             "the title comes from the cache too"
+        );
+    }
+
+    #[test]
+    fn test_facts_writeback_stamp_precedes_scan() {
+        // Third-party review 2026-10-05 (rollout N-1): the writeback stamp
+        // describes what the scan READ, not the file after the scan — a
+        // concurrent append between the two must NOT produce a sidecar
+        // whose stamp matches the newer file (that sidecar would be
+        // accepted as authoritative with stale contents). Structural
+        // ordering: the stat call precedes read_list_facts in the source.
+        let source = include_str!("store.rs");
+        let flat: String = source.split_whitespace().collect();
+        // Anchor INSIDE this one function: a file-wide first-find matched
+        // needle-shaped code anywhere (the sabotage red-run proved the
+        // guard could stay green while the bug was back).
+        let body_start = flat
+            .find("fnscan_facts_writeback(")
+            .expect("the writeback fn exists");
+        let body = &flat[body_start..];
+        let stamp = body
+            .find("letstamp=Self::file_stamp(path).unwrap_or_default();")
+            .expect("the pre-scan stamp");
+        let scan = body
+            .find("letscanned=read_list_facts(session_id,path)?;")
+            .expect("the scan call");
+        let write = body
+            .find("self.write_facts(session_id,&file)")
+            .expect("the writeback");
+        assert!(
+            stamp < scan && scan < write,
+            "stamp precedes scan precedes writeback"
+        );
+    }
+
+    #[test]
+    fn test_header_line_reader_is_bounded_structural() {
+        // Batch-review fix (2026-10-05): through `session_summaries` the
+        // error class is unobservable (a newline-free giant line hides the
+        // row under the OLD unbounded reader too — it failed the header
+        // JSON parse the same way), so the behavioral test above cannot
+        // discriminate. This pin can: the reader must use `take` with the
+        // header bound, INSIDE `read_header_line`.
+        let source = include_str!("store.rs");
+        let flat: String = source.split_whitespace().collect();
+        let fn_start = flat
+            .find("fnread_header_line(path:&Path)")
+            .expect("the header reader exists");
+        let fn_end = flat[fn_start..]
+            .find("fnread_header_json")
+            .expect("the next fn bounds the body");
+        let body = &flat[fn_start..fn_start + fn_end];
+        assert!(
+            body.contains(".take(HEADER_LINE_MAX_BYTES)"),
+            "the header reader is bounded by the take() cap"
+        );
+        assert!(
+            !body.contains("read_to_string"),
+            "the header reader never loads unbounded"
+        );
+    }
+
+    #[test]
+    fn test_header_line_bounded_on_newline_free_file() {
+        // Third-party review 2026-10-05 (rollout N-3): a file with no
+        // newline at all — one giant line — must not stream into the
+        // header reader. The bounded reader errors as Corrupt instead of
+        // loading the whole file.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        // Overwrite the session file with a single line far past the
+        // header bound.
+        let path = root.join(&id).with_extension("jsonl");
+        let giant = "x".repeat(2 * 1024 * 1024);
+        std::fs::write(&path, giant).expect("writes the giant line");
+        // The list face must not blow up reading it: the row degrades or
+        // hides, bounded either way.
+        let summaries = store.session_summaries();
+        let row = summaries.iter().find(|s| s.session_id == id);
+        assert!(
+            row.is_none_or(|r| r.degraded.is_some()),
+            "the newline-free file never lists as a healthy session: {row:?}"
         );
     }
 

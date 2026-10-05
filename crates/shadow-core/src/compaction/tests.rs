@@ -8,8 +8,8 @@ use shadow_provider::ChatMessage;
 use super::{
     CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
     SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
-    estimate_tokens_messages, is_compacted_marker, keep_region, notify_compaction,
-    session_summary_path, summary_message, truncate_tokens,
+    estimate_tokens_messages, is_compacted_marker, keep_region, keep_region_count,
+    notify_compaction, session_summary_path, summary_message, truncate_tokens,
 };
 use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
@@ -1415,6 +1415,35 @@ async fn test_recent_messages_kept_verbatim_within_budget() {
     }
     // And they sit AFTER the summary, chronological order preserved.
     assert!(is_summary_message(&outcome.messages[0]));
+}
+
+#[test]
+fn test_keep_region_count_matches_region_len() {
+    // Third-party review 2026-10-05 (compaction C-7): the clone-free
+    // counter must agree with the real region's length over mixed
+    // conversations — including a boundary message that only partially
+    // fits (it counts: it enters the region truncated).
+    let sized = |i: usize| ChatMessage::text("user", format!("msg{i} ").repeat(1_600));
+    let mut conversation: Vec<ChatMessage> = (0..13).map(sized).collect();
+    // Harness noise interleaved: ineligible, never counted by either face.
+    conversation.push(ChatMessage::text(
+        "assistant",
+        "[tool result noise body]".to_owned(),
+    ));
+    assert_eq!(
+        keep_region_count(&conversation),
+        keep_region(&conversation).len(),
+        "the clone-free counter matches the real region"
+    );
+    // Boundary-truncation case: the boundary message counts.
+    let oversized = ChatMessage::text("user", format!("old {}", "a".repeat(76_000)));
+    let boundary = ChatMessage::text("assistant", format!("mid {}", "b".repeat(72_000)));
+    let newest = ChatMessage::text("user", format!("new {}", "c".repeat(4_000)));
+    assert_eq!(
+        keep_region_count(&[oversized, boundary, newest]),
+        3,
+        "the boundary message counts even though it enters truncated"
+    );
 }
 
 #[test]

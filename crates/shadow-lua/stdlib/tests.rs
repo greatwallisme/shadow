@@ -686,3 +686,179 @@ fn test_http_error_url_prefixed_once() {
         "the URL prefix lands exactly once: {message}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Third-party review 2026-10-05 (L-1 / LU-4): every blocking native face
+// carries the sandbox deadline — the instruction hook cannot fire inside a
+// native call, so the wall clock must be checked by the call itself.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn test_fs_read_fifo_hits_native_deadline() {
+    // L-1: a FIFO in the sandbox root fed by a live writer must trip the
+    // NATIVE deadline (the instruction hook cannot fire during the read).
+    // The error is the native-call timeout face, not a VM instruction
+    // timeout, and the sandbox returns instead of hanging forever.
+    let (root, _guard) = temp_root();
+    let fifo = root.join("flood.pipe");
+    std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    let writer_path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&writer_path) else {
+            return;
+        };
+        // A SLOW writer: the deadline must fire while the byte cap is far
+        // away — the point of L-1 is the wall clock, not a size proxy.
+        let chunk = [b'x'; 8192];
+        loop {
+            if std::io::Write::write_all(&mut file, &chunk).is_err() {
+                return; // the reader closed the pipe: done
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(400),
+        ..SandboxLimits::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    let started = std::time::Instant::now();
+    let result = sandbox.eval(r#"shadow.fs.read_file("flood.pipe")"#);
+    let elapsed = started.elapsed();
+    let error = match result {
+        Err(error) => error,
+        Ok(value) => panic!("the endless FIFO read returned {value:?}"),
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("sandbox timeout exceeded"),
+        "the native deadline face fires: {text}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the deadline (400ms) bounds the read well before any outer guard: {elapsed:?}"
+    );
+    drop(writer);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fs_read_file_over_cap_refused() {
+    // LU-4: the Rust-side read allocation is capped — an over-cap regular
+    // file is refused from its METADATA without any read.
+    let (root, _guard) = temp_root();
+    let big = root.join("big.txt");
+    std::fs::write(&big, b"placeholder").expect("writes");
+    // Grow the file past the cap without materializing 64MiB in the test:
+    // setext-style hole is not portable, so write real bytes.
+    let cap = 64 * 1024 * 1024;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .expect("opens");
+    file.set_len(cap + 1).expect("file grows past the cap");
+    drop(file);
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    let error = sandbox
+        .eval(r#"shadow.fs.read_file("big.txt")"#)
+        .expect_err("the over-cap read is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("read cap"),
+        "the cap face names itself: {text}"
+    );
+}
+
+#[test]
+fn test_gzip_decompress_bomb_capped() {
+    // LU-4: a decompression bomb's OUTPUT allocation sits outside the Lua
+    // memory ceiling — the decompress face stops at the shared read cap.
+    // The bomb's compressed input is built Rust-side and injected as a
+    // global, exactly the shape an attacker needs: ~100 KiB of compressed
+    // bytes decompressing past 64 MiB, comfortably inside the Lua memory
+    // ceiling at every step except the capped output.
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let zeros = vec![0_u8; 1024 * 1024];
+    for _ in 0..70 {
+        std::io::Write::write_all(&mut encoder, &zeros).expect("writes");
+    }
+    let bomb = encoder.finish().expect("finishes");
+    assert!(
+        bomb.len() < 1_000_000,
+        "zeros compress tiny ({})",
+        bomb.len()
+    );
+    // Inline the compressed bytes as a Lua number table (the Vec<u8>
+    // parameter's Lua shape — the same shape `gzip_compress` hands back,
+    // which is what makes the round-trip test work). A ~70 KiB payload is
+    // a ~250 KiB script: no Lua memory pressure anywhere before the
+    // capped Rust-side output allocation.
+    let literal: String = bomb
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!("return shadow.compression.gzip_decompress({{{literal}}})");
+    let error = sandbox
+        .exec(&script)
+        .expect_err("the bomb exceeds the output cap");
+    assert!(
+        error.to_string().contains("cap"),
+        "the decompress cap names itself: {error}"
+    );
+}
+
+#[test]
+fn test_structural_native_faces_carry_deadline() {
+    // The L-1 class invariant, pinned structurally: no stdlib source keeps
+    // an unbounded blocking read face. `read_to_string` is the banned shape
+    // (an atomic read cannot be deadline-checked); every blocking native
+    // face must go through the Deadline helper. process/http were already
+    // deadline-bounded (077); this guard covers fs/glob/compression.
+    let fs_source = include_str!("fs.rs");
+    assert!(
+        !fs_source.contains("read_to_string"),
+        "fs.rs must not use the unbounded atomic read shape"
+    );
+    assert!(
+        fs_source.matches("Deadline::new").count() >= 3,
+        "read_file/list_dir/write_file each arm their own deadline"
+    );
+    let text_source = include_str!("text.rs");
+    assert!(
+        !text_source.contains("read_to_string"),
+        "text.rs must not use the unbounded atomic read shape"
+    );
+    // The glob loop checks the deadline INSIDE the iteration.
+    let glob_call = text_source.find("glob::glob(").expect("the glob call site");
+    let glob_check = text_source[glob_call..]
+        .find("deadline.check()")
+        .expect("the loop re-checks the deadline");
+    let glob_end = text_source[glob_call..]
+        .find("matches.sort()")
+        .expect("the loop end");
+    assert!(
+        glob_check < glob_end,
+        "the deadline check lives inside the glob iteration"
+    );
+    // gzip_decompress re-checks the deadline inside its output loop.
+    let decode_call = text_source
+        .find("GzDecoder::new")
+        .expect("the decoder call site");
+    let decode_check = text_source[decode_call..]
+        .find("deadline.check()")
+        .expect("the decompress loop re-checks the deadline");
+    let decode_end = text_source[decode_call..]
+        .find("String::from_utf8(out)")
+        .expect("the decompress loop end");
+    assert!(
+        decode_check < decode_end,
+        "the deadline check lives inside the decompress loop"
+    );
+}

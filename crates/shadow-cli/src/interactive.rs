@@ -12943,6 +12943,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             follow: false,
+            wrapped_rows_memo: None,
         });
         if let Some(panel) = model.subagent_view.as_mut() {
             panel.scroll = 3;

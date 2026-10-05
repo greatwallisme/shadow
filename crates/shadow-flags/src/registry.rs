@@ -294,12 +294,18 @@ impl FlagState {
                 name: name.to_owned(),
             });
         }
-        // Compute `from` while holding the write lock so a concurrent toggle of
-        // the same flag cannot record a stale pre-flip value.
+        // The value write and the ledger push share ONE critical section
+        // (third-party review 2026-10-05, flags NF-5): the former released
+        // the values lock before acquiring the changes lock, so two
+        // concurrent flips of the same flag could commit B's value first
+        // and A's ledger line first — the ledger then read B→B (a phantom
+        // empty flip) and the recorded order diverged from the value
+        // order. Holding values across the ledger push serializes same-flag
+        // flips; `changes` is taken second, the same order every other
+        // reader of the pair uses, so no deadlock is possible.
         let mut values = self.values.write().expect("flag values lock not poisoned");
         let from = values.get(name).copied().unwrap_or(def.default);
         values.insert(name.to_owned(), value);
-        drop(values);
         let mut changes = self
             .changes
             .write()
@@ -518,6 +524,54 @@ mod tests {
         // value (false), and the last entry is flip 299 (odd index → false).
         assert!(!changes[0].from && changes[0].to);
         assert!(!changes[super::CHANGES_CAP - 1].to);
+    }
+
+    #[test]
+    fn test_concurrent_same_flag_flips_keep_ledger_order_consistent() {
+        // Third-party review 2026-10-05 (flags NF-5): value commit and
+        // ledger push share one critical section — two threads flipping the
+        // SAME flag cannot land value-order and ledger-order differently
+        // (the old order produced phantom from==to entries and a ledger
+        // that disagreed with the values map). Every recorded change must
+        // chain from the previous `to`, and the last entry's `to` must
+        // equal the current value.
+        use std::sync::Arc as StdArc;
+        let registry = StdArc::new(FlagRegistry::builtin());
+        let state = StdArc::new(FlagState::new(registry));
+        let now = fixed_now();
+        let handles: Vec<_> = (0..4)
+            .map(|thread| {
+                let state = StdArc::clone(&state);
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let value = (thread + round) % 2 == 0;
+                        state
+                            .set("beta-parallel-orchestrator", value, now)
+                            .expect("toggles");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("threads join");
+        }
+        let changes = state.changes();
+        // The ledger is capped, so inspect only the retained window — but
+        // every retained entry must CHAIN: each `from` equals the previous
+        // entry's `to` (no phantom self-flips, no reorder).
+        for pair in changes.windows(2) {
+            assert_eq!(
+                pair[0].to, pair[1].from,
+                "the ledger chains (no reorder, no phantom flips)"
+            );
+        }
+        if let Some(last) = changes.last() {
+            let current = state.is_enabled("beta-parallel-orchestrator");
+            assert_eq!(
+                last.to, current,
+                "the ledger's tail matches the committed value"
+            );
+        }
     }
 
     #[test]

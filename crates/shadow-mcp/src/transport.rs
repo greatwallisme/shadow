@@ -221,12 +221,31 @@ impl FrameHub {
     }
 
     fn insert(&self, id: u64, sender: oneshot::Sender<Result<Value, McpError>>) {
-        // The hub is closed: the stream is dead — resolve immediately with
-        // the closing error rather than parking the request on a slot that
-        // nothing will ever fire.
-        if let Ok(closed) = self.closed.lock()
-            && let Some(message) = closed.as_ref()
-        {
+        // Check-then-insert must be atomic against [`Self::close`]
+        // (third-party review 2026-10-05, mcp MF-4): the former two-step
+        // form released the `closed` lock before acquiring `pending`, so a
+        // close racing between the steps drained an EMPTY table and latched
+        // `closed` while this sender landed in it — the request waited out
+        // its full timeout instead of failing now. Acquire BOTH locks in
+        // the SAME order `close` uses (closed, then pending): either the
+        // latch wins (resolve immediately) or the insert lands before the
+        // close's drain starts. A poisoned `pending` is fatal either way —
+        // resolve the request rather than leak it.
+        let Ok(closed) = self.closed.lock() else {
+            let _ = sender.send(Err(fill_server(
+                McpError::Transport {
+                    server: String::new(),
+                    message: "response hub lock poisoned".to_owned(),
+                },
+                &self.server,
+            )));
+            return;
+        };
+        let mut pending = match self.pending.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(message) = closed.as_ref() {
             let _ = sender.send(Err(fill_server(
                 McpError::Transport {
                     server: String::new(),
@@ -236,9 +255,7 @@ impl FrameHub {
             )));
             return;
         }
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.insert(id, sender);
-        }
+        pending.insert(id, sender);
     }
 
     fn take(&self, id: u64) -> Option<oneshot::Sender<Result<Value, McpError>>> {

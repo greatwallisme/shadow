@@ -117,7 +117,12 @@ impl LlmSummaryGenerator {
     /// exact-gap typed PTL retries, capped output.
     async fn generate_inner(
         &self,
-        messages: &[ChatMessage],
+        // Consumes its input (third-party review 2026-10-05, compaction
+        // C-8): the former `&[ChatMessage]` + `messages.to_vec()` pair
+        // deep-copied the summarizable conversation a second time after the
+        // caller had already copied it to own it — one full copy per round
+        // under the compaction mutex, for nothing.
+        mut candidate: Vec<ChatMessage>,
         cap_tokens: u64,
         prompt_head: &str,
         instructions: Option<&str>,
@@ -129,7 +134,15 @@ impl LlmSummaryGenerator {
         // clone and split the rule's ownership (b5a00b6 review C8). This
         // function documents the precondition instead of re-checking it:
         // callers that need the filter call `filter_summarizable` themselves.
-        let mut candidate: Vec<ChatMessage> = messages.to_vec();
+        // The instruction prompt shares the input budget (third-party
+        // review 2026-10-05, compaction C-9): the pre-flight truncation
+        // measured only the conversation, but the request also carries the
+        // instruction head (+ optional operator instructions) — a
+        // conversation truncated to EXACTLY the budget plus the head made
+        // the summary request itself the next PromptTooLong.
+        let prompt_budget =
+            prompt_head.len() as u64 / 4 + instructions.map_or(0, |extra| extra.len() as u64 / 4);
+        let budget = budget.saturating_sub(prompt_budget);
         // Pre-flight truncation (contract 027 revision 2026-09-02): drop the
         // OLDEST whole messages until the estimate fits the budget — the
         // role structure NEVER flattens into a single user message (both
@@ -137,13 +150,21 @@ impl LlmSummaryGenerator {
         // every path). At least the newest message always remains. The
         // running total is maintained INCREMENTALLY (b5a00b6 review C6):
         // re-estimating the whole remaining conversation per drop was O(n²)
-        // char scans under the compaction mutex.
+        // char scans under the compaction mutex — and the drop itself is a
+        // head DRAIN (third-party review C-9): `candidate.remove(0)` per
+        // message shifted the whole tail once per dropped message, O(n²)
+        // element moves on top of the scans.
         let mut tokens = crate::compaction::estimate_tokens_messages(&candidate);
-        while tokens > budget && candidate.len() > 1 {
-            let oldest =
-                crate::compaction::estimate_tokens_messages(std::slice::from_ref(&candidate[0]));
-            candidate.remove(0);
+        let mut drop_total = 0usize;
+        while tokens > budget && candidate.len() - drop_total > 1 {
+            let oldest = crate::compaction::estimate_tokens_messages(std::slice::from_ref(
+                &candidate[drop_total],
+            ));
             tokens -= oldest.min(tokens);
+            drop_total += 1;
+        }
+        if drop_total > 0 {
+            candidate.drain(..drop_total);
         }
         let mut current = summarize_instruction_with_head(candidate, prompt_head, instructions);
         let mut attempt = 0usize;
@@ -204,7 +225,7 @@ impl SummaryGenerator for LlmSummaryGenerator {
                 context_window: window,
             };
             generator
-                .generate_inner(&owned, cap_tokens, COMPACT_SUMMARY_PROMPT, extra.as_deref())
+                .generate_inner(owned, cap_tokens, COMPACT_SUMMARY_PROMPT, extra.as_deref())
                 .await
         })
     }
@@ -229,7 +250,7 @@ impl SummaryGenerator for LlmSummaryGenerator {
                 context_window: window,
             };
             generator
-                .generate_inner(&owned, cap_tokens, &head, extra.as_deref())
+                .generate_inner(owned, cap_tokens, &head, extra.as_deref())
                 .await
         })
     }

@@ -1,21 +1,109 @@
 //! `shadow.fs` — file reads/writes confined to the sandbox root (contract 016).
 
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mlua::{Lua, Table};
 
 use crate::sandbox::SandboxError;
 
+/// The byte cap on one `shadow.fs.read_file` call (LU-4, third-party review
+/// 2026-10-05): the Rust-side allocation a native read performs is outside
+/// the Lua memory ceiling, so the read face needs its own bound. Aligned
+/// with the core tool family's text-read cap (64 MiB).
+pub(super) const FS_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many bytes one deadline-checked read step collects before re-checking
+/// the sandbox deadline. Small enough that a FIFO fed by an immortal writer
+/// trips the deadline within one poll interval of its firing; large enough
+/// that the check cost stays negligible on regular files.
+const DEADLINE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// The sandbox deadline as seen by one native call: the instruction hook
+/// CANNOT fire while Lua is inside a native function (contract 227's gap,
+/// third-party review L-1), so every blocking stdlib face carries its own
+/// wall-clock check. `timeout == Duration::ZERO` is the unbounded sandbox
+/// (`SandboxLimits::timeout` semantics) and never trips.
+#[derive(Clone, Copy)]
+pub(super) struct Deadline {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Deadline {
+    pub(super) fn new(timeout: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout,
+        }
+    }
+
+    /// Errors when the sandbox deadline has passed. The message matches the
+    /// instruction-hook timeout family so a native-call kill classifies as
+    /// the same limit face.
+    pub(super) fn check(&self) -> Result<(), mlua::Error> {
+        if !self.timeout.is_zero() && self.started.elapsed() >= self.timeout {
+            return Err(mlua::Error::RuntimeError(
+                "sandbox timeout exceeded (native call)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Installs the `shadow.fs` module table.
-pub(super) fn install(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxError> {
+pub(super) fn install(
+    lua: &Lua,
+    root: &Arc<PathBuf>,
+    sandbox_timeout: Duration,
+) -> Result<Table, SandboxError> {
     let fs = lua.create_table()?;
     let read_root = Arc::clone(root);
     fs.set(
         "read_file",
         lua.create_function(move |_lua, path: String| {
             let target = resolve(&read_root, &path)?;
-            std::fs::read_to_string(&target)
+            let deadline = Deadline::new(sandbox_timeout);
+            deadline.check()?;
+            // Size preflight for regular files: an over-cap file is refused
+            // from its METADATA before any allocation. Non-regular targets
+            // (a FIFO the script created) skip the preflight and rely on the
+            // chunked deadline-checked loop below.
+            if let Ok(meta) = std::fs::metadata(&target)
+                && meta.is_file()
+                && meta.len() > FS_READ_CAP_BYTES
+            {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{}: file is {} bytes, above the {FS_READ_CAP_BYTES}-byte read cap",
+                    target.display(),
+                    meta.len()
+                )));
+            }
+            let mut file = std::fs::File::open(&target)
+                .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
+            let mut out = Vec::new();
+            // Heap, not stack (clippy large-stack-arrays): 256 KiB is far
+            // past the 16 KiB local-array lint bound.
+            let mut chunk = vec![0_u8; DEADLINE_CHUNK_BYTES];
+            loop {
+                deadline.check()?;
+                let read = file
+                    .read(&mut chunk)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
+                if read == 0 {
+                    break;
+                }
+                if out.len() + read > FS_READ_CAP_BYTES as usize {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{}: read exceeded the {FS_READ_CAP_BYTES}-byte cap",
+                        target.display()
+                    )));
+                }
+                out.extend_from_slice(&chunk[..read]);
+            }
+            String::from_utf8(out)
                 .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))
         })?,
     )?;
@@ -24,7 +112,9 @@ pub(super) fn install(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxEr
         "write_file",
         lua.create_function(move |_lua, (path, content): (String, String)| {
             let target = resolve(&write_root, &path)?;
-            std::fs::write(&target, &content)
+            let deadline = Deadline::new(sandbox_timeout);
+            deadline.check()?;
+            std::fs::write(&target, content.as_bytes())
                 .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
             Ok(())
         })?,
@@ -34,10 +124,13 @@ pub(super) fn install(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxEr
         "list_dir",
         lua.create_function(move |_lua, path: String| {
             let target = resolve(&list_root, &path)?;
+            let deadline = Deadline::new(sandbox_timeout);
+            deadline.check()?;
             let entries = std::fs::read_dir(&target)
                 .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
             let mut names = Vec::new();
             for entry in entries {
+                deadline.check()?;
                 names.push(
                     entry
                         .map_err(mlua::Error::external)?

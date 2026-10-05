@@ -4635,6 +4635,40 @@ async fn test_subagent_events_forwarded_live() {
 }
 
 #[tokio::test]
+async fn test_panicking_child_aborts_its_relay_task() {
+    // Third-party review 2026-10-05 (subagent N-1): a child future that
+    // panics exits through `catch_unwind` and never reaches the explicit
+    // relay abort after `run_turn`. The relay handle must abort on drop —
+    // a bare JoinHandle drop only detaches the task, leaking one 100ms
+    // ticker per interrupted delegation. The discriminator: with a live
+    // receiver alive, the leaked ticker keeps pushing records AFTER the
+    // delegation has returned; an aborted one leaves the channel silent.
+    let runtime = SubagentRuntime::new(
+        Arc::new(PanicOnPromptProvider),
+        stub_child_registry(),
+        temp_context(),
+    )
+    .with_specs(vec![SubagentSpec::new("boomer")]);
+    let runner = TaskRunner::new(Arc::new(runtime));
+    let mut live = runner
+        .take_live_receiver()
+        .expect("the root runner serves the live channel");
+    let result = runner.run(None, "BOOM-PROMPT").await;
+    assert!(result.is_err(), "the panicking delegation fails");
+    // Drain whatever the delegation itself produced so only post-return
+    // pushes would remain.
+    while live.try_recv().is_ok() {}
+    // One relay tick (100ms) plus slack: a surviving ticker pushes at its
+    // next tick even against a quiet mirror.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let leaked = live.try_recv().is_ok();
+    assert!(
+        !leaked,
+        "the relay task survived the delegation's panic path (leaked ticker)"
+    );
+}
+
+#[tokio::test]
 async fn test_subagent_panic_isolated() {
     // Contract 187 isolation (review fix S-6 rewrite): the premise is
     // MANUFACTURED — the child's own tool panics mid-turn, the CHILD

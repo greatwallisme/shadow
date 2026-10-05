@@ -59,6 +59,17 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// read loop — preferable to unbounded memory.
 const FRAME_QUEUE_CAPACITY: usize = 256;
 
+/// The byte ledger cap on the read loop's in-flight frame backlog
+/// (third-party review 2026-10-05, lsp NL-2): the frame-count cap alone
+/// still admits 256 × 16MiB ≈ 4GiB, so the "never walks the process toward
+/// OOM" claim quantified to nothing. The read loop accumulates the body
+/// bytes of every queued-but-undispatched frame; past this cap (four
+/// maximum-size frames) the connection dies — a server overflowing a
+/// 64MiB dispatch window is pathological, and a bounded disconnect beats
+/// unbounded growth. Normal servers never come close: frames are
+/// dispatched at the rate they arrive.
+const FRAME_BACKLOG_MAX_BYTES: u64 = 4 * crate::frame::MAX_FRAME_BYTES as u64;
+
 /// The concurrent server-to-client request handler cap (review round #2):
 /// answers run detached from the frame queue, so without a cap a request
 /// flood would run unbounded handler tasks at once. Beyond the cap new
@@ -122,7 +133,13 @@ struct Shared {
     death_signal: Notify,
     /// Bounds the concurrent server-to-client request handlers (review
     /// round #2): acquired inside each answer task before any work.
-    server_request_permits: Semaphore,
+    server_request_permits: Arc<Semaphore>,
+    /// The byte ledger of frames queued for dispatch but not yet consumed
+    /// (third-party review 2026-10-05, lsp NL-2): read_loop credits on
+    /// send, dispatch_task settles on consume. Crossed
+    /// [`FRAME_BACKLOG_MAX_BYTES`], the connection dies — the quantified
+    /// memory bound the frame-count cap alone never delivered.
+    frame_backlog_bytes: AtomicU64,
 }
 
 impl std::fmt::Debug for Shared {
@@ -327,7 +344,8 @@ impl Connection {
             exit_status: Mutex::new(None),
             kill_signal: Notify::new(),
             death_signal: Notify::new(),
-            server_request_permits: Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS),
+            server_request_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS)),
+            frame_backlog_bytes: AtomicU64::new(0),
         });
         let (frames_tx, frames_rx) = channel::<Decoded>(FRAME_QUEUE_CAPACITY);
         let read_shared = Arc::clone(&shared);
@@ -713,6 +731,21 @@ async fn read_loop<R: AsyncRead + Unpin>(
                             // closed channel would be a defect — die
                             // directly (no dispatch task remains to consume
                             // a Terminal) and stop reading.
+                            let bytes = body.len() as u64;
+                            let in_flight = shared
+                                .frame_backlog_bytes
+                                .fetch_add(bytes, AtomicOrdering::Relaxed);
+                            if in_flight + bytes > FRAME_BACKLOG_MAX_BYTES {
+                                shared
+                                    .frame_backlog_bytes
+                                    .fetch_sub(bytes, AtomicOrdering::Relaxed);
+                                let reason = format!(
+                                    "dispatch backlog exceeded {FRAME_BACKLOG_MAX_BYTES} bytes"
+                                );
+                                shared.die(&reason);
+                                shared.kill_signal.notify_one();
+                                return;
+                            }
                             if frames.send(Decoded::Frame(body)).await.is_err() {
                                 shared.die("dispatch channel closed");
                                 shared.kill_signal.notify_one();
@@ -748,7 +781,38 @@ async fn read_loop<R: AsyncRead + Unpin>(
 async fn dispatch_task(shared: Arc<Shared>, mut frames: Receiver<Decoded>) {
     while let Some(item) = frames.recv().await {
         match item {
-            Decoded::Frame(body) => dispatch(&shared, &body),
+            Decoded::Frame(body) => {
+                let answer = dispatch(&shared, &body);
+                // The frame is routed: release its bytes from the read
+                // loop's backlog ledger (the read loop may credit again).
+                shared
+                    .frame_backlog_bytes
+                    .fetch_sub(body.len() as u64, AtomicOrdering::Relaxed);
+                // The answer spawn (lsp NL-3): the permit is acquired HERE,
+                // before spawning, so the answer-task population equals the
+                // semaphore cap. Waiting for the permit parks the dispatch
+                // loop, the frame queue backs up, and the byte ledger's
+                // disconnect bound is the outer guard.
+                if let Some((id, method, params)) = answer {
+                    let Ok(answer_permit) = std::sync::Arc::<tokio::sync::Semaphore>::clone(
+                        &shared.server_request_permits,
+                    )
+                    .acquire_owned()
+                    .await
+                    else {
+                        // The semaphore is never closed; the error arm is
+                        // unreachable.
+                        return;
+                    };
+                    tokio::spawn(answer_server_request_with_permit(
+                        Arc::clone(&shared),
+                        id,
+                        method,
+                        params,
+                        answer_permit,
+                    ));
+                }
+            }
             Decoded::Terminal(reason) => {
                 // The queue drained: every earlier frame was routed, so the
                 // pending drain can no longer strand a delivered response.
@@ -762,11 +826,11 @@ async fn dispatch_task(shared: Arc<Shared>, mut frames: Receiver<Decoded>) {
 }
 
 /// Classifies and routes one decoded frame body.
-fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
+fn dispatch(shared: &Arc<Shared>, body: &[u8]) -> Option<(Value, String, Value)> {
     let Ok(message) = serde_json::from_slice::<Value>(body) else {
         // Unparseable frames are skipped, not fatal (shadow-mcp contract 089
         // discipline): the stream keeps flowing for the real responses.
-        return;
+        return None;
     };
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
@@ -775,10 +839,15 @@ fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
             // Detached: the handler's await must stay off the frame queue.
             // If the connection dies while the handler runs, the reply write
             // fails against the dead pipe and is discarded (best-effort).
-            let task_shared = Arc::clone(shared);
             let params = message.get("params").cloned().unwrap_or(Value::Null);
             let method = method.to_owned();
-            tokio::spawn(answer_server_request(task_shared, id, method, params));
+            // Third-party review 2026-10-05 (lsp NL-3): the spawn decision
+            // moves to the async dispatch task, which AWAITS the permit
+            // before spawning — the answer-task population is bounded by
+            // the semaphore itself, not by the frame flood, and the waiting
+            // frames occupy the (byte-ledgered) dispatch queue instead of
+            // an unbounded pile of parameter-carrying tasks.
+            Some((id, method, params))
         }
         (Some(method), None) => {
             let handler = lock(&shared.notification_handler).clone();
@@ -786,6 +855,7 @@ fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
                 handler(method, &params);
             }
+            None
         }
         (None, Some(id)) => {
             let sender = {
@@ -820,22 +890,34 @@ fn dispatch(shared: &Arc<Shared>, body: &[u8]) {
                 };
                 let _ = sender.send(reply);
             }
+            None
         }
-        (None, None) => {}
+        (None, None) => None,
     }
 }
 
 /// Answers a server-to-client request: the installed handler wins; absent a
 /// handler (or a `None` from it) the reply is `MethodNotFound` (contract 202
 /// 未知客户端请求场景 — 按协议回错).
-async fn answer_server_request(shared: Arc<Shared>, id: Value, method: String, params: Value) {
-    // Concurrency cap (review round #2): acquired here — inside the spawned
-    // task — so a flood beyond [`MAX_CONCURRENT_SERVER_REQUESTS`] waits on
-    // the semaphore instead of running unbounded handlers at once. The
-    // semaphore is never closed, so the error arm is unreachable.
-    let Ok(_permit) = shared.server_request_permits.acquire().await else {
-        return;
-    };
+async fn answer_server_request_with_permit(
+    shared: Arc<Shared>,
+    id: Value,
+    method: String,
+    params: Value,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    // The permit is acquired by the dispatch task BEFORE this task spawns
+    // (third-party review 2026-10-05, lsp NL-3): the answer-task population
+    // equals the semaphore cap instead of growing with the frame flood.
+    run_answer(shared, id, method, params).await;
+}
+
+/// The answer body: run the installed handler (or fall back to
+/// `MethodNotFound`, contract 202 未知客户端请求场景) and write the reply.
+/// The concurrency cap is enforced by the caller (the dispatch task acquires
+/// an owned permit before spawning); the permit rides into this task so the
+/// semaphore stays held for the handler's whole await.
+async fn run_answer(shared: Arc<Shared>, id: Value, method: String, params: Value) {
     let handler = lock(&shared.request_handler).clone();
     let reply = match handler {
         Some(handler) => match handler(method.clone(), params).await {
@@ -898,5 +980,75 @@ mod tests {
         );
         // The connection itself is untouched by the cancellations.
         assert_eq!(connection.state(), ConnectionState::Active);
+    }
+
+    #[tokio::test]
+    async fn test_frame_backlog_byte_ledger_disconnects_flood() {
+        // Third-party review 2026-10-05 (lsp NL-2): a server flooding the
+        // dispatch queue with maximum-size frames crosses the BYTE ledger
+        // and the connection dies — the frame-count cap alone admitted
+        // 256 x 16MiB ~= 4GiB. The flood here sends frames of 4 MiB each;
+        // 4*16 = 64MiB is the cap, so ~17 frames trip it.
+        let (server_writer, client_reader) = tokio::io::duplex(1024 * 1024);
+        let (_server_reader, client_writer) = tokio::io::duplex(1024 * 1024);
+        let connection = Connection::from_io("flood", client_reader, client_writer);
+        // Occupy every handler permit so the dispatch task parks on the
+        // acquire and the frames pile up in the ledgered queue — the exact
+        // shape where the byte ledger (not the frame-count cap) is the
+        // bound.
+        connection.set_server_request_handler(Arc::new(|_method, _params| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(61)).await;
+                None
+            })
+        }));
+        // Each flood frame is a VALID server-to-client request (the answer
+        // path is what the permit ledger bounds); the params pad the body
+        // to 2 MiB so the byte ledger accumulates fast — 2 MiB keeps the
+        // in-process churn bounded (batch-review note: 4 MiB frames peaked
+        // the test process at ~700 MB against the workspace's own
+        // resource-hygiene discipline) while 128 frames still pile 33+
+        // undispatched frames past the 64 MiB ledger.
+        let pad = " ".repeat(crate::frame::MAX_FRAME_BYTES / 8 - 128);
+        let flood_frame = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test/slow\",\"params\":{{\"pad\":\"{pad}\"}}}}"
+        )
+        .into_bytes();
+        let flood_task = tokio::spawn(async move {
+            let mut writer = server_writer;
+            let frame = crate::frame::encode_frame(&flood_frame);
+            // 128 frames = 512 MiB of flood: the first 64 answers each hold
+            // a permit (parked handler), so the dispatch loop parks on the
+            // 65th and the queue piles up until the ledger trips (~frame
+            // 81), well before the flood ends.
+            for _ in 0..128 {
+                if tokio::io::AsyncWriteExt::write_all(&mut writer, &frame)
+                    .await
+                    .is_err()
+                {
+                    return; // the client stopped reading: the flood is over
+                }
+            }
+        });
+        // The dispatch queue is 256 frames deep, so the ledger only trips
+        // well into the flood; poll for the death.
+        let died = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if connection.state() != ConnectionState::Active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(died.is_ok(), "the connection died within the flood");
+        assert!(
+            connection
+                .dead_reason()
+                .is_some_and(|reason| reason.contains("backlog")),
+            "the death names the byte ledger: {:?}",
+            connection.dead_reason()
+        );
+        flood_task.abort();
     }
 }

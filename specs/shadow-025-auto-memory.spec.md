@@ -111,6 +111,9 @@ interactive `/remember`）；MEM-6 的「仅手工删减才触达」（append �
 ### 禁止做
 - 不引入 embedding / 向量库 / 语义检索
 - 不并发执行 dream 而不加锁
+- [2026-10-05 批3修订 memory MEM-N3/N8] store 小文件写走原子面（tmp+fsync+rename，
+  完成后零 staging 残留，崩溃不留半截索引）；索引读加 25KiB 界（外部超帽文件不再
+  整载入内存）；`write_index_capped` 裁剪改头排水单遍 O(n)
 - dream 子代理不得获得 store.dir 之外任何写权；bash 不进其工具表
 - 纯代码 DreamPass 不得保留双轨（替换退役，用户定夺 2026-09-02）
 

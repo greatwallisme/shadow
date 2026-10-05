@@ -145,6 +145,8 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
 - **/Cargo.lock
 - **/shadow.toml.example
 - specs/shadow-193-checkpoint-rewind.spec.md
+- [2026-10-05 批3修订 FH-5] blob 写 fsync 后 rename（备份池不再有撕裂面）；快路径
+  的名字信任升级为「名字+长度一致」完整性门——截断/零长残留被重写而非盲信
 - specs/shadow-009-cli-modes.spec.md
 - specs/shadow-192-tui-resume.spec.md
 - specs/assets/shadow-155-session-record-sample.jsonl

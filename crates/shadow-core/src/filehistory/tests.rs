@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
 
-use super::{BackupOutcome, CheckpointFs, FileHistory, RealFs, content_hash};
+use super::{BackupOutcome, CheckpointFs, FileHistory, RealFs, blob_path, content_hash};
 
 /// The 24-hour orphan grace window in seconds: the day math lives in the
 /// plain-integer const, so the `Duration` constructor takes a named path
@@ -206,6 +206,52 @@ impl Fixture {
             entries.filter_map(std::result::Result::ok).count()
         })
     }
+}
+
+#[test]
+fn test_write_blob_rewrites_truncated_leftover() {
+    // Third-party review 2026-10-05 (filehistory FH-5): the fast path
+    // trusts an existing name only when its LENGTH agrees — a zero-length
+    // or truncated leftover (a crashed writer) is rewritten, not silently
+    // served as an intact backup. The write also fsyncs before the rename,
+    // so the rename can never publish torn bytes.
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-fh5-blob-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock reads")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    let hash = content_hash(b"the actual payload");
+    let dest = blob_path(&dir, &hash);
+    // A truncated leftover occupies the name.
+    std::fs::write(&dest, b"").expect("leftover writes");
+    RealFs
+        .write_blob(&dir, &hash, b"the actual payload")
+        .expect("the write rewrites the leftover");
+    assert_eq!(
+        std::fs::read(&dest).expect("the blob reads"),
+        b"the actual payload",
+        "the truncated leftover was rewritten with the real bytes"
+    );
+    // The intact fast path: a second write is a no-op that keeps content.
+    RealFs
+        .write_blob(&dir, &hash, b"the actual payload")
+        .expect("the intact fast path succeeds");
+    assert_eq!(
+        std::fs::read(&dest).expect("the blob reads"),
+        b"the actual payload"
+    );
+    // No staging residue.
+    let residue: Vec<_> = std::fs::read_dir(&dir)
+        .expect("dir reads")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(residue.is_empty(), "no tmp residue: {residue:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

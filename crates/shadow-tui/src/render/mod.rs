@@ -3548,6 +3548,7 @@ impl Model {
             selected,
             scroll: 0,
             follow: true,
+            wrapped_rows_memo: None,
         });
         true
     }
@@ -4798,15 +4799,38 @@ impl Renderer {
         // Paragraph would park the view short of the newest line. The
         // content width is the frame minus the two border columns.
         let content_width = usize::from(area.width).saturating_sub(2).max(1);
-        let total_rows: usize = rows
-            .iter()
-            .map(|line| {
-                wrap_rows_ratatui(
-                    line.spans.iter().map(|span| span.content.as_ref()),
-                    content_width,
-                )
-            })
-            .sum();
+        // The wrapped-row total is MEMOIZED on the panel (third-party
+        // review 2026-10-05, tui NT-2): the buffer is append-only between
+        // frames, so refolding every line every frame paid O(buffer) word
+        // wrapping for a number that almost never changed. The signature —
+        // block count plus the last block's text byte length — misses only
+        // on an append, a merge-boundary shift or a resize.
+        let signature = stream.map_or(0, Self::stream_block_signature);
+        let memo = model
+            .subagent_view
+            .as_ref()
+            .and_then(|panel| panel.wrapped_rows_memo);
+        let total_rows: usize = match memo {
+            Some(memo) if memo.width == content_width && memo.signature == signature => {
+                memo.total_rows
+            }
+            _ => rows
+                .iter()
+                .map(|line| {
+                    wrap_rows_ratatui(
+                        line.spans.iter().map(|span| span.content.as_ref()),
+                        content_width,
+                    )
+                })
+                .sum(),
+        };
+        if let Some(panel) = model.subagent_view.as_mut() {
+            panel.wrapped_rows_memo = Some(crate::render::subagent_view::WrappedRowsMemo {
+                width: content_width,
+                signature,
+                total_rows,
+            });
+        }
         let max_offset = total_rows.saturating_sub(viewport);
         if let Some(panel) = model.subagent_view.as_mut() {
             if panel.follow {
@@ -4836,6 +4860,23 @@ impl Renderer {
     /// Unfolds one stream face into render lines (the contract 213
     /// projection): text as body lines, actions with the live `●` marker,
     /// results with the family's `⎿` marker, lifecycle dim, failures red.
+    /// The stream-change signature behind the live view's wrapped-row memo
+    /// (third-party review 2026-10-05, tui NT-2): block count plus the LAST
+    /// block's text byte length — an append changes one of the two, a
+    /// resize changes the memo's width key. Cheap by construction: no
+    /// re-fold, just the tail's length.
+    fn stream_block_signature(stream: &SubagentStream) -> u64 {
+        let blocks = &stream.blocks;
+        let last_len = blocks.back().map_or(0, |block| match &block.face {
+            StreamFace::Text(text) | StreamFace::Lifecycle(text) | StreamFace::Failure(text) => {
+                text.len() as u64
+            }
+            StreamFace::Action { tool, summary } => (tool.len() + summary.len()) as u64,
+            StreamFace::Result { tool, .. } => tool.len() as u64,
+        });
+        (blocks.len() as u64) << 32 | last_len
+    }
+
     fn push_stream_face(&self, rows: &mut Vec<Line<'_>>, face: &StreamFace) {
         match face {
             StreamFace::Text(text) => {

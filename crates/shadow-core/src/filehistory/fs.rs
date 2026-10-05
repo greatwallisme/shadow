@@ -142,11 +142,22 @@ impl CheckpointFs for RealFs {
     }
 
     fn write_blob(&self, dir: &Path, hash: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
         std::fs::create_dir_all(dir)?;
         let dest = blob_path(dir, hash);
-        // Idempotent fast path: the content-addressed name already holds
-        // exactly these bytes, so a second writer has nothing to do.
-        if dest.exists() {
+        // The length check IS the fast path's integrity gate (third-party
+        // review 2026-10-05, filehistory FH-5): the former bare
+        // `dest.exists()` blindly trusted whatever occupied the name — a
+        // zero-length or truncated leftover (a crashed writer, a lost
+        // temp-file rename) read back as an empty backup and the
+        // write-before-edit safety net silently did nothing. The
+        // content-addressed name + agreeing length means the bytes are the
+        // bytes (a same-length collision is SHA-level impossible); anything
+        // else is rewritten below.
+        let intact = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+        };
+        if intact(&dest) {
             return Ok(());
         }
         let tmp = dir.join(format!(
@@ -154,15 +165,22 @@ impl CheckpointFs for RealFs {
             std::process::id(),
             hash.get(..16).unwrap_or(hash)
         ));
-        std::fs::write(&tmp, bytes)?;
+        // Write + fsync BEFORE the rename: the blob pool is the
+        // write-before-edit backup store — a torn blob discovered at
+        // restore time is exactly the loss this pool exists to prevent
+        // (the same discipline the session sidecar's atomic writer pins).
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         // A concurrent writer may have renamed its own copy first; either
         // way `{hash}` now holds the same content, so an AlreadyExists /
-        // lost race on rename is success.
+        // lost race on rename is success (intact, per the gate above).
         if std::fs::rename(&tmp, &dest).is_ok() {
             return Ok(());
         }
         let _unused = std::fs::remove_file(&tmp);
-        if dest.exists() {
+        if intact(&dest) {
             Ok(())
         } else {
             Err(io::Error::other(format!(

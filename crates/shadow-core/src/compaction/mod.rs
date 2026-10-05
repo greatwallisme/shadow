@@ -35,6 +35,12 @@ pub const COMPACT_KEEP_TOKENS: u64 = 20_000;
 /// can never creep toward the auto-compaction threshold window — a base that
 /// approaches it would defeat compaction itself (contract 173).
 pub const COMPACT_BASE_MAX_TOKENS: u64 = 45_000;
+/// The safety margin subtracted from the session's auto-compaction
+/// threshold when deriving the base cap (third-party review 2026-10-05,
+/// compaction C-10, user decision 2026-10-05: derived cap + test re-anchor):
+/// a base AT the threshold would re-trigger compaction the moment the
+/// rebuilt round closed. One summary's worth of headroom.
+pub const COMPACT_BASE_MARGIN: u64 = 8_000;
 /// Maximum `[file state]` read paths carried by a rebuild (contract 173
 /// review fix): file state is the only UNCAPPED input of the stacked-base
 /// arithmetic (summary and keeps have their own fixed caps), so an unbounded
@@ -680,7 +686,7 @@ impl Compactor {
             if let Some(outcome) =
                 Self::session_memory_outcome(&summary, &keep, file_state, tokens_before)
             {
-                Self::assert_base_within_budget(&outcome)?;
+                self.assert_base_within_budget(&outcome)?;
                 return Ok(outcome);
             }
         }
@@ -704,16 +710,35 @@ impl Compactor {
             file_state,
             tokens_before,
         );
-        Self::assert_base_within_budget(&outcome)?;
+        self.assert_base_within_budget(&outcome)?;
         Ok(outcome)
     }
 
-    /// Enforces the rebuilt-base cap ([`COMPACT_BASE_MAX_TOKENS`], contract
-    /// 173): two stacked caps may never push the base toward the
-    /// auto-compaction threshold window.
-    fn assert_base_within_budget(outcome: &CompactionOutcome) -> Result<(), CompactionError> {
+    /// Enforces the rebuilt-base cap (contract 173): two stacked caps may
+    /// never push the base toward the auto-compaction threshold window.
+    /// The cap is DERIVED from the session budget (third-party review
+    /// 2026-10-05, compaction C-10; user decision: derived cap + test
+    /// re-anchor): the former absolute 45k ignored the window, so a
+    /// small-window model (33k–80k) could legitimately build a base at or
+    /// above its own auto-compaction threshold — or above the whole window
+    /// — re-triggering compaction the moment it finished. The smaller of
+    /// the absolute ceiling and the session's threshold (minus
+    /// [`COMPACT_BASE_MARGIN`]) always leaves the base below the trigger
+    /// line; on a tiny window the stacked keep+summary arithmetic can
+    /// still overshoot the derived cap, and that surfaces EXPLICITLY as
+    /// [`CompactionError::BaseOverBudget`] (breaker + Error event), never
+    /// as a silent loop.
+    fn assert_base_within_budget(
+        &self,
+        outcome: &CompactionOutcome,
+    ) -> Result<(), CompactionError> {
+        let cap = COMPACT_BASE_MAX_TOKENS.min(
+            self.budget
+                .autocompact_threshold
+                .saturating_sub(COMPACT_BASE_MARGIN),
+        );
         let base_tokens = estimate_tokens_messages(&outcome.messages);
-        if base_tokens > COMPACT_BASE_MAX_TOKENS {
+        if base_tokens > cap {
             return Err(CompactionError::BaseOverBudget {
                 actual: base_tokens,
             });
@@ -885,6 +910,42 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     }
     newest_first.reverse();
     newest_first
+}
+
+/// The keep region's MESSAGE COUNT without building it (third-party review
+/// 2026-10-05, compaction C-7): `collapse_span_candidates` runs at every
+/// turn boundary and needs only the region's length for its conservative
+/// boundary — the former `keep_region(messages).len()` deep-cloned and
+/// truncated every eligible message on EVERY boundary to throw the
+/// messages away. Same selection arithmetic, same budget walk, zero
+/// clones: the count depends on the boundary's token cost, not the
+/// carried content.
+#[must_use]
+pub fn keep_region_count(messages: &[ChatMessage]) -> usize {
+    let mut budget_left = COMPACT_KEEP_TOKENS;
+    let mut count = 0usize;
+    for message in messages.iter().rev() {
+        if budget_left == 0 {
+            break;
+        }
+        if !keep_eligible(message) {
+            continue;
+        }
+        let text = message.content_text();
+        let mut cost = estimate_tokens(&text);
+        for part in message.content_parts.as_ref().into_iter().flatten() {
+            cost += image_token_estimate(part);
+        }
+        count += 1;
+        if cost > budget_left {
+            // The boundary message still ENTERS the region (truncated), so
+            // it counts, and it spends the whole remaining budget.
+            budget_left = 0;
+        } else {
+            budget_left -= cost;
+        }
+    }
+    count
 }
 
 /// The post-compaction summary message: `user` role with the marker line,

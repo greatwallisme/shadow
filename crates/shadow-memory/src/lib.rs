@@ -9,7 +9,7 @@
 //! `.consolidate-lock` and the deterministic read-time index truncation the
 //! prompt layer consumes.
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -19,6 +19,50 @@ pub const INDEX_FILE: &str = "MEMORY.md";
 /// Index hard caps: at most 200 lines / 25 KiB.
 pub const INDEX_MAX_LINES: usize = 200;
 pub const INDEX_MAX_BYTES: usize = 25 * 1024;
+
+/// The read-side ceiling for the index file (third-party review
+/// 2026-10-05, MEM-N8): an externally oversized index must not load
+/// unboundedly into memory. One byte beyond the write-side byte cap is
+/// enough to prove oversize; the lines past it are the capped write
+/// face's business to evict, not the reader's to load.
+const READ_INDEX_MAX_BYTES: usize = INDEX_MAX_BYTES;
+
+/// The one atomic small-file write of this store (third-party review
+/// 2026-10-05, MEM-N3): a process-unique `.tmp` staging sibling, fsync,
+/// rename — a crash leaves either the old complete file or the new one,
+/// never an in-place truncated one. The workspace single source
+/// (`shadow-rollout::atomic`) sits behind a crate this store must not
+/// depend on (memory is a base-layer crate), so the discipline is
+/// mirrored here against the documented shape.
+fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The staging name is CLAMPED (batch-review fix): a topic name near the
+    // filesystem's 255-byte filename limit plus the suffix would fail with
+    // ENAMETOOLONG on a write the plain form used to accept. 64 bytes of
+    // stem keeps the whole staging name far under the limit; uniqueness
+    // comes from the pid+sequence tail, not the stem.
+    let stem: String = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned())
+        .chars()
+        .take(64)
+        .collect();
+    let tmp = path.with_file_name(format!(".{stem}.tmp.{}-{call}", std::process::id()));
+    let write = || -> io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    match write() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
 
 /// Errors surfaced by the memory store.
 #[derive(Debug, Error)]
@@ -305,7 +349,7 @@ impl MemoryStore {
         let name = safe_topic_name(&entry.name)
             .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
         let topic = self.dir.join(format!("{name}.md"));
-        std::fs::write(topic, entry.to_markdown())?;
+        atomic_write(&topic, entry.to_markdown().as_bytes())?;
         // The index line and the dedup key share the sanitized name AND the
         // same format string (`index_line` single source) — the file path,
         // the line format and the search key are one coordinate system
@@ -328,18 +372,32 @@ impl MemoryStore {
         self.write_index_capped(&index)
     }
 
-    /// Reads the index lines (empty when absent).
+    /// Reads the index lines (empty when absent). The read is capped at
+    /// [`READ_INDEX_MAX_BYTES`] (third-party review 2026-10-05, MEM-N8): an
+    /// index file grown past the write-side caps (an external edit) must
+    /// not load unboundedly into memory — the same ceiling the capped
+    /// write face enforces, applied on the read side too.
     #[must_use]
     pub fn read_index(&self) -> Vec<String> {
-        std::fs::read_to_string(self.index_path())
-            .map(|content| {
-                content
-                    .lines()
-                    .filter(|l| !l.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Ok(file) = std::fs::File::open(self.index_path()) else {
+            return Vec::new();
+        };
+        // Read at most one byte beyond the cap: the excess proves the
+        // file is oversized without loading all of it. Raw BYTES then a
+        // lossy decode (batch-review fix, 2026-10-05): `read_to_string`
+        // errors out with InvalidData when the cap cuts a multi-byte
+        // UTF-8 character, and swallowing that error left `content` EMPTY
+        // — an `append` on top of such a read wrote the empty index back,
+        // wiping every previously indexed topic. CJK descriptions make
+        // that cut the common case, not the edge.
+        let mut bytes = Vec::new();
+        let mut capped = file.take(READ_INDEX_MAX_BYTES as u64 + 1);
+        let _unused = capped.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
     }
 
     /// Writes the index, pruning when it would exceed the caps.
@@ -356,19 +414,26 @@ impl MemoryStore {
         let mut lines = lines.to_vec();
         let mut bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
         let mut pruned = 0usize;
-        while lines.len() > INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES {
-            // Prune the oldest (first) line; its topic file stays on disk.
-            if let Some(removed) = lines.first() {
-                bytes = bytes.saturating_sub(removed.len() + 1);
+        // The prune is a head drain (third-party review 2026-10-05,
+        // MEM-N8): per-line front removal shifts the whole tail once per
+        // pruned line — O(n²) on a capped-but-large input. Draining a
+        // slice cursor moves each surviving line at most once.
+        let mut drop_total = 0usize;
+        while lines.len() - drop_total > INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES {
+            if drop_total >= lines.len() {
+                break;
             }
-            lines.remove(0);
+            // Prune the oldest (first) line; its topic file stays on disk.
+            bytes = bytes.saturating_sub(lines[drop_total].len() + 1);
+            drop_total += 1;
             pruned += 1;
         }
+        lines.drain(..drop_total);
         let mut content = lines.join("\n");
         if !content.is_empty() {
             content.push('\n');
         }
-        std::fs::write(self.index_path(), content)?;
+        atomic_write(&self.index_path(), content.as_bytes())?;
         Ok(pruned)
     }
 

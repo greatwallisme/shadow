@@ -73,6 +73,10 @@ Content-Length 帧层、stdio 传输（含 server 主动推通知的读循环）
 - 不改 shadow-mcp 任何文件
 - 不实现 socket/HTTP 传输
 - 不发 9 操作与生命周期之外的任何 LSP 请求/通知
+- [2026-10-05 批3修订 lsp NL-2/NL-3] 派发积压双重界定：读循环在途帧字节账本
+  （4×MAX_FRAME_BYTES）超限即断连（帧数帽的量化补全，OOM 声明恢复成立）；
+  server→client 请求的 permit 获取前移到派发任务 spawn 之前——应答任务数==信号量帽，
+  参数携带任务的堆积被帧队列（字节账本兜底）取代
 - 不接模型上下文与 ToolRegistry（203/204 职责）
 - 不引入 lsp-types / tower-lsp / async-lsp 外部依赖（serde_json 手写协议面，对齐
   shadow-mcp 自持纪律）

@@ -189,6 +189,26 @@ pub struct SubagentViewPanel {
     /// A manual scroll up takes over; scrolling back to the bottom
     /// re-arms it (resolved by the renderer against the clamped offset).
     pub follow: bool,
+    /// The memoized wrapped-row total (third-party review 2026-10-05, tui
+    /// NT-2): the renderer re-folded EVERY buffered line EVERY frame to
+    /// compute the scroll bound. The cache keys on the content width and a
+    /// cheap stream signature (block count + last text byte length), and
+    /// the renderer recomputes only on a miss — an append or a resize —
+    /// instead of O(buffer) folding per frame.
+    pub wrapped_rows_memo: Option<WrappedRowsMemo>,
+}
+
+/// The cache key + value of the wrapped-row total behind the live view's
+/// scroll bound. See [`SubagentViewPanel::wrapped_rows_memo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrappedRowsMemo {
+    /// The content width the rows were folded at.
+    pub width: usize,
+    /// The stream signature: block count and the LAST block's text byte
+    /// length — an append changes one of the two; a resize changes width.
+    pub signature: u64,
+    /// The folded row total the signature was computed at.
+    pub total_rows: usize,
 }
 
 impl SubagentViewPanel {
@@ -234,6 +254,12 @@ impl SubagentViewPanel {
         self.selected = (self.selected + 1) % self.rows.len();
         self.scroll = 0;
         self.follow = true;
+        // The memo keys on (width, stream signature) only (third-party
+        // review 2026-10-05 batch-review finding): two agents with equal
+        // block counts and equal last-block lengths collide, and the new
+        // agent's scroll bound would ride the PREVIOUS agent's folded-row
+        // total. An agent switch invalidates it outright.
+        self.wrapped_rows_memo = None;
     }
 }
 
@@ -537,6 +563,7 @@ mod tests {
             selected: 1,
             scroll: 0,
             follow: true,
+            wrapped_rows_memo: None,
         };
         let mut panel = panel;
         // Scroll up takes over from follow.

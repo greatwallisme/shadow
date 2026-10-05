@@ -401,7 +401,10 @@ impl AgentLoop {
                 self.emit_tail_injection(&mut events, &turn_id, content, kind);
             }
         }
-        let now = self.clock.now();
+        // (core-agent N5, third-party review 2026-10-05): the capture that
+        // used to feed TurnStarted's ts moved to the event itself — the
+        // stale-notice injections between the old capture and the event
+        // made the same turn's ts non-monotonic under a system clock.
         // Contract 180 (2026-09-23 revision): the post-dream stale notices
         // the background dream task parked drain at the turn head — each
         // rides the tail-reminder channel (system-reminder wrap, the
@@ -426,7 +429,13 @@ impl AgentLoop {
         }
         let started = Event {
             seq: next_seq(&events),
-            ts: now,
+            // Sampled NOW, not the `now` captured before the stale-notice
+            // injections above (third-party review 2026-10-05, core-agent
+            // N5): those injections run between the capture and this event,
+            // so under a system clock the stale notice's ts could land AFTER
+            // TurnStarted's — the same turn's records non-monotonic. seq
+            // stays the identity; ts just must not walk backwards.
+            ts: self.clock.now(),
             turn_id: turn_id.clone(),
             kind: EventKind::TurnStarted {
                 model: self.provider.model().to_owned(),

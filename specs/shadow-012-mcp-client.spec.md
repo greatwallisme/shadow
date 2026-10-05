@@ -59,6 +59,10 @@ satisfies: [REQ-SHADOW-013]
 - 不绕过审批管线直接放行 MCP 工具
 - 不把不可信 server 内容未经清洗注入模型上下文
 - 不把 MCP 传输细节写入 core
+- [2026-10-05 批3修订 MF-4] FrameHub insert 的 closed 检查与 pending 插入在同一锁序内
+  完成（closed → pending，与 close 同序）：查-插不再与 close 竞态，死亡竞窗内
+  落入的请求立即获 latched 错误而非等满超时（竞窗为 µs 级黑盒不可入，判别面=
+  结构守卫：insert 与 close 双方 closed→pending 锁序 include_str 钉定）
 
 ## 完成条件
 

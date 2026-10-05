@@ -349,6 +349,47 @@ fn test_parse_url_single_source_family() {
 }
 
 #[test]
+fn test_frame_hub_insert_shares_close_lock_order_structural() {
+    // Third-party review 2026-10-05 (mcp MF-4): insert's check-then-insert
+    // must be atomic against close — both must take `closed` then `pending`
+    // in the SAME order, or a close racing between insert's two steps
+    // drains an empty table while the sender lands inside a hub that is
+    // already closed (the request then waits out its full timeout). The
+    // behavioral face of the race is a µs window no black-box test can
+    // enter; this structural pin can.
+    let source = include_str!("transport.rs");
+    // Whitespace-flattened: the chained `.pending\n.lock()` form must
+    // match the same needles as the plain form (fmt stability).
+    let flat: String = source.split_whitespace().collect();
+    let insert = flat.find("fninsert(&self").expect("insert fn");
+    let close = flat.find("fnclose(&self").expect("close fn");
+    let insert_body = &flat[insert..close];
+    let close_body = &flat[close..];
+    // insert: closed lock acquired BEFORE the pending lock.
+    let insert_closed = insert_body
+        .find("self.closed.lock()")
+        .expect("insert takes closed");
+    let insert_pending = insert_body
+        .find("self.pending.lock()")
+        .expect("insert takes pending");
+    assert!(
+        insert_closed < insert_pending,
+        "insert takes closed then pending (no window between the steps)"
+    );
+    // close: the same order, so no lock inversion is possible.
+    let close_closed = close_body
+        .find("self.closed.lock()")
+        .expect("close takes closed");
+    let close_pending = close_body
+        .find("self.pending.lock()")
+        .expect("close takes pending");
+    assert!(
+        close_closed < close_pending,
+        "close takes closed then pending (same order as insert)"
+    );
+}
+
+#[test]
 fn test_frame_classification_single_source() {
     // Structural guard (contract 089): SSE body-mode detection must not
     // depend on the response body's first line — no `starts_with("data:")`

@@ -57,7 +57,11 @@ pub(super) fn install_regex(lua: &Lua) -> Result<Table, SandboxError> {
 }
 
 /// Installs the `shadow.glob` module table (patterns resolved under the root).
-pub(super) fn install_glob(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxError> {
+pub(super) fn install_glob(
+    lua: &Lua,
+    root: &Arc<PathBuf>,
+    sandbox_timeout: std::time::Duration,
+) -> Result<Table, SandboxError> {
     let glob = lua.create_table()?;
     let root = Arc::clone(root);
     glob.set(
@@ -80,12 +84,15 @@ pub(super) fn install_glob(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, Sand
                     "path `{pattern}` escapes the sandbox root"
                 )));
             }
+            let deadline = crate::stdlib::fs::Deadline::new(sandbox_timeout);
+            deadline.check()?;
             let full = root.as_ref().join(&pattern);
             let real_root = std::fs::canonicalize(root.as_ref()).map_err(|e| {
                 mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}"))
             })?;
             let mut matches = Vec::new();
             for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
+                deadline.check()?;
                 let Ok(path) = entry else { continue };
                 let Ok(relative) = path.strip_prefix(root.as_ref()) else {
                     continue;
@@ -151,28 +158,56 @@ pub(super) fn install_strings(lua: &Lua) -> Result<Table, SandboxError> {
 ///
 /// `gzip_compress` returns a Lua byte string (raw gzip bytes), not a UTF-8
 /// string, so binary content round-trips through `gzip_decompress` unmodified.
-pub(super) fn install_compression(lua: &Lua) -> Result<Table, SandboxError> {
+/// Both faces carry the sandbox deadline (third-party review L-1: the
+/// instruction hook cannot fire inside a native call) and the decompress face
+/// carries the shared read cap (LU-4 — a decompression bomb's Rust-side
+/// allocation sits outside the Lua memory ceiling).
+pub(super) fn install_compression(
+    lua: &Lua,
+    sandbox_timeout: std::time::Duration,
+) -> Result<Table, SandboxError> {
     let compression = lua.create_table()?;
     compression.set(
         "gzip_compress",
-        lua.create_function(|_lua, text: String| {
+        lua.create_function(move |_lua, text: String| {
+            let deadline = crate::stdlib::fs::Deadline::new(sandbox_timeout);
+            deadline.check()?;
             let mut encoder =
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             encoder
                 .write_all(text.as_bytes())
                 .map_err(mlua::Error::external)?;
+            deadline.check()?;
             encoder.finish().map_err(mlua::Error::external)
         })?,
     )?;
     compression.set(
         "gzip_decompress",
-        lua.create_function(|_lua, bytes: Vec<u8>| {
+        lua.create_function(move |_lua, bytes: Vec<u8>| {
+            let deadline = crate::stdlib::fs::Deadline::new(sandbox_timeout);
+            deadline.check()?;
             let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
-            let mut out = String::new();
-            decoder
-                .read_to_string(&mut out)
-                .map_err(|e| mlua::Error::RuntimeError(format!("invalid gzip data: {e}")))?;
-            Ok(out)
+            let mut out = Vec::new();
+            // Heap, not stack (clippy large-stack-arrays).
+            let mut chunk = vec![0_u8; 256 * 1024];
+            loop {
+                deadline.check()?;
+                let read = decoder
+                    .read(&mut chunk)
+                    .map_err(|e| mlua::Error::RuntimeError(format!("invalid gzip data: {e}")))?;
+                if read == 0 {
+                    break;
+                }
+                if out.len() + read > super::fs::FS_READ_CAP_BYTES as usize {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "gzip output exceeded the {}-byte cap",
+                        super::fs::FS_READ_CAP_BYTES
+                    )));
+                }
+                out.extend_from_slice(&chunk[..read]);
+            }
+            String::from_utf8(out)
+                .map_err(|e| mlua::Error::RuntimeError(format!("invalid gzip data: {e}")))
         })?,
     )?;
     Ok(compression)

@@ -3689,7 +3689,7 @@ mod tests {
         // restarts the turn/compaction counters — a fresh conversation in the
         // same loop object.
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         let history: Vec<shadow_provider::ChatMessage> = (0..20)
             .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
             .collect();
@@ -3726,7 +3726,7 @@ mod tests {
         // history appends to the old one) and the ctx snapshot stays pinned
         // at the previous session's anchored total.
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         let old: Vec<shadow_provider::ChatMessage> = (0..6)
             .map(|i| shadow_provider::ChatMessage::text("user", format!("old {i}")))
             .collect();
@@ -9462,8 +9462,12 @@ mod tests {
             "hooked",
             vec![vec![text_chunk("retry")]],
         ));
+        // A REAL window (compaction C-10 re-anchor): the derived base cap
+        // needs a threshold worth deriving from, and the store below puts
+        // the projected view over that threshold so the recovery arm's
+        // compaction round actually fires.
         let compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
-            1,
+            120_000,
             crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
         ));
         let mut registry_hooks = shadow_hooks::HookRegistry::new();
@@ -9474,6 +9478,9 @@ mod tests {
             Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir())),
         )
         .with_compactor(compactor, crate::compaction::FileState::default(), None);
+        agent
+            .inject(&format!("recovery seed {}", "filler ".repeat(60_000)))
+            .expect("injects");
         agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
         let mut events = Vec::new();
         let retried = agent
@@ -10564,7 +10571,7 @@ mod tests {
         // fires. A failing-generator arm still exercises the Error event
         // observability face through the summary-failure breaker path.
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         // Oversize file state (6k paths, deep names ≈ 12.8k tokens uncut —
         // past the 8k announcement cap and the OLD 512-path cap's math).
         loop_.set_compaction_inputs(
@@ -10576,8 +10583,15 @@ mod tests {
             },
             None,
         );
+        // The projected total must CROSS the derived threshold for the auto
+        // round to fire at all (compaction C-10 re-anchor): one oversized
+        // user turn puts the session over the 87k line the way a real
+        // over-threshold session arrives there.
         loop_
-            .inject("prompt under a capped announcement")
+            .inject(&format!(
+                "prompt under a capped announcement {}",
+                "filler ".repeat(60_000)
+            ))
             .expect("injects");
         let events = loop_.run_turn().await.expect("the turn still completes");
         assert!(
@@ -10687,9 +10701,24 @@ mod tests {
             ),
             Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
         ));
+        // The priced usage frame (compaction C-10 re-anchor): the anchor
+        // prices the whole covered prefix, so every turn's projected view
+        // crosses the derived threshold the way a real over-threshold
+        // session would — the breaker faces need the trigger to fire every
+        // round deterministically.
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
-            vec![vec![text_chunk("answer")]; 64],
+            vec![
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 90_000,
+                        completion_tokens: 0,
+                    },
+                ];
+                64
+            ],
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
@@ -10703,7 +10732,7 @@ mod tests {
     async fn fill_past_threshold(loop_: &mut AgentLoop) {
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -10717,6 +10746,13 @@ mod tests {
         clock: Arc<dyn super::Clock>,
         file_state: crate::compaction::FileState,
     ) -> AgentLoop {
+        // The usage frame prices the WHOLE covered prefix (the anchor is
+        // the projected view's base), so the miss here IS the fixture's
+        // session size: a real provider reports the full-prefix bill. The
+        // re-anchored 120k-window fixtures (compaction C-10, derived base
+        // cap) need a projected total that CROSSES the 87k threshold the
+        // way a real session would — the former miss=10 only ever fired
+        // the trigger through the old 25k window's threshold=0 degeneracy.
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -10724,7 +10760,7 @@ mod tests {
                     text_chunk("answer"),
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
-                        prompt_cache_miss_tokens: 10,
+                        prompt_cache_miss_tokens: 90_000,
                         completion_tokens: 0,
                     },
                 ];
@@ -10772,6 +10808,9 @@ mod tests {
         compactor: Arc<crate::compaction::Compactor>,
         file_state: crate::compaction::FileState,
     ) -> AgentLoop {
+        // Priced usage frame (compaction C-10 re-anchor): the anchor prices
+        // the whole covered prefix, so the projected view crosses a derived
+        // threshold the way a real session would.
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -10779,7 +10818,7 @@ mod tests {
                     text_chunk("answer"),
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
-                        prompt_cache_miss_tokens: 10,
+                        prompt_cache_miss_tokens: 90_000,
                         completion_tokens: 0,
                     },
                 ];
@@ -10807,7 +10846,7 @@ mod tests {
         let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -10840,7 +10879,7 @@ mod tests {
         // quiet, and a successful round re-arms the notice.
         let (cwd, _guard) = temp_cwd();
         let (mut loop_, generator) =
-            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+            loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
         fill_past_threshold(&mut loop_).await;
         generator.set_fail(true);
         let failures = |events: &[Event]| {
@@ -10907,7 +10946,7 @@ mod tests {
         // revision 2026-09-02).
         let (cwd, _guard) = temp_cwd();
         let (mut loop_, generator) =
-            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+            loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
         // Fill with the generator SUCCEEDING: every triggered round resets
         // the breaker, so the streak starts clean at the end of the fill.
         fill_past_threshold(&mut loop_).await;
@@ -10999,7 +11038,7 @@ mod tests {
         // revision 2026-09-02).
         let (cwd, _guard) = temp_cwd();
         let (mut loop_, generator) =
-            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+            loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
         loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES;
         generator.set_fail(true);
         loop_.inject("manual round").expect("injects");
@@ -11027,20 +11066,55 @@ mod tests {
         // accumulate (contract 027 revision 2026-09-02).
         let (cwd, _guard) = temp_cwd();
         let (mut loop_, generator) =
-            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+            loop_with_toggled_compactor(cwd, 120_000, Arc::new(SystemClock));
         fill_past_threshold(&mut loop_).await;
         loop_.auto_compact_failures = 2;
         generator.set_fail(false);
         loop_.inject("success round").expect("injects");
         let _ = loop_.run_turn().await.expect("success round runs");
         assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
-        // A following failure starts a NEW streak at 1.
+        // A following failure starts a NEW streak at 1. The injected turn
+        // keeps the projected view over the derived threshold on its own
+        // (compaction C-10 re-anchor): the success round's rebuild shrinks
+        // the store below the line, so the failure round needs its own
+        // over-threshold volume to fire at all.
         generator.set_fail(true);
-        loop_.inject("failure round").expect("injects");
+        loop_
+            .inject(&format!("failure round {}", "filler ".repeat(60_000)))
+            .expect("injects");
         let _ = loop_.run_turn().await.expect("failure round runs");
         assert_eq!(
             loop_.auto_compact_failures, 1,
             "a post-success failure starts a fresh streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_small_window_compaction_fails_explicitly_over_budget() {
+        // Compaction C-10 (user decision 2026-10-05: derived base cap): on a
+        // tiny window the stacked keep+summary arithmetic overshoots the
+        // DERIVED cap by construction, and that must surface EXPLICITLY —
+        // auto_compact_failures advances (breaker input) and the turn
+        // completes with a compaction_failed Error event — never as a
+        // silent skip or a compaction loop.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, _generator) =
+            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+        loop_
+            .inject(&format!("small window {}", "filler ".repeat(60_000)))
+            .expect("injects");
+        let events = loop_.run_turn().await.expect("the turn still completes");
+        assert_eq!(
+            loop_.auto_compact_failures, 1,
+            "the derived-cap overshoot advances the breaker: {}",
+            loop_.auto_compact_failures
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "compaction_failed"
+            )),
+            "the failure is observable as a compaction_failed event"
         );
     }
 
@@ -11052,11 +11126,11 @@ mod tests {
         // this only happened via the explicit `/compact` path.
         let (cwd, _guard) = temp_cwd();
         // A tiny window so a handful of long messages cross the threshold.
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         // Fill the store past the threshold with large user turns.
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11085,10 +11159,10 @@ mod tests {
         // runs at most ONE auto-compaction round — never an unbounded loop
         // (contract 102).
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11158,10 +11232,10 @@ mod tests {
         let clock = Arc::new(AdjustableClock::new(base));
         // Tiny window so the over-threshold condition ALSO holds.
         let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
-        let mut loop_ = loop_with_compactor(cwd, 25_000, clock_trait);
+        let mut loop_ = loop_with_compactor(cwd, 120_000, clock_trait);
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11268,15 +11342,23 @@ mod tests {
         let provider = Arc::new(
             super::ScriptedProvider::new(
                 "deepseek-v4-flash",
-                vec![vec![ProviderChunk::Text {
-                    text: "scripted summary".to_owned(),
-                }]],
+                vec![vec![
+                    ProviderChunk::Text {
+                        text: "scripted summary".to_owned(),
+                    },
+                    // The priced usage frame (compaction C-10 re-anchor):
+                    // the anchor prices the whole covered prefix, so the
+                    // projected view crosses the derived threshold without
+                    // the old 25K window's threshold=0 degeneracy.
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 90_000,
+                        completion_tokens: 0,
+                    },
+                ]],
             )
             .with_delay(std::time::Duration::from_millis(200)),
         );
-        // A 25K window degenerates the threshold arithmetic, so the round
-        // fires on the first driver call regardless of message sizes (the
-        // same shape the resume-counter tests use to force a round).
         let mut loop_ = AgentLoop::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
             Arc::new(builtin_registry()),
@@ -11284,14 +11366,22 @@ mod tests {
         )
         .with_compactor(
             Arc::new(crate::compaction::Compactor::with_provider(
-                25_000,
+                120_000,
                 crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
                 provider,
             )),
             crate::compaction::FileState::default(),
             None,
         );
-        loop_.inject("seed the conversation").expect("injects");
+        // The projected view must CROSS the derived threshold for the round
+        // to fire at all (compaction C-10 re-anchor): one oversized seed
+        // message puts the anchor-free first round over the line.
+        loop_
+            .inject(&format!(
+                "seed the conversation {}",
+                "filler ".repeat(60_000)
+            ))
+            .expect("injects");
         let flag = loop_.compaction_active_handle();
         assert!(
             !flag.load(std::sync::atomic::Ordering::Relaxed),
@@ -11332,7 +11422,7 @@ mod tests {
         // `compact-N` turn id: the next round continues the family instead
         // of reusing a recorded `compact-1` (contract 117).
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         let ts: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
         let historical = vec![shadow_protocol::Event {
             seq: 1,
@@ -11355,7 +11445,7 @@ mod tests {
         let mut first_compact_id: Option<String> = None;
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let events = loop_.run_turn().await.expect("turn succeeds");
             if first_compact_id.is_none()
@@ -11465,11 +11555,25 @@ mod tests {
     /// fixed text, so tests can assert the exact request shape a turn sent
     /// (contract 104 request-shape guard). The optional first response lets
     /// a test open with a tool-call phase (contract 112 timeout shape).
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct RequestCapturingProvider {
         requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
         /// Optional first-call response (default: the steady text answer).
         first_response: std::sync::Mutex<Option<Vec<ProviderChunk>>>,
+        /// The default usage frame's miss (the priced-fixture knob, compaction
+        /// C-10 re-anchor): the usage anchor prices the WHOLE covered prefix,
+        /// so this value IS the session size the projected view reports.
+        default_miss: std::sync::Mutex<u64>,
+    }
+
+    impl Default for RequestCapturingProvider {
+        fn default() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+                first_response: std::sync::Mutex::new(None),
+                default_miss: std::sync::Mutex::new(10),
+            }
+        }
     }
 
     impl RequestCapturingProvider {
@@ -11477,6 +11581,12 @@ mod tests {
         /// text answer (contract 112: the first turn requests a tool call).
         fn with_first_response(self, response: Vec<ProviderChunk>) -> Self {
             *self.first_response.lock().expect("response lock") = Some(response);
+            self
+        }
+
+        /// Sizes every default usage frame's miss (the priced fixture).
+        fn with_default_miss(self, miss: u64) -> Self {
+            *self.default_miss.lock().expect("miss lock") = miss;
             self
         }
     }
@@ -11514,7 +11624,7 @@ mod tests {
                         },
                         ProviderChunk::Usage {
                             prompt_cache_hit_tokens: 0,
-                            prompt_cache_miss_tokens: 10,
+                            prompt_cache_miss_tokens: *self.default_miss.lock().expect("miss lock"),
                             completion_tokens: 0,
                         },
                     ],
@@ -11531,7 +11641,23 @@ mod tests {
         window: u64,
         clock: Arc<dyn super::Clock>,
     ) -> (AgentLoop, Arc<RequestCapturingProvider>) {
-        let provider = Arc::new(RequestCapturingProvider::default());
+        loop_with_capture_priced(cwd, window, clock, 10)
+    }
+
+    /// [`Self::loop_with_capture`] over a default usage frame whose miss is
+    /// `miss_tokens` (compaction C-10 re-anchor): the usage anchor prices
+    /// the WHOLE covered prefix, so the miss IS the session size the
+    /// projected view reports. The auto-compaction fixtures need a
+    /// projected total that CROSSES the derived threshold the way a real
+    /// session would — the former fixed miss=10 only ever fired the
+    /// trigger through the old small-window threshold=0 degeneracy.
+    fn loop_with_capture_priced(
+        cwd: std::path::PathBuf,
+        window: u64,
+        clock: Arc<dyn super::Clock>,
+        miss_tokens: u64,
+    ) -> (AgentLoop, Arc<RequestCapturingProvider>) {
+        let provider = Arc::new(RequestCapturingProvider::default().with_default_miss(miss_tokens));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let compactor = Arc::new(
@@ -11563,10 +11689,10 @@ mod tests {
         // ends on that user message, and the round still fired (contract
         // 104).
         let (mut loop_, provider) =
-            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+            loop_with_capture_priced(std::env::temp_dir(), 120_000, Arc::new(SystemClock), 90_000);
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11599,10 +11725,10 @@ mod tests {
         // (a truncating prefix cut would drop it entirely) — it survives only
         // as the final user turn (contract 104).
         let (mut loop_, provider) =
-            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+            loop_with_capture_priced(std::env::temp_dir(), 120_000, Arc::new(SystemClock), 90_000);
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11695,7 +11821,7 @@ mod tests {
     async fn session_with_file_state_announcement(loop_: &mut AgentLoop) {
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -11714,7 +11840,7 @@ mod tests {
             modified: Vec::new(),
         };
         let clock = Arc::new(SystemClock);
-        let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock, file_state);
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 120_000, clock, file_state);
         session_with_file_state_announcement(&mut loop_).await;
         let messages = loop_.messages();
         let restored = messages
@@ -11752,7 +11878,7 @@ mod tests {
             modified: Vec::new(),
         };
         let mut loop_ =
-            loop_with_compactor_and_file_state(cwd, 25_000, Arc::new(SystemClock), file_state);
+            loop_with_compactor_and_file_state(cwd, 120_000, Arc::new(SystemClock), file_state);
         // The compaction rebuild drops the stale usage anchor (contract 181
         // revision); this test's later assertions read the REBUILT
         // conversation's local estimate, so no later usage frame may
@@ -11872,7 +11998,7 @@ mod tests {
             read: vec![spilled_path()],
             modified: Vec::new(),
         };
-        let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock_trait, file_state);
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 120_000, clock_trait, file_state);
         session_with_file_state_announcement(&mut loop_).await;
         assert!(
             file_state_announcement(loop_.messages()).is_some(),
@@ -11946,7 +12072,7 @@ mod tests {
         let compactor = Arc::new(
             crate::compaction::Compactor::new(
                 crate::context::ContextBudget::new(
-                    25_000,
+                    120_000,
                     crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
                 ),
                 Arc::new(crate::compaction::TruncatingGenerator),
@@ -12002,7 +12128,7 @@ mod tests {
         let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -12075,10 +12201,10 @@ mod tests {
         // contiguous stream seqs (no collision with TurnStarted), and the
         // threshold reason (contract 106).
         let (mut loop_, _provider) =
-            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+            loop_with_capture_priced(std::env::temp_dir(), 120_000, Arc::new(SystemClock), 90_000);
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
@@ -14304,10 +14430,10 @@ mod tests {
         // the FINAL store message with its original text (contract 104
         // semantics unchanged by the contract-173 reassembly shape).
         let (cwd, _guard) = temp_cwd();
-        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let mut loop_ = loop_with_compactor(cwd, 120_000, Arc::new(SystemClock));
         for i in 0..50 {
             loop_
-                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .inject(&format!("turn {i} {}", "filler ".repeat(1600)))
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }

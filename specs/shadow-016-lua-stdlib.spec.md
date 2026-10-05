@@ -23,6 +23,14 @@ satisfies: [REQ-SHADOW-012]
   （2026-10-01 227 修订：Lua 自身库装载根同步白名单化，14 模块集不增删；
   `os.date`/`os.clock`/`os.getenv` 随装载根退役为已知限界，shadow.time/os/env 替代面既有）
 - 三平台 CI 跑同一测试集
+  （[2026-10-05 批3修订 L-1/LU-4] 数据流动形态的阻塞型原生面 fs/glob/compression
+  同受沙箱超时钳位——指令 hook 在原生调用内不触发，wall-clock 检查由调用面自带
+  （Deadline 单源，逐 chunk/逐条目检查）；`fs.read_file` 与 `gzip_decompress`
+  输出加 64MiB 宿主侧字节帽，超限显式报错；结构守卫钉 `read_to_string` 在
+  stdlib 零出现、fs.rs 三函数各自 Deadline::new、glob/gzip 循环内 check。
+  已知限界（与 core 工具面 053 同判）：`open()` 自身阻塞（根内无写者 FIFO）与
+  首个 `read()` 阻塞（写者在线但静默）不可中断——wall-clock 检查点进不去，该
+  形态挂起 VM 至工具超时，为记录在案的平台限制非本批修复面）
 
 ## 边界
 

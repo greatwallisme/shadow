@@ -623,8 +623,32 @@ async fn read_file_cancellable(path: &Path) -> std::io::Result<String> {
     let _reader = std::thread::spawn(move || {
         let result = (|| -> std::io::Result<Vec<u8>> {
             let mut file = std::fs::OpenOptions::new().read(true).open(&reader_path)?;
+            // Byte cap (third-party review 2026-10-05, tooling N3): a FIFO
+            // has no EOF until every writer closes, so `read_to_end` grew
+            // the buffer unboundedly against a live writer — until the
+            // tool's own timeout. The cap bounds the collection like the
+            // other unbounded-source refusals in this file.
             let mut out = Vec::new();
-            file.read_to_end(&mut out)?;
+            let mut chunk = [0_u8; 8192];
+            loop {
+                let read = file.read(&mut chunk)?;
+                if read == 0 {
+                    break;
+                }
+                if out.len() + read > MAX_TEXT_READ_BYTES as usize {
+                    // Unsupported (NOT InvalidData): the caller maps
+                    // InvalidData onto the binary-read fact face, which
+                    // re-reads the whole path on the blocking pool — a
+                    // second unbounded read against the same live writer
+                    // would hang exactly the way this cap exists to
+                    // prevent. Unsupported lands in the plain error arm.
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!("special file read exceeded the {MAX_TEXT_READ_BYTES}-byte cap"),
+                    ));
+                }
+                out.extend_from_slice(&chunk[..read]);
+            }
             Ok(out)
         })();
         let _ = tx.send(result);
@@ -1873,6 +1897,14 @@ fn glob_walk(
     // `None` (a `**` sub-pattern) is the walker's own unlimited default.
     let mut lines: Vec<String> = Vec::new();
     let mut saw_root = false;
+    // Accumulation stop (third-party review 2026-10-05, tooling N2): the
+    // grep family stops at its tree-wide character budget; glob had no
+    // source-side stop, so one giant tree grew an unbounded Vec before the
+    // orchestrator's downstream budget ever saw the result. Same budget,
+    // same note: collection-side stop stays distinguishable from a
+    // pipeline-side spill.
+    let mut budget: usize = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
+    let mut over_budget = false;
     for entry in ignore::WalkBuilder::new(root).max_depth(max_depth).build() {
         if let Some(flag) = cancel
             && flag.load(std::sync::atomic::Ordering::SeqCst)
@@ -1915,7 +1947,17 @@ fn glob_walk(
             continue;
         }
         if matcher.is_match(&rel) {
-            lines.push(glob_print_face(base, path, absolute));
+            let face = glob_print_face(base, path, absolute);
+            let cost = face.chars().count() + 1;
+            // The stop is a saturating budget, not a hard count: an
+            // oversized single line still lands whole (a path is small),
+            // but nothing is COLLECTED once the budget is spent.
+            if budget < cost {
+                over_budget = true;
+                break;
+            }
+            budget -= cost;
+            lines.push(face);
         }
     }
     // Sorted output (2026-09-22 review fix): the walker yields directory
@@ -1925,6 +1967,14 @@ fn glob_walk(
     lines.sort();
     let mut out = lines.join("\n");
     if !lines.is_empty() {
+        out.push('\n');
+    }
+    if over_budget
+        && !out
+            .lines()
+            .any(|l| l.contains(crate::tools::TRUNCATION_NOTE))
+    {
+        out.push_str(crate::tools::TRUNCATION_NOTE);
         out.push('\n');
     }
     Ok(out)
@@ -6255,6 +6305,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_glob_accumulation_stops_at_budget_with_truncation_note() {
+        // Third-party review 2026-10-05 (tooling N2): the walk stops
+        // collecting once the tree-wide budget is spent and stamps the
+        // truncation note — matching the grep family's bounded shape. The
+        // discriminator asserts the BOUNDED face (matches present, note
+        // present, output far below the unbounded size the old walker
+        // would have produced).
+        let (dir, _guard) = temp_dir();
+        // One long-named match pair costs ~2×(len+1) per file; 5000 files
+        // with 60-char names would be ~350KB unbounded, far above the
+        // 50k budget — the walk must stop in between.
+        let name = format!("{}{}.txt", "n".repeat(58), 0);
+        let _ = &name;
+        for index in 0..5_000usize {
+            std::fs::write(dir.join(format!("{index:050}.txt")), "x").expect("file");
+        }
+        let out = glob_run(&dir, "*.txt").await.expect("ok");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains(crate::tools::TRUNCATION_NOTE),
+            "the truncation note stamps a budget-stopped walk"
+        );
+        let match_count = body.lines().count();
+        assert!(
+            match_count < 5_000,
+            "collection stopped before the whole tree: {match_count} lines"
+        );
+        assert!(
+            !body.is_empty(),
+            "the bounded face still carries the matches collected before the stop"
+        );
+    }
+
+    #[tokio::test]
     async fn test_grep_skips_binary_files() {
         // NUL detection quits the file: a binary containing the pattern never
         // emits garbage lines and the search finishes cleanly (contract 157).
@@ -8031,6 +8115,61 @@ mod tests {
                 .is_some_and(|t| t.contains("data")),
             "follow-up read schedules after the timed-out FIFO read"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fifo_read_bytes_capped_against_live_writer() {
+        // Third-party review 2026-10-05 (tooling N3): a FIFO read against a
+        // writer that never stops is byte-capped instead of collecting
+        // until the tool timeout. A background writer feeds the pipe
+        // continuously; the read must fail with the cap error (not time
+        // out) well under the 5s tool deadline.
+        let (dir, _guard) = temp_dir();
+        let fifo = dir.join("flood.pipe");
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        let writer_path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&writer_path) else {
+                return;
+            };
+            let chunk = [b'x'; 8192];
+            loop {
+                if std::io::Write::write_all(&mut file, &chunk).is_err() {
+                    return; // the reader closed the pipe: done
+                }
+            }
+        });
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_secs(5);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "c-flood".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
+            original_order: 0,
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        let text = outcomes[0]
+            .reference
+            .as_inline()
+            .map(str::to_owned)
+            .expect("inline error face");
+        assert!(
+            text.contains("byte cap"),
+            "the FIFO read is byte-capped: {text}"
+        );
+        assert!(
+            !text.contains("tool timed out"),
+            "the cap fires before the tool deadline: {text}"
+        );
+        drop(writer);
     }
 
     #[cfg(unix)]

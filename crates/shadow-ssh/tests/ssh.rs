@@ -239,6 +239,11 @@ enum Behavior {
     /// must deadline-abort inside the post-cap grace window carrying the
     /// partial output and exit 124, not hang the 2-minute exec deadline.
     ImmortalProducer,
+    /// Exec ack, then total silence: no window adjustment, no output, no
+    /// exit-status — a stdin write larger than the channel window blocks
+    /// forever. The SS-6/SS-N3 discriminator: the write side must hit its
+    /// OWN deadline and the task must not outlive the call.
+    StallStdin,
 }
 
 /// Per-connection handler state for the pending `cat > path` stdin capture.
@@ -250,6 +255,10 @@ enum ConnMode {
         path: String,
         buf: Vec<u8>,
     },
+    /// The SS-6 discriminator: data is swallowed and EOF is NEVER
+    /// answered — the client's drain waits forever, and only the call
+    /// deadline can end it.
+    Stalling,
 }
 
 /// A minimal scripted SSH server: accepts any public key, answers exec
@@ -292,6 +301,12 @@ impl russh::server::Handler for MockHandler {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(data).into_owned();
+        if self.behavior == Behavior::StallStdin {
+            // The discriminator takes precedence over the cat plumbing:
+            // exec acked, then total silence.
+            self.mode = ConnMode::Stalling;
+            return Ok(());
+        }
         if let Some(path) = command.strip_prefix("cat > ") {
             // File write: capture stdin until EOF, then store + exit 0.
             self.mode = ConnMode::Storing {
@@ -359,6 +374,9 @@ impl russh::server::Handler for MockHandler {
                     session.data(channel, chunk.clone())?;
                 }
             }
+            Behavior::StallStdin => {
+                // Unreachable: handled by the early return above.
+            }
         }
         Ok(())
     }
@@ -389,8 +407,49 @@ impl russh::server::Handler for MockHandler {
             session.exit_status_request(channel, 0)?;
             session.close(channel)?;
         }
+        // ConnMode::Stalling falls through deliberately: EOF is never
+        // answered, the drain waits forever.
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn test_write_file_deadline_bounds_stalled_stdin() {
+    // Third-party review 2026-10-05 (ssh SS-6/SS-N3): a stdin write parked
+    // on a full channel window (the server never reads) is bounded by the
+    // call deadline — the former join waited the raw write task with no
+    // bound, and a detached writer outlived the call. With a SHORT
+    // injected deadline the call returns the deadline face; the old code
+    // would have hung until the 2-minute exec deadline (the test runner
+    // kills it first — either way this test cannot pass on the old shape).
+    let port = spawn_mock(Behavior::StallStdin).await;
+    let session = connect_mock(port, shadow_ssh::KnownHostsPolicy::Disabled, None)
+        .await
+        .expect("mock session connects");
+    let started = std::time::Instant::now();
+    // 8 MiB: far beyond the default channel window, so the write parks.
+    let big = "z".repeat(8 * 1024 * 1024);
+    let error = session
+        .write_file_bounded(
+            "/tmp/stall-target",
+            &big,
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        .expect_err("the stalled write hits the deadline");
+    let elapsed = started.elapsed();
+    let text = error.to_string();
+    assert!(
+        text.contains("timeout"),
+        "the failure is the deadline face: {text}"
+    );
+    // The 400ms deadline fires in well under a second on this harness; a
+    // 2s ceiling still discriminates the old 2-minute unbounded join many
+    // times over while tolerating slow CI.
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "the call returns promptly, not at the 2-minute exec deadline: {elapsed:?}"
+    );
 }
 
 /// The `server::Server` factory: one fresh [`MockHandler`] per connection,

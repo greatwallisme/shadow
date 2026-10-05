@@ -1027,6 +1027,51 @@ async fn test_runtime_terminal_output_drained_and_capped() {
 }
 
 #[tokio::test]
+async fn test_terminal_buffer_write_side_capped() {
+    // Third-party review 2026-10-05 (lua L-2): the Collected sink stops
+    // buffering at TERMINAL_BUFFER_CAP during the run — a script that
+    // keeps writing past the drain cap cannot grow the host buffer
+    // unboundedly. Behavior face: a 200 MB flood completes cleanly and the
+    // drained report stays at the drain cap (the buffer never surfaced the
+    // flood). The write-side stop itself is host-memory state, so the
+    // structural guard below pins the cap check INSIDE the write closure —
+    // the drain cap alone would not red on sabotage.
+    let source = include_str!("sandbox.rs");
+    let flat: String = source.split_whitespace().collect();
+    // Batch-review rework: the write CLAMPS to the remaining room, so a
+    // single huge write cannot land whole — the needle pins the room
+    // computation and the bounded append, in that order.
+    let room = flat
+        .find("letremaining=TERMINAL_BUFFER_CAP.saturating_sub(guard.len());")
+        .expect("the write closure computes the REMAINING room");
+    let push = flat
+        .find("guard.push_str(&text[..boundary]);")
+        .expect("the append is bounded by that room");
+    assert!(
+        room < push,
+        "the remaining-room computation precedes the clamped append"
+    );
+    let (tool, _guard) = lua_tool_with(
+        "flood",
+        r#"for i = 1, 200000 do shadow.terminal.write(string.rep("y", 1024)) end return "done""#,
+        Duration::from_secs(10),
+    );
+    let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let output = tool
+        .run(&ctx, json!({}))
+        .await
+        .expect("the script tool runs");
+    assert_eq!(output.text_for_test(), "done");
+    let report = drained_slot_report(&ctx);
+    let terminal = report.terminal_output.expect("terminal text carried");
+    assert!(
+        terminal.len() <= 2048 + "... (truncated)".len(),
+        "the report stays at the drain cap ({} bytes)",
+        terminal.len()
+    );
+}
+
+#[tokio::test]
 async fn test_failing_lua_tool_emits_run_report() {
     // Contract 227 review fix: a failed run owns its report too — the drain
     // is unconditional, so the failure's classified error and terminal text
