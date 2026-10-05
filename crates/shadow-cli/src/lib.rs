@@ -608,7 +608,7 @@ pub(crate) fn run_gc_pass(
     // (2026-10-03 review F-11).
     let mut blobs = shadow_core::filehistory::SweepReport::default();
     if engine.has_sweep_candidates() {
-        let mark = store.checkpoint_referenced_hashes(&skip);
+        let mark = store.checkpoint_referenced_hashes(&skip, engine.oldest_blob_mtime());
         blobs = engine.sweep(
             &mark,
             now,

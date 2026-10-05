@@ -33,6 +33,13 @@ satisfies: [REQ-SHADOW-016]
   任何退出路径都不越界存活；判别测试=短 deadline 注入下 Stalling mock 携 deadline
   错误面在秒级内返回（<2s 断言，旧无界 join 需 2min）
 
+- [2026-10-05 批3c修订 ssh SS-N4/SS-N8（第三方复审）] exec/read/write 内层期限可配置：
+  `SshSession::exec_bounded/read_file_bounded/write_file_bounded` 携 per-call `deadline`（缺省仍为
+  2min EXEC_TIMEOUT/WRITE_DEADLINE），trait 面同步携参、ssh 工具装配点以 `ctx.timeout` 注入（原内层恒
+  2min 常量使大于 2min 的合法工具超时被静默截断）；连接面补 keepalive 配置（`[ssh] keepalive_secs`
+  配置键→`SshEndpoint`/`SshConnectOptions` keepalive interval，缺省不启用=现状）——长空闲会话不再被
+  中间设备静默断
+
 ## 完成条件
 
 ### Rule: ssh-exec — 执行
@@ -53,6 +60,12 @@ satisfies: [REQ-SHADOW-016]
   假设 已连接远端
   当 读一个远端文件并写文件回传
   那么 内容一致
+
+场景: 连接选项 keepalive 接线
+  测试: test_ssh_connect_options_keepalive_plumbed
+  假设 SshConnectOptions 携带 keepalive interval/max
+  当 构建客户端连接配置
+  那么 keepalive 字段落进底层配置（缺省选项不启用，行为同现状）
 
 ### Rule: ssh-safe — 安全
 

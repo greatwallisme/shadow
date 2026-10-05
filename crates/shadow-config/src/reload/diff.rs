@@ -85,7 +85,16 @@ fn walk(value: &Json, path: &mut Vec<String>, out: &mut BTreeMap<Vec<String>, Js
     match value {
         Json::Object(map) => {
             for (key, item) in map {
-                path.push(key.clone());
+                // Keys are lowercased per segment (SC-2, 2026-10-05 批3c修订):
+                // the loader stores keys lowercased (`lowercase_keys_at`), so
+                // the reload diff and its classify/restart predicates must see
+                // the SAME names — a `[Sandbox]` case variant used to compare
+                // against its original-case text and misclassify as hot-reload.
+                // Known nuance: the loader keeps one lsp passthrough subtree
+                // verbatim (config/lib.rs) — for THAT subtree the diff sees a
+                // lowercased name where the loader kept the original (display
+                // divergence + a theoretical case-collision; both benign).
+                path.push(key.to_ascii_lowercase());
                 walk(item, path, out);
                 path.pop();
             }

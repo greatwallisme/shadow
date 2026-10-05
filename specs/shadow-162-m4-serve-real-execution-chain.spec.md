@@ -71,6 +71,7 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
   修订（用户定夺）：原句「断开不打断回合」作废——最后一条连接断开且回合在飞
   时取消在飞回合（`CancelHandle`，多连接时任一断开不取消；停机关闭不算断开，
   D-2=a drain 原样），已产出事件与 turn_completed 照常落盘、会话文件仍可 resume）
+- [162 修订 2026-10-05 批3c] 事件前向面：回合事件经 `ServeState` broadcast 扇出到全部连接（第三方复审 SER-3，原单提交连接前向退役），慢连接 Lagged 记账（SER-4）——形状与场景钉 231；本约「每连接一个 rollout 会话」与单在飞串行模型不变
 - 并发模型：单 harness 串行驱动（同一时刻至多一回合在飞），并发请求返回
   忙帧；不做多代理并发面。忙判定 = runner 的原子 Acquire/Release 标志 +
   compare_exchange 单次抢占，胜者 lease 为 owned `Arc` 形态随回合任务

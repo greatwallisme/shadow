@@ -862,3 +862,31 @@ fn test_structural_native_faces_carry_deadline() {
         "the deadline check lives inside the decompress loop"
     );
 }
+
+#[test]
+fn test_process_script_timeout_without_sandbox_deadline() {
+    // lua L-3 (2026-10-05 批3c修订): a zero sandbox timeout means "no
+    // sandbox deadline" (the Deadline zero-check short-circuits), so the
+    // script's own finite positive timeout applies VERBATIM — the old clamp
+    // produced min(secs, 0) → ~1ns, "unbounded" inverted into an immediate
+    // expiry.
+    let zero = std::time::Duration::ZERO;
+    assert_eq!(
+        crate::stdlib::process::script_timeout(5.0, zero),
+        std::time::Duration::from_secs(5),
+        "zero sandbox deadline: the script timeout survives unclamped"
+    );
+    // A real sandbox deadline still caps the script timeout (016 语义不变).
+    let deadline = std::time::Duration::from_secs(2);
+    assert_eq!(
+        crate::stdlib::process::script_timeout(30.0, deadline),
+        deadline,
+        "non-zero sandbox deadline still caps"
+    );
+    // Non-positive / non-finite still falls back to the sandbox value.
+    assert_eq!(
+        crate::stdlib::process::script_timeout(0.0, deadline),
+        deadline,
+        "non-positive falls back to the sandbox deadline"
+    );
+}

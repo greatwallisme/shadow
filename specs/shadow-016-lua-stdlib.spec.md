@@ -32,6 +32,9 @@ satisfies: [REQ-SHADOW-012]
   首个 `read()` 阻塞（写者在线但静默）不可中断——wall-clock 检查点进不去，该
   形态挂起 VM 至工具超时，为记录在案的平台限制非本批修复面）
 
+- 脚本自带超时的零沙箱语义（2026-10-05 批3c修订，第三方复审 lua L-3）：`sandbox_timeout` 为零（Deadline 语义=不限时）时，脚本显式传入的有限正超时按其原值生效，不落入钳制算术
+- 零沙箱下钳制反转退役（同上修订）：原实现在零沙箱超水下把脚本超时钳成 ~1ns 使脚本立即超时（语义反转）；沙箱超水非零时维持 `(0, sandbox_timeout]` 钳制不变
+
 ## 边界
 
 ### 允许修改
@@ -97,6 +100,14 @@ satisfies: [REQ-SHADOW-012]
   假设 一个超时的子进程调用
   当 经 `shadow.process` 执行
   那么 超时后中止且返回明确错误
+
+场景: 零沙箱超水下脚本自带超时按原值生效
+  测试:
+    过滤: test_process_script_timeout_without_sandbox_deadline
+    层级: 集成
+  假设 沙箱以 sandbox_timeout=0（Deadline 不限时）构建
+  当 脚本以有限正超时运行一个超时子进程
+  那么 按脚本超时中止且不落入 sandbox_timeout 钳制算术（非 ~1ns 即时超时也非不限时挂死）
 
 ## 排除范围
 

@@ -72,6 +72,14 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   解析器语义与 rustdoc 读者预期对齐；配引号分组判别测试。
   <!-- lint-ack: decision-coverage — 既有 lint-ack 维持：列表值语法由 frontmatter/skills 测试覆盖，场景不单列 -->
 
+- 激活与解析卫生三修（2026-10-05 批3c修订，第三方复审 skills NEW-2/NEW-3/NEW-4）：
+  (1) NEW-2 激活证据排除技能自身路径子树——`paths` 限定为自身目录名的 skill 不再被自己
+  的 SKILL.md 自证激活（空树其余证据时按无证据处理）；
+  (2) NEW-3 受信项目下被证据门滤除的 scoped skill 发出诊断（与未受信面同形，原静默 retain
+  退役；与 instructions NI-3 同批同词汇）；
+  (3) NEW-4 `!` 取反 pattern 在 parse 时拒绝（InvalidValue 点名 pattern，与未闭 `[` 类同判；
+  原「文档声明不支持但静默永不命中」退役——用户定夺=parse 时拒，不实现取反语义）
+
 ## 边界
 
 ### 允许修改
@@ -159,6 +167,28 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   当 装配诊断返回
   那么 清单为零且警告点名被跳过 skill 与 `SHADOW_TRUST_PROJECT=1`；
     受信时无此警告
+
+场景: 自证 paths 不自激活
+  测试:
+    过滤: test_skill_self_scoped_paths_not_self_certifying
+    层级: 集成
+  假设 skill 的 paths 限定为自身目录名且项目树无其他匹配证据
+  当 激活证据收集执行
+  那么 技能自身路径子树不入证据集——该 skill 不激活（自证激活面封死）
+
+场景: 受信无证据滤除携诊断
+  测试: test_trusted_scoped_skill_drop_reports_diagnostic
+  假设 受信项目 scoped skill 无匹配证据
+  当 发现完成
+  那么 该 skill 不激活且诊断点名（非静默丢弃）
+
+场景: 取反 pattern 解析拒绝
+  测试:
+    过滤: test_skill_negation_pattern_rejected_at_parse
+    层级: 集成
+  假设 SKILL.md `paths: [!docs]`（`!` 取反 pattern）
+  当 parse_paths 解析该 pattern
+  那么 产出 InvalidValue 点名该 pattern（非静默永不命中，与未闭 `[` 类同判）
 
 ### Rule: listing — 清单快照层（原 injection 规则 2026-09-21 修订）
 

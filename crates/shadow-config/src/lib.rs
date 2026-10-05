@@ -1358,6 +1358,47 @@ impl Default for MemorySettings {
 /// not a strictly positive integer (0 / negative / wrong type) — startup
 /// fails with the classified error instead of silently falling back to a
 /// default.
+/// The `[memory]` key family `resolve_memory_settings` reads. Single source
+/// for the unknown-key diagnostic (SC-3, 2026-10-05 批3c修订): a misspelled
+/// key used to be silently ignored.
+const MEMORY_SETTING_KEYS: [&str; 13] = [
+    "memory.enabled",
+    "memory.auto_extract",
+    "memory.extract_every_n_turns",
+    "memory.extract_max_turns",
+    "memory.extract_drain_timeout_secs",
+    "memory.auto_dream_on_exit",
+    "memory.dream_max_turns",
+    "memory.dream_timeout_secs",
+    "memory.auto_extract_noninteractive",
+    "memory.auto_dream_on_turn_end",
+    "memory.dream_min_hours",
+    "memory.dream_min_sessions",
+    "memory.dream_scan_throttle_secs",
+];
+
+/// Names every `[memory]` key the config carries that the resolver never
+/// reads — a misspelled cadence or cap is a silent no-op otherwise. Warnings
+/// only: the resolver's own behavior is untouched.
+#[must_use]
+pub fn memory_unknown_key_warnings(config: Option<&Config>) -> Vec<String> {
+    let Some(config) = config else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    if let Some(table) = config.get_table("memory") {
+        for key in table.keys() {
+            let full = format!("memory.{key}");
+            if !MEMORY_SETTING_KEYS.contains(&full.as_str()) {
+                warnings.push(format!(
+                    "unknown `[memory]` key `{key}` is ignored (typo? known keys: extract_every_n_turns, extract_max_turns, dream_max_turns, ...)"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings, String> {
     /// Reads one strictly positive integer under `memory.<key>`; `None` when
     /// absent. Zero and negatives are rejected: a cadence of 0 would mean
@@ -5143,6 +5184,26 @@ pub(crate) mod tests {
             rendered.contains("API_TOKEN=sk-live"),
             "names outside the shared list are not over-matched: {rendered}"
         );
+    }
+
+    #[test]
+    fn test_memory_unknown_key_warns() {
+        // SC-3 (2026-10-05 批3c修订): a misspelled `[memory]` key is named
+        // by the diagnostic instead of being silently ignored; known keys
+        // stay silent.
+        let config = mcp_config("[memory]\nextract_every_n_turn = 3\n");
+        let warnings = super::memory_unknown_key_warnings(Some(&config));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("extract_every_n_turn") && warnings[0].contains("ignored"),
+            "the typo is named: {warnings:?}"
+        );
+        let clean = mcp_config("[memory]\nextract_every_n_turns = 3\n");
+        assert!(
+            super::memory_unknown_key_warnings(Some(&clean)).is_empty(),
+            "known keys never warn"
+        );
+        assert!(super::memory_unknown_key_warnings(None).is_empty());
     }
 
     #[test]

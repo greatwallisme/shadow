@@ -120,6 +120,21 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   `<project>/.shadow` 布局知识；F-9 修订注：报告人脸唯一=GcOutcome::report_line，per-report
   格式副本退役；F-12 修订注：删除记账块每报告类型恰一份实现）
 
+- FH-2 存储形分隔符归一收窄 Windows 面（2026-10-05 批3c修订，第三方复审）：unix 合法反斜杠
+  文件名在 workspace 相对臂不再被 `\→/` 改写（storage/resolve 对称，既有会话读侧兼容两形）
+- FH-3 同内容臂补 blob 在盘校验（2026-10-05 批3c修订，第三方复审）：写前备份「内容相同」时
+  blob 已被软帽淘汰就就地补写（bytes 在手）——restore 不再拿到无盘 blob 的 hash
+- FH-4 快照 blob 写失败回退旧条目（2026-10-05 批3c修订，第三方复审）：`snapshot_existing` 写
+  blob 失败回退 previous_entry（与 stat/read 失败臂同形 fail-open）——「快照返回时每个 hash 必有
+  blob」承诺恢复为真
+- FH-6 mark 扫描 mtime 下界跳过（2026-10-05 批3c修订，第三方复审）：blob 落盘必先于引用它的会话
+  追加（程序序+fsync），floor 单调保序——会话 mtime < 池内最老 blob mtime 者不可能引用任何在盘
+  blob，扫描跳过（无状态、等价集不变；同秒粒度由严格小于判别保安全）
+- FH-7 rewind picker 面补 is_enabled 检查（2026-10-05 批3c修订，第三方复审）：禁用引擎不再开出空
+  picker（apply 面本有该检查——两面不对称修复）
+- FH-8 缺席删除臂补 non-regular 探测（2026-10-05 批3c修订，第三方复审）：present 臂既有纪律缺席臂
+  对齐，symlink/特殊文件不再被直删
+
 ## 边界
 
 ### Allowed Changes
@@ -127,6 +142,7 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
 <!-- 注解一律写在注释里：行内中文括号会使 glob 解析失败（16-phase1 先例，193 实现期复发确认）。 -->
 
 - crates/shadow-protocol/src/**
+- crates/shadow-rollout/src/**（FH-6 mark 扫描 mtime 下界跳过的 store 侧：checkpoint_referenced_hashes 携 after 下界参数，2026-10-05 批3c修订）
 - crates/shadow-core/src/**
 - crates/shadow-core/Cargo.toml
 - crates/shadow-contract/src/**
@@ -597,6 +613,51 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   假设 unclean 提示所指候选被启动清扫删除
   当 清扫落地后执行对账
   那么 指向已删候选的提示撤销而幸存候选的提示保留
+
+
+场景: unix 反斜杠文件名存储形保真
+  测试:
+    过滤: test_storage_path_preserves_unix_backslash_filename
+    层级: 集成
+  假设 workspace 内存在名字含反斜杠的合法 unix 文件
+  当 storage_path 与 resolve_path 往返（FH-2 存储形分隔符归一收窄后）
+  那么 unix 面名字逐字节保真（windows 面分隔符归一语义不变）
+
+场景: 同内容臂校验 blob 在盘
+  测试:
+    过滤: test_unchanged_backup_verifies_blob_present
+    层级: 集成
+  假设 路径内容 hash 与台账一致但其 blob 已被软帽淘汰
+  当 写前备份「内容相同」臂触发
+  那么 blob 在盘校验失败即就地补写（不走 Unchanged 短路）且 restore 可用
+
+场景: 快照 blob 写失败回退旧条目
+  测试:
+    过滤: test_snapshot_blob_write_failure_keeps_previous
+    层级: 集成
+  假设 文件已改但 snapshot_existing 的 blob 写失败（只读池）
+  当 snapshot_files 返回
+  那么 该路径条目回退 previous_entry（不携带无盘 blob 的新 hash）
+
+场景: mark 扫描跳过早于最老 blob 的会话
+  测试: test_referenced_mark_skips_sessions_older_than_oldest_blob
+  假设 池内最老 blob mtime 为 T，存在 mtime 早于 T 的会话文件
+  当 构建 referenced mark
+  那么 早于 T 的会话文件不被读取（计数可见）且 mark 等价集不变（含新会话引用全保）
+
+场景: 禁用引擎 /rewind 出不可用提示
+  测试: test_rewind_picker_disabled_engine_notice
+  假设 引擎存在但 set_enabled(false)
+  当 打开 /rewind picker
+  那么 出 checkpointing 不可用提示且不打开 picker（与 apply 面对称）
+
+场景: 缺席删除臂跳过非 regular 路径
+  测试:
+    过滤: test_restore_absent_skips_non_regular
+    层级: 集成
+  假设 见证出生的路径现为 symlink
+  当 缺席恢复臂执行 non-regular 探测
+  那么 跳过并计 NON_REGULAR（不直删链接，与 present 臂纪律对齐）
 
 ## 问题
 

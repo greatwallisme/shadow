@@ -96,6 +96,10 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   原样成文注入（与 MCP untrusted 工具输出相反判定，依据：server 由用户 shadow.toml
   显式声明，等同本地工具输出信任级）
 
+- 空 push 全集语义（2026-10-05 批3c修订，第三方复审 NL-8，用户定夺=空 push 清 delivered）：
+  空 `publishDiagnostics` 视为该 URI 全集 retract——pending 清空之外该 URI delivered 指纹
+  同步清空，服务端 retract 后重推同诊断=真复发照常注入（原 delivered 残留使重推被吞）
+
 ## 边界
 
 ### Allowed Changes
@@ -367,3 +371,9 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
   假设 已配置 LSP 的会话派生子代理
   当 构建子代理工具面
   那么 其中不含 lsp 工具
+
+场景: retract 后重推照常注入
+  测试: test_diagnostics_empty_push_clears_delivered
+  假设 某 URI 诊断已投递后服务端推空 publishDiagnostics
+  当 服务端随后重推同一诊断
+  那么 该诊断作为新发生照常注入（不被 delivered 残留吞掉）

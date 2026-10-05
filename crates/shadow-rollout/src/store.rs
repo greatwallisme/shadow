@@ -497,7 +497,11 @@ impl SessionStore {
     /// an over-marked blob is merely kept longer, an unmarked one is
     /// destroyed.
     #[must_use]
-    pub fn checkpoint_referenced_hashes(&self, skip: &HashSet<String>) -> HashSet<String> {
+    pub fn checkpoint_referenced_hashes(
+        &self,
+        skip: &HashSet<String>,
+        after: Option<std::time::SystemTime>,
+    ) -> HashSet<String> {
         let mut hashes = HashSet::new();
         for id in self.session_ids() {
             if skip.contains(&id) {
@@ -508,7 +512,7 @@ impl SessionStore {
             // the mark covers — a strict validation would silently drop
             // pathological-but-listed names out of the accounting.
             let path = self.sessions_dir().join(session_file_name(&id));
-            Self::collect_own_checkpoint_hashes(&id, &path, &mut hashes);
+            Self::collect_own_checkpoint_hashes(&id, &path, &mut hashes, after);
         }
         hashes
     }
@@ -518,10 +522,28 @@ impl SessionStore {
     /// (rejected by every loader) still gets a raw streaming pass — the
     /// over-mark is the safe direction, the ceiling is only about not
     /// doubling the file in memory.
-    fn collect_own_checkpoint_hashes(session_id: &str, path: &Path, hashes: &mut HashSet<String>) {
+    fn collect_own_checkpoint_hashes(
+        session_id: &str,
+        path: &Path,
+        hashes: &mut HashSet<String>,
+        after: Option<std::time::SystemTime>,
+    ) {
         let Ok(metadata) = fs::metadata(path) else {
             return;
         };
+        // FH-6 (2026-10-05 批3c修订): a session file last written BEFORE
+        // the oldest blob's mtime cannot reference any on-disk blob — a
+        // blob is written before the session append that references it
+        // (program order + fsync) and filesystem mtimes floor to the same
+        // granularity, so the ordering survives the coarse clock (strict
+        // `<` keeps equal-mtime sessions in the scan, the safe side).
+        // Skipped files cost a stat instead of a full read+parse.
+        if let Some(after) = after
+            && let Ok(mtime) = metadata.modified()
+            && mtime < after
+        {
+            return;
+        }
         if metadata.len() > SESSION_SIZE_LIMIT {
             let Ok(file) = fs::File::open(path) else {
                 return;
@@ -4603,7 +4625,7 @@ mod tests {
             child_facts.iter().any(|fact| !fact.files.is_empty()),
             "the child inherits the checkpoint through the fork chain"
         );
-        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new());
+        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new(), None);
         assert!(
             hashes.contains("aa"),
             "the inherited checkpoint hash is in the mark: {hashes:?}"
@@ -4636,7 +4658,7 @@ mod tests {
         std::fs::remove_file(store.session_path(&parent).expect("parent path"))
             .expect("breaks the chain by hand");
         assert!(store.resume(&child).is_err(), "the chain is broken");
-        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new());
+        let hashes = store.checkpoint_referenced_hashes(&std::collections::HashSet::new(), None);
         assert!(
             hashes.contains(&"bb".repeat(32)),
             "the surviving descendant's own reference is marked: {hashes:?}"
@@ -4666,7 +4688,7 @@ mod tests {
             )
             .expect("checkpoint");
         let skip: std::collections::HashSet<String> = [first.clone()].into();
-        let hashes = store.checkpoint_referenced_hashes(&skip);
+        let hashes = store.checkpoint_referenced_hashes(&skip, None);
         assert!(
             !hashes.contains("aa") && hashes.contains(&"bb".repeat(32)),
             "the excluded session's hashes stay out of the mark: {hashes:?}"
@@ -8954,6 +8976,42 @@ mod tests {
             loaded.header.startup_profile,
             shadow_protocol::StartupProfile::Full,
             "a keyless parent header forks as Full"
+        );
+    }
+    #[test]
+    fn test_referenced_mark_skips_sessions_older_than_oldest_blob() {
+        // FH-6 (2026-10-05 批3c修订): a session file whose mtime predates the
+        // mark floor cannot reference any on-disk blob (a blob is written
+        // before the append that references it, and filesystem mtimes floor to
+        // the same granularity) — its scan costs a stat, not a read+parse, and
+        // the referenced-set EQUIVALENCE for reachable sessions is unchanged.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let old = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates old");
+        store
+            .append(&old, &checkpoint_line_with_hash(1, "src/old.rs", "aa"))
+            .expect("checkpoint");
+        let young = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates young");
+        store
+            .append(&young, &checkpoint_line_with_hash(1, "src/new.rs", "bb"))
+            .expect("checkpoint");
+        backdate(&store.sessions_dir().join(session_file_name(&old)), 1);
+        // The floor sits between the two files' mtimes.
+        let floor = SystemTime::now() - Duration::from_hours(12);
+        let floored =
+            store.checkpoint_referenced_hashes(&std::collections::HashSet::new(), Some(floor));
+        assert!(
+            !floored.contains("aa") && floored.contains("bb"),
+            "the pre-floor session is skipped, the reachable one is marked: {floored:?}"
+        );
+        let full = store.checkpoint_referenced_hashes(&std::collections::HashSet::new(), None);
+        assert!(
+            full.contains("aa") && full.contains("bb"),
+            "no floor scans everything: {full:?}"
         );
     }
 }

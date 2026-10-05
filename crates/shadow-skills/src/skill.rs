@@ -112,13 +112,12 @@ impl Skill {
 ///   root-relative scope (candidates are evaluated relative to the scan
 ///   root; a gitignore-anchored spelling keeps working instead of silently
 ///   never matching).
-/// - NOT supported, and rejected by documentation rather than silently
-///   mis-parsed: `!` negation patterns (a leading `!` is a literal
-///   character and can never match — do not use them), and case-folding
-///   (matching is byte-sensitive on every platform, unlike gitignore's
-///   case-insensitive default on Windows). A pattern the glob compiler
-///   rejects (an unclosed `[` class) is refused at PARSE time — see
-///   `parse_paths` — so it can never silently deactivate a skill.
+/// - NOT supported, and refused at PARSE time like invalid globs (see
+///   `parse_paths`) so neither can silently deactivate a skill:
+///   `!` negation patterns (a leading `!` is a literal character that can
+///   never match — writing one used to parse fine and never activate,
+///   skills NEW-4) and case-folding (matching is byte-sensitive on every
+///   platform, unlike gitignore's case-insensitive default on Windows).
 fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
     let pattern = pattern.trim_end_matches('/');
     let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
@@ -290,6 +289,19 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
 fn parse_paths(path: &Path, value: &str) -> Result<Vec<String>, SkillError> {
     let patterns = shadow_frontmatter::parse_list(value);
     for pattern in &patterns {
+        // A `!`-negation pattern is a literal that can never match: it used
+        // to parse fine and silently deactivate the skill (skills NEW-4,
+        // 2026-10-05 批3c修订). Refused at parse time like an invalid glob.
+        if pattern.trim_start().starts_with('!') {
+            return Err(SkillError::InvalidValue {
+                path: path.to_path_buf(),
+                field: "paths".to_owned(),
+                detail: format!(
+                    "negation pattern `{pattern}` is not supported: `!` is a literal \
+                     that can never match (the skill would silently never activate)"
+                ),
+            });
+        }
         if let Err(error) = glob::Pattern::new(pattern) {
             return Err(SkillError::InvalidValue {
                 path: path.to_path_buf(),

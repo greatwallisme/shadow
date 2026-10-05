@@ -18,6 +18,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# SER-3 (2026-10-05 批3c修订): the WebSocket split faces (SplitSink/SplitStream)
+# for the per-connection fan-out tasks.
+futures = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true, features = ["ws"] }

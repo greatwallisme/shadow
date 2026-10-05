@@ -198,10 +198,19 @@ fn exit_error(code: Option<i32>, detail: &str) -> mlua::Error {
 /// (contract 077): the returned duration is always finite and positive, so
 /// `run` can never treat a script path as unbounded, and
 /// `Duration::from_secs_f64` can never panic on out-of-range input.
-fn script_timeout(secs: f64, sandbox_timeout: Duration) -> Duration {
+///
+/// A ZERO sandbox timeout means "no sandbox deadline" (the `Deadline`
+/// zero-check short-circuits every native call). The script's own finite
+/// positive timeout then applies verbatim (lua L-3, 2026-10-05 批3c修订):
+/// feeding it through the clamp used to produce `min(secs, 0)` → ~1ns —
+/// "unbounded" inverted into an immediate expiry.
+pub(crate) fn script_timeout(secs: f64, sandbox_timeout: Duration) -> Duration {
     const EPSILON: f64 = 1e-9;
     if !secs.is_finite() || secs <= EPSILON {
         return sandbox_timeout;
+    }
+    if sandbox_timeout.is_zero() {
+        return Duration::from_secs_f64(secs);
     }
     let capped = secs.min(sandbox_timeout.as_secs_f64());
     Duration::from_secs_f64(capped.max(EPSILON))

@@ -30,6 +30,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::SinkExt as _;
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use shadow_protocol::{Event, EventKind};
 use shadow_webui::WebAssets;
@@ -83,6 +85,30 @@ pub struct ServeState {
     /// through it; a turn in flight turns concurrent submissions into busy
     /// frames.
     pub driver: Arc<ServeRunner>,
+    /// The session-wide event bus (SER-3, 2026-10-05 批3c修订): every turn
+    /// event the fused forward loop delivers is published here, and each
+    /// connection's fan-out task forwards the same frames to its own
+    /// socket — a non-submitting connection sees the full event stream
+    /// instead of freezing after its session_state summary. Frames carry
+    /// the PUBLISHING connection's id (S1, 2026-10-06 收口评审): the
+    /// fan-out's submitter-skip judges publish-time ownership, immune to
+    /// cross-turn backlog races.
+    pub events: tokio::sync::broadcast::Sender<TurnFrame>,
+    /// The turn-boundary refresh signal (SER-3): fired when a turn's
+    /// `turn_completed` frame is published — every fan-out task replays the
+    /// `session_state` summary so idle connections never keep a stale
+    /// in-flight reading.
+    pub refresh: tokio::sync::broadcast::Sender<()>,
+    /// The connection that drove the LAST turn's fused forward loop (its
+    /// frames are delivered locally, so its fan-out task skips them —
+    /// never a double delivery). The id is deliberately KEPT after the
+    /// turn ends: broadcast-ring frames of a finished turn still flow to
+    /// the fan-out tasks, and clearing would re-deliver them to the
+    /// submitter. Connection ids are monotonic, so a stale id only ever
+    /// skips that same connection's bus copies.
+    pub current_submitter: Arc<AtomicU64>,
+    /// Monotonic connection ids (the submitter-skip key).
+    pub next_connection: Arc<AtomicU64>,
 }
 
 impl Clone for ServeState {
@@ -98,6 +124,10 @@ impl Clone for ServeState {
             startup_profile: self.startup_profile,
             event_seq: Arc::clone(&self.event_seq),
             driver: Arc::clone(&self.driver),
+            events: self.events.clone(),
+            refresh: self.refresh.clone(),
+            current_submitter: Arc::clone(&self.current_submitter),
+            next_connection: Arc::clone(&self.next_connection),
         }
     }
 }
@@ -384,6 +414,193 @@ pub struct ServerFrame {
 /// a long-running serve process.
 const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
+/// Aborts the connection's fan-out task when the connection body exits
+/// (S2, 2026-10-06 收口评审): without this the task parks on the bus
+/// receiver forever after the socket dies, holding the write half and its
+/// FD for the process lifetime (the 3a relay-leak shape).
+struct FanoutGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FanoutGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// One published turn frame: the event plus the id of the connection that
+/// published it (S1) — the fan-out's skip key, judged at delivery against
+/// the frame's own tag rather than the CURRENT submitter register.
+#[derive(Debug, Clone)]
+pub struct TurnFrame {
+    from: u64,
+    event: Event,
+}
+
+/// One connection's shared send face (SER-3, 2026-10-05 批3c修订): the
+/// WebSocket is SPLIT — the per-connection fan-out task owns event
+/// delivery to the sink, and every local face (errors, closes, the fused
+/// forward loop's control frames) writes through the shared mutex. The
+/// read half stays exclusive to whichever loop is driving (the idle loop,
+/// or the fused forward loop during a submission).
+type SharedSink =
+    std::sync::Arc<tokio::sync::Mutex<futures::stream::SplitSink<WebSocket, Message>>>;
+
+/// The per-connection identity bundle the submit/drain/forward faces take
+/// (the send face plus which connection they act for — the submitter-skip
+/// key and the driver-deadline injection point).
+struct ConnectionFace {
+    sender: SharedSink,
+    connection_id: u64,
+}
+
+/// Sends one frame through the shared sink.
+async fn send_ws(sender: &SharedSink, message: axum::extract::ws::Message) -> bool {
+    let mut guard = sender.lock().await;
+    guard.send(message).await.is_ok()
+}
+
+/// Builds one error event (the classified Error vocabulary, both send
+/// faces share the construction).
+fn build_error_event(state: &ServeState, kind: &str, message: &str) -> Event {
+    Event {
+        seq: state.next_seq(),
+        ts: chrono::Utc::now(),
+        turn_id: String::new(),
+        kind: shadow_protocol::EventKind::Error {
+            kind: kind.to_owned(),
+            message: message.to_owned(),
+        },
+        origin: None,
+    }
+}
+
+/// Sends one event through the shared sink. Same serialization discipline
+/// as the fused-loop face (loud drop, `false` = socket gone).
+async fn send_event_shared(sender: &SharedSink, event: Event) -> bool {
+    match serde_json::to_string(&ServerFrame::from(event)) {
+        Ok(line) => send_ws(sender, Message::Text(line.into())).await,
+        Err(e) => {
+            tracing::error!(
+                name: "serve.ws.frame_serialize_failed",
+                error_message = %e,
+                "event frame failed to serialize and was dropped"
+            );
+            true
+        }
+    }
+}
+
+/// The shared-sink face of the error-event builder.
+async fn emit_error_shared(
+    sender: &SharedSink,
+    state: &ServeState,
+    kind: &str,
+    message: &str,
+) -> bool {
+    send_event_shared(sender, build_error_event(state, kind, message)).await
+}
+
+/// The session-state summary frame body (extracted from the connect face
+/// so the fan-out task's turn-boundary replay builds the same shape).
+fn session_state_summary(state: &ServeState) -> serde_json::Value {
+    serde_json::json!({
+        "type": "session_state",
+        "turn_in_flight": state.driver.is_in_flight(),
+        "pending_approval": state.approvals.pending().map(|ask| {
+            serde_json::json!({
+                "permission_kind": ask.permission_kind,
+                "tool": ask.tool,
+                "text": ask.text,
+            })
+        }),
+        "pending_question": state.questions.pending().map(|(call_id, payload)| {
+            serde_json::json!({
+                "call_id": call_id,
+                "questions": payload.questions,
+            })
+        }),
+    })
+}
+
+/// Spawns the connection's fan-out task (SER-3/SER-4, 2026-10-05 批3c修订):
+/// forwards every published event to THIS connection's socket, replays the
+/// session-state summary on the turn-boundary refresh, and reports a
+/// broadcast lag as a gap frame (never silence). The submitting
+/// connection skips its own turn's frames (they arrive through its fused
+/// forward loop). A failed send ends the task — the socket is gone.
+fn spawn_event_fanout(
+    state: &ServeState,
+    sender: SharedSink,
+    connection_id: u64,
+    mut events: tokio::sync::broadcast::Receiver<TurnFrame>,
+    mut refresh: tokio::sync::broadcast::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            // Biased: the event ring drains before the boundary refresh is
+            // processed — the replayed summary never overtakes the
+            // turn_completed frame it follows.
+            tokio::select! {
+                biased;
+                delivery = events.recv() => match delivery {
+                    Ok(frame) => {
+                        // S1 (2026-10-06 收口评审): the skip judges the
+                        // frame's PUBLISH-TIME tag — the submitting
+                        // connection received every frame of its own turn
+                        // through its fused forward loop; everyone else's
+                        // frames forward regardless of which turn is live
+                        // NOW, so a slow connection's cross-turn backlog
+                        // neither drops nor duplicates.
+                        if frame.from == connection_id {
+                            continue;
+                        }
+                        if !send_event_shared(&sender, frame.event).await {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // S5 (2026-10-06 收口评审): a gap on the submitting
+                        // connection's own fan-out is noise (its fused loop
+                        // delivered everything locally) — skipped like its
+                        // frames. The gap frame's kind matches the driver's
+                        // stream-lagged vocabulary (one wire word per
+                        // semantic).
+                        if state.current_submitter.load(Ordering::SeqCst) == connection_id {
+                            continue;
+                        }
+                        let gap = Event {
+                            seq: 0,
+                            ts: chrono::Utc::now(),
+                            turn_id: "stream".to_owned(),
+                            kind: shadow_protocol::EventKind::Error {
+                                kind: "stream_lagged".to_owned(),
+                                message: format!(
+                                    "fan-out lagged: {skipped} event(s) skipped; the session file keeps the full stream"
+                                ),
+                            },
+                            origin: None,
+                        };
+                        if !send_event_shared(&sender, gap).await {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = refresh.recv() => {
+                    let summary = session_state_summary(&state);
+                    if !send_ws(&sender, Message::Text(summary.to_string().into()))
+                        .await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Drives one authenticated WS connection.
 ///
 /// Protocol (bidirectional, streaming):
@@ -411,56 +628,72 @@ const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
     clippy::too_many_lines,
     reason = "one linear frame-dispatch script: each arm is one wire vocabulary entry (contract 189/231), and splitting them would scatter the frame table the transport guards read top to bottom"
 )]
-async fn ws_session(mut socket: WebSocket, state: ServeState) {
+async fn ws_session(socket: WebSocket, state: ServeState) {
     // The connection-lifetime guard (contract 231): counts the connection
     // for the disconnect-cancels face and covers every exit path below.
     let _connection = ConnectionGuard::new(&state);
+    // SER-3 (2026-10-05 批3c修订): the socket splits — the fan-out task owns
+    // event delivery (and the turn-boundary session_state replay), the read
+    // half stays with the idle loop / the fused forward loop, and every
+    // local frame goes through the shared sink.
+    let connection_id = state
+        .next_connection
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    let (ws_sender, mut ws_receiver) = socket.split();
+    let sender: SharedSink = std::sync::Arc::new(tokio::sync::Mutex::new(ws_sender));
+    // S4 (2026-10-06 收口评审): the bus/refresh subscriptions arm BEFORE the
+    // summary is sent — no published frame can race the subscription — while
+    // the delivery task starts only AFTER the summary (the summary keeps its
+    // before-any-event-frame guarantee, and the buffered subscriptions hold
+    // anything published in between).
+    let events = state.events.subscribe();
+    let refresh = state.refresh.subscribe();
+    // S2 (2026-10-06 收口评审): the fan-out handle rides an abort-on-drop
+    // guard scoped to THIS connection body — every exit path below tears the
+    // task down with the socket, instead of leaving a task + write half + FD
+    // parked on recv() for the process lifetime (the 3a relay-leak shape).
+    // Held (never read): its Drop aborts the task on every exit path.
+    let _fanout_guard = FanoutGuard {
+        handle: spawn_event_fanout(
+            &state,
+            std::sync::Arc::clone(&sender),
+            connection_id,
+            events,
+            refresh,
+        ),
+    };
+    let face = ConnectionFace {
+        sender: std::sync::Arc::clone(&sender),
+        connection_id,
+    };
     // The session-state summary frame (contract 231): sent ONCE after the
     // upgrade, before any event frame, so a reconnecting client restores
     // its button state and re-renders a pending ask instead of staring at
     // a desynced UI (the WU-9 control-face fix). A control frame, not a
     // `ServerFrame` — it is not a session event and takes no session
     // ordinal.
-    let summary = serde_json::json!({
-        "type": "session_state",
-        "turn_in_flight": state.driver.is_in_flight(),
-        "pending_approval": state.approvals.pending().map(|ask| {
-            serde_json::json!({
-                "permission_kind": ask.permission_kind,
-                "tool": ask.tool,
-                "text": ask.text,
-            })
-        }),
-        "pending_question": state.questions.pending().map(|(call_id, payload)| {
-            serde_json::json!({
-                "call_id": call_id,
-                "questions": payload.questions,
-            })
-        }),
-    });
-    if socket
-        .send(Message::Text(summary.to_string().into()))
-        .await
-        .is_err()
-    {
+    let summary = session_state_summary(&state);
+    if !send_ws(&sender, Message::Text(summary.to_string().into())).await {
         return;
     }
+
     loop {
-        let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, socket.recv()).await {
+        let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, ws_receiver.next()).await {
             Ok(Some(frame)) => frame,
             // Clean close or recv-end: session over.
             Ok(None) => return,
             // Idle past the deadline: drop the zombie connection.
             Err(_) => {
                 tracing::warn!(name: "serve.ws.idle_timeout", "ws connection idle, closing");
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = send_ws(&sender, Message::Close(None)).await;
                 return;
             }
         };
         let frame = match frame {
             Ok(frame) => frame,
             Err(e) => {
-                emit_error(&mut socket, &state, "ws_transport", &e.to_string()).await;
+                emit_error_shared(&sender, &state, "ws_transport", &e.to_string()).await;
                 break;
             }
         };
@@ -476,9 +709,22 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // (2026-09-11 review fix: the serial-era semantics,
                         // no silent busy-drops).
                         let mut queued = Vec::new();
-                        if submit_queued_text(&mut socket, &state, &text, Vec::new(), &mut queued)
+                        if submit_queued_text(
+                            &face,
+                            &mut ws_receiver,
+                            &state,
+                            &text,
+                            Vec::new(),
+                            &mut queued,
+                        )
+                        .await
+                            || !drain_queued_submissions(
+                                &face,
+                                &mut ws_receiver,
+                                &state,
+                                &mut queued,
+                            )
                             .await
-                            || !drain_queued_submissions(&mut socket, &state, &mut queued).await
                         {
                             return;
                         }
@@ -499,7 +745,7 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                             state.questions.resolve_raw(&call_id, &answers)
                         };
                         if let Err(reason) = resolved
-                            && !emit_error(&mut socket, &state, "question", &reason).await
+                            && !emit_error_shared(&sender, &state, "question", &reason).await
                         {
                             return;
                         }
@@ -509,8 +755,22 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // (contract 181): a rejected upload is an error frame
                         // on the existing Error vocabulary, never a turn.
                         let mut queued = Vec::new();
-                        if handle_image_input(&mut socket, &state, &text, images, &mut queued).await
-                            || !drain_queued_submissions(&mut socket, &state, &mut queued).await
+                        if handle_image_input(
+                            &face,
+                            &mut ws_receiver,
+                            &state,
+                            &text,
+                            images,
+                            &mut queued,
+                        )
+                        .await
+                            || !drain_queued_submissions(
+                                &face,
+                                &mut ws_receiver,
+                                &state,
+                                &mut queued,
+                            )
+                            .await
                         {
                             return;
                         }
@@ -532,8 +792,8 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // parked ask; with nothing parked it is an error
                         // frame, never a session disturbance.
                         if state.approvals.resolve(approval_decision(allow)).is_none()
-                            && !emit_error(
-                                &mut socket,
+                            && !emit_error_shared(
+                                &sender,
                                 &state,
                                 "approval",
                                 "no approval is pending",
@@ -546,21 +806,21 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                     Err(e) => {
                         // Malformed JSON frame: error into the stream, then
                         // close this connection (contract 029).
-                        emit_error(&mut socket, &state, "ws_protocol", &e.to_string()).await;
-                        let _ = socket.send(Message::Close(None)).await;
+                        emit_error_shared(&sender, &state, "ws_protocol", &e.to_string()).await;
+                        let _ = send_ws(&sender, Message::Close(None)).await;
                         return;
                     }
                 }
             }
             Message::Binary(_) => {
-                emit_error(
-                    &mut socket,
+                emit_error_shared(
+                    &sender,
                     &state,
                     "ws_protocol",
                     "binary frames are not part of the protocol",
                 )
                 .await;
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = send_ws(&sender, Message::Close(None)).await;
                 return;
             }
             // Control frames are handled by the WS runtime.
@@ -598,15 +858,16 @@ fn renumber(mut event: Event, state: &ServeState) -> Event {
 /// Handles one `user_input_image` submission (contract 181). Returns `true`
 /// when the socket is gone (the caller stops driving the connection).
 async fn handle_image_input(
-    socket: &mut WebSocket,
+    face: &ConnectionFace,
+    receiver: &mut futures::stream::SplitStream<WebSocket>,
     state: &ServeState,
     text: &str,
     images: Vec<ImagePart>,
     queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match validate_upload(&images) {
-        Err(reason) => !emit_error(socket, state, "invalid_prompt", &reason).await,
-        Ok(decoded) => submit_queued_text(socket, state, text, decoded, queued).await,
+        Err(reason) => !emit_error_shared(&face.sender, state, "invalid_prompt", &reason).await,
+        Ok(decoded) => submit_queued_text(face, receiver, state, text, decoded, queued).await,
     }
 }
 
@@ -718,7 +979,8 @@ impl Drop for ConnectionGuard {
     reason = "one linear frame-dispatch script: each arm is one wire vocabulary entry (contract 189/231), and splitting them would scatter the table the transport reads top to bottom"
 )]
 async fn forward_stream_and_answers(
-    socket: &mut WebSocket,
+    face: &ConnectionFace,
+    receiver: &mut futures::stream::SplitStream<WebSocket>,
     state: &ServeState,
     stream: &mut crate::driver::TurnStream,
     queued: &mut Vec<QueuedSubmission>,
@@ -729,18 +991,40 @@ async fn forward_stream_and_answers(
     let mut completed = false;
     loop {
         tokio::select! {
-            maybe_event = stream.next() => match maybe_event {
-                Some(event) => {
+            maybe_event = stream.next() => if let Some(event) = maybe_event {
                     completed = completed
                         || matches!(event.kind, EventKind::TurnCompleted { .. });
-                    if !send_event(socket, renumber(event, state)).await {
+                    // SER-3 (2026-10-05 批3c修订): the renumbered frame is
+                    // PUBLISHED to the session bus tagged with THIS
+                    // connection's id — every other connection's fan-out
+                    // task forwards it to its own socket. The tag rides the
+                    // FRAME (S1, 2026-10-06 收口评审): the fan-out skips by
+                    // publish-time ownership, never by the consume-time
+                    // submitter register, so a slow connection's cross-turn
+                    // backlog can neither drop nor duplicate frames.
+                    let frame_event = renumber(event, state);
+                    let _unused = state
+                        .events
+                        .send(TurnFrame {
+                            from: face.connection_id,
+                            event: frame_event.clone(),
+                        });
+                    // The refresh itself rides the stream-end arm below:
+                    // the summary reads `is_in_flight`, which only drops
+                    // when the driver task (turn + persistence) ends.
+                    if !send_event_shared(&face.sender, frame_event).await {
                         decline_parked_question(state);
                         return false;
                     }
                 }
-                None => return true,
-            },
-            frame = socket.recv() => match frame {
+                else {
+                    // The stream closes when the driver task ends (turn +
+                    // persistence): the lease is free, so the replayed
+                    // summary reports the IDLE truth.
+                    let _unused = state.refresh.send(());
+                    return true;
+                },
+            frame = receiver.next() => match frame {
                 Some(Ok(Message::Text(text))) => {
                     let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                     match parsed {
@@ -754,7 +1038,8 @@ async fn forward_stream_and_answers(
                                 state.questions.resolve_raw(&call_id, &answers)
                             };
                             if let Err(reason) = resolved
-                                && !emit_error(socket, state, "question", &reason).await
+                                && !emit_error_shared(&face.sender, state, "question", &reason)
+                                    .await
                             {
                                 decline_parked_question(state);
                                 return false;
@@ -772,8 +1057,8 @@ async fn forward_stream_and_answers(
                             if completed {
                                 queued.push(QueuedSubmission::Text(text));
                             } else if !state.steer.push(text)
-                                && !emit_error(
-                                    socket,
+                                && !emit_error_shared(
+                                    &face.sender,
                                     state,
                                     "busy",
                                     "the mid-turn queue is full; retry after the turn advances",
@@ -795,16 +1080,22 @@ async fn forward_stream_and_answers(
                         }
                         Ok(ClientMessage::Approval { allow }) => {
                             if state.approvals.resolve(approval_decision(allow)).is_none()
-                                && !emit_error(socket, state, "approval", "no approval is pending")
-                                    .await
+                                && !emit_error_shared(
+                                    &face.sender,
+                                    state,
+                                    "approval",
+                                    "no approval is pending",
+                                )
+                                .await
                             {
                                 decline_parked_question(state);
                                 return false;
                             }
                         }
                         Err(e) => {
-                            emit_error(socket, state, "ws_protocol", &e.to_string()).await;
-                            let _ = socket.send(Message::Close(None)).await;
+                            emit_error_shared(&face.sender, state, "ws_protocol", &e.to_string())
+                                .await;
+                            let _ = send_ws(&face.sender, Message::Close(None)).await;
                             decline_parked_question(state);
                             return false;
                         }
@@ -816,19 +1107,19 @@ async fn forward_stream_and_answers(
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Binary(_))) => {
-                    emit_error(
-                        socket,
+                    emit_error_shared(
+                        &face.sender,
                         state,
                         "ws_protocol",
                         "binary frames are not part of the protocol",
                     )
                     .await;
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_ws(&face.sender, Message::Close(None)).await;
                     decline_parked_question(state);
                     return false;
                 }
                 Some(Err(e)) => {
-                    emit_error(socket, state, "ws_transport", &e.to_string()).await;
+                    emit_error_shared(&face.sender, state, "ws_transport", &e.to_string()).await;
                     decline_parked_question(state);
                     return false;
                 }
@@ -846,7 +1137,8 @@ async fn forward_stream_and_answers(
 /// the single-flight refusal semantics for that submission. Returns `false`
 /// when the client is gone.
 async fn drain_queued_submissions(
-    socket: &mut WebSocket,
+    face: &ConnectionFace,
+    receiver: &mut futures::stream::SplitStream<WebSocket>,
     state: &ServeState,
     queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
@@ -856,10 +1148,10 @@ async fn drain_queued_submissions(
         index += 1;
         let gone = match submission {
             QueuedSubmission::Text(text) => {
-                !submit_queued_text(socket, state, &text, Vec::new(), queued).await
+                !submit_queued_text(face, receiver, state, &text, Vec::new(), queued).await
             }
             QueuedSubmission::Image(text, images) => {
-                handle_image_input(socket, state, &text, images, queued).await
+                handle_image_input(face, receiver, state, &text, images, queued).await
             }
         };
         if gone {
@@ -877,34 +1169,30 @@ async fn drain_queued_submissions(
 /// the drain's text arm previously read the INVERTED semantics and closed
 /// the connection after every queued text turn completed).
 async fn submit_queued_text(
-    socket: &mut WebSocket,
+    face: &ConnectionFace,
+    receiver: &mut futures::stream::SplitStream<WebSocket>,
     state: &ServeState,
     text: &str,
     images: Vec<(String, String)>,
     queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match state.driver.try_submit(text, images).await {
-        Ok(mut stream) => !forward_stream_and_answers(socket, state, &mut stream, queued).await,
-        Err(submit_error) => {
-            !emit_error(socket, state, submit_error.kind(), submit_error.message()).await
+        Ok(mut stream) => {
+            // SER-3: THIS connection drives the fused forward loop — its id
+            // rides the bus-skip so its fan-out task never double-delivers.
+            state
+                .current_submitter
+                .store(face.connection_id, Ordering::SeqCst);
+            !forward_stream_and_answers(face, receiver, state, &mut stream, queued).await
         }
-    }
-}
-
-/// Sends one event as a frame. The single send path every emitted frame
-/// flows through — serialization failure is dropped loudly (silent loss
-/// would violate the "every session event reaches the client" contract),
-/// and `false` means the socket is gone.
-async fn send_event(socket: &mut WebSocket, event: Event) -> bool {
-    match serde_json::to_string(&ServerFrame::from(event)) {
-        Ok(line) => socket.send(Message::Text(line.into())).await.is_ok(),
-        Err(e) => {
-            tracing::error!(
-                name: "serve.ws.frame_serialize_failed",
-                error_message = %e,
-                "event frame failed to serialize and was dropped"
-            );
-            true
+        Err(submit_error) => {
+            !emit_error_shared(
+                &face.sender,
+                state,
+                submit_error.kind(),
+                submit_error.message(),
+            )
+            .await
         }
     }
 }
@@ -913,20 +1201,6 @@ async fn send_event(socket: &mut WebSocket, event: Event) -> bool {
 /// session-wide counter (error frames share the session order with normal
 /// frames — contract 123 single-source seq). Returns `false` when the
 /// socket is gone so the caller stops driving the connection.
-async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, message: &str) -> bool {
-    let event = Event {
-        seq: state.next_seq(),
-        ts: chrono::Utc::now(),
-        turn_id: String::new(),
-        kind: shadow_protocol::EventKind::Error {
-            kind: kind.to_owned(),
-            message: message.to_owned(),
-        },
-        origin: None,
-    };
-    send_event(socket, event).await
-}
-
 impl From<Event> for ServerFrame {
     fn from(event: Event) -> Self {
         let type_name = event.kind.type_name().to_owned();

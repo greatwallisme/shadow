@@ -83,6 +83,8 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
   未传 headers——按空 headers 执行，None 与非 table 分流，081 只增不改）；`shadow.json`
   往返键型限界文档化+行为钉；`LUA_VERSION` 测试同源钉（断言拼常量，单一手写点）
 
+- 报告排水对称（2026-10-05 批3c修订，第三方复审 lua L-4）：`take_run_report` 在无已完成 run（报告 None）时同样无条件排水 terminal 缓冲——残留 terminal 文本不再串入下一次有报告的 run；报告内 terminal 文本仍过字节帽。终形含 per-run 归属前移：`finish_run` 在报告槽写入时即排水并附加本 run 的 terminal（槽位逐 run 替换，原形下未取走的报告会携带后继 run 的缓冲=前 run 残留搭车）；take 侧无条件排水保留，兜住命令桥直调 `sandbox.call`（不经 finish）的写入残留
+
 ## 边界
 
 ### 允许修改
@@ -309,6 +311,12 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
     层级: 单元
   当 审计投影处理 LuaRunReport
   那么 summary 载 ok/wall/cpu/mem 形状且 terminal 文本不入 summary
+
+场景: 无报告臂同样排水 terminal
+  测试: test_take_run_report_none_drains_terminal
+  假设 一次 run 只写 terminal 未产出报告（排水先于报告取走）或报告已被取走
+  当 再次调用 `take_run_report`
+  那么 返回 None 且 terminal 缓冲已清空（残留不串入后续报告）
 
 ### Rule: hardening-batch — P4 清偿
 

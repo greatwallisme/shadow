@@ -57,12 +57,12 @@ fn test_agent_priority_override() {
     write(
         &user,
         "helper.md",
-        "---\nname: helper\ndescription: user version\n---\n",
+        "---\nname: helper\ndescription: user version\n---\nbody\n",
     );
     write(
         &project,
         "helper.md",
-        "---\nname: helper\ndescription: project version\n---\n",
+        "---\nname: helper\ndescription: project version\n---\nbody\n",
     );
     let loader = AgentLoader::new()
         .with_source(&user, AgentPriority::User)
@@ -173,7 +173,7 @@ fn test_invalid_permission_mode_rejected_at_parse() {
 fn test_frontmatter_close_at_eof() {
     // A closing `---` at EOF without a trailing newline must still parse (same
     // rule as shadow-skills and shadow-instructions).
-    let content = "---\nname: a\ndescription: d\n---";
+    let content = "---\nname: a\ndescription: d\n---\nbody";
     let agent = crate::agent::parse_agent(std::path::Path::new("/tmp/a.md"), content)
         .expect("EOF-closed frontmatter parses");
     assert_eq!(agent.name, "a");
@@ -247,12 +247,12 @@ fn test_same_layer_override_reported() {
     write(
         &root,
         "a.md",
-        "---\nname: reviewer\ndescription: first\n---\n",
+        "---\nname: reviewer\ndescription: first\n---\nbody\n",
     );
     write(
         &root,
         "z.md",
-        "---\nname: reviewer\ndescription: second\n---\n",
+        "---\nname: reviewer\ndescription: second\n---\nbody\n",
     );
     let loader = AgentLoader::new().with_source(&root, AgentPriority::Project);
     let (registry, diagnostics) = loader.load();
@@ -291,8 +291,12 @@ fn test_body_is_the_identity_prompt() {
     )
     .expect("parses");
     assert_eq!(both.identity_prompt().as_deref(), Some("key wins"));
-    let neither = parse_agent(path, "---\nname: a\ndescription: d\n---").expect("parses");
-    assert_eq!(neither.identity_prompt(), None);
+    // NA-6 (2026-10-05 批3c修订): neither identity source at all is a parse
+    // error — an identity-less definition used to register and dispatch
+    // into silence.
+    let neither = parse_agent(path, "---\nname: a\ndescription: d\n---")
+        .expect_err("an identity-less definition is rejected");
+    assert!(neither.to_string().contains("no identity"), "{neither}");
     let empty_key = parse_agent(
         path,
         "---\nname: a\ndescription: d\ninitialPrompt: \n---\nbody prompt",
@@ -315,13 +319,13 @@ fn test_lower_layer_ignored_reported() {
     write(
         &project,
         "helper.md",
-        "---\nname: helper\ndescription: project version\n---\n",
+        "---\nname: helper\ndescription: project version\n---\nbody\n",
     );
     let (user, _guard2) = temp_root();
     write(
         &user,
         "helper.md",
-        "---\nname: helper\ndescription: user version\n---\n",
+        "---\nname: helper\ndescription: user version\n---\nbody\n",
     );
     let loader = AgentLoader::new()
         .with_source(&project, AgentPriority::Project)
@@ -340,4 +344,60 @@ fn test_lower_layer_ignored_reported() {
         ],
         "the ignored definition is reported, not silent (AG-5): {diagnostics:?}"
     );
+}
+
+#[test]
+fn test_agent_definition_initial_prompt_snake_alias() {
+    // NA-3 (2026-10-05 批3c修订): `initial_prompt` is the same field as
+    // `initialPrompt` — the camelCase-only spelling silently ignored the
+    // snake spelling while every other dual field accepted both.
+    let path = std::path::Path::new("/tmp/a.md");
+    let agent = parse_agent(
+        path,
+        "---\nname: a\ndescription: d\ninitial_prompt: snake wins\n---\nbody",
+    )
+    .expect("parses");
+    assert_eq!(agent.identity_prompt().as_deref(), Some("snake wins"));
+}
+
+#[test]
+fn test_agent_definition_explicit_empty_tools_rejected() {
+    // NA-4 (2026-10-05 批3c修订): an EXPLICIT empty `tools:` is a config
+    // error — it used to parse like an absent key and the child read both
+    // as "every tool allowed". Absent stays the allow-all spelling.
+    let path = std::path::Path::new("/tmp/a.md");
+    let error = parse_agent(path, "---\nname: a\ndescription: d\ntools: []\n---\nbody")
+        .expect_err("explicit empty tools rejects");
+    assert!(
+        error.to_string().contains("tools") && error.to_string().contains("empty list"),
+        "{error}"
+    );
+    let absent = parse_agent(path, "---\nname: a\ndescription: d\n---\nbody").expect("parses");
+    assert!(
+        absent.tools.is_empty(),
+        "absent tools still means allow-all"
+    );
+}
+
+#[test]
+fn test_agent_definition_max_turns_zero_rejected() {
+    // NA-5 (2026-10-05 批3c修订): `maxTurns: 0` is a config error — it used
+    // to pass validation and the child silently did nothing.
+    let path = std::path::Path::new("/tmp/a.md");
+    let error = parse_agent(path, "---\nname: a\ndescription: d\nmaxTurns: 0\n---\nbody")
+        .expect_err("zero turns rejects");
+    assert!(
+        error.to_string().contains("maxTurns") && error.to_string().contains(">= 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_agent_definition_empty_identity_rejected() {
+    // NA-6 (2026-10-05 批3c修订): an empty body without `initialPrompt` is a
+    // config error — the definition used to register and dispatch a child
+    // with no identity layer at all.
+    let path = std::path::Path::new("/tmp/a.md");
+    let error = parse_agent(path, "---\nname: a\ndescription: d\n---\n   \n").expect_err("rejects");
+    assert!(error.to_string().contains("no identity"), "{error}");
 }

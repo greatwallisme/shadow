@@ -197,6 +197,13 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 - 受影响合约的原地修订：012（接线语义）、161（装配序）、183（报告时机）、005（schema
   时机措辞）、062（迟到工具集通道先例措辞）——修订须在「已定决策」段留痕
 
+- remove/add 卫生两修（2026-10-05 批3c修订，第三方复审 cli NEW-3/NEW-4，用户定夺=remove 实现声明剥离）：
+  (1) NEW-3 `shadow mcp remove` 对称 `add` 的 write_declaration——同时从项目层配置文件剥离该
+  server 声明（默认项目层；声明不在项目层而在 global 层时保留并提示位置），目录条目与声明同删，
+  「先 remove 再 add」提示语成为真闭环；
+  (2) NEW-4 `mcp add --env KEY`（缺 `=`）不再静默丢弃——stderr 警告点名被弃条目，其余合法
+  env 条目照常生效
+
 ### 禁止做
 
 - 禁止给并发上限加配置键（`[mcp] max_concurrent_connect` 等）——定夺为固定常量。
@@ -257,6 +264,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   那么 第 5 台在 connect_timeout 预算内得到确定结果（成功或超时）
   并且 纯握手超时先行报出时错误文本仍含更精确的握手超时描述
   并且 第 5 台总耗时不超过 1.5 倍 connect_timeout（单一 deadline，区分 1 倍与 2 倍，2026-09-27 修订）
+
+场景: remove 剥离项目层声明
+  测试: test_mcp_remove_strips_project_declaration
+  假设 add 已把 server 声明写入项目层 shadow.toml
+  当 `shadow mcp remove <name>` 执行
+  那么 目录条目与声明同删且再次 add 成功（声明在 global 层时保留并提示）
+
+场景: add env 缺等号警告
+  测试: test_mcp_add_env_missing_equals_warns
+  假设 `--env` 携带 `KEY`（无 `=`）与 `K2=V2`
+  当 add 执行
+  那么 stderr 警告点名 `KEY` 被弃且 `K2=V2` 照常生效
 
 ### 规则: interactive-first-frame — interactive 首帧不等 MCP
 

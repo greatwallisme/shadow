@@ -1930,3 +1930,36 @@ fn test_startup_sweep_wired_at_assembly() {
         );
     }
 }
+
+#[test]
+fn test_mcp_add_env_missing_equals_warns() {
+    // cli NEW-4 (2026-10-05 批3c修订): `--env KEY` (no `=`) is named on
+    // stderr instead of being silently dropped; the well-formed entries
+    // still land (the add itself may fail on the handshake — the warning
+    // precedes it).
+    let (dir, _guard) = temp_root();
+    let output = std::process::Command::new(binary())
+        .args([
+            "mcp",
+            "add",
+            "envcheck",
+            "--url",
+            "http://127.0.0.1:1/mcp",
+            "--env",
+            "KEY",
+            "--env",
+            "K2=V2",
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--env KEY") && stderr.contains("no `=`"),
+        "the malformed entry is named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("K2"),
+        "the well-formed entry is not flagged: {stderr}"
+    );
+}

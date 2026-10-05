@@ -292,6 +292,10 @@ impl AgentHarness {
     ///
     /// Returns an operation error when the prompt cannot be injected.
     pub fn submit_prompt(&mut self, text: &str) -> Result<Event, SdkError> {
+        // The same post-cancel guard `inject` carries (sdk N-2, 2026-10-05
+        // 批3c修订): a cancelled harness rejects prompt submissions too —
+        // letting one through would open a new turn behind the cancel.
+        self.reject_if_cancelled()?;
         self.agent
             .submit_prompt(text)
             .map_err(|e| SdkError::Operation(e.to_string()))
@@ -310,6 +314,7 @@ impl AgentHarness {
         text: &str,
         images: Vec<(String, String)>,
     ) -> Result<Event, SdkError> {
+        self.reject_if_cancelled()?;
         self.agent
             .submit_prompt_with_images(text, images)
             .map_err(|e| SdkError::Operation(e.to_string()))
@@ -364,6 +369,18 @@ impl AgentHarness {
         self.agent
             .inject(message)
             .map_err(|e| SdkError::Operation(e.to_string()))
+    }
+
+    /// The shared post-cancel guard: `Operation(ERR_INJECT_AFTER_CANCEL)`
+    /// with the exact pinned text, shared by `inject` and both submit
+    /// faces (sdk N-2).
+    fn reject_if_cancelled(&self) -> Result<(), SdkError> {
+        if self.is_cancelled() {
+            return Err(SdkError::Operation(
+                shadow_protocol::rpc::ERR_INJECT_AFTER_CANCEL.to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Cancels the in-flight turn. The next `start` returns an interrupt
@@ -520,6 +537,7 @@ mod tests {
             user: "deploy".to_owned(),
             port: 22,
             key_path: None,
+            keepalive_interval: None,
         };
         let context =
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir()).with_ssh(endpoint.clone());

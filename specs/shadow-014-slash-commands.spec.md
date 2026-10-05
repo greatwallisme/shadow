@@ -19,10 +19,19 @@ satisfies: [REQ-SHADOW-012]
 - 插件内命令命名空间：`plugin:<name>:<cmd>`，防冲突
 - 未知命令返回明确错误（`unknown_command`）
 
+- tokenizer 与执行面两修（2026-10-05 批3c修订，第三方复审 commands N-1/N-2，用户定夺=N-2
+  dispatcher 全量 async）：
+  (1) N-1 `parse_command_line` 升级为唯一 tokenizer（首 token=命令名、余串=原文 args，
+  空白分隔含制表符）——宿主拦截面全部改调单源（原三处 split_whitespace 手抄退役），
+  制表符分隔的命令不再被 dispatcher 误报 unknown；
+  (2) N-2 `dispatch_line`/`dispatch` 改 async——Lua 臂经 `spawn_blocking` 跑 VM
+  （227 同形），命令分派不再冻结 async 执行器；调用面与契约测试全量随迁
+
 ## 边界
 
 ### 允许修改
 - crates/shadow-commands/**
+- crates/shadow-cli/src/**（宿主拦截面与 async 分派调用面随迁，2026-10-05 批3c修订 N-1/N-2）
 
 ### 禁止做
 - 不引入与内建命令冲突的顶层命令名
@@ -75,6 +84,18 @@ satisfies: [REQ-SHADOW-012]
   假设 两个插件定义同名 `cmd`
   当 注册
   那么 命令名以 `plugin:<name>:<cmd>` 隔离且不冲突
+
+场景: 制表符分隔命令名一致解析
+  测试: test_parse_command_line_tab_separator_single_source
+  假设 输入行以制表符分隔命令名与参数
+  当 dispatcher 与宿主拦截面各自解析
+  那么 两侧命令名与 args 完全一致（单源 tokenizer，无漂移）
+
+场景: Lua 命令不冻结执行器
+  测试: test_dispatch_lua_runs_off_executor
+  假设 一个长时间运行的 Lua 命令经 dispatch 执行
+  当 该 async 分派被 await
+  那么 VM 跑在阻塞线程池（spawn_blocking）且回归面 runtime 不被钉死
 
 ## 排除范围
 

@@ -290,6 +290,18 @@ fn report_stored_registrations(
     }
 }
 
+/// Consumes the load exec's throwaway report and returns the terminal text
+/// it carried: the load exec is a full run, so its `shadow.terminal` banner
+/// rides the report's per-run drain (lua L-4, 2026-10-05 批3c修订) — read
+/// here for the diagnostic face, and the throwaway report is consumed so the
+/// first tool call never inherits it.
+fn load_terminal_text(sandbox: &LuaSandbox) -> String {
+    sandbox
+        .take_run_report()
+        .map(|report| report.terminal)
+        .unwrap_or_default()
+}
+
 pub fn register_user_tools_ext(
     registry: &mut ToolRegistry,
     dir: &std::path::Path,
@@ -342,7 +354,7 @@ pub fn register_user_tools_ext(
         // Terminal writes during load are surfaced as diagnostics, never raw
         // stdout bytes (contract 164 review fix F3 — the session stdout may
         // be a protocol face or a TUI alternate screen).
-        let terminal_text = sandbox.take_terminal_text();
+        let terminal_text = load_terminal_text(&sandbox);
         if !terminal_text.is_empty() {
             warnings.push(format!(
                 "{}: script wrote to shadow.terminal during load: {}",

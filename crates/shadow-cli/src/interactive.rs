@@ -1081,7 +1081,16 @@ async fn run_tui(
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (Some(tx), Some(rx))
     };
-    let additional_watcher_stops = Vec::new();
+    let mut additional_watcher_stops = Vec::new();
+    // S7 (2026-10-06 收口评审): a boot-restored session (--resume /
+    // --continue) already carries additional roots — arm their watchers NOW,
+    // before the first mid-session switch (the E28 faces only covered
+    // in-session switches).
+    rearm_additional_watchers(
+        &agent,
+        additional_signal_tx.as_ref(),
+        &mut additional_watcher_stops,
+    );
     let hinted_config_text = None;
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
@@ -2270,7 +2279,18 @@ pub(crate) fn open_rewind_picker(
     session_id: Option<&str>,
     model: &mut Model,
 ) -> Option<Vec<shadow_rollout::CheckpointFact>> {
-    if agent.tool_context().file_history.is_none() {
+    let engine = agent.tool_context().file_history.as_ref();
+    if engine.is_none() {
+        model.warn_notice(
+            "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
+                .to_owned(),
+        );
+        return None;
+    }
+    // FH-7 (2026-10-05 批3c修订): a present-but-disabled engine would open
+    // an empty picker — the apply face already refuses; the open face now
+    // agrees.
+    if !engine.expect("engine checked above").is_enabled() {
         model.warn_notice(
             "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
                 .to_owned(),
@@ -2517,6 +2537,35 @@ pub(crate) fn resume_tail_interrupted(events: &[shadow_protocol::Event]) -> bool
                 | shadow_protocol::EventKind::SessionClosed { .. }
         )
     })
+}
+
+/// Re-arms the additional-root extension watchers after a session switch
+/// (cli NEW-2, 2026-10-05 批3c修订): the retired roots' watchers stop and one
+/// tuned watcher arms per root of the NEW session — the same per-root shape
+/// the `/add-dir` arm owns. `signal_tx` is `None` on minimal profiles /
+/// unsupported platforms, where no watcher ever armed.
+fn rearm_additional_watchers(
+    agent: &AgentLoop,
+    signal_tx: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
+    stops: &mut Vec<crate::reload::WatcherStop>,
+) {
+    for stop in stops.drain(..) {
+        stop.retire();
+    }
+    let Some(tx) = signal_tx else {
+        return;
+    };
+    for root in agent.tool_context().additional_dirs.get() {
+        let tx = tx.clone();
+        let (rx, stop) = crate::reload::spawn_extension_reload_watcher_tuned(root, true);
+        stops.push(stop);
+        tokio::spawn(async move {
+            let mut rx = rx;
+            while rx.recv().await.is_some() {
+                let _ = tx.send(());
+            }
+        });
+    }
 }
 
 /// Swaps the running session to `target` (contract 192): the store's
@@ -4182,6 +4231,10 @@ async fn event_loop(
                 let face = crate::reload::ReloadFace {
                     agent,
                     tool_context,
+                    final_registry: mcp_background
+                        .outcomes
+                        .is_none()
+                        .then(|| agent.registry().as_ref()),
                     layers: mcp_background.layers.clone(),
                     baseline_skills: &skills,
                     config_text: config_text.as_deref(),
@@ -4282,9 +4335,15 @@ async fn event_loop(
                 // definition tool-name verification runs here and rides the
                 // same timeline face as the wiring warnings above (never a
                 // raw stderr write inside the alternate screen).
-                for warning in
-                    crate::run::agent_tool_warnings(&mcp_background.agent_specs, agent.registry())
-                {
+                // S6 (2026-10-06 收口评审): the audit reads the LIVE spec
+                // set — boot's `mcp_background.agent_specs` goes stale the
+                // moment a reload swaps definitions, and the deferred NA-2
+                // check would then audit a snapshot that missed the swap.
+                let live_specs = agent.tool_context().subagent.as_ref().map_or_else(
+                    || mcp_background.agent_specs.clone(),
+                    |runner| runner.specs_snapshot(),
+                );
+                for warning in crate::run::agent_tool_warnings(&live_specs, agent.registry()) {
                     model.warn_notice(warning);
                 }
                 // Catalog-cache hits were on the wire since T0 (reserved
@@ -4748,7 +4807,14 @@ async fn event_loop(
                                 })
                             });
                         match forked {
-                            Ok(notice) => model.info_notice(notice),
+                            Ok(notice) => {
+                                model.info_notice(notice);
+                                rearm_additional_watchers(
+                                    agent,
+                                    additional_signal_tx.as_ref(),
+                                    &mut additional_watcher_stops,
+                                );
+                            }
                             Err(e) => model.error_notice(format!("Error forking: {e}")),
                         }
                     }
@@ -4785,6 +4851,11 @@ async fn event_loop(
                                     // reads — same void as the fork arm.
                                     agent.tool_context().clear_read_state();
                                     model.info_notice(notice);
+                                    rearm_additional_watchers(
+                                        agent,
+                                        additional_signal_tx.as_ref(),
+                                        &mut additional_watcher_stops,
+                                    );
                                 }
                                 Err(e) => model.error_notice(format!("Error resuming: {e}")),
                             }
@@ -5776,7 +5847,7 @@ async fn submit_route(
             if command_profile.is_minimal() {
                 // Contract 207: the memory domain is filtered from the
                 // Minimal command surface — the name reads as unregistered.
-                render_filtered_dispatch(dispatcher, "dream", model);
+                render_filtered_dispatch(dispatcher, "dream", model).await;
                 return RouteOutcome::Handled;
             }
             // The lifecycle halves ride the core single-source constructors
@@ -5860,7 +5931,7 @@ async fn submit_route(
             // command face follows the boot assembly.
             if command_profile.is_minimal() {
                 // Contract 207: filtered memory domain — unregistered shape.
-                render_filtered_dispatch(dispatcher, "remember", model);
+                render_filtered_dispatch(dispatcher, "remember", model).await;
                 return RouteOutcome::Handled;
             }
             let report = run_remember_command(recaller, &text);
@@ -5935,7 +6006,7 @@ async fn submit_route(
                 }
                 return outcome;
             }
-            match dispatcher.dispatch_line(&line) {
+            match dispatcher.dispatch_line(&line).await {
                 shadow_commands::CommandResult::Output(text) => {
                     model.info_notice(text);
                 }
@@ -5961,7 +6032,7 @@ async fn submit_route(
                 // Contract 207: the MCP domain is filtered — zero servers
                 // are wired, so the panel arm never runs and the name reads
                 // as unregistered.
-                render_filtered_dispatch(dispatcher, "mcp", model);
+                render_filtered_dispatch(dispatcher, "mcp", model).await;
                 return RouteOutcome::Handled;
             }
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
@@ -5976,12 +6047,16 @@ async fn submit_route(
         // siblings (zero background faces to reload into).
         SubmitRoute::Reload => {
             if command_profile.is_minimal() {
-                render_filtered_dispatch(dispatcher, "reload", model);
+                render_filtered_dispatch(dispatcher, "reload", model).await;
                 return RouteOutcome::Handled;
             }
             let face = crate::reload::ReloadFace {
                 agent,
                 tool_context,
+                final_registry: mcp_background
+                    .outcomes
+                    .is_none()
+                    .then(|| agent.registry().as_ref()),
                 layers: mcp_background.layers.clone(),
                 baseline_skills: skills.as_slice(),
                 config_text: config_text.as_deref(),
@@ -6229,7 +6304,14 @@ async fn submit_route(
                         project_trusted,
                         mcp_background.layers.as_ref(),
                     ) {
-                        Ok(notice) => model.info_notice(notice),
+                        Ok(notice) => {
+                            model.info_notice(notice);
+                            rearm_additional_watchers(
+                                agent,
+                                additional_signal_tx,
+                                additional_watcher_stops,
+                            );
+                        }
                         Err(e) => model.error_notice(format!("Error resuming: {e}")),
                     }
                 }
@@ -6298,7 +6380,7 @@ async fn submit_route(
             // session event; errors render as named notices, never silent
             // no-ops.
             let Some(state) = flags else {
-                render_filtered_dispatch(dispatcher, "experimental", model);
+                render_filtered_dispatch(dispatcher, "experimental", model).await;
                 return RouteOutcome::Handled;
             };
             let outcome = match parsed {
@@ -8235,9 +8317,15 @@ pub enum SubmitOutcome {
 /// Classifies a submitted line as a quit command or a prompt (pure).
 #[must_use]
 pub fn classify_submit(line: &str) -> SubmitOutcome {
-    match line.trim().strip_prefix('/').unwrap_or("") {
-        name if HOST_QUIT_SLASH.contains(&name) => SubmitOutcome::Quit,
-        _ => SubmitOutcome::Prompt,
+    // S14 (2026-10-06 收口评审): the tokenizer is the parse_command_line
+    // single source — the hand-rolled prefix strip treated `/quit now` as a
+    // prompt (the "name" was the whole tail), while every other host face
+    // parsed `quit`.
+    let name = shadow_commands::parse_command_line(line).map_or("", |(name, _)| name);
+    if HOST_QUIT_SLASH.contains(&name) {
+        SubmitOutcome::Quit
+    } else {
+        SubmitOutcome::Prompt
     }
 }
 
@@ -8320,12 +8408,12 @@ pub(crate) fn dispatcher_for_profile(
 /// name back to the registry so a Minimal session sees the exact
 /// unknown-command shape any unregistered name produces — never a
 /// domain-specific notice that would betray the filter.
-fn render_filtered_dispatch(
+async fn render_filtered_dispatch(
     dispatcher: &shadow_commands::CommandDispatcher,
     name: &str,
     model: &mut Model,
 ) {
-    match dispatcher.dispatch(name, "") {
+    match dispatcher.dispatch(name, "").await {
         shadow_commands::CommandResult::Output(text) => model.info_notice(text),
         shadow_commands::CommandResult::Error(e) => {
             model.apply(transient_error_event("command", &e.to_string()));
@@ -8369,7 +8457,7 @@ pub fn skill_line_override<'a>(
     dispatcher_names: impl IntoIterator<Item = &'a str>,
     sources: &crate::completion::CompletionSources,
 ) -> Option<String> {
-    let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    let name = shadow_commands::parse_command_line(line)?.0;
     if dispatcher_names.into_iter().any(|known| known == name) {
         return None;
     }
@@ -8395,10 +8483,10 @@ fn host_args_notice<'a>(
     dispatcher_names: impl IntoIterator<Item = &'a str>,
     startup_profile: shadow_protocol::StartupProfile,
 ) -> Option<String> {
-    let (token, rest) = line
-        .trim()
-        .strip_prefix('/')?
-        .split_once(char::is_whitespace)?;
+    let (token, rest) = shadow_commands::parse_command_line(line)?;
+    if token.is_empty() {
+        return None;
+    }
     if rest.trim().is_empty() || dispatcher_names.into_iter().any(|known| known == token) {
         return None;
     }
@@ -9083,7 +9171,7 @@ pub fn bash_exec_event(
 /// append order on persist.
 #[must_use]
 fn skill_slash_activation_event(agent: &AgentLoop, line: &str) -> Option<shadow_protocol::Event> {
-    let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    let name = shadow_commands::parse_command_line(line)?.0;
     let gate = agent.tool_context().skill_gate.get()?;
     let mut state = gate
         .lock()
@@ -11931,6 +12019,52 @@ mod tests {
         assert!(opened.is_some(), "the picker opens");
         let panel = model.rewind_picker.expect("panel set");
         assert!(panel.rows.is_empty(), "zero checkpoints, zero rows");
+    }
+
+    #[tokio::test]
+    async fn test_rewind_picker_disabled_engine_notice() {
+        // FH-7 (2026-10-05 批3c修订): a present-but-disabled engine opens
+        // NOTHING — the picker face agrees with the apply face (which
+        // already refused) instead of listing an empty picker.
+        let guard = TempDirGuard::new("cp-disabled-engine");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let engine = Arc::new(shadow_core::filehistory::FileHistory::new(
+            blobs.path().to_path_buf(),
+            ws.clone(),
+        ));
+        engine.set_enabled(false);
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        ));
+        let mut context = ToolContext::new(ws.clone(), std::env::temp_dir());
+        context.file_history = Some(std::sync::Arc::clone(&engine));
+        let agent = AgentLoop::new(provider, Arc::new(builtin_registry()), Arc::new(context));
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store
+            .create("deepseek-v4-flash", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        let mut notice = Model::default();
+        let opened = super::open_rewind_picker(&agent, Some(&store), Some(&id), &mut notice);
+        assert!(opened.is_none(), "the disabled engine opens no picker");
+        let notices: Vec<String> = notice
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|m| m.contains("checkpointing is disabled")),
+            "the unavailable notice surfaces: {notices:?}"
+        );
     }
 
     #[test]
@@ -15190,7 +15324,7 @@ mod tests {
         // The dispatcher routes /compact to the Compact builtin instead of an
         // unknown-command error (contract 066).
         let dispatcher = shadow_commands::CommandDispatcher::new();
-        let result = dispatcher.dispatch_line("/compact");
+        let result = dispatcher.dispatch_line("/compact").await;
         let output = result.output().expect("/compact dispatches");
         assert!(
             output.contains("compact"),
@@ -17392,8 +17526,8 @@ mod tests {
 
     // --- Contract 142: slash routing through the dispatcher ---
 
-    #[test]
-    fn test_enter_applies_slash_and_dispatches() {
+    #[tokio::test]
+    async fn test_enter_applies_slash_and_dispatches() {
         // Enter on a command selection applies the label and the same key
         // submits it through the dispatcher (contract 142). Contract 190
         // turned interactive `/status` into a host-intercepted panel route,
@@ -17419,7 +17553,7 @@ mod tests {
         assert_eq!(prompt.text(), "/status");
         assert_eq!(prompt.cursor(), "/status".len(), "caret at the tail");
         let dispatcher = shadow_commands::CommandDispatcher::new();
-        let result = dispatcher.dispatch_line("/status");
+        let result = dispatcher.dispatch_line("/status").await;
         let output = result.output().expect("status dispatches with output");
         assert!(output.contains("command"), "status output: {output}");
     }
@@ -17454,8 +17588,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_unknown_slash_command_reports_error() {
+    #[tokio::test]
+    async fn test_unknown_slash_command_reports_error() {
         // An unknown slash line routes to the dispatcher and its
         // UnknownCommand error surfaces instead of leaking to the provider
         // as a prompt (contract 142).
@@ -17464,7 +17598,7 @@ mod tests {
             SubmitRoute::Command { .. }
         ));
         let dispatcher = shadow_commands::CommandDispatcher::new();
-        let result = dispatcher.dispatch_line("/no_such_cmd");
+        let result = dispatcher.dispatch_line("/no_such_cmd").await;
         match result {
             shadow_commands::CommandResult::Error(
                 shadow_commands::CommandError::UnknownCommand { name },
@@ -19549,8 +19683,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_minimal_disabled_commands_dispatch_unknown() {
+    #[tokio::test]
+    async fn test_minimal_disabled_commands_dispatch_unknown() {
         // Contract 207: a hard-typed filtered command reports the exact
         // unknown-command error any unregistered name produces — the arms
         // render through the dispatcher itself, never a domain notice. Zero
@@ -19558,7 +19692,7 @@ mod tests {
         // answers before any host logic runs).
         let minimal = super::dispatcher_for_profile(shadow_protocol::StartupProfile::Minimal);
         for (line, name) in [("dream", "dream"), ("remember", "remember"), ("mcp", "mcp")] {
-            match minimal.dispatch(line, "") {
+            match minimal.dispatch(line, "").await {
                 shadow_commands::CommandResult::Error(
                     shadow_commands::CommandError::UnknownCommand { name: got },
                 ) => assert_eq!(got, name, "/{name} reports unknown"),
@@ -19567,8 +19701,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_full_profile_command_surface_intact() {
+    #[tokio::test]
+    async fn test_full_profile_command_surface_intact() {
         // Contract 207 Full invariant: the builtin face is the stock table
         // verbatim, the three filtered commands stay reachable, and the menu
         // lists all of them.
@@ -19577,7 +19711,7 @@ mod tests {
         let full_names: Vec<&str> = full.names().collect();
         let stock_names: Vec<&str> = stock.names().collect();
         assert_eq!(full_names, stock_names, "the Full face is the stock table");
-        match full.dispatch("dream", "") {
+        match full.dispatch("dream", "").await {
             shadow_commands::CommandResult::Output(text) => {
                 assert!(
                     text.contains("dream"),
@@ -19588,7 +19722,7 @@ mod tests {
                 panic!("the dream builtin stays reachable: {e:?}")
             }
         }
-        match full.dispatch("remember", "") {
+        match full.dispatch("remember", "").await {
             shadow_commands::CommandResult::Output(text) => {
                 assert!(
                     text.contains("remember"),
@@ -22089,5 +22223,41 @@ mod tests {
             !block[..else_arm].contains("MemoryRecallInjected"),
             "no recall event is built on the failure path"
         );
+    }
+}
+
+#[cfg(test)]
+mod rearm_watcher_tests {
+    use super::*;
+    use shadow_core::agent::ScriptedProvider;
+    use shadow_core::tools::ToolContext;
+
+    #[tokio::test]
+    async fn test_resume_rearms_extension_watcher() {
+        // cli NEW-2 (2026-10-05 批3c修订): a session switch re-arms the
+        // additional-root watchers — one per root of the NEW session, the
+        // old roots retired (no double-arming), and a minimal/no-signal
+        // session drains the stops instead of arming.
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let dir = tempfile::tempdir().expect("ws");
+        let root_a = tempfile::tempdir().expect("root a");
+        let root_b = tempfile::tempdir().expect("root b");
+        let context = ToolContext::new(dir.path().to_path_buf(), std::env::temp_dir());
+        context.additional_dirs.replace(vec![
+            root_a.path().to_path_buf(),
+            root_b.path().to_path_buf(),
+        ]);
+        let agent = AgentLoop::new(provider, Arc::new(builtin_registry()), Arc::new(context));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut stops: Vec<crate::reload::WatcherStop> = Vec::new();
+        rearm_additional_watchers(&agent, Some(&tx), &mut stops);
+        assert_eq!(stops.len(), 2, "one watcher per root");
+        // A second switch retires the old watchers — no accumulation.
+        rearm_additional_watchers(&agent, Some(&tx), &mut stops);
+        assert_eq!(stops.len(), 2, "the old roots retired, no double-arming");
+        // A no-signal face (minimal profile / unsupported platform) drains
+        // instead of arming.
+        rearm_additional_watchers(&agent, None, &mut stops);
+        assert!(stops.is_empty(), "nothing arms without the signal lane");
     }
 }

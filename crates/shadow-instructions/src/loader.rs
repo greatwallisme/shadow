@@ -163,6 +163,12 @@ fn path_matches(scope: &str, candidate: &Path) -> bool {
 pub struct InstructionSet {
     docs: Vec<InstructionDoc>,
     fingerprint: String,
+    /// Per-document degradation diagnostics (NI-7, 2026-10-05 批3c修订):
+    /// a document whose read / import / containment / size gate failed is
+    /// SKIPPED and named here instead of failing the whole discovery —
+    /// one bad markdown file no longer costs the session every other
+    /// instruction document.
+    warnings: Vec<String>,
 }
 
 impl InstructionSet {
@@ -177,6 +183,14 @@ impl InstructionSet {
     #[must_use]
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// The per-document degradation diagnostics collected at discovery
+    /// (NI-7): one entry per skipped document, naming the path and the
+    /// reason. Empty on a clean read.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The stable system-prompt prefix: one marked block per document,
@@ -336,6 +350,7 @@ impl InstructionLoader {
     /// the merged chain exceeds [`MAX_CHAIN_BYTES`].
     pub fn discover(&self) -> Result<InstructionSet, InstructionError> {
         let mut docs = Vec::new();
+        let mut warnings = Vec::new();
         // The containment root for documents AND their `@import`s: the
         // global dir for global docs; for project docs the walk boundary —
         // the git root, falling back to the filesystem root when no
@@ -344,7 +359,7 @@ impl InstructionLoader {
         if let Some(global_dir) = self.global_dir.as_deref() {
             let global_root =
                 std::fs::canonicalize(global_dir).unwrap_or_else(|_| global_dir.to_path_buf());
-            collect_global(&mut docs, global_dir, &global_root)?;
+            collect_global(&mut docs, global_dir, &global_root, &mut warnings);
         }
         if self.trusted {
             // Single root computation (contract 023 revision): the lexical
@@ -368,15 +383,16 @@ impl InstructionLoader {
             let evidence_root = repo_root.unwrap_or_else(|| self.cwd.clone());
             let containment =
                 std::fs::canonicalize(&walk_root).unwrap_or_else(|_| walk_root.clone());
-            self.collect_project(&mut docs, &walk_root, &containment)?;
-            retain_in_scope(&mut docs, Some(&evidence_root));
+            self.collect_project(&mut docs, &walk_root, &containment, &mut warnings);
+            retain_in_scope(&mut docs, Some(&evidence_root), &mut warnings);
         } else {
             // Zero tree reads for an untrusted project, so a scoped document
             // can never be validated there and does not activate (the same
-            // trust asymmetry the skills activation gate pins).
-            retain_in_scope(&mut docs, None);
+            // trust asymmetry the skills activation gate pins). No evidence
+            // walk ran, so the trusted-side drop diagnostics do not apply.
+            retain_in_scope(&mut docs, None, &mut warnings);
         }
-        let set = build_set(docs);
+        let set = build_set(docs, warnings);
         // Aggregate budget check after precedence resolution: the cap binds
         // what actually enters the prompt, not intermediate duplicates lost
         // to topic resolution.
@@ -399,7 +415,8 @@ impl InstructionLoader {
         docs: &mut Vec<InstructionDoc>,
         walk_root: &Path,
         root: &Path,
-    ) -> Result<(), InstructionError> {
+        warnings: &mut Vec<String>,
+    ) {
         let mut dir = Some(self.cwd.as_path());
         while let Some(current) = dir {
             let tier = if current == self.cwd {
@@ -408,14 +425,21 @@ impl InstructionLoader {
                 InstructionTier::Project
             };
             for path in directory_docs(current) {
-                docs.push(load_doc(tier, &path, root)?);
+                // Per-document degradation (NI-7, 2026-10-05 批3c修订): a
+                // read / import / containment / size failure skips THIS
+                // document with a named diagnostic instead of discarding the
+                // whole chain. The escape gates keep their strength — a
+                // rejected document contributes nothing.
+                match load_doc(tier, &path, root) {
+                    Ok(doc) => docs.push(doc),
+                    Err(error) => warnings.push(error.to_string()),
+                }
             }
             if current == walk_root {
                 break;
             }
             dir = current.parent();
         }
-        Ok(())
     }
 }
 
@@ -432,17 +456,53 @@ const MAX_SCOPE_EVIDENCE_ENTRIES: usize = 50_000;
 /// when the project is untrusted — zero tree reads, so scoped documents
 /// never activate there. Unscoped documents always pass, and the walk only
 /// happens when at least one scoped document exists.
-fn retain_in_scope(docs: &mut Vec<InstructionDoc>, scope_root: Option<&Path>) {
+///
+/// The evidence root is the PROJECT tree for every tier INCLUDING the
+/// global one (NI-2, 2026-10-05 批3c修订, user decision = keep + pin): a
+/// global document's `paths` describes project files, so the same
+/// project-has-a-matching-file rule activates or deactivates it there —
+/// one scope semantic across tiers, pinned by
+/// `test_global_tier_scoped_doc_gated_by_project_evidence`.
+///
+/// Under trust a scoped document dropped for lacking evidence is NAMED in
+/// `warnings` (NI-3, 2026-10-05 批3c修订) — a typo'd scope used to
+/// silently vanish; the untrusted arm stays silent (its `scope_root` is
+/// `None` by definition and the trust-gate diagnostics own that face).
+fn retain_in_scope(
+    docs: &mut Vec<InstructionDoc>,
+    scope_root: Option<&Path>,
+    warnings: &mut Vec<String>,
+) {
     if docs.iter().all(|doc| doc.paths.is_empty()) {
         return;
     }
-    let evidence = scope_root.map_or_else(Vec::new, collect_scope_evidence);
+    // A4 (2026-10-06 收口评审): the walk mirrors shadow-skills' NEW-8 face —
+    // IO errors and a scan-cap hit surface as warnings, because the NI-3
+    // drop diagnostic ("no matching file") would otherwise lie when the
+    // evidence walk itself was truncated.
+    let mut walk_notes: Vec<String> = Vec::new();
+    let evidence = scope_root.map_or_else(Vec::new, |root| {
+        collect_scope_evidence(root, &mut walk_notes)
+    });
+    warnings.extend(walk_notes);
     docs.retain(|doc| {
         doc.paths.is_empty()
             || doc
                 .paths
                 .iter()
                 .any(|scope| evidence.iter().any(|file| path_matches(scope, file)))
+            || {
+                // NI-3: the trusted no-evidence drop is named, never silent.
+                if scope_root.is_some() {
+                    warnings.push(format!(
+                        "path-scoped instruction `{}` not loaded: no matching file in the \
+                         project tree (paths: {})",
+                        doc.source_path.display(),
+                        doc.paths.join(", ")
+                    ));
+                }
+                false
+            }
     });
 }
 
@@ -456,15 +516,29 @@ fn retain_in_scope(docs: &mut Vec<InstructionDoc>, scope_root: Option<&Path>) {
 /// the crate's default would switch `.gitignore` off precisely there. Only
 /// file entries count — the gate's premise is a matching FILE in the tree,
 /// so an empty directory cannot answer a bare scope by itself.
-fn collect_scope_evidence(scope_root: &Path) -> Vec<PathBuf> {
+fn collect_scope_evidence(scope_root: &Path, notes: &mut Vec<String>) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let mut capped = false;
     let walker = ignore::WalkBuilder::new(scope_root)
         .hidden(false)
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
         .build();
-    for entry in walker.flatten() {
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let at = match &error {
+                    ignore::Error::WithPath { path, .. } => path.display().to_string(),
+                    ignore::Error::Loop { ancestor, .. } => ancestor.display().to_string(),
+                    _ => scope_root.display().to_string(),
+                };
+                notes.push(format!("scope evidence walk error at {at}: {error}"));
+                continue;
+            }
+        };
         if files.len() >= MAX_SCOPE_EVIDENCE_ENTRIES {
+            capped = true;
             break;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
@@ -478,6 +552,12 @@ fn collect_scope_evidence(scope_root: &Path) -> Vec<PathBuf> {
         }
         files.push(relative.to_path_buf());
     }
+    if capped {
+        notes.push(format!(
+            "scope evidence walk capped at {MAX_SCOPE_EVIDENCE_ENTRIES} entries; \
+             scoped documents may be missing evidence beyond the cap"
+        ));
+    }
     files
 }
 
@@ -486,11 +566,17 @@ fn collect_global(
     docs: &mut Vec<InstructionDoc>,
     dir: &Path,
     root: &Path,
-) -> Result<(), InstructionError> {
+    warnings: &mut Vec<String>,
+) {
     for path in directory_docs(dir) {
-        docs.push(load_doc(InstructionTier::Global, &path, root)?);
+        // Same per-document degradation as the project chain (NI-7): the
+        // operator's global tier degrades one file at a time, never as a
+        // whole layer.
+        match load_doc(InstructionTier::Global, &path, root) {
+            Ok(doc) => docs.push(doc),
+            Err(error) => warnings.push(error.to_string()),
+        }
     }
-    Ok(())
 }
 
 /// The instruction files one directory contributes (contract 159 mutual
@@ -606,7 +692,7 @@ fn path_depth(path: &Path) -> usize {
 /// directory (the higher-precedence one). The final ordering is applied
 /// AFTER that resolution, so it only re-arranges display order.
 #[must_use]
-fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
+fn build_set(docs: Vec<InstructionDoc>, warnings: Vec<String>) -> InstructionSet {
     let mut by_topic: std::collections::BTreeMap<String, InstructionDoc> =
         std::collections::BTreeMap::new();
     let mut untopicked = Vec::new();
@@ -647,6 +733,7 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     InstructionSet {
         docs: merged,
         fingerprint: format!("{:016x}", shadow_protocol::fnv1a(&fingerprint_bytes)),
+        warnings,
     }
 }
 

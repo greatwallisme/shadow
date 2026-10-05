@@ -121,6 +121,10 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   resolve_path 单源（tooling pub(crate) 化）——「判定 read 实际读的路径」
   不由复制体承载
 
+- 跳过诊断去重全臂统一（2026-10-05 批3c修订，第三方复审 NI-4）：lazy 收集的跳过诊断
+  （model-written 臂/链聚合超帽臂/读取失败臂）统一走同一次-每会话去重集——同一文档同一
+  原因不再每回合重复上浮（原只 model-written 臂去重）
+
 ## 边界
 
 ### 允许修改
@@ -149,6 +153,12 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
 - 不做 CC 形条件规则（globs/ifCond frontmatter）与 IDE 打开文件触发
 - 不在 store 层改写/插入已发送历史来修交替（合并只发生在 anthropic
   adapter 的 wire 映射层；112 gap-filler 语义不动）
+
+场景: 超帽与读取失败诊断去重
+  测试: test_lazy_skip_diagnostics_deduped_across_arms
+  假设 一文档因链超帽被跳过
+  当 后续回合再次触发收集
+  那么 该文档诊断仅首次上浮（三臂同去重纪律）
 
 ## 排除范围
 

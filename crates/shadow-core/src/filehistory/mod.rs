@@ -209,11 +209,23 @@ impl FileHistory {
 
     /// Maps a tool-facing absolute path to its stored form: cwd-relative
     /// with forward slashes inside the workspace, verbatim outside it
-    /// (contract 193 path discipline).
+    /// (contract 193 path discipline). The separator normalization runs on
+    /// Windows ONLY (FH-2, 2026-10-05 批3c修订): on unix a `\\` is a legal
+    /// FILENAME byte, and rewriting it made the stored form unresolvable.
+    /// Compatibility note: unix sessions RECORDED before this revision
+    /// stored the rewritten (`/`) form for such names — those entries
+    /// resolve to a DIFFERENT path and are dead (the pre-revision defect's
+    /// own damage); only WINDOWS stored forms keep cross-version
+    /// resolvability.
     #[must_use]
     pub fn storage_path(&self, abs: &Path) -> String {
         match abs.strip_prefix(&self.cwd) {
-            Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+            Ok(relative) => {
+                #[cfg(windows)]
+                return relative.to_string_lossy().replace('\\', "/");
+                #[cfg(not(windows))]
+                return relative.to_string_lossy().to_string();
+            }
             Err(_) => abs.to_string_lossy().to_string(),
         }
     }
@@ -266,7 +278,14 @@ impl FileHistory {
             .and_then(|state| state.get(&stored).and_then(|tracked| tracked.hash.clone()))
             .is_some_and(|recorded| recorded == hash);
         if unchanged {
-            // Same content as the recorded observation: no second blob.
+            // Same content as the recorded observation — but the blob must
+            // actually BE on disk (FH-3, 2026-10-05 批3c修订): a soft-cap
+            // eviction can leave the hash tracked while the blob is gone,
+            // and a restore would then fail silently on a hash with no
+            // content. The bytes are in hand; rewrite in place.
+            if !self.fs.blob_exists(&self.root, &hash) {
+                self.fs.write_blob(&self.root, &hash, &bytes)?;
+            }
             return self
                 .track(&stored, Some(hash), Some(mode))
                 .map(|()| BackupOutcome::Unchanged);
@@ -433,9 +452,18 @@ impl FileHistory {
         let hash = content_hash(&bytes);
         // The snapshot's restore contract needs every recorded hash to
         // have its blob on disk — blob_exists makes the idempotent write
-        // a stat for already-stored content.
-        if !self.fs.blob_exists(&self.root, &hash) {
-            let _unused = self.fs.write_blob(&self.root, &hash, &bytes);
+        // a stat for already-stored content. A FAILED write falls back to
+        // the previous entry (FH-4, 2026-10-05 批3c修订): recording the new
+        // hash without its blob would hand the picker an entry restore
+        // cannot satisfy. Known trade-off: the fallback leaves the ON-DISK
+        // file at its NEW content while the snapshot entry keeps the OLD
+        // hash — a rewind to this snapshot restores the stale bytes
+        // silently (fail-open for recoverability, the same direction the
+        // stat/read failure arms take).
+        if !self.fs.blob_exists(&self.root, &hash)
+            && self.fs.write_blob(&self.root, &hash, &bytes).is_err()
+        {
+            return self.previous_entry(stored);
         }
         let _unused = self.track(stored, Some(hash.clone()), Some(mode));
         FileCheckpointEntry {

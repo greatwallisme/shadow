@@ -62,6 +62,13 @@ host key 校验静默消失（三平台同源硬约束被破坏）。
   真实 sshd 时序 `data → eof → exit-status → close` 构造（eof 前发 exit-status 的夹具形状即测试形状≠生产形状）。
 - **空路径拒绝**：`read_file`/`write_file` 对空路径直接返回 `SshError::Exec`（不构造 `cat -- `）；
   `shell_quote` 对空串返回 `''`（引号化）作为防御。
+- exec 期限随工具超时注入（2026-10-05 批3c修订，第三方复审 SS-N4）：exec/read/write 内层期限 =
+  trait 面携参的 per-call `deadline`（exec_bounded/read_file_bounded/write_file_bounded），工具装配点
+  注入 `ctx.timeout`——大于 2min 的合法工具超时不再被内层静默截断
+- exec 期限缺省保持常量（同上修订）：未注入时内层期限保持 EXEC_TIMEOUT 2min 既有值（缺省行为不变）
+- 截断标志结构化（2026-10-05 批3c修订，第三方复审 SS-N5）：exec 结果携 `truncated` 标志（返回面结构化）
+- 截断判别不走文本（同上修订）：不再只靠输出内 `[truncated]` 文本判别（文件内容可伪造标记文本）；
+  标记文本保留显示面，判别走标志
 - **零回归纪律**：030 既有场景原样通过——`test_ssh_connect_auth_failure`、`test_ssh_exec_roundtrip`、
   `test_ssh_write_file_roundtrip`（正常路径行为不变，仅边界新增）。
 
@@ -150,3 +157,19 @@ host key 校验静默消失（三平台同源硬约束被破坏）。
 <!-- lint-ack: external-io-error-strength — SSH 边界经 mock 服务器/脚本化通道夹具验证，无真实远端 I/O -->
 <!-- lint-ack: verification-metadata-suggestion — cap/exit-status/known_hosts 由通道夹具计算验证，无需人工审核 -->
 <!-- lint-ack: bdd-rule-grouping — 场景按安全/资源/正确性三面平铺 -->
+
+场景: exec 期限随工具超时注入
+  测试:
+    过滤: test_ssh_exec_deadline_follows_tool_timeout
+    层级: 集成
+  假设 ssh 工具以短 ctx.timeout 经 SshConnectOptions 注入 exec 期限装配
+  当 对不朽远端生产者执行 exec
+  那么 内层期限按注入值中止（远早于 EXEC_TIMEOUT 2min 常量）且携部分输出与 deadline 错误面
+
+场景: 截断标志可判别
+  测试:
+    过滤: test_ssh_exec_truncation_flag_distinguishes
+    层级: 集成
+  假设 远端输出内含伪造 `[truncated]` 文本但总量在 cap 内
+  当 exec 返回（truncated 标志结构化面）
+  那么 truncated=false；输出真超 cap 时 truncated=true（判别与标记文本无关）

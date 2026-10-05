@@ -150,6 +150,13 @@ impl SkillLoader {
     /// treated as vacuously active — every dropped skill is NAMED in the
     /// diagnostics (contract 086: a trust-driven inactivity must not
     /// masquerade as an absent skill).
+    ///
+    /// Under trust a scoped skill's own directory subtree is excluded from
+    /// its evidence (2026-10-05 批3c修订, skills NEW-2): otherwise a skill
+    /// declaring `paths: [<own-dir-name>]` is always activated by its own
+    /// SKILL.md — the scope gate would certify itself. A trusted scoped
+    /// skill dropped for lacking evidence is likewise NAMED (skills NEW-3,
+    /// the same observability the untrusted arm already had).
     fn apply_path_activation(&self, skills: &mut Vec<Skill>, errors: &mut Vec<String>) {
         if !skills.iter().any(|skill| !skill.paths.is_empty()) {
             return;
@@ -165,8 +172,42 @@ impl SkillLoader {
             skills.retain(|skill| skill.paths.is_empty());
             return;
         }
-        let tree = collect_tree_files(&self.cwd);
-        skills.retain(|skill| skill.paths.is_empty() || skill.active_for_any(&tree));
+        let tree = collect_tree_files(&self.cwd, errors);
+        let mut kept = Vec::with_capacity(skills.len());
+        for skill in skills.drain(..) {
+            if skill.paths.is_empty() {
+                kept.push(skill);
+                continue;
+            }
+            // The per-skill test runs inline over the shared tree — no
+            // per-skill materialized copy (A11, 2026-10-06 收口评审).
+            let active = skill.paths.is_empty()
+                || tree
+                    .iter()
+                    .any(|entry| self.is_valid_evidence(entry, &skill) && skill.active_for(entry));
+            if active {
+                kept.push(skill);
+            } else {
+                errors.push(format!(
+                    "path-scoped skill `{}` not activated: no matching file in the \
+                     project tree (paths: {})",
+                    skill.name,
+                    skill.paths.join(", ")
+                ));
+            }
+        }
+        *skills = kept;
+    }
+
+    /// True when `entry` may serve as THIS skill's activation evidence: the
+    /// skill's own directory subtree is excluded (skills NEW-2), everything
+    /// else counts. A skill outside the walk root (global tier) excludes
+    /// nothing.
+    fn is_valid_evidence(&self, entry: &PathBuf, skill: &Skill) -> bool {
+        match skill.source_path.parent() {
+            Some(own_dir) => !self.cwd.join(entry).starts_with(own_dir),
+            None => true,
+        }
     }
 }
 
@@ -211,15 +252,43 @@ fn dedup_by_name(skills: &mut Vec<Skill>) {
 /// which is when the walk root is a bare non-repo checkout's subtree. Only
 /// file entries count as evidence: the activation premise is a matching
 /// FILE in the tree, so an empty directory cannot answer a bare scope.
-fn collect_tree_files(cwd: &Path) -> Vec<PathBuf> {
+///
+/// Walk IO errors and a cap hit surface through `errors` (skills NEW-8,
+/// 2026-10-05 批3c修订): undercounted evidence must not stay silent — a
+/// dropped entry could have been the one file a scoped skill needed.
+fn collect_tree_files(cwd: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    collect_tree_files_capped(cwd, MAX_ACTIVATION_SCAN_ENTRIES, errors)
+}
+
+/// The cap-parameterized walk body (the production cap is the named
+/// constant; tests exercise the truncation note with a small cap).
+pub(crate) fn collect_tree_files_capped(
+    cwd: &Path,
+    cap: usize,
+    errors: &mut Vec<String>,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let mut capped = false;
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(false)
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
         .build();
-    for entry in walker.flatten() {
-        if files.len() >= MAX_ACTIVATION_SCAN_ENTRIES {
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let at = match &error {
+                    ignore::Error::WithPath { path, .. } => path.display().to_string(),
+                    ignore::Error::Loop { ancestor, .. } => ancestor.display().to_string(),
+                    _ => cwd.display().to_string(),
+                };
+                errors.push(format!("activation tree walk error at {at}: {error}"));
+                continue;
+            }
+        };
+        if files.len() >= cap {
+            capped = true;
             break;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
@@ -232,6 +301,12 @@ fn collect_tree_files(cwd: &Path) -> Vec<PathBuf> {
             continue;
         }
         files.push(relative.to_path_buf());
+    }
+    if capped {
+        errors.push(format!(
+            "activation tree evidence capped at {cap} entries; path-scoped skills \
+             may be missing evidence beyond the cap"
+        ));
     }
     files
 }

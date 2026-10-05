@@ -479,6 +479,10 @@ pub struct SshEndpoint {
     pub port: u16,
     /// Path to a private key file; `None` means SSH-agent auth.
     pub key_path: Option<PathBuf>,
+    /// Transport keepalive interval (SS-N8, 2026-10-05 批3c修订; `None` =
+    /// the russh default, no keepalives). Plumbs to
+    /// `SshConnectOptions.keepalive_interval` at the dial.
+    pub keepalive_interval: Option<std::time::Duration>,
 }
 
 /// Why the `[ssh]` section failed to resolve into an endpoint (contract

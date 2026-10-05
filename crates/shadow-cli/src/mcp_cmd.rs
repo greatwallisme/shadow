@@ -60,13 +60,18 @@ async fn add(
     connect_timeout_secs: u64,
     global: bool,
 ) -> ExitCode {
-    let env: Vec<(String, String)> = env_vars
-        .iter()
-        .filter_map(|pair| {
-            pair.split_once('=')
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        })
-        .collect();
+    let mut env: Vec<(String, String)> = Vec::new();
+    for pair in env_vars {
+        match pair.split_once('=') {
+            Some((key, value)) => env.push((key.to_owned(), value.to_owned())),
+            // cli NEW-4 (2026-10-05 批3c修订): a `--env KEY` without `=`
+            // is named on stderr instead of being silently dropped — the
+            // remaining well-formed entries still land.
+            None => crate::err_out(format!(
+                "shadow mcp add: `--env {pair}` carries no `=`; entry dropped"
+            )),
+        }
+    }
     let server = match (command, url) {
         (Some(argv), None) => McpWiringServer::stdio(
             name.clone(),
@@ -357,12 +362,102 @@ fn list() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Removes a server's catalog entry (the declaration itself lives in the
-/// config file the operator edits).
+/// Removes a server's catalog entry AND its declaration (cli NEW-3,
+/// 2026-10-05 批3c修订, user decision = strip the declaration): the
+/// project-layer `shadow.toml` section is stripped with text surgery
+/// (the file's layout and comments survive, symmetric with `add`'s
+/// append), so the documented `remove`-then-`add` loop actually closes.
+/// A declaration living in the GLOBAL layer is kept and named — remove
+/// never writes outside the project layer.
 fn remove(name: &str) -> ExitCode {
     shadow_mcp::catalog::remove(name);
-    crate::out(format!("mcp {name}: catalog entry removed"));
+    match strip_project_declaration(name) {
+        Ok(true) => {
+            crate::out(format!(
+                "mcp {name}: catalog entry removed, declaration stripped from ./shadow.toml"
+            ));
+        }
+        Ok(false) => {
+            let in_global = declaration_path(true).ok().is_some_and(|path| {
+                read_target_config(&path).is_ok_and(|config| declares_server(&config, name))
+            });
+            if in_global {
+                crate::out(format!(
+                    "mcp {name}: catalog entry removed; the declaration lives in the GLOBAL \
+                     layer — edit it there"
+                ));
+            } else {
+                crate::out(format!("mcp {name}: catalog entry removed"));
+            }
+        }
+        Err(error) => {
+            crate::err_out(format!(
+                "mcp {name}: catalog entry removed; declaration strip FAILED: {error}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
+}
+
+/// Strips one `[mcp.servers.<name>]` section (header through the next
+/// section header or EOF) from ./shadow.toml. `Ok(true)` when a section
+/// was removed; the rest of the file passes through verbatim.
+///
+/// # Errors
+///
+/// Returns the write error when the file cannot be rewritten.
+fn strip_project_declaration(name: &str) -> Result<bool, String> {
+    let path = declaration_path(false)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let header_exact = format!("[mcp.servers.{name}]");
+    let header_double = format!("[mcp.servers.\"{name}\"]");
+    let header_single = format!("[mcp.servers.'{name}']");
+    let mut out = String::with_capacity(text.len());
+    let mut removed = false;
+    let mut in_target = false;
+    // split_inclusive keeps every line's ORIGINAL ending (a CRLF file stays
+    // CRLF, a missing final newline stays missing) — the surgery removes
+    // whole lines and touches nothing else (S10).
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == header_exact || trimmed == header_double || trimmed == header_single {
+            in_target = true;
+            removed = true;
+            continue;
+        }
+        if in_target {
+            // A SECTION HEADER ends the strip range: `[` opening and `]`
+            // closing on the same line. A bare `[`-leading line inside a
+            // multi-line array VALUE does not close the section.
+            let is_header =
+                trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2;
+            if is_header {
+                in_target = false;
+                out.push_str(line);
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    if removed {
+        std::fs::write(&path, out)
+            .map_err(|e| format!("cannot rewrite {}: {e}", path.display()))?;
+    }
+    Ok(removed)
+}
+
+/// The remove face for integration tests (the project-layer strip the
+/// `remove` action performs).
+///
+/// # Panics
+///
+/// Panics when the process cwd is unavailable (the project layer cannot be
+/// located).
+#[must_use]
+pub fn remove_for_test(name: &str) -> ExitCode {
+    remove(name)
 }
 
 /// The declaration-writing face for integration tests: the project-layer

@@ -241,11 +241,17 @@ impl LazyTracker {
                         continue;
                     }
                     if total >= MAX_CHAIN_BYTES {
-                        self.denials.push(format!(
-                            "lazy instruction skipped (chain aggregate over the {}-byte cap): {}",
-                            MAX_CHAIN_BYTES,
-                            path.display()
-                        ));
+                        // Same once-per-session discipline as the
+                        // model-written arm (NI-4, 2026-10-05 批3c修订):
+                        // every re-trigger of the same skip would flood the
+                        // event stream otherwise.
+                        if self.denied.insert(path.clone()) {
+                            self.denials.push(format!(
+                                "lazy instruction skipped (chain aggregate over the {}-byte cap): {}",
+                                MAX_CHAIN_BYTES,
+                                path.display()
+                            ));
+                        }
                         continue;
                     }
                     match read_lazy_doc(&path) {
@@ -254,7 +260,11 @@ impl LazyTracker {
                             self.injected.insert(path.clone());
                             docs.push(doc);
                         }
-                        Err(reason) => self.denials.push(reason),
+                        Err(reason) => {
+                            if self.denied.insert(path.clone()) {
+                                self.denials.push(reason);
+                            }
+                        }
                     }
                 }
             }

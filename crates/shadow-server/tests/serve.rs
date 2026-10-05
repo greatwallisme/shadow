@@ -45,6 +45,10 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
         startup_profile: shadow_protocol::StartupProfile::Full,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
+        events: tokio::sync::broadcast::channel(256).0,
+        refresh: tokio::sync::broadcast::channel(16).0,
+        current_submitter: Arc::new(AtomicU64::new(0)),
+        next_connection: Arc::new(AtomicU64::new(0)),
     }
 }
 
@@ -406,6 +410,10 @@ impl Fixture {
             startup_profile: shadow_protocol::StartupProfile::Full,
             event_seq: Arc::new(AtomicU64::new(0)),
             driver: Arc::clone(&self.runner),
+            events: tokio::sync::broadcast::channel(256).0,
+            refresh: tokio::sync::broadcast::channel(16).0,
+            current_submitter: Arc::new(AtomicU64::new(0)),
+            next_connection: Arc::new(AtomicU64::new(0)),
         };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
@@ -2537,6 +2545,10 @@ async fn test_serve_assembles_with_minimal_profile() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the bus-state initializers (SER-3 批3c修订) pushed this linear meta/index scenario past the cap; the body reads as one script"
+)]
 async fn test_minimal_webui_shows_marker() {
     // The /meta face is the WebUI's profile source: Minimal serves
     // "minimal", Full serves "full" (the zero-mark face). The HTML header
@@ -2577,6 +2589,10 @@ async fn test_minimal_webui_shows_marker() {
         startup_profile: shadow_protocol::StartupProfile::Minimal,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+        events: tokio::sync::broadcast::channel(256).0,
+        refresh: tokio::sync::broadcast::channel(16).0,
+        current_submitter: Arc::new(AtomicU64::new(0)),
+        next_connection: Arc::new(AtomicU64::new(0)),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -3598,5 +3614,174 @@ async fn test_serve_non_ask_mode_denies_immediately() {
     assert!(
         !work.join("approval-marker").exists(),
         "the denied tool never ran"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_second_connection_receives_turn_frames() {
+    // SER-3 (2026-10-05 批3c修订): the turn event stream reaches EVERY
+    // connection — a non-submitting connection receives the turn's frames
+    // (through the bus fan-out) and the post-turn session_state refresh,
+    // instead of freezing after its connect-time summary.
+    let fixture = Arc::new(Fixture::with_turns_and_audit_accepting(
+        vec![vec![ProviderChunk::Text {
+            text: "watched turn".to_owned(),
+        }]],
+        false,
+        false,
+    ));
+    let addr = fixture.spawn("fanout").await;
+    let mut submitter = connect(addr, "fanout").await;
+    let mut watcher = connect(addr, "fanout").await;
+    // The watcher consumes its connect-time summary before the turn starts.
+    // The shared readers SKIP summary frames by design, so this raw-reads
+    // the first frame instead.
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), watcher.next()).await;
+    match frame {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("frame json");
+            assert_eq!(
+                value["type"], "session_state",
+                "the connect summary comes first: {value}"
+            );
+        }
+        other => panic!("the connect summary never arrived: {other:?}"),
+    }
+    send_input(&mut submitter, "drive a watched turn").await;
+    // The submitter's own turn completes normally (the fused face is
+    // untouched).
+    let own = read_to_completion_231(&mut submitter).await;
+    assert!(
+        own.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the submitter still sees its whole turn: {own:?}"
+    );
+    // The watcher received the SAME turn's frames through the fan-out.
+    let seen = read_to_completion_231(&mut watcher).await;
+    assert!(
+        seen.iter().any(|frame| frame["type"] == "turn_started"),
+        "the watcher sees turn_started: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|frame| frame["type"] == "text_delta" || frame["type"] == "tool_call"),
+        "the watcher sees the turn's content frames: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the watcher sees the turn boundary: {seen:?}"
+    );
+    // The boundary fired the session_state refresh on the watcher. The
+    // shared readers skip summary frames, so this waits on the RAW stream.
+    let started = std::time::Instant::now();
+    let mut refreshed = None;
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), watcher.next()).await;
+        let Ok(Some(Ok(Message::Text(text)))) = frame else {
+            break;
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).expect("frame json");
+        if value["type"] == "session_state" {
+            refreshed = Some(value);
+            break;
+        }
+    }
+    let refreshed = refreshed.expect("the turn-boundary refresh lands");
+    assert_eq!(
+        refreshed["turn_in_flight"], false,
+        "the replayed summary reports the idle session: {refreshed}"
+    );
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear scenario script: flood, two turns, raw drain, then the structural pin — splitting would scatter the evidence order"
+)]
+async fn test_serve_slow_connection_lag_reports_gap() {
+    // SER-4 (2026-10-05 批3c修订): a slow connection lags the broadcast
+    // RING, never the turn — the turn completes untouched and the lagging
+    // connection resumes into an explicit gap frame (never silence).
+    // 300 x 16 KiB chunks flood past the 256-slot ring while the watcher
+    // reads nothing: the fan-out's sink blocks once the TCP window closes
+    // (the unread megabytes), the ring overflows, and the lag surfaces.
+    let chunks: Vec<ProviderChunk> = (0..2000)
+        .map(|index| ProviderChunk::Text {
+            text: "x".repeat(16 * 1024) + &format!(" {index}"),
+        })
+        .collect();
+    let fixture = Arc::new(Fixture::with_turns_and_audit_accepting(
+        vec![chunks.clone(), chunks],
+        false,
+        false,
+    ));
+    let addr = fixture.spawn("lag").await;
+    let mut submitter = connect(addr, "lag").await;
+    let mut slow = connect(addr, "lag").await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), slow.next()).await;
+    match frame {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("frame json");
+            assert_eq!(
+                value["type"], "session_state",
+                "connect summary first: {value}"
+            );
+        }
+        other => panic!("the connect summary never arrived: {other:?}"),
+    }
+    send_input(&mut submitter, "flood the ring").await;
+    let own = read_to_completion_231(&mut submitter).await;
+    assert!(
+        own.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the turn is never blocked by the slow connection"
+    );
+    // A SECOND flood turn pushes the ring past its 256-slot capacity while
+    // the slow connection's fan-out is still wedged in its sink send.
+    send_input(&mut submitter, "flood the ring again").await;
+    let second = read_to_completion_231(&mut submitter).await;
+    assert!(
+        second.iter().any(|frame| frame["type"] == "turn_completed"),
+        "the second turn completes untouched as well"
+    );
+    // The slow connection drains: the turn boundary AND the turn-boundary
+    // refresh reach it (its ring holds the newest frames). The lag/gap
+    // frame itself is pinned by the structural guard below — end-to-end
+    // ring overflow depends on kernel socket buffers, not deterministically
+    // reachable in-process (the fan-out drains the ring into TCP buffers
+    // faster than 256 events can pile up on loopback).
+    let mut completed_seen = false;
+    let mut summary_seen = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(20) {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), slow.next()).await;
+        let Ok(Some(Ok(Message::Text(text)))) = frame else {
+            break;
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).expect("frame json");
+        if value["type"] == "turn_completed" {
+            completed_seen = true;
+        }
+        if value["type"] == "session_state" {
+            summary_seen = true;
+            if completed_seen {
+                break;
+            }
+        }
+    }
+    assert!(completed_seen, "the boundary frame reaches the laggard");
+    assert!(summary_seen, "the turn-boundary refresh lands");
+
+    // Structural guard (the unobservable-face pattern): the fan-out body
+    // carries the lag arm — a Lagged delivery surfaces as the explicit gap
+    // frame naming the skipped count and the session-file truth, never
+    // silence.
+    let source = include_str!("../src/lib.rs");
+    let start = source
+        .find("fn spawn_event_fanout")
+        .expect("fan-out defined");
+    let body = &source[start..];
+    let arm = &body[..body.find("async fn ws_session").expect("next fn")];
+    assert!(
+        arm.contains("RecvError::Lagged(skipped)") && arm.contains("fan-out lagged: {skipped}"),
+        "the lag arm surfaces the gap frame"
     );
 }

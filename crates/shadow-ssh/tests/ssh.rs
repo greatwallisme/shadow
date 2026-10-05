@@ -520,6 +520,7 @@ async fn connect_mock(
         &shadow_ssh::SshConnectOptions {
             known_hosts: Some(known_hosts),
             warnings,
+            ..shadow_ssh::SshConnectOptions::default()
         },
     )
     .await
@@ -944,6 +945,7 @@ async fn test_ssh_warnings_drained_on_connect_failure() {
         &shadow_ssh::SshConnectOptions {
             known_hosts: Some(shadow_ssh::KnownHostsPolicy::Disabled),
             warnings: Some(Arc::clone(&warnings)),
+            ..shadow_ssh::SshConnectOptions::default()
         },
     )
     .await
@@ -956,4 +958,96 @@ async fn test_ssh_warnings_drained_on_connect_failure() {
     // kex never reached check_server_key, so the sink is legitimately
     // empty — the point is the ERROR and the drain both completing.
     let _ = take_warnings(&warnings);
+}
+
+#[tokio::test]
+async fn test_ssh_exec_truncation_flag_distinguishes() {
+    // SS-N5 (2026-10-05 批3c修订): `RemoteOutcome.truncated` is the
+    // load-bearing truth. A forged in-band marker under the cap keeps the
+    // flag false; a real cap cut sets it true regardless of text.
+    let port = spawn_mock(Behavior::Normal).await;
+    let session = connect_mock(port, shadow_ssh::KnownHostsPolicy::Disabled, None)
+        .await
+        .expect("mock session connects");
+    // The Normal mock's "mock-ok" carries no marker: an honest small
+    // outcome is untruncated.
+    let honest = session.exec("echo hi").await.expect("executes");
+    assert!(!honest.truncated, "an under-cap outcome is not truncated");
+    // Over the cap: the flag is true and the marker rides.
+    let port = spawn_mock(Behavior::Flood).await;
+    let session = connect_mock(port, shadow_ssh::KnownHostsPolicy::Disabled, None)
+        .await
+        .expect("mock session connects");
+    let capped = session.exec("flood").await.expect("executes");
+    assert!(capped.truncated, "a real cap cut is truncated");
+    assert!(
+        capped.output.contains(shadow_ssh::SSH_TRUNCATED_MARKER),
+        "the canonical marker rides a real truncation"
+    );
+}
+
+#[tokio::test]
+async fn test_ssh_exec_deadline_follows_tool_timeout() {
+    // SS-N4 (2026-10-05 批3c修订): the inner exec bound follows the
+    // caller's injected deadline — a SHORT explicit deadline aborts in
+    // seconds (the 2-minute constant is only the default), carrying the
+    // partial output with exit 124.
+    let port = spawn_mock(Behavior::ImmortalProducer).await;
+    let session = connect_mock(port, shadow_ssh::KnownHostsPolicy::Disabled, None)
+        .await
+        .expect("mock session connects");
+    let started = std::time::Instant::now();
+    let outcome = session
+        .exec_bounded("yes", std::time::Duration::from_millis(400))
+        .await
+        .expect("the short injected deadline aborts with the partial outcome");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the inner bound is the injected deadline, not the 2-minute constant: {elapsed:?}"
+    );
+    assert_eq!(outcome.exit_code, 124);
+    assert!(outcome.truncated);
+}
+
+#[tokio::test]
+async fn test_ssh_connect_options_keepalive_plumbed() {
+    // SS-N8 (2026-10-05 批3c修订): the connect options carry the keepalive
+    // face into the transport config — a session dialed with keepalives
+    // connects and serves a normal exec (the plumbing is live), and the
+    // config build reads the options (structural pin: the behavioral face
+    // alone cannot distinguish "interval set" from "ignored").
+    let port = spawn_mock(Behavior::Normal).await;
+    let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let options = shadow_ssh::SshConnectOptions {
+        known_hosts: Some(shadow_ssh::KnownHostsPolicy::Disabled),
+        warnings: Some(std::sync::Arc::clone(&warnings)),
+        keepalive_interval: Some(std::time::Duration::from_millis(100)),
+        keepalive_max: Some(3),
+    };
+    let host = RemoteHost {
+        host: "127.0.0.1".to_owned(),
+        port,
+        user: "test".to_owned(),
+    };
+    let key_dir = tempfile::tempdir().expect("tempdir");
+    let key_path = key_dir.path().join("id_ed25519");
+    std::fs::write(&key_path, TEST_KEY).expect("write client key");
+    let session = SshSession::connect_with_key(host, &key_path, &options)
+        .await
+        .expect("keepalive-dialed session connects");
+    let outcome = session.exec("echo hi").await.expect("executes");
+    assert_eq!(outcome.exit_code, 0);
+    // Structural pin on the config build (the interval/max reach the
+    // transport config, not just the options struct).
+    let source = include_str!("../src/lib.rs");
+    let start = source
+        .find("async fn connect_handle")
+        .expect("connect_handle");
+    let body = &source[start..start + 2_000];
+    assert!(
+        body.contains("config.keepalive_interval = Some(interval)")
+            && body.contains("config.keepalive_max = max"),
+        "the keepalive options reach the transport config"
+    );
 }

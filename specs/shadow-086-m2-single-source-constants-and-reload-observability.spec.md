@@ -46,6 +46,10 @@ estimate: 0.5d
   `test_reload_untrusted_project_skills_not_discovered` /
   `test_reload_trusted_project_skills_discovered` 全部不回归。
 
+- 激活树 IO 错误与扫描帽命中可观测（2026-10-05 批3c修订，第三方复审 skills NEW-8）：skills 激活树走
+  的 IO 错误经 errors 通道上浮点名路径；激活树扫描帽命中记截断 note——证据可能少计不再静默
+  （与 core-tooling glob 帽同形）
+
 ## 边界
 
 ### 允许修改
@@ -97,6 +101,14 @@ estimate: 0.5d
   假设 本地 stub server（127.0.0.1）无限涓流单行不发换行
   当 SSE 事件流读取
   那么 16MB 上限报错语义不变（`MAX_BODY_BYTES` 同值消费，行为零变化）
+
+场景: 激活树 IO 错误与帽命中可见
+  测试:
+    过滤: test_skill_activation_tree_errors_and_cap_visible
+    层级: 集成
+  假设 激活树走遇不可读条目或扫描帽命中
+  当 激活证据收集完成
+  那么 IO 错误上浮诊断、帽命中记截断 note——证据少计不再静默
 
 ### Rule: reload-io-observable — reload 读取失败可见且不污染基线
 

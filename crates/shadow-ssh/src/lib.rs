@@ -67,6 +67,11 @@ pub struct RemoteOutcome {
     pub exit_code: i32,
     /// Combined stdout + stderr, as a terminal session would show.
     pub output: String,
+    /// The output was cut at the collection cap (SS-N5, 2026-10-05
+    /// 批3c修订): the load-bearing truth — the in-band `[truncated]`
+    /// marker text can be forged by remote file content, so structured
+    /// consumers judge on this flag, never on the text.
+    pub truncated: bool,
 }
 
 /// How the connect path resolves the known_hosts file against which the
@@ -266,6 +271,14 @@ pub struct SshConnectOptions {
     pub known_hosts: Option<KnownHostsPolicy>,
     /// Sink for host-key warning messages; dropped when unset.
     pub warnings: Option<Arc<Mutex<Vec<String>>>>,
+    /// Transport keepalive interval (SS-N8, 2026-10-05 批3c修订): `None`
+    /// keeps the russh default (no keepalives — a long-idle session can
+    /// be silently dropped by middleboxes). A long-idle session with the
+    /// interval set is detected and closed instead of half-dead.
+    pub keepalive_interval: Option<Duration>,
+    /// Keepalives sent without reply before the connection closes; `None`
+    /// keeps the russh default.
+    pub keepalive_max: Option<usize>,
 }
 
 /// Opens a TCP connection to `host` under the connect deadline, mapping
@@ -292,7 +305,14 @@ async fn connect_handle(
             .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new()))),
     };
     let warnings = Arc::clone(&handler.warnings);
-    let config = Arc::new(client::Config::default());
+    let mut config = client::Config::default();
+    if let Some(interval) = options.keepalive_interval {
+        config.keepalive_interval = Some(interval);
+        if let Some(max) = options.keepalive_max {
+            config.keepalive_max = max;
+        }
+    }
+    let config = Arc::new(config);
     let addr = (host.host.as_str(), host.port);
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, addr, handler));
     let result = match connect.await {
@@ -453,6 +473,25 @@ impl SshSession {
     /// closes without an exit status, or [`SshError::Timeout`] past the
     /// exec deadline.
     pub async fn exec(&self, command: &str) -> Result<RemoteOutcome, SshError> {
+        self.exec_bounded(command, EXEC_TIMEOUT).await
+    }
+
+    /// The deadline-parameterized exec body (SS-N4, 2026-10-05 批3c修订):
+    /// the inner collection bound follows the caller's tool timeout
+    /// instead of the fixed 2-minute constant, so a legitimately longer
+    /// tool timeout is no longer silently cut short. `Self::exec` keeps
+    /// the default bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Exec`] on channel failures, when the channel
+    /// closes without an exit status, or [`SshError::Timeout`] past the
+    /// deadline.
+    pub async fn exec_bounded(
+        &self,
+        command: &str,
+        deadline: Duration,
+    ) -> Result<RemoteOutcome, SshError> {
         let handle = &self.handle;
         let mut channel = handle
             .channel_open_session()
@@ -474,7 +513,7 @@ impl SshSession {
         // survives (contract 120's "truncation is bounded memory, not a
         // truncated session" holds — the grace expiry reports the abort as
         // exit 124, the GNU timeout convention, never a fake success).
-        let exec = tokio::time::timeout(EXEC_TIMEOUT, async {
+        let exec = tokio::time::timeout(deadline, async {
             let mut grace_deadline: Option<tokio::time::Instant> = None;
             loop {
                 if let Some(deadline) = grace_deadline
@@ -489,7 +528,7 @@ impl SshSession {
                             collect_capped(&mut output, &data, &mut truncated);
                             if truncated && grace_deadline.is_none() {
                                 grace_deadline = Some(
-                                    tokio::time::Instant::now() + POST_CAP_GRACE.min(EXEC_TIMEOUT),
+                                    tokio::time::Instant::now() + POST_CAP_GRACE.min(deadline),
                                 );
                             }
                         }
@@ -524,6 +563,7 @@ impl SshSession {
                     return Ok(RemoteOutcome {
                         exit_code: 124,
                         output,
+                        truncated: true,
                     });
                 }
                 return Err(SshError::Exec(
@@ -531,7 +571,11 @@ impl SshSession {
                 ));
             };
             let output = finish_capped_output(&output, truncated);
-            Ok(RemoteOutcome { exit_code, output })
+            Ok(RemoteOutcome {
+                exit_code,
+                output,
+                truncated,
+            })
         } else {
             // SS-N2: the exec deadline expiry no longer discards the
             // collected bounded output — the partial bytes ride the
@@ -541,6 +585,7 @@ impl SshSession {
             Ok(RemoteOutcome {
                 exit_code: 124,
                 output,
+                truncated: true,
             })
         }
     }
@@ -553,12 +598,29 @@ impl SshSession {
     /// Propagates [`SshError::Exec`] when `path` is empty or the `cat`
     /// pipeline fails.
     pub async fn read_file(&self, path: &str) -> Result<String, SshError> {
+        self.read_file_bounded(path, EXEC_TIMEOUT).await
+    }
+
+    /// The deadline-parameterized read body (SS-N4, 2026-10-05 批3c修订):
+    /// the `cat` exec runs under the caller's tool timeout.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SshError::Exec`] for an empty path or a non-zero
+    /// remote exit, and whatever [`Self::exec_bounded`] propagates.
+    pub async fn read_file_bounded(
+        &self,
+        path: &str,
+        deadline: Duration,
+    ) -> Result<String, SshError> {
         if path.is_empty() {
             // An empty path would interpolate into `cat -- ` and hang on
             // stdin until the deadline; reject immediately (contract 120).
             return Err(SshError::Exec("empty remote path".to_owned()));
         }
-        let outcome = self.exec(&format!("cat -- {}", shell_quote(path))).await?;
+        let outcome = self
+            .exec_bounded(&format!("cat -- {}", shell_quote(path)), deadline)
+            .await?;
         if outcome.exit_code == 0 {
             Ok(outcome.output)
         } else {

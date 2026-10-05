@@ -25,6 +25,10 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
 - 信任门控：项目未信任前不读取敏感内容（`projectTrust`）
 - 覆盖范围：权限规则、插件、skills、agents、provider 设置、hooks、模式、沙箱、遥测
 
+- [memory] 未知键诊断（2026-10-05 批3c修订，第三方复审 SC-3）：`resolve_memory_settings`
+  对 `[memory]` 表内不在已知键族的键发出警告诊断（不 fail 启动、不改变其余键解析）——
+  拼错键静默忽略退役
+
 ## 边界
 
 ### 允许修改
@@ -167,6 +171,12 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
   当 dream_timeout_secs 配置为 0 或负数
   那么 启动以分类错误拒绝而非回落默认
 
+
+场景: memory 未知键警告诊断
+  测试: test_memory_unknown_key_warns
+  假设 `[memory]` 段含拼错键 `extract_every_n_turn`（缺复数）
+  当 解析 memory 设置
+  那么 发出点名该键的警告诊断且已知键解析不受影响
 
 ## 排除范围
 

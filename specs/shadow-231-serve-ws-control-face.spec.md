@@ -70,6 +70,7 @@ estimate: 3d
   `ParkApprovalGate`/`ParkQuestionGate` 增只读 pending 快照访问器供组帧；帧定义
   在 shadow-server（非 Event 系控制帧，无会话序号——2026-10-03 F-9 归真，前稿
   「deny_unknown_fields 同纪律」系误记）
+- 多连接事件扇出（2026-10-05 批3c修订，第三方复审 SER-3/SER-4，用户定夺=a broadcast 全扇出）：回合事件帧从「只进提交连接的前向循环」改为 `ServeState` 持 broadcast 全扇出——每连接 upgrade 后 spawn 前向任务收全量事件帧（seq 沿用会话全序计数器，非提交连接与提交连接看到同一事件流）；回合开始/结束边界向全部连接重播 `session_state` 摘要帧（非提交连接的在飞/挂起状态不再永久陈旧）。慢客户端反压随 broadcast 语义收口（SER-4）：落后连接按 Lagged 记账并上浮 gap 提示帧，会话文件保持全序真源，回合推进永不为慢连接阻塞
 - 协议面收敛：WS 客户端帧词汇 3→5（+`cancel`/`approval`），服务端→客户端
   Event 零新增（控制帧 `session_state` 一帧除外）；rpc 冻结方法表（`RPC_METHODS`）与
   docs/protocol/protocol.md 方法表不动。**2026-10-03 评审 F-9 归真**：未知 `type`
@@ -81,6 +82,7 @@ estimate: 3d
 
 ### Allowed Changes
 - crates/shadow-server/src/**
+- crates/shadow-server/Cargo.toml（futures 依赖：SER-3 扇出的 WebSocket split 面，2026-10-05 批3c修订）
 - crates/shadow-server/tests/**
 - crates/shadow-core/src/tools/**（`ParkApprovalGate`、取消释放挂起的共享面）
 - crates/shadow-core/src/agent/**（如取消释放挂起需 loop 侧出口）
@@ -95,6 +97,20 @@ estimate: 3d
 - 不改 D-2=a 停机 drain 语义（停机等在飞回合收尾，不因停机取消回合）
 - 审批回退只走 Deny——不得出现超时自动放行或任何静默放行臂
 - WebUI 不引入 innerHTML / 外部 CDN / 构建工具（零构建纪律）
+
+
+场景: 非提交连接收到回合事件帧
+  测试: test_serve_second_connection_receives_turn_frames
+  假设 两个连接共存且连接 B 未提交任何输入
+  当 连接 A 提交提示词并驱动一回合
+  那么 连接 B 收到该回合的事件帧（含 prompt 帧与 turn_completed 帧）且回合结束后收到 session_state 刷新帧
+
+场景: 慢连接落后不阻塞回合
+  测试: test_serve_slow_connection_lag_reports_gap
+  假设 一连接停止读取使其前向任务积压超过 broadcast 环容量
+  当 另一连接驱动长回合产出超环容量的事件
+  那么 回合不被慢连接阻塞且正常完成落盘，慢连接最终收到边界帧与会话状态重播
+  并且 lag/gap 提示臂由结构守卫钉定（端到端环溢出依赖内核缓冲，进程内不可确定性触发）
 
 ## 排除范围
 

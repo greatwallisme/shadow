@@ -17,6 +17,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 /// The M1 surface the zero-caller guard scans. Non-M1 crates may call into
 /// these, so the reference scan covers the whole workspace's production
@@ -72,6 +73,14 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
+    // --- 2026-10-05 批3c修订 (cli NEW-3): the remove face's integration-test
+    // seam — the tests drive the real project-layer strip (the same
+    // serializer discipline as write_declaration_for_test); production
+    // reaches `remove` through the McpAction dispatch.
+    (
+        "remove_for_test",
+        "integration seam for the mcp remove declaration-strip face; production reaches remove via McpAction::Remove dispatch, tests drive the same body",
+    ),
     // --- contract-205 review F1: the lazy-injection dedup-set readout is a
     // contract-172 observability query — production assembles through it
     // only via tests today (the assembly-order regression pin); the count
@@ -834,7 +843,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        44,
+        45,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }
@@ -2218,4 +2227,60 @@ fn test_prd_and_inventory_notes_match_230_semantics() {
             "{name} carries the 230 revision note"
         );
     }
+}
+
+#[test]
+fn test_mcp_remove_strips_project_declaration() {
+    // cli NEW-3 (2026-10-05 批3c修订): `mcp remove` closes the documented
+    // remove-then-add loop — the project-layer declaration is stripped
+    // (text surgery, the rest of the file survives verbatim) alongside the
+    // catalog entry, and `add` no longer reports already-declared.
+    let _lock = MCP_CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let project = tempfile::tempdir().expect("project tempdir");
+    let previous_cwd = std::env::current_dir().expect("cwd readable");
+    std::env::set_current_dir(project.path()).expect("chdir into the project tempdir");
+    let server = shadow_mcp::McpWiringServer::remote(
+        "doomed",
+        "http://doomed.invalid/mcp",
+        true,
+        std::time::Duration::from_secs(10),
+    );
+    let written = shadow_cli::mcp_cmd::write_declaration_for_test(&server);
+    std::env::set_current_dir(previous_cwd.clone()).expect("chdir back");
+    written.expect("the declaration writes");
+    let file = project.path().join("shadow.toml");
+    let before = std::fs::read_to_string(&file).expect("declaration on disk");
+    assert!(before.contains("[mcp.servers.doomed]"));
+    if !before.contains("keep-me = true") {
+        std::fs::write(&file, format!("keep-me = true\n\n{before}"))
+            .expect("prepends a sentinel line");
+    }
+
+    // The remove face runs from the project cwd.
+    std::env::set_current_dir(project.path()).expect("chdir back in");
+    let exit = shadow_cli::mcp_cmd::remove_for_test("doomed");
+    std::env::set_current_dir(previous_cwd).expect("chdir back");
+    assert_eq!(exit, std::process::ExitCode::SUCCESS);
+    let after = std::fs::read_to_string(&file).expect("file survives");
+    assert!(
+        !after.contains("[mcp.servers.doomed]"),
+        "the declaration section is gone: {after}"
+    );
+    assert!(
+        after.contains("keep-me = true"),
+        "the operator's own lines survive verbatim: {after}"
+    );
+    // The add face's duplicate check would no longer fire: the config the
+    // add face reads declares nothing.
+    let config: toml::Table =
+        toml::from_str(&after).expect("the stripped file still parses as TOML");
+    assert!(
+        !config
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|servers| servers.contains_key("doomed")),
+        "the server is no longer declared"
+    );
 }

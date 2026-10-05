@@ -1131,3 +1131,139 @@ fn test_additional_dir_edit_backs_up_verbatim() {
     let inside = fixture.dir.path().join("inside.txt");
     assert_eq!(fixture.engine.storage_path(&inside), "inside.txt");
 }
+
+#[test]
+fn test_storage_path_preserves_unix_backslash_filename() {
+    // FH-2 (2026-10-05 批3c修订): a backslash is a legal unix FILENAME
+    // byte — the workspace-relative arm must not rewrite it. (Windows
+    // keeps the separator normalization; this fixture runs on the unix
+    // shape.)
+    let fixture = Fixture::new();
+    let weird = fixture.write("weird\\name.md", "content\n");
+    let stored = fixture.engine.storage_path(&weird);
+    assert_eq!(
+        stored, "weird\\name.md",
+        "the unix backslash filename survives verbatim"
+    );
+    assert_eq!(
+        fixture.engine.resolve_path(&stored),
+        weird,
+        "storage and resolve round-trip"
+    );
+    // A nested normal path still stores cwd-relative.
+    let nested = fixture.write("sub/dir/file.md", "content\n");
+    assert_eq!(
+        fixture.engine.storage_path(&nested),
+        "sub/dir/file.md",
+        "normal relative storage unchanged"
+    );
+}
+
+#[test]
+fn test_unchanged_backup_verifies_blob_present() {
+    // FH-3 (2026-10-05 批3c修订): a same-content rewrite whose blob was
+    // evicted (soft-cap sweep) rewrites the blob in place instead of
+    // short-circuiting — restore never meets a tracked hash with no blob.
+    let fixture = Fixture::new();
+    let path = fixture.write("doc.md", "same bytes\n");
+    fixture
+        .engine
+        .backup_before_write(&path)
+        .expect("first backup");
+    // Evict the blob behind the tracker's back (the soft-cap sweep shape).
+    let hash = {
+        let snapshot = fixture.engine.snapshot_files();
+        snapshot[0].hash.clone().expect("hash recorded")
+    };
+    std::fs::remove_file(fixture.blobs.path().join(&hash)).expect("blob evicted");
+    assert!(
+        !fixture.fs.blob_exists(fixture.blobs.path(), &hash),
+        "the blob is gone from the pool"
+    );
+    fixture
+        .engine
+        .backup_before_write(&path)
+        .expect("second backup");
+    assert!(
+        fixture.fs.blob_exists(fixture.blobs.path(), &hash),
+        "the unchanged arm rewrote the missing blob"
+    );
+}
+
+#[test]
+fn test_snapshot_blob_write_failure_keeps_previous() {
+    // FH-4 (2026-10-05 批3c修订): a failed snapshot blob write falls back
+    // to the previous entry — the picker never sees a hash whose blob is
+    // not on disk (the doc's restore contract stays true).
+    let fixture = Fixture::new();
+    let path = fixture.write("doc.md", "version one\n");
+    fixture
+        .engine
+        .backup_before_write(&path)
+        .expect("first backup");
+    let previous_hash = fixture.engine.snapshot_files()[0]
+        .hash
+        .clone()
+        .expect("previous hash");
+    fixture.write("doc.md", "version two\n");
+    fixture.fs.set_failing(true);
+    let entries = fixture.engine.snapshot_files();
+    fixture.fs.set_failing(false);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path == "doc.md")
+        .expect("the path stays tracked");
+    assert_eq!(
+        entry.hash.as_deref(),
+        Some(previous_hash.as_str()),
+        "the failed snapshot keeps the previous entry verbatim"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_restore_absent_skips_non_regular() {
+    // FH-8 (2026-10-05 批3c修订): the absent-delete arm re-probes the file
+    // type like the present arm — a path that turned into a symlink after
+    // its witnessed birth is SKIPPED as non-regular, never unlinked
+    // through the alias.
+    let fixture = Fixture::new();
+    let path = fixture.write("src/new.rs", "born mid-session");
+    assert_eq!(
+        fixture.engine.backup_before_write(&path).expect("backup"),
+        BackupOutcome::Recorded
+    );
+    let birth = fixture.engine.snapshot_files();
+
+    let target = checkpoint_event(
+        4,
+        vec![FileCheckpointEntry {
+            path: "src/new.rs".to_owned(),
+            hash: None,
+            mode: None,
+        }],
+    );
+    let later = checkpoint_event(9, birth);
+    let (target_entries, witnessed) = FileHistory::rewind_plan(&[target, later], 4);
+
+    // The path turns into a symlink after the witnessed birth.
+    std::fs::remove_file(&path).expect("remove regular file");
+    std::os::unix::fs::symlink(fixture.path("elsewhere.txt"), &path).expect("symlink");
+    fixture.write("elsewhere.txt", "alias target");
+
+    let report = fixture.engine.restore(&target_entries, &witnessed);
+    assert!(report.deleted.is_empty(), "nothing deleted: {report:?}");
+    assert_eq!(
+        report.skipped[0].reason,
+        super::skip_labels::NON_REGULAR,
+        "the skip names the non-regular rule: {:?}",
+        report.skipped
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .expect("stat")
+            .file_type()
+            .is_symlink(),
+        "the symlink itself is untouched"
+    );
+}

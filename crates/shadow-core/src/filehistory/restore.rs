@@ -203,6 +203,13 @@ impl FileHistory {
                 skipped(skip_labels::UNCHANGED);
             }
             Err(_) => skipped(skip_labels::IO),
+            Ok(_) if !self.fs.is_trackable_file(abs) => {
+                // The path turned into a symlink / hardlink / directory
+                // since it was witnessed (FH-8, 2026-10-05 批3c修订): the
+                // present arm's non-regular discipline applies to deletes
+                // too — never unlink what the snapshot did not record.
+                skipped(skip_labels::NON_REGULAR);
+            }
             Ok(_) => match self.fs.remove_file(abs) {
                 Ok(()) => report.deleted.push(stored.to_owned()),
                 Err(_) => skipped(skip_labels::IO),

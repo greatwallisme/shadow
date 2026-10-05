@@ -517,15 +517,18 @@ impl LuaSandbox {
     /// since the last drain.
     #[must_use]
     pub fn take_run_report(&self) -> Option<SandboxRunReport> {
-        let mut report = self
+        let report = self
             .report
             .lock()
             .map_err(std::sync::PoisonError::into_inner)
             .expect("sandbox run report lock")
             .take();
-        if let Some(run) = report.as_mut() {
-            run.terminal = cap_terminal_text(&self.take_terminal_text());
-        }
+        // The discard-drain stays UNCONDITIONAL, but NEVER touches a taken
+        // report: runs attach their own terminal at finish, so the buffer at
+        // take time only holds non-run residue (the Lua command bridge calls
+        // `sandbox.call` directly, no finish) — discarded, never ridden
+        // forward into a later report.
+        let _unused = self.take_terminal_text();
         report
     }
 
@@ -606,12 +609,18 @@ impl LuaSandbox {
             .cpu0
             .zip(thread_cpu_time())
             .map(|(start, end)| end.saturating_sub(start));
+        // The terminal text is drained and attached HERE, at this run's
+        // finish (lua L-4, 2026-10-05 批3c修订): the report slot is
+        // REPLACED on every finish, so a report left untaken across a
+        // later run used to carry its successor's buffer — this run's text
+        // plus the previous one's residue. Per-run drain keeps the
+        // attribution exact.
         let report = SandboxRunReport {
             wall,
             cpu,
             memory_used: lua.used_memory(),
             error: error.map(|e| (e.kind(), e.to_string())),
-            terminal: String::new(),
+            terminal: cap_terminal_text(&self.take_terminal_text()),
         };
         *self
             .report

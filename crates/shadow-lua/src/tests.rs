@@ -1212,3 +1212,39 @@ async fn test_long_script_tool_does_not_stall_concurrent_dispatch() {
         "the async worker was never pinned by the blocking VM call ({noop_elapsed:?})"
     );
 }
+
+#[tokio::test]
+async fn test_take_run_report_none_drains_terminal() {
+    // lua L-4 (2026-10-05 批3c修订): the report slot is REPLACED on every
+    // finish, so an untaken report must not carry its successor's buffer —
+    // each run's terminal attaches at ITS finish, and a report-less take
+    // discards residue instead of letting it ride the next report.
+    let (root, _guard) = temp_root();
+    let sandbox = LuaSandbox::with_terminal_sink(
+        SandboxTier::Project,
+        &root,
+        SandboxLimits::default(),
+        crate::sandbox::TerminalSink::Collected,
+    )
+    .expect("sandbox builds");
+    sandbox
+        .exec(r#"shadow.terminal.write("AAAA")"#)
+        .expect("first run");
+    sandbox
+        .exec(r#"shadow.terminal.write("BBBB")"#)
+        .expect("second run");
+    let report = sandbox.take_run_report().expect("the latest report");
+    assert_eq!(
+        report.terminal, "BBBB\n",
+        "per-run attribution: the second run's report carries ONLY its own text, \
+         not the untaken first run's residue"
+    );
+    assert!(
+        sandbox.take_run_report().is_none(),
+        "a report-less take returns None"
+    );
+    assert!(
+        sandbox.take_terminal_text().is_empty(),
+        "the buffer is fully drained: no residue rides forward"
+    );
+}

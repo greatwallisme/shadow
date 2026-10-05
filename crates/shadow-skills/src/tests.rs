@@ -426,7 +426,13 @@ fn test_paths_conditional_skill_requires_tree_match() {
     );
     let loader = SkillLoader::new(&root, None, true);
     let (skills, errors) = loader.discover();
-    assert!(errors.is_empty(), "{errors:?}");
+    // The no-evidence drop is named (skills NEW-3, 2026-10-05 批3c修订).
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("conditional") && error.contains("no matching file")),
+        "{errors:?}"
+    );
     let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
     assert_eq!(
         names,
@@ -539,7 +545,13 @@ fn test_paths_activation_includes_hidden_entries() {
         "---\nname: ci\ndescription: scoped to workflows\npaths: [.github/workflows]\n---\nbody",
     );
     let (skills, errors) = SkillLoader::new(&root, None, true).discover();
-    assert!(errors.is_empty(), "{errors:?}");
+    // The no-evidence drop is named (skills NEW-3, 2026-10-05 批3c修订).
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ci") && error.contains("no matching file")),
+        "{errors:?}"
+    );
     assert!(
         skills.is_empty(),
         "no evidence yet: the scoped skill stays inactive"
@@ -633,7 +645,13 @@ fn test_conditional_twin_inactive_leaves_global_twin_listed() {
     .expect("project skill writes");
     let (skills, errors) =
         SkillLoader::new(&project_dir, Some(global_dir.clone()), true).discover();
-    assert!(errors.is_empty(), "{errors:?}");
+    // The no-evidence drop is named (skills NEW-3, 2026-10-05 批3c修订).
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("deploy") && error.contains("no matching file")),
+        "{errors:?}"
+    );
     let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
     assert_eq!(
         names,
@@ -719,5 +737,104 @@ fn test_activation_gitignore_respected_without_repository() {
     assert!(
         skills.is_empty(),
         "a gitignored artifact is no evidence outside a repo: {skills:?}"
+    );
+}
+
+#[test]
+fn test_skill_self_scoped_paths_not_self_certifying() {
+    // skills NEW-2 (2026-10-05 批3c修订): a skill whose `paths` scope is its
+    // own directory name can no longer be activated by its own SKILL.md —
+    // the scope gate must not certify itself. Only a foreign matching file
+    // in the tree activates it.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/foo/SKILL.md",
+        "---\nname: foo\ndescription: self scoped\npaths: [foo]\n---\nbody",
+    );
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert!(
+        !names.contains(&"foo"),
+        "the skill's own file must not self-certify: {names:?}"
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("foo")),
+        "the no-evidence drop is named: {errors:?}"
+    );
+    write(&root, "docs/foo/readme.md", "evidence\n");
+    let (skills, _) = SkillLoader::new(&root, None, true).discover();
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["foo"],
+        "a foreign matching file activates it: {names:?}"
+    );
+}
+
+#[test]
+fn test_trusted_scoped_skill_drop_reports_diagnostic() {
+    // skills NEW-3 (2026-10-05 批3c修订): under trust a scoped skill with no
+    // matching evidence is dropped WITH a naming diagnostic — the same
+    // observability the untrusted arm already had, never a silent retain.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/scoped/SKILL.md",
+        "---\nname: scoped\ndescription: scoped\npaths: [src/**]\n---\nbody",
+    );
+    let (skills, errors) = SkillLoader::new(&root, None, true).discover();
+    assert!(skills.is_empty(), "no evidence: skill stays inactive");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("scoped") && error.contains("no matching file")),
+        "the drop names the skill and the reason: {errors:?}"
+    );
+}
+
+#[test]
+fn test_skill_negation_pattern_rejected_at_parse() {
+    // skills NEW-4 (2026-10-05 批3c修订): a `!`-negation pattern is refused
+    // at parse time (it is a literal that can never match — the old shape
+    // parsed fine and silently deactivated the skill).
+    let error = parse_skill(
+        Path::new("/tmp/SKILL.md"),
+        "---\nname: s\ndescription: d\npaths: [!docs]\n---\n",
+    )
+    .expect_err("negation pattern must be rejected");
+    let text = error.to_string();
+    assert!(text.contains("negation"), "{text}");
+    assert!(text.contains("!docs"), "{text}");
+}
+
+#[test]
+fn test_skill_activation_tree_errors_and_cap_visible() {
+    // skills NEW-8 (2026-10-05 批3c修订): a scan-cap hit leaves a truncation
+    // note (undercounted evidence must not stay silent), and the walk's IO
+    // error arm surfaces through the same errors channel (structural pin —
+    // a deterministic unreadable entry is not constructible as root).
+    let (root, _guard) = temp_root();
+    write(&root, "a.txt", "x\n");
+    write(&root, "b.txt", "x\n");
+    let mut errors = Vec::new();
+    let files = crate::discovery::collect_tree_files_capped(&root, 1, &mut errors);
+    assert_eq!(files.len(), 1, "the cap stops the collection");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("capped at 1") && error.contains("missing evidence")),
+        "the cap hit is named: {errors:?}"
+    );
+    // Structural pin on the walk error arm (root bypasses permission-based
+    // unreadability, so the arm is not behaviorally reachable here).
+    let source = include_str!("discovery.rs");
+    let start = source
+        .find("fn collect_tree_files_capped")
+        .expect("capped walk defined");
+    let body = &source[start..source.find("/// Collects every").expect("next fn")];
+    assert!(
+        body.contains("\"activation tree walk error at {at}: {error}\""),
+        "walk IO errors surface through the errors channel"
     );
 }

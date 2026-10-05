@@ -27,6 +27,7 @@ pub enum CommandError {
 
 /// The outcome of one dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum CommandResult {
     /// The command produced output.
     Output(String),
@@ -55,7 +56,7 @@ pub enum Command {
     /// A Lua script function executed in a shared sandbox.
     Lua {
         sandbox: Arc<LuaSandbox>,
-        function: mlua::RegistryKey,
+        function: std::sync::Arc<mlua::RegistryKey>,
     },
     /// An MCP server prompt registered as a slash command (contract 226).
     /// The dispatcher holds only the data; the execution face (`prompts/get`)
@@ -238,20 +239,28 @@ impl CommandDispatcher {
     }
 
     /// Parses and dispatches a full command line (`/name [args]`).
-    #[must_use]
-    pub fn dispatch_line(&self, line: &str) -> CommandResult {
+    ///
+    /// # Errors
+    ///
+    /// Returns the command's error face for unknown commands and command
+    /// failures.
+    pub async fn dispatch_line(&self, line: &str) -> CommandResult {
         let Some((name, args)) = parse_command_line(line) else {
             return CommandResult::Error(CommandError::Execution {
                 name: String::new(),
                 message: "expected a `/command` line".to_owned(),
             });
         };
-        self.dispatch(name, args)
+        self.dispatch(name, args).await
     }
 
     /// Dispatches `/name args`.
-    #[must_use]
-    pub fn dispatch(&self, name: &str, args: &str) -> CommandResult {
+    ///
+    /// # Errors
+    ///
+    /// Returns the command's error face for unknown commands and command
+    /// failures.
+    pub async fn dispatch(&self, name: &str, args: &str) -> CommandResult {
         match self.commands.get(name) {
             None => CommandResult::Error(CommandError::UnknownCommand {
                 name: name.to_owned(),
@@ -267,18 +276,34 @@ impl CommandDispatcher {
                 "mcp prompt: interactive only — run it from the TUI input line".to_owned(),
             ),
             Some(Command::Lua { sandbox, function }) => {
-                let args = serde_json::json!({ "args": args });
-                match sandbox.json_to_lua(&args) {
-                    Ok(value) => match sandbox.call(function, value) {
-                        Ok(result) => CommandResult::Output(lua_text(sandbox, result)),
-                        Err(error) => CommandResult::Error(CommandError::Execution {
-                            name: name.to_owned(),
-                            message: error.to_string(),
-                        }),
-                    },
-                    Err(error) => CommandResult::Error(CommandError::Execution {
+                // The VM face runs on the blocking pool (commands N-2,
+                // 2026-10-05 批3c修订, user decision = async dispatcher): a
+                // long script must not pin the async worker the way the
+                // tool channel's 227 discipline already forbids.
+                let args = serde_json::json!({ "args": args.to_owned() });
+                let executed = {
+                    let sandbox = std::sync::Arc::clone(sandbox);
+                    let function = std::sync::Arc::clone(function);
+                    tokio::task::spawn_blocking(move || {
+                        sandbox
+                            .json_to_lua(&args)
+                            .and_then(|value| sandbox.call(&function, value))
+                            .map(|result| lua_text(&sandbox, result))
+                    })
+                    .await
+                };
+                match executed {
+                    Ok(Ok(text)) => CommandResult::Output(text),
+                    // A blocking-pool panic and a sandbox error share the
+                    // command's execution-error face (the join failure
+                    // stringifies the panic).
+                    Ok(Err(error)) => CommandResult::Error(CommandError::Execution {
                         name: name.to_owned(),
                         message: error.to_string(),
+                    }),
+                    Err(join) => CommandResult::Error(CommandError::Execution {
+                        name: name.to_owned(),
+                        message: join.to_string(),
                     }),
                 }
             }
@@ -367,7 +392,7 @@ impl CommandDispatcher {
 pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Command {
     Command::Lua {
         sandbox,
-        function: command.function,
+        function: std::sync::Arc::new(command.function),
     }
 }
 
@@ -379,7 +404,15 @@ pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Comm
 #[must_use]
 pub fn parse_command_line(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim().strip_prefix('/')?;
-    Some(rest.split_once(' ').unwrap_or((rest, "")))
+    let rest = rest.trim_start();
+    // The command token ends at the FIRST whitespace run — tabs included
+    // (commands N-1, 2026-10-05 批3c修订): the host intercepts tokenize the
+    // same way, so a tab-separated command can no longer be "unknown" to
+    // the dispatcher while an intercept already claimed it.
+    match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => Some((name, args.trim_start())),
+        None => Some((rest, "")),
+    }
 }
 
 /// The slash-command name of one server prompt — CC
@@ -435,32 +468,32 @@ fn lua_text(sandbox: &LuaSandbox, value: mlua::Value) -> String {
 mod effort_tests {
     use super::*;
 
-    #[test]
-    fn test_builtin_exhaustiveness_after_effort() {
+    #[tokio::test]
+    async fn test_builtin_exhaustiveness_after_effort() {
         // Contract 182: adding `Effort` keeps the enum exhaustive — every
         // existing builtin still dispatches with its original behavior.
         let dispatcher = CommandDispatcher::new();
         assert!(matches!(
-            dispatcher.dispatch_line("/status"),
+            dispatcher.dispatch_line("/status").await,
             CommandResult::Output(_)
         ));
         assert!(matches!(
-            dispatcher.dispatch_line("/help"),
+            dispatcher.dispatch_line("/help").await,
             CommandResult::Output(_)
         ));
         assert_eq!(
-            dispatcher.dispatch_line("/effort"),
-            dispatcher.dispatch("effort", "")
+            dispatcher.dispatch_line("/effort").await,
+            dispatcher.dispatch("effort", "").await
         );
         // Unknown commands still error.
         assert!(matches!(
-            dispatcher.dispatch_line("/nope"),
+            dispatcher.dispatch_line("/nope").await,
             CommandResult::Error(CommandError::UnknownCommand { .. })
         ));
     }
 
-    #[test]
-    fn test_experimental_builtin_usage() {
+    #[tokio::test]
+    async fn test_experimental_builtin_usage() {
         // Contract 221: the non-interactive face is the usage summary — a
         // dispatcher without flag state never toggles, and the stock table
         // registers the command.
@@ -469,7 +502,7 @@ mod effort_tests {
             dispatcher.names().any(|name| name == "experimental"),
             "the stock table registers /experimental"
         );
-        let result = dispatcher.dispatch_line("/experimental");
+        let result = dispatcher.dispatch_line("/experimental").await;
         let text = result.output().expect("the usage face is an output");
         assert!(text.contains("usage"), "{text}");
         // Contract 221 revision: the canonical grammar spelling — the same
@@ -477,8 +510,8 @@ mod effort_tests {
         assert!(text.contains("/experimental [<name> [on|off]]"), "{text}");
     }
 
-    #[test]
-    fn test_builtin_entries_carry_descriptions() {
+    #[tokio::test]
+    async fn test_builtin_entries_carry_descriptions() {
         // Contract 142 revision: every built-in ships a non-empty menu
         // description (the exhaustive `Builtin::description` match makes a
         // new builtin a compile error until it carries one — this pins the
@@ -502,15 +535,15 @@ mod effort_tests {
 mod add_dir_tests {
     use super::*;
 
-    #[test]
-    fn test_add_dir_builtin_reports_usage_contract() {
+    #[tokio::test]
+    async fn test_add_dir_builtin_reports_usage_contract() {
         // Contract 232: the non-interactive face is the usage summary (the
         // /cd discipline — the slot lives on the interactive session's tool
         // context, a bare dispatcher has no session set to extend), and the
         // stock table registers `add-dir` with the CC-worded description.
         let dispatcher = CommandDispatcher::new();
         assert!(dispatcher.names().any(|name| name == "add-dir"));
-        let result = dispatcher.dispatch_line("/add-dir /tmp");
+        let result = dispatcher.dispatch_line("/add-dir /tmp").await;
         match result {
             CommandResult::Output(text) => {
                 assert!(

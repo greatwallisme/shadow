@@ -152,6 +152,13 @@ pub async fn run(
         startup_profile,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(runner),
+        // SER-3 (2026-10-05 批3c修订): the session-wide event bus the
+        // per-connection fan-out tasks forward from, plus the
+        // turn-boundary refresh signal.
+        events: tokio::sync::broadcast::channel(256).0,
+        refresh: tokio::sync::broadcast::channel(16).0,
+        current_submitter: Arc::new(AtomicU64::new(0)),
+        next_connection: Arc::new(AtomicU64::new(0)),
     };
     // The token is the only credential for the WS surface: surface it once
     // at startup (generated tokens are never printed again).

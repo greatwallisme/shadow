@@ -119,6 +119,10 @@ flag（"Additional directories to allow tool access to"），配置键
 - **文档归真**：`shadow-013` 修订注（事件集 23）；`shadow-228` 修订注（发现/扫描根集扩
   附加根）；docs/protocol/protocol.md 记 `workspace_dirs_changed`（v28）。
 
+- 恢复面 watcher 重臂（2026-10-05 批3c修订，第三方复审 cli NEW-2）：resume/fork/picker 三
+  恢复面在 `restore_additional_dirs` 换装附加根后重臂扩展 reload watcher（退出旧任务+按新根集
+  spawn 同款 admit_root_docs 装配）——恢复后新附加根内扩展文件变更照常触发热加载，不再只盯启动根集
+
 ## 边界
 
 ### 允许修改
@@ -641,3 +645,9 @@ flag（"Additional directories to allow tool access to"），配置键
 - 附加目录的 lua 沙箱根扩张（227 Project 层 root 独立）
 - 目录白名单执法（LocalDirect 域外拒绝——权限域扩张定夺的反面，永不进）
 - cwd 的会话持久化（230 排除项保持，另案再议）
+
+场景: 恢复附加根后扩展文件变更触发热加载
+  测试: test_resume_rearms_extension_watcher
+  假设 目标会话记录附加根 R 且恢复前 watcher 未覆盖 R
+  当 resume 换装完成
+  那么 watcher 覆盖 R——R 内扩展文件变更照常触发热加载（旧根任务退出，不双臂）

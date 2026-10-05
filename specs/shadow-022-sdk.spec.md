@@ -28,6 +28,7 @@ wire 单源信封与语言无关 conformance 测试套件。
 <!-- 2026-09-28 复审修订注（F-1 清偿，用户定夺=读者侧即时拒绝）：serve 读者侧即时臂扩 `agent.answer`——park 中的回合在入队前即得 `-32000` unsupported 拒绝（拒绝文本与排队路径单源），RpcOnly 无 gate 语义不变；即时臂判定=词表 immediacy 标注单源 -->
 <!-- 2026-09-28 二轮复审修订注（对 e811a93+dff0e7c 复审 20 findings 清偿）：respond 策略补全——空批 `[]` 以单个 `-32700` 信封应答（JSON-RPC 2.0 §6，恢复改前 SDK 行为），批内无 `method` 元素的元素级 `-32700` 扩及无 `id` 元素与非对象元素（`id` 在场回显），空 `method` 检查前置于通知臂在唯一策略点单点执法（`RpcMethodDispatch`「永不收 method 缺失输入」契约由构造成立），`InboundLine::Malformed` 收敛为纯「JSON 不可解析」（unit 变体）；即时臂类别化——`RPC_METHODS` 行携 `RpcImmediateArm`（None/Cancel/Answer），serve/CLI 按 arm 类别执行而非方法名特判，`is_immediate_method` 退役为 `immediate_arm`/`method` 单次扫描；协议模块补单源面——`request_envelope`（client 请求信封）、`classify_reply`/`ReplyLine`（响应侧分帧）、`unknown_method_message`（钉定文本）、`batch_envelope` 元素 trim（行分帧防劈裂）；serve 读侧 I/O 错误与 EOF 同纪律（先取消在飞回合+收停 worker 再出 Err）；compact 配方下沉 core `AgentLoop::manual_compaction_round` 单源（CLI rpc 臂与 `AgentHarness::compact` 薄消费）；client 面收尾——`request_batch` 流关闭路径按元素 `Closed`（已收兄弟结果保留，v3「无首错弃断」全域成立）、通知通道 unbounded 为设计取舍成文（读者任务永不阻塞）、未关联 `id` 帧走通知通道可观测、float 归一化 `id` 关联（v3 描述随迁）；conformance 用例 16→19（methodless-notification-element / non-object-element / empty-batch 三新 case 双面钉定），CLI 真二进制驱动补 `transport` 轴适用面过滤 -->
 - conformance 套件强化（2026-09-28 修订注，SD-2 定夺）：断言升级（`result.ok` 值校验、`jsonrpc == "2.0"` 校验、通知零响应 `silent` 臂）+ 用例携适用面（`transport`，缺省两传输面）与 provider 依赖（`needs_provider`）标注 + 有状态串联须同会话按行序串行运行成文 + 免 provider 用例全集经 shadow-cli 集成测试驱动真实 `shadow rpc` 二进制（套件此前只对 scripted demo 自洽）
+- 传输卫生三修（2026-10-05 批3c修订，第三方复审 sdk N-1/N-2/N-3）：空行语义收敛——`serve` 逐行读循环对空行/纯空白行跳过不应答（对齐 `shadow rpc` 既有语义，原空行答 -32700 退役；protocol.md 补记「空行为噪声不产生帧」，属向已冻结文档收敛的归真类修订）；`submit_prompt`/`submit_prompt_with_images` 补 `inject` 同款 post-cancel 守卫（取消未 reset 时提交返回 `ERR_INJECT_AFTER_CANCEL` 同钉定文本——原直通开新回合与「取消后控制面拒绝」矛盾）；`RpcClient::close` 子进程收割加超时兜底（超时先 `start_kill` 再 bounded wait，子进程不退出不再永久悬挂）
 - 034 冻结落地（2026-09-28 修订注，SD-7 定夺）：`Surface::Sdk` v1 基线入 `shipped_changelog`（六面台账齐整）；SDK pub 面结构守卫钉定（shadow-sdk `tests/sdk_surface.rs`）；守卫声明归真——wire 守卫 = 022 conformance 套件、Rust 类型面守卫 = 结构守卫（versioning.rs / shadow-contract lib.rs / sdk CLAUDE.md / doctor 四处归真）；本战役破坏性签名变更（`handle_rpc`、`ConformanceSuite::run`）登记 v2
 - SDK 入口管道措辞（2026-09-28 修订注，SD-9 定夺）：SDK 入口与 CLI 同过权限管道；沙箱路由由嵌入方经 `with_sandbox` 附加（默认 `local_direct` 等价于不挂），「同样过 SandboxGate」措辞退役
 <!-- lint-ack: decision-coverage — 语言覆盖政策（官方仅维护 Rust、Python/TS 社区主导）属交付范围声明，非行为契约 -->
@@ -123,6 +124,12 @@ wire 单源信封与语言无关 conformance 测试套件。
   那么 `-32000` 错误文本逐字等于 shadow-protocol 钉定常量（无 `harness error:` 库面前缀）
   <!-- lint-ack: external-io-error-strength — 本场景验 in-process 错误映射无外部 I/O；传输面真实验证由「conformance 套件驱动真实传输」承担（inject-after-cancel-rejected 用例对真 shadow rpc 二进制逐字核对同一钉定文本） -->
 
+场景: 取消后 submit 拒绝
+  测试: test_harness_submit_prompt_after_cancel_rejected
+  假设 harness 已 cancel 未 reset
+  当 调用 `submit_prompt`（含 with_images 变体）
+  那么 返回 `ERR_INJECT_AFTER_CANCEL` 同钉定文本错误且不开新回合
+
 ### Rule: mixed-dispatch — serve 混合分发
 
 场景: serve 运行中即时取消
@@ -148,6 +155,12 @@ wire 单源信封与语言无关 conformance 测试套件。
   假设 serve 会话已取消未 reset
   当 发送 `agent.run`
   那么 返回 `ok:true` 且 `events[0]` 为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`）
+
+场景: serve 空行跳过不应答
+  测试: test_serve_skips_blank_lines
+  假设 serve 会话就绪
+  当 读者侧写入空行与纯空白行
+  那么 两行均无任何应答帧（噪声不入 -32700）且后续合法请求照常应答
 
 ### Rule: client — 官方客户端
 
@@ -182,6 +195,14 @@ wire 单源信封与语言无关 conformance 测试套件。
   假设 客户端经内存流构建且未调用 `close`
   当 客户端被 drop
   那么 读者任务被收停（底层流被释放）不永久悬挂
+
+场景: close 收割僵死子进程
+  测试:
+    过滤: test_rpc_client_close_kills_stuck_child
+    层级: 集成
+  假设 客户端子进程忽略 stdin 关闭不退出
+  当 调用 `close`（子进程收割超时兜底）
+  那么 收割超时后子进程被 kill 且 `close` 在有界时间内返回成功
 
 ### Rule: wire-single-source — wire 单源
 

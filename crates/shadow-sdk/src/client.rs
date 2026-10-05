@@ -289,6 +289,19 @@ impl RpcClient {
             drop(stdin);
         }
         if let Some(mut child) = self.child.take() {
+            // The reap is BOUNDED (sdk N-3, 2026-10-05 批3c修订): a child
+            // that ignores its closed stdin used to hang `close` forever.
+            // Past the budget the child is killed and reaped — the bounded
+            // face mirrors the kill_on_drop discipline without holding the
+            // caller hostage to a wedged peer.
+            if tokio::time::timeout(SHUTDOWN_REAP_TIMEOUT, child.wait())
+                .await
+                .is_err()
+            {
+                // Best effort: the process may already be gone; the reap
+                // below still owns the outcome.
+                let _unused = child.start_kill();
+            }
             child.wait().await?;
         }
         if let Some(reader) = self.reader.take() {
@@ -380,6 +393,11 @@ async fn route_element(
 /// Above this bound an f64 can no longer represent every integer exactly, so
 /// an integral float id is only correlated below it (JSON interop shares the
 /// same 2^53 wisdom).
+/// How long `close` waits for the child to exit on its own before killing
+/// it (sdk N-3, 2026-10-05 批3c修订): comfortably above a healthy
+/// shutdown, far below a hang.
+const SHUTDOWN_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const MAX_EXACT_FLOAT_ID: f64 = 9_007_199_254_740_992.0;
 
 /// The correlation id of one reply frame: the numeric form the client sends,

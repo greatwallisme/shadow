@@ -72,6 +72,19 @@ fn record_removal(
 }
 
 impl FileHistory {
+    /// The oldest blob mtime in the project pool — the FH-6 scan floor
+    /// (2026-10-05 批3c修订): sessions written before it cannot reference
+    /// any blob. `None` when the pool holds no blob-shaped entry.
+    #[must_use]
+    pub fn oldest_blob_mtime(&self) -> Option<std::time::SystemTime> {
+        self.fs
+            .list_pool(&self.root)
+            .iter()
+            .filter(|entry| is_blob_name(&entry.name))
+            .map(|entry| entry.mtime)
+            .min()
+    }
+
     /// True when the project pool holds at least one blob-shaped entry —
     /// the cheap gate that lets the gc face skip the mark build (a full
     /// session scan) for pools with nothing to sweep (2026-10-03 review

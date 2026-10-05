@@ -23,6 +23,15 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 - [018 修订 2026-09-22b] toml 兜底承诺摘除（用户定夺）：`shadow.toml` 轻量 agent 定义从未有生产接线（`with_toml` 零调用点）且 toml 装不了正文身份层（AG-1 定案后身份层在 .md 正文）；`AgentLoader::with_toml` 与「冲突以文件为准」场景测试删除；定义唯一入口=分层 `.shadow/agents` 目录；优先级词表五层不动，`flag` 回归 feature-flag 预留位原义（AG-9 的 toml 用途标注随之回退，与 plugin/managed 同为预留层）
 - [018 修订 2026-09-22c] 评审清偿八项：AG-3 交互面时序修正——装配时注册表未含 MCP 后台接线工具（假阳性定谳），改为无 MCP 待接线即时核验、有待接线延后至 MCP 落地臂走 timeline 面（specs 骑 McpBackgroundWiring 句柄）；AG-5 补败者臂——低层定义被无视同样出诊断（insert 双臂有报）；AG-4 补目录枚举中途错误诊断；四装配点核验收敛 report_agent_tool_warnings 单点；`initialPrompt` 空键=缺席语义补测试（身份层正文顶上）；identity_prompt 去浪费克隆；边界条目改纯路径行（斜杠短式与行内注记非 glob），prd §14.4/Q34 补登
 
+- NA-3 initialPrompt 蛇形别名（2026-10-05 批3c修订，第三方复审）：`initialPrompt` 补
+  `initial_prompt` 别名（与 disallowedTools/maxTurns/mcpServers 双拼纪律一致，写错不再静默忽略）
+- NA-4 tools 显式空集拒绝（2026-10-05 批3c修订，第三方复审）：`tools: []` 按配置错误拒绝注册
+  并诊断——「显式空」与「缺席」不再同形（缺席仍=全放行；想禁全部者用 disallowedTools）
+- NA-5 maxTurns 零拒绝（2026-10-05 批3c修订，第三方复审）：`maxTurns: 0` 产出 must be >= 1
+  配置错误（0 不再静默空转子代理）
+- NA-6 空 identity 拒绝注册（2026-10-05 批3c修订，第三方复审）：空正文且无 initialPrompt 的
+  定义产出诊断且不注册（identity 层为空的定义不可派发）
+
 ## 边界
 
 ### 允许修改
@@ -125,6 +134,34 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   假设 已注册的 agent 定义
   当 `Task` 工具按名 spawn
   那么 子代理以该定义启动且权限受限
+
+场景: initialPrompt 蛇形别名等价
+  测试: test_agent_definition_initial_prompt_snake_alias
+    层级: 集成
+  假设 定义 frontmatter 以 initial_prompt 书写
+  当 解析
+  那么 与 initialPrompt 同值（不静默忽略）
+
+场景: tools 显式空集拒绝注册
+  测试: test_agent_definition_explicit_empty_tools_rejected
+    层级: 集成
+  假设 定义 frontmatter `tools: []`
+  当 解析注册
+  那么 产出配置错误诊断且该定义不注册（缺席语义不变=全放行）
+
+场景: maxTurns 零拒绝
+  测试: test_agent_definition_max_turns_zero_rejected
+    层级: 集成
+  假设 定义 frontmatter `maxTurns: 0`
+  当 解析
+  那么 产出 must be >= 1 配置错误
+
+场景: 空 identity 定义拒绝注册
+  测试: test_agent_definition_empty_identity_rejected
+    层级: 集成
+  假设 定义正文全空白且无 initialPrompt
+  当 解析注册
+  那么 产出诊断且不注册（不可派发）
 
 ## 排除范围
 

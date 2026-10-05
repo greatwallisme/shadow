@@ -51,6 +51,16 @@ satisfies: [REQ-SHADOW-024]
   派生（先词法后 canonicalize）；无仓库时 scope 证据根取 cwd 子树（文件系统根不可走）
 - 信任门控：项目未信任前不加载项目指令文件（`projectTrust`）
 
+- scope 门控三修（2026-10-05 批3c修订，第三方复审 NI-2/NI-3/NI-7）：
+  (1) NI-2 全局层证据门控语义钉定（用户定夺=保持）：全局层文档的 `paths` 同样按项目树证据
+  激活（evidence root=项目仓库根/工作子树）——同一全局文档在匹配项目激活、无匹配项目不激活，
+  语义与项目层一致并有判别测试钉定；
+  (2) NI-3 受信项目下被 scope 门滤除的文档发出诊断（原静默 retain 退役；与 shadow-skills
+  受信面同形同词汇）；
+  (3) NI-7 发现面按文档降级：单文档读取失败只跳过该文档并携诊断返回（`discover` 返回
+  partial+errors 形状），消费面 `<project-context>` 层保留其余文档——原「任一失败全层降级
+  为空」退役（stderr 全局警告保留为最外层兜底）
+
 ## 边界
 
 ### 允许修改
@@ -224,3 +234,25 @@ satisfies: [REQ-SHADOW-024]
   假设 项目未被信任
   当 会话启动
   那么 项目指令文件不注入且不读取（`projectTrust` 生效）
+
+场景: 全局层文档按项目证据激活（语义钉定）
+  测试:
+    过滤: test_global_tier_scoped_doc_gated_by_project_evidence
+    层级: 集成
+  假设 全局目录含 paths 限定文档且项目树无匹配文件
+  当 scope 证据门控装配指令集
+  那么 该全局层文档不注入；项目树出现匹配文件后激活（与项目层同一证据规则）
+
+场景: 受信无证据滤除携诊断
+  测试:
+    过滤: test_trusted_scoped_drop_reports_diagnostic
+    层级: 集成
+  假设 受信项目含 paths 限定文档且 scope 证据门无匹配
+  当 装配完成
+  那么 该文档被滤除且诊断点名文档与原因（非静默）
+
+场景: 单文档失败按文档降级
+  测试: test_project_context_degrades_per_document
+  假设 链上一文档不可读、其余可读
+  当 装配 project-context 层
+  那么 可读文档照常注入、失败文档携诊断跳过（层不再整体为空）

@@ -6772,6 +6772,7 @@ mod tests {
                     port: 22,
                     user: "u".to_owned(),
                     key_path: None,
+                    keepalive_interval: None,
                 }),
         );
         // Headless (no approval gate): the ask denies at once, but the

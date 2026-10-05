@@ -66,10 +66,19 @@ fn test_missing_import_errors() {
     let (root, _guard) = temp_root();
     write(&root, "AGENTS.md", "@import missing.md\n");
     let loader = InstructionLoader::new(&root, root.join("global"), true);
-    let error = loader.discover().expect_err("missing import errors");
+    // NI-7 (2026-10-05 批3c修订): the failing document degrades alone — the
+    // diagnostic names the missing target, the rest of the chain survives.
+    let set = loader.discover().expect("discovery still succeeds");
     assert!(
-        matches!(&error, crate::InstructionError::MissingImport { path } if path.ends_with("missing.md")),
-        "clear missing-import error: {error}"
+        set.warnings()
+            .iter()
+            .any(|warning| warning.contains("missing.md") && warning.contains("does not exist")),
+        "the missing import is named: {:?}",
+        set.warnings()
+    );
+    assert!(
+        set.docs().is_empty(),
+        "the broken document contributes nothing"
     );
 }
 
@@ -197,10 +206,20 @@ fn test_import_escape_rejected() {
         "@import ../shadow-outside-secret/secret.md\n",
     );
     let loader = InstructionLoader::new(&root, root.join("global"), true);
-    let error = loader.discover().expect_err("escape rejected");
+    // NI-7: the escape rejects the DOCUMENT (it contributes nothing and is
+    // named in the diagnostics) — the gate keeps its strength, discovery
+    // keeps the rest of the chain.
+    let set = loader.discover().expect("discovery still succeeds");
     assert!(
-        matches!(&error, crate::InstructionError::ImportEscape { .. }),
-        "import escape rejected: {error}"
+        set.warnings()
+            .iter()
+            .any(|warning| warning.contains("escapes the instruction root")),
+        "the import escape is named: {:?}",
+        set.warnings()
+    );
+    assert!(
+        set.docs().is_empty(),
+        "the escaped document contributes nothing"
     );
     let _ = std::fs::remove_dir_all(&outside);
 }
@@ -279,18 +298,21 @@ fn test_oversized_instruction_doc_rejected() {
     let oversized = "x".repeat(MAX_DOC_BYTES + 1);
     write(&root, "AGENTS.md", &oversized);
     let loader = InstructionLoader::new(&root, root.join("global"), true);
-    let error = loader.discover().expect_err("over-cap document rejected");
+    // NI-7: the over-cap document is skipped with a named diagnostic (the
+    // message carries the path, the size and the limit).
+    let set = loader.discover().expect("discovery still succeeds");
+    let warning = set
+        .warnings()
+        .iter()
+        .find(|warning| warning.contains("AGENTS.md"))
+        .expect("the oversized document is named");
     assert!(
-        matches!(&error, InstructionError::Oversized { path, .. } if path.ends_with("AGENTS.md")),
-        "classified oversized error naming the file: {error}"
+        warning.contains(&MAX_DOC_BYTES.to_string()) && warning.contains("over the"),
+        "classified oversized warning with size and limit: {warning}"
     );
-    if let InstructionError::Oversized { size, limit, .. } = &error {
-        assert_eq!(*limit, MAX_DOC_BYTES);
-        assert!(*size > MAX_DOC_BYTES, "reported size: {size}");
-    }
     assert!(
-        error.to_string().contains("AGENTS.md"),
-        "error message names the path: {error}"
+        set.docs().is_empty(),
+        "the oversized document contributes nothing"
     );
 
     // An `@import`-inlined expansion counts toward the same cap — the MAIN
@@ -298,12 +320,23 @@ fn test_oversized_instruction_doc_rejected() {
     let (import_root, _import_guard) = temp_root();
     write(&import_root, "parts/heavy.md", &"y".repeat(MAX_DOC_BYTES));
     write(&import_root, "AGENTS.md", "@import parts/heavy.md\ntail\n");
-    let error = InstructionLoader::new(&import_root, import_root.join("global"), true)
+    let imported = InstructionLoader::new(&import_root, import_root.join("global"), true)
         .discover()
-        .expect_err("expanded overshoot rejected");
+        .expect("discovery still succeeds");
+    // NI-7: the expansion overshoot degrades the MAIN document with a named
+    // diagnostic (it is what would enter the prompt).
+    let warn_set = imported;
     assert!(
-        matches!(&error, InstructionError::Oversized { path, .. } if path.ends_with("AGENTS.md")),
-        "expanded document named: {error}"
+        warn_set
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("AGENTS.md") && warning.contains("over the")),
+        "the expanded overshoot is named: {:?}",
+        warn_set.warnings()
+    );
+    assert!(
+        warn_set.docs().is_empty(),
+        "the expanded-overshoot document contributes nothing"
     );
 
     // The cap applies to the EXPANDED text and is inclusive: expansion
@@ -336,16 +369,21 @@ fn test_symlinked_doc_escape_rejected() {
     write(&outside, "secret.md", "outside secret body\n");
     std::os::unix::fs::symlink(outside.join("secret.md"), root.join("AGENTS.md"))
         .expect("escape link creates");
-    let error = InstructionLoader::new(&root, root.join("global"), true)
+    // NI-7: the escape rejects the DOCUMENT with a named diagnostic.
+    let set = InstructionLoader::new(&root, root.join("global"), true)
         .discover()
-        .expect_err("out-of-root linked document rejected");
+        .expect("discovery still succeeds");
     assert!(
-        matches!(&error, InstructionError::DocEscape { .. }),
-        "classified escape error: {error}"
+        set.warnings()
+            .iter()
+            .any(|warning| warning.contains("escapes the instruction root")
+                && warning.contains("secret.md")),
+        "the document escape is named: {:?}",
+        set.warnings()
     );
     assert!(
-        error.to_string().contains("secret.md"),
-        "error names the resolved target: {error}"
+        set.docs().is_empty(),
+        "the escaped document contributes nothing"
     );
 
     // Positive control: a chain-named link resolving INSIDE the project
@@ -428,15 +466,23 @@ fn test_raw_oversize_rejected_before_read() {
     );
     assert!(raw.len() > MAX_DOC_BYTES);
     write(&root, "AGENTS.md", &raw);
-    let error = InstructionLoader::new(&root, root.join("global"), true)
+    // NI-7: the pre-read guard still rejects on RAW size — now as a named
+    // degradation warning carrying the exact on-disk length and the limit.
+    let set = InstructionLoader::new(&root, root.join("global"), true)
         .discover()
-        .expect_err("raw oversize rejected before reading");
+        .expect("discovery still succeeds");
+    let warning = set
+        .warnings()
+        .iter()
+        .find(|warning| warning.contains("AGENTS.md"))
+        .expect("the raw-oversize document is named");
     assert!(
-        matches!(&error, InstructionError::Oversized { path, size, limit }
-            if path.ends_with("AGENTS.md")
-                && *size == raw.len()
-                && *limit == MAX_DOC_BYTES),
-        "raw-size classified error expected: {error}"
+        warning.contains(&raw.len().to_string()) && warning.contains(&MAX_DOC_BYTES.to_string()),
+        "raw-size classified warning expected: {warning}"
+    );
+    assert!(
+        set.docs().is_empty(),
+        "the oversized document contributes nothing"
     );
 }
 
@@ -1134,4 +1180,109 @@ fn test_gitignore_respected_without_repository() {
         "a gitignored artifact is no evidence: {:#?}",
         set.docs()
     );
+}
+
+#[test]
+fn test_global_tier_scoped_doc_gated_by_project_evidence() {
+    // NI-2 (2026-10-05 批3c修订, user decision = keep + pin): a GLOBAL doc's
+    // `paths` describes project files, so the same project-evidence rule
+    // activates it — no matching file, no injection; a matching file, full
+    // injection. One scope semantic across tiers.
+    let (root, _guard) = temp_root();
+    let global = root.join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    std::fs::write(
+        global.join("AGENTS.md"),
+        "---\npaths: [docs/**]\n---\nglobal scoped guidance\n",
+    )
+    .expect("global doc writes");
+    let loader = InstructionLoader::new(&root, global.clone(), true);
+    let set = loader.discover().expect("loads");
+    assert!(
+        set.docs().is_empty(),
+        "no project evidence: the global scoped doc stays out: {:?}",
+        set.docs()
+    );
+    write(&root, "docs/guide.md", "evidence\n");
+    let set = InstructionLoader::new(&root, global, true)
+        .discover()
+        .expect("loads");
+    assert_eq!(set.docs().len(), 1, "matching evidence activates it");
+}
+
+#[test]
+fn test_trusted_scoped_drop_reports_diagnostic() {
+    // NI-3 (2026-10-05 批3c修订): a trusted scoped doc with no matching
+    // evidence is dropped WITH a naming diagnostic — a typo'd scope used to
+    // silently vanish.
+    let (root, _guard) = temp_root();
+    write(&root, "AGENTS.md", "---\npaths: [nosuch/**]\n---\nscoped\n");
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let set = loader.discover().expect("loads");
+    assert!(set.docs().is_empty(), "no evidence: doc stays out");
+    assert!(
+        set.warnings()
+            .iter()
+            .any(|warning| warning.contains("no matching file") && warning.contains("nosuch/**")),
+        "the drop is named: {:?}",
+        set.warnings()
+    );
+}
+
+#[test]
+fn test_project_context_degrades_per_document() {
+    // NI-7 (2026-10-05 批3c修订): one unreadable chain document degrades
+    // ALONE with a named diagnostic — the rest of the chain still injects
+    // (the whole layer no longer collapses to empty).
+    let (root, _guard) = temp_root();
+    write(&root, "AGENTS.md", "healthy root guidance\n");
+    // The chain is cwd -> git root: the broken document sits in a cwd-level
+    // directory BELOW the root so both tiers ride one chain.
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).expect("work dir");
+    std::fs::write(cwd.join("AGENTS.md"), b"\xff\xfe broken bytes").expect("broken doc writes");
+    let loader = InstructionLoader::new(&cwd, root.join("global"), true);
+    let set = loader.discover().expect("discovery still succeeds");
+    assert!(
+        set.docs()
+            .iter()
+            .any(|doc| doc.content.contains("healthy root guidance")),
+        "the healthy document still injects: {:?}",
+        set.docs()
+    );
+    assert!(
+        set.warnings()
+            .iter()
+            .any(|warning| warning.contains("work") && warning.contains("UTF-8")),
+        "the broken document is named: {:?}",
+        set.warnings()
+    );
+}
+
+#[test]
+fn test_lazy_skip_diagnostics_deduped_across_arms() {
+    // NI-4 (2026-10-05 批3c修订): every lazy-skip denial arm (model-written,
+    // chain-cap, read failure) dedups on the same once-per-session set —
+    // re-triggering the same skip no longer repeats the diagnostic.
+    let (root, _guard) = temp_root();
+    write(&root, "AGENTS.md", "---\ntopic: t\n---\nroot\n");
+    // An unreadable module-level doc: the read-failure arm fires on every
+    // trigger; the diagnostic must surface ONCE.
+    let sub = root.join("mod");
+    std::fs::create_dir_all(sub.join(".shadow")).expect("module dir");
+    std::fs::write(sub.join(".shadow").join("AGENTS.md"), b"\xff\xfe").expect("broken doc");
+    let mut lazy = crate::lazy::LazyTracker::trusted();
+    lazy.trigger(sub.join(".shadow").join("AGENTS.md"));
+    let first = lazy.collect(&sub);
+    // Each later read in the same directory re-triggers the collect (the
+    // real session flow) — the same skip re-fires.
+    lazy.trigger(sub.join(".shadow").join("AGENTS.md"));
+    let second = lazy.collect(&sub);
+    let denials = lazy.take_denials();
+    let utf8_hits = denials
+        .iter()
+        .filter(|denial| denial.contains("mod") && denial.contains("UTF-8"))
+        .count();
+    assert_eq!(utf8_hits, 1, "the read failure surfaces once: {denials:?}");
+    assert!(first.is_empty() && second.is_empty(), "nothing injects");
 }

@@ -1332,3 +1332,73 @@ async fn test_rpc_client_drop_aborts_reader() {
     .await
     .expect("the aborted reader drops its stream half");
 }
+
+#[tokio::test]
+async fn test_serve_skips_blank_lines() {
+    // sdk N-1 (2026-10-05 批3c修订): blank / whitespace-only stdin lines
+    // are noise, not frames — no -32700 parse-error reply, the same
+    // lenient face `shadow rpc` has always had. The next real line (here
+    // a malformed one, answered on the queue path) is the FIRST frame.
+    let (mut client_write, mut client_read, capture) = serve_setup(false);
+    write_line(&mut client_write, "").await;
+    write_line(&mut client_write, "   ").await;
+    write_line(&mut client_write, "not json at all").await;
+    let response = read_serve_line(&mut client_read).await;
+    assert!(
+        response.contains("error"),
+        "the first reply is for the real (malformed) line: {response}"
+    );
+    let lines = capture.lines.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(
+        lines.len(),
+        1,
+        "the blank lines produced no frames at all: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_harness_submit_prompt_after_cancel_rejected() {
+    // sdk N-2 (2026-10-05 批3c修订): both submit faces carry the inject
+    // post-cancel guard — a cancelled harness rejects prompt submissions
+    // with the pinned text instead of opening a new turn behind the
+    // cancel.
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", Vec::new()));
+    let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
+    let mut harness = AgentHarness::new(provider, Arc::new(builtin_registry()), &context);
+    harness.cancel();
+    let error = harness
+        .submit_prompt("sneak in")
+        .expect_err("a cancelled harness rejects submissions");
+    assert!(
+        error.to_string().contains("cannot inject after cancel"),
+        "the pinned text rides the error: {error}"
+    );
+    let error = harness
+        .submit_prompt_with_images("sneak in", Vec::new())
+        .expect_err("the image variant rejects too");
+    assert!(
+        error.to_string().contains("cannot inject after cancel"),
+        "the pinned text rides the error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_rpc_client_close_kills_stuck_child() {
+    // sdk N-3 (2026-10-05 批3c修订): `close` never hangs on a child that
+    // ignores its closed stdin — past the reap budget the child is killed
+    // and reaped, and `close` returns Ok within a bounded time.
+    let mut command = tokio::process::Command::new("sleep");
+    command.arg("30");
+    let client = RpcClient::spawn(&mut command).expect("spawns");
+    let started = std::time::Instant::now();
+    client.close().await.expect("close succeeds");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "close returns in bounded time (the 5s reap budget), not 30s: {elapsed:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(1),
+        "the stuck child really hit the reap budget, not an instant exit: {elapsed:?}"
+    );
+}

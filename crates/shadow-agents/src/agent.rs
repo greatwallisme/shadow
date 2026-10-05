@@ -218,22 +218,20 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
         }
         None => "ask".to_owned(),
     };
-    let max_turns = match fields.get("maxTurns").or_else(|| fields.get("max_turns")) {
-        Some(value) => Some(
-            value
-                .parse::<u32>()
-                .map_err(|_parse| AgentError::InvalidValue {
-                    path: path.to_path_buf(),
-                    field: "maxTurns".to_owned(),
-                    detail: format!("invalid number `{value}`"),
-                })?,
-        ),
-        None => None,
-    };
+    let max_turns = parse_max_turns(path, &fields)?;
+    let tools = parse_tools(path, &fields)?;
+    // NA-3 (2026-10-05 批3c修订): the snake_case spelling joins the other
+    // dual-spelled fields instead of being silently ignored.
+    let initial_prompt = fields
+        .get("initialPrompt")
+        .or_else(|| fields.get("initial_prompt"))
+        .cloned();
+    let prompt_body = body.trim().to_owned();
+    ensure_identity(path, initial_prompt.as_deref(), &prompt_body)?;
     Ok(AgentDefinition {
         name,
         description,
-        tools: list(fields.get("tools")),
+        tools,
         disallowed_tools: list(
             fields
                 .get("disallowedTools")
@@ -241,13 +239,13 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
         ),
         permission_mode,
         max_turns,
-        initial_prompt: fields.get("initialPrompt").cloned(),
+        initial_prompt,
         mcp_servers: list(
             fields
                 .get("mcpServers")
                 .or_else(|| fields.get("mcp_servers")),
         ),
-        prompt_body: body.trim().to_owned(),
+        prompt_body,
     })
 }
 
@@ -261,4 +259,83 @@ fn list(value: Option<&String>) -> Vec<String> {
     value
         .map(|value| shadow_frontmatter::parse_list(value))
         .unwrap_or_default()
+}
+
+/// Parses `maxTurns`: a zero budget would let the child run to its natural
+/// stop with no turn cap at all — a definition that silently does nothing
+/// (NA-5, 2026-10-05 批3c修订).
+fn parse_max_turns(
+    path: &Path,
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<u32>, AgentError> {
+    match fields.get("maxTurns").or_else(|| fields.get("max_turns")) {
+        Some(value) => {
+            let turns = value
+                .parse::<u32>()
+                .map_err(|_parse| AgentError::InvalidValue {
+                    path: path.to_path_buf(),
+                    field: "maxTurns".to_owned(),
+                    detail: format!("invalid number `{value}`"),
+                })?;
+            if turns == 0 {
+                return Err(AgentError::InvalidValue {
+                    path: path.to_path_buf(),
+                    field: "maxTurns".to_owned(),
+                    detail: "must be >= 1".to_owned(),
+                });
+            }
+            Ok(Some(turns))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Parses the `tools` field: an EXPLICIT empty list is a config error — it
+/// used to parse like an absent key and the child read both as "every tool
+/// allowed", so an operator trying to deny everything got everything (NA-4,
+/// 2026-10-05 批3c修订). Omitting the key stays the allow-all spelling;
+/// denying specific tools is `disallowedTools`.
+fn parse_tools(
+    path: &Path,
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<String>, AgentError> {
+    match fields.get("tools") {
+        Some(value) => {
+            let parsed = list(Some(value));
+            if parsed.is_empty() {
+                return Err(AgentError::InvalidValue {
+                    path: path.to_path_buf(),
+                    field: "tools".to_owned(),
+                    detail: "explicit empty list: omit `tools` to allow all tools, or use \
+                             `disallowedTools` to deny specific ones"
+                        .to_owned(),
+                });
+            }
+            Ok(parsed)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Rejects an identity-less definition: an empty body without `initialPrompt`
+/// used to register fine and dispatch a child with no system prompt at all —
+/// silence (NA-6, 2026-10-05 批3c修订). The same emptiness rule
+/// [`AgentDefinition::identity_prompt`] applies.
+fn ensure_identity(
+    path: &Path,
+    initial_prompt: Option<&str>,
+    prompt_body: &str,
+) -> Result<(), AgentError> {
+    let has_identity =
+        !prompt_body.is_empty() || initial_prompt.is_some_and(|prompt| !prompt.trim().is_empty());
+    if has_identity {
+        return Ok(());
+    }
+    Err(AgentError::InvalidValue {
+        path: path.to_path_buf(),
+        field: "body".to_owned(),
+        detail: "the definition has no identity: an empty body without `initialPrompt` cannot \
+                 drive a child"
+            .to_owned(),
+    })
 }

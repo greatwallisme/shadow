@@ -131,7 +131,28 @@ impl DiagnosticsBuffer {
     /// Records one `publishDiagnostics` push: replaces that server's
     /// pending entry set for the URI (a newer push supersedes an older
     /// pending one) and returns how many NEW entries were buffered.
+    ///
+    /// An EMPTY diagnostics list is the protocol's full-set retract for the
+    /// URI (NL-8, 2026-10-05 批3c修订): the server's pending entries drop
+    /// AND the URI's delivered fingerprints clear with them — a later
+    /// re-push of the same diagnostic is a genuine recurrence and re-injects
+    /// instead of being swallowed as "already delivered". (Corner kept as
+    /// designed: delivered is URI-keyed across servers, so a retract from
+    /// one server also un-dedupes another's findings for that URI — a
+    /// re-push then re-injects, the safe direction.)
     pub fn push(&mut self, server: &str, notification: &PublishDiagnostics) -> PushOutcome {
+        if notification.diagnostics.is_empty() {
+            if let Some(entries) = self.pending.get_mut(&notification.uri) {
+                entries.retain(|entry| entry.server != server);
+                if entries.is_empty() {
+                    self.pending.remove(&notification.uri);
+                }
+            }
+            if self.delivered.remove(&notification.uri).is_some() {
+                self.delivered_order.retain(|key| key != &notification.uri);
+            }
+            return PushOutcome::Unchanged;
+        }
         // The delivered-set lookup for this URI (creating the slot also
         // refreshes LRU recency — a re-pushed URI is an active URI).
         let delivered_for_uri = self.delivered_entry(&notification.uri);
@@ -546,7 +567,7 @@ mod tests {
     use crate::protocol::{Diagnostic, PublishDiagnostics, Range, Severity};
     use serde_json::json;
 
-    fn diagnostic(line: u32, severity: Severity, message: &str) -> Diagnostic {
+    pub(super) fn diagnostic(line: u32, severity: Severity, message: &str) -> Diagnostic {
         Diagnostic {
             range: Range {
                 start: crate::protocol::Position { line, character: 1 },
@@ -559,7 +580,7 @@ mod tests {
         }
     }
 
-    fn push(
+    pub(super) fn push(
         buffer: &mut DiagnosticsBuffer,
         uri: &str,
         diagnostics: Vec<Diagnostic>,
@@ -1305,6 +1326,63 @@ mod tests {
                 2
             ),
             PushOutcome::Buffered(1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_push_tests {
+    use super::tests::{diagnostic, push};
+    use super::{DiagnosticsBuffer, PushOutcome};
+    use crate::protocol::Severity;
+
+    #[test]
+    fn test_diagnostics_empty_push_clears_delivered() {
+        // NL-8 (2026-10-05 批3c修订): an empty publishDiagnostics is the
+        // protocol's full-set retract for the URI — pending clears AND the
+        // delivered fingerprints clear, so the server re-pushing the same
+        // diagnostic afterwards re-injects as a genuine recurrence instead
+        // of being swallowed as "already delivered".
+        let mut buffer = DiagnosticsBuffer::new();
+        let uri = "file:///a.rs";
+        assert_eq!(
+            push(
+                &mut buffer,
+                uri,
+                vec![diagnostic(1, Severity::Error, "boom")],
+                1
+            ),
+            PushOutcome::Buffered(1)
+        );
+        // Injection records the fingerprint as delivered.
+        let round = buffer.drain_block().expect("drains");
+        assert!(!round.content.is_empty());
+        // A plain re-push with no retract is still swallowed (the classic
+        // server re-push face must not regress).
+        assert_eq!(
+            push(
+                &mut buffer,
+                uri,
+                vec![diagnostic(1, Severity::Error, "boom")],
+                2
+            ),
+            PushOutcome::Unchanged
+        );
+        // The retract clears the delivered set.
+        assert_eq!(
+            push(&mut buffer, uri, Vec::new(), 3),
+            PushOutcome::Unchanged
+        );
+        // The recurrence re-injects.
+        assert_eq!(
+            push(
+                &mut buffer,
+                uri,
+                vec![diagnostic(1, Severity::Error, "boom")],
+                4
+            ),
+            PushOutcome::Buffered(1),
+            "delivered cleared by the retract: the re-push re-injects"
         );
     }
 }

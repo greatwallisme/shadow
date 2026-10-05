@@ -236,6 +236,7 @@ fn test_subagent_context_carries_ssh() {
         user: "deploy".to_owned(),
         port: 22,
         key_path: None,
+        keepalive_interval: None,
     };
     let parent = ToolContext::new(
         std::env::temp_dir().join("shadow-subagent-ssh"),
@@ -257,6 +258,7 @@ fn test_subagent_context_carries_ssh() {
                 user: "deploy".to_owned(),
                 port: 22,
                 key_path: None,
+                keepalive_interval: None,
             }
         )),
         "the child context carries the parent's ssh endpoint"
@@ -2062,6 +2064,7 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
         user: "deploy".to_owned(),
         port: 22,
         key_path: None,
+        keepalive_interval: None,
     };
     let hook: Arc<dyn crate::tools::LspEditHook> = Arc::new(EdgeProbeHook);
     let parent = ToolContext::new(
@@ -2601,11 +2604,12 @@ fn test_definition_identity_initial_prompt_beats_body() {
     let spec = super::spec_from_agent_definition(&definition);
     assert_eq!(spec.system_prompt.as_deref(), Some("Body is the prompt."));
 
+    // NA-6 (2026-10-05 批3c修订): neither identity source is a parse error —
+    // an identity-less definition no longer registers at all.
     let neither = "---\nname: a\ndescription: d\n---";
-    let definition = shadow_agents::parse_agent(std::path::Path::new("a.md"), neither)
-        .expect("definition parses");
-    let spec = super::spec_from_agent_definition(&definition);
-    assert_eq!(spec.system_prompt, None);
+    let error = shadow_agents::parse_agent(std::path::Path::new("a.md"), neither)
+        .expect_err("an identity-less definition is rejected");
+    assert!(error.to_string().contains("no identity"), "{error}");
 
     let empty_key = "---\nname: a\ndescription: d\ninitialPrompt: \n---\nbody prompt";
     let definition = shadow_agents::parse_agent(std::path::Path::new("a.md"), empty_key)

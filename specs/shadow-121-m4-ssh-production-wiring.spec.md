@@ -44,6 +44,9 @@ CLI 装配点（builtin_registry / wire_runtime_capabilities）无 ssh 工具注
 - crates/shadow-config/src/（可选 [ssh] 段 + 测试）
 - crates/shadow-ssh/src/（若需暴露工具所需访问器，仅当实现需要）
 
+- [2026-10-05 批3c修订 SS-N4] ssh 工具装配点把 `ctx.timeout` 注入 `SshConnectOptions` 的 exec 期限
+  字段（原内层恒 2min）——工具超时语义由工具上下文单源，120 修订注为资源类权威
+
 ### 禁止做
 - 不允许 ssh 能力保持不可达（工具表可调用即完成条件）
 - 不允许 ssh exec 绕过权限管道（032 全入口同管道）

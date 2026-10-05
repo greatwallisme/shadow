@@ -189,6 +189,12 @@ pub async fn serve(
                 break;
             }
         }
+        // Blank/whitespace-only lines are noise, not frames (sdk N-1,
+        // 2026-10-05 批3c修订): the same lenient face `shadow rpc` has
+        // always had — no -32700 parse-error reply for an empty line.
+        if line.trim().is_empty() {
+            continue;
+        }
         let classified = rpc::classify(&line);
         let InboundLine::One(request) = classified else {
             // Batches queue as a whole (protocol.md); malformed lines ride

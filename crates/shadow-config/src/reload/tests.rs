@@ -232,6 +232,19 @@ fn test_config_changes_classify_permission_vs_settings() {
 }
 
 #[test]
+fn test_reload_classifies_case_variant_keys_normalized() {
+    // SC-2 (2026-10-05 批3c修订): the diff flatten lowercases key segments,
+    // matching the loader's storage — a `[Sandbox]` case variant classifies
+    // as restart, not hot-reload.
+    let changes = super::config_changes("", "[Sandbox]\nmode = \"ask\"\n");
+    let sandbox = changes
+        .iter()
+        .find(|c| c.name == "sandbox.mode")
+        .expect("the case-variant key diffs under its lowered name");
+    assert_eq!(sandbox.scope, ReloadScope::Restart);
+}
+
+#[test]
 fn test_config_changes_added_removed_and_torn_file() {
     // Added and removed keys report; an unparseable side flattens to the
     // empty map (the caller rejects on the parse error before applying).

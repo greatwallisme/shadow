@@ -32,6 +32,10 @@ satisfies: [REQ-SHADOW-012]
   `test_debounce_core_tracks_distinct_paths_in_one_window`、`test_watch_auto_reload`。
 <!-- lint-ack: decision-coverage — 钉定场景已逐名引用于本决策条内（见上四个反引号选择器），matcher 未关联结构化选择器行文，豁免为格式性而非覆盖性缺口 -->
 
+- 分类大小写归一（2026-10-05 批3c修订，第三方复审 SC-2）：reload 分类与 restart 判定在
+  flatten 键段统一 ASCII 小写化后比较（与装载层 `lowercase_keys_at` 同规则单点）——
+  `[Sandbox]` 等大小写变体键不再因原文比对被误判为热加载（该 restart 的报 restart）
+
 ## 边界
 
 ### 允许修改
@@ -134,6 +138,12 @@ satisfies: [REQ-SHADOW-012]
   假设 一个非法 skill frontmatter 变更
   当 重载
   那么 变更被拒绝且旧定义保持生效
+
+场景: 大小写变体键分类归一
+  测试: test_reload_classifies_case_variant_keys_normalized
+  假设 shadow.toml 以 `[Sandbox]` 大小写变体书写
+  当 reload 计算变更分类
+  那么 该键判为 restart 作用域（与装载层小写化语义一致，非热加载）
 
 ## 排除范围
 

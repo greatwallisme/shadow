@@ -327,9 +327,27 @@ fn test_upstream_baseline_owners_exist_and_cover_adapters() {
     let provider_src =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/shadow-provider/src");
     let tracked: Vec<&str> = entries.iter().map(|e| e.provider.as_str()).collect();
-    for adapter in ["deepseek", "openai", "anthropic"] {
+    // The adapter set is enumerated from the filesystem (contract N-4,
+    // 2026-10-05 批3c修订): a hardcoded triple let a future adapter escape
+    // the coverage gate — the exact drift this test exists to catch.
+    let mut adapters: Vec<String> = std::fs::read_dir(&provider_src)
+        .expect("provider src dir reads")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    adapters.sort();
+    assert!(
+        !adapters.is_empty(),
+        "the provider adapter enumeration must not come back empty"
+    );
+    for adapter in &adapters {
         assert!(
-            tracked.contains(&adapter),
+            tracked.contains(&adapter.as_str()),
             "provider adapter `{adapter}` has no upstream baseline entry"
         );
         assert!(

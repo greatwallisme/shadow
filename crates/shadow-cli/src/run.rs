@@ -2421,11 +2421,28 @@ fn ssh_endpoint_from_config(
     } else {
         resolve_ssh_key_path(config)?
     };
+    // SS-N8 (2026-10-05 批3c修订): the optional keepalive face — an absent
+    // or non-positive integer keeps the no-keepalive default; a positive
+    // value reaches the transport as a seconds interval.
+    let keepalive_interval = match config.get("ssh.keepalive_secs") {
+        None => None,
+        Some(toml::Value::Integer(secs)) if *secs > 0 => {
+            Some(std::time::Duration::from_secs(*secs as u64))
+        }
+        Some(other) => {
+            return Err(shadow_core::tools::SshConfigError::Invalid {
+                key: "keepalive_secs",
+                expectation: "a positive integer (seconds)",
+                value: other.to_string(),
+            });
+        }
+    };
     Ok(shadow_core::tools::SshEndpoint {
         host,
         user,
         port,
         key_path,
+        keepalive_interval,
     })
 }
 
@@ -2816,6 +2833,12 @@ pub(crate) fn discover_project_context(
         None => shadow_instructions::InstructionLoader::without_global(cwd, trusted),
     };
     let set = loader.discover()?;
+    // NI-7 (2026-10-05 批3c修订): per-document degradation diagnostics ride
+    // the partial result — each skipped document is named, the layer keeps
+    // the rest.
+    for warning in set.warnings() {
+        err_out(format!("shadow: warning: instruction skipped: {warning}"));
+    }
     Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
 }
 
@@ -2832,6 +2855,15 @@ pub(crate) fn discover_additional_root_context(
     let loader = shadow_instructions::InstructionLoader::without_global(root, trusted)
         .with_walk_ceiling(root);
     let set = loader.discover()?;
+    // A5 (2026-10-06 收口评审): the additional root's per-document
+    // degradation diagnostics surface too (root-prefixed), not silently
+    // dropped like the main-chain face's siblings used to be.
+    for warning in set.warnings() {
+        err_out(format!(
+            "shadow: warning: instruction skipped in additional root {}: {warning}",
+            root.display()
+        ));
+    }
     Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
 }
 
@@ -2900,6 +2932,9 @@ fn open_memory_store_in(
     String,
 > {
     let settings = shadow_config::resolve_memory_settings(config)?;
+    for line in shadow_config::memory_unknown_key_warnings(config) {
+        err_out(format!("shadow: warning: {line}"));
+    }
     if !settings.enabled {
         return Ok((None, settings));
     }
@@ -3013,10 +3048,12 @@ pub(crate) fn apply_memory_instructions_for_profile(
     Ok((memory_store, settings, layers))
 }
 
-/// Renders the `<project-context>` layer for one assembly, degrading to an
-/// empty layer with a named stderr warning when discovery fails — the
-/// session still runs on the full baseline instead of losing it to one bad
-/// markdown file.
+/// Renders the `<project-context>` layer for one assembly. Since NI-7
+/// (2026-10-05 批3c修订) discovery degrades PER DOCUMENT — a bad markdown
+/// file skips itself with a named warning while the layer keeps the rest —
+/// so this face returns an empty layer only when NOTHING was loadable or
+/// the aggregate budget rejected the chain; the stderr warning remains the
+/// outermost fallback for those residual failures.
 fn project_context_layer_or_warn(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
@@ -9146,18 +9183,15 @@ mod tests {
                     .to_string_lossy()
             ),
         );
-        let error = super::discover_project_context(&bad_root, Some(bad_root.join("global")), true)
-            .expect_err("escaping import rejected");
+        // NI-7 (2026-10-05 批3c修订): the escape rejects the DOCUMENT (named
+        // in the diagnostics the loader carries; the stderr face prints
+        // them) — discovery still succeeds and the layer keeps the rest of
+        // the chain, here empty because the chain was one bad document.
+        let layer = super::discover_project_context(&bad_root, Some(bad_root.join("global")), true)
+            .expect("discovery survives the escape");
         assert!(
-            matches!(
-                error,
-                shadow_instructions::InstructionError::ImportEscape { .. }
-            ),
-            "classified escape error: {error}"
-        );
-        assert!(
-            error.to_string().contains("secret.md"),
-            "error names the rejected target: {error}"
+            !layer.contains("secret"),
+            "the escaped target contributes nothing: {layer}"
         );
 
         // Wired degradation: the broken tree still yields the full baseline,
@@ -10160,7 +10194,7 @@ mod tests {
         std::fs::create_dir_all(&agents_dir).expect("agents dir creates");
         std::fs::write(
             agents_dir.join("local.md"),
-            "---\nname: local-only\ndescription: From the project\n---\n\n",
+            "---\nname: local-only\ndescription: From the project\n---\nLocal body.\n",
         )
         .expect("definition writes");
         let (specs, _) = discover_agent_specs(&dir, None, false);
@@ -12668,7 +12702,7 @@ mod tests {
         write_tree_file(
             &dir,
             ".shadow/agents/local.md",
-            "---\nname: local-only\ndescription: From the project\n---\n\n",
+            "---\nname: local-only\ndescription: From the project\n---\nLocal body.\n",
         );
         let (specs, warnings) = super::discover_agent_specs_for_profile(
             &dir,

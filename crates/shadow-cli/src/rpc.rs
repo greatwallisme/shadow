@@ -513,6 +513,9 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
             let face = crate::reload::ReloadFace {
                 agent: &guard,
                 tool_context: &reload_context,
+                // The rpc assembly awaits the MCP aggregate before the loop:
+                // the registry is final here.
+                final_registry: Some(guard.registry().as_ref()),
                 layers: Some(match reload_layers.lock() {
                     Ok(guard) => guard.clone(),
                     Err(poisoned) => poisoned.into_inner().clone(),

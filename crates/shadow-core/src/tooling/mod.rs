@@ -2487,25 +2487,43 @@ struct BashTool;
 /// Production binds `shadow_ssh::SshSession`; tests bind a scripted
 /// session so the tool's gating/sanitization/wiring behavior is verified
 /// without a real remote host (the same seam russh's own tests use).
+/// The structured result of one remote exec (SS-N5, 2026-10-05 批3c修订):
+/// `truncated` is the load-bearing truth — the in-band `[truncated]`
+/// marker text can be forged by remote file content, so the tool face
+/// judges on the flag and guarantees the canonical marker line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteToolOutcome {
+    /// Combined stdout + stderr, as a terminal session would show.
+    pub output: String,
+    /// Remote exit status (0 = success).
+    pub exit_code: i32,
+    /// The output was cut at the collection cap.
+    pub truncated: bool,
+}
+
 pub trait RemoteExecSession: Send + Sync + std::fmt::Debug {
     /// Executes a command remotely, returning combined output and exit
     /// status.
     fn exec<'a>(
         &'a self,
         command: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<(String, i32), String>>;
+        deadline: std::time::Duration,
+    ) -> futures::future::BoxFuture<'a, Result<RemoteToolOutcome, String>>;
 
-    /// Reads a remote file: returns the content.
+    /// Reads a remote file under `deadline` (SS-N4, 2026-10-05 批3c修订).
     fn read_file<'a>(
         &'a self,
         path: &'a str,
+        deadline: std::time::Duration,
     ) -> futures::future::BoxFuture<'a, Result<String, String>>;
 
-    /// Writes a remote file.
+    /// Writes a remote file, the whole call bounded by `deadline` (the
+    /// SS-6 discipline at the trait face).
     fn write_file<'a>(
         &'a self,
         path: &'a str,
         contents: &'a str,
+        deadline: std::time::Duration,
     ) -> futures::future::BoxFuture<'a, Result<(), String>>;
 }
 
@@ -2717,15 +2735,22 @@ async fn execute_invocation(
     session: &Arc<dyn RemoteExecSession>,
     invocation: SshInvocation<'_>,
 ) -> Result<(String, bool), ToolError> {
+    // SS-N4 (2026-10-05 批3c修订): the inner collection bound follows the
+    // tool timeout instead of a fixed constant — a legitimately longer
+    // tool timeout reaches the remote drain.
+    let deadline = ctx.timeout;
     match invocation {
-        SshInvocation::Exec(command) => match session.exec(command).await {
-            Ok((output, code)) => Ok((output, code == 0)),
+        SshInvocation::Exec(command) => match session.exec(command, deadline).await {
+            Ok(outcome) => Ok((
+                normalize_truncation(&outcome.output, outcome.truncated),
+                outcome.exit_code == 0,
+            )),
             Err(message) => {
                 evict_cached_session(ctx);
                 Err(exec_error(message))
             }
         },
-        SshInvocation::Read(path) => match session.read_file(path).await {
+        SshInvocation::Read(path) => match session.read_file(path, deadline).await {
             Ok(content) => Ok((content, true)),
             Err(message) => {
                 evict_cached_session(ctx);
@@ -2733,7 +2758,7 @@ async fn execute_invocation(
             }
         },
         SshInvocation::Write(path, contents) => {
-            if let Err(message) = session.write_file(path, contents).await {
+            if let Err(message) = session.write_file(path, contents, deadline).await {
                 evict_cached_session(ctx);
                 return Err(exec_error(message));
             }
@@ -2782,6 +2807,9 @@ async fn ssh_session_for(
 thread_local! {
     static SCRIPTED_SSH: std::cell::RefCell<Option<Arc<dyn RemoteExecSession>>> =
         const { std::cell::RefCell::new(None) };
+    /// The deadline the last scripted exec saw (SS-N4 discriminator: the
+    /// tool's ctx.timeout must REACH the trait face, not die at the call).
+    static SCRIPTED_LAST_DEADLINE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SCRIPTED_DIAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SCRIPTED_DIAL_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -2822,6 +2850,9 @@ async fn dial_session(
     let collected: crate::tools::SshWarningSlot = std::sync::Arc::default();
     let options = shadow_ssh::SshConnectOptions {
         warnings: Some(Arc::clone(&collected)),
+        // SS-N8 (2026-10-05 批3c修订): the configured keepalive reaches the
+        // transport — the production assembly point, not just the struct.
+        keepalive_interval: endpoint.keepalive_interval,
         ..shadow_ssh::SshConnectOptions::default()
     };
     let session = if let Some(key_path) = &endpoint.key_path {
@@ -2846,8 +2877,27 @@ async fn dial_session(
 /// Maps a remote outcome to the tool surface (contract 128): pure
 /// mapping functions exercised directly by unit tests — the adapter never
 /// short-circuits around them.
-fn map_exec_outcome(outcome: shadow_ssh::RemoteOutcome) -> (String, i32) {
-    (outcome.output, outcome.exit_code)
+fn map_exec_outcome(outcome: shadow_ssh::RemoteOutcome) -> RemoteToolOutcome {
+    RemoteToolOutcome {
+        output: outcome.output,
+        exit_code: outcome.exit_code,
+        truncated: outcome.truncated,
+    }
+}
+
+/// Guarantees the canonical truncation marker rides a REAL truncation
+/// (SS-N5): the in-band marker text can be forged (or lost on the
+/// grace-abort path), so the structured flag drives the line — a
+/// truncated outcome always ends marked, an honest one is untouched.
+fn normalize_truncation(output: &str, truncated: bool) -> String {
+    // The ssh layer stamps its OWN marker (`SSH_TRUNCATED_MARKER`) on every
+    // truncated path; the protocol constant is a DIFFERENT text (the bash
+    // family's). Judging the protocol text used to let every real ssh
+    // truncation through and append a SECOND marker after it.
+    if !truncated || output.contains(shadow_ssh::SSH_TRUNCATED_MARKER) {
+        return output.to_owned();
+    }
+    format!("{output}\n{}", shadow_protocol::TRUNCATION_MARKER)
 }
 
 /// Maps a session-level failure to the tool error text (contract 128).
@@ -2863,10 +2913,11 @@ impl RemoteExecSession for LiveSshSession {
     fn exec<'a>(
         &'a self,
         command: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<(String, i32), String>> {
+        deadline: std::time::Duration,
+    ) -> futures::future::BoxFuture<'a, Result<RemoteToolOutcome, String>> {
         Box::pin(async move {
             self.0
-                .exec(command)
+                .exec_bounded(command, deadline)
                 .await
                 .map(map_exec_outcome)
                 .map_err(|e| map_session_error(&e))
@@ -2876,10 +2927,11 @@ impl RemoteExecSession for LiveSshSession {
     fn read_file<'a>(
         &'a self,
         path: &'a str,
+        deadline: std::time::Duration,
     ) -> futures::future::BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             self.0
-                .read_file(path)
+                .read_file_bounded(path, deadline)
                 .await
                 .map_err(|e| map_session_error(&e))
         })
@@ -2889,10 +2941,11 @@ impl RemoteExecSession for LiveSshSession {
         &'a self,
         path: &'a str,
         contents: &'a str,
+        deadline: std::time::Duration,
     ) -> futures::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             self.0
-                .write_file(path, contents)
+                .write_file_bounded(path, contents, deadline)
                 .await
                 .map_err(|e| map_session_error(&e))
         })
@@ -4000,9 +4053,11 @@ mod tests {
 
     use super::BashTool;
     use super::RemoteExecSession;
+    use super::RemoteToolOutcome;
     use super::SCRIPTED_DIAL_COUNT;
     use super::SCRIPTED_DIAL_FAILURE;
     use super::SCRIPTED_EXEC_FAILURE;
+    use super::SCRIPTED_LAST_DEADLINE_MS;
     use super::SCRIPTED_SSH;
     use super::SshTool;
     use super::builtin_registry;
@@ -8243,13 +8298,21 @@ mod tests {
         fn exec<'a>(
             &'a self,
             _command: &'a str,
-        ) -> futures::future::BoxFuture<'a, Result<(String, i32), String>> {
+            deadline: std::time::Duration,
+        ) -> futures::future::BoxFuture<'a, Result<RemoteToolOutcome, String>> {
+            SCRIPTED_LAST_DEADLINE_MS.with(|cell| {
+                cell.set(u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX));
+            });
             let payload = self.payload.to_owned();
             async move {
                 if let Some(failure) = SCRIPTED_EXEC_FAILURE.with(|f| f.borrow().clone()) {
                     return Err(failure);
                 }
-                Ok((payload, 0))
+                Ok(RemoteToolOutcome {
+                    output: payload,
+                    exit_code: 0,
+                    truncated: false,
+                })
             }
             .boxed()
         }
@@ -8257,6 +8320,7 @@ mod tests {
         fn read_file<'a>(
             &'a self,
             _path: &'a str,
+            _deadline: std::time::Duration,
         ) -> futures::future::BoxFuture<'a, Result<String, String>> {
             let payload = self.payload.to_owned();
             async move { Ok(payload) }.boxed()
@@ -8266,6 +8330,7 @@ mod tests {
             &'a self,
             _path: &'a str,
             _contents: &'a str,
+            _deadline: std::time::Duration,
         ) -> futures::future::BoxFuture<'a, Result<(), String>> {
             async move { Ok(()) }.boxed()
         }
@@ -8360,6 +8425,7 @@ mod tests {
             user: "deploy".to_owned(),
             port: 22,
             key_path: None,
+            keepalive_interval: None,
         }
     }
 
@@ -8443,6 +8509,59 @@ mod tests {
             matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
             "ssh denial surfaces as a permission error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_inner_deadline_follows_ctx_timeout() {
+        // SS-N4 (2026-10-05 批3c修订): the tool's ctx.timeout IS the inner
+        // exec bound — the trait face receives exactly the tool timeout
+        // (previously the inner bound was the fixed 2-minute constant and
+        // a longer tool timeout was silently cut short).
+        let ctx = ssh_context(None);
+        let mut ctx = ctx;
+        ctx.timeout = std::time::Duration::from_millis(250);
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        tool.run(
+            &ctx,
+            serde_json::json!({ "action": "exec", "command": "sleep 1" }),
+        )
+        .await
+        .expect("exec succeeds");
+        assert_eq!(
+            SCRIPTED_LAST_DEADLINE_MS.with(std::cell::Cell::get),
+            250,
+            "the trait face received the tool timeout verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_truncation_flag_carries_one_marker() {
+        // A1 (2026-10-06 收口评审): a REAL truncation rides the structured
+        // flag; the tool face appends the canonical marker only when the
+        // output does not already carry it — a truncated payload ends with
+        // EXACTLY ONE marker, never a doubled pair.
+        let ctx = ssh_context(None);
+        let _unused = &ctx;
+        // Drive the flag through the normalize face directly (the scripted
+        // seam truncates:false; the marker-bearing payload mirrors the ssh
+        // layer's stamped output).
+        let payload = format!("{}{}", "x".repeat(200), shadow_ssh::SSH_TRUNCATED_MARKER);
+        let normalized = super::normalize_truncation(&payload, true);
+        assert_eq!(
+            normalized.matches(shadow_ssh::SSH_TRUNCATED_MARKER).count(),
+            1,
+            "exactly one marker: the face must not double-stamp"
+        );
+        // The OLD shape judged the protocol constant (a DIFFERENT text) —
+        // every real ssh truncation got a second, foreign marker appended.
+        assert!(
+            !normalized.contains(shadow_protocol::TRUNCATION_MARKER),
+            "no foreign marker may appear: {normalized}"
+        );
+        // An honest untruncated output is untouched.
+        let clean = super::normalize_truncation("small output", false);
+        assert_eq!(clean, "small output");
     }
 
     #[tokio::test]
@@ -8981,13 +9100,16 @@ mod tests {
     #[test]
     fn test_live_session_result_mapping() {
         // The production outcome mapping is exercised directly (contract
-        // 128): exit code and output pass through unchanged.
-        let (output, code) = map_exec_outcome(shadow_ssh::RemoteOutcome {
+        // 128): exit code, output and the truncation flag pass through
+        // unchanged (SS-N5, 2026-10-05 批3c修订).
+        let outcome = map_exec_outcome(shadow_ssh::RemoteOutcome {
             exit_code: 7,
             output: "remote output".to_owned(),
+            truncated: true,
         });
-        assert_eq!(output, "remote output");
-        assert_eq!(code, 7);
+        assert_eq!(outcome.output, "remote output");
+        assert_eq!(outcome.exit_code, 7);
+        assert!(outcome.truncated);
     }
 
     #[test]

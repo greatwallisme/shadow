@@ -130,6 +130,10 @@ satisfies: [REQ-SHADOW-012]
   消费者（`/cd` 重组装、MCP 晚接线重组装）不再拿装配期陈旧清单覆盖活提示，
   提示面与激活面（skill gate）不再分叉
 
+- agents 换装后工具名核验（2026-10-05 批3c修订，第三方复审 NA-2）：/reload 与 watcher 的
+  agents 换装臂在换装后对当前注册表重跑 AG-3 工具名告警（`agent_tool_warnings` 单源）——
+  启动面与热重载面同判；MCP 后台未落地时段按交互面 landing arm 既有推迟规则处理，不产假告警
+
 ## 边界
 
 ### 允许修改
@@ -243,6 +247,14 @@ satisfies: [REQ-SHADOW-012]
   当 `ReloadOutcome` 返回、调用面回写
   那么 live layers 快照持补丁后清单（后续 `rebuild_prompt_for_late_toolset`
     消费者读到新清单，不再回退装配期值）
+
+场景: 热重载换装后工具名告警
+  测试:
+    过滤: test_reload_agents_swap_reports_tool_warnings
+    层级: 集成
+  假设 注册表无 `nosuchtool` 且磁盘 agent 定义声明 `tools: [nosuchtool]`
+  当 /reload agents 换装臂执行（换装后重跑工具名核验）
+  那么 换装生效且 outcome 警告含 AG-3 工具名核验告警（与启动面同词汇单源）
 
 ### Rule: reload-auto — watcher 自动应用（非安全面）
 

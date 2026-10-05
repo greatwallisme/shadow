@@ -57,6 +57,12 @@ pub(crate) struct ReloadOutcome {
 pub(crate) struct ReloadFace<'a> {
     pub agent: &'a shadow_core::agent::AgentLoop,
     pub tool_context: &'a shadow_core::ToolContext,
+    /// The session's tool registry when it is FINAL — no MCP handshake
+    /// still in flight (`None` otherwise). The agents swap re-verifies
+    /// definition tool names (AG-3) only then: while handshakes are pending
+    /// the landing arm owns the deferred check, and a not-yet-landed name
+    /// must not false-warn here (NA-2, 2026-10-05 批3c修订).
+    pub final_registry: Option<&'a shadow_core::tools::ToolRegistry>,
     /// The assembly-time prompt layer snapshot (the late-toolset rebuild's
     /// input); `None` degrades the prompt rebuild to a warning.
     pub layers: Option<crate::run::SessionPromptLayers>,
@@ -342,6 +348,16 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
             .chain(fresh_specs.iter().cloned())
             .collect();
         runner.swap_specs(swapped);
+        // NA-2 (2026-10-05 批3c修订): the startup faces verify definition
+        // tool names against the final registry (AG-3); the reload face
+        // re-runs the same single-source check over the swapped set — a
+        // hot-edited definition naming an unregistered tool warns exactly
+        // like it would at boot.
+        if let Some(registry) = face.final_registry {
+            for warning in crate::run::agent_tool_warnings(&fresh_specs, registry) {
+                outcome.warnings.push(warning);
+            }
+        }
     }
 
     // ---- apply: permission model (manual face only) ---------------------
@@ -867,6 +883,7 @@ mod tests {
         let face = ReloadFace {
             agent,
             tool_context: context,
+            final_registry: Some(agent.registry().as_ref()),
             layers: None,
             baseline_skills: &[],
             config_text: Some(
@@ -906,6 +923,7 @@ mod tests {
         ReloadFace {
             agent,
             tool_context: context,
+            final_registry: Some(agent.registry().as_ref()),
             layers: Some(crate::run::SessionPromptLayers::default()),
             baseline_skills: baseline,
             config_text,
@@ -2210,5 +2228,39 @@ mod tests {
         let (empty_layer, _warnings) = crate::add_dir::compose_additional_layer(&[], true);
         context.additional_context.set(empty_layer);
         assert!(context.additional_context.get().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reload_agents_swap_reports_tool_warnings() {
+        // NA-2 (2026-10-05 批3c修订): the agents swap re-verifies definition
+        // tool names against the final registry — a hot-edited definition
+        // naming an unregistered tool warns exactly like it would at boot
+        // (AG-3 single source).
+        let (cwd, _guard) = temp_root();
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+        write(
+            &cwd.join(".shadow/agents/bad.md"),
+            "---\nname: bad\ndescription: declares a ghost tool\ntools: [nosuchtool]\n---\nbody",
+        );
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, None, false)).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("bad") && warning.contains("nosuchtool")),
+            "the swapped definition's ghost tool is named: {:?}",
+            outcome.warnings
+        );
+        let swapped = context
+            .subagent
+            .as_ref()
+            .expect("the session has a subagent runner")
+            .specs_snapshot();
+        assert!(
+            swapped.iter().any(|spec| spec.name == "bad"),
+            "the swap still landed: {swapped:?}"
+        );
     }
 }
