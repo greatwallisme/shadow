@@ -420,6 +420,78 @@ async fn test_async_hook_non_blocking() {
 }
 
 #[tokio::test]
+async fn test_in_flight_registry_stays_bounded() {
+    // Contract 013 批2修订 (third-party review NF-2): the in-flight
+    // registry never grows without bound — a completed "ok" dispatch
+    // LEAVES the registry on completion (it carries no reaper signal) and
+    // the push side drops the oldest past [`IN_FLIGHT_CAP`]. A long-lived
+    // serve session cannot accumulate one entry per dispatch anymore.
+    let path = std::env::temp_dir().join(format!(
+        "shadow-hook-bounded-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv(&format!("touch {}", path.display()))),
+        )
+        .mode(HookMode::Async)
+        .allowed_env_vars(vec!["PATH".to_owned()]),
+    ));
+    let runner = HookRunner::new(Arc::new(registry));
+    for _ in 0..8 {
+        let _ = runner
+            .run(HookEvent::SessionStart, &ctx(), None)
+            .await
+            .expect("runs");
+    }
+    // The background tasks complete quickly (touch): poll the count
+    // instead of a fixed sleep (批2 review F6 — wall-clock sleeps flake on
+    // a loaded runner).
+    let mut len = runner.in_flight_len();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while len != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        len = runner.in_flight_len();
+    }
+    assert_eq!(
+        len, 0,
+        "completed ok dispatches leave the registry: {len} entries"
+    );
+    // A FAILED dispatch STAYS for the exit reaper.
+    let mut registry2 = HookRegistry::new();
+    registry2.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("exit 7")),
+        )
+        .mode(HookMode::Async)
+        .allowed_env_vars(vec!["PATH".to_owned()]),
+    ));
+    let runner2 = HookRunner::new(Arc::new(registry2));
+    let _ = runner2
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    // The failed dispatch must APPEAR in the registry (poll until it does
+    // — the task stamps its failure on completion).
+    let mut len2 = runner2.in_flight_len();
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while len2 != 1 && std::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        len2 = runner2.in_flight_len();
+    }
+    assert_eq!(
+        len2, 1,
+        "a failed dispatch stays for the exit reaper: {len2} entries"
+    );
+}
+
+#[tokio::test]
 async fn test_allowed_env_vars_whitelist() {
     let env = BTreeMap::from([
         ("SHADOW_WHITELISTED".to_owned(), "visible".to_owned()),

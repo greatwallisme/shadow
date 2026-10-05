@@ -3047,6 +3047,80 @@ async fn test_serve_session_state_reports_pending_question() {
 }
 
 #[tokio::test]
+async fn test_serve_queued_text_survives_turn_completion() {
+    // Contract 029 批2修订 (third-party review SER-1): the drain's TEXT arm
+    // read the inverted return semantics of `submit_queued_text` — a queued
+    // tail-window line whose turn ran cleanly made the drain report the
+    // client "gone" and `ws_session` CLOSED the connection. With the drain
+    // semantics unified (true = gone), a queued text submission that runs
+    // to its own completion keeps the socket open and its turn is fully
+    // visible. The deterministic window: a delayed turn keeps the
+    // completion→drain path open long enough for the line to land inside
+    // the tail window (`completed` already true, stream still draining).
+    let fixture = Arc::new(Fixture::with_delayed_turns(
+        vec![
+            vec![ProviderChunk::Text {
+                text: "first turn".to_owned(),
+            }],
+            vec![ProviderChunk::Text {
+                text: "queued turn".to_owned(),
+            }],
+        ],
+        std::time::Duration::from_millis(300),
+    ));
+    let addr = fixture.spawn("queued-text").await;
+    let mut ws = connect(addr, "queued-text").await;
+    // Line 1 lands mid-turn → steers. Line 2 arrives right after the
+    // completion frame is forwarded (inside the persistence tail) → queues
+    // as the drain's Text arm input.
+    send_input(&mut ws, "start the turn").await;
+    wait_for_frame(&mut ws, |frame| frame["type"] == "turn_started").await;
+    send_input(&mut ws, "steer line").await;
+    read_to_completion_231(&mut ws).await;
+    send_input(&mut ws, "the tail line").await;
+    // THE regression face: the queued line's own turn must complete AND the
+    // connection must stay open — a second follow-up turn proves the socket
+    // survived the drain (the old bug closed it right here).
+    let queued = read_to_completion_231(&mut ws).await;
+    assert!(
+        queued.iter().any(|frame| frame["type"] == "text_delta"
+            && frame["kind"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("queued turn"))),
+        "the queued tail line ran as its own turn: {queued:?}"
+    );
+    send_input(&mut ws, "still here").await;
+    let followup = read_to_completion_231(&mut ws).await;
+    assert!(
+        followup
+            .iter()
+            .any(|frame| frame["type"] == "turn_completed"),
+        "the connection survived the drain — a later turn still completes over the SAME socket: {followup:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_ws_frame_limit_ge_validation_limit() {
+    // Contract 029 批2修订 (third-party review SER-2): the transport frame
+    // limit derives from the upload-validation caps (4 images × 5,000,000
+    // base64 chars ≈ 19 MiB > tungstenite's 16 MiB default) — a legal
+    // upload reaches `validate_upload`'s friendly error face instead of a
+    // transport protocol error. Structural pin: the configured limit is
+    // read from the same constants the validator checks.
+    assert!(
+        shadow_server::ws_max_message_bytes() >= shadow_server::ws_validation_max_message_bytes(),
+        "the transport frame cap must not sit below the upload validation cap"
+    );
+    // The historical defect shape stays dead: the transport cap must exceed
+    // the largest single-image base64 payload (the 16 MiB default was BELOW
+    // the ~19 MiB full allowance).
+    assert!(
+        shadow_server::ws_max_message_bytes() >= 4 * 5_000_000,
+        "the transport cap must cover a full 4-image upload"
+    );
+}
+
+#[tokio::test]
 async fn test_serve_post_completion_input_runs_as_turn() {
     // Contract 231 revision (2026-10-03 F-2): a user_input arriving in the
     // tail window — after the completion frame was forwarded, before the

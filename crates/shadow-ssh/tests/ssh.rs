@@ -234,6 +234,11 @@ enum Behavior {
     /// Data + close with NO exit-status frame (broken-connection path:
     /// the client must not report exit 0).
     CloseNoStatus,
+    /// Flood past the cap, then NEVER close — the immortal-producer path
+    /// (contract 127/128 批2修订, third-party review SS-N1/N2): the client
+    /// must deadline-abort inside the post-cap grace window carrying the
+    /// partial output and exit 124, not hang the 2-minute exec deadline.
+    ImmortalProducer,
 }
 
 /// Per-connection handler state for the pending `cat > path` stdin capture.
@@ -345,6 +350,14 @@ impl russh::server::Handler for MockHandler {
                 session.data(channel, &b"partial"[..])?;
                 session.eof(channel)?;
                 session.close(channel)?;
+            }
+            Behavior::ImmortalProducer => {
+                // Cap-latch then silence: flood past the cap, then keep the
+                // channel open forever (no EOF, no close — the `yes` shape).
+                let chunk = vec![b'y'; 32 * 1024];
+                for _ in 0..6 {
+                    session.data(channel, chunk.clone())?;
+                }
             }
         }
         Ok(())
@@ -619,6 +632,42 @@ async fn test_ssh_exec_close_without_status_errors() {
     assert!(
         matches!(err, SshError::Exec(ref m) if m.contains("exit status")),
         "expected Exec(no exit status), got: {err:?}"
+    );
+}
+
+/// Contract 127/128 批2修订 (third-party review SS-N1/N2): an immortal
+/// remote producer is deadline-aborted inside the post-cap grace window
+/// (~2s) — NOT the 2-minute exec deadline — carrying the collected partial
+/// output with the truncation marker and the timeout-convention exit 124
+/// (never a fake success, never a silent zero-information timeout).
+#[tokio::test]
+async fn test_ssh_exec_immortal_producer_bounded_by_grace() {
+    let port = spawn_mock(Behavior::ImmortalProducer).await;
+    let session = connect_mock(port, shadow_ssh::KnownHostsPolicy::Disabled, None)
+        .await
+        .expect("mock session connects");
+    let started = std::time::Instant::now();
+    let outcome = session
+        .exec("yes")
+        .await
+        .expect("the grace expiry returns a bounded partial outcome");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the abort rides the grace window, not the 2-minute deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        outcome.exit_code, 124,
+        "the timeout-convention exit code, never a fake success"
+    );
+    assert!(
+        outcome.output.contains(shadow_ssh::SSH_TRUNCATED_MARKER),
+        "the partial output carries the truncation marker: {} bytes",
+        outcome.output.len()
+    );
+    assert!(
+        outcome.output.contains('y'),
+        "the collected prefix survives the abort"
     );
 }
 

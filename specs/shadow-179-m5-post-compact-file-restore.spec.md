@@ -19,6 +19,12 @@ codex 无此机制、以 keep_region 原文预算替代（shadow 已有同构替
 - 触发点：仅全量与 session-memory 策略重建轮（含 auto 与 manual）完成后，
   在重建消息尾部追加恢复内容；micro 轮不触发（tail 未被重建）
 - 恢复对象：`FileState.read` 与 `FileState.modified` 的并集，按最近使用序
+  （2026-10-05 批2修订：`FileState` 另存按事件序的去重副本承载「最近使用序」——
+  `file_state_from_events` 的字典序 `sort()` 只作公告确定性面，不得作恢复顺序源
+  （第三方复审 C-2：旧实现恢复序=字典序倒序，目录前缀深的路径恒优先于真正刚读的路径）；
+  同批：live 期间 spill 产生点（`emit_outcome_results` 迭代 outcomes 处）O(1) 增量登记
+  `Spilled { path }` 进 `self.file_state.read`（第三方复审 C-5，用户定夺=产生点顺手登记，
+  非回合收尾刷新亦非 compact 前重建）——新会话自动压缩的 179 恢复从生产不可达变为即时正确）
   取最多 `POST_COMPACT_RESTORE_MAX_FILES = 5` 个
 - 恢复形态：逐文件一条 user 消息，头部
   `Contents of <path> (restored after compaction):` 加文件正文，经
@@ -56,6 +62,10 @@ codex 无此机制、以 keep_region 原文预算替代（shadow 已有同构替
 - 不在 micro 轮注入恢复消息
 - 恢复内容禁止绕过 shadow-sanitize 数据边界包裹
 - 恢复面禁止实现为一次性内部请求（恢复消息随主会话请求正常收发）
+- [2026-10-05 批2修订] 恢复顺序禁止以字典序为源（最近使用序=事件序副本；
+  公告文本可另用排序副本保 118 确定性，两副本各归其位）
+- [2026-10-05 批2修订] file_state 的 live 增量登记禁止在回合收尾整体刷新或
+  compact 前全量重建（定夺=spill 产生点 O(1) 登记，零重建零扫描）
 
 ## 完成条件
 

@@ -438,6 +438,47 @@ fn test_rewind_skips_missing_blob() {
     assert_eq!(std::fs::read(&kept).expect("read"), b"recoverable");
 }
 
+#[test]
+fn test_rewind_skips_malformed_hash_no_traversal() {
+    // Contract 193 批2修订 (third-party review FH-1): a tampered/corrupted
+    // session's checkpoint entry can carry an arbitrary hash — an absolute
+    // path or a `..`-bearing name joins the pool path verbatim and reads
+    // ANY file to write ANYWHERE. The read-side gate refuses every
+    // non-blob-name hash as MISSING_BLOB; the target file stays untouched.
+    let fixture = Fixture::new();
+    let secret = fixture.dir.path().join("secret.txt");
+    std::fs::write(&secret, "sensitive bytes").expect("writes the secret");
+    let target = checkpoint_event(
+        4,
+        vec![FileCheckpointEntry {
+            path: "src/escape.rs".to_owned(),
+            hash: Some(secret.to_string_lossy().to_string()),
+            mode: Some(0o644),
+        }],
+    );
+    let (target_entries, witnessed) = FileHistory::rewind_plan(&[target], 4);
+    let report = fixture.engine.restore(&target_entries, &witnessed);
+    assert_eq!(
+        report.restored.len(),
+        0,
+        "the traversal entry restores nothing: {report:?}"
+    );
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(
+        report.skipped[0].reason,
+        super::skip_labels::MISSING_BLOB,
+        "the skip names the blob rule, not a panic"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret).expect("the secret survives"),
+        "sensitive bytes"
+    );
+    assert!(
+        !fixture.dir.path().join("src/escape.rs").exists(),
+        "no file landed at the injected path"
+    );
+}
+
 fn checkpoint_event(seq: u64, entries: Vec<FileCheckpointEntry>) -> Event {
     Event {
         seq,

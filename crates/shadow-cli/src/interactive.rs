@@ -550,7 +550,18 @@ async fn build_agent(
         builtin_registry()
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let rules = crate::load_rules(&cwd, config.as_ref())?;
+    // Contract 042 批2修订: the project rules layer respects the trust gate —
+    // untrusted `allow` entries strip (tightening-only), reported via the
+    // agent-warnings face.
+    let project_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let (rules, stripped_allows) = crate::load_rules_gated(&cwd, config.as_ref(), project_trusted)?;
+    for (file, entry) in &stripped_allows {
+        crate::run::report_agent_spec_warnings(&[format!(
+            "rules file {file}: allow rule `{entry}` ignored (project is untrusted; only tightening rules load)"
+        )]);
+    }
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
     let (custom_specs, agent_warnings) = crate::run::discover_agent_specs_for_profile(
@@ -6155,9 +6166,11 @@ async fn submit_route(
                             // own forwarder from the loop-owned channel.
                             if watcher_supported && let Some(tx) = additional_signal_tx {
                                 let tx = tx.clone();
-                                let (rx, stop) = crate::reload::spawn_extension_reload_watcher(
-                                    outcome.dir.clone(),
-                                );
+                                let (rx, stop) =
+                                    crate::reload::spawn_extension_reload_watcher_tuned(
+                                        outcome.dir.clone(),
+                                        true,
+                                    );
                                 additional_watcher_stops.push(stop);
                                 tokio::spawn(async move {
                                     let mut rx = rx;
@@ -11613,7 +11626,9 @@ mod tests {
         // `--no-approve` reaches the interactive assembly: a would-ask bash
         // command is denied instead of silently auto-approved (contract 052).
         let cwd = std::env::current_dir().unwrap_or_default();
-        let rules = crate::load_rules(&cwd, None).expect("rules load");
+        let rules = crate::load_rules_gated(&cwd, None, true)
+            .expect("rules load")
+            .0;
         let context = Arc::new(crate::run::gated_context(
             std::env::temp_dir(),
             true,

@@ -62,7 +62,11 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   0=空前缀为既有测试钉死的先例）——子会话前缀止于该快照、不含该回合对话，父文件不动，
   新会话成为活动会话；该回合原 prompt 文本（快照后继的 UserPrompt）回填可再编辑（CC 同型）
 - 文件回退：对目标 `FileCheckpoint` 逐路径恢复——`hash` 有值且当前内容不同则从 blob 拷回并按 `mode`
-  恢复权限；`hash` 为 None 且该路径在本会话后续快照中出现过（见证出生）则删除；两条都不满足则跳过
+  恢复权限；`hash` 为 None 且该路径在本会话后续快照中出现过（见证出生）则删除；两条都不满足则跳过。
+  2026-10-05 批2修订：读侧 hash 形状校验前置（第三方复审 FH-1）——`hash` 非 blob 名
+  （`is_blob_name` 不中：绝对路径/含路径分隔符/`..`）的条目按「blob 缺失」同款跳过并计数，
+  `blob_path` 不接受单 component 之外的形态；畸形会话文件（本地信任面）不得成为
+  「读任意文件→写任意位置」的路径穿越通道
 - 恢复安全：执行任何恢复前先追加一条 `FileCheckpoint { source: "restore" }` 记录当前态
   （恢复本身可撤销，codex-rewind 地板规则）；symlink/hardlink/非常规文件跳过并计数；
   blob 缺失跳过并计数；结束输出 restored/deleted/skipped 计数 notice

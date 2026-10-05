@@ -213,7 +213,37 @@ async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> im
     // handler only performs the protocol upgrade. The session-wide seq
     // counter travels with the state so every connection — including
     // reconnects — draws from the same session order (contract 123).
-    ws.on_upgrade(move |socket| ws_session(socket, state))
+    // Contract 029 批2修订 (third-party review SER-2): the transport frame /
+    // message limits derive from the upload-validation cap — the validator
+    // accepts a ≈19 MiB text message (4 × 5 MB base64), which exceeds
+    // tungstenite's 16 MiB default FRAME cap; a legal upload would die at
+    // the transport layer before the friendly validation error ever fires.
+    ws.max_frame_size(ws_max_message_bytes())
+        .max_message_size(ws_max_message_bytes())
+        .on_upgrade(move |socket| ws_session(socket, state))
+}
+
+/// The WS transport limit in bytes, DERIVED from the upload-validation caps
+/// (one `UserInputImage` message at the full validator allowance must fit in
+/// one message; the JSON envelope adds headroom). The single source for the
+/// `ws_handler` configuration and the structural guard test.
+#[must_use]
+pub fn ws_max_message_bytes() -> usize {
+    ws_validation_max_message_bytes() + 256 * 1024
+}
+
+/// The largest `ClientMessage` payload the upload validator can ACCEPT (the
+/// JSON envelope around 4 max-size base64 images; base64's 4/3 expansion
+/// rides `UPLOAD_MAX_BYTES.div_ceil(3) * 4` exactly as the validator gates).
+#[must_use]
+pub fn ws_validation_max_message_bytes() -> usize {
+    let max_base64_len = UPLOAD_MAX_BYTES.div_ceil(3) * 4;
+    UPLOAD_MAX_COUNT
+        .saturating_mul(max_base64_len)
+        .saturating_add(
+            "\"type\":\"user_input_image\",\"text\":\"\",\"images\":[{\"media_type\":\"image/png\",\"data_base64\":\"\"}]".len(),
+        )
+        .saturating_add(4 * 96)
 }
 
 /// Client-to-server message envelope.
@@ -446,7 +476,7 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // (2026-09-11 review fix: the serial-era semantics,
                         // no silent busy-drops).
                         let mut queued = Vec::new();
-                        if !submit_queued_text(&mut socket, &state, &text, Vec::new(), &mut queued)
+                        if submit_queued_text(&mut socket, &state, &text, Vec::new(), &mut queued)
                             .await
                             || !drain_queued_submissions(&mut socket, &state, &mut queued).await
                         {
@@ -576,7 +606,7 @@ async fn handle_image_input(
 ) -> bool {
     match validate_upload(&images) {
         Err(reason) => !emit_error(socket, state, "invalid_prompt", &reason).await,
-        Ok(decoded) => !submit_queued_text(socket, state, text, decoded, queued).await,
+        Ok(decoded) => submit_queued_text(socket, state, text, decoded, queued).await,
     }
 }
 
@@ -826,7 +856,7 @@ async fn drain_queued_submissions(
         index += 1;
         let gone = match submission {
             QueuedSubmission::Text(text) => {
-                submit_queued_text(socket, state, &text, Vec::new(), queued).await
+                !submit_queued_text(socket, state, &text, Vec::new(), queued).await
             }
             QueuedSubmission::Image(text, images) => {
                 handle_image_input(socket, state, &text, images, queued).await
@@ -842,7 +872,10 @@ async fn drain_queued_submissions(
 
 /// One queued submission's submit-and-forward pass (the text face): the
 /// forward loop keeps reading the socket concurrently, so a park inside a
-/// QUEUED turn is answerable exactly like the first one.
+/// QUEUED turn is answerable exactly like the first one. Returns `true`
+/// when the socket is gone (contract 029 批2修订, third-party review SER-1:
+/// the drain's text arm previously read the INVERTED semantics and closed
+/// the connection after every queued text turn completed).
 async fn submit_queued_text(
     socket: &mut WebSocket,
     state: &ServeState,
@@ -851,9 +884,9 @@ async fn submit_queued_text(
     queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match state.driver.try_submit(text, images).await {
-        Ok(mut stream) => forward_stream_and_answers(socket, state, &mut stream, queued).await,
+        Ok(mut stream) => !forward_stream_and_answers(socket, state, &mut stream, queued).await,
         Err(submit_error) => {
-            emit_error(socket, state, submit_error.kind(), submit_error.message()).await
+            !emit_error(socket, state, submit_error.kind(), submit_error.message()).await
         }
     }
 }

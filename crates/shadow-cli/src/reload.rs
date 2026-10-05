@@ -347,24 +347,37 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
     // ---- apply: permission model (manual face only) ---------------------
     if permission_changed {
         match (&fresh_config, face.tool_context.permission.as_ref()) {
-            (Some(config), Some(gate)) => match crate::load_rules(&cwd, Some(config)) {
-                Ok(rules) => {
-                    let model = crate::permission_model(
-                        face.no_approve,
-                        mode_string(face.runtime_mode),
-                        rules,
-                    );
-                    gate.swap_model(model);
+            (Some(config), Some(gate)) => {
+                // Contract 042 批2修订: the trust gate rides the reload too —
+                // the session's trust determination (the config gate, not a
+                // re-read of env) keeps untrusted `allow` entries stripped.
+                let trusted = fresh_config
+                    .as_ref()
+                    .is_some_and(shadow_config::Config::project_trusted);
+                match crate::load_rules_gated(&cwd, Some(config), trusted) {
+                    Ok((rules, stripped)) => {
+                        for (file, entry) in &stripped {
+                            outcome.warnings.push(format!(
+                                "rules file {file}: allow rule `{entry}` ignored (project is untrusted; only tightening rules load)"
+                            ));
+                        }
+                        let model = crate::permission_model(
+                            face.no_approve,
+                            mode_string(face.runtime_mode),
+                            rules,
+                        );
+                        gate.swap_model(model);
+                    }
+                    Err(error) => {
+                        outcome.warnings.push(format!(
+                            "permission reload skipped; rules files kept: {error}"
+                        ));
+                        // A skipped class keeps the round dirty: the baseline
+                        // does not advance, so a retry re-runs this arm.
+                        config_apply_clean = false;
+                    }
                 }
-                Err(error) => {
-                    outcome.warnings.push(format!(
-                        "permission reload skipped; rules files kept: {error}"
-                    ));
-                    // A skipped class keeps the round dirty: the baseline
-                    // does not advance, so a retry re-runs this arm.
-                    config_apply_clean = false;
-                }
-            },
+            }
             (Some(_), None) => {
                 outcome
                     .warnings
@@ -527,11 +540,31 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
 /// never applies them (the security gate keeps the privileged classes
 /// manual-only). Paths outside `cwd` (the global trees) are never observed
 /// — the watch root is the project directory, a documented v1 limit.
+///
+/// Contract 232 批2修订 (third-party review NEW-1): for an ADDITIONAL-root
+/// watcher the root's own instruction documents (`AGENTS.md` / `CLAUDE.md`
+/// at depth zero) also count — the additional-root watcher exists precisely
+/// so an edited AGENTS.md reaches the prompt (232 revision 2026-10-03);
+/// the old predicate filtered them, freezing the additional layer at
+/// `/add-dir` time. The session-root watcher keeps the narrowed shape
+/// (`admit_root_docs = false`).
 #[must_use]
-pub(crate) fn watcher_relevant_path(cwd: &std::path::Path, path: &std::path::Path) -> bool {
+pub(crate) fn watcher_relevant_path(
+    cwd: &std::path::Path,
+    path: &std::path::Path,
+    admit_root_docs: bool,
+) -> bool {
     let Ok(relative) = path.strip_prefix(cwd) else {
         return false;
     };
+    if admit_root_docs
+        && matches!(
+            relative.as_os_str().to_str(),
+            Some("AGENTS.md" | "CLAUDE.md")
+        )
+    {
+        return true;
+    }
     if relative == std::path::Path::new("shadow.toml")
         || relative == std::path::Path::new(".shadow.local").join("shadow.toml")
     {
@@ -573,6 +606,17 @@ impl WatcherStop {
 pub(crate) fn spawn_extension_reload_watcher(
     cwd: std::path::PathBuf,
 ) -> (tokio::sync::mpsc::UnboundedReceiver<()>, WatcherStop) {
+    spawn_extension_reload_watcher_tuned(cwd, false)
+}
+
+/// [`spawn_extension_reload_watcher`] with the additional-root face
+/// (contract 232 批2修订, third-party review NEW-1): `admit_root_docs`
+/// widens the relevance predicate to the root's own AGENTS.md/CLAUDE.md —
+/// the additional-root watcher's whole point.
+pub(crate) fn spawn_extension_reload_watcher_tuned(
+    cwd: std::path::PathBuf,
+    admit_root_docs: bool,
+) -> (tokio::sync::mpsc::UnboundedReceiver<()>, WatcherStop) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = WatcherStop::default();
     let flag = std::sync::Arc::clone(&stop.0);
@@ -594,7 +638,7 @@ pub(crate) fn spawn_extension_reload_watcher(
                     if flag.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    if watcher_relevant_path(&cwd, &path) && tx.send(()).is_err() {
+                    if watcher_relevant_path(&cwd, &path, admit_root_docs) && tx.send(()).is_err() {
                         return;
                     }
                 }
@@ -1554,40 +1598,64 @@ mod tests {
         let cwd = Path::new("/w");
         assert!(watcher_relevant_path(
             cwd,
-            Path::new("/w/.shadow/skills/x/SKILL.md")
+            Path::new("/w/.shadow/skills/x/SKILL.md"),
+            false
         ));
         assert!(!watcher_relevant_path(
             cwd,
-            Path::new("/w/.shadow/skills/x/other.md")
+            Path::new("/w/.shadow/skills/x/other.md"),
+            false
         ));
         assert!(watcher_relevant_path(
             cwd,
-            Path::new("/w/.shadow/agents/digger.md")
+            Path::new("/w/.shadow/agents/digger.md"),
+            false
         ));
         assert!(!watcher_relevant_path(
             cwd,
-            Path::new("/w/.shadow/agents-x/digger.md")
+            Path::new("/w/.shadow/agents-x/digger.md"),
+            false
         ));
-        assert!(watcher_relevant_path(cwd, Path::new("/w/shadow.toml")));
         assert!(watcher_relevant_path(
             cwd,
-            Path::new("/w/.shadow.local/shadow.toml")
+            Path::new("/w/shadow.toml"),
+            false
         ));
-        assert!(!watcher_relevant_path(cwd, Path::new("/w/other.toml")));
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/.shadow.local/shadow.toml"),
+            false
+        ));
         assert!(!watcher_relevant_path(
             cwd,
-            Path::new("/w/docs/agents/design.md")
+            Path::new("/w/other.toml"),
+            false
         ));
         assert!(!watcher_relevant_path(
             cwd,
-            Path::new("/w/node_modules/pkg/SKILL.md")
+            Path::new("/w/docs/agents/design.md"),
+            false
         ));
-        assert!(!watcher_relevant_path(cwd, Path::new("/w/src/main.rs")));
-        assert!(!watcher_relevant_path(cwd, Path::new("/w/README.md")));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/node_modules/pkg/SKILL.md"),
+            false
+        ));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/src/main.rs"),
+            false
+        ));
+        assert!(!watcher_relevant_path(
+            cwd,
+            Path::new("/w/README.md"),
+            false
+        ));
         // Outside the watch root: never relevant.
         assert!(!watcher_relevant_path(
             cwd,
-            Path::new("/elsewhere/shadow.toml")
+            Path::new("/elsewhere/shadow.toml"),
+            false
         ));
     }
 
@@ -1859,6 +1927,38 @@ mod tests {
         assert!(
             manual.applied_config_text.is_some(),
             "a clean apply adopts the applied text"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_additional_root_agents_edit_triggers_auto_reload() {
+        // Contract 232 批2修订 (third-party review NEW-1): an additional
+        // root's watcher admits its own AGENTS.md / CLAUDE.md — editing the
+        // document SIGNALS through the REAL watcher chain (spawn → Debounced
+        // Watcher → predicate → channel), the auto round then recomposes the
+        // additional layer. The old predicate filtered instruction docs so
+        // the signal never fired (the /add-dir promise dead); the spec
+        // scenario test bypassed the predicate and shipped green.
+        let (root, _guard) = temp_root();
+        write(&root.join("AGENTS.md"), "ADDITIONAL v1\n");
+        let (mut rx, _stop) = spawn_extension_reload_watcher_tuned(root.clone(), true);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        write(&root.join("AGENTS.md"), "ADDITIONAL v2\n");
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the additional-root AGENTS.md edit signals within the debounce window")
+            .expect("the detection channel stays open");
+        // The session-root watcher (admit=false) keeps the narrowed shape:
+        // the same edit signals nothing.
+        let (root2, _guard2) = temp_root();
+        write(&root2.join("AGENTS.md"), "SESSION v1\n");
+        let (mut rx2, _stop2) = spawn_extension_reload_watcher(root2.clone());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        write(&root2.join("AGENTS.md"), "SESSION v2\n");
+        let quiet = tokio::time::timeout(std::time::Duration::from_millis(1500), rx2.recv()).await;
+        assert!(
+            quiet.is_err() || quiet.as_ref() == Ok(&None),
+            "the session-root watcher keeps the 228 narrowing (AGENTS.md alone is not a signal)"
         );
     }
 

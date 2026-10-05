@@ -79,7 +79,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### 允许修改
 - crates/shadow-core/src/tooling/mod.rs（collect_child_output 期限权威+收割储备 + SandboxGate
-  调用点接线 + 测试）
+  调用点接线 + 测试；2026-10-05 批2修订：POST_CAP_GRACE 单源在此或 protocol 导出面）
+- crates/shadow-ssh/src/lib.rs（2026-10-05 批2修订：exec 收流循环宽限臂 + 超时
+  部分输出错误面 + 测试，第三方复审 SS-N1/N2）
 - crates/shadow-core/src/tools/mod.rs（SandboxGate trait 签名增 timeout 参数）
 - crates/shadow-sandbox/src/lib.rs（CoreSandboxGate 接线 run_with_timeout + 排空语义 + 测试）
 - crates/shadow-sandbox/tests/sandbox.rs（守卫四面三向 + gate 期限注入 + 收割期限组杀测试）
@@ -92,6 +94,11 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 - 不允许 cap 锁存即 kill 子进程（必须排空到自然结束；杀灭只能经运行超时路径）
 - 不允许 truncated 时一律 success=false（自然结束的截断必须保留真实 exit/success）
 - 不允许任何无超时的排空或收割路径（EOF 后 `child.wait()` 必须受 `timeout_at` 期限约束）
+- [2026-10-05 批2修订] 不允许任何收流面在 cap 锁存后无宽限挂满整个 tool 期限
+  （128 R9 修订明文；第三方复审 SS-N1/N2 实证 ssh `exec` 是家族里唯一残留：
+  远端 `yes` 类不朽生产者挂满 2min EXEC_TIMEOUT 且超时丢弃已收集的部分输出）——
+  ssh `exec` 补 `POST_CAP_GRACE` 宽限臂（常数自 protocol/core 单源引入，
+  不在本 crate 自建）+ 超时返回携带部分输出的错误面（marker 标注进工具错误面）
 - 不允许内层期限迟于或等于外层 drop 触发（必须预留 `REAP_RESERVE` 收割储备）
 - 不允许收集面使用固定常量期限（gate exec 必须经参数注入 `ctx.timeout` 期限）
 - 不允许 hooks 或 lua 保留裸 `wait_with_output` / 无 cap 的 `read_to_end` 收集面

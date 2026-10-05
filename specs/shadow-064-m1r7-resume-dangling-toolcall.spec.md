@@ -19,6 +19,15 @@ estimate: 1d
 （同进程下一轮 prune unsent）是有效的，但持久化后的悬挂事件在跨进程 resume 时无任何净化路径。本合约在
 消息重建层净化悬挂调用——正常（全解析）resume 的 wire 前缀逐字节不变，悬挂段不进入续轮请求。
 
+[2026-10-05 批2修订]（第三方复审 core-agent N1/N2/N3，同族三面一并入本约）：
+(1) post_tool_use feedback 事件（`HookContextInjected`）不得落在批内多个 `ToolResult` 事件**中间**
+——恢复重建经 `injected_reminder_text` 把它还原成 user 消息会拆散 064 配对（`well_formed_tool_pairs`
+只认连续 tool 段）。发射点改为批尾统一浮出（live 语义不变：feedback 仍附加进对应 tool_result 正文，
+事件面只作恢复面输入，批尾浮出与 live 前缀字节一致）。(2) pre_tool_use rewrite 的重发
+`ToolCall` 事件在恢复面按已解决 call_id 覆盖参数（live 语义=rewrite 版生效），重建不得产出
+重复 call_id（provider 400 + 前缀分叉面）。(3) 被拒 call 的 tool_result 消息 push 与事件发射
+同用 `original_order` 排序——live 消息序与恢复消息序一个形状，HashMap 迭代序不得进入任何持久化面。
+
 ## 已定决策
 
 - 修复点在 `reconstruct_messages`（shadow-cli/src/run.rs）：收集会话中所有被 `ToolResult` 事件解析的 call_id 集合；
@@ -38,10 +47,16 @@ estimate: 1d
 ## 边界
 
 ### 允许修改
-- crates/shadow-cli/src/run.rs（`reconstruct_messages` 及 `flush_assistant` 辅助函数与其测试）
+- crates/shadow-cli/src/run.rs（`reconstruct_messages` 及 `flush_assistant` 辅助函数与其测试；
+  2026-10-05 批2修订：`push_tool_call`/`well_formed_tool_pairs`/`resolved_call_ids` 恢复面
+  一并入约——rewrite 覆盖与配对不变量都在此面）
 
 ### 禁止做
 - 不改变 `prune_orphaned_tool_calls` 只清 unsent 的语义（冻结前缀不可变，055 前缀稳定第一法则）
+- [2026-10-05 批2修订] 不把批内 hook feedback 事件夹在任何 ToolResult 事件中间发射
+  （批尾浮出单点，恢复面与 live 面一个序）
+- [2026-10-05 批2修订] 恢复面不得产出重复 call_id 的 assistant_tool_calls（rewrite
+  以覆盖参数语义收口；事件序去重只在重建层，JSONL 已持久化行不改写）
 - 不删除/改写 JSONL 中已持久化的悬挂 ToolCall 事件（审计完整性；净化只在消息重建层）
 - 不改变正常（全解析）resume 的 wire 前缀字节（缓存命中不回归）
 - 不在 provider / agent loop / rollout 层加特判或新过滤逻辑

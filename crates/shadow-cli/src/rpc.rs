@@ -245,13 +245,25 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     };
     let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let rules = match crate::load_rules(&cwd, config.as_ref()) {
-        Ok(rules) => rules,
-        Err(e) => {
-            crate::err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
+    // Contract 042 批2修订: the project rules layer respects the trust gate —
+    // untrusted `allow` entries strip (tightening-only), reported via the
+    // agent-warnings face.
+    let rules_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let (rules, stripped_allows) =
+        match crate::load_rules_gated(&cwd, config.as_ref(), rules_trusted) {
+            Ok((rules, stripped)) => (rules, stripped),
+            Err(e) => {
+                crate::err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
+    for (file, entry) in &stripped_allows {
+        crate::run::report_agent_spec_warnings(&[format!(
+            "rules file {file}: allow rule `{entry}` ignored (project is untrusted; only tightening rules load)"
+        )]);
+    }
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
     let rpc_project_trusted = config

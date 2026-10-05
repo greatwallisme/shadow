@@ -175,6 +175,14 @@ pub struct Rewakes {
 /// snapshots cheap (2026-09-23 audit fix).
 pub const REWAKE_RECORD_CAP: usize = 256;
 
+/// The in-flight registry cap (contract 013 批2修订, third-party review
+/// NF-2): the same drop-oldest discipline as [`REWAKE_RECORD_CAP`]. A
+/// long-lived serve session used to grow the registry one entry per async
+/// dispatch with no removal — the reaper only needs the most recent
+/// failure/cancel signals, and completed `ok` dispatches leave on
+/// completion anyway.
+pub const IN_FLIGHT_CAP: usize = 256;
+
 /// Appends `record` to the shared store, dropping the oldest entries past
 /// [`REWAKE_RECORD_CAP`].
 pub(crate) fn push_rewake_record(store: &Mutex<Vec<RewakeRecord>>, record: RewakeRecord) {
@@ -482,8 +490,13 @@ impl HookRunner {
         };
         let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
+        let in_flight = Arc::clone(&self.in_flight);
         // Register the dispatch in the in-flight registry (contract 184 F4
-        // revision) so the exit reaper can observe / cancel it.
+        // revision) so the exit reaper can observe / cancel it. Bounded
+        // (contract 013 批2修订, third-party review NF-2): past
+        // [`IN_FLIGHT_CAP`] the oldest entry drops — the reaper's
+        // failure-carrying face keeps the most recent signals; a long-lived
+        // serve session no longer grows the registry one entry per dispatch.
         let label = execution_label_of(hook);
         let done: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         if let Ok(mut flights) = self.in_flight.lock() {
@@ -492,6 +505,10 @@ impl HookRunner {
                 event,
                 done: Arc::clone(&done),
             });
+            if flights.len() > IN_FLIGHT_CAP {
+                let overflow = flights.len() - IN_FLIGHT_CAP;
+                flights.drain(..overflow);
+            }
         }
         tokio::spawn(async move {
             let outcome = match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
@@ -515,6 +532,19 @@ impl HookRunner {
             if let Ok(mut slot) = done.lock() {
                 *slot = Some(outcome.clone());
             }
+            // Contract 013 批2修订 (third-party review NF-2): a completed
+            // "ok" dispatch leaves the registry — it carries no signal the
+            // exit reaper needs (only failures / cancels ride out), so
+            // keeping it was pure unbounded growth. A failed / timed-out
+            // dispatch STAYS (the reaper must see it at exit).
+            if outcome == "ok"
+                && let Ok(mut flights) = in_flight.lock()
+                && let Some(index) = flights
+                    .iter()
+                    .position(|flight| std::sync::Arc::ptr_eq(&flight.done, &done))
+            {
+                flights.remove(index);
+            }
             if let Some(sink) = rewake_sink {
                 push_rewake_record(
                     &sink,
@@ -526,6 +556,16 @@ impl HookRunner {
                 );
             }
         });
+    }
+
+    /// The live in-flight count (contract 013 批2修订 guard): the bounded
+    /// registry is observable without exposing the entries.
+    #[must_use]
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// The exit reaper (contract 184 F4 revision, claude-code

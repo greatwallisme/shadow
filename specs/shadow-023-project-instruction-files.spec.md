@@ -88,6 +88,16 @@ satisfies: [REQ-SHADOW-024]
 
 ### Rule: precedence — 优先级
 
+场景: 追加层收集不越过附加根域（2026-10-05 批2修订，232 追加层语义）
+  测试:
+    过滤: test_additional_layer_no_ancestor_recollect
+    层级: 集成
+  假设 附加目录位于主仓库的兄弟子目录
+  当 附加层经 `discover_project_context(root, …)` 组装
+  那么 收集只在附加根本身域内（不重收主链已有的祖先链文档、
+    无 git 根不向上收至文件系统根）——同一文档重复注入与
+    越界注入两面封死（第三方复审 NI-1）
+
 场景: 全局小于项目小于工作区
   测试:
     过滤: test_instruction_precedence

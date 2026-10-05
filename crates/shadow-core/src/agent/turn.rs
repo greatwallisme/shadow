@@ -466,6 +466,7 @@ impl AgentLoop {
             self.task_reminder_boundary(&turn_id, &mut events).await;
         }
 
+        let turn_started_at = std::time::Instant::now();
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
@@ -489,10 +490,21 @@ impl AgentLoop {
             // request ends the turn TimedOut like any other phase, it never
             // extends the turn past the configured limit.
             Ok(Ok(())) => {
+                // Contract 200 批2修订 (third-party review C-4): the
+                // staging budget is the turn clock's REMAINDER — the whole
+                // wall clock already spent by the provider phases above.
+                // The old form handed staging a FRESH full `limit`, so a
+                // turn could legitimately run ~2× the configured ceiling.
                 let staged = if let Some(limit) = self.turn_timeout {
-                    tokio::time::timeout(limit, self.collapse_stage_at_boundary())
-                        .await
-                        .is_ok()
+                    let elapsed = turn_started_at.elapsed();
+                    match limit.checked_sub(elapsed) {
+                        Some(remaining) => {
+                            tokio::time::timeout(remaining, self.collapse_stage_at_boundary())
+                                .await
+                                .is_ok()
+                        }
+                        None => false,
+                    }
                 } else {
                     self.collapse_stage_at_boundary().await;
                     true
@@ -1395,8 +1407,6 @@ impl AgentLoop {
             // hook-text entry into the model context and the wire.
             let cleaned = shadow_sanitize::sanitize_trusted_content(reason);
             let text = format!("tool denied: {cleaned}");
-            self.messages
-                .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
             if let Some(call) = tool_calls.iter().find(|call| &call.call_id == call_id) {
                 denied_results.push((
                     call.original_order,
@@ -1407,7 +1417,22 @@ impl AgentLoop {
                 ));
             }
         }
+        // Contract 064 批2修订 (third-party review N3): the events emit in
+        // `original_order`. The tool_result MESSAGES must land in the same
+        // order — the old HashMap-iteration message order forked the live
+        // prefix from the resume-rebuilt prefix whenever a denied call sat
+        // after a surviving one in the announcement order. The messages push
+        // here (before the survivors execute), matching the event emission
+        // position of the denials. The sort sits BEFORE both loops: the
+        // source vec is built from a HashMap iteration (per-process random
+        // order), so leaving the order to the consumers would make the
+        // event stream itself nondeterministic (批2 review F1).
         denied_results.sort_by_key(|(order, _, _, _, _)| *order);
+
+        for (_, call_id, _, _, text) in &denied_results {
+            self.messages
+                .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
+        }
         for (_, call_id, tool_name, ok, text) in denied_results {
             self.emit_event(
                 events,
@@ -2068,6 +2093,11 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         outcomes: &[crate::tools::ToolCallOutcome],
     ) {
+        // Contract 064 批2修订: post_tool_use feedback records collect here
+        // and float after the batch's last ToolResult (third-party review
+        // N1 — an interleaved record splits the reconstructed tool-run
+        // adjacency on resume).
+        let mut feedback_records: Vec<String> = Vec::new();
         for outcome in outcomes {
             let tool_name = tool_calls
                 .iter()
@@ -2116,20 +2146,17 @@ impl AgentLoop {
                     // the live shape stays the tool-attached one — the
                     // recorded divergence). Zero wire change: the event kind
                     // exists since v10.
-                    self.emit_event_unhooked(
-                        events,
-                        Event {
-                            seq: next_seq(events),
-                            ts: self.clock.now(),
-                            turn_id: turn_id.to_owned(),
-                            kind: EventKind::HookContextInjected {
-                                hook: "post_tool_use".to_owned(),
-                                event: "post_tool_use".to_owned(),
-                                content: wrapped.clone(),
-                            },
-                            origin: None,
-                        },
-                    );
+                    // Contract 064 批2修订 (third-party review N1): the
+                    // record floats to the END of the batch instead of
+                    // interleaving here — a record emitted between the
+                    // batch's ToolResult events replays on resume as a user
+                    // message BETWEEN two tool messages, which cuts the
+                    // assistant's remaining calls behind the pairing
+                    // invariant's take_while("tool") adjacency. Live wire
+                    // bytes unchanged (the feedback still rides the tool
+                    // result body it belongs to; the record's position only
+                    // feeds the resume/audit replay face).
+                    feedback_records.push(wrapped.clone());
                     Some(wrapped)
                 }
                 _ => None,
@@ -2261,6 +2288,48 @@ impl AgentLoop {
                 }
             };
             self.messages.push(message);
+            // Contract 179 批2修订 (third-party review C-5, user decision):
+            // the spill point REGISTERS the path — a `Spilled` reference
+            // means the result body lives in a file the model may re-open
+            // after compaction, so the path joins `file_state.read` right
+            // here where it is already in hand (O(1), dedup via the slot's
+            // set semantics; no turn-end rescan, no compact-time rebuild).
+            // This is what makes the 179 post-compact restore reachable for
+            // fresh sessions — the state no longer stays frozen at the
+            // resume-assembly snapshot.
+            if let shadow_protocol::ToolResultRef::Spilled { path } = &outcome.reference {
+                // The registration keeps the ENCODED URL — the restore read
+                // side decodes through the same `file_url_path` single
+                // source (`uri.rs`), so percent-encoded project paths
+                // (spaces, `#`, `%`) stay readable. Stripping the scheme
+                // here would leave a half-decoded string that neither face
+                // can read (批2 review F2).
+                let file_path = path.to_owned();
+                if !self.file_state.read.contains(&file_path) {
+                    self.file_state.read.push(file_path);
+                }
+            }
+        }
+        // The batch's feedback records float here, AFTER every ToolResult
+        // event: the resume reconstruction replays each record as a tail
+        // user message after the run's tool messages (the live assembly
+        // order), never between two tool messages (contract 064 批2修订,
+        // third-party review N1).
+        for record in feedback_records {
+            self.emit_event_unhooked(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::HookContextInjected {
+                        hook: "post_tool_use".to_owned(),
+                        event: "post_tool_use".to_owned(),
+                        content: record,
+                    },
+                    origin: None,
+                },
+            );
         }
     }
 

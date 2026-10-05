@@ -85,7 +85,13 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   `kind.min_session_version()` 驱动通用降级——任何新词汇事件在低于其最小
   版本的文件头中省略写入（v8/v6 的既有特形转换保留）；禁止「wire 升版但
   降级通道漏配」复发（v9 曾漏 HookFailed，会把 v9 词汇写进 v8 文件致旧
-  二进制 Corrupt）
+  二进制 Corrupt）。
+  [2026-10-05 批2修订] omission 滤波必须覆盖**全部返回路径**（第三方复审
+  PR-1）：pre-v6 头（`header_version < 6`）走 pass-2 整块降级分支时同样过
+  `min_session_version() <= header_version` 滤波——旧实现滤波只写在 v≥6
+  早退分支，v1..=5 文件可被写入 HookFailed(9)/Compaction(7)/LuaRunReport(27)
+  等全部新词汇行，旧读者 Corrupt（即 F9 要防的面换了个分支复发）；
+  补 `consolidate_deltas_for_version(&[HookFailed], 5)` 产出为空判别测试
 - F10 [184 评审修订] 信号死亡分类：钩子进程死于信号（exit code None）一律
   是失败，stdout 上的 continue 公告不豁免退出码事实（决策公告只决定
   blocked/rewrite 语义，不把非零/缺失退出码洗白为成功）；awaited 面与

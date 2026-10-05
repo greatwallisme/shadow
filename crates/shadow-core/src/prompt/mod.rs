@@ -349,14 +349,22 @@ fn first_sentence(text: &str) -> String {
         }
         i > 0 && i < chars.len() && chars[i] == '.'
     };
+    // Contract 158 批2修订 (third-party review NF-1): the byte offset is
+    // maintained INCREMENTALLY in the same pass — the old per-terminator
+    // `chars().take(idx)` prefix sum was O(n²) over the full external
+    // description (a 16 MiB MCP description stalled assembly for minutes).
+    let mut byte_offset = 0usize;
     for (idx, ch) in chars.iter().enumerate() {
+        let ch_byte_end = byte_offset + ch.len_utf8();
         if !matches!(ch, '.' | '!' | '?') {
+            byte_offset = ch_byte_end;
             continue;
         }
         if *ch == '.' && list_mode && is_ordinal_marker(&chars, idx) {
+            byte_offset = ch_byte_end;
             continue;
         }
-        let end = char_end(trimmed, idx, *ch);
+        let end = ch_byte_end;
         // Terminal terminator: the sentence ends here.
         if idx + 1 == chars.len() {
             return trimmed[..end].to_owned();
@@ -371,16 +379,11 @@ fn first_sentence(text: &str) -> String {
                 return trimmed[..end].to_owned();
             }
         }
+        // A non-terminal terminator-shaped char (the abbreviation dot) falls
+        // through both arms — its bytes still count toward the offset.
+        byte_offset = ch_byte_end;
     }
     trimmed.to_owned()
-}
-
-/// The byte index one past the char at `char_idx` (the sentence's exclusive
-/// end in byte space), derived from the char itself so the slice boundary
-/// always lands on a char boundary.
-fn char_end(text: &str, char_idx: usize, ch: char) -> usize {
-    let prefix: usize = text.chars().take(char_idx).map(char::len_utf8).sum();
-    prefix + ch.len_utf8()
 }
 
 /// True when the '.' at `dot_idx` closes a digit run that starts a token

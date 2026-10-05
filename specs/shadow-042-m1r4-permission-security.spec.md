@@ -37,6 +37,8 @@ estimate: 2d
 - crates/shadow-cli/src/lib.rs
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/serve.rs（2026-10-05 批2修订：N2 trust 门控四装配点收齐）
+- crates/shadow-cli/src/interactive.rs（2026-10-05 批2修订：N2 trust 门控四装配点收齐）
 - crates/shadow-core/src/agent/mod.rs
 - crates/shadow-core/src/tooling/mod.rs
 
@@ -129,6 +131,15 @@ estimate: 2d
   假设 存在含 `allow = ["npm install lodash"]` 的 shadow.rules 文件
   当 经 `permission_model` 装配后发起 `npm install lodash`
   那么 决策为 `allow`
+    （2026-10-05 批2修订：本场景限**受信**项目层——第三方复审 execpolicy N2
+    定夺=未受信项目层 shadow.rules 只允许收紧规则（deny/network 生效），
+    allow 类规则剥离并进 violation 账，与 EP-1 base_url 剥离同形状；
+    敌意仓库自授 allow 的面封死，配 trust 语义判别测试）
+
+[2026-10-05 批2修订]（第三方复审 execpolicy N1）`network_endpoint` 端点抽取
+只认 URL/主机形状候选：含 `://` 的 token、`@` 后段、或最后一个非选项 token；
+带点的选项值（`curl -o out.html http://evil.com` → `out.html`）不得抢占端点——
+显式网络 deny/allow 被选项值绕过的面根除，配报告三条复现命令的判别测试。
 
 ### Rule: approval-path-functional — 审批路径可用
 

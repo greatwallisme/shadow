@@ -140,7 +140,10 @@ satisfies: [REQ-SHADOW-012]
 - crates/shadow-cli/**（interactive 路由 + watcher 武装 + T0 契约臂 + 独立命令退役）
 - crates/shadow-hooks/**（如需 core 外派发面）
 - crates/shadow-tui/**（通知行渲染如需）
-- shadow.toml.example（hooks 注释归真）
+- shadow.toml.example（hooks 注释归真；2026-10-05 批2修订：hooks 事件词汇表段落
+  改从 23 事件单源派生的表述——旧文本「12 事件/4 无生产者」与生产全面矛盾
+  （第三方复审 NF-3），并加「样例列名集合 == `HookEvent::all()`」结构守卫，
+  与 `SAMPLE_CONFIG` 字节镜像同步）
 - crates/shadow-config/CLAUDE.md、crates/shadow-commands/CLAUDE.md、crates/shadow-core/CLAUDE.md
 - specs/shadow-019、shadow-013、shadow-184、shadow-171 修订注（折叠既有 bullet）
 

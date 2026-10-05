@@ -46,6 +46,13 @@ pub const COMPACT_BASE_MAX_TOKENS: u64 = 45_000;
 /// its oldest reads (paths sort deterministically, so WHICH ones survive is
 /// stable), never conversation content.
 pub const FILE_STATE_MAX_PATHS: usize = 512;
+/// Token cap on the `[file state]` announcement text (contract 173 批2修订,
+/// third-party review C-3): the PATH count cap leaves the BYTES free — 512
+/// deep paths price ≈ 12.8k tokens and stack past the 45k base cap. The
+/// announcement truncates (deterministically: sorted copy, longest-last
+/// drop) to this bound; `CHARS_PER_TOKEN` converts with the pipeline's
+/// shared approximation.
+pub const FILE_STATE_MAX_TOKENS: u64 = 8_000;
 /// session-memory compression must preserve at least this many tokens.
 pub const SESSION_MEMORY_MIN_TOKENS: u64 = 10_000;
 /// session-memory compression must preserve at least this many messages.
@@ -939,6 +946,31 @@ impl Compactor {
     /// Anthropic mapper would forward it verbatim, an illegal role there) —
     /// then the `[u]` summary with the leading sentence, then the verbatim
     /// keep region old→new.
+    /// Fits the `[file state]` announcement inside
+    /// [`FILE_STATE_MAX_TOKENS`] (contract 173 批2修订, third-party review
+    /// C-3): the sorted views truncate longest-last — deep paths at the tail
+    /// drop first, the deterministic order keeps WHICH ones survive stable.
+    /// Both lists share the budget (modified first: the changed paths
+    /// outrank the read ones in the announcement too).
+    fn fit_file_state_text(read: &[String], modified: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut budget_tokens = FILE_STATE_MAX_TOKENS;
+        let mut fit = |paths: &[String]| -> Vec<String> {
+            let mut kept: Vec<String> = Vec::new();
+            for path in paths {
+                let cost = estimate_tokens(path) + 2; // ", " separator
+                if cost > budget_tokens {
+                    break;
+                }
+                budget_tokens -= cost;
+                kept.push(path.clone());
+            }
+            kept
+        };
+        let modified_view = fit(modified);
+        let read_view = fit(read);
+        (read_view, modified_view)
+    }
+
     fn rebuild(
         summary: &str,
         keep_region: &[ChatMessage],
@@ -948,12 +980,24 @@ impl Compactor {
     ) -> CompactionOutcome {
         let mut messages = Vec::new();
         if !file_state.read.is_empty() || !file_state.modified.is_empty() {
+            // The announcement sorts its copy (contract 118 determinism);
+            // the underlying state keeps event order for the restore walk
+            // (contract 179 批2修订 / third-party review C-2). The token cap
+            // (contract 173 批2修订 / third-party review C-3) bounds the
+            // announcement bytes: a path-count cap alone left the text free
+            // to stack deep paths past the base cap.
+            let mut sorted_read = file_state.read.clone();
+            sorted_read.sort();
+            let mut sorted_modified = file_state.modified.clone();
+            sorted_modified.sort();
+            let (read_view, modified_view) =
+                Self::fit_file_state_text(&sorted_read, &sorted_modified);
             messages.push(ChatMessage::text(
                 "system",
                 format!(
                     "[file state] read: {}\nmodified: {}",
-                    file_state.read.join(", "),
-                    file_state.modified.join(", ")
+                    read_view.join(", "),
+                    modified_view.join(", ")
                 ),
             ));
         }
@@ -1314,32 +1358,56 @@ pub fn last_compact_index(events: &[Event]) -> usize {
 /// Rebuilds a [`FileState`] from a session's persisted events (contract 110):
 /// every spilled tool result is a file the conversation actually read, so the
 /// round preserves those paths instead of forcing the model to re-probe them.
-/// Dedup is O(n) via a set and the result is sorted, so the announcement text
-/// is deterministic for any event order (contract 118). The list is capped at
-/// [`FILE_STATE_MAX_PATHS`] (contract 173 review fix): uncapped, a long
-/// session's spilled reads grow the `[file state]` announcement past the
-/// stacked-base headroom and every compaction round fails its cap assertion.
-/// `modified` has no production source in v1 and stays empty.
+/// The list keeps EVENT ORDER (first-seen position; a repeat read refreshes
+/// the path to the end — the most-recently-used semantics the restore walks
+/// reversed, contract 179 批2修订 / third-party review C-2). The
+/// ANNOUNCEMENT sorts its copy for the 118 determinism face; the restore
+/// must not inherit that sort. Capped at [`FILE_STATE_MAX_PATHS`] (contract
+/// 173 review fix): uncapped, a long session's spilled reads grow the
+/// `[file state]` announcement past the stacked-base headroom and every
+/// compaction round fails its cap assertion. `modified` has no production
+/// source in v1 and stays empty.
 #[must_use]
 pub fn file_state_from_events(events: &[Event]) -> FileState {
-    let mut read: Vec<String> = events
-        .iter()
-        .filter_map(|event| {
-            if let EventKind::ToolResult {
-                reference: shadow_protocol::ToolResultRef::Spilled { path },
-                ..
-            } = &event.kind
-            {
-                Some(path.clone())
+    // Event-order dedup with keep-last refresh: the LAST occurrence of a
+    // path defines its recency rank. A side `HashMap<String, usize>` index
+    // keeps the refresh O(1) (批2 review F3 — the position() scan made a
+    // 10k-path session ~5×10⁷ comparisons on every resume).
+    let mut read: Vec<String> = Vec::new();
+    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for event in events {
+        if let EventKind::ToolResult {
+            reference: shadow_protocol::ToolResultRef::Spilled { path },
+            ..
+        } = &event.kind
+        {
+            if let Some(&existing) = index_of.get(path) {
+                let held = read.remove(existing);
+                // Every entry after the removed one shifts left by one.
+                for position in index_of.values_mut() {
+                    if *position > existing {
+                        *position -= 1;
+                    }
+                }
+                read.push(held);
+                index_of.insert(path.clone(), read.len() - 1);
             } else {
-                None
+                index_of.insert(path.clone(), read.len());
+                read.push(path.clone());
             }
-        })
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    read.sort();
-    read.truncate(FILE_STATE_MAX_PATHS);
+        }
+    }
+    // The cap keeps the MOST RECENT entries: the head of the list is the
+    // least recent, so truncating from the FRONT drops the stale entries.
+    // Dropped paths leave the index too.
+    if read.len() > FILE_STATE_MAX_PATHS {
+        let drop = read.len() - FILE_STATE_MAX_PATHS;
+        read.drain(..drop);
+        index_of.retain(|_, position| *position >= drop);
+        for position in index_of.values_mut() {
+            *position -= drop;
+        }
+    }
     FileState {
         read,
         modified: Vec::new(),

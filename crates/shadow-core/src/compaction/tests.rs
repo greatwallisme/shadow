@@ -1073,9 +1073,11 @@ fn test_file_state_rebuilt_from_session_events() {
 
 #[test]
 fn test_file_state_from_events_dedup_deterministic() {
-    // Dedup is O(n) and order-independent: any event order yields the same
-    // sorted path list, so the announcement text is deterministic (contract
-    // 118).
+    // 批2修订 (third-party review C-2): the state keeps EVENT ORDER with
+    // keep-last dedup — the restore's most-recent-first walk reads it
+    // directly. The ANNOUNCEMENT sorts its copy (contract 118), so the two
+    // faces each stay deterministic without the restore inheriting a
+    // lexographic order.
     let spilled = |path: &str| shadow_protocol::Event {
         seq: 1,
         ts: Utc::now(),
@@ -1092,14 +1094,54 @@ fn test_file_state_from_events_dedup_deterministic() {
         },
         origin: None,
     };
-    let mut events = vec![spilled("/b"), spilled("/a"), spilled("/b")];
+    // First-seen order; the repeat read of "/b" refreshes it to the END
+    // (most recent) while "/a" keeps its earlier rank.
+    let events = vec![spilled("/b"), spilled("/a"), spilled("/b")];
     let state = super::file_state_from_events(&events);
     assert_eq!(state.read, vec!["/a".to_owned(), "/b".to_owned()]);
-    events.reverse();
-    let reversed = super::file_state_from_events(&events);
+    // The restore walk (reversed) puts the most-recently-read path first.
+    let mut restore_order = state.read.clone();
+    restore_order.reverse();
     assert_eq!(
-        state.read, reversed.read,
-        "dedup result is order-independent"
+        restore_order,
+        vec!["/b".to_owned(), "/a".to_owned()],
+        "the most-recent read comes first in the restore walk"
+    );
+}
+
+#[test]
+fn test_restore_order_follows_event_recency_not_lexical() {
+    // 批2修订判别 (third-party review C-2): a deep-path read EARLIER and a
+    // shallow-path read LATER must restore in recency order — the old
+    // sorted state made "/tmp/z…" outrank the genuinely-later "/tmp/a…"
+    // forever (the restore walked lexographic-reverse).
+    let spilled = |path: &str| shadow_protocol::Event {
+        seq: 1,
+        ts: Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: shadow_protocol::EventKind::ToolResult {
+            duration_ms: None,
+            call_id: "c".to_owned(),
+            ok: true,
+            tool_name: Some("read".to_owned()),
+            budget_kind: Some("spilled".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Spilled {
+                path: path.to_owned(),
+            },
+        },
+        origin: None,
+    };
+    let events = vec![
+        spilled("/tmp/zzz-late-alphabet.txt"),
+        spilled("/tmp/aaa-early-alphabet.txt"),
+    ];
+    let state = super::file_state_from_events(&events);
+    let mut restore = state.read.clone();
+    restore.reverse();
+    assert_eq!(
+        restore.first().map(String::as_str),
+        Some("/tmp/aaa-early-alphabet.txt"),
+        "the LAST-read path wins the restore walk regardless of its name"
     );
 }
 
@@ -1129,15 +1171,17 @@ fn test_file_state_from_events_caps_read_paths() {
         .collect();
     let state = super::file_state_from_events(&events);
     assert_eq!(state.read.len(), super::FILE_STATE_MAX_PATHS);
+    // 批2修订: the cap keeps the MOST RECENT entries — truncation drops the
+    // stale head (event order), the tail keeps the newest paths.
     assert_eq!(
         state.read.first().map(String::as_str),
-        Some("/tmp/file-0000.rs"),
-        "the sorted head survives"
+        Some("/tmp/file-0064.rs"),
+        "the stale head past the cap drops"
     );
     assert_eq!(
         state.read.last().map(String::as_str),
-        Some(format!("/tmp/file-{:04}.rs", super::FILE_STATE_MAX_PATHS - 1).as_str()),
-        "the tail past the cap drops"
+        Some(format!("/tmp/file-{:04}.rs", total - 1).as_str()),
+        "the newest read survives"
     );
 }
 

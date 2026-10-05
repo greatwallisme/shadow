@@ -631,11 +631,58 @@ impl ReconState {
     /// flush both restores the pairing and keeps the rebuilt prefix inside
     /// the shapes the provider already accepted.
     fn push_injected_user_deferred(&mut self, content: &str) {
-        if self.tool_calls.is_empty() {
+        // The run stays open past a mid-batch flush when the flushed
+        // assistant announced calls whose results have not all landed
+        // (contract 064 批2修订, third-party review N1): a feedback record
+        // recorded between two ToolResult events replayed here as a user
+        // message BETWEEN two tool messages, cutting the assistant's
+        // remaining calls behind the pairing invariant's adjacency. The
+        // pending-segment emptiness alone misses that shape — after the
+        // flush the segment IS empty while the run is still mid-flight.
+        if self.tool_calls.is_empty() && !self.tool_run_results_pending() {
             self.push_injected_user(content);
         } else {
             self.deferred_reminders.push(content.to_owned());
         }
+    }
+
+    /// True when the last flushed assistant message announced calls that
+    /// still lack their tool messages (the mid-batch flush face of an open
+    /// tool run).
+    fn tool_run_results_pending(&self) -> bool {
+        let Some(last) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
+        else {
+            return false;
+        };
+        // Everything between that assistant message and the end of the
+        // rebuilt history so far must be consecutive tool messages; a gap
+        // (a non-tool message, or an announced id with no tool message
+        // after the flush) means the run's results are still landing.
+        let calls: std::collections::HashSet<&str> = last
+            .tool_calls
+            .as_ref()
+            .expect("checked by caller find")
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect();
+        let mut answered: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for message in self.messages.iter().rev() {
+            if message.role == "tool" {
+                if let Some(id) = message.tool_call_id.as_deref() {
+                    answered.insert(id);
+                }
+                continue;
+            }
+            if std::ptr::eq(message, last) {
+                break;
+            }
+            return false;
+        }
+        calls.iter().any(|id| !answered.contains(id))
     }
 
     /// Surfaces the reminders a closed tool run deferred (tail user
@@ -997,12 +1044,23 @@ pub(crate) fn bash_exec_replay_text(
 /// Appends one model-requested invocation to the pending assistant segment
 /// (contract 002 tool loop): the OpenAI-compatible wire shape is pinned here
 /// so the announcement cannot drift from what the adapters translate.
+/// A repeated call id within the same segment is the pre_tool_use hook
+/// rewrite's follow-up event (contract 163 F3) — it OVERRIDES the announced
+/// arguments with the form the event stream last announced for the id (the
+/// live store's announcement keeps the PRE-rewrite arguments; the rewrite
+/// covers the event-recorded input the resume face replays) instead of
+/// appending a duplicate that the provider rejects as a duplicate id
+/// (contract 064 批2修订, third-party review N2).
 fn push_tool_call(
     tool_calls: &mut Vec<shadow_provider::ToolCall>,
     call_id: &str,
     tool_name: &str,
     arguments: &serde_json::Value,
 ) {
+    if let Some(existing) = tool_calls.iter_mut().find(|call| call.id == call_id) {
+        existing.function.arguments = arguments.to_string();
+        return;
+    }
     tool_calls.push(shadow_provider::ToolCall {
         id: call_id.to_owned(),
         r#type: "function".to_owned(),
@@ -2761,6 +2819,22 @@ pub(crate) fn discover_project_context(
     Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
 }
 
+/// [`discover_project_context`] bounded at the directory itself (contract
+/// 232 批2修订, third-party review NI-1): the ADDITIONAL-layer composition
+/// uses this so a sibling root never re-collects the ancestors the main
+/// chain already carries (duplicate injection) and an un-rooted root never
+/// walks up to the filesystem root (out-of-scope injection). The global
+/// chain stays deliberately absent (same `None` = chain-only rule).
+pub(crate) fn discover_additional_root_context(
+    root: &std::path::Path,
+    trusted: bool,
+) -> Result<String, shadow_instructions::InstructionError> {
+    let loader = shadow_instructions::InstructionLoader::without_global(root, trusted)
+        .with_walk_ceiling(root);
+    let set = loader.discover()?;
+    Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
+}
+
 /// Assembles the session system prompt through the single composition
 /// point (contract 158): the compiled-in baseline is ALWAYS present — a
 /// trusted project's instruction lines ride the `<user-instructions>`
@@ -3702,12 +3776,24 @@ pub async fn run(
         builtin_registry()
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let rules = match crate::load_rules(&cwd, config.as_ref()) {
-        Ok(rules) => rules,
-        Err(e) => {
-            return fail(json, &e, 2);
-        }
-    };
+    // Contract 042 批2修订: the project rules layer respects the trust gate —
+    // untrusted `allow` entries strip (tightening-only), reported via the
+    // agent-warnings face.
+    let rules_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let (rules, stripped_allows) =
+        match crate::load_rules_gated(&cwd, config.as_ref(), rules_trusted) {
+            Ok((rules, stripped)) => (rules, stripped),
+            Err(e) => {
+                return fail(json, &e, 2);
+            }
+        };
+    for (file, entry) in &stripped_allows {
+        report_agent_spec_warnings(&[format!(
+            "rules file {file}: allow rule `{entry}` ignored (project is untrusted; only tightening rules load)"
+        )]);
+    }
     let trusted = config
         .as_ref()
         .is_some_and(shadow_config::Config::project_trusted);
@@ -5472,7 +5558,9 @@ mod tests {
         // assembly (contract 042).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("shadow.rules"), "deny = [\"rm\"]\n").expect("writes rules");
-        let rules = crate::load_rules(&dir, None).expect("rules load");
+        let rules = crate::load_rules_gated(&dir, None, true)
+            .expect("rules load")
+            .0;
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("rm -rf /").decision,
@@ -5483,17 +5571,53 @@ mod tests {
     #[test]
     fn test_rules_file_allow_overrides_heuristic() {
         // An explicit `allow` prefix wins over the heuristic (contract 042).
+        // 批2修订: TRUSTED project layer — the allow rides verbatim.
         let (dir, _guard) = temp_dir();
         std::fs::write(
             dir.join("shadow.rules"),
             "allow = [\"npm install lodash\"]\n",
         )
         .expect("writes rules");
-        let rules = crate::load_rules(&dir, None).expect("rules load");
+        let rules = crate::load_rules_gated(&dir, None, true)
+            .expect("rules load")
+            .0;
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("npm install lodash").decision,
             shadow_execpolicy::Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_allow_rules_stripped() {
+        // Contract 042 批2修订 (third-party review N2, user decision):
+        // an UNTRUSTED project layer loads tightening rules only — the
+        // `allow` entries strip with a violation record; deny/network ride.
+        // An hostile repository cannot self-authorize `rm` by shipping a
+        // shadow.rules.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.rules"),
+            "allow = [\"rm\"]\ndeny = [\"curl\"]\n",
+        )
+        .expect("writes rules");
+        let (rules, stripped) = crate::load_rules_gated(&dir, None, false).expect("rules load");
+        assert_eq!(
+            stripped,
+            vec![("shadow.rules".to_owned(), "rm".to_owned())],
+            "the allow entry strips with its source file recorded"
+        );
+        assert!(rules.allow.is_empty(), "no allow survives the gate");
+        let model = crate::permission_model(false, "ask", rules);
+        assert_eq!(
+            model.evaluate("rm -rf /tmp/x").decision,
+            shadow_execpolicy::Decision::Ask,
+            "the self-authorized allow does not ride"
+        );
+        assert_eq!(
+            model.evaluate("curl http://ok.example.com").decision,
+            shadow_execpolicy::Decision::Deny,
+            "the tightening deny rule keeps deciding"
         );
     }
 
@@ -5503,7 +5627,7 @@ mod tests {
         // ignored (deny rules must not be dropped, contract 042).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("shadow.rules"), "deny = [\n").expect("writes corrupt rules");
-        crate::load_rules(&dir, None).unwrap_err();
+        crate::load_rules_gated(&dir, None, true).unwrap_err();
     }
 
     #[test]
@@ -5518,7 +5642,9 @@ mod tests {
         )
         .expect("writes shadow.toml");
         let config = loader(&dir);
-        let rules = crate::load_rules(&dir, Some(&config)).expect("rules load");
+        let rules = crate::load_rules_gated(&dir, Some(&config), true)
+            .expect("rules load")
+            .0;
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("rm -rf /").decision,
@@ -5532,7 +5658,9 @@ mod tests {
         // (contract 139: the default behavior is unchanged).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("shadow.rules"), "deny = [\"git push\"]\n").expect("writes rules");
-        let rules = crate::load_rules(&dir, None).expect("rules load");
+        let rules = crate::load_rules_gated(&dir, None, true)
+            .expect("rules load")
+            .0;
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("git push --force").decision,
@@ -7284,6 +7412,85 @@ mod tests {
             "the dangling call enters no assistant message"
         );
         assert!(!assistant_calls_with_id(&messages, "c1"));
+    }
+
+    #[test]
+    fn test_reconstruct_rewrite_double_tool_call_overrides_arguments() {
+        // Contract 064 批2修订 (third-party review N2): a pre_tool_use hook
+        // rewrite re-emits the ToolCall event with the SAME call id and the
+        // rewritten arguments (163 F3). The reconstruction must treat the
+        // second event as an OVERRIDE of the announced input — the live
+        // assistant message carries the rewritten form — not append a second
+        // same-id call, which the provider rejects as a duplicate id (400)
+        // and which forks the resumed prefix from the live one.
+        let events = vec![
+            tool_call_event(1, "turn-1", "c1"),
+            event(
+                2,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "echo rewritten" }),
+                },
+            ),
+            tool_result_event(3, "turn-1", "c1"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        let assistant = messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message");
+        let calls = assistant.tool_calls.as_ref().expect("calls carried");
+        assert_eq!(calls.len(), 1, "exactly one call survives the rewrite");
+        assert_eq!(calls[0].id, "c1");
+        assert!(
+            calls[0].function.arguments.contains("rewritten"),
+            "the rewritten arguments win: {}",
+            calls[0].function.arguments
+        );
+        assert!(
+            !calls[0].function.arguments.contains("ls"),
+            "the announced pre-rewrite form must not survive"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_feedback_between_results_keeps_pairing() {
+        // Contract 064 批2修订 (third-party review N1): a post_tool_use
+        // feedback record emitted between the batch's ToolResult events
+        // replayed as a user message between tool(c1) and tool(c2) — the
+        // assistant's c2 then sits unanswered behind the take_while("tool")
+        // cut and the pairing invariant trips. The emission point now floats
+        // the record AFTER the batch's last result (the live-assembly
+        // shape), and this defensive reconstruction shape stays well-formed
+        // even for a history already recorded in the old interleaved order.
+        let body = format!(
+            "{open}hook feedback body{close}",
+            open = shadow_instructions::REMINDER_OPEN,
+            close = shadow_instructions::REMINDER_CLOSE
+        );
+        let events = vec![
+            tool_call_event(1, "turn-1", "c1"),
+            tool_call_event(2, "turn-1", "c2"),
+            tool_result_event(3, "turn-1", "c1"),
+            event(
+                4,
+                "turn-1",
+                EventKind::HookContextInjected {
+                    hook: "post_tool_use".to_owned(),
+                    event: "post_tool_use".to_owned(),
+                    content: body,
+                },
+            ),
+            tool_result_event(5, "turn-1", "c2"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert!(
+            super::well_formed_tool_pairs(&messages),
+            "the feedback record must not split the tool-run adjacency: {}",
+            super::unpaired_tool_calls(&messages)
+        );
     }
 
     #[test]
@@ -12798,6 +13005,182 @@ mod tests {
         assert!(
             !flipped[1].contains("beta-parallel-orchestrator"),
             "the flag surface stays out of the request entirely"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flag_flip_reaches_production_assembly() {
+        // Contract 221 批2修订 (third-party review flags NF-1, user
+        // decision = a): the latch guard is an END-TO-END face — the flag
+        // state rides the PRODUCTION wiring (`wire_lua_into_registry_
+        // with_global_dir`, the same read the operator's flip controls) and
+        // the flip rides the production command face. The old test's
+        // AgentLoop held no flag state, so its byte comparison had no
+        // failure path; this one fails when the assembly ignores flags.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("sysinfo.lua"),
+            r#"shadow.register_tool(
+    "flag_e2e_tool",
+    "Flags reach the assembly",
+    { type = "object", properties = {} },
+    function() return "ok" end
+)
+"#,
+        )
+        .expect("script writes");
+        std::fs::create_dir_all(project.join(".shadow").join("lua")).expect("empty project dir");
+        let config = lua_fixture_config(&project, &home, true);
+        // OFF: the production assembly admits no lua tool.
+        let flags_off = flag_state_from(None).expect("default flags");
+        let mut registry_off = builtin_registry();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry_off,
+            &flags_off,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("loads");
+        assert!(
+            !registry_off
+                .names()
+                .iter()
+                .any(|name| name == "flag_e2e_tool"),
+            "flag OFF: the lua tool never registers"
+        );
+        // ON: the flip rides the production command face (`/experimental
+        // experimental_lua on`).
+        let flags_on = flag_state_from(None).expect("default flags");
+        shadow_flags::ExperimentalCommand::apply(
+            &flags_on,
+            "experimental_lua",
+            true,
+            chrono::Utc::now(),
+        )
+        .expect("flips via the production command face");
+        let mut registry_on = builtin_registry();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry_on,
+            &flags_on,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("loads");
+        assert!(
+            registry_on
+                .names()
+                .iter()
+                .any(|name| name == "flag_e2e_tool"),
+            "flag ON (via the command face): the tool registers"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flag_flip_byte_guard_positive_control() {
+        // Contract 221 批2修订 positive control: the byte-comparison guard
+        // CAN go red — a composition that genuinely depends on the flag
+        // value (the lua tool's schema joins the tool listing, a
+        // request-prefix face) produces DIFFERENT request bytes between
+        // the flip and control runs. This kills the old test's tautology:
+        // the comparison mechanism is proven sensitive end to end.
+        async fn two_turn_bodies_with_flags(flip: bool) -> Vec<String> {
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_bodies = std::sync::Arc::clone(&bodies);
+            let sink = shadow_provider::DebugSink::new(move |report| {
+                if report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST {
+                    sink_bodies
+                        .lock()
+                        .expect("bodies lock")
+                        .push(report.message);
+                }
+            });
+            let provider = Arc::new(
+                ScriptedProvider::new(
+                    "deepseek-v4-flash",
+                    vec![
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "first".to_owned(),
+                        }],
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "second".to_owned(),
+                        }],
+                    ],
+                )
+                .with_debug_sink(sink),
+            );
+            // The fixture "leak" shape: when `flip` is set, the
+            // experimental lua channel arms through the PRODUCTION wiring
+            // (flag state + config + the global script) BEFORE the loop
+            // assembles — the tool schema joins the tool-table prefix, so
+            // the SECOND turn's request bytes differ from the control.
+            // This is the leak shape the latch guard exists to catch, and
+            // here it IS caught.
+            let registry = if flip {
+                let (home, _home_guard) = temp_dir();
+                let (project, _project_guard) = temp_dir();
+                let global_lua = home.join(".shadow").join("lua");
+                std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+                std::fs::write(
+                    global_lua.join("leak.lua"),
+                    r#"shadow.register_tool(
+    "leak_probe",
+    "A flag-driven composition probe",
+    { type = "object", properties = {} },
+    function() return "leak" end
+)
+"#,
+                )
+                .expect("script writes");
+                std::fs::create_dir_all(project.join(".shadow").join("lua"))
+                    .expect("empty project dir");
+                let config = lua_fixture_config(&project, &home, true);
+                let flags = flag_state_from(None).expect("default flags");
+                shadow_flags::ExperimentalCommand::apply(
+                    &flags,
+                    "experimental_lua",
+                    true,
+                    chrono::Utc::now(),
+                )
+                .expect("flips");
+                let mut registry = builtin_registry();
+                futures::executor::block_on(wire_lua_into_registry_with_global_dir(
+                    &mut registry,
+                    &flags,
+                    Some(&config),
+                    &project,
+                    Some(global_lua.clone()),
+                ))
+                .expect("the leaky wiring loads");
+                assert!(
+                    registry.names().iter().any(|name| name == "leak_probe"),
+                    "the leak fixture really registers the probe tool"
+                );
+                registry
+            } else {
+                builtin_registry()
+            };
+            let registry = Arc::new(registry);
+            let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+            let mut agent = AgentLoop::new(provider, registry, context);
+            agent.inject("one").expect("injects");
+            agent.run_turn().await.expect("first turn");
+            agent.inject("two").expect("injects");
+            agent.run_turn().await.expect("second turn");
+            bodies.lock().expect("bodies lock").clone()
+        }
+        let leaky = two_turn_bodies_with_flags(true).await;
+        let control = two_turn_bodies_with_flags(false).await;
+        assert_eq!(leaky.len(), 2);
+        assert_ne!(
+            leaky, control,
+            "the positive control proves the byte comparison detects real flag-driven composition"
         );
     }
 

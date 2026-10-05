@@ -83,7 +83,7 @@ pub(crate) fn compose_additional_layer(roots: &[PathBuf], trusted: bool) -> (Str
     let mut warnings = Vec::new();
     let mut blocks = Vec::new();
     for root in roots {
-        match crate::run::discover_project_context(root, None, trusted) {
+        match crate::run::discover_additional_root_context(root, trusted) {
             Ok(text) if !text.trim().is_empty() => {
                 blocks.push(format!(
                     "# Project instructions from {}\n\n{}",
@@ -416,6 +416,44 @@ mod tests {
     }
 
     const AGENTS_V1: &str = "additional-tree guidance\n";
+
+    #[test]
+    fn test_additional_layer_no_ancestor_recollect() {
+        // Contract 232 批2修订 (third-party review NI-1): the additional
+        // layer collects ONLY the root's own document — a sibling root in
+        // the same repository never re-collects the ancestors the main
+        // chain already carries (duplicate injection), and a root outside
+        // any repository never walks up to the filesystem root.
+        let root = tempfile::tempdir().expect("repo root");
+        let repo = root.path();
+        std::fs::create_dir_all(repo.join("crates/a")).expect("a dir");
+        std::fs::create_dir_all(repo.join("crates/b")).expect("b dir");
+        std::fs::write(repo.join("AGENTS.md"), "REPO-ROOT-RULE\n").expect("repo doc");
+        std::fs::write(repo.join("crates").join("AGENTS.md"), "CRATES-RULE\n").expect("crates doc");
+        std::fs::write(repo.join("crates/b").join("AGENTS.md"), "B-RULE\n").expect("b doc");
+        let (layer, warnings) = compose_additional_layer(&[repo.join("crates/b")], true);
+        assert!(warnings.is_empty(), "no load failures: {warnings:?}");
+        assert!(
+            layer.contains("B-RULE"),
+            "the root's own doc rides: {layer}"
+        );
+        assert!(
+            !layer.contains("REPO-ROOT-RULE") && !layer.contains("CRATES-RULE"),
+            "ancestors stay out of the additional layer (the main chain owns them): {layer}"
+        );
+        // The un-rooted face: a tree with no .git anywhere must not collect
+        // from ABOVE the additional root either.
+        let orphan = tempfile::tempdir().expect("orphan root");
+        let deep = orphan.path().join("x").join("y");
+        std::fs::create_dir_all(&deep).expect("deep dirs");
+        std::fs::write(orphan.path().join("AGENTS.md"), "ORPHAN-TOP\n").expect("top doc");
+        std::fs::write(deep.join("AGENTS.md"), "DEEP-RULE\n").expect("deep doc");
+        let (layer2, _) = compose_additional_layer(&[deep], true);
+        assert!(
+            layer2.contains("DEEP-RULE") && !layer2.contains("ORPHAN-TOP"),
+            "no filesystem-root walk from an un-rooted additional root: {layer2}"
+        );
+    }
 
     #[test]
     fn test_add_dir_route_resolves_relative_and_canonical() {

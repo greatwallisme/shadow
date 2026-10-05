@@ -64,6 +64,15 @@ flag（"Additional directories to allow tool access to"），配置键
   （重组装文本变化加入重建条件——附加根 watcher 存在的意义就是让编辑过的
   AGENTS.md/CLAUDE.md 到达 prompt，只重扫 skills 层则槽文本冻结在 `/add-dir` 时刻）；
   空主链取层文本 verbatim（无前导孤儿空行，`\n\n` 拼接仅用于非空主链）。
+  2026-10-05 批2修订：附加根 watcher 谓词放行附加根层指令文档
+  （AGENTS.md/CLAUDE.md，第三方复审 cli NEW-1——旧谓词只认 skills/agents 与配置文件，
+  附加根 AGENTS.md 编辑永不唤醒 auto-apply，232 承诺不可达）；场景测试改走真实
+  watcher 信号链（直接调 `apply_session_reload` 绕过谓词=假绿）。
+  同批：追加层指令收集限定在附加根本身域内——`discover_project_context(root, …)`
+  的向上祖先链不得越过附加根（兄弟目录把仓库根/文件系统根的 AGENTS.md 重收进
+  追加层=主链重复注入；无 git 根时收集到 `/`=越界注入，第三方复审 NI-1）；
+  `child_context_for` 显式共享父 `additional_dirs`/`additional_context` 双槽
+  （第三方复审 SB-7，四处同源一并清）。
 - **skills 发现随附加根**：`.shadow/skills`/`.shadow/agents` 发现面扫描根集=会话 cwd+附加
   目录集（每根同形），结果并入 228 既有应用面（激活门与提示清单一真）；`/reload` 扫描面
   同样覆盖附加根。2026-10-03 评审修订：全局 skills 层只随首根（cwd）扫一次——全局层
@@ -299,6 +308,8 @@ flag（"Additional directories to allow tool access to"），配置键
   假设 会话启动于 A，子代理 spec 可解析
   当 `/add-dir B` 后构建 `child_context_for`
   那么 子上下文 `ToolContext` 附加目录槽含 B（共享槽现读）
+    （2026-10-05 批2修订：断言对象改为**经 `child_context_for` 构建的子上下文**——
+    旧测试只断言 `context.clone()` 共享，未打在声称的 API 上，第三方复审 SB-7）
 
 场景: 沙箱边界判附加根内通过
   测试:
@@ -359,6 +370,24 @@ flag（"Additional directories to allow tool access to"），配置键
   假设 B 树布置 `.shadow/AGENTS.md`，会话已构建系统提示
   当 `/add-dir B` 触发 `toolset_changed_rebuild` 重组装
   那么 重组装后的提示含 B 树指令内容且前缀漂移归因 `SystemPromptChanged`
+
+场景: 附加根 AGENTS.md 编辑唤醒 auto-apply（2026-10-05 批2修订）
+  测试:
+    过滤: test_additional_root_agents_edit_triggers_auto_reload
+    层级: 集成
+  假设 会话已 `/add-dir B`（watcher 已挂）
+  当 编辑 B/AGENTS.md 经真实 watcher 信号链到达 idle wake
+  那么 auto-apply 触发且追加层重组装含新文本（谓词 `watcher_relevant_path`
+    对附加根层指令文档放行）
+
+场景: 追加层不重收祖先链（2026-10-05 批2修订）
+  测试:
+    过滤: test_additional_layer_no_ancestor_recollect
+    层级: 集成
+  假设 cwd=`/repo/crates/a` 且 `/repo/AGENTS.md` 存在，`/add-dir /repo/crates/b`
+  当 组装主链与追加层
+  那么 `/repo/AGENTS.md` 恰出现一次（追加层收集不越过附加根域）；无 git 根的
+    附加根不向上收集到文件系统根
 
 场景: 子代理前缀含追加层
   测试:

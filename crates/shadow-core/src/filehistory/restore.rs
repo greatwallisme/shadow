@@ -147,6 +147,17 @@ impl FileHistory {
                 reason,
             });
         };
+        // Contract 193 批2修订 (third-party review FH-1): the read-side hash
+        // shape gate. `hash` rides a session JSONL (a local-trust file, but
+        // tamper/corruption happens) and joins a pool path — an absolute or
+        // `..`-bearing value would turn `dir.join(hash)` into a path
+        // traversal: read any file, write it anywhere. Only pool-named
+        // hashes reach the blob lookup; anything else skips as MISSING_BLOB
+        // (the established "value gone" face).
+        if !crate::filehistory::is_blob_name(hash) {
+            skipped(skip_labels::MISSING_BLOB, report);
+            return;
+        }
         let dir = self.source_dir(hash);
         if !self.fs.blob_exists(&dir, hash) {
             skipped(skip_labels::MISSING_BLOB, report);

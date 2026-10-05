@@ -22,6 +22,15 @@ pub const TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
 /// re-export or import it; no face declares its own twin.
 pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 
+/// Post-cap grace window (contracts 127/128 批2修订 — third-party review
+/// SS-N1): once a collection cap latches, the drain gets `min(grace,
+/// run_timeout)` to reach its natural end before being deadline-aborted.
+/// An immortal producer (`yes`) is bounded to this window instead of
+/// hanging the whole tool deadline. The single source for every collection
+/// face (core's local face re-exports it; the ssh face imports it) — no
+/// face declares its own twin.
+pub const POST_CAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A single event in the session stream.
 ///
 /// One JSON object per line in a `.jsonl` session file; also the unit streamed
@@ -1857,7 +1866,15 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
             .collect();
     }
     // Pass 2 — pre-v6 headers additionally downgrade the whole-block kinds
-    // to their delta forms (contract 155 discipline, unchanged).
+    // to their delta forms (contract 155 discipline, unchanged). The
+    // omission pass (contract 184 F9) applies to EVERY return path
+    // (contract 184 批2修订, third-party review PR-1): the old code filtered
+    // only the v≥6 early return, so a pre-v6 header could receive kinds
+    // like HookFailed(9) / LuaRunReport(27) whose schema it never defined —
+    // exactly the Corrupt face F9 exists to prevent. The filter runs AFTER
+    // the downgrade map: the whole-block kinds (v6) downgrade to their v1
+    // delta forms first, so gating pre-downgrade would wrongly drop the
+    // very shapes pass 2 exists to produce.
     merged
         .into_iter()
         .map(|event| {
@@ -1881,6 +1898,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                 origin,
             }
         })
+        .filter(|event| event.kind.min_session_version() <= header_version)
         .collect()
 }
 
@@ -2810,6 +2828,57 @@ mod tests {
         assert_eq!(
             kinds(&v10),
             vec!["hook_failed", "hook_context_injected", "turn_usage"]
+        );
+    }
+
+    #[test]
+    fn test_consolidate_for_version_omits_newer_vocabulary_pre_v6() {
+        // Contract 184 批2修订 (third-party review PR-1): the omission pass
+        // covers EVERY return path. A pre-v6 header previously fell through
+        // pass 2 WITHOUT the min_session_version filter — HookFailed(9),
+        // LuaRunReport(27) etc. landed as foreign lines an old reader
+        // Corrupts on (exactly the face F9 exists to prevent).
+        let batch = [
+            event(
+                1,
+                EventKind::HookFailed {
+                    hook: "hooks.pre_tool_use".to_owned(),
+                    event: "pre_tool_use".to_owned(),
+                    reason: "non-zero exit 7".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::AssistantText {
+                    index: 0,
+                    text: "whole block".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::TurnUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 2,
+                    completion_tokens: 3,
+                    is_first: false,
+                    is_post_compact: false,
+                    prefix: TurnPrefixFingerprint::default(),
+                },
+            ),
+        ];
+        let v5 = consolidate_deltas_for_version(&batch, 5);
+        assert_eq!(
+            kinds(&v5),
+            vec!["text_delta", "turn_usage"],
+            "the v9 kind is omitted while the v1 kinds survive the downgrade"
+        );
+        assert_eq!(
+            v5[0].kind,
+            EventKind::TextDelta {
+                index: 0,
+                text: "whole block".to_owned()
+            },
+            "pass 2's whole-block downgrade still runs"
         );
     }
 

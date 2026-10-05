@@ -535,6 +535,17 @@ impl SubagentRuntime {
         child_context.permission = Some(gate);
         child_context.approval.clone_from(&self.context.approval);
         child_context.sandbox.clone_from(&self.context.sandbox);
+        // Contract 232 批2修订 (third-party review SB-7): the additional-dir
+        // and additional-context slots are Arc-shared with the parent (the
+        // sandbox gate inherits the same way) — a child composed from a
+        // fresh `ToolContext::new` carried EMPTY slots, contradicting the
+        // contract's "read the CURRENT set at call time" face.
+        child_context
+            .additional_dirs
+            .clone_from(&self.context.additional_dirs);
+        child_context
+            .additional_context
+            .clone_from(&self.context.additional_context);
         child_context.ssh.clone_from(&self.context.ssh);
         child_context
             .ssh_session

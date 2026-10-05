@@ -96,6 +96,16 @@ cap 1000 tokens」归真为 tool 角色 tool_result + 报告 8000/载荷 1000 �
 
 ### Rule: spawn — 生成
 
+场景: 子上下文共享附加目录槽（2026-10-05 批2修订，232 同批）
+  测试:
+    过滤: test_child_context_sees_additional_dirs
+    层级: 单元
+  假设 父上下文含附加目录集
+  当 `child_context_for` 构建子上下文
+  那么 `additional_dirs`/`additional_context` 双槽以 Arc 共享父现值
+    （与 sandbox 门同款继承；断言对象=经 `child_context_for` 构建的
+    子上下文本身，第三方复审 SB-7——四处同源一并清）
+
 场景: Task 按名 spawn（critical）
   标签: critical
   测试:

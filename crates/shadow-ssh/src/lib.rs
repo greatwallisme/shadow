@@ -18,7 +18,7 @@ use std::time::Duration;
 use russh::ChannelMsg;
 use russh::client::{self, Handle};
 use russh::keys::key::PrivateKeyWithHashAlg;
-use shadow_protocol::{Event, EventKind};
+use shadow_protocol::{Event, EventKind, POST_CAP_GRACE};
 use tokio::io::AsyncWriteExt as _;
 
 /// SSH transport errors (contract 030: connect / auth / timeout failures
@@ -169,6 +169,16 @@ const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
 pub const SSH_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 /// Marker appended when collected output is truncated at the cap.
 pub const SSH_TRUNCATED_MARKER: &str = "[truncated]";
+
+/// Resolves when `deadline` arrives; pends forever when `None` (the
+/// pre-latch phase — the grace timer only runs after the cap latched).
+async fn grace_wait(deadline: Option<tokio::time::Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
 
 /// An authenticated SSH session with a remote host.
 pub struct SshSession {
@@ -422,38 +432,83 @@ impl SshSession {
         let mut output = Vec::new();
         let mut truncated = false;
         let mut exit_code: Option<i32> = None;
+        // Contract 127/128 批2修订 (third-party review SS-N1/N2): once the
+        // cap latches the drain is bounded by the family grace window
+        // (min(POST_CAP_GRACE, EXEC_TIMEOUT)) — an immortal remote producer
+        // (`yes`) is deadline-aborted with the partial output carried
+        // instead of hanging the full 2-minute exec deadline. A natural
+        // Close before the grace expiry still wins: the real exit status
+        // survives (contract 120's "truncation is bounded memory, not a
+        // truncated session" holds — the grace expiry reports the abort as
+        // exit 124, the GNU timeout convention, never a fake success).
         let exec = tokio::time::timeout(EXEC_TIMEOUT, async {
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
             loop {
-                match channel.wait().await {
-                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                        collect_capped(&mut output, &data, &mut truncated);
+                if let Some(deadline) = grace_deadline
+                    && tokio::time::Instant::now() >= deadline
+                {
+                    truncated = true;
+                    break;
+                }
+                tokio::select! {
+                    message = channel.wait() => match message {
+                        Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                            collect_capped(&mut output, &data, &mut truncated);
+                            if truncated && grace_deadline.is_none() {
+                                grace_deadline = Some(
+                                    tokio::time::Instant::now() + POST_CAP_GRACE.min(EXEC_TIMEOUT),
+                                );
+                            }
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status as i32);
+                        }
+                        // EOF is NOT a terminator: RFC 4254 §5.3 lets the server
+                        // deliver exit-status after EOF (OpenSSH reaps the child
+                        // only after stdout closes). Only a Close frame or a
+                        // dropped channel (None) ends the stream (contract 120).
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => (),
+                    },
+                    () = grace_wait(grace_deadline) => {
+                        truncated = true;
+                        break;
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        exit_code = Some(exit_status as i32);
-                    }
-                    // EOF is NOT a terminator: RFC 4254 §5.3 lets the server
-                    // deliver exit-status after EOF (OpenSSH reaps the child
-                    // only after stdout closes). Only a Close frame or a
-                    // dropped channel (None) ends the stream (contract 120).
-                    Some(ChannelMsg::Close) | None => break,
-                    _ => {}
                 }
             }
         });
-        match exec.await {
-            Ok(()) => {
-                let Some(exit_code) = exit_code else {
-                    // Channel closed (or dropped) without an exit status:
-                    // reporting the default 0 here would turn a broken
-                    // connection into a fake success (contract 120).
-                    return Err(SshError::Exec(
-                        "channel closed without an exit status".to_owned(),
-                    ));
-                };
-                let output = finish_capped_output(&output, truncated);
-                Ok(RemoteOutcome { exit_code, output })
-            }
-            Err(_) => Err(SshError::Timeout),
+        if let Ok(()) = exec.await {
+            let Some(exit_code) = exit_code else {
+                // Either the channel closed without an exit status (a
+                // broken connection — reporting 0 would fake a success,
+                // contract 120) or the grace expiry aborted an immortal
+                // producer. The truncated partial-output face carries
+                // the marker and exit 124 so the model sees the
+                // collected output; an UNTRUNCATED close without a
+                // status stays a hard error.
+                if truncated {
+                    let output = finish_capped_output(&output, true);
+                    return Ok(RemoteOutcome {
+                        exit_code: 124,
+                        output,
+                    });
+                }
+                return Err(SshError::Exec(
+                    "channel closed without an exit status".to_owned(),
+                ));
+            };
+            let output = finish_capped_output(&output, truncated);
+            Ok(RemoteOutcome { exit_code, output })
+        } else {
+            // SS-N2: the exec deadline expiry no longer discards the
+            // collected bounded output — the partial bytes ride the
+            // truncation marker with the timeout convention exit 124.
+            let _ = exit_code;
+            let output = finish_capped_output(&output, true);
+            Ok(RemoteOutcome {
+                exit_code: 124,
+                output,
+            })
         }
     }
 

@@ -1353,6 +1353,19 @@ fn test_audit_export_command_writes_file() {
         summary.contains("<redacted>"),
         "the credential shape is the redaction marker: {summary}"
     );
+    // Contract 165 批2修订 (third-party review AU-3): the export matches the
+    // serve face's privacy word — the FILE is 0600 (never group/world
+    // readable), no matter the process umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&out_path)
+            .expect("export metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the export file is owner-only: {mode:o}");
+    }
 }
 
 #[test]

@@ -349,7 +349,10 @@ pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MAR
 /// (`yes`, `cat /dev/zero`) is aborted shortly after the cap instead of
 /// hanging the whole tool deadline, while a finite oversized command that
 /// reaches EOF within the window still completes with its real exit code.
-pub const POST_CAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// 批2修订 single-source re-export: the constant lives in
+/// `shadow-protocol` (contracts 127/128 family source) so the ssh face
+/// consumes the same value without a twin.
+pub use shadow_protocol::POST_CAP_GRACE;
 
 /// The reap reserve carved off a run deadline so the inner collection
 /// deadline fires before an outer wrapper with the same budget drops the

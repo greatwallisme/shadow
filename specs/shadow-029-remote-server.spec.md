@@ -54,6 +54,26 @@ satisfies: [REQ-SHADOW-016]
   当 发送一条消息
   那么 收到 `text_delta` 事件回显且流式连续
 
+场景: 排队文本回合完成不断开连接（2026-10-05 批2修订）
+  测试:
+    过滤: test_serve_queued_text_survives_turn_completion
+    层级: 集成
+  假设 已认证 WS 客户端，队列含尾窗文本提交
+  当 排队文本回合正常跑完
+  那么 连接保持打开（第三方复审 SER-1：`drain_queued_submissions`
+    文本臂与图片臂返回语义相反共用 `gone`，存活被误判断开——
+    返回语义收口为统一「gone」约定，调用面单点取反消除）
+
+场景: 上传帧上限不低于校验上限（2026-10-05 批2修订）
+  测试:
+    过滤: test_serve_ws_frame_limit_ge_validation_limit
+    层级: 单元
+  当 装配 WS 连接
+  那么 传输层 max_frame_size/max_message_size 由上传校验常量推导
+    （4 图 × 5,000,000 base64 字符 ≈19MiB > tungstenite 默认帧上限 16MiB
+    ——合法上传被传输层先拒、永远到不了 `validate_upload` 的友好错误帧
+    （第三方复审 SER-2））
+
 ### Rule: webui — Web UI
 
 场景: 浏览器远程驱动

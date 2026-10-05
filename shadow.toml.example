@@ -219,11 +219,17 @@ enabled = false
 
 # ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
 # 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
-# 当前可触发的事件名有 12 个：session_start / user_prompt_submit / pre_tool_use
-# / post_tool_use / post_tool_use_failure / permission_request / permission_denied
-# / post_compact / subagent_start / subagent_stop / stop / stop_failure。
-# 其余 4 个词汇表名字（session_end / user_prompt_expansion / pre_compact /
-# config_change）当前没有生产者，配置了会启动报错（合约 184）。
+# 可配置的事件名 = 词汇表全集 23 个（合约 229/230/232 扩表后的现行词汇，
+# 单源 HookEvent::all()——下方列出与词汇表逐字一致，结构守卫钉住）：
+# session_start / session_end / user_prompt_submit / user_prompt_expansion
+# / pre_tool_use / post_tool_use / post_tool_use_failure / post_tool_batch
+# / permission_request / permission_denied / pre_compact / post_compact
+# / subagent_start / subagent_stop / stop / stop_failure / config_change
+# / notification / task_created / task_completed / file_changed / cwd_changed
+# / dir_added。
+# 其中 config_change 的 auto face 刻意不进配置面（合约 013：保持 085 程序
+# 化面）；全部 23 个名字均可配置，无「配置即报错」的名字（合约 228 后该
+# 分类面退役）。
 # 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
 # 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 作为附加上下文注入在
 # 原 prompt 之后，永不替换提交原文——合约 184 修订）：

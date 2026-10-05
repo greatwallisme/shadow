@@ -257,6 +257,13 @@ pub struct InstructionLoader {
     cwd: PathBuf,
     global_dir: Option<PathBuf>,
     trusted: bool,
+    /// The walk ceiling (contract 023 批2修订, third-party review NI-1):
+    /// `None` keeps the contract-023 walk to the repository root; `Some`
+    /// clamps the upward collection at this directory — the additional-
+    /// directory layer composes with the additional root itself, never
+    /// re-collecting ancestors the main chain already owns (or worse,
+    /// walking an un-rooted tree to the filesystem root).
+    walk_ceiling: Option<PathBuf>,
 }
 
 impl InstructionLoader {
@@ -268,6 +275,7 @@ impl InstructionLoader {
             cwd: cwd.into(),
             global_dir: Some(global_dir.into()),
             trusted,
+            walk_ceiling: None,
         }
     }
 
@@ -283,7 +291,20 @@ impl InstructionLoader {
             cwd: cwd.into(),
             global_dir: None,
             trusted,
+            walk_ceiling: None,
         }
+    }
+
+    /// Clamps the project-chain walk at `ceiling` (contract 023 批2修订,
+    /// third-party review NI-1): the collection runs cwd → ceiling instead
+    /// of cwd → repository root. The additional-directory layer composes
+    /// with the additional root itself — a sibling root never re-collects
+    /// the shared ancestors (duplicate injection) and an un-rooted root
+    /// never walks to the filesystem root (out-of-scope injection).
+    #[must_use]
+    pub fn with_walk_ceiling(mut self, ceiling: impl Into<PathBuf>) -> Self {
+        self.walk_ceiling = Some(ceiling.into());
+        self
     }
 
     /// The default global instruction directory for the platform, or `None`
@@ -338,6 +359,12 @@ impl InstructionLoader {
             let walk_root = repo_root
                 .clone()
                 .unwrap_or_else(|| filesystem_root(&self.cwd));
+            // The ceiling clamps the walk WITHOUT changing the containment /
+            // scope-evidence faces (they describe the tree the documents
+            // sit in, which the repo root still names correctly).
+            let walk_root = self.walk_ceiling.as_ref().map_or(walk_root, |ceiling| {
+                std::fs::canonicalize(ceiling).unwrap_or_else(|_| ceiling.clone())
+            });
             let evidence_root = repo_root.unwrap_or_else(|| self.cwd.clone());
             let containment =
                 std::fs::canonicalize(&walk_root).unwrap_or_else(|_| walk_root.clone());

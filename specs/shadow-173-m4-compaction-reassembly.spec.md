@@ -77,7 +77,11 @@ Contents of <path>:` 开头且 `</system-reminder>` 结尾的消息才排除，
   长会话 spilled 读累计会把每轮 compact 推入 BaseOverBudget 且 auto 路径
   静默吞错终局失效。断言失败的 auto 触发必须发 `EventKind::Error`
   （kind="compaction_failed"，词表零扩展）并打 tracing::warn，禁止静默丢弃
-  （compression 永远可观测）
+  （compression 永远可观测）。
+  [2026-10-05 批2修订] 条数帽不封字节自由度——512 条长路径的
+  `[file state]` 文本仍可撑破 45k 基座（第三方复审 C-3）：增
+  `FILE_STATE_MAX_TOKENS` 帽约束 `[file state]` 公告文本整体，超帽按确定性
+  顺序截断路径（announce/restore 两副本同规则），条数帽退为次级上限。
 <!-- lint-ack: decision-coverage — 由基座断言失败可观测场景覆盖 -->
 - 微压缩 head 保护边界精确化（[173 评审修订]）：`rebuild_head_end` 的
   连续纯文本游走以「user/assistant 角色严格交替」为 keep 区判据——重建输出

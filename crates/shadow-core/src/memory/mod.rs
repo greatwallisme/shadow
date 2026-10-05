@@ -844,7 +844,7 @@ pub async fn run_dream(
     if let Ok(report) = &outcome
         && !report.topics.is_empty()
     {
-        park_stale_notice(&recaller.pending_stale, report.topics.clone());
+        park_stale_notice(&recaller.pending_stale, &report.topics);
     }
     outcome
 }
@@ -985,7 +985,10 @@ async fn run_turn_end_dream(
                 turn_id: "memory".to_owned(),
                 kind: EventKind::MemorySaved {
                     verb: "improved".to_owned(),
-                    topics: topics.clone(),
+                    topics: topics
+                        .iter()
+                        .map(|topic| sanitize_memory_text(topic))
+                        .collect(),
                 },
                 origin: None,
             }]);
@@ -994,7 +997,7 @@ async fn run_turn_end_dream(
         // next turn head drains it through the tail-reminder channel
         // (tail-append growth, cache-prefix law intact). No sink emission:
         // the turn-head face is the event's single persistence point.
-        park_stale_notice(&notices, topics);
+        park_stale_notice(&notices, &topics);
     }
     if let Some(sink) = sink.as_ref() {
         sink(&[dream_finished_event(ok, &text)]);
@@ -1108,15 +1111,28 @@ fn should_write_stamp_after_backstop(
 /// the turn-end arm and the manual/exit body so the notice shape cannot
 /// fork (97afaf5 review F13: the manual `/dream` rewrites left the model's
 /// loaded copies stale with no reminder at all).
-fn park_stale_notice(queue: &Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>, topics: Vec<String>) {
+fn park_stale_notice(queue: &Arc<std::sync::Mutex<Vec<MemoryStaleNotice>>>, topics: &[String]) {
+    // Contract 025 批2修订 (third-party review MEM-N1): the topics are raw
+    // file STEMS from the store directory (a dream pass has store-write
+    // authority, so a hostile stem is a real shape) and this text is the
+    // ONE channel that rides straight into the system prompt — it goes
+    // through the same trusted-content sanitizer as the recall block heads
+    // before joining `inner` or the event payload.
+    let sanitized: Vec<String> = topics
+        .iter()
+        .map(|topic| sanitize_memory_text(topic))
+        .collect();
     let inner = format!(
         "Background memory consolidation updated your memory directory: improved {n} \
          memories.\nFiles changed: {list}\nYour loaded copy of {list} is now stale \
          relative to disk — read a file again if you need current contents.",
-        n = topics.len(),
-        list = topics.join(", ")
+        n = sanitized.len(),
+        list = sanitized.join(", ")
     );
-    let notice = MemoryStaleNotice { topics, inner };
+    let notice = MemoryStaleNotice {
+        topics: sanitized,
+        inner,
+    };
     match queue.lock() {
         Ok(mut queue) => queue.push(notice),
         Err(poisoned) => poisoned.into_inner().push(notice),
@@ -1903,7 +1919,11 @@ impl MemoryRecaller {
                         turn_id: "memory".to_owned(),
                         kind: EventKind::MemorySaved {
                             verb: "saved".to_owned(),
-                            topics: outcome.written.clone(),
+                            topics: outcome
+                                .written
+                                .iter()
+                                .map(|topic| sanitize_memory_text(topic))
+                                .collect(),
                         },
                         origin: None,
                     }]);

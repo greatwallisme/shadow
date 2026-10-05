@@ -50,7 +50,11 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   不引入后台任务；模型取 config `compaction.collapse_model`，缺省=当前主模型
   （经 model() 单源注入，零硬编码模型名字面量）；`collapse_model` 与
   `collapse_stage_tokens` 两键经 008 六层合并与安全键白名单注册（042 教训：
-  新键必须入白名单层）
+  新键必须入白名单层）。
+  [2026-10-05 批2修订] staging 收尾共享回合墙钟——收尾用「limit − 回合已耗」
+  作剩余预算（记录回合起始 Instant 派生），不得独立取整段 `limit`：
+  旧实现单回合实际可达 ~2× turn_timeout，与「sits INSIDE the same whole-turn
+  wall clock」注释直接矛盾（第三方复审 C-4，与 core-agent N4 同源一并清）。
 - collapse store：per AgentLoop 内存态，元素={seq_range, summary}；**不落盘**
   （重启即失，回退 027 auto-compact 兜底；跨重启持久化为后续合约）
 - 请求视图投影：摘要就绪的下一回合起，请求构建把 span 消息序列恒定替换为单条

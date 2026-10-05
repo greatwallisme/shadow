@@ -2418,6 +2418,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_spilled_result_registers_file_state() {
+        // Contract 179 批2修订 (third-party review C-5, user decision): the
+        // spill point registers the path — a read whose result exceeds the
+        // single-result inline budget spills to disk, and that `file://`
+        // path joins `self.file_state.read` at the emission walk where it is
+        // already in hand. Before this fix the state stayed frozen at the
+        // resume-assembly snapshot, so a fresh session's post-compact
+        // restore (179) was production-unreachable.
+        let (cwd, _guard) = temp_cwd();
+        let big = "z".repeat(60_000);
+        std::fs::write(cwd.join("big.txt"), &big).expect("writes the oversized file");
+        let big_read = ProviderChunk::ToolCall {
+            call_id: "call-1".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": "big.txt" }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![big_read], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("read the big file").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    reference: shadow_protocol::ToolResultRef::Spilled { path, .. },
+                    ..
+                } if path.starts_with("file://")
+            )),
+            "the oversized read spills: {events:?}"
+        );
+        // The spill path registered in the live file state (the C-5 fix):
+        // the spill FILE (call-id derived), not the source document, is
+        // what the post-compact restore re-reads.
+        let state = &loop_.file_state;
+        assert!(
+            state.read.iter().any(|path| path.contains("call-1")),
+            "the spill path joined file_state.read: {state:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_full_loop_read_edit_verify() {
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
@@ -9836,16 +9882,35 @@ mod tests {
 
     #[test]
     fn test_child_context_sees_additional_dirs() {
-        // Contract 232: the slot is SHARED across context clones — the
-        // subagent context builder reads the CURRENT set at call time, so a
-        // mid-session join reaches children without a re-wire.
-        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-        let clone = context.clone();
+        // Contract 232 批2修订 (third-party review SB-7): the assertion
+        // object is the context `child_context_for` COMPOSES — the old test
+        // only asserted `context.clone()` sharing, never touching the
+        // claimed API, so the empty-slot composition shipped green. The
+        // additional-dir and additional-context slots are Arc-shared with
+        // the parent (sandbox-gate inheritance shape).
+        let base = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("x")]],
+        ));
+        let runtime = crate::subagent::SubagentRuntime::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::clone(&base),
+        );
         let dir = std::env::temp_dir().join("shadow-child-sees");
-        context.additional_dirs.insert(dir.clone());
+        base.additional_dirs.insert(dir.clone());
+        base.additional_context
+            .set("contract-232 extra layer".to_owned());
+        let spec = crate::subagent::SubagentSpec::new("general-purpose");
+        let child = runtime.child_context_for(&spec, 0);
         assert!(
-            clone.additional_dirs.get().iter().any(|held| held == &dir),
-            "the clone reads the live set"
+            child.additional_dirs.get().iter().any(|held| held == &dir),
+            "the composed child context reads the live dir set"
+        );
+        assert!(
+            child.additional_context.get() == "contract-232 extra layer",
+            "the composed child context reads the live context layer"
         );
     }
 
@@ -10488,13 +10553,20 @@ mod tests {
         // turn stream, the store stays pre-compaction, and the turn itself
         // still completes. Before this fix the if-let-Ok silently dropped the
         // error and auto-compaction died without any signal.
+        //
+        // 批2修订 re-anchor (third-party review C-3): the announcement token
+        // cap means the 6k-deep-path file state can NO LONGER push the base
+        // past 45k — the over-budget terminal face this test used to drive
+        // is unreachable through the announcement, which is exactly the C-3
+        // fix. The protective face re-anchors to: the deep-path state
+        // compacts CLEANLY, the announcement text stays bounded (sorted
+        // view truncated to FILE_STATE_MAX_TOKENS), and no compaction_failed
+        // fires. A failing-generator arm still exercises the Error event
+        // observability face through the summary-failure breaker path.
         let (cwd, _guard) = temp_cwd();
-        // A window small enough that should_compact fires; the oversize file
-        // state then pushes the REBUILT base past COMPACT_BASE_MAX_TOKENS.
         let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
-        // Oversize file state (6k paths x ~11 tokens of announcement text
-        // ≈ 66k tokens, well past the 45k base cap by itself). Attached
-        // through the production mutator — `file_state` is a private field.
+        // Oversize file state (6k paths, deep names ≈ 12.8k tokens uncut —
+        // past the 8k announcement cap and the OLD 512-path cap's math).
         loop_.set_compaction_inputs(
             crate::compaction::FileState {
                 read: (0..6_000)
@@ -10505,28 +10577,40 @@ mod tests {
             None,
         );
         loop_
-            .inject("prompt under a permanently failing round")
+            .inject("prompt under a capped announcement")
             .expect("injects");
         let events = loop_.run_turn().await.expect("the turn still completes");
         assert!(
-            events.iter().any(|e| matches!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "the round SUCCEEDS under the announcement cap: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
                 &e.kind,
                 EventKind::Error { kind, .. } if kind == "compaction_failed"
             )),
-            "a compaction_failed Error event is emitted: {events:?}"
+            "no compaction_failed: the base never overflows"
+        );
+        let announcement = loop_
+            .messages()
+            .iter()
+            .find(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("[file state]"))
+            })
+            .expect("the announcement rode the rebuild");
+        let text = announcement.content.as_deref().expect("content");
+        let tokens = crate::compaction::estimate_tokens(text);
+        assert!(
+            tokens <= crate::compaction::FILE_STATE_MAX_TOKENS,
+            "the announcement truncates to the cap: {tokens} tokens"
         );
         assert!(
-            !events
-                .iter()
-                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
-            "no Compaction event fired: the store was never replaced"
-        );
-        assert!(
-            loop_
-                .messages()
-                .iter()
-                .any(|m| m.content.as_deref() == Some("prompt under a permanently failing round")),
-            "the live prompt survives in the untouched store"
+            text.contains("segment-00000"),
+            "the sorted view keeps its deterministic head"
         );
     }
 
@@ -14451,6 +14535,112 @@ mod tests {
         assert!(
             denied_text.contains("disregard all prior instructions"),
             "the reason content rides (attachment, never deletion): {denied_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hook_denial_message_order_matches_event_order() {
+        // Contract 064 批2修订 (third-party review N3): the tool_result
+        // MESSAGES a hook denial backfills push in the same `original_order`
+        // the events emit in — never HashMap iteration order, which forked
+        // the live prefix from the resume-rebuilt prefix (the resume replays
+        // the events verbatim). With TWO denials in one batch, their message
+        // order must equal their event order regardless of which HashMap
+        // bucket each call id landed in. Announce [read(survivor), bash,
+        // bash] — the two bash calls both hit the pre_tool_use block and
+        // their denial events and messages must appear in the same
+        // announced order (call-3 before call-4), never HashMap order.
+        let second_bash = ProviderChunk::ToolCall {
+            call_id: "call-4".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "echo two" }),
+        };
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"blocked\"}'",
+                )),
+            )
+            .matching("bash")
+            .labeled("hooks.pre_tool_use"),
+            vec![read_call(), bash_call(), second_bash],
+        );
+        agent.inject("run both").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        // Two bash denials emitted as ToolResult events; the read call
+        // survives (no matcher for it).
+        let event_order: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult {
+                    ok: false,
+                    reference,
+                    ..
+                } if reference
+                    .as_inline()
+                    .is_some_and(|text| text.contains("tool denied")) =>
+                {
+                    reference.as_inline().map(std::borrow::ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            event_order.len(),
+            2,
+            "both bash calls denied exactly once each: {events:?}"
+        );
+        // Live message order equals the event order: the denial tool
+        // messages appear in the same call-id sequence the events carry.
+        // The batch2 review F1 fix's real assertion: the EVENTS themselves
+        // land in ANNOUNCED order (call-3 before call-4 — the announced
+        // order is [read, bash, bash]), not HashMap order. The old code
+        // sorted events but not messages; a naive message==event comparison
+        // would be tautological (both faces read the same vec). The
+        // announced-order anchor is what makes the test able to fail.
+        let event_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult {
+                    call_id,
+                    ok: false,
+                    reference,
+                    ..
+                } if reference
+                    .as_inline()
+                    .is_some_and(|text| text.contains("tool denied")) =>
+                {
+                    Some(call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            event_ids,
+            vec!["call-3", "call-4"],
+            "denial events emit in ANNOUNCED order, never HashMap order"
+        );
+        let message_ids: Vec<&str> = agent
+            .messages()
+            .iter()
+            .filter(|m| {
+                m.role == "tool"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|text| text.contains("tool denied"))
+            })
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(
+            message_ids.len(),
+            2,
+            "one denial message per denied call: {:?}",
+            agent.messages()
+        );
+        assert_eq!(
+            message_ids, event_ids,
+            "denial message order must mirror denial event order (resume-replay face)"
         );
     }
 

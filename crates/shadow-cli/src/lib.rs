@@ -705,18 +705,35 @@ fn rules_files_from_config(config: Option<&shadow_config::Config>) -> Result<Vec
 /// optional (historical behavior); an EXPLICITLY configured file that is
 /// missing is a configuration error.
 ///
+/// Contract 042 批2修订 (third-party review N2, user decision: tightening
+/// only): when the project is UNTRUSTED, `allow` rules from the project
+/// layer are stripped — an `allow` entry RELAXES the policy, so an hostile
+/// repository could otherwise self-authorize destructive or network
+/// commands by shipping a `shadow.rules`. Only tightening rules (`deny`,
+/// `network`) survive. The stripped entries are returned alongside so the
+/// caller's violation accounting can surface the fact.
+///
 /// # Errors
 ///
 /// Returns an error when a configured file is missing, cannot be read, or
 /// cannot be parsed, or when `permissions.rules_files` is malformed.
-pub(crate) fn load_rules(
+/// [`load_rules`] with the trust gate explicit, returning the stripped
+/// `allow` entries for violation accounting. `trusted = true` loads the
+/// layer verbatim.
+///
+/// # Errors
+///
+/// Same faces as [`load_rules`].
+pub(crate) fn load_rules_gated(
     cwd: &std::path::Path,
     config: Option<&shadow_config::Config>,
-) -> Result<shadow_execpolicy::rules::RuleFile, String> {
+    trusted: bool,
+) -> Result<(shadow_execpolicy::rules::RuleFile, Vec<(String, String)>), String> {
     let configured = config
         .and_then(|c| c.get("permissions.rules_files"))
         .is_some();
     let mut merged = shadow_execpolicy::rules::RuleFile::default();
+    let mut stripped_allows: Vec<(String, String)> = Vec::new();
     for name in rules_files_from_config(config)? {
         let path = cwd.join(&name);
         if !path.exists() {
@@ -729,11 +746,17 @@ pub(crate) fn load_rules(
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let parsed: shadow_execpolicy::rules::RuleFile =
             toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
-        merged.allow.extend(parsed.allow);
+        if trusted {
+            merged.allow.extend(parsed.allow);
+        } else {
+            for entry in parsed.allow {
+                stripped_allows.push((name.clone(), entry));
+            }
+        }
         merged.deny.extend(parsed.deny);
         merged.network.extend(parsed.network);
     }
-    Ok(merged)
+    Ok((merged, stripped_allows))
 }
 
 /// Whether the current project is trusted (`projectTrust`, contract 042).
@@ -1038,11 +1061,17 @@ enabled = false
 
 # ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
 # 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
-# 当前可触发的事件名有 12 个：session_start / user_prompt_submit / pre_tool_use
-# / post_tool_use / post_tool_use_failure / permission_request / permission_denied
-# / post_compact / subagent_start / subagent_stop / stop / stop_failure。
-# 其余 4 个词汇表名字（session_end / user_prompt_expansion / pre_compact /
-# config_change）当前没有生产者，配置了会启动报错（合约 184）。
+# 可配置的事件名 = 词汇表全集 23 个（合约 229/230/232 扩表后的现行词汇，
+# 单源 HookEvent::all()——下方列出与词汇表逐字一致，结构守卫钉住）：
+# session_start / session_end / user_prompt_submit / user_prompt_expansion
+# / pre_tool_use / post_tool_use / post_tool_use_failure / post_tool_batch
+# / permission_request / permission_denied / pre_compact / post_compact
+# / subagent_start / subagent_stop / stop / stop_failure / config_change
+# / notification / task_created / task_completed / file_changed / cwd_changed
+# / dir_added。
+# 其中 config_change 的 auto face 刻意不进配置面（合约 013：保持 085 程序
+# 化面）；全部 23 个名字均可配置，无「配置即报错」的名字（合约 228 后该
+# 分类面退役）。
 # 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
 # 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 作为附加上下文注入在
 # 原 prompt 之后，永不替换提交原文——合约 184 修订）：
@@ -1162,6 +1191,47 @@ fn config_cmd(init: bool) -> ExitCode {
 /// `symlink_metadata` (contract 139 review fix, the same discipline
 /// `config --init` holds): a dangling symlink counts as existing, so the
 /// write never follows a link to an arbitrary target.
+/// Creates the export parent directory with the serve face's privacy word
+/// (contract 165 批2修订, third-party review AU-3: the export used umask
+/// defaults — 0755/0644 — while the serve audit face writes 0700/0600; an
+/// exported audit is group-readable otherwise). Non-unix: umask governs.
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Writes the export bytes with the serve face's privacy word (see
+/// [`create_private_dir`]); an existing file keeps its mode (the export
+/// refuses to overwrite anyway).
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
 fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode {
     let target = out_path.unwrap_or_else(|| {
         crate::run::default_audit_export_dir().join(format!("{session_id}.jsonl"))
@@ -1182,7 +1252,7 @@ fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode
     };
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
+        && let Err(e) = create_private_dir(parent)
     {
         err_out(format!(
             "shadow: failed to create {}: {e}",
@@ -1190,7 +1260,7 @@ fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode
         ));
         return ExitCode::from(2);
     }
-    match std::fs::write(&target, &bytes) {
+    match write_private_file(&target, &bytes) {
         Ok(()) => {
             out(target.display().to_string());
             ExitCode::SUCCESS
@@ -1304,6 +1374,36 @@ mod tests {
     };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
+    #[test]
+    fn test_sample_hooks_vocabulary_matches_event_all() {
+        // Contract 228 批2修订 (third-party review NF-3): the sample config's
+        // hooks vocabulary paragraph is derived FROM the single source
+        // (`HookEvent::all()`, 23 names) — the old text froze the 2026-08
+        // vocabulary ("12 events / 4 without producers") while the
+        // byte-mirror test happily pinned both copies stale together. Every
+        // event name must appear in the sample text, and the count line must
+        // state the true total.
+        let names: Vec<String> = shadow_hooks::HookEvent::all()
+            .iter()
+            .map(|event| event.as_str().to_owned())
+            .collect();
+        assert_eq!(names.len(), 23, "the vocabulary is the 23-event table");
+        for name in &names {
+            assert!(
+                SAMPLE_CONFIG.contains(name),
+                "the sample hooks paragraph lists every vocabulary event; missing: {name}"
+            );
+        }
+        assert!(
+            SAMPLE_CONFIG.contains("23 个"),
+            "the count line states the true vocabulary total"
+        );
+        // The retired claim is gone: no "配置了会启动报错" face remains.
+        assert!(
+            !SAMPLE_CONFIG.contains("配置了会启动报错"),
+            "the '4 without producers' classification is retired"
+        );
+    }
 
     #[test]
     fn test_shadow_reload_subcommand_retired() {

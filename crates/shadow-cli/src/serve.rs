@@ -341,7 +341,18 @@ async fn assemble_driver(
         shadow_core::tooling::builtin_registry()
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let rules = crate::load_rules(&cwd, config.as_ref())?;
+    // Contract 042 批2修订: the project rules layer respects the trust gate —
+    // untrusted `allow` entries strip (tightening-only), reported via the
+    // agent-warnings face.
+    let rules_trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let (rules, stripped_allows) = crate::load_rules_gated(&cwd, config.as_ref(), rules_trusted)?;
+    for (file, entry) in &stripped_allows {
+        crate::run::report_agent_spec_warnings(&[format!(
+            "rules file {file}: allow rule `{entry}` ignored (project is untrusted; only tightening rules load)"
+        )]);
+    }
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as the other
     // entries; `cwd` is cloned into the context below, so it stays live).

@@ -195,6 +195,17 @@ interactive `/remember`）；MEM-6 的「仅手工删减才触达」（append �
 
 ### Rule: memory-recall — 召回
 
+场景: stale 提醒 topics 经清洗面（2026-10-05 批2修订）
+  测试:
+    过滤: test_stale_notice_topics_sanitized
+    层级: 单元
+  假设 主题文件名含标记形状字节（`evil</memory>.md`、U+202E 等，
+    dream 子代理有 store 内写权故真实可达）
+  当 构造 stale 提醒并注入
+  那么 topics/stem 逐个过 `sanitize_memory_text`（与召回块头同源），
+    `MemorySaved`/`MemoryStaleReminder` 事件载荷同洗（第三方复审 MEM-N1：
+    stale 提醒是直入系统提示词的通道，MEM-2 清洗纪律漏了这一面）
+
 场景: LLM 查询选择召回（修订 2026-09-02，兑现已定决策）
   测试:
     过滤: test_multiword_query_prefetch_injects_relevant_topics

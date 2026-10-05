@@ -20,7 +20,10 @@ Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
 - 决策词表（2026-10-02 评审清偿修订）：CC 拼法 `block` 收编为 `blocked` 的同义别名——`{"decision":"block"}` 与 `{"decision":"blocked"}` 同判（veto 面=阻断、feedback 面=Feedback 附加）；`continue` 语义不变；不在词表的 decision 值按退出码分类且出「stdout 不是决策公告」族诊断行（见 184 修订）
 - 执行模式（2026-10-02 评审清偿修订）：配置面 `[hooks.<event>]` 增可选 `mode` 键——`sync`
   （默认，派发流 await 运行）/ `async`（后台任务注册表 fire-and-forget）；`asyncRewake`
-  保持 085 程序化面、刻意不进配置面；未知拼写分类报错并列出两拼写
+  保持 085 程序化面、刻意不进配置面；未知拼写分类报错并列出两拼写。
+  [2026-10-05 批2修订] async 飞行注册表（`in_flight`）与 rewake 记录同纪律加容量上界
+  （丢最旧），且任务完成后 entry 可摘除——长驻 serve 会话每次 async 派发一条 entry
+  的无界增长面根除（第三方复审 NF-2）
 - 公告前提：决策公告必须占据 stdout 全部内容（一个 JSON 对象），其余输出一律走 stderr；stdout 前置其他输出时决策被静默丢弃，`pre_tool_use` 的此类杂音 stdout 记警告诊断且与退出码无关（可解析的 `blocked` 本无视退出码否决——失败分类只报退出码，不报丢失的否决企图）。2026-09-23 审核修订：`config_change` exit 2 veto 退役——该事件 v1 无派发面，配置侧拒绝，见合约 184 F2
 - 失败语义：`FailedContinue`（继续）/ `FailedAbort`（中止）
 - 执行方式：同步 / `async` / `asyncRewake`；`once` 运行一次后移除；per-hook `timeout`
