@@ -28,8 +28,9 @@ pub mod boundary;
 pub mod unicode;
 
 pub use boundary::{
-    ESCAPED_BEGIN_TAG, ESCAPED_END_TAG, collapse_whitespace, escape_delimiter_pairs,
-    neutralize_angle_brackets, sanitize_trusted_content,
+    AUTHORITATIVE_TAG_PAIRS, ESCAPED_BEGIN_TAG, ESCAPED_END_TAG, collapse_whitespace,
+    escape_delimiter_pairs, neutralize_angle_brackets, sanitize_trusted_content,
+    sanitize_trusted_content_neutralized, sanitize_trusted_content_with,
 };
 pub use unicode::{Finding, Report, invisible_findings, strip_invisible};
 
@@ -103,16 +104,7 @@ fn is_data_block_wrapped(text: &str) -> bool {
 /// re-scan strips something new), never under a second marker pair.
 #[must_use]
 pub fn wrap_for_model_context(clean: &str, findings: &[String]) -> String {
-    let cleaned: String = clean
-        .chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let cleaned = boundary::replace_control_chars(clean);
     if is_data_block_wrapped(&cleaned) {
         return if findings.is_empty() {
             cleaned

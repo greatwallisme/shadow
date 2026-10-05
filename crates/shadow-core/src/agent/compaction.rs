@@ -516,10 +516,11 @@ impl AgentLoop {
     /// The Compaction event's `seq` comes from the turn stream's own
     /// allocation and its `turn_id` from the dedicated `compact-<n>` family
     /// (contract 106).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the arm order (micro housekeeping → breaker gate → threshold announce → round → outcome match) is the contract's boundary sequence; splitting it would hide the ordering the auto driver pins"
-    )]
+    // The arm order (micro housekeeping → breaker gate → threshold announce
+    // → round → outcome match) is the contract's boundary sequence; the
+    // former `#[expect(clippy::too_many_lines)]` retired with the dead
+    // SessionMemory arm removal (contract 027 批3b修订 C-11) — keep the
+    // ordering rationale here regardless of the line count.
     pub(super) async fn compact_for_turn(&mut self, events: &mut Vec<Event>) {
         let Some(compactor) = self.compactor.clone() else {
             return;
@@ -657,7 +658,9 @@ impl AgentLoop {
             // turn proceeds, and the Error event surfaces every failure to
             // all consumers (TUI/audit/server already render the Error
             // variant — no protocol vocabulary extension). BaseOverBudget,
-            // SummaryFailed and SessionMemory advance the breaker; Busy is a
+            // SummaryFailed advances the breaker (review round 2: the
+            // dead SessionMemory variant retired with the dead-variant
+            // removal); Busy is a
             // CONCURRENT round, not a failure — it keeps the established
             // best-effort skip and must not advance the breaker (contract
             // 027 revision 2026-09-02).
@@ -671,10 +674,7 @@ impl AgentLoop {
                 self.emit_compaction_failed(events, &err).await;
             }
             Err(crate::compaction::CompactionError::Busy) => {}
-            Err(
-                err @ (crate::compaction::CompactionError::SessionMemory(_)
-                | crate::compaction::CompactionError::SummaryFailed(_)),
-            ) => {
+            Err(err @ crate::compaction::CompactionError::SummaryFailed(_)) => {
                 self.auto_compact_failures += 1;
                 self.emit_compaction_failed(events, &err).await;
             }
@@ -1210,6 +1210,7 @@ impl AgentLoop {
     ) {
         self.collapse_store.clear();
         self.usage_anchor = None;
+        self.anchor_savings_baseline = 0;
         if let Some(len) = head_len {
             self.messages.mark_sent();
             self.rebuild_head_len = Some(len);

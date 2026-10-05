@@ -117,6 +117,22 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
 }
 
+/// Serializes one message onto the Chat-Completions wire and strips the
+/// core model's internal carrier (`content_parts`) — the SINGLE skeleton
+/// both adapters project over (contract 181: zero internal fields on the
+/// wire). The per-provider PARTS projection (openai's image split,
+/// deepseek's text-only reduction) stays local to each adapter; a future
+/// internal field added to [`ChatMessage`] strips here once, not once per
+/// adapter copy.
+#[must_use]
+pub fn wire_message_base(message: &ChatMessage) -> serde_json::Value {
+    let mut value = serde_json::to_value(message).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.remove("content_parts");
+    }
+    value
+}
+
 impl ChatMessage {
     /// A plain text message (user / assistant / system).
     #[must_use]

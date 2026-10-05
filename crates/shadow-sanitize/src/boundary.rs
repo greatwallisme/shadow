@@ -38,10 +38,18 @@ pub fn escape_delimiter_pairs(content: &str, pairs: &[(&str, &str)]) -> String {
         }
     }
     for product in distinct_products {
-        out = out.replace(product, &[ESCAPED_MARKER, product].concat());
+        // The `contains` guard skips the allocation on the (common) case of
+        // a spelling absent from this layer — the composer fans 12+
+        // delimiters over each of five layers per compose (review round 2,
+        // efficiency finding).
+        if out.contains(product) {
+            out = out.replace(product, &[ESCAPED_MARKER, product].concat());
+        }
     }
     for (delimiter, product) in pairs {
-        out = out.replace(delimiter, product);
+        if out.contains(delimiter) {
+            out = out.replace(delimiter, product);
+        }
     }
     out
 }
@@ -51,10 +59,12 @@ pub fn escape_delimiter_pairs(content: &str, pairs: &[(&str, &str)]) -> String {
 /// two characters are rewritten. Single source for every render face that
 /// embeds file-derived text into a framed context: the skills/agents
 /// listings and the memory channel (contract 160), the lazy instruction
-/// reminder header (contract 172), and — since the PR-1 choke point
-/// (2026-09-26) — the composer's five content layers all neutralize
-/// through here. The eager instruction prefix (contract 023) does NOT
-/// ride this function: it escapes its tier-tag family via
+/// reminder header (contract 172). The composer's content layers rode
+/// this function between the PR-1 choke point (2026-09-26) and the
+/// 2026-10-05 批3b修订: the composer now escapes the marker family via
+/// [`sanitize_trusted_content_with`] instead — full neutralization on the
+/// composer face ended there. The eager instruction prefix (contract 023)
+/// does NOT ride this function: it escapes its tier-tag family via
 /// [`escape_delimiter_pairs`] (review fix PR-13.6 wording accuracy — the
 /// former claim that 023 neutralizes here was false).
 #[must_use]
@@ -73,24 +83,85 @@ pub fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Replaces C0/C1 control characters with spaces, keeping the safe
+/// whitespace set (`\n` `\t` `\r`). The SINGLE definition for both
+/// pipelines — the untrusted wrap ([`crate::wrap_for_model_context`]) and
+/// the trusted cleaner ([`sanitize_trusted_content_with`]) draw their
+/// "symmetric control-char treatment" from this one map, so a policy tweak
+/// cannot land on one side only (review round 2, NEW-4 reuse finding).
+#[must_use]
+pub(crate) fn replace_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The harness-authoritative tag family every trusted channel escapes
+/// (contract 158 批3b修订, third-party review NF-2): a layer cannot forge
+/// the reminder wrapper's open or close tags, so `</system-reminder>`-shaped
+/// content can neither close a reminder early nor open a fake one.
+pub const AUTHORITATIVE_TAG_PAIRS: &[(&str, &str)] = &[
+    ("<system-reminder>", ESCAPED_BEGIN_TAG),
+    ("</system-reminder>", ESCAPED_END_TAG),
+];
+
 /// Content-only cleaning for the TRUSTED/operator injection channels
-/// (contract 033, 2026-09-25 review revision AG-10/D6): strips invisible /
-/// deceptive Unicode and neutralizes angle brackets so the content can
-/// neither smuggle bidi/tag characters nor forge a `</system-reminder>`-
-/// shaped early close of its reminder wrapper — WITHOUT wrapping the result
-/// in the `<external-data>` boundary. The boundary wrap marks UNTRUSTED
-/// external data (tool output and MCP results at the orchestrator
-/// chokepoint); these channels carry operator-authored or trusted-project
-/// content whose exemption from the wrap is a contract classification —
-/// the cleaning itself is not exemptible. The hook-context stdout (contract
-/// 184 F6 — a hook script may echo arbitrary file content, so its output is
-/// not operator text by construction) and the lazy instruction body
-/// (contract 172) inject through this face; the memory channel (contract
-/// 160) already ran the same two transformations through its local
-/// `sanitize_memory_text` composition.
+/// (contract 033, 2026-09-25 review revision AG-10/D6; 2026-10-05 批3b修订
+/// NEW-4 + 158 批3b修订 NF-2): strips invisible / deceptive Unicode, replaces
+/// C0/C1 control characters with spaces (symmetric with the untrusted
+/// pipeline — the hook stdout channel may echo arbitrary file content, so
+/// ESC/BEL no longer rides into the reminder context), and escapes the
+/// authoritative tag family — WITHOUT wrapping the result in the
+/// `<external-data>` boundary and WITHOUT rewriting ordinary angle brackets.
+/// Code fragments in trusted instructions (`Vec<String>`, `<div>`, `a < b`)
+/// pass through verbatim; the forge-proof promise now rests on escaping the
+/// marker vocabulary instead of mutilating every `<`/`>` (contract 158:
+/// structural fidelity on the highest-fidelity channel). The boundary wrap
+/// marks UNTRUSTED external data (tool output and MCP results at the
+/// orchestrator chokepoint); these channels carry operator-authored or
+/// trusted-project content whose exemption from the wrap is a contract
+/// classification — the cleaning itself is not exemptible. The hook-context
+/// stdout (contract 184 F6) and the lazy instruction body (contract 172)
+/// inject through this face; the memory channel (contract 160) runs its
+/// local `sanitize_memory_text` composition.
 #[must_use]
 pub fn sanitize_trusted_content(text: &str) -> String {
-    neutralize_angle_brackets(&crate::unicode::strip_invisible(text).clean)
+    sanitize_trusted_content_with(text, &[])
+}
+
+/// The PRODUCER-side render face (contract 033 批3b修订; 158 keeps
+/// producer-side neutralization as defense in depth): the trusted cleaning
+/// PLUS full angle-bracket neutralization, for the faces whose payload has
+/// no legitimate code fragments and must not assemble ANY tag shape — the
+/// memory channel, the image meta line, the lazy reminder header. Running
+/// the neutralize AFTER the shared cleaner is safe: the escape products
+/// carry no angle brackets. One composition instead of three hand-rolled
+/// copies (the AG-10 single-source discipline, re-converged after the 批3b
+/// narrowing scattered it).
+#[must_use]
+pub fn sanitize_trusted_content_neutralized(text: &str) -> String {
+    neutralize_angle_brackets(&sanitize_trusted_content(text))
+}
+
+/// The composer variant (contract 158 批3b修订): the same trusted cleaning
+/// with caller-named structural tag pairs escaped in the SAME pass — one
+/// product set, so the marker-prefix discipline applies once and the
+/// authoritative-escape products are never re-prefixed by a second call.
+/// The composer passes its WHOLE five-layer marker family, not just the
+/// current layer's tags: a forged section opener of any layer must not
+/// survive anywhere.
+#[must_use]
+pub fn sanitize_trusted_content_with(text: &str, extra_pairs: &[(&str, &str)]) -> String {
+    let control_free = replace_control_chars(&crate::unicode::strip_invisible(text).clean);
+    let mut pairs: Vec<(&str, &str)> = AUTHORITATIVE_TAG_PAIRS.to_vec();
+    pairs.extend_from_slice(extra_pairs);
+    escape_delimiter_pairs(&control_free, &pairs)
 }
 
 // Rust guideline compliant 2026-08-15
@@ -161,6 +232,87 @@ mod tests {
         assert!(!escaped.contains("</a.md>"));
         assert!(!escaped.contains("</b.md>"));
         assert!(!escaped.contains("</c.md>"));
+    }
+
+    #[test]
+    fn test_sanitize_trusted_content_replaces_control_chars() {
+        // Contract 033 批3b修订 (third-party review NEW-4): the trusted
+        // cleaner replaces C0/C1 controls with spaces — symmetric with the
+        // untrusted pipeline — so a hook stdout that echoed an arbitrary
+        // binary file cannot ride ESC/BEL into the reminder context.
+        // Newline/tab/CR stay (the layers are multi-line).
+        let cleaned = sanitize_trusted_content("a\u{1b}[31mb\u{7}c\nd\te");
+        assert!(!cleaned.contains('\u{1b}'), "ESC replaced: {cleaned:?}");
+        assert!(!cleaned.contains('\u{7}'), "BEL replaced: {cleaned:?}");
+        assert_eq!(
+            cleaned, "a [31mb c\nd\te",
+            "controls became spaces: {cleaned:?}"
+        );
+    }
+
+    #[test]
+    fn test_trusted_sanitize_preserves_code_angle_brackets() {
+        // Contract 158 批3b修订 (third-party review NF-2, user verdict =
+        // narrow the escape family): ordinary angle brackets in trusted
+        // instruction fragments ride verbatim — the highest-fidelity
+        // channel no longer rewrites code into fullwidth lookalikes.
+        let cleaned = sanitize_trusted_content("let v: Vec<String> = if a < b { <div/> }");
+        assert_eq!(
+            cleaned, "let v: Vec<String> = if a < b { <div/> }",
+            "ordinary brackets untouched: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn test_trusted_sanitize_escapes_authoritative_tags() {
+        // Contract 158 批3b修订: the forge-proof promise survives the
+        // narrowing — the reminder wrapper's open AND close tags are
+        // rewritten to the escape products, and a pre-existing product
+        // spelling in the content is marker-prefixed so only a real
+        // delimiter can produce a bare product.
+        let cleaned = sanitize_trusted_content("x<system-reminder>y</system-reminder>z");
+        assert!(
+            !cleaned.contains("<system-reminder>") && !cleaned.contains("</system-reminder>"),
+            "authority tags escaped: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("[escaped-begin-tag]") && cleaned.contains("[escaped-end-tag]"),
+            "escape products present: {cleaned}"
+        );
+        let prefixed = sanitize_trusted_content("seed [escaped-end-tag] here");
+        assert!(
+            prefixed.contains("[escaped-marker][escaped-end-tag]"),
+            "pre-existing product is prefixed: {prefixed}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_trusted_content_with_escapes_layer_tags() {
+        // The composer variant: caller-named structural pairs escape in the
+        // SAME pass — the authoritative products from step one are never
+        // re-prefixed by a second call, and a forged marker of any layer
+        // becomes the product.
+        let cleaned = sanitize_trusted_content_with(
+            "a <system-reminder> b </memory> c [escaped-begin-tag]",
+            &[
+                ("<memory>", ESCAPED_BEGIN_TAG),
+                ("</memory>", ESCAPED_END_TAG),
+            ],
+        );
+        assert!(
+            !cleaned.contains("<memory>") && !cleaned.contains("</memory>"),
+            "layer tag escaped: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains("<system-reminder>"),
+            "authority tag escaped: {cleaned}"
+        );
+        assert_eq!(
+            cleaned.matches("[escaped-marker]").count(),
+            1,
+            "exactly one pre-existing product prefix — step-one products are \
+             not re-prefixed: {cleaned}"
+        );
     }
 
     #[test]

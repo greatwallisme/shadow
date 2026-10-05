@@ -234,6 +234,15 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   KAIROS/scratchpad/token budget/模型家族清单——shadow 无对应子系统）
 <!-- lint-ack: decision-coverage — 排除性声明，行为面由排除范围节承载 -->
 
+- [158 修订 2026-10-05 批3b]（第三方复审 core-prompt NF-2，用户定夺=收窄
+  逃逸面）：组合器咽喉点从「中和全部 ASCII 尖括号」收窄为「权威标签族
+  逃逸」——对组合结构标记（各层开/闭标签）与 harness 权威标签
+  （`<system-reminder>` 等）做 delimiter 逃逸（023 prefix_inject 同机制），
+  其余 `<`/`>` 原样透传。伪造面禁绝承诺不变：层标记不可被内容提前闭合、
+  harness 权威不可被可信项目文本仿冒；可信指令中的代码片段（`Vec<String>`、
+  `<div>`、`a < b`）不再被全角化改写（高保真通道保真恢复）。033 受信清洗
+  单源同步（033 同日批3b修订）；配保真与逃逸双向判别测试。
+
 ## 边界
 
 ### 允许修改
@@ -727,3 +736,17 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 以空工具注册表构造 AgentHarness
   那么 构造期 panic 且消息点名空工具清单不可组合（错因文案不再是 marker
   断言文案——指错失败面的 expect 禁绝；签名不动，doc 标注 Panics）
+
+场景: 可信指令代码片段不被全角化（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_trusted_sanitize_preserves_code_angle_brackets
+    层级: 单元
+  当 含 `Vec<String>`、`<div>`、`a < b` 的层文本过组合器咽喉点
+  那么 ASCII 尖括号原样保留（仅权威标签族被逃逸）
+
+场景: 权威标签仍被逃逸（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_trusted_sanitize_escapes_authoritative_tags
+    层级: 单元
+  当 层文本含 `<system-reminder>`、`</project-context>` 仿冒形
+  那么 权威标签族被 delimiter 逃逸（伪造面禁绝承诺在收窄后保持）

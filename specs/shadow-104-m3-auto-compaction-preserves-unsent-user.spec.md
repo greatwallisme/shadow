@@ -22,6 +22,13 @@ estimate: 2d
 - **micro 路径同约束**：`micro_compact` 的 `drop_stale_tails` 若触发，同样先分离未发送消息——micro 只对已发送前缀取尾窗，未发送 user 消息恒保留为最后消息（尾窗与未发送区间重叠时以未发送消息为准，绝不丢弃）。
 - **零回归纪律**：102 既有场景原样通过——`test_auto_compaction_fires_in_turn`、`test_auto_compaction_once_per_turn`、`test_auto_compaction_busy_skips_not_aborts`、`test_micro_compaction_fires_in_turn`、`test_micro_compaction_short_circuits_auto`（其断言 `after < before` 保留，新测试补充请求形状维度）。
 
+- [104 修订 2026-10-05 批3b]（第三方复审 C-13）微压缩恒等 no-op 抑制：
+  `drop_stale_tails` 在 head_end >= tail_start（无中段可丢，如重建后仅追加
+  两条消息的 rebuild_head_len==len−2 形态）时返回与原等价的标记，
+  `compact_for_turn` 不发 Compaction(Micro) 事件、不标记 post-compact、不
+  重置 idle 锚——等价 no-op 不再虚发事件扰动缓存稳态窗与 lazy 去重集
+  （173 评审轮修词法游走退化后的残留主源收口）；配判别测试。
+
 ## 边界
 
 ### 允许修改
@@ -89,3 +96,10 @@ estimate: 2d
 <!-- lint-ack: external-io-error-strength — Busy 异常路径经 tokio 互斥锁模拟（lock_for_test）验证，锁状态即被测行为面，无真实外部 I/O -->
 <!-- lint-ack: verification-metadata-suggestion — Busy 异常路径由锁夹具计算验证，无需人工审核 -->
 <!-- lint-ack: bdd-implementation-detail-step — 「输入」为 provider 构建请求体的参数面，属行为接口而非 UI 过程 -->
+
+场景: 微压缩 no-op 不发事件（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_micro_compact_noop_emits_no_event
+    层级: 单元
+  当 rebuild_head_len == len−2（重建后仅追加两条消息）触发 micro 压缩
+  那么 不发 Compaction(Micro) 事件、不标记 post-compact、store 保持等价

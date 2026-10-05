@@ -178,7 +178,12 @@ pub(super) fn image_meta_line(
             path.display()
         )
     };
-    shadow_sanitize::sanitize_trusted_content(&raw)
+    // TL-10 keeps construction-point angle-bracket neutralization on this
+    // face (the path is model-supplied, no code fragments are legal here):
+    // the 2026-10-05 批3b修订 narrowed the SHARED cleaner to escape-family,
+    // so the producer-side neutralize rides on top — products carry no
+    // angle brackets, the order is safe.
+    shadow_sanitize::sanitize_trusted_content_neutralized(&raw)
 }
 
 /// The source format implied by magic bytes, for the FIRST encode attempt.

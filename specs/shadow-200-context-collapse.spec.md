@@ -71,6 +71,13 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
 - 作用域：仅主线程 loop 安装；subagent 不启用塌缩
 - TUI 零改动：塌缩指示器等呈现面列入排除范围
 
+- [200 修订 2026-10-05 批3b]（第三方复审 C-14）anchor 与 savings 对称：
+  usage_anchor 记录其覆盖前缀内已投影的 stage savings，
+  `projected_used_tokens` 在有 anchor 时同样减去新 stage 的 savings——stage
+  发生在回合收尾之后，不再使 stage 后首个触发点按未投影前缀计价高估（提前
+  触发自动压缩的面封死；显示与触发对称，与既有 savings 按去重区间单计数
+  决策互补）；配判别测试。
+
 ## 边界
 
 ### Allowed Changes
@@ -220,3 +227,10 @@ drain，packages/agent/query.ts:391-409/1060-1090；引擎本体两树均不可�
   当 渲染时间线
   那么 TUI 零改动：渲染输出与无 staged 基线一致（塌缩指示器等呈现面不变，
     塌缩仅作用于模型可见面）
+
+场景: anchor 计入 stage savings（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_projected_tokens_counts_stage_savings_with_anchor
+    层级: 单元
+  当 stage 落账后带 usage_anchor 的下一回合计算 projected_used_tokens
+  那么 估算减去该 stage 的 savings（与无 anchor 路径同式，触发点不前移）

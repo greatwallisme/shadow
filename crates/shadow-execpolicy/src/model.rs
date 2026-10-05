@@ -838,21 +838,52 @@ fn network_endpoints(command: &str) -> Vec<(String, Option<u16>)> {
     }
     let mut endpoints: Vec<(String, Option<u16>)> = Vec::new();
     let mut push_endpoint = |token: &str| {
-        let token = token
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
+        // Strip a leading scheme and remember it: a URL that omits the port
+        // still targets the scheme's default port, so a port-qualified rule
+        // must match `https://evil.com` exactly like `evil.com:443` (contract
+        // 042 批3b修订, third-party review N4).
+        let (rest, default_port) = if let Some(rest) = token.strip_prefix("https://") {
+            (rest, Some(443_u16))
+        } else if let Some(rest) = token.strip_prefix("http://") {
+            (rest, Some(80_u16))
+        } else {
+            (token, None)
+        };
         // A `user@host` form (ssh/scp) keeps the host after the last `@`, and a
         // URL path / query / fragment is not part of the host.
-        let host_and_port = token.rsplit_once('@').map_or(token, |(_, host)| host);
+        let host_and_port = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
         let host_and_port = host_and_port
             .split(['/', '?', '#'])
             .next()
             .unwrap_or(host_and_port);
-        let (host, port) = match host_and_port.split_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().ok()),
-            None => (host_and_port, None),
+        // An IPv6 literal keeps the whole `[...]` bracket group as the host and
+        // reads the port after `]:` — splitting at the first `:` would shred
+        // the address and the dotted-host test would drop it entirely
+        // (contract 042 批3b修订, third-party review N3).
+        // An EXPLICIT port text that fails to parse (`host:99999`,
+        // `host:abc`) yields NO port — it must not be promoted to the
+        // scheme default, or a port-qualified ALLOW rule would match an
+        // endpoint the command never named (review round 2, N4 follow-up:
+        // the default applies only when no port was written).
+        let explicit_port = |tail: &str| tail.strip_prefix(':').map(|p| p.parse::<u16>().ok());
+        let (host, port) = if let Some(bracketed) = host_and_port.strip_prefix('[') {
+            match bracketed.split_once(']') {
+                Some((v6, tail)) => match explicit_port(tail) {
+                    Some(parsed) => (v6, parsed),
+                    None => (v6, default_port),
+                },
+                None => (bracketed, default_port),
+            }
+        } else {
+            match host_and_port.split_once(':') {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(parsed) => (h, Some(parsed)),
+                    Err(_) => (h, None),
+                },
+                None => (host_and_port, default_port),
+            }
         };
-        if (host.contains('.') || host == "localhost")
+        if (host.contains('.') || host == "localhost" || host.contains(':'))
             && !host.is_empty()
             && !endpoints.iter().any(|(held, _)| held == host)
         {
@@ -1217,6 +1248,106 @@ mod tests {
         // A host without a rule falls through to the heuristic (ask).
         assert_eq!(
             model.evaluate("curl https://ok.example.com/x").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_network_rule_matches_ipv6_endpoint() {
+        // Contract 042 批3b修订 (third-party review N3): an IPv6 literal is
+        // one bracket group — the host is the inside of `[...]` and the port
+        // rides after `]:`. The explicit deny on the IPv6 host must decide
+        // instead of falling through to the heuristic.
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: false,
+                host: "::1".to_owned(),
+                port: None,
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("curl http://[::1]:8080/health").decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            model.evaluate("curl http://[::1]/x").decision,
+            Decision::Deny
+        );
+        // A different host is untouched.
+        assert_eq!(
+            model.evaluate("curl http://[::2]:8080/x").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_network_rule_matches_default_port_url() {
+        // Contract 042 批3b修订 (third-party review N4): a URL that omits the
+        // port still targets the scheme's default, so a port-qualified deny
+        // must match `https://evil.com` exactly like `evil.com:443` — the
+        // common spelling must not silently bypass the rule.
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: false,
+                host: "evil.example.com".to_owned(),
+                port: Some(443),
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("curl https://evil.example.com/x").decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            model
+                .evaluate("curl https://evil.example.com:443/x")
+                .decision,
+            Decision::Deny
+        );
+        // An explicit different port is a different endpoint: no rule.
+        assert_eq!(
+            model
+                .evaluate("curl https://evil.example.com:8443/x")
+                .decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_invalid_explicit_port_not_promoted_to_default() {
+        // Review round 2 (N4 follow-up): port text that fails to parse is
+        // NOT the scheme default — a port-qualified allow rule must not
+        // match an endpoint the command never named.
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: true,
+                host: "cdn.example.com".to_owned(),
+                port: Some(443),
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        // The well-formed spelling IS the allow rule's endpoint.
+        assert_eq!(
+            model.evaluate("curl https://cdn.example.com/x").decision,
+            Decision::Allow
+        );
+        // A malformed explicit port (`99999` > u16, `abc` non-numeric)
+        // yields no port: no rule matches, the command falls to the
+        // heuristic (Ask) instead of riding the 443 allow.
+        assert_eq!(
+            model
+                .evaluate("curl https://cdn.example.com:99999/x")
+                .decision,
+            Decision::Ask
+        );
+        assert_eq!(
+            model
+                .evaluate("curl https://cdn.example.com:abc/x")
+                .decision,
             Decision::Ask
         );
     }

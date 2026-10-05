@@ -96,6 +96,18 @@ Contents of <path>:` 开头且 `</system-reminder>` 结尾的消息才排除，
   产出同样走 user 摘要消息 + verbatim 保留形态（两策略输出形态一致，
   不因策略不同而角色漂移）
 
+- [173 修订 2026-10-05 批3b]（第三方复审 C-6；同日评审复审修正呈报）：
+  partial 摘要请求同套 keep_eligible 过滤——片段压缩的 From/UpTo 视图先
+  方向域、后消息资格过滤（与 full 路径同一单源），工具 payload、系统记录、
+  旧 marker 不再进摘要请求（既有排除语义对 partial 生效），摘要预算不再被
+  工具体吃掉；方向段全部不合格时显式报错（空摘要被采纳=From 重建把真实
+  工具回合结论换成薄 marker 的面封死）。注：指令头是尾追 user 消息不修
+  首条，「首条 assistant 踩 Anthropic 400」为 full/partial 共有的预存形态，
+  本修订不改其语义（呈报原句过度，此处归真）；配判别测试。
+- [173 修订 2026-10-05 批3b]（第三方复审 C-11）最低保真门归真：非空行数当
+  消息数改为 token 阈值 + 按空行分段的真实消息边界计数——5 行标题式小摘要
+  不再过门被采纳（比不压缩丢更多上下文的面封死）；配判别测试。
+
 ## 边界
 
 ### 允许修改
@@ -306,3 +318,17 @@ Contents of <path>:` 开头且 `</system-reminder>` 结尾的消息才排除，
   当 drop_stale_tails 计算保护头
   那么 head 保护恰在首个相邻重复角色处收束、其后陈旧对话段照常参与剔除
     （idle 微压缩对重建后会话仍能清除中段、不再全店克隆 no-op）
+
+场景: partial 摘要请求过滤不合格消息（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_partial_summary_request_filters_ineligible
+    层级: 单元
+  当 片段压缩视图中含工具消息、系统记录与旧 marker 时发起摘要请求
+  那么 请求视图仅含过 keep_eligible 的合格消息（与 full 路径同一单源）
+
+场景: 保真门按 token 与消息分段计数（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_session_memory_gate_token_and_segments
+    层级: 单元
+  当 磁盘摘要仅 5 行标题（token 量低于门）时走 session-memory 策略
+  那么 保真门拒绝、回退全量策略（行数不再冒充消息数）

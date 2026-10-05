@@ -123,10 +123,15 @@ use crate::prompt::texts::MEMORY_DIR_HEADER;
 /// internal content kept structurally safe.
 fn sanitize_memory_text(text: &str) -> String {
     // 2026-09-26 review fix (AG-10 single-source completion): the trusted
-    // channels share ONE composition — this used to hand-roll the same
-    // strip + neutralize pair the helper names, and any future treatment
-    // change would have had to remember this third site.
-    shadow_sanitize::sanitize_trusted_content(text)
+    // channels share ONE composition. The 2026-10-05 批3b修订 narrowed the
+    // shared cleaner to escape-family (contract 158) — the memory producer
+    // KEEPS full neutralization on top (contract 158's "producer-side
+    // existing neutralization rides along as defense in depth"): memory
+    // bodies are model/user-written text where a forged `</memory>` or any
+    // tag shape must not survive, and code fragments are not the payload.
+    // Running it after the shared cleaner is safe: the escape products
+    // carry no angle brackets.
+    shadow_sanitize::sanitize_trusted_content_neutralized(text)
 }
 
 /// Renders the `<memory>` prompt layer from the store (contract 160; 180
@@ -153,7 +158,16 @@ pub fn memory_layer_with_truncation(store: &MemoryStore) -> MemoryLayerAssembly 
     // The literacy section rides the layer head (contract 160 revision):
     // the main agent learns HOW to use the memory system from the same
     // injection that shows it the index.
-    let mut layer = format!("{}{}\n", MEMORY_DIR_HEADER, store.dir().display());
+    // MEM-N5 (contract 180 批3b修订): the store directory is an on-disk
+    // path the operator does not fully control (Unix paths legally contain
+    // `<`, `>`, invisible characters) — it rides the same injection
+    // sanitation as the index body, so a hostile directory name cannot
+    // inject a tag-shaped sequence into the `<memory>` layer.
+    let mut layer = format!(
+        "{}{}\n",
+        MEMORY_DIR_HEADER,
+        sanitize_memory_text(&store.dir().display().to_string())
+    );
     layer.push_str(crate::prompt::texts::MEMORY_LITERACY_SECTION);
     layer.push_str("\n\n");
     let truncation = shadow_memory::truncate_index(&index.join("\n"));
@@ -235,6 +249,15 @@ fn file_stem(path: &Path) -> String {
 pub fn extraction_prompt(message_count: usize, store: &MemoryStore) -> String {
     EXTRACT_PROMPT_TEMPLATE
         .replace(MARKER_N, &message_count.to_string())
+        // MEM-N5 review round 2: this face stays RAW. The template uses
+        // {{MEMORY_DIR}} as the directory the child must WRITE to — a
+        // sanitized spelling (fullwidth brackets, stripped invisibles) no
+        // longer resolves on disk and the extraction gate exempts only the
+        // REAL store dir, so every write would target a nonexistent path.
+        // The injection risk is bounded here: the child's tool table is
+        // gate-confined to the real store regardless of what the prompt
+        // says, and the template carries no marker vocabulary to forge.
+        // The DISPLAY face (the `<memory>` layer head) keeps the hygiene.
         .replace(MARKER_MEMORY_DIR, &store.dir().display().to_string())
         .replace(MARKER_MANIFEST, &manifest(store))
 }
@@ -434,6 +457,10 @@ struct Fork {
 #[must_use]
 pub fn dream_prompt(store: &MemoryStore, transcript_dir: &Path) -> String {
     super::memory::DREAM_PROMPT_TEMPLATE
+        // MEM-N5 review round 2: both paths stay RAW — {{TRANSCRIPT_DIR}}
+        // is the grep root and {{MEMORY_DIR}} the write root, so a
+        // sanitized spelling would break both operations (see
+        // extraction_prompt). Display-face-only hygiene.
         .replace("{{MEMORY_DIR}}", &store.dir().display().to_string())
         .replace("{{TRANSCRIPT_DIR}}", &transcript_dir.display().to_string())
         .replace(
@@ -2320,24 +2347,18 @@ impl MemoryRecaller {
         let registry = Arc::clone(&self.registry);
         let prompt = user_prompt.to_owned();
         let store = self.store.clone();
-        let boundary = self.facts.boundary;
-        // The per-call tool timeout (contract 160 second revision): the
-        // selector's single tool calls are bounded by the session per-call
-        // budget, never by the whole-turn wall clock.
-        let tool_timeout = self.facts.timeout;
-        let cwd = self.facts.cwd.clone();
+        // MEM-N4 (contract 160 批3b修订, user verdict = inherit): the
+        // selector's read family is confined by the SAME parent-wrapped
+        // sandbox the extractor/dream children get — a sandboxed session
+        // cannot have its boundary bypassed through the recall path. The
+        // WHOLE facts bundle threads through (timeout / cwd / boundary /
+        // sandbox ride together — the same face every other child takes),
+        // replacing the interim SelectorRuntime subset struct (review
+        // round 2, reuse finding).
+        let facts = self.facts.clone();
         Some(RecallPrefetch {
             handle: tokio::spawn(async move {
-                run_recall_selector(
-                    provider,
-                    registry,
-                    &prompt,
-                    &store,
-                    &boundary,
-                    tool_timeout,
-                    cwd,
-                )
-                .await
+                run_recall_selector(provider, registry, &prompt, &store, facts).await
             }),
         })
     }
@@ -2410,7 +2431,9 @@ impl MemoryRecaller {
             // filter above and the event payload below.
             body.push_str("- ");
             body.push_str(stem);
-            body.push_str("\n---\n");
+            body.push('\n');
+            body.push_str(RECALL_BLOCK_SEPARATOR);
+            body.push('\n');
             let capped = truncate_recall_body(&candidate.body);
             // The topic body is the third memory render face (review MEM-2 /
             // R-3): sanitized after the caps, so the truncation annotations
@@ -2563,6 +2586,14 @@ struct SurfacedState {
 /// messages among the user messages (resume rebuilds them byte-for-byte
 /// through the persisted event, so the marker survives resume verbatim).
 const RECALL_BODY_MARKER: &str = "recalled memory:";
+/// The block separator the recall injection writes under each stem line
+/// (contract 160 批3b修订 MEM-N6): a PRODUCER-controlled spelling with a
+/// sentinel suffix, so the block-head shape is no longer reproducible by
+/// topic-body text — a bare markdown horizontal rule (or a frontmatter
+/// fence) inside a body no longer forges a block head that would suppress
+/// the real topic. A body containing the exact sentinel verbatim stays an
+/// accepted residual (it must quote the producer spelling byte-for-byte).
+const RECALL_BLOCK_SEPARATOR: &str = "--- recalled-memory";
 
 /// Extracts the per-message recall body (the text between the marker and
 /// the reminder close) from one user message, when it is a recall
@@ -2591,14 +2622,17 @@ fn scan_surfaced_state(messages: &[shadow_provider::ChatMessage]) -> SurfacedSta
             continue;
         };
         // Only BLOCK-HEAD stems count as surfaced (contract 160 second
-        // revision, phantom-stem fix): the injection writes one
-        // "- <stem>\n---\n<body>" block per topic, so a stem line is a
-        // "- x" line whose NEXT line is the "---" separator. Ordinary
-        // "- bullet" text INSIDE a topic body never satisfies that shape —
-        // a body bullet like "- deploy-steps" can no longer suppress recall
-        // of the real deploy-steps topic. (CC collectSurfacedMemories parses
-        // attachment metadata; the separator anchor is the single-message
-        // injection analogue.)
+        // revision, phantom-stem fix; 2026-10-05 批3b修订 MEM-N6): the
+        // injection writes one "- <stem>\n<separator>\n<body>" block per
+        // topic and the separator is the SENTINEL spelling — a bare
+        // markdown horizontal rule in a topic body ("`- deploy-steps`
+        // followed by `---`") is no longer the same byte shape and cannot
+        // forge a head that would suppress the real topic. (Pre-批3b
+        // sessions carry the bare `---` form: their injections stop being
+        // recognized after the upgrade and the affected topics may re-surface
+        // once — an accepted migration edge.) (CC collectSurfacedMemories
+        // parses attachment metadata; the separator anchor is the
+        // single-message injection analogue.)
         let lines: Vec<&str> = body.lines().collect();
         let mut new_stem = false;
         for (index, line) in lines.iter().enumerate() {
@@ -2607,7 +2641,7 @@ fn scan_surfaced_state(messages: &[shadow_provider::ChatMessage]) -> SurfacedSta
             };
             let is_block_head = lines
                 .get(index + 1)
-                .is_some_and(|next| next.trim() == "---");
+                .is_some_and(|next| next.trim() == RECALL_BLOCK_SEPARATOR);
             if is_block_head && state.surfaced.insert(stem.trim().to_owned()) {
                 new_stem = true;
             }
@@ -2641,9 +2675,7 @@ async fn run_recall_selector(
     registry: Arc<ToolRegistry>,
     query: &str,
     store: &MemoryStore,
-    boundary: &ChildBoundary,
-    tool_timeout: Duration,
-    cwd: PathBuf,
+    facts: ExtractionFacts,
 ) -> RecallSelection {
     let child_registry = ToolRegistry::new();
     for name in ["read", "grep", "glob"] {
@@ -2657,8 +2689,19 @@ async fn run_recall_selector(
     // turn-level wall clock must never double as a single tool-call timeout
     // (contract 160 second revision, timeout layering): a stuck grep dies
     // at the per-call budget, not after the operator's whole-turn window.
+    // The parent-wrapped sandbox rides the same slot the extractor/dream
+    // children use (contract 160 批3b修订 MEM-N4): a sandboxed session's
+    // read boundary is not bypassable through the recall selector.
+    let sandbox = child_sandbox_for(&facts);
+    let ExtractionFacts {
+        cwd,
+        timeout,
+        boundary,
+        ..
+    } = facts;
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.timeout = tool_timeout;
+    context.timeout = timeout;
+    context.sandbox = sandbox;
     let manifest = manifest(store);
     if manifest.is_empty() {
         return RecallSelection::default();
@@ -2679,7 +2722,7 @@ async fn run_recall_selector(
         Arc::new(child_registry),
         Arc::new(context),
         None,
-        boundary,
+        &boundary,
     );
     child.set_system_prompt(crate::prompt::texts::SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
     if child.inject(&prompt).is_err() {

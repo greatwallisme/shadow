@@ -88,30 +88,83 @@ pub fn split(content: &str) -> Option<(&str, &str)> {
 /// Parses a frontmatter list VALUE into its entries — the shared list syntax
 /// for every bracket-style field. An optional `[`...`]` wrapper is stripped;
 /// when the inner text holds no comma, entries split on whitespace
-/// (`[src lib]` is two patterns); otherwise on commas. Surrounding quotes
-/// are stripped per entry and empty entries dropped. Bare (unwrapped) values
-/// parse the same way, so `paths: docs` and `paths: [docs]` are equivalent.
+/// (`[src lib]` is two patterns); otherwise on commas. A quoted span groups
+/// one whole entry — neither whitespace nor commas inside it separate
+/// (`["a b"]` is one entry, contract 017 批3b修订) — and the delimiter kind
+/// is chosen by whether an UNQUOTED comma exists. Bare (unwrapped) values
+/// parse the same way, so `paths: docs` and `paths: [docs]` are equivalent;
+/// empty entries are dropped.
 #[must_use]
 pub fn parse_list(value: &str) -> Vec<String> {
+    fn flush(entries: &mut Vec<String>, current: &mut String) {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            entries.push(trimmed.to_owned());
+        }
+        current.clear();
+    }
     let inner = value
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim();
-    // Whitespace-separated entries need no commas at all (`[src lib]`).
-    if !inner.contains(',') {
-        return inner
-            .split_whitespace()
-            .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
-            .filter(|item| !item.is_empty())
-            .collect();
+    // The pre-scan mirrors the main loop's opener rule: a quote opens a
+    // span only while the current segment is fresh (both `,` and space
+    // reset it), so an apostrophe mid-token (`it's, "b"`) never enters a
+    // quote state and its comma still counts as a delimiter.
+    let has_unquoted_comma = {
+        let mut in_quote = None;
+        let mut fresh = true;
+        let mut found = false;
+        for ch in inner.chars() {
+            match in_quote {
+                Some(q) if ch == q => in_quote = None,
+                Some(_) => {}
+                None if (ch == '"' || ch == '\'') && fresh => in_quote = Some(ch),
+                None if ch == ',' => {
+                    found = true;
+                    break;
+                }
+                None if ch == ' ' => fresh = true,
+                None => fresh = false,
+            }
+        }
+        found
+    };
+    let delim = if has_unquoted_comma { ',' } else { ' ' };
+
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    // Open quote of the span being consumed: its content accumulates
+    // verbatim (no delimiter acts inside it) and closes on the matching
+    // quote. An unclosed span runs to the end of the value.
+    let mut open_quote: Option<char> = None;
+    for ch in inner.chars() {
+        match open_quote {
+            Some(q) => {
+                if ch == q {
+                    flush(&mut entries, &mut current);
+                    open_quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None if ch == delim => flush(&mut entries, &mut current),
+            // A quote flushes any bare prefix so the span becomes its own
+            // entry (`"a" b` is two entries).
+            // A quote opens a span only at a segment START — mid-token it
+            // is a literal character, so `don't.md` stays one entry (an
+            // apostrophe in a filename must not swallow the rest of the
+            // value into an unterminated span).
+            None if (ch == '"' || ch == '\'') && current.trim().is_empty() => {
+                flush(&mut entries, &mut current);
+                open_quote = Some(ch);
+            }
+            None => current.push(ch),
+        }
     }
-    inner
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
-        .collect()
+    flush(&mut entries, &mut current);
+    entries
 }
 
 /// Parses a boolean VALUE literal — the shared textual boolean syntax
@@ -260,6 +313,28 @@ mod tests {
         // reads it identically (SK-7/AG-3 convergence).
         assert_eq!(parse_list("[src lib]"), vec!["src", "lib"]);
         assert_eq!(parse_list("[read  write]"), vec!["read", "write"]);
+    }
+
+    #[test]
+    fn test_parse_list_quotes_group_entries() {
+        // Contract 017 批3b修订 (third-party review NF-1): a quoted span is
+        // one whole entry — neither whitespace nor commas inside it split,
+        // and a comma that lives only inside quotes does not switch the
+        // delimiter kind.
+        assert_eq!(parse_list("[\"a b\"]"), vec!["a b"]);
+        assert_eq!(parse_list("[\"a,b\", c]"), vec!["a,b", "c"]);
+        assert_eq!(parse_list("\"a b\""), vec!["a b"]);
+        // Mixed bare + quoted forms keep working.
+        assert_eq!(parse_list("[a \"b c\" d]"), vec!["a", "b c", "d"]);
+        // Review round 2: an unpaired quote MID-TOKEN is a literal
+        // character — an apostrophe in a filename must not open a span
+        // that swallows the rest of the value.
+        assert_eq!(parse_list("[don't.md]"), vec!["don't.md"]);
+        assert_eq!(parse_list("[it's, \"b\"]"), vec!["it's", "b"]);
+        // Back-compat: bare and unquoted-comma shapes are unchanged.
+        assert_eq!(parse_list("[src lib]"), vec!["src", "lib"]);
+        assert_eq!(parse_list("[a b, c]"), vec!["a b", "c"]);
+        assert_eq!(parse_list("[\"a\", 'b']"), vec!["a", "b"]);
     }
 
     #[test]

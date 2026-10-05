@@ -100,9 +100,6 @@ pub use llm::{LlmSummaryGenerator, MAX_SUMMARY_ATTEMPTS};
 /// Errors surfaced by the compaction runtime.
 #[derive(Debug, Error)]
 pub enum CompactionError {
-    /// The session-memory summary could not be read or parsed.
-    #[error("session memory unreadable: {0}")]
-    SessionMemory(String),
     /// The compaction mutex is already held by another round.
     #[error("another compaction round is in progress")]
     Busy,
@@ -481,8 +478,13 @@ impl Compactor {
         // Time-based micro-compaction runs first and short-circuits the
         // remaining stages when it fires.
         if self.time_based_applies(last_assistant_at) {
+            // Contract 104 批3b修订 (C-13): an IDENTITY round (nothing was
+            // cullable) comes back as None — the caller neither emits
+            // Compaction(Micro) nor marks post-compact nor resets the idle
+            // anchor, so an equal-shape store no longer disturbs the cache
+            // steady-state window and the lazy dedup set with a fake event.
             let outcome = Self::drop_stale_tails(messages, rebuild_head_len);
-            return Ok(Some(outcome));
+            return Ok(outcome);
         }
         // cache_edits and API-layer stages: no-op in v1 (documented stage
         // order; later contracts fill them in).
@@ -508,8 +510,23 @@ impl Compactor {
     fn drop_stale_tails(
         messages: &[ChatMessage],
         rebuild_head_len: Option<usize>,
-    ) -> CompactionOutcome {
-        let tokens_before = estimate_tokens_messages(messages);
+    ) -> Option<CompactionOutcome> {
+        // Identity guard FIRST (contract 104 批3b修订, third-party review
+        // C-13; review round 2 efficiency): when the cullable span is EMPTY
+        // — the tail window reaches back into the rebuilt head, e.g. a
+        // rebuild followed by fewer new messages than the window length —
+        // the round IS the identity and `None` saves the whole-store
+        // tokenization and clones the old shape paid before being discarded
+        // by the caller's length check. (The pre-批3b shape kept only
+        // `[..head_end]` here and silently dropped the tail window beyond
+        // it, losing the newest exchange.)
+        let head_end = rebuild_head_len
+            .filter(|len| *len <= messages.len())
+            .unwrap_or_else(|| rebuild_head_end(messages));
+        let tail_start = tail_start(messages, head_end);
+        if tail_start <= head_end {
+            return None;
+        }
         // Keep EVERY leading system message AND every rebuilt-round message
         // ahead of the conversation body (contract 173): a rebuild round
         // places [system file state][user summary][verbatim keeps...] and
@@ -517,19 +534,11 @@ impl Compactor {
         // the summary/file records. The latest exchange itself is kept via
         // the unchanged tail window — idle sessions drop the stale middle
         // only.
-        let mut kept: Vec<ChatMessage> = Vec::new();
-        let head_end = rebuild_head_len
-            .filter(|len| *len <= messages.len())
-            .unwrap_or_else(|| rebuild_head_end(messages));
-        for message in messages.iter().take(head_end) {
-            kept.push(message.clone());
-        }
-        let tail_start = tail_start(messages, head_end);
-        if tail_start > head_end {
-            kept.extend_from_slice(&messages[tail_start..]);
-        }
+        let tokens_before = estimate_tokens_messages(messages);
+        let mut kept: Vec<ChatMessage> = messages[..head_end].to_vec();
+        kept.extend_from_slice(&messages[tail_start..]);
         let tokens_after = estimate_tokens_messages(&kept);
-        CompactionOutcome {
+        Some(CompactionOutcome {
             strategy: CompactionStrategy::Micro,
             tokens_before,
             tokens_after,
@@ -538,7 +547,7 @@ impl Compactor {
             // keeps the loop's current state when the outcome is empty
             // (contract 114 merge rule).
             file_state: FileState::default(),
-        }
+        })
     }
 
     /// Runs one compaction round (session-memory first, full fallback).
@@ -556,10 +565,11 @@ impl Compactor {
     /// [`COMPACT_BASE_MAX_TOKENS`] (the stacked-caps regression contract 173
     /// refuses to enter).
     /// Runs one PARTIAL compaction round around a pivot index (contract
-    /// 199): `From` summarizes the segment after the pivot — the summary
-    /// REQUEST still sees the full array (the tail has no cache worth
-    /// preserving) while the rebuild keeps `..=pivot_index` verbatim —
-    /// `UpTo` summarizes `..=pivot_index` (only that segment is sent) and
+    /// 199; 2026-10-05 批3b修订 C-6): `From` summarizes the post-pivot
+    /// segment through the keep-eligible filter — the kept head never
+    /// leaves cache-stable ground — while the rebuild keeps
+    /// `..=pivot_index` verbatim — `UpTo` summarizes the eligible
+    /// `..=pivot_index` segment and
     /// the rebuild keeps the tail verbatim, stripped of stale summary
     /// markers (an old marker in the kept tail would shadow the new summary
     /// in the resume-time reverse scan). The direction's prompt asset heads
@@ -599,30 +609,42 @@ impl Compactor {
             ));
         }
         let tokens_before = estimate_tokens_messages(messages);
-        let body = match direction {
-            PartialDirection::From => {
-                self.generator
-                    .generate_with_prompt_head(
-                        messages,
-                        SUMMARY_CAP_TOKENS,
-                        direction.prompt_head(),
-                        None,
-                    )
-                    .await?
-            }
-            // Only the to-compact segment goes out (contract 199): the kept
-            // tail never spends summary budget.
-            PartialDirection::UpTo => {
-                self.generator
-                    .generate_with_prompt_head(
-                        &messages[..=pivot_index],
-                        SUMMARY_CAP_TOKENS,
-                        direction.prompt_head(),
-                        None,
-                    )
-                    .await?
-            }
+        // Contract 173 批3b修订 (third-party review C-6): the partial
+        // summary request reads the SAME view discipline as the full path —
+        // direction domain first (From = the segment AFTER the pivot, its
+        // kept head never leaves cache-stable ground; UpTo = ..=pivot, the
+        // kept tail never spends summary budget), then the keep-ELIGIBLE
+        // filter. Tool payloads, harness records and a previous round's own
+        // marker no longer ride the request, so summary budget stops buying
+        // tool bodies; an all-ineligible segment errors out below instead
+        // of adopting an empty summary. (The instruction head is a trailing
+        // user message and does not fix the request's FIRST message — a
+        // leading-assistant view is a pre-existing full-path shape this
+        // revision does not change.)
+        let segment: Vec<ChatMessage> = match direction {
+            PartialDirection::From => messages[pivot_index + 1..].to_vec(),
+            PartialDirection::UpTo => messages[..=pivot_index].to_vec(),
         };
+        let summarizable: Vec<ChatMessage> = segment.into_iter().filter(keep_eligible).collect();
+        // Review round 2 (C-6 follow-up): an all-ineligible segment (a tail
+        // of pure tool results) would send an empty view and adopt whatever
+        // thin body came back as the marker REPLACING the segment — real
+        // tool-round conclusions erased. The round fails with a named
+        // error instead.
+        if summarizable.is_empty() {
+            return Err(CompactionError::SummaryFailed(
+                "no summarizable messages in the direction segment".to_owned(),
+            ));
+        }
+        let body = self
+            .generator
+            .generate_with_prompt_head(
+                &summarizable,
+                SUMMARY_CAP_TOKENS,
+                direction.prompt_head(),
+                None,
+            )
+            .await?;
         let marker = summary_message(&body);
         let rebuilt = match direction {
             PartialDirection::From => {
@@ -761,9 +783,19 @@ impl Compactor {
         tokens_before: u64,
     ) -> Option<CompactionOutcome> {
         let summary_tokens = estimate_tokens(summary);
-        let preserved_messages = summary.lines().filter(|line| !line.is_empty()).count();
+        // Contract 173 批3b修订 (third-party review C-11): fidelity counts
+        // REAL message boundaries — blank-line-separated segments — never
+        // bare non-empty lines (five heading lines used to pass as "5
+        // messages"). The gate requires BOTH the token floor and the
+        // segment floor: a thin summary falls back to the full strategy
+        // instead of being adopted as a compaction result that loses more
+        // context than it preserves.
+        let preserved_segments = summary
+            .split("\n\n")
+            .filter(|segment| !segment.trim().is_empty())
+            .count();
         (summary_tokens >= SESSION_MEMORY_MIN_TOKENS
-            || preserved_messages >= SESSION_MEMORY_MIN_MESSAGES)
+            && preserved_segments >= SESSION_MEMORY_MIN_MESSAGES)
             .then(|| {
                 // Apply the SAME summary cap as the full strategy (contract
                 // 098): an oversized disk summary must not re-enter the

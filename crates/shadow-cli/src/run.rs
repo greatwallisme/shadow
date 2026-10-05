@@ -8966,12 +8966,12 @@ mod tests {
             "feature sentence present: {prompt}"
         );
         assert!(
-            prompt.contains("<project-context>\n＜project.md from "),
-            "Project tier marker block opens the layer (the choke-point hygiene \
-             renders the tier tags fullwidth, review fix PR-1/D1):\n{prompt}"
+            prompt.contains("<project-context>\n<project.md from "),
+            "Project tier marker block opens the layer (the producer heading \
+             rides verbatim — 158 批3b修订 escapes only the marker family):\n{prompt}"
         );
         assert!(
-            prompt.contains("＜/project.md＞\n</project-context>"),
+            prompt.contains("</project.md>\n</project-context>"),
             "marker blocks close in order (no producer blank line before the \
              layer close, review fix PR-13.1)"
         );
@@ -9007,7 +9007,7 @@ mod tests {
                 "global",
             ),
             (
-                prompt.find("＜project.md from ").expect("project block"),
+                prompt.find("<project.md from ").expect("project block"),
                 "project",
             ),
             (
@@ -9049,8 +9049,9 @@ mod tests {
             "subdirectory document loaded: {prompt}"
         );
         assert!(
-            prompt.contains("＜workspace.md from "),
-            "Workspace tier marker present (fullwidth under the PR-1 hygiene)"
+            prompt.contains("<workspace.md from "),
+            "Workspace tier marker present (producer heading rides verbatim \
+             under the 158 批3b修订 escape-family hygiene)"
         );
     }
 

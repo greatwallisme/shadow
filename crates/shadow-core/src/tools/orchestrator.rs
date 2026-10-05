@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 
 use super::{
     AGGREGATE_LIMIT_CHARS, InterruptBehavior, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolCallOutcome,
-    ToolCallRequest, ToolContext, ToolError, ToolOutput, ToolRegistry, materialize_result_counted,
+    ToolCallRequest, ToolContext, ToolError, ToolOutput, ToolRegistry, file_url,
+    materialize_result_counted, spill_result,
 };
 
 /// Maximum concurrent read-only tool executions per batch (contract 043): the
@@ -653,6 +654,58 @@ fn image_parts_outcome(call_id: &str, output: &ToolOutput) -> Option<ToolCallOut
     })
 }
 
+/// The raw-spill arm of the chokepoint (contract 033 批3b修订, third-party
+/// review NEW-2): an external-output result already past the single limit
+/// spills its RAW bytes — the spill file is not itself a model context
+/// boundary (the read-tool chokepoint and the compaction restore apply the
+/// canonical pipeline at read-back) — so an unbounded external output never
+/// pays the multi-copy sanitize on its way to disk. `None` when the result
+/// stays under the limit (or is not external-output): the caller sanitizes
+/// and inlines as before.
+fn raw_spill_outcome(
+    external: bool,
+    single_limit: usize,
+    ctx: &ToolContext,
+    call_id: &str,
+    output: &ToolOutput,
+) -> Option<ToolCallOutcome> {
+    // The char count runs only after the external gate — the non-external
+    // majority never pays the scan (review round 2, efficiency finding).
+    let raw_chars = output.text.chars().count();
+    if !(external && raw_chars > single_limit) {
+        return None;
+    }
+    let outcome = match spill_result(&ctx.spill_dir, call_id, &output.text) {
+        Ok(path) => ToolCallOutcome {
+            call_id: call_id.to_owned(),
+            ok: !output.is_error,
+            reference: ToolResultRef::Spilled {
+                path: file_url(&path),
+            },
+            budget_kind: "spilled".to_owned(),
+            result_chars: Some(raw_chars),
+            refused_by_gate: false,
+            duration: None,
+            denied_by_skill: None,
+            lua_report: None,
+            ssh_warnings: Vec::new(),
+        },
+        Err(e) => ToolCallOutcome {
+            call_id: call_id.to_owned(),
+            ok: false,
+            reference: ToolResultRef::Inline(format!("spill failed: {e}")),
+            budget_kind: "error".to_owned(),
+            result_chars: None,
+            refused_by_gate: false,
+            duration: None,
+            denied_by_skill: None,
+            lua_report: None,
+            ssh_warnings: Vec::new(),
+        },
+    };
+    Some(outcome)
+}
+
 /// Converts an executed tool result into an outcome, applying the contract-033
 /// sanitize chokepoint for external-output tools and the single-result spill
 /// budget. The result's character count is captured here (the same value the
@@ -682,7 +735,22 @@ fn finish_outcome(
             // the old "re-wrapped unchanged" claim here was false and
             // stacked a second marker pair around every read/grep/bash/ssh
             // result (2026-09-12 double-wrap fix, contract 033 revision).
-            let text = if tool.definition().external_output {
+            //
+            // Ordering (033 批3b修订, third-party review NEW-2): the cap
+            // decision runs on the RAW text FIRST. An over-limit result
+            // spills the raw bytes — the spill file is not itself a model
+            // context boundary: every face that reads one back (the read
+            // tool's chokepoint, the compaction restore) applies the
+            // canonical pipeline — so an unbounded external output no
+            // longer pays multiple full-length sanitize copies before the
+            // cap. An under-limit result sanitizes (bounded size) and
+            // inlines exactly as before.
+            let external = tool.definition().external_output;
+            if let Some(outcome) = raw_spill_outcome(external, single_limit, ctx, call_id, &output)
+            {
+                return outcome;
+            }
+            let text = if external {
                 shadow_sanitize::sanitize_for_model_context(&output.text)
             } else {
                 output.text
@@ -774,10 +842,6 @@ fn apply_aggregate_budget(
         if outcome.budget_kind == "error" {
             continue;
         }
-        if degraded {
-            degrade(outcome);
-            continue;
-        }
         let size = match &outcome.reference {
             ToolResultRef::Inline(text) => {
                 Some(outcome.result_chars.unwrap_or_else(|| text.chars().count()))
@@ -798,12 +862,23 @@ fn apply_aggregate_budget(
             // estimate (session face) — both independent of this limit.
             ToolResultRef::Image { .. } => None,
         };
-        if let Some(size) = size {
-            total += size;
-            if total > limit {
-                degraded = true;
-                degrade(outcome);
-            }
+        // No text face (Image / un-metered Spilled): neither metered nor
+        // DEGRADED — the text overflow must not rewrite a result that never
+        // consumed text budget (contract 181 批3b修订, third-party review
+        // N-1: the old shape degraded an image that followed an overflowing
+        // text result, destroying its pixels; the reverse direction of the
+        // isolation the contract already pinned image→text).
+        let Some(size) = size else {
+            continue;
+        };
+        if degraded {
+            degrade(outcome);
+            continue;
+        }
+        total += size;
+        if total > limit {
+            degraded = true;
+            degrade(outcome);
         }
     }
     outcomes
@@ -826,6 +901,38 @@ mod tests {
         ToolOutput, ToolRegistry,
     };
     use shadow_protocol::ToolResultRef;
+
+    #[test]
+    fn test_throat_point_cap_precedes_sanitize() {
+        // Contract 033 批3b修订 (third-party review NEW-2, structural
+        // guard): within `finish_outcome` the cap decision runs on the RAW
+        // text and an over-limit result spills the RAW bytes BEFORE the
+        // sanitize pass — an unbounded external output never pays the
+        // multi-copy sanitize on its way to the spill file. The spill
+        // faces sanitize at read-back (read-tool chokepoint, compaction
+        // restore), so the model-context boundary stays covered.
+        let source = include_str!("orchestrator.rs");
+        // The raw-spill arm lives in its own helper ABOVE finish_outcome;
+        // the ordering claim spans both: the helper spills RAW bytes, and
+        // finish_outcome dispatches to the helper BEFORE its sanitize pass.
+        let helper_start = source
+            .find("fn raw_spill_outcome(")
+            .unwrap_or_else(|| panic!("raw-spill helper present"));
+        let body = &source[helper_start..];
+        let raw_spill = body
+            .find("spill_result(&ctx.spill_dir, call_id, &output.text)")
+            .unwrap_or_else(|| panic!("raw-bytes spill present"));
+        let dispatch = body
+            .find("raw_spill_outcome(external, single_limit, ctx, call_id, &output)")
+            .unwrap_or_else(|| panic!("finish_outcome dispatches to the helper"));
+        let sanitize = body
+            .find("sanitize_for_model_context(&output.text)")
+            .unwrap_or_else(|| panic!("sanitize face present"));
+        assert!(
+            raw_spill < dispatch && dispatch < sanitize,
+            "the raw spill is dispatched before the sanitize pass"
+        );
+    }
 
     /// A read-only tool that records concurrent executions via an atomic counter.
     #[derive(Debug)]
@@ -1566,6 +1673,61 @@ mod tests {
             spilled_result[0].budget_kind, "spilled",
             "spill is metered as chars, not bytes (300 bytes would trip 150)"
         );
+    }
+
+    #[test]
+    fn test_image_after_text_overflow_survives() {
+        // Contract 181 批3b修订 (third-party review N-1): the degraded arm
+        // must not rewrite an UNMETERED outcome — an image that follows a
+        // text overflow keeps its pixels (the reverse direction of the
+        // image→text isolation the contract already pinned). The old shape
+        // degraded every post-overflow outcome indiscriminately, so a
+        // "5 big reads then a screenshot" batch lost the screenshot.
+        let big_text = |id: &str| ToolCallOutcome {
+            call_id: id.to_owned(),
+            ok: true,
+            reference: ToolResultRef::Inline("x".repeat(120_000)),
+            budget_kind: "inline".to_owned(),
+            result_chars: Some(120_000),
+            refused_by_gate: false,
+            duration: None,
+            denied_by_skill: None,
+            lua_report: None,
+            ssh_warnings: Vec::new(),
+        };
+        let image = ToolCallOutcome {
+            call_id: "img".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Image {
+                kind: shadow_protocol::ImageRefKind::Image,
+                media_type: "image/png".to_owned(),
+                data: "aGVsbG8=".repeat(30_000),
+                text: "[Image: source: late.png, 8x8]".to_owned(),
+                width: None,
+                height: None,
+            },
+            budget_kind: "image".to_owned(),
+            result_chars: None,
+            refused_by_gate: false,
+            duration: None,
+            denied_by_skill: None,
+            lua_report: None,
+            ssh_warnings: Vec::new(),
+        };
+        let tail_text = big_text("tail");
+        // 2×120K = 240K over the 200K cap: the second text degrades...
+        let result = super::apply_aggregate_budget(
+            vec![big_text("head"), big_text("over"), image, tail_text],
+            200_000,
+        );
+        assert!(
+            result[2].ok && matches!(result[2].reference, ToolResultRef::Image { .. }),
+            "the image AFTER the text overflow keeps its pixels: {:?}",
+            result[2].budget_kind
+        );
+        assert_eq!(result[2].budget_kind, "image", "never renamed to degraded");
+        // ...while metered text after the overflow still degrades.
+        assert_eq!(result[3].budget_kind, "aggregate_degraded");
     }
 
     #[test]

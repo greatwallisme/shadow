@@ -258,6 +258,15 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   零开启，160 门不重开）
 <!-- lint-ack: decision-coverage — 160 既有场景 test_untrusted_project_memory_store_not_opened / test_memory_gate_missing_config_is_closed 原样延续覆盖，本合约不重开门 -->
 
+- [180 修订 2026-10-05 批3b]（第三方复审 MEM-N5；同日评审复审收窄）：
+  **显示面**的 `<memory>` 层头（MEMORY_DIR_HEADER 拼 store.dir）过注入卫生
+  单源 sanitize_memory_text——项目根含 `<`/`>`/不可见字符（Unix 合法）不再
+  把标签形序列注入层；**功能面**的抽取/dream 提示词保持原始可解析路径
+  （模板把该目录用作子代理写根/grep 根，清洗形不再落盘可解析=全部子代理
+  操作静默失败；注入风险由子代理工具门限实 store 兜底）；测试夹具改含
+  `<` 临时目录钉死（原 `!layer.contains('<')` 断言靠临时路径恰好无括号=
+  假绿）。
+
 ## 边界
 
 ### 允许修改
@@ -501,3 +510,9 @@ consolidate-lock mtime 改**持久整并戳** `.consolidation-stamp`（RAII drop
   那么 停止子回合、跑 settle 收口、锁随 RAII guard 释放（零残留）、
   以 TimedOut 成因返回且 ok 反映 settle 真值（硬编码 false 退役）
 
+场景: 记忆层头与子代理提示词路径过注入卫生（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_memory_prompt_dir_paths_sanitized
+    层级: 单元
+  当 store 目录路径含 `<`/`>` 与不可见字符时装配记忆层与抽取/dream 提示词
+  那么 三处产物均不含裸 `<`/`>`（路径经同一卫生单源，标签形序列不可注入）

@@ -65,6 +65,13 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
 <!-- lint-ack: decision-coverage — 附带 Lua 脚本经 015/016 运行时执行，本合约仅声明能力存在 -->
 <!-- lint-ack: observable-decision-coverage — allowed-tools 立项为 spec 217，本合约仅保留解析 -->
 
+- [017 修订 2026-10-05 批3b]（第三方复审 frontmatter NF-1）parse_list 引号
+  语义归真：引号在切分前参与分词（引号段为整体条目，段内空白/逗号不分隔）
+  ——此为「先切分后剥首尾引号、`["a b"]` 被切成 `["a","b"]`」的语义反转
+  修正；现网消费字段（工具名/glob/mcp 名）不含空白与逗号，无生产行为变化，
+  解析器语义与 rustdoc 读者预期对齐；配引号分组判别测试。
+  <!-- lint-ack: decision-coverage — 既有 lint-ack 维持：列表值语法由 frontmatter/skills 测试覆盖，场景不单列 -->
+
 ## 边界
 
 ### 允许修改

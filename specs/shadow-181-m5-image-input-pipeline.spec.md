@@ -162,6 +162,19 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   （清洗发生在构造点，orchestrator image reference 分支照旧 verbatim 透传
   已清洗文本）。清洗决策与场景详见 shadow-033
 
+- [181 修订 2026-10-05 批3b]（第三方复审 core-tools N-1）聚合帽击穿不波及
+  未计量 outcome：degraded 分支只降级自身有文本计量且越帽的结果——图片
+  （budget_kind=image）与 Spilled（无 result_chars）在任一文本结果击穿
+  200K 帽后不再被无差别降级丢像素（既有「图片隔离于文本经济」决策的
+  text→image 反向补全，原测试只盖 image→text）；配反向判别测试。
+- [181 修订 2026-10-05 批3b]（第三方复审 provider PN-1）DeepSeek 请求体零
+  parts 可达改结构性事实：build_body 接消息投影——剥 `content_parts` 内部
+  字段，图片 part 以文本占位替代（同 openai 拆段投影的 text 侧形状，无
+  image user 消息）；纯文本会话投影后逐字节不变（73 既定承诺保持），换
+  provider 续跑 / `accept_images` 覆盖两条能力位旁路不再漏内部字段进请求体
+  （上游 400 面封死）；测试夹具补 parts 负例（原「ANY session shape」注释
+  下夹具只有纯文本=覆盖不到）。
+
 ## 边界
 
 ### 允许修改
@@ -267,13 +280,16 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   那么 工具输出 is_error 为 true 且消息含「不支持图片输入」字样
   并且 消息历史零图片 part 进入
 
-场景: 非图片二进制文件 read 报错形态不变
+场景: 非图片二进制文件 read 应答字节计数事实（2026-10-05 批3b修订重锚：
+  225 的 2026-09-30b 修订把 InvalidData 裸错误改为字节计数事实——裸错误
+  让既有二进制文件永远进不了已读台账、write 前必读门无路可走；事实面
+  零原始字节泄漏。原场景仍钉 181 之前的裸错误形，随迁重锚）
   测试:
-    过滤: test_read_binary_non_image_error_unchanged
+    过滤: test_read_binary_non_image_answers_byte_count_fact
     层级: 单元
   假设 存在非图片二进制文件（如 .so）
   当 read 该文件
-  那么 错误消息与 181 之前形态同型（UTF-8 InvalidData 面）
+  那么 应答为字节计数事实（含 "not valid UTF-8 text"）且零原始字节进入回复
 
 场景: 扩展名与 magic bytes 不一致被拒
   测试:
@@ -534,6 +550,23 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 跑 workspace 全量测试
   那么 全绿且总数不少于 1898（当前基线），clippy 零警告
   并且 会话样本资产头版本与 CURRENT_SESSION_VERSION 单源一致
+
+
+场景: 文本击穿聚合帽后图片存活（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_image_after_text_overflow_survives
+    层级: 单元
+  当 同批先读若干大文本合计击穿 200K 聚合帽、再读一张图片
+  那么 图片 outcome 不被降级（像素保留、ok=true），其后的文本结果仍按
+    degrade 语义降级
+
+场景: DeepSeek 请求体零 parts 可达（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_deepseek_request_strips_content_parts
+    层级: 单元
+  当 图片会话消息（含 content_parts）经 DeepSeek build_body 序列化
+  那么 请求体不含 content_parts 字段、图片以文本占位呈现、纯文本会话
+    逐字节不变
 
 ## 排除范围
 

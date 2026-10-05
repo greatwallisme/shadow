@@ -254,6 +254,56 @@ impl AgentLoop {
         clippy::too_many_lines,
         reason = "the turn driver reads as one boundary-ordered script (drain, prompt face, start, compaction, lazy, todo, phases, completion); splitting arms would hide the ordering the boundary contract pins"
     )]
+    /// One message's contribution to the conversation digest: role, text
+    /// content and tool-call id fold independently, so a rewrite changes
+    /// at least one while pure appends leave every existing message's
+    /// digest byte-identical. Cheap byte hashing — no serialization on
+    /// this per-turn path.
+    fn conversation_message_digest(message: &shadow_provider::ChatMessage) -> u64 {
+        let mut digest = shadow_protocol::fnv1a(message.role.as_bytes());
+        if let Some(content) = &message.content {
+            digest ^= shadow_protocol::fnv1a(content.as_bytes()).rotate_left(17);
+        }
+        if let Some(id) = &message.tool_call_id {
+            digest ^= shadow_protocol::fnv1a(id.as_bytes()).rotate_left(31);
+        }
+        digest
+    }
+
+    /// Re-anchors the sticky conversation node (contract 190 批3b修订,
+    /// DIAG-1 review round 2): `anchor` names the stable prefix length and
+    /// its digest. When the CURRENT stable prefix still folds to the
+    /// anchored hash at the anchored length, the store has only appended —
+    /// the node stays untouched. Anything else (a content rewrite, a
+    /// shortened store, first contact) re-derives the node from the whole
+    /// current stable prefix. Returns `(anchor_len, anchor_hash, node)`.
+    fn reanchor_conversation(
+        messages: &[shadow_provider::ChatMessage],
+        anchor: (usize, u64),
+        node: u64,
+    ) -> (usize, u64, u64) {
+        let candidate = messages.len().saturating_sub(1);
+        if candidate == 0 {
+            return (0, 0, 0);
+        }
+        let mut digest = 0_u64;
+        let mut at_anchor: Option<u64> = None;
+        for (index, message) in messages.iter().take(candidate).enumerate() {
+            digest = digest.rotate_left(5) ^ Self::conversation_message_digest(message);
+            if index + 1 == anchor.0 {
+                at_anchor = Some(digest);
+            }
+        }
+        if at_anchor == Some(anchor.1) {
+            return (anchor.0, anchor.1, node);
+        }
+        (candidate, digest, digest)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "run_turn is the turn state machine: the boundary sequence (prune/alternation → sticky conversation anchor → per-turn resets → control-plane drains → head injections → provider loop) is the contract's ordering skeleton; splitting it would hide the sequence the turn contracts pin"
+    )]
     pub async fn run_turn(&mut self) -> Result<Vec<Event>, LoopError> {
         // The producer-side mirror restarts with the turn (contract 213
         // revision): it must reflect exactly THIS turn's emitted events.
@@ -286,6 +336,22 @@ impl AgentLoop {
         let pruned = self.messages.prune_orphaned_tool_calls();
         self.collapse_store.shift_after_removals(&pruned);
         self.ensure_role_alternation();
+        // Contract 190 批3b修订 (third-party review DIAG-1, user verdict =
+        // stable tail; review round 2 redesign): re-anchor the STICKY
+        // conversation node. A matching anchor hash at the anchored length
+        // proves the stable prefix only APPENDED and the node stays, so
+        // the TTL / idle / server-side causes stay reachable across real
+        // turns (whose replies differ); a mismatch or a shorter prefix is
+        // a history rewrite — the node re-derives and
+        // ConversationChanged fires.
+        let (anchor_len, anchor_hash, node) = Self::reanchor_conversation(
+            self.messages.get(),
+            (self.conversation_anchor_len, self.conversation_anchor_hash),
+            self.conversation_node,
+        );
+        self.conversation_anchor_len = anchor_len;
+        self.conversation_anchor_hash = anchor_hash;
+        self.conversation_node = node;
         self.publish_ctx_snapshot();
         // The request memo is per-turn: a new turn starts from a full build so
         // no tail from the previous turn leaks into this request (contract
@@ -757,6 +823,7 @@ impl AgentLoop {
         // until the next usage report re-anchors (the same rule as the
         // compaction rebuild points).
         self.usage_anchor = None;
+        self.anchor_savings_baseline = 0;
         // Insertions moved the rebuild boundary: shift the recorded length by
         // the net growth (the repair only inserts, never removes).
         if let Some(head) = prior_head {
@@ -1317,6 +1384,13 @@ impl AgentLoop {
                         completion_tokens,
                         self.messages.get().len(),
                     ));
+                    // Contract 200 批3b修订 (C-14): the request just priced
+                    // the CURRENT staged face — snapshot the savings so a
+                    // stage landing after this report (turn end) is shed
+                    // from the projected view exactly once, instead of the
+                    // anchor carrying staged spans at their full pre-stage
+                    // size until the next report.
+                    self.anchor_savings_baseline = self.collapse_savings();
                     // The anchor's covered face (contract 181 revision):
                     // `completion` IS the reply now streaming in — the
                     // assistant message that lands next in history must NOT
@@ -3142,7 +3216,9 @@ impl AgentLoop {
     /// copies (contract 039 / 005). Each section is hashed independently so a
     /// change can be attributed to its section: `system_prompt` covers only
     /// the prompt bytes (not the schema), and `conversation` covers the
-    /// message tail for resume/steer drift (contract 051).
+    /// turn-boundary tail — history drift (resume / steer / compact /
+    /// rewind rewrites) moves it, pure appends do not (contract 051; 190
+    /// 批3b修订 stable tail).
     pub(super) fn prefix_fingerprint(&self, schema_bytes: &[u8]) -> PrefixFingerprint {
         let system_prompt = self
             .context_manager
@@ -3153,18 +3229,7 @@ impl AgentLoop {
             tool_schema: shadow_protocol::fnv1a(schema_bytes),
             model: self.provider.model().to_owned(),
             latches: self.context_manager.latches_hash(),
-            conversation: self.conversation_tail_hash(),
-        }
-    }
-
-    /// A hash of the most recent conversation message, the strongest drift
-    /// signal for a resume / steer that changes the session tail (contract
-    /// 051). Hashing only the tail keeps the fingerprint O(last message)
-    /// instead of re-hashing the whole conversation each turn.
-    fn conversation_tail_hash(&self) -> u64 {
-        match self.messages.get().last() {
-            Some(last) => shadow_protocol::fnv1a(&serde_json::to_vec(last).unwrap_or_default()),
-            None => 0,
+            conversation: self.conversation_node,
         }
     }
 }

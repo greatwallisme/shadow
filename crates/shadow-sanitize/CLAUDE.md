@@ -7,7 +7,10 @@
 1. `unicode.rs` — 外部文本进模型上下文前剥除不可见 / bidi / tag 字符（`strip_invisible`）
 2. `boundary.rs` — 全仓单源渲染 helper（参数化逃逸 `escape_delimiter_pairs`、
    `neutralize_angle_brackets` 尖括号中和、`collapse_whitespace` 折行、
-   `sanitize_trusted_content` 受信通道清洗）。生产包裹面是 crate 根的
+   `sanitize_trusted_content` 受信通道清洗〔2026-10-05 批3b修订：受信清洗=
+   strip_invisible + 控制字符替换 + 权威标签族逃逸（`<system-reminder>` 族，
+   158 收窄定夺），不再全量中和尖括号；producer 侧保持中和形态的走
+   `sanitize_trusted_content_neutralized` 单源〕）。生产包裹面是 crate 根的
    `sanitize_for_model_context` / `wrap_for_model_context` 单标记
    `<external-data>` 管线；旧带标签数据块层（`wrap_data_block`/`SourceKind`）
    与 `suspicious_content` 会话事件面零生产消费者，已于 2026-10-04

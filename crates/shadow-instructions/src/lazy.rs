@@ -278,9 +278,14 @@ impl LazyTracker {
             // verbatim (only the header path was cleaned) — a file whose
             // text forged a `</system-reminder>` close could break out of
             // the reminder frame. The trusted-content cleaner strips
-            // invisible characters and neutralizes the brackets; the
-            // channel stays wrap-exempt (contract 033, 2026-09-25 revision,
-            // trusted classification).
+            // invisible characters and replaces control characters; since
+            // the 2026-10-05 批3b修订 (contract 158) it escapes the
+            // authoritative tag family instead of neutralizing every
+            // bracket — the forged-close vector stays closed (the
+            // `</system-reminder>` spelling is in the escape family),
+            // ordinary code fragments ride verbatim, and the channel stays
+            // wrap-exempt (contract 033, 2026-09-25 revision, trusted
+            // classification).
             shadow_sanitize::sanitize_trusted_content(&doc.content)
         )
     }
@@ -335,10 +340,15 @@ impl LazyTracker {
 fn display_safe_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let flat: String = raw.chars().filter(|c| !c.is_control()).collect();
-    // 2026-09-26 review fix (AG-10 single-source completion): the strip +
-    // neutralize tail is the shared trusted-content composition, not a
-    // local spelling — the control-char filter above stays path-specific.
-    shadow_sanitize::sanitize_trusted_content(&flat)
+    // 2026-09-26 review fix (AG-10 single-source completion): the strip tail
+    // is the shared trusted-content composition, not a local spelling — the
+    // control-char filter above stays path-specific. The 2026-10-05 批3b
+    // 修订 narrowed the shared cleaner to escape-family (contract 158), so
+    // this display face KEEPS full neutralization on top (the header is a
+    // path render face, not instruction content — a hostile directory name
+    // must not assemble any tag shape; escape products carry no angle
+    // brackets, the order is safe).
+    shadow_sanitize::sanitize_trusted_content_neutralized(&flat)
 }
 
 /// Reads one lazy instruction document: full text, capped at

@@ -279,6 +279,20 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   fork 手写索引行存续盘面至下一次 settle（失败面如实入档，不再宣称
   「恒替换」）
 
+- [160 修订 2026-10-05 批3b]（第三方复审 MEM-N4，用户定夺=继承）：选择器
+  子代理 context 同继承父会话 sandbox——与抽取/dream 同一 StoreExemptSandbox
+  包装、store.dir 豁免、父无沙箱则子亦无（163 沙箱继承条款同形）。沙箱会话
+  下选择器的 read/grep/glob 读面同受父边界约束，边界外文件内容不再可经
+  选择器进上下文；配选择器沙箱继承判别测试。
+- [160 修订 2026-10-05 批3b]（第三方复审 MEM-N6）：surfaced 块头识别按注入
+  块整体解析（`- ` 行 + `---` 行 + 直至下一块头或结尾的清单区），注入体正文
+  「`- x` 紧跟 markdown 横线 `---`」不再可伪造块头 stem（334 既有禁令的
+  逃逸面根除——正文横线误吞真主题并虚增会话 recall 帽的面封死；注入文件
+  格式不变）；配判别测试。
+- [160 修订 2026-10-05 批3b]（第三方复审 MEM-N5 部分）：抽取提示词中的
+  store 目录/路径过同一注入卫生单源 sanitize_memory_text（`<memory>` 层头
+  与 dream 提示词两面见 180 同日修订）。
+
 ## 边界
 
 ### 允许修改
@@ -724,3 +738,17 @@ shell+rm（180 同日修订）、提取提示词补「Nothing to save」空手�
   facts.timeout——卡住的工具调用按 per-call 超时收场而非挂满会话整回合
   墙钟（2026-09-03 二次修订超时分层）
 
+场景: 选择器子代理继承父沙箱（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_recall_selector_context_inherits_parent_sandbox
+    层级: 单元
+  假设 父会话配置了沙箱边界（拒绝一切路径的记录型桩）
+  当 选择器子代理路径经 StoreExemptSandbox 检查 store 内与 store 外各一路径
+  那么 store 内路径豁免放行、store 外路径委托父门被拒（与抽取子代理同形）
+
+场景: surfaced 扫描不被正文横线伪造（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_surfaced_scan_ignores_body_hrule_forge
+    层级: 单元
+  当 注入体正文含「`- deploy-steps` 紧跟 markdown 横线 `---`」
+  那么 该行不进 surfaced 集且真主题 deploy-steps 不被抑制

@@ -197,7 +197,7 @@ impl DeepSeekProvider {
     pub(crate) fn build_body(&self, request: &ChatRequest) -> serde_json::Value {
         let mut body = json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": project_messages(&request.messages),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
@@ -1119,10 +1119,127 @@ mod tests {
     }
 }
 
+/// Projects the core messages onto the Chat Completions wire (contract 181;
+/// 2026-10-05 批3b修订 PN-1): DeepSeek's chat models are TEXT-ONLY, so a
+/// parts message projects its TEXT face — `content_parts` (the core model's
+/// internal carrier) is stripped, text parts join into the plain string
+/// content and an image part becomes a bracketed omission note (no image
+/// user message: there is no image face to carry it). The two capability-bit
+/// bypass paths — an image session resumed after a provider switch, and the
+/// `provider.<name>.accept_images` override — can no longer leak the
+/// internal field (or base64 pixels) into the request body and trip the
+/// upstream 400. Plain-text messages serialize through the message's own
+/// `Serialize` impl exactly as before — byte-identical to pre-181 requests.
+#[must_use]
+pub(crate) fn project_messages(
+    messages: &[crate::provider::ChatMessage],
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut value = crate::provider::wire_message_base(message);
+        if let Some(parts) = &message.content_parts {
+            let text = parts
+                .iter()
+                .map(|part| match part {
+                    crate::provider::ContentPart::Text { text } => text.clone(),
+                    crate::provider::ContentPart::Image { media_type, .. } => format!(
+                        "[image: {media_type} omitted - this provider does not accept image input]"
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            value["content"] = json!(text);
+        }
+        out.push(value);
+    }
+    out
+}
+
 #[cfg(test)]
 mod contract181_tests {
     use super::{DeepSeekConfig, DeepSeekProvider};
     use crate::provider::{ChatMessage, ChatRequest};
+
+    #[test]
+    fn test_deepseek_request_strips_content_parts() {
+        // Contract 181 批3b修订 (third-party review PN-1): the two
+        // capability-bit bypass paths (an image session resumed after a
+        // provider switch; the `accept_images` override) can no longer leak
+        // the internal `content_parts` carrier — or base64 pixels — into
+        // the request body. Parts project to their TEXT face: text parts
+        // join the string content, an image part becomes a bracketed
+        // omission note, and no image user message is inserted (there is no
+        // image face to carry it). The old test's "ANY session shape" claim
+        // held only because its fixture carried no parts at all.
+        let provider = DeepSeekProvider::new(DeepSeekConfig::new("deepseek-v4-flash"));
+        let request = ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![
+                ChatMessage::text("user", "look at this"),
+                crate::provider::ChatMessage {
+                    role: "user".to_owned(),
+                    content: None,
+                    content_parts: Some(vec![
+                        crate::provider::ContentPart::Text {
+                            text: "the screenshot shows".to_owned(),
+                        },
+                        crate::provider::ContentPart::Image {
+                            media_type: "image/png".to_owned(),
+                            data: "aGVsbG8=".to_owned(),
+                            width: Some(8),
+                            height: Some(8),
+                        },
+                    ]),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+            ],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let body = provider.build_body(&request);
+        let serialized = serde_json::to_string(&body).expect("serializes");
+        assert!(
+            !serialized.contains("content_parts"),
+            "internal carrier stripped: {serialized}"
+        );
+        assert!(
+            !serialized.contains("aGVsbG8="),
+            "no base64 pixels on the wire: {serialized}"
+        );
+        assert!(
+            serialized.contains("the screenshot shows"),
+            "text face preserved: {serialized}"
+        );
+        assert!(
+            serialized.contains("does not accept image input"),
+            "image part becomes the omission note: {serialized}"
+        );
+        // A plain-text session stays byte-identical to the pre-projection
+        // body (contract 181 zero-disturbance).
+        let plain = ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![ChatMessage::text("user", "hello")],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let projected = provider.build_body(&plain);
+        let direct = serde_json::json!({
+            "model": "deepseek-v4-flash",
+            "messages": plain.messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        assert_eq!(
+            projected, direct,
+            "plain messages serialize byte-identically"
+        );
+    }
 
     #[test]
     fn test_deepseek_request_body_image_free() {

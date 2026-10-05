@@ -348,7 +348,17 @@ impl AgentLoop {
     /// savings come off exactly once.
     pub(super) fn projected_used_tokens(&self) -> u64 {
         if self.usage_anchor.is_some() {
-            self.anchored_used_tokens()
+            // Contract 200 批3b修订 (third-party review C-14): the anchor
+            // prices the staged face AS THE REQUEST SAW IT — a stage that
+            // landed after that report is shed here exactly once (the
+            // savings accrued since the pricing snapshot), so the stage
+            // does not push the next trigger point up. Symmetric with the
+            // no-anchor arm, which subtracts the full savings off the raw
+            // estimate.
+            self.anchored_used_tokens().saturating_sub(
+                self.collapse_savings()
+                    .saturating_sub(self.anchor_savings_baseline),
+            )
         } else {
             self.anchored_used_tokens()
                 .saturating_sub(self.collapse_savings())

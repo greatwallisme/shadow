@@ -543,11 +543,9 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
         // field: `content_parts` is the core model's carrier, not Chat
         // Completions schema — a parts message projects its wire content
         // below, and the residue must not ride the request (contract 181
-        // revision: zero internal fields on the wire).
-        let mut value = serde_json::to_value(message).unwrap_or_else(|_| json!({}));
-        if let Some(object) = value.as_object_mut() {
-            object.remove("content_parts");
-        }
+        // revision: zero internal fields on the wire). The skeleton is the
+        // crate-shared `wire_message_base` (review round 2, PN-1 reuse).
+        let mut value = crate::provider::wire_message_base(message);
         if message.role == "tool" && has_parts {
             // The tool face: content parts reduce to their joined text —
             // the tool message itself NEVER carries an image.

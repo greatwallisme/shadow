@@ -119,12 +119,19 @@ async fn test_summary_cap_20k() {
 async fn test_session_memory_first() {
     let dir = std::env::temp_dir().join(format!("shadow-compact-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    // A disk summary preserving 5+ message lines: session-memory wins.
+    // A disk summary clearing BOTH gate arms (contract 173 批3b修订 C-11:
+    // the gate counts blank-line-separated message segments AND the token
+    // floor): session-memory wins.
     let summary_path = session_summary_path(&dir);
-    let summary = (0..8)
-        .map(|i| format!("turn {i}: did something substantial"))
+    let summary = (0..6)
+        .map(|i| {
+            format!(
+                "turn {i}: did something substantial {}",
+                "detail ".repeat(1200)
+            )
+        })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n\n");
     std::fs::write(&summary_path, &summary).expect("write summary");
     let compactor = compactor();
     let messages = long_conversation(5);
@@ -825,11 +832,12 @@ async fn test_session_memory_summary_capped() {
     let dir = std::env::temp_dir().join(format!("shadow-compact-cjk-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let summary_path = session_summary_path(&dir);
-    // 500k Latin bytes (~125k tokens), with 5+ lines to clear the min gate.
-    let summary = (0..8)
+    // 360k Latin bytes (~90k tokens) across 6 blank-line-separated segments
+    // to clear both gate arms (contract 173 批3b修订 C-11).
+    let summary = (0..6)
         .map(|i| format!("line {i}: {}", "x".repeat(60_000)))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n\n");
     std::fs::write(&summary_path, &summary).expect("write summary");
     let compactor = compactor();
     let messages = long_conversation(5);
@@ -860,7 +868,10 @@ fn test_session_memory_min_gate_before_truncate() {
     // capped (gate and cap are orthogonal, ordered gate-then-cap, contract
     // 098). Contract 173: the gate is measured on the summary body alone —
     // the verbatim keep region is orthogonal to it and rides along.
-    let over_cap_min_passing = format!("{}\n{}", "中".repeat(30_000), "\n".repeat(6));
+    let over_cap_min_passing = (0..6)
+        .map(|_| "中".repeat(5_000))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let keep = vec![ChatMessage::text("user", "recent exchange")];
     let outcome = Compactor::session_memory_outcome(
         &over_cap_min_passing,
@@ -1954,7 +1965,7 @@ fn test_head_end_stops_at_role_repeat_after_marker() {
         ChatMessage::text("assistant", "newest answer"),
     ];
     let head_len = 4usize;
-    let outcome = Compactor::drop_stale_tails(&store, Some(head_len));
+    let outcome = Compactor::drop_stale_tails(&store, Some(head_len)).expect("a real cull");
     let kept_texts: Vec<_> = outcome
         .messages
         .iter()
@@ -1970,7 +1981,7 @@ fn test_head_end_stops_at_role_repeat_after_marker() {
     );
     // Fallback arm: a store with the marker but NO recording (resume) still
     // protects at least [system]+[summary]+opposite-role keeps.
-    let fallback = Compactor::drop_stale_tails(&store, None);
+    let fallback = Compactor::drop_stale_tails(&store, None).expect("a real cull");
     assert!(fallback.messages.len() >= 4);
 }
 
@@ -2535,10 +2546,18 @@ async fn test_from_request_prefix_bytes_unchanged() {
         .expect("from round runs");
     let inputs = generator.recorded();
     assert_eq!(inputs.len(), 1, "one summary request");
-    // The `from` summary request carries the FULL array: the kept prefix
-    // bytes are the conversation's own bytes, verbatim (contract 199 —
-    // the prefix request bytes never change).
-    assert_eq!(inputs[0], messages, "full array out, prefix byte-identical");
+    // Contract 173 批3b修订 (third-party review C-6): the `from` summary
+    // request carries ONLY the post-pivot segment through the keep-eligible
+    // filter — the kept prefix never leaves cache-stable ground and tool /
+    // system / old-marker payloads never spend summary budget. (The old
+    // "full array out" shape was the C-6 finding itself: the kept head rode
+    // the request.)
+    let expected: Vec<ChatMessage> = messages[pivot_index + 1..]
+        .iter()
+        .filter(|m| super::keep_eligible(m))
+        .cloned()
+        .collect();
+    assert_eq!(inputs[0], expected, "post-pivot eligible segment only");
 }
 
 #[tokio::test]
@@ -2556,8 +2575,15 @@ async fn test_up_to_request_sends_only_compacted_segment() {
         .expect("up_to round runs");
     let inputs = generator.recorded();
     assert_eq!(inputs.len(), 1);
-    // Only the to-compact segment goes out; the kept tail spends no budget.
-    assert_eq!(inputs[0], &messages[..=pivot_index]);
+    // Only the to-compact segment goes out, eligibility-filtered (contract
+    // 173 批3b修订 C-6): the kept tail spends no budget AND the leading
+    // system record no longer rides the request.
+    let expected: Vec<ChatMessage> = messages[..=pivot_index]
+        .iter()
+        .filter(|m| super::keep_eligible(m))
+        .cloned()
+        .collect();
+    assert_eq!(inputs[0], expected, "up-to eligible segment only");
 }
 
 #[tokio::test]
@@ -2580,6 +2606,179 @@ async fn test_pivot_at_end_rejected() {
             "out-of-range pivot rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn test_partial_empty_segment_errors_instead_of_thin_marker() {
+    // Contract 173 批3b修订 (C-6 review round 2): a direction segment whose
+    // every message is ineligible (a tail of pure tool results) must FAIL
+    // the round, not adopt an empty summary as the marker that REPLACES
+    // real tool-round conclusions.
+    let compactor = compactor();
+    let mut messages = long_conversation(2);
+    messages.push(ChatMessage {
+        role: "tool".to_owned(),
+        tool_call_id: Some("c1".to_owned()),
+        content_parts: None,
+        tool_calls: None,
+        reasoning_content: None,
+        content: Some("tool payload".to_owned()),
+    });
+    // Pivot at the last plain message: the From segment is the tool
+    // payload alone — every message ineligible.
+    let error = compactor
+        .compact_partial(&messages, super::PartialDirection::From, 4)
+        .await
+        .expect_err("all-ineligible segment fails the round");
+    assert!(
+        error.to_string().contains("no summarizable messages"),
+        "named error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_partial_summary_request_filters_ineligible() {
+    // Contract 173 批3b修订 (third-party review C-6): tool payloads, system
+    // records and a previous round's own marker never ride the PARTIAL
+    // summary request — both directions read the keep-eligible view of
+    // their direction segment (the full path's single rule).
+    let generator = Arc::new(RecordingHeadGenerator::default());
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS),
+        Arc::clone(&generator) as Arc<dyn SummaryGenerator>,
+    );
+    let mut messages = long_conversation(3);
+    messages[1] = ChatMessage::assistant_tool_calls(
+        Some("with tool".to_owned()),
+        vec![shadow_provider::ToolCall {
+            id: "call-1".to_owned(),
+            r#type: "function".to_owned(),
+            function: shadow_provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }],
+    );
+    messages.insert(
+        2,
+        ChatMessage {
+            role: "tool".to_owned(),
+            tool_call_id: Some("call-1".to_owned()),
+            content_parts: None,
+            tool_calls: None,
+            reasoning_content: None,
+            content: Some("tool payload".to_owned()),
+        },
+    );
+    messages.insert(
+        3,
+        ChatMessage::text("user", "[compacted session summary]\nold round"),
+    );
+    messages.insert(4, ChatMessage::text("user", "turn 1 real question"));
+    let pivot_index = 4;
+    let _ = compactor
+        .compact_partial(&messages, super::PartialDirection::UpTo, pivot_index)
+        .await
+        .expect("up_to round runs");
+    let inputs = generator.recorded();
+    assert_eq!(inputs.len(), 1);
+    for message in &inputs[0] {
+        assert!(
+            super::keep_eligible(message),
+            "no ineligible message rides the request: {message:?}"
+        );
+    }
+    assert!(
+        inputs[0]
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|c| c.contains("turn 1"))),
+        "eligible content survives the filter: {:?}",
+        inputs[0]
+    );
+}
+
+#[test]
+fn test_session_memory_gate_token_and_segments() {
+    // Contract 173 批3b修订 (third-party review C-11): the minimum-fidelity
+    // gate requires BOTH the token floor and a real message-segment count
+    // (blank-line-separated) — five heading lines no longer pass as "5
+    // messages", and a token-heavy single block no longer passes on tokens
+    // alone.
+    let keep = vec![ChatMessage::text("user", "recent exchange")];
+    // Five non-empty lines: the old message arm counted exactly these.
+    let five_lines = (0..5)
+        .map(|i| format!("heading {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        Compactor::session_memory_outcome(&five_lines, &keep, &FileState::default(), 100_000)
+            .is_none(),
+        "5 lines of headings do not pass as 5 messages"
+    );
+    // One token-heavy block: the old token arm passed it alone.
+    let one_block = format!("block {}", "x".repeat(60_000));
+    assert!(
+        Compactor::session_memory_outcome(&one_block, &keep, &FileState::default(), 100_000)
+            .is_none(),
+        "a single dense block fails the segment floor"
+    );
+    // Both floors met: the gate passes.
+    let passing = (0..6)
+        .map(|i| format!("turn {i}: {}", "x".repeat(8_000)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(
+        Compactor::session_memory_outcome(&passing, &keep, &FileState::default(), 100_000)
+            .is_some(),
+        "segments plus tokens pass the gate"
+    );
+}
+
+#[tokio::test]
+async fn test_micro_compact_noop_emits_no_event() {
+    // Contract 104 批3b修订 (third-party review C-13): a rebuild followed by
+    // exactly the tail-window length of new messages leaves NO cullable
+    // middle. micro_compact reports None — the caller emits no
+    // Compaction(Micro) event, marks nothing post-compact and resets no
+    // idle anchor — and drop_stale_tails returns the IDENTITY (the old
+    // shape silently dropped the newest exchange beyond the head boundary).
+    let compactor = Compactor::new(
+        ContextBudget::new(200_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS),
+        Arc::new(TruncatingGenerator),
+    )
+    // The clock sits 50 minutes past the idle anchor — well over the 30
+    // minute TIME_BASED_IDLE, so the time-based stage actually applies (a
+    // fixture whose stage never fires makes every assertion below vacuous).
+    .with_clock(Arc::new(FixedClock::new(
+        "2026-08-14T01:00:00Z".parse().expect("ts"),
+    )));
+    let store = vec![
+        ChatMessage::text("system", "[file state] read: a.rs"),
+        ChatMessage::text("user", "[compacted session summary]\nlead:body"),
+        ChatMessage::text("assistant", "kept answer one"),
+        ChatMessage::text("user", "kept question two"),
+        ChatMessage::text("assistant", "rebuilt live answer"),
+        ChatMessage::text("user", "newest question"),
+        ChatMessage::text("assistant", "newest answer"),
+    ];
+    let head_len = store.len() - 2;
+    let idle_at: DateTime<Utc> = "2026-08-14T00:10:00Z".parse().expect("ts");
+    let outcome = compactor
+        .micro_compact(&store, Some(idle_at), Some(head_len))
+        .await
+        .expect("micro round runs");
+    assert!(
+        outcome.is_none(),
+        "an identity-shaped store is a no-op round: {:?}",
+        outcome.map(|o| o.messages.len())
+    );
+    // The identity face: drop_stale_tails itself reports None — nothing is
+    // dropped (the old shape returned a truncated head that silently lost
+    // the tail window beyond it).
+    assert!(
+        Compactor::drop_stale_tails(&store, Some(head_len)).is_none(),
+        "no cullable middle means the round is the identity"
+    );
 }
 
 #[test]

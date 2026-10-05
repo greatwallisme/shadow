@@ -412,6 +412,35 @@ pub struct AgentLoop {
     /// BEYOND the covered length (post-report tool rounds, compaction
     /// restore messages, new prompts) estimate locally on top.
     usage_anchor: Option<(u64, u64, u64, usize)>,
+    /// The [`Self::collapse_savings`] snapshot taken when the anchor was
+    /// last priced (contract 200 批3b修订, third-party review C-14): a
+    /// collapse stage lands at TURN END — after the request the anchor
+    /// prices — so the anchor's total still carries the newly staged spans
+    /// at full size. The projected view sheds exactly the savings that
+    /// appeared SINCE the anchor was set; the next usage chunk re-prices
+    /// the projected face and re-snapshots. Kept in sync with the anchor:
+    /// set at the pricing site, cleared where the anchor is dropped.
+    anchor_savings_baseline: u64,
+    /// The conversation node of the prefix fingerprint (contract 190 批3b
+    /// 修订, third-party review DIAG-1, user verdict = stable tail): a
+    /// STICKY hash of the stable conversation prefix, re-anchored only when
+    /// the prefix is REWRITTEN. At every `run_turn` entry the stable
+    /// prefix (the store minus this turn's just-injected prompt) is folded
+    /// into a rolling digest; if the messages up to the anchored length
+    /// still fold to the anchored hash the store has only APPENDED — the
+    /// node stays (a provider prefix cache is append-tolerant, so
+    /// TtlExpired / IdleGap / ServerSide stay attributable). A hash
+    /// mismatch or a shorter prefix means a history rewrite (compact /
+    /// rewind / resume reconstruction): the node re-derives and
+    /// ConversationChanged fires. (The first cut hashed only the previous
+    /// turn's tail message per turn — real replies differ turn over turn,
+    /// so the node still moved and the causes stayed masked; the sticky
+    /// prefix anchor is what actually pins append-invariance.)
+    conversation_node: u64,
+    /// The anchored stable-prefix length feeding [`Self::conversation_node`].
+    conversation_anchor_len: usize,
+    /// The rolling digest of `messages[..conversation_anchor_len]`.
+    conversation_anchor_hash: u64,
     /// The production compaction driver (contract 102): when present, the turn
     /// start drives time-based micro-compaction and the auto-compaction
     /// threshold so `micro_compact` / `should_compact` are no longer
@@ -733,6 +762,10 @@ impl AgentLoop {
             cache_diagnostics: CacheDiagnostics::new(),
             last_turn_usage: None,
             usage_anchor: None,
+            anchor_savings_baseline: 0,
+            conversation_node: 0,
+            conversation_anchor_len: 0,
+            conversation_anchor_hash: 0,
             compactor: None,
             file_state: crate::compaction::FileState::default(),
             session_summary_path: None,
@@ -4034,6 +4067,112 @@ mod tests {
     // --- Contract 190: cache-break alert emission + effort latch wiring ---
 
     #[tokio::test]
+    async fn test_conversation_fingerprint_stable_under_append() {
+        // Contract 190 批3b修订 (third-party review DIAG-1, stable tail):
+        // the conversation node anchors to the turn BOUNDARY — every phase
+        // within a turn shares it, and a later turn that merely appends
+        // keeps the previous turn's anchor. Only a history rewrite moves it.
+        // Distinct replies per turn are LOAD-BEARING: a fixture that replays
+        // byte-identical replies makes any per-turn-tail hash look stable
+        // (the tautology the DIAG-1 review round 2 flagged). The sticky
+        // anchor must hold stability across genuinely different turns.
+        let replies = ["reply one", "reply two", "reply three", "reply four"];
+        let responses = replies
+            .iter()
+            .map(|text| {
+                vec![
+                    text_chunk(text),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 2_000,
+                        prompt_cache_miss_tokens: 20,
+                        completion_tokens: 0,
+                    },
+                ]
+            })
+            .collect();
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", responses));
+        let registry = Arc::new(builtin_registry());
+        let (cwd, _guard) = temp_cwd();
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let fingerprint_of = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::TurnUsage { prefix, .. } => Some(prefix.conversation),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // The FIRST turn anchors to nothing (no previous turn exists — the
+        // boundary is empty by construction); from the second turn on, the
+        // anchor is the previous turn's end.
+        loop_.inject("one").expect("injects");
+        let first = loop_.run_turn().await.expect("first turn");
+        let first_nodes = fingerprint_of(&first);
+        assert!(!first_nodes.is_empty(), "usage chunks carry fingerprints");
+        assert!(
+            first_nodes.iter().all(|node| *node == first_nodes[0]),
+            "one turn, one conversation node: {first_nodes:?}"
+        );
+        loop_.inject("two").expect("injects");
+        let second = loop_.run_turn().await.expect("second turn");
+        let second_nodes = fingerprint_of(&second);
+        loop_.inject("three").expect("injects");
+        let third = loop_.run_turn().await.expect("third turn");
+        let third_nodes = fingerprint_of(&third);
+        assert_eq!(
+            second_nodes[0], third_nodes[0],
+            "pure append does not move the stable tail"
+        );
+        // A history rewrite moves the node: the anchor is the tail message
+        // AT the boundary, so a resume that reconstructs a DIFFERENT tail
+        // derives a different node (the rewrite faces — compact / rewind /
+        // resume — all rebuild the store, and the anchor recomputes from it
+        // at every turn entry; the sent store itself is append-immutable).
+        let (mut rebuilt, _guard2) = usage_loop(&[(0, 2_000)]);
+        rebuilt
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", "historical q"));
+        rebuilt.messages.push(shadow_provider::ChatMessage::text(
+            "assistant",
+            "a different historical answer",
+        ));
+        rebuilt.inject("next").expect("injects");
+        let rebuilt_turn = rebuilt.run_turn().await.expect("rebuilt turn");
+        let rebuilt_nodes = fingerprint_of(&rebuilt_turn);
+        assert_ne!(
+            third_nodes[0], rebuilt_nodes[0],
+            "a different boundary tail moves the conversation node"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_break_server_side_attribution_reachable() {
+        // Contract 190 批3b修订 (third-party review DIAG-1): with all
+        // fingerprint nodes equal (pure append between steady turns), a hit
+        // drop attributes to ServerSide — TTL and idle have not tripped on
+        // the system clock's millisecond gaps. The old live-tail hash made
+        // this cause unreachable in production.
+        let (mut loop_, _guard) = usage_loop(&[(2_000, 20), (2_000, 20), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("baseline turn");
+        loop_.inject("three").expect("injects");
+        let events = loop_.run_turn().await.expect("break turn");
+        let cause = events.iter().find_map(|event| match &event.kind {
+            EventKind::CacheBreakAlert { cause, .. } => Some(cause.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            cause.as_deref(),
+            Some(crate::diagnostics::CacheBreakCause::ServerSide.label()),
+            "the server-side cause is reachable: {cause:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_cache_break_alert_emitted() {
         // A drop past both thresholds emits exactly one CacheBreakAlert on
         // the event stream (contract 190): `cause` carries the attribution
@@ -4068,12 +4207,16 @@ mod tests {
             "the rate drop exceeds five points"
         );
         assert!(*drop_tokens >= 2_000, "the absolute drop clears the floor");
-        // Between two loop turns only the conversation tail moves, so the
-        // attribution lands on ConversationChanged — the label text is the
-        // wire's single source, rendered in core.
+        // Contract 190 批3b修订 (third-party review DIAG-1, stable tail):
+        // consecutive loop turns only APPEND — the conversation node no
+        // longer moves on append, so with system/tool/model/latches all
+        // equal the true cause surfaces: server-side eviction. The old
+        // "only the conversation tail moves → ConversationChanged" reading
+        // was exactly the masking bug (TTL / idle / server-side were
+        // unreachable); the label text is the wire's single source.
         assert_eq!(
             cause.as_str(),
-            crate::diagnostics::CacheBreakCause::ConversationChanged.label()
+            crate::diagnostics::CacheBreakCause::ServerSide.label()
         );
         assert!(
             alerts[0].origin.is_none(),
@@ -11239,8 +11382,14 @@ mod tests {
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
-        // Force an assistant timestamp, then cross the idle threshold.
-        let _ = loop_.run_turn().await.expect("a turn");
+        // Force an assistant timestamp plus enough post-rebuild exchange to
+        // leave a real cullable middle — a rebuild followed by fewer turns
+        // than the tail window is an IDENTITY round now (contract 104 批3b
+        // 修订 C-13: no event, no short-circuit), which would starve the
+        // micro==1 assertion below.
+        for _ in 0..3 {
+            let _ = loop_.run_turn().await.expect("a turn");
+        }
         clock.advance(
             chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
                 + chrono::Duration::minutes(1),
@@ -11486,7 +11635,18 @@ mod tests {
                         completion_tokens: 0,
                     },
                 ],
-                // Turn 2: an empty response fails the turn after the micro
+                // Turn 2: a second exchange gives the idle micro round a
+                // real cullable middle (contract 104 批3b修订 C-13: an
+                // identity-shaped store is a no-op, no event).
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
+                    },
+                ],
+                // Turn 3: an empty response fails the turn after the micro
                 // round, leaving the reset as the only anchor update.
                 vec![],
                 vec![
@@ -11516,6 +11676,8 @@ mod tests {
             .with_compactor(compactor, crate::compaction::FileState::default(), None);
         loop_.inject("hello").expect("injects");
         let _ = loop_.run_turn().await.expect("first turn");
+        loop_.inject("second question").expect("injects");
+        let _ = loop_.run_turn().await.expect("second turn");
         clock.advance(
             chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
                 + chrono::Duration::minutes(1),
@@ -11766,12 +11928,16 @@ mod tests {
         let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
         loop_.inject("hello").expect("injects");
         let _ = loop_.run_turn().await.expect("first turn");
+        // A second exchange gives the idle round a real cullable middle
+        // (contract 104 批3b修订 C-13: identity stores are no-ops).
+        loop_.inject("second question").expect("injects");
+        let _ = loop_.run_turn().await.expect("second turn");
         clock.advance(
             chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
                 + chrono::Duration::minutes(1),
         );
         loop_.inject("keep me").expect("injects");
-        let events = loop_.run_turn().await.expect("second turn");
+        let events = loop_.run_turn().await.expect("third turn");
         assert!(
             events.iter().any(|e| matches!(
                 &e.kind,
@@ -12239,12 +12405,18 @@ mod tests {
         let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
         loop_.inject("hello").expect("injects");
         let _ = loop_.run_turn().await.expect("first turn");
+        // A second exchange gives the idle round a real cullable middle
+        // (contract 104 批3b修订 C-13: an identity-shaped store reports a
+        // no-op — no event — so the reason/reason-family assertions below
+        // need an actual cull to fire).
+        loop_.inject("second question").expect("injects");
+        let _ = loop_.run_turn().await.expect("second turn");
         clock.advance(
             chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
                 + chrono::Duration::minutes(1),
         );
         loop_.inject("after idle").expect("injects");
-        let events = loop_.run_turn().await.expect("second turn");
+        let events = loop_.run_turn().await.expect("third turn");
         let compaction = events
             .iter()
             .find(|e| matches!(&e.kind, EventKind::Compaction { .. }))
@@ -17346,6 +17518,57 @@ mod tests {
             }
         }
         loop_.messages.mark_sent();
+    }
+
+    #[tokio::test]
+    async fn test_projected_tokens_counts_stage_savings_with_anchor() {
+        // Contract 200 批3b修订 (third-party review C-14): with a usage
+        // anchor, the projected view sheds the savings that appeared SINCE
+        // the anchor priced its request — a stage landing at turn end no
+        // longer pushes the next trigger point up. Re-pricing moves the
+        // snapshot (the staged face is then already in the anchor total).
+        let (cwd, _guard) = temp_cwd();
+        let clock: Arc<dyn super::Clock> = Arc::new(SystemClock);
+        let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock);
+        loop_.collapse_enabled = true;
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn");
+        assert!(
+            loop_.usage_anchor.is_some(),
+            "the usage chunk anchored the session"
+        );
+        assert_eq!(
+            loop_.collapse_savings(),
+            0,
+            "nothing staged yet at the pricing point"
+        );
+        let anchored = loop_.anchored_used_tokens();
+        assert_eq!(
+            loop_.projected_used_tokens(),
+            anchored,
+            "no staged savings: the anchor stands as-is"
+        );
+        // A stage lands AFTER the pricing (the turn-end face).
+        loop_
+            .collapse_store
+            .stage(crate::compaction::collapse::CollapseSpan {
+                seq_range: (0, 1),
+                summary: "collapsed".to_owned(),
+                savings: 4_000,
+            });
+        assert_eq!(
+            loop_.projected_used_tokens(),
+            anchored.saturating_sub(4_000),
+            "the post-pricing stage is shed exactly once"
+        );
+        // The next usage chunk re-prices the projected face: the snapshot
+        // moves, the shed returns to zero.
+        loop_.anchor_savings_baseline = loop_.collapse_savings();
+        assert_eq!(
+            loop_.projected_used_tokens(),
+            anchored,
+            "after re-pricing, the staged face rides the anchor"
+        );
     }
 
     #[tokio::test]

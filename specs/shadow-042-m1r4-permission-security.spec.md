@@ -27,6 +27,14 @@ estimate: 2d
 - `approve()`/allowlist 生产接线或移除：保留则 AgentLoop 暴露写路径使 Ask 可升级；否则删除死代码
 - `with_project_trust` 接线：CLI run/rpc 依据项目信任调用，`project_instructions()` 提供消费方
 
+[2026-10-05 批3b修订]（第三方复审 execpolicy N3/N4）`network_endpoint` 端点
+抽取补两形状：IPv6 字面量 host 取 `[...]` 括号内整体、端口取 `]:` 之后
+（此前首个 `:` 切开加「host 带点」判据把 IPv6 端点整丢，IPv6 显式网络规则
+不可用、allow 模式放行）；省端口 URL 按 scheme 补隐含端口（http→80 /
+https→443，显式端口优先）——端口限定规则对 `https://evil.com` 这类省端口
+常见写法不再永不匹配（deny 静默失效根除）。配 IPv6 与 scheme 隐含端口判别
+测试。
+
 ## 边界
 
 ### 允许修改
@@ -135,6 +143,24 @@ estimate: 2d
     定夺=未受信项目层 shadow.rules 只允许收紧规则（deny/network 生效），
     allow 类规则剥离并进 violation 账，与 EP-1 base_url 剥离同形状；
     敌意仓库自授 allow 的面封死，配 trust 语义判别测试）
+
+场景: IPv6 端点命中网络 deny（critical）
+  标签: critical
+  测试:
+    过滤: test_network_rule_matches_ipv6_endpoint
+    层级: 单元
+  假设 网络 deny 规则含 IPv6 host "::1"
+  当 evaluate("curl 'http://[::1]:8080/health'")
+  那么 决策为 Deny（IPv6 端点被抽取、规则被咨询）
+
+场景: 省端口 URL 命中端口限定网络 deny（critical）
+  标签: critical
+  测试:
+    过滤: test_network_rule_matches_default_port_url
+    层级: 单元
+  假设 网络 deny 规则含 host "evil.example.com" 且限定端口 443
+  当 evaluate("curl https://evil.example.com/x")
+  那么 决策为 Deny（scheme 隐含端口参与匹配）
 
 [2026-10-05 批2修订]（第三方复审 execpolicy N1）`network_endpoint` 端点抽取
 只认 URL/主机形状候选：含 `://` 的 token、`@` 后段、或最后一个非选项 token；

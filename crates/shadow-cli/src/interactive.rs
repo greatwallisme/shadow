@@ -6900,30 +6900,37 @@ async fn drive_turn(
                                 .collect_recall_prefetch(agent, prefetch)
                                 .await
                         {
+                            // Contract 160 (2026-09-03 revision): a failed
+                            // injection pushes NO recall event anywhere —
+                            // run/rpc already do; persisting and applying
+                            // here would write an audit event that does not
+                            // match the real context and --resume would
+                            // rebuild from it (third-party review MEM-N2).
                             if let Err(e) = agent.inject_memory_recall(&injection.body) {
                                 model.warn_notice(format!("inject failed: {e}"));
-                            }
-                            // 187-F14: parent-attributed turn id from the
-                            // loop counter, never positional (the tail of
-                            // `events` can be a child-attributed record).
-                            let recall_event = agent.parent_envelope(
-                                events.last().map_or(1, |e| e.seq + 1),
-                                shadow_protocol::EventKind::MemoryRecallInjected {
-                                    topics: injection.stems,
-                                    content: injection.body,
-                                },
-                            );
-                            if let Some(store) = store {
-                                persist_turn_tail(
-                                    store,
-                                    session_id,
-                                    std::slice::from_ref(&recall_event),
-                                    0,
-                                    model,
+                            } else {
+                                // 187-F14: parent-attributed turn id from the
+                                // loop counter, never positional (the tail of
+                                // `events` can be a child-attributed record).
+                                let recall_event = agent.parent_envelope(
+                                    events.last().map_or(1, |e| e.seq + 1),
+                                    shadow_protocol::EventKind::MemoryRecallInjected {
+                                        topics: injection.stems,
+                                        content: injection.body,
+                                    },
                                 );
+                                if let Some(store) = store {
+                                    persist_turn_tail(
+                                        store,
+                                        session_id,
+                                        std::slice::from_ref(&recall_event),
+                                        0,
+                                        model,
+                                    );
+                                }
+                                model.apply(recall_event);
+                                model.flush_text();
                             }
-                            model.apply(recall_event);
-                            model.flush_text();
                         }
                         events
                     }
@@ -22041,6 +22048,46 @@ mod tests {
         assert!(
             !switched.contains(&s1),
             "the startup id is gone from the slot: {switched}"
+        );
+    }
+
+    #[test]
+    fn test_interactive_recall_failure_pushes_no_event() {
+        // Contract 160 (third-party review MEM-N2): a failed
+        // inject_memory_recall in the interactive consume arm pushes NO
+        // recall event anywhere — the event construction lives in the
+        // success arm's else, matching run (success-only push) and rpc
+        // (fail-fast return). The failure surface (empty payload) is not
+        // drivable through the TUI pump, so the guard pins the production
+        // shape by source: within the consume block, the warn precedes the
+        // else and MemoryRecallInjected only appears inside it.
+        let source = include_str!("interactive.rs");
+        let needle = "if let Err(e) = agent.inject_memory_recall(&injection.body)";
+        let start = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("consume arm present: {needle}"));
+        let end = source[start..]
+            .find("model.flush_text();")
+            .unwrap_or_else(|| panic!("block end present"))
+            + start;
+        let block = &source[start..end];
+        let warn = block
+            .find("warn_notice")
+            .unwrap_or_else(|| panic!("warn precedes the success arm"));
+        let else_arm = block
+            .find("} else {")
+            .unwrap_or_else(|| panic!("success-arm else present"));
+        assert!(
+            warn < else_arm,
+            "the warn fires before the else (failure arm does nothing else)"
+        );
+        let event = block[else_arm..]
+            .find("MemoryRecallInjected")
+            .unwrap_or_else(|| panic!("event construction inside the success arm"));
+        assert!(event > 0, "MemoryRecallInjected lives after the else brace");
+        assert!(
+            !block[..else_arm].contains("MemoryRecallInjected"),
+            "no recall event is built on the failure path"
         );
     }
 }

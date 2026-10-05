@@ -38,6 +38,16 @@ estimate: 3d
   重置同句出现即红（防维护者按旧注释把正确代码改错，Phase 3 教训的机械化；由
   `test_latch_reset_docs_match_contract` 验证，门闩规则增场景绑定）
 
+- [190 修订 2026-10-05 批3b]（第三方复审 DIAG-1，用户定夺=稳定尾）：
+  fingerprint 的 `conversation` 节改为哈希「上一回合末」的稳定尾（回合边界
+  锚点），本回合纯追加（user 消息、工具结果）不再计入 conversation 漂移
+  ——前缀缓存语义下追加不改前缀，TtlExpired / IdleGap / ServerSide 三真因
+  恢复可达，破缓存不再被系统性误报为 conversation changed；真漂移
+  （compact/rewind/clear 等历史改写）仍归 ConversationChanged。随迁：
+  `test_cache_break_alert_emitted` 原「只动 conversation 尾故归因
+  ConversationChanged」断言按新语义改写；配 loop 级 ServerSide 归因判别与
+  纯追加稳定测试。
+
 ## 边界
 
 ### Allowed Changes
@@ -263,3 +273,17 @@ estimate: 3d
   当 提交 /status 观察面板、Esc 后提交 /exit
   那么 面板实机可见（status 行与 "esc close" 键位提示）、
     Esc 归还键盘且 /exit 真实退出
+
+场景: 服务端驱逐形态归因 ServerSide（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_cache_break_server_side_attribution_reachable
+    层级: 单元
+  当 连续回合纯追加消息且命中率大幅跌落（system/tool/latch/model 均不变）
+  那么 归因为 ServerSide（不再被 conversation 节遮蔽）
+
+场景: 回合内追加不改 conversation 指纹（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_conversation_fingerprint_stable_under_append
+    层级: 单元
+  当 同一回合内 user 消息与工具结果相继入栈、逐 phase 记录指纹
+  那么 各 phase 的 conversation 节相等且等于上一回合末的稳定尾
