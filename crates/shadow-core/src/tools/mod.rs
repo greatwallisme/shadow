@@ -1533,13 +1533,17 @@ impl ToolRegistry {
     /// True when `name` resolves to a tool registered through the BUILT-IN
     /// path (`register`) — never through the extension channels
     /// (`register_extension` / `register_extension_replacing`), and never
-    /// when no tool owns the name (contract 206 fix). The todo reminder
-    /// boundary arms on this predicate, not on name presence: an extension
-    /// tool named "todo" registers collision-free into a registry without
-    /// the built-in, and its idle turns never touch the built-in's state
-    /// file, so a name-presence check would fire reminders no tool can act
-    /// on. A replacing registration overwrites the incumbent's tier entry,
-    /// so a replaced built-in reads as extension-owned.
+    /// when no tool owns the name (contract 206 fix). The session-task
+    /// reminder boundary arms on this predicate, not on name presence
+    /// (review N-4, batch 4b — the consumers are the task-tool family,
+    /// `is_builtin("TaskCreate")` / `is_builtin("TaskUpdate")`, since
+    /// contract 174 replaced the todo tool; the rationale is unchanged):
+    /// an extension tool with a built-in's name registers collision-free
+    /// into a registry without that built-in, and its idle turns never
+    /// touch the built-in's state, so a name-presence check would fire
+    /// reminders no tool can act on. A replacing registration overwrites
+    /// the incumbent's tier entry, so a replaced built-in reads as
+    /// extension-owned.
     #[must_use]
     pub fn is_builtin(&self, name: &str) -> bool {
         if self

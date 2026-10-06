@@ -67,7 +67,9 @@ Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三�
 - 损坏降级可观测：发现侧 parse 错误以 `(layer, warnings)` 返回面对上浮
   err_out——「corrupt 不静默」有断言钉住（警告文本点名损坏文件）
 - 清单帽：行数上限 `MAX_SKILL_LISTING_LINES = 50` 命名常量（shadow-core
-  tools/mod.rs 常量家族），超帽截断并尾注 `[skills listing truncated]`；
+  tools/mod.rs 常量家族），超帽截断并尾注 `[skills listing truncated]`
+  （[171 修订 2026-10-06 批4b NF-7] 常量已统一改名 `MAX_LISTING_LINES`
+  ——skills/agents/tools 三清单面共用的一个帽族，值仍 50；语义不变）；
   对齐 CC 1% 上下文预算思想（SkillTool/prompt.ts:21）取固定行数帽，v1
   不做按窗口比例缩放
 - 快照纪律（158 D7 通用不变量约束本层；2026-10-01 修订：语义收敛为「无显式重载时快照稳定」——`/reload` 或 watcher 自动应用原地重建 listing 与 gate entries，`test_skills_snapshot_stable_within_session` 的无重载前提不变）：会话装配时发现一次，会话中途

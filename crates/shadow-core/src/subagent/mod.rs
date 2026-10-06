@@ -157,8 +157,10 @@ pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_
 /// matter against a 120 s default.
 const QUEUE_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The minimal positive queue budget for a context timeout at or below the
-/// admission grace (contract 209): the `checked_sub` underflow used to
+/// The minimal positive queue budget for a context timeout strictly below
+/// the admission grace (contract 209; a timeout EXACTLY at the grace yields
+/// a zero-length wait — review N-3 wording, batch 4b): the `checked_sub`
+/// underflow used to
 /// yield `None`, which armed NO timeout at all — a context that carried a
 /// tight timeout got an unbounded queue wait, the exact inversion of the
 /// fail-fast shape. One millisecond: one poll tick, then the regular
@@ -737,8 +739,9 @@ impl SubagentRuntime {
         // is bounded solely by the boundary's opt-in turn_timeout (default
         // None = unbounded, per-step bounded by the provider stream idle
         // timeout and the per-call exec timeout). The budget is ALWAYS
-        // positive (contract 209): a timeout at or below the grace clamps
-        // to MIN_QUEUE_BUDGET instead of losing the bound entirely.
+        // bounded (contract 209; review N-3 wording, batch 4b): a timeout
+        // strictly below the grace clamps to MIN_QUEUE_BUDGET, one exactly
+        // at the grace yields a zero-length wait — never unbounded.
         let gate = self.gate();
         let queued =
             tokio::time::timeout(self.admission_from_context(), gate.acquire_owned()).await;
@@ -793,11 +796,14 @@ impl SubagentRuntime {
     }
 
     /// The queue budget: the parent tool context's per-call timeout
-    /// shortened by [`QUEUE_ADMISSION_GRACE`]. ALWAYS positive (contract
-    /// 209): a timeout at or below the grace — a tight explicit exec
-    /// timeout, an embedder's sub-second duration — clamps to
-    /// [`MIN_QUEUE_BUDGET`] so the queue fails fast through the regular
-    /// recorded expiry instead of running unbounded. The former
+    /// shortened by [`QUEUE_ADMISSION_GRACE`]. ALWAYS bounded (contract
+    /// 209): a timeout STRICTLY BELOW the grace underflows `checked_sub`
+    /// and clamps to [`MIN_QUEUE_BUDGET`]; a timeout EXACTLY AT the grace
+    /// yields `Some(ZERO)` — a zero-length wait that expires on the first
+    /// queue poll, the same fail-fast outcome through the regular recorded
+    /// expiry (review N-3, batch 4b: the old "at or below clamps to
+    /// MIN_QUEUE_BUDGET" wording mis-described the == arm). Either way the
+    /// queue never runs unbounded. The former
     /// `checked_sub`-underflow-to-`None` shape armed no timeout at all: a
     /// context that DID carry a tight timeout got an unbounded queue, the
     /// exact inversion of the fail-fast guarantee.

@@ -31,10 +31,19 @@ pub struct CliContract {
     pub commands: Vec<CliCommand>,
 }
 
-/// The v6-frozen CLI surface (contract 009 + contract 029 `serve` + contract
-/// 134 `config --init` + contract 165 `audit` + contract 186 revision `mcp`
+/// The frozen CLI surface (contract 009 baseline, carried forward through
+/// the additive ledger revisions: contract 029 `serve` + contract 134
+/// `config --init` + contract 165 `audit` + contract 186 revision `mcp`
 /// + contract 192 revision `resume` + contract 205 revision `minimal`
 /// + contract 193 revision `gc` + contract 232 revision `--add-dir`).
+///
+/// Two version counters ride this face and they count DIFFERENT things
+/// (review N-3, batch 4b): `snapshot_version` (9) versions THIS snapshot's
+/// schema — it bumps whenever the captured flag/command set changes shape;
+/// `Surface::Cli` in the shipped changelog versions the user-facing surface
+/// (v7 = contract 232's `--add-dir`). Neither derives from the other; both
+/// are pinned by guards (the live-surface regression here, the changelog
+/// chain in `tests/contract.rs`).
 ///
 /// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
 /// the enum's flags or semantics must bump the contract snapshot through a

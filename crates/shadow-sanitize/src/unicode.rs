@@ -1,9 +1,17 @@
 //! Invisible / deceptive Unicode sanitization (contract 033).
 //!
-//! Strips character classes that can carry hidden instructions or reorder
-//! the visible text: Tag blocks (U+E0000..U+E007F), format controls
-//! (U+200B..U+200F), bidi overrides (U+202A..U+202E), variation selectors,
-//! and unpaired / non-character code points.
+//! Strips the character classes in [`CLASSES`] order (first match wins):
+//! Tag blocks (U+E0000..U+E007F), format controls (U+200B..U+200F — which
+//! absorbs the ZWJ U+200D before the join class is consulted), bidi
+//! overrides AND isolates (U+202A..U+202E, U+2066..U+2069), variation
+//! selectors (U+FE00..U+FE0F, U+E0100..U+E01EF), word joiners
+//! (U+2060..U+2064), and unpaired / non-character code points. (Review
+//! SN-7, batch 4b: the old list omitted the isolates and the joiners and
+//! mis-ordered nothing visibly — the class order is the contract.)
+//!
+//! Scope note: this face strips invisible/deceptive MARKS only — control
+//! characters (C0/C1) are the boundary pipeline's separate control-char
+//! mapping face, not this scan.
 
 /// A single sanitization finding: one class of suspicious characters found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,12 +81,19 @@ const CLASSES: &[ClassSpec] = &[
     (
         "join_indicator",
         is_join_indicator,
-        "join controls (U+200D and U+2060..U+2064)",
+        // Review SN-6, batch 4b: the ZWJ (U+200D) is classified
+        // `format_control` FIRST (the class list above runs in order), so
+        // this label only ever fires for the word joiners — the old text
+        // naming U+200D described an unreachable branch.
+        "word joiners (U+2060..U+2064; U+200D rides format_control)",
     ),
     (
         "non_character",
         is_non_character,
-        "non-characters and private-use area",
+        // Review SN-5, batch 4b: this class NEVER stripped the private-use
+        // area (U+E000..U+F8FF is ordinary assigned text, not a
+        // non-character) — the old detail over-claimed.
+        "non-characters (U+FDD0..U+FDEF and U+*FFFE/U+*FFFF endings)",
     ),
 ];
 
@@ -175,11 +190,13 @@ fn invisible_findings(text: &str) -> Vec<Finding> {
         .collect()
 }
 
-/// Strips all invisible / deceptive characters from external text.
-///
-/// Everything else passes through unchanged. The returned [`Report`]
-/// records what was removed so callers can prefix the findings over the
-/// wrapped block.
+/// Strips the invisible / deceptive Unicode marks in the [`CLASSES`] set
+/// from external text — nothing else. Control characters (C0/C1) are NOT
+/// this face (the boundary pipeline maps them separately); ordinary
+/// assigned code points — including the private-use area, which this scan
+/// never touched (review SN-5, batch 4b) — pass through unchanged. The
+/// returned [`Report`] records what was removed so callers can prefix the
+/// findings over the wrapped block.
 #[must_use]
 pub fn strip_invisible(text: &str) -> Report {
     let findings = invisible_findings(text);

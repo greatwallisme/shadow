@@ -5147,11 +5147,13 @@ async fn test_queued_child_keeps_full_run_budget() {
 
 #[tokio::test]
 async fn test_queue_budget_bounded_under_admission_grace() {
-    // Contract 209: the queue budget is ALWAYS positive. A context timeout
-    // at or below the admission grace (500ms against a 1s grace) used to
+    // Contract 209: the queue budget is ALWAYS bounded. A context timeout
+    // strictly below the admission grace (500ms against a 1s grace) used to
     // underflow `checked_sub` into `None`, which armed NO timeout at all —
     // the queued spawn waited unbounded for a permit and slipped in once
-    // the wave finished. Now the budget clamps to MIN_QUEUE_BUDGET (1ms):
+    // the wave finished. Now the budget clamps to MIN_QUEUE_BUDGET (1ms)
+    // (a timeout EXACTLY at the grace yields a zero-length wait — same
+    // fail-fast face; review N-3 wording, batch 4b):
     // the spawn fails fast through the regular recorded queue expiry while
     // the wave still holds both permits. tokio::join! polls w1/w2/w3 in
     // order, and a semaphore acquire with available permits resolves on

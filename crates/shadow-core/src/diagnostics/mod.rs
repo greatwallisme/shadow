@@ -466,7 +466,11 @@ fn attribute(prev: &TurnUsage, curr: &TurnUsage) -> CacheBreakCause {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+
     use chrono::TimeZone;
+    use shadow_provider::{ChatRequest, Provider, ProviderChunk, ProviderError, Streaming};
 
     use super::{
         CACHE_WINDOW_MAX, CacheBreakCause, CacheDiagnostics, CiFixture, CiTurn, PrefixFingerprint,
@@ -616,6 +620,128 @@ mod tests {
             "status shows hit rate: {text}"
         );
         assert!(text.contains("99.00%"), "hit rate rendered: {text}");
+    }
+
+    /// Captures each request's FROZEN PREFIX bytes (the system message plus
+    /// the tool table — the bytes a provider's prompt cache keys on) and
+    /// replies with a steady text answer plus a usage frame (review DIAG-2,
+    /// batch 4b: the recording half of the CI-guard wiring).
+
+    #[derive(Debug)]
+    struct TranscriptCaptureProvider {
+        prefix_bytes: std::sync::Mutex<Vec<Vec<u8>>>,
+        hit: u64,
+        miss: u64,
+    }
+
+    impl TranscriptCaptureProvider {
+        fn with_steady_pricing(hit: u64, miss: u64) -> Self {
+            Self {
+                prefix_bytes: std::sync::Mutex::new(Vec::new()),
+                hit,
+                miss,
+            }
+        }
+
+        fn captured(&self) -> Vec<Vec<u8>> {
+            self.prefix_bytes.lock().expect("prefix lock").clone()
+        }
+    }
+
+    impl Provider for TranscriptCaptureProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "transcript-capture-model"
+        }
+
+        fn name(&self) -> &'static str {
+            "transcript-capture"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let prefix = serde_json::to_vec(&(request.messages.first(), &request.tools))
+                .expect("prefix serializes");
+            self.prefix_bytes.lock().expect("prefix lock").push(prefix);
+            let chunks = vec![
+                ProviderChunk::Text {
+                    text: "answer".to_owned(),
+                },
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: self.hit,
+                    prompt_cache_miss_tokens: self.miss,
+                    completion_tokens: 1,
+                },
+            ];
+            Box::pin(async move {
+                Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)))
+                    as Pin<
+                        Box<
+                            dyn futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send,
+                        >,
+                    >)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ci_guard_wired_to_real_transcript() {
+        // Review DIAG-2 (batch 4b, user decision a): `run_ci_guard` is
+        // wired to a REAL multi-turn transcript — a live three-turn session
+        // through the loop provides the frozen prefix bytes (system message
+        // + tools) and the recorded `TurnUsage` per turn. The guard passes
+        // on the REAL bytes; the drifted copy fails. The `.github` workflow
+        // wire is the spec-library migration M5 deliverable (contract 020
+        // revision note).
+        let provider = Arc::new(TranscriptCaptureProvider::with_steady_pricing(9_900, 100));
+        let registry = Arc::new(crate::tooling::builtin_registry());
+        let context = Arc::new(crate::tools::ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        let mut loop_ = crate::agent::AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::clone(&registry),
+            Arc::clone(&context),
+        );
+        loop_.set_system_prompt("You are shadow.".to_owned());
+        for prompt in ["one", "two", "three"] {
+            loop_.inject(prompt).expect("injects");
+            loop_.run_turn().await.expect("turn succeeds");
+        }
+        let records: Vec<TurnUsage> = loop_.cache_diagnostics().records().to_vec();
+        let prefixes = provider.captured();
+        assert_eq!(prefixes.len(), 3, "one capture per turn");
+        assert_eq!(records.len(), 3, "one usage record per turn");
+        let fixture = CiFixture {
+            turns: prefixes
+                .iter()
+                .zip(records.iter())
+                .map(|(prefix, record)| CiTurn {
+                    prefix_bytes: prefix.clone(),
+                    hit_tokens: record.hit_tokens,
+                    miss_tokens: record.miss_tokens,
+                    is_first: record.is_first,
+                    is_post_compact: record.is_post_compact,
+                })
+                .collect(),
+        };
+        let report =
+            run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect("real transcript passes");
+        assert!(report.prefix_consistent, "real prefix bytes are stable");
+        // A drift on ANY recorded turn turns the real fixture red — the
+        // guard verifies bytes, not fixture constants.
+        let mut drifted = fixture;
+        drifted.turns[2].prefix_bytes = b"drifted".to_vec();
+        let error = run_ci_guard(&drifted, STEADY_STATE_THRESHOLD).expect_err("drift fails");
+        assert!(error.contains("prefix"), "{error}");
     }
 
     #[test]

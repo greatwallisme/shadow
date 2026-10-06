@@ -136,6 +136,23 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 - 取消后的下一次 `agent.run` 不驱动 provider 请求，直接返回 `{ "ok": true, "events": [error/interrupted 标记] }`；标记为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`，构造器单源）；`agent.inject` 返回 `-32000` 错误（`cannot inject after cancel; call reset first`，文本钉定且无库面前缀——SD-5 归真）。
 - `agent.reset` 清除取消状态；此后 `agent.inject` / `agent.run` 恢复正常。
 
+## `shadow serve` WebSocket 客户端帧（contract 029/231；2026-10-06 批4b SER-6 补文档）
+
+`shadow serve` 的 WS 传输面（`GET /ws?token=...`，token 认证，contract 031）为双向流：
+服务端逐帧推送真实会话事件（`Event` 形状，一事件一帧，帧 `seq` 取会话级计数器，重连续序）；
+客户端上行恰为以下五种帧（`type` 蛇形判别，`shadow-server` `ClientMessage` 单源）：
+
+| 帧 | 形状 | 语义 |
+| --- | --- | --- |
+| `user_input` | `{"type":"user_input","text":...}` | 用户消息入会话；在飞回合上提交得 `busy` 错误帧，在飞回合不受扰（contract 162） |
+| `user_input_image` | `{"type":"user_input_image","text":...,"images":[{"media_type":...,"data_base64":...}]}` | 携图消息（contract 181）：base64 只走本帧一次，协议 `UserPrompt` 事件与下游帧只携摘要；`media_type` 限 png/jpeg/gif/webp、无 `data:` 前缀 |
+| `question_answer` | `{"type":"question_answer","call_id":...,"answers":[...],"decline":bool}` | `AskUserQuestion` 上行（contract 189）：RAW 每问作答（checked 标签 + Other 文本）；`decline`=拒答（`answers` 被忽略）；outcome 由服务端 core 单源组装 |
+| `cancel` | `{"type":"cancel"}` | 取消在飞回合（contract 231）：幂等，无回合=静默 no-op；回合在其下一检查点以自身 `interrupted` 错误事件 + `turn_completed` 收尾，本帧无应答；挂起的提问/审批由同臂释放=Declined/Deny |
+| `approval` | `{"type":"approval","allow":bool}` | 挂起审批的裁决（contract 231）：`true` 放行，`false` 走既有 `PermissionDenied` 面；无挂起时回 `approval` 错误帧，不扰动会话 |
+
+无效帧（非 JSON / 形状错 / 非文本）以 `error` 事件入流后断开该连接（029 `invalid ws frame`），
+其余连接照常服务。断线即取消在飞回合并按 Deny 结算挂起审批（contract 231 disconnect-cancels）。
+
 ## 一致性（Conformance）
 
 语言无关的一致性套件位于 `crates/shadow-sdk/conformance/cases.jsonl`：

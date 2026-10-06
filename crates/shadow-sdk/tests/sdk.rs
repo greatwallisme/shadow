@@ -146,6 +146,108 @@ async fn test_rpc_drives_session() {
     let _ = child.wait();
 }
 
+/// Writes the whole frame sequence into the child, closes its stdin (EOF),
+/// and reads EVERY response line to EOF. The transcript is the face's FULL
+/// answer sequence in request order — the only shape that makes the
+/// notification-silence assertion real (review F-1, batch 4b: read-by-frame
+/// guessing let a skipped read shift every later response and made an
+/// extra notification response invisible in the unread tail).
+fn drive_transcript(child: &mut std::process::Child, frames: &[&str]) -> Vec<Value> {
+    use std::io::Write as _;
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    for frame in frames {
+        writeln!(stdin, "{frame}").expect("writes");
+    }
+    stdin.flush().expect("flushes");
+    drop(stdin);
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = BufReader::new(stdout);
+    let mut transcript = Vec::new();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("reads");
+        if read == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        transcript.push(serde_json::from_str(&line).expect("response is json"));
+    }
+    transcript
+}
+
+/// Review N-9 (batch 4b, user decision b): the `serve` mixed-dispatch face
+/// gets REAL cross-process coverage — the demo binary runs BOTH dispatch
+/// faces as separate processes, receives IDENTICAL frame sequences, and the
+/// two FULL response sequences must coincide (SD-6: `serve` is the same
+/// wire contract as `shadow rpc`; a divergence in error codes, pinned
+/// texts, or notification silence turns this red — the count comparison is
+/// what makes silence observable).
+#[tokio::test]
+async fn test_serve_cross_process_matches_handle_rpc() {
+    let frames = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"agent.inject","params":{"message":"hi"}}"#,
+        // RpcOnly on both faces: the pinned -32000 rejection.
+        r#"{"jsonrpc":"2.0","id":3,"method":"mcp.servers"}"#,
+        // Malformed line: the parse error face (answered with id null —
+        // this frame carries NO "id" text, which is exactly why the reads
+        // must not be driven by frame shape).
+        r"{not json",
+        // Unknown method: the reference-face pinned -32000 (a Shared
+        // vocabulary miss, not the generic -32601).
+        r#"{"jsonrpc":"2.0","id":4,"method":"agent.unknown"}"#,
+        // A notification: NO response on either face (SD-4).
+        r#"{"jsonrpc":"2.0","method":"agent.reset","params":{}}"#,
+        // The probe frame whose response proves the notification was silent.
+        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
+    ];
+    let mut children: Vec<std::process::Child> = Vec::new();
+    for args in [vec![], vec!["--serve"]] {
+        let child = Command::new(env!("CARGO_BIN_EXE_shadow-sdk-rpc-demo"))
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("rpc demo spawns");
+        children.push(child);
+    }
+    let transcripts: Vec<Vec<Value>> = children
+        .iter_mut()
+        .map(|child| drive_transcript(child, &frames))
+        .collect();
+    for mut child in children.drain(..) {
+        let _ = child.wait();
+    }
+    assert_eq!(
+        transcripts[0], transcripts[1],
+        "serve and handle_rpc must answer identical frames identically across \
+         the process boundary"
+    );
+    let handle = &transcripts[0];
+    // SIX responses — the notification is silent on both faces. A face that
+    // answered it would push this to seven (or shift ids), turning the
+    // transcript equality (and this count) red.
+    assert_eq!(handle.len(), 6, "six responses; the notification is silent");
+    assert_eq!(handle[0]["result"]["ok"], true, "ping");
+    assert_eq!(handle[1]["result"]["ok"], true, "inject");
+    assert_eq!(handle[2]["error"]["code"], -32000, "mcp.servers is RpcOnly");
+    assert_eq!(handle[3]["error"]["code"], -32700, "malformed line");
+    assert_eq!(
+        handle[3]["id"],
+        serde_json::Value::Null,
+        "the parse error carries no id (the malformed frame had none)"
+    );
+    // The reference-face discipline: an unknown method is a Shared-vocabulary
+    // miss, rejected with the pinned -32000 (not the generic -32601).
+    assert_eq!(handle[4]["error"]["code"], -32000, "unknown method");
+    assert_eq!(handle[4]["id"], 4, "responses stay in request order");
+    assert_eq!(handle[5]["id"], 5, "the probe ping closes the transcript");
+    assert_eq!(handle[5]["result"]["ok"], true, "probe ping answered");
+}
+
 /// Reads one non-empty line from the child's stdout.
 fn read_child_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
     let mut line = String::new();

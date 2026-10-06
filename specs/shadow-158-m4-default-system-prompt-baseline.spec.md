@@ -60,7 +60,9 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   在渲染面过与内容层同款卫生（尖括号中和、换行与连续空白压成单空格），清单行
   恒单行且无 ASCII 尖括号（wire 的 tools[].description 不动，变换只在提示词
   清单渲染面）；清单行数帽 `MAX_TOOL_LISTING_LINES = 50`（skills/agents 帽
-  同族），超帽截断并出截断提示行；渲染器签名收敛为单切片 pairs（名字与描述
+  同族），超帽截断并出截断提示行
+  （[158 修订 2026-10-06 批4b NF-7] 帽常量已统一改名 `MAX_LISTING_LINES`
+  ——三清单面共用一个帽族，值仍 50；语义不变）；渲染器签名收敛为单切片 pairs（名字与描述
   成对不可错位）并收私有（唯一消费者 compose_system_prompt，zip 长度不齐
   静默截断形态禁绝）；首句边界补序号形态——2026-09-26 复审收敛为**列表模式**：
   描述以「N.」开头才进入列表模式，模式内 token 首数字句点不作句尾判定
@@ -70,14 +72,14 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   `See chapter 3. It covers`，串首形态是唯一无歧义序号
 - 环境尾注双行：`Current working directory: {cwd}` 与 `Today's date:
   {YYYY-MM-DD}`——日期粒度必须为日期级（不得带时分秒），值在会话装配时冻结；
-  日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
+  日期行同时修复现状缺陷：current_date 目前只进指纹不进请求体（批4b CTX-10 退休后指纹亦不含——历史注按立约时口径保留），
   模型实际不知道当天日期。git branch 等会话内高频变化信息不进 system 尾注
   （checkout 即全破前缀）。
   2026-09-26 评审修订（PR-3/D3）：日期值=装配时的**本地日历日**（原 UTC 日历日
   现状翻案——UTC+8 时区每天 0-8 点组合出的提示词告知的是昨天）；日期进
   `SessionPromptContext` 快照（与 cwd/环境块同快照纪律），组合器只读快照、
   fingerprint 重建复用同快照，日期不再从活着的 `ContextManager` 重取；
-  `ContextManager::current_date` 保持 UTC 语义不动（wire_prefix 指纹面），
+  `ContextManager::current_date` 保持 UTC 语义不动（会话冻结日期访问器，不进指纹/请求），
   提示词尾行与 wire 前缀两日期源分离定案
 - 环境块（2026-09-03 措辞质量对照翻案新增）：系统提示词在内容层与尾注之间携带
   `# Environment` 段，四项会话内稳定事实——Primary working directory（cwd 的

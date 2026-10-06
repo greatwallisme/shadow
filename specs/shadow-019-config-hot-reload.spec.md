@@ -19,6 +19,10 @@ satisfies: [REQ-SHADOW-012]
 - 缓存联动：工具集/系统提示变化 → `prefix_rebuild`；仅 Anthropic 触发后台预热并提示
 - 变更摘要：`/reload` 输出新增/修改/删除的 skill / agent / 插件数量
 - watch 参数：settings `depth:0`、1s 稳定阈值；skills/agents `depth:2`、300ms 防抖；Rust 用 notify crate
+  （[019 修订 2026-10-06 批4b CF-2 归真] 上行分层 watch 参数**未建成**：现行实现为单
+  notify watcher + `watcher_relevant_path` 事件过滤（settings 两文件 + skills
+  `SKILL.md` + agents `*.md`）+ `DebounceCore` 单一 300ms 防抖统一阈值，无 settings /
+  skills 分层 depth 与分层稳定阈值；分层 watch 面归后续设计项，不随本约承诺）
 - **防抖纯核 + 集成面硬化（2026-09-11 修订，全量运行偶发失败根治）**：合并决策抽为
   `DebounceCore` 纯状态机（事件/静默 tick 以注入时钟驱动），「窗内合并一次上报、
   长写者不中途上报、分裂成两窗各报一次、批内去重」全部在纯核确定性钉死；真实

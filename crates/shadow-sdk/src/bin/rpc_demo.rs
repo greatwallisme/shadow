@@ -5,6 +5,11 @@
 //! This lives in `src/bin/` (not `examples/`) deliberately: the integration
 //! tests spawn it via `CARGO_BIN_EXE_shadow-sdk-rpc-demo`, which requires a
 //! package binary; `examples/` targets are not built by `cargo test` runs.
+//!
+//! `--serve` routes the same stdio lines through the [`serve`] mixed-dispatch
+//! transport face instead of the serial `handle_rpc` loop (review N-9, batch
+//! 4b: the cross-process consistency test drives BOTH faces with identical
+//! frames and compares the responses).
 
 use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
@@ -33,6 +38,19 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime builds");
+
+    if std::env::args().any(|arg| arg == "--serve") {
+        let harness = Arc::new(tokio::sync::Mutex::new(harness));
+        let sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+        });
+        let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        runtime
+            .block_on(shadow_sdk::serve(harness, stdin, sink))
+            .expect("serve runs to EOF");
+        return;
+    }
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

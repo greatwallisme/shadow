@@ -552,9 +552,10 @@ fn parse_url_scheme(url: &str) -> Result<bool, String> {
     }
 }
 
-/// The default https port. [`parse_url`] keeps the scheme-agnostic port
-/// default at 80; an https URL without an explicit port must not silently
-/// speak TLS to port 80, so the caller applies this override.
+/// The default https port. [`parse_url`] resolves the scheme-selected
+/// default through this constant: an https URL without an explicit port
+/// speaks TLS to 443, never to the plaintext port-80 default (the explicit
+/// `:80` form stays on 80 — the operator asked for that exact authority).
 const HTTPS_DEFAULT_PORT: u16 = 443;
 
 /// Parses a port, surfacing a clear error instead of silently keeping the

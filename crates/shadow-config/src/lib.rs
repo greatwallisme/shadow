@@ -2538,8 +2538,11 @@ pub fn collapse_settings_from_config(config: Option<&Config>) -> Result<Collapse
 /// values are accepted through the crate-wide `parse_bool` convention.
 /// The key IS security-classified (`SecurityKey::Checkpointing`,
 /// contract 193 review): a project layer can never stand the
-/// write-before-edit safety net down — only global/env/trusted-local
-/// layers may set it. The 6-layer merge order is untouched.
+/// write-before-edit safety net down — only trusted layers may set it,
+/// in practice the trusted FILE layers (the `features` section sits
+/// outside this crate's six-section `ENV_SCOPE`, so a
+/// `SHADOW_FEATURES__*` attempt is a silent no-op — review SC-4, batch
+/// 4b). The 6-layer merge order is untouched.
 ///
 /// # Errors
 ///
@@ -2642,7 +2645,9 @@ impl HookEntryMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEntry {
-    /// The `[hooks.<event>]` section name — one of the 16 event names.
+    /// The `[hooks.<event>]` section name — one of the 23 event names
+    /// (`shadow_hooks::HookEvent::all()`; review SC-8, batch 4b — the old
+    /// "16" predated the 229/230 vocabulary expansions).
     pub event: String,
     /// The optional tool/command matcher.
     pub matcher: Option<String>,
@@ -2714,17 +2719,24 @@ pub enum HookTimeoutPolicy {
 /// Resolves the `[hooks]` section into per-event hook entries, in config
 /// table order (contract 163). `Ok(vec![])` — nothing runs — when the
 /// section is absent. Each section MUST declare exactly one command form
-/// (`command` / `http` / `prompt` / `agent`); mixing two forms is a
-/// classified error naming the event and both keys. `timeout_ms` must be a
-/// strictly positive integer; `failure_policy` must be `continue` or
-/// `block`; the event name must be in the 16-event vocabulary.
+/// (`command` / `http` / `prompt` / `agent`): zero declared forms is a
+/// classified error naming the event. A table carrying SEVERAL forms can
+/// only arise from the 6-layer cross-layer deep merge (163 review fix F10)
+/// — two independently-valid layers legitimately coexisting — and resolves
+/// by priority (executable `command` / `prompt` outrank `http` / `agent`)
+/// instead of erroring, matching the layer precedence that produced the
+/// merge. `timeout_ms` must be a strictly positive integer;
+/// `failure_policy` must be `continue` or `block`; the event name must be
+/// in the 23-event vocabulary (`shadow_hooks::HookEvent::all()`).
 ///
 /// # Errors
 ///
 /// Returns a diagnostic naming the event and offending key on: an unknown
-/// event name, a non-table section, zero or two declared forms, a
-/// non-string command line, a missing `http` url, or an invalid
-/// `timeout_ms` / `failure_policy`.
+/// event name, a non-table section, an array-of-tables section, zero
+/// declared forms, the `prompt` form on an event other than
+/// `user_prompt_submit`, a currently unreachable event, a non-string
+/// command line, a missing `http` url, or an invalid `timeout_ms` /
+/// `failure_policy`.
 pub fn hooks_from_config(config: Option<&Config>) -> Result<Vec<HookEntry>, String> {
     let Some(config) = config else {
         return Ok(Vec::new());

@@ -331,7 +331,9 @@ pub struct AgentLoop {
     /// tail's date rides the environment snapshot under the Full profile
     /// and this memo directly under the Minimal profile (which skips
     /// environment collection, contract 206). `ContextManager::current_date`
-    /// keeps the separate UTC wire-prefix face (contract 005 revision).
+    /// is the separate session-frozen UTC accessor — it enters neither the
+    /// fingerprint nor the request body (contract 005 revision; CTX-10
+    /// retirement, batch 4b).
     /// Production wiring shares this slot with the subagent runtime
     /// ([`Self::session_date_slot`]), so child prefixes freeze the SAME
     /// single clock read.
@@ -6243,8 +6245,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_wire_prefix_stable_across_turns() {
-        // The stable prefix (system prompt + current date + tool schema) is
-        // byte-identical across turns of the same session (contract 039 / 005).
+        // The stable prefix (system prompt + tool schema) is byte-identical
+        // across turns of the same session (contract 039 / 005; the date
+        // never enters the fingerprint — CTX-10 retirement, batch 4b — the
+        // test name predates that retirement and is the selector's
+        // verbatim spelling).
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",

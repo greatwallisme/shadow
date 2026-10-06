@@ -32,8 +32,6 @@ pub use subagent_view::{
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
-/// Bound on the rendered tool-card set, mirroring the notice queue: older
-/// cards are evicted so memory stays linear over a long session (contract 052).
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
 
@@ -42,23 +40,24 @@ const MAX_SUMMARY_CHARS: usize = 80;
 /// height).
 const MAX_INPUT_ROWS: u16 = 5;
 
-/// Wraps `text` into rows of at most `max_cells` display cells. CJK wide
-/// characters count two cells and are never split across rows; a glyph
-/// wider than the whole row is dropped from the view (the prompt string
-/// keeps it — only the display clips, matching ratatui's own wrap). The
-/// same widths drive the caret, so the caret can never drift from the
-/// rendered text (contract 132 single-source rule).
 /// The first wrap row of `text` within `budget` display cells (contract
-/// 152): the prefix-aware single-chunk counterpart of [`wrap_cells`] used by
-/// the input rows, so renderer and caret projection share one splitter.
+/// 152): the prefix-aware single-chunk counterpart of the row splitter
+/// `Renderer::input_lines` uses, so renderer and caret projection share one
+/// width walk. The wrap rules, stated here because this is the walk that
+/// pins them (review F-4, batch 4b — the NT-3 de-glue had left them
+/// homeless, and the old text linked a `wrap_cells` fn that does not
+/// exist): CJK wide characters count two cells and are never split across
+/// rows; a glyph wider than the whole budget can never fit any row and is
+/// skipped; the same widths drive the caret, so the caret can never drift
+/// from the rendered text (contract 132 single-source rule).
 #[must_use]
 fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
     let mut cells = 0usize;
     for (idx, ch) in text.char_indices() {
         let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         // A glyph wider than the whole budget can never fit any row: skip
-        // it, exactly like [`wrap_cells`] does, so the walk always makes
-        // progress even on degenerate widths.
+        // it, exactly like the `Renderer::input_lines` walk does, so the
+        // walk always makes progress even on degenerate widths.
         if width > budget {
             continue;
         }
@@ -73,20 +72,17 @@ fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
     text
 }
 
-/// The caret position on the input area: the end of the last wrapped row.
-/// Pure so tests can assert the exact cell without a terminal. The fallback
-/// chain (contract 132): a zero-size input area yields no caret — no u16
-/// underflow (the C3 panic regression) — otherwise the caret sits after the
-/// last row's text, clamped to the area's last column.
 /// Projects the edit caret onto the input area (contract 152): derives the
 /// (row, column-in-cells) from the PROMPT side with the SAME wrapping
-/// `Renderer::input_lines` applies — same splitter, same `wrap_cells`,
+/// `Renderer::input_lines` applies — same splitter, same width walk —
 /// plus the first row's `❯ ` prefix cells — so the caret can never drift
 /// from the rendered text regardless of script (the byte-budget walk over
 /// prefixed row text mis-counted CJK/ASCII differently; this derivation has
 /// no prefix term to forget). `scroll` is the paragraph's row scroll for
 /// prompts past the visible cap. Clamps into the area like the 132 fallback
-/// chain; zero-size areas yield no caret.
+/// chain; zero-size areas yield no caret. (Review NT-3, batch 4b: the
+/// end-of-last-row doc block glued in front of this one moved down to
+/// [`caret_position`], the fn it describes.)
 #[must_use]
 pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> Option<Position> {
     const PREFIX_CELLS: u16 = 2;
@@ -161,6 +157,13 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
     Some(Position { x, y })
 }
 
+/// The caret position on the input area: the end of the last wrapped row.
+/// Pure so tests can assert the exact cell without a terminal. The fallback
+/// chain (contract 132): a zero-size input area yields no caret — no u16
+/// underflow (the C3 panic regression) — otherwise the caret sits after the
+/// last row's text, clamped to the area's last column. (Review NT-3, batch
+/// 4b: this doc had been glued onto [`caret_at_offset`]; the offset-driven
+/// projector now owns its own contract-152 doc.)
 pub fn caret_position(input: Rect, rows: &[Line<'_>]) -> Option<Position> {
     if input.height == 0 || input.width == 0 || rows.is_empty() {
         return None;
@@ -3022,6 +3025,10 @@ impl Model {
                         tokens_after,
                         ..
                     } => (reason, strategy, *tokens_before, *tokens_after),
+                    // Justified unreachable (NT-4, batch 4b): the OUTER match
+                    // already narrowed `event.kind` to `Compaction`; this arm
+                    // only re-destructures the same value for the borrow, so
+                    // the fallback is dead by construction.
                     _ => unreachable!("matched the Compaction arm above"),
                 };
                 let message = if summary {
@@ -3385,6 +3392,10 @@ impl Model {
             return;
         };
         let Some(TimelineBlock::Tool { card, height }) = self.blocks.get_mut(index) else {
+            // Justified unreachable (NT-4, batch 4b): `index` came from the
+            // pending-card scan over `self.blocks` above and nothing mutates
+            // the vec between the scan and this access, so the slot exists
+            // and is the Tool block that produced the index.
             unreachable!("index came from the same blocks scan");
         };
         let description = tool_arg_summary("task", &card.arguments);
@@ -3525,6 +3536,9 @@ impl Model {
             self.subagent_streams.len() - 1
         };
         let Some((_, stream)) = self.subagent_streams.get_mut(index) else {
+            // Justified unreachable (NT-4, batch 4b): `index` is either an
+            // existing entry's position from the scan above or the
+            // just-pushed tail (`len() - 1`), both in-bounds by construction.
             unreachable!("index came from the same vec scan");
         };
         stream

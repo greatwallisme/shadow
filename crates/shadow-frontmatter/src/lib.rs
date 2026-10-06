@@ -14,6 +14,18 @@
 //! SK-7 / agents audit AG-3 convergence); the boolean literal set used to be
 //! hand-rolled three times with two different vocabularies (agents audit
 //! AG-7) and is single-sourced here as the superset.
+//!
+//! Two byte-level contracts every CONSUMER must know (review NF-4, batch
+//! 4b — the rules were pinned by tests but never stated here):
+//!
+//! 1. A CRLF file leaves a trailing `\r` on the split block's content (the
+//!    `\r` belongs to the LINE, not the delimiter — the closing-delimiter
+//!    consumption covers the delimiter's own line only). Field parsers
+//!    MUST trim a trailing `\r` from values (`"name: x\r"` is the pinned
+//!    split output under CRLF); never assume LF-only bytes.
+//! 2. Only LF and CRLF are line breaks. A lone `\r` (classic Mac) is NOT a
+//!    line ending — a CR-only file parses as one line and its frontmatter
+//!    will not close.
 
 /// The byte length of the frontmatter opening line: an optional UTF-8 BOM,
 /// the `---` delimiter, ignored trailing spaces/tabs, and its terminator

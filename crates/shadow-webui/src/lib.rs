@@ -26,12 +26,10 @@ pub struct WebAssets {
 }
 
 impl WebAssets {
-    /// Loads the embedded asset set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WebUiError::MissingAsset`] only if the compile-time asset
-    /// table is inconsistent (cannot happen with the static table below).
+    /// Loads the embedded asset set. Infallible: the table is a
+    /// compile-time `include_str!` set (review WU-3, batch 4b — the old
+    /// `# Errors` section promised a `WebUiError::MissingAsset` the
+    /// `-> Self` signature can never produce).
     #[must_use]
     pub fn embedded() -> Self {
         let files = [

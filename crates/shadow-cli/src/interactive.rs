@@ -1516,7 +1516,11 @@ pub(crate) async fn run_compact_command(
         .map_err(|e| e.to_string())?;
     // Contract 229 review fix: the pre-face records lead the batch — the
     // round's events renumber behind them (compact_session allocated its
-    // seqs from an empty stream; the pre records occupy that range).
+    // seqs from an empty stream; the pre records occupy that range). This
+    // mirrors `AgentLoop::manual_compaction_round`'s sequence (the rpc/SDK
+    // face) — that face threads default compactor/file-state/summary args,
+    // this one its own, so the announce → compact → renumber order is kept
+    // in lockstep by cross-reference (review N7, batch 4b).
     let mut events = pre_events;
     let base = events.len() as u64 + 1;
     let mut renumbered = round_events;

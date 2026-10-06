@@ -36,7 +36,9 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 
 ## 边界
 
-- WS 错误帧也必须带正确 `seq`（含 idle 心跳与 token 失效路径——M4 评审修复点）
+- WS 错误帧也必须带正确 `seq`（2026-10-06 批4b SER-8 归真：原注「含 idle 心跳与 token
+  失效路径」所指两条路径在实现中不存在——WS 面无 idle 心跳、无 token 失效帧；M4 评审
+  修复点的实际内容是错误帧携带 `seq` 本身）
 - 审计管道接 `shadow-audit`；敏感键 redaction 单源在 `shadow-protocol`
 - CLI 装配接线在 `shadow-cli/src/serve.rs`（provider/registry/权限门/沙箱/MCP/提示词层/
   MemoryRecaller 全部经 crate::run 单源 helper，server 零装配决策）；新端点改动须同步契约检查

@@ -16,6 +16,12 @@ estimate: 1d
 "指纹相等 ⇒ wire 前缀字节相同"在 64 位 FNV-1a 下不成立（碰撞）。修复后压缩轮被正确排除出稳态统计，
 缓存破损归因覆盖会话漂移且原因分支可达，文档与哈希强度一致。
 
+<!-- 2026-10-06 批4b CTX-10 归真：意图层「指纹 = wire 前缀（system prompt + current date +
+tool schema）」为立约时计划口径；现行 `prefix_fingerprint` 实态 = system_prompt +
+tool_schema + model + latches + conversation 节点，current_date 从不进指纹（005
+PR-3/D3 两日期源分离后日期只走提示词层）；`ContextManager::wire_prefix` 死面（含日期
+的旧构造）已随批4b CTX-10 退役。-->
+
 ## 已定决策
 
 - compaction 通知接线：AgentLoop 暴露可变路径（`notify_compaction` 回调或 `mark_post_compact` 转发），

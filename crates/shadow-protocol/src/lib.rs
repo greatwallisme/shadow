@@ -179,6 +179,16 @@ pub use uri::{file_path, file_url};
 /// `duration_ms` field (serde default, absent on v21-era lines). The
 /// HEADER is untouched and every v1..=21 file reads unchanged.
 ///
+/// v22 -> v23 (contract 217) is purely additive: the `skill_activated` and
+/// `skill_tool_denied` EVENT kinds join the vocabulary — the skill
+/// activation boundary and its whitelist refusal face (their snake_case
+/// serde tags are the wire words). The HEADER is untouched and every
+/// v1..=22 file reads unchanged (older files simply never contain the
+/// kinds). The step is registered in shadow-contract's ledger and migration
+/// chain (header identity), so an older reader refuses a v23 file as
+/// version-too-new — a classified rejection, never a mid-stream deserialize
+/// failure.
+///
 /// v23 -> v24 (contract 180, the 2026-09-23 revision) is purely additive:
 /// the `memory_saved` and `memory_stale_reminder` EVENT kinds join the
 /// vocabulary — the memory subsystem's operator banner (extraction "saved"
@@ -203,11 +213,22 @@ pub use uri::{file_path, file_url};
 /// vocabulary — the externally-changed-file injection the turn loop emits
 /// when the freshness scan finds the disk past a tracked read (its
 /// snake_case serde tag is the wire word). The HEADER is untouched and
-/// every v1..=26 file reads unchanged (older files simply never contain
+/// every v1..=25 file reads unchanged (older files simply never contain
 /// the kind). The step is registered in shadow-contract's ledger and
-/// migration chain (header identity), so an older reader refuses a v27
+/// migration chain (header identity), so an older reader refuses a v26
 /// file as version-too-new — a classified rejection, never a mid-stream
 /// deserialize failure.
+///
+/// v26 -> v27 (contract 227, the lua sandbox hardening revision) is purely
+/// additive: the `lua_run_report` EVENT kind joins the vocabulary — the
+/// per-run wall/CPU/memory/error report the turn loop emits after a script
+/// tool completes (its snake_case serde tag is the wire word). The HEADER
+/// is untouched and every v1..=26 file reads unchanged (older files simply
+/// never contain the kind). The step is registered in shadow-contract's
+/// ledger and migration chain (header identity), so an older reader refuses
+/// a v27 file as version-too-new — a classified rejection, never a
+/// mid-stream deserialize failure.
+///
 /// v27 -> v28 (contract 232, the additional-working-dirs revision) is
 /// purely additive: the `workspace_dirs_changed` EVENT kind joins the
 /// vocabulary — the full-set snapshot the assembly seed face and the

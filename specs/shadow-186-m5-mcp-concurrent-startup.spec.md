@@ -43,6 +43,10 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   结构），`get` 改返回 `Option<Arc<dyn Tool>>`，`schema()`/`names()` 读锁遍历。既有
   13 处 `.get()` 调用面随签名迁移。注册路径仍走 `register_extension`（077 冲突守卫
   语义不变）。
+  （[186 修订 2026-10-06 批4b N-3 归真] 注册路径现走 `register_extension_replacing`
+  （V-3 收编）：同名仲裁由 registry 层 tier 决策——内建/MCP 按 tier 拒绝并具名、
+  严格更低在位者替换并双侧溯源；077 冲突守卫语义由该面承载，`register_extension`
+  旧名退役）
 - `wire_mcp_into_registry` 签名拆分（`test_guard_wire_mcp_split_single_source`
   守卫）：拆出「解析声明 + 生成握手 future 列表」与「消费报告并注册」两段，
   interactive 用分段形态，run/rpc/serve 用等价聚合形态（内部同一实现，两入口

@@ -1,5 +1,6 @@
-//! Turn execution face of [`AgentLoop`] (contracts 002 / 044 / 052 / 091 /
-//! 112 / 115 / 172 / 174).
+//! Turn execution face of [`AgentLoop`] (contracts 002 / 007 / 044 / 091 /
+//! 112 / 115 / 172 / 174; the permission-gating integration consumes the
+//! execpolicy model — review CTX-17, batch 4b, the old head named 052).
 //!
 //! Split from the loop file by the C1 decomposition: this face owns the turn
 //! state machine — the boundary-ordered driver `run_turn`, the provider/tool
@@ -161,8 +162,10 @@ fn is_transient_stream_error(error: &ProviderError) -> bool {
 /// The classified error kind for one failed turn (contract 044/091
 /// vocabulary, single source): `timeout` for a stream-idle deadline, the
 /// whole-turn timeout reports as `interrupted` (matching the cancellation
-/// convention), `empty` for an empty success (contract 052), everything
-/// else `provider`. Both the in-stream `Error` event and the
+/// convention), `empty` for an empty success (contract 054's
+/// `LoopError::EmptyResponse`, upholding the 037 no-empty-success
+/// discipline), everything else `provider`. Both the in-stream `Error`
+/// event and the
 /// `TurnCompleted` terminal marker classify through THIS function so the
 /// two faces of one failure can never drift.
 pub(super) fn classify_loop_error(error: &LoopError) -> String {
@@ -324,7 +327,8 @@ impl AgentLoop {
         // A tool-execution segment dropped by a previous turn's timeout leaves
         // an unsent `assistant_tool_calls` message with no matching tool
         // results; pruning it keeps the next request well-formed instead of
-        // sending tool calls with no tool messages (contract 052). The prune
+        // sending tool calls with no tool messages (contract 005, the
+        // unsent-orphan prune). The prune
         // can leave two user turns adjacent (`[user q1, user q2]`), a shape
         // the Anthropic Messages API rejects (`roles must alternate`, 400):
         // re-establish role alternation before anything else reads the store
@@ -1278,7 +1282,7 @@ impl AgentLoop {
                     // are computed from these turns. A turn is "first" when no
                     // prior usage was ever recorded — a turn that failed before
                     // its usage frame must not exempt a later cold-cache miss
-                    // from the steady window (contract 052).
+                    // from the steady window (contract 020; review CTX-17).
                     let usage = TurnUsage {
                         turn_id: turn_id.to_owned(),
                         hit_tokens: prompt_cache_hit_tokens,
@@ -1405,7 +1409,9 @@ impl AgentLoop {
             }
         }
         // A stream that produced neither text nor tool calls is an empty
-        // success the caller must not mistake for a real reply (contract 052):
+        // success the caller must not mistake for a real reply (contract
+        // 054 `LoopError::EmptyResponse`; the 037 no-empty-success
+        // discipline):
         // it surfaces as a distinguishable error plus an Error event, never
         // as `Ok(())`.
         if tool_calls.is_empty() && assistant_text.is_empty() {
@@ -2513,14 +2519,15 @@ impl AgentLoop {
     /// without the skip events an over-cap or unreadable instruction file
     /// is invisible to the operator. The collection itself (read_dir +
     /// file reads up to the chain caps) runs on the blocking pool — the
-    /// 052 discipline the `read` tool itself follows (review fix F7).
+    /// 227 discipline the `read` tool itself follows (review fix F7;
+    /// pointer corrected from 052, review CTX-17 batch 4b).
     async fn inject_lazy_instructions(&mut self, turn_id: &str, events: &mut Vec<Event>) {
         let Some(tracker) = self.lazy_instructions.clone() else {
             return;
         };
         let cwd = self.context.cwd.get();
         // The chain collection is filesystem I/O (read_dir + reads): off
-        // the async worker (contract 052's spawn_blocking discipline). The
+        // the async worker (contract 227's spawn_blocking discipline). The
         // tracker lock is taken INSIDE the blocking closure — a
         // `std::sync::MutexGuard` must not cross an await — and is safe to
         // hold there: the tracker is only ever locked from this loop's own
@@ -2590,7 +2597,7 @@ impl AgentLoop {
     /// Runs the turn-boundary task reminder (contract 174 revision):
     /// config gate, touch-drain, threshold check, reminder-interval floor
     /// and tail injection with its announcement event. The store read runs
-    /// OFF the async worker (contract 052's spawn_blocking discipline, the
+    /// OFF the async worker (contract 227's spawn_blocking discipline, the
     /// same face as the lazy-instruction chain collection above); the
     /// counter arithmetic gates first so a below-threshold turn never
     /// touches disk.
@@ -3090,7 +3097,7 @@ impl AgentLoop {
     pub(super) fn build_request(&mut self, schema_bytes: &[u8]) -> ChatRequest {
         // The frozen system prompt opens the request as a system message, so
         // the bytes the provider sees match the bytes `prefix_fingerprint`
-        // hashes (contract 052). The OpenAI-compatible adapters carry it as a
+        // hashes (contract 051; review CTX-17, batch 4b). The OpenAI-compatible adapters carry it as a
         // `role: "system"` message; the Anthropic adapter splits the leading
         // system message into its identity header and cached core.
         //

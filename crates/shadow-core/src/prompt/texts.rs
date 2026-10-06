@@ -4,10 +4,13 @@
 //!
 //! Two asset classes live under `prompt/`:
 //!
-//! - `assets/*.md` — the two full markdown prompts (the 158 baseline and
-//!   the 160 memory-extraction template), each a byte-identical crate
-//!   copy of its reviewed specs/assets finalization asset, pinned by the
-//!   asset/copy equality guards.
+//! - `assets/*.md` — SEVEN markdown assets (review NF-6, batch 4b — the
+//!   old "two" predated the growth): the 158 baseline (full and minimal
+//!   variants), the 160 memory-extraction template, the 180 dream
+//!   template, the 027 compact summary, and the 178 partial-compact pair.
+//!   The three contracts whose spec pins a byte-identical crate copy
+//!   (158 / 160 / 180) ride the asset/copy equality guards; every asset
+//!   is covered by the CJK/emoji-free scan guard.
 //! - this module — the short inline snippets (lead sentences, guidance
 //!   lines, headers, truncation notes) previously defined ad hoc in
 //!   `agent`, `compaction`, `memory`, and `prompt/mod` itself.

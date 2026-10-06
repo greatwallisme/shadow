@@ -166,9 +166,10 @@ fn wiring_note(name: &str) -> &'static str {
     }
 }
 
-/// The `render` annotation for one catalogue flag: the wiring note, or the
-/// explicit `not yet wired` marker for a flag with no production consumer
-/// (a flip on it would be a no-op, and the render never hides that).
+/// The `render` / `apply` annotation for one catalogue flag (review F10,
+/// batch 4b — apply rides the same face since NF-2): the wiring note, or
+/// the explicit `not yet wired` marker for a flag with no production
+/// consumer (a flip on it would be a no-op, and neither face hides that).
 fn wired_annotation(name: &str) -> &'static str {
     if WIRED_FLAGS.iter().any(|(wired, _)| *wired == name) {
         wiring_note(name)
@@ -262,7 +263,14 @@ impl FlagState {
 
     /// The effective value of `name`: the runtime value, or the default when
     /// never toggled. An expired flag is ignored (its runtime value is not
-    /// read) and reports its default.
+    /// read) and reports its default. An UNKNOWN name also silently reports
+    /// the default (`false`) — there is no error arm on this read face by
+    /// design (review NF-3, batch 4b): unknown-name DIAGNOSIS lives in the
+    /// command faces, which refuse unknown names outright (`apply`'s
+    /// unknown-flag error, config's `[flags]` hard-fail). A production
+    /// reader misspelling a flag name is pinned from the other direction by
+    /// the cli-side reader guards (`test_production_flag_reader_in_catalogue`
+    /// and the wired-ledger scan).
     #[must_use]
     pub fn is_enabled(&self, name: &str) -> bool {
         self.is_enabled_at(name, Utc::now())
@@ -395,11 +403,14 @@ impl ExperimentalCommand {
         now: DateTime<Utc>,
     ) -> Result<String, FlagError> {
         let applied = state.set(name, value, now)?;
-        // The confirmation carries the same on/off vocabulary as `render` —
-        // one command face, one lexicon (contract 221) — and, like `render`,
-        // never overstates the effect: a startup-only wired flag says the
-        // flip lands next session.
-        let note = wiring_note(name);
+        // The confirmation carries the same vocabulary as `render` — one
+        // command face, one lexicon (contract 221) — and, like `render`,
+        // never overstates the effect: a zero-consumer flag reads back with
+        // the same `(not yet wired)` marker (review NF-2, batch 4b — the
+        // confirmation previously dropped the marker, so flipping a no-op
+        // flag looked like it took effect), and a startup-only wired flag
+        // says the flip lands next session.
+        let note = wired_annotation(name);
         Ok(format!(
             "{name}: {}{note}",
             if applied { "on" } else { "off" }
@@ -420,6 +431,29 @@ mod tests {
 
     fn fixed_now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn test_apply_confirmation_carries_wired_annotation() {
+        // Review NF-2 (batch 4b): the apply confirmation rides the same
+        // `wired_annotation` as `render` — flipping a zero-consumer flag
+        // says so, instead of a bare "name: on" that reads as effective.
+        let state = FlagState::from_overrides(Vec::new());
+        let confirmation =
+            ExperimentalCommand::apply(&state, "beta-parallel-orchestrator", true, fixed_now())
+                .expect("catalogue flag applies");
+        assert_eq!(
+            confirmation, "beta-parallel-orchestrator: on (not yet wired)",
+            "an unwired flip names itself unwired"
+        );
+        // A startup-wired flag keeps its next-session note on apply.
+        let confirmation =
+            ExperimentalCommand::apply(&state, "experimental_lua", true, fixed_now())
+                .expect("wired flag applies");
+        assert_eq!(
+            confirmation, "experimental_lua: on (takes effect next session)",
+            "the startup note rides the confirmation"
+        );
     }
 
     #[test]

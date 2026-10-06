@@ -188,13 +188,13 @@ fn channel_report(name: &str, call_id: Option<String>, run: SandboxRunReport) ->
     }
 }
 
-/// Registers every tool a sandbox script declared, after any existing tools.
-///
-/// Registration goes through the single-source extension guard
-/// (`ToolRegistry::register_extension`, contract 077): a tool redeclaring a
-/// built-in's name (`shadow.register_tool("bash", ...)`) is skipped, never
-/// allowed to hijack the incumbent. Returns the skipped tool names.
 /// Maps a sandbox error into a tool error, carrying the tool name.
+///
+/// (Review LU-5, batch 4b: this slot previously carried a stale
+/// `register_extension`-era doc block — the registration face is
+/// `register_extension_replacing` with tier arbitration, documented on
+/// [`register_user_tools_ext`] below, and the loader reports per-script
+/// diagnostics, not skipped-name lists.)
 fn lua_tool_error(tool: &str, error: &SandboxError) -> ToolError {
     ToolError::Execution {
         tool: tool.to_owned(),
@@ -265,15 +265,13 @@ fn registry_tier(tier: SandboxTier) -> shadow_core::tools::ExtensionTier {
     }
 }
 
-/// [`register_user_tools`] with tier-aware registration and attributed
-/// replacement reporting: every tool enters through
-/// `register_extension_replacing` at this directory's registry tier, so the
-/// REGISTRY decides same-name arbitration (built-ins and MCP tools are
-/// refused by tier and named; a strictly lower incumbent is replaced and
-/// reported with both sides' origins).
 /// Names the stored-but-unconsumed hook/command registrations (review fix
 /// F9): they are recorded by the sandbox yet have no consumer in the tools
 /// channel, so their presence is surfaced, never silently dropped.
+///
+/// (Review LU-5, batch 4b: this slot previously carried
+/// [`register_user_tools_ext`]'s whole doc glued in front of the F9
+/// paragraph — the ext entry now carries its own doc.)
 fn report_stored_registrations(
     registrations: &crate::register::Registrations,
     script: &std::path::Path,
@@ -302,6 +300,12 @@ fn load_terminal_text(sandbox: &LuaSandbox) -> String {
         .unwrap_or_default()
 }
 
+/// [`register_user_tools`] with tier-aware registration and attributed
+/// replacement reporting: every tool enters through
+/// `register_extension_replacing` at this directory's registry tier, so the
+/// REGISTRY decides same-name arbitration (built-ins and MCP tools are
+/// refused by tier and named; a strictly lower incumbent is replaced and
+/// reported with both sides' origins).
 pub fn register_user_tools_ext(
     registry: &mut ToolRegistry,
     dir: &std::path::Path,

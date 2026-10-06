@@ -214,15 +214,11 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
     ),
     (
         "current_date",
-        "read-only accessor for the session-frozen date",
-    ),
-    (
-        "wire_prefix",
-        "debugging/introspection accessor over the frozen prefix",
+        "read-only accessor for the session-frozen date (never enters the fingerprint or the request body; the `wire_prefix` accessor was retired with review CTX-10, batch 4b)",
     ),
     (
         "run_ci_guard",
-        "CI-gate entry invoked by the cache-diagnostics CI job (contract 020)",
+        "CI-gate library face exercised by the 020 e2e transcript test in shadow-core (the `.github` workflow wire is the spec-library migration M5 deliverable)",
     ),
     // --- Test-fixture constructors that live behind `pub` because the
     // crate's integration tests and downstream crates' tests construct them.
@@ -843,9 +839,13 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        45,
+        44,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
+    // 2026-10-06 批4b: 45 → 44 — the `wire_prefix` entry retired with the
+    // accessor itself (review CTX-10, batch 4b); the `run_ci_guard` and
+    // `current_date` entry wordings were made truthful in the same change
+    // (review DIAG-2). No new entry.
 }
 
 // --- shared reconstruction driver -------------------------------------------

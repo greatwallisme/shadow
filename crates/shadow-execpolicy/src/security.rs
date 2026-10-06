@@ -3,6 +3,17 @@
 //! Security-sensitive keys (provider API keys, telemetry/audit switches,
 //! sandbox force, auto-mode classifier) may only be set by global / env /
 //! trusted-local layers — never by a project layer.
+//!
+//! Layer admission nuance (review SC-4, batch 4b): the env layer of
+//! shadow-config only injects the six sections in its `ENV_SCOPE`
+//! (`permissions` / `provider` / `sandbox` / `telemetry` / `effort` /
+//! `model`). For the classified families living OUTSIDE those sections —
+//! `tools.*`, `hooks.*`, `features.*`, `lsp.*`, `workspace.*`, `audit.*`,
+//! `web.*` — a `SHADOW_*` attempt is a SILENT NO-OP, so the env admission
+//! in the per-family notes below is vacuous there: those keys are settable
+//! at the trusted FILE layers (managed/global/trusted-local) in practice.
+//! The strip enforcement itself is unaffected — the claim that project /
+//! untrusted-local layers can never set these keys holds for every family.
 
 use std::str::FromStr as _;
 
@@ -21,15 +32,18 @@ pub enum SecurityKey {
     /// (contract 129): operator-trusted shell code prepended to every
     /// `bash` command. A project-layer `shadow.toml` could otherwise
     /// inject arbitrary shell into the bash tool (contract 033 injection
-    /// surface), so only global/env/trusted-local layers may set it.
+    /// surface), so only trusted layers may set it — in practice the
+    /// trusted FILE layers, since `tools` sits outside shadow-config's
+    /// `ENV_SCOPE` (module note).
     BashCommandPrefix,
     /// A lifecycle-hook executable shell line `hooks.<event>.command` and
     /// `hooks.<event>.prompt` (contract 163, 163 review fix): BOTH compile
     /// to the same platform-shell invocation (`/bin/sh -c` / `cmd /C`) the
     /// host itself runs at turn events — the same RCE surface as
     /// [`SecurityKey::BashCommandPrefix`]. The family is classified by
-    /// EXECUTION SURFACE, not by key spelling: only global/env/trusted-local
-    /// layers may set either form.
+    /// EXECUTION SURFACE, not by key spelling: only trusted layers may set
+    /// either form — in practice the trusted FILE layers, since `hooks`
+    /// sits outside shadow-config's `ENV_SCOPE` (module note).
     HookCommand,
     /// A leaf whose name is a universally sensitive credential word
     /// (`shadow_protocol::SENSITIVE_KEYS`, shared with audit/rollout/ssh
@@ -51,7 +65,9 @@ pub enum SecurityKey {
     /// rewind coverage. A project-layer `shadow.toml` must not be able to
     /// stand the net down silently — an operator coding against a hostile
     /// checkout would lose every backup without any signal — so only
-    /// global/env/trusted-local layers may set it.
+    /// trusted layers may set it (in practice the trusted FILE layers,
+    /// since `features` sits outside shadow-config's `ENV_SCOPE`; module
+    /// note).
     Checkpointing,
     /// The LSP server-execution family `lsp.servers.<name>.*` (review round
     /// C1): a declared server's `command` compiles to the platform process
@@ -59,19 +75,22 @@ pub enum SecurityKey {
     /// shapes that process, and `settings`/`initialization_options` steer it
     /// post-spawn — the same execution surface as
     /// [`SecurityKey::HookCommand`] and [`SecurityKey::BashCommandPrefix`],
-    /// classified by EXECUTION SURFACE as one subtree. Only
-    /// global/env/trusted-local layers may declare servers; the strip
-    /// layering naturally leaves global-layer declarations untouched, so an
-    /// operator's own `~/.config/shadow.toml` keeps working while a hostile
-    /// checkout's `[lsp.servers]` is stripped with a recorded violation.
+    /// classified by EXECUTION SURFACE as one subtree. Only trusted layers
+    /// may declare servers — in practice the trusted FILE layers, since
+    /// `lsp` sits outside shadow-config's `ENV_SCOPE` (module note); the
+    /// strip layering naturally leaves global-layer declarations untouched,
+    /// so an operator's own `~/.config/shadow.toml` keeps working while a
+    /// hostile checkout's `[lsp.servers]` is stripped with a recorded
+    /// violation.
     LspServer,
     /// The additional working-directory family `workspace.additional_directories`
     /// (contract 232): the directories that join the session's tool-reach
     /// set and the isolated sandbox's writable mounts. A project-layer
     /// `shadow.toml` must not be able to widen the session's own reachable
     /// scope silently — a hostile checkout would enroll its own directories
-    /// into the tool domain — so only global/env/trusted-local layers may
-    /// set it.
+    /// into the tool domain — so only trusted layers may set it (in
+    /// practice the trusted FILE layers, since `workspace` sits outside
+    /// shadow-config's `ENV_SCOPE`; module note).
     WorkspaceDirs,
 }
 
@@ -110,7 +129,7 @@ impl SecurityKeyPolicy {
         // `hooks.<event>.command` AND `hooks.<event>.prompt` — both compile
         // to the same platform-shell invocation, so both are RCE surfaces
         // classified together (class-level discipline, contract 129
-        // precedent). `<event>` spans the full 16-event vocabulary through
+        // precedent). `<event>` spans the full 23-event vocabulary through
         // the single source `shadow_hooks::HookEvent`, never a copied name
         // list, so a new event joins the family without a second edit.
         if let Some(event) = k.strip_prefix("hooks.") {

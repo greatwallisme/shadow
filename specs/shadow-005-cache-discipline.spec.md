@@ -31,6 +31,12 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
   （[005 修订 2026-09-26 PR-3/D3] 两日期源分离定案：wire 前缀指纹面的
   `current_date`（ContextManager，UTC 语义）不动；158 提示词尾行日期改由装配
   快照承载**本地日历日**——指纹面与提示词面的日期语义各自成文，不再同词双义）
+  （[005 修订 2026-10-06 批4b CTX-10 归真] 上注「wire 前缀指纹面的 current_date」措辞
+  失真：现行指纹面 = `AgentLoop::prefix_fingerprint`（system_prompt + tool_schema +
+  model + latches + conversation 节点），**不含 current_date**，wire 请求体同样不含；
+  `ContextManager::wire_prefix` 死面（生产零调用、唯一含日期的旧构造）本批退役，
+  其两个专属测试同批退役；`current_date` 保留为会话冻结日期只读访问器（UTC 语义
+  不动，不进指纹、不进请求））
 
 ## 边界
 

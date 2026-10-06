@@ -62,6 +62,11 @@ latch、wire_prefix）整层零生产调用者，AgentLoop 手写 `prefix_finger
   假设 注册新工具改变 toolset
   当 请求 schema
   那么 返回新的 schema 字节且前缀随之变化
+<!-- 2026-10-06 批4b CTX-10 随迁注：上两场景判别机制改绑 `tool_schema` 缓存字节面
+（「前缀随之变化」= 请求前缀面，由 prefix-stability 规则的请求捕获场景承载）；
+原经 `ContextManager::wire_prefix` 的对比随该死面退役（测试选择器名不变）。
+「wire prefix」措辞的三场景（跨轮稳定 / fingerprint 一致 / 单源构建）已于
+005 修订 CTX-3 改绑真实请求面，测试本体不再消费 wire_prefix。-->
 
 ### Rule: prefix-stable-across-turns — 前缀跨轮稳定
 

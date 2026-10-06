@@ -69,17 +69,17 @@ const TOOL_USAGE_MAX_CHARS: usize = 120;
 /// The suffix appended when a usage line is truncated.
 const ELLIPSIS: &str = "…";
 
-/// The maximum number of skill listing lines rendered into the skills
-/// layer; anything beyond is cut and announced by the truncation note. A
-/// fixed named cap in the spirit of Claude Code's 1%-of-window listing
-/// budget, sized once instead of scaled per window in v1 (contract 171).
-const MAX_SKILL_LISTING_LINES: usize = 50;
-
-/// The same cap family applied to the `{{TOOLS}}` listing (review fix
-/// PR-2/D2): a many-server MCP registry cannot grow the stable prefix
-/// unbounded. Same value and spirit as the skills/agents cap; the overflow
-/// is announced by [`texts::TOOL_LISTING_TRUNCATION_NOTE`].
-const MAX_TOOL_LISTING_LINES: usize = 50;
+/// The listing-row cap shared by ALL THREE prefix listing faces — skills,
+/// agents, and the `{{TOOLS}}` tool listing (review NF-7, batch 4b: the
+/// old skill-named constant served agents too while the tools face carried
+/// a separate same-valued constant — a naming lie about one cap family).
+/// Anything beyond the cap is cut and announced by the face's truncation
+/// note. A fixed named cap in the spirit of Claude Code's 1%-of-window
+/// listing budget, sized once instead of scaled per window in v1
+/// (contract 171); the tools face rides the same value (review fix
+/// PR-2/D2) so a many-server MCP registry cannot grow the stable prefix
+/// unbounded.
+const MAX_LISTING_LINES: usize = 50;
 
 // The truncation note and the skills/agents guidance lines now live in the
 // texts single source (contracts 171/164); imported from there.
@@ -144,7 +144,9 @@ pub struct PromptLayers<'a> {
     /// calendar day frozen at assembly (review fix PR-3: the former UTC day
     /// told UTC+8 operators "yesterday" until 08:00); the composition reads
     /// the snapshot, never a live clock — `ContextManager::current_date`
-    /// keeps the separate UTC wire-prefix face (contract 005 revision).
+    /// is the separate session-frozen UTC accessor and enters neither the
+    /// fingerprint nor the request body (contract 005 revision PR-3/D3;
+    /// CTX-10 retirement, batch 4b).
     pub date: NaiveDate,
     /// The session-stable environment block facts (contract 158's
     /// environment-block revision): collected once at assembly and frozen
@@ -174,12 +176,12 @@ pub struct PromptLayers<'a> {
 /// heading-shaped line nor smuggle a second line into the stable prefix.
 /// The wire's `tools[].description` is untouched — this is the
 /// prompt-listing face only. Rows are capped at
-/// [`MAX_TOOL_LISTING_LINES`] with a truncation note (the skills/agents
+/// [`MAX_LISTING_LINES`] with a truncation note (the skills/agents
 /// cap family), so a many-server prefix cannot grow unbounded.
 #[must_use]
 fn render_tool_listing(pairs: &[(&str, &str)]) -> String {
     let mut out = String::new();
-    for (name, description) in pairs.iter().take(MAX_TOOL_LISTING_LINES) {
+    for (name, description) in pairs.iter().take(MAX_LISTING_LINES) {
         let usage = first_sentence(description);
         let usage = shadow_sanitize::sanitize_trusted_content(&usage);
         let usage = shadow_sanitize::collapse_whitespace(&usage);
@@ -193,7 +195,7 @@ fn render_tool_listing(pairs: &[(&str, &str)]) -> String {
     push_truncation_note(
         &mut out,
         pairs.len(),
-        MAX_TOOL_LISTING_LINES,
+        MAX_LISTING_LINES,
         texts::TOOL_LISTING_TRUNCATION_NOTE,
     );
     out
@@ -479,7 +481,7 @@ pub struct SkillListingEntry<'a> {
 /// `- {name}: {description} (…metadata…)` row per invocable skill, followed
 /// by the two consumption guidance lines. An empty input yields an empty
 /// layer (the composer omits the section together with its
-/// `<available_skills>` markers); beyond [`MAX_SKILL_LISTING_LINES`] rows
+/// `<available_skills>` markers); beyond [`MAX_LISTING_LINES`] rows
 /// the listing is cut and the truncation note is appended so the model
 /// knows it is not seeing every skill.
 ///
@@ -501,7 +503,7 @@ pub fn skill_listing_layer(skills: &[SkillListingEntry<'_>]) -> String {
     let mut out = String::new();
     out.push_str(SKILLS_LAYER_INTRO);
     out.push('\n');
-    for entry in &skills[..skills.len().min(MAX_SKILL_LISTING_LINES)] {
+    for entry in &skills[..skills.len().min(MAX_LISTING_LINES)] {
         out.push_str("- ");
         out.push_str(&neutralize_angle_brackets(entry.name));
         out.push_str(": ");
@@ -527,7 +529,7 @@ pub fn skill_listing_layer(skills: &[SkillListingEntry<'_>]) -> String {
     push_truncation_note(
         &mut out,
         skills.len(),
-        MAX_SKILL_LISTING_LINES,
+        MAX_LISTING_LINES,
         SKILL_LISTING_TRUNCATION_NOTE,
     );
     out.push_str(SKILL_GUIDANCE_READ);
@@ -552,7 +554,7 @@ pub fn agents_listing_layer(agents: &[(&str, &str)]) -> String {
         return String::new();
     }
     let mut out = String::new();
-    for (name, description) in &agents[..agents.len().min(MAX_SKILL_LISTING_LINES)] {
+    for (name, description) in &agents[..agents.len().min(MAX_LISTING_LINES)] {
         out.push_str("- ");
         out.push_str(&neutralize_angle_brackets(name));
         if description.is_empty() {
@@ -570,7 +572,7 @@ pub fn agents_listing_layer(agents: &[(&str, &str)]) -> String {
     push_truncation_note(
         &mut out,
         agents.len(),
-        MAX_SKILL_LISTING_LINES,
+        MAX_LISTING_LINES,
         texts::AGENTS_LISTING_TRUNCATION_NOTE,
     );
     out.push_str(AGENTS_GUIDANCE_INVOKE);
@@ -1510,7 +1512,7 @@ mod tests {
 
     #[test]
     fn test_skill_listing_truncated_at_cap() {
-        // 55 skills: exactly MAX_SKILL_LISTING_LINES listing lines render,
+        // 55 skills: exactly MAX_LISTING_LINES listing lines render,
         // the tail is announced by the truncation note, and the guidance
         // still follows the truncated listing.
         let names: Vec<String> = (0..55).map(|i| format!("skill-{i:02}")).collect();
@@ -1522,7 +1524,7 @@ mod tests {
             .collect();
         let layer = skill_listing_layer(&entries);
         let rendered = layer.lines().filter(|l| l.starts_with("- ")).count();
-        assert_eq!(rendered, MAX_SKILL_LISTING_LINES, "exactly the cap");
+        assert_eq!(rendered, MAX_LISTING_LINES, "exactly the cap");
         assert!(
             layer.contains(SKILL_LISTING_TRUNCATION_NOTE),
             "truncation note present"
@@ -1584,7 +1586,7 @@ mod tests {
         let end = source.find("\n#[cfg(test)]").expect("tests boundary");
         let renderer = &source[start..end];
         assert!(
-            renderer.contains("MAX_SKILL_LISTING_LINES"),
+            renderer.contains("MAX_LISTING_LINES"),
             "the renderer references the named cap"
         );
         assert!(

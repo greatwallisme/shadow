@@ -1,7 +1,8 @@
 //! Hooks system over lifecycle events (contract 013).
 //!
 //! shadow opens lifecycle hooks to external scripts / commands / services.
-//! A hook is attached to one of the 16 v1 core [`HookEvent`]s and executes one
+//! A hook is attached to one of the [`HookEvent`]s (`HookEvent::all()`, 23
+//! events since the 229/230/232 expansions) and executes one
 //! of the four [`HookCommand`] kinds (`command` / `prompt` / `http` / `agent`).
 //!
 //! Decision semantics: a `pre_tool_use` hook may `block` a tool or `rewrite`

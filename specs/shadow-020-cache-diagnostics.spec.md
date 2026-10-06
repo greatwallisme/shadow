@@ -17,6 +17,12 @@ CI 守卫（录制转录 + mock provider 断言）。
 - 逐轮诊断：每轮记录缓存读写；破缓存告警当命中跌 >5% 且绝对跌 ≥ 2000 tok，归因到 系统提示变 / 工具变 / 模型变 / 门闩翻转 / TTL 过期 / idle 间隙 / 服务端
 - 可观测：`/status`、opt-in 遥测（[020 修订 2026-09-12 随 190] 可观测面定稿：`/status` 为 host 拦截的底部模态诊断面板，逐行渲染 `status_text` 稳态命中率与最近告警归因；破缓存告警经 `CacheBreakAlert` 事件到达 TUI/rpc/serve 全部订阅面并持久化进会话 JSONL；resume 经 TurnUsage additive 字段精确重建诊断窗口（按会话盘上原始版本 v13 门控）；`--debug` 面移注 shadow-191；opt-in 遥测仍属 PRD §12.6 独立面）
 - CI 守卫：录制转录 + mock provider，断言 (i) 请求构造符合该 provider 缓存规范 (ii) 跨轮 wire 前缀字节一致 (iii) 稳态命中率 ≥ 99%
+  （[020 修订 2026-10-06 批4b DIAG-2 接线落定；同日评审 F9 措辞归真] `run_ci_guard`
+  的接线面 = 仓内 e2e 判别测试 `test_ci_guard_wired_to_real_transcript`：真三回合
+  会话经专用捕获 provider（`TranscriptCaptureProvider`，逐轮序列化请求冻结前缀
+  system + tools 字节）与逐轮 usage 灌 `CiFixture`，守卫对真字节放行、对漂移字节
+  拒绝；录制转录 fixture 与 `.github` workflow 门禁自动化归 spec 库迁移 M5，不随
+  本约承诺）
 
 ## 边界
 

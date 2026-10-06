@@ -8754,13 +8754,15 @@ mod tests {
 
     #[test]
     fn test_no_bare_set_system_prompt_assembly_structural() {
-        // Structural guard: production `set_system_prompt` calls in the CLI
-        // must come only from the composition path — a bare-string startup
-        // assembly cannot reappear.
+        // Structural guard: production `set_system_prompt` calls in the
+        // assembly crates must come only from the composition path — a
+        // bare-string startup assembly cannot reappear. All FOUR assembly
+        // faces scan (review NF-8, batch 4b: the sdk harness — the fourth
+        // face — was outside the old core+cli walk).
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
         let mut violations: Vec<String> = Vec::new();
-        let crates = ["shadow-core", "shadow-cli"];
+        let crates = ["shadow-core", "shadow-cli", "shadow-sdk"];
         for crate_name in crates {
             let src = crates_root.join(crate_name).join("src");
             let mut stack = vec![src];
@@ -12931,33 +12933,51 @@ mod tests {
         // both directions as one set equality. A reader wired without a
         // ledger entry renders a false `not yet wired`; a ledger entry whose
         // consumer rolled off leaves dead annotation behind. The scan is the
-        // literal-reader family over this crate's production sources (test
-        // segments are cut off by the same `#[cfg(test)]` split the 207
-        // guards use); the `/experimental` command face reads the catalogue
-        // by runtime name and needs no ledger entry.
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // literal-reader family over the WHOLE workspace production tree
+        // (review NF-4, batch 4b: the old walk covered only this crate's
+        // flat src/, so a flag literal read in any other crate escaped the
+        // ledger). Test segments are cut off by the same `#[cfg(test)]`
+        // split the 207 guards use, and `tests.rs`-named files are skipped
+        // like the platform single-source guard does; the `/experimental`
+        // command face reads the catalogue by runtime name and needs no
+        // ledger entry.
+        let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut readers = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(&src).unwrap_or_else(|e| panic!("src dir: {e}")) {
-            let entry = entry.unwrap_or_else(|e| panic!("src entry: {e}"));
-            let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "rs") {
+        let mut stack = vec![crates_root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
-            }
-            let file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_else(|| panic!("src file name: {}", path.display()));
-            let production = production_of_207(file);
-            for needle in ["is_enabled(\"", "is_enabled_at(\""] {
-                let mut from = 0;
-                while let Some(found) = production[from..].find(needle) {
-                    let start = from + found + needle.len();
-                    let rest = &production[start..];
-                    let end = rest
-                        .find('"')
-                        .unwrap_or_else(|| panic!("{file}: unterminated flag literal"));
-                    readers.insert(rest[..end].to_owned());
-                    from = start + end;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let is_src_rs = path
+                    .components()
+                    .any(|component| component.as_os_str() == "src")
+                    && path.extension().is_some_and(|ext| ext == "rs");
+                let is_test_module = path.file_name().is_some_and(|name| name == "tests.rs");
+                if !is_src_rs || is_test_module {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                let file = path.to_string_lossy();
+                for needle in ["is_enabled(\"", "is_enabled_at(\""] {
+                    let mut from = 0;
+                    while let Some(found) = production[from..].find(needle) {
+                        let start = from + found + needle.len();
+                        let rest = &production[start..];
+                        let end = rest
+                            .find('"')
+                            .unwrap_or_else(|| panic!("{file}: unterminated flag literal"));
+                        readers.insert(rest[..end].to_owned());
+                        from = start + end;
+                    }
                 }
             }
         }

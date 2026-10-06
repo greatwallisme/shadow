@@ -25,6 +25,9 @@ FL-2 的测试面缺口（门闩纪律只有同义反复单测）。同批为「
   的对照逐字节相同
 - `render` 对零消费者旗标标注 `not yet wired`；`apply` 确认与 `render` 统一 `on` / `off`
   词汇
+  （[221 修订 2026-10-06 批4b NF-2] `apply` 确认行补齐 `wired_annotation`：零消费者旗标
+  翻转回执带 ` (not yet wired)`，与 `render` 标注完全同源——原确认行只走 `wiring_note`，
+  无标注翻转一个无效旗标会被误读为已生效）
 - 台账 `WIRED_FLAGS` 携 `FlagWiring` 生效层级（Live / AtStartup）：experimental_lua
   消费点在装配期，`render` / `apply` 对其标注 `next session`，不夸大会话内效果
 - `Minimal` 过滤面在处理臂先于解析结果：flags 缺席时任何形态（含 usage 错误）

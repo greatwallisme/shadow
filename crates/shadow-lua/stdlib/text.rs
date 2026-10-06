@@ -156,8 +156,14 @@ pub(super) fn install_strings(lua: &Lua) -> Result<Table, SandboxError> {
 
 /// Installs the `shadow.compression` module table (gzip).
 ///
-/// `gzip_compress` returns a Lua byte string (raw gzip bytes), not a UTF-8
-/// string, so binary content round-trips through `gzip_decompress` unmodified.
+/// BOTH faces are TEXT-ONLY (review L-6, batch 4b — the old "binary content
+/// round-trips" claim was wrong on both ends): `gzip_compress` takes a Lua
+/// string rendered as UTF-8, so arbitrary binary cannot enter, and
+/// `gzip_decompress` validates its output with `String::from_utf8`, so a
+/// non-UTF-8 payload errors instead of returning bytes. The COMPRESSED form
+/// itself rides Lua's byte strings (raw gzip bytes are not valid UTF-8) —
+/// what round-trips unmodified is text content.
+///
 /// Both faces carry the sandbox deadline (third-party review L-1: the
 /// instruction hook cannot fire inside a native call) and the decompress face
 /// carries the shared read cap (LU-4 — a decompression bomb's Rust-side

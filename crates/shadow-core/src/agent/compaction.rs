@@ -354,7 +354,11 @@ impl AgentLoop {
                 // allocated against an EMPTY stream inside compact_session
                 // (seq from 1) while the pre-face records already occupy
                 // that range — renumber the tail against `wired` so the
-                // returned batch stays unique and ascending.
+                // returned batch stays unique and ascending. The TUI face
+                // (shadow-cli interactive.rs manual-compaction arm) runs the
+                // SAME announce → compact → renumber sequence inline because
+                // it threads its own compactor/file-state/summary args —
+                // keep the two faces in lockstep (review N7, batch 4b).
                 let base = next_seq(&wired);
                 let mut renumbered = events;
                 for (index, event) in renumbered.iter_mut().enumerate() {
@@ -1260,7 +1264,11 @@ impl AgentLoop {
         let head_len = self.messages.get().len();
         // The rebuild REPLACES the conversation the anchor priced (contract
         // 181 revision): the shared finalization tail drops the anchor, the
-        // request memo and the staged-span coordinates together.
+        // request memo and the staged-span coordinates together. The memo
+        // voiding (`request_cache = None`) lives INSIDE
+        // `finish_store_replacement` — it is deliberately not repeated here
+        // (review N7, batch 4b: the duplicated set was a second source of
+        // truth about when the memo dies).
         self.finish_store_replacement(Some(head_len), true);
         // The round's file state merges back into the loop (contract 114): a
         // round that carried file records (full / session-memory rebuilds)
@@ -1271,7 +1279,6 @@ impl AgentLoop {
         if !outcome.file_state.read.is_empty() || !outcome.file_state.modified.is_empty() {
             self.file_state = outcome.file_state.clone();
         }
-        self.request_cache = None;
     }
 
     /// Allocates the next dedicated compaction turn id (`compact-<n>`): the

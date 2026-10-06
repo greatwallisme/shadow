@@ -39,8 +39,17 @@ mod tests {
     /// module (the single source itself) and the contract-120 known_hosts
     /// face (its own `~/.ssh` base with the pinned `HOME` → `USERPROFILE`
     /// fallback chain — a documented exception, not a stray copy).
+    /// `shadow-config/src/lib.rs` is the second: the loader's injected
+    /// `EnvSource` seam (`~` expansion, contract 125) must read the var
+    /// pair through the injected map to stay testable, and the public
+    /// global-config face already consumes `home_dir` — the private
+    /// env-source twins mirror THIS module's var selection and empty
+    /// filter by contract (review PR-3, batch 4b: the guard now sees the
+    /// `env.get` shape too, so a THIRD copy still turns red).
     fn allowed_local_home_reader(path: &str) -> bool {
-        path.ends_with("shadow-protocol/src/platform.rs") || path.ends_with("shadow-ssh/src/lib.rs")
+        path.ends_with("shadow-protocol/src/platform.rs")
+            || path.ends_with("shadow-ssh/src/lib.rs")
+            || path.ends_with("shadow-config/src/lib.rs")
     }
 
     #[test]
@@ -79,7 +88,9 @@ mod tests {
                 // legitimately manipulate the environment.
                 let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
                 let hits_local_read = non_test.contains("var_os(\"HOME\")")
-                    || non_test.contains("var_os(\"USERPROFILE\")");
+                    || non_test.contains("var_os(\"USERPROFILE\")")
+                    || non_test.contains("env.get(\"HOME\")")
+                    || non_test.contains("env.get(\"USERPROFILE\")");
                 if hits_local_read && !allowed_local_home_reader(&path.to_string_lossy()) {
                     offenders.push(path.to_string_lossy().into_owned());
                 }

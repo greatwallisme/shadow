@@ -13,7 +13,11 @@ use chrono::{DateTime, Utc};
 use shadow_provider::ChatMessage;
 use thiserror::Error;
 
-/// Context reserved for the compaction summary (contract 005).
+/// Upper CAP on the compaction summary reserve (contract 005) — NOT the
+/// reserve itself (review CTX-15, batch 4b): the effective reserve is
+/// [`reserve_for_summary`], `min(max_output_tokens, this)`, so it shrinks
+/// with the model's resolved output ceiling instead of swallowing a small
+/// window whole.
 pub const RESERVED_FOR_SUMMARY: u64 = 20_000;
 /// Guard below the effective window that triggers auto-compaction.
 pub const AUTOCOMPACT_GUARD: u64 = 13_000;
@@ -177,7 +181,9 @@ impl Latch {
 
     /// A deterministic hash over the latched key/value pairs (BTreeMap order),
     /// so a latch flip changes the prefix fingerprint and is attributable as
-    /// `LatchFlipped` rather than falling into `ServerSide` (contract 052).
+    /// `LatchFlipped` rather than falling into `ServerSide` (contract 051;
+    /// review CTX-17, batch 4b — the old pointer named 052, the permission
+    /// contract).
     #[must_use]
     pub fn values_hash(&self) -> u64 {
         let values = self.values.read().expect("latch lock not poisoned");
@@ -295,7 +301,8 @@ impl MessageStore {
         message.content = Some(content);
         // A mutated assistant message is a plain text reply: any stale
         // tool-call announcement is dropped so the message can re-enter the
-        // request without dangling tool calls (contract 052).
+        // request without dangling tool calls (contract 005, the immutability
+        // boundary this API exercises; review CTX-17, batch 4b).
         message.tool_calls = None;
         self.revision += 1;
         Ok(())
@@ -313,7 +320,9 @@ impl MessageStore {
     /// - fully answered: untouched;
     /// - zero results backfilled: a content-less announcement is removed, one
     ///   carrying assistant text keeps the text with its calls cleared
-    ///   (contract 052);
+    ///   (contract 005 revision — the timeout-orphan chain this doc
+    ///   describes; 064 pins the resume-time frozen face and bounds this
+    ///   prune's unsent-only semantics — review CTX-17/F5, batch 4b);
     /// - PARTIAL backfill (a pre-tool-use hook denial landed, the rest of the
     ///   batch was lost to the timeout): the announcement's `tool_calls` are
     ///   REWRITTEN to the backfilled subset — text is kept — so no `tool`
@@ -372,7 +381,9 @@ impl MessageStore {
             }
             if backfilled_ids.is_empty() {
                 // Zero results: drop a bare announcement, keep text with the
-                // calls cleared (contract 052). Removals only ever sit at or
+                // calls cleared (contract 005 revision; 064 bounds the
+                // unsent-only semantics — review CTX-17/F5, batch 4b).
+                // Removals only ever sit at or
                 // above the sent boundary (`is_orphan` requires
                 // `index >= sent_count`), so the boundary never moves.
                 if self.messages[index].content.is_some() {
@@ -497,6 +508,12 @@ impl ContextManager {
     /// Serialization itself happens once per session in
     /// `AgentLoop::schema_memo` (contract 039; 005 revision 2026-09-26) —
     /// this layer never serializes, it only compares bytes.
+    ///
+    /// There is deliberately NO `wire_prefix` accessor here (review CTX-10,
+    /// batch 4b retirement): the fingerprint face is
+    /// `AgentLoop::prefix_fingerprint` — system_prompt + tool_schema +
+    /// model + latches + conversation node, NO current date — and no
+    /// production request is built from a ContextManager-side concatenation.
     #[must_use]
     pub fn tool_schema(&self, schema: &[u8]) -> Vec<u8> {
         let mut cache = self.schema_cache.write().expect("schema lock not poisoned");
@@ -507,24 +524,6 @@ impl ContextManager {
                 schema.to_vec()
             }
         }
-    }
-
-    /// Introspection digest over the frozen prefix sections: system prompt +
-    /// session date + tool schema, concatenated without separators. NOT wire
-    /// request bytes — no production request is built from this (a request
-    /// opens with a system role message and carries `tools` separately; the
-    /// date rides the prompt layer, not the request body). Diagnostics and
-    /// tests hash per-section instead (`AgentLoop::prefix_fingerprint`,
-    /// contract 039/052). Kept for debugging/introspection only.
-    #[must_use]
-    pub fn wire_prefix(&self, schema: &[u8]) -> Vec<u8> {
-        let mut prefix = Vec::new();
-        if let Some(prompt) = self.system_prompt() {
-            prefix.extend_from_slice(prompt.as_bytes());
-        }
-        prefix.extend_from_slice(self.current_date.to_rfc3339().as_bytes());
-        prefix.extend_from_slice(&self.tool_schema(schema));
-        prefix
     }
 
     /// Locks a mutable flag (feature switches, beta headers).
@@ -561,7 +560,8 @@ impl ContextManager {
 
     /// A hash over the currently latched session-variable flags, so a latch
     /// flip between turns changes the prefix fingerprint and is attributed as
-    /// `LatchFlipped` instead of `ServerSide` (contract 052).
+    /// `LatchFlipped` instead of `ServerSide` (contract 051; review CTX-17,
+    /// batch 4b).
     #[must_use]
     pub fn latches_hash(&self) -> u64 {
         self.latches.values_hash()
@@ -594,18 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wire_prefix_bytes_stable_across_turns() {
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
-        manager.set_system_prompt("You are shadow.".to_owned());
-        let schema = sample_schema();
-        let a = manager.wire_prefix(&schema);
-        let b = manager.wire_prefix(&schema);
-        let c = manager.wire_prefix(&schema);
-        assert_eq!(a, b);
-        assert_eq!(b, c);
-    }
-
-    #[test]
     fn test_system_prompt_frozen_in_session() {
         let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("v1".to_owned());
@@ -616,20 +604,6 @@ mod tests {
         let d1 = manager.current_date();
         let d2 = manager.current_date();
         assert_eq!(d1, d2);
-    }
-
-    #[test]
-    fn test_toolset_change_rebuilds_prefix() {
-        let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
-        manager.set_system_prompt("You are shadow.".to_owned());
-        let schema_a = sample_schema();
-        let prefix_a = manager.wire_prefix(&schema_a);
-        // A changed toolset produces a different schema → rebuilt prefix.
-        let schema_b = serde_json::json!({ "tools": [ { "type": "function", "function": { "name": "edit" } } ] })
-            .to_string()
-            .into_bytes();
-        let prefix_b = manager.wire_prefix(&schema_b);
-        assert_ne!(prefix_a, prefix_b);
     }
 
     #[test]
@@ -943,7 +917,10 @@ mod tests {
     fn test_schema_cache_hit_no_rebuild() {
         // The tool schema is serialized once per session: repeated requests
         // with the same toolset hit the cache and return the stored bytes
-        // without recomputation (contract 039).
+        // without recomputation (contract 039). The request-prefix face
+        // those bytes feed is pinned by the request-capture guards in
+        // `agent` (005 revision CTX-3) — this layer pins the cache only,
+        // `wire_prefix` retired with batch 4b CTX-10.
         let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         let schema = sample_schema();
         let first = manager.tool_schema(&schema);
@@ -951,29 +928,26 @@ mod tests {
         let third = manager.tool_schema(&schema);
         assert_eq!(first, second, "second request is a cache hit");
         assert_eq!(second, third);
-        // The cached prefix built from those bytes is stable too.
-        assert_eq!(
-            manager.wire_prefix(&schema),
-            manager.wire_prefix(&schema),
-            "wire prefix reuses the cached schema"
-        );
     }
 
     #[test]
     fn test_schema_cache_invalidates_on_toolset_change() {
-        // A changed toolset produces different schema bytes and therefore a
-        // different prefix: the cache entry is replaced, never stale
-        // (contract 039).
+        // A changed toolset produces different schema bytes: the cache entry
+        // is replaced, never stale (contract 039).
         let manager = ContextManager::new(128_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS);
         manager.set_system_prompt("You are shadow.".to_owned());
         let schema_a = sample_schema();
-        let prefix_a = manager.wire_prefix(&schema_a);
+        let cached_a = manager.tool_schema(&schema_a);
         let schema_b = serde_json::json!({ "tools": [ { "type": "function", "function": { "name": "edit" } } ] })
             .to_string()
             .into_bytes();
-        let prefix_b = manager.wire_prefix(&schema_b);
-        assert_ne!(prefix_a, prefix_b, "toolset change rebuilds the prefix");
+        let cached_b = manager.tool_schema(&schema_b);
+        assert_ne!(
+            cached_a, cached_b,
+            "toolset change replaces the cache entry"
+        );
         // Returning to the original toolset yields the original cached bytes.
         assert_eq!(manager.tool_schema(&schema_a), schema_a);
+        assert_eq!(manager.tool_schema(&schema_b), schema_b);
     }
 }

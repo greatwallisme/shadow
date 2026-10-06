@@ -328,7 +328,7 @@ fn test_upstream_baseline_owners_exist_and_cover_adapters() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/shadow-provider/src");
     let tracked: Vec<&str> = entries.iter().map(|e| e.provider.as_str()).collect();
     // The adapter set is enumerated from the filesystem (contract N-4,
-    // 2026-10-05 批3c修订): a hardcoded triple let a future adapter escape
+    // 2026-10-05 批3c修订): a fixed-name triple let a future adapter escape
     // the coverage gate — the exact drift this test exists to catch.
     let mut adapters: Vec<String> = std::fs::read_dir(&provider_src)
         .expect("provider src dir reads")
@@ -846,32 +846,48 @@ fn test_header_malformed_version_rejected() {
 #[test]
 fn test_shipped_changelog_matches_migration_registry() {
     // The two session ledgers — the user-facing changelog and the
-    // migration table — must carry the SAME version set AND the SAME step
-    // kinds. `ChangeLog::register` records the `HeaderIdentity` constant,
-    // so a `StepKind::EventRewrite` step shipping in the migration table
-    // WITHOUT growing the registration face turns THIS assertion red —
-    // the (version, kind) pair comparison is the mirror's enforcement,
-    // not just a version-set check.
-    let changelog: Vec<(u32, shadow_contract::StepKind)> = shadow_contract::shipped_changelog()
-        .steps()
-        .iter()
-        .filter(|step| step.change.surface == Surface::Session)
-        .map(|step| (step.change.version, step.kind))
-        .collect();
-    let registry: Vec<(u32, shadow_contract::StepKind)> =
+    // migration table — must carry the SAME version set, the SAME step
+    // kinds, AND the SAME descriptions. `ChangeLog::register` records the
+    // `HeaderIdentity` constant, so a `StepKind::EventRewrite` step
+    // shipping in the migration table WITHOUT growing the registration
+    // face turns THIS assertion red — the (version, kind, description)
+    // triple comparison is the mirror's enforcement, not just a
+    // version-set check. Descriptions joined the comparison after the v4
+    // texts silently forked for days ("turn_usage" vs "turn_usage +
+    // permission_granted") — review N-2, batch 4b.
+    let changelog: Vec<(u32, shadow_contract::StepKind, String)> =
+        shadow_contract::shipped_changelog()
+            .steps()
+            .iter()
+            .filter(|step| step.change.surface == Surface::Session)
+            .map(|step| {
+                (
+                    step.change.version,
+                    step.kind,
+                    step.change.description.clone(),
+                )
+            })
+            .collect();
+    let registry: Vec<(u32, shadow_contract::StepKind, String)> =
         shadow_contract::migration::session_migrations()
             .iter()
-            .map(|step| (step.change.version, step.kind))
+            .map(|step| {
+                (
+                    step.change.version,
+                    step.kind,
+                    step.change.description.clone(),
+                )
+            })
             .collect();
     let expected: Vec<u32> = (1..=CURRENT_SESSION_VERSION).collect();
-    let registry_versions: Vec<u32> = registry.iter().map(|(version, _)| *version).collect();
+    let registry_versions: Vec<u32> = registry.iter().map(|(version, _, _)| *version).collect();
     assert_eq!(
         registry_versions, expected,
         "the migration table is the full chain"
     );
     assert_eq!(
         changelog, registry,
-        "the two session ledgers must not diverge (versions and step kinds alike)"
+        "the two session ledgers must not diverge (versions, step kinds, and descriptions alike)"
     );
 }
 

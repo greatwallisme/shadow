@@ -20,7 +20,10 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
   （`queued_prompts`，224——单请求回合无注入点）
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
 - `compaction/` — 压缩（027/178）：压缩作为一 turn 处理，压缩前后前缀不可混
-- `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99` 是 CI 硬门禁
+- `diagnostics/` — 缓存诊断（020）：`run_ci_guard` 跨轮 wire-prefix 字节稳定，`STEADY_STATE_THRESHOLD = 0.99`；
+  接线面=仓内 e2e 判别测试 `test_ci_guard_wired_to_real_transcript`（真三回合会话经
+  `TranscriptCaptureProvider` 逐轮捕获冻结前缀字节灌 `CiFixture`，2026-10-06 批4b
+  DIAG-2 定夺 a）；`.github` workflow 门禁自动化归 spec 库迁移 M5，本仓现无 workflow
 - `memory/` — 记忆召回注入 + 回合末自动提取/自动 dream + 退出 drain（160/180，
   2026-09-23 修订）：读写同走 `shadow_memory::MemoryStore`；触发形状=每用户请求
   完成（CC Stop 真形，含工具回合）+ ≥3 词 prose 门 + 直写跳过门；回合末 dream
