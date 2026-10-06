@@ -2055,6 +2055,11 @@ fn test_latch_reset_docs_match_contract() {
     let source =
         std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/context/mod.rs"))
             .expect("context module source reads");
+    // CTX-16 (批4c1): sentences also end at a period+newline (".\n" carries
+    // no space for the ". " splitter) — without normalizing, a poisoning
+    // sentence merges with the next line's chunk and a neighboring "retains"
+    // clause shields it from this guard.
+    let source = source.replace(".\n", ". ");
     for sentence in source.split(". ") {
         let lowered = sentence.to_lowercase();
         let pairs_compact_with_reset =
@@ -2069,6 +2074,24 @@ fn test_latch_reset_docs_match_contract() {
     assert!(
         !source.contains("until `/clear` or `/compact`"),
         "the latch doc must not claim /compact resets the table (contract 190)"
+    );
+}
+
+#[test]
+fn test_prune_pairing_assert_is_pinned_structural() {
+    // CTX-12 (批4c1) review C6: the prune-path 064 pairing debug_assert has
+    // no behavioral test that could go red if the assert itself were
+    // deleted (its discriminative power lives at runtime in debug builds),
+    // so its presence is pinned structurally here.
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../shadow-core/src/context/mod.rs"),
+    )
+    .expect("context module source reads");
+    assert!(
+        source.contains(
+            "the unsent tail must pair every assistant tool call with its results after pruning"
+        ),
+        "the prune-path 064 pairing debug_assert must stay in place"
     );
 }
 

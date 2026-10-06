@@ -138,8 +138,9 @@ impl McpWiringWarning {
     /// landing consumes. The class rides [`McpErrorKind::from_label`] —
     /// only the three failure classes map; the registration diagnostics
     /// ([`REGISTRATION_WARNING_LABEL`]: contract-077 skips, contract-164
-    /// takeovers) have no transport error behind them and map to `None`,
-    /// never a session error event.
+    /// takeovers) and the `"prompts"` label (a graceful prompts/list
+    /// degradation, mcp MF-5 批4c1) have no transport failure behind them
+    /// and map to `None`, never a session error event.
     #[must_use]
     pub fn event_kind(&self) -> Option<shadow_protocol::EventKind> {
         let kind = crate::error::McpErrorKind::from_label(self.kind)?;
@@ -469,6 +470,10 @@ async fn enumerate_prompts(
     }
     match client.list_prompts().await {
         Ok(prompts) => (prompts, None),
+        // mcp MF-5 (批4c1), intent pinned: `kind: "prompts"` is a deliberate
+        // third label beside the `McpErrorKind` pair — `event_kind()` maps
+        // it to `None`, so a graceful prompts/list degradation stays OFF the
+        // session event stream; the stderr line is its only observable face.
         Err(error) => (
             Vec::new(),
             Some(McpWiringWarning {

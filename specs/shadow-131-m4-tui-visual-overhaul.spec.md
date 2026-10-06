@@ -399,7 +399,7 @@ TUI（pi、claude-code、codex）观感差距大。
 场景: PTY ANSI 输出含颜色
   测试: test_render_pty_ansi_smoke_colors
   当 经 CrosstermBackend 渲染含用户块/工具✓/警告通知的帧到字节缓冲
-  那么 字节含 ANSI 颜色序列（用户底块 bg、✓ 绿、⚠ 黄）与文本（`test_pty_end_to_end_render` 形态）
+  那么 字节含 ANSI 颜色序列（用户底块 bg、✓ 绿、⚠ 黄）与文本（`test_crossterm_backend_ansi_stream` 形态）
 
 ### Rule: golden-visual — 观感全自动化（无人工验收）
 场景: 整帧 golden 快照

@@ -163,6 +163,18 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   当 解析注册
   那么 产出诊断且不注册（不可派发）
 
+场景: 装配点未知工具名告警
+  测试: test_agent_tool_name_warning_reported
+    层级: 集成
+  假设 一个 agent 定义 frontmatter `tools`/`disallowedTools` 含注册表中不存在的工具名
+  当 装配点对最终工具注册表核验（AG-3 单点 report_agent_tool_warnings）
+  那么 产出点名 agent 与工具名的启动告警（tools 面=「子代理将无此工具」、
+      disallowedTools 面=「无任何拒绝效果」两类形状各一）
+  （[018 修订 2026-10-06 批4c1，第三方复审 agents NA-7] AG-3 告警生成面补场景钉：
+  生成单源 agent_tool_warnings 此前仅 reload 换装面有测试
+  （test_reload_agents_swap_reports_tool_warnings），装配/serve/rpc/interactive 四面共用
+  的生成器无场景绑定；本场景钉生成器形状，热加载臂语义由既有 reload 测试继续覆盖）
+
 ## 排除范围
 
 - 嵌套子代理运行时（合约 026）

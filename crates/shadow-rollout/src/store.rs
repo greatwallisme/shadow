@@ -145,6 +145,8 @@ pub enum SessionDegraded {
     /// The file exceeds [`SESSION_SIZE_LIMIT`]; only its header line is read.
     Oversized,
     /// A mid-file event line failed to parse; the stream cannot be trusted.
+    /// The list face also uses this word for an UNPARSEABLE HEADER line
+    /// (rollout N-5, 批4c1): same damaged-file operator fact.
     Corrupt,
     /// The file's header version is newer than this binary supports
     /// (review RO-9): the session needs a newer shadow, which is a different
@@ -1683,15 +1685,39 @@ impl SessionStore {
     /// One row of the list face (contract 194): the header line names the
     /// row, the sidecar facts (or one full scan, written back) fill it, and
     /// an oversized or corrupt stream degrades it instead of vanishing.
-    /// `None` skips the file entirely — only for an unreadable header
-    /// (nothing nameable) or a header-only root session (nothing resumable).
+    /// `None` skips the file entirely — for an unreadable-file IO error
+    /// (a session deleted between readdir and read must not leave a phantom
+    /// row; review C4, 批4c1) or a header-only root session (nothing
+    /// resumable). An unparseable HEADER (a `Corrupt` read) degrades its
+    /// row now (rollout N-5, 批4c1 user decision a): the file is at least
+    /// as broken as a corrupt stream, and the stem still names the row.
     fn session_summary(
         &self,
         session_id: &str,
         path: &Path,
         stamp: FileStamp,
     ) -> Option<SessionSummary> {
-        let raw = read_header_json(path).ok()?;
+        let raw = match read_header_json(path) {
+            Ok(raw) => raw,
+            // `Corrupt` (unparseable/bounded-overflow header) degrades per
+            // the N-5 decision. Everything else — `Io` (ENOENT mid-listing,
+            // EACCES) and any kind added later — keeps the old skip: a file
+            // we could not even OPEN is not a damaged session, it is a
+            // vanished or locked one (review C4, 批4c1). The degraded row
+            // reuses `degraded_summary_raw` with a `Value::Null` header:
+            // every lenient fallback (mtime birth slot, empty model,
+            // `u32::MAX` version) is exactly that helper's Null-input
+            // behavior (review F9, 批4c1).
+            Err(SessionError::Corrupt { .. }) => {
+                return Some(Self::degraded_summary_raw(
+                    session_id,
+                    &serde_json::Value::Null,
+                    stamp,
+                    SessionDegraded::Corrupt,
+                ));
+            }
+            Err(_) => return None,
+        };
         // The fork point is probed off the raw value BEFORE the header parse
         // consumes it, so the walk pays no per-row clone (contract 194
         // review fix).
@@ -2201,10 +2227,22 @@ fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
 fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
     let mut line = serde_json::to_string(header).expect("header serializes");
     if let Some(seq) = fork_at {
-        // Append the fork point as a trailing field before the closing brace.
-        let trimmed = line.trim_end_matches('}');
+        // rollout N-6 (批4c1): `strip_suffix` removes exactly ONE closing
+        // brace and is EXPLICIT about the surgery's premise — the
+        // serializer's final top-level brace. Today that premise is the
+        // only one in play (the last `SessionHeader` field is a unit-enum
+        // string, so old `trim_end_matches('}')` and this line were
+        // byte-identical); pinning the one-brace form keeps the splice
+        // correct BY CONSTRUCTION if a header field ever serializes as an
+        // object or array, where the old all-braces trim would have
+        // spliced `fork_point` inside that nested value.
+        let trimmed = line.strip_suffix('}').unwrap_or(line.as_str());
         line = format!("{trimmed},\"fork_point\":{seq}}}");
     }
+    debug_assert!(
+        serde_json::from_str::<serde_json::Value>(&line).is_ok(),
+        "a serialized header line must stay valid JSON: {line}"
+    );
     line
 }
 
@@ -3224,6 +3262,62 @@ fn redact_tool_arguments(arguments: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_header_line_fork_point_stays_valid_json() {
+        // rollout N-6 (批4c1): the fork-point embedding keeps the header
+        // valid JSON with the field at the TOP level. Honest scope note
+        // (review C1): under the CURRENT schema the old trim-every-brace
+        // form was byte-identical (the last header field is a unit-enum
+        // string, so every header line ends in exactly one brace) — this
+        // test pins the one-brace CONSTRUCTION, not a fixed regression;
+        // the construction only diverges from the old form if a header
+        // field ever serializes as an object/array. The un-forked line
+        // stays byte-identical to plain serialization.
+        let header = SessionHeader::new(
+            "0198c0de-0000-7000-8000-0000000000f6".to_owned(),
+            "deepseek-v4-flash".to_owned(),
+            shadow_protocol::StartupProfile::Full,
+        );
+        let plain = serde_json::to_string(&header).expect("plain header serializes");
+        assert_eq!(
+            crate::store::header_line(&header, None),
+            plain,
+            "no fork point means the plain serialization, byte for byte"
+        );
+        let forked = crate::store::header_line(&header, Some(42));
+        let value: serde_json::Value =
+            serde_json::from_str(&forked).expect("the forked header line must parse as JSON");
+        assert_eq!(value["fork_point"], serde_json::json!(42));
+        assert_eq!(value["session_id"], plain_endpoint_id(&header));
+    }
+
+    fn plain_endpoint_id(header: &SessionHeader) -> serde_json::Value {
+        serde_json::to_value(header).expect("header re-serializes")["session_id"].clone()
+    }
+
+    #[test]
+    fn test_unparseable_header_degrades_its_row() {
+        // rollout N-5 (批4c1, user decision a): a session whose HEADER line is
+        // unparseable JSON degrades its row (identity from the stem, `corrupt`
+        // reason) instead of silently vanishing — the mid-stream-corruption
+        // face already surfaces a Corrupt row, and an unreadable header is at
+        // least as broken a file.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-0000000000f5";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        std::fs::write(
+            &path,
+            "{not json at all}\n{\"format\":\"shadow-session\"}\n",
+        )
+        .expect("writes unparseable header");
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "the row surfaces, it does not vanish");
+        assert_eq!(summaries[0].session_id, id);
+        assert_eq!(summaries[0].degraded, Some(SessionDegraded::Corrupt));
+    }
+
     use std::io::{Seek as _, Write as _};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};

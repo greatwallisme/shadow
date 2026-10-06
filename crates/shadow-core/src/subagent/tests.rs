@@ -2058,7 +2058,11 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
     // a green suite over a broken wire. This test drives
     // `child_context_for` through the assembly constructor itself; the
     // intentionally non-inherited faces (skill gate, LSP diagnostics) stay
-    // structurally absent.
+    // structurally absent. (subagent N-2, 批4c1: the fixture now drives the
+    // PRODUCTION constructor `wire_runtime_capabilities_tuned` and reads the
+    // derived child through the wired context's runner slot — the previous
+    // shape called `cli_runtime_tuned` with a full-field base, so reverting
+    // the S-1 full-copy fix could not turn this test red.)
     let endpoint = crate::tools::SshEndpoint {
         host: "prod".to_owned(),
         user: "deploy".to_owned(),
@@ -2085,16 +2089,22 @@ fn test_wire_assembly_child_context_carries_inherited_faces() {
     .with_lsp_edit_hook(hook)
     .with_approval(Arc::new(EdgeProbeGate));
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let runner = super::cli_runtime_tuned(
+    let (_agent, wired) = super::wire_runtime_capabilities_tuned(
         provider,
         Arc::new(ToolRegistry::new()),
-        Arc::new(parent),
+        &Arc::new(parent),
         ChildBoundary::default(),
         Vec::new(),
         shadow_config::AgentSettings::default(),
     );
+    let runner = wired
+        .subagent
+        .as_ref()
+        .expect("the production assembly installs the subagent runner");
     let spec = SubagentSpec::new("general-purpose");
-    let child = runner.runtime().child_context_for(&spec, 1);
+    let child = runner
+        .inherited_child_context(&spec, 1)
+        .expect("the task runner derives child contexts");
     assert!(
         child.ssh.is_some() && child.ssh_session.is_some(),
         "the assembled child carries the ssh endpoint AND session slot"

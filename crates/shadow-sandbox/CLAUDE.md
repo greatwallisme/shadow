@@ -11,7 +11,7 @@
 ## 边界
 
 - 初始化失败显式（`Error::Init`）：沙箱**绝不自行降级**到不安全模式
-- 全入口接线：CLI、SDK（`gated_context` 附 SandboxGate）、subagent（继承父会话沙箱配置）——新增入口必须补 gate（M4 评审发现过整 crate 零接线与 subagent 不继承两类断层）
+- 全入口接线：CLI（gate 经 run 装配接线）、SDK（`gated_context` 是硬编码默认 face，gate 由嵌入者经策略工厂接——SDK 侧不自动附 SandboxGate，SB-4 批4c1 归真）、subagent（继承父会话沙箱配置）——新增入口必须补 gate（M4 评审发现过整 crate 零接线与 subagent 不继承两类断层）
 - 进程树 kill：`killpg` 是 Linux-only，跨平台须门控（126/128）；`sandbox.force` 属安全敏感配置键（`shadow-execpolicy` 白名单管辖）
 - Windows 走 named-pipe agent 路径（非 bwrap）；跨平台代码不得假设 Linux 路径
 

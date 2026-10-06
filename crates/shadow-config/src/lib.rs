@@ -108,15 +108,6 @@ pub enum CredentialSource {
     Keyring(String),
 }
 
-/// A network destination the effective configuration would contact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outbound {
-    /// Telemetry endpoint.
-    Telemetry,
-    /// Crash-report endpoint.
-    CrashReport,
-}
-
 /// A source of environment variables, injectable for hermetic tests.
 pub trait EnvSource: fmt::Debug + Send + Sync {
     /// Reads a single environment variable.
@@ -369,23 +360,6 @@ impl Config {
     #[must_use]
     pub fn permission_mode(&self) -> &str {
         self.get_str("permissions.mode").unwrap_or("ask")
-    }
-
-    /// Network destinations the current configuration would contact.
-    ///
-    /// The `model.catalog_url` declaration face was retired with the model
-    /// catalog itself (review 2026-09-25 PR-3/F-3): nothing in the workspace
-    /// reads the key, so it no longer registers an outbound destination.
-    #[must_use]
-    pub fn outbound(&self) -> Vec<Outbound> {
-        let mut destinations = Vec::new();
-        if self.telemetry_enabled() {
-            destinations.push(Outbound::Telemetry);
-        }
-        if self.crash_reports_enabled() {
-            destinations.push(Outbound::CrashReport);
-        }
-        destinations
     }
 
     /// A JSON projection of the effective configuration with every
@@ -3065,7 +3039,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{ConfigError, ConfigLoader, CredentialSource, Layer, Outbound};
+    use super::{ConfigError, ConfigLoader, CredentialSource, Layer};
     use toml::Table;
 
     pub(crate) fn loader_with(env: BTreeMap<String, String>) -> ConfigLoader {
@@ -3950,10 +3924,14 @@ pub(crate) mod tests {
 
     #[test]
     fn test_zero_telemetry_no_outbound() {
+        // CF-4 (批4c1 定夺 c): the `outbound()`/`Outbound` declaration face
+        // is retired — its design mission (zero-telemetry assertion
+        // instrument) went hollow when ModelCatalog retired and no sender
+        // exists anywhere in the workspace. The test asserts the two KEY
+        // readers the scenario names; see the spec 008 revision note.
         let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
         assert!(!config.telemetry_enabled());
         assert!(!config.crash_reports_enabled());
-        assert!(config.outbound().is_empty());
     }
 
     #[test]
@@ -3967,7 +3945,6 @@ pub(crate) mod tests {
             .load()
             .expect("loads merged config");
         assert!(config.crash_reports_enabled());
-        assert!(config.outbound().contains(&Outbound::CrashReport));
     }
 
     #[test]

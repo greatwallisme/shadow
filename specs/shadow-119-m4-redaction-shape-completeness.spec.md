@@ -47,8 +47,10 @@ R5 复评（同日）实证首批修复仍有三形泄漏：**折叠续行** `ap
   (6) `Cookie: <value>`、(7) YAML 续行 `key:\n  value`、(8) 无值 `key:`（不产生误脱敏标记）、
   (9) 折叠续行 `key: value\n  cont`、(10) 空行间隔续行 `key:\n\n  cont`、
   (11) block scalar `key: |\n  body` / `key: >\n  body`。
-- **零回归纪律**：049/031 既有场景原样通过——`test_audit_projection_redacts_tool_args`、
-  `test_sanitize_text_basic_forms`、`test_redact_tree_sensitive_keys`（单行形状行为不变）。
+- **零回归纪律**：049/031 既有场景原样通过——`test_audit_sensitive_fields_sanitized`、
+  `test_sanitize_text_basic_forms`、`test_redact_tree_replaces_sensitive_leaves`（单行形状行为不变；
+  [119 修订 2026-10-06 批4c1 评审 C2] 原 bullet 与下方修订注同张的两死名（旧
+  `test_audit_projection_redacts_tool_args`/`test_redact_tree_sensitive_keys`）随修订注同批改绑现役真名）。
 
 ## 边界
 
@@ -116,9 +118,14 @@ R5 复评（同日）实证首批修复仍有三形泄漏：**折叠续行** `ap
 场景: 单行形状零回归
   测试: test_sanitize_text_basic_forms
   当 单行 key=value / key: value / "key": "value" / Authorization: Bearer（既有场景
-      `test_audit_projection_redacts_tool_args`、`test_sanitize_text_basic_forms`、
-      `test_redact_tree_sensitive_keys` 原样通过）
+      `test_audit_sensitive_fields_sanitized`、`test_sanitize_text_basic_forms`、
+      `test_redact_tree_replaces_sensitive_leaves` 原样通过）
   那么 值全部替换为 `<redacted>`
+    （[119 修订 2026-10-06 批4c1，第三方复审 audit N-6] 零回归纪律所引两测试名系死绑：
+    `test_audit_projection_redacts_tool_args` 与 `test_redact_tree_sensitive_keys` 全仓
+    零匹配——改绑现役真名：审计投影脱敏=`test_audit_sensitive_fields_sanitized`
+    （shadow-audit tests/audit.rs），redact_tree 遍历契约=`test_redact_tree_replaces_sensitive_leaves`
+    （shadow-protocol redact.rs））
 
 场景: 未闭合引号/孤立转义不 panic（异常路径）
   测试: test_sanitize_truncated_quote_no_panic

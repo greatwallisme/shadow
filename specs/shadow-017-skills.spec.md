@@ -51,9 +51,11 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   启动装配发现一次、会话中期磁盘变更不回灌、下会话生效；行形态
   `- {name}: {description} (when to use: …; version: …; load: {source_path})`
   缺席段省略（171 修订：when_to_use/version 全渲染用户定夺 + SK-5 路径线索）
-- `allowed-tools` 保留解析、暂不施加（2026-09-21 定夺）：shadow 无 skill 激活
-  运行时边界，强制收窄需激活边界+编排过滤+协议新事件，立项 spec 217 后续单轮
-  实现；施加前该字段是咨询性文本非安全属性（评审 SK-4）
+- `allowed-tools` 保留解析、暂不施加（2026-09-21 定夺）→ **已由 spec 217 兑现**
+  （[017 修订 2026-10-06 批4c1，第三方复审 skills NEW-5] 状态归真：激活边界收窄已在
+  217 建成并接线——shadow-core 工具编排按激活 skill 的 `allowed_tools` 过滤可调用
+  面（orchestrator 消费），017 本体仍只负责解析；「施加前是咨询性文本」的
+  SK-4 前提随 217 实现失效，历史定夺原文保留于修订链）
 - 列表值语法单源（2026-09-21 修订）：`paths` / `allowed-tools` 的方括号列表经
   `shadow-frontmatter::parse_list`（逗号或空白切分、引号剥离），与 agents
   `tools` 同源（评审 SK-7 / agents AG-3 收敛）
@@ -63,7 +65,7 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
 <!-- lint-ack: decision-coverage — 列表值语法单源由 frontmatter/skills 测试覆盖，场景不单列 -->
 <!-- lint-ack: decision-coverage — 未受信跳过提示单源由 test_untrusted_skip_diagnostic_reports_skipped 覆盖，场景不单列 -->
 <!-- lint-ack: decision-coverage — 附带 Lua 脚本经 015/016 运行时执行，本合约仅声明能力存在 -->
-<!-- lint-ack: observable-decision-coverage — allowed-tools 立项为 spec 217，本合约仅保留解析 -->
+<!-- lint-ack: observable-decision-coverage — allowed-tools 施加面已由 spec 217 实现并接线，本合约仅保留解析职责 -->
 
 - [017 修订 2026-10-05 批3b]（第三方复审 frontmatter NF-1）parse_list 引号
   语义归真：引号在切分前参与分词（引号段为整体条目，段内空白/逗号不分隔）

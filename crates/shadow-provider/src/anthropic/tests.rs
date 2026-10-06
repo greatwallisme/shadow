@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
     AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, WarmupStatus,
-    anthropic_capability, translate_tools,
+    anthropic_capability, translate_tools, warmup_message_prefix,
 };
 use crate::capability::CacheControlMethod;
 use crate::openai::EffortLevel;
@@ -694,24 +694,27 @@ fn test_max_tokens_zero_warmup_body() {
     // `max_tokens: 0` mutually exclusive with `stream: true`; the official
     // default for `stream` is false, so removal is equivalent to false while
     // keeping the "never send an unneeded parameter" discipline) → overwrite
-    // `max_tokens` to 0 → truncate messages to the shared prefix (contract
-    // 094).
+    // `max_tokens` to 0 → truncate messages through the production
+    // `warmup_message_prefix` (contracts 094/100).
     let provider = provider();
-    let mut body = provider.build_body(
-        &system_and_two_turns(),
-        CacheControlOptions::default(),
-        provider.effort(),
-    );
+    // First and LAST user turn deliberately differ (provider PN-2, 批4c1):
+    // the retired truncate(1) semantics and the current
+    // keep-through-last-user semantics only diverge on such a layout, so the
+    // prefix cut is discriminative instead of idle.
+    let mut req = system_and_two_turns();
+    req.messages.push(ChatMessage::text("user", "again"));
+    let mut body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     if let Some(object) = body.as_object_mut() {
         object.remove("stream");
     }
     body["max_tokens"] = json!(0);
-    // The warm-up truncates to the shared prefix: system blocks plus the
-    // FIRST user message (a non-empty `messages` array is a wire requirement,
-    // and that first user turn is part of the prefix the next real request
-    // reuses). The body then holds exactly one message.
+    // The warm-up truncates through the LAST user message (the Messages API
+    // requires the conversation to END on a user turn, and that prefix is
+    // what the next real request reuses). The body then holds
+    // [user, assistant, user] — NOT the single first turn.
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-        messages.truncate(1);
+        let prefix_end = warmup_message_prefix(messages).expect("a user turn exists");
+        messages.truncate(prefix_end);
     }
     assert!(
         body.get("stream").is_none(),
@@ -721,10 +724,15 @@ fn test_max_tokens_zero_warmup_body() {
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(
         messages.len(),
-        1,
-        "warm-up keeps exactly the first user turn"
+        3,
+        "warm-up keeps the prefix through the LAST user turn, not just the first"
     );
     assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(
+        messages[2]["role"], "user",
+        "the wire contract requires the conversation to END on a user message"
+    );
     // The static core breakpoint still points at the shared prefix end.
     let system = body["system"].as_array().expect("system blocks");
     assert_eq!(system[1]["cache_control"]["ttl"], "1h");
@@ -907,14 +915,14 @@ fn test_explicit_max_tokens_passthrough() {
 
 #[test]
 fn test_warmup_comment_matches_behavior() {
-    // The warm-up truncates to (system blocks +) the FIRST user message; the
-    // source comment must describe that shape, not claim a user-turn-free
-    // body (contract 090).
+    // The warm-up truncates through (system blocks +) the LAST user message;
+    // the source comment must describe that shape, not claim a user-turn-free
+    // body or the retired truncate(1) cut (contract 090).
     let source = include_str!("mod.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
     assert!(
         !production.contains("carries no user-turn messages"),
-        "warm-up comment must match the truncate(1) behavior"
+        "warm-up comment must match the keep-through-last-user behavior"
     );
 }
 

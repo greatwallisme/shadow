@@ -263,7 +263,7 @@ fn test_same_layer_override_reported() {
     assert_eq!(
         diagnostics,
         vec![
-            "agent `reviewer`: the project layer definition replaced the project layer definition"
+            "agent `reviewer`: a second project layer definition replaced the earlier one"
                 .to_owned()
         ],
         "{diagnostics:?}"

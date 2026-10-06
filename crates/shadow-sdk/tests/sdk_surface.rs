@@ -83,6 +83,18 @@ mod signature_pins {
         client.close()
     }
 
+    /// The v2-registered `ConformanceSuite::run` face (sdk N-4, 批4c1): the
+    /// spec 034 ledger names this signature explicitly, so it gets the same
+    /// compile-time pin — a parameter or return-type change is a compile
+    /// error, not a silent ledger drift.
+    pub fn pin_suite_run(
+        suite: &ConformanceSuite,
+        harness: &mut AgentHarness,
+        handle: impl Fn(&mut AgentHarness, &str) -> Option<String>,
+    ) -> SuiteReport {
+        suite.run(harness, handle)
+    }
+
     /// Sync faces: the fn-pointer coercion checks the EXACT signature.
     pub fn sync_pins() {
         type NewFace = fn(
@@ -102,6 +114,7 @@ mod signature_pins {
         let _: fn() -> ConformanceSuite = default_suite;
         let _: fn(Option<&str>, &ExpectedOutcome) -> Result<(), String> =
             shadow_sdk::conformance::evaluate_response;
+        let _: fn(&str) -> Result<ConformanceSuite, String> = ConformanceSuite::from_jsonl;
     }
 }
 

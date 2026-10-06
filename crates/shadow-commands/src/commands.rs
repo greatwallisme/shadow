@@ -47,7 +47,7 @@ impl CommandResult {
 }
 
 /// A runnable command body.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Command {
     /// A built-in handler.
     Builtin(Builtin),
@@ -197,11 +197,21 @@ impl CommandDispatcher {
     }
 
     /// Registers a top-level command.
+    ///
+    /// A duplicate name REPLACES the previous registration (last write
+    /// wins — commands CM-4, 批4c1): the hot-reload and profile faces build
+    /// fresh dispatchers, so no production path depends on clobbering, and
+    /// the stock builtin table is collision-free by construction (pinned by
+    /// `test_stock_builtin_table_is_collision_free`). A future caller that
+    /// must not clobber should check `get` first.
     pub fn register(&mut self, name: impl Into<String>, command: Command) {
         self.commands.insert(name.into(), command);
     }
 
     /// Registers a plugin command under the `plugin:<name>:<cmd>` namespace.
+    ///
+    /// Same last-write-wins duplicate semantics as [`Self::register`]; the
+    /// namespaced key keeps plugins from shadowing top-level commands.
     pub fn register_plugin(
         &mut self,
         plugin: impl Into<String>,
@@ -256,6 +266,16 @@ impl CommandDispatcher {
                 message: "expected a `/command` line".to_owned(),
             });
         };
+        // A lone `/` (or `/   `) parses to an EMPTY command name; falling
+        // through would render the misleading "unknown command `/`" — the
+        // backticks would carry the slash prefix, not the name the user
+        // actually failed to type (commands CM-5, 批4c1).
+        if name.is_empty() {
+            return CommandResult::Error(CommandError::Execution {
+                name: name.to_owned(),
+                message: "empty command name: a lone `/` names no command (try `/help`)".to_owned(),
+            });
+        }
         self.dispatch(name, args).await
     }
 
@@ -277,9 +297,19 @@ impl CommandDispatcher {
             // line before dispatch (the host-driven built-in routing
             // pattern). A dispatcher that still sees the node reports the
             // routing contract instead of pretending to expand.
-            Some(Command::McpPrompt { .. }) => CommandResult::Output(
-                "mcp prompt: interactive only — run it from the TUI input line".to_owned(),
-            ),
+            // Contract 226: `prompts/get` is async network I/O the sync
+            // dispatcher cannot run — the interactive loop intercepts the
+            // line before dispatch (the host-driven built-in routing
+            // pattern). A dispatcher that still sees the node reports the
+            // routing contract as an ERROR, not a success-shaped Output:
+            // a future non-interactive consumer must be able to tell
+            // "expanded" from "not executed" by the result shape alone
+            // (commands N-5, 批4c1).
+            Some(Command::McpPrompt { .. }) => CommandResult::Error(CommandError::Execution {
+                name: name.to_owned(),
+                message: "mcp prompt is interactive-only: run it from the TUI input line"
+                    .to_owned(),
+            }),
             Some(Command::Lua { sandbox, function }) => {
                 // The VM face runs on the blocking pool (commands N-2,
                 // 2026-10-05 批3c修订, user decision = async dispatcher): a

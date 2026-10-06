@@ -160,16 +160,6 @@ pub async fn run(
         current_submitter: Arc::new(AtomicU64::new(0)),
         next_connection: Arc::new(AtomicU64::new(0)),
     };
-    // The token is the only credential for the WS surface: surface it once
-    // at startup (generated tokens are never printed again).
-    out(format!("shadow: serving on http://{addr}"));
-    match state.auth.source() {
-        TokenSource::Configured => out(format!("shadow: token from {TOKEN_ENV}")),
-        TokenSource::Generated => out(format!(
-            "shadow: token {} (generated; pass it as ?token=...)",
-            state.auth.display_token()
-        )),
-    }
     // Contract 162 graceful shutdown (2026-09-24 decision D-2=a): the
     // server and the shutdown signal race. When the signal wins, the server
     // future DROPS — the listener and every WS session close at once, so no
@@ -179,7 +169,27 @@ pub async fn run(
     // file (the drain's close-out pairs an abandoned DreamStarted, the H-3
     // revision).
     let exit_code = tokio::select! {
-        result = shadow_server::serve(addr, state) => {
+        // SER-5 (批4c1): the startup lines print INSIDE the server future,
+        // after the listener has actually bound — a bind failure (port
+        // taken, permission) now exits with the error face alone and never
+        // shows a "serving on" line for a server that never started. A
+        // shutdown signal winning the race drops the whole future before
+        // any line prints, which is the honest shape for a server that
+        // never accepted a connection.
+        result = async {
+            let listener = shadow_server::bind(addr).await?;
+            // The token is the only credential for the WS surface: surface
+            // it once at startup (generated tokens are never printed again).
+            out(format!("shadow: serving on http://{addr}"));
+            match state.auth.source() {
+                TokenSource::Configured => out(format!("shadow: token from {TOKEN_ENV}")),
+                TokenSource::Generated => out(format!(
+                    "shadow: token {} (generated; pass it as ?token=...)",
+                    state.auth.display_token()
+                )),
+            }
+            shadow_server::serve_on(listener, state).await
+        } => {
             // Contract 229 review fix: the server-future exit arms fire the
             // SAME session_end funnel as the signal arm — the session exists
             // (the assembly created it) even when the listener dies (bind /

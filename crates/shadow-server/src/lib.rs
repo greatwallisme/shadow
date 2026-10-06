@@ -159,6 +159,10 @@ pub fn router(state: ServeState) -> Router {
             )),
         )
         .route("/", get(index_handler))
+        // The asset table normalizes `/index.html` to `/` (same document);
+        // without this route the normalized lookup never runs and the
+        // spelled-out URL 404s (SER-7, 批4c1).
+        .route("/index.html", get(index_handler))
         .route("/app.js", get(asset_handler))
         .route("/style.css", get(asset_handler))
         .route("/healthz", get(health_handler))
@@ -184,19 +188,49 @@ async fn ws_auth_middleware(
     (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
 }
 
-/// Runs the server until the process is stopped.
+/// Binds the serve listener for `addr` without running the router.
+///
+/// Splitting the bind from the accept loop (SER-5, 批4c1) lets the host
+/// print its startup lines only once the port is actually held — a bind
+/// failure surfaces before any "serving on" line exists to mislead.
+///
+/// # Errors
+///
+/// Returns [`ServeError::Bind`] when the address cannot be bound.
+pub async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener, ServeError> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| ServeError::Bind(e.to_string()))
+}
+
+/// Runs the server on an already-bound listener until the process stops.
+///
+/// # Errors
+///
+/// Returns [`ServeError::Bind`] when the accept loop fails.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    state: ServeState,
+) -> Result<(), ServeError> {
+    axum::serve(listener, router(state))
+        .await
+        .map_err(|e| ServeError::Bind(e.to_string()))?;
+    Ok(())
+}
+
+/// Binds `addr` and runs the server until the process is stopped.
+///
+/// Embedder convenience wrapper over [`bind`] + [`serve_on`] (review F8,
+/// 批4c1): the CLI face cannot use it — it prints its startup lines between
+/// the bind and the accept loop — but an embedder that needs no interim
+/// output calls this one face.
 ///
 /// # Errors
 ///
 /// Returns [`ServeError::Bind`] when the address cannot be bound.
 pub async fn serve(addr: SocketAddr, state: ServeState) -> Result<(), ServeError> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| ServeError::Bind(e.to_string()))?;
-    axum::serve(listener, router(state))
-        .await
-        .map_err(|e| ServeError::Bind(e.to_string()))?;
-    Ok(())
+    let listener = bind(addr).await?;
+    serve_on(listener, state).await
 }
 
 async fn health_handler() -> impl IntoResponse {

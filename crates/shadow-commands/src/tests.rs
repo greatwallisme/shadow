@@ -33,11 +33,26 @@ impl Drop for TempRootGuard {
 
 #[tokio::test]
 async fn test_builtin_command_dispatch() {
+    // commands CM-3 (批4c1): the dispatcher's /status face is the readiness
+    // line plus the LIVE registered-command count. Pin the count itself and
+    // prove it moves with the table — words like "status"/"command" any
+    // readiness line carries prove nothing.
     let dispatcher = CommandDispatcher::new();
+    let stock_count = dispatcher.names().count();
     let result = dispatcher.dispatch_line("/status").await;
     let output = result.output().expect("status succeeds");
-    assert!(output.contains("status"), "session stats output: {output}");
-    assert!(output.contains("command"), "{output}");
+    assert!(
+        output.contains(&format!("{stock_count} command(s) available")),
+        "status must report the live registered count {stock_count}: {output}"
+    );
+    let mut grown = CommandDispatcher::new();
+    grown.register("extra", Command::Markdown("body".to_owned()));
+    let grown_result = grown.dispatch_line("/status").await;
+    let grown_output = grown_result.output().expect("status succeeds");
+    assert!(
+        grown_output.contains(&format!("{} command(s) available", stock_count + 1)),
+        "the count must track one extra registration: {grown_output}"
+    );
 }
 
 #[tokio::test]
@@ -150,12 +165,19 @@ async fn test_prompts_register_as_mcp_commands() {
             "the menu lists the command: {name}"
         );
     }
-    // The node survives dispatch (the non-interactive arm states the
-    // routing contract; the interactive loop intercepts before dispatch).
+    // The node survives dispatch (the non-interactive arm reports the
+    // routing contract as an ERROR — commands N-5, 批4c1; the interactive
+    // loop intercepts before dispatch).
     let line = format!("/{}", mcp_prompt_command_name("docs", "review"));
     let result = dispatcher.dispatch_line(&line).await;
-    let text = result.output().expect("the routing note is an output");
-    assert!(text.contains("interactive only"), "{text}");
+    assert!(
+        result.output().is_none(),
+        "not-executed is not output: {result:?}"
+    );
+    let CommandResult::Error(CommandError::Execution { message, .. }) = &result else {
+        unreachable!("the matches! assert above guarantees the error arm")
+    };
+    assert!(message.contains("interactive-only"), "{message}");
 }
 
 #[tokio::test]
@@ -322,5 +344,83 @@ fn test_dispatch_lua_runs_off_executor() {
             && source
                 .contains("pub async fn dispatch(&self, name: &str, args: &str) -> CommandResult"),
         "both dispatch entries are async"
+    );
+}
+
+#[tokio::test]
+async fn test_stock_builtin_table_is_collision_free() {
+    // commands CM-4 (批4c1) structural guard: `new()` registers each stock
+    // builtin exactly once — a future builtin whose name collides with an
+    // existing entry would silently shadow it, so the table shape is pinned
+    // here. `register` itself is documented last-write-wins (hot-reload and
+    // profile faces build fresh dispatchers, nothing clobbers in
+    // production).
+    let dispatcher = CommandDispatcher::new();
+    let names: Vec<&str> = dispatcher.names().collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        names.len(),
+        "stock builtin names must be distinct: {names:?}"
+    );
+    // Duplicate registration is observable last-write-wins: the new body
+    // takes over the name.
+    let mut dup = CommandDispatcher::new();
+    dup.register("help", Command::Markdown("overridden".to_owned()));
+    let help_result = dup.dispatch_line("/help").await;
+    assert_eq!(help_result.output(), Some("overridden"));
+}
+
+#[tokio::test]
+async fn test_empty_command_name_names_the_problem() {
+    // commands CM-5 (批4c1): a lone `/` parses to an empty command name;
+    // the error face must say so instead of the misleading
+    // "unknown command `/`".
+    let dispatcher = CommandDispatcher::new();
+    let result = dispatcher.dispatch_line("/").await;
+    assert!(
+        matches!(result, CommandResult::Error(CommandError::Execution { .. })),
+        "expected an execution error for the empty name, got {result:?}"
+    );
+    let CommandResult::Error(CommandError::Execution { name, message }) = &result else {
+        unreachable!("the matches! assert above guarantees the error arm")
+    };
+    assert_eq!(name, "");
+    assert!(
+        message.contains("empty command name"),
+        "the error must name the empty-command-name problem: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_prompt_outside_interactive_is_an_error_not_output() {
+    // commands N-5 (批4c1): a non-interactive consumer must tell "expanded"
+    // from "not executed" by the RESULT SHAPE alone — the routing contract
+    // is reported as an error, never a success-shaped Output.
+    let mut dispatcher = CommandDispatcher::new();
+    let name = mcp_prompt_command_name("srv", "run");
+    dispatcher.register(
+        name.as_str(),
+        Command::McpPrompt {
+            server: "srv".to_owned(),
+            prompt: "run".to_owned(),
+            description: String::new(),
+            arg_names: Vec::new(),
+            required_names: Vec::new(),
+        },
+    );
+    let result = dispatcher.dispatch_line(&format!("/{name}")).await;
+    assert!(
+        result.output().is_none(),
+        "a not-executed expansion must not carry the success shape: {result:?}"
+    );
+    let CommandResult::Error(CommandError::Execution { message, .. }) = &result else {
+        unreachable!("the matches! assert above guarantees the error arm")
+    };
+    assert!(
+        message.contains("interactive-only"),
+        "the error must point at the routing contract: {message}"
     );
 }

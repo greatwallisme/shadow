@@ -8376,9 +8376,10 @@ fn host_command_allowed(profile: shadow_protocol::StartupProfile, name: &str) ->
 /// [`builtin_command_allowed`] filter denies, so the denylist stays the
 /// single production source of the filter and `dispatch` itself answers
 /// the unknown-command error (no post-dispatch veto, no second command
-/// table). The whole-set test pins this enumeration against
-/// `CommandDispatcher::new`: a builtin added there must appear in this
-/// loop too, or the Minimal face silently misses it.
+/// table). Minimal now LITERALLY derives from the stock table (commands
+/// N-4, 批4c1), so nothing can "silently miss" — what the whole-set test
+/// pins instead is the RETAINED literal set and the denylist's effect, so
+/// a denylist regression or an accidental stock-table removal turns red.
 #[must_use]
 pub(crate) fn dispatcher_for_profile(
     profile: shadow_protocol::StartupProfile,
@@ -8386,23 +8387,20 @@ pub(crate) fn dispatcher_for_profile(
     if !profile.is_minimal() {
         return shadow_commands::CommandDispatcher::new();
     }
+    // Minimal now LITERALLY derives from the stock table (commands N-4,
+    // 批4c1): walk `CommandDispatcher::new()`'s own registration and drop
+    // the names the filter denies. The previous hand-written ten-name list
+    // was a second command table the denylist could not see into — a
+    // builtin could only be caught by the whole-set test after the fact.
+    let stock = shadow_commands::CommandDispatcher::new();
     let mut dispatcher = shadow_commands::CommandDispatcher::default();
-    for (name, builtin) in [
-        ("status", shadow_commands::Builtin::Status),
-        ("help", shadow_commands::Builtin::Help),
-        ("compact", shadow_commands::Builtin::Compact),
-        ("dream", shadow_commands::Builtin::Dream),
-        ("remember", shadow_commands::Builtin::Remember),
-        ("effort", shadow_commands::Builtin::Effort),
-        ("rewind", shadow_commands::Builtin::Rewind),
-        ("experimental", shadow_commands::Builtin::Experimental),
-        ("cd", shadow_commands::Builtin::Cd),
-        ("add-dir", shadow_commands::Builtin::AddDir),
-    ] {
+    for name in stock.names() {
         if !builtin_command_allowed(profile, name) {
             continue;
         }
-        dispatcher.register(name, shadow_commands::Command::Builtin(builtin));
+        if let Some(command) = stock.get(name) {
+            dispatcher.register(name, command.clone());
+        }
     }
     dispatcher
 }
@@ -19603,24 +19601,20 @@ mod tests {
                 "the retained builtin {kept} stays registered"
             );
         }
-        // Contract 207 review fix: the Minimal face covers EVERY stock
-        // builtin except the filtered memory domain — the constructor's
-        // enumeration and the denylist predicate stay pinned against the
-        // stock table, so a builtin added to `CommandDispatcher::new` turns
-        // this test red instead of silently missing under Minimal.
-        let stock = shadow_commands::CommandDispatcher::new();
-        let mut expected: Vec<&str> = stock
-            .names()
-            .filter(|name| {
-                super::builtin_command_allowed(shadow_protocol::StartupProfile::Minimal, name)
-            })
-            .collect();
-        expected.sort_unstable();
+        // Contract 207 review fix, reworked (review L1, 批4c1): the previous
+        // shape derived `expected` from the SAME stock table + predicate the
+        // production loop uses — tautologically green. The literal retained
+        // set is the real pin: a denylist regression (a filtered name
+        // leaking back) or a stock-table removal both turn red here.
         let mut actual: Vec<&str> = minimal.names().collect();
         actual.sort_unstable();
+        let mut expected: Vec<&str> = vec![
+            "status", "help", "compact", "effort", "rewind", "cd", "add-dir",
+        ];
+        expected.sort_unstable();
         assert_eq!(
             actual, expected,
-            "the Minimal face is the stock table minus the filtered memory domain"
+            "the Minimal face is exactly the retained literal set"
         );
         assert!(
             !minimal_names.contains(&"dream") && !minimal_names.contains(&"remember"),

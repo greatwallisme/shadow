@@ -42,14 +42,16 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
   core 之后，保持顺序）。`map_messages` 的 `skip(system_message_count())` 语义不变。效果：
   `/compact` 后的 `[frozen system prompt, system 摘要, system file-state]` 三条全部到达 wire
   （第一条切分带断点，后两条纯透传）。DeepSeek/OpenAI 适配器不动（它们原样携带全部 system 消息）。
-- **warm-up 前缀语义定案（行为保义，注释修正）**：保留 `truncate(1)` 的现行行为（warm-up 携带
-  system blocks + 第一条 user 消息——`messages` 数组非空是 Messages API 的硬性要求，且含首条
-  user 的前缀与首轮真实请求共享），**修正注释**为如实描述：warm-up 携带共享前缀（system blocks
-  + 第一条 user 消息）。同时新增测试钉死该形状（messages 恰含 1 条、无 message-level marker
-  泄漏——marker 属于完整请求语义，warm-up 截断后 body 不得再含消息级 marker；若现行实现
-  warm-up body 里 marker 落在被截断后的首条消息上属可接受，测试按实际形状钉死并在断言注释
-  说明）。决策取向：行为是故意的（`/compact` 接线后 warm-up 与首轮请求的前缀共享需要首条
-  user），不改行为只改注释 + 钉测试。
+- **warm-up 前缀语义定案： 截断至最后一条 user （历史为 truncate(1)）**：warm-up 携带
+  system blocks + 截至最后一条 user 的消息前缀——`messages` 数组非空是 Messages API 的硬性
+  要求，且该前缀与后续真实请求共享；截断至 user 结束保尾部 tool_use/tool_result 配对与
+  消息级 marker（截断函数单源 `warmup_message_prefix`），无 user 消息则无合法前缀，
+  warm-up 以 `InvalidRequest` 降级（零派发、状态 Failed、Err 携带原因）。测试钉死该形状
+  （夹具首/末 user 分离使截断位置可判别；无 message-level marker 泄漏）。
+  [090 修订 2026-10-06 批4c1，第三方复审 provider PN-2：本决策原「保留 truncate(1)
+  现行行为（首条 user）」——该行为其后被截断至最后一条 user 取代（原 truncate(1) 会丢弃
+  消息级 marker 并在 tool-first resume 形状下产出悬空 tool_use=必 400），决策面随实现
+  归真；场景「warm-up body 恰含至最后一条 user 的前缀」为本决策现行为钉]
 - 零回归纪律：028 全部既有场景原样通过——断点布局 `test_breakpoint_over_limit`、预热
   `test_warmup_config_consistency` 与 `test_warmup_failure_fallback`、usage 映射
   `test_anthropic_usage_mapping`、tool_use 双向映射 `test_tool_messages_map_to_anthropic_blocks`、
@@ -136,17 +138,22 @@ Core", system "[compacted session summary]
 
 ### Rule: warmup-prefix-shape — warm-up 前缀语义如实钉死
 
-场景: warm-up body 恰含首条 user 消息
+场景: warm-up 前缀语义（截断至最后一条 user）
   测试: test_max_tokens_zero_warmup_body
-  假设 system + 两轮对话的请求
-  当 `warm_up` 构造 max_tokens 为 0 的 body 并截断
-  那么 `body["messages"]` 恰含 1 条消息（首条 user）且 `body["max_tokens"]` 为 0
-  并且 max_tokens 消息数断言与 body 实际形状一致（注释不再声称「no user-turn messages」）
+  假设 system + 多轮对话且首条与末条 user 不重合的请求
+  当 `warm_up` 构造 max_tokens 为 0 的 body 并经 `warmup_message_prefix` 截断
+  那么 `body["messages"]` 恰含截至最后一条 user 的前缀且 `body["max_tokens"]` 为 0
+  并且 断言驱动生产截断函数（`warmup_message_prefix`）非测试侧手抄镜像
+  （[090 修订 2026-10-06 批4c1，第三方复审 provider PN-2] 原「恰含 1 条消息（首条 user）」
+  系退役的 truncate(1) 语义：现行为截断到 LAST user（保尾部 tool_use/tool_result 配对与
+  消息级 marker，无 user 消息则 InvalidRequest 降级）；原夹具首/末 user 重合令断言空转，
+  重锚后夹具首末 user 分离使截断位置可判别）
 
 场景: warm_up 注释与行为一致性守卫
   测试: test_warmup_comment_matches_behavior
   当 守卫扫描 anthropic/mod.rs 的 warm_up 文档注释
-  那么 注释不含「carries no user-turn messages」表述（或等价的与 truncate(1) 行为矛盾的陈述）
+  那么 注释不含「carries no user-turn messages」表述（或等价的与「截断至最后一条 user」
+  行为矛盾的陈述）
 
 ### Rule: wire-regression — 既有 wire 语义零回归
 

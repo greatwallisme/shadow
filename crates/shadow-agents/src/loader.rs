@@ -72,6 +72,15 @@ enum InsertOutcome {
 
 /// The name-override diagnostic (agents audit AG-5, the winner arm).
 fn override_message(name: &str, previous: AgentPriority, current: AgentPriority) -> String {
+    // NA-12 (批4c1): a same-layer replacement means a SECOND file in one
+    // layer took the name — "X replaced X" reads like a bug, so the branch
+    // says what happened instead.
+    if previous == current {
+        return format!(
+            "agent `{name}`: a second {} layer definition replaced the earlier one",
+            current.label()
+        );
+    }
     format!(
         "agent `{name}`: the {} layer definition replaced the {} layer definition",
         current.label(),

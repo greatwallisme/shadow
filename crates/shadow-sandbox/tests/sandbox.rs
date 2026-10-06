@@ -172,7 +172,14 @@ struct SandboxForTest {
 
 impl SandboxForTest {
     fn check(&self, path: &std::path::Path) -> Result<(), Error> {
-        let inside = self.writable.iter().any(|root| path.starts_with(root));
+        // SB-5 (批4c1): the fallback mirrors the PRODUCTION containment
+        // predicate — `path_within`, the same single source `check_path`
+        // consults — instead of a weaker bare `starts_with`, so the
+        // no-bwrap test path rejects exactly what production rejects.
+        let inside = self
+            .writable
+            .iter()
+            .any(|root| shadow_protocol::pathing::path_within(path, root));
         if inside {
             Ok(())
         } else {

@@ -186,13 +186,16 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 读取会话 schema versioning 登记
   那么 PermissionGranted 以新增事件种类字面量登记且旧读取端跳过不报错
 
-场景: 审批框文本经脱敏投影
+场景: 审批框文本按数据呈现
   测试:
-    过滤: test_dialog_text_sanitized
+    过滤: test_approval_dialog_renders_text_as_data
     层级: 单元
-  假设 待审批命令含不可信注入内容
+  假设 待审批命令文本注入审批框
   当 审批框渲染
-  那么 呈现文本经 sanitize 投影（033 数据边界语义保持）
+  那么 命令文本逐字呈现为数据且无重复运行行（033 数据边界语义保持）
+    （[153 修订 2026-10-06 批4c1，第三方复审 tui TU-9] 原场景「经 sanitize 投影」与
+    原测试名 test_dialog_text_sanitized 均名不副实：TUI 层从不清洗——单行/数据边界
+    保证在事件源（core 发射前展平控制字符）强制，测试钉的是逐字呈现+无重复）
 
 ## 排除范围
 

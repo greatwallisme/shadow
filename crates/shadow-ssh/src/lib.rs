@@ -176,7 +176,13 @@ const WRITE_DEADLINE: Duration = Duration::from_mins(2);
 /// explicit marker. The budget point lives inside the collection loop — a
 /// cap applied only after full collection would leave the collection itself
 /// unbounded.
-pub const SSH_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+///
+/// SS-4 (批4c1): the VALUE delegates to the protocol single source
+/// (`CHILD_OUTPUT_CAP_BYTES`, the same 64 KiB every other collection face
+/// uses), so a future cap change cannot leave ssh truncating at a different
+/// point; the marker below keeps its own SHORT spelling — wire-visible
+/// text, pinned verbatim by the twin guard rather than silently reworded.
+pub const SSH_OUTPUT_CAP_BYTES: usize = shadow_protocol::event::CHILD_OUTPUT_CAP_BYTES;
 /// Marker appended when collected output is truncated at the cap.
 pub const SSH_TRUNCATED_MARKER: &str = "[truncated]";
 

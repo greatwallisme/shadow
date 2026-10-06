@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn test_exit_restores_terminal() {
+    fn test_restore_sequence_is_ordered_and_idempotent() {
         let control = MockControl::default();
         let mut guard =
             TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");

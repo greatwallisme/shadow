@@ -137,6 +137,7 @@ prompt = "检查这次改动"
 | `command` | `SHADOW_COMMAND` | 被审计的命令原文（bash 类） |
 | `cwd` | — | 当前会话工作目录 |
 | `old_cwd` / `new_cwd` | `SHADOW_OLD_CWD` / `SHADOW_NEW_CWD` | 仅 `cwd_changed` |
+| `added_dir` / `dirs` | `SHADOW_ADDED_DIR` / `SHADOW_DIRS` | 仅 `dir_added`（合约 232）：新加目录与其余附加根列表 |
 
 hook 进程的工作目录 = 当前会话目录（`cwd_changed` 时 = 新目录）。退出码语义：
 `0` 正常；非零 = 失败；死于信号 = 失败（`continue` 公告不能洗白信号死亡）。

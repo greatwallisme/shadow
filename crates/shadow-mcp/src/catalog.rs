@@ -63,8 +63,12 @@ pub fn declaration_fingerprint(server: &crate::McpWiringServer) -> String {
     // The first 8 bytes, big-endian, zero-padded to 16 hex — the same
     // one-line shape the workspace's other fingerprint faces use; the
     // golden guard `test_catalog_fingerprint_golden_stable` pins the
-    // exact digest.
-    let prefix: [u8; 8] = digest[..8].try_into().expect("sha256 digest is 32 bytes");
+    // exact digest. `copy_from_slice` instead of `try_into().expect`:
+    // the digest length is fixed at 32 by the hasher, so the slice copy
+    // is infallible and production keeps its zero-`expect` discipline
+    // (mcp MF-8, 批4c1).
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&digest[..8]);
     format!("{:016x}", u64::from_be_bytes(prefix))
 }
 

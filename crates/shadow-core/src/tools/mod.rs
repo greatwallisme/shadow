@@ -431,6 +431,22 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The child context a spawn would derive for `spec` at `depth` — a
+    /// long-term runner CAPABILITY (spawn pre-flight: hosts can inspect
+    /// what a child would inherit before admitting the spawn). Its first
+    /// consumer is the 124-R7 wire-assembly guard (subagent N-2, 批4c1),
+    /// which drives the PRODUCTION constructor
+    /// (`subagent::wire_runtime_capabilities_tuned`) and reads the derived
+    /// child through the wired context's runner slot. Runners that never
+    /// derive children return `None`.
+    fn inherited_child_context(
+        &self,
+        _spec: &crate::subagent::SubagentSpec,
+        _depth: u32,
+    ) -> Option<crate::tools::ToolContext> {
+        None
+    }
+
     /// Drains the lifecycle events (`subagent_start` / `subagent_stop` /
     /// child errors) produced by completed spawns. The `task` tool forwards
     /// them into the parent turn's event stream so the session log records

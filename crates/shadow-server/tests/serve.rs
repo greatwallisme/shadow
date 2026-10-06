@@ -540,6 +540,35 @@ async fn test_serve_listens_on_addr() {
 }
 
 #[tokio::test]
+async fn test_index_html_spelled_url_serves_the_document() {
+    // SER-7 (批4c1): the asset table treats `/index.html` and `/` as the
+    // same document — the spelled-out URL must serve it, not 404.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let root = http()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect("root document");
+    assert_eq!(root.status(), StatusCode::OK);
+    let spelled = http()
+        .get(format!("http://{addr}/index.html"))
+        .send()
+        .await
+        .expect("spelled-out index");
+    assert_eq!(
+        spelled.status(),
+        StatusCode::OK,
+        "/index.html must serve the same document as /"
+    );
+    assert_eq!(
+        spelled.text().await.expect("body"),
+        root.text().await.expect("body"),
+        "byte-identical document"
+    );
+}
+
+#[tokio::test]
 async fn test_webui_asset_load_failure() {
     // A missing asset path answers 404; the server keeps serving.
     let fixture = Arc::new(Fixture::single_reply());

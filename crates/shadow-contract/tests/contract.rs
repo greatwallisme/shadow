@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use shadow_contract::UpstreamChange;
+use shadow_contract::migration::session_migrations;
 use shadow_contract::{BreakingChange, ChangeLog, Surface};
 use shadow_contract::{baseline, cli_surface, migrate_header, migrate_session_lines};
 use shadow_contract::{regression_report, upstream_regression};
@@ -1008,5 +1009,84 @@ fn test_v28_registered_in_migration_chain() {
             }
         ),
         "the too-new file refuses as version-too-new: {refused:?}"
+    );
+}
+
+// --- contract N-5 (批4c1): registry/baseline uniqueness + continuity guards ---
+
+#[test]
+fn test_session_migration_versions_are_contiguous_and_unique() {
+    // contract N-5 (批4c1): the migration ledger reads as `1..=CURRENT`
+    // with every version exactly once — a skip (a version registered out
+    // of order or dropped) or a duplicate would silently strand readers:
+    // migrate_header walks the chain by version match, so a gap turns a
+    // legal old session into "no migration path" and a duplicate makes
+    // the walk order-dependent.
+    let mut versions: Vec<u32> = session_migrations()
+        .iter()
+        .map(|step| step.change.version)
+        .collect();
+    assert!(
+        !versions.is_empty(),
+        "the migration ledger must not come up empty"
+    );
+    versions.sort_unstable();
+    for (index, version) in versions.iter().enumerate() {
+        assert_eq!(
+            version,
+            &(index as u32 + 1),
+            "session migration versions must be contiguous from 1, got {versions:?}"
+        );
+    }
+    let top = *versions.last().expect("non-empty");
+    assert_eq!(
+        top, CURRENT_SESSION_VERSION,
+        "the ledger's head must be the current session version"
+    );
+}
+
+#[test]
+fn test_upstream_baselines_have_unique_providers() {
+    // contract N-5 (批4c1): `regression` resolves a change with
+    // `find` (first match wins), so a duplicated provider in the baseline
+    // table would silently shadow its earlier owner module — uniqueness is
+    // pinned here instead of being left to convention.
+    let baselines = baseline();
+    assert!(
+        !baselines.is_empty(),
+        "the baseline table must not come up empty"
+    );
+    let mut providers: Vec<String> = baselines
+        .iter()
+        .map(|entry| entry.provider.clone())
+        .collect();
+    providers.sort_unstable();
+    let count = providers.len();
+    providers.dedup();
+    assert_eq!(
+        providers.len(),
+        count,
+        "baseline providers must be unique: {providers:?}"
+    );
+}
+
+#[test]
+fn test_cli_surface_has_unique_command_names() {
+    // contract N-5 (批4c1): the frozen command table matches by name — a
+    // duplicated command name would silently compare against whichever
+    // copy `find` lands on, masking real drift on the other entry.
+    let contract = cli_surface();
+    assert!(
+        !contract.commands.is_empty(),
+        "the CLI snapshot must not come up empty"
+    );
+    let mut names: Vec<String> = contract.commands.iter().map(|c| c.name.clone()).collect();
+    names.sort_unstable();
+    let count = names.len();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        count,
+        "frozen command names must be unique: {names:?}"
     );
 }

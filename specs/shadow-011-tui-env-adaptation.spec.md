@@ -118,10 +118,14 @@ satisfies: [REQ-SHADOW-009]
   当 清理
   那么 终端不残留 raw mode 与备用屏幕
 
-场景: PTY 端到端渲染
+场景: Crossterm 后端 ANSI 字节流
   测试:
-    过滤: test_pty_end_to_end_render
-    层级: 集成
-  假设 PTY 环境 spawn 真实二进制
-  当 喂按键并抓取 ANSI 字节流
-  那么 断言关键输出序列且渲染管线正确
+    过滤: test_crossterm_backend_ansi_stream
+    层级: 单元
+  假设 真实 crossterm 后端与进程内字节缓冲
+  当 渲染一帧并读回字节流
+  那么 字节流含 ANSI 转义与关键文本（渲染管线正确）
+    （[011 修订 2026-10-06 批4c1，第三方复审 tui TU-3] 原「PTY 端到端渲染、层级: 集成」
+    以进程内 backend 字节缓冲冒充——真 PTY+spawn 真实二进制面=
+    `test_pty_e2e_session_scripted_keys`（shadow-cli tests/pty_e2e.rs，131 绑定），
+    本场景归真为后端字节流单元钉）

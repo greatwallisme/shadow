@@ -414,6 +414,35 @@ impl MessageStore {
         if changed {
             self.revision += 1;
         }
+        // CTX-12 (批4c1): the same 064 pairing invariant the resume
+        // reconstruction asserts (shadow-cli `well_formed_tool_pairs`), pinned
+        // on the live prune path too — a future store shape that strands an
+        // unanswered call must fail HERE, not at the next provider round as
+        // an upstream 400. Scoped to the unsent tail, the region this repair
+        // owns: orphans were removed, cleared or subset-rewritten above, so
+        // every surviving announcement keeps its carriers. The frozen prefix
+        // is exempt (064 keeps those calls verbatim).
+        debug_assert!(
+            self.messages[self.sent_count..]
+                .iter()
+                .enumerate()
+                .all(|(offset, message)| {
+                    let Some(calls) = &message.tool_calls else {
+                        return true;
+                    };
+                    if calls.is_empty() {
+                        return true;
+                    }
+                    let index = self.sent_count + offset;
+                    let answered: std::collections::HashSet<&str> = self.messages[index + 1..]
+                        .iter()
+                        .take_while(|m| m.role == "tool")
+                        .filter_map(|m| m.tool_call_id.as_deref())
+                        .collect();
+                    calls.iter().all(|call| answered.contains(call.id.as_str()))
+                }),
+            "the unsent tail must pair every assistant tool call with its results after pruning"
+        );
         removed
     }
 
@@ -774,7 +803,10 @@ mod tests {
 
     /// The 064 pairing invariant, asserted over a whole store: every
     /// assistant message carrying non-empty `tool_calls` is followed by a
-    /// contiguous `tool` run covering ALL of its call ids.
+    /// contiguous `tool` run covering ALL of its call ids, AND every `tool`
+    /// message keeps a carrier announcement (CTX-16, 批4c1: the reverse face
+    /// the 064 doc promises — a dangling tool result is as broken a wire
+    /// shape as a dangling call).
     fn assert_wellformed(store: &MessageStore) {
         let messages = store.get();
         for (index, message) in messages.iter().enumerate() {
@@ -794,6 +826,23 @@ mod tests {
                     covered.contains(&call.id.as_str()),
                     "call {} has no matching tool message",
                     call.id
+                );
+            }
+        }
+        let announced: std::collections::HashSet<&str> = messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .flatten()
+            .map(|c| c.id.as_str())
+            .collect();
+        for message in messages {
+            if message.role != "tool" {
+                continue;
+            }
+            if let Some(id) = message.tool_call_id.as_deref() {
+                assert!(
+                    announced.contains(id),
+                    "tool result {id} has no carrier announcement"
                 );
             }
         }

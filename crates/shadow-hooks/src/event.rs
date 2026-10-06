@@ -168,7 +168,7 @@ pub fn reachable_events() -> [HookEvent; 21] {
 /// The hooks-config rejection set derives from [`reachable_events`] PLUS
 /// this list, so a `hooks.config_change` section parses, loads and fires —
 /// the two sets stay disjoint: `reachable_events` is the in-loop core
-/// dispatch table (20 faces since contract 230), this list never joins it,
+/// dispatch table (21 faces since contract 232), this list never joins it,
 /// and shadow-core's dispatch-table guard keeps pinning `config_change` as
 /// unreachable from the IN-LOOP anchor. A free function beside
 /// [`reachable_events`], same single-source convention.

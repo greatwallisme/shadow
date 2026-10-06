@@ -26,8 +26,10 @@
   模型面清单由 `shadow-core::prompt::skill_listing_layer` 渲染，行带 when_to_use/
   version/load 路径；本 crate 只产出 resolved 列表，任何消费面不得绕过
   `discover()` 自行拼清单。
-- **`allowed-tools` 解析未施加**：无 skill 激活运行时边界，强制收窄立项 spec 217
-  （激活边界+编排过滤+wire+1）；施加前是咨询性文本非安全属性。
+- **`allowed-tools` 解析 + 施加**（skills NEW-5，批4c1 归真）：解析在本 crate；
+  激活边界收窄已由 spec 217 实现并接线（core 工具编排按激活 skill 的
+  `allowed_tools` 过滤可调用面，`shadow-core/src/tools/orchestrator.rs` 消费）——
+  「施加前是咨询性文本」的旧状态作废。
 
 ## 边界
 

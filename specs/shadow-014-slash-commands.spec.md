@@ -46,10 +46,13 @@ satisfies: [REQ-SHADOW-012]
   标签: critical
   测试:
     过滤: test_builtin_command_dispatch
-    层级: 集成
-  假设 一个交互会话
+    层级: 单元
+  假设 一个已注册内建表的 dispatcher
   当 执行 `/status`
-  那么 输出会话统计且退出码为 0
+  那么 输出就绪行并点出可用命令数（`test_builtin_command_dispatch` 断言计数真实形状）
+    （[014 修订 2026-10-06 批4c1，第三方复审 commands CM-3] 原「交互会话→输出会话统计」
+    归真为 dispatcher 命令面：commands crate 无会话状态，`/status` 的命令面输出=就绪行+
+    命令计数；交互层会话统计由 status pane 呈现（合约 190），不经本 dispatcher）
 
 场景: 自定义 markdown 命令
   测试:
@@ -96,6 +99,24 @@ satisfies: [REQ-SHADOW-012]
   假设 一个长时间运行的 Lua 命令经 dispatch 执行
   当 该 async 分派被 await
   那么 VM 跑在阻塞线程池（spawn_blocking）且回归面 runtime 不被钉死
+
+场景: 裸斜杠点名空命令名问题（2026-10-06 批4c1 commands CM-5 修订新增）
+  测试: test_empty_command_name_names_the_problem
+  层级: 单元
+  假设 提交一个裸 `/`（解析产出空命令名）
+  当 dispatch_line 处理
+  那么 返回执行错误且文案点名「empty command name」，不再产出「unknown command `/`」
+  的误导形状
+
+场景: MCP prompt 命令在非交互臂呈错误形状（2026-10-06 批4c1 commands N-5 修订新增）
+  测试: test_mcp_prompt_outside_interactive_is_an_error_not_output
+  层级: 单元
+  假设 `Command::McpPrompt` 节点被非交互分派（宿主未拦截的路径）
+  当 dispatch 处理
+  那么 结果为 Error(CommandError::Execution) 携「interactive-only」文案——非交互
+  消费者按结果形状即可区分「已展开」与「未执行」（[014 修订 2026-10-06 批4c1] 原
+  Output 成功外形退役；交互环仍在 dispatch 前拦截，生产行为不变）
+<!-- lint-ack: verification-metadata-suggestion — 本场景为进程内 dispatch 的结果形状判别，无外部 I/O 参与，单元测试即完整验证 -->
 
 ## 排除范围
 

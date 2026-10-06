@@ -430,7 +430,9 @@ mod tests {
     };
 
     fn fixed_now() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap()
+        Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0)
+            .single()
+            .expect("valid fixed timestamp")
     }
 
     #[test]
@@ -735,7 +737,10 @@ mod tests {
         // date a seeded value is ignored (the default answers) and the seed
         // is reported — pinned deterministically under the explicit clock
         // instead of failing on the wall clock's own schedule.
-        let after = Utc.with_ymd_and_hms(2030, 6, 1, 0, 0, 0).unwrap();
+        let after = Utc
+            .with_ymd_and_hms(2030, 6, 1, 0, 0, 0)
+            .single()
+            .expect("valid fixed timestamp");
         let (state, warnings) =
             FlagState::from_overrides_report_at([("experimental_lua".to_owned(), true)], after);
         assert_eq!(warnings.len(), 1, "{warnings:?}");

@@ -1918,6 +1918,16 @@ impl SubagentRunner for TaskRunner {
         self.runtime.specs()
     }
 
+    /// The capability implementation: derives the child through the SAME
+    /// `child_context_for` path a real spawn takes. The 124-R7 guard
+    /// (subagent N-2, 批4c1) consumes it through the wired context's
+    /// `subagent` slot so the production constructor's full-copy base is
+    /// what the observed child reflects — reverting to a whitelist turns
+    /// the guard red.
+    fn inherited_child_context(&self, spec: &SubagentSpec, depth: u32) -> Option<ToolContext> {
+        Some(self.runtime.child_context_for(spec, depth))
+    }
+
     /// The parent loop drains lifecycle events through this hook after the
     /// `task` tool completes, so `subagent_start` / `subagent_stop` reach the
     /// session event stream.

@@ -674,7 +674,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - **清单**（2026-09-21 修订，171 定案 pi 形）：`<available_skills>` 清单作为静态 system prompt 快照层，行形态 `- {name}: {description} (when to use: …; version: …; load: {SKILL.md 路径})` 缺席段省略——模型拿到可解析的读入路径；启动装配发现一次，会话中期磁盘变更下会话生效。
 - **调用**：`/skill-name` 显式 + 清单 description 供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
 - **条件 skill**：`paths`（gitignore 式子集：裸前缀 + `**` 递归跨分量 glob，单 `*` 锁单目录分量；前导 `/` 按根相对归一、平台分隔符归一；点路径不作证据盲区、`.git` 元数据剪枝、gitignore 忽略文件不作证据；无效 glob 拒绝于解析；不支持 `!` 否定与大小写折叠）使 skill 成为条件式——受信项目装配时一次走树，文件匹配才激活（2026-09-21 接线；同名解析在激活过滤之后：未激活的条件影子不锁全局同名 skill）。
-- **allowed-tools**：保留解析、暂不施加（shadow 无 skill 激活运行时边界）；强制收窄（激活边界+编排过滤+协议新事件）立项 spec 217，实现前该字段为咨询性文本。
+- **allowed-tools**：解析与施加均已实现（2026-10-06 批4c1 评审 F2 归真：激活边界收窄已由 spec 217 建成并接线，core 工具编排按激活 skill 的 `allowed_tools` 过滤可调用面）；原「保留解析、暂不施加」的历史定夺随 217 实现作废。
 - 附带脚本可为 Lua（与 8.1/8.2 贯通）。
 
 ### 8.4 Agents（子代理 / 角色定义）
@@ -1417,7 +1417,7 @@ entities:
     - id: REQ-SHADOW-020
       class: functional
       title: Hooks 系统
-      statement: 提供生命周期 hooks（28 事件分类，v1 核心 16 类），四类命令（command / prompt / http / agent），决策语义（阻断 / 改写 / continueOnBlock），失败语义（FailedContinue / FailedAbort），支持热加载。
+      statement: 提供生命周期 hooks（23 事件分类：21 循环内可达 + 2 外环生产，v1 核心 16 类经 229/230/232 三轮扩展），四类命令（command / prompt / http / agent），决策语义（阻断 / 改写 / continueOnBlock），失败语义（FailedContinue / FailedAbort），支持热加载。
       priority: P1
       status: proposed
       scope: in

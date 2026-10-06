@@ -8,8 +8,13 @@ satisfies: [REQ-SHADOW-020]
 ---
 ## 意图
 
-实现 Hooks 系统：28 事件分类（v1 核心 16 类）+ 四类命令 + 决策语义与失败语义，支持热加载。
+实现 Hooks 系统：23 事件分类（v1 核心 16 类，经 229/230/232 三轮扩展至
+21 可达 + 2 外环生产）+ 四类命令 + 决策语义与失败语义，支持热加载。
 Hooks 是 shadow 对外部脚本 / 命令 / 服务开放的生命周期钩子。
+（[013 修订 2026-10-06 批4c1，第三方复审 hooks NF-7] 意图行原「28 事件分类（v1 核心 16 类）」
+计数归真：现役词汇表=23（`reachable_events` 21 + `externally_produced_events` 2，
+partition 测试 `test_partition_is_twenty_one_reachable_two_external_zero_unreachable` 钉定），
+历史三轮扩展链见下方事件分类 bullet 修订注）
 
 ## 已定决策
 <!-- lint-ack: flag-combination-coverage — 事件分类 bullet 是词汇表枚举而非 CLI flag 面；task_created/task_completed 两名被启发式误判为 multi-ID 输出型 flag。013 无任何输出型 flag，组合场景无从谈起（2026-10-02 合约 229 扩词汇表时引入该误报） -->

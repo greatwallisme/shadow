@@ -848,13 +848,31 @@ async fn test_ssh_exec_cjk_cap_no_panic() {
     );
 }
 
+/// SS-3 (批4c1): HOME/USERPROFILE are process-global; every test that
+/// mutates them takes this lock so a parallel test cannot read a mutated
+/// environment mid-window. `SSH_AUTH_SOCK` mutations stay outside — that
+/// variable's test controls its own window around a single call.
+static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Contract 120 R5: home resolution falls back to USERPROFILE when HOME is
 /// unset (Windows reality) — validation must not silently disappear because
 /// the platform names its home variable differently.
 #[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the HOME/USERPROFILE mutation window IS the serialized region: the connect under test must run with the mutated env, so the guard spans the await by design"
+)]
 async fn test_ssh_known_hosts_windows_home_fallback() {
     let port = spawn_mock(Behavior::Normal).await;
     let dir = tempfile::tempdir().expect("tempdir");
+    // SS-3 (批4c1): the restore value must be the RUNTIME `HOME` this test
+    // started with — the old `option_env!` captured the build machine's
+    // value, which diverges from the test process's environment whenever a
+    // wrapper overrides HOME between build and run. Held under the global
+    // env lock: the mutation window is serialized against other
+    // home-mutating tests.
+    let runtime_home = std::env::var("HOME").ok();
+    let home_guard = HOME_ENV_LOCK.lock().expect("env lock");
     // The default resolution is `<home>/.ssh/known_hosts` — the fixture
     // must place the file there, not directly in the temp root.
     let ssh_dir = dir.path().join(".ssh");
@@ -884,14 +902,22 @@ async fn test_ssh_known_hosts_windows_home_fallback() {
         user: "test".to_owned(),
     };
     let result = SshSession::connect_with_key(host, &key_path, &default_options()).await;
-    // Restore the environment regardless of outcome.
+    // Restore the environment regardless of outcome: USERPROFILE is
+    // removed unconditionally (this test introduced it), and HOME returns
+    // to its RUNTIME pre-test state — present means restore the value,
+    // absent means remove (the old option_env! restore could have written
+    // a value the test process never had). The guard drops after the
+    // restore.
     // SAFETY: same single-threaded environment access as above.
     unsafe {
         std::env::remove_var("USERPROFILE");
-        if let Some(home) = option_env!("HOME").map(str::to_owned) {
+        if let Some(home) = runtime_home {
             std::env::set_var("HOME", home);
+        } else {
+            std::env::remove_var("HOME");
         }
-    };
+    }
+    drop(home_guard);
     let err = result.expect_err(
         "USERPROFILE-resolved known_hosts with a mismatched key must refuse the connection",
     );
@@ -1050,4 +1076,15 @@ async fn test_ssh_connect_options_keepalive_plumbed() {
             && body.contains("config.keepalive_max = max"),
         "the keepalive options reach the transport config"
     );
+}
+
+#[test]
+fn test_ssh_truncation_twins_pinned_to_protocol_family() {
+    // SS-4 (批4c1): the ssh collection cap delegates to the protocol
+    // single source at the DEFINITION site (a value drift is impossible by
+    // construction — review L2: asserting the two constants equal here
+    // would be tautological), so the LIVE assertion pins the marker: the
+    // short spelling is wire-visible text, verbatim, so a silent rewording
+    // goes red instead of drifting from the documented shape.
+    assert_eq!(shadow_ssh::SSH_TRUNCATED_MARKER, "[truncated]");
 }

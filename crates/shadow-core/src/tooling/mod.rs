@@ -3308,12 +3308,15 @@ struct WebSearchRow {
 
 /// Renders normalized rows in the contract-156 output shape: each result is
 /// three lines (`N. {title}`, two-space-indented URL, two-space-indented
-/// snippet), one blank line between entries.
+/// snippet), one BLANK line between entries (tooling N1, 批4c1: the old
+/// single `\n` separator only closed the snippet line — the contract's
+/// 明文「条目间单空行」never reached the wire).
 fn render_search_rows(rows: &[WebSearchRow]) -> String {
     let mut out = String::new();
     for (index, row) in rows.iter().enumerate() {
         if index > 0 {
-            out.push('\n');
+            out.push('\n'); // close the previous entry's snippet line
+            out.push('\n'); // the blank separator line
         }
         let _ = writeln!(out, "{}. {}", index + 1, row.title);
         let _ = writeln!(out, "  {}", row.url);
@@ -10265,6 +10268,36 @@ mod tests {
         .await
         .expect("junk-only payload is not an error");
         assert_eq!(output.text, "no results", "junk rows yield no results");
+    }
+
+    #[tokio::test]
+    async fn test_web_search_rows_separated_by_blank_line() {
+        // Contract 156 明文「条目间单空行」 (tooling N1, 批4c1): the multi-row
+        // render separates entries with a BLANK line — the old single-\n
+        // separator only closed the snippet line, so entry N+1 sat flush
+        // against entry N.
+        let body = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+            {\"results\":[{\"title\":\"A\",\"url\":\"https://a\",\"content\":\"sa\"},\
+             {\"title\":\"B\",\"url\":\"https://b\",\"content\":\"sb\"}]}";
+        let mock = HttpMock::spawn(body);
+        let ctx = web_context(Some(tavily_target(mock.url())));
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, true);
+            r
+        };
+        let output = run_tool(
+            &registry,
+            &ctx,
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await
+        .expect("valid rows succeed");
+        assert_eq!(
+            output.text, "1. A\n  https://a\n  sa\n\n2. B\n  https://b\n  sb",
+            "entries separate with exactly one blank line"
+        );
     }
 
     #[tokio::test]

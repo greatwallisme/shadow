@@ -1037,3 +1037,367 @@ fn test_audit_projects_lua_run_report() {
         record.summary
     );
 }
+
+// --- audit N-1 (批4c1): per-family projection coverage ---
+
+/// The expectation planted with each family's witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WitnessExpect {
+    /// The body never enters the summary (the export-edge families).
+    Absent,
+    /// The free-text face passes sanitize; the planted credential-shape
+    /// must not survive.
+    Redacted,
+    /// The identifier rides verbatim.
+    RoundTrip,
+    /// Only the non-empty summary is pinned (no stable witness).
+    NonEmptyOnly,
+}
+
+/// One behavioral case per audit-admitted family (the `is_audit_event`
+/// set): the event carries a planted witness so the projection face's
+/// summary must be non-empty AND honor the family's body contract.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one explicit representative case per audit family - the table IS the coverage"
+)]
+fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessExpect)> {
+    vec![
+        (
+            "ToolCall",
+            EventKind::ToolCall {
+                call_id: "c1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: json!({ "api_key": "sk-tc111" }),
+            },
+            "sk-tc111",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "PermissionRequest",
+            EventKind::PermissionRequest {
+                permission_kind: "bash".to_owned(),
+                tool: "bash".to_owned(),
+                decision: "ask".to_owned(),
+                text: "curl api_key=sk-pr333".to_owned(),
+            },
+            "sk-pr333",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "UserPrompt",
+            EventKind::UserPrompt {
+                text: "note api_key=sk-up222".to_owned(),
+                images: vec![],
+            },
+            "sk-up222",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "PermissionDenied",
+            EventKind::PermissionDenied {
+                permission_kind: "bash".to_owned(),
+                tool: "bash".to_owned(),
+                reason: "deny api_key=sk-pd444".to_owned(),
+            },
+            "sk-pd444",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "Error",
+            EventKind::Error {
+                kind: "provider".to_owned(),
+                message: "auth failed api_key=sk-er555".to_owned(),
+            },
+            "sk-er555",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "BashExec",
+            EventKind::BashExec {
+                command: "echo api_key=sk-be666".to_owned(),
+                output: "captured api_key=sk-be666".to_owned(),
+                exit_code: Some(0),
+                excluded: false,
+                timed_out: false,
+            },
+            "sk-be666",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "HookFailed",
+            EventKind::HookFailed {
+                hook: "hooks.stop".to_owned(),
+                event: "stop".to_owned(),
+                reason: "exit 1 api_key=sk-hf888".to_owned(),
+            },
+            "sk-hf888",
+            WitnessExpect::Redacted,
+        ),
+        (
+            "HookContextInjected",
+            EventKind::HookContextInjected {
+                hook: "hooks.h".to_owned(),
+                event: "h".to_owned(),
+                content: "body api_key=sk-hc777".to_owned(),
+            },
+            "sk-hc777",
+            WitnessExpect::Absent,
+        ),
+        (
+            "LazyInstructionInjected",
+            EventKind::LazyInstructionInjected {
+                path: "AGENTS.md".to_owned(),
+                content: "body api_key=sk-li999".to_owned(),
+            },
+            "sk-li999",
+            WitnessExpect::Absent,
+        ),
+        (
+            "TodoReminderInjected",
+            EventKind::TodoReminderInjected {
+                content: "tasks api_key=sk-tr001".to_owned(),
+            },
+            "sk-tr001",
+            WitnessExpect::Absent,
+        ),
+        (
+            "MemoryRecallInjected",
+            EventKind::MemoryRecallInjected {
+                topics: vec!["topic".to_owned()],
+                content: "recall api_key=sk-mr002".to_owned(),
+            },
+            "sk-mr002",
+            WitnessExpect::Absent,
+        ),
+        (
+            "MemoryStaleReminder",
+            EventKind::MemoryStaleReminder {
+                topics: vec!["topic".to_owned()],
+                content: "stale api_key=sk-ms003".to_owned(),
+            },
+            "sk-ms003",
+            WitnessExpect::Absent,
+        ),
+        (
+            "LspDiagnosticsInjected",
+            EventKind::LspDiagnosticsInjected {
+                server: "rust-analyzer".to_owned(),
+                content: "diag api_key=sk-ld004".to_owned(),
+                summary: "sum api_key=sk-ld004".to_owned(),
+                preview: vec!["p api_key=sk-ld004".to_owned()],
+            },
+            "sk-ld004",
+            WitnessExpect::Absent,
+        ),
+        (
+            "FileChangeNotice",
+            EventKind::FileChangeNotice {
+                path: "/tmp/x/target.txt".to_owned(),
+                content: "diff api_key=sk-fc026".to_owned(),
+            },
+            "sk-fc026",
+            WitnessExpect::Absent,
+        ),
+        (
+            "LuaRunReport",
+            EventKind::LuaRunReport {
+                tool: "scraper".to_owned(),
+                call_id: Some("c1".to_owned()),
+                ok: false,
+                wall_ms: 33,
+                cpu_ms: Some(9),
+                memory_bytes: 2048,
+                error_kind: Some("script".to_owned()),
+                error: Some("boom api_key=sk-lr027".to_owned()),
+                terminal_output: Some("out api_key=sk-lr027".to_owned()),
+            },
+            "sk-lr027",
+            WitnessExpect::Absent,
+        ),
+        (
+            "Compaction",
+            EventKind::Compaction {
+                reason: "auto".to_owned(),
+                strategy: "rolling".to_owned(),
+                tokens_before: 1,
+                tokens_after: 1,
+                summary: Some("summary api_key=sk-cp005".to_owned()),
+                mode: None,
+                pivot_seq: None,
+            },
+            "sk-cp005",
+            WitnessExpect::Absent,
+        ),
+        (
+            "DreamFinished",
+            EventKind::DreamFinished {
+                ok: true,
+                summary: "reflection api_key=sk-df006".to_owned(),
+            },
+            "sk-df006",
+            WitnessExpect::Absent,
+        ),
+        (
+            "SubagentStart",
+            EventKind::SubagentStart {
+                agent_name: "audit-agent".to_owned(),
+                subagent_id: "sub-start-x".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+            "sub-start-x",
+            WitnessExpect::RoundTrip,
+        ),
+        (
+            "SubagentStop",
+            EventKind::SubagentStop {
+                subagent_id: "sub-stop-x".to_owned(),
+                ok: true,
+            },
+            "sub-stop-x",
+            WitnessExpect::RoundTrip,
+        ),
+        (
+            "SubagentUsage",
+            EventKind::SubagentUsage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+                rounds: 1,
+                duration_ms: 4,
+            },
+            "",
+            WitnessExpect::NonEmptyOnly,
+        ),
+        (
+            "SubagentCacheGuard",
+            EventKind::SubagentCacheGuard {
+                agent_name: "guard-agent".to_owned(),
+                previous: 1,
+                current: 2,
+            },
+            "guard-agent",
+            WitnessExpect::RoundTrip,
+        ),
+        (
+            "DreamStarted",
+            EventKind::DreamStarted {
+                trigger: "manual".to_owned(),
+            },
+            "manual",
+            WitnessExpect::RoundTrip,
+        ),
+        (
+            "MemorySaved",
+            EventKind::MemorySaved {
+                verb: "saved".to_owned(),
+                topics: vec!["topic-audit".to_owned()],
+            },
+            "topic-audit",
+            WitnessExpect::RoundTrip,
+        ),
+        (
+            "SkillToolDenied",
+            EventKind::SkillToolDenied {
+                call_id: "c-deny".to_owned(),
+                tool_name: "bash".to_owned(),
+                skill: "audit-skill".to_owned(),
+            },
+            "audit-skill",
+            WitnessExpect::RoundTrip,
+        ),
+    ]
+}
+
+/// The body of one named function, braces balanced. Same PATTERN as the
+/// rollout-side family guard's scanner, NOT a shared table (review F7,
+/// 批4c1): the two case lists look alike because they construct the same
+/// events, but they witness different faces — this one pins `project()`'s
+/// summary contract, rollout's pins its export-face redaction shapes.
+fn fn_body(source: &str, signature: &str) -> String {
+    let start = source
+        .find(signature)
+        .expect("{signature} must be present in the scanned source");
+    let open = source[start..].find('{').expect("body opens") + start;
+    let mut depth = 0usize;
+    for (offset, ch) in source[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return source[open..=open + offset].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the scanned function body has balanced braces by construction")
+}
+
+#[test]
+fn test_projection_covers_every_audit_family() {
+    // audit N-1 (批4c1): every family `is_audit_event` admits must have a
+    // BEHAVIORAL case above — a newly admitted family goes red here until
+    // its projection shape is witnessed on purpose (the catch-all arm in
+    // `project` would otherwise land it an EMPTY summary silently).
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let protocol_src = std::fs::read_to_string(manifest.join("../shadow-protocol/src/event.rs"))
+        .expect("protocol source reads");
+    let audit_body = fn_body(&protocol_src, "pub fn is_audit_event");
+    let mut families: Vec<String> = Vec::new();
+    let mut rest = audit_body.as_str();
+    while let Some(pos) = rest.find("Self::") {
+        let after = &rest[pos + "Self::".len()..];
+        let name: String = after
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect();
+        if !name.is_empty() && !families.iter().any(|seen| seen == &name) {
+            families.push(name);
+        }
+        rest = &rest[pos + "Self::".len()..];
+    }
+    assert!(
+        !families.is_empty(),
+        "the audit-family scan must not silently come up empty"
+    );
+    let covered = audit_family_cases();
+    let missing: Vec<&String> = families
+        .iter()
+        .filter(|family| !covered.iter().any(|(name, ..)| name == *family))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "audit families without a projection case: {missing:?}"
+    );
+}
+
+#[test]
+fn test_projection_family_summaries_nonempty_and_witnessed() {
+    // audit N-1 (批4c1): every audit family projects to a record with a
+    // NON-EMPTY summary honoring its body contract — free-text faces
+    // sanitize, export-edge bodies stay out, identifiers round-trip.
+    for (family, kind, witness, expect) in audit_family_cases() {
+        let record = project(&event(1, kind))
+            .unwrap_or_else(|| unreachable!("{family} must project to a record"));
+        assert!(
+            !record.summary.is_empty(),
+            "{family} must project a non-empty summary"
+        );
+        match expect {
+            WitnessExpect::Absent | WitnessExpect::Redacted => assert!(
+                !record.summary.contains(witness),
+                "{family} leaked its witness {witness}: {}",
+                record.summary
+            ),
+            WitnessExpect::RoundTrip => assert!(
+                record.summary.contains(witness),
+                "{family} must carry the identifier {witness}: {}",
+                record.summary
+            ),
+            WitnessExpect::NonEmptyOnly => {}
+        }
+    }
+}

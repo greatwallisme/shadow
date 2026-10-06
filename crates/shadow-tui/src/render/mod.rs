@@ -5484,7 +5484,7 @@ impl Renderer {
     /// qualifies (`QuestionView::preview_enabled`). The review page lists
     /// every question with its answer, warns about unanswered ones (a
     /// partial submission is legal), and offers the Submit/Cancel buttons.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one render pass per dialog page: nav bar, question rows, preview pane and review screen read as one layout script; splitting would hide the row/number co-indexing"
     )]
@@ -6747,8 +6747,6 @@ fn truncate_to_width(text: &str, max_cells: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::{Position, Rect};
@@ -7884,24 +7882,25 @@ mod tests {
     }
 
     #[test]
-    fn test_cold_start_to_first_frame() {
+    fn test_first_frame_renders_cold_model() {
+        // tui TU-3 (批4c1): renamed from test_cold_start_to_first_frame —
+        // the TestBackend single-frame timer never measured a release-binary
+        // cold start, so the 300ms claim was an impostor. The startup-timing
+        // face belongs to the resource-gate/soak profile (contract 233);
+        // this unit test pins what it actually drives: a cold model renders
+        // a correct first frame.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "cold start"));
 
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
-        let start = Instant::now();
         terminal
             .draw(|frame| renderer.draw(frame, &mut model))
             .expect("first frame renders");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "first frame took {elapsed:?}, expected under 300ms"
-        );
         let text = text_content(&buffer_lines(terminal.backend().buffer()));
         assert!(text.contains("cold start"));
+        assert!(text.contains("shadow"), "the header band renders");
     }
 
     #[test]
@@ -8170,11 +8169,12 @@ mod tests {
     }
 
     #[test]
-    fn test_exit_restores_terminal() {
-        // The render layer itself must never leave a terminal in raw mode or on
-        // the alternate screen; that lifecycle lives in `env`, verified there.
-        // This test pins the contract: rendering does not panic or mutate the
-        // model (a pure projection), so a client can always tear down cleanly.
+    fn test_render_is_pure_projection() {
+        // tui TU-3 (批4c1): renamed from test_exit_restores_terminal — the
+        // raw-mode/alternate-screen restore face lives in the env lifecycle
+        // (`test_exit_restores_raw_mode`, contract 011); this test pins the
+        // render layer's own contract: a pure projection that neither panics
+        // nor mutates the model, so any client can tear down cleanly.
         let mut model = Model::new();
         model.apply(turn_started());
         let before = model.clone();
@@ -8213,9 +8213,12 @@ mod tests {
     }
 
     #[test]
-    fn test_pty_end_to_end_render() {
-        // Hermetic PTY proxy: drive the same render pipeline through the real
-        // crossterm backend into a byte buffer and assert the ANSI output.
+    fn test_crossterm_backend_ansi_stream() {
+        // tui TU-3 (批4c1): renamed from test_pty_end_to_end_render — this
+        // drives the REAL crossterm backend into an in-process byte buffer,
+        // not a PTY and not a spawned binary (that face is
+        // `test_pty_e2e_session_scripted_keys`, shadow-cli tests/pty_e2e.rs,
+        // bound by contract 131). The ANSI-stream assertions stay the same.
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "pty output"));
@@ -8484,7 +8487,11 @@ mod tests {
     #[test]
     fn test_no_separate_tools_pane_structural() {
         // Structural guard (contract 151): the draw layout is six areas and
-        // the side-pane tool renderer is gone for good.
+        // the side-pane tool renderer is gone for good. (tui TU-8, 批4c1:
+        // the Constraint::Length count is scoped to the ONE band-stack
+        // constructor `draw` instead of the whole production source — a
+        // whole-file count broke on any unrelated constraint elsewhere and
+        // pinned nothing about the layout it meant to pin.)
         let source = include_str!("mod.rs");
         let prod = source
             .split("\n#[cfg(test)]\nmod tests")
@@ -8498,10 +8505,37 @@ mod tests {
             !prod.contains("fn tool_lines"),
             "the side-pane tool renderer must not return"
         );
+        // The band stack lives in `Renderer::draw`; scope the count to its
+        // body via brace matching so the number pins THIS layout only.
+        // Known limitation (review L4, 批4c1): the brace matcher does not
+        // skip string literals — an unbalanced brace inside a `draw`-local
+        // string would truncate the scan. The missing-marker `expect` makes
+        // that failure loud, not silent.
+        let marker = "pub fn draw(&self, frame: &mut Frame, model: &mut Model) {";
+        let start = prod
+            .find(marker)
+            .expect("the draw band-stack constructor is present");
+        let open = prod[start..].find('{').expect("body opens") + start;
+        let mut depth = 0usize;
+        let mut end = open;
+        for (offset, ch) in prod[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let draw_body = &prod[start..=end];
         assert_eq!(
-            prod.matches("Constraint::Length").count(),
+            draw_body.matches("Constraint::Length").count(),
             10,
-            "ten-area layout (contract 223 added the queued-preview row to the nine-area band stack)"
+            "ten-area layout in draw (contract 223 added the queued-preview row to the nine-area band stack)"
         );
     }
 
@@ -8984,12 +9018,14 @@ mod tests {
     }
 
     #[test]
-    fn test_dialog_text_sanitized() {
+    fn test_approval_dialog_renders_text_as_data() {
         // The view presents the evaluated text as data (033 + 153/169): the
         // loop injects the park-signal tuple verbatim and the pane wraps it —
         // the singleline guarantee is enforced at the EVENT SOURCE (the core
         // flattens control characters before emitting), so a well-formed
-        // signal can never forge a multi-line approval display.
+        // signal can never forge a multi-line approval display. (tui TU-9,
+        // 批4c1: renamed from test_dialog_text_sanitized — the TUI layer
+        // never sanitizes, and the assertions pin verbatim presentation.)
         let mut model = Model::new();
         model.approval = Some(ApprovalDialog {
             permission_kind: "shell".to_owned(),

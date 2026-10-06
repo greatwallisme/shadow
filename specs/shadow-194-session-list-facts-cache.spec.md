@@ -162,6 +162,18 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   当 调用 session_summaries
   那么 该会话以携带 `degraded` 原因 corrupt 的条目出现且不中断其余会话列举
 
+场景: header 行不可解析的会话呈现 corrupt 降级行（2026-10-06 批4c1 N-5 修订新增）
+  测试:
+    过滤: test_unparseable_header_degrades_its_row
+    层级: 单元
+  假设 会话文件首行（header）为无法解析的 JSON
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 corrupt 的降级行出现（身份=文件 stem，其余字段取 stamp 兜底），
+    不再静默消失；文件 IO 失败（读取窗口内被删/无权限）仍走跳过语义——打不开的文件
+    不是损坏会话（[194 修订 2026-10-06 批4c1，第三方复审 rollout N-5 用户定夺 a + 评审
+    C4] 本合约意图「从静默剔除改为降级行显式呈现」随伸到 header 面；Io 与 Corrupt
+    分流系评审 C4，防 readdir-读窗口竞态出幽灵行）
+
 场景: 版本过新会话呈现 too-new 降级行并注记原因（2026-09-28 RO-9 修订新增）
   测试:
     过滤: test_list_face_too_new_degraded_row_reason

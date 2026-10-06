@@ -76,12 +76,15 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   现全局 ~/.shadow/agents/ 与项目 .shadow/agents/ 两层，产出
   SubagentSpec 清单——AgentDefinition → SubagentSpec 桥面（含
   name/tools→allowed_tools/disallowedTools→disallowed_tools/permissionMode
-  /effort/maxTurns/mcpServers→required_mcp_servers 字段映射）落
+  /maxTurns/mcpServers→required_mcp_servers 字段映射）落
   shadow-core（spec_from_agent_definition + merge_agent_specs 单一碰撞
   点，core 增 shadow-agents 依赖，依赖方向 agents→core 自下而上合法）；
   内建 spec（general-purpose）同名优先、自定义定义被忽略并启动警告；
   frontmatter 校验错误单条警告跳过、合法者照常注册；agents 面无独立开关
   （默认常开）
+  [164 修订 2026-10-06 批4c1，第三方复审 agents NA-8] 映射清单去 `/effort`——
+  AgentDefinition→SubagentSpec 桥面从无 effort 映射（effort 请求参数面属
+  134~139 配置链，非 agent frontmatter 字段），原清单笔误
 - [164 评审修订] agents 信任门（F2）：项目 .shadow/agents/ 仅受信项目读
   取（trusted=false 跳过该源），全局层恒读——定义配置子代理权限门控
   （permissionMode/tools），属项目层本不得设置的行为面，与 159/171 信任

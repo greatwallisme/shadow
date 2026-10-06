@@ -302,6 +302,17 @@ impl CacheDiagnostics {
 /// function.
 #[must_use]
 pub fn restore_cache_diagnostics(events: &[Event]) -> CacheDiagnostics {
+    // DIAG-11 (批4c1) order contract, made explicit: every scan below — the
+    // tail drain keeping the NEWEST `CACHE_WINDOW_MAX` records, the reverse
+    // `find_map` reading the LAST usage seq, and the `events[..index]`
+    // pre-compaction projection — assumes the slice is the append-order
+    // session tail (non-decreasing `seq`). The replay callers feed a rollout
+    // JSONL tail in file order, which satisfies this; a shuffled slice would
+    // silently derive a wrong window and a wrong post-compact attribution.
+    debug_assert!(
+        events.windows(2).all(|pair| pair[0].seq <= pair[1].seq),
+        "restore_cache_diagnostics requires append-ordered events (non-decreasing seq)"
+    );
     let mut records: Vec<TurnUsage> = events
         .iter()
         .filter_map(|event| match &event.kind {

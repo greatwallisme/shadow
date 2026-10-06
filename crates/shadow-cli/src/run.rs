@@ -4474,6 +4474,50 @@ pub(crate) async fn run_exit_dream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_agent_tool_name_warning_reported() {
+        // AG-3 (agents NA-7, 批4c1): the assembly-point single source flags
+        // agent definitions naming tools that match nothing in the final
+        // registry — one warning shape for `tools` (the child would lack
+        // the tool) and one for `disallowedTools` (nothing is denied).
+        let registry = builtin_registry();
+        let spec = shadow_core::subagent::SubagentSpec {
+            name: "scout".to_owned(),
+            description: String::new(),
+            allowed_tools: vec!["bash".to_owned(), "no_such_tool".to_owned()],
+            disallowed_tools: vec!["also_missing".to_owned()],
+            permission_mode: "ask".to_owned(),
+            required_mcp_servers: Vec::new(),
+            max_turns: None,
+            system_prompt: None,
+        };
+        let warnings = super::agent_tool_warnings(std::slice::from_ref(&spec), &registry);
+        assert_eq!(
+            warnings.len(),
+            2,
+            "one warning per unknown tool face: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("agent `scout`")
+                && warnings[0].contains("no_such_tool")
+                && warnings[0].contains("no such tool"),
+            "the tools face names agent and tool: {:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("also_missing") && warnings[1].contains("nothing is denied"),
+            "the disallowedTools face says the denial is void: {:?}",
+            warnings[1]
+        );
+        // A fully-known spec stays silent.
+        let known = shadow_core::subagent::SubagentSpec {
+            allowed_tools: vec!["bash".to_owned()],
+            disallowed_tools: Vec::new(),
+            ..spec
+        };
+        assert!(super::agent_tool_warnings(std::slice::from_ref(&known), &registry).is_empty());
+    }
+
     #[tokio::test]
     async fn test_debug_config_reload_summary() {
         // Contract 191 (option A): a shadow.toml key-level change forwards
