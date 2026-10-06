@@ -18908,7 +18908,7 @@ mod tests {
             .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
             .collect();
         std::fs::write(recaller.store().index_path(), lines.join("\n")).expect("write");
-        let warning = shadow_core::memory::memory_layer_truncation_warning(recaller.store());
+        let warning = shadow_core::memory::memory_layer_with_truncation(recaller.store()).warning;
         assert!(
             warning.is_some_and(|w| w.contains("210 lines (limit: 200)")),
             "the truncation warning fires for the over-cap index"

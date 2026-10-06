@@ -6,7 +6,7 @@
 //! stays reserved for data (JSON, pipes, SDK payloads).
 
 use std::fmt::Debug;
-use std::io::{self, IsTerminal as _, Write};
+use std::io::{self, IsTerminal as _};
 
 mod keyboard;
 mod lifecycle;
@@ -182,71 +182,9 @@ impl TermContext {
     }
 }
 
-/// Routes output: data to stdout, interactive/progress output to stderr.
-///
-/// The contract that interactive output never pollutes stdout is enforced by
-/// the sink types: embedders may substitute any `Write` (buffers in tests,
-/// files in headless deployments) while the routing logic stays identical.
-#[derive(Debug)]
-pub struct OutputRouter<D: Write + Debug, I: Write + Debug> {
-    stdout: D,
-    stderr: I,
-}
-
-impl OutputRouter<io::Stdout, io::Stderr> {
-    /// Routes to the real process stdout and stderr.
-    #[must_use]
-    pub fn from_process() -> Self {
-        Self {
-            stdout: io::stdout(),
-            stderr: io::stderr(),
-        }
-    }
-}
-
-impl<D: Write + Debug, I: Write + Debug> OutputRouter<D, I> {
-    /// Routes data to `stdout` and interactive output to `stderr`.
-    #[must_use]
-    pub const fn new(stdout: D, stderr: I) -> Self {
-        Self { stdout, stderr }
-    }
-
-    /// Writes data output to the stdout sink.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error when the stdout sink cannot be written.
-    pub fn write_data(&mut self, text: &str) -> io::Result<()> {
-        self.stdout.write_all(text.as_bytes())
-    }
-
-    /// Writes interactive or progress output to the stderr sink.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error when the stderr sink cannot be written.
-    pub fn write_status(&mut self, text: &str) -> io::Result<()> {
-        self.stderr.write_all(text.as_bytes())
-    }
-
-    /// Writes a plain-text status line (with trailing newline) to stderr.
-    ///
-    /// Used by the `TERM=dumb` / headless degrade paths where ANSI control
-    /// sequences must never reach the terminal. The text is written verbatim,
-    /// so callers must not embed escape sequences.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error when the stderr sink cannot be written.
-    pub fn print_status(&mut self, line: &str) -> io::Result<()> {
-        self.write_status(line)?;
-        self.write_status("\n")
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ColorMode, Mode, OutputRouter, TermContext};
+    use super::{ColorMode, Mode, TermContext};
 
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -270,10 +208,6 @@ mod tests {
             in_tmux,
             in_screen,
         )
-    }
-
-    fn router() -> OutputRouter<Vec<u8>, Vec<u8>> {
-        OutputRouter::new(Vec::new(), Vec::new())
     }
 
     #[test]
@@ -322,39 +256,6 @@ mod tests {
         assert_eq!(env.mode(), Mode::Plain);
         assert_eq!(env.color_mode(), ColorMode::None);
         assert!(!env.use_color());
-
-        let mut router = router();
-        router
-            .print_status("shadow: tui disabled (TERM=dumb)")
-            .expect("status written");
-        assert!(
-            router.stdout.is_empty(),
-            "stdout must stay empty in degrade mode"
-        );
-        let status = String::from_utf8(router.stderr).expect("status is utf8");
-        assert_eq!(status, "shadow: tui disabled (TERM=dumb)\n");
-        assert!(
-            !status.contains('\u{1b}'),
-            "degraded output must not contain ANSI escapes"
-        );
-    }
-
-    #[test]
-    fn test_interactive_output_on_stderr() {
-        let mut router = router();
-        router.write_data("{\"seq\":1}\n").expect("data written");
-        router
-            .print_status("progress: 1/2")
-            .expect("status written");
-
-        let data = String::from_utf8(router.stdout).expect("data is utf8");
-        let status = String::from_utf8(router.stderr).expect("status is utf8");
-        assert_eq!(data, "{\"seq\":1}\n");
-        assert_eq!(status, "progress: 1/2\n");
-        assert!(
-            !data.contains("progress"),
-            "stdout must not carry interactive text"
-        );
     }
 
     #[test]

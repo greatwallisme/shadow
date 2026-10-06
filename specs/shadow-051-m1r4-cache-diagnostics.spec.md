@@ -20,6 +20,9 @@ estimate: 1d
 
 - compaction 通知接线：AgentLoop 暴露可变路径（`notify_compaction` 回调或 `mark_post_compact` 转发），
   压缩后下一轮 `TurnUsage.is_post_compact = true`；稳态统计（diagnostics/mod.rs:182,207 过滤）将其排除
+  [2026-10-06 批4a DIAG-5 落定] 生产面取 `mark_post_compact` 转发臂；
+  `notify_compaction`/`CacheDiagnosticsPrefix` 公有第二入口退役（027 场景
+  同批改绑生产面判别）。
 - `prefix_fingerprint` 字段语义修正：`system_prompt` 只哈希系统提示字节（不含 schema），`tool_schema` 独立哈希 schema，
   消除两个字段的字节冗余；`attribute` 检查顺序保证 schema 变化命中 `ToolChanged` 分支
 - 会话内容漂移可观测：`prefix_fingerprint`（或新增字段）覆盖会话摘要（如最近一条消息字节或会话 token 计数），

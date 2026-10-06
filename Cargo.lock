@@ -3427,9 +3427,7 @@ name = "shadow-provider"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "chrono",
  "futures",
- "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -3438,7 +3436,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3477,9 +3474,6 @@ dependencies = [
 name = "shadow-sanitize"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "serde",
- "serde_json",
  "shadow-execpolicy",
  "shadow-protocol",
 ]
@@ -3488,7 +3482,6 @@ dependencies = [
 name = "shadow-sdk"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "serde",
  "serde_json",
  "shadow-config",
@@ -3516,7 +3509,6 @@ dependencies = [
  "shadow-audit",
  "shadow-core",
  "shadow-execpolicy",
- "shadow-memory",
  "shadow-protocol",
  "shadow-provider",
  "shadow-rollout",
@@ -3536,8 +3528,6 @@ version = "0.1.0"
 dependencies = [
  "glob",
  "ignore",
- "serde",
- "serde_json",
  "shadow-frontmatter",
  "shadow-protocol",
  "thiserror 1.0.69",
@@ -3568,13 +3558,11 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "ratatui",
- "serde",
  "serde_json",
  "shadow-core",
  "shadow-protocol",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
  "unicode-width 0.2.0",
  "vt100",
 ]

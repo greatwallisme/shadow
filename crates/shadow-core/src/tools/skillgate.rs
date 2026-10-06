@@ -17,7 +17,7 @@
 //! consults [`SkillGateState::allows`] at the same place unknown tools are
 //! refused — no tool checks the whitelist itself.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// One discovered skill, reduced to the fields the activation boundary
 /// reads. The CLI bridges `shadow_skills::Skill` into this record at
@@ -175,17 +175,11 @@ pub fn normalize_path(path: &Path, cwd: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     };
-    let mut out = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    // 2026-10-06 批4a NEW-7: the lexical-clean loop is single-sourced on
+    // shadow-protocol::pathing::lexically_normalize (the hand-rolled twin
+    // shared its semantics — dot dropped, parent popped, never past root —
+    // but drifted the moment someone edited either copy).
+    shadow_protocol::pathing::lexically_normalize(&absolute)
 }
 
 /// The activation comparison for two lexically normalized paths: byte

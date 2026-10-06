@@ -4,7 +4,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 use crate::{McpClient, McpErrorKind, McpServerConfig};
-use shadow_protocol::EventKind;
 use shadow_sanitize::EXTERNAL_DATA_BOUNDARY;
 
 #[test]
@@ -46,11 +45,13 @@ async fn test_mcp_connect_failure() {
         McpErrorKind::Transport,
         "connect failure is a transport error: {error}"
     );
-    // The error maps to a session `error` event (contract 012 事件流).
-    let event = error.event_kind();
-    assert!(
-        matches!(&event, EventKind::Error { kind, .. } if kind == "mcp_transport"),
-        "maps to a session error event: {event:?}"
+    // 2026-10-06 批4a MF-6: McpError::event_kind retired — the session
+    // error event face is McpWiringWarning::event_kind (MC-4); the kind
+    // label still rides the McpErrorKind::event_name single source.
+    assert_eq!(
+        error.kind().event_name(),
+        "mcp_transport",
+        "the session error label is single-sourced on the kind"
     );
 }
 

@@ -94,9 +94,14 @@ fn test_audit_export() {
             },
         ),
     ];
-    let exported = AuditLog::export(&events).expect("export succeeds");
+    // 2026-10-06 批4a N-4/N-5 + review B1: `export_bytes` is the ONE
+    // string-assembly face (records only, every line newline-terminated);
+    // the String-form export twin was retired with this batch.
+    let exported =
+        String::from_utf8(AuditLog::export_bytes(&events).expect("bytes")).expect("utf8 records");
     let lines: Vec<&str> = exported.lines().collect();
     assert_eq!(lines.len(), 3);
+    assert!(exported.ends_with('\n'), "trailing newline present");
     assert!(lines.iter().any(|l| l.contains("user_prompt")));
     assert!(lines.iter().any(|l| l.contains("tool_call")));
     assert!(lines.iter().any(|l| l.contains("permission_denied")));

@@ -151,8 +151,11 @@ pub fn classify(c: char) -> Option<(&'static str, &'static str)> {
 }
 
 /// Scans text and returns the findings without producing sanitized output.
+/// Crate-internal scan face — the public surface is [`strip_invisible`]'s
+/// `Report.findings` (the re-exported standalone scan had no production
+/// consumer, review NEW-6 batch 4a).
 #[must_use]
-pub fn invisible_findings(text: &str) -> Vec<Finding> {
+fn invisible_findings(text: &str) -> Vec<Finding> {
     let mut order: Vec<(&'static str, &'static str, usize)> = Vec::new();
     for c in text.chars() {
         if let Some((label, detail)) = classify(c) {

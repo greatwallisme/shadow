@@ -9,7 +9,7 @@ use super::{
     CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
     SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
     estimate_tokens_messages, is_compacted_marker, keep_region, keep_region_count,
-    notify_compaction, session_summary_path, summary_message, truncate_tokens,
+    session_summary_path, summary_message, truncate_tokens,
 };
 use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
@@ -299,7 +299,7 @@ fn test_image_message_immutable_in_history() {
 }
 
 #[test]
-fn test_notify_compaction_provider_switch_not_mislabeled() {
+fn test_mark_post_compact_provider_switch_not_mislabeled() {
     // Compaction on model A, first turn after on model B: B's cold cache is a
     // ModelChanged miss, NOT a post-compaction exclusion — the exclusion must
     // stay pending for A's re-warm when the session switches back.
@@ -325,7 +325,7 @@ fn test_notify_compaction_provider_switch_not_mislabeled() {
         at: now,
         prefix: prefix_a.clone(),
     });
-    notify_compaction(&mut diagnostics, &prefix_a);
+    diagnostics.mark_post_compact(&prefix_a);
     // The provider-switch turn must NOT consume the exclusion.
     diagnostics.record(TurnUsage {
         turn_id: "turn-2".to_owned(),
@@ -359,7 +359,7 @@ fn test_notify_compaction_provider_switch_not_mislabeled() {
 }
 
 #[test]
-fn test_notify_compaction_reset() {
+fn test_mark_post_compact_resets_cache_baseline() {
     let mut diagnostics = CacheDiagnostics::new();
     let now = Utc::now();
     let fingerprint = crate::diagnostics::PrefixFingerprint {
@@ -378,7 +378,7 @@ fn test_notify_compaction_reset() {
         at: now,
         prefix: fingerprint.clone(),
     });
-    notify_compaction(&mut diagnostics, &fingerprint);
+    diagnostics.mark_post_compact(&fingerprint);
     // The pre-compaction turn already ran as a normal steady turn: it stays
     // in the steady window...
     assert!(

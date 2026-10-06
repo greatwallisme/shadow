@@ -29,12 +29,6 @@ impl AgentRegistry {
         self.agents.keys().map(String::as_str)
     }
 
-    /// The number of registered agents.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.agents.len()
-    }
-
     /// True when no agents are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {

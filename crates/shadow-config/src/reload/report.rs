@@ -7,8 +7,6 @@ pub enum ReloadKind {
     Skill,
     /// A custom agent definition.
     Agent,
-    /// A plugin.
-    Plugin,
     /// A `shadow.toml` settings key.
     Settings,
     /// A `shadow.toml` permission key.
@@ -80,7 +78,7 @@ impl ReloadReport {
         self.changes.iter().any(|change| {
             matches!(
                 change.kind,
-                ReloadKind::Skill | ReloadKind::Agent | ReloadKind::Plugin | ReloadKind::Settings
+                ReloadKind::Skill | ReloadKind::Agent | ReloadKind::Settings
             )
         })
     }
@@ -121,7 +119,6 @@ impl ReloadReport {
         let parts: Vec<String> = [
             detail(ReloadKind::Skill, "skills"),
             detail(ReloadKind::Agent, "agents"),
-            detail(ReloadKind::Plugin, "plugins"),
             detail(ReloadKind::Settings, "settings"),
             detail(ReloadKind::Permission, "permissions"),
             detail(ReloadKind::Hook, "hooks"),

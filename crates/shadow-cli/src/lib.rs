@@ -818,7 +818,6 @@ pub(crate) async fn sandbox_gate(
             .map(std::path::PathBuf::from)
             .collect(),
         image: config.get_str("sandbox.image").map(str::to_owned),
-        no_approve: bool::default(),
     };
     let sandbox = shadow_sandbox::Sandbox::init(sandbox_config)
         .await

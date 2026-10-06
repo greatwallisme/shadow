@@ -219,6 +219,38 @@ fn test_run_json_structured_output() {
 }
 
 #[test]
+fn test_interactive_degrade_goes_to_stderr_without_ansi() {
+    // 2026-10-06 批4a review A4 (spec 011 TU-2): with the OutputRouter unit
+    // tests retired, the degrade face's invariant — interactive-degraded
+    // text on stderr, stdout stays EMPTY, zero ANSI escapes — is pinned at
+    // the production entry: a terminal-less run with TERM=dumb must refuse
+    // on stderr and never print an escape sequence to stdout.
+    let (dir, _guard) = temp_root();
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("shadow spawns");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.trim().is_empty(),
+        "degraded stdout stays empty: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("interactive mode requires a terminal"),
+        "the degrade notice lands on stderr: {stderr:?}"
+    );
+    assert!(
+        !stdout.contains('\u{1b}') && !stderr.contains('\u{1b}'),
+        "TERM=dumb degrade must not emit ANSI escapes"
+    );
+}
+
+#[test]
 fn test_run_debug_stderr_output() {
     // Contract 191: `run --debug` prints each trace row on stderr (the
     // `debug <category> ...` line family) while stdout stays data-only.

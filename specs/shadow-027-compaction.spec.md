@@ -308,10 +308,10 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
 
 场景: 压缩后缓存基线重置
   测试:
-    过滤: test_notify_compaction_reset
+    过滤: test_mark_post_compact_resets_cache_baseline
     层级: 单元
   假设 压缩完成
-  当 经 `notifyCompaction` 重置缓存基线
+  当 经 `mark_post_compact` 重置缓存基线
   那么 合法降幅不被误报为破缓存
 
 场景: 压缩后文件状态保留

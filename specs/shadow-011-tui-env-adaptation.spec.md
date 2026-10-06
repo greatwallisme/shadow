@@ -14,7 +14,13 @@ satisfies: [REQ-SHADOW-009]
 ## 已定决策
 
 - TTY 检测：stdin/stdout 用 `IsTerminal`，非终端自动降级 headless 或提示
-- 交互输出走 `stderr`，stdout 保留数据
+- 交互输出走 `stderr`，stdout 保留数据 [2026-10-06 批4a TU-2 归真] 语义
+  面=非 JSON 模式会话（run/rpc headless）：数据走 stdout、进度/诊断走
+  stderr；TUI 交互面渲染主屏（备援屏独占 stdout），诊断经 err_out 分流。
+  生产零消费者的 OutputRouter 死面退役，场景改绑生产面判别
+  `test_run_debug_stderr_output`；降级面（非 tty/TERM=dumb）另钉
+  `test_interactive_degrade_goes_to_stderr_without_ansi`（stdout 空、
+  stderr 携降级提示、零 ANSI——评审 A4 补被退役单测盖过的真缺口）。
 - `TERM=dumb` 或空 → 纯文本降级禁用 ANSI
 - `NO_COLOR` → 全局禁用颜色
 - 颜色协商：`COLORTERM=truecolor` → truecolor；`TERM=xterm-256color/tmux/screen` → 256；否则 16/无
@@ -55,7 +61,7 @@ satisfies: [REQ-SHADOW-009]
 
 场景: 交互输出走 stderr
   测试:
-    过滤: test_interactive_output_on_stderr
+    过滤: test_run_debug_stderr_output
     层级: 集成
   假设 一次非 JSON 模式的会话
   当 捕获 `stderr` 与 stdout

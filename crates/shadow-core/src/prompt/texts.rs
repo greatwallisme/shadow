@@ -237,12 +237,12 @@ mod tests {
             "shadow-cli/src/lib.rs",
             "SAMPLE_CONFIG operator config-doc comments, not model-visible",
         ),
-        // Contract-131 one-shot human-review preview scenes (terminal ASCII
-        // frames rendered by TestBackend; preview_report has no production
-        // caller and nothing there reaches the model context).
+        // Operator-facing elision-row docs and revision comments (the
+        // contract-131 preview scenes retired in batch 4a; nothing here is
+        // model-visible prompt text).
         (
             "shadow-tui/src/render/mod.rs",
-            "131 human-review preview scenes, not model-visible",
+            "operator-facing elision docs/comments, not model-visible",
         ),
     ];
 

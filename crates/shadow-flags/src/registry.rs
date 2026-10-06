@@ -145,6 +145,11 @@ pub enum FlagWiring {
 /// (the catalogue guard test pins it), the cli-side source scan pins the
 /// production literal readers onto this ledger in both directions, and a
 /// flag outside this list flips as a no-op — `render` says so.
+/// `Live` currently has NO carrier in this table (review NF-7 batch 4a):
+/// it stays because contract 221 declares the three-arm annotation
+/// vocabulary (`live-wired names need no annotation`); the arms are all
+/// pinned by the in-module wiring_note test so a future carrier cannot
+/// silently break the note shape.
 pub const WIRED_FLAGS: [(&str, FlagWiring); 1] = [("experimental_lua", FlagWiring::AtStartup)];
 
 /// The `render` / `apply` annotation for one catalogue flag: unwired names
@@ -153,6 +158,10 @@ pub const WIRED_FLAGS: [(&str, FlagWiring); 1] = [("experimental_lua", FlagWirin
 fn wiring_note(name: &str) -> &'static str {
     match WIRED_FLAGS.iter().find(|(wired, _)| *wired == name) {
         Some((_, FlagWiring::AtStartup)) => " (takes effect next session)",
+        // The `Live` arm (review NF-7 batch 4a) is reserved by contract 221
+        // and has NO carrier today; it shares the None body, so it cannot
+        // be tested independently — the pin below covers the reachable
+        // arms and the exhaustive match covers the reserved one.
         Some((_, FlagWiring::Live)) | None => "",
     }
 }
@@ -406,10 +415,30 @@ mod tests {
 
     use super::{
         ExperimentalCommand, FlagDefinition, FlagError, FlagRegistry, FlagState, WIRED_FLAGS,
+        wiring_note,
     };
 
     fn fixed_now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn test_wiring_note_arms_pinned() {
+        // 2026-10-06 批4a NF-7 (review B2 shape): the reachable arms are
+        // pinned through the production function; the reserved `Live` arm
+        // shares the `None` body and is covered by the exhaustive match,
+        // not by a synthetic-table test that could never fail
+        // independently.
+        assert_eq!(
+            wiring_note("experimental_lua"),
+            " (takes effect next session)",
+            "startup-wired names annotate"
+        );
+        assert_eq!(
+            wiring_note("not_a_real_flag"),
+            "",
+            "unwired names carry no note on apply"
+        );
     }
 
     #[test]

@@ -100,16 +100,4 @@ impl McpError {
             | Self::Handshake { server, .. } => server,
         }
     }
-
-    /// Maps the error to a session `error` event kind (contract 012 事件流).
-    /// The production emission point is the wiring face
-    /// ([`crate::McpWiringWarning::event_kind`], review finding MC-4);
-    /// both ride the same [`McpErrorKind::event_name`] single source.
-    #[must_use]
-    pub fn event_kind(&self) -> shadow_protocol::EventKind {
-        shadow_protocol::EventKind::Error {
-            kind: self.kind().event_name().to_owned(),
-            message: self.to_string(),
-        }
-    }
 }

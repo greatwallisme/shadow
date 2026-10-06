@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 
 use ratatui::Frame;
-use ratatui::Terminal;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -101,7 +100,20 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
     let mut found = false;
     // Mirrors `Renderer::input_lines` chunk-for-chunk: same splitter, same
     // prefix-budget on the very first row — the projection cannot drift.
-    'outer: for logical in prompt.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+    // 2026-10-06 批4a TU-5 bug fix (review A1): `caret` is a byte offset
+    // into the RAW buffer while the walk splits the CR-normalized text —
+    // bracketed paste lands CRLF verbatim, so every preceding `\r` skewed
+    // all later offsets. Map once into normalized coordinates (normalized
+    // = raw minus every `\r`); the walk itself charges one `\n` per
+    // logical-row crossing (the first-round half of the same fix).
+    let normalized = prompt.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_clamped = &prompt[..caret.min(prompt.len())];
+    let mut target = caret.min(prompt.len()) - raw_clamped.matches('\r').count();
+    target = target.min(normalized.len());
+    'outer: for (line_index, logical) in normalized.split('\n').enumerate() {
+        if line_index > 0 {
+            consumed += 1; // the `\n` between logical rows
+        }
         let mut remaining = logical;
         loop {
             let budget = if consumed == 0 {
@@ -112,8 +124,8 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
                 max_cells
             };
             let chunk = wrap_cells_prefix(remaining, budget);
-            if caret <= consumed + chunk.len() {
-                let within = &remaining[..caret - consumed];
+            if target <= consumed + chunk.len() {
+                let within = &remaining[..target - consumed];
                 let cells: u16 = within
                     .chars()
                     .map(|ch| {
@@ -135,9 +147,12 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
         }
     }
     if !found {
-        // Caret at the very end of a trailing empty row (e.g. after a final
-        // newline): park it on the last rendered row.
-        row = row.saturating_sub(0);
+        // 2026-10-06 批4a (review A2): defensive arm — currently unreachable
+        // because `target` is clamped into the normalized range above (an
+        // out-of-range caret resolves at end-of-text); kept as the bound,
+        // parking on the LAST walked row (the old `saturating_sub(0)` no-op
+        // would have rendered one row below the text at column 0).
+        row = row.saturating_sub(1);
         col = 0;
     }
     let x = (input.x + col).min(input.x + input.width - 1);
@@ -4240,160 +4255,10 @@ const HELP_ROWS: [&str; 5] = [
 
 /// A fixed preview timestamp (the scenes are deterministic enough for a
 /// review deliverable; the fallback keeps it total without unwraps).
+/// Test-module helper only since the 131 preview-report retirement (4a).
+#[cfg(test)]
 fn preview_ts() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap_or_else(chrono::Utc::now)
-}
-
-/// Renders the full-scene preview report (contract 131): every golden scene
-/// family as an ASCII frame, the one-shot human review deliverable. Each
-/// frame is produced by the same [`Renderer::draw`] the interactive loop
-/// uses, so the preview IS the design — any mismatch is a golden test gap.
-#[must_use]
-pub fn preview_report() -> String {
-    use std::fmt::Write as _;
-
-    use ratatui::backend::TestBackend;
-    let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
-    let mut report = String::new();
-    let scenes: [(&str, Model); 6] = [
-        ("header", preview_scene_header()),
-        ("user block", preview_scene_user()),
-        ("markdown", preview_scene_markdown()),
-        ("tool", preview_scene_tool()),
-        ("stats", preview_scene_stats()),
-        ("input", preview_scene_input()),
-    ];
-    for (name, mut model) in scenes {
-        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("test terminal");
-        terminal
-            .draw(|frame| renderer.draw(frame, &mut model))
-            .expect("draw");
-        let _ = writeln!(report, "=== {name} ===");
-        let width = terminal.backend().buffer().area.width as usize;
-        for row in terminal.backend().buffer().content.chunks(width) {
-            let text: String = row.iter().map(ratatui::buffer::Cell::symbol).collect();
-            report.push_str(text.trim_end());
-            report.push('\n');
-        }
-    }
-    report
-}
-
-/// Preview scene: the one-line header with the animated indicator.
-fn preview_scene_header() -> Model {
-    let mut model = Model::new();
-    model.apply(Event {
-        seq: 1,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::TurnStarted {
-            model: "deepseek-v4-flash".to_owned(),
-            provider: "deepseek".to_owned(),
-        },
-        origin: None,
-    });
-    model.activity = Activity {
-        running: true,
-        streaming: true,
-        tick: 0,
-        elapsed_secs: 12,
-        ..Activity::idle()
-    };
-    model
-}
-
-/// Preview scene: the dark user block.
-fn preview_scene_user() -> Model {
-    let mut model = Model::new();
-    model.apply(Event {
-        seq: 2,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::UserPrompt {
-            text: "检查仓库状态".to_owned(),
-            images: Vec::new(),
-        },
-        origin: None,
-    });
-    model
-}
-
-/// Preview scene: markdown assistant output.
-fn preview_scene_markdown() -> Model {
-    let mut model = Model::new();
-    model.apply(Event {
-        seq: 3,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::TextDelta {
-            index: 0,
-            text: "# 状态\n\n- `git status` 有 2 个改动\n- **需要提交**\n".to_owned(),
-        },
-        origin: None,
-    });
-    model
-}
-
-/// Preview scene: the three-state tool card.
-fn preview_scene_tool() -> Model {
-    let mut model = Model::new();
-    model.apply(Event {
-        seq: 4,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::ToolCall {
-            call_id: "call_1".to_owned(),
-            tool_name: "bash".to_owned(),
-            arguments: serde_json::json!({ "command": "git status" }),
-        },
-        origin: None,
-    });
-    model.apply(Event {
-        seq: 5,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::ToolResult {
-            duration_ms: None,
-            call_id: "call_1".to_owned(),
-            ok: true,
-            tool_name: Some("bash".to_owned()),
-            budget_kind: None,
-            reference: ToolResultRef::Inline(" M crates/shadow-tui/src/render/mod.rs\n".to_owned()),
-        },
-        origin: None,
-    });
-    model
-}
-
-/// Preview scene: the stats footer.
-fn preview_scene_stats() -> Model {
-    let mut model = Model::new();
-    model.apply(Event {
-        seq: 6,
-        ts: preview_ts(),
-        turn_id: "preview".to_owned(),
-        kind: EventKind::TurnStarted {
-            model: "deepseek-v4-flash".to_owned(),
-            provider: "deepseek".to_owned(),
-        },
-        origin: None,
-    });
-    model.stats = UiStats {
-        ctx_used: 55_000,
-        ctx_window: 100_000,
-        cache_hit: Some(990),
-        branch: "main".to_owned(),
-    };
-    model.usage_in = 12_000;
-    model.usage_out = 3_400;
-    model
-}
-
-/// Preview scene: the input line.
-fn preview_scene_input() -> Model {
-    let mut model = Model::new();
-    model.prompt = String::from("git diff");
-    model
 }
 
 /// Pads a line to `width` columns with spaces carrying `style`, so a
@@ -6880,7 +6745,7 @@ mod tests {
 
     use super::{
         Activity, ApprovalDialog, Model, Palette, QuestionView, Renderer, TimelineBlock,
-        bash_exec_row_texts, caret_position, completion_popup_width, preview_ts,
+        bash_exec_row_texts, caret_at_offset, caret_position, completion_popup_width, preview_ts,
         reasoning_row_texts, task_within_linger, wrap_cells_prefix,
     };
     use crate::env::ColorMode;
@@ -13523,6 +13388,67 @@ mod tests {
     }
 
     #[test]
+    fn test_caret_offset_out_of_range_lands_at_text_end() {
+        // review A2: an out-of-range offset is clamped into the normalized
+        // range, so it RESOLVES at end-of-text (never renders one row below
+        // the text, the pre-fix defect); the not-found arm is a defensive
+        // bound that no in-range input reaches.
+        let input = Rect::new(0, 20, 80, 5);
+        let position = caret_at_offset(input, "ab", 999, 0);
+        assert_eq!(
+            position,
+            Some(Position { x: 4, y: 20 }),
+            "end of the only row"
+        );
+        let position = caret_at_offset(input, "ab\ncd", 999, 0);
+        assert_eq!(
+            position,
+            Some(Position { x: 2, y: 21 }),
+            "end of the last row"
+        );
+    }
+
+    #[test]
+    fn test_caret_offset_tail_agreement_at_end() {
+        // 2026-10-06 批4a TU-5: the offset-driven face and the tail-anchored
+        // variant must agree at end-of-text — this is the cross-check that
+        // caught the consumed-skips-newlines bug (multi-line tails rendered
+        // one row below the text). Four shapes: single-line, multi-row, CJK
+        // width, trailing newline.
+        let input = Rect::new(0, 20, 80, 5);
+        let prefix = "❯ ";
+        for prompt in [
+            "abc",
+            "ab\ncd",
+            "ab\ncd\n",
+            "CJK 测试\n第二行",
+            // review A1: CRLF paste shape — the raw offset carries the `\r`
+            // bytes the rendered rows do not.
+            "ab\r\ncd",
+        ] {
+            let rows: Vec<Line<'_>> = prompt
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .split('\n')
+                .enumerate()
+                .map(|(i, logical)| {
+                    if i == 0 {
+                        Line::from(format!("{prefix}{logical}"))
+                    } else {
+                        Line::from(logical.to_owned())
+                    }
+                })
+                .collect();
+            let via_offset = caret_at_offset(input, prompt, prompt.len(), 0);
+            let via_tail = caret_position(input, &rows);
+            assert_eq!(
+                via_offset, via_tail,
+                "end-of-text caret must agree across the two anchors for {prompt:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_render_help_overlay_lists_exit_scroll_slash() {
         // Contract 131: `?` opens the full binding list — scroll keys, the
         // double-Ctrl-C exit, and the slash commands are all listed.
@@ -13614,21 +13540,6 @@ mod tests {
                 "session frame contains {needle}:\n{joined}"
             );
         }
-    }
-
-    #[test]
-    fn test_render_preview_report_generated() {
-        // Contract 131: the full-scene preview report (every golden frame
-        // rendered as ASCII with style annotations) generates and carries
-        // every scene family.
-        let report = super::preview_report();
-        for needle in ["header", "user block", "markdown", "tool", "stats", "input"] {
-            assert!(report.contains(needle), "preview covers {needle}");
-        }
-        // The deliverable: the report is also materialized to a file so the
-        // one-shot human review has a concrete artifact.
-        let out = std::env::temp_dir().join("shadow-tui-preview.txt");
-        std::fs::write(&out, &report).expect("preview file written");
     }
 
     /// Renders a model and returns the raw buffer for cell-level assertions.

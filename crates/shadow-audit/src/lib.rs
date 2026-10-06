@@ -725,21 +725,11 @@ impl AuditLog {
         result
     }
 
-    /// Exports the audit projection of a session's events.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`std::io::Error`] wrapped in [`AuditError::Io`] when the
-    /// audit file cannot be read.
-    pub fn export(events: &[Event]) -> Result<String, AuditError> {
-        let records = events.iter().filter_map(project).collect::<Vec<_>>();
-        records
-            .iter()
-            .map(|r| serde_json::to_string(r).map_err(|e| AuditError::Serialize(e.to_string())))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|lines| lines.join("\n"))
-    }
-
+    // (2026-10-06 批4a review B1: the String-form `export` was retired —
+    // zero production consumers, its only caller being this batch's own
+    // shape test. `export_bytes` is the single string-assembly face; a
+    // String view is `String::from_utf8(export_bytes(..)?)`, and the
+    // synthetic unreachable-utf8 error arm died with it.)
     /// Builds the full export file bytes for a stored session's events
     /// (contract 165 review fix: the single line-assembly face). The header
     /// line comes first and EVERY line is newline-terminated — the same
@@ -770,9 +760,6 @@ pub enum AuditError {
     /// Serialization of an audit record failed.
     #[error("audit serialize error: {0}")]
     Serialize(String),
-    /// Reading or writing the audit file failed.
-    #[error("audit io error: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 /// Opens (or creates) the audit file append-only. On unix the parent

@@ -32,7 +32,7 @@ pub use boundary::{
     escape_delimiter_pairs, neutralize_angle_brackets, sanitize_trusted_content,
     sanitize_trusted_content_neutralized, sanitize_trusted_content_with,
 };
-pub use unicode::{Finding, Report, invisible_findings, strip_invisible};
+pub use unicode::{Finding, Report, strip_invisible};
 
 /// Data-boundary marker wrapping untrusted external content (contract 033):
 /// content read from disk, command output or MCP results enters the model

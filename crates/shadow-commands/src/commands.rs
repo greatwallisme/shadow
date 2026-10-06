@@ -167,6 +167,11 @@ impl Builtin {
 }
 
 /// A slash-command dispatcher with built-ins and layered registrations.
+/// `Default` is the EMPTY dispatcher (no commands at all); only
+/// [`CommandDispatcher::new`] carries the 11 built-ins. The two
+/// constructors are intentionally distinct — embedders that want the
+/// slash-command surface must call `new` (contract 014 review N-3: the
+/// derived empty default used to be undocumented).
 #[derive(Debug, Default)]
 pub struct CommandDispatcher {
     commands: BTreeMap<String, Command>,

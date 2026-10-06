@@ -111,11 +111,17 @@ satisfies: [REQ-SHADOW-010]
 
 场景: --no-approve 强制
   测试:
-    过滤: test_no_approve_flag
+    过滤: test_no_approve_intercepts_ask
     层级: 单元
   假设 配置允许批准
   当 以 `--no-approve` 启动
   那么 强制无批准模式且拦截需批准的调用
+
+- [032 修订 2026-10-06 批4a SB-2] `--no-approve` 判定单源归真：sandbox 侧
+  `SandboxConfig.no_approve` 字段与 bool 版 `apply_no_approve` 副本退役（生产
+  零消费），判定唯一真源=shadow-execpolicy typed 面（`apply_no_approve` over
+  `PermissionVerdict`，`evaluate` 经 `set_no_approve` 施加）；场景改绑 execpolicy
+  真源测试 `test_no_approve_intercepts_ask`。
 
 ## 排除范围
 

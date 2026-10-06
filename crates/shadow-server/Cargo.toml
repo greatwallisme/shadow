@@ -37,12 +37,8 @@ shadow-webui = { path = "../shadow-webui" }
 # every persisted turn batch — the audit crate owns the projection, this
 # crate only feeds it (no second redaction surface lives here).
 shadow-audit = { path = "../shadow-audit" }
-# Contract 165: the audit path sanitizes the project root with the SAME
-# `sanitize_root` the memory store uses — one coordinate system (a real,
-# called dependency; the base directory itself is resolved by the CLI
-# assembly and passed in, review fix: the dead shadow-instructions edge is
-# gone).
-shadow-memory = { path = "../shadow-memory" }
+# Driver-side timestamps only (AuditLog::with_header session open time);
+# all redaction/sanitization lives in shadow-audit/protocol, not here.
 chrono = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]

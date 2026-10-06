@@ -54,6 +54,13 @@ a2d390f（TUI 输入修复）评审发现 5 个真实缺陷，本合约类级修
   → `None`（C3 回归守卫，无 u16 下溢）；否则 x = `input.x + 末行宽`（单行时末行含前缀，多行时末行
   无前缀——公式统一为加末行宽），行超宽时 clamp 到 `input.x + input.width - 1`；y = `input.y +
   可见行数 - 1`（场景「0 宽输入区无光标不 panic」逐级覆盖该回退链）。
+  [2026-10-06 批4a TU-5 归真修订] 「光标单源」的实现事实=offset 驱动主面
+  `caret_at_offset`（draw() 唯一消费面）；`caret_position` 是尾行锚定变体
+ （152 场景钉其几何），二者锚定不同非同算法两写。随批修复 caret_at_offset
+  的跨行换行计数缺陷（consumed 不数 `\n`，多行 prompt 尾端光标渲染到文本
+  下一行——「ab\ncd」尾端实拍 (0,22) 应为 (2,21)），并以「caret==len 时
+  offset==tail」交叉判别（单行/多行/CJK/尾换行四形状）把两函数锁进同一
+  几何契约；draw 面另加 tmux 实机验证。
 - **提交语义不变**：Enter 提交全文（含粘贴的换行），Backspace 逐字符删除，Paste → `Insert` 整串
   入 prompt——132 只修显示与探测，不改键路由语义。
 - **测试形状**：`wrap_cells`/`caret_position`/`probe_read_loop` 纯函数表驱动直测（含 C1/C3/C4 回归

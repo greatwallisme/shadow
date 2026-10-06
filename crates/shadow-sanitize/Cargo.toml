@@ -13,9 +13,6 @@ keywords = ["agent", "harness", "security"]
 categories = ["development-tools"]
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
 
 [lints]

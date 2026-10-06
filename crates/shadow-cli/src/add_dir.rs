@@ -656,7 +656,6 @@ mod tests {
             writable: vec![boot.path().to_path_buf()],
             readonly: Vec::new(),
             image: None,
-            no_approve: false,
         };
         if let Ok(sandbox) = shadow_sandbox::Sandbox::init(config).await {
             let mut context =

@@ -46,9 +46,6 @@ pub struct SandboxConfig {
     pub readonly: Vec<PathBuf>,
     /// Container image used by [`Mode::Container`]; required in that mode.
     pub image: Option<String>,
-    /// `--approve`/`--no-approve` one-shot trust override: when true, every
-    /// operation that would require approval is intercepted instead.
-    pub no_approve: bool,
 }
 
 impl Default for SandboxConfig {
@@ -58,7 +55,6 @@ impl Default for SandboxConfig {
             writable: Vec::new(),
             readonly: Vec::new(),
             image: None,
-            no_approve: bool::default(),
         }
     }
 }
@@ -600,20 +596,10 @@ async fn detect_container_runtime() -> Option<&'static str> {
     None
 }
 
-/// Applies the `--no-approve` override to a permission-mode decision.
-///
-/// Under `--no-approve`, operations that would require approval are
-/// intercepted (denied) instead of prompted: the flag forces the
-/// no-approval mode for the whole session.
-#[must_use]
-pub fn apply_no_approve(ask_decision: bool, no_approve: bool) -> bool {
-    if no_approve && ask_decision {
-        // Would-ask operations are intercepted, never auto-approved.
-        return false;
-    }
-    ask_decision
-}
-
+// (review SB-2 batch 4a: the sandbox-side `no_approve` field + bool-form
+// `apply_no_approve` duplicate were retired — the approval override has ONE
+// source in shadow-execpolicy::apply_no_approve over the typed verdict
+// (model.rs), and the sandbox copy had zero production consumers.)
 /// [`shadow_core::tools::SandboxGate`] adapter over an initialized
 /// [`Sandbox`], so the core tool layer executes through the sandbox
 /// boundary without depending on this crate's concrete types.

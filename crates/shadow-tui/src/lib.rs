@@ -19,7 +19,7 @@ pub mod error;
 pub mod render;
 
 pub use complete::{CompletionItem, CompletionState};
-pub use env::{ColorMode, CrosstermControl, Mode, OutputRouter, TermContext, TerminalGuard};
+pub use env::{ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard};
 pub use error::TuiError;
 pub use render::{
     DiffLine, DiffLineKind, Model, Palette, Renderer, TextBuffer, ToolCard, ToolResultView,

@@ -486,23 +486,26 @@ fn retain_in_scope(
     });
     warnings.extend(walk_notes);
     docs.retain(|doc| {
-        doc.paths.is_empty()
-            || doc
-                .paths
-                .iter()
-                .any(|scope| evidence.iter().any(|file| path_matches(scope, file)))
-            || {
-                // NI-3: the trusted no-evidence drop is named, never silent.
-                if scope_root.is_some() {
-                    warnings.push(format!(
-                        "path-scoped instruction `{}` not loaded: no matching file in the \
-                         project tree (paths: {})",
-                        doc.source_path.display(),
-                        doc.paths.join(", ")
-                    ));
-                }
-                false
-            }
+        // 2026-10-06 批4a IN-1': the per-file scope predicate is
+        // single-sourced on `InstructionDoc::matches_scope` (the former
+        // inline copy was its set-form twin; nested any-loops commute, so
+        // behavior is byte-identical).
+        if doc.paths.is_empty() {
+            return true;
+        }
+        if evidence.iter().any(|file| doc.matches_scope(file)) {
+            return true;
+        }
+        // NI-3: the trusted no-evidence drop is named, never silent.
+        if scope_root.is_some() {
+            warnings.push(format!(
+                "path-scoped instruction `{}` not loaded: no matching file in the \
+                 project tree (paths: {})",
+                doc.source_path.display(),
+                doc.paths.join(", ")
+            ));
+        }
+        false
     });
 }
 

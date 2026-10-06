@@ -12,7 +12,7 @@ use shadow_provider::{
 
 use super::{
     DREAM_PROMPT_TEMPLATE, EXTRACT_PROMPT_TEMPLATE, ExtractionGate, MemoryRecaller, MemorySettings,
-    extraction_prompt, manifest, memory_layer_truncation_warning, memory_layer_with_truncation,
+    extraction_prompt, manifest, memory_layer_with_truncation,
 };
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
@@ -1100,6 +1100,31 @@ async fn test_drain_surfaces_accumulated_denials() {
 }
 
 #[test]
+fn test_path_within_fallback_denies_parent_escape() {
+    // 2026-10-06 批4a SB-12/A3: on the canonicalize-failure fallback the
+    // lexical normalization is a deliberate tightening — a not-yet-
+    // existing `root/sub/../../x` spelling used to pass raw component
+    // starts_with while actually landing OUTSIDE the root; it is denied
+    // now (the path never has to exist for the boundary to judge it).
+    let root = std::env::temp_dir().join("shadow-mem-escape-root");
+    std::fs::create_dir_all(&root).expect("root mkdir");
+    let inside = root.join("inside.txt");
+    std::fs::write(&inside, b"x").expect("inside file");
+    // Relative targets resolve against the process cwd, not the root —
+    // the test passes absolute spellings (the write face resolves them
+    // the same way before boundary judgement).
+    assert!(
+        super::path_within(inside.display().to_string().as_str(), &root),
+        "existing inside file stays inside"
+    );
+    let escape = root.join("sub").join("..").join("..").join("notes.md");
+    assert!(
+        !super::path_within(&escape.display().to_string(), &root),
+        "a .. escape spelled through a missing dir must be denied, not judged raw"
+    );
+}
+
+#[test]
 fn test_gate_allows_store_path_containing_spaces() {
     // A store directory whose path contains spaces (a project checked out
     // under a "John Doe" home, or a spaced project directory name) must
@@ -1359,7 +1384,7 @@ fn test_index_over_line_cap_truncated_with_warning() {
         "the layer carries the truncation warning"
     );
     assert!(
-        memory_layer_truncation_warning(&store).is_some(),
+        memory_layer_with_truncation(&store).warning.is_some(),
         "the assembly-side warning is Some for an over-cap index"
     );
 }
@@ -1379,7 +1404,7 @@ fn test_index_over_byte_cap_cut_at_newline() {
         "the warning names the byte cap"
     );
     assert!(
-        memory_layer_truncation_warning(&store).is_some(),
+        memory_layer_with_truncation(&store).warning.is_some(),
         "the assembly-side warning is Some for an over-cap index"
     );
 }

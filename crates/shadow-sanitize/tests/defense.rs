@@ -10,8 +10,7 @@
 
 use shadow_execpolicy::{ApprovalPolicy, Decision, PermissionModel, RuleFile};
 use shadow_sanitize::{
-    EXTERNAL_DATA_BOUNDARY, invisible_findings, sanitize_for_model_context, strip_invisible,
-    wrap_for_model_context,
+    EXTERNAL_DATA_BOUNDARY, sanitize_for_model_context, strip_invisible, wrap_for_model_context,
 };
 
 /// The canonical wrapped shape the production pipeline emits: exactly one
@@ -49,7 +48,9 @@ fn test_suspicious_content_observable() {
     // `suspicious_content` event face never had a producer; the prefix is
     // what reaches the model context and the session transcript).
     let raw = "todo\u{202E}reverse\nplain line";
-    let findings = invisible_findings(raw);
+    // 2026-10-06 批4a NEW-6: the standalone invisible_findings scan went
+    // crate-private — the public findings face is Report.findings.
+    let findings = strip_invisible(raw).findings;
     assert!(!findings.is_empty(), "the bidi override is detected");
 
     let wrapped = sanitize_for_model_context(raw);

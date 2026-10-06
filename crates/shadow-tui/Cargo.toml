@@ -13,11 +13,9 @@ keywords = ["agent", "tui", "ratatui", "terminal"]
 categories = ["development-tools"]
 
 [dependencies]
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
 chrono = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use shadow_core::tools::SandboxGate as _;
-use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig, apply_no_approve};
+use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig};
 
 fn workspace() -> PathBuf {
     PathBuf::from("/workspace/project")
@@ -30,7 +30,6 @@ async fn test_sandbox_escape_rejected() {
         writable: vec![workspace()],
         readonly: vec![],
         image: None,
-        no_approve: false,
     };
     // Init succeeds only when bwrap exists; the boundary check itself is
     // config-driven, so construct the scenario for both host states.
@@ -58,7 +57,6 @@ async fn test_sandbox_escape_rejected() {
                 writable: vec![temp.path().to_path_buf()],
                 readonly: system_readonly_mounts(),
                 image: None,
-                no_approve: false,
             };
             let exec_sandbox = Sandbox::init(exec_config)
                 .await
@@ -212,7 +210,6 @@ async fn test_tool_routed_to_isolation() {
         writable: vec![workspace()],
         readonly: vec![],
         image: Some("alpine:3".to_owned()),
-        no_approve: false,
     };
     match Sandbox::init(config).await {
         Ok(sandbox) => {
@@ -348,19 +345,11 @@ fn podman_or_docker_on_host() -> bool {
     })
 }
 
-#[test]
-fn test_no_approve_flag() {
-    // ask decisions stay askable without the flag...
-    assert!(apply_no_approve(true, false));
-    // ...and are intercepted (forced no-approval) under --no-approve.
-    assert!(!apply_no_approve(true, true));
-    // Non-ask decisions are unaffected either way.
-    assert!(!apply_no_approve(false, true));
-    assert!(!apply_no_approve(false, false));
-}
+// 2026-10-06 批4a SB-2: the bool-form apply_no_approve unit test retired
+// with the duplicate; the typed override semantics live in shadow-execpolicy
+// (model tests over evaluate/apply_no_approve).
 
 // --- Contract 032 exec-mount injection face (2026-09-24 review revision) ---
-
 #[tokio::test]
 async fn test_sandbox_exec_with_extra_mounts() {
     // local_direct: the extras are a no-op (there is no jail to extend) and
@@ -395,7 +384,6 @@ async fn test_sandbox_exec_with_extra_mounts() {
         writable: vec![temp.path().to_path_buf()],
         readonly: system_readonly_mounts(),
         image: None,
-        no_approve: false,
     };
     match Sandbox::init(config).await {
         Ok(sandbox) => {
@@ -492,7 +480,6 @@ async fn test_sandbox_exec_without_extra_mounts_unchanged() {
             writable: vec![workspace()],
             readonly: vec![],
             image: Some("alpine:3".to_owned()),
-            no_approve: false,
         };
         match Sandbox::init(config).await {
             Ok(sandbox) => assert_eq!(
@@ -737,7 +724,6 @@ async fn test_sandbox_bwrap_tree_cleanup() {
         writable: vec![temp.path().to_path_buf()],
         readonly: system_readonly_mounts(),
         image: None,
-        no_approve: false,
     };
     match Sandbox::init(config).await {
         Ok(sandbox) => {
@@ -810,7 +796,6 @@ async fn test_sandbox_container_timeout_honest() {
         writable: vec![workspace()],
         readonly: vec![],
         image: Some("alpine:3".to_owned()),
-        no_approve: false,
     };
     match Sandbox::init(config).await {
         Ok(sandbox) => {
@@ -1103,7 +1088,6 @@ async fn test_sandbox_check_path_admits_additional_root() {
         writable: vec![boot.path().to_path_buf()],
         readonly: vec![],
         image: None,
-        no_approve: false,
     };
     // Init succeeds only when bwrap exists; the boundary check is
     // config-driven, so construct the scenario for both host states.
@@ -1140,7 +1124,6 @@ async fn test_sandbox_exec_declares_additional_root_mounts() {
         writable: vec![boot.path().to_path_buf()],
         readonly: system_readonly_mounts(),
         image: None,
-        no_approve: false,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
@@ -1178,7 +1161,6 @@ async fn test_sandbox_exec_rides_additional_root_mounts() {
         writable: vec![boot.path().to_path_buf()],
         readonly: system_readonly_mounts(),
         image: None,
-        no_approve: false,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
@@ -1214,7 +1196,6 @@ async fn test_exec_skips_additional_root_deleted_mid_session() {
         writable: vec![boot.path().to_path_buf()],
         readonly: system_readonly_mounts(),
         image: None,
-        no_approve: false,
     };
     if let Ok(sandbox) = Sandbox::init(config).await {
         let additional = shadow_core::tools::AdditionalDirsSlot::default();
@@ -1254,7 +1235,6 @@ async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
         writable: vec![],
         readonly: vec![],
         image: None,
-        no_approve: false,
     })
     .await
     .expect("local direct inits");

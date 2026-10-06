@@ -454,15 +454,6 @@ fn test_skill_and_plugin_changes_rebuild_prefix() {
         skill_report.prefix_rebuild(),
         "a skill change rebuilds the prefix"
     );
-    let plugin_report = ReloadReport {
-        changes: compute_changes(
-            ReloadKind::Plugin,
-            &[("p".to_owned(), fingerprint(b"v1"))],
-            &[("p".to_owned(), fingerprint(b"v2"))],
-        ),
-    };
-    assert!(
-        plugin_report.prefix_rebuild(),
-        "a plugin change rebuilds the prefix"
-    );
+    // 2026-10-06 批4a CF-1: ReloadKind::Plugin retired (zero producers —
+    // no plugin reload face exists; the arm was test-only reachable).
 }

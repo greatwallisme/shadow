@@ -21,7 +21,6 @@ use shadow_provider::{ChatMessage, ContentPart};
 use thiserror::Error;
 
 use crate::context::ContextBudget;
-use crate::diagnostics::CacheDiagnostics;
 
 /// Summary ceiling (contract 027 / HLD reserved window).
 pub const SUMMARY_CAP_TOKENS: u64 = 20_000;
@@ -1163,18 +1162,6 @@ fn summary_body_of(message: &ChatMessage) -> Option<String> {
     let body = rest.strip_prefix("\n\n")?;
     Some(body.to_owned())
 }
-
-/// Resets the cache diagnostics baseline after a compaction
-/// (`notifyCompaction` equivalent): the NEXT recorded turn on the same
-/// provider/model is flagged post-compaction, so the legitimate hit drop of
-/// the cold-cache re-warm is excluded from the steady-state window and never
-/// reported as a break. A provider switch in between consumes nothing.
-pub fn notify_compaction(diagnostics: &mut CacheDiagnostics, prefix: &CacheDiagnosticsPrefix) {
-    diagnostics.mark_post_compact(prefix);
-}
-
-/// The prefix fingerprint type re-exported for `notify_compaction` callers.
-pub type CacheDiagnosticsPrefix = crate::diagnostics::PrefixFingerprint;
 
 /// The index after any leading system messages.
 fn system_end(messages: &[ChatMessage]) -> usize {

@@ -146,6 +146,10 @@ TUI（pi、claude-code、codex）观感差距大。
   4) **端到端 PTY 会话（上述独立条目）**：真实子进程+脚本键+ANSI 断言，替代任何人工验收。
 <!-- lint-ack: decision-coverage — 「测试形状分层（死纪律）」是工程治理决策而非用户可见行为：其落实由各层测试形状本身（纯函数 fixture / reducer 直测 / 单入口守卫 / ANSI 回放）互相验证，无独立行为场景 -->
 
+- [131 修订 2026-10-06 批4a TU-5] 「全场景渲染预览生成」场景随 `preview_report`
+  退役：该面是交付期一次性人工核对的辅助报告器（非生产渲染路径，生产零调用），
+  golden 矩阵场景族为合约面常驻；预览退役后交付核对由 golden 场景全集自证。
+
 ## 边界
 
 ### 允许修改
@@ -438,12 +442,6 @@ TUI（pi、claude-code、codex）观感差距大。
       权限请求→退出确认→帮助→动画 tick 帧→resize→极窄屏）
   那么 每个事件后每一帧均与 golden 逐 cell 相等（字符+fg/bg/modifier）——用户可见画面全集被锁定，
       矩阵外画面=测试缺口
-
-场景: 全场景渲染预览生成
-  测试: test_render_preview_report_generated
-  当 生成渲染预览报告（golden 矩阵全部场景帧经 TestBackend 输出 ASCII 渲染 + 样式标注）
-  那么 预览文件存在且与对应 golden 帧一致（一次性人工核对交付物有自动化存在性断言；
-      任何不符 → 修复 + 该帧入 golden 场景，无需用户描述问题）
 
 场景: ANSI 回放等价（真实后端 == 测试 golden）
   测试: test_pty_ansi_replay_matches_testbackend_golden

@@ -271,12 +271,6 @@ impl Config {
         self.get(key).and_then(Value::as_table)
     }
 
-    /// The project display name, if declared.
-    #[must_use]
-    pub fn project_name(&self) -> Option<&str> {
-        self.get_str("project.name")
-    }
-
     /// Project instruction lines. Empty while the project is untrusted.
     #[must_use]
     pub fn project_instructions(&self) -> Vec<&str> {
@@ -294,19 +288,6 @@ impl Config {
     #[must_use]
     pub fn default_provider(&self) -> Option<&str> {
         self.get_str("provider.default")
-    }
-
-    /// The names of configured providers (excluding the `default` marker).
-    #[must_use]
-    pub fn provider_names(&self) -> Vec<String> {
-        match self.get_table("provider") {
-            Some(table) => table
-                .keys()
-                .filter(|key| key.as_str() != "default")
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        }
     }
 
     /// The model configured for a provider.
@@ -368,6 +349,9 @@ impl Config {
     }
 
     /// The `sandbox.force` flag (RCE-risk key, never set by the project layer).
+    /// Reserved: no production consumer yet — the "force sandbox" wiring is a
+    /// deferred design-gap item (review SB-1, batch 6); this getter is its
+    /// config face and stays until that decision lands.
     #[must_use]
     pub fn sandbox_force(&self) -> bool {
         self.get_bool("sandbox.force").unwrap_or_default()

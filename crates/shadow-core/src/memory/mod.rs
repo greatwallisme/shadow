@@ -187,17 +187,9 @@ pub fn memory_layer_with_truncation(store: &MemoryStore) -> MemoryLayerAssembly 
     MemoryLayerAssembly { layer, warning }
 }
 
-/// The read-time truncation outcome for the assembly caller (contract 180):
-/// `Some(warning)` when the injected layer dropped content — the entry point
-/// surfaces it as a timeline notice so the operator sees the index needs
-/// tightening. `None` when the index fit both caps. Derived from ONE
-/// `read_index` + `truncate_index` pass (contract 180 revision): the layer
-/// and the warning can never disagree.
-#[must_use]
-pub fn memory_layer_truncation_warning(store: &MemoryStore) -> Option<String> {
-    memory_layer_with_truncation(store).warning
-}
-
+/// (review MEM-N7 batch 4a: the standalone truncation-warning accessor was
+/// retired — the warning rides the [`MemoryLayerAssembly`] the production
+/// entry point already consumes, run-side stderr surfacing included.)
 /// The result of one memory-layer assembly (contract 180 revision): the
 /// injected layer text and the truncation warning captured from the SAME
 /// read.
@@ -424,7 +416,16 @@ fn path_within(target: &str, root: &Path) -> bool {
             .canonicalize()
             .map_or(absolute.clone(), |base| base.join(missing))
     });
-    resolved.starts_with(&root)
+    // 2026-10-06 批4a SB-12 (decision #25): the containment check is
+    // single-sourced on shadow-protocol::pathing::path_within. The
+    // canonicalize/resolve IO work above stays local (it is this boundary's
+    // symlink-closing job). On fully-canonical paths the protocol face's
+    // lexical normalization is an identity; on the canonicalize-FAILURE
+    // fallback the normalization is a deliberate TIGHTENING (review A3):
+    // a not-yet-existing `root/sub/../../x` spelling used to pass raw
+    // component starts_with while actually landing outside the root —
+    // a real escape — and is now denied.
+    shadow_protocol::pathing::path_within(&resolved, &root)
 }
 
 /// The outcome of one extraction run: the topic files created or changed and
