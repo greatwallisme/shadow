@@ -32,6 +32,12 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 - NA-6 空 identity 拒绝注册（2026-10-05 批3c修订，第三方复审）：空正文且无 initialPrompt 的
   定义产出诊断且不注册（identity 层为空的定义不可派发）
 
+- [018 修订 2026-10-07 批4c2]（第三方复审 agents NA-9）frontmatter 重复键从
+  「后者静默覆盖」（BTreeMap::insert last-wins）改**响亮拒**：同键二次出现
+  即 InvalidValue「duplicate key」，与 AG-2 retired-key 的 fail-loudly 纪律
+  同族；手写/合并文件的同键覆盖面根除（skills 清单的同名 skill 去重是另一
+  面，不受此约束）。
+
 ## 边界
 
 ### 允许修改

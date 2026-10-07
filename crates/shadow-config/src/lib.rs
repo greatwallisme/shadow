@@ -71,7 +71,9 @@ pub enum ConfigError {
 /// A security-key override rejected while merging the project layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityViolation {
-    /// The layer that attempted the override (always [`Layer::Project`]).
+    /// The layer the violation arose from (batch 4c2 review C14: NOT always
+    /// Project — the untrusted-Local strip and the CF-7 env mid-path
+    /// collision both report here too).
     pub layer: Layer,
     /// The dotted key path that was rejected, e.g.
     /// `provider.deepseek.api_key`.

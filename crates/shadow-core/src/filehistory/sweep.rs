@@ -151,9 +151,18 @@ impl FileHistory {
                 if entry.mtime >= cutoff {
                     continue;
                 }
-                let gone = record_removal(&mut report, &entry.name, entry.size, commit, || {
-                    self.fs.remove_blob(&self.root, &entry.name)
-                });
+                // Review round 2 (batch 4c2 review C1): residue does NOT ride
+                // `record_removal`'s deleted/bytes ledger — those count BLOBS
+                // (the `deleted`/`bytes` field docs say so, and `shadow gc`
+                // prints them as "N blobs (M bytes)"); the residue's own
+                // counter is `residue_removed`. The rollout-side sweep
+                // already kept the two apart. Dry-run semantics preserved:
+                // the removal closure only runs under `commit`.
+                let gone = if commit {
+                    self.fs.remove_blob(&self.root, &entry.name).is_ok()
+                } else {
+                    true
+                };
                 if gone {
                     report.residue_removed += 1;
                 }

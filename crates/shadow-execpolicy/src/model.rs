@@ -755,12 +755,6 @@ fn is_sensitive_redirect_target(target: &str) -> bool {
     // the `/etc/` family) and flagged project-local trees through
     // mid-segment rides (`notes.key/x/dev/null` tripped a mid-segment
     // `.key` plus a non-root `/dev/`).
-    // Segment-anchored family matching (contract 074 批4c2, third-party
-    // review EP-6): the old raw `contains` both missed the relative
-    // spelling of a system tree (`etc/passwd` carries no leading slash for
-    // the `/etc/` family) and flagged project-local trees through
-    // mid-segment rides (`notes.key/x/dev/null` tripped a mid-segment
-    // `.key` plus a non-root `/dev/`).
     let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return false;
@@ -802,9 +796,26 @@ fn is_sensitive_redirect_target(target: &str) -> bool {
                 .windows(components.len())
                 .any(|w| w == components.as_slice())
         } else {
-            // Filename / extension family: the FINAL segment equals it,
-            // or carries it as its extension — never a mid-segment ride.
-            final_segment == family || (family.starts_with('.') && final_segment.ends_with(family))
+            // Filename / extension family (review round 2, C4): the final
+            // segment EQUALS the family, or one of its DOT-MEMBERS equals
+            // the dotted family — `id.pem.bak` and `server.key.old` stay
+            // sensitive (the renamed-credential shapes the old `contains`
+            // caught and the plain suffix check missed), while the EP-6
+            // false positive stays fixed (family `.key` is not a member of
+            // `notes.keys.tar.gz`'s segments, whose `.keys` is a different
+            // family).
+            final_segment == family
+                || (family.starts_with('.') && final_segment.ends_with(family))
+                // Renamed-with-suffix shapes: a dotted family's tail rides
+                // as one of the final segment's dot-members
+                // (`id.pem.bak`), and a bare filename family survives a
+                // dot-suffix rename (`authorized_keys.old`).
+                || (family.starts_with('.')
+                    && final_segment
+                        .split('.')
+                        .any(|part| format!(".{part}") == family))
+                || (!family.starts_with('.')
+                    && final_segment.starts_with(&format!("{family}.")))
         }
     })
 }
@@ -1415,6 +1426,14 @@ mod tests {
         ));
         // Extension families key on the FINAL segment — no mid-segment ride.
         assert!(!super::is_sensitive_redirect_target("notes.keys.tar.gz"));
+        // Review round 2 (C4): renamed credential shapes stay sensitive —
+        // the family's dotted tail is a dot-member of the final segment
+        // (the suffix-only check missed these; the old `contains` caught
+        // them).
+        assert!(super::is_sensitive_redirect_target("id.pem.bak"));
+        assert!(super::is_sensitive_redirect_target("server.key.old"));
+        assert!(super::is_sensitive_redirect_target(".bashrc.backup"));
+        assert!(super::is_sensitive_redirect_target("authorized_keys.old"));
         // Directory and filename families still match at segment granularity.
         assert!(super::is_sensitive_redirect_target("backup/.ssh/id_rsa"));
         assert!(super::is_sensitive_redirect_target("server.key"));

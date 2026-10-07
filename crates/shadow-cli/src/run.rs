@@ -2656,6 +2656,16 @@ fn stripped_key_warning(violation: &shadow_config::SecurityViolation) -> String 
              .shadow.local/shadow.toml or the global layer",
             violation.key, from
         ),
+        // Review round 2 (C2): the CF-7 env mid-path collision rides the
+        // violations face too — the fallback arm's "untrusted project"
+        // advice is factually wrong for it (the env layer is always
+        // trusted, and the key may not even be a security key).
+        shadow_config::Layer::Env => format!(
+            "shadow: warning: environment variable collision at `{}`{} — two \
+             SHADOW_* variables map to the same config path; the later one \
+             was dropped (rename one variable)",
+            violation.key, from
+        ),
         _ => format!(
             "shadow: warning: security key `{}`{} ignored — this project is untrusted; \
              move it to the global layer or set SHADOW_TRUST_PROJECT=1",
@@ -6611,6 +6621,37 @@ mod tests {
         assert!(
             message.contains("SHADOW_TRUST_PROJECT=1"),
             "names the remedy: {message}"
+        );
+    }
+
+    #[test]
+    fn test_stripped_key_warning_env_collision_names_rename_remedy() {
+        // Review round 2 (C2): the CF-7 env mid-path collision rides the
+        // violations face — its warning must NOT use the "untrusted
+        // project" fallback (factually wrong: the env layer is always
+        // trusted and the key may not be a security key at all). It names
+        // the real cause and remedy.
+        let violation = shadow_config::SecurityViolation {
+            layer: shadow_config::Layer::Env,
+            key: "effort.default".to_owned(),
+            path: None,
+        };
+        let message = super::stripped_key_warning(&violation);
+        assert!(
+            message.contains("effort.default"),
+            "names the key: {message}"
+        );
+        assert!(
+            message.contains("collision"),
+            "names the real cause: {message}"
+        );
+        assert!(
+            message.contains("rename one variable"),
+            "names the layer-correct remedy: {message}"
+        );
+        assert!(
+            !message.contains("untrusted") && !message.contains("SHADOW_TRUST_PROJECT"),
+            "no untrusted-project advice on the env face: {message}"
         );
     }
 

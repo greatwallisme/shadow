@@ -76,7 +76,7 @@ pub fn sanitize_for_model_context(text: &str) -> String {
 /// any line starting with the shared stem [`SUSPICIOUS_CONTENT_PREFIX`]
 /// (the canonical `stripped: …` spelling and, historically, the retired
 /// two-line MCP attribution shape — kept so a pre-MF-1 transcript row
-/// stays a fixpoint). whether it carries a canonical
+/// stays a fixpoint). Returns whether the text carries a canonical
 /// envelope, and whether any boundary-marker line sits OUTSIDE that
 /// envelope's own slots (body line, or head/tail on a text that is not
 /// enveloped at all).

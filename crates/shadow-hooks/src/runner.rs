@@ -811,9 +811,12 @@ pub(crate) fn announcement_diagnosis_needed_parsed(
         && announcement.is_none()
 }
 
-/// Parses a hook's stdout JSON announcement, if any.
+/// Parses a hook's stdout JSON announcement, if any. `pub(crate)` (review
+/// round 2, R9): the tests consume the REAL parser — a test-local twin
+/// would pin the parse contract on a phantom copy that drifts silently
+/// when the production shape loosens.
 #[must_use]
-fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
+pub(crate) fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
     let trimmed = stdout.trim();
     if !trimmed.starts_with('{') {
         return None;
@@ -1015,7 +1018,7 @@ async fn run_process(
                 tracing::warn!(
                     dirs = ?context.dirs,
                     error = %error,
-                    "SHADOW_DIRS cannot be built (a directory contains the path                      separator); the env face omits it while stdin still carries dirs"
+                    "SHADOW_DIRS cannot be built (a directory contains the path separator); the env face omits it while stdin still carries dirs"
                 );
             }
         }

@@ -121,11 +121,6 @@ pub fn parse_list(value: &str) -> Vec<String> {
     // lost its bracket. One PAIRED pair strips, at most; anything else
     // stays literal so a malformed value surfaces instead of being fixed
     // in passing.
-    // NF-2 (batch 4c2): the old trim_matches stripped brackets GREEDILY
-    // and never checked pairing — `[[a]]` silently became `a` and `a]`
-    // lost its bracket. One PAIRED pair strips, at most; anything else
-    // stays literal so a malformed value surfaces instead of being fixed
-    // in passing.
     let trimmed = value.trim();
     let inner = if let Some(head) = trimmed.strip_prefix('[')
         && let Some(body) = head.strip_suffix(']')

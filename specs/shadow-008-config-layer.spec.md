@@ -29,6 +29,15 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
   对 `[memory]` 表内不在已知键族的键发出警告诊断（不 fail 启动、不改变其余键解析）——
   拼错键静默忽略退役
 
+- [008 修订 2026-10-07 批4c2]（第三方复审 CF-6/CF-7/SC-6）三类配置面收紧：
+  ① `permissions.mode` 枚举校验（仅 allow/ask/never，错值启动即 Type 错，不再
+  静默回落 ask）+ `todo.reminder_enabled` 入 bool 类型校验族；② env 层变量
+  中途路径碰撞（如 `SHADOW_EFFORT__DEFAULT=high` + `SHADOW_EFFORT__DEFAULT__X=low`，
+  前者已占标量段）上浮 violations 面（Layer=Env），不再静默丢弃第二个变量；
+  ③ 项目层剥安全键后**全键被剥的空表骨架不落地**（`[provider.evil]` 只含
+  api_key 被剥即整表消失，无 keyless 条目）。
+  <!-- lint-ack: decision-coverage — 三面各由判别测试承载：test_permissions_mode_enum_validated / test_todo_reminder_enabled_type_mismatch_errors / test_env_mid_path_collision_surfaces_violation / test_stripped_security_key_leaves_no_empty_table_skeleton，场景不单列 -->
+
 ## 边界
 
 ### 允许修改

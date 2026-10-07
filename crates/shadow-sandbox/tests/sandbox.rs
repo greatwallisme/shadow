@@ -1370,3 +1370,23 @@ async fn test_non_utf8_mount_path_fails_init() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_declared_root_missing_at_init_fails_loudly() {
+    // Review round 2 (R3): a declared config root that does not exist at
+    // init is a configuration typo — an explicit init error, never the
+    // silent wrap-face filter (that self-heal is for roots vanishing
+    // MID-session). Structural shapes (relative / non-UTF-8) keep their own
+    // error precedence.
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![std::env::temp_dir().join("shadow-sb-missing-root/x")],
+        readonly: vec![],
+        image: None,
+    };
+    let err = Sandbox::init(config).await;
+    assert!(
+        matches!(&err, Err(Error::Init(msg)) if msg.contains("does not exist")),
+        "missing declared root is an init error: {err:?}"
+    );
+}

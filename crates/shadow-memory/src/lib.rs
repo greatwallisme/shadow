@@ -439,10 +439,11 @@ impl MemoryStore {
 
     /// Lists topic files up to the scan ceiling.
     ///
-    /// Beyond [`SCAN_MAX_FILES`] the listing is TRUNCATED SILENTLY (contract
-    /// 025's recall scan ceiling, review MEM-6 — documented, not diagnosed):
-    /// such files get no manifest, no extraction knowledge and no settle
-    /// coverage. The cap equals the index line cap, but the TWO ORDERS
+    /// Beyond [`SCAN_MAX_FILES`] the listing is truncated (contract 025's
+    /// recall scan ceiling): such files get no manifest, no extraction
+    /// knowledge and no settle coverage. Review MEM-6 refined this face —
+    /// the drop is no longer UNOBSERVABLE: [`Self::topic_files_capped`]
+    /// reports the dropped count and the settle rebuild diagnoses it. The cap equals the index line cap, but the TWO ORDERS
     /// DIFFER — this scan truncates alphabetically while `append`'s eviction
     /// prunes by insertion order — so plain append accumulation past 200
     /// files reaches it without any hand-pruning: the newest files (whose

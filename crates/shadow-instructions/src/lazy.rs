@@ -264,9 +264,12 @@ impl LazyTracker {
                         }
                         Err(reason) => {
                             if self.denied.insert(path.clone()) {
-                                // read_lazy_doc's reason already names the
-                                // path inside the sentence; the structured
-                                // pair carries the KIND and the path.
+                                // read_lazy_doc's Err is the structured KIND
+                                // (review round 2, C11): all three arms now
+                                // speak the same (short kind, bare path)
+                                // shape — the TUI renders
+                                // `skipped ({reason}): {path}` without a
+                                // nested sentence or a doubled path.
                                 self.denials.push((reason, path.display().to_string()));
                             }
                         }
@@ -377,34 +380,19 @@ fn display_safe_path(path: &Path) -> String {
 fn read_lazy_doc(path: &Path) -> Result<LazyDoc, String> {
     if let Ok(meta) = std::fs::metadata(path) {
         if !meta.is_file() {
-            return Err(format!(
-                "lazy instruction skipped (not a regular file): {}",
-                path.display()
-            ));
+            return Err("not a regular file".to_owned());
         }
         if let Ok(size) = usize::try_from(meta.len())
             && size > MAX_DOC_BYTES
         {
-            return Err(format!(
-                "lazy instruction skipped ({} bytes over the {}-byte cap): {}",
-                size,
-                MAX_DOC_BYTES,
-                path.display()
-            ));
+            return Err(format!("{size} bytes over the {MAX_DOC_BYTES}-byte cap"));
         }
     }
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        format!(
-            "lazy instruction skipped (unreadable: {e}): {}",
-            path.display()
-        )
-    })?;
+    let content = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     if content.len() > MAX_DOC_BYTES {
         return Err(format!(
-            "lazy instruction skipped ({} bytes over the {}-byte cap): {}",
-            content.len(),
-            MAX_DOC_BYTES,
-            path.display()
+            "{content_len} bytes over the {MAX_DOC_BYTES}-byte cap",
+            content_len = content.len()
         ));
     }
     Ok(LazyDoc {

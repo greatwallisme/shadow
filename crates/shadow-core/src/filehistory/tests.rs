@@ -947,6 +947,15 @@ fn test_blob_sweep_removes_crash_tmp_residue() {
         true,
     );
     assert_eq!(report.residue_removed, 1, "the stale orphan is counted");
+    // Review round 2 (C1): the residue is NOT a blob — it must stay out of
+    // the deleted/bytes ledger the `shadow gc` report prints as "N blobs
+    // (M bytes)".
+    assert!(
+        !report.deleted.iter().any(|name| name.starts_with(".tmp-")),
+        "residue never enters the blob ledger: {:?}",
+        report.deleted
+    );
+    assert_eq!(report.bytes, 0, "residue bytes are not blob bytes");
     assert!(!residue.exists(), "the staging orphan past grace is swept");
     assert!(live.exists(), "a live writer's staging file stays");
     assert!(

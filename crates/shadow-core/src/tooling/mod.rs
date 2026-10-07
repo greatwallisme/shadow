@@ -2599,12 +2599,15 @@ impl Tool for SshTool {
                     },
                     "required": ["action"]
                 }),
-                // Batch 4c2 (third-party review SS-N9, user verdict Q42=a):
-                // concurrency-safe — the russh `Handle` opens independent
-                // channels per call (lib.rs:174-177), the session cache
-                // dial-then-store double-dial arm shares nothing mutable,
-                // and the tool was needlessly serialized before.
-                true,
+                // SS-N9 verdict history: Q42=a flipped this to true, but the
+                // closure review (batch 4c2 review C5, user verdict = revert)
+                // showed the flag is TOOL-level — flipping it also dissolved
+                // the intra-batch serialization of `ssh write` (local
+                // write/edit stay serialized), letting [ssh write A, ssh
+                // read A] reorder. Back to false: the russh channel
+                // independence is real but the write-ordering guarantee
+                // wins.
+                false,
                 true,
             )
         })
@@ -8492,12 +8495,12 @@ mod tests {
             .expect("action enum");
         let names: Vec<&str> = actions.iter().filter_map(|a| a.as_str()).collect();
         assert_eq!(names, vec!["exec", "read", "write"]);
-        // SS-N9 (batch 4c2): concurrency-safe — the russh handle opens
-        // independent channels per call; the flag is pinned here so a
-        // regression to serial scheduling fails this test.
+        // SS-N9 final shape (batch 4c2 review C5, user verdict = revert):
+        // serialized — the tool-level flag would otherwise dissolve the
+        // intra-batch write ordering (local write/edit are serialized too).
         assert!(
-            def.is_concurrency_safe,
-            "ssh is concurrency-safe (channels are independent)"
+            !def.is_concurrency_safe,
+            "ssh stays serialized (write ordering over channel parallelism)"
         );
     }
 

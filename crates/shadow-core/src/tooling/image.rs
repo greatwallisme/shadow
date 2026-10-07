@@ -100,8 +100,13 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
     // crate's DEFAULT limits (512 MiB alloc, non-strict) — the pixel cap
     // applied only AFTER full decode. The reader gets explicit limits
     // scaled to this pipeline's own ceiling (the 2000px side cap, with
-    // headroom for the pre-downscale resize input), so a decompression
-    // bomb fails in the decoder instead of materializing first.
+    // headroom for the pre-downscale resize input), so a declared-size
+    // bomb refuses IN the decoder. Review round 2 (C3) precision: the
+    // default 512 MiB alloc cap already refused the huge-declaration
+    // shapes; the incremental value of the STRICT dimension caps is the
+    // band they close — a declaration that FITS the 512 MiB budget yet
+    // exceeds 8000 per side (e.g. 8100² grayscale ≈ 65.6 MB) now refuses
+    // up front instead of decoding 65M pixels first.
     let mut reader =
         match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
             Ok(reader) => reader,
@@ -304,14 +309,28 @@ mod tests {
             matches!(outcome, super::ImageOutcome::NotAnImage(_)),
             "the dimension bomb refuses at decode: {outcome:?}"
         );
-        // A sane header still decodes as an image (negative guard: the
-        // caps are the change, not the decode path). 64×64 declares fine;
-        // the missing IDAT makes it a decode error — the SAME
-        // NotAnImage face — so the discriminating assert is the bomb
-        // above refusing on DIMENSIONS, observable via a valid small
-        // header + IDAT-less body both landing NotAnImage only on
-        // different decoder stages. Structural proof lives in the
-        // reader.limits call the decoder consumes.
+        // Review round 2 (C3): a 60000² header is NOT a discriminating
+        // shape — the DEFAULT 512 MiB alloc cap refuses it on the old path
+        // too, and a truncated body errors the same way both sides. The
+        // discriminating shape is a DECLARED size past the strict
+        // dimension caps whose allocation still fits the default budget:
+        // 8100² grayscale ≈ 65.6 MB — the OLD path reserved fine and
+        // failed later on the truncated body (EOF/pixel-data wording);
+        // the NEW path refuses at the dimension limits. The error text
+        // tells the two stages apart.
+        let bomb = png_header(8_100, 8_100);
+        std::fs::write(dir.path().join("bomb.png"), &bomb).expect("writes");
+        let outcome = process_image(dir.path().join("bomb.png").as_path(), &bomb);
+        let message = match &outcome {
+            super::ImageOutcome::NotAnImage(message) => message.clone(),
+            other @ super::ImageOutcome::Parts(_) => panic!("the bomb refuses: {other:?}"),
+        };
+        assert!(
+            message.contains("exceeds limit"),
+            "the dimension limit refuses BEFORE the truncated body can error \
+             (the old default-limits path reserved 65.6 MB fine and failed on \
+             EOF/pixel-data wording instead): {message}"
+        );
         let small = png_header(64, 64);
         std::fs::write(dir.path().join("small.png"), &small).expect("writes");
         let outcome = process_image(dir.path().join("small.png").as_path(), &small);

@@ -1871,29 +1871,33 @@ async fn test_hung_prompts_list_lands_within_shared_budget() {
     // degrades to the soft warning.
     let registry = builtin_registry();
     let before = registry.len();
-    // The handshake consumes MOST of the shared budget (600ms of 1s via the
+    // The handshake consumes MOST of the shared budget (400ms of 2s via the
     // mock's startup delay), so the enumeration's remainder is provably
     // short: the new shape fires the remainder-timeout arm (its own warning
     // wording), while the old independent-timeouts shape gave the listing
     // the FULL client budget again — a different warning text and a landing
-    // stretched to roughly twice the contract bound.
+    // stretched to roughly twice the contract bound. Review round 2 (R11):
+    // the delay/budget pair keeps ~4× headroom for the spawn+initialize
+    // tail under full-suite load (a 600ms/1s pair left ~400ms for the
+    // handshake to consume the whole budget and flipped the landing
+    // assertion red as a load flake).
     let hanging = McpWiringServer::stdio(
         "hanging",
         vec![
             mock_exe(),
             "--hang-prompts".to_owned(),
             "--startup-delay".to_owned(),
-            "600".to_owned(),
+            "400".to_owned(),
         ],
         Vec::new(),
         true,
-        Duration::from_secs(1),
+        Duration::from_secs(2),
     );
     let started = std::time::Instant::now();
     let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hanging)).await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(4),
+        elapsed < Duration::from_secs(5),
         "the landing resolves within the shared budget (1s + slack), took {elapsed:?}"
     );
     let (reports, warnings, face) = shadow_mcp::register_wired_with_capabilities(

@@ -56,15 +56,54 @@ struct PendingSlotGuard {
 
 impl Drop for PendingSlotGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let pending = Arc::clone(&self.pending);
-            let id = self.id;
-            // Drop cannot await: spawn the removal on the runtime. The
-            // guard only lives inside `request` (an async fn), so a runtime
-            // is guaranteed present.
+        if !self.armed {
+            return;
+        }
+        // Review round 2 (R12): a future can be dropped on ANY thread —
+        // `tokio::spawn` without a runtime panics, trading one stranded
+        // slot for a hard drop-path crash. Inside a runtime (the
+        // timeout/select shapes this guard exists for) spawn the async
+        // removal; outside one, fall back to the lock's `try_lock` —
+        // uncontended on a non-runtime thread, so the removal lands.
+        let pending = Arc::clone(&self.pending);
+        let id = self.id;
+        if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(async move {
                 pending.lock().await.remove(&id);
             });
+        } else if let Ok(mut slots) = pending.try_lock() {
+            slots.remove(&id);
+        }
+    }
+}
+
+/// The batch form of [`PendingSlotGuard`] (review round 2, R2): one guard
+/// over EVERY element's correlation slot; drop removes them all (same
+/// runtime-tolerant split as the single guard).
+struct BatchSlotGuard {
+    ids: Vec<u64>,
+    pending: PendingReplies,
+    armed: bool,
+}
+
+impl Drop for BatchSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        let ids = std::mem::take(&mut self.ids);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                let mut slots = pending.lock().await;
+                for id in ids {
+                    slots.remove(&id);
+                }
+            });
+        } else if let Ok(mut slots) = pending.try_lock() {
+            for id in ids {
+                slots.remove(&id);
+            }
         }
     }
 }
@@ -233,8 +272,20 @@ impl RpcClient {
         let Some((ids, waiters, line)) = self.prepare_batch(batch).await else {
             return Ok(Vec::new());
         };
+        // Review round 2 (R2): the SAME drop guard `request` carries — a
+        // caller timing out (or otherwise dropping) the batch future must
+        // not strand EVERY element's correlation slot until a reply or
+        // `close()`. One guard owns all ids; disarmed on the paths that
+        // already removed them.
+        let mut guard = BatchSlotGuard {
+            ids: ids.clone(),
+            pending: Arc::clone(&self.pending),
+            armed: true,
+        };
         if let Err(error) = self.write_line(&line).await {
-            // Release the correlation slots a failed write would strand.
+            // Release the correlation slots a failed write would strand;
+            // disarm the guard so the removal happens exactly once.
+            guard.armed = false;
             let mut slots = self.pending.lock().await;
             for id in &ids {
                 slots.remove(id);
@@ -248,6 +299,7 @@ impl RpcClient {
             // already-received siblings stay (2026-09-28 review).
             responses.push(waiter.await.unwrap_or(Err(RpcClientError::Closed)));
         }
+        guard.armed = false;
         Ok(responses)
     }
 
@@ -478,6 +530,30 @@ fn reply_correlation_id(value: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::RpcClient;
+
+    #[tokio::test]
+    async fn test_dropped_batch_future_releases_all_slots() {
+        // Review round 2 (R2): the batch face carries the same drop guard —
+        // a timeout around `request_batch` must release EVERY element's
+        // correlation slot, not just the single-request face.
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let mut client = RpcClient::over(client_write, client_read, None);
+        let batch = [("a", serde_json::json!({})), ("b", serde_json::json!({}))];
+        let expired = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.request_batch(&batch),
+        )
+        .await;
+        assert!(expired.is_err(), "the batch future was dropped on timeout");
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            client.pending_len(),
+            0,
+            "the dropped batch left no correlation slots"
+        );
+    }
 
     #[tokio::test]
     async fn test_dropped_request_future_releases_pending_slot() {

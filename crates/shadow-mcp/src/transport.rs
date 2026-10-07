@@ -1112,11 +1112,11 @@ impl SseTransport {
             // schemes, and the old `Err(_) =>` arm folded that into the
             // relative-path resolution — gluing `ftp://x` onto the base
             // authority as a path.
-            Err(scheme_error) if endpoint_path.contains("://") => {
+            Err(scheme_error) if has_scheme_prefix(&endpoint_path) => {
                 return Err(McpError::Transport {
                     server: server.to_owned(),
                     message: format!(
-                        "{base_url}: endpoint event carried an unsupported scheme:                          {scheme_error}"
+                        "{base_url}: endpoint event carried an unsupported scheme: {scheme_error}"
                     ),
                 });
             }
@@ -1385,6 +1385,19 @@ fn response_frames(body: &str) -> Vec<String> {
 /// sent (never re-sent), so this window is the only recovery path and must be
 /// bounded (contract 083).
 const RESPONSE_REDELIVERY_WINDOW: Duration = Duration::from_secs(2);
+
+/// True when `value` carries a `scheme://` prefix in the SCHEME position —
+/// the text before `://` must be a non-empty run without `/`, `?` or `#`.
+/// Review round 2 (R1): a plain `contains("://")` misrejected relative
+/// endpoints whose query or path merely embeds the sequence
+/// (`/messages?return_to=https://other/sse`), which the old code
+/// base-resolved fine.
+fn has_scheme_prefix(value: &str) -> bool {
+    match value.split_once("://") {
+        Some((scheme, _)) => !scheme.is_empty() && !scheme.contains(['/', '?', '#']),
+        None => false,
+    }
+}
 
 /// Reads the initial SSE `endpoint` event and returns the message path —
 /// generic over the buffered stream so the plaintext and TLS faces share one

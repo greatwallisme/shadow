@@ -77,6 +77,13 @@ satisfies: [REQ-SHADOW-022]
   清洗拷贝；限内结果照旧先清洗后内联（有界体量）。观测面不变： spill 引用
   与 result_chars 语义同前，读回内容经清洗后与旧产出一致；配结构守卫钉次序。
 
+- [033 修订 2026-10-07 批4c2]（第三方复审 sanitize SN-3）包裹判定从布尔
+  `is_data_block_wrapped` 升级为 `inspect_envelope` 双态：**信封内嵌 marker**
+  （体行或非信封文本的头/尾行出现裸 `EXTERNAL_DATA_BOUNDARY`）不再被幂等
+  守卫放行——那是内容走私真 marker 骗过 fast-path 的形（未包裹未归因直接
+  出去），改为嵌入 marker 先中和、整文重新包裹；真管线产物的「恰两枚
+  envelope marker」不变量由 wrap 期中和保证。
+
 ## 边界
 
 ### 允许修改

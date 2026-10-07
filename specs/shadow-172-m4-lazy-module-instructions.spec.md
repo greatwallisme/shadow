@@ -125,6 +125,12 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   （model-written 臂/链聚合超帽臂/读取失败臂）统一走同一次-每会话去重集——同一文档同一
   原因不再每回合重复上浮（原只 model-written 臂去重）
 
+- [172 修订 2026-10-07 批4c2]（第三方复审 instructions NI-6）
+  `LazyInstructionSkipped` 的 `path`/`reason` 语义归真：`path` 载裸路径、
+  `reason` 载跳过成因短词（model-written directory / chain aggregate over
+  cap / not a regular file / unreadable 等），不再把整句人类可读 denial 串
+  塞进 path 字段；TUI 渲染 `skipped ({reason}): {path}` 单次携带路径。
+
 ## 边界
 
 ### 允许修改

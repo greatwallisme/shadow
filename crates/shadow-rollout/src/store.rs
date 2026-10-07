@@ -694,21 +694,76 @@ impl SessionStore {
         // common case pays a tail scan instead of a whole-file parse. The
         // returned value is unchanged: the LAST snapshot in the file, the
         // same truth order the previous forward walk produced.
+        //
+        // Review round 2 (R10): the scan reads BACKWARD in bounded windows
+        // (64 KiB) instead of materializing the whole file — a decades-long
+        // session stays O(window) memory, and a file that is not valid
+        // UTF-8 no longer fails the whole scan (windows decode lossily,
+        // matching the line-skipping discipline). A line longer than the
+        // window bridges carries; a pathological single line past the
+        // carry cap falls back to the one-shot whole read.
         const KIND_TAG: &str = "\"workspace_dirs_changed\"";
-        let text = fs::read_to_string(path).ok()?;
-        for line in text.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.contains(KIND_TAG) {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
-                continue;
+        const WINDOW: u64 = 64 * 1024;
+        const CARRY_CAP: usize = 4 * 1024 * 1024;
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut carry = String::new();
+        let mut scanned: u64 = 0;
+        let mut window = vec![0_u8; WINDOW as usize];
+        loop {
+            let block = WINDOW.min(len - scanned);
+            let start = len - scanned - block;
+            file.seek(SeekFrom::Start(start)).ok()?;
+            file.read_exact(&mut window[..block as usize]).ok()?;
+            let head = String::from_utf8_lossy(&window[..block as usize]).into_owned();
+            let combined = format!("{head}{carry}");
+            // The first line of the oldest block may be cut by the window
+            // edge — leave it to the NEXT (older) window, except at the
+            // file's very start where it is whole.
+            let (body, new_carry) = if start == 0 {
+                (combined.as_str(), "")
+            } else {
+                match combined.find('\n') {
+                    Some(i) => (&combined[i + 1..], &combined[..=i]),
+                    None => ("", combined.as_str()),
+                }
             };
-            if let EventKind::WorkspaceDirsChanged { dirs } = event.kind {
-                return Some(dirs);
+            for line in body.lines().rev() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.contains(KIND_TAG) {
+                    continue;
+                }
+                let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
+                    continue;
+                };
+                if let EventKind::WorkspaceDirsChanged { dirs } = event.kind {
+                    return Some(dirs);
+                }
+            }
+            new_carry.clone_into(&mut carry);
+            scanned += block;
+            if scanned >= len {
+                return None;
+            }
+            if carry.len() > CARRY_CAP {
+                // A single line beyond the window budget: fall back to the
+                // one-shot whole read (rare pathological shape).
+                let text = fs::read_to_string(path).ok()?;
+                for line in text.lines().rev() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || !trimmed.contains(KIND_TAG) {
+                        continue;
+                    }
+                    let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
+                        continue;
+                    };
+                    if let EventKind::WorkspaceDirsChanged { dirs } = event.kind {
+                        return Some(dirs);
+                    }
+                }
+                return None;
             }
         }
-        None
     }
 
     /// Freshens a session file's mtime to `now` (review F-4): resume is the

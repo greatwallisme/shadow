@@ -1428,29 +1428,23 @@ mod tests {
     }
 
     #[test]
-    fn test_resume_before_subcommand_not_swallowed() {
-        // NEW-7 (batch 4c2): `shadow --resume run hi` — clap resolves `run`
-        // as the subcommand (the bare-flag picker), NOT as the resume
-        // value. The tri-state grammar stays intact.
-        // THE REAL GRAMMAR (empirically probed 2026-10-07): a value-shaped
-        // token next to `--resume` is ALWAYS swallowed as the value — even a
-        // subcommand name. `shadow --resume run hi` resolves resume="run"
-        // and then `hi` is no subcommand (InvalidSubcommand); the report's
-        // hypothetical ambiguity is real, and the value-carrying form past
-        // a subcommand is `--resume=<id>` (the equals form binds tightly).
+    fn test_resume_value_shaped_token_is_swallowed() {
+        // NEW-7 (batch 4c2), the empirically probed grammar (review round 2
+        // R6: the first draft's name/comment pinned the OPPOSITE semantics
+        // — a value-shaped token next to `--resume` is ALWAYS swallowed as
+        // the value, even a subcommand name). `shadow --resume run hi`
+        // resolves resume="run" and then `hi` is no subcommand
+        // (InvalidSubcommand); the value-carrying form past a subcommand is
+        // `--resume=<id>` (the equals form binds tightly).
         let err = super::Cli::try_parse_from(["shadow", "--resume", "run", "hi"])
             .expect_err("resume swallowed run; hi is no subcommand");
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
         let cli = super::Cli::try_parse_from(["shadow", "--resume", "run"])
-            .expect("run swallowed as the resume VALUE (interactive picker is bare-only)");
+            .expect("run swallowed as the resume VALUE (the picker is the bare flag only)");
         assert_eq!(cli.resume, Some(Some("run".to_owned())));
         assert!(cli.command.is_none(), "no subcommand followed");
         let cli = super::Cli::try_parse_from(["shadow", "--resume=myid", "run", "hi"])
             .expect("equals form carries the value past the boundary");
-        assert_eq!(cli.resume, Some(Some("myid".to_owned())));
-        // The equals form carries the value past the subcommand boundary.
-        let cli = super::Cli::try_parse_from(["shadow", "--resume=myid", "run", "hi"])
-            .expect("equals form carries the value");
         assert_eq!(cli.resume, Some(Some("myid".to_owned())));
     }
 

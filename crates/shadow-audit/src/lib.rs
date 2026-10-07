@@ -645,14 +645,6 @@ impl AuditLog {
         log
     }
 
-    /// Binds the target file path (the `with_header` constructor flow: the
-    /// header is keyed by session id, the path is derived from it after —
-    /// one builder-style step so the serve assembly needs no second
-    /// constructor carrying both).
-    pub fn set_path(&mut self, path: impl Into<PathBuf>) {
-        self.path = path.into();
-    }
-
     /// The audit file's first line (contract 165 single source): format,
     /// version, session id and the RFC 3339 generation stamp. Both production
     /// entry points — the serve auto-append and `shadow audit` export — call

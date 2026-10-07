@@ -13,20 +13,14 @@ use crate::event::{
 };
 use crate::registry::{Hook, HookRegistry, HookSpec};
 use crate::runner::{
-    EnvSource, HookAnnouncement, HookDecision, HookRunner, HookStatus, RewakeRecord,
+    EnvSource, HookDecision, HookRunner, HookStatus, RewakeRecord,
     announcement_diagnosis_needed_parsed,
 };
 
-/// The test twin of `runner::parse_announcement` (the same strict shape:
-/// trimmed stdout must start the object; anything else is None) — the
-/// parse-once predicates take the parsed value, so tests thread it.
-fn parse_announcement_for_test(stdout: &str) -> Option<HookAnnouncement> {
-    let trimmed = stdout.trim();
-    if !trimmed.starts_with('{') {
-        return None;
-    }
-    serde_json::from_str(trimmed).ok()
-}
+// Review round 2 (R9): the former test twin is retired — tests call the
+// real `parse_announcement` (pub(crate) above) so the parse contract has
+// exactly one copy.
+use crate::runner::parse_announcement as parse_announcement_for_test;
 
 /// A map-backed environment source for hermetic tests.
 #[derive(Debug)]

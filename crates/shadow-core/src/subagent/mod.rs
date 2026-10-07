@@ -494,11 +494,6 @@ impl SubagentRuntime {
         // discipline.
         match self.specs.read() {
             Ok(guard) => guard.clone(),
-            // N-4 (batch 4c2, third-party review): poison RECOVERY — the
-            // old `unwrap_or_default` returned an EMPTY catalogue on a
-            // poisoned lock, and every later spawn classified UnknownAgent
-            // forever. into_inner matches the module's relay/fingerprint
-            // slot discipline.
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }

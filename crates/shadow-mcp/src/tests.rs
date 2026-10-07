@@ -753,6 +753,43 @@ async fn test_sse_absolute_unknown_scheme_endpoint_rejected() {
     server.await.expect("server joins");
 }
 
+#[tokio::test]
+async fn test_sse_relative_endpoint_with_embedded_scheme_url_resolves() {
+    // Review round 2 (R1): a RELATIVE endpoint whose query merely embeds a
+    // URL (`/messages?return_to=https://other/sse`) must base-resolve as
+    // before — `contains("://")` misrejected it as an "unsupported scheme".
+    use crate::transport::SseTransport;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accepts");
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).await.expect("reads GET head");
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /messages?return_to=https://other/sse\n\n",
+        )
+        .await
+        .expect("writes the relative endpoint with an embedded URL");
+        sock.flush().await.expect("flushes");
+    });
+    let transport = SseTransport::connect(
+        "relative-with-url",
+        &format!("http://127.0.0.1:{}/sse", addr.port()),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect("the relative endpoint resolves");
+    drop(transport);
+    server.await.expect("server joins");
+}
+
 #[test]
 fn test_roots_uri_percent_encodes_special_characters() {
     // The file_uri builder (contract 226, 2026-10-01 review revision):

@@ -83,7 +83,7 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
   别名，`shadow-013` 修订注承载）；多 hook 的 Feedback 累积合并且 Block 粘滞、
   `apply_decision` 的 feedback 臂先于 `continue_on_block` 软化臂（软失败语义本身不变，
   `shadow-079` 修订注承载）；`TaskCompleted` 改按状态迁移判定（批前快照，仅
-  pre!=completed 且成功臂 fire）；`announcement_diagnosis_needed` 扩 `can_feedback` 杠杆、
+  pre!=completed 且成功臂 fire）；`announcement_diagnosis_needed_parsed` 扩 `can_feedback` 杠杆、
   未知 decision 值出诊断行、`fire_host_event` 上浮 `TimedOut`（`shadow-184` 修订注承载）；
   198 恢复压缩轮 fire `pre_compact`；`compact-<n>` turn id 单源（pre 面与 Compaction
   事件同 id）；`manual_compaction_round` 失败路径保留 pre 失败记录、返回批 seq 全批唯一；
@@ -121,23 +121,23 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
 
 ### Rule: event-vocabulary — 词汇表 21 与三分区
 
-场景: 词汇表恰 21 个事件
+场景: 词汇表恰 23 个事件（2026-10-07 评审收口随迁：229/230/232 扩位后选择器与计数归真）
   标签: critical
   测试:
-    过滤: test_hook_event_vocabulary_is_twenty_two
+    过滤: test_hook_event_vocabulary_is_twenty_three
     层级: 单元
   假设 `HookEvent` 枚举
   当 取 `all()` 全表并逐一 `as_str`
-  那么 恰 21 个变体且含 `post_tool_batch`、`notification`、`task_created`、
-    `task_completed`、`file_changed` 五个新蛇形名
+  那么 恰 23 个变体且含 `post_tool_batch`、`notification`、`task_created`、
+    `task_completed`、`file_changed` 等蛇形名
 
-场景: 三分区 19+2+0 零重叠
+场景: 三分区 21+2+0 零重叠（2026-10-07 随迁）
   测试:
-    过滤: test_partition_is_twenty_reachable_two_external_zero_unreachable
+    过滤: test_partition_is_twenty_one_reachable_two_external_zero_unreachable
     层级: 单元
-  假设 词汇表 21 事件
+  假设 词汇表 23 事件
   当 取 `reachable_events` 与 `externally_produced_events` 两集
-  那么 可达恰 19、外生产恰 [`ConfigChange`, `SessionEnd`]、不可达集为空且三集零重叠
+  那么 可达恰 21、外生产恰 [`ConfigChange`, `SessionEnd`]、不可达集为空且三集零重叠
 
 场景: core 面分区与词汇表同源
   测试:
@@ -194,12 +194,12 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
 
 ### Rule: config-acceptance — 配置侧全量放行
 
-场景: 全部 21 事件可配置
+场景: 全部 23 事件可配置（2026-10-07 随迁）
   测试:
-    过滤: test_hooks_config_accepts_all_twenty_two_events
+    过滤: test_hooks_config_accepts_all_twenty_three_events
     层级: 单元
   假设 shadow-config 装载器
-  当 对 21 个事件逐一解析 `[hooks.<event>]` 段
+  当 对 23 个事件逐一解析 `[hooks.<event>]` 段
   那么 零分类启动错误（`session_end`/`user_prompt_expansion`/`pre_compact` 拒配退役）
 
 场景: 不可达集派生为空
@@ -207,7 +207,7 @@ feedback），并归真 PRD §6.9 的陈旧注记。`/cd` 原语与 `cwd_changed
     过滤: test_hooks_unreachable_events_is_empty
     层级: 单元
   假设 `hooks_unreachable_events` 单源派生
-  当 全 21 减可达 19 减外生产 2
+  当 全 23 减可达 21 减外生产 2
   那么 返回空集
 
 ### Rule: continuation-loop — stop continuation 环路

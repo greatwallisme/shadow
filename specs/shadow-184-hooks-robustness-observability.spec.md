@@ -99,7 +99,7 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 - F11 [184 评审修订] 诊断 trail 纪律：`hook_failed` trail 行字段次序与事件
   序列化一致（event=生命周期事件、hook=钩子标签）；「label 为空回退事件名」
   的回退逻辑单源，trail 行 / deny 理由 / 失败事件三个观测面共用
-- F12 [2026-10-02 评审清偿修订] 诊断与宿主上浮补齐：`announcement_diagnosis_needed`
+- F12 [2026-10-02 评审清偿修订] 诊断与宿主上浮补齐：`announcement_diagnosis_needed_parsed`
   谓词从 `can_block` 单杠杆扩到 `can_feedback`（post_tool_use 的杂音 stdout 与 veto
   面同享「stdout 不是决策公告」诊断）；公告 decision 值不在词表（`blocked`/`block`
   别名/`continue`/`rewrite` 之外）时按退出码分类且出诊断行——静默丢弃退役；

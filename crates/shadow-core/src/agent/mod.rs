@@ -14471,10 +14471,14 @@ mod tests {
             unreachable!("filtered above");
         };
         // Batch 4c2 (NI-6): the structured split — the bare path in `path`,
-        // the kind in `reason` (no sentence parsing out of a path field).
+        // the kind in `reason`. Review round 2 (C15): tightened to exact
+        // shape — the OLD form (reason=fixed sentence, path=full denial
+        // line) also contained these substrings, so a `contains` check
+        // could not tell the two apart.
+        assert_eq!(reason, "model-written directory", "the kind: {reason}");
         assert!(
-            reason.contains("model-written") && path.contains("AGENTS.md"),
-            "the denial names the rule and the file: {reason} / {path}"
+            path.contains("AGENTS.md") && !path.contains(' ') && !path.contains(':'),
+            "the bare path only: {path}"
         );
     }
 

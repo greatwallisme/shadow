@@ -108,6 +108,21 @@ impl Sandbox {
     /// unavailable (e.g. `bwrap` not on PATH): the caller must surface
     /// this explicitly, never downgrade to [`Mode::LocalDirect`].
     pub async fn init(config: SandboxConfig) -> Result<Self, Error> {
+        // Review round 2 (R3): a DECLARED config root that does not exist at
+        // init is a configuration typo — fail loudly here, not silently at
+        // every launch (the SB-8 wrap-face filter only self-heals roots that
+        // VANISH mid-session; it must never be the first signal that the
+        // operator mistyped a path). Structural checks own their shapes
+        // first: relative and non-UTF-8 paths fall through to the per-mode
+        // validation, which names THOSE causes.
+        for path in config.writable.iter().chain(config.readonly.iter()) {
+            if path.is_absolute() && path.to_str().is_some() && !path.is_dir() {
+                return Err(Error::Init(format!(
+                    "sandbox mount root does not exist (or is not a directory): {}",
+                    path.display()
+                )));
+            }
+        }
         match config.mode {
             Mode::LocalDirect => Ok(Self {
                 config,

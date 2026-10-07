@@ -1311,10 +1311,16 @@ fn test_lazy_skip_diagnostics_deduped_across_arms() {
     lazy.trigger(sub.join(".shadow").join("AGENTS.md"));
     let second = lazy.collect(&sub);
     let denials = lazy.take_denials();
+    // Review round 2 (C11): the read arm's kind is now a short structured
+    // form (`unreadable: …`) — the bare path lives in `.1`.
     let utf8_hits = denials
         .iter()
-        .filter(|denial| denial.0.contains("mod") && denial.0.contains("UTF-8"))
+        .filter(|denial| denial.0.contains("unreadable") && denial.0.contains("UTF-8"))
         .count();
     assert_eq!(utf8_hits, 1, "the read failure surfaces once: {denials:?}");
+    assert!(
+        denials.iter().all(|d| d.1.ends_with("AGENTS.md")),
+        "the path rides the bare-path half: {denials:?}"
+    );
     assert!(first.is_empty() && second.is_empty(), "nothing injects");
 }

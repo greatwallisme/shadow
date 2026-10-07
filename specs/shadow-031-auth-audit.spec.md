@@ -18,6 +18,13 @@ satisfies: [REQ-SHADOW-016]
 - 审计可导出；敏感字段（`key` / 口令）清洗后记录
 - 审计错误不阻塞主会话
 
+- [031 修订 2026-10-07 批4c2]（第三方复审 AU-5/AU-7）审计投影两收紧：
+  AuditRecord 增 `ts` 字段（RFC 3339 源事件时间戳——无时间的记录不能排序/
+  定界）；ToolCall 摘要行 8 KiB 帽（`MAX_TOOL_SUMMARY_CHARS`，超限截断并附
+  「…(arguments truncated at the audit row cap)」尾注）——审计文件保持紧凑
+  投影，单个超大 write/paste 不再撑爆单行。
+  <!-- lint-ack: decision-coverage — 两面由判别测试承载：AU-5 时间戳见证（audit tests record 断言 ts 非空且逐字等源事件）与 AU-7 截断帽（test_tool_summary 截断形），场景不单列 -->
+
 ## 边界
 
 ### 允许修改
