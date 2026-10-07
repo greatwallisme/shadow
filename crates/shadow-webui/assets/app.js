@@ -64,6 +64,14 @@
   // outcome, Decline sends the declined one (contract 189 wire shape).
   function openQuestionDialog(callId, questions) {
     closeQuestionDialog();
+    // The payload rides an untrusted tool_call frame (contract 189): a
+    // non-array `questions` must not throw mid-render and leave a dead
+    // body without a dialog (webui WU-5 revision). The guard answers with
+    // a visible notice and keeps the session usable.
+    if (!Array.isArray(questions)) {
+      appendEvent("notice", "malformed question payload (questions is not an array)");
+      return;
+    }
     var dialog = document.createElement("div");
     dialog.className = "qdialog";
     questions.forEach(function (q, qIndex) {
@@ -146,22 +154,39 @@
       return answers;
     }
 
+    // One shared send face for both buttons (webui WU-6 revision): the
+    // composer and the approval card both guard ws.readyState before
+    // sending — a disconnected answer must fail LOUDLY here, not vanish
+    // into a closed socket while the dialog closes over it.
+    function sendQuestionAnswer(frame) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        appendEvent("notice", "not connected — answer not sent");
+        return false;
+      }
+      ws.send(JSON.stringify(frame));
+      return true;
+    }
+
     submit.addEventListener("click", function () {
       var answers = collectAnswers();
-      ws.send(JSON.stringify({
+      if (!sendQuestionAnswer({
         type: "question_answer",
         call_id: questionDialog.callId,
         answers: answers
-      }));
+      })) {
+        return;
+      }
       appendEvent("user", "answered the questions");
       closeQuestionDialog();
     });
     decline.addEventListener("click", function () {
-      ws.send(JSON.stringify({
+      if (!sendQuestionAnswer({
         type: "question_answer",
         call_id: questionDialog.callId,
         decline: true
-      }));
+      })) {
+        return;
+      }
       appendEvent("user", "declined the questions");
       closeQuestionDialog();
     });
@@ -188,6 +213,9 @@
     }
     var card = document.createElement("div");
     card.className = "approval-card pending";
+    // `root` rides the entry so the settle sink can flip the card's class
+    // without re-resolving the DOM node (webui NU-6 revision).
+    var root = card;
     var head = document.createElement("div");
     head.className = "approval-head";
     var name = document.createElement("span");
@@ -224,6 +252,7 @@
     transcript.scrollTop = transcript.scrollHeight;
     var entry = {
       tool: tool,
+      root: root,
       status: status,
       actions: actions,
       // The 2026-10-03 F-1 revision: `sent` marks the answer frame going
@@ -262,6 +291,10 @@
     entry.settled = true;
     entry.status.textContent = outcome;
     entry.status.className = "approval-status " + outcome;
+    // The card keeps its transcript slot after the decision, but it is no
+    // longer undecided: drop the `pending` class so the styling matches
+    // the settled state (third-party review 2026-10-07, webui NU-6).
+    entry.root.className = "approval-card";
     entry.actions.remove();
     pendingApproval = null;
   }
@@ -401,11 +434,21 @@
         stopPending = false;
         renderSendButton();
         expireApprovalCards();
+        // The turn boundary closes the current assistant block: the next
+        // turn's text_delta opens a fresh node instead of merging into this
+        // turn's text (third-party review 2026-10-07, webui NU-1 —
+        // user_prompt / error / fallback arms already close it).
+        closeAssistantBlock();
         appendEvent("info", "[" + event.seq + "] " + event.type);
       } else if (event.type === "permission_request" && kind.decision === "ask") {
-        // Contract 231: the ask renders as an inline approval card.
+        // Contract 231: the ask renders as an inline approval card. When
+        // the card is already pending the re-sent frame re-renders nothing
+        // and gets no second transcript line — one ask, one notice (webui
+        // NU-6 revision).
+        if (!pendingApproval || pendingApproval.settled) {
+          appendEvent("info", "waiting for your approval: " + (kind.tool || "?"));
+        }
         openApprovalCard(kind.tool || "?", kind.permission_kind || "", kind.text || "");
-        appendEvent("info", "waiting for your approval: " + (kind.tool || "?"));
       } else if (event.type === "permission_granted") {
         resolveApprovalCard(kind.tool || "?", true);
       } else if (event.type === "permission_denied") {
@@ -427,6 +470,17 @@
         // The server echoes the prompt; the composer already rendered it.
         closeAssistantBlock();
       } else if (event.type === "error") {
+        // Contract 189: the answer error frame closes the dialog it serves
+        // — a stale dialog could never re-submit (the tool_call's result
+        // arm closes it too; this is the error path of the same rule).
+        // The question error vocabulary is `kind.kind === "question"` and
+        // the server's rejection text names the call_id in backticks (the
+        // ParkQuestionGate resolve arms), so the served dialog is matched
+        // by that name; other error frames leave the dialog open.
+        if (questionDialog && kind.kind === "question" &&
+            kind.message && kind.message.indexOf("`" + questionDialog.callId + "`") >= 0) {
+          closeQuestionDialog();
+        }
         appendEvent("error", (kind.kind || "error") + ": " + (kind.message || ""));
       } else if (event.seq !== undefined) {
         appendEvent("info", "[" + event.seq + "] " + event.type);
@@ -476,16 +530,41 @@
         appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
         return;
       }
-      if (!/^image\//.test(file.type || "")) {
-        appendEvent("notice", file.name + ": not an image");
+      // The client gate mirrors the server's UPLOAD_MEDIA_TYPES whitelist
+      // (webui NU-3 revision): the retired broad image-type prefix test
+      // let heic/webm-style types through to a full read before the server
+      // rejected them, and the server is the only place the four
+      // provider-accepted types are named. The byte pre-check mirrors
+      // UPLOAD_MAX_BYTES (3.75 MB raw).
+      if (["image/png", "image/jpeg", "image/gif", "image/webp"].indexOf(file.type) < 0) {
+        appendEvent("notice", file.name + ": unsupported type (allowed: png, jpeg, gif, webp)");
+        return;
+      }
+      if (file.size > 3750000) {
+        appendEvent("notice", file.name + ": exceeds the 3.75 MB size limit");
         return;
       }
       var reader = new FileReader();
+      // The enqueue-point cap (webui WU-2 revision): the check above runs
+      // synchronously for every file in a batch BEFORE any onload fires,
+      // so a 10-file drop sailed 10 asynchronous reads past a 4-slot
+      // limit and enqueued them all. The authoritative gate sits where
+      // the push happens.
       reader.onload = function () {
+        if (pendingImages.length >= MAX_IMAGES) {
+          appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
+          return;
+        }
         var dataUrl = String(reader.result || "");
         var base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
         pendingImages.push({ name: file.name, mediaType: file.type, bytes: base64 });
         renderAttachments();
+      };
+      // A failed read must be observable (webui NU-5 revision): the old
+      // shape silently dropped the file and left the attachment tray
+      // silently short of what the user dragged in.
+      reader.onerror = function () {
+        appendEvent("notice", file.name + ": could not be read");
       };
       reader.readAsDataURL(file);
     });

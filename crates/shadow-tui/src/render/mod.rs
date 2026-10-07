@@ -2003,12 +2003,6 @@ pub struct Model {
     content_width: u16,
     /// Content pane height (rows), set by the renderer each frame.
     content_height: u16,
-    /// Live `call_id` set for the tool cards riding the timeline (contract
-    /// 151): a `ToolResult` resolves its card in O(1) regardless of the
-    /// flow's eviction. Replaced the former index map when cards left the
-    /// side pane.
-    /// instead of a linear scan (contract 052).
-    tool_index: std::collections::HashSet<String>,
     /// The bound measured by the RENDERER from its own rendered lines,
     /// seeded every draw (the terminal single source). `None` before the
     /// first frame — key handling then falls back to the per-arm estimate
@@ -2606,7 +2600,6 @@ impl Model {
             follow: true,
             content_width: 80,
             content_height: 24,
-            tool_index: std::collections::HashSet::new(),
             measured_height: std::cell::Cell::new(None),
             wrapped_height_cache: std::cell::Cell::new(None),
             tasks: Vec::new(),
@@ -3713,23 +3706,25 @@ impl Model {
     /// when the set exceeds its bound so memory stays linear (contract 052).
     fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
         let card = ToolCard::new(call_id, tool_name, arguments);
-        self.tool_index.insert(card.call_id.clone());
         self.blocks.push_back(TimelineBlock::Tool {
             card: Box::new(card),
             height: BlockHeight::default(),
         });
-        // The timeline block budget (MAX_TIMELINE_BLOCKS) governs eviction
-        // now that cards ride the flow; the call-id set keeps the O(1)
-        // result lookup regardless of eviction (contract 151).
+        // The timeline block budget (MAX_TIMELINE_BLOCKS) governs eviction;
+        // result lookup is a linear scan over that same bounded set — the
+        // former "O(1) call-id index" claim had no contract backing and the
+        // set had no readers (contract 151 revision, third-party review
+        // 2026-10-07 TU-4).
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
             self.blocks.pop_front();
         }
         self.invalidate_wrapped_height();
     }
 
-    /// Folds a `ToolResult` event into the card resolved by `call_id` via the
-    /// O(1) index (contract 052), warning when the card is unknown or was
-    /// evicted.
+    /// Folds a `ToolResult` event into the card resolved by `call_id` — a
+    /// linear scan over the bounded timeline block set (contract 052
+    /// eviction cap; contract 151 revision) — warning when the card is
+    /// unknown or was evicted.
     fn apply_tool_result(
         &mut self,
         call_id: &str,
@@ -4129,7 +4124,6 @@ impl Model {
         self.pending_text.clear();
         self.scroll = 0;
         self.follow = true;
-        self.tool_index.clear();
         self.measured_height.set(None);
         self.invalidate_wrapped_height();
     }
@@ -4528,13 +4522,13 @@ impl Renderer {
             || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
-            // the caret stays on the last visible row.
+            // the caret stays on the last visible row. One computation feeds
+            // both the paragraph scroll and the caret walk (tui NT-5,
+            // third-party review 2026-10-07 — the two were identical
+            // expressions).
             let scroll = u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
                 .unwrap_or(0);
-            let caret_scroll =
-                u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
-                    .unwrap_or(0);
-            let caret = caret_at_offset(input, &model.prompt, model.prompt_caret, caret_scroll);
+            let caret = caret_at_offset(input, &model.prompt, model.prompt_caret, scroll);
             if let Some(position) = caret {
                 frame.set_cursor_position(position);
             }

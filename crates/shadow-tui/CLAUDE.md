@@ -28,6 +28,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - TUI 只订阅类型化 `Event` 并渲染，**从不决策**；业务逻辑在 `shadow-core`
 - 不得发明事件词汇表（单源 `shadow-protocol`）
 
+## 依赖
+
+- `shadow-protocol`（事件类型单源）与 `shadow-core`（`tools::QueuedPrompts`
+  排队输入的纯视图投影，`render/mod.rs` 持有类型不调业务）——shadow-core 依赖边
+  为 213 子代理实时视图时期加入，早先「TUI 仅依赖 protocol」的分层结论已过时
+  （第三方复审 2026-10-07 NT-1 记档）
+
 ## 验证
 
 ```bash

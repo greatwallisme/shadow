@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 
 /// One embedded asset file.
+///
+/// The URL path it is served under lives in the [`WebAssets`] table key —
+/// the old `path` field duplicated it verbatim and had zero readers
+/// anywhere in the workspace (third-party review 2026-10-07, webui WU-4).
 #[derive(Debug, Clone)]
 pub struct Asset {
-    /// URL path it is served under (e.g. `/index.html`).
-    pub path: &'static str,
     /// File contents.
     pub body: &'static str,
     /// MIME type served in `Content-Type`.
@@ -36,7 +38,6 @@ impl WebAssets {
             (
                 "/",
                 Asset {
-                    path: "/",
                     body: include_str!("../assets/index.html"),
                     mime: "text/html; charset=utf-8",
                 },
@@ -44,7 +45,6 @@ impl WebAssets {
             (
                 "/app.js",
                 Asset {
-                    path: "/app.js",
                     body: include_str!("../assets/app.js"),
                     mime: "application/javascript; charset=utf-8",
                 },
@@ -52,7 +52,6 @@ impl WebAssets {
             (
                 "/style.css",
                 Asset {
-                    path: "/style.css",
                     body: include_str!("../assets/style.css"),
                     mime: "text/css; charset=utf-8",
                 },
@@ -90,6 +89,54 @@ pub enum WebUiError {
 }
 
 #[cfg(test)]
+mod asset_face_tests {
+    // Contract 029 revision (third-party review 2026-10-07, webui WU-8):
+    // the `get()` normalization and `MissingAsset` faces had zero coverage
+    // — the spec's "Web UI 资源加载失败" scenario was labeled 单元 but its
+    // only binding test lives in the server's integration suite. These are
+    // the true unit tests for the resolution face.
+    use super::*;
+
+    #[test]
+    fn test_get_root_and_index_html_are_same_document() {
+        let assets = WebAssets::embedded();
+        let root = assets.get("/").expect("root asset exists");
+        let indexed = assets
+            .get("/index.html")
+            .expect("index.html normalizes to root");
+        assert!(
+            std::ptr::eq(root, indexed),
+            "`/` and `/index.html` must resolve to the SAME asset table entry"
+        );
+        assert_eq!(root.mime, "text/html; charset=utf-8");
+        assert!(
+            root.body.contains("</html>"),
+            "the root asset is the HTML document"
+        );
+    }
+
+    #[test]
+    fn test_get_serves_each_embedded_asset_by_exact_path() {
+        let assets = WebAssets::embedded();
+        let app = assets.get("/app.js").expect("app.js embedded");
+        assert_eq!(app.mime, "application/javascript; charset=utf-8");
+        assert!(
+            app.body.contains("WebSocket"),
+            "app.js is the client script"
+        );
+        let css = assets.get("/style.css").expect("style.css embedded");
+        assert_eq!(css.mime, "text/css; charset=utf-8");
+    }
+
+    #[test]
+    fn test_get_missing_asset_errors_with_normalized_path() {
+        let assets = WebAssets::embedded();
+        let err = assets.get("/nope.js").expect_err("unknown path errors");
+        assert_eq!(err, WebUiError::MissingAsset("/nope.js".to_owned()));
+    }
+}
+
+#[cfg(test)]
 mod upload_dom_safety_tests {
     /// Contract 181 revision (upload-control DOM safety): the embedded
     /// `app.js` inspects file MIME types through the `regex.test(...)` call
@@ -102,9 +149,18 @@ mod upload_dom_safety_tests {
     #[test]
     fn test_app_js_mime_check_is_regex_test_call_form() {
         let app_js = include_str!("../assets/app.js");
+        // Third-party review 2026-10-07 (webui NU-3) re-anchored: the MIME
+        // gate is now a WHITELIST indexOf over the same four IANA types the
+        // server's `UPLOAD_MEDIA_TYPES` accepts — the old `/^image\//`
+        // regex let heic/webm-style types through a full read before the
+        // server rejected them. The structural pin follows the new face.
         assert!(
-            app_js.contains("/^image\\//.test(file.type"),
-            "the MIME check must call .test() on the regex literal"
+            app_js.contains("indexOf(file.type) < 0"),
+            "the MIME gate must be the four-type whitelist indexOf form"
+        );
+        assert!(
+            app_js.contains("\"image/png\", \"image/jpeg\", \"image/gif\", \"image/webp\""),
+            "the client whitelist must name the same four types as the server"
         );
         // The broken form (regex literal applied as a function) must never
         // return: `/re/(args)` throws TypeError at the first upload.
@@ -299,6 +355,132 @@ mod control_face_tests {
             app_js.contains("event.pending_question")
                 && app_js.contains("openQuestionDialog(event.pending_question.call_id"),
             "a pending question re-opens the dialog from the same data"
+        );
+    }
+
+    // Contract 029 revision (third-party review 2026-10-07, batch 4d): the
+    // webui behavior-face structural pins for NU-1/WU-2/NU-3/WU-5/WU-6/
+    // NU-4/NU-5/NU-6. Same discipline as the pins above — refactor
+    // breakers scoped to markers whose silent removal would regress a
+    // contract behavior.
+    #[test]
+    fn test_app_js_turn_boundary_closes_assistant_block() {
+        let app_js = include_str!("../assets/app.js");
+        // NU-1: the turn_completed arm closes the current assistant block —
+        // the next turn's deltas open a fresh node, never merge across the
+        // turn boundary.
+        assert!(
+            app_js.contains("event.type === \"turn_completed\""),
+            "the turn_completed arm exists"
+        );
+        let completed = app_js
+            .split("event.type === \"turn_completed\"")
+            .nth(1)
+            .expect("turn_completed arm body");
+        let arm = completed
+            .split("} else if")
+            .next()
+            .expect("arm scope until the next branch");
+        assert!(
+            arm.contains("closeAssistantBlock()"),
+            "the turn_completed arm closes the assistant block (NU-1)"
+        );
+    }
+
+    #[test]
+    fn test_app_js_upload_gates_mirror_server_caps() {
+        let app_js = include_str!("../assets/app.js");
+        // WU-2: the cap check sits AT THE ENQUEUE POINT (onload), not only
+        // in the synchronous pre-pass — a batch drop must not sail
+        // asynchronous reads past the slot limit.
+        let onload = app_js
+            .split("reader.onload = function ()")
+            .nth(1)
+            .expect("onload body");
+        let body = onload.split("reader.onerror").next().expect("onload scope");
+        assert!(
+            body.contains("pendingImages.length >= MAX_IMAGES"),
+            "the authoritative cap check runs at the enqueue point (WU-2)"
+        );
+        // NU-3: the client gate names the server's four types and the raw
+        // byte cap — no broad `image/` prefix test.
+        assert!(
+            !app_js.contains("/^image\\//"),
+            "the broad image/ prefix gate is retired (NU-3)"
+        );
+        assert!(
+            app_js.contains("3750000"),
+            "the client byte pre-check mirrors the server 3.75 MB cap (NU-3)"
+        );
+        // NU-5: a failed read is observable.
+        assert!(
+            app_js.contains("reader.onerror"),
+            "FileReader failures surface a notice (NU-5)"
+        );
+    }
+
+    #[test]
+    fn test_app_js_question_dialog_guards_and_ready_state() {
+        let app_js = include_str!("../assets/app.js");
+        // WU-5: a non-array questions payload cannot throw mid-render.
+        assert!(
+            app_js.contains("!Array.isArray(questions)"),
+            "the dialog guards a non-array questions payload (WU-5)"
+        );
+        // WU-6: both dialog buttons share a send face that checks
+        // ws.readyState — a disconnected answer fails loudly instead of
+        // vanishing.
+        assert!(
+            app_js.contains("function sendQuestionAnswer(frame)")
+                && app_js.matches("sendQuestionAnswer(").count() >= 3,
+            "both dialog buttons route through the guarded send face (WU-6)"
+        );
+        let send = app_js
+            .split("function sendQuestionAnswer(frame)")
+            .nth(1)
+            .expect("send face body");
+        assert!(
+            send.split('}')
+                .next()
+                .expect("body")
+                .contains("readyState !== WebSocket.OPEN"),
+            "the send face checks the socket state (WU-6)"
+        );
+        // NU-4: the answer error frame closes the dialog it serves (the
+        // error path of the 189 close rule).
+        let error_arm = app_js
+            .split("event.type === \"error\"")
+            .nth(1)
+            .expect("error arm body")
+            .split("} else if")
+            .next()
+            .expect("arm scope");
+        assert!(
+            error_arm.contains("closeQuestionDialog()"),
+            "the error arm closes the served dialog (NU-4)"
+        );
+    }
+
+    #[test]
+    fn test_app_js_approval_card_settle_flips_pending_class() {
+        let app_js = include_str!("../assets/app.js");
+        // NU-6: the settle sink drops the `pending` class, and a re-sent
+        // request frame while a card is pending adds no second notice.
+        assert!(
+            app_js.contains("entry.root.className = \"approval-card\""),
+            "the settle sink removes the pending class (NU-6)"
+        );
+        assert!(
+            !app_js.contains("if (!pendingApproval || pendingApproval.settled) {")
+                || app_js
+                    .split("if (!pendingApproval || pendingApproval.settled) {")
+                    .nth(1)
+                    .expect("guard body")
+                    .split('}')
+                    .next()
+                    .expect("body")
+                    .contains("appendEvent(\"info\""),
+            "the re-sent request frame's notice is gated on a free slot (NU-6)"
         );
     }
 }

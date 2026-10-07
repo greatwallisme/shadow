@@ -18,10 +18,7 @@ pub mod env;
 pub mod error;
 pub mod render;
 
-pub use complete::{CompletionItem, CompletionState};
-pub use env::{ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard};
-pub use error::TuiError;
-pub use render::{
-    DiffLine, DiffLineKind, Model, Palette, Renderer, TextBuffer, ToolCard, ToolResultView,
-    command_digest,
-};
+// No root re-exports: every consumer in the workspace imports through the
+// module paths (`shadow_tui::render::Model`, `env::TerminalGuard`,
+// `complete::fuzzy_score`), so the former flat re-export list was an
+// unused parallel public face (third-party review 2026-10-07, tui TU-10).

@@ -29,6 +29,13 @@ satisfies: [REQ-SHADOW-010]
   因子代理无 bash 而不可达故不豁免」的前提随 160 的 2026-09-23 bash 入表
   修订退役
 <!-- lint-ack: decision-coverage — 由 exec 挂载注入面三场景（按次注入/无额外挂载不变/相对路径拒绝）覆盖 -->
+- **bwrap 默认系统目录只读挂载（2026-10-07 批4d 修订，第三方复审 SB-3，用户定夺=实现+样例双修）**：
+  bwrap 组装在配置挂载之外恒定追加最小系统目录集的 `--ro-bind`（/usr /bin /sbin /lib
+  及 /lib64 存在者，存在性过滤与配置挂载同纪律）——原组装只挂 workspace/config，按样例
+  启用 bubblewrap 后工具二进制在 jail 内不可达（`bwrap: execvp ls: No such file or
+  directory` 形），样例与实现互相矛盾；容器模式不在此列（镜像自带用户空间）。只读：
+  宿主系统目录在 jail 内不可变写，不放宽 sandbox_boundary 立场。样例文件 bwrap 段
+  随本修订补「为何需要默认挂载」说明。由判别测试钉定（关掉默认挂载臂则系统目录不可达）。
 
 ## 边界
 

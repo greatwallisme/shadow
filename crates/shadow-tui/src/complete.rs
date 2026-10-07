@@ -183,19 +183,6 @@ pub fn rank_files(paths: &[String], query: &str) -> Vec<String> {
 
 /// Filters command / skill names through the subsequence matcher: matched
 /// names only, best score first (ties break alphabetically).
-#[must_use]
-pub fn filter_commands(names: &[String], query: &str) -> Vec<String> {
-    let mut scored: Vec<(i64, &String)> = names
-        .iter()
-        .filter_map(|name| {
-            let score = fuzzy_score(name, query);
-            score.map(|score| (score, name))
-        })
-        .collect();
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
-    scored.into_iter().map(|(_, name)| name.clone()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,9 +230,9 @@ mod tests {
         assert_eq!(fuzzy_score("deploy", "deploy"), Some(-35));
         assert!(fuzzy_score("deploy", "dep").is_some());
         assert_eq!(fuzzy_score("deploy", "xyz"), None);
-        let ranked = filter_commands(&["deep".to_owned(), "deploy".to_owned()], "dep");
-        assert_eq!(ranked.first().map(String::as_str), Some("deploy"));
-        assert_eq!(filter_commands(&["help".to_owned()], "").len(), 1);
+        // `filter_commands` retired (tui TU-10, third-party review
+        // 2026-10-07): a zero-consumer parallel ranking face — the cli
+        // completion assembles its own menu from `fuzzy_score` directly.
     }
 
     #[test]

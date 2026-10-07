@@ -98,6 +98,28 @@ default = "medium"
 # 静默不生效）；写 0 等于不限。
 # [agent]
 # turn_timeout_secs = 1800
+# subagent_turn_timeout_secs = 600  # 单个 task 子代理的回合时限（0=显式不限，合约 208）
+
+# ---- 子代理并发与嵌套深度（合约 188/187）----
+# [agents]
+# subagent_concurrency = 4          # 同时运行的 task 子代理上限（正整数）
+# max_depth = 1                     # 嵌套深度上限：1 = 子代理不能再派生孙代理（默认）
+
+# ---- 附加工作目录（合约 232：把其他目录放进工具可触达面）----
+# [workspace]
+# additional_directories = ["/home/me/shared-lib"]   # 与 --add-dir flag 同效；
+#   注意：这是安全键，项目层写了会被剥离，只能放全局或 .shadow.local 层；
+#   运行中也可以用 /add-dir 斜杠命令临时追加
+
+# ---- 自动压缩的档位（合约 200）----
+# [compaction]
+# collapse_model = "deepseek-v4-flash"   # 压缩摘要用的模型（不写沿用会话模型）
+# collapse_stage_tokens = 70000          # 压缩分阶段启动阈值（token）
+
+# ---- 任务列表提醒开关（合约 174）----
+# [todo]
+# reminder_enabled = true           # 回合末提醒未完成任务（默认开；false 关闭）
+
 
 # ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
 # 注意：取消注释时必须连下面的段头 [permissions] 一起放开，
@@ -124,6 +146,10 @@ enabled = false
 # mode = "bubblewrap"
 # writable = ["/home/me/code/my-project"]
 # readonly = ["/opt/datasets"]
+# bubblewrap 模式无需（也不应）把 /usr /lib 等系统目录写进 readonly：
+# shadow 会自动以只读方式挂载这些目录（/usr /bin /sbin /lib /lib64 里
+# 存在的），工具二进制开箱可用且宿主系统在沙箱内不可改。readonly 只用于
+# 追加你自己的数据目录。
 # image = ""                       # 仅 container 模式需要，例如 "docker.io/library/alpine:3"
 
 # ---- 网页搜索（安全键，只能放全局配置或 .shadow.local）----
@@ -173,7 +199,7 @@ enabled = false
 # 每个 [mcp.servers.<name>] 段声明一台服务器，两形二选一：
 #   stdio 形：command（必填）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
 #   remote 形：url（必填），scheme 选传输 —— http(s):// 走 streamable HTTP，
-#              sse:// 走 SSE
+#              sse:// 走 SSE（明文），sse+tls:// 走 SSE（TLS 加密）
 # 可选键：trusted = true 时工具输出直通（默认 false，输出经数据边界清洗）；
 #         connect_timeout_secs = 10（默认 10，严格正整数，握手超时上限）
 # 单台服务器连接失败只产生一条启动警告，不影响其余服务器与会话建立。
@@ -319,3 +345,13 @@ enabled = false
 # general-purpose 同名的定义被忽略并启动警告（内建永远优先）；tools /
 # disallowedTools 里写了注册表中不存在的工具名也会启动警告。项目目录只在
 # 项目受信时读取（同 AGENTS.md 的信任门控）。
+
+# ---- 内置 SSH 客户端（合约 030：零远端安装的远程执行与文件传输）----
+# 配齐 host 与 user 后 /ssh 工具才出现在工具表；不配则模型看不到它。
+# [ssh]
+# host = "build.example.com"        # 目标主机（必填）
+# user = "me"                       # 登录用户（必填）
+# port = 22                         # 端口（默认 22，1-65535）
+# key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写按 agent / 默认 ~/.ssh 顺序探测）
+# agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
+# keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）

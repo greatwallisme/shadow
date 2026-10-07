@@ -97,6 +97,83 @@ async fn test_sandbox_escape_rejected() {
 }
 
 #[tokio::test]
+async fn test_bwrap_default_system_mounts_reachable() {
+    // Contract 032 revision (third-party review 2026-10-07, SB-3): the
+    // bubblewrap jail mounts the host system resolve-and-exec trees
+    // READ-ONLY by default — with an EMPTY readonly config the jailed tool
+    // binary must still resolve and run (the sample-configured mode used to
+    // produce `bwrap: execvp ls: No such file or directory` shape). The
+    // discriminating face vs the pre-revision behavior: zero configured
+    // readonly roots, yet `sh` executes inside the jail. The default
+    // mounts are also READ-ONLY: writing through them fails.
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![],
+        readonly: vec![],
+        image: None,
+    };
+    match Sandbox::init(config).await {
+        Ok(sandbox) => {
+            let wrapped = sandbox.wrap_command("sh");
+            // The default set precedes the argv and every entry is a
+            // --ro-bind (never --bind).
+            let ro_positions: Vec<usize> = wrapped
+                .windows(3)
+                .enumerate()
+                .filter_map(|(i, w)| {
+                    (w[0] == "--ro-bind"
+                        && crate_system_dirs().iter().any(|d| w[1] == *d)
+                        && w[2] == w[1])
+                        .then_some(i)
+                })
+                .collect();
+            assert!(
+                !ro_positions.is_empty(),
+                "at least one default system ro-mount is declared: {wrapped:?}"
+            );
+            let argv0_pos = wrapped.iter().position(|a| a == "sh").expect("tool argv");
+            assert!(
+                ro_positions.iter().all(|p| *p < argv0_pos),
+                "the default mounts precede the tool argv: {wrapped:?}"
+            );
+            let probe = sandbox
+                .run(&[
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "echo default-mounts-ok".to_owned(),
+                ])
+                .await
+                .expect("jailed exec with zero configured mounts");
+            assert_eq!(
+                probe.exit_code,
+                Some(0),
+                "the tool binary resolves in the jail WITHOUT configured readonly roots: {}",
+                probe.output
+            );
+            assert!(probe.output.contains("default-mounts-ok"));
+        }
+        Err(Error::Init(_)) => {
+            // Host without bwrap: the default-mount face cannot be
+            // exercised; init failed loudly (no silent downgrade).
+        }
+        Err(other) => {
+            assert!(matches!(other, Error::Init(_)), "unexpected init failure");
+        }
+    }
+}
+
+/// The host's default system trees (whatever subset exists here) for
+/// asserting the wrap face — mirrors `DEFAULT_SYSTEM_READONLY_DIRS`
+/// existence-filtered.
+fn crate_system_dirs() -> Vec<String> {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
+        .iter()
+        .filter(|d| Path::new(d).is_dir())
+        .map(|d| (*d).to_owned())
+        .collect()
+}
+
+#[tokio::test]
 async fn test_core_gate_routes_through_sandbox() {
     // The core-facing adapter (what the tool layer executes through) routes
     // shell commands into the sandbox boundary and enforces path checks

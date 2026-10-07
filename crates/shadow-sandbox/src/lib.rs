@@ -14,6 +14,8 @@
 //! Initialization failures are explicit ([`Error::Init`]): the sandbox
 //! never degrades to an unsafe mode on its own.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -74,6 +76,14 @@ pub struct Sandbox {
 /// Container), so `Sandbox::run` can never hang forever. Aligned with the
 /// tool-context timeout semantics (`ToolContext::timeout`, 30s default).
 pub const SANDBOX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The host system directories the bubblewrap jail mounts READ-ONLY by
+/// default (contract 032 revision, third-party review 2026-10-07 SB-3):
+/// without them every tool binary was unreachable inside the jail. Minimal
+/// resolve-and-exec set — nothing user- or project-shaped; each entry is
+/// existence-filtered at assembly (SB-8 discipline) since not every host
+/// has `/lib64`.
+const DEFAULT_SYSTEM_READONLY_DIRS: [&str; 5] = ["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 
 /// Sandbox errors.
 #[derive(Debug, thiserror::Error)]
@@ -240,6 +250,25 @@ impl Sandbox {
                     "--tmpfs".to_owned(),
                     "/tmp".to_owned(),
                 ];
+                // SB-3 (batch 4d, contract 032 revision): the default system
+                // directories ride the jail READ-ONLY — without them the
+                // sample-configured bubblewrap mode produced a jail where
+                // every tool binary was unreachable (`bwrap: execvp ls: No
+                // such file or directory` shape), contradicting the example
+                // config. Read-only: the host system tree stays immutable
+                // inside the jail, so the sandbox_boundary stance is intact.
+                // Existence filtering follows the same discipline as the
+                // config mounts below (SB-8), and the list stays minimal —
+                // everything a toolchain needs to RESOLVE and EXEC, nothing
+                // user- or project-shaped.
+                for dir in DEFAULT_SYSTEM_READONLY_DIRS {
+                    let path = std::path::Path::new(dir);
+                    if path.is_dir() {
+                        cmd.push("--ro-bind".to_owned());
+                        cmd.push((*dir).to_owned());
+                        cmd.push((*dir).to_owned());
+                    }
+                }
                 // SB-8 (batch 4c2): config mounts share the additional
                 // roots' F-5 self-heal — `--bind` with a missing source
                 // fails every launch outright, so a config root deleted
@@ -622,7 +651,6 @@ struct ProcessGroupGuard;
 /// validated input.
 #[cfg(unix)]
 fn validate_mount_path_utf8(path: &Path) -> Result<(), Error> {
-    use std::os::unix::ffi::OsStrExt as _;
     if std::str::from_utf8(path.as_os_str().as_bytes()).is_ok() {
         Ok(())
     } else {

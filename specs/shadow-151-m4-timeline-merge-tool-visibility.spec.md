@@ -67,6 +67,8 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   1 的 `●`，替换只发生在 styled 绘制时（140/177 wrap 单源不破）；
   `✓`/`✗` 完成态永不参与闪烁
 <!-- lint-ack: decision-coverage — 由运行中卡头闪烁四场景覆盖（test_running_card_marker_blinks_with_activity_clock、test_running_card_head_substitutes_blink_glyph_at_draw_time、test_running_card_marker_matches_header_warn_override、test_stale_pending_card_stays_static_after_turn_end） -->
+<!-- [151 修订 2026-10-07 批4d] 第三方复审 TU-4 结果解析面归真：ToolResult→卡解析为时间线块的**有界线性扫描**（MAX_TIMELINE_BLOCKS 帽界），原 `push_tool_card` 注释「call-id set keeps the O(1) result lookup」无本合约背书（本合约只钉时序即顺序与结果按量显示，从未钉 O(1)）——`tool_index` HashSet 三写零读随注释假命题一并退役；卡集合淘汰由时间线块预算治理（contract 052 eviction），解析复杂度 O(帽) 有界，本修订不改变任何渲染行为 -->
+
 - 模块指令加载提示挂卡（2026-09-01 原地修订 + 评审修复，与 172 TUI 面联动）：
   `LazyInstructionInjected` 折入时间线上**读取目标位于被加载模块目录内**的
   最近 read 卡的 attached notices（缩进 `⎿ Loaded <path>` 结果行）——裸
