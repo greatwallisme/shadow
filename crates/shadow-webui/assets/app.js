@@ -471,12 +471,16 @@
         closeAssistantBlock();
       } else if (event.type === "error") {
         // Contract 189: the answer error frame closes the dialog it serves
-        // — a stale dialog could never re-submit (the tool_call's result
-        // arm closes it too; this is the error path of the same rule).
-        // The question error vocabulary is `kind.kind === "question"` and
-        // the server's rejection text names the call_id in backticks (the
-        // ParkQuestionGate resolve arms), so the served dialog is matched
-        // by that name; other error frames leave the dialog open.
+        // (the tool_call's result arm closes it too; this is the error
+        // path of the same rule). The question error vocabulary is
+        // `kind.kind === "question"` and the server's rejection texts name
+        // call_ids in backticks (the ParkQuestionGate resolve arms), so
+        // the guard closes the open dialog when the message mentions its
+        // id — a REFERRAL-by-text match, not an exact correlation: the
+        // mismatch arm's message carries both ids and the stale-replace
+        // arm resolves silently as Declined without any error frame (the
+        // result-frame arm covers that face). Other error frames leave
+        // the dialog open.
         if (questionDialog && kind.kind === "question" &&
             kind.message && kind.message.indexOf("`" + questionDialog.callId + "`") >= 0) {
           closeQuestionDialog();

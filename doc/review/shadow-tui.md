@@ -150,4 +150,5 @@
 | 跨项目会话列举 / 会话删除归档 | `specs/shadow-192-tui-resume.spec.md:100-101` | 排除范围 |
 | 终端矩阵 tmux 实机冒烟 | `crates/shadow-tui/CLAUDE.md`「tmux 实机 TUI 调试法」节 | 调试手段，非设计缺口 |
 
+<!-- 清偿批注 2026-10-07（第三方复审修复战役批4d，e9c1af2）：TU-4 已修复——tool_index HashSet 三写零读退役（本报告 :43「无界增长」与建议 4 的前提随字段退役一并消解；push_tool_card/apply_tool_result 注释按有界线性扫归真，spec 151 修订注）；TU-10 已修复——根 re-export 11 符号退役（外部零消费者实证）、filter_commands 退役（cli 直接消费 fuzzy_score）、空 tests/ 删；NT-1 已修复——shadow-tui/CLAUDE.md 补 shadow-core 依赖边记录。本表 TU-4/TU-10/NT-1 行「仍存在」状态自此失效，以 e9c1af2 为准。 -->
 <!-- 清偿批注 2026-10-05（第三方复审修复战役批1）：TU-1 已修复（提交面=批1 commit）。三个零消费者 helper（on_sighup/on_sigwinch/on_stdin_eof/EofAction）整体退役，011 三场景重绑生产路径（挂断源汇流 shutdown watch 结构守卫 test_hangup_paths_converge_on_shutdown_watch + resize wake=crossterm SIGWINCH poll 结构守卫）；本文件行号与「仍存在」状态自此失效，以批1提交为准。 -->

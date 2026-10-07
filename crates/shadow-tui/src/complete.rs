@@ -181,8 +181,6 @@ pub fn rank_files(paths: &[String], query: &str) -> Vec<String> {
     scored.into_iter().map(|(_, path)| path.clone()).collect()
 }
 
-/// Filters command / skill names through the subsequence matcher: matched
-/// names only, best score first (ties break alphabetically).
 #[cfg(test)]
 mod tests {
     use super::*;

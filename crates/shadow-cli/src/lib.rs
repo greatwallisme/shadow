@@ -1206,7 +1206,7 @@ enabled = false
 # host = "build.example.com"        # 目标主机（必填）
 # user = "me"                       # 登录用户（必填）
 # port = 22                         # 端口（默认 22，1-65535）
-# key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写按 agent / 默认 ~/.ssh 顺序探测）
+# key_path = "~/.ssh/id_ed25519"    # 私钥路径（不写且 agent=false 时用 SSH agent 认证；无默认键扫描）
 # agent = false                     # true = 走 SSH agent 认证（布尔值，写别的启动报错）
 # keepalive_secs = 30               # 心跳间隔秒数（正整数；不写=不发心跳）
 "#;
