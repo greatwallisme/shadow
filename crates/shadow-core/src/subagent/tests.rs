@@ -4049,7 +4049,9 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
         "the identity layer enters the composed prefix"
     );
     assert!(
-        material.contains("read:"),
+        // NF-3 (batch 4c2): an empty tool description renders the bare
+        // `- name` row (the StaticTool double carries no description).
+        material.contains("- read"),
         "the allow-listed tool enters the material"
     );
 

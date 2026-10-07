@@ -18,8 +18,10 @@
 pub struct Finding {
     /// Short machine label, e.g. `"tag_character"`.
     pub label: &'static str,
-    /// Human-readable description of the class.
-    pub detail: String,
+    /// Human-readable description of the class (NEW-3, batch 4c2: a
+    /// `&'static str` — the CLASSES table holds static text, and the
+    /// former per-finding `String` allocated an owned copy of a constant).
+    pub detail: &'static str,
     /// Number of characters in this class that were stripped.
     pub count: usize,
 }
@@ -184,7 +186,7 @@ fn invisible_findings(text: &str) -> Vec<Finding> {
         .into_iter()
         .map(|(label, detail, count)| Finding {
             label,
-            detail: detail.to_owned(),
+            detail,
             count,
         })
         .collect()

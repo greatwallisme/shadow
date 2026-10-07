@@ -182,12 +182,19 @@ pub struct PromptLayers<'a> {
 fn render_tool_listing(pairs: &[(&str, &str)]) -> String {
     let mut out = String::new();
     for (name, description) in pairs.iter().take(MAX_LISTING_LINES) {
+        out.push_str("- ");
+        out.push_str(&neutralize_angle_brackets(name));
+        if description.is_empty() {
+            // NF-3 (batch 4c2, third-party review): the agents face's
+            // empty-description branch (PR-5/D4) — a bare `- name` row, no
+            // trailing ": " separator residue.
+            out.push('\n');
+            continue;
+        }
         let usage = first_sentence(description);
         let usage = shadow_sanitize::sanitize_trusted_content(&usage);
         let usage = shadow_sanitize::collapse_whitespace(&usage);
         let usage = truncate_chars(&usage, TOOL_USAGE_MAX_CHARS);
-        out.push_str("- ");
-        out.push_str(&neutralize_angle_brackets(name));
         out.push_str(": ");
         out.push_str(&usage);
         out.push('\n');
@@ -335,11 +342,19 @@ pub fn compose_system_prompt(
         }
     }
 
-    // Environment tail: always the final two lines (cwd unconditionally;
-    // the date rides every production assembly).
-    out.push_str("\n\nCurrent working directory: ");
-    out.push_str(layers.cwd);
-    out.push_str("\nToday's date: ");
+    // Environment tail: the date rides every production assembly; PR-13
+    // (batch 4c2, third-party review): an EMPTY cwd renders nothing — a
+    // bare "Current working directory: " line is a broken-looking prompt,
+    // and no production assembly produces one. The non-empty shape is
+    // BYTE-IDENTICAL to the pre-PR-13 tail (the golden fixture pins it).
+    if layers.cwd.is_empty() {
+        out.push_str("\n\n");
+    } else {
+        out.push_str("\n\nCurrent working directory: ");
+        out.push_str(layers.cwd);
+        out.push('\n');
+    }
+    out.push_str("Today's date: ");
     out.push_str(&layers.date.format("%Y-%m-%d").to_string());
     out.push('\n');
     Ok(out)
@@ -832,6 +847,47 @@ mod tests {
                 "tool {name} missing from tools section"
             );
         }
+    }
+
+    #[test]
+    fn test_empty_cwd_renders_no_cwd_line() {
+        // Batch 4c2 (third-party review PR-13): the tail emitted the cwd
+        // line unconditionally — an empty cwd produced a bare
+        // "Current working directory: " fragment.
+        let layers = PromptLayers {
+            user_instructions: "",
+            project_context: "",
+            memory: "",
+            skills: "",
+            agents: "",
+            cwd: "",
+            date: NaiveDate::from_ymd_opt(2026, 10, 7).expect("valid date"),
+            environment: None,
+        };
+        let prompt = compose_system_prompt(BaselineSource::Bundled, &layers, &test_tools())
+            .expect("composes");
+        assert!(
+            !prompt.contains("Current working directory"),
+            "an empty cwd renders no cwd line: {prompt}"
+        );
+        assert!(prompt.contains("Today's date:"), "the date still rides");
+    }
+
+    #[test]
+    fn test_empty_tool_description_renders_bare_name_row() {
+        // Batch 4c2 (third-party review NF-3): the tool listing lacked the
+        // agents face's empty-description branch — an empty description
+        // rendered a dangling "- name: " row.
+        let listing = render_tool_listing(&[("tool_a", "Does a thing."), ("tool_b", "")]);
+        assert!(listing.contains("- tool_a: Does a thing."), "{listing}");
+        assert!(
+            listing.contains("- tool_b\n"),
+            "the empty description renders a bare name row: {listing}"
+        );
+        assert!(
+            !listing.contains("tool_b: "),
+            "no separator residue: {listing}"
+        );
     }
 
     #[test]

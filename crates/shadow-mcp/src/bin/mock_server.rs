@@ -417,14 +417,15 @@ fn main() {
         }
         answered_any = true;
         // The `--hang-prompts` probe: accept the request, never answer it —
-        // stdin drains until EOF so the child stays alive and exit-clean.
+        // MF-3 (batch 4c2) reshaped the probe from drain-then-exit to
+        // ALIVE-AND-SILENT: a hung prompts/list on a living server is the
+        // real landing-delay shape (an exit closes the transport and fails
+        // fast, which exercises nothing). The test's wiring budget fires
+        // first; the child is reaped by the client close face.
         if options.hang_prompts
             && request.get("method").and_then(Value::as_str) == Some("prompts/list")
         {
-            let mut sink = String::new();
-            while reader.read_line(&mut sink).unwrap_or(0) > 0 {
-                sink.clear();
-            }
+            std::thread::sleep(std::time::Duration::from_mins(5));
             break;
         }
         let response = handle(&request, &options);

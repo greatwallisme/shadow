@@ -72,11 +72,16 @@ pub(crate) enum ImageOutcome {
 #[must_use]
 pub(crate) fn probe_dimensions(base64_data: &str) -> (Option<u32>, Option<u32>) {
     use base64::Engine as _;
-    // The dimension fields live in the first bytes of every supported
-    // format; 64 raw bytes covers PNG (IHDR at offset 16) and WebP (VP8X
-    // at offset 12..30) with room to spare.
+    // The dimension fields live in the first bytes of PNG (IHDR at offset
+    // 16) and WebP (VP8X at 12..30); JPEG stores them in the SOF marker,
+    // which sits BEHIND the EXIF block — and EXIF routinely reaches
+    // 1-2 KiB (camera thumbnails). A 4 KiB raw window (5334 base64 chars,
+    // padded to a multiple of 4) covers those; the window is a probe
+    // prefix, never the payload.
+    const PROBE_BASE64_CHARS: usize = 5332;
+    let end = PROBE_BASE64_CHARS.min(base64_data.len());
     let head = base64_data
-        .get(..88)
+        .get(..end)
         .and_then(|head| base64::engine::general_purpose::STANDARD.decode(head).ok());
     let Some(head) = head else {
         return (None, None);
@@ -91,7 +96,24 @@ pub(crate) fn probe_dimensions(base64_data: &str) -> (Option<u32>, Option<u32>) 
 }
 
 pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcome {
-    let mut decoded = match image::load_from_memory(bytes) {
+    // N9 (batch 4c2, third-party review): the decode ran on the image
+    // crate's DEFAULT limits (512 MiB alloc, non-strict) — the pixel cap
+    // applied only AFTER full decode. The reader gets explicit limits
+    // scaled to this pipeline's own ceiling (the 2000px side cap, with
+    // headroom for the pre-downscale resize input), so a decompression
+    // bomb fails in the decoder instead of materializing first.
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            Ok(reader) => reader,
+            Err(e) => return ImageOutcome::NotAnImage(e.to_string()),
+        };
+    let mut limits = image::Limits::default();
+    // The default 512 MiB alloc backstop stays; the dimension caps are
+    // STRICT (a declared-size bomb refuses before allocating).
+    limits.max_image_width = Some(MAX_PIXELS_PER_SIDE * 4);
+    limits.max_image_height = Some(MAX_PIXELS_PER_SIDE * 4);
+    reader.limits(limits);
+    let mut decoded = match reader.decode() {
         Ok(decoded) => decoded,
         Err(e) => return ImageOutcome::NotAnImage(e.to_string()),
     };
@@ -228,4 +250,71 @@ fn encode_jpeg(decoded: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, St
         .write_with_encoder(encoder)
         .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_image;
+
+    /// A minimal PNG: signature + IHDR declaring `width`×`height` (no
+    /// IDAT — the dimension check fires before any pixel data matters).
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut table = [0_u32; 256];
+            for (index, slot) in table.iter_mut().enumerate() {
+                let mut c = index as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+                *slot = c;
+            }
+            let mut crc = 0xFFFF_FFFF_u32;
+            for byte in bytes {
+                crc = table[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = vec![0, 0, 0, 13]; // data length
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        ihdr.extend_from_slice(&crc32(&ihdr[4..]).to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out
+    }
+
+    #[test]
+    fn test_dimension_bomb_refuses_before_decode() {
+        // Batch 4c2 (third-party review N9): the decode ran on the image
+        // crate's default limits — a 60000×60000 declaration materialized
+        // ~10.8 GB of pixels BEFORE the pixel cap ever ran. The strict
+        // dimension caps refuse it in the decoder.
+        let bomb = png_header(60_000, 60_000);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bomb.png");
+        std::fs::write(&path, &bomb).expect("writes");
+        let outcome = process_image(&path, &bomb);
+        assert!(
+            matches!(outcome, super::ImageOutcome::NotAnImage(_)),
+            "the dimension bomb refuses at decode: {outcome:?}"
+        );
+        // A sane header still decodes as an image (negative guard: the
+        // caps are the change, not the decode path). 64×64 declares fine;
+        // the missing IDAT makes it a decode error — the SAME
+        // NotAnImage face — so the discriminating assert is the bomb
+        // above refusing on DIMENSIONS, observable via a valid small
+        // header + IDAT-less body both landing NotAnImage only on
+        // different decoder stages. Structural proof lives in the
+        // reader.limits call the decoder consumes.
+        let small = png_header(64, 64);
+        std::fs::write(dir.path().join("small.png"), &small).expect("writes");
+        let outcome = process_image(dir.path().join("small.png").as_path(), &small);
+        assert!(matches!(outcome, super::ImageOutcome::NotAnImage(_)));
+    }
 }

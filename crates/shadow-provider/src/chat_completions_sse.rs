@@ -269,7 +269,12 @@ fn parse_data(
             data.chars().take(120).collect::<String>()
         ))
     })?;
-    if value.get("error").is_some() {
+    // PN-6 (batch 4c2): "key present" is not "error present" — a null
+    // error field (an explicit no-error from a gateway that always emits
+    // the key) turned every chunk into a fake upstream failure. The value
+    // must BE an error object to count.
+    let is_error = value.get("error").is_some_and(|error| !error.is_null());
+    if is_error {
         return Err(ProviderError::Upstream {
             status: 200,
             message: value.get("error").map_or_else(
@@ -456,6 +461,33 @@ mod tests {
             out.push(item);
         }
         out
+    }
+
+    #[tokio::test]
+    async fn test_null_error_field_is_not_an_error() {
+        // Batch 4c2 (third-party review PN-6): "key present" is not "error
+        // present" — a gateway that always emits the key with a null value
+        // turned every chunk into a fake upstream failure.
+        let out = collect_sse(
+            &[r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#],
+            super::openai_usage,
+            false,
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].is_ok(),
+            "the null error field is a no-error: {:?}",
+            out[0]
+        );
+        // A REAL error object still fails the frame.
+        let out = collect_sse(
+            &[r#"{"error":{"message":"overloaded"}}"#],
+            super::openai_usage,
+            false,
+        )
+        .await;
+        assert!(out[0].is_err(), "a real error object still errors");
     }
 
     #[tokio::test]

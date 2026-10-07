@@ -123,6 +123,11 @@ pub struct OpenAIProviderConfig {
     /// Idle threshold after which a streaming response with no chunks is
     /// considered dead (crate-level single source, contract 084).
     pub stream_idle_timeout: Duration,
+    /// Retry budget after the first attempt (PN-7, batch 4c2): the same
+    /// public-config-field shape `DeepSeekConfig.max_retries` always had —
+    /// an embedder or assembly overrides it, the default is the HLD
+    /// constant.
+    pub max_retries: u32,
 }
 
 impl OpenAIProviderConfig {
@@ -138,6 +143,7 @@ impl OpenAIProviderConfig {
             thinking: false,
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: crate::STREAM_IDLE_TIMEOUT,
+            max_retries: OPENAI_DEFAULT_MAX_RETRIES,
         }
     }
 
@@ -177,9 +183,13 @@ impl OpenAIProviderConfig {
     }
 }
 
-/// Retry budget after the first attempt (HLD §7 reliability constants,
-/// matching the DeepSeek adapter; contract 080).
-const OPENAI_MAX_RETRIES: u32 = 3;
+/// The DEFAULT retry budget after the first attempt (HLD §7 reliability
+/// constants, matching the DeepSeek adapter; contract 080). PN-7 (batch
+/// 4c2): it is the `OpenAIProviderConfig::max_retries` default, not a
+/// private constant — the DeepSeek adapter's budget has always been a
+/// public config field, and this one was a const no assembly could
+/// override.
+pub const OPENAI_DEFAULT_MAX_RETRIES: u32 = 3;
 
 /// OpenAI / OpenAI-compatible chat provider.
 #[derive(Debug)]
@@ -447,7 +457,7 @@ impl Provider for OpenAIProvider {
             // the LAST REAL error; the `loop` form makes a synthetic
             // post-loop fallback branch structurally impossible (there is no
             // code after the loop).
-            let attempts = OPENAI_MAX_RETRIES + 1;
+            let attempts = self.config.max_retries + 1;
             let mut attempt = 0;
             // A server `Retry-After` directive from the latest 429/503
             // replaces the ladder for that one retry (contract 216).
@@ -673,6 +683,48 @@ mod tests {
     }
 
     /// Serves a single SSE 200 response, returning the base URL.
+    #[tokio::test]
+    async fn test_max_retries_zero_still_attempts() {
+        // Batch 4c2 (third-party review PN-7): the retry budget is a public
+        // config field (the DeepSeek parity face) — `max_retries = 0` must
+        // still make exactly one attempt and surface the real provider
+        // error instead of a synthetic "retries exhausted".
+        // A RETRYABLE failure (503) is the discriminating shape: with
+        // max_retries = 0 the endpoint sees exactly ONE request; the old
+        // private-constant budget would have retried it to exhaustion.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        // ONE accepted request, then the thread returns: a client with a
+        // wrong (default) budget would retry against a CLOSED port — its
+        // error changes shape and the `seen == 1` assert fails.
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let _ = read_request(&mut stream);
+            respond(&mut stream, "HTTP/1.1 503 Service Unavailable", "");
+            1_usize
+        });
+        let config = OpenAIProviderConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some(Secret::new("test-key".to_owned())),
+            max_retries: 0,
+            ..OpenAIProviderConfig::new("gpt-test")
+        };
+        let provider = OpenAIProvider::new(config);
+        let Err(err) = provider.stream_chat(mock_request()).await else {
+            panic!("a 503 endpoint must not produce a stream");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::error::ProviderError::RateLimited { .. }
+                    | crate::error::ProviderError::Upstream { .. }
+            ),
+            "the real retryable error surfaces, got {err}"
+        );
+        let seen = thread.join().expect("server thread joins");
+        assert_eq!(seen, 1, "max_retries = 0 makes exactly one attempt");
+    }
+
     fn serve_sse(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("address");

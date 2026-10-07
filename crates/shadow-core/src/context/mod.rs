@@ -147,9 +147,18 @@ pub struct Latch {
 }
 
 impl Latch {
-    /// Returns the value for `key`, locking in `value` on first write.
+    /// Returns the value for `key`, locking in `value` on first write. An
+    /// EMPTY key never enters the table (batch 4c2, third-party review
+    /// CTX-13): it would latch an unaddressable flag and poison the
+    /// fingerprint's `latches` section. The AgentLoop face rejects it with
+    /// a typed error; the table makes the dirty write unrepresentable, so
+    /// a future caller bypassing that face cannot pollute the fingerprint
+    /// either — the value echoes back as the first-write read would.
     #[must_use]
     pub fn lock(&self, key: &str, value: &str) -> String {
+        if key.is_empty() {
+            return value.to_owned();
+        }
         let mut values = self.values.write().expect("latch lock not poisoned");
         values
             .entry(key.to_owned())
@@ -163,6 +172,10 @@ impl Latch {
     /// flip. Shares the one values table with `lock`, so locked and tracked
     /// flags land in the same `values_hash` fingerprint section.
     pub fn set(&self, key: &str, value: &str) {
+        // Same CTX-13 face as `lock`: an empty key never enters the table.
+        if key.is_empty() {
+            return;
+        }
         self.values
             .write()
             .expect("latch lock not poisoned")
@@ -304,6 +317,14 @@ impl MessageStore {
         // request without dangling tool calls (contract 005, the immutability
         // boundary this API exercises; review CTX-17, batch 4b).
         message.tool_calls = None;
+        // The reasoning replay goes WITH the calls (batch 4c2, third-party
+        // review CTX-14): reasoning_content is a tool-call-message field
+        // (contract 136 — "never set on plain rounds"), and a mutated
+        // assistant message is a plain text reply by definition. Keeping
+        // the chain made the next request carry reasoning_content on a
+        // call-less assistant, the shape the deepseek thinking contract
+        // rejects.
+        message.reasoning_content = None;
         self.revision += 1;
         Ok(())
     }
@@ -337,7 +358,14 @@ impl MessageStore {
     ///   announcement by a non-tool message is outside this repair's scope;
     ///   no production push path produces that shape.
     pub fn prune_orphaned_tool_calls(&mut self) -> Vec<usize> {
-        let mut index = 0usize;
+        // Orphans live only AT OR ABOVE the sent boundary (batch 4c2,
+        // third-party review CTX-11): the prefix below `sent_count` is
+        // frozen and was pruned clean before it froze, so every preflight
+        // re-scan started at index 0 and re-walked the whole sent history
+        // for nothing — O(sent prefix) per turn on a long session, forever.
+        // The scan starts at the boundary; the ORIGINAL-index bookkeeping
+        // below is unaffected (indices were always absolute).
+        let mut index = self.sent_count;
         let mut changed = false;
         // The ORIGINAL indices of the removed messages, ascending (2026-09-25
         // review revision AG-5): every removal shifts the remaining tail
@@ -388,6 +416,10 @@ impl MessageStore {
                 // `index >= sent_count`), so the boundary never moves.
                 if self.messages[index].content.is_some() {
                     self.messages[index].tool_calls = None;
+                    // Same CTX-14 face as try_mutate: a kept-text orphan is
+                    // a plain reply now — the chain replay goes with the
+                    // calls.
+                    self.messages[index].reasoning_content = None;
                     changed = true;
                     index += 1;
                 } else {
@@ -707,6 +739,107 @@ mod tests {
             store.get()[0].tool_calls.is_none(),
             "mutating clears the dangling tool-call announcement"
         );
+    }
+
+    #[test]
+    fn test_prune_drops_stale_reasoning_replay() {
+        // Batch 4c2 (third-party review CTX-14): reasoning_content is a
+        // tool-call-message field (contract 136 — never set on plain
+        // rounds). An orphan whose text survives drops the chain replay
+        // together with the calls, or the next request carries
+        // reasoning_content on a call-less assistant — the shape the
+        // deepseek thinking contract rejects.
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage {
+            reasoning_content: Some("chain".to_owned()),
+            ..ChatMessage::assistant_tool_calls(
+                Some("partial reply".to_owned()),
+                vec![shadow_provider::ToolCall {
+                    id: "call-9".to_owned(),
+                    r#type: "function".to_owned(),
+                    function: shadow_provider::ToolCallFunction {
+                        name: "read".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }],
+            )
+        });
+        store.prune_orphaned_tool_calls();
+        let kept = store
+            .get()
+            .iter()
+            .find(|m| m.content.as_deref() == Some("partial reply"))
+            .expect("text-bearing orphan kept");
+        assert!(kept.tool_calls.is_none(), "calls cleared");
+        assert!(
+            kept.reasoning_content.is_none(),
+            "the stale replay goes with the calls"
+        );
+    }
+
+    #[test]
+    fn test_try_mutate_drops_stale_reasoning_replay() {
+        // Same CTX-14 face on the try_mutate arm: a mutated assistant
+        // message is a plain text reply — the calls AND the chain replay go.
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage {
+            reasoning_content: Some("chain".to_owned()),
+            ..ChatMessage::assistant_tool_calls(
+                Some("old".to_owned()),
+                vec![shadow_provider::ToolCall {
+                    id: "call-8".to_owned(),
+                    r#type: "function".to_owned(),
+                    function: shadow_provider::ToolCallFunction {
+                        name: "read".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }],
+            )
+        });
+        store
+            .try_mutate(1, "rewritten".to_owned())
+            .expect("mutates");
+        let kept = &store.get()[1];
+        assert_eq!(kept.content.as_deref(), Some("rewritten"));
+        assert!(kept.tool_calls.is_none());
+        assert!(kept.reasoning_content.is_none());
+    }
+
+    #[test]
+    fn test_prune_scan_starts_at_sent_boundary() {
+        // Batch 4c2 (third-party review CTX-11): the frozen prefix cannot
+        // hold an orphan — it was pruned clean before it froze — so the
+        // preflight scan starts at `sent_count` instead of re-walking the
+        // whole sent history every turn. Structural: the skip has no
+        // black-box observation.
+        let source =
+            std::fs::read_to_string(format!("{}/src/context/mod.rs", env!("CARGO_MANIFEST_DIR")))
+                .expect("source readable");
+        let scan = source
+            .split("pub fn prune_orphaned_tool_calls")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    pub fn ").next())
+            .unwrap_or("");
+        assert!(
+            scan.contains("let mut index = self.sent_count;"),
+            "the scan starts at the boundary: {scan}"
+        );
+    }
+
+    #[test]
+    fn test_latch_rejects_empty_keys_at_table() {
+        // Batch 4c2 (third-party review CTX-13): the empty key never enters
+        // the table — the AgentLoop face rejects it with a typed error, and
+        // the table itself makes the dirty write unrepresentable.
+        let latch = Latch::default();
+        assert_eq!(latch.lock("", "x"), "x", "an empty key echoes the value");
+        latch.set("", "y");
+        assert_eq!(latch.get(""), None, "no dirty entry lands");
+        assert_eq!(latch.lock("", "echo"), "echo");
+        assert_eq!(latch.lock("real", "v"), "v");
+        assert_eq!(latch.get("real").as_deref(), Some("v"));
     }
 
     #[test]

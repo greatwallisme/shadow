@@ -159,11 +159,14 @@ fn def(
     }
 }
 
-fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, ToolError> {
+fn arg<'a>(args: &'a serde_json::Value, key: &str, tool: &str) -> Result<&'a str, ToolError> {
+    // N4 (batch 4c2, third-party review): the tool name rides every call —
+    // the old `tool: "?"` fallback produced "invalid arguments for tool ?"
+    // in model-visible error text, unattributable to any tool.
     args.get(key)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "?".to_owned(),
+            tool: tool.to_owned(),
             detail: format!("missing string `{key}`"),
         })
 }
@@ -977,7 +980,7 @@ impl Tool for ReadTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "read")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path", "read")?, "read")?;
             let offset = optional_line_number(&args, "offset")?;
             let limit = optional_line_number(&args, "limit")?;
             let label = path.display().to_string();
@@ -1459,7 +1462,14 @@ fn grep_walk_sync(
         over_budget: false,
         skipped: Vec::new(),
     };
-    let mut remaining: usize = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
+    // N6 (batch 4c2, third-party review): the over-budget TRUNCATION_NOTE
+    // is APPENDED after the cut without its own budget — near-full hits
+    // plus the note sailed past SINGLE_RESULT_LIMIT_CHARS and spilled. The
+    // note's length is reserved up front: an over-budget result always
+    // carries it, and the few dozen reserved bytes on the non-truncated
+    // path are noise against the 50k cap.
+    let mut remaining: usize =
+        crate::tools::SINGLE_RESULT_LIMIT_CHARS - crate::tools::TRUNCATION_NOTE.len() - 1; // the writeln newline that rides the note
     let mut saw_entry = false;
     for entry in builder.build() {
         if let Some(flag) = cancel
@@ -1584,8 +1594,8 @@ impl Tool for GrepTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let pattern = arg(&args, "pattern")?.to_owned();
-            let path = checked_path(ctx, arg(&args, "path")?, "grep")?;
+            let pattern = arg(&args, "pattern", "grep")?.to_owned();
+            let path = checked_path(ctx, arg(&args, "path", "grep")?, "grep")?;
             let include = parse_include_globs(&args)?;
             // Resolve symlinks before walking: the ignore walker exempts the
             // depth-0 root entry from its no-follow rule, so a symlink root
@@ -1708,7 +1718,7 @@ impl Tool for GlobTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let pattern = arg(&args, "pattern")?.to_owned();
+            let pattern = arg(&args, "pattern", "glob")?.to_owned();
             if pattern.is_empty() {
                 return Err(ToolError::InvalidArguments {
                     tool: "glob".to_owned(),
@@ -2048,12 +2058,12 @@ impl Tool for EditTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "edit")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path", "edit")?, "edit")?;
             gate_permission(ctx, "edit", &path.display().to_string())?;
             let label = path.display().to_string();
             let display = shadow_sanitize::strip_invisible(&label).clean;
-            let old_string = arg(&args, "old_string")?.to_owned();
-            let new_string = arg(&args, "new_string")?.to_owned();
+            let old_string = arg(&args, "old_string", "edit")?.to_owned();
+            let new_string = arg(&args, "new_string", "edit")?.to_owned();
             if old_string.is_empty() {
                 return Err(ToolError::InvalidArguments {
                     tool: "edit".to_owned(),
@@ -2181,7 +2191,7 @@ impl Tool for WriteTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "write")?;
+            let path = checked_path_in_bounds(ctx, arg(&args, "path", "write")?, "write")?;
             gate_permission(ctx, "write", &path.display().to_string())?;
             let content = args
                 .get("content")
@@ -2273,9 +2283,10 @@ impl Tool for ApplyPatchTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = checked_path_in_bounds(ctx, arg(&args, "path")?, "apply_patch")?;
+            let path =
+                checked_path_in_bounds(ctx, arg(&args, "path", "apply_patch")?, "apply_patch")?;
             gate_permission(ctx, "apply_patch", &path.display().to_string())?;
-            let patch_text = arg(&args, "patch")?.to_owned();
+            let patch_text = arg(&args, "patch", "apply_patch")?.to_owned();
             let label = path.display().to_string();
             let display = label.clone();
             let file_history = ctx.file_history.clone();
@@ -2588,7 +2599,12 @@ impl Tool for SshTool {
                     },
                     "required": ["action"]
                 }),
-                false,
+                // Batch 4c2 (third-party review SS-N9, user verdict Q42=a):
+                // concurrency-safe — the russh `Handle` opens independent
+                // channels per call (lib.rs:174-177), the session cache
+                // dial-then-store double-dial arm shares nothing mutable,
+                // and the tool was needlessly serialized before.
+                true,
                 true,
             )
         })
@@ -2603,11 +2619,13 @@ impl Tool for SshTool {
             // Parameter validation FIRST (contract 124): the action
             // whitelist and per-action required arguments are checked
             // before any network I/O — an invalid call never dials.
-            let action = arg(&args, "action")?;
+            let action = arg(&args, "action", "ssh")?;
             let invocation = match action {
-                "exec" => SshInvocation::Exec(arg(&args, "command")?),
-                "read" => SshInvocation::Read(arg(&args, "path")?),
-                "write" => SshInvocation::Write(arg(&args, "path")?, arg(&args, "contents")?),
+                "exec" => SshInvocation::Exec(arg(&args, "command", "ssh")?),
+                "read" => SshInvocation::Read(arg(&args, "path", "ssh")?),
+                "write" => {
+                    SshInvocation::Write(arg(&args, "path", "ssh")?, arg(&args, "contents", "ssh")?)
+                }
                 other => {
                     return Err(ToolError::InvalidArguments {
                         tool: "ssh".to_owned(),
@@ -2796,7 +2814,8 @@ async fn ssh_session_for(
         return Ok(session);
     }
     // Dial outside the lock: the handshake must not block concurrent
-    // callers. A concurrent double-dial is accepted (last store wins).
+    // callers. A concurrent double-dial is accepted (last store wins) —
+    // the extra session's channels close on drop, no state is shared.
     let session = dial_session(endpoint, Some(&ctx.ssh_warnings)).await?;
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(Arc::clone(&session));
@@ -2984,7 +3003,7 @@ impl Tool for BashTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let command = arg(&args, "command")?;
+            let command = arg(&args, "command", "bash")?;
             if let Some(gate) = &ctx.permission {
                 let verdict = gate.evaluate(command);
                 match verdict.decision {
@@ -3252,7 +3271,7 @@ impl Tool for TaskTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let prompt = arg(&args, "prompt")?;
+            let prompt = arg(&args, "prompt", "task")?;
             // A top-level {"agent": ...} argument (contract 164 review fix
             // F1) names the agent without the JSON-in-prompt envelope; it
             // wins over any envelope inside the prompt string. The runner
@@ -3630,7 +3649,7 @@ impl Tool for WebSearchTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let query = arg(&args, "query")?;
+            let query = arg(&args, "query", "websearch")?;
             let count = match args.get("count") {
                 None => WEB_SEARCH_DEFAULT_COUNT,
                 Some(value) => value
@@ -3827,7 +3846,7 @@ async fn web_fetch_execute(
     ctx: &ToolContext,
     args: serde_json::Value,
 ) -> Result<ToolOutput, ToolError> {
-    let url = arg(&args, "url")?;
+    let url = arg(&args, "url", "webfetch")?;
     // Scheme gate BEFORE any I/O: a file:// target is rejected
     // without touching the filesystem.
     let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
@@ -7699,8 +7718,8 @@ mod tests {
             outcomes[0]
                 .reference
                 .as_inline()
-                .is_some_and(|t| t.contains("tool timed out")),
-            "blocked read returns timed out"
+                .is_some_and(|t| t.contains("tool `read` timed out")),
+            "blocked read returns timed out, attributed to the tool"
         );
     }
 
@@ -8155,8 +8174,8 @@ mod tests {
             outcomes[0]
                 .reference
                 .as_inline()
-                .is_some_and(|t| t.contains("tool timed out")),
-            "FIFO read times out"
+                .is_some_and(|t| t.contains("tool `read` timed out")),
+            "FIFO read times out, attributed to the tool"
         );
         // The blocking pool was not exhausted: a follow-up regular-file read
         // schedules and completes.
@@ -8473,6 +8492,13 @@ mod tests {
             .expect("action enum");
         let names: Vec<&str> = actions.iter().filter_map(|a| a.as_str()).collect();
         assert_eq!(names, vec!["exec", "read", "write"]);
+        // SS-N9 (batch 4c2): concurrency-safe — the russh handle opens
+        // independent channels per call; the flag is pinned here so a
+        // regression to serial scheduling fails this test.
+        assert!(
+            def.is_concurrency_safe,
+            "ssh is concurrency-safe (channels are independent)"
+        );
     }
 
     #[tokio::test]

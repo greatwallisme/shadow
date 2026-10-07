@@ -31,6 +31,12 @@ pub use shadow_protocol::SENSITIVE_KEYS;
 pub struct AuditRecord {
     /// Sequence number from the source event.
     pub seq: u64,
+    /// RFC 3339 timestamp of the source event (batch 4c2, third-party
+    /// review AU-5): without it the audit artifact cannot answer "when" —
+    /// the projection's whole point. Additive and `#[serde(default)]`, so
+    /// pre-AU-5 audit files (format version 1) still deserialize.
+    #[serde(default)]
+    pub ts: String,
     /// Event type discriminator (`tool_call`, `user_prompt`, ...).
     pub kind: String,
     /// Turn that produced the event.
@@ -98,7 +104,10 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             tool_name,
             arguments,
             ..
-        } => format!("tool_call {tool_name}: {}", sanitize_value(arguments)),
+        } => truncate_tool_summary(format!(
+            "tool_call {tool_name}: {}",
+            sanitize_value(arguments)
+        )),
         EventKind::ToolResult { call_id, ok, .. } => {
             format!("tool_result {call_id} ok={ok}")
         }
@@ -325,10 +334,35 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
     };
     Some(AuditRecord {
         seq: event.seq,
+        ts: event.ts.to_rfc3339(),
         kind: event.kind.type_name().to_owned(),
         turn_id: event.turn_id.clone(),
         summary,
     })
+}
+
+/// The cap on one ToolCall audit summary line (batch 4c2, third-party
+/// review N-3): the arm inlines the full arguments JSON, and an unbounded
+/// payload (a huge write, a pasted blob) bloats the audit file with a
+/// single row. 8 KiB keeps the audit file the COMPACT projection of the
+/// session — well below the 50k-char `SINGLE_RESULT_LIMIT_CHARS` the
+/// session tool-result face spills at — and the tail carries an explicit
+/// truncation marker, never a silent cut.
+pub const MAX_TOOL_SUMMARY_CHARS: usize = 8 * 1024;
+
+/// Caps a ToolCall audit summary at [`MAX_TOOL_SUMMARY_CHARS`] chars,
+/// recording the cut explicitly. Char-boundary safe: the cut walks back to
+/// a `char` boundary before appending the marker.
+fn truncate_tool_summary(summary: String) -> String {
+    if summary.chars().count() <= MAX_TOOL_SUMMARY_CHARS {
+        return summary;
+    }
+    let mut cut: String = summary.chars().take(MAX_TOOL_SUMMARY_CHARS).collect();
+    while !cut.is_empty() && !cut.chars().next_back().is_some_and(char::is_alphanumeric) {
+        cut.pop();
+    }
+    cut.push_str(" …(arguments truncated at the audit row cap)");
+    cut
 }
 
 /// The sensitive keys as lowercase strings, longest first (a longer key must
@@ -365,10 +399,13 @@ pub fn sanitize_text(text: &str) -> String {
                     || text.as_bytes()[i - 1] == b'_');
             if before_ok {
                 let bytes = text.as_bytes();
-                // Skip a closing quote (JSON key form `"api_key"`), then
+                // Skip a closing quote (the JSON key form `"api_key"` or
+                // the shell/single-quoted form `'api_key'` — batch 4c2,
+                // third-party review AU-8: the closing quote broke the
+                // separator scan and the whole secret stayed plain), then
                 // spaces, then the `=` / `:` separator.
                 let mut j = i + key_bytes;
-                if bytes.get(j) == Some(&b'"') {
+                if bytes.get(j) == Some(&b'"') || bytes.get(j) == Some(&b'\'') {
                     j += 1;
                 }
                 while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
@@ -587,13 +624,21 @@ impl AuditLog {
         }
     }
 
-    /// Creates an audit log with the single-source header line pre-armed
-    /// (contract 165 review fix): the log owns the header decision instead of
-    /// every consumer re-deriving it, so the serve entry's per-turn header
-    /// probe cannot drift from the export entry's unconditional header.
+    /// Creates an audit log at `path` with the single-source header line
+    /// pre-armed (contract 165 review fix): the log owns the header decision
+    /// instead of every consumer re-deriving it, so the serve entry's
+    /// per-turn header probe cannot drift from the export entry's
+    /// unconditional header. The path is a PARAMETER (batch 4c2, third-party
+    /// review AU-7): the former `with_header(..)` + `set_path(..)` two-step
+    /// made a missed `set_path` an empty-path `open` failure; the shape can
+    /// no longer be expressed wrong.
     #[must_use]
-    pub fn with_header(session_id: &str, generated_at: chrono::DateTime<chrono::Utc>) -> Self {
-        let log = Self::new(PathBuf::new());
+    pub fn with_header(
+        path: impl Into<PathBuf>,
+        session_id: &str,
+        generated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let log = Self::new(path);
         if let Ok(mut state) = log.state.lock() {
             state.header = Some(Self::header_line(session_id, generated_at));
         }
@@ -614,11 +659,14 @@ impl AuditLog {
     /// this one constructor, so the two file shapes cannot drift.
     #[must_use]
     pub fn header_line(session_id: &str, generated_at: chrono::DateTime<chrono::Utc>) -> String {
+        // The session id is JSON-escaped, not format-interpolated (batch
+        // 4c2, third-party review N-7): an id carrying a quote or backslash
+        // must produce a still-parseable header line, not a broken one.
+        let session_id = serde_json::to_string(session_id).unwrap_or_else(|_| "\"\"".to_owned());
         format!(
-            "{{\"format\":\"{}\",\"version\":{},\"session_id\":\"{}\",\"generated_at\":\"{}\"}}",
+            "{{\"format\":\"{}\",\"version\":{},\"session_id\":{session_id},\"generated_at\":\"{}\"}}",
             Self::FORMAT,
             Self::VERSION,
-            session_id,
             generated_at.to_rfc3339()
         )
     }
@@ -638,10 +686,14 @@ impl AuditLog {
     pub fn append(&self, record: &AuditRecord) -> AppendOutcome {
         let line = serde_json::to_string(record).unwrap_or_else(|_| {
             // Serialization of a flat record cannot fail in practice; fall
-            // back to a minimal shape so the audit row still lands.
+            // back to a minimal shape so the audit row still lands. The
+            // turn id is JSON-escaped, not format-interpolated (batch 4c2,
+            // third-party review N-7).
+            let turn_id =
+                serde_json::to_string(record.turn_id.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
             format!(
-                "{{\"seq\":{},\"kind\":\"audit_serialize_error\",\"turn_id\":\"{}\",\"summary\":\"\"}}",
-                record.seq, record.turn_id
+                "{{\"seq\":{},\"kind\":\"audit_serialize_error\",\"turn_id\":{turn_id},\"summary\":\"\"}}",
+                record.seq
             )
         });
         self.append_raw(&line)
@@ -769,6 +821,7 @@ pub enum AuditError {
 /// face it projects).
 #[cfg(unix)]
 fn open_audit_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -777,11 +830,22 @@ fn open_audit_file(path: &Path) -> std::io::Result<std::fs::File> {
             .recursive(true)
             .create(parent)?;
     }
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    // The `.mode()` flag applies only at CREATION (batch 4c2, third-party
+    // review AU-6): an audit file that already exists with looser
+    // permissions keeps them forever. Tighten it here so the privacy
+    // discipline holds for the file's whole life, not just its birth.
+    let metadata = file.metadata()?;
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        file.set_permissions(permissions)?;
+    }
+    Ok(file)
 }
 
 /// Non-unix variant: umask governs both the directory and the file.

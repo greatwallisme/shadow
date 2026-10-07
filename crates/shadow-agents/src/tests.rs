@@ -113,6 +113,25 @@ fn test_retired_keys_rejected_loudly() {
 }
 
 #[test]
+fn test_duplicate_frontmatter_key_rejected_loudly() {
+    // NA-9 (batch 4c2, third-party review): a repeated frontmatter key no
+    // longer silently keeps the last value — the duplicate fails loudly,
+    // naming the key, matching the AG-2 retired-key discipline. Hand-merged
+    // agent files (`name: a` twice) cannot silently override themselves.
+    let content = "---\nname: a\nname: b\ndescription: d\n---\nbody";
+    let error = parse_agent(std::path::Path::new("/tmp/dup.md"), content)
+        .expect_err("duplicate key rejected");
+    assert!(error.to_string().contains("name"), "names the key: {error}");
+    assert!(
+        error.to_string().contains("duplicate"),
+        "names why: {error}"
+    );
+    // A non-duplicated file is untouched.
+    let ok = "---\nname: a\ndescription: d\n---\nbody";
+    parse_agent(std::path::Path::new("/tmp/ok.md"), ok).expect("non-duplicated file parses");
+}
+
+#[test]
 fn test_missing_name_rejected() {
     let path = PathBuf::from("bad.md");
     let error = parse_agent(&path, "---\ndescription: no name\n---\n").expect_err("missing name");

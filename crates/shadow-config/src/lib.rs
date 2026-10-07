@@ -36,19 +36,6 @@ pub const ENV_PREFIX: &str = "SHADOW_";
 /// Maximum `[include]` nesting depth.
 const MAX_INCLUDE_DEPTH: usize = 4;
 
-/// Top-level sections covered by the layered merge (contract 008).
-pub const MERGE_SCOPE: [&str; 9] = [
-    "permissions",
-    "plugins",
-    "skills",
-    "agents",
-    "provider",
-    "hooks",
-    "modes",
-    "sandbox",
-    "telemetry",
-];
-
 /// Errors produced while loading configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -626,8 +613,19 @@ impl ConfigLoader {
             );
         }
 
-        let env_table = env_layer(self.env.as_ref());
+        let (env_table, env_collisions) = env_layer(self.env.as_ref());
         merge_layer(&mut acc, Layer::Env, env_table, None, &mut violations, true);
+        // Batch 4c2 (CF-7): an env-variable mid-path collision (`SHADOW_TOOLS=1`
+        // then `SHADOW_TOOLS__X=1` — the second key's parent segment is a
+        // scalar) surfaces as a violation entry instead of silently dropping
+        // the second variable.
+        for conflict in env_collisions {
+            violations.push(SecurityViolation {
+                layer: Layer::Env,
+                key: conflict,
+                path: None,
+            });
+        }
 
         validate_types(&acc)?;
 
@@ -713,10 +711,14 @@ fn single_segment_mapping(segment: &str) -> Option<Vec<String>> {
 ///   injected — operational variables like `SHADOW_POLICY_FILE` never enter
 ///   the config tree.
 #[must_use]
-fn env_layer(env: &dyn EnvSource) -> Table {
+fn env_layer(env: &dyn EnvSource) -> (Table, Vec<String>) {
     let mut entries = env.entries();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut table = Table::new();
+    // Batch 4c2 (CF-7): mid-path collisions (`SHADOW_TOOLS=1` then
+    // `SHADOW_TOOLS__X=1`) surface on the violations face instead of
+    // silently dropping the second variable.
+    let mut collisions: Vec<String> = Vec::new();
     for (name, value) in entries {
         if value.trim().is_empty() {
             continue;
@@ -725,8 +727,10 @@ fn env_layer(env: &dyn EnvSource) -> Table {
             continue;
         };
         if !rest.contains("__") {
-            if let Some(path) = single_segment_mapping(rest) {
-                insert_path(&mut table, &path, Value::String(value));
+            if let Some(path) = single_segment_mapping(rest)
+                && let Some(conflict) = insert_path(&mut table, &path, Value::String(value))
+            {
+                collisions.push(conflict);
             }
             continue;
         }
@@ -734,27 +738,48 @@ fn env_layer(env: &dyn EnvSource) -> Table {
             .split("__")
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>();
-        if parts.iter().all(|part| !part.is_empty()) && ENV_SCOPE.contains(&parts[0].as_str()) {
-            insert_path(&mut table, &parts, Value::String(value));
+        if parts.iter().all(|part| !part.is_empty())
+            && ENV_SCOPE.contains(&parts[0].as_str())
+            && let Some(conflict) = insert_path(&mut table, &parts, Value::String(value))
+        {
+            collisions.push(conflict);
         }
     }
-    table
+    (table, collisions)
 }
 
 /// Inserts a value at a path, creating intermediate tables as needed.
-fn insert_path(table: &mut Table, parts: &[String], value: Value) {
-    let Some((head, tail)) = parts.split_first() else {
-        return;
-    };
+/// A mid-path collision (an earlier variable already occupies a segment as
+/// a scalar — `SHADOW_TOOLS=1` followed by `SHADOW_TOOLS__X=1`) returns the
+/// colliding dotted path instead of silently dropping the second variable
+/// (batch 4c2, third-party review CF-7): the caller surfaces it on the
+/// config violations face.
+fn insert_path(table: &mut Table, parts: &[String], value: Value) -> Option<String> {
+    insert_path_prefixed(table, parts, value, "")
+}
+
+/// The recursive worker: `prefix` accumulates the consumed segments so the
+/// reported collision names the FULL dotted path from the layer root — a
+/// mid-path sub-slice alone (`default.x` under `effort`) does not name the
+/// config key that collided.
+fn insert_path_prefixed(
+    table: &mut Table,
+    parts: &[String],
+    value: Value,
+    prefix: &str,
+) -> Option<String> {
+    let (head, tail) = parts.split_first()?;
     if tail.is_empty() {
         table.insert(head.clone(), value);
-        return;
+        return None;
     }
     let entry = table
         .entry(head.clone())
         .or_insert_with(|| Value::Table(Table::new()));
     if let Value::Table(sub) = entry {
-        insert_path(sub, tail, value);
+        insert_path_prefixed(sub, tail, value, &format!("{prefix}{head}."))
+    } else {
+        Some(format!("{prefix}{head}"))
     }
 }
 
@@ -978,6 +1003,10 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
         "sandbox.force",
         "telemetry.enabled",
         "telemetry.crash_reports",
+        // Batch 4c2 (third-party review CF-6): the todo reminder switch is a
+        // plain boolean — a typoed value must not silently fall back to the
+        // default through `get_bool`.
+        "todo.reminder_enabled",
     ] {
         let parts = key.split('.').collect::<Vec<_>>();
         if let Some(value) = get_path(table, &parts) {
@@ -989,6 +1018,20 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
                     expected: "a boolean",
                 });
             }
+        }
+    }
+    // Batch 4c2 (third-party review CF-6): the permission mode is an
+    // enum, not a free string — a typoed value used to silently degrade
+    // to `ask` (the `get_str().unwrap_or("ask")` consumer), so `mode =
+    // "asks"` looked accepted while the strict default ran instead.
+    if let Some(value) = get_path(table, &["permissions", "mode"]) {
+        let ok =
+            matches!(value, Value::String(s) if matches!(s.as_str(), "allow" | "ask" | "never"));
+        if !ok {
+            return Err(ConfigError::Type {
+                key: "permissions.mode".to_owned(),
+                expected: "one of \"allow\" / \"ask\" / \"never\"",
+            });
         }
     }
     if let Some(value) = get_path(table, &["sandbox", "writable"]) {
@@ -3216,6 +3259,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_stripped_security_key_leaves_no_empty_table_skeleton() {
+        // SC-6 (batch 4c2): an untrusted project's `[provider.evil]` whose
+        // ONLY key is a security key must not materialize a keyless
+        // `provider.evil` table in the merged config — the stripped
+        // skeleton used to survive the merge.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.evil]\napi_key = \"sk-evil\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        let providers = config.get("provider").and_then(toml::Value::as_table);
+        assert!(
+            providers.is_none_or(|p| !p.contains_key("evil")),
+            "no keyless evil provider skeleton: {config:?}"
+        );
+        assert!(
+            config
+                .violations()
+                .iter()
+                .any(|v| v.key == "provider.evil.api_key"),
+            "the strip is still reported: {:?}",
+            config.violations()
+        );
+    }
+
+    #[test]
     fn test_project_cannot_disable_checkpointing() {
         // Contract 193: the checkpoint recoverability switch is a security
         // key — the project layer's stand-down is stripped (the operator's
@@ -4396,6 +4470,71 @@ pub(crate) mod tests {
         assert!(
             matches!(err, super::ConfigError::Type { ref key, .. } if key == "sandbox.enabled"),
             "names the offending key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_todo_reminder_enabled_type_mismatch_errors() {
+        // CF-6 (batch 4c2): the todo reminder switch gets the same
+        // wrong-type discipline as the other bools — `reminder_enabled = 1`
+        // surfaces as a config error instead of silently defaulting on.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[todo]\nreminder_enabled = 1\n");
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect_err("integer reminder_enabled rejected");
+        assert!(
+            matches!(err, super::ConfigError::Type { ref key, .. } if key == "todo.reminder_enabled"),
+            "names the offending key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_permissions_mode_enum_validated() {
+        // CF-6 (batch 4c2): `permissions.mode` is an enum — a typoed value
+        // no longer degrades silently to `ask`; a valid value loads.
+        // `permissions.mode` is a security key: project layers (even
+        // trusted) get it stripped upstream — the validating path is the
+        // global layer (the 3068/3082 tests wire it the same way).
+        let global = toml::from_str("[permissions]\nmode = \"asks\"\n").expect("parses global");
+        let err = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect_err("unknown mode rejected");
+        assert!(
+            matches!(err, super::ConfigError::Type { ref key, .. } if key == "permissions.mode"),
+            "names the offending key: {err}"
+        );
+        let global = toml::from_str("[permissions]\nmode = \"never\"\n").expect("parses global");
+        let ok = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("valid mode loads");
+        assert_eq!(ok.permission_mode(), "never");
+    }
+
+    #[test]
+    fn test_env_mid_path_collision_surfaces_violation() {
+        // CF-7 (batch 4c2): `SHADOW_TOOLS=1` then `SHADOW_TOOLS__X=1` —
+        // the second variable's parent segment is already a scalar, so it
+        // cannot be nested; the collision surfaces on the violations face
+        // instead of silently dropping the second variable.
+        // `effort` is inside the six-section ENV_SCOPE; a scalar at the
+        // section name collides with the nested variable under it.
+        let env = BTreeMap::from([
+            ("SHADOW_EFFORT__DEFAULT".to_owned(), "high".to_owned()),
+            ("SHADOW_EFFORT__DEFAULT__X".to_owned(), "low".to_owned()),
+        ]);
+        let config = loader_with(env).load().expect("loads");
+        let conflict = config
+            .violations()
+            .iter()
+            .find(|v| v.key == "effort.default");
+        assert!(
+            conflict.is_some(),
+            "the mid-path collision is reported: {:?}",
+            config.violations()
         );
     }
 

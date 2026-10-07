@@ -246,8 +246,10 @@ fn parse_data(
     // `{"type":"error"}` shape surface as an Upstream error here — the
     // former `ErrorEvent` variant was unreachable for well-formed input and
     // is gone, so there is exactly one error path.
-    let is_error_frame =
-        value.get("error").is_some() || value.get("type").and_then(Value::as_str) == Some("error");
+    // PN-6 (batch 4c2): a null `error` field is an explicit no-error, not
+    // a failure — the value must BE an error object.
+    let is_error_frame = value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("type").and_then(Value::as_str) == Some("error");
     if is_error_frame {
         return Err(ProviderError::Upstream {
             status: 200,
@@ -828,6 +830,24 @@ mod tests {
         assert!(
             matches!(anthropic_err, crate::error::ProviderError::BadFrame(_)),
             "anthropic parser: {anthropic_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_null_error_field_is_not_an_error() {
+        // Batch 4c2 (third-party review PN-6): a null `error` field is an
+        // explicit no-error — the anthropic face shares the "key present is
+        // not error present" rule with the chat-completions face.
+        let chunks: Vec<_> = parse_sse(stream_from(&[
+            r#"{"type":"content_block_delta","error":null,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":1}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+        ]))
+        .collect()
+        .await;
+        assert!(
+            chunks.iter().all(Result::is_ok),
+            "the null error field is a no-error: {chunks:?}"
         );
     }
 

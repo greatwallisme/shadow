@@ -228,6 +228,14 @@ pub trait QuestionGate: Send + Sync + std::fmt::Debug {
         call_id: &'a str,
         payload: &'a QuestionPayload,
     ) -> BoxFuture<'a, QuestionOutcome>;
+
+    /// Resolves whatever this gate parks for `call_id` with `outcome`
+    /// (batch 4c2, third-party review N-8): the ask tool's CANCEL arm
+    /// resolves its own park with `Declined` — the dropped `ask` future
+    /// used to leave the slot parked (a ghost that `pending()` kept
+    /// reporting until the next park's stale replace). Default no-op for
+    /// implementations without a resolvable park.
+    fn resolve_call(&self, _call_id: &str, _outcome: QuestionOutcome) {}
 }
 
 /// The park callback invoked when a question parks: receives the payload and
@@ -324,6 +332,13 @@ impl ParkQuestionGate {
 }
 
 impl QuestionGate for ParkQuestionGate {
+    fn resolve_call(&self, call_id: &str, outcome: QuestionOutcome) {
+        // The inherent face owns the slot discipline; the trait arm just
+        // routes to it (the inherent method takes precedence, hence the
+        // explicit path).
+        let _ = ParkQuestionGate::resolve_call(self, call_id, outcome);
+    }
+
     fn ask<'a>(
         &'a self,
         call_id: &'a str,
@@ -456,7 +471,16 @@ impl Tool for AskUserQuestionTool {
             let asked = gate.ask(call_id, &payload);
             let outcome = tokio::select! {
                 outcome = asked => outcome,
-                () = cancelled => QuestionOutcome::Declined,
+                () = cancelled => {
+                    // N-8 (batch 4c2): the cancel arm RESOLVES the slot —
+                    // the dropped `asked` future left the park in place as
+                    // a ghost (pending() misreported it until the next
+                    // park's stale replace). A same-moment operator decline
+                    // already emptied the slot; this resolve is a no-op
+                    // there (the slot discipline is idempotent).
+                    gate.resolve_call(call_id, QuestionOutcome::Declined);
+                    QuestionOutcome::Declined
+                }
             };
             match outcome {
                 QuestionOutcome::Answered {
@@ -628,6 +652,45 @@ mod tests {
             output
                 .text
                 .ends_with("You can now continue with the user's answers in mind.")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_arm_resolves_the_park() {
+        // Batch 4c2 (third-party review N-8): the cancel arm used to just
+        // return Declined while the dropped `ask` future left the slot
+        // parked — a ghost that `pending()` kept reporting until the next
+        // park's stale replace. The arm now resolves the slot itself.
+        let double = ParkedGate::new();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+            .with_question(Arc::clone(&double.gate) as Arc<dyn QuestionGate>);
+        let cancel_flag = Arc::clone(&cancel);
+        let handle = tokio::spawn(async move {
+            // SAFETY-adjacent test-only env discipline: `cancel.set` is
+            // must_use (it can refuse when a flag already exists) — the
+            // refusal is irrelevant to this fresh context, and the lint's
+            // own escape hatch names the intent.
+            let _ = ctx.cancel.set(Arc::clone(&cancel_flag));
+            Tool::run(&AskUserQuestionTool, &ctx, payload_json(1)).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while double.parked.lock().expect("parked list").is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("park fires");
+        assert!(
+            double.gate.pending().is_some(),
+            "the park is live before the cancel"
+        );
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let output = handle.await.expect("task joins").expect("tool completes");
+        assert!(output.is_error, "the cancelled ask declines");
+        assert!(
+            double.gate.pending().is_none(),
+            "the slot is resolved — no ghost park remains"
         );
     }
 

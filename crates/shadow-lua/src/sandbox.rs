@@ -409,8 +409,7 @@ impl LuaSandbox {
             &mut self
                 .terminal_text
                 .lock()
-                .map_err(std::sync::PoisonError::into_inner)
-                .expect("terminal text lock"),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     }
 
@@ -467,7 +466,7 @@ impl LuaSandbox {
         let guard = self
             .registrations
             .lock()
-            .expect("sandbox registrations lock not poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::register::RegistrationSummary {
             tool_names: guard.tools.iter().map(|tool| tool.name.clone()).collect(),
             hook_events: guard.hooks.iter().map(|hook| hook.event.clone()).collect(),
@@ -486,7 +485,7 @@ impl LuaSandbox {
         let mut guard = self
             .registrations
             .lock()
-            .expect("sandbox registrations lock not poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *guard)
     }
 
@@ -520,8 +519,7 @@ impl LuaSandbox {
         let report = self
             .report
             .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("sandbox run report lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         // The discard-drain stays UNCONDITIONAL, but NEVER touches a taken
         // report: runs attach their own terminal at finish, so the buffer at
@@ -571,8 +569,7 @@ impl LuaSandbox {
         *self
             .run_state
             .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("sandbox run arm lock") = RunArm {
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = RunArm {
             started: Some(std::time::Instant::now()),
             cpu0: thread_cpu_time(),
         };
@@ -598,8 +595,7 @@ impl LuaSandbox {
             let mut guard = self
                 .run_state
                 .lock()
-                .map_err(std::sync::PoisonError::into_inner)
-                .expect("sandbox run arm lock");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         let wall = arm
@@ -625,8 +621,7 @@ impl LuaSandbox {
         *self
             .report
             .lock()
-            .map_err(std::sync::PoisonError::into_inner)
-            .expect("sandbox run report lock") = Some(report);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
     }
 
     /// Arms a cancellable thread that flips the deadline after the timeout.

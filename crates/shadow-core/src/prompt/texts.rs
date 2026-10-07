@@ -119,10 +119,27 @@ pub fn format_compact_summary(summary: &str) -> String {
             .to_owned();
         formatted.replace_range(start..end, &format!("Summary:\n{content}"));
     }
-    while formatted.contains("\n\n\n") {
-        formatted = formatted.replace("\n\n\n", "\n\n");
+    // One-pass collapse (batch 4c2, third-party review C-15): the old loop
+    // ran `contains` + `replace` per iteration, shrinking three-plus
+    // newlines one pair at a time — O(n^2) on a summary full of blank
+    // runs. The single walk carries a newline-run counter and emits at
+    // most two per run, in linear time; CRLF pairs never accumulate a run
+    // (the `\r` resets it), matching the old literal-`\n\n\n` match byte
+    // for byte.
+    let mut collapsed = String::with_capacity(formatted.len());
+    let mut run = 0usize;
+    for ch in formatted.chars() {
+        if ch == '\n' {
+            run += 1;
+            if run <= 2 {
+                collapsed.push('\n');
+            }
+        } else {
+            run = 0;
+            collapsed.push(ch);
+        }
     }
-    formatted.trim().to_owned()
+    collapsed.trim().to_owned()
 }
 
 /// First-line header of the `<memory>` layer (contract 160): the absolute

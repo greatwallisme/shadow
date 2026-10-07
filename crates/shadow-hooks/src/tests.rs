@@ -12,7 +12,21 @@ use crate::event::{
     FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, HttpHook, TimeoutPolicy,
 };
 use crate::registry::{Hook, HookRegistry, HookSpec};
-use crate::runner::{EnvSource, HookDecision, HookRunner, HookStatus, RewakeRecord};
+use crate::runner::{
+    EnvSource, HookAnnouncement, HookDecision, HookRunner, HookStatus, RewakeRecord,
+    announcement_diagnosis_needed_parsed,
+};
+
+/// The test twin of `runner::parse_announcement` (the same strict shape:
+/// trimmed stdout must start the object; anything else is None) — the
+/// parse-once predicates take the parsed value, so tests thread it.
+fn parse_announcement_for_test(stdout: &str) -> Option<HookAnnouncement> {
+    let trimmed = stdout.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
 
 /// A map-backed environment source for hermetic tests.
 #[derive(Debug)]
@@ -153,34 +167,38 @@ async fn test_rewrite_without_input_is_not_a_rewrite() {
 
 #[test]
 fn test_stdout_noise_diagnosis_predicate() {
-    use crate::runner::announcement_diagnosis_needed;
     // Decision face + non-empty stdout that fails the strict parse —
     // including a block announcement buried after leading noise. The exit
     // code does NOT gate the diagnosis: a parseable `blocked` vetoes
     // regardless of it, so the predicate takes no exit argument at all.
-    assert!(announcement_diagnosis_needed(
+    assert!(announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "checking…"
+        "checking…",
+        parse_announcement_for_test("checking…").as_ref(),
     ));
-    assert!(announcement_diagnosis_needed(
+    assert!(announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "checking…\n{\"decision\":\"blocked\"}"
+        "checking…\n{\"decision\":\"blocked\"}",
+        parse_announcement_for_test("checking…\n{\"decision\":\"blocked\"}").as_ref(),
     ));
     // Empty stdout is nothing to diagnose.
-    assert!(!announcement_diagnosis_needed(
+    assert!(!announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "   \n"
+        "   \n",
+        parse_announcement_for_test("   \n").as_ref(),
     ));
     // A parseable announcement is fine.
-    assert!(!announcement_diagnosis_needed(
+    assert!(!announcement_diagnosis_needed_parsed(
         HookEvent::PreToolUse,
-        "{\"decision\":\"blocked\"}\n"
+        "{\"decision\":\"blocked\"}\n",
+        parse_announcement_for_test("{\"decision\":\"blocked\"}\n").as_ref(),
     ));
     // Non-decision faces' stdout has its own consumer (the `prompt` form) or
     // none — diagnosing them would be noise.
-    assert!(!announcement_diagnosis_needed(
+    assert!(!announcement_diagnosis_needed_parsed(
         HookEvent::UserPromptSubmit,
-        "checking…"
+        "checking…",
+        parse_announcement_for_test("checking…").as_ref(),
     ));
 }
 
@@ -678,6 +696,68 @@ async fn test_stderr_does_not_corrupt_announcement() {
         summary.decision,
         HookDecision::Block,
         "stderr must not corrupt the stdout announcement"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_announcement_survives_signal_death() {
+    // Batch 4c2 (third-party review NF-5): a `blocked` announcement from a
+    // process that then died to a signal (a timeout kill racing the
+    // announcement) still vetoes. The old `exit_code.is_some()` gate sat on
+    // the WHOLE announcement path and swallowed the veto into a plain
+    // failure — the fail-OPEN direction for a safety lever. A veto may only
+    // harden, so honoring it is fail-closed; the `continue` arm keeps its
+    // own zero-exit gate (F10: it never whitewashes a signal death).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "printf '%s' '{\"decision\":\"blocked\",\"reason\":\"no\"}'; kill -9 $$",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Block,
+        "the veto from a signal-killed process still lands: {:?}",
+        summary.decision
+    );
+}
+
+#[tokio::test]
+async fn test_continue_announcement_never_whitewashes_signal_death() {
+    // The F10 gate stays on the `continue` arm: a signal death is a
+    // failure even when the process announced `continue` first — a
+    // continue may only soften a zero exit, never a kill.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv(
+            "printf '%s' '{\"decision\":\"continue\"}'; kill -9 $$",
+        )),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_ne!(
+        summary.decision,
+        HookDecision::Block,
+        "a continue announcement holds no veto: {:?}",
+        summary.decision
+    );
+    assert!(
+        summary
+            .executions
+            .iter()
+            .all(|execution| { matches!(execution.status, HookStatus::Failed { .. }) }),
+        "the signal death classifies as a failure: {:?}",
+        summary.executions
     );
 }
 
@@ -1699,22 +1779,29 @@ fn test_post_tool_use_unparseable_stdout_diagnosed() {
     // Contract 184 review fix: the diagnosis predicate covers the feedback
     // lever — a post_tool_use hook's noisy stdout can bury an attachment
     // exactly like a veto attempt gets buried on the block faces.
-    assert!(crate::runner::announcement_diagnosis_needed(
+    assert!(crate::runner::announcement_diagnosis_needed_parsed(
         HookEvent::PostToolUse,
-        "human readable noise\n{\"decision\":\"blocked\"}"
+        "human readable noise\n{\"decision\":\"blocked\"}",
+        parse_announcement_for_test("human readable noise\n{\"decision\":\"blocked\"}").as_ref(),
     ));
-    assert!(crate::runner::announcement_diagnosis_needed(
+    assert!(crate::runner::announcement_diagnosis_needed_parsed(
         HookEvent::Stop,
-        "noise only"
+        "noise only",
+        parse_announcement_for_test("noise only").as_ref(),
     ));
     assert!(
-        !crate::runner::announcement_diagnosis_needed(HookEvent::PostCompact, "noise only"),
+        !crate::runner::announcement_diagnosis_needed_parsed(
+            HookEvent::PostCompact,
+            "noise only",
+            parse_announcement_for_test("noise only").as_ref(),
+        ),
         "a zero-leverage face has nothing to diagnose"
     );
     assert!(
-        !crate::runner::announcement_diagnosis_needed(
+        !crate::runner::announcement_diagnosis_needed_parsed(
             HookEvent::Stop,
-            "{\"decision\":\"blocked\"}"
+            "{\"decision\":\"blocked\"}",
+            parse_announcement_for_test("{\"decision\":\"blocked\"}").as_ref(),
         ),
         "a parseable announcement needs no diagnosis"
     );
@@ -1725,30 +1812,36 @@ fn test_unknown_decision_value_diagnosed() {
     // Contract 184 review fix: an announcement whose decision value sits
     // outside the vocabulary surfaces for diagnosis instead of silently
     // falling through to the exit-code classification.
-    assert!(crate::runner::announcement_decision_unknown(
+    assert!(crate::runner::announcement_decision_unknown_parsed(
         HookEvent::Stop,
-        "{\"decision\":\"deny\",\"reason\":\"x\"}"
+        parse_announcement_for_test("{\"decision\":\"deny\",\"reason\":\"x\"}").as_ref(),
     ));
     assert!(
-        !crate::runner::announcement_decision_unknown(
+        !crate::runner::announcement_decision_unknown_parsed(
             HookEvent::Stop,
-            "{\"decision\":\"blocked\"}"
+            parse_announcement_for_test("{\"decision\":\"blocked\"}").as_ref(),
         ),
         "the shadow spelling is in the vocabulary"
     );
     assert!(
-        !crate::runner::announcement_decision_unknown(HookEvent::Stop, "{\"decision\":\"block\"}"),
+        !crate::runner::announcement_decision_unknown_parsed(
+            HookEvent::Stop,
+            parse_announcement_for_test("{\"decision\":\"block\"}").as_ref(),
+        ),
         "the CC alias is in the vocabulary"
     );
     assert!(
-        !crate::runner::announcement_decision_unknown(
+        !crate::runner::announcement_decision_unknown_parsed(
             HookEvent::PostCompact,
-            "{\"decision\":\"deny\"}"
+            parse_announcement_for_test("{\"decision\":\"deny\"}").as_ref(),
         ),
         "a zero-leverage face ignores decisions entirely"
     );
     assert!(
-        !crate::runner::announcement_decision_unknown(HookEvent::Stop, "not json at all"),
+        !crate::runner::announcement_decision_unknown_parsed(
+            HookEvent::Stop,
+            parse_announcement_for_test("not json at all").as_ref(),
+        ),
         "an unparseable stdout belongs to the noisy-stdout diagnosis"
     );
 }

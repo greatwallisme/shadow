@@ -187,12 +187,19 @@ fn declaration_path(global: bool) -> Result<std::path::PathBuf, String> {
 /// is an empty table (nothing declared yet); an UNPARSABLE file is an
 /// error — the add face never appends to a broken config.
 fn read_target_config(path: &std::path::Path) -> Result<toml::Table, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
+    let text = read_target_text(path)?;
     toml::from_str(&text).map_err(|e| format!("{} is not valid TOML: {e}", path.display()))
+}
+
+/// The raw text of the chosen layer's shadow.toml (empty when absent), read
+/// ONCE for the parse AND the append (batch 4c2, NEW-8): the write path
+/// used to read the file a second time for the text after parsing it.
+fn read_target_text(path: &std::path::Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 /// Writes the `[mcp.servers.<name>]` declaration into the chosen layer's
@@ -204,7 +211,9 @@ fn read_target_config(path: &std::path::Path) -> Result<toml::Table, String> {
 /// what `mcp add` wrote.
 fn write_declaration(name: &str, server: &McpWiringServer, global: bool) -> Result<(), String> {
     let path = declaration_path(global)?;
-    let existing = read_target_config(&path)?;
+    let existing_text = read_target_text(&path)?;
+    let existing: toml::Table = toml::from_str(&existing_text)
+        .map_err(|e| format!("{} is not valid TOML: {e}", path.display()))?;
     if declares_server(&existing, name) {
         return Err(format!(
             "server `{name}` is already declared in {}; edit it there or `shadow mcp remove {name}` first",
@@ -272,7 +281,8 @@ fn write_declaration(name: &str, server: &McpWiringServer, global: bool) -> Resu
         return Err("declaration serialization produced no section".to_owned());
     }
 
-    let mut updated = std::fs::read_to_string(&path).unwrap_or_default();
+    // The text already read above is the append base (NEW-8: no second read).
+    let mut updated = existing_text;
     if !updated.ends_with('\n') && !updated.is_empty() {
         updated.push('\n');
     }

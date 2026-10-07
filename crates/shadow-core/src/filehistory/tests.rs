@@ -85,7 +85,10 @@ impl TestFs {
 
 impl CheckpointFs for TestFs {
     fn stat(&self, path: &Path) -> io::Result<super::FileStat> {
-        let metadata = std::fs::metadata(path)?;
+        // Mirrors the RealFs face it doubles (FH-12, batch 4c2): lstat, so
+        // the test double classifies symlink shapes exactly like
+        // production.
+        let metadata = std::fs::symlink_metadata(path)?;
         Ok(super::FileStat {
             size: metadata.len(),
             mtime: self.now(),
@@ -352,6 +355,37 @@ fn test_checkpoint_same_tick_rewrite_is_recorded() {
         entries[0].hash.as_deref(),
         Some(content_hash(b"BBBB").as_str()),
         "the fresh content hash is recorded"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_backup_classifies_dangling_symlink_not_trackable() {
+    // Batch 4c2 (third-party review FH-12): a DANGLING symlink's following
+    // stat errors NotFound, which the backup face's create-file arm
+    // misread as "the path never existed" — an absent marker where the
+    // truth is a non-trackable entry. The lstat-based stat lets the
+    // entry reach the trackability predicate and classify correctly.
+    let fixture = Fixture::new();
+    let path = fixture.write("src/real.txt", "content");
+    let dangling = fixture.write("src/link.txt", "placeholder");
+    std::fs::remove_file(&dangling).expect("removes the placeholder");
+    std::os::unix::fs::symlink(&path, &dangling).expect("creates the symlink");
+    // Break the target: the link now dangles.
+    std::fs::remove_file(&path).expect("removes the target");
+    let outcome = fixture
+        .engine
+        .backup_before_write(&dangling)
+        .expect("the backup face answers");
+    assert_eq!(
+        outcome,
+        BackupOutcome::NotTrackable,
+        "a dangling symlink is not trackable, never an absent marker"
+    );
+    assert_eq!(
+        fixture.engine.tracked_count(),
+        0,
+        "nothing entered tracking"
     );
 }
 
@@ -872,6 +906,52 @@ fn test_restore_falls_back_to_legacy_pool() {
     assert!(
         legacy.path().join(&blob_name).exists(),
         "the legacy blob is a read-only source"
+    );
+}
+
+#[test]
+fn test_blob_sweep_removes_crash_tmp_residue() {
+    // Batch 4c2 (third-party review FH-9): a `write_blob` staging file
+    // (`.tmp-{pid}-{seq}`) orphaned by a killed process is invisible to
+    // `is_blob_name` and used to survive every sweep — one file per crash,
+    // growing without bound. Past the grace window it cannot belong to a
+    // live writer, so the sweep removes it (counted in `residue_removed`,
+    // apart from `deleted` — it is not a blob); a FRESH staging file stays.
+    let fixture = Fixture::new();
+    let blob = content_hash(b"real blob");
+    fixture
+        .fs
+        .write_blob(fixture.blobs.path(), &blob, b"real blob")
+        .expect("seeds blob");
+    let residue = fixture.blobs.path().join(".tmp-999-0");
+    std::fs::write(&residue, b"partial").expect("seeds residue");
+    // The fixture's fake clock owns mtime truth through the births map —
+    // register the residue at the CURRENT (pre-advance) fake time, exactly
+    // what a fixture-path write would do.
+    if let Ok(mut births) = fixture.fs.births.lock() {
+        births.insert(".tmp-999-0".to_owned(), fixture.fs.now());
+    }
+    fixture.fs.advance(48 * 3600);
+    // A live writer's staging file: fresh, must survive.
+    let live = fixture.blobs.path().join(".tmp-1000-0");
+    std::fs::write(&live, b"in flight").expect("seeds live residue");
+    if let Ok(mut births) = fixture.fs.births.lock() {
+        births.insert(".tmp-1000-0".to_owned(), fixture.fs.now());
+    }
+    let referenced: std::collections::HashSet<String> = [blob.clone()].into();
+    let report = fixture.engine.sweep(
+        &referenced,
+        fixture.fs.now(),
+        TEST_ORPHAN_GRACE,
+        u64::MAX,
+        true,
+    );
+    assert_eq!(report.residue_removed, 1, "the stale orphan is counted");
+    assert!(!residue.exists(), "the staging orphan past grace is swept");
+    assert!(live.exists(), "a live writer's staging file stays");
+    assert!(
+        fixture.blobs.path().join(&blob).exists(),
+        "the referenced blob survives untouched"
     );
 }
 

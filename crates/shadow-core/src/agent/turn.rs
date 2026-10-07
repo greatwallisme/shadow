@@ -1283,21 +1283,37 @@ impl AgentLoop {
                     // prior usage was ever recorded — a turn that failed before
                     // its usage frame must not exempt a later cold-cache miss
                     // from the steady window (contract 020; review CTX-17).
+                    //
+                    // DIAG-9 (batch 4c2, third-party review) pins the
+                    // multi-phase semantics: a turn's SECOND provider phase
+                    // (a tool round) records `is_first = false` and enters
+                    // the steady window. That is the pinned meaning, not an
+                    // oversight — the phase-2 request's prefix genuinely
+                    // carries phase 1's conversation, so the provider-side
+                    // warmth it reports is real prefix reuse, the same
+                    // quantity the steady rate measures. Statically
+                    // undecidable beyond that: whether a provider
+                    // re-prices the intra-turn head is provider-specific,
+                    // and the window's job is to mirror reported usage.
+                    let is_first = self.cache_diagnostics.is_empty();
+                    let prefix = self.prefix_fingerprint(&schema_bytes);
                     let usage = TurnUsage {
                         turn_id: turn_id.to_owned(),
                         hit_tokens: prompt_cache_hit_tokens,
                         miss_tokens: prompt_cache_miss_tokens,
-                        is_first: self.cache_diagnostics.is_empty(),
+                        is_first,
                         is_post_compact: false,
                         at: self.clock.now(),
-                        prefix: self.prefix_fingerprint(&schema_bytes),
+                        prefix: prefix.clone(),
                     };
-                    // `record` returns the record AS SETTLED: a pending
-                    // post-compaction exclusion flips `is_post_compact` on
+                    // `record` returns whether THIS record was flagged
+                    // post-compaction: a pending exclusion flips the flag on
                     // this very record before it lands, and the event reads
-                    // the return value so the wire carries exactly what the
-                    // in-memory window holds (contract 190).
-                    let settled = self.cache_diagnostics.record(usage);
+                    // the returned flag so the wire carries exactly what the
+                    // in-memory window holds (contract 190). Every other
+                    // field lands verbatim — the anchor reads its own
+                    // locals (the DIAG-6 whole-record clone is gone).
+                    let settled_post_compact = self.cache_diagnostics.record(usage);
                     // The new steady-state rate reaches the ticker within
                     // one tick of the usage chunk (2026-09-10 revision of
                     // contract 176): the footer no longer freezes the hit
@@ -1314,16 +1330,16 @@ impl AgentLoop {
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TurnUsage {
-                            prompt_cache_hit_tokens: settled.hit_tokens,
-                            prompt_cache_miss_tokens: settled.miss_tokens,
+                            prompt_cache_hit_tokens,
+                            prompt_cache_miss_tokens,
                             completion_tokens,
-                            is_first: settled.is_first,
-                            is_post_compact: settled.is_post_compact,
+                            is_first,
+                            is_post_compact: settled_post_compact,
                             // The window and the wire share the one
                             // protocol-defined fingerprint shape (190
-                            // review fix F2): a plain clone, no field-by-
-                            // field bridge between two drifting structs.
-                            prefix: settled.prefix,
+                            // review fix F2): the same fingerprint value
+                            // the record was built from.
+                            prefix,
                         },
                         origin: None,
                     };
@@ -1342,8 +1358,8 @@ impl AgentLoop {
                     // steady window, so `detect_cache_break` would re-return
                     // the previous steady turn's alert and re-fire it
                     // verbatim under this turn's id.
-                    if !settled.is_first
-                        && !settled.is_post_compact
+                    if !is_first
+                        && !settled_post_compact
                         && let Some(alert) = self.cache_diagnostics.detect_cache_break()
                     {
                         self.emit_event(
@@ -2543,8 +2559,11 @@ impl AgentLoop {
         .unwrap_or_default();
         // Skips surface as events (cap 10 per turn, the 160 denial-surface
         // shape): a skip the operator never sees is a skip the contract
-        // did not pin. The denial string itself names path and reason.
-        for denial in denials.iter().take(10) {
+        // did not pin. Batch 4c2 (NI-6): the denial arrives as a structured
+        // (reason, path) pair — `path` carries the bare path and `reason`
+        // the kind, so consumers never have to parse a human sentence out
+        // of a path field.
+        for (reason, path) in denials.iter().take(10) {
             self.emit_event(
                 events,
                 Event {
@@ -2552,8 +2571,8 @@ impl AgentLoop {
                     ts: self.clock.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::LazyInstructionSkipped {
-                        path: denial.clone(),
-                        reason: "over-cap / unreadable / non-regular / model-written".to_owned(),
+                        path: path.clone(),
+                        reason: reason.clone(),
                     },
                     origin: None,
                 },

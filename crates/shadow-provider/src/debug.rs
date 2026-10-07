@@ -67,16 +67,53 @@ pub fn report<F: FnOnce() -> DebugTraceReport>(sink: &Option<DebugSink>, build: 
     }
 }
 
+/// Replaces serialized image parts with byte-count placeholders, in place
+/// (PN-5): the trace keeps the STRUCTURE (a message carried an image, its
+/// media type and its length) without carrying the megabytes.
+fn scrub_trace_images(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "content_parts" {
+                    if let Some(parts) = inner.as_array_mut() {
+                        for part in parts.iter_mut() {
+                            if let Some(data) = part.get("data").and_then(Value::as_str) {
+                                let media = part
+                                    .get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                *part = serde_json::json!({
+                                    "image": format!("{media} ({} base64 chars, bytes omitted from the trace)", data.len())
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    scrub_trace_images(inner);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_trace_images),
+        _ => {}
+    }
+}
+
 /// The request summary (contract 191): model, message and tool counts and
 /// the FULL body, field-stripped through the shadow-protocol single source
 /// — a credential-shaped FIELD (neither name nor value) inside tool schemas
 /// never reaches the trace.
 #[must_use]
 pub fn request_report(request: &ChatRequest) -> DebugTraceReport {
-    let body = serde_json::to_value(request).map_or_else(
-        |_| String::from("{}"),
-        |value| strip_sensitive_leaves(&value).to_string(),
-    );
+    // PN-5 (batch 4c2, third-party review): the raw body serialized every
+    // image's full base64 into the trace — a multi-megabyte line per image
+    // turn, and a face contradicting the contract-181 red line (image
+    // bytes never leave the request path in byte form). Image parts
+    // project as counted placeholders before the sensitive-leaf strip;
+    // everything else keeps the full body.
+    let mut value = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
+    scrub_trace_images(&mut value);
+    let body = strip_sensitive_leaves(&value).to_string();
     DebugTraceReport {
         category: DEBUG_CATEGORY_PROVIDER_REQUEST,
         message: format!(
@@ -190,6 +227,47 @@ mod tests {
             stream: true,
             skip_cache_write: false,
         }
+    }
+
+    #[test]
+    fn test_request_report_omits_image_bytes() {
+        // Batch 4c2 (third-party review PN-5): the trace used to carry the
+        // FULL request body — every image's base64 included, a
+        // multi-megabyte line per image turn and a face contradicting the
+        // contract-181 red line. Image parts project as counted
+        // placeholders; the base64 never reaches the message.
+        let image = crate::provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "QUJD".repeat(1000),
+            width: Some(64),
+            height: Some(64),
+        };
+        let request = ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![ChatMessage {
+                content_parts: Some(vec![
+                    crate::provider::ContentPart::Text {
+                        text: "look".to_owned(),
+                    },
+                    image,
+                ]),
+                ..ChatMessage::text("user", "look")
+            }],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let report = request_report(&request);
+        assert!(
+            !report.message.contains("QUJD"),
+            "the base64 never reaches the trace"
+        );
+        assert!(
+            report.message.contains("image/png"),
+            "the media type and size survive as the placeholder: {:?}",
+            report.message.chars().take(400).collect::<String>()
+        );
     }
 
     #[test]

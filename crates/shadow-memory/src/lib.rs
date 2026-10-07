@@ -453,8 +453,18 @@ impl MemoryStore {
     /// consolidate (contract 025's `/dream`).
     #[must_use]
     pub fn topic_files(&self) -> Vec<PathBuf> {
+        self.topic_files_capped().0
+    }
+
+    /// The topic files up to the scan ceiling, plus how many entries beyond
+    /// it were dropped (batch 4c2, third-party review MEM-6): the ceiling
+    /// itself stays (contract 025's documented scan cap), but the drop
+    /// stops being SILENT — the settle rebuild diagnoses the count instead
+    /// of quietly writing an index that lost the beyond-cap files' lines.
+    #[must_use]
+    pub fn topic_files_capped(&self) -> (Vec<PathBuf>, usize) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let mut files: Vec<PathBuf> = entries
             .filter_map(Result::ok)
@@ -467,8 +477,9 @@ impl MemoryStore {
             })
             .collect();
         files.sort();
+        let dropped = files.len().saturating_sub(SCAN_MAX_FILES);
         files.truncate(SCAN_MAX_FILES);
-        files
+        (files, dropped)
     }
 }
 

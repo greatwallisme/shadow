@@ -125,7 +125,14 @@ pub struct RealFs;
 
 impl CheckpointFs for RealFs {
     fn stat(&self, path: &Path) -> io::Result<FileStat> {
-        let metadata = std::fs::metadata(path)?;
+        // lstat, not stat (batch 4c2, third-party review FH-12): a DANGLING
+        // symlink's following stat errors NotFound, which the backup face's
+        // create-file arm misreads as "the path never existed" — an absent
+        // marker where the truth is "the entry exists but is not
+        // trackable". The trackable universe is regular files, where lstat
+        // and stat agree byte-for-byte; every symlink shape now reaches
+        // `is_trackable_file` and classifies `NotTrackable`.
+        let metadata = std::fs::symlink_metadata(path)?;
         Ok(FileStat {
             size: metadata.len(),
             mtime: metadata.modified()?,

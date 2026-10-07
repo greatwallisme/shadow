@@ -515,6 +515,12 @@ fn split_segments(command: &str) -> Vec<&str> {
         i += 1;
     }
     segments.push(&command[start..]);
+    // N5 (batch 4c2, third-party review): a TRAILING control byte (`ls\n`,
+    // `git status;`) left an empty tail segment — it matched nothing and
+    // classified Unknown, dragging a known-safe command down to ask with
+    // it (an allow-listed prefix "degraded"). Whitespace-only segments
+    // carry no command; drop them.
+    segments.retain(|segment| !segment.trim().is_empty());
     segments
 }
 
@@ -704,10 +710,16 @@ fn is_sensitive_redirect_target(target: &str) -> bool {
     // `/dev/` family and `.ssh/authorized_keys` still matches `.ssh/`.
     let mut normalized = String::new();
     let unquoted = target.trim_matches(|c| c == '"' || c == '\'');
-    let home_expanded = unquoted
+    // Windows separator normalization FIRST: a backslash path
+    // (`.cargo\config.toml`, `~\.ssh\id_rsa`) must hit the same family
+    // segment as its forward-slash spelling. Splitting on `/` alone let the
+    // backslash form sail past every family entry as one opaque segment
+    // (contract 074 批4c2, third-party review EP-3).
+    let unified = unquoted.replace('\\', "/");
+    let home_expanded = unified
         .strip_prefix("~/")
-        .or_else(|| unquoted.strip_prefix("$HOME/"))
-        .map_or(unquoted, |rest| rest);
+        .or_else(|| unified.strip_prefix("$HOME/"))
+        .map_or(unified.as_str(), |rest| rest);
     let absolute = home_expanded.starts_with('/');
     for segment in home_expanded.split('/') {
         if segment.is_empty() || segment == "." {
@@ -737,9 +749,64 @@ fn is_sensitive_redirect_target(target: &str) -> bool {
     if normalized == "/dev/null" {
         return false;
     }
-    SENSITIVE_REDIRECT_FAMILIES
-        .iter()
-        .any(|family| normalized.contains(family))
+    // Segment-anchored family matching (contract 074 批4c2, third-party
+    // review EP-6): the old raw `contains` both missed the relative
+    // spelling of a system tree (`etc/passwd` carries no leading slash for
+    // the `/etc/` family) and flagged project-local trees through
+    // mid-segment rides (`notes.key/x/dev/null` tripped a mid-segment
+    // `.key` plus a non-root `/dev/`).
+    // Segment-anchored family matching (contract 074 批4c2, third-party
+    // review EP-6): the old raw `contains` both missed the relative
+    // spelling of a system tree (`etc/passwd` carries no leading slash for
+    // the `/etc/` family) and flagged project-local trees through
+    // mid-segment rides (`notes.key/x/dev/null` tripped a mid-segment
+    // `.key` plus a non-root `/dev/`).
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return false;
+    }
+    let final_segment = segments[segments.len() - 1];
+    SENSITIVE_REDIRECT_FAMILIES.iter().copied().any(|family| {
+        if family.starts_with('/') {
+            // Absolute system tree: components anchor at the path root —
+            // the relative spelling (`etc/passwd`) anchors identically,
+            // fail-closed. A `dev/` directory nested deeper in a project
+            // is not the device tree. A trailing-`/` family matches its
+            // components exactly; a prefix family (`/etc/cron.`) also
+            // accepts a final-segment extension.
+            let exact_tail = family.ends_with('/');
+            let components: Vec<&str> = family
+                .trim_end_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if segments.len() < components.len() {
+                return false;
+            }
+            let last = components.len() - 1;
+            segments[..last]
+                .iter()
+                .zip(components[..last].iter())
+                .all(|(s, c)| s == c)
+                && if exact_tail {
+                    segments[last] == components[last]
+                } else {
+                    segments[last].starts_with(components[last])
+                }
+        } else if family.ends_with('/') {
+            // Relative directory family: a consecutive component run at
+            // segment granularity, anywhere in the path
+            // (`backup/.ssh/x`).
+            let components: Vec<&str> = family.trim_end_matches('/').split('/').collect();
+            segments
+                .windows(components.len())
+                .any(|w| w == components.as_slice())
+        } else {
+            // Filename / extension family: the FINAL segment equals it,
+            // or carries it as its extension — never a mid-segment ride.
+            final_segment == family || (family.starts_with('.') && final_segment.ends_with(family))
+        }
+    })
 }
 
 /// True when `command` redirects to any sensitive family target (contract
@@ -882,10 +949,15 @@ fn network_endpoints(command: &str) -> Vec<(String, Option<u16>)> {
                 None => (host_and_port, default_port),
             }
         };
-        if (host.contains('.') || host == "localhost" || host.contains(':'))
-            && !host.is_empty()
-            && !endpoints.iter().any(|(held, _)| held == host)
-        {
+        // A single-label host (`http://intranet`, `ssh build-node`) is a
+        // legitimate destination: the old dot/localhost/colon gate dropped it
+        // from the candidate list entirely, so an explicit network rule
+        // naming that host could never decide the command (contract 042
+        // 批4c2, third-party review EP-2). The candidate discipline above —
+        // network verb, option-value seizure, URL/@/last-positional — already
+        // bounds what reaches here, and fail-closed matching means extra
+        // candidates can only deny or fall through, never auto-allow.
+        if !host.is_empty() && !endpoints.iter().any(|(held, _)| held == host) {
             endpoints.push((host.to_owned(), port));
         }
     };
@@ -923,6 +995,20 @@ mod tests {
     /// caller — EP-8 batch 4a).
     fn classify(model: &PermissionModel, command: &str) -> Classification {
         model.classify_segments(command, &split_segments(command))
+    }
+
+    #[test]
+    fn test_split_segments_drops_trailing_control_segment() {
+        // Batch 4c2 (third-party review N5): a trailing control byte left
+        // an empty tail segment that classified Unknown — `ls\n` and
+        // `git status;` dragged known-safe commands down to ask.
+        assert_eq!(super::split_segments("ls\n"), vec!["ls"]);
+        assert_eq!(super::split_segments("git status;"), vec!["git status"]);
+        assert_eq!(
+            super::split_segments("echo a && "),
+            vec!["echo a "],
+            "only the WHITESPACE-ONLY tail segment drops (segment text is untrimmed)"
+        );
     }
 
     #[test]
@@ -1284,6 +1370,97 @@ mod tests {
         // A different host is untouched.
         assert_eq!(
             model.evaluate("curl http://[::2]:8080/x").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_sensitive_family_matches_windows_separator() {
+        // Contract 074 批4c2 (third-party review EP-3): a backslash path must
+        // hit the same sensitive family as its forward-slash spelling — the
+        // split-on-'/' normalization let `.cargo\config.toml` classify as a
+        // single opaque segment and sail past every family entry.
+        assert!(super::is_sensitive_redirect_target(".cargo\\config.toml"));
+        assert!(super::is_sensitive_redirect_target("~\\.ssh\\id_rsa"));
+        assert!(super::is_sensitive_redirect_target(
+            "$HOME\\.aws\\credentials"
+        ));
+        // Forward-slash spellings stay sensitive (regression guard).
+        assert!(super::is_sensitive_redirect_target(".cargo/config.toml"));
+        assert!(super::is_sensitive_redirect_target("~/.ssh/id_rsa"));
+        // The benign sink and benign neighbours stay non-sensitive.
+        assert!(!super::is_sensitive_redirect_target("C:\\tmp\\out.txt"));
+        assert!(!super::is_sensitive_redirect_target("/dev/null"));
+    }
+
+    #[test]
+    fn test_sensitive_family_segment_anchoring() {
+        // Contract 074 批4c2 (third-party review EP-6): family matching
+        // anchors at path segments. The old raw `contains` both missed the
+        // relative spelling of a system tree (`etc/passwd` carries no
+        // leading slash for the `/etc/` family) and flagged project-local
+        // trees through mid-segment rides (`notes.key/x/dev/null` tripped a
+        // mid-segment `.key` plus a non-root `/dev/`).
+        // Relative system-tree spellings anchor at the root: fail-closed.
+        assert!(super::is_sensitive_redirect_target("etc/passwd"));
+        assert!(super::is_sensitive_redirect_target("var/spool/cron/job"));
+        assert!(super::is_sensitive_redirect_target(
+            "/etc/cron.daily/repoman"
+        ));
+        // A `dev/` directory nested below the root is not the device tree.
+        assert!(!super::is_sensitive_redirect_target("notes.key/x/dev/null"));
+        assert!(!super::is_sensitive_redirect_target("src/dev/null"));
+        assert!(!super::is_sensitive_redirect_target(
+            "/home/u/proj/dev/null"
+        ));
+        // Extension families key on the FINAL segment — no mid-segment ride.
+        assert!(!super::is_sensitive_redirect_target("notes.keys.tar.gz"));
+        // Directory and filename families still match at segment granularity.
+        assert!(super::is_sensitive_redirect_target("backup/.ssh/id_rsa"));
+        assert!(super::is_sensitive_redirect_target("server.key"));
+        // A hidden .ssh directory anywhere is sensitive: the old `contains`
+        // missed it too (the family carries a trailing slash the bare
+        // directory name lacks).
+        assert!(super::is_sensitive_redirect_target("docs/.ssh"));
+        // The benign sink stays benign.
+        assert!(!super::is_sensitive_redirect_target("/dev/null"));
+    }
+
+    #[test]
+    fn test_network_rule_matches_single_label_host() {
+        // Contract 042 批4c2 (third-party review EP-2): a single-label host
+        // (no dot, not localhost) is a legitimate destination — the old
+        // dot/localhost/colon gate dropped it from the endpoint list, so an
+        // explicit rule naming that host never decided the command and
+        // `curl http://intranet` fell through to the heuristic under `ask`.
+        let rules = RuleFile {
+            network: vec![
+                crate::rules::NetworkRule {
+                    allow: false,
+                    host: "intranet".to_owned(),
+                    port: None,
+                },
+                crate::rules::NetworkRule {
+                    allow: true,
+                    host: "build-node".to_owned(),
+                    port: None,
+                },
+            ],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        // The deny on the single-label host decides.
+        assert_eq!(
+            model.evaluate("curl http://intranet/health").decision,
+            Decision::Deny
+        );
+        // An explicit allow on a single-label host holds (ssh bare-host form).
+        assert_eq!(model.evaluate("ssh build-node").decision, Decision::Allow);
+        // A different single-label host is unjudged: no auto-allow from the
+        // neighbouring rule — the heuristic under `ask` cannot auto-allow a
+        // network command.
+        assert_eq!(
+            model.evaluate("curl http://mirror/x").decision,
             Decision::Ask
         );
     }

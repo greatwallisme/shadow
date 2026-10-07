@@ -1106,6 +1106,20 @@ impl SseTransport {
             // An absolute endpoint that cannot downgrade the session
             // (https, or any scheme on a plaintext session): adopted.
             Ok(_) => endpoint_path,
+            // An absolute endpoint carrying an unknown scheme (`ftp://…`)
+            // is REFUSED, not adopted and not base-resolved (batch 4c2,
+            // third-party review MF-9): `is_https_url` errors on unknown
+            // schemes, and the old `Err(_) =>` arm folded that into the
+            // relative-path resolution — gluing `ftp://x` onto the base
+            // authority as a path.
+            Err(scheme_error) if endpoint_path.contains("://") => {
+                return Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!(
+                        "{base_url}: endpoint event carried an unsupported scheme:                          {scheme_error}"
+                    ),
+                });
+            }
             // Not an absolute URL at all: resolve against the base
             // authority with the base scheme.
             Err(_) => {
@@ -1188,14 +1202,19 @@ impl SseTransport {
             // url slot, so reverse responses follow the re-resolved
             // endpoint (contract 226).
             let (reader, endpoint) = Self::open(server, &self.base_url).await.map_err(|error| {
-                // Strip the duplicated "`{server}`: " prefix the connect
-                // error already carries (it reads as nested server
-                // attribution inside the reconnect message).
+                // Strip ONE leading "`{server}`: " prefix the connect
+                // error already carries (batch 4c2, third-party review
+                // MF-7): `replace` rewrote EVERY occurrence — a server
+                // name appearing inside the message body would have been
+                // mangled too. Exactly one layer: `strip_prefix`, and only
+                // when the message actually leads with it.
                 let server_prefix = format!("`{server}`: ");
                 let detail = match &error {
                     McpError::Transport { message, .. }
                     | McpError::Protocol { message, .. }
-                    | McpError::Handshake { message, .. } => message.replace(&server_prefix, ""),
+                    | McpError::Handshake { message, .. } => message
+                        .strip_prefix(&server_prefix)
+                        .map_or_else(|| message.clone(), str::to_owned),
                 };
                 McpError::Transport {
                     server: server.to_owned(),

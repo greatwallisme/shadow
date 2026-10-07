@@ -87,7 +87,10 @@ impl<P, O> ParkSlot<P, O> {
         stale_outcome: O,
     ) -> tokio::sync::oneshot::Receiver<O> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut slot = self.slot.lock().expect("park slot lock");
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(stale) = slot.replace(Parked {
             id: id.to_owned(),
             payload,
@@ -102,7 +105,11 @@ impl<P, O> ParkSlot<P, O> {
     /// open dialog is the single routing source). Returns the resolved
     /// park's payload, or `None` when nothing was parked.
     pub fn resolve(&self, outcome: O) -> Option<P> {
-        let taken = self.slot.lock().expect("park slot lock").take();
+        let taken = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         taken.map(|parked| {
             let _unused = parked.sender.send(outcome);
             parked.payload
@@ -112,7 +119,10 @@ impl<P, O> ParkSlot<P, O> {
     /// Resolves the park only when its id matches (the rpc / serve faces):
     /// an unknown or stale id must not disturb a different in-flight park.
     pub fn resolve_id(&self, id: &str, outcome: O) -> ParkResolve {
-        let mut slot = self.slot.lock().expect("park slot lock");
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match slot.as_ref() {
             Some(parked) if parked.id == id => {
                 let parked = slot.take().expect("slot checked above");
@@ -131,25 +141,41 @@ impl<P, O> ParkSlot<P, O> {
     /// parked ask's own payload — assembly and take are atomic, so a
     /// concurrent resolver cannot slip between them.
     pub fn resolve_id_with(&self, id: &str, build: impl FnOnce(&P) -> O) -> ParkResolve {
-        let mut slot = self.slot.lock().expect("park slot lock");
-        match slot.as_ref() {
-            Some(parked) if parked.id == id => {
-                let outcome = build(&parked.payload);
-                let parked = slot.take().expect("slot checked above");
-                let _unused = parked.sender.send(outcome);
-                ParkResolve::Matched
+        // N-6 second half (batch 4c2, third-party review): the caller's
+        // closure ran UNDER the slot lock — a build touching the same slot
+        // (or any lock ordered before it) self-deadlocked. The entry is
+        // taken out under the lock, the guard DROPPED, and only then does
+        // the closure run and the outcome send.
+        let taken = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(parked) if parked.id == id => slot.take(),
+                Some(parked) => {
+                    return ParkResolve::Mismatch {
+                        parked: parked.id.clone(),
+                    };
+                }
+                None => return ParkResolve::Empty,
             }
-            Some(parked) => ParkResolve::Mismatch {
-                parked: parked.id.clone(),
-            },
-            None => ParkResolve::Empty,
-        }
+        };
+        let Some(parked) = taken else {
+            return ParkResolve::Empty;
+        };
+        let outcome = build(&parked.payload);
+        let _unused = parked.sender.send(outcome);
+        ParkResolve::Matched
     }
 
     /// Whether nothing is parked (the dialog-slot synchronization checks).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slot.lock().expect("park slot lock").is_none()
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
     }
 
     /// The snapshot face (contract 231): the parked ask's correlation id
@@ -161,7 +187,10 @@ impl<P, O> ParkSlot<P, O> {
     where
         P: Clone,
     {
-        let slot = self.slot.lock().expect("park slot lock");
+        let slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.as_ref()
             .map(|parked| (parked.id.clone(), parked.payload.clone()))
     }
@@ -171,7 +200,11 @@ impl<P, O> std::fmt::Debug for ParkSlot<P, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The channel state has no meaningful debug face; the parked-ness is
         // the observable truth.
-        let parked = self.slot.lock().expect("park slot lock").is_some();
+        let parked = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
         f.debug_struct("ParkSlot")
             .field("parked", &parked)
             .finish_non_exhaustive()
@@ -264,5 +297,31 @@ mod tests {
             ParkResolve::Empty,
             "the matched resolve emptied the slot"
         );
+    }
+    #[tokio::test]
+    async fn test_resolve_id_with_runs_build_outside_the_lock() {
+        // Batch 4c2 (third-party review N-6): the caller's closure ran
+        // UNDER the slot lock — a build calling back into the slot
+        // (`pending()` here) self-deadlocked. The entry is taken out
+        // first: inside the build the slot reads empty, and the call
+        // returns instead of hanging.
+        let slot: ParkSlot<String, String> = ParkSlot::new();
+        slot.park("call-1", "payload".to_owned(), "stale".to_owned());
+        let resolved = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    slot.resolve_id_with("call-1", |payload| {
+                        assert_eq!(payload, "payload");
+                        assert!(
+                            slot.pending().is_none(),
+                            "the entry is already taken when the build runs"
+                        );
+                        "resolved".to_owned()
+                    })
+                })
+                .join()
+                .expect("no deadlock: the build runs outside the slot lock")
+        });
+        assert_eq!(resolved, ParkResolve::Matched);
     }
 }

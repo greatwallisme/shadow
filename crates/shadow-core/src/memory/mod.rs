@@ -719,8 +719,18 @@ fn settle_core(
     // The pre-settle store read — the same single source the dream pass's
     // baseline uses (97afaf5 review F19: the scan loop existed here as a
     // byte-identical second copy that drifts the moment one side changes).
-    let before = snapshot_topic_files(store);
+    let (before, scan_dropped) = snapshot_topic_files(store);
     let mut report = DreamSettleReport::default();
+    // MEM-6 (batch 4c2, third-party review): the scan ceiling's drop is
+    // diagnosed, never silent — a settle rebuild that quietly wrote an
+    // index missing the beyond-cap files' lines looked like successful
+    // housekeeping while it was losing recall coverage.
+    if scan_dropped > 0 {
+        report.diagnostics.push(format!(
+            "topic scan hit the {}-file ceiling; {scan_dropped} file(s) beyond it are not indexed — consolidate (/dream) or prune",
+            shadow_memory::SCAN_MAX_FILES
+        ));
+    }
     let mut entries: Vec<(String, shadow_memory::MemoryEntry)> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (path, content) in &before {
@@ -796,16 +806,17 @@ fn settle_core(
 /// The pre-pass store snapshot (contract 180 revision): the topic files
 /// with their contents, captured BEFORE the reflection pass runs — the
 /// baseline the settle's added/updated split compares against.
-fn snapshot_topic_files(store: &MemoryStore) -> Vec<(PathBuf, String)> {
-    store
-        .topic_files()
+fn snapshot_topic_files(store: &MemoryStore) -> (Vec<(PathBuf, String)>, usize) {
+    let (files, dropped) = store.topic_files_capped();
+    let snapshot = files
         .into_iter()
         .filter_map(|path| {
             std::fs::read_to_string(&path)
                 .ok()
                 .map(|content| (path.clone(), content))
         })
-        .collect()
+        .collect();
+    (snapshot, dropped)
 }
 
 /// True when `path` was already present in the pre-pass snapshot `before`
@@ -1217,7 +1228,7 @@ async fn dream_pass(
     // The settle baseline: the store as it stands BEFORE the reflection
     // writes anything (contract 180 revision — the added/updated split
     // compares against this, never against the settle's own read).
-    let baseline = snapshot_topic_files(&store);
+    let (baseline, _dream_scan_dropped) = snapshot_topic_files(&store);
     let provider = Arc::clone(&inputs.provider);
     let registry = Arc::clone(&inputs.registry);
     let mut base = ToolContext::new(inputs.facts.cwd.clone(), inputs.facts.spill_dir.clone());
@@ -1305,7 +1316,7 @@ async fn dream_pass(
     // The written names (added or content-changed against the pre-pass
     // snapshot) — the banner and stale-notice faces consume these, never a
     // recount (contract 180 2026-09-23).
-    let after = snapshot_topic_files(&store);
+    let (after, _settle_scan_dropped) = snapshot_topic_files(&store);
     let before: std::collections::HashMap<&Path, &str> = baseline
         .iter()
         .map(|(path, content)| (path.as_path(), content.as_str()))

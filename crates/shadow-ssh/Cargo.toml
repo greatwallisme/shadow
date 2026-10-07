@@ -13,7 +13,6 @@ keywords = ["agent", "harness", "ssh"]
 categories = ["development-tools"]
 
 [dependencies]
-shadow-audit = { path = "../shadow-audit" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -24,6 +23,7 @@ chrono = { workspace = true, features = ["serde"] }
 shadow-protocol = { path = "../shadow-protocol" }
 
 [dev-dependencies]
+shadow-audit = { path = "../shadow-audit" }
 tempfile = "3"
 
 [lints]

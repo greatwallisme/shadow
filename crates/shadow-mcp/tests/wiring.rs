@@ -1859,3 +1859,65 @@ async fn test_resource_tool_name_collision_warns() {
     );
     let _ = before;
 }
+
+#[tokio::test]
+async fn test_hung_prompts_list_lands_within_shared_budget() {
+    // Batch 4c2 (third-party review MF-3): a server that advertises prompts
+    // but never answers prompts/list — ALIVE and silent — used to sit on
+    // the landing critical path for its OWN per-request budget after the
+    // handshake, delaying tool registration past the contract-186 bound.
+    // The enumeration now rides the same wall clock: the landing resolves
+    // within the shared 1× budget, the tools stay wired, and the listing
+    // degrades to the soft warning.
+    let registry = builtin_registry();
+    let before = registry.len();
+    // The handshake consumes MOST of the shared budget (600ms of 1s via the
+    // mock's startup delay), so the enumeration's remainder is provably
+    // short: the new shape fires the remainder-timeout arm (its own warning
+    // wording), while the old independent-timeouts shape gave the listing
+    // the FULL client budget again — a different warning text and a landing
+    // stretched to roughly twice the contract bound.
+    let hanging = McpWiringServer::stdio(
+        "hanging",
+        vec![
+            mock_exe(),
+            "--hang-prompts".to_owned(),
+            "--startup-delay".to_owned(),
+            "600".to_owned(),
+        ],
+        Vec::new(),
+        true,
+        Duration::from_secs(1),
+    );
+    let started = std::time::Instant::now();
+    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hanging)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the landing resolves within the shared budget (1s + slack), took {elapsed:?}"
+    );
+    let (reports, warnings, face) = shadow_mcp::register_wired_with_capabilities(
+        &registry,
+        std::slice::from_ref(&hanging),
+        outcomes,
+        &[],
+        None,
+    );
+    assert_eq!(reports.len(), 1, "the server still lands: {reports:?}");
+    assert_eq!(registry.len(), before + 3, "tools + the two resource tools");
+    assert!(
+        face.prompts.is_empty(),
+        "the hung listing degrades to zero commands: {:?}",
+        face.prompts
+    );
+    let budget_warning = warnings
+        .iter()
+        .find(|warning| warning.message.contains("prompts/list failed"))
+        .expect("the budget-exhausted listing is observable");
+    assert!(
+        budget_warning
+            .message
+            .contains("remaining connection budget"),
+        "the remainder-timeout arm fired (not the full-budget client timeout): {budget_warning:?}"
+    );
+}

@@ -487,3 +487,45 @@ async fn test_lsp_uppercase_extension_config_routes() {
     );
     manager.shutdown_all().await;
 }
+
+#[test]
+fn test_duplicate_server_name_registers_once_with_diagnostic() {
+    // Batch 4c2 (third-party review NL-5): a duplicate NAME used to push
+    // `order` twice while slots/configs overwrote — `server_names()`
+    // reported the same server twice. First registration wins, and the
+    // conflict channel surfaces the ignore.
+    let config = shadow_lsp::LspServerConfig::new(
+        "rust-analyzer",
+        vec!["rust-analyzer".to_owned()],
+        vec![("rs".to_owned(), "rust".to_owned())],
+    );
+    let manager = shadow_lsp::LspManager::new(vec![config.clone(), config], 4);
+    let names = manager.server_names();
+    assert_eq!(names.len(), 1, "the name registers once: {names:?}");
+    assert!(
+        manager
+            .conflict_warnings()
+            .iter()
+            .any(|line| line.contains("duplicate server name")),
+        "the duplicate is diagnosed: {:?}",
+        manager.conflict_warnings()
+    );
+}
+
+#[test]
+fn test_direct_constructor_strips_leading_dot() {
+    // Batch 4c2 (third-party review NL-6): the config-parse layer strips
+    // leading dots (contract 047); the direct constructor normalized to
+    // lowercase only, so a `.RS` key never matched `extension_of`'s
+    // dot-less query and the route died silently.
+    let config = shadow_lsp::LspServerConfig::new(
+        "rust-analyzer",
+        vec!["rust-analyzer".to_owned()],
+        vec![(".RS".to_owned(), "rust".to_owned())],
+    );
+    let manager = shadow_lsp::LspManager::new(vec![config], 4);
+    assert!(
+        manager.routes_file(std::path::Path::new("a.rs")),
+        "the dotted key routes like its dot-less twin"
+    );
+}

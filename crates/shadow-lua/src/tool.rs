@@ -131,9 +131,20 @@ struct ExecutedCall {
 /// JSON-serialized so the model receives usable data instead of Lua's
 /// `table: 0x…` pointer string — with the tostring form as the fallback when
 /// the JSON pipeline cannot represent the value.
-fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
+pub(crate) fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
     match result {
-        mlua::Value::String(value) => value.to_string_lossy(),
+        mlua::Value::String(value) => {
+            // L-5 (batch 4c2, third-party review): a binary return rendered
+            // through `to_string_lossy` silently corrupted every non-UTF-8
+            // byte into U+FFFD — the model received corrupted data with no
+            // signal. Valid UTF-8 passes byte-identical; anything else
+            // renders as an explicit length+hex form (capped), never a
+            // silent rewrite.
+            match std::str::from_utf8(&value.as_bytes()) {
+                Ok(text) => text.to_owned(),
+                Err(_) => render_binary_bytes(&value.as_bytes()),
+            }
+        }
         mlua::Value::Nil => String::new(),
         other => {
             let fallback = other.to_string().unwrap_or_default();
@@ -143,6 +154,22 @@ fn render_result(sandbox: &LuaSandbox, result: mlua::Value) -> String {
             }
         }
     }
+}
+
+/// The byte-faithful rendering for a non-UTF-8 Lua string return (L-5):
+/// length plus the first 256 bytes in hex, visibly marked as binary.
+fn render_binary_bytes(bytes: &[u8]) -> String {
+    let shown = bytes.iter().take(256);
+    let hex: String = shown
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let more = if bytes.len() > 256 {
+        format!(" …(+{} more)", bytes.len() - 256)
+    } else {
+        String::new()
+    };
+    format!("<binary: {} bytes: {hex}{more}>", bytes.len())
 }
 
 /// Parks the drained run report into the per-call context slot (contract

@@ -66,7 +66,13 @@ pub(crate) fn matches_prefix(command: &str, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    command == prefix || command.starts_with(&format!("{prefix} "))
+    // N6 (batch 4c2, third-party review): the format! built a temporary
+    // String per rule per command on the hot match path. The byte check is
+    // the same predicate without the allocation.
+    command == prefix
+        || (command.len() > prefix.len()
+            && command.starts_with(prefix)
+            && command.as_bytes()[prefix.len()] == b' ')
 }
 
 #[cfg(test)]

@@ -211,10 +211,16 @@ async fn test_default_local_direct() {
 #[tokio::test]
 async fn test_tool_routed_to_isolation() {
     // Container mode routes execution through the runtime when present;
-    // when absent, init fails explicitly (never local fallback).
+    // when absent, init fails explicitly (never local fallback). The
+    // writable root is a REAL directory: the SB-8 self-heal (batch 4c2)
+    // skips nonexistent config roots at wrap time — same degrade face the
+    // additional roots got in review F-5 — so a synthetic path would no
+    // longer appear in the volume list.
+    let workspace = std::env::temp_dir().join("shadow-sandbox-container-wrap-test");
+    std::fs::create_dir_all(&workspace).expect("creates the workspace root");
     let config = SandboxConfig {
         mode: Mode::Container,
-        writable: vec![workspace()],
+        writable: vec![workspace.clone()],
         readonly: vec![],
         image: Some("alpine:3".to_owned()),
     };
@@ -234,7 +240,11 @@ async fn test_tool_routed_to_isolation() {
             let ls_pos = wrapped.iter().position(|a| a == "ls").expect("tool argv");
             assert!(image_pos < ls_pos);
             // The workspace is volume-mounted into the container.
-            assert!(wrapped.iter().any(|a| a.starts_with("/workspace/project:")));
+            let target = workspace.to_string_lossy().to_string();
+            assert!(
+                wrapped.iter().any(|a| a.starts_with(&format!("{target}:"))),
+                "the real workspace root is mounted: {wrapped:?}"
+            );
             // Isolated: boundary enforced.
             assert!(matches!(
                 sandbox.check_path(&PathBuf::from("/root/.ssh")),
@@ -1252,4 +1262,111 @@ async fn test_local_direct_boundary_unchanged_by_additional_dirs() {
     additional.insert(tempfile::tempdir().expect("root").path().to_path_buf());
     gate.check_path(Path::new("/"))
         .expect("the pass-through face admits");
+}
+
+#[tokio::test]
+async fn test_config_mount_selfheal_and_container_validation() {
+    // Batch 4c2 (SB-8/SB-9): config mounts share the additional roots'
+    // missing-root self-heal (F-5 symmetry — a root deleted mid-session
+    // degrades to "not mounted", never failing every launch), the container
+    // arm validates mount absoluteness at init exactly like the bwrap arm,
+    // and readonly volumes carry the SELinux relabel flag (`:ro,Z`).
+    let real = tempfile::tempdir().expect("temp dir");
+    let missing = real.path().join("does-not-exist");
+
+    // bwrap shape: the existing root is bound, the missing root is skipped.
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![real.path().to_path_buf()],
+        readonly: vec![missing.clone()],
+        image: None,
+    };
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let wrapped = sandbox.wrap_command("ls");
+        let target = real.path().to_string_lossy().to_string();
+        assert!(
+            wrapped.contains(&"--bind".to_owned()) && wrapped.contains(&target),
+            "the existing config root is bound: {wrapped:?}"
+        );
+        assert!(
+            !wrapped.iter().any(|a| *a == missing.to_string_lossy()),
+            "a missing config root is skipped: {wrapped:?}"
+        );
+    }
+
+    // Container arm: a relative config mount is refused at init — a
+    // boundary defect, not a per-call detail (032 discipline).
+    let config = SandboxConfig {
+        mode: Mode::Container,
+        writable: vec![PathBuf::from("relative/mount")],
+        readonly: vec![],
+        image: Some("alpine:3".to_owned()),
+    };
+    match Sandbox::init(config).await {
+        Ok(_) => panic!("a relative container mount must fail init"),
+        Err(e) => assert!(matches!(e, Error::Init(_)), "init error, got {e:?}"),
+    }
+
+    // Container arm: readonly volumes carry the relabel flag.
+    let config = SandboxConfig {
+        mode: Mode::Container,
+        writable: vec![real.path().to_path_buf()],
+        readonly: vec![real.path().to_path_buf()],
+        image: Some("alpine:3".to_owned()),
+    };
+    if let Ok(sandbox) = Sandbox::init(config).await {
+        let wrapped = sandbox.wrap_command("ls");
+        let target = real.path().to_string_lossy().to_string();
+        assert!(
+            wrapped
+                .iter()
+                .any(|a| *a == format!("{target}:{target}:ro,Z")),
+            "readonly volume carries the SELinux relabel flag: {wrapped:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn test_local_direct_windows_posix_diagnostic() {
+    // Batch 4c2 (SB-10): the sandboxed LocalDirect face mirrors core's
+    // bash-tool refusal instead of surfacing a raw OS spawn error.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let err = sandbox
+        .run(&["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()])
+        .await
+        .expect_err("local direct exec is refused on windows");
+    assert!(
+        err.to_string().contains("requires a POSIX shell"),
+        "the clear diagnostic surfaces: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_non_utf8_mount_path_fails_init() {
+    // Batch 4c2 (third-party review SB-11): a non-UTF-8 mount path would
+    // be silently rewritten into U+FFFD by the argv renderer — the jail
+    // mounting a DIFFERENT path. The init gate refuses it loudly.
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut root = std::env::temp_dir().join("shadow-sb11");
+    std::fs::create_dir_all(&root).expect("creates root");
+    root.push(std::ffi::OsStr::from_bytes(b"bad-\xFF-path"));
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![root.clone()],
+        readonly: vec![],
+        image: None,
+    };
+    match Sandbox::init(config).await {
+        Ok(_) => panic!("a non-UTF-8 mount path must fail init"),
+        Err(e) => {
+            assert!(
+                e.to_string().contains("not valid UTF-8"),
+                "the refusal names the cause: {e}"
+            );
+        }
+    }
 }

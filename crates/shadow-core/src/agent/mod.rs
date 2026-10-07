@@ -186,10 +186,15 @@ impl HitRateSnapshot {
     /// (0..=1000), `None` while no steady-state usage has been recorded.
     #[must_use]
     pub fn get(&self) -> Option<u32> {
-        self.inner
-            .1
-            .load(Ordering::Relaxed)
-            .then(|| u32::try_from(self.inner.0.load(Ordering::Relaxed)).unwrap_or(0))
+        self.inner.1.load(Ordering::Relaxed).then(|| {
+            // u32::MAX, not 0 (batch 4c2, third-party review DIAG-10):
+            // the stored value is tenths-of-a-percent (0..=1000) and
+            // cannot exceed u32; if it ever did, saturating high reads
+            // as "cache is warm" — `unwrap_or(0)` would read as "no
+            // cache at all", inverting the meaning on an impossible
+            // path.
+            u32::try_from(self.inner.0.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+        })
     }
 }
 
@@ -14462,12 +14467,14 @@ mod tests {
             .filter(|event| matches!(event.kind, EventKind::LazyInstructionSkipped { .. }))
             .collect();
         assert_eq!(skips.len(), 1, "the skip surfaces: {events:?}");
-        let EventKind::LazyInstructionSkipped { path, .. } = &skips[0].kind else {
+        let EventKind::LazyInstructionSkipped { path, reason } = &skips[0].kind else {
             unreachable!("filtered above");
         };
+        // Batch 4c2 (NI-6): the structured split — the bare path in `path`,
+        // the kind in `reason` (no sentence parsing out of a path field).
         assert!(
-            path.contains("written by the model") && path.contains("AGENTS.md"),
-            "the denial names the rule and the file: {path}"
+            reason.contains("model-written") && path.contains("AGENTS.md"),
+            "the denial names the rule and the file: {reason} / {path}"
         );
     }
 

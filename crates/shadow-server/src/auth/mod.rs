@@ -6,12 +6,23 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Token-based authentication state for one serve process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Token-based authentication state for one serve process. `Debug` is
+/// hand-written (batch 4c2, third-party review SV-2): the derived impl
+/// printed the token in plaintext into any debug log the struct lands in.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenAuth {
     token: String,
     /// How the token was obtained (audit-facing label).
     source: TokenSource,
+}
+
+impl std::fmt::Debug for TokenAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenAuth")
+            .field("token", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// How the serve token came to be.
@@ -195,4 +206,27 @@ fn decode_hex_pair(high: u8, low: u8) -> Option<u8> {
     let h = (high as char).to_digit(16)?;
     let l = (low as char).to_digit(16)?;
     Some(((h << 4) | l) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenAuth;
+
+    #[test]
+    fn test_token_auth_debug_redacts_token() {
+        // Batch 4c2 (third-party review SV-2): a derived Debug printed the
+        // token in plaintext into any log the struct landed in. The
+        // hand-written impl shows only the source and a redaction marker.
+        let auth = TokenAuth::from_config("sk-live-secret").expect("builds");
+        let rendered = format!("{auth:?}");
+        assert!(
+            !rendered.contains("sk-live-secret"),
+            "token never in Debug: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "marker present: {rendered}"
+        );
+        assert!(rendered.contains("source"), "source rides: {rendered}");
+    }
 }

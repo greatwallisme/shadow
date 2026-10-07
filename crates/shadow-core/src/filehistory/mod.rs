@@ -371,22 +371,30 @@ impl FileHistory {
     /// what the wire records (hash + mode); the next disk observation
     /// completes it.
     pub fn adopt_stream(&self, events: &[Event]) {
-        if let Ok(mut state) = self.state.lock() {
-            state.clear();
-        }
+        // FH-10 (batch 4c2, third-party review): the fold took one lock
+        // acquire PER CHECKPOINT ENTRY — a long session's resume paid
+        // events×files acquire/release pairs for what is one bulk replace,
+        // and a concurrent reader could observe the cleared-but-not-yet-
+        // repopulated state mid-adopt. The fold now builds the final map
+        // lock-free (insert = last writer wins, the same order the per-
+        // entry inserts had) and takes the lock ONCE for the whole-replace.
+        let mut folded: BTreeMap<String, Tracked> = BTreeMap::new();
         for event in events {
             let EventKind::FileCheckpoint { files, .. } = &event.kind else {
                 continue;
             };
             for entry in files {
-                let tracked = Tracked {
-                    hash: entry.hash.clone(),
-                    mode: entry.mode,
-                };
-                if let Ok(mut state) = self.state.lock() {
-                    state.insert(entry.path.clone(), tracked);
-                }
+                folded.insert(
+                    entry.path.clone(),
+                    Tracked {
+                        hash: entry.hash.clone(),
+                        mode: entry.mode,
+                    },
+                );
             }
+        }
+        if let Ok(mut state) = self.state.lock() {
+            *state = folded;
         }
     }
 

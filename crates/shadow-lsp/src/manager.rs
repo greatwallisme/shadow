@@ -336,6 +336,19 @@ impl LspManager {
         let mut slots = HashMap::new();
         let mut order = Vec::with_capacity(servers.len());
         for server in servers {
+            // NL-5 (batch 4c2, third-party review): a duplicate NAME used to
+            // push `order` twice while `slots`/`configs` silently
+            // overwrote — `server_names()` reported the same server twice.
+            // First registration wins for the whole declaration, surfaced
+            // through the same conflict-diagnostic channel as the
+            // extension clashes (contract 203 路由决策).
+            if configs.contains_key(&server.name) {
+                conflicts.push(format!(
+                    "lsp duplicate server name `{}`; the second declaration is ignored (first registration wins)",
+                    server.name
+                ));
+                continue;
+            }
             for extension in server.extension_to_language.keys() {
                 // Every routing key normalizes through the single lowercasing
                 // entry (review round #10): a config built without
@@ -861,6 +874,11 @@ impl LspManager {
     /// matching the CC resetAllState discipline (servers are not notified).
     pub fn reset_session_state(&self) {
         lock(&self.diagnostics_buffer).clear();
+        // LS-2 (batch 4c2, third-party review): the per-uri open locks are
+        // session state too — left uncleared they grew once per distinct
+        // uri forever (no LRU, no reset face). A fresh session starts
+        // lock-free; the entry face recreates on demand.
+        lock(&self.open_locks).clear();
         let cleared: Vec<OpenDoc> = {
             let mut documents = lock(&self.documents);
             let docs: Vec<OpenDoc> = documents.docs.values().cloned().collect();
@@ -939,7 +957,11 @@ fn transport_error(message: &str) -> LspError {
 /// layer's normalization (contract 047) was bypassed by a direct
 /// constructor.
 fn normalize_extension(extension: &str) -> String {
-    extension.to_ascii_lowercase()
+    // NL-6 (batch 4c2, third-party review): the config-parse layer
+    // (contract 047) strips leading dots too — a direct-constructor key
+    // carrying one (`.RS`) used to lower-case only, and never matched
+    // `extension_of`'s dot-less queries. One normalization, both facets.
+    extension.trim_start_matches('.').to_ascii_lowercase()
 }
 
 /// The document's extension without the dot, LOWERCASED (`None` when the
@@ -970,4 +992,26 @@ pub fn uri_for_path(path: &Path) -> String {
 #[must_use]
 pub fn path_for_uri(uri: &str) -> String {
     shadow_protocol::uri::file_path(uri).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LspManager;
+
+    #[test]
+    fn test_reset_clears_open_locks() {
+        // Batch 4c2 (third-party review LS-2): the per-uri open locks are
+        // session state — left uncleared they grew once per distinct uri
+        // forever (no LRU, no reset face). The reset drains them; the
+        // entry face recreates on demand.
+        let manager = LspManager::new(Vec::new(), 4);
+        drop(manager.open_mutex("file:///a.rs"));
+        drop(manager.open_mutex("file:///b.rs"));
+        assert_eq!(manager.open_locks.lock().expect("map lock").len(), 2);
+        manager.reset_session_state();
+        assert!(
+            manager.open_locks.lock().expect("map lock").is_empty(),
+            "the reset drains the per-uri lock map"
+        );
+    }
 }

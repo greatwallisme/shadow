@@ -679,7 +679,7 @@ impl Compactor {
         session_summary_path: Option<&Path>,
         instructions: Option<&str>,
     ) -> Result<CompactionOutcome, CompactionError> {
-        let guard = self
+        let _guard = self
             .lock
             .try_lock()
             .map_err(|_busy| CompactionError::Busy)?;
@@ -722,7 +722,13 @@ impl Compactor {
             .generate_with_instructions(&summarizable, SUMMARY_CAP_TOKENS, instructions)
             .await
             .map_err(|e| CompactionError::SummaryFailed(e.to_string()))?;
-        drop(guard);
+        // The guard HOLDS through the rebuild (batch 4c2, third-party review
+        // C-16): the early `drop(guard)` opened a window where a second
+        // compaction round could start while this round's rebuild and
+        // budget assert ran — exactly the concurrency the one-round-at-a-
+        // time mutex documents, and exactly what `compact_partial` (whose
+        // `_guard` lives to scope end) already guaranteed. The rebuild and
+        // assert are synchronous, so holding costs nothing.
         let summary = truncate_tokens(&summary, SUMMARY_CAP_TOKENS);
         let outcome = Self::rebuild(
             &summary,

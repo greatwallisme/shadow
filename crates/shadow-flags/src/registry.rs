@@ -323,18 +323,26 @@ impl FlagState {
         let mut values = self.values.write().expect("flag values lock not poisoned");
         let from = values.get(name).copied().unwrap_or(def.default);
         values.insert(name.to_owned(), value);
-        let mut changes = self
-            .changes
-            .write()
-            .expect("flag changes lock not poisoned");
-        changes.push_back(FlagChange {
-            name: name.to_owned(),
-            from,
-            to: value,
-            at: now,
-        });
-        if changes.len() > CHANGES_CAP {
-            changes.pop_front();
+        // A same-value set is not a FLIP (batch 4c2, third-party review
+        // NF-6): recording it pushed B→B lines into the 256-entry window
+        // and evicted real flips. The ledger records transitions only; the
+        // critical section (NF-5) is unchanged — values still guards the
+        // read-and-insert, and `changes` is only taken when a transition
+        // actually happened.
+        if from != value {
+            let mut changes = self
+                .changes
+                .write()
+                .expect("flag changes lock not poisoned");
+            changes.push_back(FlagChange {
+                name: name.to_owned(),
+                from,
+                to: value,
+                at: now,
+            });
+            if changes.len() > CHANGES_CAP {
+                changes.pop_front();
+            }
         }
         Ok(value)
     }
@@ -356,9 +364,16 @@ impl FlagState {
 /// toggleable until their roll-out decision.
 #[must_use]
 fn expiry_date() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .expect("the fixed expiry parses")
-        .with_timezone(&Utc)
+    // NF-8 (batch 4c2): the fixed expiry parses ONCE — `builtin()` called
+    // this twice per build, re-running the RFC3339 parse for a compile-
+    // time constant (the same once-only shape the sensitive-keys table
+    // uses).
+    static EXPIRY: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
+    *EXPIRY.get_or_init(|| {
+        DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .expect("the fixed expiry parses")
+            .with_timezone(&Utc)
+    })
 }
 
 /// `/experimental` command logic: render the catalogue and apply toggles.
@@ -567,6 +582,32 @@ mod tests {
         let re_render = ExperimentalCommand::render(&state, now);
         assert!(re_render.contains("beta-parallel-orchestrator"));
         assert!(re_render.contains("on"));
+    }
+
+    #[test]
+    fn test_same_value_sets_skip_the_ledger() {
+        // Batch 4c2 (third-party review NF-6): a same-value set is not a
+        // FLIP — recording it pushed B→B lines into the 256-entry window
+        // and evicted real flips.
+        let registry = Arc::new(FlagRegistry::builtin());
+        let state = FlagState::new(registry);
+        let now = fixed_now();
+        for _ in 0..super::CHANGES_CAP + 10 {
+            state
+                .set("beta-parallel-orchestrator", false, now)
+                .expect("sets");
+        }
+        assert!(
+            state.changes().is_empty(),
+            "no phantom flips recorded: {:?}",
+            state.changes()
+        );
+        state
+            .set("beta-parallel-orchestrator", true, now)
+            .expect("flips");
+        let changes = state.changes();
+        assert_eq!(changes.len(), 1, "the real flip survives, unevicted");
+        assert!(!changes[0].from && changes[0].to);
     }
 
     #[test]

@@ -178,6 +178,18 @@ impl InstructionSet {
         &self.docs
     }
 
+    /// Test-only constructor: the NI-8 tier-migration case needs two sets
+    /// over the same path at different tiers, which the loader's discovery
+    /// cannot produce from one tree.
+    #[cfg(test)]
+    pub(crate) fn from_docs_for_test(docs: Vec<InstructionDoc>) -> Self {
+        Self {
+            docs,
+            fingerprint: String::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     /// A stable fingerprint of the injected prefix; unchanged while the
     /// instruction files are unchanged (contract 005 prefix stability).
     #[must_use]
@@ -246,13 +258,25 @@ impl InstructionSet {
     #[must_use]
     pub fn changed_vs(&self, other: &InstructionSet) -> Vec<PathBuf> {
         let mut changed = Vec::new();
+        // Batch 4c2 (third-party review NI-8): the document identity is
+        // (path, TIER) — a doc that migrates tiers at the same path (a
+        // project AGENTS.md re-anchored as workspace under a different cwd)
+        // is a real change: its precedence weight changed even though its
+        // bytes did not.
         for doc in &other.docs {
-            if !self.docs.iter().any(|d| d.source_path == doc.source_path) {
+            if !self
+                .docs
+                .iter()
+                .any(|d| d.source_path == doc.source_path && d.tier == doc.tier)
+            {
                 changed.push(doc.source_path.clone());
             }
         }
         for doc in &self.docs {
-            let previous = other.docs.iter().find(|d| d.source_path == doc.source_path);
+            let previous = other
+                .docs
+                .iter()
+                .find(|d| d.source_path == doc.source_path && d.tier == doc.tier);
             match previous {
                 Some(prev) if prev.content != doc.content => changed.push(doc.source_path.clone()),
                 None => changed.push(doc.source_path.clone()),
@@ -517,11 +541,15 @@ fn retain_in_scope(
 /// are explicitly ungated from repository presence (`require_git(false)`):
 /// the scope root IS the cwd subtree exactly when no repository exists, and
 /// the crate's default would switch `.gitignore` off precisely there. Only
-/// file entries count — the gate's premise is a matching FILE in the tree,
-/// so an empty directory cannot answer a bare scope by itself.
+/// file entries count as EVIDENCE — the gate's premise is a matching FILE
+/// in the tree, so an empty directory cannot answer a bare scope by itself;
+/// the walk BUDGET counts every entry (directories too), NI-5 batch 4c2.
 fn collect_scope_evidence(scope_root: &Path, notes: &mut Vec<String>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut capped = false;
+    // Batch 4c2 (NI-5): the walk budget counts every yielded entry, not just
+    // files — directories participate in the traversal cost the cap names.
+    let mut entries: usize = 0;
     let walker = ignore::WalkBuilder::new(scope_root)
         .hidden(false)
         .require_git(false)
@@ -540,10 +568,15 @@ fn collect_scope_evidence(scope_root: &Path, notes: &mut Vec<String>) -> Vec<Pat
                 continue;
             }
         };
-        if files.len() >= MAX_SCOPE_EVIDENCE_ENTRIES {
+        // Batch 4c2 (third-party review NI-5): the cap counts EVERY walked
+        // entry — directories too — not just files pushed into the evidence
+        // set. A directory-only walk otherwise never trips the cap and the
+        // "50k entries scanned" claim in the cap note was false.
+        if entries >= MAX_SCOPE_EVIDENCE_ENTRIES {
             capped = true;
             break;
         }
+        entries += 1;
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             continue;
         }

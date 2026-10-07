@@ -38,6 +38,32 @@ fn project_sandbox() -> (LuaSandbox, TempRootGuard) {
 }
 
 #[test]
+fn test_render_result_binary_return_is_marked_not_corrupted() {
+    // Batch 4c2 (third-party review L-5): a binary Lua string return
+    // rendered through `to_string_lossy` silently corrupted every
+    // non-UTF-8 byte into U+FFFD. Valid text passes byte-identical;
+    // binary renders as an explicit length+hex form.
+    let (sandbox, _guard) = project_sandbox();
+    let text = crate::tool::render_result(
+        &sandbox,
+        sandbox.eval(r#"return "plain text""#).expect("evaluates"),
+    );
+    assert_eq!(text, "plain text", "valid UTF-8 is byte-identical");
+    let binary = crate::tool::render_result(
+        &sandbox,
+        sandbox.eval(r#"return "\255\254\1\2""#).expect("evaluates"),
+    );
+    assert!(
+        !binary.contains('\u{FFFD}'),
+        "no silent replacement characters: {binary}"
+    );
+    assert!(
+        binary.starts_with("<binary: 4 bytes: ff fe 01 02>"),
+        "the binary form is explicit: {binary}"
+    );
+}
+
+#[test]
 fn test_shadow_dot_whitelist_entry() {
     let (sandbox, _guard) = project_sandbox();
     sandbox

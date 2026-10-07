@@ -109,7 +109,13 @@ pub struct Cli {
 
     /// Resume an existing session by id or title (applies to run /
     /// interactive). Without a value, interactive mode opens the session
-    /// picker at startup (contract 192); run mode requires a value.
+    /// picker at startup (contract 192); run mode requires a value. Clap
+    /// grammar note (batch 4c2, third-party review NEW-7, empirically
+    /// probed 2026-10-07): a value-shaped token next to `--resume` is
+    /// SWALLOWED as the value — even a subcommand name (`shadow --resume
+    /// run` resumes the session titled "run", no picker). The value-
+    /// carrying form past a subcommand is `shadow --resume=<id> run`; the
+    /// picker face is the bare flag with NO adjacent token.
     #[arg(long, global = true, num_args = 0..=1)]
     #[expect(
         clippy::option_option,
@@ -564,13 +570,20 @@ impl GcOutcome {
     #[must_use]
     pub fn report_line(&self, dry_run: bool) -> String {
         let verb = if dry_run { "would prune" } else { "pruned" };
+        // FH-11 (batch 4c2, third-party review): the two phases' skips and
+        // the crash-residue counts report SEPARATELY — one merged number
+        // cannot tell a session-side failure from a blob-side one, and the
+        // new staging-residue face stays observable on the same line.
         format!(
-            "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped",
+            "gc: {verb} {} sessions ({} bytes) and {} blobs ({} bytes); {} skipped ({} session, {} blob); {} staging residue removed",
             self.sessions.deleted.len(),
             self.sessions.bytes,
             self.blobs.deleted.len(),
             self.blobs.bytes,
             self.sessions.skipped + self.blobs.skipped,
+            self.sessions.skipped,
+            self.blobs.skipped,
+            self.sessions.residue_removed + self.blobs.residue_removed,
         )
     }
 }
@@ -1412,6 +1425,33 @@ mod tests {
         // run the retired skills-diff semantics.
         let parsed = Cli::try_parse_from(["shadow", "reload"]);
         assert!(parsed.is_err(), "the reload subcommand no longer parses");
+    }
+
+    #[test]
+    fn test_resume_before_subcommand_not_swallowed() {
+        // NEW-7 (batch 4c2): `shadow --resume run hi` — clap resolves `run`
+        // as the subcommand (the bare-flag picker), NOT as the resume
+        // value. The tri-state grammar stays intact.
+        // THE REAL GRAMMAR (empirically probed 2026-10-07): a value-shaped
+        // token next to `--resume` is ALWAYS swallowed as the value — even a
+        // subcommand name. `shadow --resume run hi` resolves resume="run"
+        // and then `hi` is no subcommand (InvalidSubcommand); the report's
+        // hypothetical ambiguity is real, and the value-carrying form past
+        // a subcommand is `--resume=<id>` (the equals form binds tightly).
+        let err = super::Cli::try_parse_from(["shadow", "--resume", "run", "hi"])
+            .expect_err("resume swallowed run; hi is no subcommand");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        let cli = super::Cli::try_parse_from(["shadow", "--resume", "run"])
+            .expect("run swallowed as the resume VALUE (interactive picker is bare-only)");
+        assert_eq!(cli.resume, Some(Some("run".to_owned())));
+        assert!(cli.command.is_none(), "no subcommand followed");
+        let cli = super::Cli::try_parse_from(["shadow", "--resume=myid", "run", "hi"])
+            .expect("equals form carries the value past the boundary");
+        assert_eq!(cli.resume, Some(Some("myid".to_owned())));
+        // The equals form carries the value past the subcommand boundary.
+        let cli = super::Cli::try_parse_from(["shadow", "--resume=myid", "run", "hi"])
+            .expect("equals form carries the value");
+        assert_eq!(cli.resume, Some(Some("myid".to_owned())));
     }
 
     #[test]

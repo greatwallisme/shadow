@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use russh::server::Server as _;
 use shadow_protocol::EventKind;
-use shadow_ssh::{RemoteHost, SshError, SshSession, redact_passwords, ssh_error_event};
+use shadow_ssh::{RemoteHost, SshError, SshSession};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
@@ -20,7 +20,14 @@ fn target_from_env() -> Option<RemoteHost> {
     // user@host[:port]
     let (user, rest) = target.split_once('@')?;
     let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) => (h.to_owned(), p.parse().unwrap_or(22)),
+        // Batch 4c2 (third-party review SS-N10): a malformed port fails the
+        // fixture loudly instead of silently dialing 22 — a test that ran
+        // against the wrong port would read as a pass on the wrong host.
+        Some((h, p)) => (
+            h.to_owned(),
+            p.parse()
+                .unwrap_or_else(|_| panic!("SSHD_TEST_TARGET port not a number: {p:?}")),
+        ),
         None => (rest.to_owned(), 22),
     };
     Some(RemoteHost {
@@ -57,15 +64,18 @@ async fn test_ssh_connect_failure() {
         "unexpected variant: {err:?}"
     );
 
-    // The error surfaces as a session event.
-    let event = ssh_error_event(1, "t-1", &err);
+    // The failure surfaces as a session event through the warning-face
+    // constructor (batch 4c2, SS-2: the ssh_error_event alias is retired —
+    // the production session-event path maps the error in core; the shared
+    // constructor is pinned through the host-key face).
+    let event = shadow_ssh::ssh_warning_event(1, "t-1", &err.to_string());
     assert!(
         matches!(&event.kind, EventKind::Error { .. }),
         "expected error event, got {:?}",
         event.kind
     );
     if let EventKind::Error { kind, message } = &event.kind {
-        assert_eq!(kind, "ssh");
+        assert_eq!(kind, "ssh_host_key");
         assert!(!message.is_empty());
     }
 }
@@ -171,7 +181,7 @@ fn test_password_not_persisted() {
     // The boundary: no code path writes passwords to disk; redaction
     // strips password-shaped secrets from anything headed for a log.
     let log_line = "connecting with password=hunter2 and passphrase: open-sesame ok";
-    let redacted = redact_passwords(log_line);
+    let redacted = shadow_audit::sanitize_text(log_line);
     assert!(!redacted.contains("hunter2"));
     assert!(!redacted.contains("open-sesame"));
     assert!(redacted.contains("<redacted>"));
@@ -180,13 +190,17 @@ fn test_password_not_persisted() {
     // workspace-shared sanitizer loops with a cursor; a first-only pass
     // would leak the second secret).
     let repeated = "password=a password=b password=c";
-    let redacted = redact_passwords(repeated);
+    let redacted = shadow_audit::sanitize_text(repeated);
     assert!(!redacted.contains("=a"), "first secret redacted");
     assert!(!redacted.contains("=b"), "second secret redacted");
     assert!(!redacted.contains("=c"), "third secret redacted");
 
     // And error messages never embed the (nonexistent) password either.
-    let event = ssh_error_event(1, "t", &SshError::Auth("key rejected".to_owned()));
+    let event = shadow_ssh::ssh_warning_event(
+        1,
+        "t",
+        &SshError::Auth("key rejected".to_owned()).to_string(),
+    );
     let EventKind::Error { message, .. } = event.kind else {
         return;
     };

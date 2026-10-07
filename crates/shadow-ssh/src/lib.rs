@@ -827,13 +827,6 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Builds the session event for an SSH failure (errors enter the session
-/// event stream, contract 030).
-#[must_use]
-pub fn ssh_error_event(seq: u64, turn_id: &str, error: &SshError) -> Event {
-    ssh_event(seq, turn_id, "ssh", &error.to_string())
-}
-
 /// Builds the session event for a host-key warning (kind="ssh_host_key"):
 /// the message comes from [`SshConnectOptions::warnings`] collected during
 /// the handshake (missing known_hosts, unknown host — contract 120: never
@@ -857,17 +850,6 @@ fn ssh_event(seq: u64, turn_id: &str, kind: &str, message: &str) -> Event {
         },
         origin: None,
     }
-}
-
-/// Redacts password-shaped secrets from a string before it may enter any
-/// log (contract 030: no password plaintext on disk or in session logs).
-///
-/// Delegates to the workspace-wide redaction (`shadow-audit`): every
-/// occurrence of every sensitive key is replaced in one pass, so SSH logs
-/// and audit records can never disagree on what counts as a secret.
-#[must_use]
-pub fn redact_passwords(text: &str) -> String {
-    shadow_audit::sanitize_text(text)
 }
 
 /// Opens the platform agent client (Unix: `SSH_AUTH_SOCK` UDS).

@@ -76,33 +76,47 @@ pub fn redact_sensitive_leaves(value: &Value) -> Value {
 /// FIELD must not appear in a trace at all (neither its name nor its value),
 /// a strictly stronger guarantee than [`redact_sensitive_leaves`]'s value
 /// replacement, which the display faces keep (a redacted CONFIG diff still
-/// shows the key existed). Same traversal and case discipline as
-/// [`redact_tree`].
+/// shows the key existed). The traversal is the shared [`walk_tree`] (batch
+/// 4c2, PR-5) — the strip face is one predicate over the same walk, not a
+/// second tree implementation.
 #[must_use]
 pub fn strip_sensitive_leaves(value: &Value) -> Value {
-    fn walk<'a>(value: &'a Value, path: &mut Vec<&'a str>) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut out = serde_json::Map::new();
-                for (key, item) in map {
-                    path.push(key.as_str());
-                    let leaf = path.last().copied().unwrap_or("");
-                    let sensitive =
-                        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str());
-                    if !sensitive {
-                        out.insert(key.clone(), walk(item, path));
-                    }
-                    path.pop();
+    walk_tree(value, &mut Vec::new(), &|leaf| {
+        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+    })
+}
+
+/// The one traversal for BOTH sensitive-leaf faces (batch 4c2, third-party
+/// review PR-5): `strip` drops the node, `redact` replaces its value with
+/// [`REDACTED`]. Two outcomes of one discipline — the old `walk` copy inside
+/// `strip_sensitive_leaves` was a second implementation of the same tree
+/// walk, a drift surface under the 041/081 single-source rules.
+fn walk_tree<'a>(
+    value: &'a Value,
+    path: &mut Vec<&'a str>,
+    sensitive: &dyn Fn(&str) -> bool,
+) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                path.push(key.as_str());
+                let leaf = path.last().copied().unwrap_or("");
+                if !sensitive(leaf) {
+                    out.insert(key.clone(), walk_tree(item, path, sensitive));
                 }
-                Value::Object(out)
+                path.pop();
             }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| walk(item, path)).collect())
-            }
-            other => other.clone(),
+            Value::Object(out)
         }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| walk_tree(item, path, sensitive))
+                .collect(),
+        ),
+        other => other.clone(),
     }
-    walk(value, &mut Vec::new())
 }
 
 #[cfg(test)]

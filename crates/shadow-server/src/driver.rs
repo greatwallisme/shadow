@@ -340,9 +340,7 @@ impl ServeHarness {
         harness.context().set_session_id(Some(session_id.clone()));
         let audit = audit_enabled.then(|| {
             let path = audit_log_path(project_root, &session_id);
-            let mut log = AuditLog::with_header(&session_id, chrono::Utc::now());
-            log.set_path(path);
-            log
+            AuditLog::with_header(path, &session_id, chrono::Utc::now())
         });
         Ok(Self {
             cancel_handle: harness.agent_ref().cancel_handle(),
@@ -403,15 +401,42 @@ fn persist_logged(store: &SessionStore, session_id: &str, batch: &[Event], faile
 /// persisted (contract 031 discipline: audit never blocks the session). The
 /// header line is owned by the log itself (`AuditLog::with_header`, review
 /// fix: no per-turn metadata probe, and a removed file regains its header).
-fn append_audit_logged(audit: &AuditLog, session_id: &str, batch: &[Event]) {
+async fn append_audit_logged(audit: &AuditLog, session_id: &str, batch: &[Event]) {
     // Every audited event is attempted even after one fails (review fix):
     // a failing disk must not silently shorten the projection by more than
     // the one warning already reports — the file may recover mid-batch, and
     // each attempt is a separate chance to land the record.
-    for (index, record) in batch.iter().filter_map(shadow_audit::project).enumerate() {
-        if let shadow_audit::AppendOutcome::Failed(e) = audit.append(&record) {
-            warn_audit_failure(session_id, &e, index);
+    //
+    // The writes run on the blocking pool (batch 4c2, third-party review
+    // N-2): a slow disk must not stall a runtime worker mid-turn. The call
+    // AWAITS the blocking task, so batches still land strictly in event
+    // order — parallel unordered writes would scramble the file and break
+    // the same-order discipline this face documents — while the worker
+    // thread stays free.
+    let records: Vec<shadow_audit::AuditRecord> =
+        batch.iter().filter_map(shadow_audit::project).collect();
+    if records.is_empty() {
+        return;
+    }
+    let audit = audit.clone();
+    let owned_session_id = session_id.to_owned();
+    let closure_session_id = owned_session_id.clone();
+    let appended = tokio::task::spawn_blocking(move || {
+        for (index, record) in records.into_iter().enumerate() {
+            if let shadow_audit::AppendOutcome::Failed(e) = audit.append(&record) {
+                warn_audit_failure(&closure_session_id, &e, index);
+            }
         }
+    })
+    .await;
+    if appended.is_err() {
+        // The blocking pool rejected the task (runtime shutting down): the
+        // audit loss is bounded to this batch and named, never silent.
+        warn_audit_failure(
+            &owned_session_id,
+            "runtime blocking pool shut down before the write",
+            0,
+        );
     }
 }
 
@@ -581,7 +606,7 @@ impl ServeDriver for ServeHarness {
                         batch.extend(events);
                         persist_logged(&store, &session_id, &batch, false);
                         if let Some(audit) = &audit {
-                            append_audit_logged(audit, &session_id, &batch);
+                            append_audit_logged(audit, &session_id, &batch).await;
                         }
                         // Contract 160 observation parity: a completed turn
                         // feeds the auto-memory observer exactly like the
@@ -607,7 +632,7 @@ impl ServeDriver for ServeHarness {
                         batch.extend(terminal);
                         persist_logged(&store, &session_id, &batch, true);
                         if let Some(audit) = &audit {
-                            append_audit_logged(audit, &session_id, &batch);
+                            append_audit_logged(audit, &session_id, &batch).await;
                         }
                     }
                     // The harness was dropped mid-turn (process shutdown):

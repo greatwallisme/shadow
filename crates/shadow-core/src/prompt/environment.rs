@@ -70,7 +70,7 @@ impl EnvironmentInfo {
     #[must_use]
     pub fn collect(cwd: &Path) -> Self {
         Self {
-            working_directory: cwd.to_string_lossy().into_owned(),
+            working_directory: render_display_cwd(&cwd.to_string_lossy()),
             is_git_repository: git_repository_root(cwd).is_some(),
             platform: std::env::consts::OS,
             os_version: os_version(),
@@ -180,7 +180,39 @@ fn probe_path(name: &str) -> bool {
     #[cfg(target_os = "windows")]
     let mut command = Command::new("where");
     command.arg(name);
-    command.output().is_ok_and(|out| out.status.success())
+    bounded_probe(command)
+}
+
+/// NF-5 (batch 4c2, third-party review): the probe was UNBOUNDED — a hung
+/// `which` (a wedged NFS mount on PATH, a name-triggered remote lookup)
+/// stalled the whole session assembly behind it. The child waits under a
+/// deadline: past [`PROBE_TIMEOUT`] it is killed and reads "not detected",
+/// the same failed-probe-omits-the-line semantics. The `(program, args)`
+/// seam exists so the hang shape is testable (a real `which` cannot be
+/// made to hang deterministically).
+#[must_use]
+fn bounded_probe(mut command: std::process::Command) -> bool {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    command.stdout(std::process::Stdio::null());
+    command.stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// The cwd render + environment snapshot a session assembly needs, single
@@ -213,10 +245,25 @@ pub struct SessionPromptContext {
 #[must_use]
 pub fn collect_context(cwd: &Path) -> SessionPromptContext {
     SessionPromptContext {
-        cwd: cwd.to_string_lossy().into_owned(),
+        // NF-4 (batch 4c2, third-party review): the rendered cwd rides the
+        // trusted-content hygiene — a cwd carrying a newline or angle
+        // bracket could otherwise forge a line (or a heading-shaped
+        // fragment) inside the composed prefix. Both display faces (the
+        // environment block's `Primary working directory` row and the
+        // prompt tail's `Current working directory` line) read this ONE
+        // value, so the pass is single-sourced here.
+        cwd: render_display_cwd(&cwd.to_string_lossy()),
         environment: EnvironmentInfo::collect(cwd),
         date: assembly_local_date(),
     }
+}
+
+/// The display hygiene for a rendered cwd (NF-4): angle brackets
+/// neutralized and whitespace runs collapsed, the same trusted-content
+/// shape the listings ride.
+#[must_use]
+pub fn render_display_cwd(cwd: &str) -> String {
+    shadow_sanitize::collapse_whitespace(&shadow_sanitize::neutralize_angle_brackets(cwd))
 }
 
 /// The operator's local calendar day, read once per call site — callers
@@ -528,5 +575,59 @@ mod tests {
             source.contains("Command::new(\"where\")"),
             "the windows probe is where"
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::bounded_probe;
+    use std::process::Command;
+
+    #[test]
+    fn test_hung_probe_times_out_to_not_detected() {
+        // Batch 4c2 (third-party review NF-5): a hung probe binary used to
+        // stall the session assembly unboundedly. `sleep 30` as the probe
+        // is the deterministic hang shape: the deadline kills it inside
+        // ~2s and the answer reads "not detected".
+        let started = std::time::Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let detected = bounded_probe(command);
+        let elapsed = started.elapsed();
+        assert!(!detected, "the hung probe reads not detected");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the deadline bounds the wait, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_fast_probe_still_succeeds() {
+        // The bounded face keeps the real probe semantics: a present
+        // binary answers true well inside the deadline.
+        assert!(
+            bounded_probe(Command::new("true")),
+            "a succeeding probe answers true"
+        );
+        assert!(
+            !bounded_probe(Command::new("false")),
+            "a failing probe answers false"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cwd_hygiene_tests {
+    use super::render_display_cwd;
+
+    #[test]
+    fn test_display_cwd_neutralizes_line_breaks_and_angles() {
+        // Batch 4c2 (third-party review NF-4): the rendered cwd could
+        // carry a newline or angle bracket — a line (or heading-shaped
+        // fragment) forged inside the composed prefix. The hygiene pass
+        // collapses whitespace and neutralizes the brackets.
+        assert_eq!(render_display_cwd("/repo\n/evil"), "/repo /evil");
+        assert_eq!(render_display_cwd("/a<b>"), "/a＜b＞");
+        assert_eq!(render_display_cwd("/normal"), "/normal");
     }
 }

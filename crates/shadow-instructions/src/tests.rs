@@ -120,6 +120,38 @@ fn test_change_triggers_cache_rebuild() {
 }
 
 #[test]
+fn test_changed_vs_detects_tier_migration() {
+    // NI-8 (batch 4c2): document identity is (path, tier) — a doc whose
+    // bytes did not change but whose TIER did (same file re-anchored from
+    // project to workspace under a different cwd) is a real change: its
+    // precedence weight changed. Two same-path/different-tier docs are not
+    // "unchanged".
+    use crate::{InstructionDoc, InstructionSet, InstructionTier};
+    let path = std::path::PathBuf::from("/repo/AGENTS.md");
+    let doc_at = |tier| InstructionDoc {
+        tier,
+        source_path: path.clone(),
+        content: "same bytes".to_owned(),
+        topic: None,
+        paths: Vec::new(),
+    };
+    let before = InstructionSet::from_docs_for_test(vec![doc_at(InstructionTier::Project)]);
+    let after = InstructionSet::from_docs_for_test(vec![doc_at(InstructionTier::Workspace)]);
+    let changed = after.changed_vs(&before);
+    assert_eq!(
+        changed,
+        vec![path.clone()],
+        "tier migration reported: {changed:?}"
+    );
+    // Same path + same tier + same bytes: unchanged.
+    let same = InstructionSet::from_docs_for_test(vec![doc_at(InstructionTier::Project)]);
+    assert!(
+        before.changed_vs(&same).is_empty(),
+        "identical identity is quiet"
+    );
+}
+
+#[test]
 fn test_untrusted_project_not_loaded() {
     let (root, _guard) = temp_root();
     // A project instruction that would fail to read (missing import) must
@@ -584,13 +616,13 @@ fn test_oversized_file_skipped_with_warning() {
     let denials = tracker.denials();
     assert_eq!(denials.len(), 1, "one skip recorded: {denials:?}");
     assert!(
-        denials[0].contains("big"),
-        "denial names the path: {}",
+        denials[0].1.contains("big"),
+        "denial names the path: {:?}",
         denials[0]
     );
     assert!(
-        denials[0].contains("cap"),
-        "denial names the reason: {}",
+        denials[0].0.contains("cap"),
+        "denial names the reason: {:?}",
         denials[0]
     );
 }
@@ -784,7 +816,7 @@ fn test_chain_aggregate_cap_bounds_one_turn() {
         "the refused pair records denials: {denials:?}"
     );
     assert!(
-        denials.iter().all(|d| d.contains("aggregate")),
+        denials.iter().all(|d| d.0.contains("aggregate")),
         "every denial names the aggregate cap: {denials:?}"
     );
 }
@@ -807,7 +839,7 @@ fn test_non_regular_file_skipped() {
         tracker
             .denials()
             .iter()
-            .any(|d| d.contains("not a regular file")),
+            .any(|d| d.0.contains("not a regular file")),
         "the directory-shaped doc records a non-regular denial: {:?}",
         tracker.denials()
     );
@@ -1055,7 +1087,7 @@ fn test_model_written_directory_skips_injection() {
     assert!(
         denials
             .iter()
-            .any(|d| d.contains("written by the model") && d.contains("src/AGENTS.md")),
+            .any(|d| d.0.contains("model-written") && d.1.contains("src/AGENTS.md")),
         "{denials:?}"
     );
 }
@@ -1108,7 +1140,7 @@ fn test_model_written_shadow_subdir_instruction_suppressed() {
     assert!(
         denials
             .iter()
-            .any(|d| d.contains("written by the model") && d.contains(".shadow")),
+            .any(|d| d.0.contains("model-written") && d.1.contains(".shadow")),
         "the skip names the rule and the file: {denials:?}"
     );
 }
@@ -1281,7 +1313,7 @@ fn test_lazy_skip_diagnostics_deduped_across_arms() {
     let denials = lazy.take_denials();
     let utf8_hits = denials
         .iter()
-        .filter(|denial| denial.contains("mod") && denial.contains("UTF-8"))
+        .filter(|denial| denial.0.contains("mod") && denial.0.contains("UTF-8"))
         .count();
     assert_eq!(utf8_hits, 1, "the read failure surfaces once: {denials:?}");
     assert!(first.is_empty() && second.is_empty(), "nothing injects");

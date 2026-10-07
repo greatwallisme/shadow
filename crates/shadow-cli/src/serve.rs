@@ -498,10 +498,12 @@ async fn assemble_driver(
     if !startup_profile.is_minimal() {
         shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     }
-    // Contract 183: reports are the serve-side `mcp.servers` increment
-    // source; the failed list rides for parity with interactive/rpc.
-    // Contract 207: Minimal skips the wiring entirely — zero connections,
-    // zero MCP tools, zero prompt recomposition.
+    // Contract 183's reports ride the interactive/rpc `mcp.servers` face;
+    // SERVE has no such frame (its `ClientMessage`/`ServerFrame` carry no
+    // MCP surface), so the three wiring returns are dropped here — the
+    // comment used to claim otherwise (batch 4c2, third-party review
+    // NEW-5/SV-3). Contract 207: Minimal skips the wiring entirely — zero
+    // connections, zero MCP tools, zero prompt recomposition.
     if !startup_profile.is_minimal() {
         let (_mcp_reports, _mcp_failed, _wiring_warnings) =
             crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;

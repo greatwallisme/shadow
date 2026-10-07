@@ -366,12 +366,20 @@ impl Tool for LspTool {
 /// 120-char argument echo vs the 100k output cap are different budgets
 /// with different markers, so the two stay distinct on purpose.
 fn bounded_str(text: &str) -> String {
-    const MAX_INLINE_CHARS: usize = 120;
-    if text.chars().count() <= MAX_INLINE_CHARS {
+    const MAX_INLINE_BYTES: usize = 120;
+    if text.len() <= MAX_INLINE_BYTES {
         return text.to_owned();
     }
-    let head: String = text.chars().take(MAX_INLINE_CHARS).collect();
-    format!("{head}...(total {} bytes)", text.len())
+    // NL-7 (batch 4c2, third-party review): the cap and the reported total
+    // are now the SAME unit (bytes) — the old `chars()` threshold under a
+    // "bytes" label let a 60-CJK-char argument (180 bytes) inline
+    // unbounded while claiming a byte budget. The cut walks back to a
+    // char boundary so the head never splits a code point.
+    let mut end = MAX_INLINE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(total {} bytes)", &text[..end], text.len())
 }
 
 /// Renders an offending JSON argument value bounded (review round C14 —
@@ -872,4 +880,29 @@ fn map_back(
         .filter(|(_, canonical)| echoed.contains(canonical))
         .map(|(original, _)| original)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_str;
+
+    #[test]
+    fn test_bounded_str_caps_bytes_not_chars() {
+        // Batch 4c2 (third-party review NL-7): the cap and the reported
+        // total are the SAME unit (bytes) — the old chars() threshold
+        // inlined a 60-CJK-char argument (180 bytes) unbounded while
+        // claiming a byte budget.
+        let cjk = "字".repeat(60);
+        assert_eq!(cjk.len(), 180, "fixture: 60 chars, 180 bytes");
+        let bounded = bounded_str(&cjk);
+        assert!(
+            bounded.contains("...(total 180 bytes)"),
+            "the multibyte argument truncates: {bounded}"
+        );
+        // The head stays char-boundary clean.
+        let head = bounded.split("...(total").next().expect("head");
+        assert!(head.chars().all(char::is_alphanumeric) || !head.contains('\u{FFFD}'));
+        // A short argument is untouched.
+        assert_eq!(bounded_str("short"), "short");
+    }
 }

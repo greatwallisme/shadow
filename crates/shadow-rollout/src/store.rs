@@ -88,6 +88,11 @@ pub struct SessionSweepReport {
     /// Sessions that were candidates but whose deletion failed, plus
     /// entries whose stat failed mid-enumeration.
     pub skipped: usize,
+    /// Crash-residue staging files (`{name}.tmp.{pid}-{seq}`,
+    /// `atomic::write_file`'s sibling) removed this sweep (batch 4c2,
+    /// third-party review rollout N-4) — counted apart from `deleted`
+    /// because they are not sessions, just orphaned writer debris.
+    pub residue_removed: usize,
 }
 
 /// A session plus its header, loaded for resume.
@@ -377,8 +382,46 @@ impl SessionStore {
         {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".jsonl").map(ToOwned::to_owned) else {
+                // A bare `<session-id>/` directory is a live session's
+                // subagent tree — legitimate layout, never counted.
+                if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    continue;
+                }
+                // Crash-residue phase (batch 4c2, third-party review
+                // rollout N-4): `atomic::write_file`'s staging sibling
+                // orphaned by a killed process sat here forever — invisible
+                // to the `.jsonl`-only listing, one file per crash. Older
+                // than the SAME retention cutoff it cannot belong to a
+                // live writer (a live writer is sub-second): remove it
+                // (commit-gated) and count it apart from `deleted`.
+                if name.contains(".tmp.") {
+                    let stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .is_some_and(|mtime| mtime < cutoff);
+                    if stale
+                        && (!commit || fs::remove_file(self.sessions_dir().join(&name)).is_ok())
+                    {
+                        // Counted on the dry run (would-remove, the report's
+                        // dry-run semantics) and on a successful removal.
+                        report.residue_removed += 1;
+                    } else if stale {
+                        report.skipped += 1;
+                    }
+                }
                 continue;
             };
+            // FH-11 (batch 4c2, third-party review): a non-FILE entry
+            // squatting on a session `.jsonl` name counted as a would-delete
+            // on the dry run and a skip on the wet run — the two faces
+            // disagreed. Classifying it here makes BOTH faces count a skip
+            // (the same face-consistent accounting the stat-failure arm
+            // already uses).
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                report.skipped += 1;
+                continue;
+            }
             let Ok(metadata) = entry.metadata() else {
                 report.skipped += 1;
                 continue;
@@ -641,21 +684,31 @@ impl SessionStore {
     /// raw (no migration transform — the kind is v28 vocabulary, so any
     /// file containing it already speaks a shape this reader accepts).
     fn scan_file_for_workspace_dirs(path: &Path) -> Option<Vec<String>> {
-        let file = fs::File::open(path).ok()?;
-        let mut last = None;
-        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        // Reverse line walk with a byte prefilter (batch 4c2, third-party
+        // review rollout N-2): every /add-dir re-scanned every fork-chain
+        // file LINE BY LINE through the full Event deserializer — parse
+        // cost on a long session, paid per add. The kind tag is a stable
+        // JSON literal, so a `contains` check skips non-candidates at
+        // byte-copy speed and only matching lines deserialize; walking from
+        // the END returns at the first (most recent) snapshot, so the
+        // common case pays a tail scan instead of a whole-file parse. The
+        // returned value is unchanged: the LAST snapshot in the file, the
+        // same truth order the previous forward walk produced.
+        const KIND_TAG: &str = "\"workspace_dirs_changed\"";
+        let text = fs::read_to_string(path).ok()?;
+        for line in text.lines().rev() {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !trimmed.contains(KIND_TAG) {
                 continue;
             }
             let Ok(event) = serde_json::from_str::<Event>(trimmed) else {
                 continue;
             };
             if let EventKind::WorkspaceDirsChanged { dirs } = event.kind {
-                last = Some(dirs);
+                return Some(dirs);
             }
         }
-        last
+        None
     }
 
     /// Freshens a session file's mtime to `now` (review F-4): resume is the
@@ -7243,6 +7296,32 @@ mod tests {
     }
 
     #[test]
+    fn test_workspace_dirs_scan_prefilters_and_reverse_walks() {
+        // Batch 4c2 (third-party review rollout N-2): the scan skips
+        // non-candidate lines at byte speed and stops at the most recent
+        // snapshot — a per-add whole-file deserializer walk would be the
+        // old O(file) shape back again. Structural: the perf property has
+        // no black-box observation (the returned value is unchanged), so
+        // the shape itself is the pin.
+        let source =
+            std::fs::read_to_string(format!("{}/src/store.rs", env!("CARGO_MANIFEST_DIR")))
+                .expect("source readable");
+        let scan = source
+            .split("fn scan_file_for_workspace_dirs")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .unwrap_or("");
+        assert!(
+            scan.contains(".rev()"),
+            "the walk starts at the tail: {scan}"
+        );
+        assert!(
+            scan.contains("contains(KIND_TAG)"),
+            "non-candidates skip the deserializer: {scan}"
+        );
+    }
+
+    #[test]
     fn test_last_workspace_dirs_snapshot_scans_chain_descendant_first() {
         // 2026-10-03 review F-10: the baseline read is a raw per-file scan,
         // descendant-first — a fork child with no own snapshot answers with
@@ -8774,6 +8853,68 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(tmp_residue.is_empty(), "no temp file survives");
+    }
+
+    #[test]
+    fn test_sweep_non_file_session_name_skips_consistently() {
+        // Batch 4c2 (third-party review FH-11): a DIRECTORY squatting on a
+        // session `.jsonl` name counted as a would-delete on the dry run
+        // and a skip on the wet run — the faces disagreed. Both now count a
+        // skip. The subagent-tree directory of a live session stays
+        // uncounted (legitimate layout).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store.append(&id, &prompt_event(1, "hi")).expect("appends");
+        backdate(&store.session_path(&id).expect("path"), 40);
+        // A squatter on a session name — freshly created, so the zero
+        // retention makes it a stale candidate without needing a directory
+        // backdate (a directory cannot be re-stamped through the helper's
+        // write-open face).
+        let squatter = store
+            .sessions_dir()
+            .join("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+        std::fs::create_dir_all(&squatter).expect("squatting dir");
+        let dry = store.sweep_expired_sessions(Duration::ZERO, SystemTime::now(), None, false);
+        assert!(
+            !dry.deleted
+                .contains(&"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()),
+            "the dry run does not claim the squatter: {dry:?}"
+        );
+        assert_eq!(dry.skipped, 1, "the dry run counts a skip: {dry:?}");
+        let wet = store.sweep_expired_sessions(Duration::ZERO, SystemTime::now(), None, true);
+        assert_eq!(wet.skipped, 1, "the wet run counts the same skip: {wet:?}");
+        assert!(squatter.exists(), "the squatter cannot be file-removed");
+    }
+
+    #[test]
+    fn test_sweep_removes_crash_tmp_residue() {
+        // Batch 4c2 (third-party review rollout N-4): `atomic::write_file`'s
+        // staging sibling (`{name}.tmp.{pid}-{seq}`) orphaned by a killed
+        // process sat outside the `.jsonl`-only listing forever — one file
+        // per crash, growing without bound. Past the retention cutoff it
+        // cannot belong to a live writer, so the sweep removes it (counted
+        // in `residue_removed`, apart from `deleted` — it is not a
+        // session); dry-run counts without removing.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store
+            .create("m", shadow_protocol::StartupProfile::Full)
+            .expect("creates");
+        store
+            .append(&id, &prompt_event(1, "one"))
+            .expect("prompt appends");
+        let residue = store.sessions_dir().join(format!("{id}.jsonl.tmp.999-0"));
+        std::fs::write(&residue, b"partial").expect("seeds residue");
+        let now = std::time::SystemTime::now();
+        let dry = store.sweep_expired_sessions(Duration::ZERO, now, None, false);
+        assert_eq!(dry.residue_removed, 1, "counted on the dry run");
+        assert!(residue.exists(), "the dry run removes nothing");
+        let report = store.sweep_expired_sessions(Duration::ZERO, now, None, true);
+        assert_eq!(report.residue_removed, 1, "counted on the commit run");
+        assert!(!residue.exists(), "the staging orphan is swept");
     }
 
     #[test]

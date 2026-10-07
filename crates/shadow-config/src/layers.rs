@@ -72,7 +72,13 @@ fn strip_into(clean: &mut Table, prefix: &mut Vec<String>, table: Table, denied:
         } else if let Value::Table(nested) = value {
             let mut sub = Table::new();
             strip_into(&mut sub, prefix, nested, denied);
-            clean.insert(key, Value::Table(sub));
+            // Batch 4c2 (third-party review SC-6): a sub-table whose EVERY
+            // key was stripped stays out of the cleaned layer — an empty
+            // `[provider.evil]` skeleton would otherwise materialize a
+            // keyless provider entry downstream.
+            if !sub.is_empty() {
+                clean.insert(key, Value::Table(sub));
+            }
         } else {
             clean.insert(key, value);
         }

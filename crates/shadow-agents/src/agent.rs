@@ -171,7 +171,20 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
                 detail: "expected `key: value`".to_owned(),
             });
         };
-        fields.insert(key.trim().to_owned(), value.trim().to_owned());
+        let key = key.trim();
+        let value = value.trim();
+        // A repeated key fails loudly (batch 4c2, third-party review NA-9):
+        // silently keeping the LAST value (BTreeMap::insert) let a
+        // hand-merged or edited frontmatter quietly override itself, against
+        // the AG-2 fail-loudly discipline the retired-key pass already
+        // enforces.
+        if fields.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(AgentError::InvalidValue {
+                path: path.to_path_buf(),
+                field: key.to_owned(),
+                detail: "duplicate key".to_owned(),
+            });
+        }
     }
     for key in RETIRED_KEYS {
         if fields.contains_key(key) {

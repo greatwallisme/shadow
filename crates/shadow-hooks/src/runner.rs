@@ -266,7 +266,7 @@ impl HookRunSummary {
 
 /// The parsed decision a hook announces on stdout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-struct HookAnnouncement {
+pub(crate) struct HookAnnouncement {
     decision: Option<String>,
     #[serde(default)]
     input: Option<serde_json::Value>,
@@ -705,13 +705,12 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     // No event-name special cases live here (contract 079; 229 adds the
     // feedback lever).
     let decisions = allowed_decisions(event);
-    if let Some(announcement) = parse_announcement(&stdout)
+    // NF-10 (batch 4c2, third-party review): the stdout parsed ONCE — the
+    // two diagnosis helpers below re-deserialized the same JSON behind
+    // their (event, &str) signatures, three parses on the worst path.
+    let announcement = parse_announcement(&stdout);
+    if let Some(announcement) = announcement.clone()
         && (decisions.can_block || decisions.can_feedback)
-        // A `blocked` announcement decides REGARDLESS of the exit code; a
-        // `continue` announcement can only SOFTEN a zero exit — it never
-        // whitewashes a signal death (F10: `None` exit code is a failure,
-        // so it falls through to the exit-code match below).
-        && exit_code.is_some()
     {
         // Non-empty announcement text only: a `blocked` without a usable
         // reason on a feedback face has nothing to attach, so it falls
@@ -721,13 +720,24 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
             // Contract 013 review fix: `block` is claude-code's announcement
             // spelling — an alias of `blocked`, same judgment on every face.
             // The `rewrite` decision classifies through the dedicated
-            // rewrite-extraction path, never this arm.
+            // rewrite-extraction path, never this arm. A veto carries NO
+            // exit-code gate (batch 4c2, third-party review NF-5): a veto
+            // may only harden, so honoring one from a process that died to
+            // a signal after announcing it (a timeout kill racing the
+            // announcement) is the fail-closed direction — the old
+            // path-wide `exit_code.is_some()` gate swallowed it into a
+            // plain failure and let the operation proceed. A truncated
+            // write cannot fake one: the announcement parse is strict
+            // JSON, and a partial line does not parse.
             Some("blocked" | "block") if decisions.can_feedback && reason.is_some() => {
                 return HookStatus::Blocked { reason };
             }
             Some("blocked" | "block") if decisions.can_block => {
                 return HookStatus::Blocked { reason };
             }
+            // A `continue` announcement can only SOFTEN a zero exit — it
+            // never whitewashes a signal death (F10: `None` exit code is a
+            // failure, so it falls through to the exit-code match below).
             Some("continue") if exit_code == Some(0) => {
                 return HookStatus::Ran { exit_code, stdout };
             }
@@ -739,10 +749,12 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     // exit-code classification with zero trace — a CC-shaped or typoed hook
     // looked like a plain no-op run. The classification keeps the strict
     // vocabulary; the diagnosis surfaces the drop.
-    if announcement_decision_unknown(event, &stdout) {
+    if announcement_decision_unknown_parsed(event, announcement.as_ref()) {
         tracing::warn!(
             event = event.as_str(),
-            decision = announcement_decided_value(&stdout)
+            decision = announcement
+                .as_ref()
+                .and_then(|parsed| parsed.decision.clone())
                 .as_deref()
                 .unwrap_or("?"),
             "hook announcement carries an unknown decision value; it is ignored and the \
@@ -756,7 +768,7 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     // diagnosis must surface on EVERY classification — a parseable `blocked`
     // vetoes regardless of the exit code, so a plain failure may bury a lost
     // veto attempt the failure message never reports (2026-09-23 review fix).
-    if announcement_diagnosis_needed(event, &stdout) {
+    if announcement_diagnosis_needed_parsed(event, &stdout, announcement.as_ref()) {
         tracing::warn!(
             event = event.as_str(),
             "hook stdout is not a parseable decision announcement; the decision contract \
@@ -781,14 +793,22 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
 /// REGARDLESS of the exit code, so a run classified as a plain failure (or
 /// a signal death) may still have buried a lost veto attempt — the failure
 /// message reports the exit status, never the decision-contract violation.
-pub(crate) fn announcement_diagnosis_needed(event: HookEvent, stdout: &str) -> bool {
+///
+/// The parse-once variant (batch 4c2, third-party review NF-10): the
+/// interpret path already holds the announcement — re-deserializing the
+/// same stdout per helper was three parses on the worst path.
+pub(crate) fn announcement_diagnosis_needed_parsed(
+    event: HookEvent,
+    stdout: &str,
+    announcement: Option<&HookAnnouncement>,
+) -> bool {
     // Contract 184 review fix: the feedback lever joins the veto lever — a
     // post_tool_use hook's noisy stdout can bury a feedback attachment the
     // same way a veto attempt gets buried on the block faces.
     let decisions = allowed_decisions(event);
     (decisions.can_block || decisions.can_feedback)
         && !stdout.trim().is_empty()
-        && parse_announcement(stdout).is_none()
+        && announcement.is_none()
 }
 
 /// Parses a hook's stdout JSON announcement, if any.
@@ -868,14 +888,6 @@ fn apply_decision(hook: &Hook, status: &HookStatus, decision: &mut HookDecision)
 // `can_block` and the veto flag are enforced earlier, in `interpret`, so no
 // event-name special case exists in either function.
 
-/// Re-reads the announcement's decision value for diagnosis lines (the
-/// interpret path already consumed the parse; this is the log-face twin).
-fn announcement_decided_value(stdout: &str) -> Option<String> {
-    parse_announcement(stdout)
-        .and_then(|announcement| announcement.decision)
-        .filter(|value| !decision_in_vocabulary(value))
-}
-
 /// The decision vocabulary (contract 013): `blocked` is shadow's spelling,
 /// `block` the claude-code alias, `continue` softens a clean exit, `rewrite`
 /// carries the pre-tool-use input patch. The single source both `interpret`
@@ -887,21 +899,21 @@ pub fn decision_in_vocabulary(value: &str) -> bool {
 
 /// Whether the announcement (if any) carries a decision value OUTSIDE the
 /// vocabulary on a decision-carrying face — the silent-drop hazard: the
-/// pre-fix shape classified such runs by exit code with no trace of the
-/// dropped value (contract 184 review fix).
-#[must_use]
-pub fn announcement_decision_unknown(event: HookEvent, stdout: &str) -> bool {
+/// The parse-once variant (batch 4c2, third-party review NF-10): the
+/// (event, stdout) wrappers are gone — tests call this with the parsed
+/// announcement, production threads the single parse from `interpret`.
+pub(crate) fn announcement_decision_unknown_parsed(
+    event: HookEvent,
+    announcement: Option<&HookAnnouncement>,
+) -> bool {
     let decisions = allowed_decisions(event);
     if !(decisions.can_block || decisions.can_feedback) {
         return false;
     }
-    match parse_announcement(stdout) {
-        Some(announcement) => matches!(
-            announcement.decision.as_deref(),
-            Some(value) if !decision_in_vocabulary(value)
-        ),
-        None => false,
-    }
+    matches!(
+        announcement.and_then(|parsed| parsed.decision.as_deref()),
+        Some(value) if !decision_in_vocabulary(value)
+    )
 }
 
 /// Parses a `pre_tool_use` rewrite announcement into the rewritten input.
@@ -989,10 +1001,24 @@ async fn run_process(
     if let Some(added) = &context.added_dir {
         command.env("SHADOW_ADDED_DIR", added);
     }
-    if !context.dirs.is_empty()
-        && let Ok(joined) = std::env::join_paths(context.dirs.iter().map(std::path::Path::new))
-    {
-        command.env("SHADOW_DIRS", joined);
+    if !context.dirs.is_empty() {
+        match std::env::join_paths(context.dirs.iter().map(std::path::Path::new)) {
+            Ok(joined) => {
+                command.env("SHADOW_DIRS", joined);
+            }
+            Err(error) => {
+                // NF-9 (batch 4c2, third-party review): a directory
+                // containing the PATH separator cannot ride a join_paths
+                // value. The old `let Ok` arm dropped SHADOW_DIRS silently
+                // while stdin still carried the dirs — the hook saw two
+                // different truths. The divergence is named.
+                tracing::warn!(
+                    dirs = ?context.dirs,
+                    error = %error,
+                    "SHADOW_DIRS cannot be built (a directory contains the path                      separator); the env face omits it while stdin still carries dirs"
+                );
+            }
+        }
     }
     // The env whitelist: only the listed variables from the parent process.
     for name in allowed_env_vars {

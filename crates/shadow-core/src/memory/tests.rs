@@ -185,6 +185,37 @@ fn guarded_store(tag: &str) -> (MemoryStore, TempGuard) {
     (store, guard)
 }
 
+#[test]
+fn test_settle_diagnoses_scan_ceiling_drop() {
+    // Batch 4c2 (third-party review MEM-6): the scan ceiling's drop is
+    // diagnosed — a settle rebuild that quietly wrote an index missing the
+    // beyond-cap files' lines looked like successful housekeeping while it
+    // was losing recall coverage.
+    let (store, _guard) = guarded_store("mem6-ceiling");
+    for i in 0..shadow_memory::SCAN_MAX_FILES + 5 {
+        store
+            .append(&MemoryEntry {
+                name: format!("topic-{i:03}"),
+                description: format!("topic {i} hook"),
+                kind: MemoryType::Project,
+                body: format!("topic {i} body"),
+            })
+            .expect("appends");
+    }
+    let (snapshot, dropped) = super::snapshot_topic_files(&store);
+    assert_eq!(snapshot.len(), shadow_memory::SCAN_MAX_FILES);
+    assert_eq!(dropped, 5, "the beyond-ceiling files are counted");
+    let report = super::dream_settle(&store, &[]).expect("settle succeeds");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("file(s) beyond it are not indexed")),
+        "the ceiling drop is diagnosed: {:?}",
+        report.diagnostics
+    );
+}
+
 fn settings(every_n: u64) -> MemorySettings {
     MemorySettings {
         extract_every_n_turns: every_n,
@@ -761,8 +792,9 @@ fn test_dream_settle_added_updated_reflect_pre_pass_snapshot() {
         })
         .expect("append");
     // The pre-pass baseline: exactly one topic file.
-    let baseline = super::snapshot_topic_files(&store);
+    let (baseline, scan_dropped) = super::snapshot_topic_files(&store);
     assert_eq!(baseline.len(), 1);
+    assert_eq!(scan_dropped, 0, "nothing dropped below the ceiling");
     // The reflection pass writes: rewrites `kept`, adds `fresh-a`/`fresh-b`.
     store
         .append(&MemoryEntry {

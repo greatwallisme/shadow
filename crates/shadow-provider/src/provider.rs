@@ -126,7 +126,15 @@ pub struct ChatMessage {
 /// adapter copy.
 #[must_use]
 pub fn wire_message_base(message: &ChatMessage) -> serde_json::Value {
-    let mut value = serde_json::to_value(message).unwrap_or_else(|_| serde_json::json!({}));
+    // PN-8 (batch 4c2, third-party review): the former
+    // `unwrap_or_else(|_| json!({}))` silently dropped the whole message
+    // from the request on a serialization failure — a request that LOOKED
+    // well-formed and quietly lost a turn. `ChatMessage` is plain data
+    // (strings, integers, options) and cannot fail to serialize; if that
+    // invariant ever breaks, the loud panic at the message-build face is
+    // the honest failure, not an empty object on the wire.
+    let mut value = serde_json::to_value(message)
+        .expect("ChatMessage serializes: plain data, no fallible fields");
     if let Some(object) = value.as_object_mut() {
         object.remove("content_parts");
     }

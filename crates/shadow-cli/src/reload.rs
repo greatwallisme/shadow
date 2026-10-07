@@ -287,9 +287,25 @@ pub(crate) async fn apply_session_reload(face: ReloadFace<'_>) -> ReloadOutcome 
         );
         outcome.hinted_config_text = fresh_text.clone();
     }
-    let permission_changed = config_changes
-        .iter()
-        .any(|change| change.kind == shadow_config::reload::ReloadKind::Permission);
+    // EP-4 (batch 4c2, third-party review): rules files are first-class
+    // reload inputs — a DIRECT `shadow.rules` edit carries no config-key
+    // diff, so the trigger re-reads the files and compares against the live
+    // gate's rules layer (the model itself is the baseline; no extra
+    // snapshot state). Manual face only, exactly like the config classes:
+    // the auto face never applies them (the security gate), and its
+    // `fresh_config` is `None` so the read never even happens.
+    let rules_changed = match (&fresh_config, face.tool_context.permission.as_ref()) {
+        (Some(config), Some(gate)) => {
+            let trusted = config.project_trusted();
+            crate::load_rules_gated(&cwd, Some(config), trusted)
+                .is_ok_and(|(rules, _)| Some(rules) != gate.model_rules())
+        }
+        _ => false,
+    };
+    let permission_changed = rules_changed
+        || config_changes
+            .iter()
+            .any(|change| change.kind == shadow_config::reload::ReloadKind::Permission);
     let hooks_changed = config_changes
         .iter()
         .any(|change| change.kind == shadow_config::reload::ReloadKind::Hook);
@@ -591,6 +607,15 @@ pub(crate) fn watcher_relevant_path(
     }
     if relative.starts_with(std::path::Path::new(".shadow").join("agents")) {
         return relative.extension().is_some_and(|ext| ext == "md");
+    }
+    // EP-4 (batch 4c2, third-party review): the explicit rules files are
+    // reload inputs too — a direct `shadow.rules` (or a configured
+    // `permissions.rules_files` entry) edit must reach the watcher, or the
+    // deny/allow prefixes stay stale for the whole session. The consumer
+    // compares the re-read files against the live model, so an extra signal
+    // from an unrelated `.rules` path is cheap and self-correcting.
+    if relative.extension().is_some_and(|ext| ext == "rules") {
+        return true;
     }
     false
 }
@@ -1147,6 +1172,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reload_detects_direct_rules_file_edit() {
+        // Contract 042 批4c2 (third-party review EP-4): a direct
+        // `shadow.rules` edit carries NO config-key diff — the trigger
+        // re-reads the files and compares against the live gate's rules
+        // layer, so the new deny prefix lands without touching shadow.toml.
+        // Baselines are the CURRENT texts, so the triggering round's config
+        // diff is provably empty and the rules comparison is the only arm
+        // that can fire.
+        let (cwd, _guard) = temp_root();
+        write(&cwd.join("shadow.toml"), "");
+        let local_text = "[permissions]\nrules_files = [\"shadow.rules\"]\n";
+        write(&cwd.join(".shadow.local").join("shadow.toml"), local_text);
+        write(&cwd.join("shadow.rules"), "allow = [\"touch\"]\n");
+        let (agent, context) = build_session(&cwd);
+        let baseline = adopt_baseline(&agent, &context).await;
+        // Manual round with empty baselines: the config classes fire and
+        // the allow prefix lands (the calibration round above diffs against
+        // the current texts, so this is the application round).
+        let outcome =
+            apply_session_reload(face(&agent, &context, &baseline, None, Some(""), false)).await;
+        assert!(
+            outcome.warnings.is_empty(),
+            "the config+rules round applies cleanly: {:?}",
+            outcome.warnings
+        );
+        let gate = context.permission.as_ref().expect("gate installed");
+        assert_eq!(
+            gate.evaluate("touch marker").decision,
+            shadow_execpolicy::Decision::Allow,
+            "the allow prefix from the rules file is live"
+        );
+
+        // Fully-armed baselines: the next rounds carry an EMPTY config diff.
+        // (Rules trigger inactive at this point — the live model matches the
+        // files — so nothing fires.)
+        let outcome = apply_session_reload(face(
+            &agent,
+            &context,
+            &baseline,
+            Some(""),
+            Some(local_text),
+            false,
+        ))
+        .await;
+        assert!(
+            outcome.warnings.is_empty(),
+            "the baseline round is clean: {:?}",
+            outcome.warnings
+        );
+
+        // Direct rules edit, config untouched.
+        write(&cwd.join("shadow.rules"), "deny = [\"touch\"]\n");
+        let outcome = apply_session_reload(face(
+            &agent,
+            &context,
+            &baseline,
+            Some(""),
+            Some(local_text),
+            false,
+        ))
+        .await;
+        assert!(
+            outcome.warnings.is_empty(),
+            "the rules-only edit applies cleanly: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            gate.evaluate("touch marker").decision,
+            shadow_execpolicy::Decision::Deny,
+            "the deny prefix from the edited rules file is live"
+        );
+    }
+
+    #[tokio::test]
     async fn test_reload_updates_hooks_snapshot() {
         // The manual face swaps the hook runner; the next dispatched event
         // runs the NEW command (the marker file proves which one ran).
@@ -1642,6 +1741,18 @@ mod tests {
         assert!(watcher_relevant_path(
             cwd,
             Path::new("/w/.shadow.local/shadow.toml"),
+            false
+        ));
+        // EP-4 (batch 4c2): the rules files signal too — a direct
+        // `shadow.rules` edit must reach the permission reload arm.
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/shadow.rules"),
+            false
+        ));
+        assert!(watcher_relevant_path(
+            cwd,
+            Path::new("/w/rules/strict.rules"),
             false
         ));
         assert!(!watcher_relevant_path(

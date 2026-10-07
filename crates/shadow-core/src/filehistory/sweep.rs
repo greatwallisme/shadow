@@ -42,6 +42,11 @@ pub struct SweepReport {
     pub bytes: u64,
     /// Blobs that were sweep candidates but whose deletion failed.
     pub skipped: usize,
+    /// Crash-residue staging files (`.tmp-{pid}-{seq}`, `write_blob`'s
+    /// sibling) removed this sweep (batch 4c2, third-party review FH-9) —
+    /// counted apart from `deleted` because they are not blobs, just
+    /// orphaned writer debris.
+    pub residue_removed: usize,
 }
 
 /// Records one sweep outcome into `report` (2026-10-03 review F-12: the
@@ -117,14 +122,46 @@ impl FileHistory {
         commit: bool,
     ) -> SweepReport {
         let mut report = SweepReport::default();
-        let mut entries: Vec<_> = self
-            .fs
-            .list_pool(&self.root)
-            .into_iter()
-            .filter(|entry| is_blob_name(&entry.name))
-            .collect();
-        // Orphan phase: unreferenced and older than the grace window.
+        // Orphan-phase cutoff (hoisted: the crash-residue phase below rides
+        // the same grace window).
         let cutoff = now.checked_sub(grace);
+        let mut entries: Vec<_> = self.fs.list_pool(&self.root).into_iter().collect();
+        // Crash-residue phase (batch 4c2, third-party review FH-9): a
+        // `write_blob` staging file (`.tmp-{pid}-{seq}`) orphaned by a
+        // killed process sat outside `is_blob_name` forever — invisible to
+        // every sweep, one file per crash, growing without bound. Staging
+        // files older than the grace window cannot belong to a live writer
+        // (a live writer is sub-second), so they ride the SAME cutoff and
+        // the SAME delete-and-report bookkeeping. A FRESH staging file
+        // stays untouched AND out of the capacity accounting: it is not a
+        // blob, it will be renamed within moments, and counting it would
+        // over-evict live blobs (the F-10 on-disk-truth rule applies to
+        // blobs, not debris).
+        if let Some(cutoff) = cutoff {
+            let mut residue = Vec::new();
+            entries.retain(|entry| {
+                if entry.name.starts_with(".tmp-") {
+                    residue.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for entry in residue {
+                if entry.mtime >= cutoff {
+                    continue;
+                }
+                let gone = record_removal(&mut report, &entry.name, entry.size, commit, || {
+                    self.fs.remove_blob(&self.root, &entry.name)
+                });
+                if gone {
+                    report.residue_removed += 1;
+                }
+            }
+        }
+        // The blob universe for the remaining phases: everything that is
+        // not a blob-shaped name (and not the debris already handled).
+        entries.retain(|entry| is_blob_name(&entry.name));
         let mut stuck_bytes: u64 = 0;
         entries.retain_mut(|entry| {
             let orphan = cutoff.is_some_and(|cutoff| entry.mtime < cutoff)

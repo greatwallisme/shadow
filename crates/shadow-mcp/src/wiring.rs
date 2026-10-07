@@ -366,6 +366,7 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
             // the shared timeout starts at queue entry, so a server queued
             // behind the limit-4 window can never spend a queue wait AND a
             // full handshake budget (the 2× shape MC-3 called out).
+            let queued_at = std::time::Instant::now();
             let verdict = async {
                 match permit.acquire_owned().await {
                     Ok(_permit) => handshake_one(server).await,
@@ -380,12 +381,41 @@ pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome>
             };
             match tokio::time::timeout(server.connect_timeout, verdict).await {
                 // The inner verdict landed within the shared budget. The
-                // prompt enumeration rides OUTSIDE it (2026-10-01 review
-                // fix): its own budget, its own soft warning, never a
-                // wiring failure.
+                // prompt enumeration rides the SAME wall clock (batch 4c2,
+                // third-party review MF-3): it gets whatever remains of the
+                // 186 budget after queue + handshake, so a server whose
+                // prompts/list hangs can delay its own LANDING by zero —
+                // the tools land within the contract's 1× bound and the
+                // hung listing degrades softly (zero prompts + warning),
+                // never sinking the wiring and never stretching the
+                // landing past the budget the way the previous
+                // independent-timeouts shape allowed.
                 Ok(Ok(wired)) => {
+                    let used = queued_at.elapsed();
+                    let prompts_budget = server.connect_timeout.saturating_sub(used);
                     let (prompts, prompt_listing_warning) =
-                        enumerate_prompts(&wired.client, server).await;
+                        match tokio::time::timeout(
+                            prompts_budget,
+                            enumerate_prompts(&wired.client, server),
+                        )
+                        .await
+                        {
+                            Ok(inner) => inner,
+                            Err(_elapsed) => (
+                                Vec::new(),
+                                Some(McpWiringWarning {
+                                    server: server.name.clone(),
+                                    kind: "prompts",
+                                    message: format!(
+                                        "prompts/list failed; slash commands degrade to zero \
+                                         (the tools stay wired): no answer within the remaining \
+                                         connection budget ({prompts_budget:?} of {:?} after \
+                                         queue + handshake)",
+                                        server.connect_timeout
+                                    ),
+                                }),
+                            ),
+                        };
                     Ok((WiredServer { prompts, ..wired }, prompt_listing_warning))
                 }
                 Ok(Err(warning)) => Err((warning, None)),

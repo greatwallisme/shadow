@@ -56,6 +56,13 @@ pub struct FrameDecoder {
     buf: Vec<u8>,
     /// Head bytes of `buf` already consumed by produced frames.
     consumed: usize,
+    /// Absolute offset up to which the terminator search has already run
+    /// and ruled out any match ending before it (batch 4c2, third-party
+    /// review NL-4): an unframed flood re-searched the WHOLE buffer on
+    /// every feed — O(n²) byte comparisons as the buffer grew. The next
+    /// search resumes `needle.len() - 1` bytes before this mark, the only
+    /// window where a terminator spanning the old/new boundary could form.
+    scanned: usize,
 }
 
 impl FrameDecoder {
@@ -71,8 +78,10 @@ impl FrameDecoder {
         if self.consumed == self.buf.len() {
             self.buf.clear();
             self.consumed = 0;
+            self.scanned = 0;
         } else if self.consumed > COMPACT_THRESHOLD {
             self.buf.drain(..self.consumed);
+            self.scanned = self.scanned.saturating_sub(self.consumed);
             self.consumed = 0;
         }
         self.buf.extend_from_slice(bytes);
@@ -100,7 +109,14 @@ impl FrameDecoder {
     /// garbage, a bare-`\n` stream) would otherwise buffer without bound.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
         let start = self.consumed;
-        let Some(header_end) = find_subsequence(&self.buf[start..], HEADER_TERMINATOR) else {
+        // Resume at the memoized mark minus the needle-overlap window
+        // (batch 4c2, third-party review NL-4): everything before it holds
+        // no terminator-ending, so the flood case scans only fresh bytes
+        // instead of the whole buffer per feed.
+        let resume_from = start.max(self.scanned.saturating_sub(HEADER_TERMINATOR.len() - 1));
+        let Some(header_end_rel) = find_subsequence(&self.buf[resume_from..], HEADER_TERMINATOR)
+        else {
+            self.scanned = self.scanned.max(self.buf.len());
             if self.buf.len() - start > MAX_FRAME_BYTES {
                 return Err(FrameError::Oversized {
                     declared: self.buf.len() - start,
@@ -108,7 +124,12 @@ impl FrameDecoder {
             }
             return Ok(None);
         };
-        let content_length = parse_content_length(&self.buf[start..start + header_end])?;
+        // Every downstream index is ABSOLUTE (batch 4c2, third-party review
+        // NL-4): the search may resume past `start` after a flood, so
+        // start-relative arithmetic would read the header from the wrong
+        // window (the post-flood frame test pins exactly that failure).
+        let header_end = resume_from + header_end_rel;
+        let content_length = parse_content_length(&self.buf[start..header_end])?;
         if content_length > MAX_FRAME_BYTES {
             // Rejected before any allocation sized by the declared length.
             return Err(FrameError::Oversized {
@@ -117,11 +138,11 @@ impl FrameDecoder {
         }
         let body_start = header_end + HEADER_TERMINATOR.len();
         let frame_end = body_start + content_length;
-        if self.buf.len() - start < frame_end {
+        if self.buf.len() < frame_end {
             return Ok(None);
         }
-        let body = self.buf[start + body_start..start + frame_end].to_vec();
-        self.consumed = start + frame_end;
+        let body = self.buf[body_start..frame_end].to_vec();
+        self.consumed = frame_end;
         Ok(Some(body))
     }
 
@@ -267,6 +288,27 @@ mod tests {
             decoder.finish(),
             Err(FrameError::PartialAtEof { pending: 23 + 50 }),
             "header bytes and the half body are still buffered"
+        );
+    }
+
+    #[test]
+    fn test_terminator_spanning_the_scan_mark_is_found() {
+        // Batch 4c2 (third-party review NL-4): the memoized resume must
+        // include the needle-overlap window. A flood ending with HALF the
+        // terminator (`\r\n`) completed by the next feed spans the mark —
+        // a resume without the overlap misses it, and the decoder would
+        // flood past its cap instead of failing the header parse. (The
+        // garbage prefix still poisons the header window — that is the
+        // pre-existing protocol semantic, unchanged; the pin is the FIND.)
+        let mut decoder = FrameDecoder::new();
+        let mut flood = vec![0x5A_u8; 4096];
+        flood.extend_from_slice(b"\r\n");
+        decoder.feed(&flood);
+        assert!(decoder.next_frame().expect("in-band").is_none());
+        decoder.feed(b"\r\n");
+        assert!(
+            matches!(decoder.next_frame(), Err(FrameError::MissingContentLength)),
+            "the spanning terminator is found, not skipped"
         );
     }
 

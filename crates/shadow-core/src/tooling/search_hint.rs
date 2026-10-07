@@ -64,13 +64,19 @@ impl SearchHint for GlobTool {
 
 impl SearchHint for EditTool {
     fn search_hint(&self) -> &'static str {
-        "Replace an exact string occurrence in a file."
+        // N5 (batch 4c2, third-party review): the Minimal-profile hint kept
+        // only the action — the full profile's description carries the
+        // read-first precondition ("This tool will fail if you did not read
+        // the file first"), and the model meeting it for the first time via
+        // a tool error is exactly the discoverability the hint exists to
+        // prevent.
+        "Replace an exact string occurrence in a file (fails if you did not read the file first)."
     }
 }
 
 impl SearchHint for WriteTool {
     fn search_hint(&self) -> &'static str {
-        "Write content to a file, overwriting it."
+        "Write content to a file, overwriting it (read the file first if it exists)."
     }
 }
 
@@ -251,6 +257,19 @@ mod tests {
             assert!(!hint.is_empty(), "{name}: hint is empty");
             assert!(!hint.contains('\n'), "{name}: hint spans lines");
         }
+    }
+
+    #[test]
+    fn test_minimal_edit_hint_carries_read_first_precondition() {
+        // Batch 4c2 (third-party review N5): the Minimal hint dropped the
+        // read-first precondition the full profile's description carries —
+        // the model met it first via a tool error. The hint is the
+        // Minimal schema description, so the precondition rides it.
+        let hint = super::EditTool.search_hint();
+        assert!(
+            hint.contains("did not read the file first"),
+            "the read-first precondition rides the hint: {hint}"
+        );
     }
 
     #[test]

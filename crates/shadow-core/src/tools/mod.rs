@@ -206,6 +206,16 @@ pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     /// no-op for gates without a replaceable model layer, keeping the reload
     /// face free of concrete-gate downcasts (same shape as `set_policy`).
     fn swap_model(&self, _model: shadow_execpolicy::PermissionModel) {}
+
+    /// The live model's rules layer (contract 042 批4c2, third-party review
+    /// EP-4): the reload face re-reads the rules files and compares against
+    /// this to detect a DIRECT `shadow.rules` edit — one no config-key diff
+    /// would ever report. The live model IS the diff baseline, so no extra
+    /// snapshot state is needed. `None` for gates without a rules layer —
+    /// same default shape as the other no-op faces.
+    fn model_rules(&self) -> Option<shadow_execpolicy::rules::RuleFile> {
+        None
+    }
 }
 
 /// LSP edit-synchronization hook (contract 204): the edit / write /
@@ -312,6 +322,17 @@ impl PolicyGate {
         }
     }
 
+    /// The live model's rules layer (contract 042 批4c2): the reload diff
+    /// baseline for a direct rules-file edit. Same lock discipline as the
+    /// other read faces.
+    #[must_use]
+    pub fn model_rules(&self) -> Option<shadow_execpolicy::rules::RuleFile> {
+        match self.0.read() {
+            Ok(model) => Some(model.rules().clone()),
+            Err(poisoned) => Some(poisoned.into_inner().rules().clone()),
+        }
+    }
+
     /// The currently active approval policy (contract 182): the read face
     /// the TUI status bar mirrors.
     #[must_use]
@@ -345,6 +366,11 @@ impl PermissionGate for PolicyGate {
     /// Delegates to the inherent whole-model swap (contract 228).
     fn swap_model(&self, model: shadow_execpolicy::PermissionModel) {
         PolicyGate::swap_model(self, model);
+    }
+
+    /// Delegates to the inherent rules read (contract 042 批4c2).
+    fn model_rules(&self) -> Option<shadow_execpolicy::rules::RuleFile> {
+        PolicyGate::model_rules(self)
     }
 }
 

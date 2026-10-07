@@ -227,6 +227,7 @@ fn test_audit_failure_non_blocking() {
     let audit = AuditLog::new(blocker.join("sub").join("audit.jsonl"));
     let record = shadow_audit::AuditRecord {
         seq: 1,
+        ts: "2026-10-07T00:00:00+00:00".to_owned(),
         kind: "tool_call".to_owned(),
         turn_id: "t-1".to_owned(),
         summary: "tool_call bash: {}".to_owned(),
@@ -782,10 +783,10 @@ fn test_with_header_writes_header_before_first_record() {
     // newline-terminated — the same byte shape both entry points produce.
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("audit").join("trail.jsonl");
-    let mut log = AuditLog::with_header("sess-h", Utc::now());
-    log.set_path(&path);
+    let log = AuditLog::with_header(&path, "sess-h", Utc::now());
     let record = shadow_audit::AuditRecord {
         seq: 1,
+        ts: "2026-10-07T00:00:00+00:00".to_owned(),
         kind: "tool_call".to_owned(),
         turn_id: "t-1".to_owned(),
         summary: "tool_call bash: {}".to_owned(),
@@ -825,10 +826,10 @@ fn test_header_re_armed_after_external_removal() {
     // inode without a header.
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("audit").join("trail.jsonl");
-    let mut log = AuditLog::with_header("sess-r", Utc::now());
-    log.set_path(&path);
+    let log = AuditLog::with_header(&path, "sess-r", Utc::now());
     let record = shadow_audit::AuditRecord {
         seq: 1,
+        ts: "2026-10-07T00:00:00+00:00".to_owned(),
         kind: "tool_call".to_owned(),
         turn_id: "t-1".to_owned(),
         summary: "tool_call bash: {}".to_owned(),
@@ -1400,4 +1401,117 @@ fn test_projection_family_summaries_nonempty_and_witnessed() {
             WitnessExpect::NonEmptyOnly => {}
         }
     }
+}
+
+#[test]
+fn test_single_quoted_key_form_redacted() {
+    // Batch 4c2 (third-party review AU-8): the shell single-quoted key form
+    // redacts like its double-quoted twin — the closing `'` used to break
+    // the separator scan and the whole secret stayed plain.
+    let out = sanitize_text("'api_key': 'sk-live-123'");
+    assert!(
+        !out.contains("sk-live-123"),
+        "the single-quoted secret is redacted: {out}"
+    );
+    assert!(
+        out.contains(shadow_protocol::REDACTED),
+        "the marker lands: {out}"
+    );
+    // The double-quoted twin stays redacted (regression guard).
+    assert!(!sanitize_text("\"api_key\": \"sk-live-123\"").contains("sk-live-123"));
+}
+
+#[test]
+fn test_record_carries_event_timestamp() {
+    // Batch 4c2 (third-party review AU-5): the audit record answers "when"
+    // — the projection without a timestamp cannot order or bound incidents.
+    let record = project(&event(
+        7,
+        EventKind::UserPrompt {
+            text: "hello".to_owned(),
+            images: Vec::new(),
+        },
+    ))
+    .expect("prompt audited");
+    let parsed: chrono::DateTime<chrono::Utc> = chrono::DateTime::parse_from_rfc3339(&record.ts)
+        .expect("the ts is RFC 3339")
+        .into();
+    assert!(
+        (parsed - Utc::now()).num_milliseconds().abs() < 5_000,
+        "the record ts is the event's emission time, not a default: {parsed}"
+    );
+}
+
+#[test]
+fn test_tool_summary_capped_with_marker() {
+    // Batch 4c2 (third-party review N-3): a huge arguments payload
+    // truncates at the audit row cap with an explicit marker — never a
+    // silent cut, never an unbounded row.
+    let huge = "x".repeat(shadow_audit::MAX_TOOL_SUMMARY_CHARS + 1000);
+    let call = event(
+        9,
+        EventKind::ToolCall {
+            call_id: "c9".to_owned(),
+            tool_name: "write".to_owned(),
+            arguments: json!({ "content": huge }),
+        },
+    );
+    let record = project(&call).expect("tool call audited");
+    assert!(
+        record.summary.chars().count() < shadow_audit::MAX_TOOL_SUMMARY_CHARS + 80,
+        "the row is bounded: {} chars",
+        record.summary.chars().count()
+    );
+    assert!(
+        record.summary.contains("truncated"),
+        "the cut is explicit: {}",
+        &record.summary[record.summary.len() - 120..]
+    );
+    // A normal payload is untouched (regression guard).
+    let small = event(
+        10,
+        EventKind::ToolCall {
+            call_id: "c10".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: json!({ "command": "ls" }),
+        },
+    );
+    let record = project(&small).expect("tool call audited");
+    assert!(!record.summary.contains("truncated"));
+}
+
+#[test]
+fn test_header_line_escapes_session_id() {
+    // Batch 4c2 (third-party review N-7): an id carrying a quote or
+    // backslash still produces a parseable header line.
+    let line = AuditLog::header_line("sess\"with\\quote", Utc::now());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&line).expect("the header stays valid JSON");
+    assert_eq!(parsed["session_id"], "sess\"with\\quote");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_existing_loose_file_tightened_to_0600() {
+    // Batch 4c2 (third-party review AU-6): the mode flag applies only at
+    // creation — an already-existing looser audit file is tightened at
+    // open, so the privacy discipline holds for the file's whole life.
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("audit.jsonl");
+    std::fs::write(&path, b"seed").expect("seed file");
+    let mut permissions = std::fs::metadata(&path).expect("meta").permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&path, permissions).expect("loosens");
+    let log = AuditLog::new(&path);
+    let record = shadow_audit::AuditRecord {
+        seq: 1,
+        ts: "2026-10-07T00:00:00+00:00".to_owned(),
+        kind: "tool_call".to_owned(),
+        turn_id: "t-1".to_owned(),
+        summary: "s".to_owned(),
+    };
+    assert!(matches!(log.append(&record), AppendOutcome::Written));
+    let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the loose file was tightened");
 }

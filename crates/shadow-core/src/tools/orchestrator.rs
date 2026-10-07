@@ -106,9 +106,9 @@ fn validate_slots(
                 call_id: call.call_id.clone(),
                 ok: false,
                 reference: ToolResultRef::Inline(format!(
-                    "invalid tool call slot: original_order {} is out of range or duplicated \
-                     for a batch of {batch_len} calls",
-                    call.original_order
+                    "invalid tool call slot for tool `{}` (call {}): original_order {} is out of \
+                     range or duplicated for a batch of {batch_len} calls",
+                    call.tool_name, call.call_id, call.original_order
                 )),
                 budget_kind: "error".to_owned(),
                 result_chars: None,
@@ -569,7 +569,11 @@ async fn run_one(
             Err(_) => ToolCallOutcome {
                 call_id: call_id.clone(),
                 ok: false,
-                reference: ToolResultRef::Inline("tool timed out".to_owned()),
+                reference: ToolResultRef::Inline(format!(
+                    "tool `{}` timed out after {:?}",
+                    tool.definition().name,
+                    per_call_timeout
+                )),
                 budget_kind: "error".to_owned(),
                 result_chars: None,
                 refused_by_gate: false,
@@ -667,6 +671,7 @@ fn raw_spill_outcome(
     single_limit: usize,
     ctx: &ToolContext,
     call_id: &str,
+    tool_name: &str,
     output: &ToolOutput,
 ) -> Option<ToolCallOutcome> {
     // The char count runs only after the external gate — the non-external
@@ -693,7 +698,7 @@ fn raw_spill_outcome(
         Err(e) => ToolCallOutcome {
             call_id: call_id.to_owned(),
             ok: false,
-            reference: ToolResultRef::Inline(format!("spill failed: {e}")),
+            reference: ToolResultRef::Inline(format!("spill failed for tool `{tool_name}`: {e}")),
             budget_kind: "error".to_owned(),
             result_chars: None,
             refused_by_gate: false,
@@ -746,8 +751,14 @@ fn finish_outcome(
             // cap. An under-limit result sanitizes (bounded size) and
             // inlines exactly as before.
             let external = tool.definition().external_output;
-            if let Some(outcome) = raw_spill_outcome(external, single_limit, ctx, call_id, &output)
-            {
+            if let Some(outcome) = raw_spill_outcome(
+                external,
+                single_limit,
+                ctx,
+                call_id,
+                tool.definition().name.as_str(),
+                &output,
+            ) {
                 return outcome;
             }
             let text = if external {
@@ -778,7 +789,10 @@ fn finish_outcome(
                 Err(e) => ToolCallOutcome {
                     call_id: call_id.to_owned(),
                     ok: false,
-                    reference: ToolResultRef::Inline(format!("spill failed: {e}")),
+                    reference: ToolResultRef::Inline(format!(
+                        "spill failed for tool `{}`: {e}",
+                        tool.definition().name
+                    )),
                     budget_kind: "error".to_owned(),
                     result_chars: None,
                     refused_by_gate: false,
@@ -889,6 +903,11 @@ fn degrade(outcome: &mut ToolCallOutcome) {
     outcome.ok = false;
     outcome.reference = ToolResultRef::Inline("aggregate budget exceeded (degraded)".to_owned());
     "aggregate_degraded".clone_into(&mut outcome.budget_kind);
+    // Batch 4c2 (third-party review N-5): the degraded outcome carries NO
+    // measured characters — the pre-degrade `result_chars` would let a
+    // second budget pass double-charge against the ORIGINAL size. The
+    // reference is a fixed marker, so `None` (unmetered) is the truth.
+    outcome.result_chars = None;
 }
 
 #[cfg(test)]
@@ -922,8 +941,12 @@ mod tests {
         let raw_spill = body
             .find("spill_result(&ctx.spill_dir, call_id, &output.text)")
             .unwrap_or_else(|| panic!("raw-bytes spill present"));
+        // The dispatch needle is the call-site-unique `.as_str()` form:
+        // the single-line call spelling drifted with formatting, and the
+        // guard's own source (include_str!) carries the old literal — the
+        // expression only exists at the real dispatch site.
         let dispatch = body
-            .find("raw_spill_outcome(external, single_limit, ctx, call_id, &output)")
+            .find("tool.definition().name.as_str()")
             .unwrap_or_else(|| panic!("finish_outcome dispatches to the helper"));
         let sanitize = body
             .find("sanitize_for_model_context(&output.text)")
@@ -1349,6 +1372,33 @@ mod tests {
         orchestrator.execute(ctx, calls).await;
         // At most one write tool ran at a time.
         assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_degrade_clears_stale_result_chars() {
+        // Batch 4c2 (third-party review N-5): degrade() used to keep the
+        // pre-degrade `result_chars` — a second aggregate pass would have
+        // double-charged against the ORIGINAL size. The degraded outcome
+        // carries a fixed marker reference, so it is unmetered (None).
+        let mut outcome = ToolCallOutcome {
+            call_id: "c".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Inline("big payload".to_owned()),
+            budget_kind: "read".to_owned(),
+            result_chars: Some(11),
+            refused_by_gate: false,
+            duration: None,
+            denied_by_skill: None,
+            lua_report: None,
+            ssh_warnings: Vec::new(),
+        };
+        super::degrade(&mut outcome);
+        assert_eq!(outcome.budget_kind, "aggregate_degraded");
+        assert!(
+            outcome.result_chars.is_none(),
+            "degraded outcome is unmetered: {:?}",
+            outcome.result_chars
+        );
     }
 
     #[tokio::test]

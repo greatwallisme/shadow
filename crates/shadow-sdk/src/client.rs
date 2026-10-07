@@ -43,6 +43,32 @@ pub enum RpcClientError {
 type PendingReplies =
     Arc<tokio::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcClientError>>>>>;
 
+/// Drop guard for one correlation slot (batch 4c2, sdk N-7): a caller that
+/// drops the in-flight `request` future (typically a `tokio::time::timeout`
+/// expiry) must not strand the pending entry — a never-replying server
+/// would grow the table unboundedly. `armed` disarms on the paths that
+/// already removed the slot, keeping exactly one removal point.
+struct PendingSlotGuard {
+    id: u64,
+    pending: PendingReplies,
+    armed: bool,
+}
+
+impl Drop for PendingSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let pending = Arc::clone(&self.pending);
+            let id = self.id;
+            // Drop cannot await: spawn the removal on the runtime. The
+            // guard only lives inside `request` (an async fn), so a runtime
+            // is guaranteed present.
+            tokio::spawn(async move {
+                pending.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
 /// A JSON-RPC 2.0 client over one server connection (contract 022 Track B,
 /// the out-of-process client face).
 pub struct RpcClient {
@@ -55,6 +81,17 @@ pub struct RpcClient {
     pending: PendingReplies,
     notifications: mpsc::UnboundedReceiver<Value>,
     reader: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RpcClient {
+    /// Test-only peek: the pending correlation table size (batch 4c2, sdk
+    /// N-7 — the drop-guard's effect is observable here). `try_lock`: the
+    /// table is only contested between a live request's insert and the
+    /// reader's drain, and the test runs single-threaded after the drop.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.try_lock().map_or(usize::MAX, |t| t.len())
+    }
 }
 
 impl std::fmt::Debug for RpcClient {
@@ -143,14 +180,28 @@ impl RpcClient {
         self.next_id += 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+        // RAII drop guard (batch 4c2, third-party review sdk N-7): a caller
+        // wrapping `request` in `tokio::time::timeout` DROPS this future on
+        // expiry — the correlation slot would otherwise linger until a
+        // reply or `close()`. The guard removes the slot exactly when the
+        // wait did not already consume it (disarm on the normal paths).
+        let mut slot = PendingSlotGuard {
+            id,
+            pending: Arc::clone(&self.pending),
+            armed: true,
+        };
         let line = rpc::request_envelope(id, method, &params);
         if let Err(error) = self.write_line(&line).await {
             // Release the correlation slot a failed write would otherwise
-            // strand (2026-09-28 review F-15).
+            // strand (2026-09-28 review F-15); the guard's drop would do
+            // the same — disarm to keep ONE removal point.
+            slot.armed = false;
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match rx.await {
+        let result = rx.await;
+        slot.armed = false;
+        match result {
             Ok(reply) => reply,
             // The reader task ended (stream closed) without a reply.
             Err(_) => Err(RpcClientError::Closed),
@@ -422,4 +473,39 @@ fn reply_correlation_id(value: &Value) -> Option<u64> {
                 .filter(|id| id.fract() == 0.0 && (0.0..=MAX_EXACT_FLOAT_ID).contains(id))
                 .map(|id| id as u64)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RpcClient;
+
+    #[tokio::test]
+    async fn test_dropped_request_future_releases_pending_slot() {
+        // Batch 4c2 (sdk N-7): a caller that drops the in-flight request
+        // future (a `tokio::time::timeout` expiry) must not strand the
+        // correlation slot — a never-replying server would otherwise grow
+        // the table unboundedly.
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let mut client = RpcClient::over(client_write, client_read, None);
+        // The server never answers; the request's wait future is dropped
+        // on the timeout arm.
+        let expired = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.request("agent.status", serde_json::json!({})),
+        )
+        .await;
+        assert!(
+            expired.is_err(),
+            "the request future was dropped on timeout"
+        );
+        // The drop guard's removal runs on the runtime — yield once.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            client.pending_len(),
+            0,
+            "the dropped request left no correlation slot"
+        );
+    }
 }

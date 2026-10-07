@@ -108,8 +108,11 @@ pub struct LazyTracker {
     /// noise, not observability. Never cleared — like `written`, the rule
     /// it reports stays true for the session's whole life.
     denied: HashSet<PathBuf>,
-    /// Skip diagnostics: unreadable or over-cap files, newest last.
-    denials: Vec<String>,
+    /// Skip diagnostics as (reason-kind, path) pairs, newest last (batch
+    /// 4c2, NI-6): the structured form — the event face splits path and
+    /// reason instead of carrying the whole human-readable sentence in the
+    /// `path` field.
+    denials: Vec<(String, String)>,
 }
 
 impl LazyTracker {
@@ -230,9 +233,9 @@ impl LazyTracker {
                         // flood the event stream (`denied` never clears —
                         // the rule it reports persists).
                         if !self.injected.contains(&path) && self.denied.insert(path.clone()) {
-                            self.denials.push(format!(
-                                "lazy instruction skipped (directory was written by the model this session): {}",
-                                path.display()
+                            self.denials.push((
+                                "model-written directory".to_owned(),
+                                path.display().to_string(),
                             ));
                         }
                         continue;
@@ -246,10 +249,9 @@ impl LazyTracker {
                         // every re-trigger of the same skip would flood the
                         // event stream otherwise.
                         if self.denied.insert(path.clone()) {
-                            self.denials.push(format!(
-                                "lazy instruction skipped (chain aggregate over the {}-byte cap): {}",
-                                MAX_CHAIN_BYTES,
-                                path.display()
+                            self.denials.push((
+                                "chain aggregate over cap".to_owned(),
+                                path.display().to_string(),
                             ));
                         }
                         continue;
@@ -262,7 +264,10 @@ impl LazyTracker {
                         }
                         Err(reason) => {
                             if self.denied.insert(path.clone()) {
-                                self.denials.push(reason);
+                                // read_lazy_doc's reason already names the
+                                // path inside the sentence; the structured
+                                // pair carries the KIND and the path.
+                                self.denials.push((reason, path.display().to_string()));
                             }
                         }
                     }
@@ -321,7 +326,7 @@ impl LazyTracker {
     /// surfaces them as `LazyInstructionSkipped` events at the turn's
     /// injection point (contract 172 observability — a skip the operator
     /// never sees is a skip the contract did not pin).
-    pub fn take_denials(&mut self) -> Vec<String> {
+    pub fn take_denials(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.denials)
     }
 
@@ -329,7 +334,7 @@ impl LazyTracker {
     /// first. Read-only observability; prefer [`Self::take_denials`] at the
     /// production emission point.
     #[must_use]
-    pub fn denials(&self) -> &[String] {
+    pub fn denials(&self) -> &[(String, String)] {
         &self.denials
     }
 

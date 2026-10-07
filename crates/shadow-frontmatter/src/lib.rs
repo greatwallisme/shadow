@@ -69,16 +69,17 @@ fn find_close(rest: &str) -> Option<(usize, usize)> {
         // this function). An EOF close consumes everything left in `rest`;
         // any form holding a `\n` fails the `all` arm, so the LF/CRLF arms
         // below are never swallowed by it.
-        let sep_len =
-            if after_ws.is_empty() || after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
-                rest.len() - start
-            } else if after_ws.starts_with('\n') {
-                1 + 3 + ws + 1
-            } else if after_ws.starts_with("\r\n") {
-                1 + 3 + ws + 2
-            } else {
-                continue;
-            };
+        // NF-3 (batch 4c2): the `is_empty()` disjunct was redundant — `all`
+        // over an empty iterator is already true.
+        let sep_len = if after_ws.bytes().all(|b| matches!(b, b'\r' | b' ' | b'\t')) {
+            rest.len() - start
+        } else if after_ws.starts_with('\n') {
+            1 + 3 + ws + 1
+        } else if after_ws.starts_with("\r\n") {
+            1 + 3 + ws + 2
+        } else {
+            continue;
+        };
         return Some((start, sep_len));
     }
     None
@@ -115,11 +116,25 @@ pub fn parse_list(value: &str) -> Vec<String> {
         }
         current.clear();
     }
-    let inner = value
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim();
+    // NF-2 (batch 4c2): the old trim_matches stripped brackets GREEDILY
+    // and never checked pairing — `[[a]]` silently became `a` and `a]`
+    // lost its bracket. One PAIRED pair strips, at most; anything else
+    // stays literal so a malformed value surfaces instead of being fixed
+    // in passing.
+    // NF-2 (batch 4c2): the old trim_matches stripped brackets GREEDILY
+    // and never checked pairing — `[[a]]` silently became `a` and `a]`
+    // lost its bracket. One PAIRED pair strips, at most; anything else
+    // stays literal so a malformed value surfaces instead of being fixed
+    // in passing.
+    let trimmed = value.trim();
+    let inner = if let Some(head) = trimmed.strip_prefix('[')
+        && let Some(body) = head.strip_suffix(']')
+    {
+        body
+    } else {
+        trimmed
+    }
+    .trim();
     // The pre-scan mirrors the main loop's opener rule: a quote opens a
     // span only while the current segment is fresh (both `,` and space
     // reset it), so an apostrophe mid-token (`it's, "b"`) never enters a
@@ -188,16 +203,52 @@ pub fn parse_list(value: &str) -> Vec<String> {
 /// file. Field membership stays with each consuming crate.
 #[must_use]
 pub fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
+    // NF-5 (batch 4c2): per-candidate `eq_ignore_ascii_case` — the old
+    // `to_ascii_lowercase` built a temporary String on every call. The
+    // accepted set is byte-for-byte identical.
+    for candidate in ["true", "yes", "on", "1"] {
+        if value.trim().eq_ignore_ascii_case(candidate) {
+            return Some(true);
+        }
     }
+    for candidate in ["false", "no", "off", "0"] {
+        if value.trim().eq_ignore_ascii_case(candidate) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_bool, parse_list, split};
+
+    #[test]
+    fn test_parse_list_strips_exactly_one_paired_bracket() {
+        // Batch 4c2 (NF-2): the greedy unpaired strip silently fixed
+        // malformed values — `[[a]]` became `a`, `a]` lost its bracket. One
+        // paired pair strips at most; the rest stays literal.
+        assert_eq!(parse_list("[a, b]"), vec!["a", "b"]);
+        assert_eq!(parse_list("[[a]]"), vec!["[a]"]);
+        assert_eq!(parse_list("a]"), vec!["a]"]);
+        assert_eq!(parse_list("[a"), vec!["[a"]);
+        assert_eq!(parse_list("plain"), vec!["plain"]);
+    }
+
+    #[test]
+    fn test_parse_bool_accepts_without_allocating_shape() {
+        // Batch 4c2 (NF-5): the accepted set is byte-identical to the old
+        // lowercase match (regression guard for the eq_ignore_ascii_case
+        // rewrite).
+        for truthy in ["true", "TRUE", "Yes", "ON", "1"] {
+            assert_eq!(parse_bool(truthy), Some(true), "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "No", "OFF", "0"] {
+            assert_eq!(parse_bool(falsy), Some(false), "{falsy}");
+        }
+        assert_eq!(parse_bool("maybe"), None);
+        assert_eq!(parse_bool("  true  "), Some(true));
+    }
 
     #[test]
     fn test_split_unix() {

@@ -137,30 +137,34 @@ impl CacheDiagnostics {
     /// by [`CACHE_WINDOW_MAX`]: the oldest records are evicted so a long
     /// session does not grow memory without limit (contract 068).
     ///
-    /// Returns the SETTLED record: a pending post-compaction exclusion may
-    /// flip `is_post_compact` on this very record before it lands. The wire
-    /// emission anchor reads this return value so the event carries exactly
-    /// what the in-memory window holds (contract 190) — passing a clone in
-    /// and reading the pre-record flags afterwards would persist the
-    /// pre-record lie.
-    pub fn record(&mut self, mut usage: TurnUsage) -> TurnUsage {
+    /// Returns whether THIS record was flagged post-compaction (the settled
+    /// flip): a pending exclusion may consume itself on this very record
+    /// before it lands, and the wire emission anchor reads the flag so the
+    /// event carries exactly what the in-memory window holds (contract
+    /// 190). The former full-record return forced a whole-`TurnUsage`
+    /// clone per turn — two Strings and a fingerprint copied for one bool
+    /// (batch 4c2, third-party review DIAG-6); the anchor now reads its
+    /// own construction-site values for everything else, because `record`
+    /// changes nothing but the flag.
+    pub fn record(&mut self, mut usage: TurnUsage) -> bool {
+        let mut settled_post_compact = false;
         if let Some(expected) = self.post_compact_pending.take() {
             // Consume the exclusion only when the fingerprint matches the
             // compacted context's provider/model; otherwise the exclusion
             // stays pending for the provider that actually re-warms.
             if usage.prefix.model == expected.model {
                 usage.is_post_compact = true;
+                settled_post_compact = true;
             } else {
                 self.post_compact_pending = Some(expected);
             }
         }
-        let settled = usage.clone();
         self.records.push(usage);
         let overflow = self.records.len().saturating_sub(CACHE_WINDOW_MAX);
         if overflow > 0 {
             self.records.drain(..overflow);
         }
-        settled
+        settled_post_compact
     }
 
     /// The recorded turns in append order.
@@ -198,15 +202,19 @@ impl CacheDiagnostics {
             .records
             .iter()
             .filter(|record| !record.is_first && !record.is_post_compact);
+        // Saturating adds (batch 4c2, third-party review DIAG-7): the rest
+        // of the file already refuses to overflow — the accumulators had
+        // the bare `+` left.
         let (mut hit, mut miss) = (0_u64, 0_u64);
         for record in steady {
-            hit += record.hit_tokens;
-            miss += record.miss_tokens;
+            hit = hit.saturating_add(record.hit_tokens);
+            miss = miss.saturating_add(record.miss_tokens);
         }
-        if hit + miss == 0 {
+        let total = hit.saturating_add(miss);
+        if total == 0 {
             None
         } else {
-            Some(hit as f64 / (hit as f64 + miss as f64))
+            Some(hit as f64 / total as f64)
         }
     }
 
@@ -219,26 +227,46 @@ impl CacheDiagnostics {
     /// alerting, not fire once and go quiet while the provider stays evicted.
     #[must_use]
     pub fn detect_cache_break(&self) -> Option<CacheBreakAlert> {
-        let steady = self
-            .records
-            .iter()
-            .filter(|record| !record.is_first && !record.is_post_compact)
-            .collect::<Vec<_>>();
-        if steady.len() < 2 {
+        // Two pointer passes over the raw records (batch 4c2, third-party
+        // review DIAG-3): the steady filter used to COLLECT up to
+        // CACHE_WINDOW_MAX references on every call — an allocation on the
+        // hottest diagnostics path for what is a first/last pick plus one
+        // reverse walk. The reverse pass skips the non-steady records and
+        // then exactly one more record (the `curr` itself), the same
+        // sequence `steady.iter().rev().skip(1)` walked over the collected
+        // Vec.
+        let mut first: Option<&TurnUsage> = None;
+        let mut last: Option<&TurnUsage> = None;
+        for record in &self.records {
+            if record.is_first || record.is_post_compact {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(record);
+            }
+            last = Some(record);
+        }
+        let curr = last?;
+        let mut baseline = first?;
+        if std::ptr::eq(baseline, curr) {
+            // Fewer than two steady turns: the collected shape returned None.
             return None;
         }
-        let curr = *steady.last()?;
-        // Walk back to the baseline: the most recent turn whose rate exceeds
-        // the current one by the alert threshold (falling back to the best
-        // turn in the window when every recent turn is degraded).
-        let mut baseline = *steady.first()?;
-        for candidate in steady.iter().rev().skip(1) {
+        let mut skipping_curr = true;
+        for candidate in self.records.iter().rev() {
+            if candidate.is_first || candidate.is_post_compact {
+                continue;
+            }
+            if skipping_curr {
+                skipping_curr = false;
+                continue;
+            }
             if turn_rate(candidate) - turn_rate(curr) > ALERT_DROP_POINTS {
-                baseline = *candidate;
+                baseline = candidate;
                 break;
             }
             if turn_rate(candidate) > turn_rate(baseline) {
-                baseline = *candidate;
+                baseline = candidate;
             }
         }
         let prev_rate = turn_rate(baseline);
@@ -420,13 +448,14 @@ pub fn run_ci_guard(fixture: &CiFixture, threshold: f64) -> Result<CiReport, Str
         .filter(|turn| !turn.is_first && !turn.is_post_compact);
     let (mut hit, mut miss) = (0_u64, 0_u64);
     for turn in steady {
-        hit += turn.hit_tokens;
-        miss += turn.miss_tokens;
+        hit = hit.saturating_add(turn.hit_tokens);
+        miss = miss.saturating_add(turn.miss_tokens);
     }
     // An unverified hit rate is not a pass: every recorded turn was excluded
     // (first / post-compaction) or carried zero tokens, so there is nothing to
     // gate on.
-    let Some(rate) = (hit + miss > 0).then(|| hit as f64 / (hit as f64 + miss as f64)) else {
+    let total = hit.saturating_add(miss);
+    let Some(rate) = (total > 0).then(|| hit as f64 / total as f64) else {
         return Err(
             "cache CI guard failed: no steady-state turns to verify (all first / post-compaction)"
                 .to_owned(),
@@ -446,7 +475,7 @@ pub fn run_ci_guard(fixture: &CiFixture, threshold: f64) -> Result<CiReport, Str
 
 /// The hit rate of one turn.
 fn turn_rate(usage: &TurnUsage) -> f64 {
-    let total = usage.hit_tokens + usage.miss_tokens;
+    let total = usage.hit_tokens.saturating_add(usage.miss_tokens);
     if total == 0 {
         0.0
     } else {
@@ -1106,6 +1135,28 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_cache_break_allocates_no_steady_vec() {
+        // Batch 4c2 (third-party review DIAG-3): the detection ran on the
+        // hottest diagnostics path and COLLECTED up to CACHE_WINDOW_MAX
+        // references per call. Structural: the guard pins the collect-free
+        // shape — the perf property has no black-box observation.
+        let source = std::fs::read_to_string(format!(
+            "{}/src/diagnostics/mod.rs",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("source readable");
+        let detection = source
+            .split("pub fn detect_cache_break")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    pub fn ").next())
+            .unwrap_or("");
+        assert!(
+            !detection.contains("collect::<"),
+            "the steady filter must not materialize a Vec: {detection}"
+        );
+    }
+
+    #[test]
     fn test_restore_cache_diagnostics_keeps_window_tail() {
         // Rows beyond CACHE_WINDOW_MAX drop from the FRONT (contract 190):
         // the live window's eviction shape, so a long session resumes into
@@ -1154,7 +1205,7 @@ mod tests {
             compaction_event(3),
         ];
         let mut diagnostics = restore_cache_diagnostics(&events);
-        let settled = diagnostics.record(TurnUsage {
+        let settled_post_compact = diagnostics.record(TurnUsage {
             turn_id: "turn-3".to_owned(),
             hit_tokens: 0,
             miss_tokens: 100_000,
@@ -1164,7 +1215,7 @@ mod tests {
             prefix: fingerprint(1, 1, "model", 0),
         });
         assert!(
-            settled.is_post_compact,
+            settled_post_compact,
             "the reinstated pending excludes the cold re-warm turn"
         );
         assert!(
@@ -1199,10 +1250,7 @@ mod tests {
             at: fixed_at(4),
             prefix: fingerprint(1, 1, "other-model", 0),
         });
-        assert!(
-            !switched.is_post_compact,
-            "a model switch keeps the exclusion pending"
-        );
+        assert!(!switched, "a model switch keeps the exclusion pending");
         let back = diagnostics.record(TurnUsage {
             turn_id: "turn-4".to_owned(),
             hit_tokens: 0,
@@ -1213,7 +1261,7 @@ mod tests {
             prefix: fingerprint(1, 1, "model", 0),
         });
         assert!(
-            back.is_post_compact,
+            back,
             "switching back to the compacted model consumes the exclusion"
         );
     }

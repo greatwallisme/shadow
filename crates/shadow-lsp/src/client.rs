@@ -510,7 +510,18 @@ impl LspClient {
                     ),
                 });
             }
-            lock(&self.forgotten).take(uri).unwrap_or(0) + 1
+            // NL-1 (batch 4c2, third-party review): READ the watermark
+            // here; the TAKE moves below the send — the old take-before-send
+            // dropped the watermark on a failed notify, contradicting the
+            // success-ordered bookkeeping comment this block already
+            // carries, and the next open of the same uri restarted at
+            // version 1.
+            lock(&self.forgotten)
+                .versions
+                .get(uri)
+                .copied()
+                .unwrap_or(0)
+                + 1
         };
         let params = serde_json::json!({
             "textDocument": {
@@ -525,7 +536,10 @@ impl LspClient {
         // the send succeeded (review round #15): the gate now lives in
         // [`LspClient::notify`], so the old gate-before-mutation ordering
         // becomes success-ordered bookkeeping — a failed send must not
-        // leave a phantom open document or drop the watermark.
+        // leave a phantom open document or drop the watermark. The take is
+        // NOW on the success path, making the comment true instead of
+        // aspirational (NL-1, batch 4c2).
+        lock(&self.forgotten).take(uri);
         lock(&self.documents).insert(uri.to_owned(), version);
         Ok(version)
     }
@@ -748,6 +762,31 @@ fn default_root_uri() -> String {
 #[cfg(test)]
 mod tests {
     use super::{ForgottenWatermarks, MAX_FORGOTTEN_URIS};
+
+    #[test]
+    fn test_did_open_consumes_watermark_after_send() {
+        // Batch 4c2 (third-party review NL-1): the watermark TAKE used to
+        // sit BEFORE the send — a failed notify dropped it while the
+        // success-ordered bookkeeping comment claimed otherwise. Structural:
+        // the take must appear after the notify in the did_open body (a
+        // behavioral test needs a full failing-transport client; the
+        // ordering is the pin).
+        let source =
+            std::fs::read_to_string(format!("{}/src/client.rs", env!("CARGO_MANIFEST_DIR")))
+                .expect("source readable");
+        let did_open = source
+            .split("pub async fn did_open")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    pub async fn ").next())
+            .unwrap_or("");
+        let notify_at = did_open
+            .find("self.notify(NOTIFICATION_DID_OPEN")
+            .expect("the did_open send");
+        let take_at = did_open
+            .rfind("lock(&self.forgotten).take(uri)")
+            .expect("the success-path watermark consumption");
+        assert!(notify_at < take_at, "the take follows the send");
+    }
 
     #[test]
     fn test_lsp_forgotten_watermarks_stay_bounded() {

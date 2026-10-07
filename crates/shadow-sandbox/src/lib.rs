@@ -121,6 +121,7 @@ impl Sandbox {
                             path.display()
                         )));
                     }
+                    validate_mount_path_utf8(path)?;
                 }
                 if !bwrap_available().await {
                     return Err(Error::Init(
@@ -142,6 +143,20 @@ impl Sandbox {
                     return Err(Error::Init(
                         "container mode `image` must not be empty".to_owned(),
                     ));
+                }
+                // SB-9 (batch 4c2): the container arm validates config-mount
+                // absoluteness exactly like the bubblewrap arm above — a
+                // relative mount would resolve against an arbitrary process
+                // cwd at `--volume` assembly time, a boundary defect rather
+                // than a per-call detail.
+                for path in config.writable.iter().chain(config.readonly.iter()) {
+                    if !path.is_absolute() {
+                        return Err(Error::Init(format!(
+                            "sandbox mount paths must be absolute: {}",
+                            path.display()
+                        )));
+                    }
+                    validate_mount_path_utf8(path)?;
                 }
                 let Some(runtime) = detect_container_runtime().await else {
                     return Err(Error::Init(
@@ -210,12 +225,18 @@ impl Sandbox {
                     "--tmpfs".to_owned(),
                     "/tmp".to_owned(),
                 ];
-                for path in &self.config.writable {
+                // SB-8 (batch 4c2): config mounts share the additional
+                // roots' F-5 self-heal — `--bind` with a missing source
+                // fails every launch outright, so a config root deleted
+                // mid-session (tmp cleaners, unmounted volumes) degrades to
+                // "not mounted" exactly like an additional root does, never
+                // taking the whole tool domain down.
+                for path in self.config.writable.iter().filter(|p| p.is_dir()) {
                     cmd.push("--bind".to_owned());
                     cmd.push(render(path));
                     cmd.push(render(path));
                 }
-                for path in &self.config.readonly {
+                for path in self.config.readonly.iter().filter(|p| p.is_dir()) {
                     cmd.push("--ro-bind".to_owned());
                     cmd.push(render(path));
                     cmd.push(render(path));
@@ -240,15 +261,20 @@ impl Sandbox {
                     "--rm".to_owned(),
                     "--network=none".to_owned(),
                 ];
-                for path in &self.config.writable {
+                // SB-8: the same missing-root self-heal as the bwrap arm.
+                for path in self.config.writable.iter().filter(|p| p.is_dir()) {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
                     cmd.push(format!("{target}:{target}:Z"));
                 }
-                for path in &self.config.readonly {
+                // SB-9 (batch 4c2): readonly volumes carry the SELinux
+                // private-relabel flag too (`:ro` — both runtimes accept
+                // the combined spelling), so a mixed writable/readonly
+                // mount set does not straddle two labels.
+                for path in self.config.readonly.iter().filter(|p| p.is_dir()) {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
-                    cmd.push(format!("{target}:{target}:ro"));
+                    cmd.push(format!("{target}:{target}:ro,Z"));
                 }
                 for path in extra_writable {
                     let target = render(path);
@@ -258,7 +284,7 @@ impl Sandbox {
                 for path in extra_readonly {
                     let target = render(path);
                     cmd.push("--volume".to_owned());
-                    cmd.push(format!("{target}:{target}:ro"));
+                    cmd.push(format!("{target}:{target}:ro,Z"));
                 }
                 cmd.push(
                     self.config
@@ -399,6 +425,7 @@ impl Sandbox {
                     path.display()
                 )));
             }
+            validate_mount_path_utf8(path).map_err(|error| Error::Boundary(error.to_string()))?;
         }
         Ok(())
     }
@@ -415,6 +442,18 @@ impl Sandbox {
         run_timeout: Duration,
         cwd: &Path,
     ) -> Result<ExecOutcome, Error> {
+        // SB-10 (batch 4c2): the LocalDirect face spawns `sh` natively — on
+        // Windows that is exactly the face core's bash tool refuses with the
+        // clear POSIX diagnostic (`local_shell`'s windows fallback), and the
+        // sandboxed path must not bypass it with a raw OS spawn error. The
+        // bwrap/container faces are untouched: a container runtime is
+        // legitimately usable on Windows. `cfg!` keeps the branch
+        // compile-checked on every platform.
+        if cfg!(windows) && matches!(self.config.mode, Mode::LocalDirect) {
+            return Err(Error::Exec(
+                "bash tool requires a POSIX shell and is not supported on this platform".to_owned(),
+            ));
+        }
         let mut builder = Command::new(&wrapped[0]);
         builder.args(&wrapped[1..]);
         // The command runs at the caller's working directory (contract 128
@@ -559,6 +598,37 @@ impl ProcessGroupGuard {
 
 #[cfg(not(unix))]
 struct ProcessGroupGuard;
+
+/// SB-11 (batch 4c2, third-party review): a mount path that cannot
+/// represent as UTF-8 would be silently rewritten into U+FFFD by
+/// [`render`] — the jail mounting a DIFFERENT path while claiming the
+/// configured one. Every mount input (config at init, per-call extras)
+/// passes this gate, so `render`'s lossy conversion is unreachable for
+/// validated input.
+#[cfg(unix)]
+fn validate_mount_path_utf8(path: &Path) -> Result<(), Error> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if std::str::from_utf8(path.as_os_str().as_bytes()).is_ok() {
+        Ok(())
+    } else {
+        Err(Error::Init(format!(
+            "sandbox mount path is not valid UTF-8: {}",
+            path.display()
+        )))
+    }
+}
+
+#[cfg(not(unix))]
+fn validate_mount_path_utf8(path: &Path) -> Result<(), Error> {
+    if path.to_str().is_some() {
+        Ok(())
+    } else {
+        Err(Error::Init(format!(
+            "sandbox mount path is not valid UTF-8: {}",
+            path.display()
+        )))
+    }
+}
 
 fn render(path: &Path) -> String {
     path.to_string_lossy().into_owned()

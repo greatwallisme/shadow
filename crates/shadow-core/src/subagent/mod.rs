@@ -472,7 +472,13 @@ impl SubagentRuntime {
         let slot = self
             .session_date_slot
             .get_or_init(|| Arc::new(std::sync::RwLock::new(None)));
-        let mut guard = slot.write().expect("session date slot lock");
+        // N-5 (batch 4c2, third-party review): poison RECOVERY, not a
+        // panic — the module's own discipline for its other slots (a
+        // poisoned RwLock still holds valid data; a panic here would take
+        // every later child prefix down with one panicked reader).
+        let mut guard = slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard.get_or_insert_with(crate::prompt::assembly_local_date)
     }
 
@@ -480,10 +486,21 @@ impl SubagentRuntime {
     /// lock-protected since contract 228).
     #[must_use]
     pub fn specs(&self) -> Vec<SubagentSpec> {
-        self.specs
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        // N-4 (batch 4c2, third-party review): poison RECOVERY — the old
+        // `unwrap_or_default` returned an EMPTY catalogue on a poisoned
+        // lock, and every later spawn classified UnknownAgent forever (the
+        // catalogue exists; the lock guard was the only casualty). The
+        // into_inner recovery matches the module's relay/fingerprint slot
+        // discipline.
+        match self.specs.read() {
+            Ok(guard) => guard.clone(),
+            // N-4 (batch 4c2, third-party review): poison RECOVERY — the
+            // old `unwrap_or_default` returned an EMPTY catalogue on a
+            // poisoned lock, and every later spawn classified UnknownAgent
+            // forever. into_inner matches the module's relay/fingerprint
+            // slot discipline.
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// [`SubagentRunner::spec_pairs`] — the dispatchable catalogue in

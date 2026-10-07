@@ -2416,11 +2416,25 @@ fn ssh_endpoint_from_config(
             });
         }
     };
-    let key_path = if config.get_bool("ssh.agent").unwrap_or(false) {
+    let key_path = if config
+        .get("ssh.agent")
+        .is_some_and(|value| !matches!(value, toml::Value::Boolean(_)))
+    {
+        // Batch 4c2 (third-party review SS-N6): `ssh.agent = "yes"` (or any
+        // non-boolean) used to silently read as false through
+        // `get_bool().unwrap_or(false)` — against the 125 strict-type
+        // discipline the sibling keys (port, keepalive) already follow.
+        return Err(shadow_core::tools::SshConfigError::Invalid {
+            key: "agent",
+            expectation: "a boolean",
+            value: config.get("ssh.agent").expect("checked above").to_string(),
+        });
+    } else if config.get_bool("ssh.agent").unwrap_or(false) {
         None
     } else {
         resolve_ssh_key_path(config)?
     };
+
     // SS-N8 (2026-10-05 批3c修订): the optional keepalive face — an absent
     // or non-positive integer keeps the no-keepalive default; a positive
     // value reaches the transport as a seconds interval.
@@ -8205,6 +8219,23 @@ mod tests {
             "port invalid class: {err}"
         );
         assert!(err.to_string().contains("2222"), "names the value: {err}");
+    }
+
+    #[test]
+    fn test_ssh_config_invalid_agent_non_bool() {
+        // SS-N6 (batch 4c2): `ssh.agent = "yes"` is a strict-type error,
+        // never a silent `false` fallback — the same discipline the port
+        // and keepalive keys already follow.
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(
+            &dir,
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nagent = \"yes\"\n",
+        );
+        let err = super::ssh_endpoint_from_config(&config).expect_err("string agent is Invalid");
+        assert!(
+            matches!(err, SshConfigError::Invalid { key: "agent", .. }),
+            "agent invalid class: {err}"
+        );
     }
 
     #[test]
