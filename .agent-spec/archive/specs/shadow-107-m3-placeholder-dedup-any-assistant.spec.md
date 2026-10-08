@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-107-m3-placeholder-dedup-any-assistant"
 inherits: project
-tags: [m3, review-fix, core, class-level, role-alternation]
+tags: [m3, review-fix, core, class-level, role-alternation, done]
 depends: [shadow-099-m3-role-alternation-after-failure]
 estimate: 0.5d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-096-m3-anthropic-tools-wire-translation"
 inherits: project
-tags: [m3, review-fix, provider, anthropic, class-level]
+tags: [m3, review-fix, provider, anthropic, class-level, done]
 depends: [shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene]
 estimate: 2d
 ---

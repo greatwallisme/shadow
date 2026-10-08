@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-104-m3-auto-compaction-preserves-unsent-user"
 inherits: project
-tags: [m3, review-fix, core, compaction, class-level, request-shape]
+tags: [m3, review-fix, core, compaction, class-level, request-shape, done]
 depends: [shadow-102-m3-compaction-production-trigger]
 estimate: 2d
 ---

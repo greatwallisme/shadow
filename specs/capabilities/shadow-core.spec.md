@@ -2182,3 +2182,282 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   假设 052/089 修复后的解析器基线
   当 既有解析器场景全量执行
   那么 ping 保留累积器 / EOF flush / BadFrame 家族原样通过（新增字段不破坏既有解析路径）
+
+<!-- 来源: shadow-097-m3-subagent-result-budget -->
+### Rule: single-charge-budget — 每字节恰好计费一次，final 为已计费用的视图
+
+场景: final 来自截断后事件流，不重复计费（critical）
+  标签: critical
+  测试:
+    过滤: test_final_text_derived_from_capped_events_not_double_charged
+    层级: 单元
+  假设 一个产出 4000 字符 assistant 文本的子代理（≈1000 token）
+  当 run 该子代理并注入 final 到父会话
+  那么 注入的 [subagent result] 含完整（或按 1000-token 预算截断的）内容而非空
+  并且 事件流 TextDelta 与注入 final 合计 ≤ 1000 token 预算（不双计）
+
+场景: 纯 tool 无文本 → final 独立回退预算可达
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
+  假设 子代理某轮仅发出 tool 调用、无文本 delta
+  当 注入 final（回退路径）
+  那么 final 经独立预算仍完整到达（不被同预算先前事件耗尽而清空）
+
+场景: 每字节一次守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_result_budget_charges_bytes_once
+    层级: 单元
+  当 同一文本先后经 cap_events（其 TextDelta）与 final 注入
+  那么 总消耗 ≤ 该文本单次 token 计费（不对同一字节双扣）
+
+场景: 026 结果封顶零回归
+  测试:
+    过滤: test_result_capped_1000
+    层级: 单元
+  当 5000 字符拉丁输入经 ResultBudget 处理
+  那么 截断到约定 token 帽对应长度（拉丁 4 字符/token 语义不变）
+
+<!-- 来源: shadow-097-m3-subagent-result-budget -->
+### Rule: cjk-weighted-budget — 预算按 CJK 加权 token 计费
+
+场景: CJK 子代理结果不 4× 欠收（critical）
+  标签: critical
+  测试:
+    过滤: test_cjk_result_budget_weighted
+    层级: 单元
+  假设 一个产出 3600 汉字（≈3600 token）的子代理
+  当 其事件流与 final 经 ResultBudget 处理
+  那么 注入父会话的合计 ≤ 1000 token 预算（按 CJK 1 token/字截断）
+  而不是 3600 字符全量注入
+
+场景: 拉丁输入预算语义零回归（critical）
+  标签: critical
+  测试:
+    过滤: test_latin_result_budget_unchanged
+    层级: 单元
+  当 5000 字符纯拉丁输入经 ResultBudget 处理
+  那么 截断行为与原 chars/4（3600 字符=900 token）语义一致
+  （CJK 加权对非 CJK 输入不可见）
+
+场景: 截断不切断多字节字符
+  测试:
+    过滤: test_truncation_stays_on_char_boundary
+    层级: 单元
+  假设 含 CJK/emoji/组合字符的文本
+  当 take 截断到剩余预算
+  那么 结果始终为合法 UTF-8（字符边界处切断，不产生孤立 continuation byte）
+
+<!-- 来源: shadow-098-m3-compaction-summary-cap-enforcement -->
+### Rule: truncate-cjk-weighted — 摘要截断按 estimate_tokens 加权口径执行
+
+场景: 纯 CJK 摘要截断到 cap（critical）
+  标签: critical
+  测试:
+    过滤: test_truncate_tokens_cjk_capped
+    层级: 单元
+  假设 一个 `"中".repeat(80_000)` 的纯 CJK 文本（≈80_000 token，旧口径 20k 帽全量
+    进入）
+  当 truncate_tokens(text, 20_000)
+  那么 结果 ≤ 20_000 字符（≈20_000 token，CJK 1 字/token）
+  并且 estimate_tokens(截断结果) ≤ 20_000
+  （不再 80_000 token 全量进入，cap 在 CJK 下真实生效）
+
+场景: 拉丁输入截断零回归（critical）
+  标签: critical
+  测试:
+    过滤: test_truncate_tokens_latin_unchanged
+    层级: 单元
+  当 纯拉丁文本经 truncate_tokens(text, cap)
+  那么 截断长度与旧 `cap*4` 字符规则完全相同（CJK 加权对非 CJK 不可见）
+
+场景: 截断不切断多字节字符
+  测试:
+    过滤: test_truncate_tokens_char_boundary
+    层级: 单元
+  假设 含 CJK/emoji 的文本
+  当 truncate_tokens 截断
+  那么 结果为合法 UTF-8（字符边界截断）
+
+<!-- 来源: shadow-098-m3-compaction-summary-cap-enforcement -->
+### Rule: session-memory-applies-cap — session-memory 与 full 策略上限一致
+
+场景: session-memory 摘要施加 SUMMARY_CAP_TOKENS（critical）
+  标签: critical
+  测试:
+    过滤: test_session_memory_summary_capped
+    层级: 单元
+  假设 磁盘 summary.md 远大于 20k token（如 500k 字节拉丁文本）
+  当 compact() 走 session-memory 策略
+  那么 进入上下文的 summary ≤ 20_000 token（按 estimate_tokens 计量）
+  而不是整份 500k 原样携带（压缩后上下文 > 压缩前）
+
+场景: 最小保真门在截断前判定
+  测试:
+    过滤: test_session_memory_min_gate_before_truncate
+    层级: 单元
+  假设 磁盘 summary 超最小保真门（≥10k / ≥5 行）但内容可超 cap
+  当 compact() 判定采用 session-memory
+  那么 因超最小门而被采用，且随后截断到 cap
+  （保真门与上限是两个正交判定，顺序为先门后 cap）
+
+场景: session-memory cap 一致性守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_session_memory_and_full_share_cap
+    层级: 单元
+  当 同一超 cap 摘要分别经 session-memory 与 full 策略
+  那么 两策略进上下文的 summary token 均 ≤ SUMMARY_CAP_TOKENS
+  （两分支上限一致，不出现一个截断一个不截断）
+
+<!-- 来源: shadow-098-m3-compaction-summary-cap-enforcement -->
+### Rule: compact-cap-single-source — 摘要 cap 单源
+
+场景: compaction 仅摘要帽一处独立 20k 字面量（critical）
+  标签: critical
+  测试:
+    过滤: test_compaction_cap_single_source
+    层级: 单元
+  当 结构守卫扫描 compaction 非测试源码
+  那么 与 SUMMARY_CAP_TOKENS 分离的第二处独立 `20_000` 摘要 cap 字面量不存在
+  （172 的 `COMPACT_KEEP_TOKENS` 是保留预算的语义槽、非摘要帽，其与摘要帽
+  合计受 173 的 COMPACT_BASE_MAX_TOKENS 上限约束——两常量各钉各的语义，
+  守卫允许恰好两处且必须各自出现在具名 const 定义行，防第三处漂移）
+
+场景: 摘要 cap 20k 零回归
+  测试:
+    过滤: test_summary_cap_20k
+    层级: 单元
+  当 200 轮拉丁长会话经 compact()
+  那么 摘要 token ≤ SUMMARY_CAP_TOKENS（按 estimate_tokens 计量）
+
+<!-- 来源: shadow-099-m3-role-alternation-after-failure -->
+### Rule: failure-injects-assistant — 失败轮次注入 assistant 错误消息维持交替
+
+场景: provider 失败后下轮 user 上方有 assistant（critical）
+  标签: critical
+  测试:
+    过滤: test_failed_turn_injects_assistant_error_message
+    层级: 集成
+  假设 一个必失败的 provider（第 1 轮返回 provider 错误）
+  当 第 1 轮 run_turn 失败，随后第 2 轮 inject(user) 并 run_turn
+  那么 第 2 轮请求的 messages 中 user(B) 之前存在一条 role=assistant 文本消息
+  并且 该 assistant 消息内容含失败描述
+  （无 `[user, user]` 相邻）
+
+场景: EmptyResponse 也注入（critical）
+  标签: critical
+  测试:
+    过滤: test_empty_response_injects_assistant
+    层级: 单元
+  假设 一个返回空流（无文本无工具）的 provider
+  当 该轮 run_turn
+  那么 注入 assistant 错误消息（EmptyResponse 亦为失败态）
+
+（修订 2026-08-23：原「ToolIterationsExhausted 注入」场景随迭代硬帽机制整体删除——耗尽错误不复存在，
+注入路径由其余失败态覆盖；见修复合约 shadow-143。）
+
+<!-- 来源: shadow-099-m3-role-alternation-after-failure -->
+### Rule: no-inject-guard — 取消/超时路径不注入
+
+场景: Cancelled / whole-turn 超时不注入
+  测试:
+    过滤: test_cancel_and_timeout_do_not_inject_assistant
+    层级: 单元
+  当 外部 cancel 或 whole-turn 超时终止 drive_turn
+  那么 messages 不被追加 assistant 错误占位
+  （drive_turn future 被 drop 不执行到注入点；注入路径仅覆盖 drive_turn 内可达的
+  失败返回）
+<!-- lint-ack: external-io-error-strength — Cancelled/whole-turn 超时是调度层取消语义（future drop）而非传输 I/O 失败，行为钉定在 drive_turn 注入点，假 provider 即真实 seam -->
+
+<!-- 来源: shadow-099-m3-role-alternation-after-failure -->
+### Rule: dedup-and-sent — 注入去重且标记 sent
+
+场景: drive_turn 注入去重
+  测试:
+    过滤: test_failure_injection_deduplicated
+    层级: 单元
+  假设 drive_turn 在注入点被多次触发（防御重入）
+  当 注入 assistant 错误消息
+  那么 末条已是同轮注入的占位时不重复追加
+
+场景: 注入消息标记 sent 进入下一轮请求
+  测试:
+    过滤: test_injected_assistant_marked_sent
+    层级: 单元
+  当 失败注入后检查 MessageStore 状态
+  那么 注入的 assistant 消息已被标记 sent（005 不变性：进入下一轮 wire 前缀）
+
+<!-- 来源: shadow-102-m3-compaction-production-trigger -->
+### Rule: auto-compaction-trigger — 自动压缩在生产轮次触发
+
+场景: 超阈值上下文自动压缩（critical）
+  标签: critical
+  测试:
+    过滤: test_auto_compaction_fires_in_turn
+    层级: 集成
+  假设 一个估算 token 超 autocompact_threshold 的会话与注入的 default Compactor
+  当 run_turn 起始驱动
+  那么 先跑一次 compact()，messages 被压缩摘要替换
+  并且 产生 Compaction 事件与 post-compact 标记（下一轮排除出稳态窗）
+
+场景: 单轮一次压缩上限
+  测试:
+    过滤: test_auto_compaction_once_per_turn
+    层级: 单元
+  假设 超阈值且压缩后摘要仍高于阈值
+  当 同轮自动压缩
+  那么 仅压缩一次（不重复压同轮，避免无界循环）
+
+场景: 压缩失败尽力而为不中止轮
+  测试:
+    过滤: test_auto_compaction_busy_skips_not_aborts
+    层级: 单元
+  当 Compactor mutex 忙（Busy）或摘要生成失败
+  那么 跳过自动压缩，正式 provider 请求继续（不中止整轮）
+
+<!-- 来源: shadow-102-m3-compaction-production-trigger -->
+### Rule: micro-compaction-trigger — 时间基微压缩在生产触发
+
+场景: 空闲超时微压缩触发（critical）
+  标签: critical
+  测试:
+    过滤: test_micro_compaction_fires_in_turn
+    层级: 集成
+  假设 最后 assistant 消息在 TIME_BASED_IDLE 之前且注入的 Compactor
+  当 run_turn 起始驱动
+  那么 先跑 micro_compact 用其 messages 替换会话并标记 post-compact
+  并且 丢弃陈旧轮尾、保留最新交换（027 语义）
+
+场景: 微压缩短路自动压缩
+  测试:
+    过滤: test_micro_compaction_short_circuits_auto
+    层级: 单元
+  当 微压缩已触发（返回 Some）
+  那么 同轮不再跑自动压缩（顺序：微压缩先行并短路）
+
+场景: 微压缩孤儿工具结果守卫
+  测试:
+    过滤: test_micro_compaction_never_orphans_tool_results
+    层级: 集成
+  当 时间基微压缩在工具交换边界触发
+  那么 不产生孤儿 tool_result（027 既有守卫在生产驱动下同样成立）
+
+<!-- 来源: shadow-102-m3-compaction-production-trigger -->
+### Rule: ordering-and-reuse — 驱动顺序与装配单点
+
+场景: 装配经 CLI 共享单点
+  测试:
+    过滤: test_build_agent_wires_compactor
+    层级: 单元
+  当 审查 CLI build_agent
+  那么 三模式经同一装配点把 Compactor 注入 AgentLoop（与 subagent 装配同点，
+    不存在第三处零散注入）
+
+场景: 027 既有压缩场景零回归
+  测试:
+    过滤: test_auto_compaction_trigger
+    层级: 单元
+  当 027 既有压缩/微压缩场景执行
+  那么 原语义原样通过（驱动为新层，不改变压缩算术语义）

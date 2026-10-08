@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-099-m3-role-alternation-after-failure"
 inherits: project
-tags: [m3, review-fix, core, anthropic, class-level, reference]
+tags: [m3, review-fix, core, anthropic, class-level, reference, done]
 depends: [shadow-098-m3-compaction-summary-cap-enforcement]
 estimate: 1d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene"
 inherits: project
-tags: [m3, review-fix, provider, core, class-level]
+tags: [m3, review-fix, provider, core, class-level, done]
 depends: [shadow-091-m3-anthropic-reliability-symmetry]
 estimate: 1d
 ---

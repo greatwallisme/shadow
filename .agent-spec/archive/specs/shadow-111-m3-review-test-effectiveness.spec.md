@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-111-m3-review-test-effectiveness"
 inherits: project
-tags: [m3, review-fix, test, class-level, test-effectiveness]
+tags: [m3, review-fix, test, class-level, test-effectiveness, done]
 depends: [shadow-102-m3-compaction-production-trigger, shadow-100-m3-anthropic-resilience, shadow-101-m3-subagent-production-wiring]
 estimate: 1d
 ---

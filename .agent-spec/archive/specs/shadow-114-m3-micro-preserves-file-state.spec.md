@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-114-m3-micro-preserves-file-state"
 inherits: project
-tags: [m3, review-fix, core, compaction, class-level, file-state]
+tags: [m3, review-fix, core, compaction, class-level, file-state, done]
 depends: [shadow-104-m3-auto-compaction-preserves-unsent-user, shadow-110-m3-compaction-inputs-production-wiring]
 estimate: 0.5d
 ---

@@ -195,3 +195,94 @@ tags: [capability]
   当 扫描 shadow-memory 与消费面生产段
   那么 DreamPass::run / absolutize_dates / replace_case_insensitive 定义
   与调用不存在（零双轨）
+
+<!-- 来源: shadow-103-m3-memory-hardening-and-dead-surface -->
+### Rule: topic-name-sanitize — 记忆条目名防路径穿越
+
+场景: name 含路径分隔符被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_memory_name_rejects_path_traversal
+    层级: 单元
+  假设 entry.name = "../evil" 或 "./x" 或含 "\\" 或含 "/" 或为 ".."
+  当 append 该 entry
+  那么 返回错误或跳过（绝不写入 store 目录之外）
+  并且 store 目录内不出现穿越落点文件
+
+场景: append 与 dream 两写路径同源消毒（critical）
+  标签: critical
+  测试:
+    过滤: test_memory_dream_phase_sanitizes_names_too
+    层级: 单元
+  当 DreamPass::run_phases 处理含非法名的 entry
+  那么 与 append 使用同一消毒函数（不在两处各写一套）
+  并且 不越界写入
+
+> **2026-09-02 修订注记（shadow-180）**：纯代码 DreamPass 退役后，本场景
+> 不变量迁移到 LLM 反思 pass 的确定性 settle 后置步——LLM 产出经
+> `safe_topic_name` 全量校验（同源消毒）后才落盘，非法名中止整个 settle
+> 且零部分写。消毒单源与「不越界写入」承诺原样延续，载体随实现迁移。
+
+场景: 合法 name 消毒透明
+  测试:
+    过滤: test_memory_legal_name_passthrough
+    层级: 单元
+  假设 name = "memory-project" 或 "shadow-m3-review"
+  当 append 处理
+  那么 name 未被误改，写入预期路径（消毒只防穿越，不改写合法名）
+
+场景: 消毒函数单一来源守卫
+  测试:
+    过滤: test_memory_sanitize_single_source
+    层级: 单元
+  当 结构守卫扫描 memory 非测试源码
+  那么 写路径中出现在路径拼接前的消毒逻辑仅一处（safe_topic_name），不存在第二处
+    `dir.join(format!("{}.md", ...))` 直连 name
+
+<!-- 来源: shadow-103-m3-memory-hardening-and-dead-surface -->
+### Rule: summary-cap-single-source — anthropic 摘要 cap 单源收敛
+
+场景: anthropic 无独立摘要 cap 常量（critical）
+  标签: critical
+  测试:
+    过滤: test_no_anthropic_independent_summary_cap
+    层级: 单元
+  当 结构守卫扫描 anthropic 非测试源码
+  那么 不存在独立 `SUMMARY_TOKEN_CAP` 20_000 常量（或不含独立 20_000 摘要 cap
+    字面量）
+  并且 摘要 cap 以 shadow-core `compaction::SUMMARY_CAP_TOKENS`（或经
+    shadow-protocol 共享常量）为单源
+
+场景: 输出上限与摘要上限分离保留
+  测试:
+    过滤: test_max_tokens_default_semantic_split
+    层级: 单元
+  当 028 既有 max_tokens 分离守卫场景执行（2026-08-23 由 shadow-144 重构落地面：
+  解析链取代独立兜底常量，分离纪律不变）
+  那么 session 输出上限不与摘要 cap 共享来源（无 unwrap_or(SUMMARY_*) 形态）
+
+<!-- 来源: shadow-103-m3-memory-hardening-and-dead-surface -->
+### Rule: dead-surface — 零消费者 API 删除且防回潮
+
+场景: is_warmed_up 无消费者已删（critical）
+  标签: critical
+  测试:
+    过滤: test_is_warmed_up_removed
+    层级: 单元
+  当 grep 确认 is_warmed_up / latch_snapshot 零生产消费者
+  那么 两符号从 anthropic 源码删除
+  并且 结构守卫断言两符号不回流（防回潮）
+
+场景: warmup_status 可观测面保留
+  测试:
+    过滤: test_warmup_status_observable
+    层级: 单元
+  当 需要读取预热状态
+  那么 warmup_status() 仍可用（公共可观测面，非死面）
+
+场景: 025/028 零回归
+  测试:
+    过滤: test_append_and_index
+    层级: 单元
+  当 memory 与 anthropic 既有场景执行
+  那么 原语义原样通过（断言引用 is_warmed_up 处改为 warmup_status 等价语义）

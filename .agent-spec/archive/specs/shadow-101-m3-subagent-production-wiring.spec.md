@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-101-m3-subagent-production-wiring"
 inherits: project
-tags: [m3, review-fix, core, cli, subagent, class-level, wiring]
+tags: [m3, review-fix, core, cli, subagent, class-level, wiring, done]
 depends: [shadow-100-m3-anthropic-resilience]
 estimate: 2d
 ---

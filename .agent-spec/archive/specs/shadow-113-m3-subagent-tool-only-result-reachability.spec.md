@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-113-m3-subagent-tool-only-result-reachability"
 inherits: project
-tags: [m3, review-fix, core, subagent, class-level, budget]
+tags: [m3, review-fix, core, subagent, class-level, budget, done]
 depends: [shadow-105-m3-subagent-result-budget-fallback-discriminator, shadow-097-m3-subagent-result-budget]
 estimate: 1d
 ---

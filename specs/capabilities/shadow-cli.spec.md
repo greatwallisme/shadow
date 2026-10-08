@@ -1075,3 +1075,70 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 检查 run_compact_command（或等价入口）的签名与非测试调用点
   那么 签名含可变会话指针（&mut Option<String> 或等价回写通道），且每个非测试调用点
   在 fork 成功路径上回写 —— 源码级结构断言（沿 072 non_test.contains 手法）
+
+<!-- 来源: shadow-101-m3-subagent-production-wiring -->
+### Rule: subagent-cli-wiring — task 工具生产可调用注册的 subagent
+
+场景: 生产 `task` 工具调用注册定义成功（critical）
+  标签: critical
+  测试:
+    过滤: test_production_task_tool_invokes_subagent
+    层级: 集成
+  假设 一个经 CLI build_agent 装配的 AgentLoop（context.subagent 已附件）
+  当 模型调用 `task` 工具（prompt 触发注册的 general-purpose 定义）
+  那么 task 工具返回子代理结果而非 SubagentUnavailable
+  并且 子代理 subagent_start/subagent_stop 事件流入父会话事件流
+
+场景: 默认 spec 装配（critical）
+  标签: critical
+  测试:
+    过滤: test_default_subagent_spec_wired
+    层级: 单元
+  当 审查 CLI 接线点
+  那么 context.subagent 为 Some 且其内 SubagentRuntime 注册了 general-purpose
+    默认 spec（permission_mode、max_turns 等有生产合理默认）
+
+场景: 三模式共享接线单点
+  测试:
+    过滤: test_build_agent_shares_subagent_wiring
+    层级: 单元
+  当 审查 interactive/run/rpc 的 build_agent
+  那么 三模式经同一共享构建函数附件 context.subagent（不存在第三处零散附件）
+
+场景: 026 运行时零回归
+  测试:
+    过滤: test_task_spawns_by_name
+    层级: 单元
+  当 026 既有 spawn 场景执行
+  那么 子代理按名生成与结果封顶原样通过
+
+<!-- 来源: shadow-101-m3-subagent-production-wiring -->
+### Rule: bare-prompt-pass-through — TaskRunner 非对象 JSON 原样透传
+
+场景: 裸文本 prompt 原样透传（critical）
+  标签: critical
+  测试:
+    过滤: test_task_runner_bare_prompt_passthrough
+    层级: 单元
+  假设 prompt 为 `"hello world"`、`"42"`、`"[\"a\"]"` 之一（合法 JSON 字面量但
+    非对象）
+  当 TaskRunner.run 处理
+  那么 子代理收到的 prompt 为原字符串（含引号/括号，不被剥离）
+  并且 不按结构化 task 请求处理
+
+场景: 结构化 task 请求仍解析（critical）
+  标签: critical
+  测试:
+    过滤: test_task_runner_structured_obj_resolves
+    层级: 单元
+  假设 prompt 为 JSON 对象 `{"agent":"x","prompt":"do"}` 
+  当 TaskRunner.run 处理
+  那么 按 agent/prompt 结构化解析（既有语义保留）
+  并且 agent 缺失回退默认 spec、prompt 缺失回退原始字符串
+
+场景: 运行时零回归
+  测试:
+    过滤: test_task_runner_caps_and_events
+    层级: 单元
+  当 026 既有 runner 场景执行
+  那么 结果封顶与事件缓冲原样通过

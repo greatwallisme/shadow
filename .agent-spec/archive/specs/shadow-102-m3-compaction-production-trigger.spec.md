@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-102-m3-compaction-production-trigger"
 inherits: project
-tags: [m3, review-fix, core, cli, compaction, class-level, wiring]
+tags: [m3, review-fix, core, cli, compaction, class-level, wiring, done]
 depends: [shadow-101-m3-subagent-production-wiring]
 estimate: 2d
 ---

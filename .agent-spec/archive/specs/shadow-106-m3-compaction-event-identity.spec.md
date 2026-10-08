@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-106-m3-compaction-event-identity"
 inherits: project
-tags: [m3, review-fix, core, protocol, compaction, class-level, event-identity]
+tags: [m3, review-fix, core, protocol, compaction, class-level, event-identity, done]
 depends: [shadow-102-m3-compaction-production-trigger]
 estimate: 1d
 ---

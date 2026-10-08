@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-098-m3-compaction-summary-cap-enforcement"
 inherits: project
-tags: [m3, review-fix, core, compaction, class-level]
+tags: [m3, review-fix, core, compaction, class-level, done]
 depends: [shadow-097-m3-subagent-result-budget]
 estimate: 2d
 ---

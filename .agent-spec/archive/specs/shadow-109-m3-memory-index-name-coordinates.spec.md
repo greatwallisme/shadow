@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-109-m3-memory-index-name-coordinates"
 inherits: project
-tags: [m3, review-fix, memory, class-level, single-source]
+tags: [m3, review-fix, memory, class-level, single-source, done]
 depends: [shadow-103-m3-memory-hardening-and-dead-surface]
 estimate: 0.5d
 ---

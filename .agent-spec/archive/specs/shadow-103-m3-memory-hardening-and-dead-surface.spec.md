@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-103-m3-memory-hardening-and-dead-surface"
 inherits: project
-tags: [m3, review-fix, memory, provider, class-level, cleanup]
+tags: [m3, review-fix, memory, provider, class-level, cleanup, done]
 depends: [shadow-102-m3-compaction-production-trigger]
 estimate: 1d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-100-m3-anthropic-resilience"
 inherits: project
-tags: [m3, review-fix, provider, anthropic, class-level]
+tags: [m3, review-fix, provider, anthropic, class-level, done]
 depends: [shadow-099-m3-role-alternation-after-failure]
 estimate: 2d
 ---

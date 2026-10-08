@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-108-m3-backoff-predicate-single-source"
 inherits: project
-tags: [m3, review-fix, provider, class-level, single-source]
+tags: [m3, review-fix, provider, class-level, single-source, done]
 depends: [shadow-100-m3-anthropic-resilience]
 estimate: 0.5d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-112-m3-role-alternation-timeout-chain"
 inherits: project
-tags: [m3, review-fix, core, class-level, role-alternation]
+tags: [m3, review-fix, core, class-level, role-alternation, done]
 depends: [shadow-107-m3-placeholder-dedup-any-assistant, shadow-099-m3-role-alternation-after-failure]
 estimate: 1d
 ---

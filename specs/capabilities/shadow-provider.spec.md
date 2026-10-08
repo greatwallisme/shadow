@@ -1343,3 +1343,274 @@ Core", system "[compacted session summary]
   当 build_body 构造请求
   那么 合并后的单条 user 消息内容块均无 cache_control
   并且 以合并后计数声明的布局不含消息级断点（布局声明与 wire 放置同一总体，无幻影断点）
+
+<!-- 来源: shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene -->
+### Rule: idle-message-constant-single-source — idle 错误词汇跨 crate 单源
+
+场景: 常量在生产侧消费（critical）
+  标签: critical
+  测试:
+    过滤: test_with_idle_timeout_uses_shared_constant
+    层级: 单元
+  假设 一个超时窗口内不产 chunk 的流
+  当 with_idle_timeout 包装该流并等待窗口耗尽
+  那么 产出的错误为 Upstream { status: 0 } 且 message 与
+  STREAM_IDLE_MESSAGE 常量字节相等
+  并且 shadow-provider 生产源码中该消息字面量仅出现在常量定义处（守卫扫描）
+
+场景: core 分类消费同一常量（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_idle_timeout_kind_is_timeout
+    层级: 集成
+  假设 044/091 建立的 idle 错误分类基线（HangingProvider 短 idle 窗口）
+  当 provider 层 idle 错误流入 drive_turn 错误处理
+  那么 终态错误事件的 kind 为 timeout
+  并且 agent/mod.rs 非测试源码中不存在 "stream idle timeout" 字面量
+  （匹配经 STREAM_IDLE_MESSAGE 符号引用，守卫扫描钉死）
+
+场景: idle 家族零回归
+  测试:
+    过滤: test_idle_timeout_family
+    层级: 单元
+  假设 084 建立的三适配器 idle 家族基线
+  当 家族测试执行
+  那么 三适配器 idle 错误族原样通过
+
+<!-- 来源: shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene -->
+### Rule: retry-loop-terminal-branch — 三适配器重试循环无伪造终分支
+
+场景: anthropic 循环耗尽上抛末次真实错误
+  测试:
+    过滤: test_anthropic_retries_exhausted_errors
+    层级: 集成
+    替身: 本地 TCP 全 429 端点
+  假设 全 429 端点与 max_retries = 1 的 anthropic provider 且循环耗尽时持有末次 429 错误
+  当 stream_chat 发起请求
+  那么 恰发 2 次请求（1 + 1 重试）且上抛的末次错误归入 RateLimited 族而非伪造的
+  Upstream 族合成错误
+
+场景: deepseek 循环终分支收敛零回归
+  测试:
+    过滤: test_max_retries_one_allows_one_retry
+    层级: 单元
+  假设 deepseek 重试基线
+  当 max_retries = 1 全失败场景执行
+  那么 恰发 2 次且错误为末次真实错误族
+
+场景: openai 循环终分支收敛零回归
+  测试:
+    过滤: test_openai_429_retries_with_backoff
+    层级: 单元
+  假设 openai 重试基线
+  当 429 后 200 场景执行
+  那么 重试后成功且退避序列不变
+
+场景: 三适配器无 retries-exhausted 字面量回潮
+  标签: critical
+  测试:
+    过滤: test_no_fabricated_retries_exhausted
+    层级: 单元
+  假设 伪造的重试耗尽合成错误字符串为已知字面量
+  当 守卫扫描三适配器非测试源码
+  那么 不存在该字面量
+  （循环耗尽路径上抛末次真实错误，无伪造分支）
+
+<!-- 来源: shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene -->
+### Rule: core-error-classification-hygiene — core 错误分类与注释如实
+
+场景: drive_turn 无不可达 TimedOut arm（critical）
+  标签: critical
+  测试:
+    过滤: test_drive_turn_match_arms_reachable
+    层级: 单元
+  当 守卫解析 agent/mod.rs 的 drive_turn 错误分类 match
+  那么 不含 LoopError::TimedOut 模式臂
+  并且 含 STREAM_IDLE_MESSAGE 引用臂与兜底 provider 臂
+
+场景: drive_turn 文档注释与结构守卫一致（critical）
+  标签: critical
+  测试:
+    过滤: test_drive_turn_doc_matches_091
+    层级: 单元
+  当 守卫扫描 agent/mod.rs 非测试源码的 drive_turn doc 注释
+  那么 不含 stream-idle fallback 表述
+  并且 含 idle 权威在 provider 层的表述（与 test_core_no_outer_stream_timeout
+  同向）
+
+场景: phase 超时路径零回归
+  测试:
+    过滤: test_phase_timeout_still_applies
+    层级: 单元
+  假设 091 迁移后的 provider 层 idle 窗口基线
+  当 挂起流超过 idle 窗口
+  那么 错误为 provider 层 Upstream idle 族（kind = timeout）
+
+<!-- 来源: shadow-096-m3-anthropic-tools-wire-translation -->
+### Rule: tools-translation-single-source — 工具表翻译单源且产物合法
+
+场景: 生产形状工具表翻译为 Anthropic wire 形状（critical）
+  标签: critical
+  测试:
+    过滤: test_translate_tools_production_shape
+    层级: 单元
+  假设 core `ToolRegistry::schema()` 产出的 OpenAI 形状数组
+    每条含 type/function.name/function.description/function.parameters
+  当 translate_tools 处理该数组
+  那么 输出每条为 `{ name, description, input_schema }`
+  并且 output_schema == 输入的 function.parameters
+  并且 输出不含 "type":"function" 包装键
+
+场景: skip_cache_write 变体工具 marker 落在翻译后形状（critical）
+  测试:
+    过滤: test_skip_cache_write_tools_translated_marker
+    层级: 单元
+  假设 CacheControlOptions { skip_cache_write: true }
+  当 build_body 处理生产形状工具表
+  那么 body["tools"] 为翻译后形状且最后一个工具带 cache_control
+  并且 该工具仍是 Anthropic 形状（含顶层 name 与 input_schema）
+
+场景: 畸形工具条目跳过降级不 panic
+  测试:
+    过滤: test_malformed_tool_entry_skipped
+    层级: 单元
+  假设 工具表中某条缺 function 或 function.name 为空
+  当 translate_tools 处理
+  那么 该条被跳过（不 panic、不透传）
+  并且 其余合法条目正常翻译
+
+<!-- 来源: shadow-096-m3-anthropic-tools-wire-translation -->
+### Rule: production-shape-fixture — 测试夹具用生产形状，掩盖面封闭
+
+场景: request() 夹具改为 core 生产形状（critical）
+  标签: critical
+  测试:
+    过滤: test_request_fixture_is_production_shape
+    层级: 单元
+  当 审查 anthropic tests.rs 的 request() 工具夹具
+  那么 该夹具为 OpenAI 形状 `{ "type":"function", "function":{ ... } }`
+  （与 ToolRegistry::schema 产物同形）
+  并且 不存在手写 Anthropic 形状顶层 `input_schema` 的夹具
+
+场景: 断言 wire 无 function 包装键（critical）
+  标签: critical
+  测试:
+    过滤: test_wire_tools_no_function_wrapper
+    层级: 单元
+  假设 生产形状工具表
+  当 build_body 输出 body["tools"]
+  那么 body.to_string() 不含 `"type":"function"`
+  并且 每条含顶层 "name" 与 "input_schema" 键
+
+<!-- 来源: shadow-096-m3-anthropic-tools-wire-translation -->
+### Rule: end-to-end-wire-shape — 工具 wire 端到端守卫
+
+场景: ToolRegistry → build_request → build_body 全链合法（critical）
+  标签: critical
+  测试:
+    过滤: test_end_to_end_anthropic_wire_tools
+    层级: 集成
+  假设 一个含 read/edit/bash 的内置 ToolRegistry（生产注册）
+  当 以该 registry 构建 request（其 tools 为 core 生产形状）并经 anthropic build_body
+  那么 body["tools"] 每条为 Anthropic 形状且不含 function 包装
+  并且 所有工具名可被 Messages API 工具校验通过（name 非空、input_schema 为对象）
+
+场景: 028 工具场景零回归
+  测试:
+    过滤: test_tools_breakpoint_on_last_tool
+    层级: 单元
+  当 028 既有工具 marker 场景执行
+  那么 工具 marker 位置与形状断言原样通过（夹具改生产形状后语义不变）
+
+<!-- 来源: shadow-100-m3-anthropic-resilience -->
+### Rule: warmup-prefix-preservation — warm-up 保留消息级 marker 且 wire 合法
+
+场景: 多非系统消息的 warm-up 保留 marker 前缀（critical）
+  标签: critical
+  测试:
+    过滤: test_warmup_preserves_message_marker_prefix
+    层级: 单元
+  假设 一 3 条非系统消息会话（user1, assistant, user2 且 marker 在最后消息）
+  当 warm_up 构建请求并截断 messages
+  那么 截断后的 messages 保留消息级 marker（或其覆盖前缀）
+  并且 该请求 wire 形状合法（可通过 body 校验端点 200）
+
+场景: tool-优先会话 warm-up 不 400（critical）
+  标签: critical
+  测试:
+    过滤: test_warmup_tool_first_conversation_not_400
+    层级: 单元
+  假设 resume 出 `[system, assistant(tool_use), tool]` 形状
+  当 warm_up 构建请求
+  那么 不发送含孤立 tool_result 的非法请求（tool_result 前必配 tool_use）
+  并且 warm-up 降级为系统+工具前缀预热（或合法消息级前缀），不进入 Failed
+    （避免下轮仍全 miss）
+
+场景: 无合法前缀时 warm-up 降级不 400
+  测试:
+    过滤: test_warmup_no_legal_prefix_degrades
+    层级: 单元
+  假设 会话无任何可保留的合法文本前缀
+  当 warm_up
+  那么 不发送非法请求，warm-up 降级（回退不预热），不 panic
+
+<!-- 来源: shadow-100-m3-anthropic-resilience -->
+### Rule: circuit-breaker — anthropic 与另两适配器熔断器对称
+
+场景: break 后快败（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_breaker_opens_and_fast_fails
+    层级: 单元
+  当 连续失败达阈值使 breaker 打开
+  那么 后续 stream_chat 立即返回 CircuitOpen（不发起网络请求）
+
+场景: 永久客户端错误不记 failure（critical）
+  标签: critical
+  测试:
+    过滤: test_anthropic_auth_error_does_not_trip_breaker
+    层级: 单元
+  当 Auth（invalid API key）错误发生
+  那么 不调用 record_failure（与 openai/deepseek 同 discipline）
+  并且 is_retryable(Auth) == false 不重试
+
+场景: 成功恢复 breaker
+  测试:
+    过滤: test_anthropic_breaker_recovers_on_success
+    层级: 单元
+  当 失败后一次成功
+  那么 调用 record_success，breaker 状态向关闭收敛
+
+场景: warm_up 不参与熔断器
+  测试:
+    过滤: test_warmup_not_breaker_gated
+    层级: 单元
+  当 warm_up 在 breaker 打开时被调用
+  那么 仍尽力发送（不被 CircuitOpen 快败拦截）
+
+<!-- 来源: shadow-100-m3-anthropic-resilience -->
+### Rule: concurrent-warmup-exclusion — 并发首请求仅一次预热
+
+场景: 并发首请求只发一个 warm-up（critical）
+  标签: critical
+  测试:
+    过滤: test_concurrent_first_requests_single_warmup
+    层级: 单元
+  当 两线程同时首调 stream_chat
+  那么 至多一个除 thinking 外的 warm-up 请求发出
+  并且 未拿到预热权的调用方跳过（不重复 max_tokens:0）
+
+场景: Warming 中间态不重复触发
+  测试:
+    过滤: test_warming_state_no_retrigger
+    层级: 单元
+  假设 warm-up 进行中（Warming 中间态）
+  当 另一首请求到达
+  那么 不触发第二个 warm-up（视同未完成但已占用）
+
+场景: 091/094 warm-up 零回归
+  测试:
+    过滤: test_warmup_passes_strict_endpoint
+    层级: 集成
+  当 064 strict-endpoint 场景执行
+  那么 warm-up 通过 body 校验端点 200 且真实请求正常流式

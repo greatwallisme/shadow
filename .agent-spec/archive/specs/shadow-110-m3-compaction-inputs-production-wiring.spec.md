@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-110-m3-compaction-inputs-production-wiring"
 inherits: project
-tags: [m3, review-fix, cli, sdk, core, class-level, wiring]
+tags: [m3, review-fix, cli, sdk, core, class-level, wiring, done]
 depends: [shadow-102-m3-compaction-production-trigger, shadow-101-m3-subagent-production-wiring]
 estimate: 2d
 ---

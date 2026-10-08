@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-097-m3-subagent-result-budget"
 inherits: project
-tags: [m3, review-fix, core, subagent, class-level]
+tags: [m3, review-fix, core, subagent, class-level, done]
 depends: [shadow-096-m3-anthropic-tools-wire-translation]
 estimate: 2d
 ---
