@@ -1,7 +1,7 @@
 spec: task
 name: "TUI 回合运行中排队输入（P1）"
 inherits: project
-tags: [tui, cli, input, queue]
+tags: [tui, cli, input, queue, done]
 depends: [shadow-197-interrupt-responsiveness, shadow-131-m4-tui-visual-overhaul, shadow-176-m4-tui-render-discipline, shadow-141-m4-tui-bang-shell-exec]
 estimate: 2d
 ---

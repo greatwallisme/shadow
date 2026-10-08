@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-218-glob-ignore-semantics"
 inherits: project
-tags: [fix, core, tooling, glob, search]
+tags: [fix, core, tooling, glob, search, done]
 depends: [shadow-157-m4-grep-ripgrep-kernel]
 estimate: 0.5d
 ---

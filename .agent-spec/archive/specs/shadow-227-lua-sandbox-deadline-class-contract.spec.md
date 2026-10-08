@@ -1,7 +1,7 @@
 spec: task
 name: "Lua 沙箱 deadline 类级合约与宿主暴露面加固（077 同形态）"
 inherits: project
-tags: [lua, sandbox, security, class-level, wire-v27, hardening]
+tags: [lua, sandbox, security, class-level, wire-v27, hardening, done]
 depends: [shadow-015-lua-runtime, shadow-016-lua-stdlib, shadow-077-m2-lua-plugin-trust-hardening, shadow-164-m4-lua-agents-flags-extension-wiring]
 estimate: 3d
 ---

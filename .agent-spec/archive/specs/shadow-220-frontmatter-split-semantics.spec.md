@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-220-frontmatter-split-semantics"
 inherits: project
-tags: [fix, robustness, single-source, frontmatter, contract]
+tags: [fix, robustness, single-source, frontmatter, contract, done]
 depends: [shadow-017-skills, shadow-018-agents, shadow-025-auto-memory]
 estimate: 0.5d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-231-serve-ws-control-face"
 inherits: project
-tags: [server, webui, control-plane, review-fix]
+tags: [server, webui, control-plane, review-fix, done]
 depends:
   - shadow-162-m4-serve-real-execution-chain
   - shadow-153-m4-permission-ask-approval-gate

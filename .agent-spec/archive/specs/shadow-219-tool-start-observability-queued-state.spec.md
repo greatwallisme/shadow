@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-219-tool-start-observability-queued-state"
 inherits: project
-tags: [feature, protocol, core, tui, contract, observability]
+tags: [feature, protocol, core, tui, contract, observability, done]
 depends: [shadow-216-stream-idle-retry-and-window-raise, shadow-151-m4-timeline-merge-tool-visibility, shadow-067-m1r7-interrupt-behavior]
 estimate: 1d
 ---

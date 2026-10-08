@@ -39,6 +39,18 @@ fn workspace_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("../../"), Path::to_path_buf)
 }
 
+/// Read a contract spec from its active location (`specs/`) or, after the M3
+/// capability migration archived it, from the archive. Guards that pin
+/// revision-note prose must keep reading the text wherever it lives.
+fn read_spec_anywhere(root: &Path, name: &str) -> String {
+    ["specs", ".agent-spec/archive/specs"]
+        .iter()
+        .find_map(|dir| {
+            std::fs::read_to_string(root.join(dir).join(format!("{name}.spec.md"))).ok()
+        })
+        .unwrap_or_else(|| panic!("{name}.spec.md readable (active or archived)"))
+}
+
 /// Production (non-test) source of one crate: every `.rs` under `src/`,
 /// truncated at its first line-level `#[cfg(test)]`.
 fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
@@ -2209,9 +2221,7 @@ fn test_prd_and_contract_notes_match_229_semantics() {
         "shadow-184-hooks-robustness-observability",
         "shadow-228-hot-reload-wiring",
     ] {
-        let path = root.join("specs").join(format!("{name}.spec.md"));
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+        let text = read_spec_anywhere(&root, name);
         // Whitespace-flattened match: the revision marker must survive any
         // line wrap the prose takes (a hard-wrapped needle is a false red).
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2251,9 +2261,7 @@ fn test_prd_and_inventory_notes_match_230_semantics() {
         "the roadmap batch stays honestly unimplemented"
     );
     for name in ["shadow-013-hooks-system", "shadow-228-hot-reload-wiring"] {
-        let path = root.join("specs").join(format!("{name}.spec.md"));
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
+        let text = read_spec_anywhere(&root, name);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains("2026-10-02 合约 230 修订"),

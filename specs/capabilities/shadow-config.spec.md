@@ -512,3 +512,333 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
     层级: 单元
   当 grep 生产代码调用 SecurityKeyPolicy
   那么 至少一处生产消费（config layers 或等价路径）
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-manual — 手动 /reload 全量触达
+
+场景: /reload 重扫 skills 与 agents 并重建提示层（critical）
+  标签: critical
+  测试:
+    过滤: test_reload_command_rebuilds_skill_and_agent_layers
+    层级: 集成
+  假设 运行中的交互会话（装配期快照了 skills 与 agents）
+  当 磁盘上新增一个 skill 与修改一个 agent 定义后提交 /reload
+  那么 命令输出变更摘要含 1 added 与 1 modified
+    并且 下一轮请求的系统提示含新 skill 行与新 agent 行
+
+场景: /reload 重建权限模型即时生效
+  测试:
+    过滤: test_reload_rebuilds_permission_model
+    层级: 单元
+  假设 shadow.toml 的权限键在会话启动后被修改
+  当 提交 /reload
+  那么 下一次权限决策按新规则裁决
+    并且 会话内 `PolicyGate` 持有的是重建后的模型
+
+场景: /reload 更新 hooks 配置快照
+  测试:
+    过滤: test_reload_updates_hooks_snapshot
+    层级: 单元
+  假设 shadow.toml 的 hooks 段在会话启动后被修改
+  当 提交 /reload
+  那么 重载后触发的生命周期事件按新 hooks 配置派发
+
+场景: Command 类保留为原语面（2026-10-01 取证修订）
+  测试:
+    过滤: test_command_kind_reserved_as_primitive
+    层级: 单元
+  假设 reload 原语层
+  当 一条 Command 类变更进入 ReloadReport
+  那么 其分类为 HotReload 且摘要行可载
+    并且 本轮不接线文件重扫（见排除范围）
+
+场景: /reload 零变更出零摘要
+  测试:
+    过滤: test_reload_no_changes_reports_zero
+    层级: 集成
+  假设 磁盘与装配基线一致
+  当 提交 /reload
+  那么 摘要各类计数为零且提示层不重建（前缀指纹不变）
+
+场景: 无效 skill 或 agent 变更拒绝整类重载
+  测试:
+    过滤: test_reload_rejects_invalid_definition
+    层级: 集成
+  假设 磁盘上存在一个缺 description 的 skill 候选
+  当 提交 /reload
+  那么 错误行进摘要且 skills 层与 gate entries 保持旧定义
+    并且 会话继续可用
+
+场景: 破损 shadow.toml 拒绝配置类重载
+  测试:
+    过滤: test_reload_broken_config_keeps_old_config
+    层级: 单元
+  假设 shadow.toml 在会话启动后被改成非法 TOML
+  当 提交 /reload
+  那么 权限模型、hooks 快照、settings 均保持旧值
+    并且 错误行进摘要且 skills/agents 重扫不受影响
+
+场景: Restart 作用域键只报告不应用
+  测试:
+    过滤: test_reload_reports_restart_scope_keys
+    层级: 单元
+  假设 shadow.toml 的 provider 凭据或 sandbox 键被修改
+  当 提交 /reload
+  那么 摘要标出这些键为 requires-restart
+    并且 provider 与沙箱实例保持原样
+
+场景: T0 帧面 /reload 出 usage 契约
+  测试:
+    过滤: test_reload_t0_reports_usage_contract
+    层级: 单元
+  假设 非交互 dispatcher（T0 帧面）
+  当 提交 /reload
+  那么 返回 usage 契约文本且不触发重载（/effort /rewind 同形）
+
+场景: /reload 回写 live layers 快照
+  测试:
+    过滤: test_reload_writeback_updates_layers_snapshot
+    层级: 单元
+  假设 应用回合补丁了 skills/agents listing（prompt_changed）
+  当 `ReloadOutcome` 返回、调用面回写
+  那么 live layers 快照持补丁后清单（后续 `rebuild_prompt_for_late_toolset`
+    消费者读到新清单，不再回退装配期值）
+
+场景: 热重载换装后工具名告警
+  测试:
+    过滤: test_reload_agents_swap_reports_tool_warnings
+    层级: 集成
+  假设 注册表无 `nosuchtool` 且磁盘 agent 定义声明 `tools: [nosuchtool]`
+  当 /reload agents 换装臂执行（换装后重跑工具名核验）
+  那么 换装生效且 outcome 警告含 AG-3 工具名核验告警（与启动面同词汇单源）
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-auto — watcher 自动应用（非安全面）
+
+场景: watcher 自动应用 skills 变更（critical）
+  标签: critical
+  测试:
+    过滤: test_watcher_auto_applies_skill_change
+    层级: 集成
+  假设 交互会话武装了非 debug 门控的 watcher
+  当 磁盘上修改一个 skill 文件并越过稳定阈值
+  那么 提示层与 gate entries 自动重建且下一轮请求携带新 listing
+    并且 TUI 通知行出变更摘要
+
+场景: watcher 自动应用 agents 变更下次 spawn 生效
+  测试:
+    过滤: test_watcher_auto_applies_agent_change
+    层级: 集成
+  假设 交互会话武装了 watcher
+  当 磁盘上修改一个 agent 定义并越过稳定阈值
+  那么 下次 spawn 用新定义
+    并且 `available_agents` 提示层重建
+
+场景: watcher 永不自动应用权限键与 settings
+  测试:
+    过滤: test_watcher_never_auto_applies_privilege_keys
+    层级: 集成
+  假设 交互会话武装了 watcher
+  当 磁盘上修改 shadow.toml 的权限键并越过稳定阈值
+  那么 `PolicyGate` 持有的模型保持装配期原样
+    并且 出「/reload 以应用」提示行（权限应用只走手动）
+
+场景: 进行中的子代理不被重载打断
+  测试:
+    过滤: test_reload_running_subagent_keeps_spec
+    层级: 单元
+  假设 一个子代理已按旧定义 spawn 且在运行中
+  当 重载替换了该名字的 agent 定义
+  那么 在跑子代理按旧定义完成（其 system_prompt 为 spawn 时副本）
+    并且 重载后同名 spawn 用新定义
+
+场景: rpc 模式武装同一 watcher
+  测试:
+    过滤: test_rpc_arms_reload_watcher_structural
+    层级: 集成
+  假设 rpc 装配面源码
+  当 检查 watcher 武装点
+  那么 rpc 与 interactive 走同一武装函数且不受 debug 门控
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-hook — config_change 生产者
+
+场景: config_change 钩子段启动放行
+  测试:
+    过滤: test_config_change_hook_section_accepted
+    层级: 单元
+  假设 shadow.toml 配置了 [hooks.config_change] 段
+  当 启动解析
+  那么 接受该段且不再报错（184 F2 拒绝语义退役）
+
+场景: 重载应用点派发 config_change
+  测试:
+    过滤: test_config_change_hook_fires_on_reload
+    层级: 单元
+  假设 会话配置了 config_change 命令钩子
+  当 /reload 完成应用
+  那么 钩子收到携带变更摘要的 payload（经 shadow-hooks runner，core 循环外）
+
+场景: config_change 钩子失败不阻塞重载应用
+  测试:
+    过滤: test_config_change_hook_failure_non_blocking
+    层级: 单元
+  假设 config_change 钩子命令必然失败
+  当 /reload 完成应用
+  那么 重载应用本身成功且失败行进摘要（184 F4 后台臂同形）
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-cache — 缓存归因与预热
+
+场景: 重载后前缀变更归因诚实
+  测试:
+    过滤: test_reload_prefix_change_attributed_honestly
+    层级: 单元
+  假设 重载改变了 skills 提示层
+  当 下一轮请求发生缓存失效
+  那么 归因为 system-prompt 变更而非 server-side eviction
+
+场景: Anthropic 预热触发且提示
+  测试:
+    过滤: test_reload_triggers_anthropic_warmup
+    层级: 单元
+  假设 provider 具备 `warm_up_supported` 能力且重载改变了前缀
+  当 重载应用完成
+  那么 后台预热以新前缀发起且出「缓存已重建」提示行
+    并且 不具备该能力的 provider 不预热也无提示行
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-retire — 独立命令退役
+
+场景: shadow reload 子命令退役
+  测试:
+    过滤: test_shadow_reload_subcommand_retired
+    层级: 单元
+  假设 cli 子命令表
+  当 检查 reload 面
+  那么 子命令与 `.shadow/reload-fingerprints.json` baseline 机制均已删除
+    并且 034 契约快照同步（若钉有该面）
+
+<!-- 来源: shadow-228-hot-reload-wiring -->
+### Rule: reload-review — 2026-10-02 评审清偿语义修正
+
+场景: agents 类 diff 不触及装配面内置 default spec
+  测试:
+    过滤: test_reload_agent_class_scoped_to_customs
+    层级: 集成
+  假设 生产装配的运行时目录表以内置 default spec 为头（无自定义 agent）
+  当 提交 /reload（磁盘零变更）
+  那么 摘要各类计数为零（default 不幻报 deleted）
+    并且 default spec 在 swap 后仍可解析、裸 task 兜底名不漂移
+    并且 新增一个 custom agent 的 reload 只报该 custom
+
+场景: 配置文件编辑唤醒 watcher 出提示行
+  测试:
+    过滤: test_watcher_signals_config_change_for_hint
+    层级: 集成
+  假设 交互会话武装了 watcher
+  当 磁盘上修改 shadow.toml 的权限键并越过稳定阈值
+  那么 watcher 信号驱动自动回合且出「/reload 以应用」提示行
+    并且 权限模型保持装配期原样（安全门不变）
+
+场景: watcher 谓词限项目树与两份配置文件
+  测试:
+    过滤: test_watcher_relevant_path
+    层级: 单元
+  假设 watcher 触发判定
+  当 全树任意位置的 SKILL.md 或 agents 目录外的 markdown 变更
+  那么 仅项目 skills 树、项目 agents 树与两份配置文件触发
+    并且 docs/agents/、node_modules/ 等树外路径不触发
+
+场景: 检测线程死亡消费面告警并退役
+  测试:
+    过滤: test_reload_watcher_death_signals_closed_channel
+    层级: 单元
+  假设 watcher 创建失败（目录不可观察）
+  当 检测线程退出且通道关闭
+  那么 接收端读到关闭信号（消费面据此一次性告警并退役该臂）
+    并且 通道关闭不产生任何变更信号
+
+场景: Minimal 会话不武装 watcher
+  测试:
+    过滤: test_minimal_session_never_arms_reload_watcher
+    层级: 集成
+  假设 interactive 装配面源码
+  当 检查 watcher 武装点
+  那么 Minimal profile 在 spawn 点前置返回（207 零后台面）
+    并且 接收臂带存在性前置（通道关闭即退役）
+
+场景: config 基线随应用回合推进
+  测试:
+    过滤: test_reload_config_baseline_advances_on_apply
+    层级: 集成
+  假设 权限键在会话启动后被修改且已 /reload 应用
+  当 无进一步磁盘变更再次提交 /reload
+  那么 摘要为零（不幻影重报）且权限模型不重换装（allowlist 保留）
+    并且 config_change 钩子不重复 fire
+
+场景: 改回原样重应用不脱钩
+  测试:
+    过滤: test_reload_revert_to_baseline_reapplies
+    层级: 集成
+  假设 权限键修改已应用（会话基线=修改后文本）
+  当 磁盘改回启动前原样并提交 /reload
+  那么 权限模型按磁盘原样重建（不报零变更）
+
+场景: auto 面 config 提示行同一漂移至多一次
+  测试:
+    过滤: test_watcher_config_hint_fires_once_per_edit
+    层级: 集成
+  假设 auto 面已对一次配置漂移出过提示行
+  当 后续 watcher 信号驱动新自动回合（漂移文本未变且未应用）
+  那么 不再重复提示行（独立文本闩，diff 基线不受污染）
+    并且 手动 /reload 应用后新漂移重新提示
+
+场景: hooks 快照未换装不派发 config_change
+  测试:
+    过滤: test_config_change_hook_fires_only_on_applied_swap
+    层级: 单元
+  假设 会话配置了 config_change 命令钩子
+  当 auto 面观测到 hooks 段变更（或破损 TOML 被拒）
+  那么 钩子不 fire（旧快照不谎报已重载）
+    并且 手动 /reload 实际换装后才 fire
+
+场景: 预热请求以合法前缀发起
+  测试:
+    过滤: test_warmup_request_prefix_is_legal
+    层级: 单元
+  假设 provider 侧 warm-up 裁剪语义（094）
+  当 重载面构造的预热请求（系统 prompt+工具表+user 结尾）进入 build_body
+  那么 消息表以 user 结尾（合法可缓存前缀存在）且工具表在 wire body 上
+
+场景: 预热失败出警告行
+  测试:
+    过滤: test_reload_warmup_failure_surfaces_warning
+    层级: 单元
+  假设 provider 具备预热能力但预热请求失败
+  当 重载应用完成
+  那么 失败行进摘要（不静默、不出成功提示行）
+
+场景: 非重载 face 启动告警 config_change 无生产者
+  测试:
+    过滤: test_config_change_hook_without_producer_warns
+    层级: 集成
+  假设 run/serve 装配面解析出 config_change 钩子段
+  当 启动装配
+  那么 出「本会话无生产者、钩子不会 fire」告警（不拒绝装载）
+
+场景: 类型化拒绝判定不误拒信任提示
+  测试:
+    过滤: test_reload_untrusted_hint_does_not_reject
+    层级: 单元
+  假设 未信任项目的 skills 树存在候选
+  当 提交 /reload
+  那么 信任提示行照发但不触发整类拒绝（提示与解析错误分流）
+
+场景: 不可读 skill 候选拒绝整类
+  测试:
+    过滤: test_reload_unreadable_skill_rejects_class
+    层级: 单元
+  假设 skills 树存在不可读候选（IO 失败族）
+  当 提交 /reload
+  那么 整类拒绝且旧定义保持（与解析失败同通道，不经显示文本判定）

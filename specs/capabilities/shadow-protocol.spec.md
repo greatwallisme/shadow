@@ -1794,3 +1794,14 @@ tags: [capability]
   假设 某 URI 诊断已投递后服务端推空 publishDiagnostics
   当 服务端随后重推同一诊断
   那么 该诊断作为新发生照常注入（不被 delivered 残留吞掉）
+
+<!-- 来源: shadow-222-protocol-wire-vocabulary -->
+### Rule: wire-vocabulary — 词汇 additive 注册
+
+场景: wire v24 纯 additive 注册（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_wire_v24_additive_kinds_roundtrip
+    层级: 单元
+  当 序列化/反序列化 memory_saved 与 memory_stale_reminder 事件并查迁移注册
+  那么 v24 步注册为 header-identity、两变体 serde roundtrip、审计面含
+  MemoryStaleReminder（模型实收内容可追）而 MemorySaved 不进审计

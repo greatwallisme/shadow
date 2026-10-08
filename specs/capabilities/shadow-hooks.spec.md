@@ -384,3 +384,801 @@ Hook 生命周期钩子的长寿命行为真相库（M2 手工迁移，由 001-0
   假设 085 修复后的 hooks 测试基线
   当 全量 hooks 测试执行
   那么 `test_asyncrewake_records_rewake_signal` / `test_plain_async_no_rewake` / `test_asyncrewake_dispatch_nonblocking` / `test_asyncrewake_record_arrives_after_completion` / `test_async_hook_non_blocking` 全部原样通过
+
+<!-- 来源: shadow-230-cd-primitive-cwd-changed-hook -->
+### Rule: cd-command — /cd 命令面与校验
+
+场景: /cd 换目录且工具随动（critical）
+  标签: critical
+  测试:
+    过滤: test_set_working_dir_swaps_cwd_for_tool_execution
+    层级: 单元
+  假设 临时目录 A 下建子目录 B，装好 bash 工具的会话启动于 A
+  当 对会话应用 `/cd B` 的换目录面
+  那么 `tool_context` 的 cwd 为 B 的规范路径，且 bash 工具执行 `pwd` 输出落在 B
+
+场景: 相对路径与符号链接规范解析
+  测试:
+    过滤: test_cd_route_resolves_relative_and_canonical
+    层级: 单元
+  假设 目录 A 下有子目录 B 与指向 B 的符号链接 L
+  当 分别以相对路径 `B` 与符号链接 `L` 为参数解析 `/cd` 目标
+  那么 两者解析为同一规范路径（canonicalize，pwd -P 对齐）
+
+场景: 目标不存在报错且目录不变（critical）
+  标签: critical
+  测试:
+    过滤: test_cd_route_rejects_missing_target
+    层级: 单元
+  假设 会话目录 A 下不存在名为 missing 的路径
+  当 提交 `/cd missing`
+  那么 输出显式错误行，cwd 保持 A，`cwd_changed` 零 fire
+
+场景: 文件目标拒绝
+  测试:
+    过滤: test_cd_route_rejects_file_target
+    层级: 单元
+  假设 目录 A 下有普通文件 f
+  当 提交 `/cd f`
+  那么 错误行含 `Not a directory: ` 且 cwd 保持 A
+
+场景: bare /cd 显示当前目录
+  测试:
+    过滤: test_cd_route_bare_shows_current_directory
+    层级: 单元
+  假设 会话目录为 A
+  当 提交 `/cd`（空参）
+  那么 输出行含 A，与 `/effort` `/rename` 的空参显示形态同款（show-current 惯例），
+    cwd 不变且 `cwd_changed` 零 fire
+
+场景: ~ 前缀展开为家目录
+  测试:
+    过滤: test_cd_route_expands_home_prefix
+    层级: 单元
+  假设 家目录可解析
+  当 提交 `/cd ~`
+  那么 解析目标为家目录的规范路径
+
+场景: mid-turn 提交拒绝
+  测试:
+    过滤: test_cd_midturn_refused_with_notice
+    层级: 单元
+  假设 回合运行中
+  当 提交 `/cd <dir>`
+  那么 出 idle-only 提示 notice，cwd 不变，零 fire
+
+场景: Minimal 保留 cd
+  测试:
+    过滤: test_cd_allowed_under_minimal_profile
+    层级: 单元
+  假设 Minimal profile 的 `dispatcher_for_profile`
+  当 查命令表
+  那么 `cd` 在表且 `MINIMAL_FILTERED_BUILTINS` 不含 `cd`
+
+场景: 非交互 dispatcher 回退 usage
+  测试:
+    过滤: test_cd_builtin_reports_usage_contract
+    层级: 单元
+  假设 无会话的裸 dispatcher
+  当 dispatch `cd` 带 `/tmp` 参数
+  那么 输出 usage 契约文案（交互面提示），零目录变更
+
+<!-- 来源: shadow-230-cd-primitive-cwd-changed-hook -->
+### Rule: cwd-slot — cwd 传递形状
+
+场景: 子代理 spawn 现读新目录
+  测试:
+    过滤: test_child_context_after_cd_uses_new_cwd
+    层级: 单元
+  假设 会话启动于 A，子代理 spec 可解析
+  当 换目录到 B 后构建 `child_context_for`
+  那么 子上下文 cwd 为 B（`child_context_for` 现读共享 slot）
+
+场景: 冻结提示上下文重建
+  测试:
+    过滤: test_cd_rebuilds_frozen_prompt_context
+    层级: 单元
+  假设 会话启动于 A（非 git 目录），B 为一 git 仓库根
+  当 换目录到 B
+  那么 `frozen_prompt_context` 的 cwd 渲染为 B 且环境块 is_git_repository 翻转为真
+
+场景: 前缀漂移归因 SystemPromptChanged
+  测试:
+    过滤: test_cd_rebuild_marks_system_prompt_changed
+    层级: 单元
+  假设 会话已构建系统提示
+  当 换目录触发 prompt 重组装
+  那么 前缀指纹的 system_prompt 分量变化且归因面为 `SystemPromptChanged`（非误报面）
+
+场景: /reload 扫描根现读新树
+  测试:
+    过滤: test_reload_after_cd_scans_new_tree
+    层级: 集成
+  假设 新目录 B 下布置 `.shadow/skills/` 树，会话启动于 A
+  当 `/cd B` 后执行 `/reload`
+  那么 B 树的 skill 被发现、A 树的 skill 不再出现在激活面
+
+场景: watcher 重挂根（critical）
+  标签: critical
+  测试:
+    过滤: test_cd_reroots_extension_watcher
+    层级: 集成
+  假设 装好 extension watcher 的会话（根=A）
+  当 `/cd B` 后在 B 树 touch 触发面文件，随后在 A 树 touch 同类文件
+  那么 B 树事件送达 auto 信号、A 树事件在轮询窗内零信号（旧 watcher 已退役）
+
+<!-- 来源: shadow-230-cd-primitive-cwd-changed-hook -->
+### Rule: cwd-changed-face — cwd_changed hook 面
+
+场景: 词汇表恰 22 个事件（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_event_vocabulary_is_twenty_three
+    层级: 单元
+  假设 `HookEvent` 枚举
+  当 取 `all()` 全表并逐一 `as_str`
+  那么 恰 22 个变体且含蛇形名 `cwd_changed`
+
+场景: 三分区 20+2+0 零重叠（critical）
+  标签: critical
+  测试:
+    过滤: test_partition_is_twenty_one_reachable_two_external_zero_unreachable
+    层级: 单元
+  假设 词汇表 22 事件
+  当 取 `reachable_events` 与 `externally_produced_events` 两集
+  那么 可达恰 20（含 `CwdChanged`）、外生产恰 [`ConfigChange`, `SessionEnd`]、
+    不可达集为空且三集零重叠
+
+场景: core 面分区与词汇表同源
+  测试:
+    过滤: test_hook_face_partitions_match_cwd_changed_addition
+    层级: 单元
+  假设 core 直 fire 名册与锚映射表
+  当 对 22 事件做面映射分区断言
+  那么 20 个可达事件各有 core 生产面（`CwdChanged` 入直 fire 名册且不落锚映射）、
+    2 个外生产事件无 core 面、零事件漏配
+
+场景: cwd_changed 决策杠杆为零
+  测试:
+    过滤: test_allowed_decisions_cwd_changed_has_no_levers
+    层级: 单元
+  假设 `allowed_decisions` 表驱动单源
+  当 查询 `cwd_changed`
+  那么 `can_block`/`can_rewrite`/`can_feedback` 全 false
+
+场景: 全部 22 事件可配置（critical）
+  标签: critical
+  测试:
+    过滤: test_hooks_config_accepts_all_twenty_three_events
+    层级: 单元
+  假设 shadow-config 装载器
+  当 对 22 个事件逐一解析 `[hooks.<event>]` 段
+  那么 零分类启动错误且 `hooks_unreachable_events` 派生为空集
+
+场景: /cd awaited fire 恰一次携 old/new（critical）
+  标签: critical
+  测试:
+    过滤: test_cd_fires_cwd_changed_once_with_old_new_payload
+    层级: 单元
+  假设 装 stdin 记录器脚本为 `cwd_changed` hook 的会话启动于 A
+  当 换目录到 B
+  那么 hook 恰执行一次，stdin JSON 含 `event=cwd_changed`（shadow 既有输入词汇，
+    非 CC 的 `hook_event_name` 键）、`old_cwd=A`、`new_cwd=B`，且 hook 进程工作
+    目录为 B
+
+场景: 无杠杆 blocked 公告按 Ran 记录
+  测试:
+    过滤: test_cwd_changed_block_announcement_records_ran
+    层级: 单元
+  假设 `cwd_changed` hook 输出 `{"decision":"blocked"}`
+  当 `cwd_changed` 事件派发该 hook
+  那么 汇总决策为 Continue 且公告按 Ran 记录（079 无杠杆语义保持）
+
+场景: hook 失败不阻塞换目录
+  测试:
+    过滤: test_cd_succeeds_when_cwd_changed_hook_fails
+    层级: 单元
+  假设 `cwd_changed` hook 以非零码退出
+  当 换目录到 B
+  那么 cwd 仍换到 B 且失败经返回值浮出（路由臂警告行来源），换目录不被阻塞
+
+场景: 未装 hooks 零 fire
+  测试:
+    过滤: test_cd_without_hooks_skips_cwd_changed_fire
+    层级: 单元
+  假设 未装任何 hook 的会话
+  当 换目录到 B
+  那么 零派发（slot 空旁路），换目录照常完成
+
+<!-- 来源: shadow-230-cd-primitive-cwd-changed-hook -->
+### Rule: doc-truth — 文档归真
+
+场景: PRD 与清单与触达注记归真（critical）
+  标签: critical
+  测试:
+    过滤: test_prd_and_inventory_notes_match_230_semantics
+    层级: 单元
+  假设 doc/prd.md §6.9.1、doc/prd-non-v1-inventory.md、specs/shadow-013、specs/shadow-228
+  当 文本守卫扫描归真标记
+  那么 PRD `cwd_changed` 行注记 230 兑现；清单 M2+ 批行标注 229 兑现 4 件与 230 兑现
+    `cwd_changed`、roadmap 批 7 事件保持未实现；013 含事件集 22 修订注；228 含
+    HookFace 20 面与 watcher 重挂根修订注
+
+<!-- 来源: shadow-230-cd-primitive-cwd-changed-hook -->
+### Rule: review-fix-230 — /cd 校验与重挂根清偿
+
+场景: bare ~ 过目录门
+  测试:
+    过滤: test_cd_bare_tilde_requires_directory
+    层级: 单元
+  假设 HOME 指向一个普通文件
+  当 /cd ~（bare 形式）
+  那么 拒绝且报 Not a directory（与常规路径同门），会话 cwd 不动
+
+场景: ~\ 反斜缀按平台展开
+  测试:
+    过滤: test_cd_tilde_backslash_expansion_helper
+    层级: 单元
+  假设 home 相对前缀判别助手收到 `~\x` 与 windows 旗标
+  当 判别展开
+  那么 windows 旗标下按家目录相对处理、unix 下保持字面路径
+
+场景: 非 ENOENT 访问错误改分类
+  测试:
+    过滤: test_cd_access_error_classification
+    层级: 单元
+  假设 目标以普通文件为父路径（canonicalize 产 ENOTDIR，非 NotFound）
+  当 /cd 该目标
+  那么 错误行为 cannot access 分类（no such directory 前缀只属 NotFound）
+
+场景: 同目标 /cd 零变化短路
+  测试:
+    过滤: test_cd_same_target_noop
+    层级: 单元
+  假设 目标 canonicalize 后与当前会话 cwd 相同
+  当 /cd 该目标
+  那么 出提示、零 cwd_changed fire、零提示重组装、零 warm-up 请求
+
+场景: watcher 死亡后 /cd 重臂
+  测试:
+    过滤: test_cd_rearms_dead_watcher
+    层级: 单元
+  假设 非 Minimal 会话的 watcher 已死亡（信号通道关闭退役）
+  当 /cd 到新目录
+  那么 重臂成立（新 rx/stop 在位）而非被 is_some 门短路
+
+场景: 重挂根 discovery-only 重基线
+  测试:
+    过滤: test_cd_reroot_rebaselines_discovery_only
+    层级: 单元
+  假设 A 树有 skill 的会话 /cd 到含不同 skill 的 B 树
+  当 重挂根执行
+  那么 基线随 B 树重发现（不应用、不 fire、零时间线 reload 行）；B 树首事件 diff 不再
+    对 A 基线整树换装
+
+场景: sandbox 出 mounts 出引导行
+  测试:
+    过滤: test_cd_sandbox_outside_mounts_warns
+    层级: 单元
+  假设 隔离沙箱 stance 的会话 /cd 到 mounts 之外目标
+  当 换目录完成
+  那么 出引导警告行（工具将 boundary 拒绝与去向提示），换目录本身不阻塞
+
+场景: task 存储根会话锚定
+  测试:
+    过滤: test_task_store_session_root_anchored
+    层级: 单元
+  假设 会话构造于 A 后 set_working_dir 到 B
+  当 任务工具解析存储路径、CLI sweep 取 cwd
+  那么 两侧均读构造时冻结的 A 根（task store 不随 /cd 劈裂）
+
+场景: Windows verbatim 前缀剥离
+  测试:
+    过滤: test_windows_verbatim_prefix_stripped
+    层级: 单元
+  假设 剥离助手收到 \\?\\C:\\proj 与 \\\\?\\UNC\\srv\\share 两种形态
+  当 规整
+  那么 分别得 C:\\proj 与 \\\\srv\\share（unix 输入原样返回）
+
+场景: footer 根标签随 /cd 重算
+  测试:
+    过滤: test_footer_root_label_follows_cd
+    层级: 单元
+  假设 会话 /cd 到新目录（非 git 树取短目录名、git 树取分支名）
+  当 footer 根标签重算
+  那么 标签以新目录派生（非启动目录的冻结值）
+
+场景: /reload 后 /cd 不回退提示清单
+  测试:
+    过滤: test_cd_after_reload_keeps_listing
+    层级: 单元
+  假设 /reload 已应用新 skills 清单（live layers 回写，见 shadow-228 修订注）
+  当 /cd 到新目录触发重组装
+  那么 重组装后的提示仍列 /reload 后的清单（gate 与提示面不分叉）
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: add-dir-command — /add-dir 命令面与校验
+
+场景: /add-dir 加目录成功并登记（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_route_adds_directory_and_lists
+    层级: 单元
+  假设 会话启动于目录 A，另存在目录 B
+  当 提交 `/add-dir B`
+  那么 输出含 `Added ` 与 `as a working directory for this session.`，列表含 A（标
+    `(cwd)`）与 B，附加目录槽恰含 B 的规范路径
+
+场景: 会话切换以目标快照 REPLACE 非 union（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_replaces_set_never_unions_across_switch
+    层级: 单元
+  假设 槽持有前会话目录 X，目标会话快照为 {T}
+  当 经 restore 面切换会话
+  那么 槽恰为 {T}（X 不泄漏）；空快照目标同时清槽与指令层
+
+场景: 切换后 prompt 重组装且恢复层可见（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_switch_replaces_set_and_rebuilds_prompt
+    层级: 单元
+  假设 目标会话快照根 T 内有 AGENTS.md 指令，槽持前会话残留
+  当 经 `resume_into_session` 切换并携层快照
+  那么 槽 REPLACE、指令层重组装含 T 的指令、系统 prompt 同样可见且残留层消失
+
+场景: 附加根会话中途被删执行自愈（critical）
+  标签: critical
+  测试:
+    过滤: test_exec_skips_additional_root_deleted_mid_session
+    层级: 单元
+  假设 隔离沙箱会话已加目录 D，随后 D 自磁盘删除
+  当 任意 bash 执行
+  那么 执行成功（缺失 `--bind` 源被存在性过滤跳过，工具域不被毒杀）
+
+场景: 附加目录内文件工具可达（隔离沙箱）
+  测试:
+    过滤: test_add_dir_extends_tools_reach_in_sandbox
+    层级: 单元
+  假设 隔离沙箱 stance 会话装好 read 工具，B 内有文件 f
+  当 `/add-dir B` 后 read f 的绝对路径
+  那么 边界检查通过且文件内容返回
+
+场景: 相对路径与符号链接规范解析
+  测试:
+    过滤: test_add_dir_route_resolves_relative_and_canonical
+    层级: 单元
+  假设 目录 A 下有子目录 B 与指向 B 的符号链接 L
+  当 分别以相对路径 `B` 与符号链接 `L` 为参数解析 `/add-dir` 目标
+  那么 两者解析为同一规范路径且槽内恰一条（canonicalize 去重）
+
+场景: ~ 前缀展开为家目录
+  测试:
+    过滤: test_add_dir_route_expands_home_prefix
+    层级: 单元
+  假设 家目录可解析
+  当 提交 `/add-dir ~`
+  那么 登记目标为家目录的规范路径
+
+场景: 目标不存在拒绝且零变更（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_route_rejects_missing_target
+    层级: 单元
+  假设 会话目录下不存在名为 missing 的路径
+  当 提交 `/add-dir missing`
+  那么 输出显式错误行，附加目录槽为空，`dir_added` 零 fire，零 wire 事件
+
+场景: 非 UTF-8 目标门拒（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_rejects_non_utf8_target
+    层级: 单元
+  假设 目录 A 下有非 UTF-8 名目录与指向它的符号链接 L
+  当 以 `L` 为参数解析 `/add-dir` 目标
+  那么 分类拒绝 `not a valid UTF-8 path: ` 且零登记（快照 ride JSONL 文本，有损记录
+    会在下次 restore 静默蒸发）
+
+场景: 文件目标拒绝
+  测试:
+    过滤: test_add_dir_route_rejects_file_target
+    层级: 单元
+  假设 目录 A 下有普通文件 f
+  当 提交 `/add-dir f`
+  那么 错误行含 `Not a directory: ` 且槽不变
+
+场景: cwd 内幂等拒绝
+  测试:
+    过滤: test_add_dir_route_rejects_inside_current_cwd
+    层级: 单元
+  假设 会话 cwd 为 A，其子目录 B
+  当 提交 `/add-dir B`（B 在 A 内）
+  那么 错误行含 `Already within a working directory: ` 且槽为空
+
+场景: 重复加幂等拒绝
+  测试:
+    过滤: test_add_dir_route_rejects_duplicate
+    层级: 单元
+  假设 B 已在附加目录槽
+  当 再次提交 `/add-dir B`
+  那么 错误行含 `Already within a working directory: ` 且槽恰一条，零重复 fire
+
+场景: bare /add-dir 显示列表零变更
+  测试:
+    过滤: test_add_dir_bare_shows_listing_without_change
+    层级: 单元
+  假设 会话 cwd 为 A 且槽含 B
+  当 提交 `/add-dir`（空参）
+  那么 输出列表含 A（标 `(cwd)`）与 B，槽不变，零 fire 零 wire 事件
+
+场景: mid-turn 提交拒绝
+  测试:
+    过滤: test_add_dir_midturn_refused_with_notice
+    层级: 单元
+  假设 回合运行中
+  当 提交 `/add-dir <dir>`
+  那么 出 idle-only 提示 notice，槽不变，零 fire
+
+场景: Minimal 保留 add-dir
+  测试:
+    过滤: test_add_dir_allowed_under_minimal_profile
+    层级: 单元
+  假设 Minimal profile 的 `dispatcher_for_profile`
+  当 查命令表
+  那么 `add-dir` 在表且 `MINIMAL_FILTERED_BUILTINS` 不含 `add-dir`
+
+场景: 非交互 dispatcher 回退 usage
+  测试:
+    过滤: test_add_dir_builtin_reports_usage_contract
+    层级: 单元
+  假设 无会话的裸 dispatcher
+  当 dispatch `add-dir` 带目录参数
+  那么 输出 usage 契约文案（交互面提示），零目录变更
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: workspace-slot — 附加目录传递形状
+
+场景: /cd 不清除附加目录（critical）
+  标签: critical
+  测试:
+    过滤: test_cd_keeps_additional_dirs
+    层级: 单元
+  假设 会话槽含 B，另有目录 C
+  当 `/cd C` 完成后再查槽
+  那么 槽仍恰含 B（附加目录集独立于 cwd）
+
+场景: 子代理上下文现读附加根
+  测试:
+    过滤: test_child_context_sees_additional_dirs
+    层级: 单元
+  假设 会话启动于 A，子代理 spec 可解析
+  当 `/add-dir B` 后构建 `child_context_for`
+  那么 子上下文 `ToolContext` 附加目录槽含 B（共享槽现读）
+    （2026-10-05 批2修订：断言对象改为**经 `child_context_for` 构建的子上下文**——
+    旧测试只断言 `context.clone()` 共享，未打在声称的 API 上，第三方复审 SB-7）
+
+场景: 沙箱边界判附加根内通过
+  测试:
+    过滤: test_sandbox_check_path_admits_additional_root
+    层级: 单元
+  假设 隔离模式沙箱 writable 挂载为 A，附加根槽含 B
+  当 `check_path` 判 B 内路径
+  那么 通过（判定集=配置挂载+附加根）
+
+场景: 沙箱执行声明附加根挂载
+  测试:
+    过滤: test_sandbox_exec_declares_additional_root_mounts
+    层级: 单元
+  假设 隔离模式沙箱附加根槽含 B
+  当 一次 bash 执行走 `exec_with_mounts`
+  那么 挂载声明含 B（writable 语义）且调用方自声明挂载不丢（032 转发纪律）
+
+场景: LocalDirect 直通语义不变
+  测试:
+    过滤: test_local_direct_boundary_unchanged_by_additional_dirs
+    层级: 单元
+  假设 LocalDirect 模式沙箱
+  当 `check_path` 判附加根外路径
+  那么 直通通过（权限域扩张定夺：不因未加目录而拒绝，加目录也不设新墙）
+
+场景: file-history 附加目录 verbatim 备份
+  测试:
+    过滤: test_additional_dir_edit_backs_up_verbatim
+    层级: 单元
+  假设 附加目录 B 内有文件 f 且 checkpointing 开启
+  当 编辑工具写 f
+  那么 blob 落项目池且存储路径为 f 的 verbatim 绝对路径（193 路径纪律，cwd 外不相对化）
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: instructions-linkage — 项目指令追加层
+
+场景: /reload 以当前根树重组装附加层（critical）
+  标签: critical
+  测试:
+    过滤: test_reload_recomposes_additional_instruction_layer
+    层级: 单元
+  假设 附加根 R 的 AGENTS.md 已编辑为 v2 且 `/add-dir` 时层文本为 v1
+  当 `/reload`（含 watcher 触发的 auto-apply）执行
+  那么 层文本重组装为 v2 且 prompt_changed 成立（层变化加入重建条件；空根集同时清层）
+
+场景: 启动 flag 指令链并入
+  测试:
+    过滤: test_add_dir_flag_loads_additional_instructions
+    层级: 集成
+  假设 B 树布置 `.shadow/AGENTS.md`，以 `--add-dir B` 启动 run 模式
+  当 系统提示组装完成
+  那么 提示含 B 树指令文档内容
+
+场景: 运行时追加层重组装生效（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_appends_instruction_layer_on_rebuild
+    层级: 单元
+  假设 B 树布置 `.shadow/AGENTS.md`，会话已构建系统提示
+  当 `/add-dir B` 触发 `toolset_changed_rebuild` 重组装
+  那么 重组装后的提示含 B 树指令内容且前缀漂移归因 `SystemPromptChanged`
+
+场景: 附加根 AGENTS.md 编辑唤醒 auto-apply（2026-10-05 批2修订）
+  测试:
+    过滤: test_additional_root_agents_edit_triggers_auto_reload
+    层级: 集成
+  假设 会话已 `/add-dir B`（watcher 已挂）
+  当 编辑 B/AGENTS.md 经真实 watcher 信号链到达 idle wake
+  那么 auto-apply 触发且追加层重组装含新文本（谓词 `watcher_relevant_path`
+    对附加根层指令文档放行）
+
+场景: 追加层不重收祖先链（2026-10-05 批2修订）
+  测试:
+    过滤: test_additional_layer_no_ancestor_recollect
+    层级: 集成
+  假设 cwd=`/repo/crates/a` 且 `/repo/AGENTS.md` 存在，`/add-dir /repo/crates/b`
+  当 组装主链与追加层
+  那么 `/repo/AGENTS.md` 恰出现一次（追加层收集不越过附加根域）；无 git 根的
+    附加根不向上收集到文件系统根
+
+场景: 子代理前缀含追加层
+  测试:
+    过滤: test_child_prefix_carries_additional_layer
+    层级: 单元
+  假设 附加目录追加层已置
+  当 `compose_child_prefix` 渲染子前缀
+  那么 项目上下文层含追加层内容（主链快照不变）
+
+场景: 主链冻结纪律保持
+  测试:
+    过滤: test_main_instruction_chain_stays_first_set_wins
+    层级: 单元
+  假设 主链快照已冻结
+  当 `/add-dir` 只追加附加层
+  那么 主链快照字节不变（159/171 first-set-wins 不被运行时改写）
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: discovery-linkage — skills 与 watcher 随附加根
+
+场景: 附加根 skills 进发现集
+  测试:
+    过滤: test_add_dir_discovers_additional_root_skills
+    层级: 单元
+  假设 B 树布置 `.shadow/skills/extra/SKILL.md`
+  当 `/add-dir B` 后执行发现应用面
+  那么 该 skill 经 228 应用面进激活门发现集且提示清单列它，agents 发现面同走 `.shadow/agents` 根集
+
+场景: watcher 盯附加根（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_watches_additional_root
+    层级: 集成
+  假设 装好 watcher 的会话 `/add-dir B`，B 树与文件先于 spawn 布置
+  当 B 树 touch 触发面文件、未加目录 C 树 touch 同类文件
+  那么 B 树事件送达热加载信号、C 树事件轮询窗内零信号，句柄集含该根（spawn/retire 机制）
+
+场景: /reload 扫描附加根
+  测试:
+    过滤: test_reload_scans_additional_roots
+    层级: 集成
+  假设 会话槽含 B，B 树布置 `.shadow/skills/late/SKILL.md`
+  当 执行 `/reload`
+  那么 late skill 进应用集（扫描根集=cwd+附加根）
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: dir-added-face — dir_added hook 面
+
+场景: 词汇表恰 23 个事件（critical）
+  标签: critical
+  测试:
+    过滤: test_hook_event_vocabulary_is_twenty_three
+    层级: 单元
+  假设 `HookEvent` 枚举
+  当 取 `all()` 全表并逐一 `as_str`
+  那么 恰 23 个变体且含蛇形名 `dir_added`
+
+场景: 三分区 21+2+0 零重叠（critical）
+  标签: critical
+  测试:
+    过滤: test_partition_is_twenty_one_reachable_two_external_zero_unreachable
+    层级: 单元
+  假设 词汇表 23 事件
+  当 取 `reachable_events` 与 `externally_produced_events` 两集
+  那么 可达恰 21（含 `DirAdded`）、外生产恰 [`ConfigChange`, `SessionEnd`]、
+    不可达集为空且三集零重叠
+
+场景: core 面分区与词汇表同源
+  测试:
+    过滤: test_hook_face_partitions_match_dir_added_addition
+    层级: 单元
+  假设 core 直 fire 名册与锚映射表
+  当 对 23 事件做面映射分区断言
+  那么 21 个可达事件各有 core 生产面（`DirAdded` 入直 fire 名册且不落锚映射）、
+    2 个外生产事件无 core 面、零事件漏配
+
+场景: dir_added 决策杠杆为零
+  测试:
+    过滤: test_allowed_decisions_dir_added_has_no_levers
+    层级: 单元
+  假设 `allowed_decisions` 表驱动单源
+  当 查询 `dir_added`
+  那么 `can_block`/`can_rewrite`/`can_feedback` 全 false
+
+场景: 全部 23 事件可配置（critical）
+  标签: critical
+  测试:
+    过滤: test_hooks_config_accepts_all_twenty_three_events
+    层级: 单元
+  假设 shadow-config 装载器
+  当 对 23 个事件逐一解析 `[hooks.<event>]` 段
+  那么 零分类启动错误且 `hooks_unreachable_events` 派生为空集
+
+场景: /add-dir awaited fire 恰一次携 payload（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_fires_dir_added_once_with_payload
+    层级: 单元
+  假设 装 stdin 记录器脚本为 `dir_added` hook 的会话
+  当 `/add-dir B`（此前槽已含 C）
+  那么 hook 恰执行一次，stdin JSON 含 `event=dir_added`、`path=B`、`dirs` 含 B 与 C，
+    且 hook 进程工作目录为会话 cwd
+
+场景: hook 失败不阻塞加目录
+  测试:
+    过滤: test_add_dir_succeeds_when_dir_added_hook_fails
+    层级: 单元
+  假设 `dir_added` hook 以非零码退出
+  当 `/add-dir B`
+  那么 槽仍收入 B 且失败经返回值浮出（路由臂警告行来源），加目录不被阻塞
+
+场景: 未装 hooks 零 fire
+  测试:
+    过滤: test_add_dir_without_hooks_skips_dir_added_fire
+    层级: 单元
+  假设 未装任何 hook 的会话
+  当 `/add-dir B`
+  那么 零派发（slot 空旁路），加目录照常完成
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: persistence — 快照式持久化
+
+场景: 事件落 JSONL 且 resume 恢复（critical）
+  标签: critical
+  测试:
+    过滤: test_workspace_dirs_event_persists_and_resume_restores
+    层级: 集成
+  假设 以 `--add-dir B` 启动的会话又 `/add-dir C`
+  当 会话文件落两条 `workspace_dirs_changed` 快照且 resume
+  那么 恢复集恰为 {B, C}（最后一条快照为单一真源）
+
+场景: fork 继承父链集合
+  测试:
+    过滤: test_fork_inherits_workspace_dirs
+    层级: 单元
+  假设 父会话快照含 B
+  当 fork 子会话并重放父前缀
+  那么 子会话恢复集含 B
+
+场景: pre-v28 会话恢复空集
+  测试:
+    过滤: test_resume_pre_v28_session_restores_empty_dirs
+    层级: 单元
+  假设 旧版本会话文件（无 `workspace_dirs_changed` 行）
+  当 resume
+  那么 恢复集为空且零错误（纯新增 kind：旧文件不含该行，解析零失败）
+
+场景: pre-v28 头拒绝快照并告警（critical）
+  标签: critical
+  测试:
+    过滤: test_persist_refuses_pre_v28_header_with_reason
+    层级: 单元
+  假设 会话文件头版本为 27（append 投影会按文件版本静默 OMIT v28 行，header 永不
+    升级）
+  当 `/add-dir` 成功臂尝试落快照
+  那么 持久化面拒绝且告警行含 `wire v27`（绝不断言一个下次 resume 不兑现的成功）
+
+场景: 不变集合不重写快照
+  测试:
+    过滤: test_persist_idempotent_on_unchanged_set
+    层级: 单元
+  假设 会话已落快照 {B}
+  当 以同一集合再次持久化
+  那么 会话文件快照行数仍为 1（基线比对在单 helper 内，写入点无法漏带）
+
+场景: 恢复丢弃不可解析根逐条告警（critical）
+  标签: critical
+  测试:
+    过滤: test_restore_warns_on_unresolvable_root
+    层级: 单元
+  假设 快照记录 {gone, live}，其中 gone 已不在磁盘
+  当 restore
+  那么 恢复集为 {live} 且告警行恰一条、含 `no longer resolves`
+
+场景: v28 迁移链登记与旧读者拒绝
+  测试:
+    过滤: test_v28_registered_in_migration_chain
+    层级: 单元
+  假设 shadow-contract ledger 与迁移链
+  当 注册 v28 步并以旧版本读者读 v28 文件
+  那么 拒绝为 version-too-new 分类错误（非 mid-stream 反序列化失败）
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: cli-surface — flag、配置键与 contract 随迁
+
+场景: flag 预置种子集（critical）
+  标签: critical
+  测试:
+    过滤: test_add_dir_flag_seeds_startup_dirs
+    层级: 集成
+  假设 以 `--add-dir B --add-dir C` 启动
+  当 装配完成
+  那么 附加目录槽恰含 B 与 C 的规范路径，且种子非空时快照事件落会话文件
+
+场景: 坏目录 flag 出警告不阻塞
+  测试:
+    过滤: test_add_dir_flag_bad_dir_warns_not_blocks
+    层级: 单元
+  假设 `--add-dir` 携不存在路径
+  当 装配完成
+  那么 出警告行且启动继续，槽不含坏路径
+
+场景: 装配面守卫
+  测试:
+    过滤: test_flag_wired_at_assembly_faces
+    层级: 单元
+  假设 run/interactive/serve 三装配面
+  当 逐面检查 flag 消费接线
+  那么 三面同型接线（rpc 零接线），守卫钉住装配点
+
+场景: 配置键装载
+  测试:
+    过滤: test_workspace_additional_directories_config_loads
+    层级: 单元
+  假设 trusted 层 shadow.toml 写 `[workspace] additional_directories = [...]`
+  当 配置装载
+  那么 键值进合并配置且不进安全键拒绝账
+
+场景: project 层剥除（critical）
+  标签: critical
+  测试:
+    过滤: test_workspace_additional_directories_stripped_from_project_layer
+    层级: 单元
+  假设 project 层 shadow.toml 写 `[workspace] additional_directories`
+  当 6 层合并
+  那么 该键被剥除进拒绝账（项目仓库不得自行扩权），序列化展示走 `redact_security` 单源
+
+场景: cli contract 快照随迁
+  测试:
+    过滤: test_cli_contract_snapshot_covers_add_dir_flag
+    层级: 单元
+  假设 shadow-contract CLI 快照
+  当 快照版本 bump 且冻结面比对
+  那么 `--add-dir` 入冻结面、版本一致、三处既有消费测试随迁通过
+
+<!-- 来源: shadow-232-additional-working-dirs -->
+### Rule: doc-truth-232 — 文档归真
+
+场景: 文档归真（critical）
+  标签: critical
+  测试:
+    过滤: test_docs_record_add_dir_semantics
+    层级: 单元
+  假设 docs/protocol/protocol.md、specs/shadow-013、specs/shadow-228
+  当 文本守卫扫描归真标记
+  那么 protocol.md 记 `workspace_dirs_changed`（v28）；013 含事件集 23 修订注；228 含
+    发现/扫描根集扩附加根修订注

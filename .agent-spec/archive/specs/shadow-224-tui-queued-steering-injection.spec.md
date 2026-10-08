@@ -1,7 +1,7 @@
 spec: task
 name: "TUI 排队输入回合中注入（P2）"
 inherits: project
-tags: [tui, cli, core, queue, steering]
+tags: [tui, cli, core, queue, steering, done]
 depends: [shadow-223-tui-queued-input, shadow-204-lsp-diagnostics-wiring, shadow-044-m1r4-core-loop, shadow-196-tui-prompt-history, shadow-197-interrupt-responsiveness]
 estimate: 2d
 ---

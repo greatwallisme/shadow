@@ -230,3 +230,253 @@ Lua 沙箱运行时与 stdlib的长寿命行为真相库（M2 手工迁移，由
   当 既有 tier 门控用例运行
   那么 `test_plugin_source_trust_tiering` 通过（`process` 特权模块仍 Global-tier 独占，
   stdlib 14 模块集不增删，白名单入口唯一不回归）
+
+<!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
+### Rule: deadline-inescapable — deadline 对一切 Lua 执行路径不可逃逸
+
+场景: 协程死循环被 deadline 击杀（critical）
+  标签: critical
+  测试:
+    过滤: test_coroutine_infinite_loop_killed_by_deadline
+    层级: 单元
+  假设 沙箱 timeout 配置为 200ms
+  当 脚本执行 `coroutine.wrap(function() while true do end end)()`
+  那么 调用在 5s 内返回 Limit 超时错误（不再永久挂死、不再占死 VM Mutex）
+
+场景: 协程内 pcall 吞噬超时仍被击杀
+  测试:
+    过滤: test_coroutine_pcall_timeout_swallow_escalated
+    层级: 单元
+  当 协程体内以 pcall 包裹死循环试图吞掉超时错误
+  那么 escalation 升级 per-instruction 后超时错误仍逃出（077 语义逐线程复刻）
+
+场景: 嵌套协程死循环被击杀
+  测试:
+    过滤: test_nested_coroutine_deadline
+    层级: 单元
+  当 协程再 resume 子协程死循环
+  那么 仍在 deadline 内被杀（hook 覆盖链不因嵌套断裂）
+
+场景: 第二线程 pcall 循环不再逃逸 deadline（评审清偿）
+  测试:
+    过滤: test_pcall_loop_on_second_thread_still_killed
+    层级: 单元
+  当 协程先观测到 deadline 并升级后，主线程以 pcall 循环反复捕获 count-hook 超时错误
+  那么 主线程在自身下一次 hook 触发时也升级 per-instruction 并被击杀（升级逐线程各自发生，
+    调用限 5s 内返回 Limit）
+
+场景: wrap 错误对象保真（评审清偿）
+  测试:
+    过滤: test_shadowed_wrap_preserves_error_object
+    层级: 单元
+  当 协程体内 `error({code=42})` 且调用方以 pcall 捕获
+  那么 捕获值仍是原 table（`.code == 42`，非 tostring 摊平串）
+
+场景: 协程 shadow 不改 wrap 语义
+  测试:
+    过滤: test_shadowed_coroutine_wrap_semantics
+    层级: 单元
+  当 shadow 后的 `coroutine.wrap` 正常 yield、返回与出错
+  那么 值透传与错误浮出语义与原生一致（shadow 只加 hook 不改行为）
+
+场景: 结构守卫——协程 shadow 必装 per-thread hook
+  测试:
+    过滤: test_coroutine_shadow_installs_thread_hooks_structural
+    层级: 单元
+  当 静态扫描 sandbox.rs 的协程安装面
+  那么 `coroutine.create`/`coroutine.wrap` shadow 路径均含 `Thread::set_hook`
+    （whitespace-flattened needle）
+
+<!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
+### Rule: load-root-whitelist — Lua 自身库白名单装载根
+
+场景: io/os/package 从装载根不可达（critical）
+  标签: critical
+  测试:
+    过滤: test_load_root_whitelist_excludes_io_os_package
+    层级: 单元
+  当 脚本触 `os` / `io` / `package` / `require` 全局
+  那么 查得 nil（装载根缺席，非事后摘除）
+
+场景: 白名单六库与 14 模块集不回归
+  测试:
+    过滤: test_load_root_whitelist_keeps_safe_globals
+    层级: 单元
+  当 检查 `Lua::new_with` 白名单六库的全局面与 shadow.* 14 模块
+  那么 全部在位（`test_plugin_source_trust_tiering` 同跑不回归）
+
+场景: 直呼系统 API 仍拒
+  测试:
+    过滤: test_direct_syscall_rejected
+    层级: 单元
+  当 脚本执行 `os.execute("echo hi")` 或 `io.open("x", "w")`
+  那么 调用被拒（015 场景语义演进：错误形态为全局缺席，修订注入 015）
+
+<!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
+### Rule: blocking-discipline — 脚本执行不钉死 async worker
+
+场景: 结构守卫——LuaTool::run 必经 spawn_blocking
+  测试:
+    过滤: test_lua_tool_run_uses_spawn_blocking_structural
+    层级: 单元
+  当 静态扫描 tool.rs 的 run 实现
+  那么 json 转换 + call + 渲染整体在 `spawn_blocking` 闭包内（whitespace-flattened needle）
+
+场景: 长脚本工具不迟滞并发派发
+  测试:
+    过滤: test_long_script_tool_does_not_stall_concurrent_dispatch
+    层级: 集成
+  假设 一个长脚本工具与一个内建工具并发派发
+  当 长脚本占住自身 VM 至 sandbox timeout
+  那么 内建工具在其预算内先完成（async worker 未被钉死）
+
+场景: 运行期 terminal 输出 per-run drain 且字节帽
+  测试:
+    过滤: test_runtime_terminal_output_drained_and_capped
+    层级: 单元
+  当 工具运行中脚本 `shadow.terminal.write` 超帽文本
+  那么 报告携带帽内截断文本，缓冲不再无限累积
+
+<!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
+### Rule: host-exposure — RunReport 经 wire v27 落宿主
+
+场景: Lua 工具运行后 LuaRunReport 事件落会话（critical）
+  标签: critical
+  测试:
+    过滤: test_lua_run_report_event_lands_in_session
+    层级: 集成
+  当 一个 Lua 工具成功运行
+  那么 会话事件流出 `LuaRunReport`（墙钟 / CPU / 内存字段非零，terminal 文本在帽内）
+
+场景: 异常 run 携带分类错误
+  测试:
+    过滤: test_lua_run_report_error_face
+    层级: 集成
+  当 脚本运行超时
+  那么 事件错误字段带 Limit 分类（非裸错误串）
+
+场景: 非 Lua 工具零事件且槽位不串线
+  测试:
+    过滤: test_non_lua_tools_emit_no_report
+    层级: 集成
+  当 内建工具在 Lua 工具之后运行
+  那么 无 LuaRunReport 事件（报告槽每调用先排空，不误挂前一调用）
+
+场景: 失败运行同样出报告且不串线（评审清偿）
+  测试:
+    过滤: test_failing_lua_tool_emits_run_report
+    层级: 单元
+  当 脚本工具先 `shadow.terminal.write` 再抛错，随后同沙箱另一工具成功运行
+  那么 失败调用报告槽携带 `ok=false`/`error_kind`/帽内 terminal 文本，成功调用只携带自身
+    报告（失败路径排水，历史累积不归到后继成功运行）
+
+场景: 报告错误消息字节帽（评审清偿）
+  测试:
+    过滤: test_lua_report_error_message_capped
+    层级: 单元
+  当 脚本以超长错误串失败
+  那么 报告 `error` 在帽内截断（与 terminal 帽同形，wire 面无无界字符串）
+
+场景: 墙钟采样先于 watchdog join（评审清偿）
+  测试:
+    过滤: test_wall_sampled_before_watchdog_join_structural
+    层级: 单元
+  当 静态扫描 sandbox.rs 的 run 收尾面
+  那么 ended 取点先于 `finish_run` 且 `finish_run` 不再调 `started.elapsed()`（join 等待不入墙钟）
+
+场景: 子代理来源报告持久化（评审清偿）
+  测试:
+    过滤: test_lua_run_report_persists_from_child_origin
+    层级: 单元
+  当 `persists_mid_turn` 收到带子代理 origin 的 `LuaRunReport`
+  那么 返回 true（225 FileChangeNotice 同形；audit-in 承诺全场景兑现）
+
+场景: mac CPU FFI 布局字段齐全（评审清偿）
+  测试:
+    过滤: test_mach_thread_basic_info_layout_structural
+    层级: 单元
+  当 静态扫描 sandbox.rs 的 macos cfg 臂
+  那么 `ThreadBasicInfo` 含 `run_state` 与 `suspend_count` 字段（count 与
+    THREAD_BASIC_INFO_COUNT 对齐，防 KERN_INVALID_ARGUMENT 恒败致 CPU 面静默缺席）
+
+场景: per-thread CPU time 平台采样非零
+  测试:
+    过滤: test_thread_cpu_time_sampling
+    层级: 单元
+  当 在执行线程采样 CPU time 两次并夹一段真实计算
+  那么 差值非零（linux/macos/windows 各自 cfg 臂编译执行）
+
+场景: wire v27 迁移步与探针
+  测试:
+    过滤: test_wire_v27_migration_and_probe
+    层级: 单元
+  当 `CURRENT_SESSION_VERSION` 升 27 且 `SESSION_VERSION_LUA_RUN_REPORT` 注册
+  那么 迁移步注册、future 探针 28、计数钉三族同步（225 v26 同款仪式）
+
+场景: TUI 渲染报告事件
+  测试:
+    过滤: test_tui_renders_lua_run_report
+    层级: 单元
+  当 LuaRunReport 事件到达渲染层
+  那么 以 dim 行渲染（FileChangeNotice 通知行同族；失败臂只出 `error_kind` 分类，
+    错误原文与 terminal 文本不渲染）
+
+场景: rollout redact 臂清洗脚本面
+  测试:
+    过滤: test_redact_lua_run_report_sanitizes
+    层级: 单元
+  当 redact_event 处理带凭证形标记的 LuaRunReport
+  那么 错误体与 terminal 文本被清洗、数值面原样（穷尽臂纪律）
+
+场景: 审计 summary 臂只载代价形状
+  测试:
+    过滤: test_audit_projects_lua_run_report
+    层级: 单元
+  当 审计投影处理 LuaRunReport
+  那么 summary 载 ok/wall/cpu/mem 形状且 terminal 文本不入 summary
+
+场景: 无报告臂同样排水 terminal
+  测试:
+    过滤: test_take_run_report_none_drains_terminal
+    层级: 单元
+  假设 一次 run 只写 terminal 未产出报告（排水先于报告取走）或报告已被取走
+  当 再次调用 `take_run_report`
+  那么 返回 None 且 terminal 缓冲已清空（残留不串入后续报告）
+
+<!-- 来源: shadow-227-lua-sandbox-deadline-class-contract -->
+### Rule: hardening-batch — P4 清偿
+
+场景: SandboxError::Path 变体退役
+  测试:
+    过滤: test_sandbox_error_path_variant_absent
+    层级: 单元
+  当 全仓扫描 `SandboxError::Path`
+  那么 零定义零引用（死变体删除）
+
+场景: watchdog 原子序收敛 Relaxed
+  测试:
+    过滤: test_watchdog_ordering_relaxed
+    层级: 单元
+  当 静态扫描 sandbox.rs 的 watchdog 面
+  那么 deadline/cancel 旗标 store/load 均 `Relaxed`（正确性由 join happens-before 承载）
+
+场景: LUA_VERSION 与 _VERSION 同源
+  测试:
+    过滤: test_vendored_runtime_consistent
+    层级: 单元
+  当 vendored 运行时一致性测试运行
+  那么 `_VERSION` 断言拼 `LUA_VERSION` 常量（单一手写点）
+
+场景: http headers 整数键具名拒绝
+  测试:
+    过滤: test_http_headers_integer_key_rejected
+    层级: 单元
+  当 `header_pairs` 收到整数键 headers 表
+  那么 具名拒绝（mlua 表遍历，string→string 语义收紧）
+
+场景: shadow.json 往返键型限界钉定
+  测试:
+    过滤: test_json_roundtrip_integer_key_shape
+    层级: 单元
+  当 `shadow.json` encode 整数键表
+  那么 整数键被具名拒绝且 `"10"` 键解码为字符串键（serde 管道限界文档+测试钉定）

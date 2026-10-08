@@ -1,7 +1,7 @@
 spec: task
 name: "MCP 客户端能力扩展：resources / prompts / roots（CC 对齐）"
 inherits: project
-tags: [mcp, transport, cc-parity]
+tags: [mcp, transport, cc-parity, done]
 depends: [shadow-012-mcp-client, shadow-006-tool-system, shadow-183-tui-mcp-completion]
 estimate: 4d
 satisfies: [REQ-SHADOW-013]

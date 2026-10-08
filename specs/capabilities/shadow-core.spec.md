@@ -7529,3 +7529,1396 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
 <!-- lint-ack: error-path — 修复合约场景面即预算耗尽/超限异常路径与结构性守卫，无新增运行时错误分支面 -->
 <!-- lint-ack: verification-metadata-suggestion — 结构性场景以源码扫描为命中面（include_str 零匹配断言），非外部 I/O 行为 -->
 <!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景与 105/187/206/208 既有修复合约结构一致，无 Rule 提升面 -->
+
+<!-- 来源: shadow-216-stream-idle-retry-and-window-raise -->
+### Rule: idle-window-family-aligned — 三适配器空闲窗 60s 同值且后备不架空
+
+场景: 默认空闲窗为 60s 常量（critical）
+  标签: critical
+  测试:
+    过滤: test_openai_stream_idle_timeout_default
+    层级: 单元
+  假设 三适配器 config 默认链
+  当 `OpenAIProviderConfig::new` 与 deepseek config 构造
+  那么 `stream_idle_timeout` 与 `STREAM_IDLE_TIMEOUT` 常量字节相等（60s 家族同值）
+
+场景: 读超时后备恒严大于空闲窗（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_read_timeout_backstop_exceeds_idle_window
+    层级: 单元
+  当 守卫扫描三适配器非测试源码的 reqwest 构造
+  那么 `read_timeout` 派生式为 request_timeout 加 `stream_idle_timeout`（任一适配器
+    回退裸 request_timeout 即失败）
+
+场景: 084 家族守卫零回归
+  测试:
+    过滤: test_idle_timeout_family_guard
+    层级: 单元
+  假设 084 建立的 `with_idle_timeout` 家族结构守卫
+  当 守卫扫描三适配器 stream_chat 尾部
+  那么 包裹原样在位（窗值变更不改包裹结构）
+
+<!-- 来源: shadow-216-stream-idle-retry-and-window-raise -->
+### Rule: stream-retry-loop — 流中段 idle 有界重试
+
+场景: idle 杀流后同请求重发成功（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_idle_retry_then_succeeds
+    层级: 单元
+  假设 第一次派发的流产出部分文本后以 `STREAM_IDLE_MESSAGE` idle 错误终止
+  当 `drive_turn` phase 错误环消费到该错误且预算在
+  那么 经 `ExponentialBackoff` 退避后恰发 2 次请求且事件面恰一条
+    `StreamRetried` attempt 1
+  并且 `StreamRetried` 面先于重发派发的任何事件（先事件后睡）
+  并且 无终态 Error 事件且持久化的助手回复为重生文本
+
+场景: 预算耗尽保持 timeout 分类（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_idle_retry_budget_exhaustion_fails_as_timeout
+    层级: 单元
+  假设 `STREAM_RETRY_BUDGET` 预算 3 加末次共 4 次派发均以
+    `STREAM_IDLE_MESSAGE` idle 错误终止
+  当 重试梯走完
+  那么 恰发 4 次请求且 `StreamRetried` 面恰 3 条（attempt 1..3）
+  并且 终态 Error 事件 kind 为 timeout 且 `TurnCompleted` failure 同类
+
+场景: 流中传输错误重发成功（critical）
+  标签: critical
+  测试:
+    过滤: test_network_stream_error_retries_then_succeeds
+    层级: 单元
+  假设 第一次派发的流以流中传输错误（连接重置族）终止
+  当 `drive_turn` phase 错误环判定该错误属瞬态传输族且预算在
+  那么 恰发 2 次请求且事件面恰一条 `StreamRetried` attempt 1
+  并且 重发后回合成功
+
+场景: in-band 拒绝非瞬态不重发
+  测试:
+    过滤: test_in_band_upstream_error_skips_stream_retry
+    层级: 单元
+  假设 派发流以 in-band 200 错误体（上游拒绝请求）终止
+  当 回合驱动消费到该错误
+  那么 恰发 1 次请求且零 `StreamRetried` 面（重发只会重复拒绝）
+
+场景: Retry-After 秒数指令单源解析
+  测试:
+    过滤: test_parse_retry_after_seconds_directive
+    层级: 单元
+  假设 服务器 `Retry-After` 指令的秒数形式、HTTP-date 形式与病态值
+  当 `parse_retry_after` 解析
+  那么 秒数形式产出等待时长、病态值 120s 封顶、date 与缺失形式回落退避梯
+
+场景: 既有 idle 分类零回归
+  测试:
+    过滤: test_stream_idle_timeout_kind_is_timeout
+    层级: 单元
+  假设 永不产出的挂起流（contract 044 基线）
+  当 流相位预算耗尽后回合失败
+  那么 终态错误事件 kind 仍为 timeout
+
+<!-- 来源: shadow-216-stream-idle-retry-and-window-raise -->
+### Rule: stream-retried-wire-face — stream_retried 词汇 wire v21 登记
+
+场景: v21 双登记与未来版本拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_session_version6_registration_and_roundtrip
+    层级: 集成
+  假设 迁移注册表与 shipped changelog 双登记面且 `CURRENT_SESSION_VERSION` 为 21
+  当 v21 步存在性检查与 `StreamRetried`（`stream_retried`）serde roundtrip 执行
+  那么 两登记表均含 v21 步且词汇 roundtrip 保真且 v22 头被 UnknownVersion 拒绝
+
+场景: 旧版头 ride 到当前版
+  测试:
+    过滤: test_session_version_three_registered_and_v2_loads
+    层级: 集成
+  假设 v2 头经恒等步链迁移
+  当 `migrate_header` 执行
+  那么 applied 恰为 3..21 且 header version 落 21 且内容保留
+
+场景: v13 链零回归
+  测试:
+    过滤: test_session_version_v13
+    层级: 集成
+  假设 v12 头迁移基线
+  当 迁移执行
+  那么 applied 恰为 13..21（v21 恒等步入链）
+
+场景: v7 文件事件逐字保留
+  测试:
+    过滤: test_v7_session_migrates_to_v8_untouched
+    层级: 集成
+  假设 v7 会话文件基线
+  当 整文件迁移
+  那么 header ride 到 21 且事件行逐字节保留
+
+场景: 重试面不触发 hook
+  测试:
+    过滤: test_hook_face_tool_covers_five_faces_structural
+    层级: 单元
+  假设 163 派发表穷尽覆盖全部 `EventKind` 变体
+  当 `StreamRetried` 变体加入词汇
+  那么 映射为 None（无 hook 面）且映射单测原样通过
+
+<!-- 来源: shadow-216-stream-idle-retry-and-window-raise -->
+### Rule: tui-retry-notice-face — 重连提示隔断半截流
+
+场景: 重连提示隔断半截文本与重生流（critical）
+  标签: critical
+  测试:
+    过滤: test_stream_retried_notice_separates_regenerated_stream
+    层级: 单元
+  假设 时间线已有部分文本
+  当 `stream_retried` 事件折叠、随后新文本 delta 到达
+  那么 提示行渲染于部分文本与重生文本之间（重生文本开新块不并入旧块）
+
+<!-- 来源: shadow-216-stream-idle-retry-and-window-raise -->
+### Rule: retry-boundary-projection — 重试边界废弃片段不进任何投影面
+
+场景: 协议边界扫描废弃同回合片段（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_retry_supersedes_same_turn_run
+    层级: 单元
+  假设 事件切片含更早回合的完整文本与同回合部分文本加 `StreamRetried` 加重生文本
+  当 `abandoned_stream_indices` 扫描
+  那么 仅同回合 `StreamRetried` 前导片段废弃且更早回合文本与重生片段保留
+
+场景: 相位边界锚定保留（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_phase_boundary_anchors_retention
+    层级: 单元
+  假设 同回合已完成相位的文本后随工具消息再加失败相位片段加 `StreamRetried`
+  当 `abandoned_stream_indices` 扫描
+  那么 仅失败相位片段废弃（已完成相位文本被工具消息锚定为保留）
+
+场景: 跨 turn 重试不废弃异 turn 开放游程（critical）
+  标签: critical
+  测试:
+    过滤: test_abandoned_stream_indices_cross_turn_retry_keeps_foreign_run
+    层级: 单元
+  假设 父回合片段游程后随子代理回合片段再加父回合 `StreamRetried`（live 交错）
+  当 `abandoned_stream_indices` 扫描
+  那么 零废弃且两段文本均保留（异 turn 游程锚定保留，不丢活文本不留废弃半截）
+
+场景: 整块形式同判与连续重试链
+  测试:
+    过滤: test_abandoned_stream_indices_whole_block_forms_and_chain
+    层级: 单元
+  假设 整块 `AssistantText` 与 `ReasoningDelta` 混合切片带连续 `StreamRetried`
+  当 `abandoned_stream_indices` 扫描
+  那么 整块与 delta 同判且无开放游程的重试零废弃且连续重试逐段废弃
+
+场景: 保留投影排除废弃片段
+  测试:
+    过滤: test_retained_streamed_text_joins_without_abandoned_fragments
+    层级: 单元
+  假设 重试切片与无重试切片各一
+  当 `retained_streamed_text` 折叠
+  那么 重试切片仅产重生文本且无重试切片全量折叠（216 前语义不变）
+
+场景: 重建面跳过废弃片段（critical）
+  标签: critical
+  测试:
+    过滤: test_reconstruct_retry_boundary_drops_abandoned_partials
+    层级: 单元
+  假设 会话事件含已完成相位文本与重试废弃片段加重生文本
+  当 `reconstruct_messages` 重建且 `assistant_text` 折叠
+  那么 重建助手消息恰为已完成相位文本加重生文本且 run 输出面同判（废弃片段不进前缀）
+
+场景: 子代理报告排除废弃片段（critical）
+  标签: critical
+  测试:
+    过滤: test_report_excludes_retry_abandoned_partial
+    层级: 单元
+  假设 子代理首派发流产出部分文本后 idle 死亡
+  当 回合层重发治愈且收割投影执行
+  那么 父可见报告恰为重生文本（废弃片段不入报告且报告预算不为幻影字节计费）
+
+<!-- 来源: shadow-217-skill-allowed-tools-enforcement -->
+### Rule: activation — 激活边界
+
+场景: 读 SKILL.md 触发激活
+  测试:
+    过滤: test_skill_activation_on_read
+    层级: 单元
+  假设 模型 read 已发现 skill 的 SKILL.md 路径
+  当 路径规范化匹配
+  那么 该 skill 进入激活态并发出激活事件
+
+场景: 斜杠显式激活（2026-09-21 复核补）
+  测试:
+    过滤: test_skill_activation_on_slash_submit
+    层级: 单元
+  假设 用户提交 `/skill-name`
+  当 显式提交解析到已发现 skill
+  那么 置激活态——`disable-model-invocation` skill 仅此路径可达
+
+场景: 模型不可激活被门控 skill（2026-09-21 复核补）
+  测试:
+    过滤: test_gated_skill_not_activatable_by_model
+    层级: 单元
+  假设 skill 声明 `disable-model-invocation: true`
+  当 模型 read 其 SKILL.md
+  那么 不进入激活态（仅斜杠路径可激活）
+
+场景: 未受信项目无激活证据（2026-09-21 复核补）
+  测试:
+    过滤: test_untrusted_project_no_skill_activation
+    层级: 单元
+  假设 未受信项目树存在 SKILL.md
+  当 模型 read 该路径
+  那么 不进入激活态（项目树不产生激活证据，017 信任语义族）
+
+场景: resume 清零激活态（2026-09-21 复核补）
+  测试:
+    过滤: test_resume_clears_skill_activation
+    层级: 单元
+  假设 会话存在激活态后 resume
+  当 会话重建
+  那么 激活态清零，白名单不再生效，重新读取后才复激活
+
+<!-- 来源: shadow-217-skill-allowed-tools-enforcement -->
+### Rule: enforcement — 白名单收窄
+
+场景: 白名单收窄编排（critical）
+  标签: critical
+  测试:
+    过滤: test_allowed_tools_narrow_orchestration
+    层级: 单元
+  假设 激活 skill 声明 `allowed-tools: [read, grep]`
+  当 模型调用白名单外工具
+  那么 调用被拒、错误回报点名约束、拒绝事件上 wire；白名单内工具照常
+
+场景: 空白名单不收窄
+  测试:
+    过滤: test_allowed_tools_empty_is_unconstrained
+    层级: 单元
+  假设 激活 skill 未声明或声明空 `allowed-tools`
+  当 模型调用任意内建工具
+  那么 全部照常放行
+
+场景: 二次读取切换激活
+  测试:
+    过滤: test_activation_switch_on_second_read
+    层级: 单元
+  假设 激活 skill A 后模型读取 skill B 的 SKILL.md
+  当 B 路径命中
+  那么 激活态切换为 B，A 的白名单不再生效
+
+场景: 工具名精确匹配与模式条目不命中（2026-09-21 复核补）
+  测试:
+    过滤: test_allowed_tools_exact_name_matching
+    层级: 单元
+  假设 激活 skill 声明含 `Bash(git:*)` 形态条目的 `allowed-tools`
+  当 模型调用任意工具
+  那么 该条目按字面名匹配永不命中（模式语法 v1 不支持），注册表工具名
+  （内建与 MCP 工具）逐一精确比对
+
+场景: 激活与拒绝事件上 wire（2026-09-21 复核补）
+  测试:
+    过滤: test_skill_activation_events_on_wire
+    层级: 单元
+  假设 skill 激活与白名单拒绝先后发生
+  当 事件落会话流
+  那么 激活/拒绝新事件词汇按 wire 版本 +1 出现且 TUI 呈现激活态
+
+场景: 子代理不继承激活（2026-09-21 复核补）
+  测试:
+    过滤: test_subagent_does_not_inherit_activation
+    层级: 单元
+  假设 父会话存在 skill 激活态时经 `task` 工具 spawn 子代理
+  当 子代理调用其 `SubagentSpec` 工具面内的任意工具
+  那么 照常放行（子代理工具面由 SubagentSpec 管辖，018，不继承白名单）
+
+<!-- 来源: shadow-218-glob-ignore-semantics -->
+### Rule: shadow-218-glob-ignore-semantics — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 单工具行为族采用平铺结构，无 capability 提升计划，Rule 分组暂不引入 -->
+
+场景: gitignored 目录不进结果
+  测试:
+    过滤: test_glob_respects_gitignore
+    层级: 单元
+  假设 树带 .git 且 .gitignore 排除 build 目录
+  当 以 `**/needle.txt` 搜索
+  那么 build 目录内的命中不出现且 src 目录内的命中出现
+
+场景: hidden 目录不进结果
+  测试:
+    过滤: test_glob_skips_hidden
+    层级: 单元
+  假设 树含 .shadow 与 .hidden 两个隐藏目录且各含 needle.txt
+  当 以 `**/needle.txt` 搜索
+  那么 两个隐藏目录内的命中均不出现
+
+场景: 仓库外 hidden 剪枝仍生效
+  测试:
+    过滤: test_glob_hidden_pruned_without_git
+    层级: 单元
+  假设 树不含 .git 目录
+  当 以 `**/needle.txt` 搜索
+  那么 .hidden 目录内的命中不出现
+
+场景: 星号不跨分隔符
+  测试:
+    过滤: test_glob_star_not_crossing_separator
+    层级: 单元
+  假设 树含 src/a.rs 与 src/sub/b.rs
+  当 以 `src/*.rs` 搜索且 `literal_separator` 生效
+  那么 仅 a.rs 命中且 `src/**/*.rs` 时两者均命中
+
+场景: 字面点名直查含被忽略路径
+  测试:
+    过滤: test_glob_literal_path_passthrough
+    层级: 单元
+  假设 build 目录被 .gitignore 排除
+  当 以被排除文件的无通配符路径字面点名
+  那么 该路径原样返回
+
+场景: 字面路径不存在空成功
+  测试:
+    过滤: test_glob_literal_missing_empty_ok
+    层级: 单元
+  当 以不存在的无通配符路径调用
+  那么 输出为空且为成功态
+
+场景: 绝对模式输出绝对脸
+  测试:
+    过滤: test_glob_absolute_pattern_output
+    层级: 单元
+  当 以绝对 pattern 搜索
+  那么 结果行全部为绝对路径
+
+场景: 相对模式输出相对脸
+  测试:
+    过滤: test_glob_relative_pattern_output
+    层级: 单元
+  当 以相对 pattern 搜索
+  那么 结果行保持相对形态且与 pattern 同根
+
+场景: 通配符首分量根回 cwd
+  测试:
+    过滤: test_glob_leading_meta_root_cwd
+    层级: 单元
+  当 pattern 首分量即含通配符
+  那么 遍历根为 cwd 且命中正常
+
+场景: 目录命中保持
+  测试:
+    过滤: test_glob_matches_directory
+    层级: 单元
+  当 pattern 指向目录名的通配形态
+  那么 目录本身出现在结果中
+
+场景: cancel 旗中止遍历
+  测试:
+    过滤: test_glob_cancel_flag_aborts
+    层级: 单元
+  假设 遍历开始前 `cancel` 旗已置位
+  当 以 `**/needle.txt` 搜索
+  那么 遍历立即中止且不产出命中
+
+场景: 非法模式参数错
+  测试:
+    过滤: test_glob_invalid_pattern_error
+    层级: 单元
+  当 以未闭合字符类的非法 pattern 调用
+  那么 `globset` 解析失败且返回参数错误
+
+场景: pattern 缺失参数错
+  测试:
+    过滤: test_glob_pattern_missing_error
+    层级: 单元
+  当 调用缺 pattern 参数
+  那么 返回参数错误
+
+场景: 沙箱外 pattern 被拒
+  测试:
+    过滤: test_glob_outside_workspace_rejected
+    层级: 单元
+  假设 沙箱开启
+  当 pattern 指向工作区之外
+  那么 `checked_path` 判定拒绝且不发生遍历
+
+场景: 通配模式缺失字面根空成功
+  测试:
+    过滤: test_glob_missing_literal_root_wildcard_empty_ok
+    层级: 单元
+  当 以字面前缀不存在的通配模式调用
+  那么 输出为空且为成功态而非硬错
+
+场景: 输出按字典序
+  测试:
+    过滤: test_glob_output_sorted
+    层级: 单元
+  当 多个命中以目录序产出
+  那么 结果行按 `字典序` 排列
+
+场景: 遍历深度封顶
+  测试:
+    过滤: test_glob_max_depth_from_sub
+    层级: 单元
+  当 子模式不含 `**` 时取其分量数且含 `**` 时不封顶
+  那么 walker `深度` 上限随之确定
+
+场景: 符号链接 cwd 相对脸
+  测试:
+    过滤: test_glob_relative_face_through_symlinked_cwd
+    层级: 单元
+  假设 cwd 经符号链接到达
+  当 以相对 pattern 搜索
+  那么 结果行保持相对形态
+
+<!-- 来源: shadow-219-tool-start-observability-queued-state -->
+### Rule: shadow-219-tool-start-observability-queued-state — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 16 场景平铺为发射/计时/TUI/迁移四族直读结构，无 capability 提升计划 -->
+<!-- lint-ack: output-mode-coverage — file-output 模式由 v22 双登记与往返无损 场景承载（会话 JSONL 文件写入后重读），无其他文件输出面 -->
+
+场景: started 恒先于同调用结果落盘（critical）
+  测试:
+    过滤: test_tool_call_started_precedes_result
+    层级: 单元
+  当 双调用批次含 barrier 调用
+  那么 每个调用的 `tool_call_started` 事件序先于其 `tool_result`
+
+场景: 并行段起跑发射
+  测试:
+    过滤: test_parallel_segment_calls_emit_started
+    层级: 单元
+  当 并行段内多个并发安全调用执行
+  那么 每个真正起跑的调用恰获一条 `tool_call_started`
+
+场景: barrier 调用起跑发射
+  测试:
+    过滤: test_barrier_call_emits_started
+    层级: 单元
+  当 非并发安全调用单独执行
+  那么 起跑前恰获一条 `tool_call_started`
+
+场景: hook 拒绝调用零 started
+  测试:
+    过滤: test_hook_denied_call_never_started
+    层级: 单元
+  假设 pre_tool_use hook 拒绝某调用
+  当 被拒批次的执行与回填完成
+  那么 该调用零 `tool_call_started` 且结果无 duration_ms
+
+场景: unknown tool 零 started
+  测试:
+    过滤: test_unknown_tool_never_started
+    层级: 单元
+  当 批次含未注册工具名
+  那么 该调用零 `tool_call_started`
+
+场景: duration 计时与缺席面
+  测试:
+    过滤: test_tool_result_duration_present_and_absent
+    层级: 单元
+  当 正常调用完成且另一调用被 hook 拒绝
+  那么 前者 `duration_ms` 大于零且后者事件无该字段
+
+场景: v22 双登记与往返无损（critical）
+  测试:
+    过滤: test_session_version22_registration_and_roundtrip
+    层级: 集成
+  当 v22 会话写入后重读
+  那么 迁移表登记 22 且往返无损
+
+场景: 旧版文件照读
+  测试:
+    过滤: test_v21_file_loads_under_v22
+    层级: 集成
+  当 v21 会话文件在 v22 读取器下加载
+  那么 全部事件逐字保留
+
+场景: started 不触发 hook
+  测试:
+    过滤: test_tool_call_started_no_hook_face
+    层级: 单元
+  当 `tool_call_started` 事件经过派发表
+  那么 不产生任何 hook 面
+
+场景: started wire 形状
+  测试:
+    过滤: test_tool_call_started_wire_shape
+    层级: 单元
+  当 `tool_call_started` 序列化
+  那么 内标签为 tool_call_started 且含 call_id 与 tool_name
+
+场景: queued 转 running
+  测试:
+    过滤: test_tui_started_fold_flips_card_to_running
+    层级: 单元
+  假设 卡片已由 `tool_call` 折叠为 queued
+  当 started 折叠到达
+  那么 卡片转 running 且闪烁生效
+
+场景: queued 静态 running 闪烁（critical）
+  测试:
+    过滤: test_tui_queued_card_static_marker_while_running
+    层级: 单元
+  假设 回合活动中一卡 queued 一卡 running
+  当 绘制该活动回合的工具卡头行
+  那么 queued 卡头行恒静态 `◌` 且 running 卡头行闪烁
+
+场景: 耗时呈现秒与毫秒
+  测试:
+    过滤: test_tui_duration_render_seconds_and_millis
+    层级: 单元
+  当 结果卡分别带 1500 与 870 的 duration_ms
+  那么 头行耗时段分别显示 1.5s 与 870ms
+
+场景: 无耗时字段不显示
+  测试:
+    过滤: test_tui_absent_duration_not_rendered
+    层级: 单元
+  当 结果卡无 duration_ms
+  那么 头行不含耗时段
+
+场景: 回合终态 queued 卡归档
+  测试:
+    过滤: test_tui_turn_end_archives_queued_cards
+    层级: 单元
+  当 回合结束归档触发
+  那么 queued 卡退静态且不再随任何时钟闪动
+
+场景: resume 旧会话 queued 卡归档
+  测试:
+    过滤: test_tui_resume_archives_queued_cards
+    层级: 单元
+  当 重放无 started 事件的旧会话
+  那么 queued 卡经归档后不闪
+
+场景: grace 完成臂 started 保留
+  测试:
+    过滤: test_cancel_grace_completion_keeps_started_records
+    层级: 单元
+  当 中断宽限窗内批次完成
+  那么 已执行调用恰有一条 `tool_call_started` 且先于其 `tool_result`
+
+<!-- 来源: shadow-224-tui-queued-steering-injection -->
+### Rule: shadow-224-tui-queued-steering-injection — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 回合中工具边界注入当前回合（critical）
+  标签: critical
+  测试:
+    过滤: test_queued_prompt_injects_at_tool_boundary
+    层级: 单元
+  假设 回合首请求返回工具调用、第二请求组装前队列已有排队行 "steer now"
+  当 第二请求组装
+  那么 第二请求的消息序列含 "steer now" 的 user 消息且位于工具结果之后
+  并且 队列归零
+
+场景: 注入以 UserPrompt 事件恰好入流一次
+  测试:
+    过滤: test_queued_prompt_drains_once_as_user_prompt
+    层级: 单元
+  假设 队列有一行且回合经历一次工具边界
+  当 回合完成
+  那么 事件流恰含一条该行的 UserPrompt 事件且 turn_id 为当前回合
+  并且 后续请求组装不再重复注入
+
+场景: 首请求不含注入
+  测试:
+    过滤: test_queued_prompt_skips_first_request
+    层级: 单元
+  假设 回合启动时队列已有排队行
+  当 回合首请求组装
+  那么 首请求的消息序列不含该排队行
+
+场景: 注入为纯尾部追加
+  测试:
+    过滤: test_queued_prompt_injection_appends_tail_only
+    层级: 单元
+  假设 注入前消息序列为已知长度
+  当 注入一行
+  那么 消息序列仅在尾部新增恰一条 user 消息且既有消息逐字节不变
+
+场景: 命令行截断注入
+  测试:
+    过滤: test_drain_while_stops_at_command_line
+    层级: 单元
+  假设 队列依次为 "fix it"、"/status"、"more"
+  当 注入源排水
+  那么 仅 "fix it" 被取出且 "/status"、"more" 留在队列保持 FIFO
+
+场景: 斜杠命令行不注入留待回合尾路由
+  测试:
+    过滤: test_queued_command_not_injected_mid_turn
+    层级: 集成
+  假设 回合首请求返回工具调用且队列已有 "/status"
+  当 第二请求组装
+  那么 第二请求不含 "/status" 且该行留待回合尾按命令路由
+
+场景: 空队列注入为空操作
+  测试:
+    过滤: test_queued_prompt_source_empty_queue_noop
+    层级: 单元
+  假设 队列为空
+  当 注入源被排水
+  那么 返回空且消息序列不变且零事件
+
+场景: 子代理上下文无注入源
+  测试:
+    过滤: test_queued_prompt_source_absent_in_subagent_contexts
+    层级: 单元
+  假设 主上下文已安装注入源
+  当 子代理上下文构建
+  那么 子代理上下文的注入源为空
+
+场景: 注入源装自模型队列（结构守卫）
+  测试:
+    过滤: test_queued_prompt_source_wired_from_model_queue
+    层级: 单元
+  假设 interactive 的回合驱动源码
+  当 结构扫描
+  那么 注入源闭包从 Model 的共享队列句柄排水而非自建容器
+
+场景: 注入行按消费点入史
+  测试:
+    过滤: test_injected_prompt_recorded_in_history
+    层级: 集成
+  假设 回合中排队行 "steer now" 在工具边界被注入
+  当 注入完成
+  那么 history.jsonl 恰含一条 "steer now" 记录且不随回合尾排水重复
+
+场景: 注入行上时间线且队列预览归零
+  测试:
+    过滤: test_injected_prompt_renders_and_queue_empties
+    层级: 集成
+  假设 回合中排队行已在工具边界注入
+  当 渲染回合中的帧
+  那么 注入行以用户消息块出现在时间线且排队预览行消失
+
+场景: 中断不追回已注入行且回填剩余队列
+  测试:
+    过滤: test_interrupt_after_injection_preserves_injected_and_restores_rest
+    层级: 集成
+  假设 队列 "/status" 与 "steer now" 中仅 "steer now" 已被注入
+  当 按 Esc 中断回合
+  那么 输入栏回填 "/status" 且会话中 "steer now" 的 user 消息留存
+
+场景: 无工具边界回合尾排水不变（223 回归）
+  测试:
+    过滤: test_queued_prompt_autosubmits_after_turn
+    层级: 集成
+  假设 运行中已入队一行且回合无工具相位
+  当 运行回合完成
+  那么 该行作为下一回合发出（223 语义）
+
+场景: 多行无工具边界回合 FIFO 逐条开回合（223 回归）
+  测试:
+    过滤: test_multiple_queued_prompts_drain_fifo
+    层级: 集成
+  假设 运行中依次入队两行且回合无工具相位
+  当 回合完成且两行相继排水
+  那么 先后开启两个回合
+
+场景: 回合失败剩余队列回填不注入
+  测试:
+    过滤: test_turn_failure_restores_queue_without_injection
+    层级: 集成
+  假设 回合首请求即失败（provider 错误）且队列已有排队行
+  当 失败回合收尾
+  那么 排队行不被注入且回填输入栏（223 失败面语义）
+
+<!-- 来源: shadow-225-read-before-write-freshness -->
+### Rule: shadow-225-read-before-write-freshness — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 未读已存在文件的 edit 被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_edit_requires_prior_read
+    层级: 单元
+  假设 装配了台账的 ToolContext 且目标文件已存在但从未被 read
+  当 edit 工具对该文件执行替换
+  那么 工具返回错误且错误文本含 File has not been read yet
+  并且 文件内容未被修改
+
+场景: 读后编辑放行
+  测试:
+    过滤: test_edit_after_read_succeeds
+    层级: 单元
+  假设 装配了台账的 ToolContext 且 read 已记录目标文件
+  当 edit 工具对该文件执行唯一匹配替换
+  那么 工具成功且盘面内容变为替换后文本
+
+场景: 外部修改后编辑被拒
+  测试:
+    过滤: test_edit_rejects_externally_modified
+    层级: 单元
+  假设 read 已记录目标文件
+  当 外部写方改写该文件内容后 edit 执行替换
+  那么 工具返回错误且错误文本含 File has been modified since read
+  并且 文件内容保持外部写方的内容（未被覆盖）
+
+场景: mtime 推进但内容未变时放行
+  测试:
+    过滤: test_unchanged_content_passes_stale_mtime
+    层级: 单元
+  假设 read 已记录目标文件
+  当 盘面 mtime 被推进到晚于条目且内容与条目 hash 相等时 edit 执行替换
+  那么 工具成功
+
+场景: 连续编辑不需重读
+  测试:
+    过滤: test_consecutive_edits_without_reread
+    层级: 单元
+  假设 read 已记录目标文件
+  当 edit 成功后立即再次 edit 同一文件
+  那么 第二次编辑成功（写后自更新使台账与盘面一致）
+
+场景: 覆盖已存在文件的 write 被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_write_requires_prior_read
+    层级: 单元
+    替身: 真实临时目录
+  假设 装配了台账的 ToolContext 且目标文件已存在但从未被 read
+  当 write 工具对该路径写入新内容
+  那么 工具返回错误且错误文本含 File has not been read yet
+  并且 原文件内容未被修改
+
+场景: 新建文件的 write 无需先读
+  测试:
+    过滤: test_write_create_file_without_read
+    层级: 单元
+    替身: 真实临时目录
+  假设 装配了台账的 ToolContext 且目标路径不存在
+  当 write 工具对该路径写入内容
+  那么 工具成功且文件落地
+
+场景: 已存在文件的 apply_patch 被拒
+  测试:
+    过滤: test_apply_patch_requires_prior_read
+    层级: 单元
+  假设 装配了台账的 ToolContext 且目标文件已存在但从未被 read
+  当 apply_patch 工具对该文件应用补丁
+  那么 工具返回错误且错误文本含 File has not been read yet
+
+场景: read 记录台账且超帽文件退化为 hash 条目
+  测试:
+    过滤: test_read_records_state_and_caps_content
+    层级: 单元
+  假设 装配了台账的 ToolContext
+  当 read 分别读取常规文件与超过 256KB 的文件
+  那么 常规条目含全文与读取窗，超帽条目无全文而 hash 非空
+  并且 对超帽条目执行 write 被拒（执法门对退化条目同样生效）
+
+场景: 同窗口重读返回未变短桩
+  测试:
+    过滤: test_read_dedup_returns_unchanged_stub
+    层级: 单元
+  假设 read 已记录目标文件（读取窗确定）
+  当 以相同 offset/limit 再次 read 且盘面 mtime 未变
+  那么 工具返回含 File unchanged since last read 的短桩且不重发全文
+
+场景: 不同窗口重读完整重发
+  测试:
+    过滤: test_read_different_window_full_reread
+    层级: 单元
+  假设 read 已以 offset 1 读取目标文件
+  当 以 offset 3 再次 read
+  那么 工具返回完整窗口内容（去重不命中）
+
+场景: 写后条目不参与去重
+  测试:
+    过滤: test_write_source_entry_skips_dedup
+    层级: 单元
+  假设 write 已更新目标文件台账条目
+  当 以相同读取窗 read
+  那么 工具返回完整内容（写后条目不去重，防指回编辑前内容）
+
+场景: 外部修改触发回合头变更提醒
+  测试:
+    过滤: test_changed_file_injects_reminder
+    层级: 单元
+  假设 read 已记录目标文件且 FileChangeNotice 注入面装配于主循环
+  当 外部写方改写该文件后发起下一回合
+  那么 事件流出现 FileChangeNotice 注入且文本含 was modified, either by the user or by a linter
+  并且 注入文本含变更片段（行号标注）
+  并且 注入事件经无 hook 发射面（user_prompt_submit 钩子对该注入零执行）
+
+场景: touched-not-modified 不注入
+  测试:
+    过滤: test_touched_not_modified_no_reminder
+    层级: 单元
+  假设 read 已记录目标文件
+  当 盘面 mtime 推进但内容与条目 hash 相等后发起回合
+  那么 事件流零 FileChangeNotice 注入
+  并且 条目 mtime 被刷新（下回合不再扫描）
+
+场景: 变更提醒 drain-once
+  测试:
+    过滤: test_changed_file_reminder_drains_once
+    层级: 单元
+  假设 外部修改已触发一次 FileChangeNotice 注入
+  当 下一回合再次进入循环头
+  那么 零二次注入（noticed 抑制标记记录已通知的盘面 hash）
+
+场景: 通知后重读返回新内容
+  测试:
+    过滤: test_reread_after_notice_returns_new_content
+    层级: 单元
+  假设 外部修改已触发一次 FileChangeNotice 注入（条目保持陈旧）
+  当 模型全量 read 该文件
+  那么 工具返回新内容（dedup 因 mtime 不等不命中，read it again 指示不落空）
+
+场景: 通知后写门拒绝直至重读
+  测试:
+    过滤: test_notice_keeps_write_gate_refusing_until_reread
+    层级: 单元
+  假设 外部修改已触发一次 FileChangeNotice 注入（条目保持陈旧）
+  当 模型未重读直接 write 该文件
+  那么 工具被拒（fork 隔离承诺在活环路兑现：宁可多读不可盲写）
+  并且 模型重读后 write 放行
+
+场景: 编辑后条目的外部改动同样提醒
+  测试:
+    过滤: test_edited_file_change_also_notices
+    层级: 单元
+  假设 edit 已刷新目标文件台账条目（source=Write）
+  当 外部写方改写该文件后发起下一回合
+  那么 事件流出现 FileChangeNotice 注入（编辑后条目不退出变更扫描，CC 同形）
+  并且 注入后条目 source 仍为 Write 且保持陈旧（写门拒绝直至重读）
+
+场景: 被删除文件从台账驱逐
+  测试:
+    过滤: test_deleted_file_evicted_from_ledger
+    层级: 单元
+  假设 read 已记录目标文件
+  当 外部删除该文件后发起回合
+  那么 零注入且台账条目被移除
+  并且 重建同名文件后 write 被拒（驱逐后无条目，回到未读门）
+
+场景: 子代理快照隔离
+  测试:
+    过滤: test_subagent_snapshot_isolation
+    层级: 单元
+  假设 父上下文已 read 目标文件且子上下文由 child_context_for 构造
+  当 子代理编辑该文件成功后父代理编辑同一文件
+  那么 父的编辑被 mtime 门拒绝（父台账未感知子编辑，强制重读）
+
+场景: 未装配台账的上下文保持旁路
+  测试:
+    过滤: test_unwired_context_bypasses_enforcement
+    层级: 单元
+  假设 ToolContext 未装配台账（None，显式构造面）
+  当 对从未 read 的已存在文件执行 write
+  那么 工具成功（旁路面字节级保持 225 前行为，零成本）
+
+场景: 生产装配面结构守卫
+  测试:
+    过滤: test_read_state_wired_at_production_assembly
+    层级: 单元
+  假设 仓库生产装配源码
+  当 结构守卫扫描 interactive / run / serve / rpc / sdk harness 五面
+  那么 五面均含 with_read_state 装配调用
+
+场景: 工具描述必读指令守卫
+  测试:
+    过滤: test_tool_descriptions_carry_preread_instruction
+    层级: 单元
+  假设 工具注册表的 edit 与 write 定义
+  当 断言描述文本
+  那么 edit 描述含 conversation before editing
+  并且 write 描述含 you MUST use the read tool first
+
+场景: bash 改动文件后编辑被拒重读后放行
+  测试:
+    过滤: test_bash_modified_file_requires_reread
+    层级: 单元
+  假设 read 已记录目标文件
+  当 bash 工具改写该文件（bash 不入台账）后 edit 执行替换
+  那么 编辑被拒（mtime 门兜底 bash 面）
+  并且 read 重读后编辑放行
+
+场景: fork 清空台账
+  测试:
+    过滤: test_fork_clears_ledger_structural
+    层级: 守卫
+  假设 台账已记录条目
+  当 /clear /compact /partial-compact /resume（Confirm 与 Fork 两臂）/rewind 任一
+    fork 处置点执行
+  那么 台账为空（新语境全部要求重读）
+
+场景: core 压缩清空台账
+  测试:
+    过滤: test_compaction_clears_read_state
+    层级: 单元
+  假设 台账已记录条目且 core 自动压缩或 rpc/SDK 手动压缩触发
+  当 压缩回合完成
+  那么 台账为空（压缩逐出 read 结果后台账不再承认旧观察）
+
+场景: mtime 严格回退被拒
+  测试:
+    过滤: test_rollback_mtime_refused_when_content_differs
+    层级: 单元
+    替身: 真实临时目录
+  假设 read 已记录目标文件
+  当 盘面被替换为内容不同且 mtime 早于条目的文件（保时间戳恢复面）后 write
+  那么 工具被拒（时间回退不进快路径，hash 对比臂兜底）
+  并且 内容相同的时间回退放行（假阳性消解臂同形）
+
+场景: 非文本读入账解锁写门
+  测试:
+    过滤: test_binary_file_read_stub_then_writable
+    层级: 单元
+  假设 目标文件为非 UTF-8 二进制内容
+  当 read 该文件后 write 覆盖
+  那么 read 返回字节数事实 stub（不重发字节）且条目 hash-only 入账
+  并且 write 放行（NOT_READ 死循环消除）
+
+场景: 图片读入账后写放行
+  测试:
+    过滤: test_image_read_then_write_passes
+    层级: 单元
+    替身: 真实临时目录
+  假设 目标文件为合法图片且模型接受图片输入
+  当 read 该图片后 write 覆盖同一路径
+  那么 read 成功且条目 hash-only 入账，write 放行（图片分支早退不入账的死循环消除）
+
+场景: 子代理面孔变更通知持久化
+  测试:
+    过滤: test_file_change_notice_persists_for_subagent_origin
+    层级: 单元
+  假设 FileChangeNotice 事件携带子代理 origin
+  当 persists_mid_turn 判定该事件
+  那么 事件持久化（会话 JSONL 与审计导出可追溯，CacheBreakAlert 同形）
+
+场景: diff 截断字符边界安全
+  测试:
+    过滤: test_diff_snippet_truncates_on_char_boundary
+    层级: 单元
+  假设 多字节 UTF-8 内容的长 diff 超过字节帽
+  当 diff_snippet 渲染截断
+  那么 不 panic 且截断点落在字符边界（截断尾注行数只数内容行）
+
+场景: write 落盘失败错误单前缀
+  测试:
+    过滤: test_write_io_error_single_prefix
+    层级: 单元
+    替身: 真实临时目录
+  假设 write 目标为不可落盘路径（如目录）
+  当 tracked_write 返回 io 错误
+  那么 工具错误文本恰含一次路径前缀（display: io 错误，无双写）
+
+场景: 词法拼写变体同条目
+  测试:
+    过滤: test_ledger_keys_normalize_lexical_spelling
+    层级: 单元
+  假设 read 以 src/a.rs 拼写记录条目
+  当 edit 以 ./src/a.rs 拼写触碰写门
+  那么 门命中同一条目（components 归一，假 NOT_READ 消除）
+
+场景: 通知文案不误称过大
+  测试:
+    过滤: test_invisible_diff_notice_not_labeled_oversize
+    层级: 单元
+  假设 全文条目的新旧文本经 lossy 归一渲染相等（真实差异为不可见字节）
+  当 scan 注入变更通知
+  那么 通知不含 file is too large 且如实说明变更不可见为文本差异
+
+场景: wire 回放与渲染面
+  测试:
+    过滤: test_file_change_notice_roundtrip
+    层级: 单元
+  假设 会话 JSONL 含 FileChangeNotice 事件
+  当 resume 重建与 TUI 渲染消费该事件
+  那么 回放字节一致且渲染为 dim 元信息行（专属词汇，不显示为用户发言）
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: event-vocabulary — 词汇表 21 与三分区
+
+场景: 词汇表恰 23 个事件（2026-10-07 评审收口随迁：229/230/232 扩位后选择器与计数归真）
+  标签: critical
+  测试:
+    过滤: test_hook_event_vocabulary_is_twenty_three
+    层级: 单元
+  假设 `HookEvent` 枚举
+  当 取 `all()` 全表并逐一 `as_str`
+  那么 恰 23 个变体且含 `post_tool_batch`、`notification`、`task_created`、
+    `task_completed`、`file_changed` 等蛇形名
+
+场景: 三分区 21+2+0 零重叠（2026-10-07 随迁）
+  测试:
+    过滤: test_partition_is_twenty_one_reachable_two_external_zero_unreachable
+    层级: 单元
+  假设 词汇表 23 事件
+  当 取 `reachable_events` 与 `externally_produced_events` 两集
+  那么 可达恰 21、外生产恰 [`ConfigChange`, `SessionEnd`]、不可达集为空且三集零重叠
+
+场景: core 面分区与词汇表同源
+  测试:
+    过滤: test_hook_event_unreachable_set_matches_rejection
+    层级: 单元
+  假设 core `HookFace` 枚举
+  当 对 21 事件做面映射分区断言
+  那么 19 个可达事件各有 core 面、2 个外生产事件无 core 面、零事件漏配
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: decision-matrix-continuation — stop 面可阻断
+
+场景: stop 与 subagent_stop 获阻断杠杆（critical）
+  标签: critical
+  测试:
+    过滤: test_allowed_decisions_stop_and_subagent_stop_can_block
+    层级: 单元
+  假设 `allowed_decisions` 表驱动单源
+  当 查询 `stop` 与 `subagent_stop`
+  那么 两事件 `can_block=true` 且 `can_rewrite=false`
+
+场景: stop 公告 blocked 产出阻断决策（critical）
+  标签: critical
+  测试:
+    过滤: test_stop_blocked_announcement_yields_block_decision
+    层级: 单元
+  假设 一个 stop hook 输出 `{"decision":"blocked"}` 占满 stdout
+  当 stop 事件派发该 hook
+  那么 汇总决策为 Block（079 旧语义「按 Ran 记录」随矩阵演进退役）
+
+场景: post_tool_use 获 feedback 杠杆
+  测试:
+    过滤: test_allowed_decisions_post_tool_use_can_feedback
+    层级: 单元
+  假设 `allowed_decisions` 表
+  当 查询 `post_tool_use` 与其余事件
+  那么 `post_tool_use` 的 `can_feedback=true` 且不可 block/rewrite，其余事件
+    `can_feedback=false`
+
+场景: post_tool_use 公告 block+reason 解析为 Feedback
+  测试:
+    过滤: test_post_tool_use_block_reason_becomes_feedback_decision
+    层级: 单元
+  假设 一个 post_tool_use hook 输出 `{"decision":"block","reason":"check the diff"}`
+  当 `post_tool_use` 事件派发该 hook
+  那么 汇总决策为 `Feedback("check the diff")`
+
+场景: 无 feedback 杠杆事件的 block 公告仍按 Ran 记录
+  测试:
+    过滤: test_post_tool_use_without_feedback_lever_records_ran
+    层级: 单元
+  假设 一个 `post_compact` hook 输出 `{"decision":"blocked"}`
+  当 `post_compact` 事件派发该 hook
+  那么 汇总决策为 Continue 且公告按 Ran 记录（079 原语义对无杠杆事件保持）
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: config-acceptance — 配置侧全量放行
+
+场景: 全部 23 事件可配置（2026-10-07 随迁）
+  测试:
+    过滤: test_hooks_config_accepts_all_twenty_three_events
+    层级: 单元
+  假设 shadow-config 装载器
+  当 对 23 个事件逐一解析 `[hooks.<event>]` 段
+  那么 零分类启动错误（`session_end`/`user_prompt_expansion`/`pre_compact` 拒配退役）
+
+场景: 不可达集派生为空
+  测试:
+    过滤: test_hooks_unreachable_events_is_empty
+    层级: 单元
+  假设 `hooks_unreachable_events` 单源派生
+  当 全 23 减可达 21 减外生产 2
+  那么 返回空集
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: continuation-loop — stop continuation 环路
+
+场景: stop 阻断注入 reason 并续跑（critical）
+  标签: critical
+  测试:
+    过滤: test_stop_continuation_injects_reason_and_continues_turn
+    层级: 单元
+  假设 装好 hooks 的会话，stop hook 恒输出 `{"decision":"blocked","reason":"run the tests"}`
+  当 回合到达 stop 锚且帽未耗尽
+  那么 回合不完成（无 `TurnCompleted`），reason 经清洗后以
+    `HookContextInjected` 落会话，且同回合发起下一次模型请求（请求消息含注入文本）
+
+场景: 连续帽到放行完成并出警告（critical）
+  标签: critical
+  测试:
+    过滤: test_stop_continuation_cap_forces_completion_with_warning
+    层级: 单元
+  假设 stop hook 恒阻断
+  当 同回合内连续阻断达 `STOP_CONTINUATION_CAP`（5）次后再次到达 stop 锚
+  那么 第 6 次不再注入、回合照常完成且会话事件流含一次帽警告
+
+场景: 计数每回合归零
+  测试:
+    过滤: test_stop_continuation_reset_each_turn
+    层级: 单元
+  假设 上一回合曾达连续阻断帽
+  当 新回合的 stop hook 再次阻断
+  那么 新回合从零计数、注入照常发生
+
+场景: 上下文恢复耗尽抑制面继续覆盖阻断
+  测试:
+    过滤: test_stop_continuation_suppressed_on_context_recovery_exhaustion
+    层级: 单元
+  假设 `suppress_stop_hooks` 已置位（198）
+  当 stop hook 恒阻断且回合到达 stop 锚
+  那么 不派发、不注入、回合完成（死亡螺旋防护优先于 continuation）
+
+场景: subagent_stop 阻断注入父回合 feedback
+  测试:
+    过滤: test_subagent_stop_block_injects_parent_feedback
+    层级: 单元
+  假设 subagent_stop hook 输出 `{"decision":"blocked","reason":"verify the output"}`
+  当 子代理终结、父侧 `subagent_stop` 面派发并获阻断
+  那么 reason 经清洗后注入父回合（`HookContextInjected`），子代理不复活
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: post-tool-feedback — feedback 附加通道
+
+场景: feedback 附加到工具结果（critical）
+  标签: critical
+  测试:
+    过滤: test_post_tool_use_feedback_attaches_to_tool_result
+    层级: 单元
+  假设 post_tool_use hook 对某工具输出合法 Feedback 公告
+  当 该工具调用完成、结果组装时
+  那么 模型可见的工具结果尾部含经 033 清洗与 reminder wrap 的 feedback 文本，
+    原结果正文不被替换
+
+场景: hooks 未装时工具路径零等待
+  测试:
+    过滤: test_post_tool_use_zero_cost_without_hooks
+    层级: 单元
+  假设 未装任何 hook 的会话
+  当 工具批执行
+  那么 `PostToolUse` awaited 臂零派发（`is_empty` 旁路），工具路径无 hook 开销
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: trigger-faces — 七个 core 内 fire 点
+
+场景: pre_compact 在自动与手动压缩入口各 fire
+  测试:
+    过滤: test_pre_compact_fires_at_auto_and_manual_compaction
+    层级: 单元
+  假设 装 hook 记录器的会话
+  当 分别触发自动压缩与手动 `manual_compaction_round`
+  那么 两入口各 fire 恰一次 `pre_compact`（先于压缩体运行，message 含触发因）
+
+场景: post_tool_batch 批尾恰一次
+  测试:
+    过滤: test_post_tool_batch_fires_once_per_batch_with_tool_names
+    层级: 单元
+  假设 单回合一个含三个工具调用的并行批
+  当 批全部 resolve、下次模型请求前
+  那么 `post_tool_batch` fire 恰一次且 message 含三个工具名
+
+场景: 空批不 fire
+  测试:
+    过滤: test_post_tool_batch_skipped_for_empty_batch
+    层级: 单元
+  假设 回合无工具调用
+  当 回合完成
+  那么 `post_tool_batch` 零 fire
+
+场景: notification 在审批等待点 fire
+  测试:
+    过滤: test_notification_fires_at_approval_request
+    层级: 单元
+  假设 ask 模式权限门拦下一条命令
+  当 审批请求产生并挂起等待批准
+  那么 `notification` fire 恰一次且 message 含审批摘要
+
+场景: task_created 在 TaskCreate 成功臂 fire
+  测试:
+    过滤: test_task_created_fires_on_task_create
+    层级: 单元
+  假设 内建 `TaskCreate` 工具成功执行
+  当 回合处理该 outcome
+  那么 `task_created` fire 恰一次且 `tool_name=TaskCreate`；工具失败臂不 fire
+
+场景: task_completed 仅在 completed 状态 fire
+  测试:
+    过滤: test_task_completed_fires_only_on_completed_status
+    层级: 单元
+  假设 内建 `TaskUpdate` 分别以 status=completed 与 status=in_progress 成功执行
+  当 回合处理两个 outcome
+  那么 仅 completed 臂 fire `task_completed` 恰一次，in_progress 臂零 fire
+
+场景: file_changed 按变更文件逐个 fire
+  测试:
+    过滤: test_file_changed_fires_per_changed_file
+    层级: 单元
+  假设 台账内两个文件被外部修改
+  当 请求头扫描发现变更并发 FileChangeNotice
+  那么 `file_changed` fire 恰两次且每次 message 为对应路径
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: expansion-face — 展开 prompt 面
+
+场景: 展开提交先 fire expansion 再 fire submit
+  测试:
+    过滤: test_user_prompt_expansion_fires_before_submit_face
+    层级: 单元
+  假设 经 `submit_expanded_prompt` 提交一条 MCP prompt 展开文本
+  当 回合头 prompt 面运行
+  那么 `user_prompt_expansion` 先 fire（message=最终 prompt）、`user_prompt_submit`
+    后 fire，各恰一次
+
+场景: 普通提交不 fire expansion
+  测试:
+    过滤: test_user_prompt_expansion_not_fired_on_plain_submit
+    层级: 单元
+  假设 经 `submit_prompt` 提交普通文本
+  当 回合头 prompt 面运行
+  那么 `user_prompt_expansion` 零 fire、`user_prompt_submit` 恰一次
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: session-end-external — 宿主生产面
+
+场景: interactive 退出漏斗 fire session_end
+  测试:
+    过滤: test_session_end_fires_on_interactive_exit
+    层级: 集成
+  假设 装 hook 记录器的交互会话
+  当 退出漏斗执行（`/quit` 路径）
+  那么 `session_end` fire 恰一次且 fire 失败不阻塞退出
+
+场景: headless run 干净退出 fire session_end
+  测试:
+    过滤: test_session_end_fires_on_headless_run_exit
+    层级: 集成
+  假设 装 hook 记录器的 run 一次性会话
+  当 回合完成进程干净退出
+  那么 `session_end` fire 恰一次
+
+场景: rpc 模式零会话零 fire
+  测试:
+    过滤: test_session_end_not_fired_in_rpc_mode
+    层级: 集成
+  假设 rpc 模式（零会话 JSONL，065）
+  当 EOF 关闭
+  那么 `session_end` 零 fire
+
+场景: PRD 与触达合约注记归真（critical）
+  标签: critical
+  测试:
+    过滤: test_prd_and_contract_notes_match_229_semantics
+    层级: 单元
+  假设 doc/prd.md §6.9 与 `shadow-013`/`shadow-079`/`shadow-184`/`shadow-228` 四份合约
+  当 文本守卫扫描归真标记
+  那么 PRD 的 `config_change` 注记为「228 已建生产者」、`post_tool_use` 措辞含
+    feedback、stop 语义含 continuation；四份合约各含 2026-10-02 229 修订注
+
+<!-- 来源: shadow-229-hooks-event-faces-continuation -->
+### Rule: review-fix-229 — 投递面 verdict 消费与清偿修订
+
+场景: subagent_stop feedback 经 live relay 抵达父回合
+  测试:
+    过滤: test_subagent_stop_feedback_via_live_relay_reaches_parent
+    层级: 单元
+  假设 root 会话装 blocked 的 subagent_stop hook 且 live relay 活跃（depth==1）
+  当 task 工具 spawn 的子代理结束、事件走 live relay 转发
+  那么 父回合仍收到含公告 reason 的 reminder 注入（`HookContextInjected` 事件，
+    hook=subagent_stop）——live 面消费 verdict 而非丢弃
+
+场景: subagent_stop 注入落在 tool_result 之后
+  测试:
+    过滤: test_subagent_stop_feedback_injection_lands_after_tool_results
+    层级: 单元
+  假设 subagent_stop hook blocked 且子代理事件走批尾 drain 面
+  当 工具批收尾
+  那么 注入 user 消息位于该批全部 tool_result 消息之后（provider 配对不破）
+
+场景: subagent_stop 父回合 feedback 计帽
+  测试:
+    过滤: test_subagent_stop_feedback_capped_per_turn
+    层级: 单元
+  假设 同回合内 7 个子代理全部被 blocked
+  当 父回合 feedback 注入计数达帽（5）
+  那么 第 6 个起不再注入且出恰一次 cap 警告行（`HookFailed` 事件）
+
+场景: pre_compact 面与 Compaction 事件共享 compact-<n> 且批 seq 唯一
+  测试:
+    过滤: test_pre_compact_shares_compaction_turn_id
+    层级: 单元
+  假设 装会失败的 pre_compact hook
+  当 手动压缩轮运行并返回事件批
+  那么 hook 失败记录与 Compaction 事件 turn_id 相同、返回批 seq 全批唯一递增
+
+场景: 压缩体失败时 pre_compact 失败记录仍发射
+  测试:
+    过滤: test_manual_compact_preserves_pre_events_on_error
+    层级: 单元
+  假设 pre_compact hook 失败且随后的 summary 请求失败
+  当 `manual_compaction_round` 返回 Err
+  那么 hook 失败记录仍经锚发射（live 可观测）而非随 pre 向量丢弃
+
+场景: TUI /compact 入口 fire pre_compact
+  测试:
+    过滤: test_interactive_compact_fires_pre_compact
+    层级: 集成
+  假设 交互会话装 pre_compact hook 记录器
+  当 操作员执行 /compact
+  那么 pre_compact fire 恰一次（与 rpc agent.compact 同面）
+
+场景: deny 公告 reason 过 033 清洗
+  测试:
+    过滤: test_hook_denial_reason_sanitized
+    层级: 单元
+  假设 pre_tool_use hook 公告的 reason 携伪造闭合标签与指令文本
+  当 工具被 deny、拒绝文本进入模型上下文与 wire
+  那么 两处均为 `sanitize_trusted_content` 清洗后文本
+
+场景: async 模式 cwd_changed 携 old/new 载荷
+  测试:
+    过滤: test_async_cwd_changed_carries_payload
+    层级: 单元
+  假设 cwd_changed hook 配 async 模式
+  当 /cd 触发后台派发、AsyncTask 重建 HookContext
+  那么 stdin JSON 含 old_cwd/new_cwd 实值且 SHADOW_OLD_CWD/SHADOW_NEW_CWD env 在位
+
+场景: post_tool_use feedback 落 HookContextInjected 事件
+  测试:
+    过滤: test_post_tool_use_feedback_persisted_as_event
+    层级: 单元
+  假设 post_tool_use hook 公告 blocked+reason
+  当 feedback 附加到该工具结果
+  那么 同批发射 hook=post_tool_use 的 `HookContextInjected` 事件（会话 JSONL 可查、
+    resume 重建可见）
+
+场景: TaskCompleted 仅状态迁移时 fire
+  测试:
+    过滤: test_task_completed_fires_on_transition_only
+    层级: 单元
+  假设 任务已处 completed
+  当 TaskUpdate 再次置 completed 且成功
+  那么 task_completed 零 fire；对照先 in_progress 再 completed 恰 fire 一次
+
+场景: 恢复压缩轮 fire pre_compact
+  测试:
+    过滤: test_recovery_compaction_fires_pre_compact
+    层级: 单元
+  假设 198 溢出恢复触发全量压缩轮且装 pre_compact hook
+  当 恢复轮运行
+  那么 pre_compact fire 恰一次（message=auto recovery）
+
+场景: serve 关停上浮 session_end 执行失败
+  测试:
+    过滤: test_serve_reports_failed_session_end_hook
+    层级: 集成
+  假设 serve 配会失败的 session_end hook
+  当 关停收口
+  那么 stderr 出警告行（与 interactive/run 漏斗同面）
+
+场景: serve server 出口臂补 fire session_end
+  测试:
+    过滤: test_serve_fires_session_end_on_server_exit
+    层级: 集成
+  假设 server future 自行完成（非信号路径）
+  当 进程退出
+  那么 session_end fire 恰一次（出口臂不漏）

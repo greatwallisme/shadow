@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-222-protocol-wire-vocabulary"
 inherits: project
-tags: [protocol, wire, vocabulary]
+tags: [protocol, wire, vocabulary, done]
 depends: []
 estimate: 0.5d
 ---

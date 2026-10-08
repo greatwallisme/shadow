@@ -94,3 +94,80 @@ tags: [capability]
   消费者按结果形状即可区分「已展开」与「未执行」（[014 修订 2026-10-06 批4c1] 原
   Output 成功外形退役；交互环仍在 dispatch 前拦截，生产行为不变）
 <!-- lint-ack: verification-metadata-suggestion — 本场景为进程内 dispatch 的结果形状判别，无外部 I/O 参与，单元测试即完整验证 -->
+
+<!-- 来源: shadow-221-experimental-command-wiring -->
+### Rule: experimental-route — 路由与语法
+
+场景: /experimental 语法解析
+  测试:
+    过滤: test_experimental_route_parses_forms
+    层级: 单元
+  假设 交互循环的 `route_submit`
+  当 解析 `/experimental`、`/experimental <name>`、`/experimental <name> on|off`、
+    非法值与 `/experimentalfoo`
+  那么 三种合法形态分别产出 列表 / 翻转 / 设值 路由，非法值产出 usage 错误
+    且含 `/experimental [<name> [on|off]]` 同串文法，连写名不误路由
+
+场景: 非交互 dispatcher 回 usage 文案
+  测试:
+    过滤: test_experimental_builtin_usage
+    层级: 单元
+  假设 非交互 dispatcher 注册 `experimental`
+  当 dispatch `/experimental`
+  那么 返回 usage 提示而非执行开关
+
+<!-- 来源: shadow-221-experimental-command-wiring -->
+### Rule: experimental-host-arm — 处理臂与 Minimal 过滤
+
+场景: 处理臂输出面
+  测试:
+    过滤: test_experimental_output_faces
+    层级: 单元
+  假设 `TuiLoop` 携带 `FlagState`（目录含 on 与 off 旗标与零消费者旗标）
+  当 `render` 列表、`apply` 翻转与显式设值、`apply` 未知名
+  那么 列表含目录、`not yet wired` 与 `next session` 接线标注及同串 usage 文法、
+    翻转即时落旗标状态并报 `on` / `off`、装配期生效旗标注 `next session`、
+    未知名报错
+
+场景: Minimal 档任意形态过滤面
+  测试:
+    过滤: test_experimental_minimal_face_covers_every_form
+    层级: 单元
+  假设 `Minimal` 档 flags 缺席
+  当 裸 `/experimental`、带旗标名、显式 `on` / `off` 与解析错误各形态提交
+  那么 全部走 unknown-command 面，任何形态不泄漏 usage 文法
+
+场景: Minimal 档过滤 experimental
+  测试:
+    过滤: test_minimal_command_surface_filtered
+    层级: 单元
+  假设 `Minimal` 档
+  当 构建 dispatcher 与命令面
+  那么 `experimental` 不注册，过滤面与其余过滤名一致，`Full` 档保留
+
+<!-- 来源: shadow-221-experimental-command-wiring -->
+### Rule: latch-guard — 门闩守卫
+
+场景: flag 翻转不改请求字节（critical）
+  标签: critical
+  测试:
+    过滤: test_flag_flip_preserves_request_bytes
+    层级: 单元
+  假设 `ScriptedProvider` 两回合会话
+  当 回合间经命令面翻转一个旗标
+  那么 第二回合请求字节与不翻转的对照逐字节相同
+    （2026-10-05 批2修订：被测面必须经生产装配持 `FlagState`——旧测试四参构造
+    `AgentLoop` 与旁路 `FlagState` 无关联，断言结构上无失败路径；修订后另附
+    正对照：临时夹具把旗标值泄漏进请求前缀，证明该守卫能转红。第三方复审
+    flags NF-1，用户定夺=a 真装配端到端）
+
+<!-- 来源: shadow-221-experimental-command-wiring -->
+### Rule: wired-ledger — 台账与消费者互钉
+
+场景: 生产读点与台账双向集合相等
+  测试:
+    过滤: test_production_flag_readers_sit_on_wired_ledger
+    层级: 单元
+  假设 shadow-cli 生产源码的字面读点全集（`is_enabled` 家族，测试段剔除）
+  当 与 `WIRED_FLAGS` 台账对比
+  那么 双向集合相等：漏登记的读者与无读者的台账都变红

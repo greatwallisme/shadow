@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-216-stream-idle-retry-and-window-raise"
 inherits: project
-tags: [fix, provider, core, protocol, tui, contract, reliability]
+tags: [fix, provider, core, protocol, tui, contract, reliability, done]
 depends: [shadow-095-m3-idle-message-single-source-and-retry-loop-hygiene]
 estimate: 1d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "写前必读：文件新鲜度台账 + 执法门 + 变更提醒（CC 对齐）"
 inherits: project
-tags: [tools, freshness, cc-parity, safety]
+tags: [tools, freshness, cc-parity, safety, done]
 depends: [shadow-204-lsp-diagnostics-wiring, shadow-224-tui-queued-steering-injection]
 estimate: 2d
 ---

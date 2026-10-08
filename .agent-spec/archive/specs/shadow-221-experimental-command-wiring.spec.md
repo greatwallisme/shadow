@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-221-experimental-command-wiring"
 inherits: project
-tags: [m4-fix, feature-flags, slash-commands, wiring]
+tags: [m4-fix, feature-flags, slash-commands, wiring, done]
 depends: [shadow-024-feature-flags, shadow-014-slash-commands, shadow-207-minimal-discovery-gates]
 estimate: 1d
 satisfies: [REQ-SHADOW-026]

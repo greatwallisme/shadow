@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-230-cd-primitive-cwd-changed-hook"
 inherits: project
-tags: [hooks, cwd, slash-commands, cc-parity, event-vocabulary]
+tags: [hooks, cwd, slash-commands, cc-parity, event-vocabulary, done]
 depends: [shadow-013-hooks-system, shadow-228-hot-reload-wiring, shadow-229-hooks-event-faces-continuation]
 estimate: 2d
 ---

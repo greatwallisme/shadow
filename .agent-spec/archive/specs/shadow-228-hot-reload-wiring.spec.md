@@ -1,7 +1,7 @@
 spec: task
 name: "热重载接线合约（019 兑现：双触发 + config_change 生产者 + 独立命令退役）"
 inherits: project
-tags: [config, hot-reload, wiring, hooks, slash-commands, security-gate]
+tags: [config, hot-reload, wiring, hooks, slash-commands, security-gate, done]
 depends: [shadow-019-config-hot-reload, shadow-013-hooks-system, shadow-017-skills, shadow-018-agents, shadow-008-config-layer]
 estimate: 3d
 satisfies: [REQ-SHADOW-012]

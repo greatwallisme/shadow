@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-233-resource-profile"
 inherits: project
-tags: [testing, profiling, resource, memory, soak]
+tags: [testing, profiling, resource, memory, soak, done]
 estimate: 1d
 ---
 

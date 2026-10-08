@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-229-hooks-event-faces-continuation"
 inherits: project
-tags: [hooks, event-faces, continuation, review-fix, decision-matrix]
+tags: [hooks, event-faces, continuation, review-fix, decision-matrix, done]
 depends: [shadow-013-hooks-system, shadow-079-m2-hooks-decision-semantics, shadow-184-hooks-robustness-observability, shadow-228-hot-reload-wiring]
 estimate: 3d
 ---

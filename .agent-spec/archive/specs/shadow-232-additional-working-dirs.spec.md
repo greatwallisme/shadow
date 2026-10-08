@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-232-additional-working-dirs"
 inherits: project
-tags: [workspace, slash-commands, cc-parity, hooks, session-persistence, sandbox]
+tags: [workspace, slash-commands, cc-parity, hooks, session-persistence, sandbox, done]
 depends: [shadow-008-config-layer, shadow-013-hooks-system, shadow-228-hot-reload-wiring, shadow-230-cd-primitive-cwd-changed-hook]
 estimate: 3d
 ---

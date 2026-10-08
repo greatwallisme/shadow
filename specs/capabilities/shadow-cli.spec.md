@@ -5102,3 +5102,401 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 装配完成
   那么 hooks 注册、MCP 连接、LSP 装配、记忆装配四路径与现状基线快照逐字节相同
 <!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，闸门面行为无需 Rule 提升面 -->
+
+<!-- 来源: shadow-223-tui-queued-input -->
+### Rule: shadow-223-tui-queued-input — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 回合中键入缓冲进输入栏（critical）
+  标签: critical
+  测试:
+    过滤: test_mid_turn_typing_buffers_into_prompt
+    层级: 集成
+  假设 一回合正在运行（挂起网关保持运行态）
+  当 键入整段文本 "fix the bug"
+  那么 输入栏显示 "fix the bug"
+  并且 回合仍处运行态
+
+场景: 运行中 Enter 入队且不中断（critical）
+  标签: critical
+  测试:
+    过滤: test_mid_turn_enter_enqueues_without_interrupt
+    层级: 集成
+  假设 一回合正在运行
+  当 键入 "check the tests" 并按 Enter
+  那么 输入栏清空且排队预览显示 1 条
+  并且 回合仍处运行态且无中断标记
+
+场景: 排队预览渲染于输入栏下方带区
+  测试:
+    过滤: test_queue_preview_renders_below_input
+    层级: 单元
+  假设 运行中已入队 2 条
+  当 渲染一帧
+  那么 输入栏与 footer 状态栏之间的带区显示排队计数与最新条文本
+  并且 输入栏与 footer 状态栏逐行可见无遮盖
+
+场景: 回合结束队首自动发出（critical）
+  标签: critical
+  测试:
+    过滤: test_queued_prompt_autosubmits_after_turn
+    层级: 集成
+  假设 运行中已入队 "summarize results"
+  当 运行回合完成
+  那么 下一回合以 "summarize results" 作为用户消息启动
+  并且 排队预览归零
+
+场景: 多条排队 FIFO 逐条发出
+  测试:
+    过滤: test_multiple_queued_prompts_drain_fifo
+    层级: 集成
+  假设 运行中依次入队 "first task" 与 "second task"
+  当 回合完成且两行相继排水
+  那么 先以 "first task" 开启回合后以 "second task" 开启回合
+
+场景: 排队命令行按命令路由排水
+  测试:
+    过滤: test_queued_command_line_routes_as_command
+    层级: 集成
+  假设 运行中已入队 "/status"
+  当 运行回合完成
+  那么 排水行按斜杠命令路由执行状态面板而非作为 prompt 发给模型
+
+场景: Esc 中断时队列回填输入栏（critical）
+  标签: critical
+  测试:
+    过滤: test_interrupt_restores_queue_into_prompt
+    层级: 集成
+  假设 运行中已入队 "alpha" 与 "beta"
+  当 按 Esc 中断回合
+  那么 回合终止且输入栏为 "alpha\nbeta" 且光标位于文本尾
+  并且 排队预览消失
+
+场景: idle-only 命令拒绝入队
+  测试:
+    过滤: test_busy_refusal_command_rejected_from_queue
+    层级: 集成
+  假设 一回合正在运行
+  当 键入 "/resume" 并按 Enter
+  那么 显示 "resume waits for the current turn to finish" 提示
+  并且 "/resume" 保留在输入栏且队列计数不变
+
+场景: 运行中空行 Enter 不入队
+  测试:
+    过滤: test_mid_turn_blank_enter_ignored
+    层级: 集成
+  假设 一回合正在运行
+  当 输入栏为空时按 Enter
+  那么 队列计数不变且输入栏保持空
+
+场景: 运行中键入不打开补全菜单
+  测试:
+    过滤: test_mid_turn_typing_does_not_open_completion_menu
+    层级: 集成
+  假设 一回合正在运行
+  当 键入文本 "/sta"
+  那么 补全菜单不出现且文本照常缓冲进输入栏
+
+场景: 无队列时中断行为不变（197 回归）
+  测试:
+    过滤: test_interrupt_without_queue_unchanged
+    层级: 集成
+  假设 一回合正在运行且队列为空
+  当 按 Esc
+  那么 回合中断且输入栏内容保持不变
+
+场景: 排水命令行后队列继续排空（critical）
+  标签: critical
+  测试:
+    过滤: test_command_drain_keeps_draining_queue
+    层级: 集成
+  假设 运行中已依次入队 "/status" 与 "follow up"
+  当 运行回合完成且 "/status" 按命令路由执行
+  那么 "follow up" 无需用户操作即作为下一回合发出
+  并且 排队预览归零回归 idle
+
+场景: 回合失败队列回填不排水且保留草稿
+  测试:
+    过滤: test_queue_restore_keeps_draft
+    层级: 单元
+  假设 队列已有排队行且编辑栏存在未提交草稿
+  当 失败/中断回填触发
+  那么 队列清空且编辑栏为「队列行在前、草稿在后」的换行拼接
+  并且 光标位于文本尾
+
+场景: 补全菜单不随回合结束自开
+  测试:
+    过滤: test_mid_turn_typing_does_not_open_completion_menu
+    层级: 集成
+  假设 idle 键入开启回合（补全脏标记已武装）且回合中键入斜杠前缀草稿
+  当 回合完成回到 idle 并越过补全去抖窗
+  那么 补全菜单不出现且 Up/Down 保持历史走查语义
+
+场景: 预览截断按显示宽度
+  测试:
+    过滤: test_queue_preview_truncates_by_display_width
+    层级: 单元
+  假设 排队最新条为超宽 CJK 文本
+  当 渲染一帧
+  那么 预览行显示宽度不超过终端列数且计数前缀与截断标记可见
+
+场景: 短屏排队预览让位
+  测试:
+    过滤: test_queue_preview_yields_on_eight_row_terminal
+    层级: 单元
+  假设 终端恰 8 行且已入队 1 条
+  当 渲染一帧
+  那么 预览行不渲染且 footer 状态行与输入栏逐行完好
+
+<!-- 来源: shadow-233-resource-profile -->
+### Rule: proc-sampling — /proc 采样器
+
+场景: 采样行解析全字段
+  测试:
+    过滤: test_sampler_parses_proc_sample_fields
+    层级: 集成
+  假设 注入字段齐全的 /proc 样本文本
+  当 采样器解析该文本
+  那么 rss_kb、utime、stime、rchar、wchar、read_bytes、write_bytes、threads、fds
+    全部解析为记录值
+  并且 解析值与样本常量逐字段相等
+
+场景: 畸形与缺字段容错
+  测试:
+    过滤: test_sampler_tolerates_malformed_proc
+    层级: 集成
+  假设 注入缺行或含非数字段的 /proc 文本
+  当 采样器解析该文本
+  那么 缺失字段产出 None 且不 panic
+  并且 可解析字段仍返回记录值
+
+场景: CPU 单核百分比换算
+  测试:
+    过滤: test_cpu_percent_from_tick_delta
+    层级: 集成
+  假设 两次采样 tick 差为 "100"、CLK_TCK 为 "100"、间隔 "2" 秒
+  当 换算 CPU 百分比
+  那么 结果为 "50.0"
+
+场景: 平台门分支
+  测试:
+    过滤: test_platform_gate_linux_or_unsupported
+    层级: 集成
+  假设 构建目标为任意平台
+  当 调用采样入口
+  那么 linux 上返回采样值
+  并且 其余平台返回 Unsupported 且编译通过
+
+<!-- 来源: shadow-233-resource-profile -->
+### Rule: gates-summary — 稳态门禁与 summary
+
+场景: 稳态窗取静默末段
+  测试:
+    过滤: test_summary_steady_window_uses_idle_tail
+    层级: 集成
+  假设 采样序列含 turn 相位高峰与 idle 相位平稳段
+  当 计算 summary
+  那么 稳态统计只取静默窗末 "60" 秒采样集
+  并且 turn 相位峰值不出现在稳态统计
+
+场景: 稳态 RSS 超门判 FAIL
+  测试:
+    过滤: test_gate_rss_fails_over_budget
+    层级: 集成
+  假设 稳态 RSS 为 "60000" KB
+  当 门禁判定
+  那么 结果为 FAIL 且门行标明 "51200" KB 预算
+
+场景: 稳态 RSS 达标判 PASS
+  测试:
+    过滤: test_gate_rss_passes_within_budget
+    层级: 集成
+  假设 稳态 RSS 为 "40000" KB
+  当 门禁判定
+  那么 结果为 PASS
+
+场景: 稳态 CPU 超门判 FAIL
+  测试:
+    过滤: test_gate_cpu_fails_over_four_percent
+    层级: 集成
+  假设 稳态 CPU 为 "7.5" %
+  当 门禁判定
+  那么 结果为 FAIL 且门行标明 "4" % 预算
+
+场景: 静默写盘超门判 FAIL
+  测试:
+    过滤: test_gate_steady_write_fails_over_budget
+    层级: 集成
+  假设 静默窗写盘速率为 "256" KB/min
+  当 门禁判定
+  那么 结果为 FAIL 且门行标明 "128" KB/min 预算
+
+场景: 峰值只上报不设门
+  测试:
+    过滤: test_summary_reports_peaks_without_gating
+    层级: 集成
+  假设 采样序列含 RSS 峰值超过稳态预算
+  当 输出 summary
+  那么 峰值出现在报告行
+  并且 判定结果不因峰值翻转
+
+场景: 增长斜率报告
+  测试:
+    过滤: test_summary_reports_growth_slope
+    层级: 集成
+  假设 首静默窗稳态 "40000" KB、末静默窗稳态 "46000" KB
+  当 输出 summary
+  那么 报告含两窗差值 "6000" KB 的增长行
+
+<!-- 来源: shadow-233-resource-profile -->
+### Rule: mock-provider — mock 供给面
+
+场景: 文本回合应答
+  测试:
+    过滤: test_mock_serves_text_turn
+    替身: axum 进程内 mock（无外部服务）
+    层级: 集成
+  假设 mock server 已绑定回环临时端口
+  当 openai 兼容客户端连续提交 "20" 次 `/chat/completions` 子请求（无 task 工具声明）
+  那么 前 "19" 次响应各含 bash 大输出工具调用
+  并且 第 "20" 次响应含脚本化助手文本且 HTTP "200"
+
+场景: 工具调用脚本轮换
+  测试:
+    过滤: test_mock_rotates_tool_call_script
+    替身: axum 进程内 mock（无外部服务）
+    层级: 集成
+  假设 脚本序列为 task、bash 大输出、bash 大输出、task、文本收尾
+  当 连续提交 "5" 次父请求（携 task 工具声明）与 "1" 次子请求（无 tools 声明）
+  那么 第 "1" 次与第 "4" 次响应含 task 工具调用
+  并且 第 "2" 次与第 "3" 次响应含 bash 大输出调用
+  并且 父第 "5" 次与子请求均纯文本收尾
+
+场景: 畸形请求拒绝
+  测试:
+    过滤: test_mock_rejects_malformed_request
+    层级: 集成
+  假设 mock server 在跑
+  当 提交缺失 messages 字段的请求体
+  那么 响应状态码为 "400"
+
+场景: 回环临时端口绑定
+  测试:
+    过滤: test_mock_binds_ephemeral_loopback
+    层级: 集成
+  当 启动 mock server
+  那么 监听地址为 127.0.0.1 且端口为 "0" 系统分配
+  并且 实际绑定地址暴露给驱动面
+
+<!-- 来源: shadow-233-resource-profile -->
+### Rule: soak-drivers — 双驱动面
+
+场景: 进程内面缩尺冒烟
+  测试:
+    过滤: test_inprocess_face_smoke_drives_turns
+    层级: 集成
+  假设 mock server 与临时工作目录就绪
+  当 进程内面驱动 "3" 回合并逐回合采样
+  那么 每回合产出 turn_completed 且采样序列非空
+  并且 结束后 Model 弃置无 panic
+
+场景: 子进程面缩尺冒烟
+  测试:
+    过滤: test_child_face_smoke_spawns_and_samples
+    层级: 集成
+  假设 mock server、临时 SHADOW_HOME 与项目 shadow.toml 就绪
+  当 子进程以 rpc 模式孵化并驱动 "3" 回合
+  那么 /proc 净采样序列非空且子进程回合完成
+  并且 孵化参数含 "--no-approve"
+
+场景: 全栈面缩尺冒烟
+  测试:
+    过滤: test_interactive_face_smoke_spawns_and_samples
+    替身: script pty + axum 进程内 mock（无外部服务）
+    层级: 集成
+  假设 mock server 与临时项目目录就绪且目录含 agent 定义
+  当 真二进制以 interactive TUI 经 pty 孵化并排队喂入 "2" 回合提示
+  那么 pty 输出被持续排水且采样序列非空
+  并且 退出臂收尸后无残留进程
+
+场景: 相位标签翻转
+  测试:
+    过滤: test_phase_tags_follow_turn_boundaries
+    层级: 集成
+  假设 驱动面依次经历回合与静默段
+  当 读取采样序列
+  那么 回合期间相位为 turn、静默期间为 idle
+  并且 边界对齐回合完成点
+
+场景: 长跑本体带 ignore 且常规用例非 ignore
+  测试:
+    过滤: test_structural_soak_entry_ignored
+    层级: 集成
+  假设 测试目标源文件在 `tests/profile/` 下
+  当 结构守卫扫描属性行
+  那么 长跑入口函数携带 #[ignore]
+  并且 正常用例函数不带 #[ignore]
+
+场景: 测量协议环境覆盖
+  测试:
+    过滤: test_soak_env_overrides_scale_workload
+    替身: 进程内环境变量注入（无外部服务）
+    层级: 集成
+  假设 环境含 `SHADOW_SOAK_TURNS` 为 "5"、`SHADOW_SOAK_IDLE_SECONDS` 为 "2"
+  当 驱动面在 `timeout 900` 壳层预算内装载测量协议配置
+  那么 回合数按 "5" 缩放
+  并且 静默时长按 "2" 秒缩放
+
+场景: 采样 JSONL 回读
+  测试:
+    过滤: test_samples_jsonl_roundtrip
+    层级: 集成
+  假设 一次缩尺采样已落盘 samples.jsonl
+  当 回读该文件重算 summary
+  那么 回读 summary 与内存 summary 逐字段一致
+
+场景: 预算超限中止
+  测试:
+    过滤: test_soak_budget_timeout_marks_partial
+    层级: 集成
+  假设 时间预算设为极小值
+  当 长跑触达预算上限
+  那么 驱动中止且报告标 partial
+  并且 不再孵化后续回合
+
+场景: 子进程收尸足迹归零
+  测试:
+    过滤: test_child_face_reaps_process_on_exit
+    层级: 集成
+  假设 子进程面缩尺冒烟已结束
+  当 驱动面执行收尸臂
+  那么 子进程已退出且无同名残留进程
+
+场景: 门禁 FAIL 非零退出
+  测试:
+    过滤: test_soak_fails_when_gate_fails
+    层级: 集成
+  假设 注入超预算的合成采样序列
+  当 报告器出 summary
+  那么 报告器返回失败且逐门 FAIL 行在场
+
+<!-- 来源: shadow-233-resource-profile -->
+### Rule: doc-truth — 指标归真
+
+场景: PRD 内存指标修订为 50MB
+  测试:
+    过滤: test_prd_memory_metric_line_50mb
+    层级: 集成
+  假设 硬上限为 "50MB"（2026-10-04 定夺，旧 "80MB" 作废）
+  并且 仓库工作树就绪
+  当 结构守卫扫描 doc/prd.md、doc/hld.md 与 shadow-001 场景行
+  那么 REQ-SHADOW-005 的 statement 与 acceptance 携 "50MB"
+  并且 三处文件不再有 "80MB" 旧指标残行
+
+场景: 全局分配器钉定在场
+  测试:
+    过滤: test_structural_global_allocator_pinned
+    层级: 集成
+  假设 仓库工作树就绪
+  当 结构守卫扫描 crates/shadow-cli/src/main.rs
+  那么 入口携带 #[global_allocator] 且分配器为 mimalloc `MiMalloc`
