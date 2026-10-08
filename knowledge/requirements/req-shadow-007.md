@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-007
 title: "Provider 适配层"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, provider]
 ---
 

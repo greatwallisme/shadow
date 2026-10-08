@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-lsp"
 tags: [capability]
+satisfies: [REQ-SHADOW-027]
 ---
 
 ## 意图

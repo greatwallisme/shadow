@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-018
 title: "隐私与零遥测"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, privacy]
 ---
 

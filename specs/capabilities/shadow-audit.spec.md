@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-audit"
 tags: [capability]
+satisfies: [REQ-SHADOW-016-AUDIT]
 ---
 
 ## 意图

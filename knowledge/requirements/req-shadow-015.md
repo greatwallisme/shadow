@@ -3,34 +3,25 @@ kind: requirement
 id: REQ-SHADOW-015
 title: "嵌套子代理"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, subagent]
 ---
 
 ## Problem
 
 主循环按需 spawn 嵌套子代理（独立上下文 / 受限权限 / 可指定 agent 定义），结果以 user 角色消息回主线；
-并行扇出不进 v1。
+并行扇出必须有界（2026-09-24 起随 208 批次交付，默认并发 4）。
+
+分层说明：定义与优先级面落 shadow-agents，编排与有界扇出面落 shadow-core。
 
 ## Requirements
 
-[REQ-SHADOW-015] shadow MUST 支持嵌套子代理，独立上下文、受限权限、可指定 agent 定义。
+[REQ-SHADOW-015] 本需求为分组节点：定义面与编排面的规范性条款 SHOULD 分别经 REQ-SHADOW-015-DEF 与 REQ-SHADOW-015-RUN 的验收场景裁定后视为此需求被满足。
 
-[REQ-SHADOW-015] 子代理结果 MUST 以 user 角色消息注入主线且 cap 1000 tokens。
+## Child Requirements
 
-[REQ-SHADOW-015] shadow MUST NOT 在 v1 提供并行子代理扇出。
-
-## Scenarios
-
-Scenario: 结果回主线且 cap
-  Given 一个返回超长结果的子代理
-  When 子代理完成
-  Then 注入主线的结果以 user 消息呈现且 token 数不超过 1000（输出消息）
-
-Scenario: 受限权限
-  Given 一个受限权限的子代理定义
-  When 子代理尝试执行危险操作
-  Then 返回错误且操作被阻断
+- REQ-SHADOW-015-DEF
+- REQ-SHADOW-015-RUN
 
 ## Dependencies
 
@@ -41,6 +32,8 @@ None.
 - doc/prd.md#section-6.3: 嵌套子代理
 - doc/prd.md#section-8.4: Agents（task 工具按名 spawn）
 - /root/project/reference/codex (Thread 模型, cap 1000 tokens)
+- specs/capabilities/shadow-core.spec.md#bounded-fanout: 2026-09-24 208 批次交付有界扇出（默认并发 4），
+  原「MUST NOT 在 v1 提供并行扇出」条款随该事实变更修订（2026-10-08 M4 需求治理）
 
 ## Open Questions
 

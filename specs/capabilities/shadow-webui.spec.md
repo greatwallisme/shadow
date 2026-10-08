@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-webui"
 tags: [capability]
+satisfies: [REQ-SHADOW-016-WEBUI]
 ---
 
 ## 意图

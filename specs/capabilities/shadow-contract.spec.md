@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-contract"
 tags: [capability]
+satisfies: [REQ-SHADOW-023]
 ---
 
 ## 意图

@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-026
 title: "Feature Flags"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, feature-flags]
 ---
 

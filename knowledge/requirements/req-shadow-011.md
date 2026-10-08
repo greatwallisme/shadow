@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-011
 title: "会话与持久化"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, session]
 ---
 

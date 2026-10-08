@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-provider"
 tags: [capability]
+satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
 ---
 
 ## 意图

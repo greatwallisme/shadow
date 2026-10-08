@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-execpolicy"
 tags: [capability]
+satisfies: [REQ-SHADOW-010-POLICY]
 ---
 
 ## 意图

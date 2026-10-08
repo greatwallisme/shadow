@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-006
 title: "稳态缓存命中率"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, cache]
 ---
 

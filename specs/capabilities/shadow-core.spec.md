@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034]
 ---
 
 ## 意图

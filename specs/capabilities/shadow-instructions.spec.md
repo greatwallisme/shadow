@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-instructions"
 tags: [capability]
+satisfies: [REQ-SHADOW-024]
 ---
 
 ## 意图

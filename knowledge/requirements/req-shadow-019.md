@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-019
 title: "工具系统"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, tools]
 ---
 

@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-sanitize"
 tags: [capability]
+satisfies: [REQ-SHADOW-022]
 ---
 
 ## 意图

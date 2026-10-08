@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI]
 ---
 
 ## 意图

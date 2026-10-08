@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-rollout"
 tags: [capability]
+satisfies: [REQ-SHADOW-011, REQ-SHADOW-031]
 ---
 
 ## 意图

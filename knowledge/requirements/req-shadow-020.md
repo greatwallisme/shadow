@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-020
 title: "Hooks 系统"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, hooks]
 ---
 

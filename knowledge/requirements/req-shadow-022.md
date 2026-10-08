@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-022
 title: "提示注入防御"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, security]
 ---
 

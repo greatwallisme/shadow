@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-001
 title: "自研 Agent 主循环"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, core]
 ---
 

@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-protocol"
 tags: [capability]
+satisfies: [REQ-SHADOW-017-PROTO]
 ---
 
 ## 意图

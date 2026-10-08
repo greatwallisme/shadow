@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-009
 title: "TUI"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, tui]
 ---
 

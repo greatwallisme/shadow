@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-025
 title: "推理控制"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, inference-control]
 ---
 

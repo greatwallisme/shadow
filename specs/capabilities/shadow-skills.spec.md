@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-skills"
 tags: [capability]
+satisfies: [REQ-SHADOW-012-SKILL]
 ---
 
 ## 意图

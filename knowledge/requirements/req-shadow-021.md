@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-021
 title: "Provider 生态与认证"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, provider]
 ---
 

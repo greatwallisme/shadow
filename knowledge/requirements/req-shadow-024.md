@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-024
 title: "项目指令文件"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, instruction-files]
 ---
 

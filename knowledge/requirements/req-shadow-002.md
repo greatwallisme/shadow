@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-002
 title: "CLI 三模式"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, cli]
 ---
 
@@ -12,31 +12,16 @@ tags: [functional, cli]
 CLI 是 shadow 的门面。交互（TUI）/ 一次性（run --json）/ 程序化（rpc）三种模式必须共享
 同一 agent 核心与事件模型，保证「CLI 为门面、SDK 与 Remote Control 同架构」的定位。
 
+模式外壳面（run --json / rpc / resume）落 shadow-cli，共享核心面落 shadow-core。
+
 ## Requirements
 
-[REQ-SHADOW-002] shadow MUST 提供交互（TUI）/ 一次性（run --json）/ 程序化（rpc）三种 CLI 模式。
+[REQ-SHADOW-002] 本需求为分组节点：模式外壳与共享核心的规范性条款 SHOULD 分别经 REQ-SHADOW-002-CLI 与 REQ-SHADOW-002-CORE 的验收场景裁定后视为此需求被满足。
 
-[REQ-SHADOW-002] 三种模式 MUST 共享同一 agent 核心与类型化事件流。
+## Child Requirements
 
-[REQ-SHADOW-002] `shadow run "<prompt>" --json` MUST 输出结构化 JSON。
-
-## Scenarios
-
-Scenario: 三种模式驱动同一核心
-  Given 同一会话状态
-  When 分别以 TUI、run --json、rpc 三种方式发起同一请求
-  Then 三种模式输出一致的事件序列（turn_started / tool_call / text_delta）
-
-Scenario: run 输出结构化 JSON
-  Given 一个真实或 mock 会话转录
-  When 执行 `shadow run "读取 README" --json`
-  Then 返回退出码 0
-  Then stdout 输出可被 serde_json 解析的对象
-
-Scenario: 非 JSON 模式 stdout 无结构化污染
-  Given 终端环境
-  When 执行 `shadow run "hi"`（不带 --json）
-  Then stdout 不含 JSON 包装前缀
+- REQ-SHADOW-002-CLI
+- REQ-SHADOW-002-CORE
 
 ## Dependencies
 

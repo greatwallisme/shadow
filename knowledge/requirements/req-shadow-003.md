@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-003
 title: "单二进制多平台"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, platform]
 ---
 

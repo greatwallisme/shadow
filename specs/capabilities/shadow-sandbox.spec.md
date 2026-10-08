@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-sandbox"
 tags: [capability]
+satisfies: [REQ-SHADOW-010-SANDBOX]
 ---
 
 ## 意图

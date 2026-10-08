@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-lua"
 tags: [capability]
+satisfies: [REQ-SHADOW-012-LUA, REQ-SHADOW-032]
 ---
 
 ## 意图

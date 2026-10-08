@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-023
 title: "契约稳定性与上游兼容"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, contract]
 ---
 

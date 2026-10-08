@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-008
 title: "上下文与缓存纪律"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, cache]
 ---
 

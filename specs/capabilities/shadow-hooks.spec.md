@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-hooks"
 tags: [capability]
+satisfies: [REQ-SHADOW-020, REQ-SHADOW-029, REQ-SHADOW-035]
 ---
 
 ## 意图

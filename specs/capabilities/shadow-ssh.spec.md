@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-ssh"
 tags: [capability]
+satisfies: [REQ-SHADOW-016-SSH]
 ---
 
 ## 意图

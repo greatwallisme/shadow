@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-commands"
 tags: [capability]
+satisfies: [REQ-SHADOW-012-CMD]
 ---
 
 ## 意图

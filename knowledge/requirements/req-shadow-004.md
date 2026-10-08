@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-004
 title: "冷启动性能"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, performance]
 ---
 

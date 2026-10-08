@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-sdk"
 tags: [capability]
+satisfies: [REQ-SHADOW-017-SDK]
 ---
 
 ## 意图

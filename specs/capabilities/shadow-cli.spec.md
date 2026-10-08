@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030]
 ---
 
 ## 意图

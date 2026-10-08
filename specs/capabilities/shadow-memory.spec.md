@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-memory"
 tags: [capability]
+satisfies: [REQ-SHADOW-014]
 ---
 
 ## 意图

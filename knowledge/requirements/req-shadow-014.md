@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-014
 title: "跨会话记忆"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, memory]
 ---
 

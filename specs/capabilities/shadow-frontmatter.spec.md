@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-frontmatter"
 tags: [capability]
+satisfies: [REQ-SHADOW-012-FM]
 ---
 
 ## 意图

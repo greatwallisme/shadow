@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-005
 title: "内存占用"
 liveness: auto
-status: proposed
+status: accepted
 tags: [non_functional, performance]
 ---
 

@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-mcp"
 tags: [capability]
+satisfies: [REQ-SHADOW-013]
 ---
 
 ## 意图

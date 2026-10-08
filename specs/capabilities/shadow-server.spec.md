@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-server"
 tags: [capability]
+satisfies: [REQ-SHADOW-016-SERVE, REQ-SHADOW-028]
 ---
 
 ## 意图

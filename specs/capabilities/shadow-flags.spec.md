@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-flags"
 tags: [capability]
+satisfies: [REQ-SHADOW-026]
 ---
 
 ## 意图

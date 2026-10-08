@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018]
 ---
 
 ## 意图

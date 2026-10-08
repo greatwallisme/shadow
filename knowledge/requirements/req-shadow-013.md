@@ -3,7 +3,7 @@ kind: requirement
 id: REQ-SHADOW-013
 title: "MCP 客户端"
 liveness: auto
-status: proposed
+status: accepted
 tags: [functional, mcp]
 ---
 

@@ -1,6 +1,7 @@
 spec: capability
 name: "shadow-agents"
 tags: [capability]
+satisfies: [REQ-SHADOW-012-AGENT, REQ-SHADOW-015-DEF]
 ---
 
 ## 意图
