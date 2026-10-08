@@ -280,13 +280,19 @@ fn test_structural_global_allocator_pinned() {
 fn test_prd_memory_metric_line_50mb() {
     let prd = include_str!("../../../../doc/prd.md");
     let hld = include_str!("../../../../doc/hld.md");
-    let workspace_spec = include_str!("../../../../specs/shadow-001-workspace.spec.md");
+    // The workspace contract's metric scenarios moved into the shadow-cli
+    // capability during the M3 migration; the 50MB presence check rides the
+    // capability copy, while the 80MB-remnant ban targets the two living
+    // docs (the capability legitimately cites the retired value as prose).
+    let workspace_cap = include_str!("../../../../specs/capabilities/shadow-cli.spec.md");
     for (name, document) in [
         ("doc/prd.md", prd),
         ("doc/hld.md", hld),
-        ("specs/shadow-001-workspace.spec.md", workspace_spec),
+        ("specs/capabilities/shadow-cli.spec.md", workspace_cap),
     ] {
         assert!(document.contains("50MB"), "{name} carries the 50MB metric");
+    }
+    for (name, document) in [("doc/prd.md", prd), ("doc/hld.md", hld)] {
         assert!(
             !document.to_lowercase().contains("80mb"),
             "{name} has no 80MB remnant"

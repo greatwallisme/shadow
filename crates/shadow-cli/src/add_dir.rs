@@ -1087,18 +1087,20 @@ mod tests {
             protocol.contains("workspace_dirs_changed"),
             "protocol.md records the wire kind"
         );
-        let spec013 =
-            std::fs::read_to_string(manifest.join("specs/shadow-013-hooks-system.spec.md"))
-                .expect("013 readable");
+        let read_spec = |name: &str| -> String {
+            ["specs", ".agent-spec/archive/specs"]
+                .iter()
+                .find_map(|dir| {
+                    std::fs::read_to_string(manifest.join(dir).join(format!("{name}.spec.md"))).ok()
+                })
+                .unwrap_or_else(|| panic!("{name}.spec.md readable (active or archived)"))
+        };
         assert!(
-            spec013.contains("23"),
+            read_spec("shadow-013-hooks-system").contains("23"),
             "013 carries the 23-event revision note"
         );
-        let spec228 =
-            std::fs::read_to_string(manifest.join("specs/shadow-228-hot-reload-wiring.spec.md"))
-                .expect("228 readable");
         assert!(
-            spec228.contains("232"),
+            read_spec("shadow-228-hot-reload-wiring").contains("232"),
             "228 carries the additional-root revision note"
         );
     }

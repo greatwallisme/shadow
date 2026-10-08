@@ -2608,7 +2608,8 @@ fn test_spec_099_exhaustion_residue_removed() {
         .iter()
         .find_map(|dir| {
             std::fs::read_to_string(
-                root.join(dir).join("shadow-099-m3-role-alternation-after-failure.spec.md"),
+                root.join(dir)
+                    .join("shadow-099-m3-role-alternation-after-failure.spec.md"),
             )
             .ok()
         })
