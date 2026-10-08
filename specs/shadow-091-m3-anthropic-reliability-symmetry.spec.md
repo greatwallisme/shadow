@@ -109,19 +109,25 @@ window」）。外层 30s 先于内层 60s 触发，适配器配置的更长窗�
 
 场景: anthropic 429 重试后成功（critical）
   标签: critical
-  测试: test_anthropic_429_retries_with_backoff
+  测试:
+    过滤: test_anthropic_429_retries_with_backoff
+    层级: 单元
   假设 端点对前 2 次请求回 429 与 RateLimited 语义响应、第 3 次回 SSE 200
   当 `stream_chat` 以 `max_retries` 为 3 的配置发起请求
   那么 请求成功返回流且端点收到 3 次请求（1 初始 + 2 重试）
 
 场景: anthropic 重试预算耗尽上抛
-  测试: test_anthropic_retries_exhausted_errors
+  测试:
+    过滤: test_anthropic_retries_exhausted_errors
+    层级: 单元
   假设 端点对全部请求回 429
   当 `stream_chat` 以 `max_retries` 为 1 的配置发起请求
   那么 恰发 2 次请求（1 + 1 重试）后错误归入 `RateLimited` 族
 
 场景: anthropic 不可重试错误不重试
-  测试: test_anthropic_auth_error_no_retry
+  测试:
+    过滤: test_anthropic_auth_error_no_retry
+    层级: 单元
   假设 端点回 401
   当 `stream_chat` 发起请求
   那么 恰发 1 次请求且错误归入 `Auth` 族
@@ -138,7 +144,9 @@ window」）。外层 30s 先于内层 60s 触发，适配器配置的更长窗�
 ### Rule: is-retryable-single-source — 可重试判定三适配器单源
 
 场景: is_retryable 共享单源守卫
-  测试: test_is_retryable_single_source
+  测试:
+    过滤: test_is_retryable_single_source
+    层级: 守卫
   当 守卫扫描 shadow-provider 三适配器源码
   那么 `is_retryable` 函数定义只存在一处（capability.rs 或 backoff.rs）且 deepseek/openai/anthropic 的重试判定均引用该单源（无私有副本）
 

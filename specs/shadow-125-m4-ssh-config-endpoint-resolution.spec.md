@@ -75,21 +75,27 @@ estimate: 0.5d
 
 ### Rule: typed-config-errors — 配置错误分类可区分
 场景: 无 [ssh] 段 → Unconfigured
-  测试: test_ssh_config_unconfigured_class
+  测试:
+    过滤: test_ssh_config_unconfigured_class
+    层级: 单元
   假设 配置不含 [ssh] 段
   当 经 `ssh_endpoint_from_config` 解析 ssh 端点
   那么 返回 `Unconfigured` 分类错误（`test_ssh_config_unconfigured_class` 断言）
   并且 错误文本含 "shadow.toml" 配置指引
 
 场景: 缺 user → Incomplete 点名缺失键
-  测试: test_ssh_config_incomplete_missing_user
+  测试:
+    过滤: test_ssh_config_incomplete_missing_user
+    层级: 单元
   假设 配置含 [ssh] 且仅 host 字段
   当 解析 ssh 端点
   那么 返回 Incomplete 分类错误
   并且 错误文本点名缺失键 "user"
 
 场景: 缺 host → Incomplete 点名缺失键
-  测试: test_ssh_config_incomplete_missing_host
+  测试:
+    过滤: test_ssh_config_incomplete_missing_host
+    层级: 单元
   假设 配置含 [ssh] 且仅 user 字段
   当 解析 ssh 端点
   那么 返回 Incomplete 分类错误
@@ -97,77 +103,101 @@ estimate: 0.5d
 
 ### Rule: strict-port — port 严格校验无回落
 场景: 字符串 port 报 Invalid
-  测试: test_ssh_config_invalid_port_string
+  测试:
+    过滤: test_ssh_config_invalid_port_string
+    层级: 单元
   假设 配置 [ssh] port = "2222"（字符串）
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误
   并且 错误文本点名键 "port" 与非法值
 
 场景: 越界 port 报 Invalid
-  测试: test_ssh_config_invalid_port_out_of_range
+  测试:
+    过滤: test_ssh_config_invalid_port_out_of_range
+    层级: 单元
   假设 配置 [ssh] port = 0 或 65536
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误（不回落 22）
 
 场景: port 边界合法
-  测试: test_ssh_config_port_bounds_valid
+  测试:
+    过滤: test_ssh_config_port_bounds_valid
+    层级: 单元
   假设 配置 [ssh] port = 1 与 port = 65535
   当 解析 ssh 端点
   那么 解析成功且端口分别为 1 与 65535
 
 ### Rule: key-path-base — key_path 路径基准与惯例同锚
 场景: 相对 key_path 按配置目录解析
-  测试: test_ssh_config_key_path_relative_to_config_dir
+  测试:
+    过滤: test_ssh_config_key_path_relative_to_config_dir
+    层级: 单元
   假设 主配置文件位于 /etc/shadow/shadow.toml 且 key_path = "keys/id_rsa"
   当 解析 ssh 端点
   那么 key_path 为 /etc/shadow/keys/id_rsa（`parent.join` 惯例同锚，
       `test_ssh_config_key_path_relative_to_config_dir` 断言主配置文件目录锚定）
 
 场景: ~ 展开 key_path
-  测试: test_ssh_config_key_path_tilde_expansion
+  测试:
+    过滤: test_ssh_config_key_path_tilde_expansion
+    层级: 单元
   假设 配置 key_path = "~/.ssh/id_rsa"
   当 解析 ssh 端点
   那么 key_path 展开为 home 目录下 .ssh/id_rsa（`test_ssh_config_key_path_tilde_expansion` 断言）
 
 场景: agent 优先于 key_path
-  测试: test_ssh_config_agent_flag_precedence
+  测试:
+    过滤: test_ssh_config_agent_flag_precedence
+    层级: 单元
   假设 配置 agent = true 且同时存在 key_path
   当 解析 ssh 端点
   那么 key_path 为 None（走 SSH-agent 认证，`test_ssh_config_agent_flag_precedence` 断言）
 
 场景: 无主配置文件时相对 key_path 报 Invalid
-  测试: test_ssh_config_key_path_no_main_dir_invalid
+  测试:
+    过滤: test_ssh_config_key_path_no_main_dir_invalid
+    层级: 单元
   假设 项目目录无 shadow.toml（[ssh] 段来自全局层）且 key_path 为相对路径
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误（`test_ssh_config_key_path_no_main_dir_invalid` 断言锚不为 CWD）
 
 场景: 裸 ~ 展开为 home
-  测试: test_ssh_config_key_path_bare_tilde
+  测试:
+    过滤: test_ssh_config_key_path_bare_tilde
+    层级: 单元
   假设 配置 key_path = "~"
   当 解析 ssh 端点
   那么 key_path 展开为 home 目录本身（`test_ssh_config_key_path_bare_tilde` 断言）
 
 场景: ~user/ 前缀报 Invalid
-  测试: test_ssh_config_key_path_user_prefix_invalid
+  测试:
+    过滤: test_ssh_config_key_path_user_prefix_invalid
+    层级: 单元
   假设 配置 key_path = "~alice/keys"
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误（点名不支持 `~user/` 形态，`test_ssh_config_key_path_user_prefix_invalid` 断言）
 
 场景: host 类型错误报 Invalid
-  测试: test_ssh_config_invalid_host_type
+  测试:
+    过滤: test_ssh_config_invalid_host_type
+    层级: 单元
   假设 配置 [ssh] host = 123（整数）
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误并点名键 "host"（`test_ssh_config_invalid_host_type` 断言类型与缺失可区分）
 
 场景: key_path 类型错误报 Invalid
-  测试: test_ssh_config_invalid_key_path_type
+  测试:
+    过滤: test_ssh_config_invalid_key_path_type
+    层级: 单元
   假设 配置 [ssh] key_path = 123（整数）
   当 解析 ssh 端点
   那么 返回 Invalid 分类错误（`test_ssh_config_invalid_key_path_type` 断言不静默降级 agent 认证）
 
 ### Rule: zero-regression — 121 行为不变
 场景: 无配置明确错误语义不变
-  测试: test_ssh_tool_without_config_errors
+  测试:
+    过滤: test_ssh_tool_without_config_errors
+    层级: 单元
   当 运行 121 的 `test_ssh_tool_without_config_errors` 场景
   那么 原样通过（工具仍报明确配置错误且不静默不可达）
 

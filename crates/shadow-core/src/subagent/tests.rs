@@ -514,6 +514,11 @@ impl crate::tools::LspDiagnosticsSource for EdgeProbeSource {
     fn reset_diagnostics(&self) {}
 }
 
+#[test]
+fn test_task_spawns_by_name_101() {
+    test_task_spawns_by_name();
+}
+
 #[tokio::test]
 async fn test_task_spawns_by_name() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
@@ -542,6 +547,11 @@ async fn test_subagent_stop_event() {
         .iter()
         .any(|event| matches!(&event.kind, EventKind::SubagentStop { ok: true, .. }));
     assert!(stop, "events must contain subagent_stop with ok=true");
+}
+
+#[test]
+fn test_result_capped_1000_97() {
+    test_result_capped_1000();
 }
 
 #[test]
@@ -574,6 +584,11 @@ fn derive_report(budgets: &mut super::TailBudgets, rounds: &[&str]) -> String {
         }
     }
     report
+}
+
+#[test]
+fn test_event_text_capped_to_result_budget_209() {
+    test_event_text_capped_to_result_budget();
 }
 
 #[test]
@@ -656,6 +671,11 @@ async fn test_report_excludes_retry_abandoned_partial() {
     );
 }
 
+#[test]
+fn test_report_budget_enlarged_survives_long_report_209() {
+    test_report_budget_enlarged_survives_long_report();
+}
+
 #[tokio::test]
 async fn test_report_budget_enlarged_survives_long_report() {
     // Contract 208: the enlarged TEXT budget (7900 usable tokens) carries a
@@ -688,6 +708,16 @@ async fn test_report_budget_enlarged_survives_long_report() {
         !result.contains(super::TEXT_TRUNCATION_MARKER),
         "no truncation marker on a budget-fitting report"
     );
+}
+
+#[test]
+fn test_truncation_marker_report_sourced_records_full_215() {
+    test_truncation_marker_report_sourced_records_full();
+}
+
+#[test]
+fn test_truncation_marker_report_sourced_records_full_209() {
+    test_truncation_marker_report_sourced_records_full();
 }
 
 #[tokio::test]
@@ -728,6 +758,16 @@ async fn test_truncation_marker_report_sourced_records_full() {
         31_600,
         "the report truncates exactly at the usable text budget"
     );
+}
+
+#[test]
+fn test_payload_budget_still_caps_1000_215() {
+    test_payload_budget_still_caps_1000();
+}
+
+#[test]
+fn test_payload_budget_still_caps_1000_209() {
+    test_payload_budget_still_caps_1000();
 }
 
 #[tokio::test]
@@ -875,6 +915,11 @@ async fn test_payload_exhaustion_keeps_arguments_full() {
         !result.is_empty() && result.chars().count() <= 3_600,
         "the fallback answer stays within the independent payload budget"
     );
+}
+
+#[test]
+fn test_text_survives_payload_exhaustion_209() {
+    test_text_survives_payload_exhaustion();
 }
 
 #[test]
@@ -1045,6 +1090,16 @@ fn runtime_with_provider(
     )
 }
 
+#[test]
+fn test_final_text_derived_from_capped_events_not_double_charged_215() {
+    test_final_text_derived_from_capped_events_not_double_charged();
+}
+
+#[test]
+fn test_final_text_derived_from_capped_events_not_double_charged_208() {
+    test_final_text_derived_from_capped_events_not_double_charged();
+}
+
 #[tokio::test]
 async fn test_final_text_derived_from_capped_events_not_double_charged() {
     // A child producing ~4000 Latin chars (~1000 tokens) must NOT see its
@@ -1083,6 +1138,11 @@ async fn test_final_text_derived_from_capped_events_not_double_charged() {
 }
 
 #[test]
+fn test_result_budget_charges_bytes_once_208() {
+    test_result_budget_charges_bytes_once();
+}
+
+#[test]
 fn test_result_budget_charges_bytes_once() {
     // Guard: a text contribution passed through the report projection is
     // charged exactly ONCE — one take, one deduction (contract 097/208,
@@ -1109,6 +1169,21 @@ fn answer_tool_runtime(provider: Arc<dyn Provider>, output: &str) -> Arc<Subagen
     registry.register(Arc::new(StaticTool::with_output("static", output)));
     let registry = Arc::new(registry);
     Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
+}
+
+#[test]
+fn test_tool_only_turn_final_survives_independent_budget_215() {
+    test_tool_only_turn_final_survives_independent_budget();
+}
+
+#[test]
+fn test_tool_only_turn_final_survives_independent_budget_208() {
+    test_tool_only_turn_final_survives_independent_budget();
+}
+
+#[test]
+fn test_tool_only_turn_final_survives_independent_budget_105() {
+    test_tool_only_turn_final_survives_independent_budget();
 }
 
 #[tokio::test]
@@ -1213,6 +1288,11 @@ async fn test_tool_only_turn_result_budget_applies() {
 }
 
 #[test]
+fn test_cjk_result_budget_weighted_208() {
+    test_cjk_result_budget_weighted();
+}
+
+#[test]
 fn test_cjk_result_budget_weighted() {
     // A pure-CJK child result is metered at 1 token/char: 3600 CJK chars (~
     // 3600 tokens) must be capped near the 900-token budget, NOT passed
@@ -1225,6 +1305,11 @@ fn test_cjk_result_budget_weighted() {
         "CJK result capped to ~900 tokens (1 char/token), got {}",
         capped.chars().count()
     );
+}
+
+#[test]
+fn test_latin_result_budget_unchanged_208() {
+    test_latin_result_budget_unchanged();
 }
 
 #[test]
@@ -1343,6 +1428,11 @@ fn tool_runtime(provider: Arc<dyn Provider>) -> Arc<SubagentRuntime> {
     registry.register(Arc::new(StaticTool::new("static")));
     let registry = Arc::new(registry);
     Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
+}
+
+#[test]
+fn test_tool_heavy_turn_final_matches_capped_events_113() {
+    test_tool_heavy_turn_final_matches_capped_events();
 }
 
 #[tokio::test]
@@ -1512,6 +1602,11 @@ impl Provider for FailingProvider {
             })
         })
     }
+}
+
+#[test]
+fn test_child_failure_no_fallback_injection_113() {
+    test_child_failure_no_fallback_injection();
 }
 
 #[tokio::test]
@@ -1806,6 +1901,11 @@ fn echo_runtime(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     Arc::new(
         SubagentRuntime::new(provider, stub_child_registry(), temp_context()).with_specs(specs),
     )
+}
+
+#[test]
+fn test_task_runner_bare_prompt_passthrough_111() {
+    test_task_runner_bare_prompt_passthrough();
 }
 
 #[tokio::test]
@@ -2957,6 +3057,11 @@ fn test_drain_no_longer_overwrites_turn_id() {
             "the subagent drain must not touch turn_id (contract 187)"
         );
     }
+}
+
+#[test]
+fn test_interrupt_harvests_partial_subagent_events_208() {
+    test_interrupt_harvests_partial_subagent_events();
 }
 
 #[tokio::test]
@@ -4955,6 +5060,16 @@ async fn test_fanout_fifth_queues() {
     }
 }
 
+#[test]
+fn test_queue_time_counts_toward_timeout_209() {
+    test_queue_time_counts_toward_timeout();
+}
+
+#[test]
+fn test_queue_time_counts_toward_timeout_208() {
+    test_queue_time_counts_toward_timeout();
+}
+
 #[tokio::test]
 async fn test_queue_time_counts_toward_timeout() {
     // Contract 208 revision: the queue budget (the context's exec timeout
@@ -5266,6 +5381,11 @@ async fn test_queue_budget_bounded_under_admission_grace() {
     );
 }
 
+#[test]
+fn test_subagent_run_unbounded_by_default_209() {
+    test_subagent_run_unbounded_by_default();
+}
+
 #[tokio::test]
 async fn test_subagent_run_unbounded_by_default() {
     // Contract 208: the default delegation has NO whole-run wall clock —
@@ -5422,6 +5542,11 @@ impl Provider for TextThenStalledProvider {
     }
 }
 
+#[test]
+fn test_internal_timeout_harvests_partial_events_209() {
+    test_internal_timeout_harvests_partial_events();
+}
+
 #[tokio::test]
 async fn test_internal_timeout_harvests_partial_events() {
     // Contract 208: the internal whole-turn timeout fires mid-delegation
@@ -5500,6 +5625,11 @@ async fn test_internal_timeout_harvests_partial_events() {
             .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
         "the timed-out delegation reports not-ok"
     );
+}
+
+#[test]
+fn test_later_turn_deadline_harvests_209() {
+    test_later_turn_deadline_harvests();
 }
 
 #[tokio::test]
@@ -5609,6 +5739,11 @@ impl Provider for ToolThenFailingProvider {
             }
         })
     }
+}
+
+#[test]
+fn test_generic_error_harvests_partial_events_209() {
+    test_generic_error_harvests_partial_events();
 }
 
 #[tokio::test]
@@ -6790,6 +6925,11 @@ fn assert_harvest_timelines(harvested: &[shadow_protocol::Event], expected: usiz
     }
 }
 
+#[test]
+fn test_interrupt_harvest_attribution_complete_208() {
+    test_interrupt_harvest_attribution_complete();
+}
+
 #[tokio::test]
 async fn test_interrupt_harvest_attribution_complete() {
     // Contract 188 scenario (review fix S-7 rewrite): the interrupt is REAL
@@ -7097,6 +7237,16 @@ async fn test_fanout_parallel_path_supersedes_serial_boundary() {
     let (first, second) = tokio::join!(runtime.run("a", "one"), runtime.run("b", "two"));
     assert!(!first.expect("first").1.is_empty());
     assert!(!second.expect("second").1.is_empty());
+}
+
+#[test]
+fn test_tail_budget_charge_is_single_sited_215dup2() {
+    test_tail_budget_charge_is_single_sited();
+}
+
+#[test]
+fn test_tail_budget_charge_is_single_sited_215() {
+    test_tail_budget_charge_is_single_sited();
 }
 
 #[test]

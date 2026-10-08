@@ -70,21 +70,27 @@ estimate: 1d
 
 ### Rule: prefix-prepended — 配置前缀后命令拼接执行
 场景: 前缀保留 shell 环境（真实执行实证）
-  测试: test_bash_command_prefix_sources_env
+  测试:
+    过滤: test_bash_command_prefix_sources_env
+    层级: 单元
   假设 `tools.bash.command_prefix` = `. /tmp/prefix_rc && export SHADOW_PREFIX=1`（prefix_rc 含 alias/env）
   当 bash 工具执行 `echo "$SHADOW_PREFIX"` 且 sandbox 为 LocalDirect
   那么 输出含 `1`（prefix 真实进入 shell 执行——非拼接字符串断言，是 shell 内环境实证）
   并且 拼接形态为 `{prefix}\n{command}` 同一 `sh -c` 输入（无转义包裹）
 
 场景: 无配置零回归
-  测试: test_bash_no_prefix_default
+  测试:
+    过滤: test_bash_no_prefix_default
+    层级: 单元
   假设 未配置 `tools.bash.command_prefix`
   当 bash 工具执行命令
   那么 命令原样执行（prefix 默认空；既有 bash 场景原样通过）
 
 ### Rule: prefix-trusted-not-classified — 前缀不参与用户命令启发式分类
 场景: 启发式仅对模型命令
-  测试: test_bash_command_prefix_permission_scope
+  测试:
+    过滤: test_bash_command_prefix_permission_scope
+    层级: 单元
   假设 模型 command 含危险关键词、prefix 为普通环境加载语句
   当 权限门评估该次 bash 调用
   那么 判定（allow/deny/ask）仅基于模型 command——prefix 不放大也不掩盖 command 的分类
@@ -92,7 +98,9 @@ estimate: 1d
 
 ### Rule: security-key — 前缀键安全敏感（项目层不可覆盖）
 场景: 项目层覆盖被拒
-  测试: test_bash_command_prefix_is_security_key
+  测试:
+    过滤: test_bash_command_prefix_is_security_key
+    层级: 单元
   假设 项目层 shadow.toml 设置 `tools.bash.command_prefix`
   当 合并配置层
   那么 该覆盖被拒（`SecurityKey::BashCommandPrefix` 分类生效；仓库内 shadow.toml 不得向
@@ -109,7 +117,9 @@ estimate: 1d
 
 ### Rule: output-surface-unchanged — 拼接不改输出管道
 场景: 拼接后输出面回归护栏
-  测试: test_bash_command_prefix_output_surface
+  测试:
+    过滤: test_bash_command_prefix_output_surface
+    层级: 单元
   假设 配置前缀使 bash 工具输出超 cap（或含未清洗的外部内容）
   当 bash 工具执行
   那么 截断 marker / sanitize / 退出码语义与无前缀完全一致（contract 122/126/127/033 输出

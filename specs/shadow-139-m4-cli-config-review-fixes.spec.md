@@ -59,13 +59,17 @@ cwd/shadow.rules 不读配置键）、`resolve_effort` 对非字符串值静默�
 
 ### Rule: rules-files-wired — 配置键兑现
 场景: 配置键指向的规则文件被加载
-  测试: test_rules_files_config_key_wired
+  测试:
+    过滤: test_rules_files_config_key_wired
+    层级: 单元
   假设 permissions.rules_files = ["custom.rules"] 且该文件含一条 deny 规则
   当 load_rules 以该配置解析
   那么 返回的 RuleFile 含该 deny 条目
 
 场景: 缺省等价于 shadow.rules
-  测试: test_rules_files_default_unchanged
+  测试:
+    过滤: test_rules_files_default_unchanged
+    层级: 单元
   假设 配置不含 rules_files 且 cwd 有 shadow.rules
   当 load_rules 解析
   那么 加载该文件（现状行为不变）
@@ -73,27 +77,35 @@ cwd/shadow.rules 不读配置键）、`resolve_effort` 对非字符串值静默�
 ### Rule: effort-strict — 类型严格与顺序
 <!-- lint-ack: verification-metadata-suggestion — 场景绑定 build_provider 纯函数单测，无外部 I/O 替身可标注 -->
 场景: fixture 路径同样校验
-  测试: test_resolve_effort_rejects_non_string
+  测试:
+    过滤: test_resolve_effort_rejects_non_string
+    层级: 单元
   假设 effort.default 为 TOML 整数 3
   当 resolve_effort 解析
   那么 返回 Err 且信息含 "effort"
 
 场景: fixture 路径同样校验
-  测试: test_fixture_still_validates_effort
+  测试:
+    过滤: test_fixture_still_validates_effort
+    层级: 单元
   假设 effort.default 非法且调用带 fixture 路径
   当 build_provider 构建
   那么 返回 Err（与无 fixture 行为一致）
 
 ### Rule: init-symlink-guard — 悬空链接拒绝
 场景: 悬空符号链接被拒绝且目标不落盘
-  测试: test_config_init_refuses_dangling_symlink
+  测试:
+    过滤: test_config_init_refuses_dangling_symlink
+    层级: 集成
   假设 shadow.toml 是指向不存在目标的符号链接
   当 执行 shadow config --init
   那么 退出码 2 且链接目标未被创建
 
 ### Rule: accessor-removed — 死访问器删除
 场景: 样例 round-trip 改用 get_str 断言默认档
-  测试: test_config_init_sample_round_trips_through_loader
+  测试:
+    过滤: test_config_init_sample_round_trips_through_loader
+    层级: 集成
   假设 `Config::effort_default()` 访问器已删除
   当 round-trip 测试运行
   那么 以 get_str("effort.default") 断言 "medium" 原样通过

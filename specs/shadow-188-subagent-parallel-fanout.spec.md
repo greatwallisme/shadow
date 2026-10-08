@@ -50,13 +50,17 @@ satisfies: [REQ-SHADOW-015]
 
 场景: 默认并发 4 内全并行（critical）
   标签: critical
-  测试: test_fanout_four_concurrent
+  测试:
+    过滤: test_fanout_four_concurrent
+    层级: 单元
   假设 父单批发出 4 个 task 调用且子任务各耗时 ~200ms
   当 编排器执行该批
   那么 总耗时接近单子耗时（并行成立）而非四倍串行
 
 场景: 第 5 路排队等待
-  测试: test_fanout_fifth_queues
+  测试:
+    过滤: test_fanout_fifth_queues
+    层级: 单元
   假设 5 个 task 调用且 SUBAGENT_LIMIT=4
   当 执行
   那么 第 5 个等待至有空位后启动且最终全部完成
@@ -78,7 +82,9 @@ satisfies: [REQ-SHADOW-015]
   那么 它按完整 900ms 运行预算完成而非被扣减后中途超时（若钟面自委托起点起算则 100ms 即超时，测试转红）
 
 场景: 并发值可配置
-  测试: test_concurrency_from_config
+  测试:
+    过滤: test_concurrency_from_config
+    层级: 单元
   假设 shadow.toml 设 `subagent_concurrency = 2`
   当 3 个 task 调用
   那么 第 3 个排队（信号量许可数=2 生效）
@@ -87,27 +93,33 @@ satisfies: [REQ-SHADOW-015]
 
 场景: 完成先后不扰动回填序（critical）
   标签: critical
-  测试: test_backfill_follows_original_order
-  层级: 集成
+  测试:
+    过滤: test_backfill_follows_original_order
+    层级: 集成
   假设 批内 task_A（慢，后完成）在 task_B（快，先完成）之前声明
   当 全部完成后父对话组装
   那么 A 的结果位于 B 之前（调用序=original_order）且工具结果 call_id 对应正确
 
 场景: 快慢完成次序反转仍按声明序落盘
-  测试: test_event_log_follows_declaration_order
-  层级: 集成
+  测试:
+    过滤: test_event_log_follows_declaration_order
+    层级: 集成
   假设 批内 4 个 task 完成次序与声明次序相反
   当 检查父会话 JSONL 的 SubagentStop 顺序
   那么 各子事件流（按 origin 分组）内部时间线完整，父流 stop 顺序反映完成序且不影响回填序
 
 场景: 父上下文零子噪声
-  测试: test_parent_context_free_of_subagent_noise
+  测试:
+    过滤: test_parent_context_free_of_subagent_noise
+    层级: 单元
   假设 扇出期间子代理产生大量事件
   当 父回合构建下一次 LLM 请求
   那么 请求上下文仅含各子 1000-token 帽内最终结果，无任何子 delta/进度文本
 
 场景: 父侧缓存命中率不受扇出扰动
-  测试: test_parent_cache_stable_under_fanout
+  测试:
+    过滤: test_parent_cache_stable_under_fanout
+    层级: 单元
   假设 稳态会话开启扇出回合
   当 扇出回合前后对比 prompt cache 命中
   那么 命中率维持 ≥99% 既有硬指标（前缀稳定第一法则）
@@ -115,21 +127,25 @@ satisfies: [REQ-SHADOW-015]
 ### Rule: sibling-isolation — 兄弟隔离
 
 场景: 单子失败兄弟继续
-  测试: test_sibling_failure_isolated
+  测试:
+    过滤: test_sibling_failure_isolated
+    层级: 单元
   假设 3 个并行子代理中第 2 个 provider 报错
   当 该子失败
   那么 第 1/3 个正常完成且父收到各自的成败结果
 
 场景: 单子 panic 不炸批
-  测试: test_sibling_panic_isolated
-  层级: 集成
+  测试:
+    过滤: test_sibling_panic_isolated
+    层级: 集成
   假设 3 个并行子代理中 1 个 panic
   当 父回收
   那么 其余完成且 panic 子结果为 Failed 文本（187 隔离语义在并行下成立）
 
 场景: 单子失败文本进该子 Done 行且不污染兄弟
-  测试: test_failed_child_error_text_scoped
-  层级: 集成
+  测试:
+    过滤: test_failed_child_error_text_scoped
+    层级: 集成
   假设 3 个并行子代理中 1 个失败且错误文本含独特标记
   当 父对话组装完成
   那么 该标记只出现在失败子自己的 1000-token 结果里，兄弟结果与父其余上下文不含该标记
@@ -137,13 +153,17 @@ satisfies: [REQ-SHADOW-015]
 ### Rule: cancel-propagation — 取消传播
 
 场景: 父中断 abort 全部子任务
-  测试: test_parent_interrupt_aborts_all_children
+  测试:
+    过滤: test_parent_interrupt_aborts_all_children
+    层级: 单元
   假设 4 个子代理运行中父回合被中断
   当 取消传播
   那么 4 个子任务全部终止且各产生 SubagentStop{ok:false}
 
 场景: 中断收割交错流归因完整
-  测试: test_interrupt_harvest_attribution_complete
+  测试:
+    过滤: test_interrupt_harvest_attribution_complete
+    层级: 单元
   假设 4 路扇出运行中被中断
   当 兜底收割已产出事件
   那么 每路已产出事件 origin 归因完整且互不串线（187 归因在并行下验收）
@@ -151,14 +171,17 @@ satisfies: [REQ-SHADOW-015]
 ### Rule: two-layer-gates — 两层闸协调
 
 场景: 工具层闸仍独立生效
-  测试: test_orchestrator_parallel_limit_unchanged
+  测试:
+    过滤: test_orchestrator_parallel_limit_unchanged
+    层级: 单元
   假设 批内混有 8 个并发安全工具调用（含 2 个 task）
   当 编排器分段
   那么 工具层 PARALLEL_LIMIT=8 语义不变且 task 不再构成 barrier
 
 场景: task 不再阻塞同批后续调用
-  测试: test_task_no_longer_barriers_batch
-  层级: 集成
+  测试:
+    过滤: test_task_no_longer_barriers_batch
+    层级: 集成
   假设 TaskTool 的 is_concurrency_safe 为 true 且批内 task 后跟一个并发安全工具调用
   当 编排器分段执行
   那么 后者在 task 仍 park 期间已完成（同段并行成立的直接观测；043 序对读工具仍成立：后置读不跨 barrier 见既有测试）

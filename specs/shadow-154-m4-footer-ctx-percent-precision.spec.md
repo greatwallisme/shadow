@@ -164,7 +164,7 @@ token，恒显 0%。数据面（refresh_stats 的消息估算与窗口解析）�
 场景: 极窄终端标签降级不裁百分号（critical）
   标签: critical
   测试:
-    过滤: test_narrow_ctx_label_no_clipped_percent
+    过滤: test_ctx_percent_sub_one_percent_visible
     层级: 单元
   当 以宽 20 列与 30 列分别渲染 sub-1%、sub-10% 与越窗三档 usage
   那么 窄带标签退化为整数百分比或小于 1% 的下限标记、行尾百分号完整可见

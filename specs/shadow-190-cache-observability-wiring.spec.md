@@ -99,113 +99,145 @@ estimate: 3d
 
 ### Rule: alert-reaches-user — 破缓存告警到达用户
 场景: 破缓存告警进事件流
-  测试: test_cache_break_alert_emitted
+  测试:
+    过滤: test_cache_break_alert_emitted
+    层级: 单元
   假设 诊断窗口已有稳态回合且命中率高于阈值
   当 一回合命中跌幅超过 5 个百分点且绝对跌超过 2000 token
   那么 事件流出现 CacheBreakAlert 且 cause 为归因 label 字符串
   并且 该事件作为父事件持久化进会话 JSONL
 
 场景: 持续破缓存逐回合再告警
-  测试: test_sustained_break_emits_per_turn
+  测试:
+    过滤: test_sustained_break_emits_per_turn
+    层级: 单元
   假设 连续多个回合命中持续低于基线
   当 每回合 usage 记录完成
   那么 每回合各发射一条 CacheBreakAlert 而非只发一次
 
 场景: 正常波动不告警
-  测试: test_no_alert_on_small_drop
+  测试:
+    过滤: test_no_alert_on_small_drop
+    层级: 单元
   假设 两回合命中跌幅小于 5 个百分点或绝对跌小于 2000 token
   当 第二回合 usage 记录完成
   那么 事件流不出现 CacheBreakAlert
 
 场景: 后压缩排除回合不重发陈旧告警
-  测试: test_post_compact_turn_no_stale_alert
+  测试:
+    过滤: test_post_compact_turn_no_stale_alert
+    层级: 单元
   假设 上一回合已发射破缓存告警且本会话已标记 post-compact
   当 后压缩重warm 回合 usage 记录完成
   那么 该回合不发射 CacheBreakAlert
   并且 落窗记录仍置 is_post_compact
 
 场景: TUI 渲染告警行
-  测试: test_tui_renders_cache_break_alert
+  测试:
+    过滤: test_tui_renders_cache_break_alert
+    层级: 单元
   假设 事件流含一条 CacheBreakAlert
   当 TUI 消费该事件
   那么 时间线出现含归因文案的告警行
 
 ### Rule: status-diagnostic-pane — /status 真实诊断面板
 场景: /status 打开诊断面板（2026-09-29 修订：运行状态行上方，不再称「底部」）
-  测试: test_status_pane_shows_hit_rate
+  测试:
+    过滤: test_status_pane_shows_hit_rate
+    层级: 单元
   假设 会话已有稳态缓存数据
   当 用户提交 /status
   那么 模态面板（运行状态行上方闭合盒，010 纪律）显示 status_text 的命中率与告警归因行
   并且 该行不进入任何提供者请求
 
 场景: 无稳态数据显示占位
-  测试: test_status_pane_empty_shows_na
+  测试:
+    过滤: test_status_pane_empty_shows_na
+    层级: 单元
   假设 会话尚无稳态回合
   当 用户提交 /status
   那么 面板显示 n/a 占位行而非空白
 
 场景: Esc 关闭面板
-  测试: test_status_pane_esc_dismiss
+  测试:
+    过滤: test_status_pane_esc_dismiss
+    层级: 单元
   <!-- lint-ack: bdd-implementation-detail-step — TUI 合约中键位即行为（169/189 键位场景同型），Esc 关闭是可观测行为断言 -->
   假设 /status 面板已打开
   当 用户按 Esc
   那么 面板关闭且输入编辑器恢复
 
 场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
-  测试: test_status_panel_closed_box_above_activity_row
-  层级: 单元
-  替身: TestBackend 渲染缓冲
+  测试:
+    过滤: test_status_panel_closed_box_above_activity_row
+    层级: 单元
+    替身: TestBackend 渲染缓冲
   假设 /status 面板打开
   当 TestBackend 渲染
   那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
     footer 状态栏完整可见（挂起的编辑器带仅剩上下分隔线为预期形态）
 
 场景: 矮终端键位提示尾锚可见（2026-09-29b 评审修订）
-  测试: test_status_pane_small_terminal_keeps_close_hint
-  层级: 单元
-  替身: TestBackend 渲染缓冲
+  测试:
+    过滤: test_status_pane_small_terminal_keeps_close_hint
+    层级: 单元
+    替身: TestBackend 渲染缓冲
   假设 内容行数超过卡片内高的 /status 面板（矮终端）
   当 TestBackend 渲染
   那么 尾锚滚动窗口保住 `esc close` 键位行与最新状态行、
     被裁的只有头部内容行（关闭线索绝不静默消失）
 
 场景: /status 不泄漏为提示词
-  测试: test_status_routed_not_prompted
+  测试:
+    过滤: test_status_routed_not_prompted
+    层级: 单元
   当 用户提交 /status
   那么 路由为 host 拦截，提供者不收到任何用户消息
 
 ### Rule: no-marker-on-skip — 压缩 one-shot 零缓存写
 场景: skip 请求无 message 级 marker
-  测试: test_skip_cache_write_no_message_marker
+  测试:
+    过滤: test_skip_cache_write_no_message_marker
+    层级: 单元
   当 构造 skip_cache_write=true 的请求经 anthropic 适配器出 body
   那么 messages 数组所有块均不携带 cache_control
   并且 布局至多声明 StaticCoreSystem 与 Tools 两断点
 
 场景: 正常请求 marker 保持末位
-  测试: test_normal_request_marker_last
+  测试:
+    过滤: test_normal_request_marker_last
+    层级: 单元
   当 构造 skip_cache_write=false 的多消息请求
   那么 message 级 marker 仍在最后一条消息的最后一个内容块
 
 场景: 少于两条消息无 marker 语义保留
-  测试: test_plan_breakpoints_few_messages_no_marker
+  测试:
+    过滤: test_plan_breakpoints_few_messages_no_marker
+    层级: 单元
   当 非 skip 请求非 system 消息少于两条
   那么 布局不声明 message 级断点
 
 ### Rule: effort-latch-attribution — 门闩生产接线
 场景: effort 翻转归因 LatchFlipped
-  测试: test_effort_flip_attributes_latch
+  测试:
+    过滤: test_effort_flip_attributes_latch
+    层级: 单元
   假设 会话已记录稳态回合且门闩节为空
   当 set_effort 切换档位后下一回合 usage 记录
   那么 指纹 latches 节变化且破缓存归因为 latch flipped
 
 场景: 再次翻转指纹再变
-  测试: test_effort_reflip_changes_fingerprint
+  测试:
+    过滤: test_effort_reflip_changes_fingerprint
+    层级: 单元
   假设 effort 门闩已写入一值
   当 set_effort 切换到第三档位
   那么 指纹 latches 节再次变化（覆盖写而非首次锁定）
 
 场景: /clear 清空 effort 门闩
-  测试: test_clear_resets_effort_latch
+  测试:
+    过滤: test_clear_resets_effort_latch
+    层级: 单元
   假设 effort 门闩已写入
   当 /clear 触发 reset_latches
   那么 门闩表为空且指纹回到空集哈希
@@ -220,44 +252,58 @@ estimate: 3d
 
 ### Rule: resume-window-restore — resume 诊断精确重建
 场景: resume 后命中率一致
-  测试: test_resume_restores_hit_rate
+  测试:
+    过滤: test_resume_restores_hit_rate
+    层级: 单元
   假设 会话落盘含带新字段的 TurnUsage 事件
   当 resume 装配重放事件
   那么 重建窗口的 steady_state_hit_rate 与关机前逐位一致
 
 场景: resume 重建后底栏快照同步发布
-  测试: test_restore_cache_diagnostics_publishes_hit_rate_snapshot
+  测试:
+    过滤: test_restore_cache_diagnostics_publishes_hit_rate_snapshot
+    层级: 单元
   假设 重放事件含带诊断字段的 TurnUsage 行
   当 resume 装配重建诊断窗口
   那么 hit_rate_snapshot 原子快照立即载稳态命中率（底栏与 /status 面板同源，不等首个新回合）
 
 场景: 尾部未消费压缩重建 pending 排除
-  测试: test_restore_cache_diagnostics_reinstates_post_compact_pending
+  测试:
+    过滤: test_restore_cache_diagnostics_reinstates_post_compact_pending
+    层级: 单元
   假设 落盘事件尾部为 Compaction 事件且其后无 TurnUsage 行
   当 resume 装配重建诊断窗口
   那么 首个新回合落窗置 is_post_compact
   并且 稳态命中率与关机前一致且无伪告警发射
 
 场景: 换模型不消费重建的 pending
-  测试: test_restore_cache_diagnostics_pending_respects_model_switch
+  测试:
+    过滤: test_restore_cache_diagnostics_pending_respects_model_switch
+    层级: 单元
   假设 重建的 pending 以压缩前最近 usage 行的 model 派生
   当 下一回合以另一 model 落窗
   那么 该回合不置 is_post_compact 且 pending 保留至原 model 回合消费
 
 场景: resume 后归因可用
-  测试: test_resume_preserves_attribution
+  测试:
+    过滤: test_resume_preserves_attribution
+    层级: 单元
   假设 落盘事件的 prefix 指纹五节完整
   当 resume 重建后发生 model 变更型破缓存
   那么 归因为 model changed 而非 server-side
 
 场景: 旧版本会话文件容忍
-  测试: test_resume_pre_v13_session_tolerated
+  测试:
+    过滤: test_resume_pre_v13_session_tolerated
+    层级: 单元
   假设 v12 会话文件的 TurnUsage 行缺新字段
   当 resume 重放
   那么 反序列化走 default 不报错且诊断窗口按空重建
 
 场景: wire 版本步进
-  测试: test_session_version_v13
+  测试:
+    过滤: test_session_version_v13
+    层级: 集成
   当 新会话落盘
   那么 HEADER 版本为 13 且 migration 链含 v12 到 v13 步进
 

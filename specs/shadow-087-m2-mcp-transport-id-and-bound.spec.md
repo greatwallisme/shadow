@@ -51,13 +51,17 @@ estimate: 1d
   那么 请求成功返回响应 result 且不产生 `response carried no result` 假错
 
 场景: id 不匹配的响应被忽略
-  测试: test_http_ignores_mismatched_id
+  测试:
+    过滤: test_http_ignores_mismatched_id
+    层级: 集成
   假设 服务器先回一个 `id` 不匹配的响应事件、再回匹配 `id` 的响应事件
   当 客户端发起该请求
   那么 跳过不匹配帧并返回匹配帧的 result
 
 场景: 全事件扫描无匹配 id 报错
-  测试: test_http_no_matching_response_errors
+  测试:
+    过滤: test_http_no_matching_response_errors
+    层级: 集成
   假设 服务器对 POST 只回 notification 事件（无任何匹配 `id` 帧）
   当 客户端发起该请求
   那么 报错归入 `no matching response` 错误族
@@ -66,13 +70,17 @@ estimate: 1d
 
 场景: 重连 connect 挂死有界报错（critical）
   标签: critical
-  测试: test_sse_reconnect_hang_bounded
+  测试:
+    过滤: test_sse_reconnect_hang_bounded
+    层级: 集成
   假设 服务器首发 endpoint 后断流，重连时接受 TCP 但永不发 endpoint 事件
   当 客户端请求触发重连
   那么 在 `RESPONSE_REDELIVERY_WINDOW` 有界时间内报错（错误含 `no response re-delivered within` 族措辞），绝不永久悬挂
 
 场景: 既有单次断流重连语义不回归
-  测试: test_sse_reconnects_after_stream_drop
+  测试:
+    过滤: test_sse_reconnects_after_stream_drop
+    层级: 集成
   假设 一次断流后服务器重投响应
   当 客户端请求
   那么 重连一次并成功拿到响应（083 语义原样保持）
@@ -80,7 +88,9 @@ estimate: 1d
 ### Rule: authority-verbatim — authority 原样进 Host 与 message_url
 
 场景: GET 的 Host header 携带显式端口
-  测试: test_sse_get_host_header_carries_port
+  测试:
+    过滤: test_sse_get_host_header_carries_port
+    层级: 集成
   假设 SSE 服务器监听非默认端口
   当 客户端建立 SSE 连接
   那么 录制的请求行中 Host header 等于 `authority` 原样（含端口）
@@ -98,20 +108,21 @@ estimate: 1d
 场景: 本地 parse_http_url 重定义被封死
   测试:
     过滤: test_transport_url_parsing_single_source
-    层级: 单元
+    层级: 守卫
   当 守卫扫描 transport.rs 非测试源码
   那么 不存在本地 `fn parse_http_url` 定义（URL 解析唯一来源为 `shadow_protocol::http::parse_url`）
 
 场景: 重连预算结构守卫不回归
-  测试: test_sse_reconnect_budget_single_source
-  层级: 单元
+  测试:
+    过滤: test_sse_reconnect_budget_single_source
+    层级: 单元
   当 守卫扫描 SseTransport 方法签名
   那么 request/reconnect 递归对均携带预算参数（083 守卫原样保持）
 
 场景: 既有语义零回归
   测试:
     过滤: test_sse_connect
-  层级: 集成
+    层级: 集成
   假设 078/082/083 修复后的传输测试基线
   当 全量传输测试执行
   那么 `test_sse_connect` / `test_sse_reconnects_after_stream_drop` / `test_sse_reconnect_budget_exhausted` / `test_sse_head_bounded` / `test_streamable_http_body_bounded` / `test_streamable_http_multiline_sse_frame` 全部原样通过

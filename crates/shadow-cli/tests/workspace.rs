@@ -36,7 +36,7 @@ fn test_single_binary_output() {
 }
 
 #[test]
-fn test_idle_rss_under_80mb() {
+fn test_idle_rss_under_50mb() {
     #[cfg(target_os = "linux")]
     {
         let bin = env!("CARGO_BIN_EXE_shadow");
@@ -62,7 +62,10 @@ fn test_idle_rss_under_80mb() {
         let _ = child.stdin.take();
         let _ = child.kill();
         let _ = child.wait();
-        assert!(rss_kb < 80 * 1024, "idle RSS {rss_kb}kB < 80MB");
+        assert!(
+            rss_kb < 50 * 1024,
+            "idle RSS {rss_kb}kB < 50MB steady state (mimalloc purge_delay=0, contract 233)",
+        );
     }
     #[cfg(not(target_os = "linux"))]
     {

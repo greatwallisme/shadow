@@ -57,67 +57,89 @@ estimate: 2d
 
 ### Rule: debug-emission — 开关控制的轨迹发射
 场景: --debug 下 provider 请求事件脱敏可见
-  测试: test_debug_provider_request_emitted
+  测试:
+    过滤: test_debug_provider_request_emitted
+    层级: 单元
   假设 适配器注入了 debug sink 且 --debug 已开
   当 一次 provider 请求发出
   那么 出现 provider_request 类 DebugTrace 且 message 含模型与消息计数
 
 场景: 脱敏红线零泄漏
-  测试: test_debug_provider_request_redacted
+  测试:
+    过滤: test_debug_provider_request_redacted
+    层级: 单元
   假设 请求 body 含 API key 形字段
   当 DebugTrace 生成
   那么 message 中不出现任何敏感键清单中的键名与值
 
 场景: 无 --debug 零发射
-  测试: test_debug_disabled_zero_emission
+  测试:
+    过滤: test_debug_disabled_zero_emission
+    层级: 单元
   假设 --debug 未开启
   当 会话完整跑一回合含一次可重试错误
   那么 事件流 DebugTrace 计数为零
 
 场景: 重试轨迹逐次可见
-  测试: test_debug_retry_backoff_trace
+  测试:
+    过滤: test_debug_retry_backoff_trace
+    层级: 单元
   假设 --debug 已开且上游返回一次可重试错误
   当 退避重试决策发生
   那么 retry_backoff 类 DebugTrace 含 attempt 序号与延迟毫秒数
 
 场景: 热加载 diff 摘要可见
-  测试: test_debug_config_reload_summary
+  测试:
+    过滤: test_debug_config_reload_summary
+    层级: 单元
   假设 --debug 已开且 shadow.toml 发生键级变更
   当 热重载完成
   那么 config_reload 类 DebugTrace 含变更键列表且值已脱敏
 
 ### Rule: debug-rendering — 三模式呈现
 场景: run 模式 stderr 直印
-  测试: test_run_debug_stderr_output
+  测试:
+    过滤: test_run_debug_stderr_output
+    层级: 集成
   假设 shadow run --debug 执行一次性回合
   当 DebugTrace 产生
   那么 stderr 出现对应轨迹行而 stdout 输出不受污染
 
 场景: TUI dim 渲染
-  测试: test_tui_debug_dim_render
+  测试:
+    过滤: test_tui_debug_dim_render
+    层级: 单元
   假设 TUI 会话 --debug 已开
   当 DebugTrace 到达
   那么 时间线以 dim 样式渲染该行
 
 场景: rpc 模式通知转发
-  测试: test_rpc_debug_notification_forwarded
+  测试:
+    过滤: test_rpc_debug_notification_forwarded
+    层级: 单元
   假设 rpc 会话 --debug 已开
   当 DebugTrace 产生
   那么 stdout 出现 agent.debug 形通知帧
 
 ### Rule: debug-hygiene — 不落盘与单源
 场景: DebugTrace 不落会话文件
-  测试: test_debug_trace_not_persisted
+  测试:
+    过滤: test_debug_trace_not_persisted
+    层级: 单元
   假设 --debug 会话产生多条 DebugTrace
   当 会话落盘
   那么 JSONL 中该 kind 计数为零
 
 场景: 类别词表单源
-  测试: test_debug_categories_single_source
+  测试:
+    过滤: test_debug_categories_single_source
+    层级: 守卫
   当 遍历五类 category 常量
   那么 适配器、backoff、config、桥接层引用同一常量集而非字面量
 
 场景: 旗标三模式解析
-  测试: test_debug_flag_parses_all_modes
+  测试:
+    过滤: test_debug_flag_parses_all_modes
+    层级: 单元
   当 interactive、run、rpc 三模式分别带 --debug 启动
   那么 三模式装配点均收到同一开关值且互不串扰

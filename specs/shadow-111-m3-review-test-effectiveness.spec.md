@@ -44,7 +44,9 @@ estimate: 1d
 ## 完成条件
 
 场景: 时钟注入贯穿组合体（critical）
-  测试: test_micro_compaction_fires_in_turn
+  测试:
+    过滤: test_micro_compaction_fires_in_turn
+    层级: 单元
   假设 loop 与 Compactor 共享同一 AdjustableClock
   当 不 advance 时钟直接运行（未跨 30 分钟窗口）
   那么 micro 压缩不触发
@@ -52,26 +54,34 @@ estimate: 1d
   那么 micro 压缩触发
 
 场景: 时钟错配反向捕获
-  测试: test_micro_compaction_clock_injected_guard
+  测试:
+    过滤: test_micro_compaction_clock_injected_guard
+    层级: 守卫
   当 检查测试辅助 loop_with_compactor 源码
   那么 对 Compactor 调用 with_clock 且注入与 loop 同一时钟实例
   并且 不 advance 时钟时测试必须不触发（撤掉 with_clock 测试必须红）
 
 场景: warm-up 测试可观测断言
-  测试: test_warmup_not_breaker_gated
+  测试:
+    过滤: test_warmup_not_breaker_gated
+    层级: 单元
   当 对 500 端点单次请求
   那么 warmup_status 为 Failed（warm-up 失败降级）
   并且 真实请求返回 Upstream 错误（非 CircuitOpen）
   并且 测试含至少一个断言
 
 场景: rpc 反绕过守卫恢复有效
-  测试: test_build_agent_shares_subagent_wiring
+  测试:
+    过滤: test_build_agent_shares_subagent_wiring
+    层级: 集成
   当 检查 invariant_guards.rs 守卫源码
   那么 rpc 锚点 split 目标为 "pub async fn run"
   并且 该断言在 rpc.rs 含裸 AgentLoop::new 时必失败（撤掉守卫修复测试必须红）
 
 场景: 101 no-op 记录修正
-  测试: test_task_runner_bare_prompt_passthrough
+  测试:
+    过滤: test_task_runner_bare_prompt_passthrough
+    层级: 单元
   当 检查 spec 101 文本
   那么 意图段注明 F13 为旧代码误读、修复无行为变化
   并且 该测试断言原样保留（钉既有透传行为）

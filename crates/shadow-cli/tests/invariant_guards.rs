@@ -1008,6 +1008,16 @@ fn guard_three_modes_share_runtime_wiring() {
 /// (Named to match the spec's test selector; logic shared with
 /// `guard_three_modes_share_runtime_wiring`.)
 #[test]
+fn test_build_agent_shares_subagent_wiring_111() {
+    test_build_agent_shares_subagent_wiring();
+}
+
+#[test]
+fn test_build_agent_shares_subagent_wiring_110() {
+    test_build_agent_shares_subagent_wiring();
+}
+
+#[test]
 fn test_build_agent_shares_subagent_wiring() {
     guard_three_modes_share_runtime_wiring();
 }

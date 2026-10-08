@@ -101,19 +101,25 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
 ## 完成条件
 
 场景: Minimal 组合点输出三件套
-  测试: test_minimal_prompt_composition_three_parts
+  测试:
+    过滤: test_minimal_prompt_composition_three_parts
+    层级: 单元
   假设 Minimal 剖面下调用 apply_project_instructions_with_globals
   当 系统提示词组合完成
   那么 输出含 baseline-minimal 身份句、含 CWD 行与 Date 行、不含项目上下文/记忆/技能/代理四层文本
 
 场景: Minimal 下发现器零调用
-  测试: test_minimal_skips_all_discoverers
+  测试:
+    过滤: test_minimal_skips_all_discoverers
+    层级: 单元
   假设 Minimal 剖面且项目夹具含 .shadow 指令/技能/代理/记忆文件
   当 会话装配完成
   那么 InstructionLoader、SkillLoader、AgentLoader、memory resolver 零调用且提示词零发现层文本
 
 场景: Minimal 环境收集零调用（2026-09-26 新增，同日复审诚实化）
-  测试: test_minimal_compose_skips_environment_collection
+  测试:
+    过滤: test_minimal_compose_skips_environment_collection
+    层级: 单元
   假设 Minimal 剖面下组合会话系统提示词
   当 组合执行完成
   那么 组合函数结构钉定为：剖面判定最先、Minimal 臂只取工具上下文 cwd 与
@@ -122,61 +128,81 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
   的成立方式）；CWD/Date 尾行照常在场（Full 剖面收集时序不变）
 
 场景: Minimal 下 LazyTracker 不创建
-  测试: test_minimal_does_not_enable_lazy_instructions
+  测试:
+    过滤: test_minimal_does_not_enable_lazy_instructions
+    层级: 单元
   假设 Minimal 剖面且项目为 trusted
   当 会话装配完成
   那么 enable_lazy_instructions 零调用
 
 场景: baseline-minimal 资产单源
-  测试: test_baseline_minimal_asset_is_included_str_single_source
+  测试:
+    过滤: test_baseline_minimal_asset_is_included_str_single_source
+    层级: 守卫
   假设 crates/shadow-core/src/prompt/assets/baseline-minimal.md 存在
   当 编译期 include_str! 引用检查执行
   那么 资产经 include_str! 单源引用且内容含身份句与安全策略段、不含 emoji
 
 场景: 全部内建工具 search_hint 非空单行
-  测试: test_all_builtin_tools_have_single_line_search_hint
+  测试:
+    过滤: test_all_builtin_tools_have_single_line_search_hint
+    层级: 单元
   假设 工具注册表全集
   当 穷举每个内建工具调用 search_hint
   那么 返回非空且不含换行的单行文本
 
 场景: Minimal 工具 schema 用单行描述
-  测试: test_minimal_tool_schema_uses_search_hint
+  测试:
+    过滤: test_minimal_tool_schema_uses_search_hint
+    层级: 单元
   假设 Minimal 剖面下构建 provider 请求工具定义
   当 读取 bash 工具的 schema description
   那么 值等于该工具 search_hint 且短于完整 prompt
 
 场景: Minimal 工具清单收窄为六核心件
-  测试: test_minimal_tool_registry_narrows_to_six_core
+  测试:
+    过滤: test_minimal_tool_registry_narrows_to_six_core
+    层级: 单元
   假设 Minimal 剖面下装配工具注册表
   当 列出全部已注册工具
   那么 集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/TaskCreate/TaskUpdate/TaskGet/TaskList/web_search/web_fetch
 
 场景: Minimal 下三许可模式 ask/allow/never 语义不变
-  测试: test_minimal_permissions_pipeline_intact
+  测试:
+    过滤: test_minimal_permissions_pipeline_intact
+    层级: 单元
   假设 Minimal 剖面会话分别在 ask/allow/never 三模式下提交同一条需审批的 bash 命令
   当 execpolicy 三层判定执行
   那么 ask 弹审批对话框、allow 自动放行、never 直接拒绝且判定结果与 Full 剖面一致、状态栏 label 照常显示
 
 场景: Minimal 注入器旁路零产出
-  测试: test_minimal_injectors_bypassed
+  测试:
+    过滤: test_minimal_injectors_bypassed
+    层级: 单元
   假设 Minimal 剖面会话装配完成且模型连续多回合成功调用任务工具族以外的工具
   当 全部回合边界事件流收集完成
   那么 任务状态提醒（174 提醒边界）零产出且提醒边界未安装
 
 场景: Minimal 下不可派生子代理
-  测试: test_minimal_no_subagent_derivation
+  测试:
+    过滤: test_minimal_no_subagent_derivation
+    层级: 单元
   假设 Minimal 会话模型发起 task 工具调用
   当 dispatch 执行
   那么 报未知工具错误且零子代理进程 spawn
 
 场景: Minimal 下调用被排除的工具报未知工具错误
-  测试: test_minimal_excluded_tool_errors_as_unknown
+  测试:
+    过滤: test_minimal_excluded_tool_errors_as_unknown
+    层级: 单元
   假设 Minimal 会话工具清单已收窄为六核心件
   当 模型发起 web_fetch 工具调用
   那么 返回未知工具错误且不产生任何执行副作用
 
 场景: Full 剖面三面输出逐字节不变
-  测试: test_full_profile_prompt_and_tools_byte_identical
+  测试:
+    过滤: test_full_profile_prompt_and_tools_byte_identical
+    层级: 单元
   假设 同一项目夹具以 Full 剖面装配
   当 对比组合点输出、工具清单、工具 schema description 与现状基线快照
   那么 三面均逐字节相同
@@ -184,13 +210,17 @@ skills/agents）置空且发现器零调用、仅保留 CWD/Date 环境行；内
 <!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，装配面行为无需 Rule 提升面 -->
 
 场景: run resume 装配折叠会话头剖面单源
-  测试: test_run_resume_effective_profile_follows_header
+  测试:
+    过滤: test_run_resume_effective_profile_follows_header
+    层级: 单元
   假设 run 模式以与头部相反的 launch 剖面恢复既有会话
   当 装配剖面折叠执行
   那么 resume 双向折叠头剖面、fresh 折叠 launch 剖面、header 不可读延后 launch 剖面
 
 场景: 扩展同名任务工具不安装提醒边界
-  测试: test_minimal_task_boundary_ignores_extension_namesake
+  测试:
+    过滤: test_minimal_task_boundary_ignores_extension_namesake
+    层级: 单元
   假设 Minimal 注册表经扩展通道注册名为 TaskCreate 的非内建工具且磁盘残留含未完成项的任务库
   当 连续多回合空闲边界事件流收集完成
   那么 任务提醒零产出且 Full 控制组同状态照常触发

@@ -55,6 +55,11 @@ fn test_config_init_writes_sample_to_cwd() {
 }
 
 #[test]
+fn test_config_init_sample_round_trips_through_loader_139() {
+    test_config_init_sample_round_trips_through_loader();
+}
+
+#[test]
 fn test_config_init_sample_round_trips_through_loader() {
     let (dir, _guard) = temp_root();
     let output = run_init(&dir);

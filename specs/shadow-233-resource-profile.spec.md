@@ -101,7 +101,9 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
 ### Rule: proc-sampling — /proc 采样器
 
 场景: 采样行解析全字段
-  测试: test_sampler_parses_proc_sample_fields
+  测试:
+    过滤: test_sampler_parses_proc_sample_fields
+    层级: 集成
   假设 注入字段齐全的 /proc 样本文本
   当 采样器解析该文本
   那么 rss_kb、utime、stime、rchar、wchar、read_bytes、write_bytes、threads、fds
@@ -109,20 +111,26 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
   并且 解析值与样本常量逐字段相等
 
 场景: 畸形与缺字段容错
-  测试: test_sampler_tolerates_malformed_proc
+  测试:
+    过滤: test_sampler_tolerates_malformed_proc
+    层级: 集成
   假设 注入缺行或含非数字段的 /proc 文本
   当 采样器解析该文本
   那么 缺失字段产出 None 且不 panic
   并且 可解析字段仍返回记录值
 
 场景: CPU 单核百分比换算
-  测试: test_cpu_percent_from_tick_delta
+  测试:
+    过滤: test_cpu_percent_from_tick_delta
+    层级: 集成
   假设 两次采样 tick 差为 "100"、CLK_TCK 为 "100"、间隔 "2" 秒
   当 换算 CPU 百分比
   那么 结果为 "50.0"
 
 场景: 平台门分支
-  测试: test_platform_gate_linux_or_unsupported
+  测试:
+    过滤: test_platform_gate_linux_or_unsupported
+    层级: 集成
   假设 构建目标为任意平台
   当 调用采样入口
   那么 linux 上返回采样值
@@ -131,45 +139,59 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
 ### Rule: gates-summary — 稳态门禁与 summary
 
 场景: 稳态窗取静默末段
-  测试: test_summary_steady_window_uses_idle_tail
+  测试:
+    过滤: test_summary_steady_window_uses_idle_tail
+    层级: 集成
   假设 采样序列含 turn 相位高峰与 idle 相位平稳段
   当 计算 summary
   那么 稳态统计只取静默窗末 "60" 秒采样集
   并且 turn 相位峰值不出现在稳态统计
 
 场景: 稳态 RSS 超门判 FAIL
-  测试: test_gate_rss_fails_over_budget
+  测试:
+    过滤: test_gate_rss_fails_over_budget
+    层级: 集成
   假设 稳态 RSS 为 "60000" KB
   当 门禁判定
   那么 结果为 FAIL 且门行标明 "51200" KB 预算
 
 场景: 稳态 RSS 达标判 PASS
-  测试: test_gate_rss_passes_within_budget
+  测试:
+    过滤: test_gate_rss_passes_within_budget
+    层级: 集成
   假设 稳态 RSS 为 "40000" KB
   当 门禁判定
   那么 结果为 PASS
 
 场景: 稳态 CPU 超门判 FAIL
-  测试: test_gate_cpu_fails_over_four_percent
+  测试:
+    过滤: test_gate_cpu_fails_over_four_percent
+    层级: 集成
   假设 稳态 CPU 为 "7.5" %
   当 门禁判定
   那么 结果为 FAIL 且门行标明 "4" % 预算
 
 场景: 静默写盘超门判 FAIL
-  测试: test_gate_steady_write_fails_over_budget
+  测试:
+    过滤: test_gate_steady_write_fails_over_budget
+    层级: 集成
   假设 静默窗写盘速率为 "256" KB/min
   当 门禁判定
   那么 结果为 FAIL 且门行标明 "128" KB/min 预算
 
 场景: 峰值只上报不设门
-  测试: test_summary_reports_peaks_without_gating
+  测试:
+    过滤: test_summary_reports_peaks_without_gating
+    层级: 集成
   假设 采样序列含 RSS 峰值超过稳态预算
   当 输出 summary
   那么 峰值出现在报告行
   并且 判定结果不因峰值翻转
 
 场景: 增长斜率报告
-  测试: test_summary_reports_growth_slope
+  测试:
+    过滤: test_summary_reports_growth_slope
+    层级: 集成
   假设 首静默窗稳态 "40000" KB、末静默窗稳态 "46000" KB
   当 输出 summary
   那么 报告含两窗差值 "6000" KB 的增长行
@@ -180,14 +202,17 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
   测试:
     过滤: test_mock_serves_text_turn
     替身: axum 进程内 mock（无外部服务）
+    层级: 集成
   假设 mock server 已绑定回环临时端口
   当 openai 兼容客户端连续提交 "20" 次 `/chat/completions` 子请求（无 task 工具声明）
   那么 前 "19" 次响应各含 bash 大输出工具调用
   并且 第 "20" 次响应含脚本化助手文本且 HTTP "200"
 
 场景: 工具调用脚本轮换
-  测试: test_mock_rotates_tool_call_script
-  替身: axum 进程内 mock（无外部服务）
+  测试:
+    过滤: test_mock_rotates_tool_call_script
+    替身: axum 进程内 mock（无外部服务）
+    层级: 集成
   假设 脚本序列为 task、bash 大输出、bash 大输出、task、文本收尾
   当 连续提交 "5" 次父请求（携 task 工具声明）与 "1" 次子请求（无 tools 声明）
   那么 第 "1" 次与第 "4" 次响应含 task 工具调用
@@ -195,13 +220,17 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
   并且 父第 "5" 次与子请求均纯文本收尾
 
 场景: 畸形请求拒绝
-  测试: test_mock_rejects_malformed_request
+  测试:
+    过滤: test_mock_rejects_malformed_request
+    层级: 集成
   假设 mock server 在跑
   当 提交缺失 messages 字段的请求体
   那么 响应状态码为 "400"
 
 场景: 回环临时端口绑定
-  测试: test_mock_binds_ephemeral_loopback
+  测试:
+    过滤: test_mock_binds_ephemeral_loopback
+    层级: 集成
   当 启动 mock server
   那么 监听地址为 127.0.0.1 且端口为 "0" 系统分配
   并且 实际绑定地址暴露给驱动面
@@ -209,36 +238,46 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
 ### Rule: soak-drivers — 双驱动面
 
 场景: 进程内面缩尺冒烟
-  测试: test_inprocess_face_smoke_drives_turns
+  测试:
+    过滤: test_inprocess_face_smoke_drives_turns
+    层级: 集成
   假设 mock server 与临时工作目录就绪
   当 进程内面驱动 "3" 回合并逐回合采样
   那么 每回合产出 turn_completed 且采样序列非空
   并且 结束后 Model 弃置无 panic
 
 场景: 子进程面缩尺冒烟
-  测试: test_child_face_smoke_spawns_and_samples
+  测试:
+    过滤: test_child_face_smoke_spawns_and_samples
+    层级: 集成
   假设 mock server、临时 SHADOW_HOME 与项目 shadow.toml 就绪
   当 子进程以 rpc 模式孵化并驱动 "3" 回合
   那么 /proc 净采样序列非空且子进程回合完成
   并且 孵化参数含 "--no-approve"
 
 场景: 全栈面缩尺冒烟
-  测试: test_interactive_face_smoke_spawns_and_samples
-  替身: script pty + axum 进程内 mock（无外部服务）
+  测试:
+    过滤: test_interactive_face_smoke_spawns_and_samples
+    替身: script pty + axum 进程内 mock（无外部服务）
+    层级: 集成
   假设 mock server 与临时项目目录就绪且目录含 agent 定义
   当 真二进制以 interactive TUI 经 pty 孵化并排队喂入 "2" 回合提示
   那么 pty 输出被持续排水且采样序列非空
   并且 退出臂收尸后无残留进程
 
 场景: 相位标签翻转
-  测试: test_phase_tags_follow_turn_boundaries
+  测试:
+    过滤: test_phase_tags_follow_turn_boundaries
+    层级: 集成
   假设 驱动面依次经历回合与静默段
   当 读取采样序列
   那么 回合期间相位为 turn、静默期间为 idle
   并且 边界对齐回合完成点
 
 场景: 长跑本体带 ignore 且常规用例非 ignore
-  测试: test_structural_soak_entry_ignored
+  测试:
+    过滤: test_structural_soak_entry_ignored
+    层级: 集成
   假设 测试目标源文件在 `tests/profile/` 下
   当 结构守卫扫描属性行
   那么 长跑入口函数携带 #[ignore]
@@ -248,32 +287,41 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
   测试:
     过滤: test_soak_env_overrides_scale_workload
     替身: 进程内环境变量注入（无外部服务）
+    层级: 集成
   假设 环境含 `SHADOW_SOAK_TURNS` 为 "5"、`SHADOW_SOAK_IDLE_SECONDS` 为 "2"
   当 驱动面在 `timeout 900` 壳层预算内装载测量协议配置
   那么 回合数按 "5" 缩放
   并且 静默时长按 "2" 秒缩放
 
 场景: 采样 JSONL 回读
-  测试: test_samples_jsonl_roundtrip
+  测试:
+    过滤: test_samples_jsonl_roundtrip
+    层级: 集成
   假设 一次缩尺采样已落盘 samples.jsonl
   当 回读该文件重算 summary
   那么 回读 summary 与内存 summary 逐字段一致
 
 场景: 预算超限中止
-  测试: test_soak_budget_timeout_marks_partial
+  测试:
+    过滤: test_soak_budget_timeout_marks_partial
+    层级: 集成
   假设 时间预算设为极小值
   当 长跑触达预算上限
   那么 驱动中止且报告标 partial
   并且 不再孵化后续回合
 
 场景: 子进程收尸足迹归零
-  测试: test_child_face_reaps_process_on_exit
+  测试:
+    过滤: test_child_face_reaps_process_on_exit
+    层级: 集成
   假设 子进程面缩尺冒烟已结束
   当 驱动面执行收尸臂
   那么 子进程已退出且无同名残留进程
 
 场景: 门禁 FAIL 非零退出
-  测试: test_soak_fails_when_gate_fails
+  测试:
+    过滤: test_soak_fails_when_gate_fails
+    层级: 集成
   假设 注入超预算的合成采样序列
   当 报告器出 summary
   那么 报告器返回失败且逐门 FAIL 行在场
@@ -281,7 +329,9 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
 ### Rule: doc-truth — 指标归真
 
 场景: PRD 内存指标修订为 50MB
-  测试: test_prd_memory_metric_line_50mb
+  测试:
+    过滤: test_prd_memory_metric_line_50mb
+    层级: 集成
   假设 硬上限为 "50MB"（2026-10-04 定夺，旧 "80MB" 作废）
   并且 仓库工作树就绪
   当 结构守卫扫描 doc/prd.md、doc/hld.md 与 shadow-001 场景行
@@ -289,7 +339,9 @@ interactive TUI 长会话 RSS ≈ 800MB，超 50MB 硬上限 16 倍，而仓库�
   并且 三处文件不再有 "80MB" 旧指标残行
 
 场景: 全局分配器钉定在场
-  测试: test_structural_global_allocator_pinned
+  测试:
+    过滤: test_structural_global_allocator_pinned
+    层级: 集成
   假设 仓库工作树就绪
   当 结构守卫扫描 crates/shadow-cli/src/main.rs
   那么 入口携带 #[global_allocator] 且分配器为 mimalloc `MiMalloc`

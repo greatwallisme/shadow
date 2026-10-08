@@ -89,100 +89,132 @@ v15→v16（`Compaction` 事件增 `mode`/`pivot_seq`，serde 缺省零迁移）
 ## 完成条件
 
 场景: select 子命令打开枢轴选择器
-  测试: test_compact_select_opens_pivot_picker
+  测试:
+    过滤: test_compact_select_opens_pivot_picker
+    层级: 单元
   假设 存活消息数大于等于 2
   当 提交 "/compact select"
   那么 进入枢轴选择器且不触发压缩
 
 场景: 选择器行携带 seq 与预览
-  测试: test_picker_rows_carry_seq_and_preview
+  测试:
+    过滤: test_picker_rows_carry_seq_and_preview
+    层级: 单元
   假设 选择器已打开
   当 渲染行列表
   那么 每行含 `seq`、角色标记与截断首行（`RewindPickerRow` 行模型、`selected_seq`
     读回），且按时间正序
 
 场景: Esc 取消无状态变更
-  测试: test_picker_esc_cancels_without_state_change
+  测试:
+    过滤: test_picker_esc_cancels_without_state_change
+    层级: 单元
   假设 选择器已打开
   当 按 Esc
   那么 关闭选择器、消息存储与 rollout 均无变更
 
 场景: from 方向压缩枢轴之后
-  测试: test_partial_from_compacts_after_pivot
+  测试:
+    过滤: test_partial_from_compacts_after_pivot
+    层级: 单元
   假设 选定枢轴 seq 并选 `from` 方向
   当 压缩完成
   那么 seq≤pivot 的消息原样保留且其后的消息被摘要替换
 
 场景: up_to 方向压缩枢轴之前
-  测试: test_partial_up_to_compacts_before_pivot
+  测试:
+    过滤: test_partial_up_to_compacts_before_pivot
+    层级: 单元
   假设 选定枢轴 seq 并选 `up_to` 方向
   当 压缩完成
   那么 seq>pivot 的消息原样保留且其前（含枢轴）被摘要替换
 
 场景: up_to 剥除保留段旧边界
-  测试: test_up_to_strips_stale_boundaries_from_kept
+  测试:
+    过滤: test_up_to_strips_stale_boundaries_from_kept
+    层级: 单元
   假设 保留段内存在旧 Compaction 事件
   当 up_to 完成重建
   那么 保留段不含旧边界/旧摘要且反向扫描定位到新摘要
 
 场景: from 的 kept 前缀请求字节不变
-  测试: test_from_request_prefix_bytes_unchanged
+  测试:
+    过滤: test_from_request_prefix_bytes_unchanged
+    层级: 单元
   假设 选定 from 方向
   当 构造摘要请求
   那么 请求中 kept 前缀部分与压缩前请求的对应前缀逐字节一致
 
 场景: wire v16 持久化与旧文件迁移
-  测试: test_partial_wire_v16_persists_and_migrates
+  测试:
+    过滤: test_partial_wire_v16_persists_and_migrates
+    层级: 单元
   假设 分别写入 mode=from 与 mode=up_to 的 v16 会话文件，
     并加载一份无 mode 字段的 v15 旧文件
   当 读取
   那么 v16 两形完整读回且旧文件以 mode="full" 缺省读出
 
 场景: resume 重建 from 形
-  测试: test_resume_reconstruct_from_mode
+  测试:
+    过滤: test_resume_reconstruct_from_mode
+    层级: 单元
   假设 会话文件含 mode=from 的 Compaction 事件
   当 reconstruct_messages
   那么 产出「seq≤pivot 原样消息 + 摘要标记」且首消息 role 为 user
 
 场景: resume 重建 up_to 形
-  测试: test_resume_reconstruct_up_to_mode_user_first
+  测试:
+    过滤: test_resume_reconstruct_up_to_mode_user_first
+    层级: 单元
   假设 会话文件含 mode=up_to 的 Compaction 事件
   当 reconstruct_messages
   那么 产出「摘要标记在前 + seq>pivot 保留段」且首消息 role 为 user
 
 场景: partial 应用压缩后文件恢复
-  测试: test_partial_runs_post_compact_restore
+  测试:
+    过滤: test_partial_runs_post_compact_restore
+    层级: 单元
   假设 partial 压缩完成且存在可恢复文件状态
   当 应用压缩结果
   那么 restore_messages 产出恢复段且计入 head_len（manual 同权口径）
 
 场景: 枢轴位于端点被拒绝
-  测试: test_pivot_at_end_rejected
+  测试:
+    过滤: test_pivot_at_end_rejected
+    层级: 单元
   假设 选定枢轴使某一方向无消息可压缩
   当 确认方向
   那么 报错呈现、无压缩执行、无事件写入
 
 场景: 压缩失败原子回退
-  测试: test_partial_failure_atomic_no_events
+  测试:
+    过滤: test_partial_failure_atomic_no_events
+    层级: 单元
   假设 摘要生成走 `LlmSummaryGenerator` 同构路径且持续失败至
     `MAX_SUMMARY_ATTEMPTS` 耗尽（`drop_ptl_gap` 逐条丢头）
   当 partial 流程收束
   那么 rollout 无新增事件、消息存储不变、错误上抛呈现
 
 场景: 方向 prompt 资产单源装配
-  测试: test_partial_prompt_assets_single_source
+  测试:
+    过滤: test_partial_prompt_assets_single_source
+    层级: 守卫
   假设 `partial-compact-from.md` 与 `partial-compact-up-to.md` 两资产文件
   当 构造两方向摘要请求
   那么 经 include_str! 单源装配、方向模板结构完整且零内联模型可见字面量
 
 场景: 完成后关闭选择器且不折叠时间线
-  测试: test_partial_completion_closes_picker_with_notice
+  测试:
+    过滤: test_partial_completion_closes_picker_with_notice
+    层级: 单元
   假设 partial 压缩成功
   当 呈现收束
   那么 选择器关闭、timeline 不折叠且在枢轴对应位置插入摘要 notice 块
 
 场景: 边界消费者枚举完备且 mode 感知
-  测试: test_boundary_consumers_enumerated_mode_aware
+  测试:
+    过滤: test_boundary_consumers_enumerated_mode_aware
+    层级: 单元
   假设 mode=from 的 Compaction 事件存在
   当 枚举边界消费者（resume 重建、TUI 呈现、066 fork 投影、194 facts sidecar、
     audit 投影）

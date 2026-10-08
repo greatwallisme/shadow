@@ -110,13 +110,17 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
 ### Rule: at-file-completion — @ 文件补全
 场景: @ token 触发并列出候选（critical）
   标签: critical
-  测试: test_at_token_triggers_file_completion
+  测试:
+    过滤: test_at_token_triggers_file_completion
+    层级: 单元
   假设 cwd 下存在 README.md 与 src/lib.rs
   当 输入 "@Re"
   那么 候选列表含 README.md 且排序在 src/lib.rs 之前
 
 场景: 打分次序精确名优先于前缀优先于子串
-  测试: test_file_candidate_scoring_order
+  测试:
+    过滤: test_file_candidate_scoring_order
+    层级: 单元
   假设 cwd 下存在 "main.rs"、"main.rs.bak"、"my_main_helper.rs"
   当 以 "@main" 取候选
   那么 排序为 main.rs、main.rs.bak、my_main_helper.rs 且至多 20 条
@@ -129,7 +133,9 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   那么 输入文本中的 "@Re" 被 "README.md " 替换
 
 场景: 目录候选补尾斜杠不下钻空格
-  测试: test_directory_candidate_appends_slash
+  测试:
+    过滤: test_directory_candidate_appends_slash
+    层级: 单元
   当 候选选中目录 src 时按 Tab
   那么 插入文本为 "@src/" 且无尾随空格
 
@@ -142,7 +148,9 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   那么 插入文本为带双引号的 "\"my notes.txt\" "
 
 场景: 无匹配得空候选且不 panic
-  测试: test_no_match_yields_empty_menu
+  测试:
+    过滤: test_no_match_yields_empty_menu
+    层级: 单元
   当 输入 "@zzzz_no_such_file"
   那么 候选列表为空且界面正常渲染
 
@@ -163,34 +171,46 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   那么 候选含 src/agent/loop.rs（基目录下钻不受根 cap 截断影响）
 
 场景: 多字节空白后触发不 panic
-  测试: test_at_query_multibyte_boundary_safe
+  测试:
+    过滤: test_at_query_multibyte_boundary_safe
+    层级: 单元
   当 对含全角空格后接 @token 的输入取触发查询
   那么 返回 @ 后的查询串且无字符边界 panic
 
 ### Rule: slash-menu — / 命令与 skill 菜单
 场景: 斜杠开头弹出菜单列命令与 skill（critical）
   标签: critical
-  测试: test_slash_opens_menu_listing_commands_and_skills
+  测试:
+    过滤: test_slash_opens_menu_listing_commands_and_skills
+    层级: 单元
   假设 项目 skills 目录存在一个 user_invocable 的 SKILL.md 与一个
     user_invocable 为 false 的 SKILL.md
   当 输入 "/"
   那么 菜单含内置命令名与可调用 skill 名且不含 user_invocable 为 false 的 skill
 
 场景: 子序列模糊命中命令名
-  测试: test_fuzzy_subsequence_matches_command_names
+  测试:
+    过滤: test_fuzzy_subsequence_matches_command_names
+    层级: 单元
   当 输入 "/cmp"
   那么 菜单含 compact 且 description 仅作展示列
 
 场景: Enter 应用 slash 命令并触发分发执行
-  测试: test_enter_applies_slash_and_dispatches
+  测试:
+    过滤: test_enter_applies_slash_and_dispatches
+    层级: 单元
   当 输入 "/status" 后按 Enter
   那么 dispatch_line 收到 "/status" 且其 Output 文本渲染到界面
 
 场景: skill 提交展开为 XML 块
   （2026-09-10 修订：apply 不再展开——只插 `/name ` label，正文绝不进输入框；
     展开移到提交期，按同一份补全源解析，展开体作为用户消息驱动回合）
-  测试: test_skill_submission_expands_xml_block
-  测试: test_skill_apply_inserts_label_only
+  测试:
+    过滤: test_skill_submission_expands_xml_block
+    层级: 单元
+  测试:
+    过滤: test_skill_apply_inserts_label_only
+    层级: 单元
   假设 某 skill 的 SKILL.md 正文为固定文本
   当 应用该 skill 候选（label 入框）后附加参数 "extra" 提交 `/name extra`
   那么 输入框只见过 label、进入 prompt 的文本为 skill 块包裹正文且尾部附
@@ -199,18 +219,26 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
 场景: 展开后光标锚定行尾（2026-09-05 修订：实机测试揭出补全应用经可变字符串
   旁路改写缓冲、光标留在旧缓冲尾，附加参数插进 skill 块中间且输入栏只渲染尾部
   完全不可见；修复=补全应用一律走编辑器整体替换原语，光标同操作内锚定）
-  测试: test_skill_apply_inserts_label_only
-  测试: test_replace_text_anchors_caret_at_new_tail
+  测试:
+    过滤: test_skill_apply_inserts_label_only
+    层级: 单元
+  测试:
+    过滤: test_replace_text_anchors_caret_at_new_tail
+    层级: 单元
   当 应用 skill 候选插入 label 后继续键入参数
   那么 插入点在行尾（光标等于缓冲长度），参数落在 label 之后而非框内其他位置
 
 场景: Esc 关菜单不改文本
-  测试: test_escape_closes_menu_without_text_change
+  测试:
+    过滤: test_escape_closes_menu_without_text_change
+    层级: 单元
   当 菜单打开时按 Esc
   那么 菜单关闭且输入缓冲内容与打开前一致
 
 场景: 未知命令报错可见
-  测试: test_unknown_slash_command_reports_error
+  测试:
+    过滤: test_unknown_slash_command_reports_error
+    层级: 单元
   当 提交 "/no_such_cmd"
   那么 界面出现 UnknownCommand 错误提示且该行未作为 prompt 发送
 
@@ -233,14 +261,20 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   并且 /quit、/reset、/new 隐藏别名不入源
 
 场景: 隐藏别名可路由但不进菜单
-  测试: test_hidden_slash_aliases_route_but_stay_invisible
+  测试:
+    过滤: test_hidden_slash_aliases_route_but_stay_invisible
+    层级: 单元
   当 分别提交 "/quit"、"/reset"、"/new"
   那么 三者照常路由（Quit/Clear/Clear），仅是菜单不广告
   并且 HOST_SLASH_TABLE 满足可见⟺有描述的表卫生断言
 
 场景: 命令描述单源随注册表
-  测试: test_command_description_rides_the_menu_entry
-  测试: test_builtin_entries_carry_descriptions
+  测试:
+    过滤: test_command_description_rides_the_menu_entry
+    层级: 单元
+  测试:
+    过滤: test_builtin_entries_carry_descriptions
+    层级: 单元
   当 以带描述的 dispatcher 条目装配补全源
   那么 描述进入菜单条目描述列；每个内建都配有非空描述（穷尽 match 编译纪律）
 
@@ -261,13 +295,17 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
     /effort max、/mcp、/clear 的原文各自落成 user_prompt 并跑满整个
     provider 回合；修复=outcome 消费分臂，仅 Prompt 路由驱动回合）
   标签: critical
-  测试: test_pty_handled_command_never_runs_turn
+  测试:
+    过滤: test_pty_handled_command_never_runs_turn
+    层级: 集成
   当 真机 pty 中依次提交 "/effort max" 与 "/mcp"
   那么 两条 host 臂 notice 均渲染、footer 计数停在 turn 0
   并且 无任何 provider 回合被发起（键缺失环境无 turn failed 面）
 
 场景: Handled 臂不与 Turn 合臂（源码守卫）
-  测试: test_handled_route_never_reaches_drive_turn
+  测试:
+    过滤: test_handled_route_never_reaches_drive_turn
+    层级: 单元
   当 扫描事件循环 outcome 消费的非测试源码
   那么 `RouteOutcome::Handled` 与 `RouteOutcome::Turn` 分居两臂
   并且 `drive_turn` 调用嵌于 Turn 臂之内
@@ -275,13 +313,17 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
 ### Rule: skill-prompt-expansion — skill 提交期展开（prompt 型语义）
 场景: 展开解析单源注册表（critical）
   标签: critical
-  测试: test_skill_expansion_resolve_rules
+  测试:
+    过滤: test_skill_expansion_resolve_rules
+    层级: 单元
   当 对 "/name args" 行按补全源做提交期解析
   那么 仅 user_invocable 的 skill 命中（opt-out 与未知名与非斜杠行均不命中），
     命令条目永不走 skill 解析路径
 
 场景: 同名优先级 内建高于 dispatcher 高于 skill
-  测试: test_skill_line_override_priority_order
+  测试:
+    过滤: test_skill_line_override_priority_order
+    层级: 单元
   当 某 skill 与 dispatcher 注册名同名（如 status）且提交 "/status"
   那么 dispatcher 胜出不展开；未占用的 skill 名才展开（含参数传递）
 
@@ -298,13 +340,17 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
 ### Rule: menu-responsive-width — 菜单宽度响应式
 场景: 宽度随帧宽增长且不越界（critical）
   标签: critical
-  测试: test_completion_popup_width_responsive
+  测试:
+    过滤: test_completion_popup_width_responsive
+    层级: 单元
   当 以 20/40/48/60/100/133/200 列帧宽求弹窗宽度
   那么 48 列下限与帧宽 3/5 取大、再以帧宽封顶（60→48、100→60、133→79、
     200→120、窄于 48→帧宽全宽）
 
 场景: 宽终端描述列完整渲染
-  测试: test_completion_overlay_wide_terminal_shows_description
+  测试:
+    过滤: test_completion_overlay_wide_terminal_shows_description
+    层级: 单元
   当 120 列终端渲染含长描述的菜单条目
   那么 "aliases /reset /new" 完整可见（旧 48 列硬编码会截断）
 

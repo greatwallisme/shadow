@@ -65,21 +65,27 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 
 ### Rule: local-direct-group-kill — LocalDirect 超时组杀
 场景: 超时路径杀灭进程树（critical）
-  测试: test_sandbox_timeout_kills_process_group
+  测试:
+    过滤: test_sandbox_timeout_kills_process_group
+    层级: 集成
   假设 沙箱为 LocalDirect 模式且超时参数为 500ms
   当 运行 `sh -c "sleep 1000"`（无输出，触发运行超时）
   那么 返回超时错误（`test_sandbox_timeout_kills_process_group` 断言 `process_group(0)` 组杀）
   并且 pgrep 断言 sleep 与 sh 均已终止（孙进程不孤儿）
 
 场景: 截断后排空阶段超时杀灭进程树
-  测试: test_sandbox_drain_timeout_kills_process_group
+  测试:
+    过滤: test_sandbox_drain_timeout_kills_process_group
+    层级: 集成
   假设 沙箱为 LocalDirect 模式且超时参数为 500ms（运行超时覆盖排空阶段，见 127 时间上界决策）
   当 运行 `sh -c "yes > /dev/null"`（静默孙进程，无 pipe 输出）
   那么 返回超时/截断错误（`test_sandbox_drain_timeout_kills_process_group` 断言）
   并且 pgrep 断言 yes 与 sh 均已终止
 
 场景: 收割阶段期限触发同样组杀（R8）
-  测试: test_sandbox_daemonize_reap_deadline
+  测试:
+    过滤: test_sandbox_daemonize_reap_deadline
+    层级: 集成
   假设 沙箱为 LocalDirect 模式且超时参数为 300ms
   当 运行 `sh -c "exec >&- 2>&-; sleep 1300"`（EOF 后进程仍存活，收割期限触发）
   那么 返回 deadline 错误（timed_out 路径，见 127 收割储备决策）
@@ -87,7 +93,9 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 
 ### Rule: bwrap-tree-cleanup — Bubblewrap 内层随死
 场景: bwrap 内层进程随 bwrap 死亡
-  测试: test_sandbox_bwrap_tree_cleanup
+  测试:
+    过滤: test_sandbox_bwrap_tree_cleanup
+    层级: 集成
   假设 沙箱为 Bubblewrap 模式
   当 运行 `sh -c "sleep 1000"` 且超时触发
   那么 bwrap 被终止后内层 sleep 一并终止（--die-with-parent 语义 + 组杀兜底，
@@ -95,14 +103,18 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 
 ### Rule: run-timeout-param — 超时显式可注入
 场景: 超时参数生效
-  测试: test_sandbox_run_timeout_parameter
+  测试:
+    过滤: test_sandbox_run_timeout_parameter
+    层级: 集成
   假设 沙箱为 LocalDirect 模式且超时参数为 300ms
   当 运行 `sleep 5`
   那么 返回超时错误而非等待 5 秒（`test_sandbox_run_timeout_parameter` 断言
       `SANDBOX_RUN_TIMEOUT` 参数化）
 
 场景: Container 模式超时错误不宣称清理完成
-  测试: test_sandbox_container_timeout_honest
+  测试:
+    过滤: test_sandbox_container_timeout_honest
+    层级: 集成
   假设 沙箱为 Container 模式且超时参数为 300ms
   当 运行 `sleep 5`
   那么 返回超时错误（`test_sandbox_container_timeout_honest` 断言）
@@ -110,7 +122,9 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 
 ### Rule: zero-regression — 032/122 行为不变
 场景: 既有场景原样通过
-  测试: test_sandbox_unbounded_output_capped
+  测试:
+    过滤: test_sandbox_unbounded_output_capped
+    层级: 集成
   当 运行 032/122 的流式 cap 与 wrap/合并输出场景
   那么 原样通过（`test_sandbox_unbounded_output_capped`、`test_sandbox_wrap_command`、
       `test_local_direct_stderr_combined` 不变）

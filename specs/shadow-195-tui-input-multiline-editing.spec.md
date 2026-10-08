@@ -86,31 +86,41 @@ estimate: 1d
 ## 完成条件
 
 场景: Ctrl+Enter 插入新行
-  测试: test_key_router_ctrl_enter_inserts_newline
+  测试:
+    过滤: test_key_router_ctrl_enter_inserts_newline
+    层级: 单元
   假设 输入为 "第一行" 且光标在末尾
   当 按 Ctrl+Enter（Enter+CONTROL 修饰）
   那么 缓冲变为 "第一行\n" 且产出 Newline 动作、光标在新行行首
 
 场景: Alt+Enter 插入新行
-  测试: test_key_router_alt_enter_inserts_newline
+  测试:
+    过滤: test_key_router_alt_enter_inserts_newline
+    层级: 单元
   假设 输入非空
   当 按 Alt+Enter（Enter+ALT 修饰）
   那么 产出 Newline 动作且缓冲插入换行
 
 场景: 反斜杠兜底换行
-  测试: test_enter_after_backslash_eats_backslash_inserts_newline
+  测试:
+    过滤: test_enter_after_backslash_eats_backslash_inserts_newline
+    层级: 单元
   假设 输入为 "第一行\\" 且光标在末尾
   当 按 Enter（无修饰）
   那么 反斜杠被移除、缓冲变为 "第一行\n" 且不产生 Submit
 
 场景: 多行文本照常提交
-  测试: test_key_router_enter_submits_multiline
+  测试:
+    过滤: test_key_router_enter_submits_multiline
+    层级: 单元
   假设 输入为 "a\nb" 且无尾随反斜杠
   当 按 Enter
   那么 产出 Submit("a\nb")
 
 场景: Ctrl+A 与 Ctrl+E 跳当前行行首行尾
-  测试: test_line_edit_ctrl_a_ctrl_e_move_caret
+  测试:
+    过滤: test_line_edit_ctrl_a_ctrl_e_move_caret
+    层级: 单元
   假设 输入为 "ab\ncd" 且光标在第二行 b 与 c 之间
   当 按 Ctrl+A
   那么 光标到第二行行首（字节偏移 3）
@@ -118,19 +128,25 @@ estimate: 1d
   那么 光标到缓冲末尾
 
 场景: Ctrl+U 从光标删到当前行行首
-  测试: test_line_edit_ctrl_u_kills_to_line_start
+  测试:
+    过滤: test_line_edit_ctrl_u_kills_to_line_start
+    层级: 单元
   假设 输入为 "ab\ncd" 且光标在第二行 d 之后
   当 按 Ctrl+U
   那么 第二行内容被删除、第一行 "ab" 与换行保留
 
 场景: 行首按 Ctrl+U 为 no-op
-  测试: test_line_edit_ctrl_u_noop_at_line_start
+  测试:
+    过滤: test_line_edit_ctrl_u_noop_at_line_start
+    层级: 单元
   假设 光标在任一硬行行首
   当 按 Ctrl+U
   那么 缓冲与光标不变
 
 场景: 多行光标上下移动
-  测试: test_line_edit_caret_up_down_between_lines
+  测试:
+    过滤: test_line_edit_caret_up_down_between_lines
+    层级: 单元
   假设 输入为 "ab\ncdef" 且光标在第二行 e 之后
   当 按 Up
   那么 光标到第一行（列夹紧到第一行行宽内）
@@ -138,49 +154,65 @@ estimate: 1d
   那么 光标回到第二行
 
 场景: 顶行按 Up 产出历史动作
-  测试: test_key_router_top_line_up_yields_history_previous
+  测试:
+    过滤: test_key_router_top_line_up_yields_history_previous
+    层级: 单元
   假设 光标在第一硬行
   当 按 Up
   那么 产出 HistoryPrevious 且缓冲不变
 
 场景: 底行按 Down 产出历史动作
-  测试: test_key_router_bottom_line_down_yields_history_next
+  测试:
+    过滤: test_key_router_bottom_line_down_yields_history_next
+    层级: 单元
   假设 光标在最后硬行
   当 按 Down
   那么 产出 HistoryNext 且缓冲不变
 
 场景: 补全菜单开着时箭头仍归菜单
-  测试: test_arrow_keys_owned_by_completion_menu
+  测试:
+    过滤: test_arrow_keys_owned_by_completion_menu
+    层级: 单元
   假设 补全菜单处于打开状态
   当 按 Up / Down
   那么 产出菜单导航动作且不产出 CaretUp/CaretDown/HistoryPrevious/HistoryNext
 
 场景: 滚轮滚动时间线
-  测试: test_wheel_scroll_scrolls_timeline
+  测试:
+    过滤: test_wheel_scroll_scrolls_timeline
+    层级: 单元
   假设 会话时间线可滚动
   当 到达 ScrollUp 鼠标事件
   那么 时间线上滚一行且输入栏与历史导航态不变
 
 场景: mouse capture 启停对称恢复
-  测试: test_terminal_guard_restores_mouse_capture
+  测试:
+    过滤: test_terminal_guard_restores_mouse_capture
+    层级: 守卫
   假设 TerminalGuard 进入
   当 guard drop 或显式 restore
   那么 EnableMouseCapture 与 DisableMouseCapture 恰好各执行一次且先于 raw mode 退出序中的既有恢复面
 
 场景: PageUp/PageDown 保持滚动
-  测试: test_key_router_page_keys_still_scroll
+  测试:
+    过滤: test_key_router_page_keys_still_scroll
+    层级: 单元
   假设 任意输入态
   当 按 PageUp / PageDown
   那么 产出 Scroll(-5) / Scroll(5)
 
 场景: Ctrl+J 别名换行
-  测试: test_key_router_ctrl_j_inserts_newline
+  测试:
+    过滤: test_key_router_ctrl_j_inserts_newline
+    层级: 单元
   假设 任意输入态
   当 按 Ctrl+J（legacy 终端的 Ctrl+Enter 退化形态）
   那么 产出 Newline 动作且纯 j 仍产出 Char(j)
 
 场景: 松键事件不产生动作
-  测试: test_key_router_release_event_inert
+  测试:
+    过滤: test_key_router_release_event_inert
+    层级: 单元
   假设 kitty 协议终端报告 Release 半事件
   当 到达 Enter 或字符键的 Release
   那么 产出 None（不提交、不插入）而 Repeat 仍产出编辑动作

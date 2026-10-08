@@ -37,7 +37,9 @@ estimate: 0.5d
 ## 完成条件
 
 场景: 三适配器共用同一谓词（critical）
-  测试: test_breaker_predicate_single_source
+  测试:
+    过滤: test_breaker_predicate_single_source
+    层级: 守卫
   当 检查 deepseek/mod.rs 与 openai/mod.rs 生产源码
   那么 不存在 `fn is_permanent_client_error` 定义
   并且 两文件调用点引用 `crate::backoff::is_permanent_client_error`
@@ -45,7 +47,9 @@ estimate: 0.5d
     形态，均受同一守卫钉住（[108 修订 2026-09-25 复审 F-2]）
 
 场景: 零回归——既有熔断器测试原样通过
-  测试: test_anthropic_breaker_opens_and_fast_fails
+  测试:
+    过滤: test_anthropic_breaker_opens_and_fast_fails
+    层级: 单元
   当 运行既有熔断器场景套件（anthropic 打开/恢复/auth 不 trip、deepseek 同族）
   那么 全部通过且裁决语义不变
 
@@ -53,18 +57,24 @@ estimate: 0.5d
 <!-- lint-ack: bdd-rule-grouping — 场景按单源/裁决/零回归维度平铺 -->
 
 场景: 共享谓词裁决定稿
-  测试: test_backoff_is_permanent_client_error_verdicts
+  测试:
+    过滤: test_backoff_is_permanent_client_error_verdicts
+    层级: 单元
   当 对错误变体表逐项调用共享谓词
   那么 Auth / InvalidRequest / Upstream{400..500} 返回 true
   并且 RateLimited / Network / Upstream{500} 返回 false
 
 场景: anthropic 熔断器行为不变（零回归）
-  测试: test_anthropic_auth_error_does_not_trip_breaker
+  测试:
+    过滤: test_anthropic_auth_error_does_not_trip_breaker
+    层级: 单元
   当 持续 6 次 auth 错误请求
   那么 每次均返回 Auth 错误而非 CircuitOpen
 
 场景: deepseek 熔断器行为不变（零回归）
-  测试: test_auth_error_does_not_open_circuit
+  测试:
+    过滤: test_auth_error_does_not_open_circuit
+    层级: 单元
   假设 401 拒绝端点
   当 持续 6 次请求
   那么 每次均返回 Auth 错误而非 CircuitOpen

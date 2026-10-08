@@ -6200,6 +6200,16 @@ mod tests {
     }
 
     #[test]
+    fn test_provider_base_url_config_overrides_default_28() {
+        test_provider_base_url_config_overrides_default();
+    }
+
+    #[test]
+    fn test_provider_base_url_config_overrides_default_21() {
+        test_provider_base_url_config_overrides_default();
+    }
+
+    #[test]
     fn test_provider_base_url_config_overrides_default() {
         // Absent the key, every adapter keeps its official endpoint; present,
         // `provider.<name>.base_url` overrides it in all three adapters
@@ -6485,6 +6495,11 @@ mod tests {
         )
         .expect("limits resolve");
         assert_eq!(limits.max_output_tokens, Some(65536));
+    }
+
+    #[test]
+    fn test_invalid_model_limit_values_rejected_144() {
+        test_invalid_model_limit_values_rejected();
     }
 
     #[test]
@@ -9688,6 +9703,11 @@ mod tests {
     }
 
     #[test]
+    fn test_skills_listing_injected_into_system_prompt_171() {
+        test_skills_listing_injected_into_system_prompt();
+    }
+
+    #[test]
     fn test_skills_listing_injected_into_system_prompt() {
         // Critical: two discovered skills render as `- name: description`
         // lines inside <available_skills>, ordered after the memory layer
@@ -11311,6 +11331,11 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn test_session_file_matches_record_sample_asset_181() {
+        test_session_file_matches_record_sample_asset();
     }
 
     #[test]
@@ -13105,6 +13130,11 @@ mod tests {
             readers, wired,
             "the production literal readers and the wired ledger must coincide"
         );
+    }
+
+    #[test]
+    fn test_flag_flip_preserves_request_bytes_221() {
+        test_flag_flip_preserves_request_bytes();
     }
 
     #[tokio::test]

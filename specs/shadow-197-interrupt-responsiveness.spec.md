@@ -77,25 +77,33 @@ estimate: 1d
 ## 完成条件
 
 场景: 流停顿期取消即时生效
-  测试: test_cancel_interrupts_pending_stream
+  测试:
+    过滤: test_cancel_interrupts_pending_stream
+    层级: 单元
   假设 provider 流已建立但下一 chunk 永不到达
   当 置位取消标志
   那么 回合在短时限内返回 Cancelled 且不等待 chunk
 
 场景: 工具执行期取消即时生效
-  测试: test_cancel_aborts_running_tool
+  测试:
+    过滤: test_cancel_aborts_running_tool
+    层级: 单元
   假设 回合正在执行一个长运行工具
   当 置位取消标志
   那么 工具 future 被丢弃且回合在短时限内返回 Cancelled
 
 场景: 被丢弃调用回填失败结果
-  测试: test_cancelled_tool_backfills_failed_result
+  测试:
+    过滤: test_cancelled_tool_backfills_failed_result
+    层级: 单元
   假设 本轮存在未完成调用
   当 取消触发工具段收束
   那么 每个未完成调用产出一条 ToolResult 事件且 ok 为 false
 
 场景: 中断保留已完成调用的真实结果
-  测试: test_cancel_salvages_completed_tool_outcomes
+  测试:
+    过滤: test_cancel_salvages_completed_tool_outcomes
+    层级: 单元
   假设 并行段中一个调用已完成、另一个挂住
   当 取消触发工具段收束
   那么 已完成调用保留 ok=true 的真实 ToolResult，仅挂住调用回填 ok=false
@@ -104,63 +112,83 @@ estimate: 1d
     同样入 witness，不因中断被误标）
 
 场景: 救援回填不越过聚合预算
-  测试: test_interrupt_salvage_respects_aggregate_budget
+  测试:
+    过滤: test_interrupt_salvage_respects_aggregate_budget
+    层级: 单元
   假设 一批各返回近单结果帽内容的调用被中断且 witness 持有全部真实结果
   当 救援回填组装注入向量
   那么 头部已完成调用保留真实结果、超帽尾部降级，注入总量不越过 006 聚合帽；
     未起跑调用保持「interrupted by user」标签不被降级改写（V-2 修订）
 
 场景: panic 回填与拒绝同样入 witness（2026-09-27 复审新增 V-4）
-  测试: test_parallel_panic_witnessed
+  测试:
+    过滤: test_parallel_panic_witnessed
+    层级: 单元
   假设 并行段一个调用 panic
   当 段收束回填 panicked outcome
   那么 该调用入完成 witness（中断救援据此不把它误标为 interrupted by user）
 
 场景: 宽限窗内完成的调用不被误标
-  测试: test_cancel_within_grace_keeps_real_outcome
+  测试:
+    过滤: test_cancel_within_grace_keeps_real_outcome
+    层级: 单元
   假设 取消置位时短运行调用仍在执行且能在宽限窗内完成
   当 工具段收束
   那么 该调用产出真实 ToolResult 且回合仍以 Cancelled 收束
 
 场景: 回填保持调用结果配对
-  测试: test_cancelled_round_keeps_call_result_paired
+  测试:
+    过滤: test_cancelled_round_keeps_call_result_paired
+    层级: 单元
   假设 本轮 assistant_tool_calls 声明了 N 个调用
   当 取消触发回填
   那么 消息存储中每个调用 id 恰有一条配对 tool_result 消息
 
 场景: 中断回合的完成标记照常落盘
-  测试: test_interrupted_turn_emits_completed_failure_marker
+  测试:
+    过滤: test_interrupted_turn_emits_completed_failure_marker
+    层级: 单元
   假设 回合经 Cancelled 路径收束（drive_turn 循环头观察到取消）
   当 事件流终结
   那么 末尾存在 TurnCompleted 事件且 failure 为 "interrupted"
   <!-- lint-ack: verification-metadata-suggestion — 绑定测试为内存事件 vec 断言（单元），无真实外部 I/O；「落盘」字样触发启发式误报（004/021/027 同例） -->
 
 场景: bash 子进程随取消终止
-  测试: test_cancel_kills_bash_child_process
+  测试:
+    过滤: test_cancel_kills_bash_child_process
+    层级: 单元
   假设 bash 工具已派生长睡眠子进程
   当 置位取消标志并等待短时限
   那么 子进程退出且工具调用收束
 
 场景: Esc 运行中产出中断
-  测试: test_key_router_esc_interrupts_running
+  测试:
+    过滤: test_key_router_esc_interrupts_running
+    层级: 单元
   假设 回合运行中
   当 按 Esc（Press）
   那么 产出 Interrupt 动作且不 arm 退出
 
 场景: Esc 空闲为 no-op
-  测试: test_key_router_esc_idle_noop
+  测试:
+    过滤: test_key_router_esc_idle_noop
+    层级: 单元
   假设 无回合运行且输入非空
   当 按 Esc
   那么 产出 None、输入缓冲不变、退出确认不 arm
 
 场景: footer 运行中提示点名 Esc
-  测试: test_footer_interrupt_hint_names_esc
+  测试:
+    过滤: test_footer_interrupt_hint_names_esc
+    层级: 单元
   假设 回合运行中且终端宽度充足
   当 渲染 footer
   那么 提示含 "esc to interrupt" 且不含 "ctrl+c to interrupt"
 
 场景: 窄宽度下提示让位 floor
-  测试: test_footer_lines_never_exceed_width
+  测试:
+    过滤: test_footer_lines_never_exceed_width
+    层级: 单元
   假设 回合运行中且终端宽度收窄至多档（15/20/30/45/80/120）
   当 渲染 footer
   那么 esc 提示随其余 segment 按 212 硬打包规则换行：无行越过终端宽度
@@ -168,7 +196,9 @@ estimate: 1d
     （原「提示退化或消失」为 212 换行方案之前的旧行为，[2026-09-27 selector 重绑]）
 
 场景: 审批框 Esc 仍为拒绝
-  测试: test_approval_esc_still_denies
+  测试:
+    过滤: test_approval_esc_still_denies
+    层级: 单元
   假设 审批框打开
   当 按 Esc
   那么 产出 Deny 决策且路由器不产出 Interrupt

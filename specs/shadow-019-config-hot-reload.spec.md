@@ -144,7 +144,9 @@ satisfies: [REQ-SHADOW-012]
   那么 变更被拒绝且旧定义保持生效
 
 场景: 大小写变体键分类归一
-  测试: test_reload_classifies_case_variant_keys_normalized
+  测试:
+    过滤: test_reload_classifies_case_variant_keys_normalized
+    层级: 单元
   假设 shadow.toml 以 `[Sandbox]` 大小写变体书写
   当 reload 计算变更分类
   那么 该键判为 restart 作用域（与装载层小写化语义一致，非热加载）

@@ -67,95 +67,125 @@ estimate: 2d
 ## 完成条件
 
 场景: 真实 PTL 触发整会话压缩恢复
-  测试: test_reactive_recovery_runs_on_real_ptl
+  测试:
+    过滤: test_reactive_recovery_runs_on_real_ptl
+    层级: 单元
   假设 主请求返回类型化 PromptTooLong 且本回合未尝试过恢复
   当 错误臂处理该错误
   那么 执行一次整会话压缩并以重建后消息数组重发主请求
 
 场景: 恢复后重试成功回合正常完成
-  测试: test_reactive_recovery_retry_succeeds_completes_turn
+  测试:
+    过滤: test_reactive_recovery_retry_succeeds_completes_turn
+    层级: 单元
   假设 恢复压缩已成功且重发请求返回正常响应
   当 回合继续
   那么 回合按既有路径完成且无 `context_overflow` 标记
   <!-- lint-ack: verification-metadata-suggestion — 绑定测试为内存事件/消息 vec 断言（单元 fixture），无真实外部 I/O；「回合完成」断言走既有 run_turn 路径（004/021/027 同例） -->
 
 场景: 恢复每类动作每回合至多一次
-  测试: test_reactive_recovery_attempt_once_per_turn
+  测试:
+    过滤: test_reactive_recovery_attempt_once_per_turn
+    层级: 单元
   假设 恢复后重发请求再次返回 PromptTooLong
   当 错误臂再次收到溢出
   那么 不再触发第二次整会话压缩（`reactive_recovery_attempted` 已置位，PTL 与媒体
     升级共享该预算），回合以 `context_overflow` 收束
 
 场景: 恢复失败跳过 Stop hooks
-  测试: test_recovery_failure_skips_stop_hooks
+  测试:
+    过滤: test_recovery_failure_skips_stop_hooks
+    层级: 单元
   假设 注册了 Stop hook 且恢复链最终失败
   当 回合以 context_overflow 收束
   那么 Stop 与 StopFailure hooks 均未执行
 
 场景: context_overflow 完成标记
-  测试: test_context_overflow_failure_marker
+  测试:
+    过滤: test_context_overflow_failure_marker
+    层级: 单元
   假设 恢复链最终失败
   当 事件流终结
   那么 末尾存在 TurnCompleted 且 failure 为 `context_overflow`
 
 场景: 恢复链臂发反应式诊断事件
-  测试: test_recovery_arms_emit_reactive_diagnostics
+  测试:
+    过滤: test_recovery_arms_emit_reactive_diagnostics
+    层级: 单元
   假设 恢复链中压缩失败或恢复后重试仍溢出
   当 对应臂收束
   那么 发出 compaction_failed 形状诊断事件且 reason 前缀为 `reactive_`
 
 场景: RequestTooLarge 三家文案类型化
-  测试: test_request_too_large_typed_reduction
+  测试:
+    过滤: test_request_too_large_typed_reduction
+    层级: 单元
   假设 输入分别为 Anthropic 413 文案、OpenAI 请求体超限文案、
     第三家同义 400 文案
   当 reduce.rs 归约
   那么 三者均产出 RequestTooLarge 变体且非形合输入保持原样
 
 场景: 媒体超限先剥离图片重试
-  测试: test_media_overflow_strips_images_then_retries
+  测试:
+    过滤: test_media_overflow_strips_images_then_retries
+    层级: 单元
   假设 主请求含图片 parts 且返回 RequestTooLarge
   当 错误臂处理
   那么 剥离全部图片后重发且重发请求不含图片 parts，
     消息存储中图片 parts 原样保留（请求视图投影不改写存储）
 
 场景: 熔断开启后跳过恢复臂
-  测试: test_breaker_open_skips_recovery_arm
+  测试:
+    过滤: test_breaker_open_skips_recovery_arm
+    层级: 单元
   假设 auto_compact_failures 已达上限且熔断开启
   当 主请求返回类型化溢出错误
   那么 不尝试任何恢复动作，回合直接以 `context_overflow` 收束
 
 场景: 剥离后仍溢出升级整会话压缩
-  测试: test_media_stripped_retry_still_overflow_compacts
+  测试:
+    过滤: test_media_stripped_retry_still_overflow_compacts
+    层级: 单元
   假设 剥离图片后的重发仍返回溢出错误
   当 错误臂继续处理
   那么 执行一次整会话压缩重发且不再有第三类恢复动作
 
 场景: 恢复失败计入 auto 熔断
-  测试: test_recovery_failure_counts_into_auto_breaker
+  测试:
+    过滤: test_recovery_failure_counts_into_auto_breaker
+    层级: 单元
   假设 auto_compact_failures 当前为 MAX_AUTO_COMPACTION_FAILURES 减一
   当 恢复链失败
   那么 计数达上限且发出既有 breaker notice
 
 场景: 恢复成功清零熔断计数
-  测试: test_recovery_success_resets_breaker_counter
+  测试:
+    过滤: test_recovery_success_resets_breaker_counter
+    层级: 单元
   假设 auto_compact_failures 大于零且恢复链成功
   当 重试请求成功
   那么 计数归零且 breaker notice 旗标复位
 
 场景: 新变体枚举进永久性错误谓词
-  测试: test_new_error_variants_in_permanent_predicate
+  测试:
+    过滤: test_new_error_variants_in_permanent_predicate
+    层级: 单元
   假设 is_permanent_client_error 判定表
   当 分别输入 RequestTooLarge 与 PromptTooLong
   那么 两者判定结果一致且判定表测试含两行新断言
 
 场景: 恢复压缩保持角色结构
-  测试: test_recovery_preserves_role_structure
+  测试:
+    过滤: test_recovery_preserves_role_structure
+    层级: 单元
   假设 恢复触发整会话压缩且触发预截断
   当 生成摘要请求
   那么 消息数组保持逐条 role 结构、无拼接平文本（027 F1 同款纪律）
 
 场景: 恢复臂不安装于 subagent
-  测试: test_recovery_arm_absent_in_subagent
+  测试:
+    过滤: test_recovery_arm_absent_in_subagent
+    层级: 单元
   假设 子代理 loop 使用 truncating compactor（subagent/mod.rs 装配现状）
   当 子代理主请求返回 PromptTooLong
   那么 错误按现状直返且不触发整会话压缩

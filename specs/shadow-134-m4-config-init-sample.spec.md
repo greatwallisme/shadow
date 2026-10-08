@@ -57,22 +57,27 @@ config_init.rs 为新集成测试文件；shadow-contract 两文件限冻结快�
 ### Rule: init-writes-sample — 空目录生成可解析样例
 <!-- lint-ack: verification-metadata-suggestion — 场景绑定真实集成测试（临时目录真实文件 I/O，无替身可标注） -->
 场景: 空目录生成样例并输出路径
-  测试: test_config_init_writes_sample_to_cwd
-  层级: integration
+  测试:
+    过滤: test_config_init_writes_sample_to_cwd
+    层级: integration
   假设 cwd 无 shadow.toml
   当 执行 shadow config --init
   那么 cwd/shadow.toml 存在且 stdout 含该路径
   并且 退出码为 0
 
 场景: 样例可被 ConfigLoader 解析（round-trip）
-  测试: test_config_init_sample_round_trips_through_loader
+  测试:
+    过滤: test_config_init_sample_round_trips_through_loader
+    层级: 集成
   假设 以 --init 生成样例
   当 ConfigLoader 以空环境加载该目录
   那么 加载无错误且 effort_default 为 "medium"
 
 ### Rule: init-refuses-overwrite — 已存在即拒绝
 场景: 已存在 shadow.toml 时拒绝且字节不变
-  测试: test_config_init_refuses_to_overwrite_existing
+  测试:
+    过滤: test_config_init_refuses_to_overwrite_existing
+    层级: 集成
   假设 cwd 已有内容为 "anchor" 的 shadow.toml
   当 执行 shadow config --init
   那么 退出码为 2 且 stderr 含 "already exists"
@@ -80,7 +85,9 @@ config_init.rs 为新集成测试文件；shadow-contract 两文件限冻结快�
 
 ### Rule: frozen-surface-v2 — 冻结表面版本化同步
 场景: 冻结快照与活表面在 v2 一致
-  测试: test_cli_contract_stable
+  测试:
+    过滤: test_cli_contract_stable
+    层级: 集成
   假设 cli_surface() 与 live_surface() 均同步为 snapshot_version 2
   当 contract_regression 比对
   那么 compatible 为真且 drift 为空

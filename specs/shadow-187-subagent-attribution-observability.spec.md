@@ -89,7 +89,9 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 
 场景: 交错流中按 origin 重建单子代理时间线（critical）
   标签: critical
-  测试: test_origin_attribution_parallel_interleave
+  测试:
+    过滤: test_origin_attribution_parallel_interleave
+    层级: 单元
   假设 两个子代理并发运行且事件交错进入父流（[2026-09-27 复审 F-4] 并发前提
     由双到齐 rendezvous 门实测：两子都进 provider 才放行，串行扇出转红；
     两 origin 索引区间在父向量中交叉亦被断言）
@@ -100,37 +102,49 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
     （落盘面=每 origin 恰 start/usage/stop 三行摘要且 origin 归因完整）
 
 场景: 子事件 turn_id 保留 subagent_id
-  测试: test_subagent_events_keep_own_turn_id
+  测试:
+    过滤: test_subagent_events_keep_own_turn_id
+    层级: 单元
   假设 子代理运行产出 TextDelta 与 ToolCall 事件
   当 父循环转发这些事件
   那么 事件 `turn_id` 等于该子代理 `subagent_id` 且 `origin.subagent_id` 同值
 
 场景: 旧会话文件零迁移可读
-  测试: test_v10_session_reads_unchanged
+  测试:
+    过滤: test_v10_session_reads_unchanged
+    层级: 集成
   假设 存在 v10 头会话 JSONL（无 origin 键）
   当 以 v11 读取器加载
   那么 全部事件 `origin` 为 None 且内容逐字节不变
 
 场景: v11 写入旧头文件降级
-  测试: test_v11_events_downgrade_to_v10_header
+  测试:
+    过滤: test_v11_events_downgrade_to_v10_header
+    层级: 单元
   假设 目标会话头版本为 v10
   当 写入携带 origin / SubagentUsage 的事件
   那么 `consolidate_deltas_for_version` 按 `min_session_version` 单源 omit，旧读取器不 Corrupt
 
 场景: v12 写入 v11 头 omit usage 行
-  测试: test_v12_usage_omitted_into_v11_header
+  测试:
+    过滤: test_v12_usage_omitted_into_v11_header
+    层级: 单元
   假设 目标会话头版本为 v11
   当 写入 v12 形态的 SubagentUsage 与 SubagentCacheGuard
   那么 usage 行被 omit（v11 读取器会对新形态 Corrupt）而 cache_guard 行保留
 
 场景: v11 存量 usage 行 v12 读取器零损失可读
-  测试: test_v11_usage_line_with_legacy_keys_reads_on_v12_reader
+  测试:
+    过滤: test_v11_usage_line_with_legacy_keys_reads_on_v12_reader
+    层级: 单元
   假设 存在携带 kind 内 subagent_id/agent_name 的 v11 usage 行
   当 以 v12 读取器反序列化
   那么 未知键被忽略、计量字段完整、归因回退 origin 单源
 
 场景: 归因覆写废除守卫
-  测试: test_drain_no_longer_overwrites_turn_id
+  测试:
+    过滤: test_drain_no_longer_overwrites_turn_id
+    层级: 单元
   假设 父循环在 task 完成后走兜底 drain
   当 drain 返回的事件被发射
   那么 任何事件的 turn_id 不被改写为父回合 id（守卫断言覆盖）
@@ -138,39 +152,50 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 ### Rule: live-forward — live 转发与中断收割
 
 场景: 子事件逐条实时转发
-  测试: test_subagent_events_forwarded_live
+  测试:
+    过滤: test_subagent_events_forwarded_live
+    层级: 单元
   假设 子代理流式产出 3 个 TextDelta
   当 子循环尚未结束时父事件流已可观测
   那么 3 个事件在 SubagentStop 之前逐条到达（非批后一次性）
 
 场景: 父中断收割子已产出事件
-  测试: test_interrupt_harvests_partial_subagent_events
+  测试:
+    过滤: test_interrupt_harvests_partial_subagent_events
+    层级: 单元
   假设 子代理运行中被父回合中断
   当 父循环收割
   那么 已产出子事件落盘且 SubagentStop{ok:false} 存在
 
 场景: seq 全局序不因 live 通道破坏
-  测试: test_drained_subagent_events_seq_contiguous
-  层级: 集成
+  测试:
+    过滤: test_drained_subagent_events_seq_contiguous
+    层级: 集成
   假设 live 转发与父自身事件并发产生
   当 全回合事件落盘
   那么 seq 连续无重复（沿用 6169 既有断言形态）
 
 场景: 子崩溃不阻断父回合
-  测试: test_subagent_panic_isolated
+  测试:
+    过滤: test_subagent_panic_isolated
+    层级: 单元
   假设 子循环任务 panic
   当 父循环回收
   那么 父回合继续且该子结果为 Failed 文本
 
 场景: relay 保真孙代身份（override 嵌套下）
-  测试: test_relay_preserves_grandchild_origin
+  测试:
+    过滤: test_relay_preserves_grandchild_origin
+    层级: 单元
   假设 显式 override max_depth=2 且孙代理记录流经子代理 live relay
   当 父循环接收转发
   那么 孙代理记录保留自身 origin 与 turn_id，子身份不覆写（[2026-09-25 AG-2a]
     原无条件覆写把孙代 usage/stop 贴成子身份，父流出现假生命周期）
 
 场景: 子记录跨三投递面恰一次
-  测试: test_child_records_delivered_exactly_once
+  测试:
+    过滤: test_child_records_delivered_exactly_once
+    层级: 单元
   假设 live relay、回合末 harvest re-offer 与兜底 drain 三面同持一份子记录
     （含 relay 窗口内外的记录混合）
   当 父 run_turn 事件向量收敛
@@ -183,19 +208,25 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 ### Rule: usage — per-subagent 用量
 
 场景: stop 时发射 SubagentUsage
-  测试: test_subagent_usage_event_emitted
+  测试:
+    过滤: test_subagent_usage_event_emitted
+    层级: 单元
   假设 子代理运行 2 回合消耗 tokens
   当 SubagentStop 发射
   那么 同 turn_id 跟随 SubagentUsage 且四类 token 计数与 turns=2 一致
 
 场景: usage 计入审计投影
-  测试: test_subagent_usage_in_audit_projection
+  测试:
+    过滤: test_subagent_usage_in_audit_projection
+    层级: 集成
   假设 会话含 SubagentUsage 事件
   当 跑审计投影
   那么 usage 记录出现在审计面且 subagent_id 归因保留
 
 场景: 摘要落盘与 delta 排除（file-output）
-  测试: test_session_log_summary_only
+  测试:
+    过滤: test_session_log_summary_only
+    层级: 单元
   假设 一个产出 100 个子 TextDelta 的子代理完成
   当 检查落盘会话 JSONL
   那么 文件含该子的 SubagentStart/SubagentStop/SubagentUsage 各一行且不含任何子 TextDelta 行
@@ -203,13 +234,17 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 ### Rule: tui-live-row — TUI live 进度行
 
 场景: 运行中显示耗时与当前动作
-  测试: test_tui_subagent_live_row
+  测试:
+    过滤: test_tui_subagent_live_row
+    层级: 单元
   假设 子代理运行 12 秒且最近动作为 grep
   当 TUI 渲染 task 工具块
   那么 行内容含 `grep` 与 elapsed 计时且随 live 事件刷新
 
 场景: 完成折叠为 Done 行
-  测试: test_tui_subagent_done_fold
+  测试:
+    过滤: test_tui_subagent_done_fold
+    层级: 单元
   假设 子代理完成
   当 渲染收尾帧
   那么 行折叠为 Done 形态且含 duration 与 tokens
@@ -223,7 +258,9 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
   那么 单核 CPU 口径不高于 5%（185 同口径复测）
 
 场景: golden 逐字节不回退
-  测试: test_tool_cards_render_inside_timeline
+  测试:
+    过滤: test_tool_cards_render_inside_timeline
+    层级: 单元
   假设 会话无 subagent 活动（subagent_rows 为空 -> 行族零变化）
   当 渲染全流程
   那么 现有 golden 基线逐字节不变
@@ -231,25 +268,33 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 ### Rule: depth-guard — 深度守卫
 
 场景: 默认上限 1 子代理 task 结构性过滤
-  测试: test_depth_one_filters_task
+  测试:
+    过滤: test_depth_one_filters_task
+    层级: 单元
   假设 默认配置 max_depth=1
   当 子代理（depth=1）注册表构建
   那么 `task` 工具不可见且子代理不可 spawn 孙代（[2026-09-25] 孙代理默认不可达）
 
 场景: 显式 override 2 允许一层孙代（机制钉定）
-  测试: test_depth_two_allows_grandchild
+  测试:
+    过滤: test_depth_two_allows_grandchild
+    层级: 单元
   假设 显式 override max_depth=2（[2026-09-25] 默认改 1，机制与 config 键保留）
   当 子代理（depth=1）spawn 孙代理
   那么 孙代理（depth=2）成功启动且 spawn 记录 depth=2
 
 场景: 曾孙代被结构性过滤
-  测试: test_depth_three_filtered
+  测试:
+    过滤: test_depth_three_filtered
+    层级: 单元
   假设 显式 override max_depth=2 下孙代理（depth=2）尝试 spawn
   当 子注册表构建
   那么 `task` 工具不可见且 spawn 返回 unknown agent 类错误
 
 场景: depth 进审计链
-  测试: test_spawn_records_depth_in_audit
+  测试:
+    过滤: test_spawn_records_depth_in_audit
+    层级: 集成
   假设 显式 override max_depth=2 下三层 spawn 链（0→1→2）
   当 查审计投影
   那么 每层 SubagentStart 携带递增 depth 可完整重建树
@@ -257,25 +302,33 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 ### Rule: fingerprint — 子代理前缀指纹
 
 场景: 同名 agent 同会话指纹稳定
-  测试: test_fingerprint_stable_same_session
+  测试:
+    过滤: test_fingerprint_stable_same_session
+    层级: 单元
   假设 同会话两次 spawn 同名 agent（spec 与工具表不变）
   当 比较两次 SubagentStart.fingerprint
   那么 两值相等（首回合前缀字节稳定的可验证形态）
 
 场景: 组合前缀变化触发漂移告警
-  测试: test_fingerprint_drift_warns
+  测试:
+    过滤: test_fingerprint_drift_warns
+    层级: 单元
   假设 同名 agent 的组合前缀在两次 spawn 之间变化（spec.system_prompt 变体 / 会话中途注册 MCP 工具进同一 registry）
   当 第二次 spawn
   那么 发射 `subagent_cache_guard` kind 警告事件且 spawn 不阻断
 
 场景: 指纹材料为子实际组合前缀
-  测试: test_fingerprint_material_is_child_composed_prefix
+  测试:
+    过滤: test_fingerprint_material_is_child_composed_prefix
+    层级: 单元
   假设 spec 带 system_prompt 定义（baseline + 定义正文经 compose_system_prompt 单源组装）与 allow/deny 工具交集
   当 spawn 并核对指纹材料
   那么 指纹 = fnv1a(子实际组合前缀)——材料与子首回合前缀同源，覆盖 spec.allow 交集与定义正文，非父注册表全量
 
 场景: 不同 agent 指纹不同
-  测试: test_fingerprint_differs_across_agents
+  测试:
+    过滤: test_fingerprint_differs_across_agents
+    层级: 单元
   假设 两个不同定义的 agent
   当 各 spawn 一次
   那么 fingerprint 互异

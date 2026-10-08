@@ -123,6 +123,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   测试:
     过滤: test_self_bounded_tool_skips_outer_timeout
     替身: stub_subagent_runner
+    层级: 单元
   假设 TaskTool 定义 self_bounded=true 且 ctx.timeout 为 50ms
   当 task 调用的子代理 stub 运行 200ms 完成
   那么 结果 ok 且不产出 "tool timed out"
@@ -131,6 +132,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   测试:
     过滤: test_ask_gated_call_is_exempt_from_per_call_timeout
     替身: stub_tool
+    层级: 单元
   假设 非 self_bounded 工具在 ctx.timeout 内未完成
   当 orchestrator 外层超时触发
   那么 仍产出 "tool timed out"（既有行为回归，豁免不外溢）
@@ -139,6 +141,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   测试:
     过滤: test_subagent_run_unbounded_by_default
     替身: scripted_provider
+    层级: 单元
   假设 ChildBoundary 默认构造且 ctx.timeout 为 50ms
   当 子代理 scripted 运行约 200ms 正常完成
   那么 返回 ok 且不被 admission 派生预算在 50ms 附近切断
@@ -168,7 +171,9 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   那么 SessionLimits subagent_turn_timeout 为 None
 
 场景: 排队限时独立快失败
-  测试: test_queue_time_counts_toward_timeout
+  测试:
+    过滤: test_queue_time_counts_toward_timeout
+    层级: 单元
   假设 并发闸被占满且排队超过 admission 派生限时
   当 新 spawn 入队
   那么 快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（修订：原「排队计时入运行预算」语义废止）
@@ -177,6 +182,7 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   测试:
     过滤: test_internal_timeout_harvests_partial_events
     替身: scripted_provider
+    层级: 单元
   假设 子代理边界 turn_timeout=200ms 且 scripted 子循环先产出工具事件与 TurnUsage 再超时
   当 run_child 返回 Err
   那么 events 含已产出的工作事件与 TurnUsage、usage 聚合 rounds 大于 0、Error 与 TurnCompleted{failure} 留存、stop(ok:false) 存在
@@ -185,84 +191,111 @@ turn_timeout 重装余量（外部 tokio::timeout 掉 run_turn future 会跳过�
   测试:
     过滤: test_later_turn_deadline_harvests
     替身: scripted_provider
+    层级: 单元
   假设 max_turns=2 且绝对 deadline 在第二轮中途耗尽
   当 第二轮经子循环内部 turn_timeout 超时
   那么 超时走子循环终局化段（TurnCompleted{failure:interrupted} 落事件流）、第一轮事件保留、收割集 rounds 大于 0、无外部 future drop
 
 场景: 通用错误臂收割
-  测试: test_generic_error_harvests_partial_events
+  测试:
+    过滤: test_generic_error_harvests_partial_events
+    层级: 单元
   假设 scripted provider 在产出工具事件后返回错误
   当 run_child 落入通用 Err 臂
   那么 已产出事件收割进 events 且 usage 聚合 rounds 大于 0、仍返回 Failed
 
 场景: 187 中断收割回归
-  测试: test_interrupt_harvests_partial_subagent_events
+  测试:
+    过滤: test_interrupt_harvests_partial_subagent_events
+    层级: 单元
   假设 子代理运行中被父回合中断
   当 父循环收割
   那么 已产出子事件落盘且 SubagentStop{ok:false} 存在（原语义原样）
 
 场景: 中断收割归因回归
-  测试: test_interrupt_harvest_attribution_complete
+  测试:
+    过滤: test_interrupt_harvest_attribution_complete
+    层级: 单元
   假设 收割尾部事件
   当 归因字段核对
   那么 每事件携带 origin 记录（原语义原样）
 
 场景: 文本优先——载荷击穿后报告存活
-  测试: test_text_survives_payload_exhaustion
+  测试:
+    过滤: test_text_survives_payload_exhaustion
+    层级: 单元
   假设 事件流含超载荷面预算的大 ToolResult::Inline 与其后的报告 TextDelta
   当 文本投影计费执行（`cap_events` 两遍形态经 105/215 二次修订演进为零拷贝投影）
   那么 报告文本完整存活于最终文本、记录面保存全量载荷、二者互不挤占
 
 场景: 放大后的报告预算容纳长报告
-  测试: test_report_budget_enlarged_survives_long_report
+  测试:
+    过滤: test_report_budget_enlarged_survives_long_report
+    层级: 单元
   假设 子代理产出约 7000 token 的最终报告文本
   当 文本预算计费
   那么 报告全量存活且不含截断标记
 
 场景: 截断标记注入面同源
-  测试: test_truncation_marker_report_sourced_records_full
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
   当 注入投影计费与标记追加执行
   那么 注入报告以截断标记结尾且记录面事件流保存全量文本
 
 场景: 载荷面 1000 token 上限不放大
-  测试: test_payload_budget_still_caps_1000
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
   假设 无文本事件、仅大 ToolResult::Inline 载荷
   当 独立回落预算计费
   那么 记录面保存全量载荷文本且回落产物仍在 RESULT_TOKEN_CAP 预算内
 
 场景: 纯 tool 轮回落回归
-  测试: test_tool_only_turn_final_survives_independent_budget
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
   假设 子代理仅产出工具载荷无文本
   当 聚合回落执行
   那么 最终文本来自已计费事件聚合且独立预算（原语义原样）
 
 场景: 字节单次计费回归
-  测试: test_result_budget_charges_bytes_once
+  测试:
+    过滤: test_result_budget_charges_bytes_once
+    层级: 单元
   假设 同一文本经报告投影计费
   当 预算核对
   那么 单次计费恰扣一次且报告完整保留原文本（原语义原样）
 
 场景: 最终文本派生回归
-  测试: test_final_text_derived_from_capped_events_not_double_charged
+  测试:
+    过滤: test_final_text_derived_from_capped_events_not_double_charged
+    层级: 单元
   假设 文本轮完成
   当 最终文本从文本投影派生
   那么 不重读 child.messages 且不二次计费（原语义原样）
 
 场景: CJK 加权回归
-  测试: test_cjk_result_budget_weighted
+  测试:
+    过滤: test_cjk_result_budget_weighted
+    层级: 单元
   假设 纯 CJK 文本结果
   当 fit_tokens 计费
   那么 按一字一 token 加权（原语义原样）
 
 场景: 拉丁文本预算回归
-  测试: test_latin_result_budget_unchanged
+  测试:
+    过滤: test_latin_result_budget_unchanged
+    层级: 单元
   假设 纯拉丁文本结果
   当 预算计费
   那么 计费权重与既有基线一致（原语义原样，文本面上限按 208 修订为准）
 
 场景: 预算在文本投影单点计费
-  测试: test_tail_budget_charge_is_single_sited
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
   假设 run_child 持有共享 TailBudgets（215 二次修订：零拷贝文本投影逐轮计费）
   当 扫描生产代码的计费调用面
   那么 投影计费点恰一处、零拷贝擦除原语定义恰一处且发射锚无计费（二次计费面结构性排除）

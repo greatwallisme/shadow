@@ -51,6 +51,11 @@ fn shell_argv(command: &str) -> Vec<String> {
     }
 }
 
+#[test]
+fn test_four_command_kinds_trigger_79() {
+    test_four_command_kinds_trigger();
+}
+
 #[tokio::test]
 async fn test_four_command_kinds_trigger() {
     let (port, server) = spawn_http_server();

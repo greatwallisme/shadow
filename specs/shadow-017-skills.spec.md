@@ -185,7 +185,9 @@ scoped skill 逐个点名诊断、未受信跳过提示单源 `untrusted_skip_di
   那么 技能自身路径子树不入证据集——该 skill 不激活（自证激活面封死）
 
 场景: 受信无证据滤除携诊断
-  测试: test_trusted_scoped_skill_drop_reports_diagnostic
+  测试:
+    过滤: test_trusted_scoped_skill_drop_reports_diagnostic
+    层级: 单元
   假设 受信项目 scoped skill 无匹配证据
   当 发现完成
   那么 该 skill 不激活且诊断点名（非静默丢弃）

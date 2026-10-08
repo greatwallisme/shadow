@@ -46,7 +46,9 @@ estimate: 2d
 ## 完成条件
 
 场景: 越阈自动压缩保留新注入 user 消息（critical）
-  测试: test_auto_compaction_preserves_unsent_user_prompt
+  测试:
+    过滤: test_auto_compaction_preserves_unsent_user_prompt
+    层级: 单元
   假设 存在装配 truncating compactor（小窗口 4_000）的 AgentLoop
   假设 已注入 30 轮大消息使估算越阈
   当 注入新 user 消息 "fresh prompt" 并运行 run_turn
@@ -56,34 +58,44 @@ estimate: 2d
   并且 事件流含一个 reason="threshold" 的 Compaction 事件
 
 场景: 压缩后摘要不吞未发送消息（反向实现捕获）
-  测试: test_auto_compaction_unsent_never_in_summary
+  测试:
+    过滤: test_auto_compaction_unsent_never_in_summary
+    层级: 单元
   假设 越阈会话且存在未发送 user 消息
   当 自动压缩轮运行
   那么 压缩摘要文本不包含未发送消息的内容
   并且 压缩后 store 最后一条消息即未发送 user 消息
 
 场景: micro 压缩保留未发送 user 消息
-  测试: test_micro_compaction_keeps_unsent_user
+  测试:
+    过滤: test_micro_compaction_keeps_unsent_user
+    层级: 单元
   假设 空闲超 30 分钟（时钟注入贯穿 Compactor 与 AgentLoop）且存在未发送 user 消息
   当 run_turn 起始触发 micro 压缩
   那么 store 最后一条消息为该未发送 user 消息
   并且 事件流含一个 strategy="micro" 的 Compaction 事件
 
 场景: 无未发送消息时行为不变（零回归）
-  测试: test_auto_compaction_fires_in_turn
+  测试:
+    过滤: test_auto_compaction_fires_in_turn
+    层级: 单元
   当 越阈会话直接运行（无新注入）
   那么 压缩后消息全部为已发送
   并且 估算 token 数 after < before
 
 场景: Anthropic 请求形状守卫
-  测试: test_end_to_end_anthropic_nonempty_messages_after_compact
+  测试:
+    过滤: test_end_to_end_anthropic_nonempty_messages_after_compact
+    层级: 单元
   假设 AnthropicProvider 的 build_body 输入为压缩后消息列表（含摘要与 user 轮）
   当 构建请求体
   那么 body["messages"] 为非空数组
   并且 body["messages"] 最后一条 role 为 "user"
 
 场景: compactor Busy 时未发送消息保留（异常路径）
-  测试: test_auto_compaction_busy_keeps_unsent_user
+  测试:
+    过滤: test_auto_compaction_busy_keeps_unsent_user
+    层级: 单元
   假设 越阈会话且已注入未发送 user 消息
   假设 压缩互斥锁被并发轮持有
   当 run_turn 运行

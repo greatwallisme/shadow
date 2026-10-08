@@ -93,6 +93,11 @@ async fn test_lua_command_execution() {
     );
 }
 
+#[test]
+fn test_unknown_command_rejected_182() {
+    test_unknown_command_rejected();
+}
+
 #[tokio::test]
 async fn test_unknown_command_rejected() {
     let dispatcher = CommandDispatcher::new();

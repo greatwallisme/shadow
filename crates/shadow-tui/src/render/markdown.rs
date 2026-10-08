@@ -958,6 +958,16 @@ mod tests {
     }
 
     #[test]
+    fn test_markdown_table_holdback_unclosed_off_screen_214() {
+        test_markdown_table_holdback_unclosed_off_screen();
+    }
+
+    #[test]
+    fn test_markdown_table_holdback_unclosed_off_screen_167() {
+        test_markdown_table_holdback_unclosed_off_screen();
+    }
+
+    #[test]
     fn test_markdown_table_holdback_unclosed_off_screen() {
         // Contract 131: a source ending inside a table marks `table_open`
         // so the streaming caller keeps the half table off screen; a

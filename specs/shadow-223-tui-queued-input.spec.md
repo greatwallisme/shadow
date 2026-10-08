@@ -103,7 +103,9 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
 
 场景: 回合中键入缓冲进输入栏（critical）
   标签: critical
-  测试: test_mid_turn_typing_buffers_into_prompt
+  测试:
+    过滤: test_mid_turn_typing_buffers_into_prompt
+    层级: 集成
   假设 一回合正在运行（挂起网关保持运行态）
   当 键入整段文本 "fix the bug"
   那么 输入栏显示 "fix the bug"
@@ -111,14 +113,18 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
 
 场景: 运行中 Enter 入队且不中断（critical）
   标签: critical
-  测试: test_mid_turn_enter_enqueues_without_interrupt
+  测试:
+    过滤: test_mid_turn_enter_enqueues_without_interrupt
+    层级: 集成
   假设 一回合正在运行
   当 键入 "check the tests" 并按 Enter
   那么 输入栏清空且排队预览显示 1 条
   并且 回合仍处运行态且无中断标记
 
 场景: 排队预览渲染于输入栏下方带区
-  测试: test_queue_preview_renders_below_input
+  测试:
+    过滤: test_queue_preview_renders_below_input
+    层级: 单元
   假设 运行中已入队 2 条
   当 渲染一帧
   那么 输入栏与 footer 状态栏之间的带区显示排队计数与最新条文本
@@ -126,86 +132,112 @@ editing surface"），用户必须等回合结束才能输入。CC 对照行为�
 
 场景: 回合结束队首自动发出（critical）
   标签: critical
-  测试: test_queued_prompt_autosubmits_after_turn
+  测试:
+    过滤: test_queued_prompt_autosubmits_after_turn
+    层级: 集成
   假设 运行中已入队 "summarize results"
   当 运行回合完成
   那么 下一回合以 "summarize results" 作为用户消息启动
   并且 排队预览归零
 
 场景: 多条排队 FIFO 逐条发出
-  测试: test_multiple_queued_prompts_drain_fifo
+  测试:
+    过滤: test_multiple_queued_prompts_drain_fifo
+    层级: 集成
   假设 运行中依次入队 "first task" 与 "second task"
   当 回合完成且两行相继排水
   那么 先以 "first task" 开启回合后以 "second task" 开启回合
 
 场景: 排队命令行按命令路由排水
-  测试: test_queued_command_line_routes_as_command
+  测试:
+    过滤: test_queued_command_line_routes_as_command
+    层级: 集成
   假设 运行中已入队 "/status"
   当 运行回合完成
   那么 排水行按斜杠命令路由执行状态面板而非作为 prompt 发给模型
 
 场景: Esc 中断时队列回填输入栏（critical）
   标签: critical
-  测试: test_interrupt_restores_queue_into_prompt
+  测试:
+    过滤: test_interrupt_restores_queue_into_prompt
+    层级: 集成
   假设 运行中已入队 "alpha" 与 "beta"
   当 按 Esc 中断回合
   那么 回合终止且输入栏为 "alpha\nbeta" 且光标位于文本尾
   并且 排队预览消失
 
 场景: idle-only 命令拒绝入队
-  测试: test_busy_refusal_command_rejected_from_queue
+  测试:
+    过滤: test_busy_refusal_command_rejected_from_queue
+    层级: 集成
   假设 一回合正在运行
   当 键入 "/resume" 并按 Enter
   那么 显示 "resume waits for the current turn to finish" 提示
   并且 "/resume" 保留在输入栏且队列计数不变
 
 场景: 运行中空行 Enter 不入队
-  测试: test_mid_turn_blank_enter_ignored
+  测试:
+    过滤: test_mid_turn_blank_enter_ignored
+    层级: 集成
   假设 一回合正在运行
   当 输入栏为空时按 Enter
   那么 队列计数不变且输入栏保持空
 
 场景: 运行中键入不打开补全菜单
-  测试: test_mid_turn_typing_does_not_open_completion_menu
+  测试:
+    过滤: test_mid_turn_typing_does_not_open_completion_menu
+    层级: 集成
   假设 一回合正在运行
   当 键入文本 "/sta"
   那么 补全菜单不出现且文本照常缓冲进输入栏
 
 场景: 无队列时中断行为不变（197 回归）
-  测试: test_interrupt_without_queue_unchanged
+  测试:
+    过滤: test_interrupt_without_queue_unchanged
+    层级: 集成
   假设 一回合正在运行且队列为空
   当 按 Esc
   那么 回合中断且输入栏内容保持不变
 
 场景: 排水命令行后队列继续排空（critical）
   标签: critical
-  测试: test_command_drain_keeps_draining_queue
+  测试:
+    过滤: test_command_drain_keeps_draining_queue
+    层级: 集成
   假设 运行中已依次入队 "/status" 与 "follow up"
   当 运行回合完成且 "/status" 按命令路由执行
   那么 "follow up" 无需用户操作即作为下一回合发出
   并且 排队预览归零回归 idle
 
 场景: 回合失败队列回填不排水且保留草稿
-  测试: test_queue_restore_keeps_draft
+  测试:
+    过滤: test_queue_restore_keeps_draft
+    层级: 单元
   假设 队列已有排队行且编辑栏存在未提交草稿
   当 失败/中断回填触发
   那么 队列清空且编辑栏为「队列行在前、草稿在后」的换行拼接
   并且 光标位于文本尾
 
 场景: 补全菜单不随回合结束自开
-  测试: test_mid_turn_typing_does_not_open_completion_menu
+  测试:
+    过滤: test_mid_turn_typing_does_not_open_completion_menu
+    层级: 集成
   假设 idle 键入开启回合（补全脏标记已武装）且回合中键入斜杠前缀草稿
   当 回合完成回到 idle 并越过补全去抖窗
   那么 补全菜单不出现且 Up/Down 保持历史走查语义
 
 场景: 预览截断按显示宽度
-  测试: test_queue_preview_truncates_by_display_width
+  测试:
+    过滤: test_queue_preview_truncates_by_display_width
+    层级: 单元
   假设 排队最新条为超宽 CJK 文本
   当 渲染一帧
   那么 预览行显示宽度不超过终端列数且计数前缀与截断标记可见
 
 场景: 短屏排队预览让位
-  测试: test_queue_preview_yields_on_eight_row_terminal
+  测试:
+    过滤: test_queue_preview_yields_on_eight_row_terminal
+    层级: 单元
   假设 终端恰 8 行且已入队 1 条
   当 渲染一帧
   那么 预览行不渲染且 footer 状态行与输入栏逐行完好

@@ -111,7 +111,9 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
 ### Rule: bang-execution — 直执行主路径
 场景: 提交感叹号行执行并产出事件（critical）
   标签: critical
-  测试: test_bang_submit_executes_and_emits_bash_exec
+  测试:
+    过滤: test_bang_submit_executes_and_emits_bash_exec
+    层级: 单元
   假设 交互循环就绪且 provider 为记录调用次数的桩
   当 提交行 "!echo hello"
   那么 产生一条 BashExec 事件且 command 为 "echo hello"、output 含 "hello"、exit_code 为 0、timed_out 为 false
@@ -119,7 +121,9 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
   并且 provider 调用次数为零（本轮不发起查询）
 
 场景: 双感叹号变体打上排除标记
-  测试: test_bang_bang_marks_excluded
+  测试:
+    过滤: test_bang_bang_marks_excluded
+    层级: 单元
   当 提交行 "!!echo quiet"
   那么 BashExec 事件 excluded 为 true 且 command 为 "echo quiet"
 
@@ -131,12 +135,16 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
   那么 两者均作为普通 prompt 进入既有路径且无 BashExec 事件
 
 场景: 非零退出码保全
-  测试: test_bash_exec_exit_code_preserved
+  测试:
+    过滤: test_bash_exec_exit_code_preserved
+    层级: 单元
   当 提交行 "!sh -c \"exit 3\""
   那么 BashExec 事件 exit_code 为 3
 
 场景: Esc 或 Ctrl-C 取消杀进程组
-  测试: test_esc_kills_running_bang_process
+  测试:
+    过滤: test_esc_kills_running_bang_process
+    层级: 单元
   假设 一条 "!sleep 30" 正在运行
   当 按 Esc（Ctrl-C 走同一取消通道）
   那么 命令进程组终止且终态事件 exit_code 为 null、timed_out 为 false
@@ -158,52 +166,68 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
   那么 直执行超时以 300 秒上下文预算计（非 120 秒默认字面量），两面同源
 
 场景: 超限输出按共享 cap 截断并标注
-  测试: test_bang_output_truncation_marks_and_bounds
+  测试:
+    过滤: test_bang_output_truncation_marks_and_bounds
+    层级: 单元
   假设 命令输出超过 bash 工具输出 cap 常数
   当 命令终态落事件
   那么 output 按共享 cap 截断（头部保留）且带共享截断标记、总量有界
   并且 渲染末行出现截断标注
 
 场景: 空命令体拒绝
-  测试: test_bare_bang_rejected_without_spawn
+  测试:
+    过滤: test_bare_bang_rejected_without_spawn
+    层级: 单元
   当 提交行 "!"
   那么 不产生进程且界面出现错误提示
 
 场景: 并发第二条直执行拒绝
-  测试: test_second_concurrent_bang_rejected
+  测试:
+    过滤: test_second_concurrent_bang_rejected
+    层级: 单元
   假设 一条直执行命令正在运行
   当 再次提交 "!echo x"
   那么 得到需先取消的错误提示且第二条未执行
 
 ### Rule: context-injection — 下一轮上下文注入
 场景: 活会话终态即注入重放文本
-  测试: test_bang_replay_enters_live_context
+  测试:
+    过滤: test_bang_replay_enters_live_context
+    层级: 单元
   假设 交互循环持有活 AgentLoop 且直执行以 excluded=false 到达终态
   当 终态落定后读取 agent 消息存储
   那么 存储尾部含与 reconstruct 同格式的 Ran 重放 user 消息（下一轮 prompt 提交时模型可见）
 
 场景: 重建转为 user 文本
-  测试: test_reconstruct_maps_bash_exec_to_user_text
+  测试:
+    过滤: test_reconstruct_maps_bash_exec_to_user_text
+    层级: 单元
   假设 事件序列含 UserPrompt 与一条 excluded=false 的 BashExec
   当 reconstruct_messages 重建
   那么 产物含一条 user 消息：首行为反引号包裹的 Ran 命令行且含围栏输出与 exit 附注
 
 场景: 排除变体不入重建产物
-  测试: test_reconstruct_skips_excluded_bash_exec
+  测试:
+    过滤: test_reconstruct_skips_excluded_bash_exec
+    层级: 单元
   假设 事件序列仅含一条 excluded=true 的 BashExec
   当 reconstruct_messages 重建
   那么 产物不含该命令的任何文本（存活不变量）
 
 ### Rule: audit-projection — 无门控执行面入审计
 场景: 直执行投影为审计记录
-  测试: test_audit_projects_bash_exec
+  测试:
+    过滤: test_audit_projects_bash_exec
+    层级: 集成
   假设 一条 BashExec 事件（command 含待脱敏内容）
   当 audit 投影该事件
   那么 记录 kind 为 "bash_exec" 且 summary 含脱敏后的命令与终态、不含 output 正文
 
 ### Rule: session-version-3 — 会话版本化
 场景: v3 登记且 v2 会话照常加载
-  测试: test_session_version_three_registered_and_v2_loads
+  测试:
+    过滤: test_session_version_three_registered_and_v2_loads
+    层级: 集成
   假设 CURRENT_SESSION_VERSION 为 3 且 versioning 登记 Session v3
   当 加载 v2 header 的会话文件
   那么 迁移归一为 v3 且既有事件保全
@@ -211,19 +235,25 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
 ### Rule: tui-bang-render — 时间线块渲染
 场景: 独立块渲染（critical）
   标签: critical
-  测试: test_tui_renders_bash_exec_block
+  测试:
+    过滤: test_tui_renders_bash_exec_block
+    层级: 单元
   假设 渲染模型 apply 一条 exit_code 为 0 的 BashExec
   当 渲染一帧
   那么 时间线新增 BashExec 块：首行为美元符号加命令、正文含输出、末行含 "exit 0"
 
 场景: wire 回放重建渲染逐字节一致
-  测试: test_tui_bash_exec_wire_roundtrip_byte_equal
+  测试:
+    过滤: test_tui_bash_exec_wire_roundtrip_byte_equal
+    层级: 单元
   假设 从 bash_exec 事件 JSON 反序列化出 Event 并 apply
   当 渲染一帧
   那么 与直接构造同一事件的渲染结果逐字节一致
 
 场景: 排除变体以 dim 样式区分
-  测试: test_tui_excluded_bash_exec_dim_styled
+  测试:
+    过滤: test_tui_excluded_bash_exec_dim_styled
+    层级: 单元
   假设 apply 一条 excluded=true 的 BashExec
   当 渲染一帧
   那么 该块前景使用 palette.dim 且与 excluded=false 块样式可区分

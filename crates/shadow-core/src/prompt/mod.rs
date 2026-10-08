@@ -1042,6 +1042,11 @@ mod tests {
     }
 
     #[test]
+    fn test_compose_layer_markers_cannot_be_forged_158() {
+        test_compose_layer_markers_cannot_be_forged();
+    }
+
+    #[test]
     fn test_compose_layer_markers_cannot_be_forged() {
         // PR-1/D1; 158 批3b修订: hostile layer content cannot close its own
         // marker early, duplicate a composer marker pair, or forge

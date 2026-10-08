@@ -92,32 +92,42 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
 <!-- lint-ack: bdd-rule-grouping — 场景按命中/增量/降级/容错四个维度平铺，维度即规则，无需二次分组 -->
 
 场景: 戳一致时列表直接采信 facts 不扫描事件行
-  测试: test_session_summaries_adopt_facts_on_stamp_match
+  测试:
+    过滤: test_session_summaries_adopt_facts_on_stamp_match
+    层级: 单元
   假设 会话已有与 jsonl 对账戳一致的 `facts.json` 且其中 `event_count` 为人为标记值
   当 调用 session_summaries
   那么 返回的 `event_count` 为该标记值（证明读取自 `facts.json` 而非事件行扫描）
   并且 列表按 mtime 降序 + id 降序与现行排序一致
 
 场景: append 后 facts 计数与戳同步更新
-  测试: test_append_updates_facts_count_and_stamp
+  测试:
+    过滤: test_append_updates_facts_count_and_stamp
+    层级: 单元
   假设 会话存在且 facts 已建立
   当 向该会话 append 一条事件
   那么 `facts.json` 的 `event_count` 增加 1 且 `stamp` 与 jsonl 现值一致
 
 场景: 标题事件落盘同步更新 facts
-  测试: test_title_set_updates_facts
+  测试:
+    过滤: test_title_set_updates_facts
+    层级: 单元
   假设 会话存在且无标题
   当 追加 source 为 user 的 `SessionTitleSet` 事件
   那么 `facts.json` 携带该标题且来源为 user
 
 场景: 干净退出标记同步更新 facts
-  测试: test_session_closed_updates_facts
+  测试:
+    过滤: test_session_closed_updates_facts
+    层级: 单元
   假设 会话存在且 `closed` 为 false
   当 追加 `SessionClosed` 事件
   那么 `facts.json` 的 `closed` 变为 true
 
 场景: fork 创建写入继承计数
-  测试: test_fork_writes_facts_with_inherited_count
+  测试:
+    过滤: test_fork_writes_facts_with_inherited_count
+    层级: 单元
   假设 父会话存在且事件数大于 0
   当 对父会话执行 fork
   那么 子会话 `facts.json` 的 `inherited_count` 等于 fork 点 seq 且文件即时存在
@@ -133,31 +143,41 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   并且 `resume()` 全链读回不被列表路径触发
 
 场景: facts 缺失降级全扫描并写回
-  测试: test_missing_facts_triggers_rebuild_and_writeback
+  测试:
+    过滤: test_missing_facts_triggers_rebuild_and_writeback
+    层级: 单元
   假设 会话 jsonl 存在而 `facts.json` 被删除
   当 调用 session_summaries
   那么 列表字段与现行全扫描语义一致且 `facts.json` 被重建写回
 
 场景: 截过期降级全扫描且值正确
-  测试: test_stale_stamp_falls_back_to_full_scan
+  测试:
+    过滤: test_stale_stamp_falls_back_to_full_scan
+    层级: 单元
   假设 会话追加过事件而 `facts.json` 的 `stamp` 停留在旧值
   当 调用 session_summaries
   那么 该会话字段按事件流实际值返回且 `facts.json` 被重建
 
 场景: facts 损坏降级重建不崩溃
-  测试: test_corrupt_facts_falls_back_to_full_scan
+  测试:
+    过滤: test_corrupt_facts_falls_back_to_full_scan
+    层级: 单元
   假设 `facts.json` 内容为非法 JSON
   当 调用 session_summaries
   那么 列表正常返回且 `facts.json` 被重建为合法内容
 
 场景: 超限会话呈现降级行并注记原因
-  测试: test_oversized_session_degraded_row
+  测试:
+    过滤: test_oversized_session_degraded_row
+    层级: 单元
   假设 store 内存在超过 `SESSION_SIZE_LIMIT` 的会话文件
   当 调用 session_summaries
   那么 该会话以携带 `degraded` 原因 oversized 的条目出现且文件内容不被读取
 
 场景: 损坏会话呈现降级行并注记原因
-  测试: test_corrupt_session_degraded_row
+  测试:
+    过滤: test_corrupt_session_degraded_row
+    层级: 单元
   假设 会话文件中部存在无法解析的事件行
   当 调用 session_summaries
   那么 该会话以携带 `degraded` 原因 corrupt 的条目出现且不中断其余会话列举
@@ -194,7 +214,9 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   （不再被 typed 解析失败静默剔除）
 
 场景: picker 灰行渲染与恢复拒绝
-  测试: test_picker_renders_degraded_row_and_refuses_enter
+  测试:
+    过滤: test_picker_renders_degraded_row_and_refuses_enter
+    层级: 单元
   假设 列表存在一条 `degraded` 条目
   当 picker 渲染该条目并对其按 Enter
   那么 灰行显示原因注记且恢复被拒并输出 notice 且活动会话不变
@@ -209,13 +231,17 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
   那么 jsonl 追加成功且事件完整且不产生错误外泄
 
 场景: facts 原子替换无临时文件残留
-  测试: test_facts_write_leaves_no_temp_file
+  测试:
+    过滤: test_facts_write_leaves_no_temp_file
+    层级: 单元
   假设 会话存在且触发一次 facts 重建
   当 重建写回完成
   那么 sessions 目录内无 `.tmp` 后缀残留文件且 `facts.json` 为完整合法 JSON
 
 场景: 单会话查询面走 facts 命中
-  测试: test_single_session_queries_read_facts
+  测试:
+    过滤: test_single_session_queries_read_facts
+    层级: 单元
   假设 会话已有与 jsonl 戳一致的 `facts.json` 且 `event_count` 为人为标记值
   当 调用 session_event_count 与 session_title
   那么 返回值来自 `facts.json` 标记值而非事件扫描

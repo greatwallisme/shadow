@@ -42,6 +42,11 @@ fn sample_skill(name: &str, description: &str) -> String {
 }
 
 #[test]
+fn test_project_skill_discovery_80() {
+    test_project_skill_discovery();
+}
+
+#[test]
 fn test_project_skill_discovery() {
     let (root, _guard) = temp_root();
     write(
@@ -246,6 +251,11 @@ fn test_none_global_dir_skips_global_tier() {
         vec!["alpha"],
         "exactly one collection — no second pass through a stand-in global tier: {names:?}"
     );
+}
+
+#[test]
+fn test_none_global_dir_untrusted_collects_nothing_171() {
+    test_none_global_dir_untrusted_collects_nothing();
 }
 
 #[test]

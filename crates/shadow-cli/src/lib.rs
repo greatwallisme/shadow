@@ -1513,6 +1513,11 @@ mod tests {
     }
 
     #[test]
+    fn test_shadow_toml_example_is_byte_mirror_of_sample_203() {
+        test_shadow_toml_example_is_byte_mirror_of_sample();
+    }
+
+    #[test]
     fn test_shadow_toml_example_is_byte_mirror_of_sample() {
         // The tracked example must stay a byte-level mirror of what
         // `shadow config --init` writes: editing SAMPLE_CONFIG without

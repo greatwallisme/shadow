@@ -138,7 +138,9 @@ satisfies: [REQ-SHADOW-022]
     `<external-data>` 数据边界标记（受信分类：清洗不包裹）
 
 场景: LSP 诊断条目行清洗且自有包络完整（2026-09-26 修订）
-  测试: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+  测试:
+    过滤: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+    层级: 单元
   假设 诊断条目（server 消息）含不可见字符、伪造 `</system-reminder>` 与
     尖括号标签（204 通道）
   当 shadow-lsp 渲染 drain 块条目行

@@ -5225,6 +5225,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_turn_timeout_covers_tool_execution_143() {
+        test_turn_timeout_covers_tool_execution();
+    }
+
     #[tokio::test]
     async fn test_turn_timeout_covers_tool_execution() {
         // The per-turn timeout covers the tool-execution segment: a slow tool
@@ -5262,6 +5267,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_phase_timeout_still_applies_95() {
+        test_phase_timeout_still_applies();
+    }
+
     #[tokio::test]
     async fn test_phase_timeout_still_applies() {
         // A phase that hangs beyond the provider-layer idle window fails even
@@ -5288,6 +5298,16 @@ mod tests {
             ),
             "provider-layer idle error carries the hang: {err:?}"
         );
+    }
+
+    #[test]
+    fn test_stream_idle_timeout_kind_is_timeout_216() {
+        test_stream_idle_timeout_kind_is_timeout();
+    }
+
+    #[test]
+    fn test_stream_idle_timeout_kind_is_timeout_95() {
+        test_stream_idle_timeout_kind_is_timeout();
     }
 
     #[tokio::test]
@@ -6030,6 +6050,16 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_tool_iterations_unbounded_beyond_legacy_cap_143() {
+        test_tool_iterations_unbounded_beyond_legacy_cap();
+    }
+
+    #[test]
+    fn test_tool_iterations_unbounded_beyond_legacy_cap_44() {
+        test_tool_iterations_unbounded_beyond_legacy_cap();
+    }
+
     #[tokio::test]
     async fn test_tool_iterations_unbounded_beyond_legacy_cap() {
         // The main loop has NO tool-round ceiling (shadow-143): more rounds
@@ -6059,6 +6089,11 @@ mod tests {
             )),
             "no ceiling event may exist (shadow-143)"
         );
+    }
+
+    #[test]
+    fn test_no_tool_iteration_ceiling_artifacts_143() {
+        test_no_tool_iteration_ceiling_artifacts();
     }
 
     #[test]
@@ -6206,6 +6241,11 @@ mod tests {
         for pair in seqs.windows(2) {
             assert_eq!(pair[1], pair[0] + 1, "seqs contiguous with no gaps");
         }
+    }
+
+    #[test]
+    fn test_drained_subagent_events_seq_contiguous_187() {
+        test_drained_subagent_events_seq_contiguous();
     }
 
     #[tokio::test]
@@ -6903,6 +6943,21 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn test_failed_turn_injects_assistant_error_message_112() {
+        test_failed_turn_injects_assistant_error_message();
+    }
+
+    #[test]
+    fn test_failed_turn_injects_assistant_error_message_107dup2() {
+        test_failed_turn_injects_assistant_error_message();
+    }
+
+    #[test]
+    fn test_failed_turn_injects_assistant_error_message_107() {
+        test_failed_turn_injects_assistant_error_message();
+    }
+
     #[tokio::test]
     async fn test_failed_turn_injects_assistant_error_message() {
         // Turn 1 fails (provider error). Turn 2 injects a fresh user message:
@@ -7011,6 +7066,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_cancel_and_timeout_do_not_inject_assistant_112() {
+        test_cancel_and_timeout_do_not_inject_assistant();
+    }
+
     #[tokio::test]
     async fn test_cancel_and_timeout_do_not_inject_assistant() {
         // Cancel and whole-turn timeout do NOT inject the placeholder: the
@@ -7039,6 +7099,11 @@ mod tests {
             assistant_count, 0,
             "timeout must not inject an assistant placeholder"
         );
+    }
+
+    #[test]
+    fn test_injected_assistant_marked_sent_107() {
+        test_injected_assistant_marked_sent();
     }
 
     #[tokio::test]
@@ -7156,6 +7221,11 @@ mod tests {
             Some("assistant"),
             "the tail stays assistant"
         );
+    }
+
+    #[test]
+    fn test_failure_injection_deduplicated_107() {
+        test_failure_injection_deduplicated();
     }
 
     #[tokio::test]
@@ -10042,6 +10112,11 @@ mod tests {
     }
 
     #[test]
+    fn test_child_context_sees_additional_dirs_232() {
+        test_child_context_sees_additional_dirs();
+    }
+
+    #[test]
     fn test_child_context_sees_additional_dirs() {
         // Contract 232 批2修订 (third-party review SB-7): the assertion
         // object is the context `child_context_for` COMPOSES — the old test
@@ -11272,6 +11347,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_auto_compaction_fires_in_turn_104() {
+        test_auto_compaction_fires_in_turn();
+    }
+
     #[tokio::test]
     async fn test_auto_compaction_fires_in_turn() {
         // An over-threshold session with a wired compactor: the turn start
@@ -11329,6 +11409,16 @@ mod tests {
             compaction_rounds, 1,
             "at most one compaction round per turn"
         );
+    }
+
+    #[test]
+    fn test_micro_compaction_fires_in_turn_114() {
+        test_micro_compaction_fires_in_turn();
+    }
+
+    #[test]
+    fn test_micro_compaction_fires_in_turn_111() {
+        test_micro_compaction_fires_in_turn();
     }
 
     #[tokio::test]
@@ -11853,6 +11943,11 @@ mod tests {
             .with_compactor(compactor, crate::compaction::FileState::default(), None),
             provider,
         )
+    }
+
+    #[test]
+    fn test_auto_compaction_preserves_unsent_user_prompt_115() {
+        test_auto_compaction_preserves_unsent_user_prompt();
     }
 
     #[tokio::test]
@@ -15698,6 +15793,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_hook_stdout_sanitized_before_injection_184() {
+        test_hook_stdout_sanitized_before_injection();
+    }
+
     #[tokio::test]
     async fn test_hook_stdout_sanitized_before_injection() {
         // Contract 033 2026-09-25 revision / AG-10 (spec 184): hook stdout
@@ -16285,6 +16385,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_hook_event_unreachable_set_matches_rejection_229() {
+        test_hook_event_unreachable_set_matches_rejection();
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "the 16-way EventKind synthesis is the point: every vocabulary name is proven to have (or lack) a dispatch face"
@@ -16568,6 +16673,11 @@ mod tests {
             seen.contains("bash"),
             "the matcher-scoped hook ran: {seen:?}"
         );
+    }
+
+    #[test]
+    fn test_hook_face_tool_covers_five_faces_structural_216() {
+        test_hook_face_tool_covers_five_faces_structural();
     }
 
     #[test]

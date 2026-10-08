@@ -35,32 +35,42 @@ estimate: 1d
 ## 完成条件
 
 场景: 工具载荷耗尽预算后最终文本与事件面一致（critical）
-  测试: test_tool_heavy_turn_final_matches_capped_events
+  测试:
+    过滤: test_tool_heavy_turn_final_matches_capped_events
+    层级: 单元
   假设 子代理先产出大参数工具调用（≥900 token 载荷）
   当 随后输出长文本答复并完成
   那么 注入的最终文本等于事件流中可见的截断 TextDelta 文本
   并且 事件流 TextDelta 与注入文本的组合 token 数 ≤ RESULT_TOKEN_CAP
 
 场景: 纯 tool 轮回落保留（097 授权形态）
-  测试: test_tool_only_turn_final_survives_independent_budget
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
   当 子代理全程无 TextDelta（纯工具轮）
   那么 最终文本经独立预算取自 child.messages() 最后 assistant 消息
   并且 结果非空
 
 场景: 文本部分计费不被回落覆盖
-  测试: test_partially_charged_final_not_refunded
+  测试:
+    过滤: test_partially_charged_final_not_refunded
+    层级: 单元
   假设 事件预算剩余 100 token
   当 子代理输出 400 token 最终文本
   那么 注入文本为截断后 400 字符（100 token）
   并且 不触发回落分支（child.messages() 全量不回读）
 
 场景: 组合 cap 反向实现捕获
-  测试: test_combined_parent_visible_within_cap
+  测试:
+    过滤: test_combined_parent_visible_within_cap
+    层级: 单元
   当 子代理工具轮 + 长文本答复的完整流程运行
   那么 事件流全部文本载荷与注入文本的总 token 数 ≤ RESULT_TOKEN_CAP
 
 场景: child 失败轮不产生回落注入（异常路径）
-  测试: test_child_failure_no_fallback_injection
+  测试:
+    过滤: test_child_failure_no_fallback_injection
+    层级: 单元
   假设 子代理首轮即失败（provider 错误）
   当 run_child 运行
   那么 返回 SubagentError

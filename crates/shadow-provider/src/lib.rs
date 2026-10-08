@@ -166,6 +166,11 @@ mod tests {
     use futures::StreamExt;
 
     #[test]
+    fn test_openai_stream_idle_timeout_default_216() {
+        test_openai_stream_idle_timeout_default();
+    }
+
+    #[test]
     fn test_openai_stream_idle_timeout_default() {
         // The config default is the crate-level shared constant: three
         // adapters, one value (contract 084; review 2026-09-25 PR-6 removed
@@ -300,6 +305,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_idle_timeout_family_95() {
+        test_idle_timeout_family();
+    }
+
+    #[test]
+    fn test_idle_timeout_family_91() {
+        test_idle_timeout_family();
+    }
+
     #[tokio::test]
     async fn test_idle_timeout_family() {
         // Family table (contract 084): every adapter's stream_chat tail goes
@@ -361,6 +376,11 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_timeout_family_guard_216() {
+        test_idle_timeout_family_guard();
+    }
+
+    #[test]
     fn test_idle_timeout_family_guard() {
         // Structural guard (contract 084): every adapter's stream_chat tail
         // wraps its SSE stream in the shared with_idle_timeout — a bare
@@ -406,6 +426,11 @@ mod tests {
         // excluded from shadow (contract 004 / REQ-SHADOW-007); the scan is
         // the ONE shared implementation (review 2026-09-25 PR-4).
         crate::test_support::assert_no_responses_api();
+    }
+
+    #[test]
+    fn test_all_adapters_serialize_system_90() {
+        test_all_adapters_serialize_system();
     }
 
     #[test]

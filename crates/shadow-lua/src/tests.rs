@@ -83,6 +83,11 @@ fn test_shadow_dot_whitelist_entry() {
 }
 
 #[test]
+fn test_direct_syscall_rejected_227() {
+    test_direct_syscall_rejected();
+}
+
+#[test]
 fn test_direct_syscall_rejected() {
     let (sandbox, _guard) = project_sandbox();
     let error = sandbox
@@ -188,6 +193,11 @@ fn test_call_enforces_deadline() {
     drop(guard);
 }
 
+#[test]
+fn test_lua_registers_tool_77() {
+    test_lua_registers_tool();
+}
+
 #[tokio::test]
 async fn test_lua_registers_tool() {
     let (sandbox, _guard) = project_sandbox();
@@ -284,6 +294,11 @@ fn assert_vendored_build() {
 }
 
 #[test]
+fn test_vendored_runtime_consistent_227() {
+    test_vendored_runtime_consistent();
+}
+
+#[test]
 fn test_vendored_runtime_consistent() {
     assert_vendored_build();
     let (sandbox, _guard) = project_sandbox();
@@ -295,6 +310,11 @@ fn test_vendored_runtime_consistent() {
         matches!(&version, mlua::Value::String(v) if v.to_string_lossy() == format!("Lua {LUA_VERSION}")),
         "Lua {LUA_VERSION} runtime: {version:?}"
     );
+}
+
+#[test]
+fn test_plugin_source_trust_tiering_77() {
+    test_plugin_source_trust_tiering();
 }
 
 #[test]

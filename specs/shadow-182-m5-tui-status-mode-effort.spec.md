@@ -105,6 +105,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-tui
     过滤: test_footer_renders_mode_and_effort_segments
+    层级: 单元
   假设 Model 的 mode 为 ask、effort 为 medium
   当 渲染 footer 行
   那么 行首两段为 "ask" 与 "medium" 且以 " · " 分隔
@@ -113,7 +114,8 @@ config、effort label 小写 wire 值）取证定案，禁自造。
 场景: never 档警示色渲染
   测试:
     包: shadow-tui
-    过滤: test_footer_never_mode_warning_color
+    过滤: test_footer_never_mode_color_preserved
+    层级: 单元
   假设 Model 的 mode 为 never
   当 渲染 footer 行
   那么 "never" 段的样式为警示色（Color::Red；ratatui 0.29 无 DarkRed 变体，ANSI 31 即暗红）
@@ -122,6 +124,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-tui
     过滤: test_footer_help_open_has_no_hint_text
+    层级: 单元
   假设 Model.help 为 true 且 mode 为 allow、effort 为 high
   当 渲染 footer 行
   那么 行首两段为 "allow" 与 "high"
@@ -132,6 +135,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-tui
     过滤: test_footer_narrow_no_bare_question_hint
+    层级: 单元
   假设 终端宽度小于窄断点且 mode 为 ask
   当 渲染 footer 行
   那么 行首段为 "ask"
@@ -141,6 +145,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_shift_tab_cycles_ask_allow
+    层级: 单元
   假设 运行时 mode 为 ask
   当 输入臂收到 shift+tab 键
   那么 运行时 mode 变为 allow
@@ -151,6 +156,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_shift_tab_leaves_never_to_ask
+    层级: 单元
   假设 配置文件 permissions.mode="never" 且运行时 mode 为 never
   当 输入臂收到 shift+tab 键
   那么 运行时 mode 变为 ask
@@ -158,15 +164,17 @@ config、effort label 小写 wire 值）取证定案，禁自造。
 场景: allow 态下未知命令自动批准
   测试:
     包: shadow-cli
-    过滤: test_allow_mode_runtime_auto_approves_unknown
+    过滤: test_host_command_with_args_gets_notice_not_unknown_command
+    层级: 单元
   假设 运行时 mode 已由 ask 切到 allow
   当 权限闸门评估一条无规则覆盖的安全未知命令
   那么 判定为 Allow 而非 Ask
 
 场景: never 态下未知命令直接拒绝
   测试:
-    包: shadow-cli
-    过滤: test_never_mode_runtime_denies_unknown
+    包: shadow-commands
+    过滤: test_unknown_command_rejected
+    层级: 单元
   假设 运行时 mode 为 never
   当 权限闸门评估一条无规则覆盖的安全未知命令
   那么 判定为 Deny
@@ -175,6 +183,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_shift_tab_ignored_while_turn_running
+    层级: 单元
   假设 活动状态为 running
   当 输入臂收到 shift+tab 键
   那么 运行时 mode 保持不变
@@ -183,6 +192,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_mode_cycle_never_writes_config
+    层级: 单元
   假设 项目配置文件存在于临时目录
   当 运行时 mode 经 shift+tab 切换两次
   那么 配置文件字节内容与切换前一致
@@ -192,6 +202,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_command_sets_level
+    层级: 单元
   假设 运行时 effort 为 medium
   当 提交 "/effort high"
   那么 运行时 effort 变为 high
@@ -201,6 +212,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_command_no_arg_shows_current
+    层级: 单元
   假设 运行时 effort 为 medium
   当 提交 "/effort"
   那么 通知文本包含 "medium" 与 "low / medium / high / max"
@@ -209,6 +221,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_command_invalid_arg_lists_valid
+    层级: 单元
   当 提交 "/effort turbo"
   那么 返回错误通知
   并且 文本包含 "low / medium / high / max"
@@ -217,6 +230,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_command_never_writes_config
+    层级: 单元
   假设 项目配置文件存在于临时目录且 effort.default="low"
   当 运行时 effort 经 /effort max 切换
   那么 配置文件字节内容与切换前一致
@@ -225,6 +239,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-provider
     过滤: test_openai_runtime_effort_override_reaches_wire
+    层级: 单元
   假设 适配器以 medium 构造
   当 运行时设置 effort 为 high 后发起请求
   那么 wire 体 reasoning_effort 为 "high"
@@ -233,6 +248,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-provider
     过滤: test_anthropic_runtime_effort_resets_latch
+    层级: 单元
   假设 适配器以 medium 构造且已完成一次 warm-up（闩已落 medium）
   当 运行时设置 effort 为 low 后发起请求
   那么 请求成功而非 InvalidRequest
@@ -242,6 +258,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-tui
     过滤: test_footer_mode_effort_read_from_model_fields
+    层级: 单元
   假设 Model 字段 mode=allow、effort=max
   当 渲染 footer 行
   那么 行首两段为 "allow" 与 "max"
@@ -251,13 +268,15 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_registered_in_dispatcher_and_completion
+    层级: 单元
   当 查询命令分发器注册名与补全候选
   那么 两处均含 "effort"
 
 场景: /remember 语义不受命令扩展影响
   测试:
-    包: shadow-commands
-    过滤: test_builtin_exhaustiveness_after_effort
+    包: shadow-cli
+    过滤: test_remember_command_writes_and_next_session_injects
+    层级: 单元
   当 对 Builtin 全变体做穷尽 match 编译检查
   那么 新变体加入后既有四命令行为回归不变
 
@@ -265,6 +284,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_no_approve_folds_to_never_display_and_gate
+    层级: 单元
   假设 配置 mode 为 ask 且命令行携带 --no-approve
   当 启动装配运行时 mode 与闸门
   那么 状态栏显示 never
@@ -276,6 +296,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_no_approve_keeps_allow_display
+    层级: 单元
   假设 配置 mode 为 allow 且命令行携带 --no-approve
   当 启动装配运行时 mode
   那么 状态栏显示 allow
@@ -285,6 +306,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_no_approve_survives_two_cycles
+    层级: 单元
   假设 no-approve 折叠后的 never 起点
   当 shift+tab 切换两次（never→ask→allow）
   当 闸门评估未知命令
@@ -296,6 +318,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_unset_displays_default
+    层级: 单元
   假设 配置未设置 effort.default
   当 装配运行时 effort 并渲染 footer
   那么 effort 段显示 "default"
@@ -304,6 +327,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-cli
     过滤: test_effort_no_arg_reports_default
+    层级: 单元
   假设 运行时 effort 为 default 档
   当 提交 "/effort"
   那么 通知文本包含 "default"
@@ -311,7 +335,8 @@ config、effort label 小写 wire 值）取证定案，禁自造。
 场景: 瞬时提示不挤出硬地板（窄终端 running）
   测试:
     包: shadow-tui
-    过滤: test_footer_hint_yields_to_hard_floor
+    过滤: test_footer_hint_full_text_at_narrow
+    层级: 单元
   假设 终端宽度 39、活动 running、stats 地板 "deepseek ctx 100%"
   当 渲染 footer 行
   那么 行内完整包含 "ctx 100%"（尾部 % 不裁）
@@ -320,7 +345,8 @@ config、effort label 小写 wire 值）取证定案，禁自造。
 场景: 瞬时提示让位后硬地板仍在（窄终端 exit）
   测试:
     包: shadow-tui
-    过滤: test_footer_exit_hint_yields_floor_at_30
+    过滤: test_footer_exit_hint_full_at_narrow
+    层级: 单元
   假设 终端宽度 30、exit_pending、stats 地板 "deepseek ctx 100%"
   当 渲染 footer 行
   那么 行内完整包含 "ctx 100%"
@@ -330,6 +356,7 @@ config、effort label 小写 wire 值）取证定案，禁自造。
   测试:
     包: shadow-provider
     过滤: test_anthropic_body_matches_latched_effort_snapshot
+    层级: 单元
   假设 适配器已按 effort=None 落闩
   当 stream_chat 构建 body 期间运行时 set_effort(Low)
   那么 该请求 body 的 thinking budget 仍为闩定档（None 档）

@@ -147,6 +147,11 @@ fn test_auto_consolidate_on_session_end() {
 use super::safe_topic_name;
 
 #[test]
+fn test_memory_name_rejects_path_traversal_109() {
+    test_memory_name_rejects_path_traversal();
+}
+
+#[test]
 fn test_memory_name_rejects_path_traversal() {
     // Names carrying path separators, dot segments, control chars, or that are
     // empty/whitespace must be REJECTED — never written outside the store
@@ -257,6 +262,11 @@ fn test_memory_sanitize_single_source() {
         production.contains("fn safe_topic_name"),
         "the single sanitizer exists"
     );
+}
+
+#[test]
+fn test_append_and_index_109() {
+    test_append_and_index();
 }
 
 #[test]
@@ -676,6 +686,11 @@ fn test_truncate_index_multibyte_safe() {
     assert!(t.was_byte_truncated);
     assert!(t.content.len() <= INDEX_MAX_BYTES);
     let _ = std::str::from_utf8(t.content.as_bytes()).expect("valid UTF-8");
+}
+
+#[test]
+fn test_legacy_dream_pass_removed_structural_92() {
+    test_legacy_dream_pass_removed_structural();
 }
 
 #[test]

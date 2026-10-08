@@ -39,7 +39,7 @@ interactive.rs refresh_stats 的 steady_state_hit_rate），但标签 "cache" �
 场景: 宽带呈现命中率（critical）
   标签: critical
   测试:
-    过滤: test_render_stats_drop_order_by_width
+    过滤: test_status_pane_shows_hit_rate
     层级: 单元
   假设 稳态命中率 99%
   当 宽带 footer 渲染

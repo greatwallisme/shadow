@@ -108,14 +108,17 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 
 场景: 摘要上限不挪用为会话输出上限（critical）
   标签: critical
-  测试: test_max_tokens_default_semantic_split
-  层级: 单元
+  测试:
+    过滤: test_max_tokens_default_semantic_split
+    层级: 单元
   假设 一个 `max_tokens` 为 None 的 ChatRequest（anthropic 面按 shadow-144 resolved 值解析）
   当 `build_body` 构造请求体并做结构检查
   那么 anthropic 生产段不存在 `unwrap_or(SUMMARY_*)` 形态且摘要 cap 与会话输出上限为两个独立来源
 
 场景: 显式 max_tokens 透传不变
-  测试: test_explicit_max_tokens_passthrough
+  测试:
+    过滤: test_explicit_max_tokens_passthrough
+    层级: 单元
   假设 一个 `max_tokens` 为 Some(1000) 的请求
   当 `build_body` 构造请求体
   那么 `body["max_tokens"]` 为 1000
@@ -123,7 +126,9 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 ### Rule: context-window-single-source — 窗口解析链单源
 
 场景: AgentLoop 与 Compactor 共享同一解析窗口
-  测试: test_resolved_window_single_source_guard
+  测试:
+    过滤: test_resolved_window_single_source_guard
+    层级: 守卫
   当 守卫扫描 context/compaction/agent 非测试源码与 capability 表
   那么 core 侧不存在窗口默认常量与独立窗口字面量、字面量仅存于 shadow-provider capability 表且两装配点同源
 
@@ -138,14 +143,15 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 ### Rule: dead-surface-removed — 死公共面清除
 
 场景: collect_final_text 不复存在
-  测试: test_collect_final_text_removed
-  层级: 单元
+  测试:
+    过滤: test_collect_final_text_removed
+    层级: 单元
   当 守卫扫描 shadow-core 源码
   那么 `collect_final_text` 符号不存在（生产与测试均无定义/引用）
 
 场景: subagent 结果面仍经 ResultBudget
   测试:
-    过滤: test_events_and_final_text_share_one_budget
+    过滤: test_event_text_capped_to_result_budget
     层级: 单元
   假设 026 修复后的预算守卫基线
   当 既有 ResultBudget 场景执行
@@ -155,19 +161,25 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 
 场景: message_start 缺 usage 的内容流报 MissingUsage（critical）
   标签: critical
-  测试: test_anthropic_missing_usage_guard
+  测试:
+    过滤: test_anthropic_missing_usage_guard
+    层级: 守卫
   假设 SSE 流含 message_start（无 usage 字段）+ text delta + message_stop
   当 流被消费完毕
   那么 终态产出 `ProviderError::MissingUsage`（020 诊断不缺轮）
 
 场景: 空流保持非流响应错误优先
-  测试: test_anthropic_empty_stream_badframe_first
+  测试:
+    过滤: test_anthropic_empty_stream_badframe_first
+    层级: 单元
   假设 SSE 流零 data 帧
   当 流被消费
   那么 错误为 BadFrame（"stream ended without any SSE data payload"）且不是 MissingUsage
 
 场景: 正常流 usage 存在零回归
-  测试: test_anthropic_usage_mapping
+  测试:
+    过滤: test_anthropic_usage_mapping
+    层级: 单元
   假设 M3 R2 修复后的标准流基线（message_start 携带 usage）
   当 既有 usage 场景执行
   那么 单 Usage 帧断言原样通过（守卫不误伤正常流）
@@ -176,19 +188,25 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 
 场景: 纯拉丁估算逐值零回归（critical）
   标签: critical
-  测试: test_estimate_tokens_ascii_unchanged
+  测试:
+    过滤: test_estimate_tokens_ascii_unchanged
+    层级: 单元
   假设 输入集合 {"hello world", "" + 长拉丁文本, "a"}
   当 `estimate_tokens` 执行
   那么 每项结果等于 chars/4 向上取整（与改造前逐值相等）
 
 场景: 纯 CJK 估算 1 char/token
-  测试: test_estimate_tokens_cjk_weighted
+  测试:
+    过滤: test_estimate_tokens_cjk_weighted
+    层级: 单元
   假设 输入为 100 个 CJK 表意字符
   当 `estimate_tokens` 执行
   那么 结果为 100（不是 25）
 
 场景: 混排文本分段加权
-  测试: test_estimate_tokens_mixed_script
+  测试:
+    过滤: test_estimate_tokens_mixed_script
+    层级: 单元
   假设 输入为 50 个拉丁字符 + 30 个 CJK 字符
   当 `estimate_tokens` 执行
   那么 结果为 ceil(50/4) + 30
@@ -197,13 +215,17 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 
 场景: thinking_delta 作为 Text 产出（critical）
   标签: critical
-  测试: test_anthropic_thinking_delta_text_passthrough
+  测试:
+    过滤: test_anthropic_thinking_delta_text_passthrough
+    层级: 单元
   假设 SSE 流含 content_block_start(type=thinking) + 两个 thinking_delta + content_block_stop + 后续 text_delta
   当 流被消费
   那么 thinking 増量按到达序产出 Text chunk 且后续 text delta 照常产出
 
 场景: signature_delta 不产出 chunk
-  测试: test_anthropic_signature_delta_silent
+  测试:
+    过滤: test_anthropic_signature_delta_silent
+    层级: 单元
   假设 SSE 流含 signature_delta 帧
   当 流被消费
   那么 不产生对应 chunk 且流正常结束

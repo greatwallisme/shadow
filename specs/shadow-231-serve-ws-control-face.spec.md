@@ -100,13 +100,17 @@ estimate: 3d
 
 
 场景: 非提交连接收到回合事件帧
-  测试: test_serve_second_connection_receives_turn_frames
+  测试:
+    过滤: test_serve_second_connection_receives_turn_frames
+    层级: 集成
   假设 两个连接共存且连接 B 未提交任何输入
   当 连接 A 提交提示词并驱动一回合
   那么 连接 B 收到该回合的事件帧（含 prompt 帧与 turn_completed 帧）且回合结束后收到 session_state 刷新帧
 
 场景: 慢连接落后不阻塞回合
-  测试: test_serve_slow_connection_lag_reports_gap
+  测试:
+    过滤: test_serve_slow_connection_lag_reports_gap
+    层级: 集成
   假设 一连接停止读取使其前向任务积压超过 broadcast 环容量
   当 另一连接驱动长回合产出超环容量的事件
   那么 回合不被慢连接阻塞且正常完成落盘，慢连接最终收到边界帧与会话状态重播
@@ -122,154 +126,204 @@ estimate: 3d
 ## 完成条件
 
 场景: cancel 帧中止在飞回合
-  测试: test_serve_cancel_frame_interrupts_turn
+  测试:
+    过滤: test_serve_cancel_frame_interrupts_turn
+    层级: 集成
   假设 会话有一回合在飞且无挂起
   当 客户端发送 {"type":"cancel"}
   那么 回合在 checkpoint 中止且客户端收到 interrupted 分类 error 帧与 turn_completed 帧
   并且 会话文件含该回合完整事件可 resume
 
 场景: cancel 幂等
-  测试: test_serve_cancel_when_idle_is_noop
+  测试:
+    过滤: test_serve_cancel_when_idle_is_noop
+    层级: 集成
   假设 无回合在飞
   当 客户端发送 {"type":"cancel"}
   那么 无错误帧、连接保持、会话状态零变化
 
 场景: cancel 释放在场提问挂起
-  测试: test_serve_cancel_resolves_parked_question_declined
+  测试:
+    过滤: test_serve_cancel_resolves_parked_question_declined
+    层级: 集成
   假设 回合停在 AskUserQuestion 提问挂起
   当 客户端发送 {"type":"cancel"}
   那么 提问按 QuestionOutcome::Declined 释放且回合中止且 turn_completed 落盘
 
 场景: 最后一条连接断开取消在飞回合
-  测试: test_serve_last_disconnect_cancels_inflight_turn
+  测试:
+    过滤: test_serve_last_disconnect_cancels_inflight_turn
+    层级: 集成
   假设 唯一连接有一回合在飞
   当 该连接断开
   那么 回合被取消、已产出事件与 turn_completed 落盘、会话文件完整
 
 场景: 多连接时任一断开不误杀
-  测试: test_serve_remaining_connection_keeps_turn
+  测试:
+    过滤: test_serve_remaining_connection_keeps_turn
+    层级: 集成
   假设 两个连接共存且回合在飞
   当 其中一条连接断开
   那么 回合继续跑完且存活连接照常收帧
 
 场景: 停机关闭连接不触发断开取消
-  测试: test_serve_shutdown_close_does_not_cancel_turn
+  测试:
+    过滤: test_serve_shutdown_close_does_not_cancel_turn
+    层级: 集成
   假设 shutting_down 标记已置且回合在飞
   当 服务停机关闭全部连接
   那么 不发取消、drain 等在飞回合收尾后退出（D-2=a 语义原样）
 
 场景: 运行中文本输入 mid-turn 注入
-  测试: test_serve_in_turn_text_injects_mid_turn
+  测试:
+    过滤: test_serve_in_turn_text_injects_mid_turn
+    层级: 集成
   假设 回合在飞
   当 客户端发送 {"type":"user_input","text":"转向提示"}
   那么 该文本经 QueuedPrompts 在回合下一次 provider 请求前注入且以 UserPrompt 事件落当前回合流
   并且 回合结束后不重复执行该文本
 
 场景: steer 帽满拒绝而非静默丢
-  测试: test_serve_steer_cap_full_rejects
+  测试:
+    过滤: test_serve_steer_cap_full_rejects
+    层级: 集成
   假设 QueuedPrompts 已满 32 行且回合在飞
   当 客户端发送 {"type":"user_input","text":"溢出行"}
   那么 客户端收到 busy 类错误帧且原行不入队
 
 场景: 运行中图片提交维持回合后排队
-  测试: test_serve_in_turn_image_submission_queues
+  测试:
+    过滤: test_serve_in_turn_image_submission_queues
+    层级: 集成
   假设 回合在飞
   当 客户端发送 {"type":"user_input_image","text":"带图","images":[]}
   那么 该提交在回合结束后按到达序执行（既有语义）
 
 场景: 审批挂起
-  测试: test_serve_approval_parks_turn
+  测试:
+    过滤: test_serve_approval_parks_turn
+    层级: 集成
   假设 serve 以 permission_mode=ask 装配且 ParkApprovalGate 在位且工具调用判定为 ask
   当 工具到达审批点
   那么 客户端收到 permission_request decision=ask 帧且回合挂起不执行工具
 
 场景: 审批放行
-  测试: test_serve_approval_allow_executes_tool
+  测试:
+    过滤: test_serve_approval_allow_executes_tool
+    层级: 集成
   假设 有一审批挂起
   当 客户端发送 {"type":"approval","allow":true}
   那么 工具执行且回合继续到 turn_completed
 
 场景: 审批拒绝
-  测试: test_serve_approval_deny_denies_tool
+  测试:
+    过滤: test_serve_approval_deny_denies_tool
+    层级: 集成
   假设 有一审批挂起
   当 客户端发送 {"type":"approval","allow":false}
   那么 工具不执行且 PermissionDenied 帧下发且回合以拒绝原因继续
 
 场景: 审批挂起中断连回退拒绝
-  测试: test_serve_approval_disconnect_falls_back_deny
+  测试:
+    过滤: test_serve_approval_disconnect_falls_back_deny
+    层级: 集成
   假设 有一审批挂起
   当 最后一条连接断开
   那么 门按 Approval::Deny 释放（绝不放行）且回合按断开取消语义收尾
 
 场景: 审批挂起中 cancel 回退拒绝
-  测试: test_serve_approval_cancel_falls_back_deny
+  测试:
+    过滤: test_serve_approval_cancel_falls_back_deny
+    层级: 集成
   假设 有一审批挂起
   当 客户端发送 {"type":"cancel"}
   那么 门按 Approval::Deny 释放且回合中止
 
 场景: 非 ask 模式不装门即时拒绝
-  测试: test_serve_non_ask_mode_denies_immediately
+  测试:
+    过滤: test_serve_non_ask_mode_denies_immediately
+    层级: 集成
   假设 serve 装配 permission_mode 非 ask
   当 ask 类调用到达
   那么 走 153 headless 即时 Deny、无挂起、无需 approval 帧
 
 <!-- lint-ack: bdd-implementation-detail-step — 两场景为资产字符串守卫（shadow-webui 既有测试形态），断言对象就是资产内的 UI 机制本身 -->
 场景: WebUI 停止态资产守卫
-  测试: test_app_js_stop_state_sends_cancel_frame
+  测试:
+    过滤: test_app_js_stop_state_sends_cancel_frame
+    层级: 单元
   假设 加载 app.js 资产
   当 检查发送按钮两态实现
   那么 turn_started 后按钮呈停止态且点击发送 cancel 帧、turn_completed 后归位发送态
 
 场景: WebUI 审批对话框资产守卫
-  测试: test_app_js_permission_dialog_sends_approval_frame
+  测试:
+    过滤: test_app_js_permission_dialog_sends_approval_frame
+    层级: 单元
   假设 加载 app.js 资产
   当 检查审批对话框实现
   那么 permission_request 帧触发对话框且两键分别发送 approval 帧 allow true 与 false
 
 场景: 连接建立下发会话状态摘要（在飞+挂起审批）
-  测试: test_serve_session_state_reports_inflight_and_pending_approval
+  测试:
+    过滤: test_serve_session_state_reports_inflight_and_pending_approval
+    层级: 集成
   假设 既有连接的会话回合在飞且 ParkApprovalGate 挂起
   当 新连接建立
   那么 首帧为 session_state 且 turn_in_flight=true 且 pending_approval 携工具名与被审文本
 
 场景: 空闲会话的状态摘要为空挂起
-  测试: test_serve_session_state_idle_reports_no_pending
+  测试:
+    过滤: test_serve_session_state_idle_reports_no_pending
+    层级: 集成
   假设 无回合在飞且无挂起
   当 新连接建立
   那么 首帧为 session_state 且 turn_in_flight=false 且 pending_approval 与 pending_question 均为 null
 
 场景: WebUI 会话状态恢复资产守卫
-  测试: test_app_js_session_state_restores_controls
+  测试:
+    过滤: test_app_js_session_state_restores_controls
+    层级: 单元
   假设 加载 app.js 资产
   当 检查 session_state 消费实现
   那么 前端据 turn_in_flight 置停止态、据 pending_approval 重建审批卡、据 pending_question 重开提问对话框
 
 场景: 完成帧后尾窗输入按回合执行
-  测试: test_serve_post_completion_input_runs_as_turn
+  测试:
+    过滤: test_serve_post_completion_input_runs_as_turn
+    层级: 集成
   假设 一回合已完成且 turn_completed 帧已转发、流尚未关闭
   当 客户端发送 user_input
   那么 该文本不进 steer 注入而是作为独立回合提交执行（2026-10-03 F-2 修订）
 
 场景: 摘要帧携带挂起提问载荷
-  测试: test_serve_session_state_reports_pending_question
+  测试:
+    过滤: test_serve_session_state_reports_pending_question
+    层级: 集成
   假设 既有连接的会话停在 AskUserQuestion 提问挂起
   当 新连接建立
   那么 首帧 session_state 的 pending_question 携 call_id 与 questions 数组（F-10）
 
 场景: 回合死亡释放幽灵挂起
-  测试: test_serve_turn_death_releases_ghost_parks
+  测试:
+    过滤: test_serve_turn_death_releases_ghost_parks
+    层级: 集成
   假设 一挂起未经理应答即随回合收尾遗留
   当 驱动任务收尾释放臂运行
   那么 审批按 Deny、提问按 Declined 清空槽位且摘要帧不再携带幽灵载荷（F-4）
 
 场景: 装配仅在 ask 模式安装审批门
-  测试: test_serve_assembly_arms_approval_gate_only_in_ask_mode
+  测试:
+    过滤: test_serve_assembly_arms_approval_gate_only_in_ask_mode
+    层级: 单元
   假设 审查 shadow-cli serve 装配源
   当 检查审批门安装点
   那么 with_approval 仅在 mode=="ask" 分支且同一 Arc 供出 ServeState（F-5 结构守卫）
 
 场景: 装配接线 steer 注入源
-  测试: test_serve_assembly_wires_steer_source_into_loop
+  测试:
+    过滤: test_serve_assembly_wires_steer_source_into_loop
+    层级: 单元
   假设 审查 shadow-cli serve 装配源
   当 检查 queued_prompt_source 装配点
   那么 闭包携 QueuedPrompts 句柄 drain 注入并逐行喂 note_user_prompt（F-6/F-14 结构守卫）

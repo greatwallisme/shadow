@@ -307,6 +307,11 @@ mod tests {
     }
 
     #[test]
+    fn test_backoff_is_permanent_client_error_verdicts_108() {
+        test_backoff_is_permanent_client_error_verdicts();
+    }
+
+    #[test]
     fn test_backoff_is_permanent_client_error_verdicts() {
         // The single-source predicate's verdict table (contract 108): auth /
         // invalid request / 4xx upstream / typed prompt-too-long are permanent

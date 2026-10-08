@@ -632,6 +632,11 @@ async fn test_webui_remote_drive() {
 
 // --- Contract 162 Rule: real-driver ---
 
+#[test]
+fn test_serve_ws_message_drives_real_turn_162() {
+    test_serve_ws_message_drives_real_turn();
+}
+
 #[tokio::test]
 async fn test_serve_ws_message_drives_real_turn() {
     // A WS user message drives a REAL scripted turn: the frames are the
@@ -1851,6 +1856,11 @@ fn test_serve_assembly_applies_prompt_layers_structural() {
 }
 
 // --- Contract 029/031: auth + protocol behavior ---
+
+#[test]
+fn test_unauthenticated_handshake_rejected_162() {
+    test_unauthenticated_handshake_rejected();
+}
 
 #[tokio::test]
 async fn test_unauthenticated_handshake_rejected() {

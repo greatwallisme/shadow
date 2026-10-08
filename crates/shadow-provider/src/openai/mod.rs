@@ -931,6 +931,11 @@ mod tests {
     }
 
     #[test]
+    fn test_effort_level_mapping_135() {
+        test_effort_level_mapping();
+    }
+
+    #[test]
     fn test_effort_level_mapping() {
         let provider = provider_at("http://127.0.0.1:1".to_owned());
         let body = provider.build_body(&mock_request());
@@ -1025,6 +1030,16 @@ mod tests {
         );
         assert!(plain_body.get("thinking").is_none());
         assert_ne!(thinking_body, plain_body);
+    }
+
+    #[test]
+    fn test_openai_429_retries_with_backoff_95() {
+        test_openai_429_retries_with_backoff();
+    }
+
+    #[test]
+    fn test_openai_429_retries_with_backoff_91() {
+        test_openai_429_retries_with_backoff();
     }
 
     #[tokio::test]
@@ -1142,6 +1157,11 @@ mod tests {
             !provider.breaker_is_open(),
             "auth/404 never open the capacity circuit"
         );
+    }
+
+    #[test]
+    fn test_openai_effort_max_maps_to_high_84() {
+        test_openai_effort_max_maps_to_high();
     }
 
     #[test]

@@ -69,49 +69,65 @@ run_child 的注入克隆：注入报告维持 208 上限，记录面收全量�
 ## 完成条件
 
 场景: 记录面参数全量
-  测试: test_payload_exhaustion_keeps_arguments_full
+  测试:
+    过滤: test_payload_exhaustion_keeps_arguments_full
+    层级: 单元
   假设 子代理首轮产出超载荷预算的大结果、其后轮请求 bash 工具调用
   当 载荷钱包耗尽后的轮次产出事件
   那么 记录面事件流中其后每条 ToolCall `arguments` 与发射逐字节一致且不为 null
 
 场景: 记录面结果文本全量
-  测试: test_payload_exhaustion_keeps_arguments_full
+  测试:
+    过滤: test_payload_exhaustion_keeps_arguments_full
+    层级: 单元
   假设 同一超载荷预算运行
   当 载荷钱包耗尽后产出 ToolResult
   那么 记录面事件流中 Inline 文本全量保留且不为空串
 
 场景: 注入报告有界且带标记
-  测试: test_truncation_marker_report_sourced_records_full
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
   当 文本投影计费与标记追加执行
   那么 注入报告以截断标记结尾且 `capped_final_text` 与标记逐字节同源且记录面保存全量文本
 
 场景: 预算内双面一致回归
-  测试: test_final_text_derived_from_capped_events_not_double_charged
+  测试:
+    过滤: test_final_text_derived_from_capped_events_not_double_charged
+    层级: 单元
   假设 子代理文本在文本预算内
   当 文本投影计费执行
   那么 记录面文本与注入报告逐字节一致且无截断标记
 
 场景: 预算在文本投影单点计费
-  测试: test_tail_budget_charge_is_single_sited
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
   假设 run_child 持有共享 TailBudgets（二次修订：零拷贝文本投影）
   当 扫描生产代码的计费调用面
   那么 投影计费点恰一处、零拷贝擦除原语定义恰一处且 `charge_tail_budgets` 不复存在
 
 场景: 发射锚计费面结构性移除
-  测试: test_tail_budget_charge_is_single_sited
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
   假设 `emit_event` 发射锚生产源码
   当 扫描发射锚路径
   那么 `with_tail_budgets` 与 `tail_budgets` 字段在生产源码零匹配且父循环无裁剪分支
 
 场景: 工具载荷回落面上限不放大
-  测试: test_payload_budget_still_caps_1000
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
   假设 无文本事件、仅大 ToolResult::Inline 载荷
   当 回落聚合执行
   那么 记录面保存全量载荷文本且回落产物仍在 RESULT_TOKEN_CAP 预算内
 
 场景: 纯 tool 轮回落回归
-  测试: test_tool_only_turn_final_survives_independent_budget
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
   假设 子代理仅产出工具载荷无文本
   当 聚合回落执行
   那么 最终文本来自独立预算聚合（原语义原样）

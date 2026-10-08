@@ -44,25 +44,33 @@ WebUI 断线自动重连（app.js 指数退避）后新连接重发 seq 1..N—�
 ## 完成条件
 
 场景: 重连后 seq 不重号（critical）
-  测试: test_ws_reconnect_seq_continues
+  测试:
+    过滤: test_ws_reconnect_seq_continues
+    层级: 集成
   假设 连接 1 收到 seq 1..3 后断开
   当 客户端重连（连接 2）
   那么 连接 2 首帧 seq 为 4（不重复 1..3）
   并且 两连接事件 seq 全集无重复
 
 场景: 错误帧同用会话序
-  测试: test_ws_error_frame_session_seq
+  测试:
+    过滤: test_ws_error_frame_session_seq
+    层级: 集成
   假设 连接 2 已收到若干正常帧
   当 连接 2 收到非法帧触发 emit_error
   那么 错误帧 seq 取自会话计数器（与正常帧连续，不重置）
 
 场景: 结构守卫（无局部计数器）
-  测试: test_ws_seq_session_level_guard
+  测试:
+    过滤: test_ws_seq_session_level_guard
+    层级: 集成
   当 检查 ws_session 生产代码
   那么 seq 不在此函数内初始化（取自会话状态）
 
 场景: 单连接语义零回归
-  测试: test_ws_single_connection_seq_monotonic
+  测试:
+    过滤: test_ws_single_connection_seq_monotonic
+    层级: 集成
   当 单连接内连续帧（既有场景 `test_ws_single_connection_seq_monotonic`、
       `test_ws_invalid_frame_errors_then_close` 原样通过）
   那么 seq 单调递增

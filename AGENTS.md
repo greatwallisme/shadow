@@ -20,7 +20,7 @@ cargo clippy --workspace --all-targets        # 零警告是硬性标准（pedan
 cargo fmt                                     # 提交前必跑
 cargo test -p shadow-cli --test cli_contract  # 改 CLI 表面后必跑（冻结表面回归）
 agent-spec lint --min-score 0.7 specs/shadow-*.spec.md        # project.spec.md 无场景，排除属正常
-agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # 跨 crate 用 --code .
+agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md
 ```
 
 - 信任门陷阱：`SHADOW_TRUST_PROJECT` 会被 spawn 的子进程继承，trust 语义集成测试（默认未受信）必须显式 `env_remove`，否则产生机器相关假失败
@@ -43,7 +43,7 @@ agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # �
 ## 合约工作流（先文档后代码）
 
 - 每个功能对应 `specs/shadow-NNN-*.spec.md` 合约；**动合约代码前先读其 `边界` 区，「禁止做」是绝对规则**
-- 改动合约代码后必须重跑 `agent-spec lifecycle --code <crate-dir> specs/<对应 spec>` 验证再提交
+- 改动合约代码后必须重跑 `agent-spec lifecycle --code . specs/<对应 spec>` 验证再提交（跨 crate 合约必须 `--code .`，单 crate 射程会漏测）
 - CLI 改 flags/子命令语义 → 同步 `shadow-contract/src/cli.rs` 冻结快照；provider 上游 API 变更 → 同步 `shadow-contract/src/upstream.rs` 基线
 - 需求追溯：`knowledge/requirements/req-*.md`（KLL/EARS），`agent-spec trace <req-id>` 可查链路
 - 配置样例 `shadow.toml.example` 与本地 `shadow.toml` 保持字节镜像（前者入库，后者 gitignore）

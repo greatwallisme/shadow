@@ -124,117 +124,155 @@ Full 剖面全部装配路径逐字节不变。
 ## 完成条件
 
 场景: Minimal 指令发现短路
-  测试: test_minimal_short_circuits_instruction_discovery
+  测试:
+    过滤: test_minimal_short_circuits_instruction_discovery
+    层级: 单元
   假设 Minimal 剖面且项目夹具含 .shadow 指令文件与 AGENTS.md
   当 `shadow-cli/src/run.rs` 装配层的会话装配完成
   那么 discover_project_context 返回空层且 InstructionLoader 零构造
 
 场景: Minimal 记忆全链禁用
-  测试: test_minimal_disables_memory_pipeline
+  测试:
+    过滤: test_minimal_disables_memory_pipeline
+    层级: 单元
   假设 Minimal 剖面且 .shadow/memory 存在已有记忆文件
   当 会话运行多回合后收集事件流
   那么 memory resolver 返回禁用语义、MemoryRecallInjected 与 DreamStarted/DreamFinished 零产出、记忆文件零改动
 
 场景: Minimal skills 层空且补全菜单技能区空
-  测试: test_minimal_empty_skills_layer_completion_empty
+  测试:
+    过滤: test_minimal_empty_skills_layer_completion_empty
+    层级: 单元
   假设 Minimal 剖面且项目含 .shadow/skills 技能
   当 会话装配完成并展开补全菜单
   那么 `skills_layer_with_diagnostics` 层文本为空、SkillLoader 零调用且补全菜单技能区零条目
 
 场景: Minimal 命令面按剖面过滤被禁功能域
-  测试: test_minimal_command_surface_filtered
+  测试:
+    过滤: test_minimal_command_surface_filtered
+    层级: 单元
   假设 Minimal 剖面会话展开补全菜单
   当 列出全部斜杠条目
   那么 不含 /dream、/remember、/mcp 且命令面按剖面过滤经 HOST_SLASH_TABLE 与 Builtin 注册面的 StartupProfile 单点过滤生效
   并且 含保留集 /status /help /compact /effort /rewind /clear /resume /exit
 
 场景: Minimal 硬敲被禁命令报未知命令
-  测试: test_minimal_disabled_commands_dispatch_unknown
+  测试:
+    过滤: test_minimal_disabled_commands_dispatch_unknown
+    层级: 单元
   假设 Minimal 会话分别提交 /dream、/remember、/mcp
   当 dispatch 逐条执行
   那么 三条均报与未注册命令一致的未知命令错误、记忆零读写、零 MCP 进程
 
 场景: Full 命令面全量不变
-  测试: test_full_profile_command_surface_intact
+  测试:
+    过滤: test_full_profile_command_surface_intact
+    层级: 单元
   假设 Full 剖面会话展开补全菜单并提交 /dream /remember /mcp
   当 对比命令条目集与命令执行路径
   那么 与现状基线快照逐字节相同且三条命令照常可达
 
 场景: 会话内 resume 不改命令面裁决
-  测试: test_resume_swap_keeps_command_face_on_boot_profile
+  测试:
+    过滤: test_resume_swap_keeps_command_face_on_boot_profile
+    层级: 单元
   假设 命令面剖面与状态栏 marker 刻意相左（双向）
   当 提交 /remember
   那么 Minimal 面报未知命令、Full 面跑真实臂（None recaller 报禁用文本），两向均不出现成功形假回执
 
 场景: Minimal agents 目录跳过且子代理不可派生
-  测试: test_minimal_skips_agent_dirs_no_subagent
+  测试:
+    过滤: test_minimal_skips_agent_dirs_no_subagent
+    层级: 单元
   假设 Minimal 剖面且项目含 .shadow/agents 自定义代理
   当 会话装配完成且模型发起 task 工具调用
   那么 `AgentLoader` 目录源零加载、task 零注册且派生请求报未知工具错误
 
 场景: Minimal hooks 零注册
-  测试: test_minimal_hooks_disabled_all
+  测试:
+    过滤: test_minimal_hooks_disabled_all
+    层级: 单元
   假设 Minimal 剖面且 shadow.toml 配置了 hooks
   当 hooks_from_config 组装完成
   那么 disable_all(true) 生效且任一 HookEvent 派发零执行
 
 场景: Minimal MCP 零装配
-  测试: test_minimal_skips_mcp_wiring
+  测试:
+    过滤: test_minimal_skips_mcp_wiring
+    层级: 单元
   假设 Minimal 剖面且 shadow.toml 配置了 [mcp.servers]
   当 会话装配完成
   那么 start_mcp_background_wiring 零调用、MCP 进程零 spawn、工具清单无 MCP 工具且无提示词重组合
 
 场景: Minimal LSP 零装配
-  测试: test_minimal_skips_lsp_faces
+  测试:
+    过滤: test_minimal_skips_lsp_faces
+    层级: 单元
   假设 Minimal 剖面且 shadow.toml 配置了 [lsp.servers]
   当 会话装配完成
   那么 attach_lsp_faces 零调用、LSP server 进程零 spawn 且 LspDiagnosticsInjected 零产出
 
 场景: Minimal Lua 视同关闭
-  测试: test_minimal_treats_experimental_lua_off
+  测试:
+    过滤: test_minimal_treats_experimental_lua_off
+    层级: 单元
   假设 Minimal 剖面且 experimental_lua flag 为开
   当 工具注册表装配完成
   那么 无 Lua 工具注册
 
 场景: Minimal 凭据 env 链存活（keyring 已退役）
-  测试: test_minimal_skips_keyring_env_chain_works
+  测试:
+    过滤: test_minimal_skips_keyring_env_chain_works
+    层级: 单元
   假设 Minimal 剖面且 provider 凭据经环境变量提供
   当 会话装配并发起一轮 provider 请求
   那么 请求按 env 凭据正常发出（keyring 来源已退役，无槽位可读取）
 
 场景: Minimal 缺凭据时启动期显式报错
-  测试: test_minimal_missing_credentials_error_explicit
+  测试:
+    过滤: test_minimal_missing_credentials_error_explicit
+    层级: 单元
   假设 Minimal 剖面且环境变量与配置键均无凭据
   当 会话装配请求 provider 凭据
   那么 报凭据缺失显式错误（启动期，措辞不含 keyring）且 Full 剖面保持延迟到请求时
 
 场景: Minimal 后台预取不启动
-  测试: test_minimal_skips_background_prefetch
+  测试:
+    过滤: test_minimal_skips_background_prefetch
+    层级: 单元
   假设 Minimal 剖面会话启动
   当 启动期后台任务清点完成
   那么 title 生成与配置热重载 watcher 两任务零启动
 
 场景: Minimal 下 /compact 照常工作
-  测试: test_minimal_compact_works
+  测试:
+    过滤: test_minimal_compact_works
+    层级: 单元
   假设 Minimal 会话已有可压缩历史
   当 执行 /compact
   那么 压缩完成且 summary 按现有 027 语义落盘；auto-compact 与 partial-compact（198-201）走同一保留路径
 
 场景: 压缩后重组沿用 Minimal 剖面
-  测试: test_post_compact_reassembly_keeps_minimal
+  测试:
+    过滤: test_post_compact_reassembly_keeps_minimal
+    层级: 单元
   假设 Minimal 会话完成一次压缩
   当 压缩后重组系统提示词
   那么 重组输出仍为 baseline-minimal + CWD/Date 形态且发现器零调用
 
 场景: Minimal 与 untrusted Full 的发现差异面
-  测试: test_minimal_trusted_equals_untrusted_layers
+  测试:
+    过滤: test_minimal_trusted_equals_untrusted_layers
+    层级: 单元
   假设 同一 trusted 项目夹具分别以 Minimal 与 untrusted Full 装配
   当 对比两者发现层文本
   那么 Minimal trusted 与 untrusted Full 的发现层均为空文本
   <!-- lint-ack: verification-metadata-suggestion — 双夹具内存装配对比，替身不适用 -->
 
 场景: Full 剖面四装配路径行为不变
-  测试: test_full_profile_four_assembly_paths_intact
+  测试:
+    过滤: test_full_profile_four_assembly_paths_intact
+    层级: 单元
   假设 同一项目夹具以 Full 剖面装配且配置了 hooks/mcp/lsp/memory
   当 装配完成
   那么 hooks 注册、MCP 连接、LSP 装配、记忆装配四路径与现状基线快照逐字节相同

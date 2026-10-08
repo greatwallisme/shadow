@@ -54,59 +54,77 @@ high，max 直接生效（服务端不映射）；思考开关默认 enabled。
 
 ### Rule: deepseek-effort-wire — DeepSeek 原样分档
 场景: 显式 max 原样上线
-  测试: test_deepseek_effort_wire_levels
+  测试:
+    过滤: test_deepseek_effort_wire_levels
+    层级: 单元
   假设 DeepSeekConfig effort 为 Some(Max)
   当 构建 /chat/completions 请求体
   那么 reasoning_effort 为 "max"（不钳制）
 
 场景: 未配置不上线
-  测试: test_deepseek_effort_absent_by_default
+  测试:
+    过滤: test_deepseek_effort_absent_by_default
+    层级: 单元
   假设 DeepSeekConfig effort 为 None
   当 构建请求体
   那么 请求体不含 reasoning_effort 键
 
 ### Rule: anthropic-budget-ladder — budget 分档表驱动
 场景: 四档加 None 全表断言
-  测试: test_anthropic_thinking_budget_effort_ladder
+  测试:
+    过滤: test_anthropic_thinking_budget_effort_ladder
+    层级: 单元
   假设 AnthropicConfig.effort 分别为 None/Low/Medium/High/Max 且 thinking enabled
   当 构建请求体（默认 max_tokens=20000）
   那么 budget_tokens 分别为 10000/4096/10000/16384/19999（Max 按 138 钳到 max_tokens-1）
 
 场景: effort 不单独触发 thinking
-  测试: test_anthropic_effort_alone_does_not_enable_thinking
+  测试:
+    过滤: test_anthropic_effort_alone_does_not_enable_thinking
+    层级: 单元
   假设 AnthropicConfig thinking false 且 effort Some(High)
   当 构建请求体
   那么 请求体不含 thinking 键
 
 场景: effort 翻转仍被 latch 拒绝
-  测试: test_effort_latch_flip_rejected
+  测试:
+    过滤: test_effort_latch_flip_rejected
+    层级: 单元
   假设 首请求已 latch 某 effort 配置
   当 后续请求携带不同 effort
   那么 返回 InvalidRequest 拒绝
 
 ### Rule: openai-clamp-regression — OpenAI 既有钳制纪律不回归
 场景: max 仍钳为 high
-  测试: test_effort_level_mapping
+  测试:
+    过滤: test_effort_level_mapping
+    层级: 单元
   假设 OpenAIProviderConfig effort 分别为 High 与 Max
   当 构建请求体
   那么 High wire 为 "high" 且 Max 亦钳为 "high"
 
 ### Rule: resolve-single-source — 解析单源与硬失败
 场景: 合法档位解析
-  测试: test_resolve_effort_levels
+  测试:
+    过滤: test_resolve_effort_levels
+    层级: 单元
   假设 effort.default 分别为 low/high/max
   当 resolve_effort 解析
   那么 分别得 Some(Low)/Some(High)/Some(Max)
   并且 显式 medium 亦解析为 None（与未配置等价）
 
 场景: 未配置得 None
-  测试: test_resolve_effort_unset_is_none
+  测试:
+    过滤: test_resolve_effort_unset_is_none
+    层级: 单元
   假设 配置不含 effort.default
   当 resolve_effort 解析
   那么 得 None
 
 场景: 非法值启动失败
-  测试: test_build_provider_rejects_invalid_effort
+  测试:
+    过滤: test_build_provider_rejects_invalid_effort
+    层级: 单元
   假设 effort.default 为 "ultra"
   当 build_provider 构建 deepseek
   那么 返回 Err 且信息含 "effort"

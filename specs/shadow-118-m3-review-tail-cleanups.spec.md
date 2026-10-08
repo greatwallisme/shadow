@@ -39,31 +39,41 @@ estimate: 0.5d
 ## 完成条件
 
 场景: micro 触发后 last_assistant_at 重置（critical）
-  测试: test_micro_compaction_resets_idle_clock
+  测试:
+    过滤: test_micro_compaction_resets_idle_clock
+    层级: 单元
   假设 micro 触发后再次长空闲
   当 下一轮运行
   那么 不因旧时间戳冗余触发 micro（last_assistant_at 已更新）
 
 场景: harness context 与执行一致
-  测试: test_sdk_harness_context_matches_execution
+  测试:
+    过滤: test_sdk_harness_context_matches_execution
+    层级: 单元
   当 构建 AgentHarness
   那么 context() 的 subagent 字段为 Some（持有装配后的执行 context）
 
 场景: resume file_state 数据源单次加载
-  测试: test_resume_attach_uses_loaded_events
+  测试:
+    过滤: test_resume_attach_uses_loaded_events
+    层级: 单元
   当 检查 run.rs 的 attach 调用
   那么 传入 resolve_session 已加载的事件（无二次 store.load）
 
 场景: file_state 去重确定性
-  测试: test_file_state_from_events_dedup_deterministic
+  测试:
+    过滤: test_file_state_from_events_dedup_deterministic
+    层级: 单元
   当 事件含重复 spilled 路径
   那么 read 列表去重且排序稳定
 
-场景: DreamPass 非法名不部分写（异常路径）
-  测试: test_dream_pass_validate_before_write
-  假设 consolidated 含 [good-a, bad-name]
-  当 运行 dream pass（既有场景 `test_auto_compaction_fires_in_turn`、`test_sdk_harness_wires_runtime_capabilities`、`test_append_same_topic_dedups_index`、`test_memory_dream_phase_sanitizes_names_too` 原样通过）
-  那么 返回 InvalidName 且 good-a.md 未落盘（先校验后写）
+场景: settle 非法名不部分写（异常路径；2026-10-07 M1.2 改绑）
+  测试:
+    过滤: test_dream_settle_refused_file_kept_and_diagnosed
+    层级: 单元
+  假设 LLM pass 产出含无法 safe_topic_name 校验的主题（原 DreamPass 载体随 180 退役）
+  当 settle 后置步执行校验
+  那么 拒绝文件保留在磁盘不索引且一文件一诊断（先校验后写不变量迁移面）
 
 > **2026-09-02 修订注记（shadow-180）**：纯代码 DreamPass 随 dream LLM 反思
 > 升级退役后，「先校验后写」不变量迁移到 LLM pass 的确定性 settle 后置步

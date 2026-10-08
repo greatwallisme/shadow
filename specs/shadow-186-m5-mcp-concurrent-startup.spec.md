@@ -246,23 +246,28 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 报告列表的 server 顺序与声明序一致
 
 场景: 并发上限为 4（第五个 server 等待许可）
-  测试: test_mcp_connect_semaphore_caps_concurrency
+  测试:
+    过滤: test_mcp_connect_semaphore_caps_concurrency
+    层级: 集成
   假设 五个 mock server 同时开始握手
   当 握手进行中
   那么 任意时刻同时在握手的 server 数不超过 4
   并且 全部五个最终完成握手
 
 场景: 单 server 失败不阻塞其它 server（并发下逐个降级）
-  测试: test_concurrent_wiring_degrades_failed_server_only
+  测试:
+    过滤: test_concurrent_wiring_degrades_failed_server_only
+    层级: 集成
   假设 三个 mock server 其中 s2 启动即失败
   当 并发接线完成
   那么 s1 与 s3 的工具注册成功
   并且 s2 出现在 failed 列表且不产生报告
 
 场景: 握手排队计入连接预算
-  测试: test_handshake_queue_wait_bounded_by_connect_budget
-  层级: 集成
-  替身: mock stdio MCP server（握手延迟与排队位可编程）
+  测试:
+    过滤: test_handshake_queue_wait_bounded_by_connect_budget
+    层级: 集成
+    替身: mock stdio MCP server（握手延迟与排队位可编程）
   假设 五台 server 声明（限流 4）且第 5 台在最坏排队位
   当 全部握手执行
   那么 第 5 台在 connect_timeout 预算内得到确定结果（成功或超时）
@@ -270,13 +275,17 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 第 5 台总耗时不超过 1.5 倍 connect_timeout（单一 deadline，区分 1 倍与 2 倍，2026-09-27 修订）
 
 场景: remove 剥离项目层声明
-  测试: test_mcp_remove_strips_project_declaration
+  测试:
+    过滤: test_mcp_remove_strips_project_declaration
+    层级: 集成
   假设 add 已把 server 声明写入项目层 shadow.toml
   当 `shadow mcp remove <name>` 执行
   那么 目录条目与声明同删且再次 add 成功（声明在 global 层时保留并提示）
 
 场景: add env 缺等号警告
-  测试: test_mcp_add_env_missing_equals_warns
+  测试:
+    过滤: test_mcp_add_env_missing_equals_warns
+    层级: 集成
   假设 `--env` 携带 `KEY`（无 `=`）与 `K2=V2`
   当 add 执行
   那么 stderr 警告点名 `KEY` 被弃且 `K2=V2` 照常生效
@@ -284,16 +293,19 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 ### 规则: interactive-first-frame — interactive 首帧不等 MCP
 
 场景: 首帧先于 MCP 就绪渲染
-  测试: test_interactive_first_frame_precedes_mcp_ready
-  层级: 集成
-  替身: mock stdio MCP server（握手延迟可编程）
+  测试:
+    过滤: test_interactive_first_frame_precedes_mcp_ready
+    层级: 集成
+    替身: mock stdio MCP server（握手延迟可编程）
   假设 一个握手需 500ms 的 mock server 已声明
   当 interactive 会话启动
   那么 首帧（提示符可交互）在 MCP 握手完成前渲染
   并且 首帧耗时与无 MCP 基线的差小于 200ms
 
 场景: 就绪 server 迟到注册并提示
-  测试: test_late_mcp_registration_notice_and_toolset_rebuild
+  测试:
+    过滤: test_late_mcp_registration_notice_and_toolset_rebuild
+    层级: 单元
   假设 MCP 握手在首帧后完成
   当 wiring 臂消费就绪报告
   那么 该 server 工具进入 registry 且下一请求工具表包含它们
@@ -301,14 +313,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 系统提示词经 toolset_changed_rebuild 重建（schema 缓存被清）
 
 场景: 首回合抢在 MCP 就绪前发出
-  测试: test_first_turn_without_mcp_tools_still_completes
+  测试:
+    过滤: test_first_turn_without_mcp_tools_still_completes
+    层级: 单元
   假设 用户在 MCP 就绪前提交首回合
   当 该回合执行
   那么 回合正常完成且不因工具缺席报错
   并且 就绪后的下一回合工具表包含 MCP 工具
 
 场景: 后台接线失败在 timeline 可见
-  测试: test_background_mcp_failure_lands_on_timeline
+  测试:
+    过滤: test_background_mcp_failure_lands_on_timeline
+    层级: 单元
   假设 声明的 server 握手即失败
   当 wiring 臂消费失败报告
   那么 timeline 出现 mcp `<name>` failed 通知
@@ -316,28 +332,36 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 失败明细不经 stderr 直写（alternate screen phantom-row 纪律）
 
 场景: 全命中落地零重建
-  测试: test_catalog_all_hit_landing_skips_rebuild
+  测试:
+    过滤: test_catalog_all_hit_landing_skips_rebuild
+    层级: 单元
   假设 全部声明 server 目录命中（工具 T0 已在表）
   当 wiring 臂消费握手结果
   那么 schema memo 保持有效（不发生 toolset_changed_rebuild）
   并且 timeline 无 ready 通知
 
 场景: 部分命中只对真实新注册重建
-  测试: test_partial_catalog_hit_rebuilds_only_on_new_registration
+  测试:
+    过滤: test_partial_catalog_hit_rebuilds_only_on_new_registration
+    层级: 单元
   假设 两台声明 server 一台目录命中一台 miss 且握手成功
   当 wiring 臂消费握手结果
   那么 miss server 工具经注册进表且发生一次 toolset_changed_rebuild
   并且 timeline 仅对 miss server 出现 ready 通知
 
 场景: wiring 臂在装配层未就绪时安全降级
-  测试: test_wiring_arm_degrades_when_layers_unfilled
+  测试:
+    过滤: test_wiring_arm_degrades_when_layers_unfilled
+    层级: 单元
   假设 wiring 臂触发时装配层快照尚未填充
   当 臂体执行
   那么 跳过 prompt 重建且 timeline 出现说明性 notice
   并且 不 panic、事件循环继续
 
 场景: /mcp 面板在 wiring 未落地时显示连接中状态
-  测试: test_mcp_panel_shows_connecting_before_landing
+  测试:
+    过滤: test_mcp_panel_shows_connecting_before_landing
+    层级: 单元
   假设 声明了两台 server 且握手未完成
   当 首帧后落地前执行 /mcp
   那么 面板显示 connecting 提示（含声明数）
@@ -346,7 +370,9 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 ### 规则: entry-semantic-parity — run/rpc/serve 语义不变
 
 场景: run 入口等待全部 MCP 就绪后再首请求
-  测试: test_run_entry_awaits_all_mcp_before_first_request
+  测试:
+    过滤: test_run_entry_awaits_all_mcp_before_first_request
+    层级: 集成
   假设 两个 mock server 声明且握手需数百毫秒
   当 run 一次性执行
   那么 首请求的工具表已包含全部 MCP 工具
@@ -363,14 +389,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 ### 规则: registry-internal-mutability — ToolRegistry 内建可变性
 
 场景: 共享 Arc 下迟到注册可见
-  测试: test_registry_late_registration_visible_through_shared_arc
+  测试:
+    过滤: test_registry_late_registration_visible_through_shared_arc
+    层级: 单元
   假设 ToolRegistry 已包装进 Arc 并被多方共享
   当 通过内部写锁注册新工具
   那么 所有共享方立即可 get 到该工具
   并且 schema 序保持注册序
 
 场景: 既有 get 调用面迁移后行为等价
-  测试: test_registry_get_migration_equivalence
+  测试:
+    过滤: test_registry_get_migration_equivalence
+    层级: 单元
   假设 registry 含内建与扩展工具
   当 调用迁移后的 get
   那么 返回 Option<Arc<dyn Tool>> 且查找语义与迁移前一致
@@ -378,14 +408,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 ### 规则: doc-npx-suggestion — npx 文档建议
 
 场景: 样例模板含 @latest 建议
-  测试: test_example_mcp_section_advises_against_latest
+  测试:
+    过滤: test_example_mcp_section_advises_against_latest
+    层级: 单元
   假设 模板样例含 MCP server 声明段
   当 读取 shadow.toml.example 的 MCP 段
   那么 注释包含 @latest 后缀与 registry 查询成本提示
   并且 字节镜像守卫 test_shadow_toml_example_is_byte_mirror_of_sample 通过
 
 场景: 分段与聚合接线形态同源
-  测试: test_guard_wire_mcp_split_single_source
+  测试:
+    过滤: test_guard_wire_mcp_split_single_source
+    层级: 集成
   假设 run.rs 同时存在 interactive 分段形态与 run/rpc/serve 聚合形态的 wire_mcp_into_registry 调用
   当 扫描两形态的调用链
   那么 两者消费同一握手与注册实现
@@ -404,7 +438,9 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 握手落地后 schema 字节零变化且 timeline 无 ready 通知
 
 场景: 占位工具在握手前调用返回不可达
-  测试: test_reserved_tool_reports_unreachable_before_landing
+  测试:
+    过滤: test_reserved_tool_reports_unreachable_before_landing
+    层级: 集成
   假设 占位工具已注册但握手尚未完成
   当 调用该工具
   那么 返回 server 不可达执行错误（非 panic）
@@ -421,30 +457,37 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 新目录随握手落盘
 
 场景: 握手失败保留表位
-  测试: test_handshake_failure_keeps_catalog_tools_in_table
+  测试:
+    过滤: test_handshake_failure_keeps_catalog_tools_in_table
+    层级: 单元
   假设 目录命中且工具已 T0 注册，但该 server 握手失败
   当 会话继续
   那么 该 server 工具仍在 wire 工具表中（前缀不变）
   并且 timeline 出现该 server 的 failed 通知
 
 场景: 握手成功刷新目录条目
-  测试: test_handshake_success_persists_catalog
+  测试:
+    过滤: test_handshake_success_persists_catalog
+    层级: 集成
   假设 一个 server 握手成功并列出工具
   当 接线完成
   那么 目录条目按声明指纹落盘
   并且 下次启动同指纹可读取
 
 场景: 目录条目按声明指纹寻址且不因同名清洗碰撞
-  测试: test_catalog_entries_fingerprint_addressed_no_collision
-  层级: 集成
-  替身: mock stdio MCP server
+  测试:
+    过滤: test_catalog_entries_fingerprint_addressed_no_collision
+    层级: 集成
+    替身: mock stdio MCP server
   假设 两个声明名清洗后同文件名（如 a/b 与 a_b）的 server 先后握手
   当 各自落盘目录条目
   那么 条目文件按声明指纹寻址（`<fingerprint>.json`），两个条目文件独立存在互不覆盖
   并且 各自 load 按声明指纹读回自己的工具集
 
 场景: 空工具表握手收敛删除旧条目
-  测试: test_empty_toolset_handshake_removes_stale_catalog
+  测试:
+    过滤: test_empty_toolset_handshake_removes_stale_catalog
+    层级: 集成
   假设 一个 server 的目录条目存在（旧工具非空）
   当 该 server 升级后握手成功且 tools/list 返回空表
   那么 旧目录条目被删除
@@ -493,15 +536,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 仅 toolset_changed 服务器出现（一致落地零修正 notice）
 
 场景: store 回收同名异指纹孤儿条目（2026-09-27 新增）
-  测试: test_catalog_store_collects_orphan_fingerprints
+  测试:
+    过滤: test_catalog_store_collects_orphan_fingerprints
+    层级: 集成
   假设 同一 server 的声明编辑前后为两个指纹且旧指纹条目已在盘
   当 新指纹握手成功并 store
   那么 盘上仅存新指纹条目（旧指纹孤儿被回收）
   并且 list 面该 server 只出现一条
 
 场景: 声明指纹 golden 稳定守卫（2026-09-27 新增）
-  测试: test_catalog_fingerprint_golden_stable
-  层级: 单元
+  测试:
+    过滤: test_catalog_fingerprint_golden_stable
+    层级: 单元
   假设 固定声明（name/argv/env/url/trusted 全字面量）
   当 计算声明指纹
   那么 指纹等于 golden 常量（SHA-256 截断 16 hex；换哈希方案必须自觉破此守卫并修订决策）
@@ -520,21 +566,27 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 下次会话启动 T0 即含该 server 工具
 
 场景: add 握手失败则声明不落盘
-  测试: test_mcp_add_failure_keeps_declaration_out
+  测试:
+    过滤: test_mcp_add_failure_keeps_declaration_out
+    层级: 集成
   假设 目标端口无监听
   当 shadow mcp add <name> --url <dead> 执行
   那么 退出码非 0 且配置层无该声明
   并且 stderr 报告传输类错误（含 kind 与 message，非静默退出）
 
 场景: add 拒绝重复声明且在握手前发现
-  测试: test_mcp_add_rejects_duplicate_before_handshake
+  测试:
+    过滤: test_mcp_add_rejects_duplicate_before_handshake
+    层级: 集成
   假设 配置层已有同名 [mcp.servers.<name>] 段
   当 shadow mcp add <name> ... 执行
   那么 以重复声明错误退出（退出码 2）
   并且 不发生握手、不产生目录条目
 
 场景: add 写入的声明 env 元素为合法 TOML 字符串
-  测试: test_mcp_add_declaration_env_toml_roundtrip
+  测试:
+    过滤: test_mcp_add_declaration_env_toml_roundtrip
+    层级: 集成
   假设 已声明环境变量对 "API_KEY=abc" 与可用目标 server
   当 add 命令带该 --env 对执行成功
   当 重新加载该配置文件
@@ -542,14 +594,18 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 不出现非法 TOML 解析错误
 
 场景: refresh 重握手并刷新条目
-  测试: test_mcp_refresh_rehandshakes_and_updates
+  测试:
+    过滤: test_mcp_refresh_rehandshakes_and_updates
+    层级: 集成
   假设 一个已声明的 server 目录条目已过期
   当 shadow mcp refresh <name> 执行
   那么 条目按新握手结果重写
   并且 失败时删除条目（下会话降级迟到注册）
 
 场景: refresh 未知名字报错但部分失败不吞掉健康 server
-  测试: test_mcp_refresh_unknown_name_and_per_server_isolation
+  测试:
+    过滤: test_mcp_refresh_unknown_name_and_per_server_isolation
+    层级: 集成
   假设 声明含 docs 与 web 两台且目录含未知名 ghost 的刷新请求
   当 shadow mcp refresh ghost 执行
   那么 报 no such declared server 且退出码 1
@@ -558,7 +614,9 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   并且 web 报失败并删除其条目
 
 场景: list 与 remove 维护目录
-  测试: test_mcp_list_and_remove_faces
+  测试:
+    过滤: test_mcp_list_and_remove_faces
+    层级: 集成
   假设 目录含若干条目
   当 shadow mcp list 执行
   那么 逐条报告 server 名与工具数
@@ -568,22 +626,27 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 ### 规则: regression-guards — 结构守卫
 
 场景: 接线并发原语与上限守卫
-  测试: test_guard_mcp_wiring_concurrency_limited
+  测试:
+    过滤: test_guard_mcp_wiring_concurrency_limited
+    层级: 集成
   假设 生产源码处于当前形态
   当 扫描 wiring.rs 的并发原语
   那么 存在 Semaphore 且常量值为 4
   并且 不存在逐 server 串行 await 的接线循环（分段聚合形态除外）
 
 场景: 注册决策留在事件循环臂守卫
-  测试: test_guard_mcp_registration_runs_in_event_loop_arm
+  测试:
+    过滤: test_guard_mcp_registration_runs_in_event_loop_arm
+    层级: 集成
   假设 interactive.rs 处于当前形态
   当 扫描后台任务与 wiring 臂
   那么 register_mcp_tools 与 toolset_changed_rebuild 的调用点位于事件循环 wiring 臂内
   并且 后台任务源码不含这两个调用
 
 场景: 家目录解析单源守卫（2026-09-27 新增）
-  测试: test_home_dir_resolution_single_source
-  层级: 守卫
+  测试:
+    过滤: test_home_dir_resolution_single_source
+    层级: 守卫
   假设 生产源码处于当前形态
   当 守卫扫描 shadow-mcp 非测试源码
   那么 不存在本地家目录解析（HOME/USERPROFILE 环境读取）

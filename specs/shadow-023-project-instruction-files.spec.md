@@ -252,7 +252,9 @@ satisfies: [REQ-SHADOW-024]
   那么 该文档被滤除且诊断点名文档与原因（非静默）
 
 场景: 单文档失败按文档降级
-  测试: test_project_context_degrades_per_document
+  测试:
+    过滤: test_project_context_degrades_per_document
+    层级: 单元
   假设 链上一文档不可读、其余可读
   当 装配 project-context 层
   那么 可读文档照常注入、失败文档携诊断跳过（层不再整体为空）

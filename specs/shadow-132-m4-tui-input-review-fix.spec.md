@@ -93,12 +93,16 @@ a2d390f（TUI 输入修复）评审发现 5 个真实缺陷，本合约类级修
 
 ### Rule: probe-deadline — 探测窗口纪律（deadline 覆盖全部路径）
 场景: 响应首读即达
-  测试: test_probe_read_loop_response_found
+  测试:
+    过滤: test_probe_read_loop_response_found
+    层级: 单元
   当 probe_read_loop 的首读即含 CSI-u 帧（`\x1b[?1;1$u`）
   那么 返回 true（不等待 deadline）
 
 场景: 响应分片累积
-  测试: test_probe_read_loop_split_frame
+  测试:
+    过滤: test_probe_read_loop_split_frame
+    层级: 单元
   当 CSI-u 帧跨多次 read 分批到达（终端分片发送）
   那么 累积后返回 true（帧检测对读边界不敏感）
 
@@ -119,13 +123,17 @@ a2d390f（TUI 输入修复）评审发现 5 个真实缺陷，本合约类级修
   那么 返回 false（标准键降级路径）
 
 场景: EOF 与读错误立即返回假
-  测试: test_probe_read_loop_eof_and_error
+  测试:
+    过滤: test_probe_read_loop_eof_and_error
+    层级: 单元
   当 read 返回 0（EOF）或 io 错误
   那么 立即返回 false（不等 deadline）
 
 ### Rule: probe-after-raw-mode — 探测后置于 raw mode
 场景: 协商后置接线（结构守卫）
-  测试: test_probe_negotiation_after_guard_structural
+  测试:
+    过滤: test_probe_negotiation_after_guard_structural
+    层级: 守卫
   当 扫描 interactive.rs 生产源码
   那么 `TerminalGuard::enter` 调用位于 `probe_keyboard_enhancement().await` 之前、且
       `guard.enable_keyboard_enhancement()` 位于探针之后、且协商失败分支含 stderr 提示
@@ -133,13 +141,17 @@ a2d390f（TUI 输入修复）评审发现 5 个真实缺陷，本合约类级修
       stderr 提示即 output-mode 覆盖）
 
 场景: 后置协商对称恢复
-  测试: test_terminal_guard_post_enter_keyboard_enhancement
+  测试:
+    过滤: test_terminal_guard_post_enter_keyboard_enhancement
+    层级: 守卫
   当 guard 以 enhancement=false 进入后调用 `enable_keyboard_enhancement()`
   那么 keyboard_enhancement_active() 为 true，restore 后为 false，事件序含
       enable_kb/disable_kb（对称弹栈，与 130 Pop 家族一致）
 
 场景: enable 失败降级不退场
-  测试: test_terminal_guard_post_enter_enable_failure_degrades
+  测试:
+    过滤: test_terminal_guard_post_enter_enable_failure_degrades
+    层级: 守卫
   当 control 的 enable_keyboard_enhancement 返回错误
   那么 方法返回 Err、guard 保持 raw/alt/bracketed 等其余模式、restore 不弹 disable_kb
       （降级=标准键，终端状态不残留）
@@ -147,49 +159,65 @@ a2d390f（TUI 输入修复）评审发现 5 个真实缺陷，本合约类级修
 
 ### Rule: input-multiline — 输入栏多行自适应
 场景: 超宽文本按格断行
-  测试: test_wrap_cells_cjk_and_ascii
+  测试:
+    过滤: test_wrap_cells_cjk_and_ascii
+    层级: 单元
   当 wrap_cells 处理 ASCII/CJK 混合文本（宽度真源 `unicode-width 0.2.0` 与 ratatui 同版）
   那么 每行不超过 max_cells 显示格、CJK 占 2 格且不跨行拆分、单个字形宽于整行跳过显示、
       空串产出单个空行（表驱动断言）
 
 场景: 换行输入多行渲染
-  测试: test_render_input_multiline_rows
+  测试:
+    过滤: test_render_input_multiline_rows
+    层级: 单元
   假设 model.prompt 含 `\n`（IME 粘贴多行形状，`\r\n`/`\r` 归一为换行）
   当 渲染
   那么 渲染结果含多行：首行含 `❯ ` 前缀与首段文本，后续行无前缀（TestBackend 逐行断言
       CJK 投影形状）
 
 场景: 动态高度封顶滚动
-  测试: test_render_input_rows_capped_scrolled
+  测试:
+    过滤: test_render_input_rows_capped_scrolled
+    层级: 单元
   当 prompt 行数超过 MAX_INPUT_ROWS=5
   那么 高度封顶 5 行且滚动显示尾部：首行前缀随滚动移出、末行可见、内容区不塌陷
 
 场景: 光标位于末行文本末尾（单源，C4 回归）
-  测试: test_caret_position_multiline_last_row
+  测试:
+    过滤: test_caret_position_multiline_last_row
+    层级: 单元
   当 caret_position 以多行 wrapped rows 计算
   那么 光标在最后可见行文本末尾（x=末行宽，无前缀列偏移；单行时 x=2+文本宽——公式统一为
       x=末行宽，单行末行即含前缀）
 
 场景: 0 宽输入区无光标不 panic（C3 回归）
-  测试: test_caret_position_clamped_and_zero_width
+  测试:
+    过滤: test_caret_position_clamped_and_zero_width
+    层级: 单元
   假设 input.width==0 或 input.height==0
   那么 caret_position 返回 None（无 u16 下溢，回退链第一级）
   当 行宽超出 input.width
   那么 x 钳制到 `input.x + input.width - 1`（回退链第二级，逐级覆盖）
 
 场景: 0 宽终端整帧渲染不 panic
-  测试: test_render_zero_width_input_no_panic
+  测试:
+    过滤: test_render_zero_width_input_no_panic
+    层级: 单元
   当 以 TestBackend(0, 10) 渲染含中文 prompt 的 Model
   那么 整帧 draw 正常返回（渲染健壮性：异常降级为 notice 不 panic——shadow-tui CLAUDE.md）
 
 场景: 空 prompt 输入行仍可见
-  测试: test_render_input_prompt_visible
+  测试:
+    过滤: test_render_input_prompt_visible
+    层级: 单元
   当 model.prompt 为空
   那么 prompt 行仍渲染 `❯ `（131 既有契约保持）
 
 ### Rule: submit-semantics — 提交语义不回归
 场景: 粘贴多行完整入 prompt
-  测试: test_key_router_paste_inserts_whole_text
+  测试:
+    过滤: test_key_router_paste_inserts_whole_text
+    层级: 单元
   当 Event::Paste 携带多行中文文本
   那么 产生 Insert 且文本原样入 prompt（换行保留，Enter 提交全文——132 不改键路由语义）
 

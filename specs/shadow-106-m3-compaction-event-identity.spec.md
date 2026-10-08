@@ -39,7 +39,9 @@ estimate: 1d
 ## 完成条件
 
 场景: 自动压缩轮事件身份合法（critical）
-  测试: test_auto_compaction_event_identity
+  测试:
+    过滤: test_auto_compaction_event_identity
+    层级: 单元
   假设 越阈会话触发自动压缩轮
   当 检查该轮事件流
   那么 Compaction 事件的 turn_id 以 "compact-" 前缀
@@ -47,26 +49,34 @@ estimate: 1d
   并且 Compaction 事件的 reason 为 "threshold"
 
 场景: micro 轮 reason 为 time
-  测试: test_micro_compaction_event_reason_time
+  测试:
+    过滤: test_micro_compaction_event_reason_time
+    层级: 单元
   当 时间基 micro 压缩触发
   那么 Compaction 事件 strategy 为 "micro" 且 reason 为 "time"
   并且 事件 turn_id 以 "compact-" 前缀
 
 场景: 显式 /compact 轮 reason 为 manual（零回归）
-  测试: test_compact_session_manual_reason_unchanged
+  测试:
+    过滤: test_compact_session_manual_reason_unchanged
+    层级: 单元
   当 显式 /compact 命令运行
   那么 Compaction 事件 reason 为 "manual" 且 turn_id 以 "compact-" 前缀
   并且 事件 seq 与前一事件连续
 
 场景: seq 硬编码结构守卫（反向实现捕获）
-  测试: test_compaction_seq_not_fixed
+  测试:
+    过滤: test_compaction_seq_not_fixed
+    层级: 单元
   当 检查 compaction 生产源码的 compaction_events 构造体
   那么 seq 为调用方传入的参数
   并且 事件体无固定 seq 字面量赋值
   并且 守卫失败即修复回潮（回退固定 seq / 真实 turn id 时本测试报失败）
 
 场景: 协议 reason 词汇包含 time
-  测试: test_protocol_compaction_reason_vocab_includes_time
+  测试:
+    过滤: test_protocol_compaction_reason_vocab_includes_time
+    层级: 单元
   当 检查 shadow-protocol event.rs 的 Compaction 文档注释
   那么 reason 词汇包含 "time"
 

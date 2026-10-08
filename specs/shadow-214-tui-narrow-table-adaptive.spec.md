@@ -65,100 +65,130 @@ markdown 表格网格当前按内容固有显示宽一次性成形（`draw_table
 
 场景: 宽屏表格网格逐字节不变
   标签: critical
-  测试: test_markdown_table_wide_width_byte_identical
+  测试:
+    过滤: test_markdown_table_wide_width_byte_identical
+    层级: 单元
   假设 表格固有显示宽不大于可用宽
   当 以可用宽 200 调用 render_markdown_with 渲染与 render_markdown 相同的表格源
   那么 两者输出行与既有 draw_table 网格逐字节相同
 
 场景: 既有网格几何测试原样通过
-  测试: test_markdown_table_renders_as_ruled_grid
+  测试:
+    过滤: test_markdown_table_renders_as_ruled_grid
+    层级: 单元
   假设 合约 167 既有网格单测不改断言
   当 跑 cargo test -p shadow-tui test_markdown_table_renders_as_ruled_grid
   那么 测试通过
 
 场景: 窄屏每条物理行都是完整边框行
-  测试: test_markdown_table_narrow_rows_all_bordered
+  测试:
+    过滤: test_markdown_table_narrow_rows_all_bordered
+    层级: 单元
   假设 固有显示宽约 60 的三列表格源
   当 以可用宽 40 渲染
   那么 每条输出行显示宽不大于 40
   并且 每条数据物理行以 │ 开始以 │ 结束
 
 场景: 跨物理行边框列对齐
-  测试: test_markdown_table_narrow_borders_align
+  测试:
+    过滤: test_markdown_table_narrow_borders_align
+    层级: 单元
   假设 单元格折行为多段的三列表格
   当 以可用宽 40 渲染
   那么 同一逻辑行的各物理行内部边框列显示位置一致
   并且 顶规则 ┬ 连接列落在数据行内部边框列上
 
 场景: 折行后单元格内容零丢失
-  测试: test_markdown_table_narrow_cell_content_preserved
+  测试:
+    过滤: test_markdown_table_narrow_cell_content_preserved
+    层级: 单元
   假设 单元格含中文长句与英文长词
   当 以可用宽 30 渲染
   那么 折行后内容零丢失，各格折行段去空白拼接与源单元格文本一致
 
 场景: 行高取最大折行数且空缺补白
-  测试: test_markdown_table_narrow_row_height_max_fills_blanks
+  测试:
+    过滤: test_markdown_table_narrow_row_height_max_fills_blanks
+    层级: 单元
   假设 同一逻辑行中一格折 3 段另一格折 1 段
   当 以可用宽 30 渲染
   那么 该逻辑行占 3 条物理行
   并且 短格的第 2、3 物理行为等宽空白
 
 场景: 收缩赤字按列宽比例分摊
-  测试: test_markdown_table_shrink_proportional
+  测试:
+    过滤: test_markdown_table_shrink_proportional
+    层级: 单元
   假设 两列最大内容显示宽为 40 与 6 的表格源
   当 以可用宽 30 渲染触发列收缩
   那么 第一列收缩量大于第二列收缩量
   并且 两列内容区显示宽均不小于 1
 
 场景: 每列收缩下限 1 显示格
-  测试: test_markdown_table_shrink_floor_one_cell
+  测试:
+    过滤: test_markdown_table_shrink_floor_one_cell
+    层级: 单元
   假设 四列表格与可用宽 20
   当 渲染触发列收缩
   那么 每列内容区显示宽至少 1
   并且 每条输出行显示宽不大于 20
 
 场景: CJK 按显示宽测量与断行
-  测试: test_markdown_table_shrink_cjk_display_width
+  测试:
+    过滤: test_markdown_table_shrink_cjk_display_width
+    层级: 单元
   假设 全中文单元格表格
   当 以可用宽 16 渲染触发 CJK 折行
   那么 折行边界不劈开双宽字符
   并且 每条输出行显示宽不大于 16
 
 场景: 英文在词边界折行
-  测试: test_markdown_table_cell_wrap_word_boundary
+  测试:
+    过滤: test_markdown_table_cell_wrap_word_boundary
+    层级: 单元
   假设 单元格含多个空格分隔的英文单词且列收缩触发折行
   当 渲染
   那么 完整单词不被拆分到两个折行段
   并且 折行段去空白拼接等于源文本
 
 场景: 超长词按显示宽硬断
-  测试: test_markdown_table_cell_wrap_long_word_hard_break
+  测试:
+    过滤: test_markdown_table_cell_wrap_long_word_hard_break
+    层级: 单元
   假设 单元格为无空格的 40 显示格长串且列收缩至 8
   当 渲染
   那么 该格折为 5 段
   并且 每段显示宽不大于 8
 
 场景: 渲染缓存按宽度键控
-  测试: test_markdown_assistant_rendered_cache_width_keyed
+  测试:
+    过滤: test_markdown_assistant_rendered_cache_width_keyed
+    层级: 单元
   假设 含表格的 Assistant 块渲染缓存已按宽 100 建立缓存
   当 视口宽度变为 40 后再渲染
   那么 表格行按宽 40 重排
   并且 无任何行显示宽大于 40
 
 场景: 窄屏测高与实绘逐行一致
-  测试: test_markdown_block_rows_matches_draw_rows_narrow
+  测试:
+    过滤: test_markdown_block_rows_matches_draw_rows_narrow
+    层级: 单元
   假设 含表格的 Assistant 块
   当 以宽 40 分别取 block_rows 测高与 TestBackend 实绘时间线物理行数
   那么 两者相等
 
 场景: 流式截断表格仍被扣留
-  测试: test_markdown_table_holdback_unclosed_off_screen
+  测试:
+    过滤: test_markdown_table_holdback_unclosed_off_screen
+    层级: 单元
   假设 表格源以未闭合行结尾
   当 渲染
   那么 table_open 为真且半表不出屏
 
 场景: 流式期间窄屏表格闭合即成形
-  测试: test_markdown_table_streaming_narrow_reflow
+  测试:
+    过滤: test_markdown_table_streaming_narrow_reflow
+    层级: 单元
   假设 视口宽 40 且表格源逐增量到达
   当 表格闭合前
   那么 表格行被 holdback 不出屏
@@ -166,28 +196,36 @@ markdown 表格网格当前按内容固有显示宽一次性成形（`draw_table
   那么 网格一次成形且每条行显示宽不大于 40
 
 场景: 参差行缺失列补空白格
-  测试: test_markdown_table_ragged_row_blank_cells
+  测试:
+    过滤: test_markdown_table_ragged_row_blank_cells
+    层级: 单元
   假设 两列表格中某数据行仅有一格
   当 渲染
   那么 该行第二列位渲染为等宽空白格
   并且 该行显示宽与规则行一致
 
 场景: 极限窄屏保持每列 1 格底线
-  测试: test_markdown_table_floor_grid_beyond_limit
+  测试:
+    过滤: test_markdown_table_floor_grid_beyond_limit
+    层级: 单元
   假设 六列表格与可用宽 16（小于 3 乘列数）
   当 渲染触发底线
   那么 每列内容区显示宽为 1
   并且 网格边框行完整成画
 
 场景: 空行集表格不产出网格行
-  测试: test_markdown_table_empty_rows_no_output
+  测试:
+    过滤: test_markdown_table_empty_rows_no_output
+    层级: 单元
   假设 空表格（行集为空）
   当 渲染
   那么 渲染失败不发生，输出为空行集
   并且 不产出任何网格边框行
 
 场景: 零宽与组合字符异常单元格不失败
-  测试: test_markdown_table_zero_width_no_panic
+  测试:
+    过滤: test_markdown_table_zero_width_no_panic
+    层级: 单元
   假设 单元格含零宽字符与组合字符
   当 渲染并触发列收缩
   那么 显示宽按 unicode_width 语义计量

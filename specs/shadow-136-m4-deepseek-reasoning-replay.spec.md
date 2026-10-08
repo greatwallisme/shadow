@@ -58,69 +58,91 @@ shadow 三处断裂致回传结构上不可能：共享 SSE 解析器 `SseDelta`
 <!-- lint-ack: error-path — 本合约是字段捕获/承载/回传的纯增量，无新增失败分支；SSE 流错误与坏帧路径由既有 test_sse_error_terminates_stream / test_openai_bad_frame_surfaces_error 家族覆盖且不在本合约边界 -->
 ### Rule: sse-capture — 思维链 delta 捕获
 场景: reasoning delta 发射 Reasoning chunk
-  测试: test_reasoning_delta_emits_reasoning_chunk
+  测试:
+    过滤: test_reasoning_delta_emits_reasoning_chunk
+    层级: 单元
   假设 SseDelta 收到含 reasoning_content 的 delta 帧
   当 共享解析器消费该流
   那么 发射 Reasoning chunk 且文本逐帧对应
 
 场景: 分片按序拼接
-  测试: test_reasoning_fragments_concatenate_in_order
+  测试:
+    过滤: test_reasoning_fragments_concatenate_in_order
+    层级: 单元
   假设 连续多个 reasoning_content 分片帧
   当 消费方按序累积
   那么 得到按到达顺序拼接的完整思维链文本
 
 场景: 混合帧三要素保全
-  测试: test_delta_reasoning_mixed_with_content_and_tool_calls
+  测试:
+    过滤: test_delta_reasoning_mixed_with_content_and_tool_calls
+    层级: 单元
   假设 单个 delta 同时携带 content 与 tool_calls 与 reasoning_content
   当 解析该帧
   那么 三类信息各自发射互不吞并
 
 场景: 既有混合帧语义不回归
-  测试: test_delta_content_with_tool_calls_preserved
+  测试:
+    过滤: test_delta_content_with_tool_calls_preserved
+    层级: 单元
   假设 既有 content+tool_calls 混合帧测试
   当 运行
   那么 断言原样通过
 
 ### Rule: replay-wire — 回传 wire 形状
 场景: assistant 消息携带 reasoning 上线
-  测试: test_chat_message_reasoning_content_wire_shape
+  测试:
+    过滤: test_chat_message_reasoning_content_wire_shape
+    层级: 单元
   假设 ChatMessage 为带 reasoning_content 的 assistant 消息
   当 序列化
   那么 JSON 含该字段且值逐字对应
 
 场景: 缺省省略键字节稳定
-  测试: test_chat_message_without_reasoning_omits_key
+  测试:
+    过滤: test_chat_message_without_reasoning_omits_key
+    层级: 单元
   假设 ChatMessage 的 reasoning_content 为 None
   当 序列化
   那么 JSON 不含该键且其余字段与现状一致
 
 场景: deepseek 请求体回传
-  测试: test_deepseek_replays_reasoning_on_assistant_message
+  测试:
+    过滤: test_deepseek_replays_reasoning_on_assistant_message
+    层级: 单元
   假设 请求历史含带 reasoning_content 的 assistant 工具调用消息
   当 构建 /chat/completions 请求体
   那么 该消息的 reasoning_content 原样上线
 
 ### Rule: capability-gated-attach — 能力位门控附加
 场景: 能力位取值正确
-  测试: test_capability_reasoning_replay_flags
+  测试:
+    过滤: test_capability_reasoning_replay_flags
+    层级: 单元
   假设 ProviderCapability::deepseek() 与 openai()
   当 读 reasoning_replay
   那么 deepseek 为 true 且 openai 为 false
 
 场景: 工具轮附加累积 reasoning
-  测试: test_core_tool_loop_attaches_reasoning_on_tool_rounds
+  测试:
+    过滤: test_core_tool_loop_attaches_reasoning_on_tool_rounds
+    层级: 单元
   假设 reasoning_replay 为 true 的 provider 且本轮产生思维链与工具调用
   当 core push assistant_tool_calls 消息
   那么 该消息附带完整累积 reasoning_content
 
 场景: 纯文本轮不附加
-  测试: test_core_plain_round_omits_reasoning
+  测试:
+    过滤: test_core_plain_round_omits_reasoning
+    层级: 单元
   假设 本轮为纯文本回复无工具调用
   当 core push assistant 消息
   那么 消息不带 reasoning_content 键
 
 场景: 能力位为假不附加
-  测试: test_core_never_attaches_when_capability_denies
+  测试:
+    过滤: test_core_never_attaches_when_capability_denies
+    层级: 单元
   假设 reasoning_replay 为 false 的 provider 且本轮有思维链与工具调用
   当 core push assistant_tool_calls 消息
   那么 消息不带 reasoning_content 键

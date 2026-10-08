@@ -73,28 +73,36 @@ OnceLock 缓存）、结构守卫 `test_render_cache_invalidated_on_all_mutation
 ### Rule: wrap-parity — 估算与渲染同源
 场景: 四族块混合语料奇偶一致（critical）
   标签: critical
-  测试: test_wrapped_height_matches_rendered_rows_all_blocks
+  测试:
+    过滤: test_wrapped_height_matches_rendered_rows_all_blocks
+    层级: 单元
   假设 模型含英文散文/CJK/超长 token 的 Reasoning、多行英文散文的 Assistant markdown、
   多行 User 输入与 info/warn Notice
   当 以 TestBackend 高窗渲染一帧（滚动为 0）
   那么 内容区最后非空行位置 == header+sep+wrapped_height-1
 
 场景: 多行用户输入逐行计数
-  测试: test_user_multiline_wrapped_height_per_line
+  测试:
+    过滤: test_user_multiline_wrapped_height_per_line
+    层级: 单元
   假设 User 块含 100 条短行（每行远窄于窗宽）
   当 读取 wrapped_height
   那么 高度恰为 100（旧行为按字符数 ceil 远小于此）
 
 ### Rule: reasoning-cache — 流式增量成本
 场景: 多 delta 流式高度与一次性等效
-  测试: test_reasoning_streaming_height_matches_single_shot
+  测试:
+    过滤: test_reasoning_streaming_height_matches_single_shot
+    层级: 单元
   假设 模型 A 逐条 apply 三段 reasoning delta（行文本缓存随每次追加 take 后由
   wrapped_height 与渲染共享重建），模型 B 一次性 apply 等价拼接文本
   当 比较两者 wrapped_height
   那么 逐字节相等（缓存 take/重建不产生陈旧或重复计数）
 
 场景: 守卫覆盖 reasoning 变异站点
-  测试: test_render_cache_invalidated_on_all_mutation_sites
+  测试:
+    过滤: test_render_cache_invalidated_on_all_mutation_sites
+    层级: 单元
   假设 结构守卫扫描非测试源码的变异站点清单
   当 清单含 `fn apply_reasoning_delta`
   那么 该函数体必须调用 invalidate_wrapped_height（既有守卫语义扩展到新站点）

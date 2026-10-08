@@ -148,7 +148,9 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 
 场景: idle 杀流后同请求重发成功（critical）
   标签: critical
-  测试: test_stream_idle_retry_then_succeeds
+  测试:
+    过滤: test_stream_idle_retry_then_succeeds
+    层级: 单元
   假设 第一次派发的流产出部分文本后以 `STREAM_IDLE_MESSAGE` idle 错误终止
   当 `drive_turn` phase 错误环消费到该错误且预算在
   那么 经 `ExponentialBackoff` 退避后恰发 2 次请求且事件面恰一条
@@ -169,14 +171,18 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 
 场景: 流中传输错误重发成功（critical）
   标签: critical
-  测试: test_network_stream_error_retries_then_succeeds
+  测试:
+    过滤: test_network_stream_error_retries_then_succeeds
+    层级: 单元
   假设 第一次派发的流以流中传输错误（连接重置族）终止
   当 `drive_turn` phase 错误环判定该错误属瞬态传输族且预算在
   那么 恰发 2 次请求且事件面恰一条 `StreamRetried` attempt 1
   并且 重发后回合成功
 
 场景: in-band 拒绝非瞬态不重发
-  测试: test_in_band_upstream_error_skips_stream_retry
+  测试:
+    过滤: test_in_band_upstream_error_skips_stream_retry
+    层级: 单元
   假设 派发流以 in-band 200 错误体（上游拒绝请求）终止
   当 回合驱动消费到该错误
   那么 恰发 1 次请求且零 `StreamRetried` 面（重发只会重复拒绝）
@@ -201,25 +207,33 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 
 场景: v21 双登记与未来版本拒绝（critical）
   标签: critical
-  测试: test_session_version6_registration_and_roundtrip
+  测试:
+    过滤: test_session_version6_registration_and_roundtrip
+    层级: 集成
   假设 迁移注册表与 shipped changelog 双登记面且 `CURRENT_SESSION_VERSION` 为 21
   当 v21 步存在性检查与 `StreamRetried`（`stream_retried`）serde roundtrip 执行
   那么 两登记表均含 v21 步且词汇 roundtrip 保真且 v22 头被 UnknownVersion 拒绝
 
 场景: 旧版头 ride 到当前版
-  测试: test_session_version_three_registered_and_v2_loads
+  测试:
+    过滤: test_session_version_three_registered_and_v2_loads
+    层级: 集成
   假设 v2 头经恒等步链迁移
   当 `migrate_header` 执行
   那么 applied 恰为 3..21 且 header version 落 21 且内容保留
 
 场景: v13 链零回归
-  测试: test_session_version_v13
+  测试:
+    过滤: test_session_version_v13
+    层级: 集成
   假设 v12 头迁移基线
   当 迁移执行
   那么 applied 恰为 13..21（v21 恒等步入链）
 
 场景: v7 文件事件逐字保留
-  测试: test_v7_session_migrates_to_v8_untouched
+  测试:
+    过滤: test_v7_session_migrates_to_v8_untouched
+    层级: 集成
   假设 v7 会话文件基线
   当 整文件迁移
   那么 header ride 到 21 且事件行逐字节保留
@@ -236,7 +250,9 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 
 场景: 重连提示隔断半截文本与重生流（critical）
   标签: critical
-  测试: test_stream_retried_notice_separates_regenerated_stream
+  测试:
+    过滤: test_stream_retried_notice_separates_regenerated_stream
+    层级: 单元
   假设 时间线已有部分文本
   当 `stream_retried` 事件折叠、随后新文本 delta 到达
   那么 提示行渲染于部分文本与重生文本之间（重生文本开新块不并入旧块）
@@ -288,14 +304,18 @@ core 流相位有界重试 + 类型化重试事件面」固化为类级不变量
 
 场景: 重建面跳过废弃片段（critical）
   标签: critical
-  测试: test_reconstruct_retry_boundary_drops_abandoned_partials
+  测试:
+    过滤: test_reconstruct_retry_boundary_drops_abandoned_partials
+    层级: 单元
   假设 会话事件含已完成相位文本与重试废弃片段加重生文本
   当 `reconstruct_messages` 重建且 `assistant_text` 折叠
   那么 重建助手消息恰为已完成相位文本加重生文本且 run 输出面同判（废弃片段不进前缀）
 
 场景: 子代理报告排除废弃片段（critical）
   标签: critical
-  测试: test_report_excludes_retry_abandoned_partial
+  测试:
+    过滤: test_report_excludes_retry_abandoned_partial
+    层级: 单元
   假设 子代理首派发流产出部分文本后 idle 死亡
   当 回合层重发治愈且收割投影执行
   那么 父可见报告恰为重生文本（废弃片段不入报告且报告预算不为幻影字节计费）

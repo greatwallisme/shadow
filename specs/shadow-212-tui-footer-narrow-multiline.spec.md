@@ -62,97 +62,129 @@ hint 全文放不下降级为 `!` 甚至消失（131/154/182/205 四代契约叠
 ## 完成条件
 
 场景: 宽屏单行逐字节不变
-  测试: test_footer_wide_single_line_unchanged
+  测试:
+    过滤: test_footer_wide_single_line_unchanged
+    层级: 单元
   假设 120 列终端与满配状态（mode/effort/hint/model/ctx/turn/hit/tokens/branch 全有）
   当 footer 渲染完成
   那么 footer 恰 1 行且内容与现单行格式逐字节一致（含 3 空格 face gap 与 · 分隔）
 
 场景: 窄屏折行后全分段可见
-  测试: test_footer_narrow_wraps_all_segments_visible
+  测试:
+    过滤: test_footer_narrow_wraps_all_segments_visible
+    层级: 单元
   假设 30 列终端与满配状态
   当 footer 渲染完成
   那么 mode、effort、hint、model·provider、ctx、turn、hit、tokens、branch 每段都出现在 footer 区域拼接文本中且 footer 多于 1 行
 
 场景: 折行不切碎分段
-  测试: test_footer_wrap_keeps_segments_atomic
+  测试:
+    过滤: test_footer_wrap_keeps_segments_atomic
+    层级: 单元
   假设 30 列终端与满配状态
   当 footer 折行完成
   那么 每个分段完整出现在恰好一行内（无分段跨行断裂）
 
 场景: 行首行尾无分隔符
-  测试: test_footer_wrap_no_dangling_separator
+  测试:
+    过滤: test_footer_wrap_no_dangling_separator
+    层级: 单元
   假设 15 列与 30 列终端
   当 footer 折行完成
   那么 每行 trim 后不以 "·" 开头也不以 "·" 结尾
 
 场景: 折行行宽不超终端宽
-  测试: test_footer_lines_never_exceed_width
+  测试:
+    过滤: test_footer_lines_never_exceed_width
+    层级: 单元
   假设 15/30/45/80/120 列采样终端
   当 footer 折行完成
   那么 每行显示宽度不大于终端宽
 
 场景: 折行保持分段顺序
-  测试: test_footer_wrap_preserves_segment_order
+  测试:
+    过滤: test_footer_wrap_preserves_segment_order
+    层级: 单元
   假设 30 列终端与满配状态
   当 对比 120 列单行的分段顺序
   那么 各分段首次出现顺序与单行序一致
 
 场景: 25 列以下 mode 不再消失
-  测试: test_footer_mode_visible_below_old_floor
+  测试:
+    过滤: test_footer_mode_visible_below_old_floor
+    层级: 单元
   假设 20 列终端与 ask 模式
   当 footer 渲染完成
   那么 mode 段可见（旧 MODE_FLOOR_WIDTH 25 之下仍显示）
 
 场景: 40 列以下全格式不再降档
-  测试: test_footer_full_format_below_narrow_breakpoint
+  测试:
+    过滤: test_footer_full_format_below_narrow_breakpoint
+    层级: 单元
   假设 30 列终端且有 turn 事件
   当 footer 渲染完成
   那么 provider 后缀在 model 段内且 ctx 为一位小数形态（旧 NARROW_BREAKPOINT 40 之下不降档）
 
 场景: 80 列以下统计段不再消失
-  测试: test_footer_stats_visible_below_standard_breakpoint
+  测试:
+    过滤: test_footer_stats_visible_below_standard_breakpoint
+    层级: 单元
   假设 60 列终端与满配状态
   当 footer 渲染完成
   那么 turn、hit、tokens 三段可见（旧 STANDARD_BREAKPOINT 80 之下仍显示）
 
 场景: hint 全文不再降级
-  测试: test_footer_hint_full_text_at_narrow
+  测试:
+    过滤: test_footer_hint_full_text_at_narrow
+    层级: 单元
   假设 30 列终端且回合运行中
   当 footer 渲染完成
   那么 "esc to interrupt" 全文可见且无 "!" 单字降级形态
 
 场景: minimal 标记常驻不再让位
-  测试: test_footer_minimal_marker_always_visible
+  测试:
+    过滤: test_footer_minimal_marker_always_visible
+    层级: 单元
   假设 20 列终端与 Minimal 剖面
   当 footer 渲染完成
   那么 minimal 标记可见（旧定价让位语义废除）
 
 场景: footer 增行时 content 面相应收缩
-  测试: test_footer_extra_rows_shrink_content_pane
+  测试:
+    过滤: test_footer_extra_rows_shrink_content_pane
+    层级: 单元
   假设 同一满配模型分别在 120 列与 30 列渲染
   当 draw 完成
   那么 两帧 content 面高度差等于两帧 footer 行数差
 
 场景: 极矮终端低位行裁剪不 panic
-  测试: test_footer_extreme_short_frame_no_panic
+  测试:
+    过滤: test_footer_extreme_short_frame_no_panic
+    层级: 单元
   假设 20 列 × 5 行终端（退化面）
   当 draw 完成
   那么 渲染不 panic 且无残留警告
 
 场景: 空分段不产生空行
-  测试: test_footer_no_empty_rows_when_segments_absent
+  测试:
+    过滤: test_footer_no_empty_rows_when_segments_absent
+    层级: 单元
   假设 idle 默认状态（无 hint、无 dreaming、无 branch）
   当 30 列 footer 折行完成
   那么 footer 行数等于实际折行数且无空白行
 
 场景: never 模式警示色跨折行保持
-  测试: test_footer_never_mode_color_preserved
+  测试:
+    过滤: test_footer_never_mode_color_preserved
+    层级: 单元
   假设 30 列终端与 never 模式
   当 footer 折行完成
   那么 mode 段 span 保持警示红色且其他段颜色映射不变
 
 场景: dreaming 段参与折行
-  测试: test_footer_dreaming_segment_wraps
+  测试:
+    过滤: test_footer_dreaming_segment_wraps
+    层级: 单元
   假设 30 列终端且 dreaming 活跃与满配状态
   当 footer 折行完成
   那么 "dreaming..." 段完整可见且颜色为黄色

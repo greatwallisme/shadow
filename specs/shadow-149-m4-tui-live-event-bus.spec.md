@@ -74,20 +74,23 @@ lifecycle 单元级场景从未覆盖的集成事实。
   那么 挂起窗口内 receiver 已收到 2 个 TextDelta 事件且 run_turn 未返回
 
 场景: 无订阅者时 run_turn 正常完成
-  测试: test_run_turn_without_subscriber_completes
-  层级: 单元
+  测试:
+    过滤: test_run_turn_without_subscriber_completes
+    层级: 单元
   当 不订阅任何 receiver 直接驱动 run_turn 至完成
   那么 run_turn 返回完整事件列表且与广播通道存在前的基线形状一致
 
 场景: 广播与 last_events 单源一致
-  测试: test_broadcast_stream_equals_last_events
-  层级: 单元
+  测试:
+    过滤: test_broadcast_stream_equals_last_events
+    层级: 单元
   当 驱动 run_turn 至完成并收集全部广播事件
   那么 广播收集的序列与 run_turn 返回列表逐事件相等（seq 顺序一致）
 
 场景: 发射点单源结构守卫
-  测试: test_single_emission_site_structural
-  层级: 守卫
+  测试:
+    过滤: test_single_emission_site_structural
+    层级: 守卫
   假设 shadow-core 生产段源码
   当 扫描 agent 模块中事件压入 Vec 与广播 send 的位置
   那么 两者仅出现在同一 helper 内且生产段无第二处 events.push 形态
@@ -105,14 +108,16 @@ lifecycle 单元级场景从未覆盖的集成事实。
   Model）且 activity.running 仍为 true
 
 场景: 完成臂增量去重不重绘
-  测试: test_completion_replay_skips_rendered
-  层级: 集成
+  测试:
+    过滤: test_completion_replay_skips_rendered
+    层级: 集成
   当 回合结束后完成臂处理返回事件列表
   那么 已消费于回合内的事件不再次进入 model（游标去重）且终局事件不丢失
 
 场景: 持久化单源不变
-  测试: test_persistence_uses_returned_events_exactly
-  层级: 集成
+  测试:
+    过滤: test_persistence_uses_returned_events_exactly
+    层级: 集成
   当 回合完成并持久化
   那么 append_batch 收到的列表与 run_turn 返回列表相等（不因实时渲染改变
   持久化输入；155 修订注：调用方仍逐字传入，落盘内容自 store 内的
@@ -127,8 +132,9 @@ lifecycle 单元级场景从未覆盖的集成事实。
 ### Rule: bus-liveness — 通道边界行为
 
 场景: 订阅端 lag 后恢复
-  测试: test_subscriber_lagged_skips_to_latest
-  层级: 单元
+  测试:
+    过滤: test_subscriber_lagged_skips_to_latest
+    层级: 单元
   假设 广播容量 256 且订阅端落后超过容量
   当 生产端继续发送
   那么 recv 返回 Lagged 后订阅端从最新位置继续消费不崩溃

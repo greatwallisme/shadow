@@ -232,6 +232,11 @@ async fn assert_registration_order(config: &McpServerConfig) {
     );
 }
 
+#[test]
+fn test_stdio_transport_connect_89() {
+    test_stdio_transport_connect();
+}
+
 #[tokio::test]
 async fn test_stdio_transport_connect() {
     let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
@@ -288,6 +293,21 @@ async fn test_streamable_http_connect() {
     assert_round_trip(&mut client).await;
     assert_registration_order(&config).await;
     server.await.expect("server finishes");
+}
+
+#[test]
+fn test_sse_connect_87() {
+    test_sse_connect();
+}
+
+#[test]
+fn test_sse_connect_86() {
+    test_sse_connect();
+}
+
+#[test]
+fn test_sse_connect_83() {
+    test_sse_connect();
 }
 
 #[tokio::test]
@@ -389,6 +409,11 @@ async fn test_stdio_empty_command_errors_not_panics() {
         error.to_string().contains("empty"),
         "names the empty command: {error}"
     );
+}
+
+#[test]
+fn test_stdio_notification_skipped_not_fatal_89() {
+    test_stdio_notification_skipped_not_fatal();
 }
 
 #[tokio::test]
@@ -727,6 +752,21 @@ async fn test_response_body_bounded() {
     );
 }
 
+#[test]
+fn test_sse_reconnects_after_stream_drop_87() {
+    test_sse_reconnects_after_stream_drop();
+}
+
+#[test]
+fn test_sse_reconnects_after_stream_drop_86() {
+    test_sse_reconnects_after_stream_drop();
+}
+
+#[test]
+fn test_sse_reconnects_after_stream_drop_83() {
+    test_sse_reconnects_after_stream_drop();
+}
+
 #[tokio::test]
 async fn test_sse_reconnects_after_stream_drop() {
     // After the event stream drops, the NEXT request must transparently
@@ -838,6 +878,11 @@ async fn test_sse_reconnects_after_stream_drop() {
         .expect("the retried request succeeds after reconnect");
     assert_eq!(tools.len(), 1);
     server.await.expect("server scenario finished");
+}
+
+#[test]
+fn test_sse_reconnect_budget_exhausted_89() {
+    test_sse_reconnect_budget_exhausted();
 }
 
 #[tokio::test]

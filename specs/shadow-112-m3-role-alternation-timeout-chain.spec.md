@@ -37,7 +37,9 @@ estimate: 1d
 ## 完成条件
 
 场景: 超时切断工具段后下轮请求无同角色相邻（critical）
-  测试: test_timeout_dropped_tool_segment_next_request_alternates
+  测试:
+    过滤: test_timeout_dropped_tool_segment_next_request_alternates
+    层级: 单元
   假设 短整轮超时 + 慢工具执行（真实切断形状）
   假设 注入 q1 并运行第一轮（工具段被超时切断，尾部为 unsent assistant_tool_calls）
   当 注入 q2 并运行第二轮（捕获 provider 请求）
@@ -45,14 +47,18 @@ estimate: 1d
   并且 最后一条消息 role 为 user（q2 为最新 prompt）
 
 场景: prune 移除 orphan 后补偿 assistant
-  测试: test_prune_orphan_restores_alternation
+  测试:
+    过滤: test_prune_orphan_restores_alternation
+    层级: 单元
   假设 store 尾部为 unsent content-less assistant_tool_calls（超时切断形状）
   当 注入新 user 消息并运行 run_turn（prune 触发）
   那么 prune 后 store 最后两条消息角色不同
   并且 请求中无同角色相邻对
 
 场景: 超时轮自身不注入保留（零回归）
-  测试: test_cancel_and_timeout_do_not_inject_assistant
+  测试:
+    过滤: test_cancel_and_timeout_do_not_inject_assistant
+    层级: 单元
   当 整轮超时发生（既有场景 `test_cancel_and_timeout_do_not_inject_assistant`、`test_failure_after_assistant_tool_calls_no_placeholder`、`test_failed_turn_injects_assistant_error_message`、`test_failure_injection_deduplicated` 原样通过）
   那么 该轮 store 不增加 assistant 消息（占位符是下轮保护）
 
@@ -61,6 +67,8 @@ estimate: 1d
 <!-- lint-ack: bdd-rule-grouping — 场景按交替不变量维度平铺 -->
 
 场景: user 尾部失败仍注入占位符（零回归）
-  测试: test_failed_turn_injects_assistant_error_message
+  测试:
+    过滤: test_failed_turn_injects_assistant_error_message
+    层级: 单元
   当 尾部为 user 的轮失败
   那么 追加 assistant 占位符并 mark_sent

@@ -71,7 +71,9 @@ protocol / CSI u）。TUI 在支持的终端启用增强键盘协议，获得**�
 
 ### Rule: probe-determines-support — 探测决定是否启用
 场景: 支持终端启用增强
-  测试: test_keyboard_probe_parses_supported
+  测试:
+    过滤: test_keyboard_probe_parses_supported
+    层级: 单元
   假设 探测发出 `\x1b[?u` query 后收到支持响应（fixture 字节 `\x1b[?1;2;3$u`，解析为支持）
   当 解析探测结果（`csi_u_response_supported` 纯函数）
   那么 支持性判定为真且 TUI 经 guard 启用 `PushKeyboardEnhancementFlags`
@@ -87,7 +89,9 @@ protocol / CSI u）。TUI 在支持的终端启用增强键盘协议，获得**�
 
 ### Rule: guard-symmetric — 启用与恢复对称
 场景: 正常退出 Pop
-  测试: test_terminal_guard_keyboard_enhancement_pop_on_exit
+  测试:
+    过滤: test_terminal_guard_keyboard_enhancement_pop_on_exit
+    层级: 守卫
   假设 `TerminalGuard::enter(control, alt=true, bp=true, kb_enhance=true)`
   当 restore / Drop 正常退出
   那么 `PopKeyboardEnhancementFlags` 与 `disable_bracketed_paste` / `leave_alternate_screen` /
@@ -103,7 +107,9 @@ protocol / CSI u）。TUI 在支持的终端启用增强键盘协议，获得**�
 
 ### Rule: precise-keys-consumed — 精确键被消费
 场景: Ctrl+字母与纯字母区分
-  测试: test_interactive_precise_key_dispatch
+  测试:
+    过滤: test_interactive_precise_key_dispatch
+    层级: 单元
   假设 增强已启用（经 mock/probe）
   当 事件循环收到 Ctrl+C（`KeyEventKind::Press`）vs 纯 'c'（对比 `KeyEventKind::Repeat`）
   那么 Press 中断、Repeat 不重复触发中断/提交（`KeyEventKind` 判定命中；crossterm `KeyEvent`

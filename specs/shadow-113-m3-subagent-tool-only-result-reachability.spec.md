@@ -35,21 +35,27 @@ estimate: 1d
 ## 完成条件
 
 场景: 工具轮子代理结果到达父会话（critical）
-  测试: test_tool_only_turn_injects_tool_result_summary
+  测试:
+    过滤: test_tool_only_turn_injects_tool_result_summary
+    层级: 单元
   假设 子代理 provider 只发 tool_call（工具执行返回结果文本 "the tool answer"）
   当 运行子代理
   那么 注入的最终文本非空
   并且 最终文本包含 "the tool answer"（工具结果聚合）
 
 场景: 聚合结果受独立预算约束
-  测试: test_tool_only_turn_result_budget_applies
+  测试:
+    过滤: test_tool_only_turn_result_budget_applies
+    层级: 单元
   假设 工具结果超长（超 900 token）
   当 运行子代理
   那么 注入文本被截断到独立预算内
   并且 组合载荷 ≤ RESULT_TOKEN_CAP
 
 场景: 文本轮行为不变（零回归）
-  测试: test_tool_heavy_turn_final_matches_capped_events
+  测试:
+    过滤: test_tool_heavy_turn_final_matches_capped_events
+    层级: 单元
   当 子代理产出文本（含被预算截断，既有场景 `test_tool_heavy_turn_final_matches_capped_events`、`test_partially_charged_final_not_refunded`、`test_combined_parent_visible_within_cap` 原样通过）
   那么 注入文本等于事件面可见文本
   并且 回落分支仅在 `!saw_text_delta` 时触发且数据源为 ToolResult 聚合（判据与数据源同侧）
@@ -60,6 +66,8 @@ estimate: 1d
 <!-- lint-ack: bdd-rule-grouping — 场景按结果可达性维度平铺 -->
 
 场景: child 失败无注入（异常路径）
-  测试: test_child_failure_no_fallback_injection
+  测试:
+    过滤: test_child_failure_no_fallback_injection
+    层级: 单元
   当 子代理首轮失败
   那么 返回错误事件且无最终文本注入

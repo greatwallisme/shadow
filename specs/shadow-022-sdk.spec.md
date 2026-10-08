@@ -125,7 +125,9 @@ wire 单源信封与语言无关 conformance 测试套件。
   <!-- lint-ack: external-io-error-strength — 本场景验 in-process 错误映射无外部 I/O；传输面真实验证由「conformance 套件驱动真实传输」承担（inject-after-cancel-rejected 用例对真 shadow rpc 二进制逐字核对同一钉定文本） -->
 
 场景: 取消后 submit 拒绝
-  测试: test_harness_submit_prompt_after_cancel_rejected
+  测试:
+    过滤: test_harness_submit_prompt_after_cancel_rejected
+    层级: 集成
   假设 harness 已 cancel 未 reset
   当 调用 `submit_prompt`（含 with_images 变体）
   那么 返回 `ERR_INJECT_AFTER_CANCEL` 同钉定文本错误且不开新回合
@@ -157,7 +159,9 @@ wire 单源信封与语言无关 conformance 测试套件。
   那么 返回 `ok:true` 且 `events[0]` 为真 `Event` 形状（`type:"error"` + `interrupted`，含 `seq`/`ts`/`turn_id`）
 
 场景: serve 空行跳过不应答
-  测试: test_serve_skips_blank_lines
+  测试:
+    过滤: test_serve_skips_blank_lines
+    层级: 集成
   假设 serve 会话就绪
   当 读者侧写入空行与纯空白行
   那么 两行均无任何应答帧（噪声不入 -32700）且后续合法请求照常应答

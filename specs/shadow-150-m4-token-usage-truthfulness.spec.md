@@ -103,8 +103,9 @@ DeepSeek 专有双字段缺席），而 deepseek 映射器不读该字段 → se
   记录同回合各一次、数值一致
 
 场景: 事件 schema 版本登记
-  测试: test_versioning_registers_turn_usage_event
-  层级: 单元
+  测试:
+    过滤: test_versioning_registers_turn_usage_event
+    层级: 单元
   当 读取会话 schema 版本常量与 TurnUsage serde 序列化形态
   那么 TurnUsage 以 snake_case 事件种类 roundtrip 且 core 侧版本断言与
   live 常量一致（起草时 v4；此后 169 占 v5、155 占 v6，现断言
@@ -179,8 +180,9 @@ DeepSeek 专有双字段缺席），而 deepseek 映射器不读该字段 → se
   那么 不存在 estimate_tokens 调用于统计装配处（估算仅容留压缩驱动）
 
 场景: footer 单位制式
-  测试: test_fmt_tokens_threshold_format
-  层级: 单元
+  测试:
+    过滤: test_fmt_tokens_threshold_format
+    层级: 单元
   当 fmt_tokens 分别格式化 999 与 1000 与 12345 与 3400
   那么 输出 999 / 1.0k / 12.3k / 3.4k
 

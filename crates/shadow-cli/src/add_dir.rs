@@ -418,6 +418,11 @@ mod tests {
     const AGENTS_V1: &str = "additional-tree guidance\n";
 
     #[test]
+    fn test_additional_layer_no_ancestor_recollect_232() {
+        test_additional_layer_no_ancestor_recollect();
+    }
+
+    #[test]
     fn test_additional_layer_no_ancestor_recollect() {
         // Contract 232 批2修订 (third-party review NI-1): the additional
         // layer collects ONLY the root's own document — a sibling root in

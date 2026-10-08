@@ -95,14 +95,18 @@ estimate: 1d
 
 ### Rule: validate-before-dial — 拨号前完成参数校验
 场景: 未知动作零拨号（critical）
-  测试: test_ssh_tool_unknown_action_no_dial
+  测试:
+    过滤: test_ssh_tool_unknown_action_no_dial
+    层级: 单元
   假设 测试缝计数拨号次数
   当 调用 `SshTool::run` 传入未知动作 "foobar"
   那么 返回参数错误（点名未知动作，`test_ssh_tool_unknown_action_no_dial` 断言）
   并且 拨号计数为 0
 
 场景: 缺参零拨号
-  测试: test_ssh_tool_missing_arg_no_dial
+  测试:
+    过滤: test_ssh_tool_missing_arg_no_dial
+    层级: 单元
   假设 测试缝计数拨号次数
   当 调用 ssh 工具传入动作 "read" 且无 path 字段
   那么 返回参数错误（点名缺失键 "path"，`test_ssh_tool_missing_arg_no_dial` 断言）
@@ -110,27 +114,35 @@ estimate: 1d
 
 ### Rule: full-action-gate — 三动作全过同一权限管线
 场景: read 被拒绝规则拦截
-  测试: test_ssh_tool_read_permission_pipeline
+  测试:
+    过滤: test_ssh_tool_read_permission_pipeline
+    层级: 单元
   假设 权限门拒绝 "ssh read" 目标
   当 调用 ssh 工具传入动作 "read" 与受限路径
   那么 返回权限拒绝错误（`PermissionGate` 评估与 exec 同管道，`test_ssh_tool_read_permission_pipeline`
       断言）
 
 场景: 三动作家族全表
-  测试: test_ssh_tool_gate_family_table
+  测试:
+    过滤: test_ssh_tool_gate_family_table
+    层级: 单元
   假设 权限门对 "ssh" 前缀命令全部拒绝
   当 依次调用 exec/read/write 三动作
   那么 三动作均返回权限拒绝错误（无一绕过，`test_ssh_tool_gate_family_table` 断言）
 
 场景: write 评估文本同构
-  测试: test_ssh_tool_write_permission_text
+  测试:
+    过滤: test_ssh_tool_write_permission_text
+    层级: 单元
   假设 权限门捕获评估文本
   当 调用 ssh 工具传入动作 "write" 与路径 "/tmp/x"
   那么 评估文本等于 "ssh write /tmp/x"（无伪造占位，`test_ssh_tool_write_permission_text` 断言）
 
 ### Rule: sandbox-boundary-refusal — 沙箱激活即显式拒绝
 场景: 沙箱激活时拒绝执行
-  测试: test_ssh_tool_rejects_when_sandbox_active
+  测试:
+    过滤: test_ssh_tool_rejects_when_sandbox_active
+    层级: 单元
   假设 上下文挂载沙箱门
   当 调用 ssh 工具任意动作
   那么 返回明确错误（点名 sandbox 与 ssh 互斥并给出指导）
@@ -138,36 +150,48 @@ estimate: 1d
 
 ### Rule: session-reuse — 上下文内会话复用
 场景: 同上下文多次调用复用会话
-  测试: test_ssh_tool_session_reused
+  测试:
+    过滤: test_ssh_tool_session_reused
+    层级: 单元
   假设 测试缝计数拨号次数
   当 同上下文内连续调用 exec/read/write
   那么 拨号计数为 1（`test_ssh_tool_session_reused` 断言会话槽缓存）
 
 场景: 拨号失败不缓存
-  测试: test_ssh_tool_session_failure_not_cached
+  测试:
+    过滤: test_ssh_tool_session_failure_not_cached
+    层级: 单元
   假设 测试缝首次拨号失败、后续成功
   当 第一次调用返回连接错误后再次调用
   那么 第二次调用重新拨号并成功（`test_ssh_tool_session_failure_not_cached` 断言）
 
 场景: 连接中断丢弃缓存（critical）
-  测试: test_ssh_tool_session_evicted_on_exec_error
+  测试:
+    过滤: test_ssh_tool_session_evicted_on_exec_error
+    层级: 单元
   假设 测试缝首次拨号成功、exec 返回连接错误、后续拨号成功
   当 第一次 exec 返回连接错误后再次调用
   那么 第二次调用重新拨号并成功（`test_ssh_tool_session_evicted_on_exec_error` 断言缓存槽已清空）
 
 场景: with_ssh 注入点完整装配
-  测试: test_ssh_context_with_ssh_wires_slot
+  测试:
+    过滤: test_ssh_context_with_ssh_wires_slot
+    层级: 单元
   当 经 `with_ssh` 注入端点
   那么 上下文同时携带端点与会话槽（`test_ssh_context_with_ssh_wires_slot` 断言槽存在）
 
 场景: subagent 子上下文复制 ssh
-  测试: test_subagent_context_carries_ssh
+  测试:
+    过滤: test_subagent_context_carries_ssh
+    层级: 单元
   假设 父上下文携带 ssh 端点与会话槽
   当 构造 subagent 子上下文
   那么 子上下文 ssh 端点与父相同（`test_subagent_context_carries_ssh` 断言复制纪律）
 
 场景: 生产装配的子上下文携带全部继承面
-  测试: test_wire_assembly_child_context_carries_inherited_faces
+  测试:
+    过滤: test_wire_assembly_child_context_carries_inherited_faces
+    层级: 单元
   假设 父上下文经生产装配点（interactive/run/rpc/serve/SDK 共用的
     `wire_runtime_capabilities_tuned`）完整装配 ssh/ssh_session/web_search/
     file_history/lsp_edit/approval
@@ -179,20 +203,26 @@ estimate: 1d
 
 ### Rule: eval-text-shape — 评估文本形态与单行化
 场景: exec 评估文本带工具前缀
-  测试: test_ssh_tool_exec_permission_text
+  测试:
+    过滤: test_ssh_tool_exec_permission_text
+    层级: 单元
   假设 权限门捕获评估文本
   当 调用 ssh 工具传入动作 "exec" 与命令 "ls"
   那么 评估文本等于 "ssh exec ls"（`test_ssh_tool_exec_permission_text` 断言前缀形态）
 
 场景: 换行 path 单行化
-  测试: test_ssh_tool_path_singlelined_in_evaluation
+  测试:
+    过滤: test_ssh_tool_path_singlelined_in_evaluation
+    层级: 单元
   假设 权限门捕获评估文本
   当 调用 ssh 工具传入动作 "read" 与含换行的 path
   那么 评估文本为单行（控制字符替换为空格，`test_ssh_tool_path_singlelined_in_evaluation` 断言）
 
 ### Rule: zero-regression — 121 行为不变
 场景: 121 既有场景原样通过
-  测试: test_ssh_tool_permission_pipeline
+  测试:
+    过滤: test_ssh_tool_permission_pipeline
+    层级: 单元
   当 运行 121 的 `test_ssh_tool_registered_in_registry` / `test_ssh_tool_without_config_errors` /
       `test_ssh_tool_permission_pipeline` / `test_ssh_tool_output_sanitized` / `test_ssh_wiring_guard` 场景
   那么 全部原样通过（注册可达、无配置错误、exec 管道、清洗管道、接线守卫不变）

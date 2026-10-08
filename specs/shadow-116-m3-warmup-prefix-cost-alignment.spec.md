@@ -35,18 +35,24 @@ estimate: 0.5d
 ## 完成条件
 
 场景: tool-first resume 前缀段一致（critical）
-  测试: test_warmup_prefix_alignment_tool_tail
+  测试:
+    过滤: test_warmup_prefix_alignment_tool_tail
+    层级: 单元
   假设 会话尾部为 [.., assistant(tool_use), tool] 的 resume 形状
   当 构建 warm-up body 与真实请求 body
   那么 两者到最后一 user 消息为止的消息块字节一致
   并且 warm-up 不发送非法形状（工具对不拆散）
 
 场景: 长会话成本文档化
-  测试: test_warmup_prefix_docs_note_cost
+  测试:
+    过滤: test_warmup_prefix_docs_note_cost
+    层级: 单元
   当 检查 warmup_message_prefix 文档注释
   那么 注明 resume 长会话的全量前缀成本
 
 场景: 无 user 降级保留（零回归）
-  测试: test_warmup_no_legal_prefix_degrades
+  测试:
+    过滤: test_warmup_no_legal_prefix_degrades
+    层级: 单元
   当 会话无 user 消息（既有场景 `test_warmup_tool_first_conversation_not_400`、`test_warmup_preserves_message_marker_prefix`、`test_warmup_no_legal_prefix_degrades`、`test_warmup_degrades_without_legal_prefix_no_panic` 原样通过）
   那么 warm-up 降级（Failed）且不发非法请求，且降级 Err 携带显式原因（〔116 修订 2026-09-25 复审 F-1〕）

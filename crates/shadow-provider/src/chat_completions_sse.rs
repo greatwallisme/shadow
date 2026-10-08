@@ -490,6 +490,11 @@ mod tests {
         assert!(out[0].is_err(), "a real error object still errors");
     }
 
+    #[test]
+    fn test_openai_bad_frame_surfaces_error_45() {
+        test_openai_bad_frame_surfaces_error();
+    }
+
     #[tokio::test]
     async fn test_openai_bad_frame_surfaces_error() {
         // A non-JSON data frame must surface as a BadFrame error, not be
@@ -900,6 +905,11 @@ mod tests {
             matches!(error, ProviderError::MissingUsage),
             "surfaces MissingUsage, got {error}"
         );
+    }
+
+    #[test]
+    fn test_delta_content_with_tool_calls_preserved_136() {
+        test_delta_content_with_tool_calls_preserved();
     }
 
     #[tokio::test]

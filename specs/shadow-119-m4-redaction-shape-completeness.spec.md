@@ -68,55 +68,71 @@ R5 复评（同日）实证首批修复仍有三形泄漏：**折叠续行** `ap
 ## 完成条件
 
 场景: JSON 值内转义引号不泄漏（critical）
-  测试: test_sanitize_json_escaped_quote_value
+  测试:
+    过滤: test_sanitize_json_escaped_quote_value
+    层级: 集成
   假设 文本为 `"api_key": "sk-a\"b"`（值内含转义引号）
   当 sanitize_text 处理该文本
   那么 输出不含 `b"` 尾部明文
   并且 输出含 `<redacted>`
 
 场景: YAML 续行值被脱敏
-  测试: test_sanitize_yaml_continuation_value
+  测试:
+    过滤: test_sanitize_yaml_continuation_value
+    层级: 集成
   假设 文本为 `api_key:\n  sk-abc123`
   当 sanitize_text 处理该文本
   那么 输出不含 `sk-abc123`
   并且 输出含 `<redacted>`
 
 场景: 折叠续行（非空值的缩进续行）被脱敏（critical）
-  测试: test_sanitize_folded_continuation_value
+  测试:
+    过滤: test_sanitize_folded_continuation_value
+    层级: 集成
   假设 文本为 `api_key: sk-one\n  sk-two-leak`（值非空，行尾后随缩进续行）
   当 sanitize_text 处理该文本
   那么 输出不含 `sk-two-leak`
   并且 输出不含 `sk-one`
 
 场景: 空行间隔续行被脱敏
-  测试: test_sanitize_blank_line_continuation_value
+  测试:
+    过滤: test_sanitize_blank_line_continuation_value
+    层级: 集成
   假设 文本为 `api_key:\n\n  sk-blank-leak`（键行与缩进续行之间有空行）
   当 sanitize_text 处理该文本
   那么 输出不含 `sk-blank-leak`
   并且 输出含 `<redacted>`
 
 场景: block scalar 体被脱敏
-  测试: test_sanitize_block_scalar_body
+  测试:
+    过滤: test_sanitize_block_scalar_body
+    层级: 集成
   假设 文本为 `api_key: |\n  sk-block` 或 `api_key: >\n  sk-folded`
   当 sanitize_text 处理该文本
   那么 输出不含 `sk-block` 且不含 `sk-folded`
   并且 输出含 `<redacted>`
 
 场景: 无值键不误吞下一键行
-  测试: test_sanitize_key_without_value_keeps_next_key
+  测试:
+    过滤: test_sanitize_key_without_value_keeps_next_key
+    层级: 集成
   假设 文本为 `api_key:\nother_key: value`
   当 sanitize_text 处理该文本
   那么 `other_key` 行原样保留
   并且 `value` 不因 api_key 行被误吞
 
 场景: 键表单源静态缓存（结构守卫）
-  测试: test_sensitive_keys_cached_once
+  测试:
+    过滤: test_sensitive_keys_cached_once
+    层级: 集成
   当 检查 sanitize_text 生产代码
   那么 键表构建经 OnceLock 静态缓存（每字节位不再分配）
   并且 敏感键清单仍来自 SENSITIVE_KEYS 单源
 
 场景: 单行形状零回归
-  测试: test_sanitize_text_basic_forms
+  测试:
+    过滤: test_sanitize_text_basic_forms
+    层级: 集成
   当 单行 key=value / key: value / "key": "value" / Authorization: Bearer（既有场景
       `test_audit_sensitive_fields_sanitized`、`test_sanitize_text_basic_forms`、
       `test_redact_tree_replaces_sensitive_leaves` 原样通过）
@@ -128,7 +144,9 @@ R5 复评（同日）实证首批修复仍有三形泄漏：**折叠续行** `ap
     （shadow-protocol redact.rs））
 
 场景: 未闭合引号/孤立转义不 panic（异常路径）
-  测试: test_sanitize_truncated_quote_no_panic
+  测试:
+    过滤: test_sanitize_truncated_quote_no_panic
+    层级: 集成
   假设 文本为 `"api_key": "sk-\`（值截断，引号未闭合）或 `api_key: sk\`（孤立转义）
   当 sanitize_text 处理该文本
   那么 不 panic

@@ -36,24 +36,32 @@ estimate: 0.5d
 ## 完成条件
 
 场景: resume 会话 compact 计数器种子化（critical）
-  测试: test_resume_seeds_compact_counter
+  测试:
+    过滤: test_resume_seeds_compact_counter
+    层级: 单元
   假设 会话事件含 turn_id="compact-3"（历史压缩轮）
   当 重建 AgentLoop 并恢复会话（set_compact_counter 由推导辅助调用）
   那么 下一自动压缩轮 turn_id 为 "compact-4"（不重复历史 id）
 
 场景: 推导辅助单源
-  测试: test_last_compact_index_extracts
+  测试:
+    过滤: test_last_compact_index_extracts
+    层级: 单元
   当 事件流含 compact-1/compact-3/turn-7
   那么 last_compact_index 返回 3
   并且 无 compact 事件时返回 0
 
 场景: 结构守卫
-  测试: test_compact_counter_seeding_guard
+  测试:
+    过滤: test_compact_counter_seeding_guard
+    层级: 守卫
   当 检查 resume 装配路径源码（既有场景 `test_auto_compaction_event_identity`、`test_micro_compaction_event_reason_time`、`test_compact_session_manual_reason_unchanged` 原样通过）
   那么 set_turn_counter 与 set_compact_counter 成对调用
 
 场景: 无历史压缩事件时计数器从 0（异常路径）
-  测试: test_compact_counter_zero_without_history
+  测试:
+    过滤: test_compact_counter_zero_without_history
+    层级: 单元
   假设 会话事件无 compact- 前缀 turn_id
   当 推导辅助 last_compact_index 运行
   那么 返回 0（下一压缩轮为 compact-1）

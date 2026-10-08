@@ -129,93 +129,123 @@ CC 对照（query.ts:1654-1696）：运行回合在每次「工具结果已进�
 
 场景: 回合中工具边界注入当前回合（critical）
   标签: critical
-  测试: test_queued_prompt_injects_at_tool_boundary
+  测试:
+    过滤: test_queued_prompt_injects_at_tool_boundary
+    层级: 单元
   假设 回合首请求返回工具调用、第二请求组装前队列已有排队行 "steer now"
   当 第二请求组装
   那么 第二请求的消息序列含 "steer now" 的 user 消息且位于工具结果之后
   并且 队列归零
 
 场景: 注入以 UserPrompt 事件恰好入流一次
-  测试: test_queued_prompt_drains_once_as_user_prompt
+  测试:
+    过滤: test_queued_prompt_drains_once_as_user_prompt
+    层级: 单元
   假设 队列有一行且回合经历一次工具边界
   当 回合完成
   那么 事件流恰含一条该行的 UserPrompt 事件且 turn_id 为当前回合
   并且 后续请求组装不再重复注入
 
 场景: 首请求不含注入
-  测试: test_queued_prompt_skips_first_request
+  测试:
+    过滤: test_queued_prompt_skips_first_request
+    层级: 单元
   假设 回合启动时队列已有排队行
   当 回合首请求组装
   那么 首请求的消息序列不含该排队行
 
 场景: 注入为纯尾部追加
-  测试: test_queued_prompt_injection_appends_tail_only
+  测试:
+    过滤: test_queued_prompt_injection_appends_tail_only
+    层级: 单元
   假设 注入前消息序列为已知长度
   当 注入一行
   那么 消息序列仅在尾部新增恰一条 user 消息且既有消息逐字节不变
 
 场景: 命令行截断注入
-  测试: test_drain_while_stops_at_command_line
+  测试:
+    过滤: test_drain_while_stops_at_command_line
+    层级: 单元
   假设 队列依次为 "fix it"、"/status"、"more"
   当 注入源排水
   那么 仅 "fix it" 被取出且 "/status"、"more" 留在队列保持 FIFO
 
 场景: 斜杠命令行不注入留待回合尾路由
-  测试: test_queued_command_not_injected_mid_turn
+  测试:
+    过滤: test_queued_command_not_injected_mid_turn
+    层级: 集成
   假设 回合首请求返回工具调用且队列已有 "/status"
   当 第二请求组装
   那么 第二请求不含 "/status" 且该行留待回合尾按命令路由
 
 场景: 空队列注入为空操作
-  测试: test_queued_prompt_source_empty_queue_noop
+  测试:
+    过滤: test_queued_prompt_source_empty_queue_noop
+    层级: 单元
   假设 队列为空
   当 注入源被排水
   那么 返回空且消息序列不变且零事件
 
 场景: 子代理上下文无注入源
-  测试: test_queued_prompt_source_absent_in_subagent_contexts
+  测试:
+    过滤: test_queued_prompt_source_absent_in_subagent_contexts
+    层级: 单元
   假设 主上下文已安装注入源
   当 子代理上下文构建
   那么 子代理上下文的注入源为空
 
 场景: 注入源装自模型队列（结构守卫）
-  测试: test_queued_prompt_source_wired_from_model_queue
+  测试:
+    过滤: test_queued_prompt_source_wired_from_model_queue
+    层级: 单元
   假设 interactive 的回合驱动源码
   当 结构扫描
   那么 注入源闭包从 Model 的共享队列句柄排水而非自建容器
 
 场景: 注入行按消费点入史
-  测试: test_injected_prompt_recorded_in_history
+  测试:
+    过滤: test_injected_prompt_recorded_in_history
+    层级: 集成
   假设 回合中排队行 "steer now" 在工具边界被注入
   当 注入完成
   那么 history.jsonl 恰含一条 "steer now" 记录且不随回合尾排水重复
 
 场景: 注入行上时间线且队列预览归零
-  测试: test_injected_prompt_renders_and_queue_empties
+  测试:
+    过滤: test_injected_prompt_renders_and_queue_empties
+    层级: 集成
   假设 回合中排队行已在工具边界注入
   当 渲染回合中的帧
   那么 注入行以用户消息块出现在时间线且排队预览行消失
 
 场景: 中断不追回已注入行且回填剩余队列
-  测试: test_interrupt_after_injection_preserves_injected_and_restores_rest
+  测试:
+    过滤: test_interrupt_after_injection_preserves_injected_and_restores_rest
+    层级: 集成
   假设 队列 "/status" 与 "steer now" 中仅 "steer now" 已被注入
   当 按 Esc 中断回合
   那么 输入栏回填 "/status" 且会话中 "steer now" 的 user 消息留存
 
 场景: 无工具边界回合尾排水不变（223 回归）
-  测试: test_queued_prompt_autosubmits_after_turn
+  测试:
+    过滤: test_queued_prompt_autosubmits_after_turn
+    层级: 集成
   假设 运行中已入队一行且回合无工具相位
   当 运行回合完成
   那么 该行作为下一回合发出（223 语义）
 
 场景: 多行无工具边界回合 FIFO 逐条开回合（223 回归）
-  测试: test_multiple_queued_prompts_drain_fifo
+  测试:
+    过滤: test_multiple_queued_prompts_drain_fifo
+    层级: 集成
   假设 运行中依次入队两行且回合无工具相位
   当 回合完成且两行相继排水
   那么 先后开启两个回合
 
 场景: 回合失败剩余队列回填不注入
-  测试: test_turn_failure_restores_queue_without_injection
+  测试:
+    过滤: test_turn_failure_restores_queue_without_injection
+    层级: 集成
   假设 回合首请求即失败（provider 错误）且队列已有排队行
   当 失败回合收尾
   那么 排队行不被注入且回填输入栏（223 失败面语义）

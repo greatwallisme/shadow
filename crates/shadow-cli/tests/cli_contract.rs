@@ -45,6 +45,11 @@ fn live_surface() -> shadow_contract::CliContract {
 /// snapshot to itself would be a tautology — this is the enforcement the
 /// contract's 完成条件 actually promises.
 #[test]
+fn test_cli_contract_stable_134() {
+    test_cli_contract_stable();
+}
+
+#[test]
 fn test_cli_contract_stable() {
     let frozen = cli_surface();
     let live = live_surface();

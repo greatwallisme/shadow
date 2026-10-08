@@ -161,7 +161,9 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   adapter 的 wire 映射层；112 gap-filler 语义不动）
 
 场景: 超帽与读取失败诊断去重
-  测试: test_lazy_skip_diagnostics_deduped_across_arms
+  测试:
+    过滤: test_lazy_skip_diagnostics_deduped_across_arms
+    层级: 单元
   假设 一文档因链超帽被跳过
   当 后续回合再次触发收集
   那么 该文档诊断仅首次上浮（三臂同去重纪律）

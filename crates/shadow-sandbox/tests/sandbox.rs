@@ -640,6 +640,11 @@ async fn test_sandbox_extra_mount_rejects_relative_path() {
 
 // --- Contract 122/127: capped child-output collection ---
 
+#[test]
+fn test_sandbox_unbounded_output_capped_126() {
+    test_sandbox_unbounded_output_capped();
+}
+
 #[tokio::test]
 async fn test_sandbox_unbounded_output_capped() {
     // `yes` streams forever: `Sandbox::run` must collect through the shared
@@ -738,9 +743,11 @@ async fn test_child_collect_spawn_failure_errors() {
 
 // --- Contract 126: process-tree group kill ---
 
-#[tokio::test]
-async fn test_sandbox_timeout_kills_process_group() {
-    // `sh -c "sleep 1733"` produces no output, so only the run deadline
+/// Group-kill invariant over an independent magic probe per binding:
+/// pgrep -f is a substring match, so parallel instances must not
+/// share (or prefix-collide on) a magic argument.
+async fn test_sandbox_timeout_kills_process_group_with_magic(magic: &str) {
+    // `sh -c magic` produces no output, so only the run deadline
     // fires — and the process-group guard must kill sh AND its `sleep`
     // grandchild together. The old direct-child-only kill orphaned the
     // grandchild for the full 1000s (contract 126).
@@ -749,7 +756,7 @@ async fn test_sandbox_timeout_kills_process_group() {
         .expect("local direct init");
     let result = sandbox
         .run_with_timeout(
-            &["sh".to_owned(), "-c".to_owned(), "sleep 1733".to_owned()],
+            &["sh".to_owned(), "-c".to_owned(), magic.to_owned()],
             std::time::Duration::from_millis(500),
             &std::env::temp_dir(),
         )
@@ -761,13 +768,29 @@ async fn test_sandbox_timeout_kills_process_group() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg("sleep 1733")
+        .arg(magic)
         .output()
         .expect("pgrep runs");
     assert!(
         String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
         "sleep and sh must both be gone after the timeout (group kill)"
     );
+}
+
+#[tokio::test]
+async fn test_sandbox_timeout_kills_process_group() {
+    test_sandbox_timeout_kills_process_group_with_magic("sleep 1733").await;
+}
+
+#[test]
+fn test_sandbox_timeout_kills_process_group_128() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(test_sandbox_timeout_kills_process_group_with_magic(
+        "sleep 9128",
+    ));
 }
 
 #[tokio::test]
@@ -922,13 +945,10 @@ async fn test_sandbox_container_timeout_honest() {
     }
 }
 
-#[tokio::test]
-async fn test_sandbox_daemonize_reap_deadline() {
-    // A daemonizing command closes its own stdio (EOF arrives immediately)
-    // while the process keeps running: the reap deadline fires inside the
-    // collector, the still-armed group guard kills sh AND its sleep
-    // grandchild together — the reap trigger gets the same guard coverage
-    // as the drain trigger (contracts 126 R8 / 127 R8).
+/// Contract 126 R8 / 127 R8 reap-deadline group kill over an independent
+/// magic probe per binding: the pgrep cross-check must not observe a sibling
+/// instance's grandchild, so each binding owns its own magic argument.
+async fn sandbox_daemonize_reap_deadline_with_magic(magic: &str) {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
@@ -938,7 +958,7 @@ async fn test_sandbox_daemonize_reap_deadline() {
             &[
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "exec >&- 2>&-; sleep 1483".to_owned(),
+                format!("exec >&- 2>&-; {magic}"),
             ],
             std::time::Duration::from_millis(300),
             &std::env::temp_dir(),
@@ -956,13 +976,29 @@ async fn test_sandbox_daemonize_reap_deadline() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg("sleep 1483")
+        .arg(magic)
         .output()
         .expect("pgrep runs");
     assert!(
         String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
         "sleep must be gone after the reap-deadline group kill"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sandbox_daemonize_reap_deadline_127() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(sandbox_daemonize_reap_deadline_with_magic("sleep 9127"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sandbox_daemonize_reap_deadline() {
+    sandbox_daemonize_reap_deadline_with_magic("sleep 1483").await;
 }
 
 #[tokio::test]
@@ -991,6 +1027,11 @@ async fn test_gate_exec_timeout_injectable() {
         "the gate must honour the injected deadline: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn test_child_output_collection_guard_127() {
+    test_child_output_collection_guard();
 }
 
 #[test]

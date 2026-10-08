@@ -32,7 +32,7 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
   wrap parity 140、bang-shell/补全 141/142、回合边界与模型参数去硬编码 143/144、终端挂断生命周期
   145 全部闭环（HEAD debda5f，2026-08-23）。
 - 27 crate workspace（`crates/shadow-*`），3873 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
-- 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
+- 修改某合约对应代码后，重跑 `agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md` 验证再提交（跨 crate 合约必须 `--code .`，单 crate 射程会漏测）。
 
 # 常用命令
 
@@ -53,8 +53,8 @@ musl 静态分发接线（`.cargo/config.toml`）：两 target 的 linker 与 `C
 
 agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`）：
 ```bash
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 145 任务合约；project.spec.md 无场景属正常，排除
-agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # 改动合约代码后必跑
+agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 232 任务合约（滚动台账以 agent-spec audit 为准）；project.spec.md 无场景属正常，排除
+agent-spec lifecycle --code . specs/shadow-NNN-*.spec.md   # 改动合约代码后必跑
 ```
 
 # Workspace 架构（27 crate，依赖方向自下而上）
@@ -114,7 +114,7 @@ agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # �
 
 质量门禁（**零警告零错误为硬性标准**，不因测试通过而放宽 lint）：
 ```bash
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 145 任务合约；project.spec.md 无场景属正常，排除
+agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 232 任务合约（滚动台账以 agent-spec audit 为准）；project.spec.md 无场景属正常，排除
 agent-spec lint-knowledge --gate                          # knowledge 语料
 agent-spec requirements graph --gate                      # KLL 依赖图
 agent-spec requirements plan --gate                       # KLL 计划 DAG
@@ -124,7 +124,7 @@ agent-spec requirements plan --gate                       # KLL 计划 DAG
 ```bash
 agent-spec audit                                          # 库健康度总览（specs/rules/scenarios/open questions）
 agent-spec graph --spec-dir specs                         # 合约依赖 DOT（关键路径）
-agent-spec lifecycle --code <dir> <spec>                  # 实现某合约后跑：lint → verify → report
+agent-spec lifecycle --code . <spec>                     # 实现某合约后跑：lint → verify → report（一律 --code .）
 agent-spec trace <req-id>                                 # 需求 → 满足规格 → 场景 → 裁决 追踪
 ```
 

@@ -647,7 +647,9 @@ flag（"Additional directories to allow tool access to"），配置键
 - cwd 的会话持久化（230 排除项保持，另案再议）
 
 场景: 恢复附加根后扩展文件变更触发热加载
-  测试: test_resume_rearms_extension_watcher
+  测试:
+    过滤: test_resume_rearms_extension_watcher
+    层级: 单元
   假设 目标会话记录附加根 R 且恢复前 watcher 未覆盖 R
   当 resume 换装完成
   那么 watcher 覆盖 R——R 内扩展文件变更照常触发热加载（旧根任务退出，不双臂）

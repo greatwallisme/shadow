@@ -5800,9 +5800,29 @@ mod tests {
         assert_eq!(seqs, expected, "seqs are strictly continuous, no gaps");
     }
 
+    /// Serializes the /proc rchar-budget probes: rchar is a PROCESS-wide
+    /// counter, so parallel instances of this test family would count each
+    /// other's IO and false-fail the tail-window budget.
+    static RCHAR_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_warm_cache_appends_do_not_reread_file_57() {
+        // The rchar probe lock is taken inside the original test body —
+        // re-locking here would self-deadlock (std Mutex is not reentrant).
+        test_warm_cache_appends_do_not_reread_file();
+    }
+
+    #[test]
+    fn test_appends_land_on_warm_count_cache_57() {
+        test_appends_land_on_warm_count_cache();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_warm_cache_appends_do_not_reread_file() {
+        let _guard = RCHAR_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Review F-4: the O(1) hot path (contract 046/057) finally has a
         // real witness. /proc/self/io's rchar counts EVERY read() byte —
         // page-cache hits included, so a per-append full recount cannot

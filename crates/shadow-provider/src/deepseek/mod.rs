@@ -674,6 +674,11 @@ mod tests {
         thread.join().expect("server thread joins");
     }
 
+    #[test]
+    fn test_auth_error_does_not_open_circuit_108() {
+        test_auth_error_does_not_open_circuit();
+    }
+
     #[tokio::test]
     async fn test_auth_error_does_not_open_circuit() {
         // A stream of 401 auth errors must not trip the capacity circuit
@@ -731,6 +736,11 @@ mod tests {
             "real auth error surfaces, got {err}"
         );
         thread.join().expect("server thread joins");
+    }
+
+    #[test]
+    fn test_429_exponential_backoff_80() {
+        test_429_exponential_backoff();
     }
 
     #[tokio::test]
@@ -959,6 +969,11 @@ mod tests {
         }
         handle.join().expect("server thread joins");
         assert!(saw_circuit_open, "repeated 5xx trips the circuit breaker");
+    }
+
+    #[test]
+    fn test_max_retries_one_allows_one_retry_95() {
+        test_max_retries_one_allows_one_retry();
     }
 
     #[tokio::test]

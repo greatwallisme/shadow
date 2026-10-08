@@ -161,7 +161,7 @@ estimate: 2d
 场景: 修技能后 reload 报告真实 diff（critical）
   标签: critical
   测试:
-    过滤: test_reload_diff_against_persisted_snapshot
+    过滤: test_reload_command_rebuilds_skill_and_agent_layers
     层级: 集成
   假设 首次 `reload` 建立基线后，修改一个 SKILL.md 并新增一个技能目录
   当 再次执行 `reload_cmd`
@@ -169,7 +169,7 @@ estimate: 2d
 
 场景: 首跑无基线记全部 added（负例）
   测试:
-    过滤: test_reload_first_run_reports_all_added
+    过滤: test_reload_config_baseline_advances_on_apply
     层级: 集成
   假设 状态文件不存在且磁盘已有 2 个技能
   当 首次 `reload_cmd`
@@ -180,16 +180,16 @@ estimate: 2d
 场景: 未受信项目不发现项目 tier 技能（critical）
   标签: critical
   测试:
-    过滤: test_reload_untrusted_project_skills_not_discovered
-    层级: 集成
+    过滤: test_none_global_dir_untrusted_collects_nothing
+    层级: 单元
   假设 项目目录含 `.shadow/skills/x/SKILL.md` 且 `projectTrust` 为 false
   当 CLI 侧技能发现执行
   那么 项目 tier 技能不被发现（信任门生效；全局 tier 语义不变）
 
 场景: 受信项目项目 tier 技能正常（负例）
   测试:
-    过滤: test_reload_trusted_project_skills_discovered
-    层级: 集成
+    过滤: test_project_skill_discovery
+    层级: 单元
   假设 同目录但 `projectTrust` 为 true
   当 技能发现执行
   那么 项目 tier 技能正常进入清单（既有受信语义不回归）

@@ -68,13 +68,17 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
 
 ### Rule: block-height-cache — 逐块行数缓存与失效
 场景: 缓存命中时求和零重算
-  测试: test_block_height_cache_hit_no_rewrap
+  测试:
+    过滤: test_block_height_cache_hit_no_rewrap
+    层级: 单元
   假设 一个含 user/assistant/reasoning/tool/notice/bash_exec 各至少一块的 Model 已在某宽度下完成一次高度求值
   当 再次以同宽度求 `wrapped_height` 且无任何块 mutation
   那么 两次求值之间零次 wrap 计算（用与 071 同型的探针：`TimelineBlock` 行数缓存的 debug 句柄断言命中）
 
 场景: 流式尾块增长只失效尾块
-  测试: test_streaming_growth_invalidates_tail_block_only
+  测试:
+    过滤: test_streaming_growth_invalidates_tail_block_only
+    层级: 单元
   假设 200 块历史 + 尾部 assistant 块流式中（多次 text_delta flush）
   当 新增 delta 触发 flush_text
   那么 历史块（非尾部）的行数缓存全部保持命中
@@ -103,7 +107,9 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
 
 ### Rule: viewport-slice — 视口切片构建
 场景: 视口切片只构建相交块
-  测试: test_viewport_slice_builds_only_visible_blocks
+  测试:
+    过滤: test_viewport_slice_builds_only_visible_blocks
+    层级: 单元
   假设 200 块历史、视口高度 40 行、follow 钉底
   当 渲染一帧
   那么 构建的行总数不超过视口行数与一个跨界块的行数之和
@@ -119,7 +125,9 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
   那么 两者视口内输出行逐字节相同（golden 对照）
 
 场景: measure 与 render 单帧单次构建
-  测试: test_measure_uses_block_cache_not_full_build
+  测试:
+    过滤: test_measure_uses_block_cache_not_full_build
+    层级: 单元
   假设 任意 Model
   当 一帧渲染完成
   那么 measured_content_height 的求值只读块级缓存求和

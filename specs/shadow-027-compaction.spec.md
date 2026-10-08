@@ -228,8 +228,9 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
 
 场景: PTL 非类型化 400 不再折半（027 修订 2026-09-02）
 <!-- lint-ack: verification-metadata-suggestion — mock provider 单测无真实外部 I/O，「400」字样触发启发式误报（004/021 同例） -->
-  测试: test_llm_summary_non_ptl_error_surfaces_immediately
-  层级: 单元
+  测试:
+    过滤: test_llm_summary_non_ptl_error_surfaces_immediately
+    层级: 单元
   假设 摘要请求遇非 PTL 错误（如 401 / 429 / 网络错误）
   当 处理
   那么 立即上抛不重试不折半

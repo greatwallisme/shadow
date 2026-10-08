@@ -57,6 +57,11 @@ fn runner_with_env(registry: HookRegistry, env: BTreeMap<String, String>) -> Hoo
     HookRunner::new(Arc::new(registry)).with_env(Arc::new(TestEnv(env)))
 }
 
+#[test]
+fn test_pre_tool_use_blocked_79() {
+    test_pre_tool_use_blocked();
+}
+
 #[tokio::test]
 async fn test_pre_tool_use_blocked() {
     let mut registry = HookRegistry::new();
@@ -503,6 +508,11 @@ async fn test_in_flight_registry_stays_bounded() {
     );
 }
 
+#[test]
+fn test_allowed_env_vars_whitelist_79() {
+    test_allowed_env_vars_whitelist();
+}
+
 #[tokio::test]
 async fn test_allowed_env_vars_whitelist() {
     let env = BTreeMap::from([
@@ -939,6 +949,11 @@ async fn test_hook_matcher_narrows_even_without_caller_candidate() {
     );
 }
 
+#[test]
+fn test_stop_blocked_announcement_yields_block_decision_229() {
+    test_stop_blocked_announcement_yields_block_decision();
+}
+
 #[tokio::test]
 async fn test_stop_blocked_announcement_yields_block_decision() {
     // Contract 229 (claude-code parity, 2026-10-02 user decision): `stop`
@@ -982,6 +997,16 @@ async fn test_stop_blocked_announcement_yields_block_decision() {
     );
 }
 
+#[test]
+fn test_hook_event_vocabulary_is_twenty_three_232() {
+    test_hook_event_vocabulary_is_twenty_three();
+}
+
+#[test]
+fn test_hook_event_vocabulary_is_twenty_three_230() {
+    test_hook_event_vocabulary_is_twenty_three();
+}
+
 #[tokio::test]
 async fn test_hook_event_vocabulary_is_twenty_three() {
     // Contract 232: the vocabulary grows 22 → 23 — dir_added joins (the
@@ -1001,6 +1026,16 @@ async fn test_hook_event_vocabulary_is_twenty_three() {
     ] {
         assert!(names.contains(&name), "missing {name}");
     }
+}
+
+#[test]
+fn test_partition_is_twenty_one_reachable_two_external_zero_unreachable_232() {
+    test_partition_is_twenty_one_reachable_two_external_zero_unreachable();
+}
+
+#[test]
+fn test_partition_is_twenty_one_reachable_two_external_zero_unreachable_230() {
+    test_partition_is_twenty_one_reachable_two_external_zero_unreachable();
 }
 
 #[tokio::test]
@@ -1229,6 +1264,11 @@ fn http_server_serving(response: &'static str) -> (u16, std::thread::JoinHandle<
     (port, handle)
 }
 
+#[test]
+fn test_asyncrewake_records_rewake_signal_88() {
+    test_asyncrewake_records_rewake_signal();
+}
+
 #[tokio::test]
 async fn test_asyncrewake_records_rewake_signal() {
     // asyncRewake: the record surfaces after background completion — the run
@@ -1265,6 +1305,11 @@ async fn test_asyncrewake_records_rewake_signal() {
     assert_eq!(rewakes.len(), 1, "one rewake signal surfaced");
     assert_eq!(rewakes[0].outcome, "ok");
     assert_eq!(rewakes[0].event, HookEvent::PostToolUse);
+}
+
+#[test]
+fn test_plain_async_no_rewake_85() {
+    test_plain_async_no_rewake();
 }
 
 #[tokio::test]
@@ -1370,6 +1415,26 @@ async fn test_asyncrewake_record_arrives_after_completion() {
     assert_eq!(rewakes[0].event, HookEvent::PostToolUse);
     assert_eq!(rewakes[0].outcome, "ok");
     assert!(rewakes[0].matcher.is_none(), "no matcher configured");
+}
+
+#[test]
+fn test_asyncrewake_failure_and_timeout_outcomes_88dup4() {
+    test_asyncrewake_failure_and_timeout_outcomes();
+}
+
+#[test]
+fn test_asyncrewake_failure_and_timeout_outcomes_88dup3() {
+    test_asyncrewake_failure_and_timeout_outcomes();
+}
+
+#[test]
+fn test_asyncrewake_failure_and_timeout_outcomes_88dup2() {
+    test_asyncrewake_failure_and_timeout_outcomes();
+}
+
+#[test]
+fn test_asyncrewake_failure_and_timeout_outcomes_88() {
+    test_asyncrewake_failure_and_timeout_outcomes();
 }
 
 #[tokio::test]

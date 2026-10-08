@@ -62,7 +62,9 @@ satisfies: [REQ-SHADOW-016]
   那么 内容一致
 
 场景: 连接选项 keepalive 接线
-  测试: test_ssh_connect_options_keepalive_plumbed
+  测试:
+    过滤: test_ssh_connect_options_keepalive_plumbed
+    层级: 集成
   假设 SshConnectOptions 携带 keepalive interval/max
   当 构建客户端连接配置
   那么 keepalive 字段落进底层配置（缺省选项不启用，行为同现状）

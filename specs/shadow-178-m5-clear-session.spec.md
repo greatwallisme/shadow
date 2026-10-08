@@ -117,11 +117,13 @@ doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——�
 场景: TUI 折叠与计数分治
   测试:
     过滤: test_clear_timeline_and_reset_counters
+    层级: 单元
 
 场景: /clear fork 失败指针保持且会话不清空
-  测试: test_clear_fork_failure_keeps_pointer_and_reports
-  层级: 单元
-  替身: store seam（fork 未知会话 id）
+  测试:
+    过滤: test_clear_fork_failure_keeps_pointer_and_reports
+    层级: 单元
+    替身: store seam（fork 未知会话 id）
   假设 活动指针指向 store 未知的会话（在 fork seam 注入失败）
   当 执行 /clear 路径
   那么 返回命名 fork 失败的 Err 且指针保持旧会话不变

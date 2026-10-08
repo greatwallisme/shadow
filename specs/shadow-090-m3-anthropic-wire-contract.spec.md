@@ -84,19 +84,25 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
 
 场景: 静态 system 断点 TTL 序列化为 1h（critical）
   标签: critical
-  测试: test_static_core_ttl_wire_value
+  测试:
+    过滤: test_static_core_ttl_wire_value
+    层级: 单元
   假设 一个带 system prompt 与工具表的 ChatRequest
   当 `build_body` 构造请求体
   那么 `body["system"]` cached core 块的 `cache_control` 为 `{"type":"ephemeral","ttl":"1h"}` 且不存在 `"3600s"` 字符串
 
 场景: 默认断点不带 ttl 字段
-  测试: test_tools_breakpoint_on_last_tool
+  测试:
+    过滤: test_tools_breakpoint_on_last_tool
+    层级: 单元
   假设 同一请求
   当 `build_body` 构造请求体
   那么 工具表末工具与消息级 marker 的 `cache_control` 仅含 `{"type":"ephemeral"}`（无 `ttl` 键）
 
 场景: TTL 类型禁止裸秒数序列化
-  测试: test_cache_ttl_no_raw_seconds
+  测试:
+    过滤: test_cache_ttl_no_raw_seconds
+    层级: 单元
   当 守卫扫描 anthropic/mod.rs 非测试源码
   那么 不存在 `format!("{ttl_seconds}s")` 或等价的秒数拼接 TTL 模式（TTL 只经 `CacheTtl` 枚举序列化）
 
@@ -104,7 +110,9 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
 
 场景: skip_cache_write 不产生顶层字段（critical）
   标签: critical
-  测试: test_skip_cache_write_no_top_level_field
+  测试:
+    过滤: test_skip_cache_write_no_top_level_field
+    层级: 单元
   假设 `CacheControlOptions { skip_cache_write: true }` 的完整请求
   当 `build_body` 构造请求体
   那么 顶层键集合为 Messages API 合法参数（model/max_tokens/stream/system/tools/messages 等）且不含 `cache_control` 键
@@ -114,7 +122,9 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
 
 场景: compact 后三条前导 system 全部到达 wire（critical）
   标签: critical
-  测试: test_all_leading_system_messages_reach_wire
+  测试:
+    过滤: test_all_leading_system_messages_reach_wire
+    层级: 单元
   假设 请求消息为 `[system "You are shadow.
 
 Core", system "[compacted session summary]
@@ -125,13 +135,17 @@ Core", system "[compacted session summary]
   并且 `body["messages"]` 恰含 1 条 user 消息（无任何 system 消息被静默丢弃）
 
 场景: 单 system 现状零回归
-  测试: test_static_core_cache_control
+  测试:
+    过滤: test_static_core_cache_control
+    层级: 单元
   假设 单条 system 前导的请求
   当 `build_body` 构造请求体
   那么 system blocks 形状与 028 基线一致（identity header 不缓存 + core 带 1h 断点）且 ttl 断言为 "1h"
 
 场景: 无 system 前导零回归
-  测试: test_no_system_message_still_places_marker
+  测试:
+    过滤: test_no_system_message_still_places_marker
+    层级: 单元
   假设 无 system 消息的请求
   当 `build_body` 构造请求体
   那么 `body["system"]` 不存在且消息级 marker 照常落位
@@ -139,7 +153,9 @@ Core", system "[compacted session summary]
 ### Rule: warmup-prefix-shape — warm-up 前缀语义如实钉死
 
 场景: warm-up 前缀语义（截断至最后一条 user）
-  测试: test_max_tokens_zero_warmup_body
+  测试:
+    过滤: test_max_tokens_zero_warmup_body
+    层级: 单元
   假设 system + 多轮对话且首条与末条 user 不重合的请求
   当 `warm_up` 构造 max_tokens 为 0 的 body 并经 `warmup_message_prefix` 截断
   那么 `body["messages"]` 恰含截至最后一条 user 的前缀且 `body["max_tokens"]` 为 0
@@ -150,7 +166,9 @@ Core", system "[compacted session summary]
   重锚后夹具首末 user 分离使截断位置可判别）
 
 场景: warm_up 注释与行为一致性守卫
-  测试: test_warmup_comment_matches_behavior
+  测试:
+    过滤: test_warmup_comment_matches_behavior
+    层级: 单元
   当 守卫扫描 anthropic/mod.rs 的 warm_up 文档注释
   那么 注释不含「carries no user-turn messages」表述（或等价的与「截断至最后一条 user」
   行为矛盾的陈述）
@@ -159,7 +177,9 @@ Core", system "[compacted session summary]
 
 场景: 028 布局与映射基线零回归（critical）
   标签: critical
-  测试: test_normal_request_marker_last
+  测试:
+    过滤: test_normal_request_marker_last
+    层级: 单元
   假设 028 修复后的基线
   当 `test_normal_request_marker_last` / `test_skip_cache_write_no_message_marker` / `test_tool_messages_map_to_anthropic_blocks` / `test_parallel_tool_results_merge_into_single_user_message` / `test_thinking_block_never_marked` / `test_breakpoint_over_limit` / `test_warmup_config_consistency` / `test_warmup_failure_fallback` / `test_anthropic_usage_mapping` 全部执行
   那么 全部原样通过（断点布局/预热/usage 映射/tool_use 双向映射/skip 零消息级标记不回归）[090 修订 2026-09-11 随 190：两个旧测试名更名（`test_message_marker_placement`→`test_normal_request_marker_last`、`test_skip_cache_write_marker_move`→`test_skip_cache_write_no_message_marker`），`test_plan_reflects_skip_cache_write_marker_shift` 折入后者删除]

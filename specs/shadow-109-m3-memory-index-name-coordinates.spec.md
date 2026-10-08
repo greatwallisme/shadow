@@ -56,27 +56,35 @@ estimate: 0.5d
 ## 完成条件
 
 场景: 同名重复 append 索引单行（critical）
-  测试: test_append_same_topic_dedups_index
+  测试:
+    过滤: test_append_same_topic_dedups_index
+    层级: 单元
   假设 空 store
   当 对同名 topic "alpha-topic" 连续 append 两次
   那么 索引含且仅含一行 "alpha-topic" 条目
   并且 该行格式为 `- [alpha-topic](alpha-topic.md) — ...`
 
 场景: trim 名 append 的文件与索引坐标一致
-  测试: test_append_trimmed_name_index_matches_file
+  测试:
+    过滤: test_append_trimmed_name_index_matches_file
+    层级: 单元
   当 append 名称为 " padded " 的条目
   那么 落盘文件为 "padded.md"
   并且 索引行引用 "(padded.md)"
   并且 索引行与去重搜索坐标一致
 
 场景: dream 后索引格式统一（零回归）
-  测试: test_append_and_index
+  测试:
+    过滤: test_append_and_index
+    层级: 单元
   当 append 两个不同 topic 后运行 dream pass
   那么 索引全部条目为 `(name.md)` 形
   并且 无 `(name)` 无后缀形条目混存
 
 场景: 索引行格式单源守卫（反向实现捕获，2026-09-23 修订为跨 crate；同日二次修订范围与去重形态）
-  测试: test_index_line_single_source
+  测试:
+    过滤: test_index_line_single_source
+    层级: 守卫
   当 检查两份记忆源文件生产段中 safe_topic_name 的使用点与索引行构造点
   （shadow-memory lib.rs 与 shadow-core memory/mod.rs）
   那么 `pub fn index_line` 存在且 append 与 dream settle 均消费之，
@@ -87,12 +95,16 @@ estimate: 0.5d
   （撤掉任一侧测试必须红）
 
 场景: 非法名仍拒绝（零回归）
-  测试: test_memory_name_rejects_path_traversal
+  测试:
+    过滤: test_memory_name_rejects_path_traversal
+    层级: 单元
   当 append 名称 "../evil" / "a/b" / ".hidden"（既有场景 `test_memory_name_rejects_path_traversal`、`test_memory_legal_name_passthrough`、`test_memory_dream_phase_sanitizes_names_too` 原样通过）
   那么 返回 MemoryError::InvalidName 且无文件落盘
 
 场景: 索引写盘为统一格式（file-output 维度）
-  测试: test_index_file_lines_uniform_format
+  测试:
+    过滤: test_index_file_lines_uniform_format
+    层级: 单元
   当 连续 append 多个 topic 后读取 MEMORY.md 文件
   那么 每行均为 `- [name](name.md) — desc` 格式
   并且 无 `(name)` 无后缀形行存在

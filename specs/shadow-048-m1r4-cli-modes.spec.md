@@ -56,7 +56,7 @@ resume 后出现悬挂未应答 prompt 且每次失败重复追加。修复后�
 场景: cancel 打断 in-flight run（critical）
   标签: critical
   测试:
-    过滤: test_rpc_cancel_interrupts_inflight_run
+    过滤: test_rpc_cancel_during_parked_turn
     层级: 集成
   假设 客户端写入 `agent.run` 后立即写 `agent.cancel`
   当 运行 rpc

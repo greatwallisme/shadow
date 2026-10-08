@@ -55,6 +55,11 @@ async fn test_mcp_connect_failure() {
     );
 }
 
+#[test]
+fn test_sse_head_bounded_86() {
+    test_sse_head_bounded();
+}
+
 #[tokio::test]
 async fn test_sse_head_bounded() {
     // A server streaming an endless head without the `\r\n\r\n` terminator
@@ -109,6 +114,11 @@ async fn test_sse_line_bounded() {
         .expect("no io error on an in-memory stream");
     let error = outcome.expect_err("the unterminated oversized line hits the cap");
     assert!(error.contains("exceeded"), "names the line cap: {error}");
+}
+
+#[test]
+fn test_sse_reconnect_failure_bounded_83() {
+    test_sse_reconnect_failure_bounded();
 }
 
 #[tokio::test]
@@ -217,6 +227,11 @@ fn test_http_consts_single_source() {
         non_test.contains("use shadow_protocol::http::MAX_BODY_BYTES as MAX_LINE_BYTES"),
         "the line cap references the protocol single source"
     );
+}
+
+#[test]
+fn test_sse_reconnect_budget_single_source_87() {
+    test_sse_reconnect_budget_single_source();
 }
 
 #[test]

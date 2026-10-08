@@ -251,6 +251,11 @@ fn test_interactive_degrade_goes_to_stderr_without_ansi() {
 }
 
 #[test]
+fn test_run_debug_stderr_output_191() {
+    test_run_debug_stderr_output();
+}
+
+#[test]
 fn test_run_debug_stderr_output() {
     // Contract 191: `run --debug` prints each trace row on stderr (the
     // `debug <category> ...` line family) while stdout stays data-only.

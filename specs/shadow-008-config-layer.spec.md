@@ -187,7 +187,9 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
 
 
 场景: memory 未知键警告诊断
-  测试: test_memory_unknown_key_warns
+  测试:
+    过滤: test_memory_unknown_key_warns
+    层级: 单元
   假设 `[memory]` 段含拼错键 `extract_every_n_turn`（缺复数）
   当 解析 memory 设置
   那么 发出点名该键的警告诊断且已知键解析不受影响

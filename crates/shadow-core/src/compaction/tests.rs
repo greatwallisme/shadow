@@ -34,6 +34,11 @@ fn long_conversation(n: usize) -> Vec<ChatMessage> {
     messages
 }
 
+#[test]
+fn test_auto_compaction_trigger_102() {
+    test_auto_compaction_trigger();
+}
+
 #[tokio::test]
 async fn test_auto_compaction_trigger() {
     let compactor = compactor();
@@ -91,6 +96,11 @@ async fn test_auto_compaction_trigger() {
 
 fn compactor_budget_threshold() -> u64 {
     ContextBudget::new(200_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS).autocompact_threshold
+}
+
+#[test]
+fn test_summary_cap_20k_98() {
+    test_summary_cap_20k();
 }
 
 #[tokio::test]
@@ -716,6 +726,11 @@ fn test_estimate_tokens_mixed_script() {
         }
     }
     assert_eq!(estimate_tokens(&interleaved), 5 * 3 + 5);
+}
+
+#[test]
+fn test_resolved_window_single_source_guard_144() {
+    test_resolved_window_single_source_guard();
 }
 
 #[test]

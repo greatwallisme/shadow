@@ -89,20 +89,26 @@ estimate: 1d
 ## 完成条件
 
 场景: 补全菜单不含 MCP 条目（2026-09-14 修订反转 v1）
-  测试: test_completion_sources_exclude_mcp_servers
+  测试:
+    过滤: test_completion_sources_exclude_mcp_servers
+    层级: 单元
   假设 wiring 报告含 server "docs-rs"（stdio 8 工具）
   当 组装补全来源并以查询 "d" 与 "mcp" 过滤菜单
   那么 菜单不含任何 "/mcp:" 前缀条目（`build_sources` 已不收 MCP 报告参数）
 
 场景: 仅精确 /mcp 路由为 host 臂（2026-09-14 修订：参数形退役）
-  测试: test_route_prompt_mcp_prefix
+  测试:
+    过滤: test_route_prompt_mcp_prefix
+    层级: 单元
   当 classify_submit 输入 "/mcp"
   那么 返回 `SubmitRoute::Mcp`（无参数单元变体）
   当 classify_submit 输入 "/mcp docs-rs"、"/mcp:docs-rs"、"/mcpdocs"
   那么 均返回 `SubmitRoute::Command`（词边界保护：带参数形不再劫持）
 
 场景: 无 server 时面板渲染空态
-  测试: test_mcp_overview_when_no_servers
+  测试:
+    过滤: test_mcp_overview_when_no_servers
+    层级: 单元
   假设 wiring 报告为空
   当 事件循环处理 `SubmitRoute::Mcp`
   那么 模态面板打开且空态渲染 "no MCP servers connected"（不落盘、不调模型）
@@ -117,19 +123,25 @@ estimate: 1d
     工具按注册顺序且每个摘要都携 name 与 description
 
 场景: 077 冲突跳过的工具不出现在面板
-  测试: test_mcp_panel_excludes_skipped_tools
+  测试:
+    过滤: test_mcp_panel_excludes_skipped_tools
+    层级: 单元
   假设 server "x" 广告 [read, y]，"read" 被冲突守卫跳过
   当 构建面板快照
   那么 快照工具清单只含 "y"
 
 场景: wire 报告为空但配置声明了 server 时面板渲染失败行
-  测试: test_mcp_panel_reports_failed_server
+  测试:
+    过滤: test_mcp_panel_reports_failed_server
+    层级: 单元
   假设 配置声明 server "boom" 且其握手失败（报告空、warning 在先）
   当 事件循环处理 `SubmitRoute::Mcp`
   那么 面板 failed 行含 "boom"（声明的 server 不静默消失）
 
 场景: /mcp 连接中计数随快照
-  测试: test_mcp_panel_shows_connecting_before_landing
+  测试:
+    过滤: test_mcp_panel_shows_connecting_before_landing
+    层级: 单元
   假设 首帧解耦下 2 个握手在途（报告未落）
   当 构建面板
   那么 快照 connecting=2；已落 1 报告 + 1 在途时两者并存
@@ -137,20 +149,26 @@ estimate: 1d
 场景: 面板导航与展开行模型（critical）
   （展平行模型 rows() 单源驱动导航与渲染；2026-09-14 修订：工具单元渲染名字+描述两行）
   标签: critical
-  测试: test_mcp_panel_navigation_and_expansion
+  测试:
+    过滤: test_mcp_panel_navigation_and_expansion
+    层级: 单元
   假设 面板含 2 server（前者 2 工具、后者 1 工具）
   当 Enter 展开、Up/Down 移动、再 Enter 换展开
   那么展开后工具单元随 server 行插入（每单元名字行+描述行）、光标行至行末回绕、
     工具行上 Enter 不改展开、换展开另一 server 时光标钉回所操作行
 
 场景: 无工具 server 的展开即收起
-  测试: test_mcp_panel_toolless_server_toggle_is_noop
+  测试:
+    过滤: test_mcp_panel_toolless_server_toggle_is_noop
+    层级: 单元
   假设 面板含 0 工具 server
   当 在其行上按 Enter
   那么 展开态保持 None、行数不变（Enter 不读作死键）
 
 场景: 面板键位词汇复用不发明
-  测试: test_mcp_panel_key_vocabulary
+  测试:
+    过滤: test_mcp_panel_key_vocabulary
+    层级: 单元
   当 以 Up/Down/Enter/Tab/Esc/Ctrl-C/普通字符/Release 分别分类
   那么前五者映射 Up/Down/Toggle/Toggle/Close、Ctrl-C=Close（模态不困死）、
     普通字符与 Release 非 panel 键
@@ -167,9 +185,10 @@ estimate: 1d
     "esc close" 提示行与 "MCP servers" 标题；面板关闭后均不再渲染
 
 场景: 工具描述独立行渲染（2026-09-14 修订新增）
-  测试: test_mcp_panel_renders_tool_description_lines
-  层级: 单元
-  替身: TestBackend 渲染缓冲
+  测试:
+    过滤: test_mcp_panel_renders_tool_description_lines
+    层级: 单元
+    替身: TestBackend 渲染缓冲
   假设 面板展开含工具 "a"（描述 "does A"）的 server
   当 TestBackend 渲染
   那么 工具名行渲染 "a"、其后独立一行渲染缩进的 "does A"（描述行 dim、不占导航位）
@@ -197,7 +216,9 @@ estimate: 1d
     输入编辑器（挂起）与 footer 状态栏完整可见
 
 场景: 宿主命令带参数形得到不收参数提示（2026-09-14 评审修订）
-  测试: test_host_command_with_args_gets_notice_not_unknown_command
+  测试:
+    过滤: test_host_command_with_args_gets_notice_not_unknown_command
+    层级: 单元
   假设 dispatcher 不承载 host 专属命令名（`host_args_notice` 纯函数单源判定）
   当 以空格形 "/mcp docs-rs"（token "mcp"）查询宿主参数提示
   那么 提示为 "`/mcp` takes no arguments — submit `/mcp` alone"（不落 dispatcher 的
@@ -206,7 +227,9 @@ estimate: 1d
     dispatcher 承载的 "/compact x" 不受影响
 
 场景: 面板空态与连接中态渲染
-  测试: test_mcp_panel_empty_state
+  测试:
+    过滤: test_mcp_panel_empty_state
+    层级: 单元
   假设 面板零 server（或 connecting=2）
   当 TestBackend 渲染
   那么 渲染 "no MCP servers connected"（或 "connecting to 2 MCP server(s)..."）
@@ -230,7 +253,9 @@ estimate: 1d
     tools 为 [{name, description}] 形状且描述非空
 
 场景: 帮助文本提及 mcp
-  测试: test_help_lists_mcp
+  测试:
+    过滤: test_help_lists_mcp
+    层级: 单元
   当 渲染 host 帮助/提示文案
   那么 含 "/mcp" 条目及其一句话说明（不再提及参数形）
 ---

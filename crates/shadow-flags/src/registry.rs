@@ -531,6 +531,11 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_flag_rejected_24() {
+        test_invalid_flag_rejected();
+    }
+
+    #[test]
     fn test_invalid_flag_rejected() {
         let registry = Arc::new(FlagRegistry::new(vec![FlagDefinition::new(
             "beta-known",

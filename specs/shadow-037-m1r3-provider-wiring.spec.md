@@ -77,7 +77,7 @@ estimate: 1d
 场景: 帧解析失败产生错误（critical）
   标签: critical
   测试:
-    过滤: test_sse_bad_frame_errors
+    过滤: test_openai_bad_frame_surfaces_error
     层级: 单元
   假设 流内注入非 JSON 的 data 帧
   当 解析该帧
@@ -85,7 +85,7 @@ estimate: 1d
 
 场景: 合法帧正常解析
   测试:
-    过滤: test_sse_valid_frame_ok
+    过滤: test_shared_parser_text_and_usage_deepseek
     层级: 单元
   假设 data 帧为合法的 DeepSeek 聊天块
   当 解析该帧

@@ -57,33 +57,43 @@ CLI 装配点（builtin_registry / wire_runtime_capabilities）无 ssh 工具注
 ## 完成条件
 
 场景: ssh 工具注册可达（critical）
-  测试: test_ssh_tool_registered_in_registry
+  测试:
+    过滤: test_ssh_tool_registered_in_registry
+    层级: 单元
   假设 生产装配点构建工具表
   当 查询注册表
   那么 含名为 "ssh" 的工具条目
   并且 动作 exec/read/write 可调用
 
 场景: 无配置时返回明确错误
-  测试: test_ssh_tool_without_config_errors
+  测试:
+    过滤: test_ssh_tool_without_config_errors
+    层级: 单元
   假设 shadow.toml 无 [ssh] 段
   当 调用 ssh 工具
   那么 返回明确错误（含配置指引），不静默不可达
 
 场景: ssh exec 过权限管道
-  测试: test_ssh_tool_permission_pipeline
+  测试:
+    过滤: test_ssh_tool_permission_pipeline
+    层级: 单元
   假设 权限门拒绝 "ssh exec" 前缀规则（R7 修订：124 将 exec 评估文本统一为 `ssh exec <command>`
       ——deny 规则形态随评估文本前缀调整，原「deny 裸命令」规则不再命中）
   当 调用 ssh exec
   那么 返回权限拒绝错误（与 bash 同管道）
 
 场景: ssh 输出过清洗管道
-  测试: test_ssh_tool_output_sanitized
+  测试:
+    过滤: test_ssh_tool_output_sanitized
+    层级: 单元
   假设 远端输出含外部注入文本
   当 调用 ssh exec
   那么 注入文本被清洗/边界包裹（033 语义）
 
 场景: 接线守卫（crate 依赖 + 单点注册）
-  测试: test_ssh_wiring_guard
+  测试:
+    过滤: test_ssh_wiring_guard
+    层级: 守卫
   当 检查装配源码与 Cargo.toml
   那么 shadow-core 依赖 shadow-ssh
   并且 ssh 注册点经既有单装配点（`wire_runtime_capabilities`）唯一注册

@@ -97,12 +97,15 @@ estimate: 0.5d
   测试:
     过滤: test_queue_budget_bounded_under_admission_grace
     替身: scripted_provider
+    层级: 单元
   假设 ctx timeout 为 500ms（低于 1s 准入宽限）且并发闸被前两名占满
   当 第三名 spawn 入队
   那么 在有界时间内快失败带 stop(ok:false) 记录且无 start 记录（不悬挂、不无界等待）
 
 场景: 排队限时独立快失败
-  测试: test_queue_time_counts_toward_timeout
+  测试:
+    过滤: test_queue_time_counts_toward_timeout
+    层级: 单元
   假设 并发闸被占满且排队超过 admission 派生限时
   当 新 spawn 入队
   那么 快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（208 语义回归）
@@ -111,42 +114,55 @@ estimate: 0.5d
   测试:
     过滤: test_subagent_run_unbounded_by_default
     替身: scripted_provider
+    层级: 单元
   假设 ChildBoundary 默认构造且 ctx.timeout 高于宽限
   当 子代理运行超过 admission 派生预算完成
   那么 返回 ok（208 语义回归，F1 不改运行预算面）
 
 场景: 截断标记每次委派至多一次
-  测试: test_text_truncation_marker_placed_once_per_delegation
+  测试:
+    过滤: test_text_truncation_marker_placed_once_per_delegation
+    层级: 单元
   假设 首轮文本超文本预算耗尽、后续轮再产文本
   当 两轮文本投影计费执行
   那么 标记恰出现一次且落首个截断轮的报告尾部、后续轮文本被清空且不含第二个标记
 
 场景: 标记注入面同源
-  测试: test_truncation_marker_report_sourced_records_full
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
   假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
   当 文本投影计费与标记追加执行
   那么 注入报告携带同一标记字节且恰一次且记录面保存全量文本（208 语义回归 + 215 记录面全量 + F3 唯一性）
 
 场景: 报告面文本预算截断
-  测试: test_event_text_capped_to_result_budget
+  测试:
+    过滤: test_event_text_capped_to_result_budget
+    层级: 单元
   假设 文本超预算耗尽后再入后续轮文本
   当 文本投影计费执行
   那么 报告截断至预算加唯一标记、后续轮清空且无第二标记（按 F3 修订；215 二次修订后裁剪仅在注入投影、记录面全量）
 
 场景: 文本优先——载荷击穿后报告存活
-  测试: test_text_survives_payload_exhaustion
+  测试:
+    过滤: test_text_survives_payload_exhaustion
+    层级: 单元
   假设 事件流含超载荷预算的大 ToolResult 与其后的报告 TextDelta
   当 文本投影计费执行
   那么 报告完整存活、记录面保存全量载荷、互不挤占（208 语义回归 + 215 二次修订）
 
 场景: 载荷面 1000 token 上限不放大
-  测试: test_payload_budget_still_caps_1000
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
   假设 纯 tool 轮大载荷
   当 独立回落预算计费
   那么 记录面保存全量载荷文本且回落产物在 RESULT_TOKEN_CAP 预算内（208 语义回归 + 215 记录面全量）
 
 场景: 放大后的报告预算容纳长报告
-  测试: test_report_budget_enlarged_survives_long_report
+  测试:
+    过滤: test_report_budget_enlarged_survives_long_report
+    层级: 单元
   假设 约 7000 token 的最终报告
   当 文本预算计费
   那么 报告全量存活且不含标记（208 语义回归）
@@ -155,6 +171,7 @@ estimate: 0.5d
   测试:
     过滤: test_internal_timeout_harvests_partial_events
     替身: scripted_provider
+    层级: 单元
   假设 子代理边界 turn_timeout 武装且子循环先产出事件再超时
   当 run_child 返回 Err
   那么 已产出事件收割、usage rounds 大于 0（208 语义回归，失败原因由记录面全量承载）
@@ -163,12 +180,15 @@ estimate: 0.5d
   测试:
     过滤: test_later_turn_deadline_harvests
     替身: scripted_provider
+    层级: 单元
   假设 max_turns=2 且绝对 deadline 在第二轮中途耗尽
   当 第二轮经子循环内部超时
   那么 终局化段完整、第一轮事件保留、rounds 大于 0（208 语义回归）
 
 场景: 通用错误臂收割
-  测试: test_generic_error_harvests_partial_events
+  测试:
+    过滤: test_generic_error_harvests_partial_events
+    层级: 单元
   假设 子代理产出事件后返回错误
   当 run_child 落入通用 Err 臂
   那么 事件收割进 events 且 rounds 大于 0、仍返回 Failed（208 语义回归）

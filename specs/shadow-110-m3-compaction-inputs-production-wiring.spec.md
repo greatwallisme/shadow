@@ -40,32 +40,42 @@ estimate: 2d
 ## 完成条件
 
 场景: CLI 三模式经 core 装配单源（critical）
-  测试: test_build_agent_shares_subagent_wiring
+  测试:
+    过滤: test_build_agent_shares_subagent_wiring
+    层级: 集成
   当 检查 run.rs/interactive.rs/rpc.rs 生产源码
   那么 三处均调用 core 装配函数（非 cli 本地实现）
   并且 三处不存在裸 AgentLoop::new
 
 场景: SDK AgentHarness 装配 subagent + compactor
-  测试: test_sdk_harness_wires_runtime_capabilities
+  测试:
+    过滤: test_sdk_harness_wires_runtime_capabilities
+    层级: 单元
   当 构建 AgentHarness
   那么 其内部 AgentLoop 经 core 装配函数构造
   并且 context.subagent 非空（task 工具可用）
 
 场景: summary path 生产派生（resume 会话）
-  测试: test_resume_agent_derives_session_summary_path
+  测试:
+    过滤: test_resume_agent_derives_session_summary_path
+    层级: 集成
   假设 resume 会话 id 已知且磁盘存在 {sid}.summary.md
   当 构建 agent
   那么 compactor 的 session_summary_path 为 Some(该路径)
 
 场景: file_state 从会话事件重建
-  测试: test_file_state_rebuilt_from_session_events
+  测试:
+    过滤: test_file_state_rebuilt_from_session_events
+    层级: 单元
   假设 会话事件含 ToolResult 且 reference 为 Spilled{path}
   当 装配时重建 FileState
   那么 FileState.read 包含该 path
   并且 FileState.modified 为空（v1 明确留空）
 
 场景: 无会话目录时降级不崩（异常路径）
-  测试: test_agent_without_session_dir_still_wires
+  测试:
+    过滤: test_agent_without_session_dir_still_wires
+    层级: 单元
   当 装配函数收到 None 会话目录
   那么 AgentLoop 正常构建
   并且 session_summary_path 为 None（回退 full 策略）

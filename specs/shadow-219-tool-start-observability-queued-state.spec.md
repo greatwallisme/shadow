@@ -70,89 +70,123 @@ TUI 增加 queued 状态档。
 <!-- lint-ack: output-mode-coverage — file-output 模式由 v22 双登记与往返无损 场景承载（会话 JSONL 文件写入后重读），无其他文件输出面 -->
 
 场景: started 恒先于同调用结果落盘（critical）
-  测试: test_tool_call_started_precedes_result
+  测试:
+    过滤: test_tool_call_started_precedes_result
+    层级: 单元
   当 双调用批次含 barrier 调用
   那么 每个调用的 `tool_call_started` 事件序先于其 `tool_result`
 
 场景: 并行段起跑发射
-  测试: test_parallel_segment_calls_emit_started
+  测试:
+    过滤: test_parallel_segment_calls_emit_started
+    层级: 单元
   当 并行段内多个并发安全调用执行
   那么 每个真正起跑的调用恰获一条 `tool_call_started`
 
 场景: barrier 调用起跑发射
-  测试: test_barrier_call_emits_started
+  测试:
+    过滤: test_barrier_call_emits_started
+    层级: 单元
   当 非并发安全调用单独执行
   那么 起跑前恰获一条 `tool_call_started`
 
 场景: hook 拒绝调用零 started
-  测试: test_hook_denied_call_never_started
+  测试:
+    过滤: test_hook_denied_call_never_started
+    层级: 单元
   假设 pre_tool_use hook 拒绝某调用
   当 被拒批次的执行与回填完成
   那么 该调用零 `tool_call_started` 且结果无 duration_ms
 
 场景: unknown tool 零 started
-  测试: test_unknown_tool_never_started
+  测试:
+    过滤: test_unknown_tool_never_started
+    层级: 单元
   当 批次含未注册工具名
   那么 该调用零 `tool_call_started`
 
 场景: duration 计时与缺席面
-  测试: test_tool_result_duration_present_and_absent
+  测试:
+    过滤: test_tool_result_duration_present_and_absent
+    层级: 单元
   当 正常调用完成且另一调用被 hook 拒绝
   那么 前者 `duration_ms` 大于零且后者事件无该字段
 
 场景: v22 双登记与往返无损（critical）
-  测试: test_session_version22_registration_and_roundtrip
+  测试:
+    过滤: test_session_version22_registration_and_roundtrip
+    层级: 集成
   当 v22 会话写入后重读
   那么 迁移表登记 22 且往返无损
 
 场景: 旧版文件照读
-  测试: test_v21_file_loads_under_v22
+  测试:
+    过滤: test_v21_file_loads_under_v22
+    层级: 集成
   当 v21 会话文件在 v22 读取器下加载
   那么 全部事件逐字保留
 
 场景: started 不触发 hook
-  测试: test_tool_call_started_no_hook_face
+  测试:
+    过滤: test_tool_call_started_no_hook_face
+    层级: 单元
   当 `tool_call_started` 事件经过派发表
   那么 不产生任何 hook 面
 
 场景: started wire 形状
-  测试: test_tool_call_started_wire_shape
+  测试:
+    过滤: test_tool_call_started_wire_shape
+    层级: 单元
   当 `tool_call_started` 序列化
   那么 内标签为 tool_call_started 且含 call_id 与 tool_name
 
 场景: queued 转 running
-  测试: test_tui_started_fold_flips_card_to_running
+  测试:
+    过滤: test_tui_started_fold_flips_card_to_running
+    层级: 单元
   假设 卡片已由 `tool_call` 折叠为 queued
   当 started 折叠到达
   那么 卡片转 running 且闪烁生效
 
 场景: queued 静态 running 闪烁（critical）
-  测试: test_tui_queued_card_static_marker_while_running
+  测试:
+    过滤: test_tui_queued_card_static_marker_while_running
+    层级: 单元
   假设 回合活动中一卡 queued 一卡 running
   当 绘制该活动回合的工具卡头行
   那么 queued 卡头行恒静态 `◌` 且 running 卡头行闪烁
 
 场景: 耗时呈现秒与毫秒
-  测试: test_tui_duration_render_seconds_and_millis
+  测试:
+    过滤: test_tui_duration_render_seconds_and_millis
+    层级: 单元
   当 结果卡分别带 1500 与 870 的 duration_ms
   那么 头行耗时段分别显示 1.5s 与 870ms
 
 场景: 无耗时字段不显示
-  测试: test_tui_absent_duration_not_rendered
+  测试:
+    过滤: test_tui_absent_duration_not_rendered
+    层级: 单元
   当 结果卡无 duration_ms
   那么 头行不含耗时段
 
 场景: 回合终态 queued 卡归档
-  测试: test_tui_turn_end_archives_queued_cards
+  测试:
+    过滤: test_tui_turn_end_archives_queued_cards
+    层级: 单元
   当 回合结束归档触发
   那么 queued 卡退静态且不再随任何时钟闪动
 
 场景: resume 旧会话 queued 卡归档
-  测试: test_tui_resume_archives_queued_cards
+  测试:
+    过滤: test_tui_resume_archives_queued_cards
+    层级: 单元
   当 重放无 started 事件的旧会话
   那么 queued 卡经归档后不闪
 
 场景: grace 完成臂 started 保留
-  测试: test_cancel_grace_completion_keeps_started_records
+  测试:
+    过滤: test_cancel_grace_completion_keeps_started_records
+    层级: 单元
   当 中断宽限窗内批次完成
   那么 已执行调用恰有一条 `tool_call_started` 且先于其 `tool_result`

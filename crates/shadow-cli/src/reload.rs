@@ -967,6 +967,11 @@ mod tests {
     const SKILL_V1: &str = "---\nname: review-skill\ndescription: v1 description\n---\nbody\n";
     const SKILL_V2: &str = "---\nname: review-skill\ndescription: v2 description\n---\nbody\n";
 
+    #[test]
+    fn test_reload_command_rebuilds_skill_and_agent_layers_228() {
+        test_reload_command_rebuilds_skill_and_agent_layers();
+    }
+
     #[tokio::test]
     async fn test_reload_command_rebuilds_skill_and_agent_layers() {
         // Contract 228 critical: the manual face re-scans skills AND
@@ -1303,6 +1308,11 @@ mod tests {
         );
         assert!(!marker_a.exists(), "the old command is gone");
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    #[test]
+    fn test_reload_no_changes_reports_zero_228() {
+        test_reload_no_changes_reports_zero();
     }
 
     #[tokio::test]
@@ -1873,6 +1883,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_reload_config_baseline_advances_on_apply_228() {
+        test_reload_config_baseline_advances_on_apply();
+    }
+
     #[tokio::test]
     async fn test_reload_config_baseline_advances_on_apply() {
         // The config baselines advance over a clean apply round (2026-10-02
@@ -1936,6 +1951,11 @@ mod tests {
             gate.evaluate("touch marker2"),
             "the gate verdicts stay stable across the no-op reload"
         );
+    }
+
+    #[test]
+    fn test_reload_revert_to_baseline_reapplies_228() {
+        test_reload_revert_to_baseline_reapplies();
     }
 
     #[tokio::test]
@@ -2226,6 +2246,11 @@ mod tests {
             "the trust hint is not a rejection: {:?}",
             outcome.warnings
         );
+    }
+
+    #[test]
+    fn test_reload_unreadable_skill_rejects_class_228() {
+        test_reload_unreadable_skill_rejects_class();
     }
 
     #[tokio::test]

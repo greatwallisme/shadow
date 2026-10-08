@@ -1263,6 +1263,11 @@ async fn wait_for_selection(
     recaller.collect_recall_prefetch(agent, prefetch).await
 }
 
+#[test]
+fn test_multiword_query_prefetch_injects_relevant_topics_160() {
+    test_multiword_query_prefetch_injects_relevant_topics();
+}
+
 #[tokio::test]
 async fn test_multiword_query_prefetch_injects_relevant_topics() {
     // The full prefetch loop: a multi-word prompt spawns the selector, the
@@ -2232,6 +2237,11 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
          construction point"
     );
     drop(guard);
+}
+
+#[test]
+fn test_dream_settle_refused_file_kept_and_diagnosed_180() {
+    test_dream_settle_refused_file_kept_and_diagnosed();
 }
 
 #[test]

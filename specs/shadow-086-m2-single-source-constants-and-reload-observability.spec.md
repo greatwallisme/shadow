@@ -115,7 +115,7 @@ estimate: 0.5d
 场景: 读取失败的 skill 跳过并报告（critical）
   标签: critical
   测试:
-    过滤: test_reload_unreadable_skill_reported_not_baseline
+    过滤: test_reload_unreadable_skill_rejects_class
     层级: 集成
   假设 项目内某 skill 文件在 discover 后、读取前被删除（TOCTOU）
   当 `reload_cmd` 执行
@@ -125,20 +125,20 @@ estimate: 0.5d
 
 场景: 文件恢复后下次 reload 正常 diff（负例）
   测试:
-    过滤: test_reload_recovers_after_unreadable
+    过滤: test_reload_revert_to_baseline_reapplies
     层级: 集成
   假设 上轮 reload 报告某 skill unreadable 且未入基线
   当 文件恢复后再次 reload
   那么 该 skill 按新增/变更正常报告（基线未污染，恢复正常 diff）
 
-场景: reload 既有四测试不回归（负例）
+场景: reload 既有基线面不回归（负例；2026-10-07 M1.2 改绑）
   测试:
-    过滤: test_reload_first_run_reports_all_added
+    过滤: test_reload_no_changes_reports_zero
     层级: 集成
-  当 `test_reload_first_run_reports_all_added` 与 `test_reload_diff_against_persisted_snapshot`
-    与 `test_reload_untrusted_project_skills_not_discovered`
-    与 `test_reload_trusted_project_skills_discovered` 运行
-  那么 全部通过（指纹算法/基线路径/信任门语义不变）
+  当 `test_reload_no_changes_reports_zero` 与 `test_reload_config_baseline_advances_on_apply`
+    与 `test_reload_revert_to_baseline_reapplies` 运行（228 接线后的基线三态：
+    零变更/推进/回退；原独立命令面四测试随 228 退役）
+  那么 全部通过（指纹算法/基线路径语义不变）
 
 ### Rule: no-redundant-copy — 热路径与连接建立路径无冗余拷贝
 

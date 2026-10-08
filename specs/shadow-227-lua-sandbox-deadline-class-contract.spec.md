@@ -313,7 +313,9 @@ watchdog SeqCst 过重（finish_watchdog 的 join happens-before 已保证正确
   那么 summary 载 ok/wall/cpu/mem 形状且 terminal 文本不入 summary
 
 场景: 无报告臂同样排水 terminal
-  测试: test_take_run_report_none_drains_terminal
+  测试:
+    过滤: test_take_run_report_none_drains_terminal
+    层级: 单元
   假设 一次 run 只写 terminal 未产出报告（排水先于报告取走）或报告已被取走
   当 再次调用 `take_run_report`
   那么 返回 None 且 terminal 缓冲已清空（残留不串入后续报告）

@@ -63,50 +63,66 @@ truncating compactor）——表面上免疫。用户定夺：不凭表面判断
 ## 完成条件
 
 场景: 子代理压缩器实例独立
-  测试: test_subagent_compact_uses_own_compactor
+  测试:
+    过滤: test_subagent_compact_uses_own_compactor
+    层级: 单元
   假设 子代理 loop 经既有装配点创建
   当 触发子代理压缩
   那么 使用的是子代理自有 Compactor 实例且主线程 compactor 状态零变更
 
 场景: 审计清单完备且逐面有结论
-  测试: test_audited_surfaces_inventory_complete
+  测试:
+    过滤: test_audited_surfaces_inventory_complete
+    层级: 单元
   假设 AUDITED_SHARED_SURFACES 常量与审计报告并存
   当 交叉核对
   那么 清单非空且每个面在报告中恰有一条三态结论映射
 
 场景: 主线程重置面恰为枚举集
-  测试: test_main_compact_resets_only_enumerated_state
+  测试:
+    过滤: test_main_compact_resets_only_enumerated_state
+    层级: 单元
   假设 主线程 compact 执行且 `MAIN_COMPACT_RESET_SURFACES` 清单已定义
   当 对比重置前后状态面
   那么 发生重置的状态面集合与 `MAIN_COMPACT_RESET_SURFACES` 相等（不多不少）
 
 场景: 检测函数可检出共享态污染
-  测试: test_guard_detects_shared_state_touch
+  测试:
+    过滤: test_guard_detects_shared_state_touch
+    层级: 守卫
   假设 人为构造一个会被子代理压缩改写的共享观察面
   当 运行审计辅助断言
   那么 检测函数报告该面污染（非恒过）
 
 场景: 审计报告逐面给出结论与证据
-  测试: test_audit_report_lists_verdict_per_surface
+  测试:
+    过滤: test_audit_report_lists_verdict_per_surface
+    层级: 单元
   假设 审计报告文件 `doc/reference/post-compact-isolation-audit.md` 已生成
   当 解析报告
   那么 每个清单面结论为 `immune`/`shared-safe`/`shared-risk` 之一且至少一条
     file:line 证据行
 
 场景: 清单缺面使交叉核对失败
-  测试: test_inventory_gap_fails_crosscheck
+  测试:
+    过滤: test_inventory_gap_fails_crosscheck
+    层级: 单元
   假设 审计报告缺少某个清单面的结论条目
   当 执行清单与报告的交叉核对
   那么 核对失败并指名缺失面（非通过）
 
 场景: 共享压缩器误装配被守卫检出
-  测试: test_guard_fails_on_shared_compactor_wiring
+  测试:
+    过滤: test_guard_fails_on_shared_compactor_wiring
+    层级: 守卫
   假设 人为将主线程 compactor 实例装配给子代理 loop
   当 运行子代理压缩器独立性守卫
   那么 守卫失败并报告装配点
 
 场景: shared-risk 面附带处置
-  测试: test_shared_risk_findings_have_remediation
+  测试:
+    过滤: test_shared_risk_findings_have_remediation
+    层级: 单元
   假设 报告中存在结论为 `shared-risk` 的面
   当 解析报告
   那么 每个该面存在处置小节且不引用全局锁方案

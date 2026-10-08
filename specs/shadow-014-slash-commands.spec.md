@@ -89,28 +89,34 @@ satisfies: [REQ-SHADOW-012]
   那么 命令名以 `plugin:<name>:<cmd>` 隔离且不冲突
 
 场景: 制表符分隔命令名一致解析
-  测试: test_parse_command_line_tab_separator_single_source
+  测试:
+    过滤: test_parse_command_line_tab_separator_single_source
+    层级: 守卫
   假设 输入行以制表符分隔命令名与参数
   当 dispatcher 与宿主拦截面各自解析
   那么 两侧命令名与 args 完全一致（单源 tokenizer，无漂移）
 
 场景: Lua 命令不冻结执行器
-  测试: test_dispatch_lua_runs_off_executor
+  测试:
+    过滤: test_dispatch_lua_runs_off_executor
+    层级: 单元
   假设 一个长时间运行的 Lua 命令经 dispatch 执行
   当 该 async 分派被 await
   那么 VM 跑在阻塞线程池（spawn_blocking）且回归面 runtime 不被钉死
 
 场景: 裸斜杠点名空命令名问题（2026-10-06 批4c1 commands CM-5 修订新增）
-  测试: test_empty_command_name_names_the_problem
-  层级: 单元
+  测试:
+    过滤: test_empty_command_name_names_the_problem
+    层级: 单元
   假设 提交一个裸 `/`（解析产出空命令名）
   当 dispatch_line 处理
   那么 返回执行错误且文案点名「empty command name」，不再产出「unknown command `/`」
   的误导形状
 
 场景: MCP prompt 命令在非交互臂呈错误形状（2026-10-06 批4c1 commands N-5 修订新增）
-  测试: test_mcp_prompt_outside_interactive_is_an_error_not_output
-  层级: 单元
+  测试:
+    过滤: test_mcp_prompt_outside_interactive_is_an_error_not_output
+    层级: 单元
   假设 `Command::McpPrompt` 节点被非交互分派（宿主未拦截的路径）
   当 dispatch 处理
   那么 结果为 Error(CommandError::Execution) 携「interactive-only」文案——非交互

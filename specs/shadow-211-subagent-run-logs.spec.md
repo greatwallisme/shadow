@@ -102,7 +102,9 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
 
 场景: 子代理逐轮明细落盘自包含（critical）
   标签: critical
-  测试: test_subagent_log_self_contained_transcript
+  测试:
+    过滤: test_subagent_log_self_contained_transcript
+    层级: 单元
   假设 append_batch 收到含 origin 的混合批次（assistant 文本、tool_call、tool_result、turn_usage）
   当 分流执行
   那么 sessions 下 parent id 子目录内存在 subagent id 命名的 jsonl，含 header 行与全部命中事件、
@@ -110,74 +112,98 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
 
 场景: 父文件不承载子代理明细（critical）
   标签: critical
-  测试: test_parent_session_free_of_child_transcript
+  测试:
+    过滤: test_parent_session_free_of_child_transcript
+    层级: 单元
   假设 同一混合批次含逐轮明细与六类白名单行
   当 分流执行后读回父会话文件
   那么 父文件仅含白名单 origin 行与 origin=None 行、无任何逐轮明细行
 
 场景: header 自描述关联
-  测试: test_subagent_log_header_carries_parent_binding
+  测试:
+    过滤: test_subagent_log_header_carries_parent_binding
+    层级: 单元
   假设 origin 带 subagent_id、agent_name、depth 与 parent_call_id
   当 首次落盘
   那么 首行 format 为 shadow-subagent-log 且 parent_session_id、subagent_id、agent_name、
   parent_call_id 与来源一致
 
 场景: v19 无 parent_call_id 行仍落盘
-  测试: test_v19_origin_without_parent_call_id_logs
+  测试:
+    过滤: test_v19_origin_without_parent_call_id_logs
+    层级: 单元
   假设 origin.parent_call_id 为 None（v19 时代行）
   当 分流执行
   那么 header 的 parent_call_id 为 null 且事件行完整落盘
 
 场景: 白名单摘要行子日志内同样落一份
-  测试: test_whitelist_rows_also_land_in_child_log
+  测试:
+    过滤: test_whitelist_rows_also_land_in_child_log
+    层级: 单元
   假设 批次含带 origin 的 subagent_start、subagent_usage、subagent_stop
   当 分流执行
   那么 三行在父文件与子日志各存一份、内容一致
 
 场景: 并行 fan-out 各归各文件
-  测试: test_parallel_subagents_log_to_distinct_files
+  测试:
+    过滤: test_parallel_subagents_log_to_distinct_files
+    层级: 单元
   假设 同一批次含两个不同 subagent_id 的 origin 事件
   当 分流执行
   那么 两个独立文件各自只含己方 subagent_id 的事件、互不串行
 
 场景: 同批内孙代事件归属自身文件
-  测试: test_grandchild_events_log_to_own_file
+  测试:
+    过滤: test_grandchild_events_log_to_own_file
+    层级: 单元
   假设 同一批次含 depth=1 与 depth=2 两个 subagent_id 的 origin 事件
   当 分流执行
   那么 孙代行落在以孙代 subagent_id 命名的文件且 depth 保持 2
 
 场景: 续批追加编号稠密
-  测试: test_subagent_log_appends_dense_across_batches
+  测试:
+    过滤: test_subagent_log_appends_dense_across_batches
+    层级: 单元
   假设 同一 subagent_id 的两个批次先后 append
   当 第二批分流执行
   那么 子日志 seq 接续第一批不断裂不重叠、既有行不被改写
 
 场景: 无子代理不产生子目录
-  测试: test_no_subagent_no_subagents_dir
+  测试:
+    过滤: test_no_subagent_no_subagents_dir
+    层级: 单元
   假设 会话仅 append origin=None 批次
   当 分流执行
   那么 该会话目录不存在、父文件照常落盘
 
 场景: 会话列表不受子日志污染
-  测试: test_session_list_ignores_subagent_dir
+  测试:
+    过滤: test_session_list_ignores_subagent_dir
+    层级: 单元
   假设 子日志文件已落盘
   当 session_ids 与 session_summaries 扫描
   那么 返回结果与无子日志时一致、子日志文件不作为会话出现
 
 场景: debug 事件不落子日志
-  测试: test_debug_trace_excluded_from_subagent_log
+  测试:
+    过滤: test_debug_trace_excluded_from_subagent_log
+    层级: 单元
   假设 批次含带 origin 的 DebugTrace 事件
   当 分流执行
   那么 DebugTrace 不出现在子日志也不出现在父文件、批次内其余事件正常落盘
 
 场景: resume 读回父会话不受子日志影响
-  测试: test_resume_unaffected_by_subagent_logs
+  测试:
+    过滤: test_resume_unaffected_by_subagent_logs
+    层级: 单元
   假设 父会话已落盘且子日志存在
   当 store resume 该会话
   那么 载入事件集与无子日志时一致
 
 场景: 默认开启无需配置
-  测试: test_subagent_logging_default_on_without_config
+  测试:
+    过滤: test_subagent_logging_default_on_without_config
+    层级: 单元
   假设 会话以默认构造的 SessionStore 落盘、无任何配置步骤
   当 含 origin 事件的批次 append
   那么 子日志文件直接存在（默认开启无开关决策）
@@ -186,6 +212,7 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   测试:
     过滤: test_subagent_log_failure_does_not_block_parent
     替身: occupied_path_directory
+    层级: 单元
   假设 子日志文件路径被同名目录占位（子日志写必失败）
   当 含 origin 事件的批次 append
   那么 append 返回 Ok 且父文件照常承载白名单行（失败保底决策）
@@ -215,7 +242,9 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   那么 append 返回 Ok、被占路径保持目录、兄弟子日志照常承载己方行
 
 场景: 跨实例续批编号仍稠密
-  测试: test_child_log_dense_across_store_instances
+  测试:
+    过滤: test_child_log_dense_across_store_instances
+    层级: 单元
   假设 同一根先后构造两个 SessionStore 实例、同一子代理跨实例续批
   当 第二实例分流执行
   那么 子日志恰一行 header、事件 seq 全程为 1 起稠密
@@ -240,13 +269,17 @@ JSONL 每个子代理仅存 start/usage/stop 三行摘要（stop 连最终报告
   那么 全部返回 false 且 console 与 null-object 返回 true
 
 场景: 合并 run 重报价不重写尾部
-  测试: test_child_log_divert_dedup_survives_consolidated_runs
+  测试:
+    过滤: test_child_log_divert_dedup_survives_consolidated_runs
+    层级: 单元
   假设 同一 text-delta run 随 mid-turn 批与回合尾批两次到达分流
   当 第二次分流执行
   那么 日志恰一条合并行（游标取写入侧源事件，非文件末行的 run 头 ts）
 
 场景: 同 ts 新 seq 事件不被游标吞掉
-  测试: test_child_log_divert_keeps_same_ts_newer_seq_event
+  测试:
+    过滤: test_child_log_divert_keeps_same_ts_newer_seq_event
+    层级: 单元
   假设 新事件 ts 恰等于游标 ts 而 seq 更大
   当 分流过滤（(ts, seq) 字典序）
   那么 该事件照常落地（严格 ts 过滤的永久丢行排除）

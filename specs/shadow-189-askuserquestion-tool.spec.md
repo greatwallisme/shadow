@@ -83,59 +83,77 @@ estimate: 4d
 
 场景: 越界载荷被拒绝（0 问、5 问、1 项、5 项、header 13 字符、未知字段）
   层级: 单元
-  测试: test_question_payload_bounds_rejected
+  测试:
+    过滤: test_question_payload_bounds_rejected
+    层级: 单元
   当 构造上述六种非法载荷逐一校验
   那么 每种载荷均返回携带具体字段的校验错误
 
 场景: 唯一性约束拒绝（问题文本重复、同题 label 重复）
   层级: 单元
-  测试: test_question_payload_uniqueness_rejected
+  测试:
+    过滤: test_question_payload_uniqueness_rejected
+    层级: 单元
   当 两问同文本、或同题两选项同 label
   那么 校验返回唯一性错误信息
 
 场景: 工具收到非法入参返回 InvalidArguments
   层级: 单元
-  测试: test_askuserquestion_invalid_arguments
+  测试:
+    过滤: test_askuserquestion_invalid_arguments
+    层级: 单元
   假设 注册表含 AskUserQuestion 工具
   当 以 5 问载荷调用工具 run
   那么 返回 ToolError::InvalidArguments 且 detail 指明越界字段
 
 场景: 作答上行结构拒绝未知字段
   层级: 单元
-  测试: test_answer_wire_unknown_fields_rejected
+  测试:
+    过滤: test_answer_wire_unknown_fields_rejected
+    层级: 单元
   当 构造携带多余键的原始作答/答案条目/注释条目结构，与 kind 拼错及必填变体键缺失的 outcome 结构分别反序列化
   那么 结构体层均拒绝未知字段；outcome 报未知变体或缺失字段错误（变体内可选键遵循 serde 内标签限制，模块头如实记档）
 
 ### Rule: result-format — 结果回填逐字对齐
 场景: 单选作答回填文本逐字对齐 CC
   层级: 单元
-  测试: test_result_text_answered_verbatim
+  测试:
+    过滤: test_result_text_answered_verbatim
+    层级: 单元
   假设 CC 首句常数为 "User has answered your questions: "、尾句常数为 "You can now continue with the user's answers in mind."
   当 gate 以单选答案解析
   那么 结果文本以首句常数开头、以尾句常数收尾、逐问呈现问与答的等值对
 
 场景: 多选答案逗号联结
   层级: 单元
-  测试: test_result_text_multiselect_join
+  测试:
+    过滤: test_result_text_multiselect_join
+    层级: 单元
   当 一问勾选三项后作答
   那么 该问答案为三个 label 按导航顺序以逗号加空格联结
 
 场景: annotations 追加进结果文本
   层级: 单元
-  测试: test_result_text_annotations
+  测试:
+    过滤: test_result_text_annotations
+    层级: 单元
   假设 注释段前缀常数为 " selected preview:" 与 " user notes: "
   当 作答携带选中项 preview，且该问答案为常规选项而 Other 框内留有残留文本
   那么 对应问后追加 preview 注释段，残留文本以 notes 注释段附带
 
 场景: 拒绝文案逐字对齐 CC 通用拒绝常数
   层级: 单元
-  测试: test_result_text_declined_verbatim
+  测试:
+    过滤: test_result_text_declined_verbatim
+    层级: 单元
   当 gate 返回 Declined
   那么 结果为 is_error=true 且文本逐字等于 CC messagesConstants.ts:7 的通用拒绝常数
 
 场景: 澄清文案为拒绝前缀加逐字反馈模板
   层级: 单元
-  测试: test_result_text_clarify_verbatim
+  测试:
+    过滤: test_result_text_clarify_verbatim
+    层级: 单元
   假设 未答题占位常数为 "(No answer provided)"
   当 gate 返回 Clarify 且已答一问未答一问
   那么 文本为 CC 拒绝加反馈前缀常数接逐字反馈模板，未答题呈现该占位常数
@@ -143,28 +161,36 @@ estimate: 4d
 ### Rule: gate-park — park 机制与默认行为
 场景: 未装配 gate 返回无交互面错误
   层级: 单元
-  测试: test_gate_absent_errors
+  测试:
+    过滤: test_gate_absent_errors
+    层级: 单元
   假设 ToolContext 未调用 with_question
   当 运行 AskUserQuestion
   那么 返回 is_error=true 的无交互面错误文本
 
 场景: park 等待后作答解析并继续
   层级: 单元
-  测试: test_gate_answer_resolves_park
+  测试:
+    过滤: test_gate_answer_resolves_park
+    层级: 单元
   假设 gate 的 ask future 已 park
   当 以 Answered 解析 park
   那么 工具返回该答案的作答回填文本
 
 场景: park 被丢弃视为 Declined
   层级: 单元
-  测试: test_gate_dropped_park_declines
+  测试:
+    过滤: test_gate_dropped_park_declines
+    层级: 单元
   假设 gate 的 ask future 已 park
   当 回合取消丢弃 park 的 sender
   那么 工具结果为 Declined 的拒绝常数文本
 
 场景: 权限模式不抑制提问
   层级: 单元
-  测试: test_question_gate_ignores_permission_modes
+  测试:
+    过滤: test_question_gate_ignores_permission_modes
+    层级: 单元
   假设 permission mode 处于 never 档
   当 模型调用 AskUserQuestion
   那么 问题照常 park 弹出（never 的 would-ask deny 只作用于审批面）
@@ -179,14 +205,18 @@ estimate: 4d
 
 场景: 并发两问不并行弹窗
   层级: 单元
-  测试: test_gate_serializes_concurrent_asks
+  测试:
+    过滤: test_gate_serializes_concurrent_asks
+    层级: 单元
   假设 同回合出现两个 AskUserQuestion 调用
   当 编排器调度执行
   那么 第二个调用在第一个解析完成后才开始（is_concurrency_safe=false 串行屏障）
 
 场景: park 关联 call_id 为分发点直传的真实调用 id
   层级: 单元
-  测试: test_park_call_id_matches_tool_call_dispatch
+  测试:
+    过滤: test_park_call_id_matches_tool_call_dispatch
+    层级: 单元
   假设 同一模型消息携带两个 AskUserQuestion 调用
   当 编排器依序执行两调用
   那么 每次 park 的关联 id 恰为该次 ToolCall 的 call_id（不出现 fallback token、与事件总线状态无关）
@@ -201,28 +231,36 @@ estimate: 4d
 ### Rule: tui-dialog — 全屏对话框 reducer
 场景: 对话框打开期间编辑器挂起且关闭后 prompt 字节还原
   层级: 单元
-  测试: test_question_view_suspends_editor_restores_prompt
+  测试:
+    过滤: test_question_view_suspends_editor_restores_prompt
+    层级: 单元
   假设 操作者已键入半截 prompt 且对话框打开
   当 按下普通字符键、随后提交关闭对话框
   那么 打开期间 prompt 不变、关闭后 prompt 与打开前逐字节相等
 
 场景: 数字键直选即选即交
   层级: 单元
-  测试: test_question_number_key_selects_and_submits
+  测试:
+    过滤: test_question_number_key_selects_and_submits
+    层级: 单元
   假设 单问单选对话框打开且含 4 个选项
   当 按下数字键 3
   那么 第三项被选中、对话框解析提交、park 以该 label 作答
 
 场景: Other 行捕获空格与数字键入
   层级: 单元
-  测试: test_other_row_captures_space_and_digits
+  测试:
+    过滤: test_other_row_captures_space_and_digits
+    层级: 单元
   假设 光标停在 Other 行
   当 逐字键入含空格与数字的文本（如 pg 版本号）
   那么 全部字符落入 Other 文本框且不触发选项直选或空格切换
 
 场景: Other 行捕获粘贴与 IME 整段提交（2026-09-23 修订）
   层级: 单元
-  测试: test_route_question_paste_captured_by_other_row
+  测试:
+    过滤: test_route_question_paste_captured_by_other_row
+    层级: 单元
   假设 问题对话框打开且 bracketed paste 生效
   当 光标停在 Other 行时到达单个 Paste 事件（剪贴板或 IME 整段提交），
       以及光标不在 Other 行时到达同一事件
@@ -231,100 +269,130 @@ estimate: 4d
 
 场景: Other 自由文本成为答案
   层级: 单元
-  测试: test_question_other_text_answer
+  测试:
+    过滤: test_question_other_text_answer
+    层级: 单元
   当 选中 Other 并提交自由文本
   那么 该问答案为该文本而非 Other 字面量
 
 场景: multiSelect 空格切换多选项
   层级: 单元
-  测试: test_question_multiselect_space_toggle
+  测试:
+    过滤: test_question_multiselect_space_toggle
+    层级: 单元
   假设 multiSelect 对话框打开且光标不在 Other 行
   当 空格切换两项后按 Enter 提交
   那么 两项按导航顺序逗号联结作答
 
 场景: 多问导航与复核屏提交
   层级: 单元
-  测试: test_question_multi_question_review_flow
+  测试:
+    过滤: test_question_multi_question_review_flow
+    层级: 单元
   假设 三问对话框停在第 1 问
   当 Tab 前进至末问按 Submit 进入复核屏、再确认提交
   那么 三问答案一次解析、末问按钮文案为 Submit 且非末问为 Next、导航栏呈现各问 header 与已答勾选状态
 
 场景: 复核屏部分提交（未答完仅警示）
   层级: 单元
-  测试: test_review_allows_partial_submission
+  测试:
+    过滤: test_review_allows_partial_submission
+    层级: 单元
   假设 两问仅答一问进入复核屏
   当 确认提交
   那么 复核屏部分提交成立、警示行呈现、未答题不出现在作答回填文本
 
 场景: CJK 题头按显示宽度截断
   层级: 单元
-  测试: test_nav_chips_cjk_display_width
+  测试:
+    过滤: test_nav_chips_cjk_display_width
+    层级: 单元
   当 分别以宽裕与受限宽度渲染中文题头导航栏
   那么 宽裕时全部 chip 完整呈现不塌缩；受限时按显示宽度截断且当前页签优先保留
 
 场景: Esc 拒绝关闭对话框
   层级: 单元
-  测试: test_question_escape_declines
+  测试:
+    过滤: test_question_escape_declines
+    层级: 单元
   当 对话框打开时按下 Esc
   那么 对话框关闭、park 以 Declined 解析
 
 场景: preview 布局仅单选启用
   层级: 单元
-  测试: test_question_preview_gating
+  测试:
+    过滤: test_question_preview_gating
+    层级: 单元
   当 分别构造带 preview 的单问与 multiSelect 问
   那么 单问渲染 side-by-side 预览列；multiSelect 问忽略 preview 仅渲染选项列表
 
 场景: 澄清项触发 Clarify
   层级: 单元
-  测试: test_question_chat_about_this_clarify
+  测试:
+    过滤: test_question_chat_about_this_clarify
+    层级: 单元
   假设 footer 停在澄清项（CC 原文标签见已定决策）且已答一问
   当 按下 Enter
   那么 park 以 Clarify 解析且 feedback 含已问清单与已答内容
 
 场景: 帮助行文案随问数切换
   层级: 单元
-  测试: test_question_help_line_variants
+  测试:
+    过滤: test_question_help_line_variants
+    层级: 单元
   当 分别渲染单问与多问对话框
   那么 单问帮助行含上下导航提示、多问含 Tab/Arrow keys to navigate
 
 ### Rule: rpc-face — rpc 混合分发作答
 场景: 问题通知与 agent.answer 作答续跑
   层级: 集成
-  测试: test_rpc_question_notification_and_answer
+  测试:
+    过滤: test_rpc_question_notification_and_answer
+    层级: 单元
   假设 rpc 会话回合内模型调用 AskUserQuestion
   当 park 发生再收到 agent.answer 的 answered 结果
   那么 stdout 先写含 call_id 与 questions 的 agent.question 通知行、后写 agent.run 响应且事件含作答 ToolResult
 
 场景: agent.answer declined 入结果
   层级: 集成
-  测试: test_rpc_answer_declined
+  测试:
+    过滤: test_rpc_answer_declined
+    层级: 单元
   当 agent.answer 携带 declined
   那么 回合 ToolResult 为拒绝常数文本
 
 场景: 回合运行中并发应答不被阻塞
   层级: 集成
-  测试: test_rpc_concurrent_answer_during_run
+  测试:
+    过滤: test_rpc_concurrent_answer_during_run
+    层级: 单元
   假设 agent.run 已发出且回合 park 中
   当 agent.answer 行到达
   那么 该行经即时臂处理并在回合完成前解析 park（无逐行死锁）
 
 场景: 回合运行中 agent.cancel 即时生效
   层级: 集成
-  测试: test_rpc_cancel_during_parked_turn
+  测试:
+    过滤: test_rpc_cancel_during_parked_turn
+    层级: 单元
   假设 agent.run park 中
   当 agent.cancel 经共享取消句柄到达
   那么 回合以 interrupted 语义结束、park 丢弃解析为 Declined
 
 场景: cancel 后 reset 清位新回合正常
   层级: 集成
-  测试: test_rpc_cancel_then_reset_recovers
+  测试:
+    过滤: test_rpc_cancel_then_reset_recovers
+    层级: 单元
   假设 无回合在飞
   当 客户端流水写入 agent.cancel、agent.reset、agent.run 三行
   那么 reset 在 run 开跑前可靠清位、新回合正常执行完毕且无中断（滞后 cancel 不再错落后续回合）
 
 场景: pipelining 状态方法按到达序生效
   层级: 集成
-  测试: test_rpc_pipeline_order_preserved
+  测试:
+    过滤: test_rpc_pipeline_order_preserved
+    层级: 单元
   假设 rpc 会话空闲
   当 客户端一次写入 agent.inject 与 agent.run 两行
   那么 inject 先于 run 生效（run 回合可见注入消息）且响应按到达序写出
@@ -339,21 +407,27 @@ estimate: 4d
 
 场景: agent.answer 缺字段被拒绝
   层级: 单元
-  测试: test_rpc_answer_invalid_params_rejected
+  测试:
+    过滤: test_rpc_answer_invalid_params_rejected
+    层级: 单元
   当 agent.answer 缺 call_id 或 outcome
   那么 返回参数错误响应
 
 ### Rule: serve-face — serve/WebUI 问答
 场景: ToolCall 帧呈现问题且原始作答帧作答续跑
   层级: 集成
-  测试: test_serve_question_answer_roundtrip
+  测试:
+    过滤: test_serve_question_answer_roundtrip
+    层级: 集成
   假设 serve 会话回合内模型调用 AskUserQuestion 且 ToolCall 帧已推送
   当 客户端回发原始作答帧
   那么 回合继续且事件流含作答 ToolResult，问题呈现由既有 ToolCall 帧承载
 
 场景: 原始作答经 core 单源组装含注释
   层级: 集成
-  测试: test_serve_raw_answer_assembled_with_annotations
+  测试:
+    过滤: test_serve_raw_answer_assembled_with_annotations
+    层级: 集成
   当 客户端发来原始作答（含勾选带 preview 的项与 Other 框残留文本）
   那么 组装出的回填文本与 TUI 提交同型（含 preview 注释段与 notes 注释段）
 
@@ -367,34 +441,44 @@ estimate: 4d
 
 场景: 回合期间追问入队回合后执行
   层级: 集成
-  测试: test_serve_inturn_input_queued_after_turn
+  测试:
+    过滤: test_serve_inturn_input_queued_after_turn
+    层级: 集成
   假设 回合 park 在问题上
   当 客户端发来 user_input 追问、随后作答帧结束当回合
   那么 追问不收 busy 错误帧、回合结束后按序开新回合、消息不丢失
 
 场景: 断连解析在场问题
   层级: 集成
-  测试: test_serve_disconnect_resolves_parked_question
+  测试:
+    过滤: test_serve_disconnect_resolves_parked_question
+    层级: 集成
   假设 回合 park 在问题上
   当 客户端断开连接
   那么 在场 park 以 Declined 解析、回合收敛落盘、单飞租约释放（后续连接可正常提交）
 
 场景: 未知 call_id 的作答帧被拒
   层级: 集成
-  测试: test_serve_question_answer_unknown_callid
+  测试:
+    过滤: test_serve_question_answer_unknown_callid
+    层级: 集成
   当 客户端发携带未知 call_id 的作答帧
   那么 serve 返回错误指示且在场 park 不受影响
 
 场景: WebUI 资源含问题对话框逻辑
   层级: 守卫
-  测试: test_webui_question_dialog_assets
+  测试:
+    过滤: test_webui_question_dialog_assets
+    层级: 集成
   当 检查 shadow-webui 内嵌资源
   那么 存在 AskUserQuestion 工具名识别、选项渲染与原始作答帧组装的实现
 
 ### Rule: wiring-persistence — 装配与留痕
 场景: 工具描述逐字对齐 CC 裁剪版
   层级: 守卫
-  测试: test_tool_description_verbatim_cc
+  测试:
+    过滤: test_tool_description_verbatim_cc
+    层级: 单元
   当 读取注册表内 AskUserQuestion 的 description
   那么 逐字等于 CC DESCRIPTION 与 ASK_USER_QUESTION_TOOL_PROMPT 裁剪版（去掉 plan mode 与 channels 条款）的拼接常数
 
@@ -407,26 +491,34 @@ estimate: 4d
 
 场景: 注册表按序注册 AskUserQuestion
   层级: 单元
-  测试: test_registry_registers_askuserquestion
+  测试:
+    过滤: test_registry_registers_askuserquestion
+    层级: 单元
   当 展开 builtin_registry 的工具名序列
   那么 AskUserQuestion 出现且位于任务工具族（TaskList）之后
 
 场景: 子代理受限面不含 AskUserQuestion
   层级: 单元
-  测试: test_subagent_restricted_excludes_askuserquestion
+  测试:
+    过滤: test_subagent_restricted_excludes_askuserquestion
+    层级: 单元
   当 构造子代理受限工具面
   那么 其工具名列表不含 AskUserQuestion
 
 场景: 作答经 ToolResult 落会话 JSONL
   层级: 集成
-  测试: test_answer_persists_in_session_jsonl
+  测试:
+    过滤: test_answer_persists_in_session_jsonl
+    层级: 单元
   假设 交互会话装配 question gate 且模型已发起提问
   当 用户提交作答且回合完成
   那么 会话 JSONL 文件输出含该 ToolResult 行且 ok=true、内容含答案文本
 
 场景: interactive 模式装配 question gate
   层级: 单元
-  测试: test_interactive_wires_question_gate
+  测试:
+    过滤: test_interactive_wires_question_gate
+    层级: 单元
   当 interactive 模式组装 ToolContext
   那么 question 注入点为 park 型对话 gate
 

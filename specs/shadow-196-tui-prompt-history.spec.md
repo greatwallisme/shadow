@@ -92,23 +92,31 @@ estimate: 1d
 ## 完成条件
 
 场景: 提交落盘历史条目
-  测试: test_submit_appends_history_entry
+  测试:
+    过滤: test_submit_appends_history_entry
+    层级: 单元
   假设 项目 .shadow 目录可写
   当 提交 prompt "修复登录页"
   那么 history.jsonl 追加一行且 display 为 "修复登录页"、session 为当前会话 id
 
 场景: slash 命令原文入史
-  测试: test_slash_line_recorded_verbatim
+  测试:
+    过滤: test_slash_line_recorded_verbatim
+    层级: 单元
   当 提交 "/init 补测试"
   那么 落盘 display 为 "/init 补测试"（skill 展开前的原文）
 
 场景: bang 命令原文入史
-  测试: test_bang_line_recorded_verbatim
+  测试:
+    过滤: test_bang_line_recorded_verbatim
+    层级: 单元
   当 提交 "!cargo test -p shadow-core"
   那么 落盘 display 为该 bang 原文
 
 场景: 超过 100 条修剪最旧
-  测试: test_history_trimmed_to_100
+  测试:
+    过滤: test_history_trimmed_to_100
+    层级: 单元
   假设 history.jsonl 已有 100 条
   当 再提交一条
   那么 文件恰为 100 条且最旧一条被移除、最新一条在尾部
@@ -132,7 +140,9 @@ estimate: 1d
   那么 全部后继提交均在史（trim 只吃最旧的 seed——丢条窗回归必有缺席）
 
 场景: Up 回填最近一条
-  测试: test_up_recalls_most_recent_prompt
+  测试:
+    过滤: test_up_recalls_most_recent_prompt
+    层级: 单元
   假设 历史含条目且当前输入为空
   当 按 Up（空输入在唯一硬行，产出 HistoryPrevious）
   那么 输入缓冲回填为最近一条且光标在文本末尾
@@ -156,60 +166,80 @@ estimate: 1d
   并且 第二次 Up 越过命令条目回填更早文本（导航不被防抖唤醒重开的菜单劫持）
 
 场景: 首按 Up 保存非空草稿
-  测试: test_first_up_preserves_nonempty_draft
+  测试:
+    过滤: test_first_up_preserves_nonempty_draft
+    层级: 单元
   假设 当前输入为 "草稿内容"
   当 按 Up
   那么 草稿被保存且输入回填为最近历史条目
 
 场景: Down 越过最新条目恢复草稿
-  测试: test_down_returns_to_preserved_draft
+  测试:
+    过滤: test_down_returns_to_preserved_draft
+    层级: 单元
   假设 已从草稿翻入历史
   当 连按 Down 到索引 0 以下
   那么 输入恢复为保存的草稿
 
 场景: 手动清空复位历史导航
-  测试: test_history_nav_sync_input_resets_on_clear
+  测试:
+    过滤: test_history_nav_sync_input_resets_on_clear
+    层级: 单元
   假设 已翻入历史且草稿已保存
   当 输入被手动清空（Backspace / Ctrl+U 后缓冲为空）
   那么 索引复位为草稿位（Up 重新从最新开始）且草稿丢弃（Down 不再恢复旧草稿）
 
 场景: 空输入进入的历史无草稿位
-  测试: test_down_past_newest_restores_empty_input
+  测试:
+    过滤: test_down_past_newest_restores_empty_input
+    层级: 单元
   假设 空输入起翻且未保存草稿
   当 连按 Down 越过最新条目
   那么 输入恢复为空且缓冲为空串
 
 场景: 当前会话条目优先
-  测试: test_current_session_entries_first
+  测试:
+    过滤: test_current_session_entries_first
+    层级: 单元
   假设 历史含本会话条目 A 与更早的其他会话条目 B
   当 首按 Up
   那么 回填 A（本会话条目先于更早的他会话条目）
 
 场景: 损坏行跳过
-  测试: test_history_reader_skips_corrupt_line
+  测试:
+    过滤: test_history_reader_skips_corrupt_line
+    层级: 单元
   假设 history.jsonl 中间夹一行非法 JSON
   当 读取历史列表
   那么 非法行被跳过、其余条目按序可用且读取不报错
 
 场景: 文件缺失导航 no-op
-  测试: test_history_missing_file_noop
+  测试:
+    过滤: test_history_missing_file_noop
+    层级: 单元
   假设 .shadow/history.jsonl 不存在
   当 按 Up / Down
   那么 输入缓冲不变且无 panic
 
 场景: 回填文本可编辑再提交
-  测试: test_recalled_prompt_edits_and_resubmits
+  测试:
+    过滤: test_recalled_prompt_edits_and_resubmits
+    层级: 单元
   假设 已回填一条历史
   当 编辑其文本后按 Enter
   那么 提交的是编辑后文本且新条目按原文落盘
 
 场景: 连续相同提交不去重
-  测试: test_consecutive_duplicate_submits_both_recorded
+  测试:
+    过滤: test_consecutive_duplicate_submits_both_recorded
+    层级: 单元
   当 连续两次提交同一文本
   那么 history.jsonl 出现两条该文本条目
 
 场景: 回合尾收束臂使注入行可召回
-  测试: test_injected_line_recallable_after_turn
+  测试:
+    过滤: test_injected_line_recallable_after_turn
+    层级: 集成
   假设 回合中排队行已在工具边界注入并入史
   当 回合完成收束后按 Up
   那么 输入栏召回该注入行

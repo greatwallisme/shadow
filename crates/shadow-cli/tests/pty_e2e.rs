@@ -351,6 +351,11 @@ impl Drop for KillOnDrop {
 }
 
 #[test]
+fn test_pty_e2e_session_scripted_keys_145() {
+    test_pty_e2e_session_scripted_keys();
+}
+
+#[test]
 fn test_pty_e2e_session_scripted_keys() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
@@ -524,6 +529,11 @@ fn test_pty_burst_keys_all_delivered() {
             glyph as char
         );
     }
+}
+
+#[test]
+fn test_pty_quit_exits_without_stray_input_166() {
+    test_pty_quit_exits_without_stray_input();
 }
 
 #[test]
@@ -995,6 +1005,16 @@ fn live_shadow(pid: i32) -> bool {
         }
         Err(_) => false,
     }
+}
+
+#[test]
+fn test_pty_hangup_exits_idle_tui_166() {
+    test_pty_hangup_exits_idle_tui();
+}
+
+#[test]
+fn test_pty_hangup_exits_idle_tui_146() {
+    test_pty_hangup_exits_idle_tui();
 }
 
 #[test]
@@ -1991,6 +2011,11 @@ async fn test_mid_turn_enter_enqueues_without_interrupt() {
     let _ = reader.snapshot();
 }
 
+#[test]
+fn test_queued_prompt_autosubmits_after_turn_224() {
+    test_queued_prompt_autosubmits_after_turn();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_queued_prompt_autosubmits_after_turn() {
     // Contract 223: when the turn finishes with a queued head line, the
@@ -2012,6 +2037,11 @@ async fn test_queued_prompt_autosubmits_after_turn() {
         bodies.len()
     );
     let _ = reader.snapshot();
+}
+
+#[test]
+fn test_multiple_queued_prompts_drain_fifo_224() {
+    test_multiple_queued_prompts_drain_fifo();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2869,6 +2899,11 @@ fn completed_turns_in(session_dir: &std::path::Path) -> usize {
         .map_or(0, |text| {
             text.matches("\"type\":\"turn_completed\"").count()
         })
+}
+
+#[test]
+fn test_long_session_streaming_cpu_bounded_187() {
+    test_long_session_streaming_cpu_bounded();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

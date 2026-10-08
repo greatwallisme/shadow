@@ -2147,6 +2147,11 @@ mod tests {
     }
 
     #[test]
+    fn test_quoted_semicolon_grep_not_ask_61() {
+        test_quoted_semicolon_grep_not_ask();
+    }
+
+    #[test]
     fn test_quoted_semicolon_grep_not_ask() {
         // A quoted `;` is data, not a chain operator: the command stays safe
         // (contract 052).

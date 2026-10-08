@@ -93,63 +93,83 @@ host key 校验静默消失（三平台同源硬约束被破坏）。
 ## 完成条件
 
 场景: known_hosts 不匹配拒绝连接（critical）
-  测试: test_ssh_known_hosts_mismatch_rejects
+  测试:
+    过滤: test_ssh_known_hosts_mismatch_rejects
+    层级: 集成
   假设 临时 known_hosts 含与测试服务器不同的密钥指纹
   当 connect_with_key 连接测试服务器
   那么 返回 SshError::Auth（连接被拒绝）
 
 场景: known_hosts 缺失时告警事件可见
-  测试: test_ssh_host_key_warning_without_known_hosts
+  测试:
+    过滤: test_ssh_host_key_warning_without_known_hosts
+    层级: 集成
   假设 无 known_hosts 文件
   当 连接成功建立
   那么 warnings 消息含「unverified host key」且经 ssh_warning_event 构造出 kind="ssh_host_key" 事件
   并且 失败路径同样排空（test_ssh_warnings_drained_on_connect_failure：连接失败不吞告警）
 
 场景: 远端输出超 cap 截断
-  测试: test_ssh_exec_output_capped
+  测试:
+    过滤: test_ssh_exec_output_capped
+    层级: 集成
   假设 远端命令产出超过 64 KiB 输出
   当 exec 运行该命令
   那么 返回输出 ≤ cap 字节
   并且 输出含截断标记
 
 场景: 通道关闭无 ExitStatus 报错
-  测试: test_ssh_exec_close_without_status_errors
+  测试:
+    过滤: test_ssh_exec_close_without_status_errors
+    层级: 集成
   假设 通道在未发送 ExitStatus 帧时关闭
   当 exec 运行
   那么 返回 SshError::Exec（不是 exit 0 成功）
 
 场景: EOF 之后到达的 ExitStatus 被接受（critical）
-  测试: test_ssh_exec_status_after_eof_accepted
+  测试:
+    过滤: test_ssh_exec_status_after_eof_accepted
+    层级: 集成
   假设 mock 服务器按真实 sshd 时序发送 `data → eof → exit-status(0) → close`（exit-status 在 EOF 之后）
   当 exec 运行
   那么 返回 exit_code 0 与完整输出（不报 "channel closed without an exit status"）
 
 场景: write_file 排空循环接受 EOF 后的 ExitStatus
-  测试: test_ssh_write_file_status_after_eof
+  测试:
+    过滤: test_ssh_write_file_status_after_eof
+    层级: 集成
   假设 mock 服务器对 `cat > path` 按 `eof → exit-status(0) → close` 时序应答
   当 write_file 写入并验证
   那么 写入成功（不报 "failed with status None"）
 
 场景: 截断标记不因多字节字符 panic
-  测试: test_ssh_exec_cjk_cap_no_panic
+  测试:
+    过滤: test_ssh_exec_cjk_cap_no_panic
+    层级: 集成
   假设 远端输出超过 64 KiB 且截断切点落在 CJK 多字节字符中间
   当 exec 运行
   那么 不 panic
   并且 返回输出（含标记）≤ cap 且含 `[truncated]`
 
 场景: Windows home 解析不静默禁用校验
-  测试: test_ssh_known_hosts_windows_home_fallback
+  测试:
+    过滤: test_ssh_known_hosts_windows_home_fallback
+    层级: 集成
   假设 `HOME` 未设而 `USERPROFILE` 指向临时目录（含 .ssh/known_hosts 记录错误指纹）
   当 连接测试服务器
   那么 返回 SshError::Auth（校验未因平台路径解析缺失而跳过）
 
 场景: 空路径立即报错
-  测试: test_ssh_empty_path_rejected
+  测试:
+    过滤: test_ssh_empty_path_rejected
+    层级: 集成
   当 read_file("") 或 write_file("", ...) 被调用
   那么 返回 SshError::Exec（不挂起至超时）
 
 场景: 正常路径零回归
-  测试: test_ssh_exec_roundtrip
+  测试:
+    过滤: test_ssh_exec_roundtrip
+    层级: 集成
   当 正常 exec/写读（既有场景 `test_ssh_connect_auth_failure`、`test_ssh_exec_roundtrip`、
       `test_ssh_write_file_roundtrip` 原样通过）
   那么 退出码与输出语义不变

@@ -597,6 +597,11 @@ mod tests {
     }
 
     #[test]
+    fn test_lsp_diagnostics_entry_lines_sanitized_before_injection_204() {
+        test_lsp_diagnostics_entry_lines_sanitized_before_injection();
+    }
+
+    #[test]
     fn test_lsp_diagnostics_entry_lines_sanitized_before_injection() {
         // 2026-09-26 review fix (AG-10 seam completion, contract 033
         // revision): the SERVER-authored entry text passes the trusted-

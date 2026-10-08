@@ -429,6 +429,11 @@ fn test_session_version_two_registered_and_v1_loads() {
 }
 
 #[test]
+fn test_session_version_three_registered_and_v2_loads_216() {
+    test_session_version_three_registered_and_v2_loads();
+}
+
+#[test]
 fn test_session_version_three_registered_and_v2_loads() {
     // Contracts 141/150/169/155/027-rev/181/184(+revision)/187/190/192/193/199:
     // the session surface is at v16 (additive bash_exec, then turn_usage event
@@ -517,6 +522,11 @@ fn versioned_kinds() -> Vec<shadow_protocol::EventKind> {
             }],
         },
     ]
+}
+
+#[test]
+fn test_session_version6_registration_and_roundtrip_216() {
+    test_session_version6_registration_and_roundtrip();
 }
 
 #[test]
@@ -660,6 +670,11 @@ fn test_session_version6_registration_and_roundtrip() {
 }
 
 #[test]
+fn test_session_version_v13_216() {
+    test_session_version_v13();
+}
+
+#[test]
 fn test_session_version_v13() {
     // Contract 190: the wire stepped to v13 — the migration chain carries
     // the v12->v13 step (the cache_break_alert kind plus the turn_usage
@@ -699,6 +714,11 @@ fn test_session_version_v13() {
         "exactly the v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 identity steps apply"
     );
     assert_eq!(migrated.header["version"], 28);
+}
+
+#[test]
+fn test_v7_session_migrates_to_v8_untouched_216() {
+    test_v7_session_migrates_to_v8_untouched();
 }
 
 #[test]

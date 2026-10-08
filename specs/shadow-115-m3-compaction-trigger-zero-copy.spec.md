@@ -34,18 +34,24 @@ estimate: 0.5d
 ## 完成条件
 
 场景: 无触发轮零深拷贝（critical）
-  测试: test_compact_for_turn_no_full_copy_when_idle
+  测试:
+    过滤: test_compact_for_turn_no_full_copy_when_idle
+    层级: 单元
   当 检查 compact_for_turn 函数体
   那么 无 to_vec() 调用（或仅 restore 路径）
   并且 两触发路径均传借用切片（`estimate_tokens_messages` 遍历亦为借用扫描）
 
 场景: 触发后 restore 语义不变（零回归）
-  测试: test_auto_compaction_preserves_unsent_user_prompt
+  测试:
+    过滤: test_auto_compaction_preserves_unsent_user_prompt
+    层级: 单元
   当 越阈轮触发压缩（既有场景 `test_auto_compaction_preserves_unsent_user_prompt`、`test_auto_compaction_unsent_never_in_summary`、`test_micro_compaction_keeps_unsent_user` 原样通过）
   那么 未发送 user 消息仍为请求最后一条
 
 场景: 借用化后无触发轮仍正常运行（异常路径）
-  测试: test_compact_for_turn_borrow_path_runs_turn
+  测试:
+    过滤: test_compact_for_turn_borrow_path_runs_turn
+    层级: 单元
   假设 借用化的 compact_for_turn（无 to_vec 路径）
   当 运行一轮（无压缩触发）
   那么 轮正常完成且消息未被修改

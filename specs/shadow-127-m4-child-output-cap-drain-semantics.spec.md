@@ -108,7 +108,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: finite-large-output-succeeds — 有限大输出自然结束成功
 场景: 输出超限的有限命令自然完成（critical）
-  测试: test_local_shell_large_output_success
+  测试:
+    过滤: test_local_shell_large_output_success
+    层级: 单元
   假设 命令输出 200KiB 后自然结束（`awk 'BEGIN{for(i=0;i<100000;i++)print "line " i}'`）
   当 经 local_shell 收集
   那么 返回 success=true
@@ -116,14 +118,18 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   并且 输出 ≤ cap + marker 长度且含截断 marker
 
 场景: 沙箱同构语义
-  测试: test_sandbox_large_output_success
+  测试:
+    过滤: test_sandbox_large_output_success
+    层级: 集成
   假设 LocalDirect 沙箱运行输出 200KiB 后自然结束的命令
   当 经 Sandbox::run 收集
   那么 返回 exit_code=0 且输出含截断 marker（操作未被中止）
 
 ### Rule: deadline-authority — 期限权威与收割有界
 场景: 生产路径内层期限先于外层 drop（critical）
-  测试: test_bash_deadline_inner_returns_partial
+  测试:
+    过滤: test_bash_deadline_inner_returns_partial
+    层级: 单元
   假设 orchestrator 以 ctx.timeout=500ms 执行 bash `yes`（带唯一 token）
   当 工具执行完成
   那么 结果为携带截断 marker 的有界错误输出（非 Inline "tool timed out"——`REAP_RESERVE`
@@ -131,14 +137,18 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   并且 pgrep 断言流式进程已经组杀终止
 
 场景: daemonize 形状收割有界
-  测试: test_collect_child_output_daemonize_reap_bounded
+  测试:
+    过滤: test_collect_child_output_daemonize_reap_bounded
+    层级: 单元
   假设 命令关闭自身 stdio 后继续运行（`exec >&- 2>&-; sleep 2`）且 run_timeout=300ms
   当 经 collect_child_output 收集
   那么 timed_out=true（EOF 后收割受 `timeout_at` 期限约束）
   并且 总耗时 < 1s（收集总时长 ≤ run_timeout - REAP_RESERVE + 误差）
 
 场景: 沙箱收割期限触发组杀
-  测试: test_sandbox_daemonize_reap_deadline
+  测试:
+    过滤: test_sandbox_daemonize_reap_deadline
+    层级: 集成
   假设 LocalDirect 沙箱以 run_timeout=300ms 运行 `sh -c "exec >&- 2>&-; sleep 1300"`
   当 收集期限在收割阶段触发
   那么 返回 deadline 错误（timed_out 路径，非固定 30s 等待）
@@ -146,7 +156,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: gate-timeout-wiring — 沙箱 gate 期限注入
 场景: gate exec 期限可注入
-  测试: test_gate_exec_timeout_injectable
+  测试:
+    过滤: test_gate_exec_timeout_injectable
+    层级: 集成
   假设 CoreSandboxGate 包装 LocalDirect 沙箱
   当 以 timeout=300ms 调用 gate.exec("sleep 5", cwd, timeout)
   那么 返回 deadline 错误且耗时 < 2s（`SandboxGate::exec` 经参数注入期限，
@@ -154,7 +166,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: streaming-bounded-by-run-timeout — 流式命令经运行超时终止
 场景: 流式命令有界返回且最终被杀灭
-  测试: test_local_shell_streaming_run_timeout
+  测试:
+    过滤: test_local_shell_streaming_run_timeout
+    层级: 单元
   假设 命令无限输出（`yes`）且工具超时为 500ms
   当 经 local_shell 收集
   那么 返回 success=false
@@ -162,7 +176,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   并且 pgrep 断言 yes 已终止（经超时路径组杀）
 
 场景: 截断后继续排空的输出量不回流
-  测试: test_collect_child_output_drain_discards
+  测试:
+    过滤: test_collect_child_output_drain_discards
+    层级: 单元
   假设 命令先输出 200KiB 再输出 200KiB（有限，`awk 'BEGIN{for(i=0;i<200000;i++)print}'`）
   当 经 collect_child_output 收集
   那么 返回输出 ≤ cap + marker 长度（排空阶段数据被丢弃，不回流缓冲）
@@ -170,7 +186,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: hooks-in-family — hooks 收集入 cap 家族（分离面形状）
 场景: hook 输出超限截断且 hook 正常完成
-  测试: test_hook_run_output_capped
+  测试:
+    过滤: test_hook_run_output_capped
+    层级: 集成
   假设 hook 命令输出 200KiB 后以退出码 0 结束
   当 经 run_process 收集
   那么 返回输出 ≤ 每流 cap + marker 长度且含截断 marker（分离面每流独立 cap）
@@ -181,6 +199,7 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
   测试:
     包: shadow-lua
     过滤: test_shadow_process_output_capped
+    层级: 单元
   假设 lua 脚本执行 `shadow.process.run_with_timeout("yes | head -c 200000", 5)`
       （有限 200KB 输出，超每流 cap）
   当 经 spawn_reader 收集
@@ -189,7 +208,9 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: family-guard — 家族守卫四面扫描（常量单源）
 场景: 家族守卫扫描面与常量单源
-  测试: test_child_output_collection_guard
+  测试:
+    过滤: test_child_output_collection_guard
+    层级: 集成
   当 检查 core/sandbox/hooks/lua 四面生产源码
   那么 无裸 `wait_with_output` / 无 cap 的收集面（四面同族必红规则）
   并且 cap 常量与截断 marker 单源于 `shadow-protocol`（`CHILD_OUTPUT_CAP_BYTES` /
@@ -197,13 +218,17 @@ R8 复评五项 CONFIRMED 修订吸收（原决策缺陷，原地修订）：(1)
 
 ### Rule: zero-regression — 122/043 行为不变（目标行为更新除外）
 场景: 122 既有场景原样通过
-  测试: test_local_shell_output_capped
+  测试:
+    过滤: test_local_shell_output_capped
+    层级: 单元
   当 运行 122 的流式 cap 场景
   那么 原样通过（`test_local_shell_output_capped`、`test_shell_infinite_output_truncated`、
       `test_sandbox_unbounded_output_capped` 有界返回与死亡断言不变）
 
 场景: 043 超时组杀期望更新为目标行为
-  测试: test_bash_timeout_kills_child
+  测试:
+    过滤: test_bash_timeout_kills_child
+    层级: 单元
   当 orchestrator 以 200ms 超时执行 bash `sleep 3600`
   那么 结果为优雅超时路径（错误输出而非 Inline "tool timed out"）
   并且 pgrep 断言 sleep 孙进程已被组杀（043 孤儿纪律不回归）

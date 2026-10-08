@@ -80,7 +80,9 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
 ### Rule: command-digest — 命令摘要单行化
 
 场景: 多行命令卡头摘要首行加省略
-  测试: test_tool_card_head_multiline_command_first_line_with_elision
+  测试:
+    过滤: test_tool_card_head_multiline_command_first_line_with_elision
+    层级: 单元
   假设 bash 工具卡携带含 10 个源行的 command
   当 渲染折叠卡头行
   那么 卡头含命令首行与「… (+9 行)」且不含第二行内容
@@ -89,18 +91,23 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
   测试:
     包: shadow-cli
     过滤: test_approval_verdict_notice_first_line_digest
+    层级: 单元
   假设 审批对话框 text 含 10 个源行
   当 y 批准后落裁决 notice
   那么 notice 含「✔ approved: bash」与首行及「… (+9 行)」且不含第二行内容
 
 场景: 裁决留痕摘要化（denied）
-  测试: test_denied_notice_first_line_digest
+  测试:
+    过滤: test_denied_notice_first_line_digest
+    层级: 单元
   假设 审批对话框 text 含 3 个源行
   当 n 拒绝后落裁决 notice
   那么 notice 含「✘ denied: bash」与首行及「… (+2 行)」
 
 场景: 单行命令原样保留
-  测试: test_tool_card_head_single_line_command_untouched
+  测试:
+    过滤: test_tool_card_head_single_line_command_untouched
+    层级: 单元
   假设 bash 工具卡 command 仅一行
   当 渲染卡头
   那么 摘要为完整命令且无省略标记
@@ -124,25 +131,33 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
 ### Rule: expanded-cap — 展开卡行数帽
 
 场景: 展开卡命令行帽头尾保留
-  测试: test_tool_card_expanded_command_rows_cap_head_tail
+  测试:
+    过滤: test_tool_card_expanded_command_rows_cap_head_tail
+    层级: 单元
   假设 bash 工具卡展开且 command 含 60 个源行
   当 渲染展开卡
   那么 命令行族为头 10 行 + 省略行「… (+40 行)」+ 尾 10 行且逐行独立（无单行拼接）
 
 场景: 展开卡结果行帽 200
-  测试: test_tool_card_expanded_result_rows_cap_200
+  测试:
+    过滤: test_tool_card_expanded_result_rows_cap_200
+    层级: 单元
   假设 工具卡展开且结果 full_text 含 500 行
   当 渲染展开卡
   那么 结果行族为头 100 行 + 省略行 + 尾 100 行
 
 场景: 展开卡短结果全文渲染
-  测试: test_tool_card_expanded_short_result_whole
+  测试:
+    过滤: test_tool_card_expanded_short_result_whole
+    层级: 单元
   假设 工具卡展开且结果 full_text 含 30 行
   当 渲染展开卡
   那么 30 行全部逐行渲染且无省略行
 
 场景: diff 结果不受文本帽约束
-  测试: test_tool_card_expanded_diff_rows_not_capped
+  测试:
+    过滤: test_tool_card_expanded_diff_rows_not_capped
+    层级: 单元
   假设 工具卡展开且结果含 250 行 unified diff
   当 渲染展开卡
   那么 diff 行族全部渲染且无「… (+」省略行
@@ -150,13 +165,17 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
 ### Rule: bash-exec-cap — 直跑块命令行族
 
 场景: 直跑块多行命令逐行加帽
-  测试: test_bash_exec_multiline_command_rows_capped
+  测试:
+    过滤: test_bash_exec_multiline_command_rows_capped
+    层级: 单元
   假设 `!` 直跑块 command 含 40 个源行
   当 渲染该块
   那么 命令行族为「$ 首行」+ 续行头尾保留（帽 20）且逐行独立
 
 场景: 直跑块单行命令形态不变
-  测试: test_bash_exec_single_line_command_unchanged
+  测试:
+    过滤: test_bash_exec_single_line_command_unchanged
+    层级: 单元
   假设 `!` 直跑块 command 仅一行
   当 渲染该块
   那么 首行为「$ command」且无续行与省略
@@ -165,14 +184,18 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
 
 场景: 卡片行估算与渲染行数一致（critical）
   标签: critical
-  测试: test_estimator_matches_rendered_card_rows
+  测试:
+    过滤: test_estimator_matches_rendered_card_rows
+    层级: 单元
   假设 时间线含折叠与展开的多行命令 bash 卡（含 CJK 宽字符行）
   当 wrapped_height 估算与 TestBackend 实际渲染逐块对比
   那么 估算行数与渲染行数一致（无平行实现分歧）
 
 场景: 展开卡命令行无粘行（critical）
   标签: critical
-  测试: test_expanded_command_rows_rendered_line_per_source_line
+  测试:
+    过滤: test_expanded_command_rows_rendered_line_per_source_line
+    层级: 单元
   假设 bash 工具卡展开且 command 含 3 个源行
   当 TestBackend 渲染
   那么 每个源行占独立渲染行（heredoc 行结构可见，非通栏文本墙）

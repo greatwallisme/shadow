@@ -3525,6 +3525,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_hooks_config_accepts_all_twenty_three_events_232() {
+        test_hooks_config_accepts_all_twenty_three_events();
+    }
+
+    #[test]
+    fn test_hooks_config_accepts_all_twenty_three_events_230() {
+        test_hooks_config_accepts_all_twenty_three_events();
+    }
+
+    #[test]
     fn test_hooks_config_accepts_all_twenty_three_events() {
         // Contract 230 → 232: every vocabulary event resolves — cwd_changed
         // joined beside the 229 faces, dir_added joins beside it (the
@@ -4181,6 +4191,11 @@ pub(crate) mod tests {
             debug.contains("<redacted>"),
             "the redaction marker appears: {debug}"
         );
+    }
+
+    #[test]
+    fn test_redaction_output_consistent_80() {
+        test_redaction_output_consistent();
     }
 
     #[test]

@@ -66,6 +66,11 @@ fn system_and_two_turns() -> ChatRequest {
 }
 
 #[test]
+fn test_static_core_cache_control_90() {
+    test_static_core_cache_control();
+}
+
+#[test]
 fn test_static_core_cache_control() {
     let provider = provider();
     let body = provider.build_body(
@@ -119,6 +124,11 @@ fn test_cache_ttl_no_raw_seconds() {
     // The enum itself only ever yields the two legal values.
     assert_eq!(super::CacheTtl::OneHour.as_wire(), "1h");
     assert_eq!(super::CacheTtl::FiveMinutes.as_wire(), "5m");
+}
+
+#[test]
+fn test_tools_breakpoint_on_last_tool_96() {
+    test_tools_breakpoint_on_last_tool();
 }
 
 #[test]
@@ -263,6 +273,16 @@ fn test_pass_through_existing_anthropic_tool() {
 }
 
 #[test]
+fn test_normal_request_marker_last_190() {
+    test_normal_request_marker_last();
+}
+
+#[test]
+fn test_normal_request_marker_last_90() {
+    test_normal_request_marker_last();
+}
+
+#[test]
 fn test_normal_request_marker_last() {
     // Normal request (skip_cache_write=false): exactly one message-level
     // marker, on the last message's final content block (contracts 028/190).
@@ -294,6 +314,16 @@ fn test_normal_request_marker_last() {
     let last_block = blocks.last().expect("final block");
     assert_eq!(last_block["type"], "text");
     assert!(last_block.get("cache_control").is_some());
+}
+
+#[test]
+fn test_skip_cache_write_no_message_marker_190() {
+    test_skip_cache_write_no_message_marker();
+}
+
+#[test]
+fn test_skip_cache_write_no_message_marker_94() {
+    test_skip_cache_write_no_message_marker();
 }
 
 #[test]
@@ -770,6 +800,11 @@ fn test_all_leading_system_messages_reach_wire() {
 }
 
 #[test]
+fn test_max_tokens_default_semantic_split_103() {
+    test_max_tokens_default_semantic_split();
+}
+
+#[test]
 fn test_max_tokens_default_semantic_split() {
     // `max_tokens = None` requests resolve their ceiling from the capability
     // table (config-overridable, shadow-144); the compaction summary cap is
@@ -1164,6 +1199,11 @@ async fn test_anthropic_429_retries_with_backoff() {
     thread.join().expect("server thread joins");
 }
 
+#[test]
+fn test_anthropic_retries_exhausted_errors_95() {
+    test_anthropic_retries_exhausted_errors();
+}
+
 #[tokio::test]
 async fn test_anthropic_retries_exhausted_errors() {
     // With `max_retries = 1` against an all-429 endpoint the real request
@@ -1289,6 +1329,11 @@ fn test_is_retryable_single_source() {
         status: 500,
         message: "server error".to_owned()
     }));
+}
+
+#[test]
+fn test_anthropic_warm_up_invoked_production_94() {
+    test_anthropic_warm_up_invoked_production();
 }
 
 #[tokio::test]
@@ -1450,6 +1495,11 @@ fn test_warmup_body_omits_stream() {
     let system = body["system"].as_array().expect("system blocks");
     assert!(system[0].get("cache_control").is_none());
     assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+}
+
+#[test]
+fn test_warmup_passes_strict_endpoint_100() {
+    test_warmup_passes_strict_endpoint();
 }
 
 #[tokio::test]
@@ -1720,6 +1770,11 @@ async fn test_warmup_tool_first_conversation_not_400() {
 }
 
 #[test]
+fn test_warmup_no_legal_prefix_degrades_116() {
+    test_warmup_no_legal_prefix_degrades();
+}
+
+#[test]
 fn test_warmup_no_legal_prefix_degrades() {
     // A conversation with no user message has no legal non-empty prefix: the
     // warm-up must NOT send an illegal request and must degrade (fallback),
@@ -1768,6 +1823,11 @@ async fn test_warmup_degrades_without_legal_prefix_no_panic() {
     );
 }
 
+#[test]
+fn test_anthropic_breaker_opens_and_fast_fails_108() {
+    test_anthropic_breaker_opens_and_fast_fails();
+}
+
 #[tokio::test]
 async fn test_anthropic_breaker_opens_and_fast_fails() {
     // Sustained transient failures trip the breaker; subsequent stream_chat
@@ -1794,6 +1854,11 @@ async fn test_anthropic_breaker_opens_and_fast_fails() {
         "expected CircuitOpen, got {error:?}"
     );
     server.stop();
+}
+
+#[test]
+fn test_anthropic_auth_error_does_not_trip_breaker_108() {
+    test_anthropic_auth_error_does_not_trip_breaker();
 }
 
 #[tokio::test]
@@ -1850,6 +1915,11 @@ async fn test_anthropic_breaker_recovers_on_success() {
     server.stop();
     // Two successes recorded: the breaker stays closed and warmed.
     assert_eq!(provider.warmup_status(), WarmupStatus::Warmed);
+}
+
+#[test]
+fn test_warmup_not_breaker_gated_111() {
+    test_warmup_not_breaker_gated();
 }
 
 #[tokio::test]
@@ -2377,6 +2447,11 @@ fn test_no_reasoning_effort_in_anthropic_source() {
 }
 
 #[test]
+fn test_effort_latch_flip_rejected_135() {
+    test_effort_latch_flip_rejected();
+}
+
+#[test]
 fn test_effort_latch_flip_rejected() {
     // `effort` stays in the latch consistency domain even though it no longer
     // reaches the wire: a flip after latching is rejected (contract 094 —
@@ -2395,6 +2470,11 @@ fn test_effort_latch_flip_rejected() {
         })
         .expect_err("effort flip rejected");
     assert!(error.to_string().contains("flip"));
+}
+
+#[test]
+fn test_anthropic_thinking_budget_effort_ladder_138() {
+    test_anthropic_thinking_budget_effort_ladder();
 }
 
 #[test]

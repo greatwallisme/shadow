@@ -407,6 +407,11 @@ mod tests {
         futures::stream::iter(chunks)
     }
 
+    #[test]
+    fn test_anthropic_usage_mapping_93() {
+        test_anthropic_usage_mapping();
+    }
+
     #[tokio::test]
     async fn test_anthropic_usage_mapping() {
         // A realistic standard stream (per the official streaming docs): the
@@ -627,6 +632,11 @@ mod tests {
             "toolu_b".to_owned(),
             serde_json::json!({"path": "b.rs", "old": "x"})
         )));
+    }
+
+    #[test]
+    fn test_anthropic_ping_keeps_tool_accumulator_93() {
+        test_anthropic_ping_keeps_tool_accumulator();
     }
 
     #[tokio::test]

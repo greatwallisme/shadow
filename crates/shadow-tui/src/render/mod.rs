@@ -8435,6 +8435,11 @@ mod tests {
     // --- Contract 151: single timeline merge & tool visibility ---
 
     #[test]
+    fn test_tool_cards_render_inside_timeline_187() {
+        test_tool_cards_render_inside_timeline();
+    }
+
+    #[test]
     fn test_tool_cards_render_inside_timeline() {
         // Cards ride the content flow: user text, a card and assistant text
         // share one pane, no separate tool region exists (contract 151).
@@ -9081,6 +9086,11 @@ mod tests {
     }
 
     #[test]
+    fn test_header_drops_model_footer_keeps_151() {
+        test_header_drops_model_footer_keeps();
+    }
+
+    #[test]
     fn test_header_drops_model_footer_keeps() {
         // Model identity lives only in the footer (contract 151) and the
         // header is the bare brand line (contract 131 2026-09-23 revision):
@@ -9157,6 +9167,11 @@ mod tests {
         );
     }
     // --- shadow-071: render hot-path caching ---
+
+    #[test]
+    fn test_render_cache_invalidated_on_all_mutation_sites_140() {
+        test_render_cache_invalidated_on_all_mutation_sites();
+    }
 
     #[test]
     fn test_render_cache_invalidated_on_all_mutation_sites() {
@@ -11530,6 +11545,11 @@ mod tests {
     }
 
     #[test]
+    fn test_status_pane_shows_hit_rate_190() {
+        test_status_pane_shows_hit_rate();
+    }
+
+    #[test]
     fn test_status_pane_shows_hit_rate() {
         // Contract 190: the `/status` card renders core's status_text
         // line by line — the steady hit rate plus the latest alert's
@@ -12367,6 +12387,11 @@ mod tests {
     }
 
     #[test]
+    fn test_footer_narrow_wraps_all_segments_visible_212() {
+        test_footer_narrow_wraps_all_segments_visible();
+    }
+
+    #[test]
     fn test_footer_narrow_wraps_all_segments_visible() {
         // Contract 212 core: at 30 columns EVERY segment renders (the
         // former ladders dropped half the bar) — packed across multiple
@@ -12417,6 +12442,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_footer_lines_never_exceed_width_212() {
+        test_footer_lines_never_exceed_width();
     }
 
     #[test]
@@ -12604,6 +12634,11 @@ mod tests {
     }
 
     #[test]
+    fn test_render_footer_stats_model_ctx_always_visible_170() {
+        test_render_footer_stats_model_ctx_always_visible();
+    }
+
+    #[test]
     fn test_render_footer_stats_model_ctx_always_visible() {
         // Contract 131: the footer always shows model and ctx%; standard
         // width adds cache / tokens / turn / branch.
@@ -12662,6 +12697,11 @@ mod tests {
             1,
             "permission mode still appears exactly once"
         );
+    }
+
+    #[test]
+    fn test_footer_minimal_marker_always_visible_212() {
+        test_footer_minimal_marker_always_visible();
     }
 
     #[test]
@@ -12929,6 +12969,11 @@ mod tests {
     }
 
     #[test]
+    fn test_footer_hint_full_text_at_narrow_212() {
+        test_footer_hint_full_text_at_narrow();
+    }
+
+    #[test]
     fn test_footer_hint_full_text_at_narrow() {
         // Contract 212 retires the `!` ladder (esc wording per contract
         // 197): at 33 columns with a running turn the FULL interrupt hint
@@ -13021,6 +13066,11 @@ mod tests {
         // The new display tier's label is the lowercase `default`, distinct
         // from every wire tier.
         assert_eq!(super::EffortLevel::default().label(), "default");
+    }
+
+    #[test]
+    fn test_footer_never_mode_color_preserved_212() {
+        test_footer_never_mode_color_preserved();
     }
 
     #[test]
@@ -13289,6 +13339,11 @@ mod tests {
         model.content_width = 100;
         let after_wide = model.scroll.min(model.max_scroll());
         assert_eq!(after_wide, pinned.min(model.max_scroll()));
+    }
+
+    #[test]
+    fn test_render_input_prompt_visible_132() {
+        test_render_input_prompt_visible();
     }
 
     #[test]

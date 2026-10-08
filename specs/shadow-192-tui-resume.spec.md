@@ -109,27 +109,35 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
 <!-- lint-ack: bdd-rule-grouping — 场景按入口面（picker/词法/标题/fork/预览/崩溃恢复/迁移健壮性）平铺，维度即规则，无需二次分组 -->
 
 场景: 无参 /resume 打开 picker 列出会话
-  测试: test_resume_picker_lists_sessions_mtime_desc
+  测试:
+    过滤: test_resume_picker_lists_sessions_mtime_desc
+    层级: 单元
   假设 store 内存在两个不同 mtime 的会话文件
   当 交互循环提交无参 resume 命令
   那么 picker 打开且条目由 `SessionStore::session_summaries()` 单源装载并按 mtime 降序排列
   并且 每条目含标题回退首提示词与元数据行
 
 场景: picker Enter 原地恢复选中会话
-  测试: test_resume_picker_enter_resumes_same_id
+  测试:
+    过滤: test_resume_picker_enter_resumes_same_id
+    层级: 单元
   假设 store 内存在含 user prompt 与 assistant text 事件的会话
   当 picker 选中该会话并按 Enter
   那么 活动会话 id 不变且消息序列完整重建
   并且 timeline 折叠回放历史
 
 场景: /resume UUID 精确命中直接恢复
-  测试: test_resume_arg_uuid_resumes_directly
+  测试:
+    过滤: test_resume_arg_uuid_resumes_directly
+    层级: 单元
   假设 store 内存在会话 "01980b1a-0000-7000-8000-000000000001"
   当 交互循环提交带该 UUID 参数的 resume 命令
   那么 直接恢复该会话且不打开 picker
 
 场景: /rename 写入 user 标题且列表显示
-  测试: test_rename_writes_user_title_event
+  测试:
+    过滤: test_rename_writes_user_title_event
+    层级: 单元
   假设 活动会话存在且无标题
   当 交互循环提交带新标题参数的 rename 命令
   那么 store 追加 SessionTitleSet 且 source 为 user
@@ -145,99 +153,131 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   那么 不追加 auto 标题事件
 
 场景: 首回合后自动生成标题
-  测试: test_auto_title_after_first_turn
+  测试:
+    过滤: test_auto_title_after_first_turn
+    层级: 单元
   假设 新会话无任何标题事件且 provider 可用
   当 首个 TurnCompleted 到达
   那么 store 追加恰好一条 source 为 auto 的 SessionTitleSet
   并且 标题词数在 3 到 7 之间
 
 场景: -c 恢复最近会话
-  测试: test_continue_flag_resumes_most_recent
+  测试:
+    过滤: test_continue_flag_resumes_most_recent
+    层级: 单元
   假设 store 内存在多个会话且其中一个 mtime 最新
   当 以 continue 标志启动
   那么 恢复 mtime 最新的会话且 session id 与文件一致
 
 场景: --resume 无值打开 picker
-  测试: test_resume_flag_without_value_opens_picker
+  测试:
+    过滤: test_resume_flag_without_value_opens_picker
+    层级: 单元
   假设 store 内存在至少一个会话
   当 以无值 resume 标志启动交互模式
   那么 启动期进入 picker 而非新会话
 
 场景: --resume 标题唯一命中恢复
-  测试: test_run_resume_title_unique_resumes
+  测试:
+    过滤: test_run_resume_title_unique_resumes
+    层级: 集成
   假设 store 内存在带 user 标题 "my-title" 的会话
   当 以 `--resume my-title` 启动
   那么 恢复该会话且 session id 与标题所属文件一致
 
 场景: --resume 标题多命中 run 列候选
-  测试: test_run_resume_title_ambiguous_lists_candidates
+  测试:
+    过滤: test_run_resume_title_ambiguous_lists_candidates
+    层级: 集成
   假设 store 内两个会话带同名标题 "shared"
   当 以 `--resume shared` 启动 run 模式
   那么 退出码为 2 且报错列出全部命中会话 id（不静默选一）
 
 场景: --resume 标题多命中 interactive 预填 picker
-  测试: test_interactive_resume_title_ambiguous_prefills_picker
+  测试:
+    过滤: test_interactive_resume_title_ambiguous_prefills_picker
+    层级: 单元
   假设 store 内两个会话带同名标题
   当 以该标题解析启动面 resume 参数
   那么 解析为歧义命中且 picker 以该标题为过滤词预填打开
 
 场景: --resume 未知标题分类报错
-  测试: test_run_resume_title_unknown_reports
+  测试:
+    过滤: test_run_resume_title_unknown_reports
+    层级: 集成
   假设 store 内无标题 "no-such" 的会话
   当 以 `--resume no-such` 启动 run `--json`
   那么 stdout 输出 `{"ok":false,...}` 且退出码非零
 
 场景: --resume 不可读精确引用带 store 词汇拒绝
-  测试: test_run_resume_unreadable_session_reports_store_refusal
+  测试:
+    过滤: test_run_resume_unreadable_session_reports_store_refusal
+    层级: 集成
   假设 store 内存在一个损坏会话文件
   当 以 `--resume <其uuid>` 启动 run `--json`
   那么 stdout 输出 `{"ok":false,...}` 携带 store 损坏词汇且不含 `no session matches`
 
 场景: Ctrl+F 键 fork 式恢复派生新 id
-  测试: test_picker_fork_keys_new_session_id
+  测试:
+    过滤: test_picker_fork_keys_new_session_id
+    层级: 单元
   假设 picker 选中存在事件的父会话
   当 按 Ctrl+F 键
   那么 store 出现 parent_id 指向父会话的新会话文件
   并且 父文件内容与事件数不变且新会话成为活动会话
 
 场景: Ctrl+V 键预览尾部 transcript
-  测试: test_picker_preview_renders_tail
+  测试:
+    过滤: test_picker_preview_renders_tail
+    层级: 单元
   假设 picker 选中含多轮事件的会话
   当 按 Ctrl+V 键
   那么 渲染该会话尾部事件投影且不超过 400 行
 
 场景: 中断轮恢复输出提示
-  测试: test_resume_interrupted_turn_notice
+  测试:
+    过滤: test_resume_interrupted_turn_notice
+    层级: 单元
   假设 会话文件末尾为 TurnStarted 事件且无 TurnCompleted
   当 恢复该会话
   那么 timeline 输出「上一轮在响应前中断」notice
 
 场景: /resume 未知 id 输出错误 notice
-  测试: test_resume_unknown_id_error_notice
+  测试:
+    过滤: test_resume_unknown_id_error_notice
+    层级: 单元
   假设 store 内不存在目标 id
   当 交互循环提交带不存在 UUID 的 resume 命令
   那么 输出错误 notice 且活动会话不变
 
 场景: /resume 标题多命中打开 picker 并预填
-  测试: test_resume_ambiguous_title_prefills_picker
+  测试:
+    过滤: test_resume_ambiguous_title_prefills_picker
+    层级: 单元
   假设 两个会话存在同名 user 标题
   当 交互循环提交带同名标题参数的 resume 命令
   那么 picker 打开且过滤词为该标题
 
 场景: 回合运行中 /resume 被拒
-  测试: test_resume_during_turn_is_refused
+  测试:
+    过滤: test_resume_during_turn_is_refused
+    层级: 单元
   假设 当前回合处于运行中
   当 回合运行中提交无参 resume 命令
   那么 输出 notice 且 picker 不打开
 
 场景: 空 store 打开 picker 显示空态
-  测试: test_resume_picker_empty_store
+  测试:
+    过滤: test_resume_picker_empty_store
+    层级: 单元
   假设 sessions 目录不存在或为空
   当 打开 picker
   那么 显示空态提示且不崩溃
 
 场景: 启动检测未干净退出并提示
-  测试: test_startup_detects_unclean_exit
+  测试:
+    过滤: test_startup_detects_unclean_exit
+    层级: 单元
   假设 最近会话文件不含 SessionClosed 事件
   当 以无 resume 类 flag 启动交互模式
   那么 输出一次性 notice 提示可用 /resume 恢复
@@ -253,7 +293,9 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   那么 主缓冲出现 shadow --resume 恢复命令行
 
 场景: 超大文件跳过不拖死 picker
-  测试: test_picker_skips_oversized_files
+  测试:
+    过滤: test_picker_skips_oversized_files
+    层级: 单元
   假设 store 内存在超过 SESSION_SIZE_LIMIT 的会话文件
   当 打开 picker
   那么 加载不读取该文件全量内容且该文件以降级行呈现（contract 194 修订：
@@ -278,7 +320,9 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   那么 迁移路径执行且恢复成功且 migrated 记录含 14
 
 场景: 残行会话可恢复
-  测试: test_resume_torn_tail_line_skipped
+  测试:
+    过滤: test_resume_torn_tail_line_skipped
+    层级: 单元
   假设 会话文件末行为无换行符的截断 JSON
   当 恢复该会话
   那么 残行被剔除且恢复成功且下次 append seq 续接完整事件

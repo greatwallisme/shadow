@@ -51,6 +51,11 @@ fn sandbox(tier: SandboxTier) -> (LuaSandbox, TempRootGuard) {
 }
 
 #[test]
+fn test_all_stdlib_modules_available_81() {
+    test_all_stdlib_modules_available();
+}
+
+#[test]
 fn test_all_stdlib_modules_available() {
     let (sandbox, _guard) = sandbox(SandboxTier::Global);
     for name in ALL_MODULES {
@@ -265,6 +270,11 @@ fn test_no_platform_specific_dep() {
 }
 
 #[test]
+fn test_shadow_process_timeout_77() {
+    test_shadow_process_timeout();
+}
+
+#[test]
 fn test_shadow_process_timeout() {
     let (sandbox, _guard) = sandbox(SandboxTier::Global);
     let error = sandbox
@@ -325,6 +335,11 @@ fn test_shadow_process_timeout_not_false_positive() {
         "the collected stream is bounded: {} bytes",
         text.len()
     );
+}
+
+#[test]
+fn test_shadow_process_output_capped_128() {
+    test_shadow_process_output_capped();
 }
 
 #[test]

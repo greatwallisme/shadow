@@ -115,116 +115,154 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
 ## 完成条件
 
 场景: --minimal 旗标折叠为 Minimal 剖面
-  测试: test_minimal_flag_folds_to_startup_profile
+  测试:
+    过滤: test_minimal_flag_folds_to_startup_profile
+    层级: 单元
   假设 `Cli` 解析到 --minimal 旗标
   当 dispatch 折叠启动剖面
   那么 产出 StartupProfile::Minimal 且共享装配函数收到 Minimal
 
 场景: SHADOW_MINIMAL 环境变量等价
-  测试: test_shadow_minimal_env_folds_to_startup_profile
+  测试:
+    过滤: test_shadow_minimal_env_folds_to_startup_profile
+    层级: 单元
   假设 进程环境含 SHADOW_MINIMAL=1 且命令行无 --minimal
   当 dispatch 折叠启动剖面
   那么 产出 StartupProfile::Minimal
 
 场景: 旗标与环境变量 OR 语义
-  测试: test_minimal_flag_and_env_are_or_semantics
+  测试:
+    过滤: test_minimal_flag_and_env_are_or_semantics
+    层级: 单元
   假设 四组启动形态分别仅旗标、仅环境变量、两者皆有、两者皆无
   当 dispatch 逐组折叠
   那么 前三组产出 Minimal 且最后一组产出 Full
 
 场景: prompt 文本中的 --minimal 字样不触发
-  测试: test_minimal_literal_in_prompt_does_not_trigger
+  测试:
+    过滤: test_minimal_literal_in_prompt_does_not_trigger
+    层级: 单元
   假设 run 子命令 prompt 文本含 "--minimal" 字样且命令行无该旗标、环境无该变量
   当 dispatch 折叠启动剖面
   那么 产出 StartupProfile::Full
 
 场景: 会话头标记落盘
-  测试: test_minimal_session_header_records_profile
+  测试:
+    过滤: test_minimal_session_header_records_profile
+    层级: 单元
   假设 以 Minimal 剖面（startup_profile="minimal"）新建会话
   当 会话 JSONL meta 落盘
   那么 startup_profile 字段值为 "minimal"
 
 场景: 旧版本会话 resume 读回 Full 不破
-  测试: test_resume_legacy_session_without_profile_field_is_full
+  测试:
+    过滤: test_resume_legacy_session_without_profile_field_is_full
+    层级: 单元
   假设 一份缺 startup_profile 字段的旧版本会话 JSONL
   当 resume 还原
   那么 剖面为 Full 且会话可继续回放
 
 场景: resume 按会话头标记还原
-  测试: test_resume_profile_follows_session_header_not_flag
+  测试:
+    过滤: test_resume_profile_follows_session_header_not_flag
+    层级: 单元
   假设 一份 startup_profile 为 "full" 的会话且本次启动携带 --minimal
   当 resume 还原
   那么 剖面为 Full 且进程零错误退出码零警告
 
 场景: resume 种子落在组装装载去重集之后
-  测试: test_resume_seed_lands_after_assembly_arms_lazy_dedup
+  测试:
+    过滤: test_resume_seed_lands_after_assembly_arms_lazy_dedup
+    层级: 单元
   假设 受信项目会话含 LazyInstructionInjected 事件
   当 组装（apply_memory_instructions 装载 lazy 去重集）先于 resolve_session 种子
   那么 lazy_injected_count 为 1（种子进入已装载去重集，wire 前缀不因重复注入漂移）
 
 场景: 分类启动失败零会话文件残留
-  测试: test_run_classified_startup_failure_leaves_no_session_file
+  测试:
+    过滤: test_run_classified_startup_failure_leaves_no_session_file
+    层级: 集成
   假设 全局层配置含 memory.extract_every_n_turns = 0 的误配
   当 shadow run 以 fixture 启动
   那么 exit 2 且 .shadow/sessions 无任何会话文件（装配校验先于会话解析落盘，`store.create` 在校验通过后执行）
 
 场景: fork-at-zero 继承剖面
-  测试: test_fork_at_zero_inherits_profile
+  测试:
+    过滤: test_fork_at_zero_inherits_profile
+    层级: 单元
   假设 Minimal 剖面（startup_profile="minimal"）会话内执行 /clear
   当 新会话文件创建
   那么 新会话头 startup_profile 仍为 "minimal"
 
 场景: fork 头解析单源坏词响报
-  测试: test_fork_refuses_corrupt_parent_profile_loudly
+  测试:
+    过滤: test_fork_refuses_corrupt_parent_profile_loudly
+    层级: 单元
   假设 父会话头 startup_profile 词 serde 不可分类
   当 fork 继承剖面
   那么 响报 Corrupt 且不静默落 Full（resume 同文件同拒，fork 与 resume 走同一严格头解析器；缺键旧头按 serde default 读 Full）
 
 场景: bash 子进程环境剥除 SHADOW_MINIMAL
-  测试: test_bash_child_env_strips_shadow_minimal
+  测试:
+    过滤: test_bash_child_env_strips_shadow_minimal
+    层级: 单元
   假设 Minimal 会话进程环境含 SHADOW_MINIMAL=1
   当 bash 工具构造子进程 env
   那么 子进程 env 不含 SHADOW_MINIMAL 且其余继承项不变
 
 场景: interactive 模式作用面以 Minimal 剖面装配
-  测试: test_minimal_interactive_assembles_with_profile
+  测试:
+    过滤: test_minimal_interactive_assembles_with_profile
+    层级: 集成
   假设 shadow --minimal 以 startup_profile="minimal" 剖面启动 interactive TUI
   当 会话装配完成
   那么 共享装配函数收到 Minimal 且会话头 startup_profile 为 "minimal"
 
 场景: run 以 Minimal 剖面装配
-  测试: test_minimal_run_assembles_with_profile
+  测试:
+    过滤: test_minimal_run_assembles_with_profile
+    层级: 集成
   假设 shadow run --minimal "任务" 以 startup_profile="minimal" 剖面启动
   当 headless 会话装配完成
   那么 共享工厂收到 Minimal 且会话头 startup_profile 为 "minimal"
 
 场景: rpc 以 Minimal 剖面折叠
-  测试: test_minimal_rpc_folds_with_zero_persistence
+  测试:
+    过滤: test_minimal_rpc_folds_with_zero_persistence
+    层级: 单元
   假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
   当 dispatch 折叠启动剖面
   那么 Minimal 折叠到达 rpc 调用且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订二：rpc 无会话文件故无头面，亦无空置穿层参数，组装层消费随 206/207 落地）
 
 场景: 非会话子命令拒绝 --minimal
-  测试: test_minimal_flag_rejected_on_non_session_modes
+  测试:
+    过滤: test_minimal_flag_rejected_on_non_session_modes
+    层级: 集成
   假设 shadow doctor --minimal 启动
   当 dispatch 校验全局旗标
   那么 exit 2 且诊断点名 --minimal 与 doctor 模式（--debug 拒绝先例；config/doctor/reload/audit/mcp 同清单，serve 清单不含 --minimal 照常接受）
 
 场景: serve 以 Minimal 剖面装配
-  测试: test_serve_assembles_with_minimal_profile
+  测试:
+    过滤: test_serve_assembles_with_minimal_profile
+    层级: 集成
   假设 shadow serve 以 Minimal 剖面（startup_profile="minimal"）启动
   当 驱动装配完成
   那么 assemble_driver 收到 Minimal 且该实例派生的会话头 startup_profile 为 "minimal"
   并且 `debug` 旗标在 serve 下仍被拒绝的既有先例不变
 
 场景: TUI 状态栏显示极简标记
-  测试: test_minimal_tui_status_bar_shows_marker
+  测试:
+    过滤: test_minimal_tui_status_bar_shows_marker
+    层级: 单元
   假设 Minimal 剖面 interactive 会话启动
   当 状态栏渲染完成
   那么 minimal 标记紧邻 permission mode 段显示且 Full 剖面同位置零标记
 
 场景: 状态栏 minimal 标记让位阶梯已退役（212 接管）
-  测试: test_footer_minimal_marker_always_visible
+  测试:
+    过滤: test_footer_minimal_marker_always_visible
+    层级: 单元
   假设 30 列终端与满窗 ctx 的 Minimal 会话（contract-131 最宽紧凑地板 17 列之下由 212
     原子换行接管）
   当 状态栏渲染完成
@@ -234,19 +272,25 @@ resume/fork 继承还原、四模式（interactive/run/rpc/serve）可达、剖�
     从未落地全仓零匹配——归真为 212 的反行为钉定测试；重引入让位即违 212）
 
 场景: 会话中 resume 切换重注入剖面标记
-  测试: test_resume_switch_repoints_profile_marker
+  测试:
+    过滤: test_resume_switch_repoints_profile_marker
+    层级: 单元
   假设 Full 启动的 TUI 中切换到 minimal 头会话
   当 resume_into_session 完成种子
   那么 model.startup_profile 重指向目标会话头剖面（标记与会话实况一致）
 
 场景: WebUI 会话界面显示极简标记
-  测试: test_minimal_webui_shows_marker
+  测试:
+    过滤: test_minimal_webui_shows_marker
+    层级: 集成
   假设 shadow serve --minimal 且客户端打开 WebUI 会话
   当 会话界面渲染完成
   那么 会话头显示 minimal 标记且 Full 剖面 serve 同位置零标记
 
 场景: Full 剖面装配输出逐字节不变
-  测试: test_full_profile_assembly_is_byte_identical
+  测试:
+    过滤: test_full_profile_assembly_is_byte_identical
+    层级: 单元
   假设 同一项目夹具以 Full 剖面装配
   当 对比系统提示词组合输出、工具清单、hooks 注册三面与现状基线快照
   那么 三面均逐字节相同

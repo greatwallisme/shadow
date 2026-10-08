@@ -142,35 +142,40 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
   那么 子代理以该定义启动且权限受限
 
 场景: initialPrompt 蛇形别名等价
-  测试: test_agent_definition_initial_prompt_snake_alias
+  测试:
+    过滤: test_agent_definition_initial_prompt_snake_alias
     层级: 集成
   假设 定义 frontmatter 以 initial_prompt 书写
   当 解析
   那么 与 initialPrompt 同值（不静默忽略）
 
 场景: tools 显式空集拒绝注册
-  测试: test_agent_definition_explicit_empty_tools_rejected
+  测试:
+    过滤: test_agent_definition_explicit_empty_tools_rejected
     层级: 集成
   假设 定义 frontmatter `tools: []`
   当 解析注册
   那么 产出配置错误诊断且该定义不注册（缺席语义不变=全放行）
 
 场景: maxTurns 零拒绝
-  测试: test_agent_definition_max_turns_zero_rejected
+  测试:
+    过滤: test_agent_definition_max_turns_zero_rejected
     层级: 集成
   假设 定义 frontmatter `maxTurns: 0`
   当 解析
   那么 产出 must be >= 1 配置错误
 
 场景: 空 identity 定义拒绝注册
-  测试: test_agent_definition_empty_identity_rejected
+  测试:
+    过滤: test_agent_definition_empty_identity_rejected
     层级: 集成
   假设 定义正文全空白且无 initialPrompt
   当 解析注册
   那么 产出诊断且不注册（不可派发）
 
 场景: 装配点未知工具名告警
-  测试: test_agent_tool_name_warning_reported
+  测试:
+    过滤: test_agent_tool_name_warning_reported
     层级: 集成
   假设 一个 agent 定义 frontmatter `tools`/`disallowedTools` 含注册表中不存在的工具名
   当 装配点对最终工具注册表核验（AG-3 单点 report_agent_tool_warnings）

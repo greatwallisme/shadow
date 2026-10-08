@@ -156,35 +156,47 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
 <!-- lint-ack: precedence-fallback-coverage — 「配置错误先于 provider 错误」的顺序行为由 test_config_error_precedes_provider_error 直接验证 -->
 
 场景: stop 钩子在回合完成前被等待
-  测试: test_stop_hook_awaited_before_turn_returns
+  测试:
+    过滤: test_stop_hook_awaited_before_turn_returns
+    层级: 单元
   假设 配置 stop 钩子写文件
   当 一次回合完成
   那么 钩子文件在该回合返回前已存在
 
 场景: 无生产者事件配置被拒绝（229 修订后为空集虚位）
-  测试: test_unreachable_hook_event_rejected
+  测试:
+    过滤: test_unreachable_hook_event_rejected
+    层级: 单元
   当 配置 hooks.session_end
   那么 不再拒绝（session_end 自 229 起有宿主生产者），不可达集单源派生为空，
     拒绝面仍由单一来源驱动以待未来之需
 
 场景: 全部 21 个合法事件配置仍被接受
-  测试: test_reachable_hook_events_still_accepted
+  测试:
+    过滤: test_reachable_hook_events_still_accepted
+    层级: 单元
   当 逐个配置 21 个词汇事件
   那么 全部解析成功
 
 场景: 数组形态优先于可达性检查
-  测试: test_array_shape_check_precedes_unreachable_check
+  测试:
+    过滤: test_array_shape_check_precedes_unreachable_check
+    层级: 单元
   当 配置 [[hooks.session_end]] 数组形态
   那么 错误消息是数组指引而非可达性指引
 
 场景: 手动压缩触发 post_compact
-  测试: test_manual_compact_fires_post_compact_hook
+  测试:
+    过滤: test_manual_compact_fires_post_compact_hook
+    层级: 单元
   假设 配置 post_compact 钩子写文件
   当 调用 compact_session
   那么 钩子文件存在
 
 场景: 钩子非零退出产出 HookFailed 事件
-  测试: test_hook_failure_emits_hook_failed_event
+  测试:
+    过滤: test_hook_failure_emits_hook_failed_event
+    层级: 单元
   假设 user_prompt_submit 钩子为 exit 7
   当 回合运行
   那么 事件流出现 HookFailed 且 reason 含 "7"
@@ -198,60 +210,80 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   那么 事件流出现 HookFailed 且 reason 含 "timed out"
 
 场景: HookFailed 落盘需要 wire v9
-  测试: test_hook_failed_min_session_version
+  测试:
+    过滤: test_hook_failed_min_session_version
+    层级: 单元
   当 构造 HookFailed 事件
   那么 min_session_version 为 9 且 is_audit_event 为真
 
 场景: TUI 收到 HookFailed 插入警告通知
-  测试: test_tui_hook_failed_notice
+  测试:
+    过滤: test_tui_hook_failed_notice
+    层级: 单元
   当 TUI 应用 HookFailed 事件
   那么 notice 级别为 warn 且文本含钩子标签
 
 场景: 后台失败只经边界排水单点对外
-  测试: test_background_hook_failure_single_bus_face
+  测试:
+    过滤: test_background_hook_failure_single_bus_face
+    层级: 单元
   假设 post_tool_use 钩子失败
   当 回合运行至边界排水
   那么 总线上该失败只出现一次且携带真实 seq 与非空 turn_id
 
 场景: awaited 面失败事件携带触发锚 turn_id
-  测试: test_hook_failed_carries_trigger_turn_id
+  测试:
+    过滤: test_hook_failed_carries_trigger_turn_id
+    层级: 单元
   假设 pre_tool_use 钩子退出 7
   当 回合运行
   那么 HookFailed 事件的 turn_id 与同回合其余事件一致
 
 场景: 配置错误先于 provider 错误出现
-  测试: test_config_error_precedes_provider_error
+  测试:
+    过滤: test_config_error_precedes_provider_error
+    层级: 单元
   假设 配置含未知钩子事件且未配置 api_key
   当 shadow run --json 启动
   那么 错误消息是钩子配置错误而非 no API key
 
 场景: interactive 入口预检先于 provider 构造
-  测试: test_interactive_precheck_precedes_provider
+  测试:
+    过滤: test_interactive_precheck_precedes_provider
+    层级: 集成
   假设 配置含不可达钩子事件且未配置 api_key
   当 interactive 入口装配
   那么 报告钩子配置错误而非 no API key
 
 场景: 坏 TOML 报解析错误而非 no API key
-  测试: test_broken_toml_surfaces_parse_error
+  测试:
+    过滤: test_broken_toml_surfaces_parse_error
+    层级: 集成
   假设 本地层 shadow.toml 含语法错误
   当 shadow run --json 启动
   那么 错误消息指名配置文件解析错误
 
 场景: 附加上下文注入且原文不变
-  测试: test_prompt_form_injects_context_after_prompt
+  测试:
+    过滤: test_prompt_form_injects_context_after_prompt
+    层级: 单元
   假设 user_prompt_submit 配 prompt 形式输出固定文本
   当 提交任意用户消息
   那么 进入回合的 prompt 保持提交原文且其后紧跟钩子上下文消息
 
 场景: hook stdout 注入前受信清洗（2026-09-25 修订）
-  测试: test_hook_stdout_sanitized_before_injection
+  测试:
+    过滤: test_hook_stdout_sanitized_before_injection
+    层级: 单元
   假设 user_prompt_submit 钩子 stdout 含伪造 `</system-reminder>` 与不可见字符
   当 附加上下文注入构造
   那么 包裹体内不可见字符被剥离、伪造闭合标签被中和为不可闭合拼写，且包裹
     结构本身完整（不叠加数据边界标记，分类见 033 2026-09-25 修订）
 
 场景: 附加上下文落盘 wire v10 且 resume 重放
-  测试: test_hook_context_injected_persisted_and_replayed
+  测试:
+    过滤: test_hook_context_injected_persisted_and_replayed
+    层级: 单元
   当 构造 HookContextInjected 事件
   那么 min_session_version 为 10 且 is_audit_event 为真且 resume 重放含该上下文
 
@@ -264,7 +296,9 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   那么 图片消息保持原样且其后紧跟钩子上下文消息
 
 场景: prompt 形式挂到其他事件被拒绝
-  测试: test_hook_prompt_form_restricted_to_user_prompt_submit
+  测试:
+    过滤: test_hook_prompt_form_restricted_to_user_prompt_submit
+    层级: 单元
   当 配置 pre_tool_use 的 prompt 形式
   那么 启动失败且错误消息含 "user_prompt_submit"
 
@@ -276,7 +310,9 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   那么 启动失败且错误消息含 "user_prompt_submit"
 
 场景: agent 钩子的子代理事件进入会话事件流
-  测试: test_agent_hook_subagent_events_drained
+  测试:
+    过滤: test_agent_hook_subagent_events_drained
+    层级: 单元
   假设 post_tool_use 配 agent 形式
   当 工具完成且钩子 spawn 子代理
   那么 事件流出现 SubagentStart
@@ -290,23 +326,31 @@ agent 钩子子代理事件不落流、数组语法错误消息不指引）。�
   那么 前者落 hook_failed、后者落 cancelled 记录
 
 场景: 审计投影产出完整 HookFailed 摘要
-  测试: test_audit_projects_hook_failed_summary
+  测试:
+    过滤: test_audit_projects_hook_failed_summary
+    层级: 集成
   当 审计投影一条 HookFailed 事件
   那么 摘要含钩子标签、事件名与原因
 
 场景: 信号死亡不因 continue 公告洗白
-  测试: test_signal_death_with_continue_announcement_is_failure
+  测试:
+    过滤: test_signal_death_with_continue_announcement_is_failure
+    层级: 单元
   假设 钩子输出 continue 公告后死于信号
   当 钩子执行分类
   那么 状态为 Failed 且产出 HookFailed
 
 场景: 数组语法错误消息含指引
-  测试: test_array_syntax_error_names_single_section_rule
+  测试:
+    过滤: test_array_syntax_error_names_single_section_rule
+    层级: 单元
   当 配置 [[hooks.pre_tool_use]] 数组形态
   那么 错误消息含 "one hooks.<event> section" 指引（每个事件只允许一个段）
 
 场景: 16 事件守卫测试同步新 unreachable 集
-  测试: test_hook_event_unreachable_set_matches_rejection
+  测试:
+    过滤: test_hook_event_unreachable_set_matches_rejection
+    层级: 单元
   当 跑词表守卫测试
   那么 12 个可触发事件逐一有 dispatch face、4 个不可达事件逐一被拒配，
        两集不相交且并集等于全 16 事件

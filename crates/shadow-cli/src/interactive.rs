@@ -9847,6 +9847,11 @@ mod tests {
     }
 
     #[test]
+    fn test_key_router_page_keys_still_scroll_195() {
+        test_key_router_page_keys_still_scroll();
+    }
+
+    #[test]
     fn test_key_router_page_keys_still_scroll() {
         // Contract 195 revision of the 131 arrow scenario: the page keys
         // (and only they, on the keyboard side) scroll the timeline; j/k
@@ -13937,6 +13942,11 @@ mod tests {
     }
 
     #[test]
+    fn test_arrow_keys_owned_by_completion_menu_195() {
+        test_arrow_keys_owned_by_completion_menu();
+    }
+
+    #[test]
     fn test_arrow_keys_owned_by_completion_menu() {
         // With the menu open, Up/Down drive the selection: the loop checks
         // `nav_key` BEFORE the router (contract 142 priority preserved over
@@ -14349,6 +14359,11 @@ mod tests {
             production.contains("model.approval_selected = 0;"),
             "dialog-open resets the highlight to Yes"
         );
+    }
+
+    #[test]
+    fn test_ctrl_c_cancels_request_not_turn_169() {
+        test_ctrl_c_cancels_request_not_turn();
     }
 
     #[test]
@@ -17344,7 +17359,7 @@ mod tests {
         // (contract 141).
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let job = tokio::spawn(run_bang_command(
-            "sleep 30".to_owned(),
+            "sleep 30 #esc-tk-probe".to_owned(),
             std::time::Duration::from_secs(30),
             cancel_rx,
         ));
@@ -17357,7 +17372,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("sleep 30")
+            .arg("sleep 30 #esc-tk-probe")
             .output()
             .expect("pgrep runs");
         let alive = String::from_utf8_lossy(&probe.stdout).into_owned();
@@ -17782,10 +17797,11 @@ mod tests {
         tag: &str,
         provider: ScriptedProvider,
     ) -> (shadow_core::memory::MemoryRecaller, MemDirGuard) {
+        static DREAM_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "shadow-dream-{tag}-{}-{}",
             std::process::id(),
-            line!()
+            DREAM_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
         let guard = MemDirGuard(dir.clone());
@@ -17918,6 +17934,11 @@ mod tests {
                 "{entry} guards the exit dream behind the settings switch"
             );
         }
+    }
+
+    #[test]
+    fn test_remember_command_writes_and_next_session_injects_182() {
+        test_remember_command_writes_and_next_session_injects();
     }
 
     #[test]
@@ -19328,6 +19349,11 @@ mod tests {
     }
 
     #[test]
+    fn test_host_command_with_args_gets_notice_not_unknown_command_183() {
+        test_host_command_with_args_gets_notice_not_unknown_command();
+    }
+
+    #[test]
     fn test_host_command_with_args_gets_notice_not_unknown_command() {
         // Contract 183 revision (review fix): a host-only command submitted
         // WITH arguments is answered by the accurate no-arguments notice —
@@ -19531,6 +19557,11 @@ mod tests {
     }
 
     #[test]
+    fn test_experimental_output_faces_221() {
+        test_experimental_output_faces();
+    }
+
+    #[test]
     fn test_experimental_output_faces() {
         use super::{ExperimentalAction, experimental_output};
         // Contract 221: the arm's output surface, pure over the flag state
@@ -19585,6 +19616,11 @@ mod tests {
                 .is_err_and(|message| message.contains("unknown feature flag")),
             "an unknown name is a named error: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn test_minimal_command_surface_filtered_221() {
+        test_minimal_command_surface_filtered();
     }
 
     #[test]
@@ -19798,6 +19834,11 @@ mod tests {
         // it must not silently disappear.
         let panel = mcp_panel_from(&[], &["boom".to_owned()], 0);
         assert_eq!(panel.failed, vec!["boom".to_owned()]);
+    }
+
+    #[test]
+    fn test_mcp_panel_shows_connecting_before_landing_186() {
+        test_mcp_panel_shows_connecting_before_landing();
     }
 
     #[test]

@@ -2034,6 +2034,16 @@ mod tests {
             .as_millis() as u64
     }
 
+    #[test]
+    fn test_block_vs_cancel_behavior_difference_168() {
+        test_block_vs_cancel_behavior_difference();
+    }
+
+    #[test]
+    fn test_block_vs_cancel_behavior_difference_67() {
+        test_block_vs_cancel_behavior_difference();
+    }
+
     #[tokio::test]
     async fn test_block_vs_cancel_behavior_difference() {
         // The same slow tool with Block vs Cancel yields different outcomes:
@@ -2080,6 +2090,11 @@ mod tests {
                 .is_some_and(|t| t.contains("timed out")),
             "Cancel backfills tool timed out"
         );
+    }
+
+    #[test]
+    fn test_ask_gated_call_is_exempt_from_per_call_timeout_208() {
+        test_ask_gated_call_is_exempt_from_per_call_timeout();
     }
 
     #[tokio::test]

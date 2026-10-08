@@ -52,20 +52,26 @@ max_tokens 时同样越界。CLI 当前不给 anthropic 设 thinking=true 故未
 <!-- lint-ack: error-path — 钳制是纯函数适配无新增错误分支；「放不下」路径已由省略场景显式钉住 -->
 ### Rule: budget-clamp — 钳制表驱动
 场景: 阶梯乘预算全表断言
-  测试: test_thinking_budget_clamped_below_max_tokens
+  测试:
+    过滤: test_thinking_budget_clamped_below_max_tokens
+    层级: 单元
   假设 thinking enabled 且 effort/max_tokens 组合为 (None,20000)/(Low,20000)/(Medium,20000)/(High,20000)/(Max,20000)/(Max,4096)/(Max,2000)
   当 构建请求体
   那么 budget_tokens 分别为 10000/4096/10000/16384/19999/4095/1999（全部严格小于 max_tokens）
 
 场景: 预算放不下时省略 thinking 块
-  测试: test_thinking_dropped_when_budget_cannot_fit
+  测试:
+    过滤: test_thinking_dropped_when_budget_cannot_fit
+    层级: 单元
   假设 thinking enabled 且 max_tokens 为 1024
   当 构建请求体
   那么 请求体不含 thinking 键且其余字段原样
 
 ### Rule: default-budget-regression — 默认预算回归锚
 场景: 默认预算下非 Max 档位字节不变
-  测试: test_anthropic_thinking_budget_effort_ladder
+  测试:
+    过滤: test_anthropic_thinking_budget_effort_ladder
+    层级: 单元
   假设 135 既有阶梯测试 `test_anthropic_thinking_budget_effort_ladder`（Max 期望值修订为 19999）
   当 运行
   那么 全表断言原样通过

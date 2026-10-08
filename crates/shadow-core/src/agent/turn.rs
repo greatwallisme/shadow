@@ -3268,6 +3268,11 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_interrupt_salvage_respects_aggregate_budget_197() {
+        test_interrupt_salvage_respects_aggregate_budget();
+    }
+
+    #[test]
     fn test_interrupt_salvage_respects_aggregate_budget() {
         // Review fix TS-1 (contracts 006/197): the salvage vector the turn
         // assembles after an interrupt passes the SAME aggregate cap as the

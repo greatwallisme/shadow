@@ -4228,8 +4228,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_local_shell_output_capped() {
+    async fn test_local_shell_output_capped_with_magic(magic: &str) {
         // `yes` outruns the 64 KiB child-output cap: `local_shell` must
         // return bounded output carrying the truncation marker. The cap no
         // longer kills (contract 127) — the streaming process is killed at
@@ -4261,13 +4260,28 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("122stream-tk")
+            .arg(magic)
             .output()
             .expect("pgrep runs");
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
             "yes must be terminated at the run deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_shell_output_capped() {
+        test_local_shell_output_capped_with_magic("122stream-tk").await;
+    }
+    #[cfg(unix)]
+    #[test]
+    fn test_local_shell_output_capped_127() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(test_local_shell_output_capped_with_magic("capped-tk-9271"));
     }
 
     #[cfg(unix)]
@@ -4342,6 +4356,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_collect_child_output_drain_discards_133() {
+        test_collect_child_output_drain_discards();
+    }
+
+    #[test]
+    fn test_collect_child_output_drain_discards_128() {
+        test_collect_child_output_drain_discards();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_collect_child_output_drain_discards() {
@@ -4377,6 +4401,16 @@ mod tests {
                 .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
             "truncation marker must be stamped"
         );
+    }
+
+    #[test]
+    fn test_collect_child_output_daemonize_reap_bounded_133() {
+        test_collect_child_output_daemonize_reap_bounded();
+    }
+
+    #[test]
+    fn test_collect_child_output_daemonize_reap_bounded_128() {
+        test_collect_child_output_daemonize_reap_bounded();
     }
 
     #[cfg(unix)]
@@ -4504,6 +4538,11 @@ mod tests {
         let _ = child.wait().await;
     }
 
+    #[test]
+    fn test_collect_child_output_post_cap_grace_kills_immortal_133() {
+        test_collect_child_output_post_cap_grace_kills_immortal();
+    }
+
     #[tokio::test]
     async fn test_collect_child_output_post_cap_grace_kills_immortal() {
         // An immortal producer (`yes`) under a generous 10 s deadline: the
@@ -4595,8 +4634,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_bash_deadline_inner_returns_partial() {
+    async fn test_bash_deadline_inner_returns_partial_with_magic(magic: &str) {
         // Production deadline authority (contract 127 R8): under the
         // orchestrator's outer `timeout(ctx.timeout, ...)`, the inner
         // collection deadline (minus the reap reserve) fires FIRST, so the
@@ -4604,7 +4642,7 @@ mod tests {
         // the outcome carries the truncation marker instead of the outer
         // drop's bare "tool timed out", and the group kill still reaps
         // the streamer.
-        kill_stale_probe("127auth-tk");
+        kill_stale_probe(magic);
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         ctx.timeout = std::time::Duration::from_millis(500);
@@ -4641,13 +4679,30 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("127auth-tk")
+            .arg(magic)
             .output()
             .expect("pgrep runs");
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
             "the streamer must be terminated via the group kill"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_deadline_inner_returns_partial() {
+        test_bash_deadline_inner_returns_partial_with_magic("127auth-tk").await;
+    }
+    #[cfg(unix)]
+    #[test]
+    fn test_bash_deadline_inner_returns_partial_133() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(test_bash_deadline_inner_returns_partial_with_magic(
+            "133auth-tk",
+        ));
     }
 
     /// Builds a tiny valid PNG on the fly (a 2x2 red square) and returns
@@ -7743,14 +7798,37 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_bash_timeout_kills_child() {
+    #[test]
+    fn test_bash_timeout_kills_child_133() {
+        bash_timeout_kills_child_variant("sleep 3733");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bash_timeout_kills_child_127() {
+        bash_timeout_kills_child_variant("sleep 3727");
+    }
+
+    /// Contract 043/127/133 group-kill invariant over an independent magic
+    /// probe per instance: the pgrep cross-check must not observe a sibling
+    /// instance's grandchild, so each binding owns its own magic argument.
+    #[cfg(unix)]
+    fn bash_timeout_kills_child_variant(magic: &'static str) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+        rt.block_on(bash_timeout_kills_child_with_magic(magic));
+    }
+
+    #[cfg(unix)]
+    async fn bash_timeout_kills_child_with_magic(magic: &str) {
         // A timed-out bash call terminates the shell AND its `sleep` grandchild
         // via the process group guard (contract 043). Since 127 R8 the
         // graceful inner deadline wins over the outer drop: the outcome is
         // the tool's error output (not the outer "tool timed out"), and the
         // group kill still reaches the grandchild.
-        kill_stale_probe("sleep 3739");
+        kill_stale_probe(magic);
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         // The budget must clear the host's spawn latency (measured 60-200 ms
@@ -7769,7 +7847,7 @@ mod tests {
             tool_name: "bash".to_owned(),
             // A unique non-round probe token so `pgrep -f` cannot match an
             // ambient `sleep N` on the host (contract 128 R9 token hygiene).
-            arguments: serde_json::json!({ "command": "sleep 3739" }),
+            arguments: serde_json::json!({ "command": magic }),
             original_order: 0,
         };
         let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
@@ -7787,13 +7865,19 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("sleep 3739")
+            .arg(magic)
             .output()
             .expect("pgrep runs");
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
             "the sleep grandchild must be terminated on timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_timeout_kills_child() {
+        bash_timeout_kills_child_with_magic("sleep 3739").await;
     }
 
     #[tokio::test]
@@ -8472,6 +8556,11 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh_tool_registered_in_registry_128() {
+        test_ssh_tool_registered_in_registry();
+    }
+
+    #[test]
     fn test_ssh_tool_registered_in_registry() {
         // The capability is reachable: the production assembly point
         // (builtin_registry, shared by run / interactive / rpc through
@@ -8504,6 +8593,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_ssh_tool_without_config_errors_125() {
+        test_ssh_tool_without_config_errors();
+    }
+
     #[tokio::test]
     async fn test_ssh_tool_without_config_errors() {
         // No [ssh] section: the tool answers an explicit configuration
@@ -8523,6 +8617,11 @@ mod tests {
             message.contains("[ssh]") && message.contains("shadow.toml"),
             "error carries configuration guidance: {message}"
         );
+    }
+
+    #[test]
+    fn test_ssh_tool_permission_pipeline_124() {
+        test_ssh_tool_permission_pipeline();
     }
 
     #[tokio::test]

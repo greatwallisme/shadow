@@ -1255,6 +1255,11 @@ mod tests {
         assert_eq!(value["result"]["ok"], true);
     }
 
+    #[test]
+    fn test_rpc_cancel_during_parked_turn_189() {
+        test_rpc_cancel_during_parked_turn();
+    }
+
     #[tokio::test]
     async fn test_rpc_cancel_during_parked_turn() {
         // A parked question turn is interrupted by a CONCURRENT cancel line:

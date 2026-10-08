@@ -48,33 +48,43 @@ estimate: 0.5d
 ## 完成条件
 
 场景: 沙箱内无限输出截断（critical）
-  测试: test_sandbox_unbounded_output_capped
+  测试:
+    过滤: test_sandbox_unbounded_output_capped
+    层级: 集成
   假设 沙箱内执行持续产出输出的命令（如 `yes`）
   当 Sandbox::run 执行
   那么 返回输出（stdout+stderr 合并）≤ cap 字节
   并且 输出含截断标记（进程不 OOM）
 
 场景: local_shell 大输出截断
-  测试: test_local_shell_output_capped
+  测试:
+    过滤: test_local_shell_output_capped
+    层级: 单元
   假设 本地命令产出超过 cap 的输出
   当 local_shell 执行
   那么 返回输出 ≤ cap 字节
   并且 输出含截断标记
 
 场景: spawn 失败返回错误（异常路径）
-  测试: test_child_collect_spawn_failure_errors
+  测试:
+    过滤: test_child_collect_spawn_failure_errors
+    层级: 集成
   假设 子进程无法启动（命令不存在/路径非法）
   当 收集辅助执行
   那么 返回明确错误（不 panic 不挂起）
 
 场景: 收集面家族守卫
-  测试: test_child_output_collection_guard
+  测试:
+    过滤: test_child_output_collection_guard
+    层级: 集成
   当 检查 core 生产源码
   那么 全部 Command:: 子进程收集调用经 cap 辅助或自带 cap
   并且 无裸 `Command::output()` 直调收集面
 
 场景: 正常路径零回归
-  测试: test_local_direct_stderr_combined
+  测试:
+    过滤: test_local_direct_stderr_combined
+    层级: 集成
   当 正常命令（既有场景 `test_local_direct_stderr_combined`、`test_shell_infinite_output_truncated`、
       `test_core_gate_routes_through_sandbox` 原样通过）
   那么 输出语义不变（仅超限行为新增）

@@ -34,37 +34,49 @@ estimate: 0.5d
 ## 完成条件
 
 场景: 尾部为 assistant 文本时失败不追加占位符（critical）
-  测试: test_failure_after_assistant_text_no_placeholder
+  测试:
+    过滤: test_failure_after_assistant_text_no_placeholder
+    层级: 单元
   假设 会话尾部最后一条消息为 assistant 纯文本（上一轮成功答复）
   当 无新 user 注入直接 run_turn 且 provider 失败
   那么 store 消息数不增加
   并且 尾部仍为该 assistant 文本消息
 
 场景: 尾部为 assistant_tool_calls 时失败不追加占位符
-  测试: test_failure_after_assistant_tool_calls_no_placeholder
+  测试:
+    过滤: test_failure_after_assistant_tool_calls_no_placeholder
+    层级: 单元
   假设 会话尾部最后一条消息为 assistant_tool_calls（无 tool_result 的孤立公告）
   当 直接 run_turn 且 provider 失败
   那么 不追加占位符
   并且 store 最后一条消息仍为 assistant 角色
 
 场景: 尾部为 user 时失败仍注入占位符（099 主职责）
-  测试: test_failed_turn_injects_assistant_error_message
+  测试:
+    过滤: test_failed_turn_injects_assistant_error_message
+    层级: 单元
   当 尾部为 user 的轮失败
   那么 追加 "[assistant error: ...]" 占位符并 mark_sent
   并且 会话任意相邻对无同角色（user,user 或 assistant,assistant）
 
 场景: 同文占位符去重保留
-  测试: test_failure_injection_deduplicated
+  测试:
+    过滤: test_failure_injection_deduplicated
+    层级: 单元
   当 尾部已是相同占位符
   那么 不追加第二个占位符
 
 场景: 占位符冻结语义不变
-  测试: test_injected_assistant_marked_sent
+  测试:
+    过滤: test_injected_assistant_marked_sent
+    层级: 单元
   当 占位符注入后尝试改写该消息
   那么 改写被拒绝（不可变性错误）
 
 场景: 零回归——099 既有场景原样通过
-  测试: test_failed_turn_injects_assistant_error_message
+  测试:
+    过滤: test_failed_turn_injects_assistant_error_message
+    层级: 单元
   假设 尾部为 user 的轮失败
   当 运行既有 099 场景套件（`test_failed_turn_injects_assistant_error_message`、`test_empty_response_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`、`test_injected_assistant_marked_sent`、`test_failure_injection_deduplicated`）
   那么 全部通过（含空响应、取消不注入、冻结、同文去重）

@@ -36,19 +36,25 @@ estimate: 0.5d
 
 场景: 信号死亡记 failed（critical）
   标签: critical
-  测试: test_asyncrewake_failure_and_timeout_outcomes
+  测试:
+    过滤: test_asyncrewake_failure_and_timeout_outcomes
+    层级: 单元
   假设 asyncRewake 钩子进程被信号杀死（无退出码）
   当 后台任务完成、宿主读取 rewake 记录
   那么 outcome 归入 `failed:` 族（含 signal-death 语义措辞），绝不记 `ok`
 
 场景: 非零退出记 failed
-  测试: test_asyncrewake_failure_and_timeout_outcomes
+  测试:
+    过滤: test_asyncrewake_failure_and_timeout_outcomes
+    层级: 单元
   假设 asyncRewake 骨架码 `exit 3`
   当 后台任务完成、宿主读取 rewake 讅录
   那么 outcome 归入 `failed:` 族（含退出码语义措辞）
 
 场景: 正常退出记 ok
-  测试: test_asyncrewake_failure_and_timeout_outcomes
+  测试:
+    过滤: test_asyncrewake_failure_and_timeout_outcomes
+    层级: 单元
   假设 asyncRewake 骨架码 `exit 0`
   当 后台任务完成、宿主读取 rewake 记录
   那么 outcome 精确等于 `ok`
@@ -56,7 +62,7 @@ estimate: 0.5d
 场景: 超时记 timeout 族
   测试:
     过滤: test_asyncrewake_failure_and_timeout_outcomes
-    层级: 单元
+    层级: 集成
   假设 asyncRewake 钩子睡眠超过 per-hook timeout
   当 后台任务超时
   那么 outcome 归入 `timeout after` 族
@@ -66,14 +72,14 @@ estimate: 0.5d
 场景: Some(0)|None 回归模式被封死
   测试:
     过滤: test_async_classification_single_source
-    层级: 单元
+    层级: 守卫
   当 守卫扫描 runner.rs 非测试源码
   那么 `AsyncTask` run 路径不存在 `Some(0) | None` 模式（sync `interpret` 的 None=Failed 语义不被 async 路径重实现为 Ok）
 
 场景: 既有语义零回归
   测试:
     过滤: test_asyncrewake_records_rewake_signal
-  层级: 单元
+    层级: 单元
   假设 085 修复后的 hooks 测试基线
   当 全量 hooks 测试执行
   那么 `test_asyncrewake_records_rewake_signal` / `test_plain_async_no_rewake` / `test_asyncrewake_dispatch_nonblocking` / `test_asyncrewake_record_arrives_after_completion` / `test_async_hook_non_blocking` 全部原样通过

@@ -181,34 +181,46 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: markdown-rendered — 助手消息 markdown 富文本渲染
 场景: 块级语法渲染
-  测试: test_markdown_block_heading_bold_code_blockquote
+  测试:
+    过滤: test_markdown_block_heading_bold_code_blockquote
+    层级: 单元
   当 解析含标题/粗体/围栏代码块/引用的 md（纯函数 `render_markdown`）
   那么 产出结构正确的 styled lines：标题保留 `#` 且 bold、粗体 bold、行内码 cyan、代码块整体 dim、
       引用绿色前缀（fixture 直接执行，不依赖真实终端）
 
 场景: 行内语法渲染
-  测试: test_markdown_inline_code_link_em
+  测试:
+    过滤: test_markdown_inline_code_link_em
+    层级: 单元
   当 解析含行内码/链接/斜体的 md
   那么 行内码 cyan、链接 cyan+下划线、斜体 italic（克制 4 语义色 + 修饰）
 
 场景: 有序列表编号递增
-  测试: test_markdown_ordered_list_increments_item_numbers
+  测试:
+    过滤: test_markdown_ordered_list_increments_item_numbers
+    层级: 单元
   当 解析 `1. / 2. / 3.` 顺序列表（话语料 bug.md 症状：全部序号渲染为 1）
   那么 逐项编号从列表起始号发出并递增（`1. / 2. / 3.`），无序列表保持 `•`
 
 场景: 有序列表起始号与嵌套
-  测试: test_markdown_ordered_list_start_number_and_nesting
+  测试:
+    过滤: test_markdown_ordered_list_start_number_and_nesting
+    层级: 单元
   当 解析起始号非 1 的有序列表与嵌套子弹列表
   那么 起始号被保留（`3. / 4.`）、无序子层为 `•`、子层结束后外层编号恢复递增
 
 场景: 流式表格 holdback
-  测试: test_markdown_table_holdback_unclosed_off_screen
+  测试:
+    过滤: test_markdown_table_holdback_unclosed_off_screen
+    层级: 单元
   假设 表格 block 尚未结束（流式中途截断）
   当 渲染该帧
   那么 表格行不上屏（避免半表）——表格换行后完整上屏（对齐 codex table_holdback）
 
 场景: 代码块内部空行渲染恰一空行
-  测试: test_markdown_code_block_blank_line_renders_one_row
+  测试:
+    过滤: test_markdown_code_block_blank_line_renders_one_row
+    层级: 单元
   假设 围栏代码块内两行代码之间含空行
   当 渲染一帧
   那么 两行代码之间缓冲区中恰有一条全空白物理行（`split_inclusive('\n')` 按终结符关行，
@@ -218,13 +230,17 @@ TUI（pi、claude-code、codex）观感差距大。
 场景: 三色级字形
   （2026-09-10 修订：静默工作=全色彩模式含 None 的 ●/◌ 形状闪烁；streaming=●+
     相位键控颜色脉冲；None streaming=静态 `•`）
-  测试: test_activity_glyph_truecolor_ansi_static
+  测试:
+    过滤: test_activity_glyph_truecolor_ansi_static
+    层级: 单元
   当 以 TrueColor/Ansi256/None 三种 color_mode 调 `activity_glyph`
   那么 静默工作 blink-on 相返回 `●`、blink-off 相返回 `◌`；streaming 相返回 `●`
     且 None streaming 返回静态 `•`（纯函数断言）
 
 场景: 动画帧序列（不等真实时间）
-  测试: test_activity_glyph_frame_sequence_differs
+  测试:
+    过滤: test_activity_glyph_frame_sequence_differs
+    层级: 单元
   当 连续 tick 0..N
   那么 blink 相位翻转处字形/样式不同、同相位内保持稳定（1Hz 推进非 5Hz 频闪；
     以注入 tick 驱动，非 sleep）
@@ -233,12 +249,16 @@ TUI（pi、claude-code、codex）观感差距大。
   （2026-09-10 修订，bug.md 指示器条：工具运行期与卡死可区分——形状交替是
     无色通道下唯一信号）
   标签: critical
-  测试: test_activity_glyph_blinks_in_every_color_mode
+  测试:
+    过滤: test_activity_glyph_blinks_in_every_color_mode
+    层级: 单元
   当 以 None/16/256/TrueColor 四模式分别取 blink-on 与 blink-off 相位字形
   那么 每一模式的形状都在 `●`/`◌` 间交替（运行中恒可见，不依赖颜色能力）
 
 场景: 闪烁节拍 1Hz 无频闪
-  测试: test_activity_blink_cadence_holds_within_phase
+  测试:
+    过滤: test_activity_blink_cadence_holds_within_phase
+    层级: 单元
   当 取一个相位内的全部 5 个 tick 与下一相位的全部 5 个 tick
   那么 相位内字形恒定（无频闪）、相位边界精确翻转（500ms 半周期）
 
@@ -250,42 +270,54 @@ TUI（pi、claude-code、codex）观感差距大。
   那么 指示进入告警色（网络中断/卡死可感知的视觉信号）
 
 场景: 时长分级格式
-  测试: test_activity_label_tiered_duration_format
+  测试:
+    过滤: test_activity_label_tiered_duration_format
+    层级: 单元
   当 activity_label 分别格式化 45 / 59 / 60 / 125 / 3600 / 3723 秒
   那么 输出 45s / 59s / 1m 0s / 2m 5s / 1h 0m 0s / 1h 2m 3s
     （<60s 纯秒；<1h 分秒两段；>=1h 时分秒三段；零值段不省略）
 
 场景: 活动指示驻输入栏上方行（2026-09-21 迁移, critical）
   标签: critical
-  测试: test_activity_indicator_renders_above_input
+  测试:
+    过滤: test_activity_indicator_renders_above_input
+    层级: 单元
   假设 回合活动中的模型渲染一帧
   当 读取完整帧行
   那么 活动行恰为输入栏上缘线之上的一行，含闪烁 glyph 与分级时长，
       且 header 行无指示器残留
 
 场景: header 纯品牌行且状态词驻活动行（2026-09-23 修订）
-  测试: test_header_drops_model_footer_keeps
+  测试:
+    过滤: test_header_drops_model_footer_keeps
+    层级: 单元
   假设 已有回合的模型渲染一帧
   当 读取完整帧行
   那么 header 行仅含品牌 `shadow`、无 run/idle 状态词与模型身份段，
       footer 仍携带模型段
 
 场景: idle 帧活动行显 idle（2026-09-23 常驻化）
-  测试: test_idle_frame_activity_row_shows_idle
+  测试:
+    过滤: test_idle_frame_activity_row_shows_idle
+    层级: 单元
   假设 idle 模型渲染一帧
   当 读取完整帧行
   那么 输入栏上缘线之上的常驻活动行显暗色 `idle` 字样，
       且全程无指示器 glyph（闪烁专属运行态）
 
 场景: 极矮终端丢弃活动行
-  测试: test_short_terminal_drops_activity_row
+  测试:
+    过滤: test_short_terminal_drops_activity_row
+    层级: 单元
   假设 回合活动中的模型以高度小于 8 行渲染一帧
   当 读取完整帧行
   那么 无活动行（随输入带同弃，内容区保满行数）
 
 ### Rule: key-router — 键位路由为纯 reducer
 场景: 翻页键滚动
-  测试: test_key_router_page_keys_still_scroll
+  测试:
+    过滤: test_key_router_page_keys_still_scroll
+    层级: 单元
   当 PageUp/PageDown 键入（reducer 输入）
   那么 产生 Scroll(±N) Action（↑/↓ 自合约 195 起归光标/历史导航，滚轮经鼠标捕获滚动）
 
@@ -299,23 +331,31 @@ TUI（pi、claude-code、codex）观感差距大。
   并且 超时后自动回 Idle（reducer 推进，不 sleep）
 
 场景: 运行中 ⌃C 中断
-  测试: test_key_router_ctrl_c_interrupts_running
+  测试:
+    过滤: test_key_router_ctrl_c_interrupts_running
+    层级: 单元
   假设 turn 进行中
   当 ⌃C
   那么 产生 Interrupt Action（取消信号，不退出）
 
 场景: 斜杠命令退出
-  测试: test_key_router_slash_quit_exit
+  测试:
+    过滤: test_key_router_slash_quit_exit
+    层级: 单元
   当 输入 `/quit` 或 `/exit` 提交（slash 层）
   那么 产生 Exit Action（`/compact` 等其它斜杠不受影响）
 
 场景: 帮助开关
-  测试: test_key_router_question_help_toggle
+  测试:
+    过滤: test_key_router_question_help_toggle
+    层级: 单元
   当 键入 `?`
   那么 帮助总览开/关切换（reducer 状态翻转）
 
 场景: 帮助内容完整
-  测试: test_render_help_overlay_lists_exit_scroll_slash
+  测试:
+    过滤: test_render_help_overlay_lists_exit_scroll_slash
+    层级: 单元
   当 打开帮助总览（ShortcutOverlay 形态：整行 dim、单列）
   那么 包含完整键位清单：`↑/↓` 历史/光标、`PageUp/PageDown` 翻页、滚轮滚动、
       `Ctrl+Enter`/`Alt+Enter`/`\+Enter` 换行、`Ctrl+A/E/U` 行编辑、`Ctrl+C` 中断运行/双按退出、
@@ -323,7 +363,9 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: tool-cards — 工具三态与单行摘要
 场景: 三态状态符
-  测试: test_render_tool_status_ok_err_pending
+  测试:
+    过滤: test_render_tool_status_ok_err_pending
+    层级: 单元
   当 分别注入无 result / ok / !ok 的 ToolCard
   那么 渲染为 `●`(dim) / `✓`(绿) / `✗`(红) 状态符（帧断言）
 
@@ -337,12 +379,16 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: user-block — 用户消息暗色底块
 场景: 通栏底部与前缀
-  测试: test_render_user_block_background
+  测试:
+    过滤: test_render_user_block_background
+    层级: 单元
   当 UserPrompt 事件入 Model 后渲染
   那么 首行 `› ` 前缀 + 行宽 pad 的暗色 bg（TextBackend buffer 断言该行存在 bg 样式、其余内容不受影响）
 
 场景: 空白提示行渲染恰一空行
-  测试: test_user_blank_line_renders_one_row
+  测试:
+    过滤: test_user_blank_line_renders_one_row
+    层级: 单元
   假设 多行提示文本两行之间含空行
   当 渲染一帧
   那么 两行之间缓冲区中恰有一条全空白物理行（空白行无 pad——pad 产生的 whitespace-only
@@ -350,7 +396,9 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: footer-stats — 实时 stats 与最低保真
 场景: model 与 ctx% 恒显
-  测试: test_render_footer_stats_model_ctx_always_visible
+  测试:
+    过滤: test_render_footer_stats_model_ctx_always_visible
+    层级: 单元
   假设 注入 (ctx, cache, tokens, turn, branch) stats（ctx 经 `estimate_tokens_messages` /
       `budget().effective_window`、cache 经 `steady_state_hit_rate`、↑tokens 为诊断 `hit+miss` 和 < W
       、↓ 为 TextDelta 累计、turn 经 `next_turn_id`、branch 由 CLI 注入）
@@ -359,30 +407,40 @@ TUI（pi、claude-code、codex）观感差距大。
       permission mode 全行恰出现一次（合约 182 左段单源，右段 mode 退役）
 
 场景: 窄屏分段折行
-  测试: test_footer_narrow_wraps_all_segments_visible
+  测试:
+    过滤: test_footer_narrow_wraps_all_segments_visible
+    层级: 单元
   当 宽度 120→80→60→30 逐个渲染
   那么 丢弃阶梯已退役（合约 212），全部分段贪心折行整段可见、行首行尾零悬挂分隔，**model 与 ctx% 始终可见**；
       每宽不 panic（响应式矩阵）
 
 场景: 极窄只剩必显
-  测试: test_render_extreme_narrow_model_ctx_only
+  测试:
+    过滤: test_render_extreme_narrow_model_ctx_only
+    层级: 单元
   当 极窄(<40)渲染
   那么 footer 仅剩 model·ctx% 且输入区前缀压缩、不丢内容、不 panic
 
 场景: 全宽度矩阵不 panic
-  测试: test_render_all_widths_no_panic
+  测试:
+    过滤: test_render_all_widths_no_panic
+    层级: 单元
   当 120/80/60/30/极窄各渲染含消息+工具+通知的 Model
   那么 全部不 panic 且每帧含 model 与 ctx%
 
 场景: 宽屏内容区全宽渲染
-  测试: test_render_wide_screen_full_width_content
+  测试:
+    过滤: test_render_wide_screen_full_width_content
+    层级: 单元
   当 在 ≥120 列（如 211 列）终端渲染含 markdown 消息的 Model
   那么 内容行铺满整帧宽度（首列即内容起始列，无居中 inset 留白），折行按整帧宽计，
       model.content_width == 帧宽（滚动界与渲染同一面积）
 
 ### Rule: resize-keep — SIGWINCH 重排不丢内容
 场景: 跨尺寸滚动保持
-  测试: test_render_resize_keeps_scroll_position
+  测试:
+    过滤: test_render_resize_keeps_scroll_position
+    层级: 单元
   假设 长文本手工上滚到 p
   当 宽度 100→50→100 变更
   那么 scroll 在新宽度 wrapped-height 上重建 clamp、follow 姿态保持、可视文本不重置到顶（071 缓存按
@@ -390,32 +448,42 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: input-visible — 输入区可见
 场景: prompt 渲染
-  测试: test_render_input_prompt_visible
+  测试:
+    过滤: test_render_input_prompt_visible
+    层级: 单元
   假设 model.prompt = "ls -la"
   当 渲染
   那么 出现 `❯ ls -la` 输入行（挂在 footer 上方；空 prompt 仍显示 `❯ `）
 
 ### Rule: ansi-smoke — 真实终端边界
 场景: PTY ANSI 输出含颜色
-  测试: test_render_pty_ansi_smoke_colors
+  测试:
+    过滤: test_render_pty_ansi_smoke_colors
+    层级: 单元
   当 经 CrosstermBackend 渲染含用户块/工具✓/警告通知的帧到字节缓冲
   那么 字节含 ANSI 颜色序列（用户底块 bg、✓ 绿、⚠ 黄）与文本（`test_crossterm_backend_ansi_stream` 形态）
 
 ### Rule: golden-visual — 观感全自动化（无人工验收）
 场景: 整帧 golden 快照
-  测试: test_render_golden_frame_snapshot_scenes
+  测试:
+    过滤: test_render_golden_frame_snapshot_scenes
+    层级: 单元
   当 以多场景（用户+助手 md+工具三态+通知+stats+输入区）× 多尺寸（120/80/60/30/极窄）渲染
   那么 每帧完整 cell 快照（字符+fg/bg/modifier 矩阵）与 golden 精确一致（非子串断言）
 
 场景: 样式契约逐元素
-  测试: test_render_style_contract_elements
+  测试:
+    过滤: test_render_style_contract_elements
+    层级: 单元
   当 渲染含全部 UI 元素的帧
   那么 按观感规格逐 cell 断言：用户底块 bg=user_bg、✓ 绿、✗ 红、● 进行 dim、⚠ 黄、ⓘ 青、
       ctx%>70 黄 >90 红、header brand、快捷键 dim、md code cyan/bold/italic/link 修饰
       （样式契约=唯一真源，断言失败即测试失败）
 
 场景: 动画帧序列 golden
-  测试: test_render_activity_frame_sequence_golden
+  测试:
+    过滤: test_render_activity_frame_sequence_golden
+    层级: 单元
   当 以注入 tick 0..N 渲染活动指示帧
   那么 帧序列快照呈现推进（TrueColor 亮度波 / ANSI ●↔◦ 交替 / None 静态），与 golden 序列一致
       （观感与节奏自动化断言，不 sleep 真实时间）
@@ -429,7 +497,9 @@ TUI（pi、claude-code、codex）观感差距大。
       ——全部在真实 crossterm 后端下出现；断言失败即测试失败（替代人工验收）
 
 场景: 单入口守卫（渲染/键路由无分叉）
-  测试: test_render_single_entry_guard
+  测试:
+    过滤: test_render_single_entry_guard
+    层级: 守卫
   当 扫描 interactive 与 render 生产源码
   那么 渲染仅经 `Renderer::draw` 单入口、键路由仅经 `key_router` reducer（无内联键分支）、
       渲染/路由区域无 `#[cfg(test)]` 生产分叉——守卫必红即回归（family guard 先例）
@@ -444,7 +514,9 @@ TUI（pi、claude-code、codex）观感差距大。
       矩阵外画面=测试缺口
 
 场景: ANSI 回放等价（真实后端 == 测试 golden）
-  测试: test_pty_ansi_replay_matches_testbackend_golden
+  测试:
+    过滤: test_pty_ansi_replay_matches_testbackend_golden
+    层级: e2e
   当 同一 Model 场景分别经 TestBackend（golden cell 矩阵）与 CrosstermBackend（ANSI 字节流，
       再由 `vt100` 解析回 cell 矩阵）
   那么 两 cell 矩阵逐 cell 相等（字符+fg/bg/modifier）——真实终端后端所见与测试 golden 数学化一致，

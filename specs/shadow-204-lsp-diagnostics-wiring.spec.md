@@ -133,7 +133,9 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
 <!-- lint-ack: bdd-rule-grouping — 30 场景继承原规格扁平结构，注入族场景按时间线阅读即分组，不强拆 Rule -->
 
 场景: 编辑落盘后新诊断在下一请求组装注入
-  测试: test_lsp_diagnostics_injected_after_edit
+  测试:
+    过滤: test_lsp_diagnostics_injected_after_edit
+    层级: 集成
   假设 已配置桩 server 且 diagnostics 为 true，编辑前的诊断已随 publishDiagnostics
     到达 pending 区
   当 文件编辑工具落盘触发挂钩（清除已投递记录 → didChange 全量文本 → didSave）
@@ -142,238 +144,314 @@ wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件�
     事件且内容含行列与 severity 文案，注入位置为尾部附加
 
 场景: 工具轮间新诊断在下一请求即时注入
-  测试: test_lsp_diagnostics_injected_midturn_before_next_request
+  测试:
+    过滤: test_lsp_diagnostics_injected_midturn_before_next_request
+    层级: 单元
   假设 回合内第一工具轮执行期间 server 推回新诊断（编辑挂钩已同步）
   当 第一工具轮结束、第二次 provider 请求组装
   那么 诊断块随第二次请求注入（无需等待回合结束），注入位置为工具结果消息之后的
     尾部附加
 
 场景: 新注入变体进单一访问器
-  测试: test_lsp_diagnostics_injected_in_reminder_accessor
+  测试:
+    过滤: test_lsp_diagnostics_injected_in_reminder_accessor
+    层级: 单元
   假设 构造 LspDiagnosticsInjected 事件
   当 调用 injected_reminder_text
   那么 返回 Some 且内容为注入体（注入族重建守卫含新变体）
 
 场景: 新注入变体进审计投影
-  测试: test_lsp_diagnostics_injected_is_audit_event
+  测试:
+    过滤: test_lsp_diagnostics_injected_is_audit_event
+    层级: 单元
   假设 构造 LspDiagnosticsInjected 事件
   当 调用 is_audit_event
   那么 返回 true（审计投影含该事件），且导出边按 172/174 同款对注入体 redaction
 
 场景: wire v17 迁移后旧会话可 resume
-  测试: test_lsp_wire_v17_resume_of_v16_session
+  测试:
+    过滤: test_lsp_wire_v17_resume_of_v16_session
+    层级: 单元
   假设 一份 v16 会话 JSONL（含旧注入族事件）
   当 以新二进制 resume
   那么 会话重建成功且旧事件语义不变
 
 场景: 注入事件携带摘要与预览（v18 additive）
-  测试: test_lsp_diagnostics_injected_event_carries_summary_preview
+  测试:
+    过滤: test_lsp_diagnostics_injected_event_carries_summary_preview
+    层级: 单元
   假设 一次 drain 产出含 Error/Warning 计数与 caps 丢弃的注入块
   当 LspDiagnosticsInjected 事件构造并序列化
   那么 summary 含 severity 计数与丢弃数文案且 preview 为前 6 条注入行，既有
     server/content 字段语义不变
 
 场景: v17 旧事件反序列化回退
-  测试: test_lsp_wire_v18_deserializes_v17_diagnostics_event
+  测试:
+    过滤: test_lsp_wire_v18_deserializes_v17_diagnostics_event
+    层级: 单元
   假设 一条不含 summary/preview 字段的 v17 形 lsp_diagnostics_injected 事件行
   当 以 v18 读取器反序列化
   那么 两字段为空缺省且 server/content 语义不变（TUI 回退折叠单行）
 
 场景: wire v18 迁移后旧会话可 resume
-  测试: test_lsp_wire_v18_resume_of_v17_session
+  测试:
+    过滤: test_lsp_wire_v18_resume_of_v17_session
+    层级: 单元
   假设 一份 v17 会话 JSONL（含 lsp_diagnostics_injected 事件）
   当 以新二进制 resume
   那么 会话重建成功且旧事件语义不变
 
 场景: 每文件诊断限量十条
-  测试: test_lsp_diagnostics_capped_per_file
+  测试:
+    过滤: test_lsp_diagnostics_capped_per_file
+    层级: 单元
   假设 单文件单轮到达 14 条诊断
   当 注入整形
   那么 注入内容仅含 severity 排序后的前 10 条
 
 场景: 每轮诊断总量限量三十条
-  测试: test_lsp_diagnostics_capped_per_round
+  测试:
+    过滤: test_lsp_diagnostics_capped_per_round
+    层级: 单元
   假设 两个 server 合计到达 40 条诊断
   当 注入整形
   那么 注入内容仅含 30 条且 Error 类优先保留
 
 场景: 超四千字符截断
-  测试: test_lsp_diagnostics_block_truncated_at_4000
+  测试:
+    过滤: test_lsp_diagnostics_block_truncated_at_4000
+    层级: 单元
   假设 诊断块文本超 4000 字符
   当 注入整形
   那么 块在 4000 字符内且带截断标注
 
 场景: 条目行注入前受信清洗且包络完整（2026-09-26 修订）
-  测试: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+  测试:
+    过滤: test_lsp_diagnostics_entry_lines_sanitized_before_injection
+    层级: 单元
   假设 单条诊断 message 含不可见字符、伪造 `</system-reminder>` 与尖括号标签
   当 drain 块条目行渲染
   那么 条目行不可见字符被剥离、伪造闭合与尖括号被中和且不打数据边界，
     `<new-diagnostics>` 包络完整保留（清洗切面在渲染缝，preview 同行同清洗）
 
 场景: 单条超长消息钳制不吞整轮
-  测试: test_lsp_diagnostics_oversized_message_does_not_swallow_the_round
+  测试:
+    过滤: test_lsp_diagnostics_oversized_message_does_not_swallow_the_round
+    层级: 单元
   假设 一条 5000 字符 message 的诊断与另一文件两条正常诊断同时 pending
   当 注入整形
   那么 正常诊断行照常注入且超长行以钳制形式落地并带 `...[5000 chars total]` 长度标注
 
 场景: 零交付时仍交付最小注入块
-  测试: test_lsp_diagnostics_zero_delivery_still_delivers_the_wrapper
+  测试:
+    过滤: test_lsp_diagnostics_zero_delivery_still_delivers_the_wrapper
+    层级: 单元
   假设 单条诊断的路径行超整块行预算无法容纳
   当 注入整形
   那么 产出仅含首尾包装与 `...[truncated]` 标注的最小块（有 pending 必有输出）且
     被跳过条目不记入已投递集合
 
 场景: 已投递诊断去重不重复注入
-  测试: test_lsp_diagnostics_deduplicated_across_rounds
+  测试:
+    过滤: test_lsp_diagnostics_deduplicated_across_rounds
+    层级: 单元
   假设 同一批诊断已随上一轮注入
   当 server 原样重推同一批诊断
   那么 下一次请求组装无 LspDiagnosticsInjected 事件
 
 场景: 编辑清已投递记录使修复后诊断可再注入
-  测试: test_lsp_edit_clears_delivered_for_reinjection
+  测试:
+    过滤: test_lsp_edit_clears_delivered_for_reinjection
+    层级: 单元
   假设 文件 A 的诊断已注入过（去重集已收录）
   当 文件 A 再次编辑落盘且 server 推回内容不同的新诊断
   那么 新诊断正常注入（未被去重集吞掉）
 
 场景: per-server 关闭不注入
-  测试: test_lsp_diagnostics_disabled_per_server
+  测试:
+    过滤: test_lsp_diagnostics_disabled_per_server
+    层级: 集成
   假设 server 配置 `diagnostics = false` 且该 server 推回诊断
   当 请求组装到达
   那么 无该 server 的 LspDiagnosticsInjected 事件（lsp 工具仍可用）
 
 场景: 子代理回合不注入诊断
-  测试: test_lsp_diagnostics_absent_in_subagent_turns
+  测试:
+    过滤: test_lsp_diagnostics_absent_in_subagent_turns
+    层级: 单元
   假设 子代理回合内发生编辑并产生新诊断
   当 子代理回合的请求组装到达
   那么 无 LspDiagnosticsInjected 事件（主循环闸门生效，主循环回合照常注入）
 
 场景: 注入不改动既有消息序列
-  测试: test_lsp_diagnostics_injection_preserves_prefix
+  测试:
+    过滤: test_lsp_diagnostics_injection_preserves_prefix
+    层级: 单元
   假设 一段固定历史消息序列
   当 任意请求组装点注入诊断（回合起点或工具轮间）
   那么 既有消息数组逐条不变且注入体仅附加于增量位置（缓存前缀守卫）
 
 场景: 导出边摘要与预览同样 redaction
-  测试: test_lsp_diagnostics_export_redacts_summary_and_preview
+  测试:
+    过滤: test_lsp_diagnostics_export_redacts_summary_and_preview
+    层级: 单元
   假设 注入事件 summary/preview 含凭证形态行
   当 导出边投影
   那么 summary 与 preview 逐条过 049 文本 redaction（与 content 同款）
 
 场景: TUI notice 展示摘要与预览
-  测试: test_lsp_diagnostics_notice_shows_details
+  测试:
+    过滤: test_lsp_diagnostics_notice_shows_details
+    层级: 单元
   假设 渲染器收到带 summary/preview 的 LspDiagnosticsInjected 事件
   当 投影时间线
   那么 notice headline 含 server 与 summary 且预览行以明细形式可见
 
 场景: TUI 对旧事件回退折叠单行
-  测试: test_lsp_diagnostics_notice_folds_for_legacy_event
+  测试:
+    过滤: test_lsp_diagnostics_notice_folds_for_legacy_event
+    层级: 单元
   假设 渲染器收到无 summary/preview 的 v17 形事件
   当 投影时间线
   那么 notice 为折叠单行（无明细区）
 
 场景: 摘要与预览由 drain 同源剪裁
-  测试: test_lsp_diagnostics_round_summary_and_preview
+  测试:
+    过滤: test_lsp_diagnostics_round_summary_and_preview
+    层级: 单元
   假设 一轮含 Error/Warning/Hint 多 severity 条目的诊断推送
   当 drain 产出注入轮
   那么 summary 含按固定序的 severity 计数文案且 preview 每条均为注入块内对应行
     （块与预览无漂移）
 
 场景: 预览限量六条
-  测试: test_lsp_diagnostics_preview_capped_at_six
+  测试:
+    过滤: test_lsp_diagnostics_preview_capped_at_six
+    层级: 单元
   假设 单文件单轮到达 9 条诊断
   当 drain 产出注入轮
   那么 preview 恰为前 6 条注入行（注入块仍保留全部已投递条目）
 
 场景: 摘要携带 caps 丢弃尾注
-  测试: test_lsp_diagnostics_summary_carries_caps_tail
+  测试:
+    过滤: test_lsp_diagnostics_summary_carries_caps_tail
+    层级: 单元
   假设 单文件单轮到达 14 条诊断触发每文件限量
   当 drain 产出注入轮
   那么 summary 含发出条目计数与「N dropped by the caps」尾注（无需读块即可见丢弃）
 
 场景: 摘要携带截断尾注
-  测试: test_lsp_diagnostics_summary_carries_truncation_tail
+  测试:
+    过滤: test_lsp_diagnostics_summary_carries_truncation_tail
+    层级: 单元
   假设 一条超出整块字符预算的诊断使本轮零交付
   当 drain 产出最小注入块
   那么 summary 为「block truncated」且 preview 为空（零交付不退化为空摘要）
 
 场景: severity 缺省条目计入兜底计数
-  测试: test_lsp_diagnostics_summary_counts_severityless
+  测试:
+    过滤: test_lsp_diagnostics_summary_counts_severityless
+    层级: 单元
   假设 server 推送 3 条无 severity 字段诊断（LSP 合法缺省）
   当 drain 产出注入轮
   那么 summary 含「N diagnostics」兜底计数而非空串（v18 事件不被误判为 v17
     旧事件）；混合轮次 severity 缺省条目与带标签条目并列计数
 
 场景: 预览行单行化
-  测试: test_lsp_diagnostics_preview_flattens_newlines
+  测试:
+    过滤: test_lsp_diagnostics_preview_flattens_newlines
+    层级: 单元
   假设 server 推送一条 message 含内嵌换行的诊断
   当 drain 产出注入轮
   那么 preview 行不含裸换行（内嵌换行折叠为空格），注入块体内 message 原文不变
 
 场景: TUI 明细行测量与渲染逐格同源
-  测试: test_lsp_diagnostics_notice_details_measured_with_indent
+  测试:
+    过滤: test_lsp_diagnostics_notice_details_measured_with_indent
+    层级: 单元
   假设 渲染器收到 preview 含恰为终端宽度显示格明细行的 LspDiagnosticsInjected 事件
   当 投影时间线并测量块高
   那么 测量行数与实绘行数一致（明细行 2 格缩进计入测量，滚动下界不藏尾部行）
 
 场景: 诊断丢弃计数可查询
-  测试: test_lsp_diagnostics_stale_drops_counted
+  测试:
+    过滤: test_lsp_diagnostics_stale_drops_counted
+    层级: 集成
   假设 某 server 收到一条陈旧版本诊断推送（另一 server 无丢弃）
   当 查询 server 状态面（可观测语义源为陈旧版本丢弃计数）
   那么 丢弃计数为 1 且可区分于其他 server
 
 场景: 上限丢弃精确计数并标注进注入块
-  测试: test_lsp_diagnostics_round_cap_counts_every_drop
+  测试:
+    过滤: test_lsp_diagnostics_round_cap_counts_every_drop
+    层级: 单元
   假设 四个文件各 14 条诊断（每文件限量 10、每轮限量 30）
   当 注入整形触发每轮上限
   那么 溢出计数为全部被丢弃条目数（每文件超限 16 + 每轮截断 10 = 26）且注入块尾
     带 `...[26 dropped by the caps]` 溢出标注
 
 场景: 上限丢弃计数覆盖触发后未访问文件
-  测试: test_lsp_diagnostics_round_cap_counts_drops_in_unvisited_files
+  测试:
+    过滤: test_lsp_diagnostics_round_cap_counts_drops_in_unvisited_files
+    层级: 单元
   假设 六个文件各 14 条诊断（每文件限量 10、每轮限量 30）
   当 注入整形触发每轮上限
   那么 溢出计数含全部六个文件的每文件超限丢弃（24 + 每轮截断 30 = 54）且注入块尾
     带 `...[54 dropped by the caps]` 溢出标注
 
 场景: 装配失败降级会话继续
-  测试: test_lsp_wiring_failure_degrades_session_build
+  测试:
+    过滤: test_lsp_wiring_failure_degrades_session_build
+    层级: 单元
   假设 [lsp] 配置的 server 命令不存在
   当 会话装配
   那么 lsp 工具调用返回 is_error 且会话与其他工具照常构建（不中止）
 
 场景: 会话退出回收全部 server 进程
-  测试: test_lsp_session_exit_reaps_all_servers
+  测试:
+    过滤: test_lsp_session_exit_reaps_all_servers
+    层级: 集成
   假设 两个 server 处于存活状态
   当 会话退出（终端挂断路径）
   那么 两 server 均按 shutdown→exit→kill 顺序回收且无残留子进程
   <!-- lint-ack: verification-metadata-suggestion — 替身：两个真实桩 server 进程（假设步已声明存活）；回收以进程表无残留断言 -->
 
 场景: 会话清空重置诊断状态
-  测试: test_lsp_clear_resets_diagnostics_state
+  测试:
+    过滤: test_lsp_clear_resets_diagnostics_state
+    层级: 集成
   假设 文件 A 的诊断已投递（去重集收录）
   当 /clear 清空会话
   那么 诊断 pending 与已投递集全清，此后文件 A 编辑产生的新诊断可再次注入
 
 场景: 非路由文件编辑零开销跳过挂钩
-  测试: test_lsp_edit_unrouted_file_skips_hook
+  测试:
+    过滤: test_lsp_edit_unrouted_file_skips_hook
+    层级: 集成
   假设 会话已配置仅 rs 扩展名路由
   当 编辑扩展名 md 的文件落盘
   那么 不发 didChange/didSave 且诊断状态不变
 
 场景: 诊断内容不经 033 改写
-  测试: test_lsp_diagnostics_bypass_data_boundary
+  测试:
+    过滤: test_lsp_diagnostics_bypass_data_boundary
+    层级: 集成
   假设 server 推回的诊断 message 含 prompt 注入模式串
   当 诊断注入整形
   那么 内容原样成文进入注入块（不经 033 数据边界隔离改写，信任模型判定钉）
 
 场景: 子代理工具面不含 lsp 工具
-  测试: test_lsp_tool_absent_in_subagent_registry
+  测试:
+    过滤: test_lsp_tool_absent_in_subagent_registry
+    层级: 单元
   假设 已配置 LSP 的会话派生子代理
   当 构建子代理工具面
   那么 其中不含 lsp 工具
 
 场景: retract 后重推照常注入
-  测试: test_diagnostics_empty_push_clears_delivered
+  测试:
+    过滤: test_diagnostics_empty_push_clears_delivered
+    层级: 单元
   假设 某 URI 诊断已投递后服务端推空 publishDiagnostics
   当 服务端随后重推同一诊断
   那么 该诊断作为新发生照常注入（不被 delivered 残留吞掉）

@@ -35,7 +35,9 @@ estimate: 0.5d
 ## 完成条件
 
 场景: micro 轮保留 file-state 公告（critical）
-  测试: test_micro_compaction_preserves_file_state_announcement
+  测试:
+    过滤: test_micro_compaction_preserves_file_state_announcement
+    层级: 单元
   假设 会话含 spilled 工具结果且先前压缩轮已放置 [file state] 公告
   假设 空闲超 TIME_BASED_IDLE（时钟贯穿 Compactor 与 loop）
   当 下一轮触发 micro 压缩
@@ -43,17 +45,23 @@ estimate: 0.5d
   并且 公告中的 spilled 路径完整
 
 场景: micro 轮后 self.file_state 不丢失
-  测试: test_micro_compaction_keeps_self_file_state
+  测试:
+    过滤: test_micro_compaction_keeps_self_file_state
+    层级: 单元
   当 micro 轮触发后检查 AgentLoop 的 file_state
   那么 spilled 路径仍在 self.file_state.read 中
 
 场景: 无 file-state 时行为不变（零回归）
-  测试: test_micro_compaction_fires_in_turn
+  测试:
+    过滤: test_micro_compaction_fires_in_turn
+    层级: 单元
   当 无 file-state 公告的会话触发 micro（既有场景 `test_micro_compaction_fires_in_turn`、`test_micro_compaction_keeps_unsent_user`、`test_micro_compaction_short_circuits_auto` 原样通过）
   那么 kept 前缀仍为 system 首条 + 尾窗
 
 场景: Busy 时 file-state 不动（异常路径）
-  测试: test_micro_busy_keeps_file_state
+  测试:
+    过滤: test_micro_busy_keeps_file_state
+    层级: 单元
   假设 会话含 file-state 公告且压缩锁被持有
   当 下一轮运行
   那么 micro 跳过（Busy）且 file-state 公告原样保留

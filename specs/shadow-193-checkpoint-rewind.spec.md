@@ -251,7 +251,9 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   那么 写前备份按内容比较记录新哈希并落新 blob
 
 场景: /rewind 打开 picker 列出检查点
-  测试: test_rewind_picker_lists_checkpoints
+  测试:
+    过滤: test_rewind_picker_lists_checkpoints
+    层级: 单元
   假设 会话含三个 turn 快照与一条 restore 快照
   当 交互循环提交无参 rewind 命令
   那么 picker 列出四条且 restore 条目带恢复前快照标注
@@ -404,13 +406,17 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   那么 迁移路径执行且恢复成功且 migrated 记录含 15
 
 场景: 无检查点时 picker 空态
-  测试: test_rewind_picker_empty_state
+  测试:
+    过滤: test_rewind_picker_empty_state
+    层级: 单元
   假设 活动会话不含任何 FileCheckpoint
   当 提交无参 rewind 命令
   那么 显示空态提示且不崩溃
 
 场景: 回合运行中 /rewind 被拒
-  测试: test_rewind_during_turn_refused
+  测试:
+    过滤: test_rewind_during_turn_refused
+    层级: 单元
   假设 当前回合处于运行中
   当 回合运行中提交 rewind 命令
   那么 输出 notice 且 picker 不打开
@@ -640,13 +646,17 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   那么 该路径条目回退 previous_entry（不携带无盘 blob 的新 hash）
 
 场景: mark 扫描跳过早于最老 blob 的会话
-  测试: test_referenced_mark_skips_sessions_older_than_oldest_blob
+  测试:
+    过滤: test_referenced_mark_skips_sessions_older_than_oldest_blob
+    层级: 单元
   假设 池内最老 blob mtime 为 T，存在 mtime 早于 T 的会话文件
   当 构建 referenced mark
   那么 早于 T 的会话文件不被读取（计数可见）且 mark 等价集不变（含新会话引用全保）
 
 场景: 禁用引擎 /rewind 出不可用提示
-  测试: test_rewind_picker_disabled_engine_notice
+  测试:
+    过滤: test_rewind_picker_disabled_engine_notice
+    层级: 单元
   假设 引擎存在但 set_enabled(false)
   当 打开 /rewind picker
   那么 出 checkpointing 不可用提示且不打开 picker（与 apply 面对称）

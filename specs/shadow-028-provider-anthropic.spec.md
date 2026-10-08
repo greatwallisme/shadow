@@ -136,8 +136,9 @@ satisfies: [REQ-SHADOW-007]
 <!-- lint-ack: verification-metadata-suggestion — 场景绑定的测试是纯配置字段断言（单元），无真实外部 I/O；「端点」字样触发启发式误报 -->
 场景: 配置的 base_url 覆盖 Anthropic 默认端点
   标签: critical
-  测试: test_provider_base_url_config_overrides_default
-  层级: 单元
+  测试:
+    过滤: test_provider_base_url_config_overrides_default
+    层级: 单元
   假设 shadow.toml 写有 provider.anthropic.base_url
   当 CLI 构建 Anthropic 适配器配置
   那么 该值进入端点字段且未配置时保持 https://api.anthropic.com

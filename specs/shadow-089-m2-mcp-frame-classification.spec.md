@@ -70,21 +70,25 @@ estimate: 1d
   那么 请求成功返回响应 result 且不产生 `malformed response` 假错
 
 场景: 注释行前导的 SSE 体被正确切分
-  测试: test_http_comment_line_first_sse_body
+  测试:
+    过滤: test_http_comment_line_first_sse_body
+    层级: 集成
   假设 服务器回 SSE 体 `: keep-alive\ndata: {携带请求 id 的响应 JSON}\n\n`
   当 客户端发起该请求
   那么 请求成功返回响应 result
 
 场景: id 行前导的 SSE 体被正确切分
-  测试: test_http_id_line_first_sse_body
+  测试:
+    过滤: test_http_id_line_first_sse_body
+    层级: 集成
   假设 服务器回 SSE 体 `id: 1\ndata: {携带请求 id 的响应 JSON}\n\n`
   当 客户端发起该请求
   那么 请求成功返回响应 result
 
 场景: 单 JSON 体路径零回归
   测试:
-    过滤: test_call_tool_is_error_surfaces
-    层级: 集成
+    过滤: test_response_frames_body_mode_family
+    层级: 单元
   假设 服务器以 JSON 内容类型回单个 JSON 对象响应体（非 SSE 形态）
   当 客户端发起该请求
   那么 既有单帧解析行为原样保持（错误分类不变）
@@ -110,7 +114,9 @@ estimate: 1d
   那么 请求成功返回响应 result 且不产生 `malformed response` 假错
 
 场景: 全部帧不可解析时报无匹配错误
-  测试: test_http_all_frames_unparseable_errors
+  测试:
+    过滤: test_http_all_frames_unparseable_errors
+    层级: 集成
   假设 服务器回 SSE 体只含非 JSON 载荷帧（无任何可解析 JSON 帧）
   当 客户端发起该请求
   那么 报错归入 `no matching response for id` 错误族
@@ -144,7 +150,7 @@ estimate: 1d
 
 场景: 无 method 通知帧跳过零回归
   测试:
-    过滤: test_http_notification_before_response_skipped
+    过滤: test_stdio_notification_skipped_not_fatal
     层级: 集成
   假设 087 修复后的基线（无 id 的 notification 帧先到）
   当 全量传输测试执行
@@ -174,27 +180,28 @@ estimate: 1d
 场景: 首行嗅探模式被封死
   测试:
     过滤: test_frame_classification_single_source
-    层级: 单元
+    层级: 守卫
   当 守卫扫描 transport.rs 非测试源码
   那么 不存在首行前缀嗅探分支（SSE 体检测不得依赖响应体首行是否以 data 前缀开头），且 `RpcResponse` 消费面存在 `method` skip 特征（如 `response.method.is_some()` 或等价结构）
 
 场景: 错误重包模式被封死
   测试:
     过滤: test_sse_error_pipe_no_rewrap
-    层级: 单元
+    层级: 守卫
   当 守卫扫描 transport.rs 非测试源码的 SseTransport 消费端
   那么 不存在 `error.to_string()` 塞回 `McpError::Transport` 的重包模式（SSE 消费端错误透传，分类保真）
 
 场景: initialize notify 错误透传守卫（2026-09-27 新增）
-  测试: test_initialize_notify_error_passthrough_guard
-  层级: 单元
+  测试:
+    过滤: test_initialize_notify_error_passthrough_guard
+    层级: 单元
   当 守卫扫描 client.rs 非测试源码的 initialize notify 臂
   那么 不存在 to_string 文本手术重包（notify 错误直传仅回填 server 字段，分类保真）
 
 场景: 既有语义零回归
   测试:
     过滤: test_stdio_transport_connect
-  层级: 集成
+    层级: 集成
   假设 087/088 修复后的传输测试基线
   当 全量传输测试执行
   那么 `test_http_notification_before_response_skipped` / `test_http_ignores_mismatched_id` / `test_http_no_matching_response_errors` / `test_sse_reconnect_hang_bounded` / `test_streamable_http_multiline_sse_frame` 全部原样通过

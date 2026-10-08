@@ -68,25 +68,33 @@ walker 默认规则即产品语义，`globset` 只承担模式匹配。
 <!-- lint-ack: bdd-rule-grouping — 单工具行为族采用平铺结构，无 capability 提升计划，Rule 分组暂不引入 -->
 
 场景: gitignored 目录不进结果
-  测试: test_glob_respects_gitignore
+  测试:
+    过滤: test_glob_respects_gitignore
+    层级: 单元
   假设 树带 .git 且 .gitignore 排除 build 目录
   当 以 `**/needle.txt` 搜索
   那么 build 目录内的命中不出现且 src 目录内的命中出现
 
 场景: hidden 目录不进结果
-  测试: test_glob_skips_hidden
+  测试:
+    过滤: test_glob_skips_hidden
+    层级: 单元
   假设 树含 .shadow 与 .hidden 两个隐藏目录且各含 needle.txt
   当 以 `**/needle.txt` 搜索
   那么 两个隐藏目录内的命中均不出现
 
 场景: 仓库外 hidden 剪枝仍生效
-  测试: test_glob_hidden_pruned_without_git
+  测试:
+    过滤: test_glob_hidden_pruned_without_git
+    层级: 单元
   假设 树不含 .git 目录
   当 以 `**/needle.txt` 搜索
   那么 .hidden 目录内的命中不出现
 
 场景: 星号不跨分隔符
-  测试: test_glob_star_not_crossing_separator
+  测试:
+    过滤: test_glob_star_not_crossing_separator
+    层级: 单元
   假设 树含 src/a.rs 与 src/sub/b.rs
   当 以 `src/*.rs` 搜索且 `literal_separator` 生效
   那么 仅 a.rs 命中且 `src/**/*.rs` 时两者均命中
@@ -114,33 +122,45 @@ walker 默认规则即产品语义，`globset` 只承担模式匹配。
   那么 结果行全部为绝对路径
 
 场景: 相对模式输出相对脸
-  测试: test_glob_relative_pattern_output
+  测试:
+    过滤: test_glob_relative_pattern_output
+    层级: 单元
   当 以相对 pattern 搜索
   那么 结果行保持相对形态且与 pattern 同根
 
 场景: 通配符首分量根回 cwd
-  测试: test_glob_leading_meta_root_cwd
+  测试:
+    过滤: test_glob_leading_meta_root_cwd
+    层级: 单元
   当 pattern 首分量即含通配符
   那么 遍历根为 cwd 且命中正常
 
 场景: 目录命中保持
-  测试: test_glob_matches_directory
+  测试:
+    过滤: test_glob_matches_directory
+    层级: 单元
   当 pattern 指向目录名的通配形态
   那么 目录本身出现在结果中
 
 场景: cancel 旗中止遍历
-  测试: test_glob_cancel_flag_aborts
+  测试:
+    过滤: test_glob_cancel_flag_aborts
+    层级: 单元
   假设 遍历开始前 `cancel` 旗已置位
   当 以 `**/needle.txt` 搜索
   那么 遍历立即中止且不产出命中
 
 场景: 非法模式参数错
-  测试: test_glob_invalid_pattern_error
+  测试:
+    过滤: test_glob_invalid_pattern_error
+    层级: 单元
   当 以未闭合字符类的非法 pattern 调用
   那么 `globset` 解析失败且返回参数错误
 
 场景: pattern 缺失参数错
-  测试: test_glob_pattern_missing_error
+  测试:
+    过滤: test_glob_pattern_missing_error
+    层级: 单元
   当 调用缺 pattern 参数
   那么 返回参数错误
 
@@ -167,7 +187,9 @@ walker 默认规则即产品语义，`globset` 只承担模式匹配。
   那么 结果行按 `字典序` 排列
 
 场景: 遍历深度封顶
-  测试: test_glob_max_depth_from_sub
+  测试:
+    过滤: test_glob_max_depth_from_sub
+    层级: 单元
   当 子模式不含 `**` 时取其分量数且含 `**` 时不封顶
   那么 walker `深度` 上限随之确定
 
