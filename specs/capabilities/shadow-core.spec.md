@@ -6400,3 +6400,1132 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
     层级: 单元
   当 同一回合内 user 消息与工具结果相继入栈、逐 phase 记录指纹
   那么 各 phase 的 conversation 节相等且等于上一回合末的稳定尾
+
+<!-- 来源: shadow-197-interrupt-responsiveness -->
+### Rule: shadow-197-interrupt-responsiveness — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 流停顿期取消即时生效
+  测试:
+    过滤: test_cancel_interrupts_pending_stream
+    层级: 单元
+  假设 provider 流已建立但下一 chunk 永不到达
+  当 置位取消标志
+  那么 回合在短时限内返回 Cancelled 且不等待 chunk
+
+场景: 工具执行期取消即时生效
+  测试:
+    过滤: test_cancel_aborts_running_tool
+    层级: 单元
+  假设 回合正在执行一个长运行工具
+  当 置位取消标志
+  那么 工具 future 被丢弃且回合在短时限内返回 Cancelled
+
+场景: 被丢弃调用回填失败结果
+  测试:
+    过滤: test_cancelled_tool_backfills_failed_result
+    层级: 单元
+  假设 本轮存在未完成调用
+  当 取消触发工具段收束
+  那么 每个未完成调用产出一条 ToolResult 事件且 ok 为 false
+
+场景: 中断保留已完成调用的真实结果
+  测试:
+    过滤: test_cancel_salvages_completed_tool_outcomes
+    层级: 单元
+  假设 并行段中一个调用已完成、另一个挂住
+  当 取消触发工具段收束
+  那么 已完成调用保留 ok=true 的真实 ToolResult，仅挂住调用回填 ok=false
+    （[2026-09-27 复审修订 V-2/V-4] 预算只施加 witness 真实结果——挂住
+    调用的「interrupted by user」标签不计帽、不降级；并行段 panic 回填
+    同样入 witness，不因中断被误标）
+
+场景: 救援回填不越过聚合预算
+  测试:
+    过滤: test_interrupt_salvage_respects_aggregate_budget
+    层级: 单元
+  假设 一批各返回近单结果帽内容的调用被中断且 witness 持有全部真实结果
+  当 救援回填组装注入向量
+  那么 头部已完成调用保留真实结果、超帽尾部降级，注入总量不越过 006 聚合帽；
+    未起跑调用保持「interrupted by user」标签不被降级改写（V-2 修订）
+
+场景: panic 回填与拒绝同样入 witness（2026-09-27 复审新增 V-4）
+  测试:
+    过滤: test_parallel_panic_witnessed
+    层级: 单元
+  假设 并行段一个调用 panic
+  当 段收束回填 panicked outcome
+  那么 该调用入完成 witness（中断救援据此不把它误标为 interrupted by user）
+
+场景: 宽限窗内完成的调用不被误标
+  测试:
+    过滤: test_cancel_within_grace_keeps_real_outcome
+    层级: 单元
+  假设 取消置位时短运行调用仍在执行且能在宽限窗内完成
+  当 工具段收束
+  那么 该调用产出真实 ToolResult 且回合仍以 Cancelled 收束
+
+场景: 回填保持调用结果配对
+  测试:
+    过滤: test_cancelled_round_keeps_call_result_paired
+    层级: 单元
+  假设 本轮 assistant_tool_calls 声明了 N 个调用
+  当 取消触发回填
+  那么 消息存储中每个调用 id 恰有一条配对 tool_result 消息
+
+场景: 中断回合的完成标记照常落盘
+  测试:
+    过滤: test_interrupted_turn_emits_completed_failure_marker
+    层级: 单元
+  假设 回合经 Cancelled 路径收束（drive_turn 循环头观察到取消）
+  当 事件流终结
+  那么 末尾存在 TurnCompleted 事件且 failure 为 "interrupted"
+  <!-- lint-ack: verification-metadata-suggestion — 绑定测试为内存事件 vec 断言（单元），无真实外部 I/O；「落盘」字样触发启发式误报（004/021/027 同例） -->
+
+场景: bash 子进程随取消终止
+  测试:
+    过滤: test_cancel_kills_bash_child_process
+    层级: 单元
+  假设 bash 工具已派生长睡眠子进程
+  当 置位取消标志并等待短时限
+  那么 子进程退出且工具调用收束
+
+场景: Esc 运行中产出中断
+  测试:
+    过滤: test_key_router_esc_interrupts_running
+    层级: 单元
+  假设 回合运行中
+  当 按 Esc（Press）
+  那么 产出 Interrupt 动作且不 arm 退出
+
+场景: Esc 空闲为 no-op
+  测试:
+    过滤: test_key_router_esc_idle_noop
+    层级: 单元
+  假设 无回合运行且输入非空
+  当 按 Esc
+  那么 产出 None、输入缓冲不变、退出确认不 arm
+
+场景: footer 运行中提示点名 Esc
+  测试:
+    过滤: test_footer_interrupt_hint_names_esc
+    层级: 单元
+  假设 回合运行中且终端宽度充足
+  当 渲染 footer
+  那么 提示含 "esc to interrupt" 且不含 "ctrl+c to interrupt"
+
+场景: 窄宽度下提示让位 floor
+  测试:
+    过滤: test_footer_lines_never_exceed_width
+    层级: 单元
+  假设 回合运行中且终端宽度收窄至多档（15/20/30/45/80/120）
+  当 渲染 footer
+  那么 esc 提示随其余 segment 按 212 硬打包规则换行：无行越过终端宽度
+    （孤立超宽 segment 单独成行由终端裁剪），model 与 ctx 硬 floor 完整
+    （原「提示退化或消失」为 212 换行方案之前的旧行为，[2026-09-27 selector 重绑]）
+
+场景: 审批框 Esc 仍为拒绝
+  测试:
+    过滤: test_approval_esc_still_denies
+    层级: 单元
+  假设 审批框打开
+  当 按 Esc
+  那么 产出 Deny 决策且路由器不产出 Interrupt
+
+<!-- 来源: shadow-198-compaction-reactive-recovery -->
+### Rule: shadow-198-compaction-reactive-recovery — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 真实 PTL 触发整会话压缩恢复
+  测试:
+    过滤: test_reactive_recovery_runs_on_real_ptl
+    层级: 单元
+  假设 主请求返回类型化 PromptTooLong 且本回合未尝试过恢复
+  当 错误臂处理该错误
+  那么 执行一次整会话压缩并以重建后消息数组重发主请求
+
+场景: 恢复后重试成功回合正常完成
+  测试:
+    过滤: test_reactive_recovery_retry_succeeds_completes_turn
+    层级: 单元
+  假设 恢复压缩已成功且重发请求返回正常响应
+  当 回合继续
+  那么 回合按既有路径完成且无 `context_overflow` 标记
+  <!-- lint-ack: verification-metadata-suggestion — 绑定测试为内存事件/消息 vec 断言（单元 fixture），无真实外部 I/O；「回合完成」断言走既有 run_turn 路径（004/021/027 同例） -->
+
+场景: 恢复每类动作每回合至多一次
+  测试:
+    过滤: test_reactive_recovery_attempt_once_per_turn
+    层级: 单元
+  假设 恢复后重发请求再次返回 PromptTooLong
+  当 错误臂再次收到溢出
+  那么 不再触发第二次整会话压缩（`reactive_recovery_attempted` 已置位，PTL 与媒体
+    升级共享该预算），回合以 `context_overflow` 收束
+
+场景: 恢复失败跳过 Stop hooks
+  测试:
+    过滤: test_recovery_failure_skips_stop_hooks
+    层级: 单元
+  假设 注册了 Stop hook 且恢复链最终失败
+  当 回合以 context_overflow 收束
+  那么 Stop 与 StopFailure hooks 均未执行
+
+场景: context_overflow 完成标记
+  测试:
+    过滤: test_context_overflow_failure_marker
+    层级: 单元
+  假设 恢复链最终失败
+  当 事件流终结
+  那么 末尾存在 TurnCompleted 且 failure 为 `context_overflow`
+
+场景: 恢复链臂发反应式诊断事件
+  测试:
+    过滤: test_recovery_arms_emit_reactive_diagnostics
+    层级: 单元
+  假设 恢复链中压缩失败或恢复后重试仍溢出
+  当 对应臂收束
+  那么 发出 compaction_failed 形状诊断事件且 reason 前缀为 `reactive_`
+
+场景: RequestTooLarge 三家文案类型化
+  测试:
+    过滤: test_request_too_large_typed_reduction
+    层级: 单元
+  假设 输入分别为 Anthropic 413 文案、OpenAI 请求体超限文案、
+    第三家同义 400 文案
+  当 reduce.rs 归约
+  那么 三者均产出 RequestTooLarge 变体且非形合输入保持原样
+
+场景: 媒体超限先剥离图片重试
+  测试:
+    过滤: test_media_overflow_strips_images_then_retries
+    层级: 单元
+  假设 主请求含图片 parts 且返回 RequestTooLarge
+  当 错误臂处理
+  那么 剥离全部图片后重发且重发请求不含图片 parts，
+    消息存储中图片 parts 原样保留（请求视图投影不改写存储）
+
+场景: 熔断开启后跳过恢复臂
+  测试:
+    过滤: test_breaker_open_skips_recovery_arm
+    层级: 单元
+  假设 auto_compact_failures 已达上限且熔断开启
+  当 主请求返回类型化溢出错误
+  那么 不尝试任何恢复动作，回合直接以 `context_overflow` 收束
+
+场景: 剥离后仍溢出升级整会话压缩
+  测试:
+    过滤: test_media_stripped_retry_still_overflow_compacts
+    层级: 单元
+  假设 剥离图片后的重发仍返回溢出错误
+  当 错误臂继续处理
+  那么 执行一次整会话压缩重发且不再有第三类恢复动作
+
+场景: 恢复失败计入 auto 熔断
+  测试:
+    过滤: test_recovery_failure_counts_into_auto_breaker
+    层级: 单元
+  假设 auto_compact_failures 当前为 MAX_AUTO_COMPACTION_FAILURES 减一
+  当 恢复链失败
+  那么 计数达上限且发出既有 breaker notice
+
+场景: 恢复成功清零熔断计数
+  测试:
+    过滤: test_recovery_success_resets_breaker_counter
+    层级: 单元
+  假设 auto_compact_failures 大于零且恢复链成功
+  当 重试请求成功
+  那么 计数归零且 breaker notice 旗标复位
+
+场景: 新变体枚举进永久性错误谓词
+  测试:
+    过滤: test_new_error_variants_in_permanent_predicate
+    层级: 单元
+  假设 is_permanent_client_error 判定表
+  当 分别输入 RequestTooLarge 与 PromptTooLong
+  那么 两者判定结果一致且判定表测试含两行新断言
+
+场景: 恢复压缩保持角色结构
+  测试:
+    过滤: test_recovery_preserves_role_structure
+    层级: 单元
+  假设 恢复触发整会话压缩且触发预截断
+  当 生成摘要请求
+  那么 消息数组保持逐条 role 结构、无拼接平文本（027 F1 同款纪律）
+
+场景: 恢复臂不安装于 subagent
+  测试:
+    过滤: test_recovery_arm_absent_in_subagent
+    层级: 单元
+  假设 子代理 loop 使用 truncating compactor（subagent/mod.rs 装配现状）
+  当 子代理主请求返回 PromptTooLong
+  那么 错误按现状直返且不触发整会话压缩
+
+<!-- 来源: shadow-199-partial-compact-pivot -->
+### Rule: shadow-199-partial-compact-pivot — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: select 子命令打开枢轴选择器
+  测试:
+    过滤: test_compact_select_opens_pivot_picker
+    层级: 单元
+  假设 存活消息数大于等于 2
+  当 提交 "/compact select"
+  那么 进入枢轴选择器且不触发压缩
+
+场景: 选择器行携带 seq 与预览
+  测试:
+    过滤: test_picker_rows_carry_seq_and_preview
+    层级: 单元
+  假设 选择器已打开
+  当 渲染行列表
+  那么 每行含 `seq`、角色标记与截断首行（`RewindPickerRow` 行模型、`selected_seq`
+    读回），且按时间正序
+
+场景: Esc 取消无状态变更
+  测试:
+    过滤: test_picker_esc_cancels_without_state_change
+    层级: 单元
+  假设 选择器已打开
+  当 按 Esc
+  那么 关闭选择器、消息存储与 rollout 均无变更
+
+场景: from 方向压缩枢轴之后
+  测试:
+    过滤: test_partial_from_compacts_after_pivot
+    层级: 单元
+  假设 选定枢轴 seq 并选 `from` 方向
+  当 压缩完成
+  那么 seq≤pivot 的消息原样保留且其后的消息被摘要替换
+
+场景: up_to 方向压缩枢轴之前
+  测试:
+    过滤: test_partial_up_to_compacts_before_pivot
+    层级: 单元
+  假设 选定枢轴 seq 并选 `up_to` 方向
+  当 压缩完成
+  那么 seq>pivot 的消息原样保留且其前（含枢轴）被摘要替换
+
+场景: up_to 剥除保留段旧边界
+  测试:
+    过滤: test_up_to_strips_stale_boundaries_from_kept
+    层级: 单元
+  假设 保留段内存在旧 Compaction 事件
+  当 up_to 完成重建
+  那么 保留段不含旧边界/旧摘要且反向扫描定位到新摘要
+
+场景: from 的 kept 前缀请求字节不变
+  测试:
+    过滤: test_from_request_prefix_bytes_unchanged
+    层级: 单元
+  假设 选定 from 方向
+  当 构造摘要请求
+  那么 请求中 kept 前缀部分与压缩前请求的对应前缀逐字节一致
+
+场景: wire v16 持久化与旧文件迁移
+  测试:
+    过滤: test_partial_wire_v16_persists_and_migrates
+    层级: 单元
+  假设 分别写入 mode=from 与 mode=up_to 的 v16 会话文件，
+    并加载一份无 mode 字段的 v15 旧文件
+  当 读取
+  那么 v16 两形完整读回且旧文件以 mode="full" 缺省读出
+
+场景: resume 重建 from 形
+  测试:
+    过滤: test_resume_reconstruct_from_mode
+    层级: 单元
+  假设 会话文件含 mode=from 的 Compaction 事件
+  当 reconstruct_messages
+  那么 产出「seq≤pivot 原样消息 + 摘要标记」且首消息 role 为 user
+
+场景: resume 重建 up_to 形
+  测试:
+    过滤: test_resume_reconstruct_up_to_mode_user_first
+    层级: 单元
+  假设 会话文件含 mode=up_to 的 Compaction 事件
+  当 reconstruct_messages
+  那么 产出「摘要标记在前 + seq>pivot 保留段」且首消息 role 为 user
+
+场景: partial 应用压缩后文件恢复
+  测试:
+    过滤: test_partial_runs_post_compact_restore
+    层级: 单元
+  假设 partial 压缩完成且存在可恢复文件状态
+  当 应用压缩结果
+  那么 restore_messages 产出恢复段且计入 head_len（manual 同权口径）
+
+场景: 枢轴位于端点被拒绝
+  测试:
+    过滤: test_pivot_at_end_rejected
+    层级: 单元
+  假设 选定枢轴使某一方向无消息可压缩
+  当 确认方向
+  那么 报错呈现、无压缩执行、无事件写入
+
+场景: 压缩失败原子回退
+  测试:
+    过滤: test_partial_failure_atomic_no_events
+    层级: 单元
+  假设 摘要生成走 `LlmSummaryGenerator` 同构路径且持续失败至
+    `MAX_SUMMARY_ATTEMPTS` 耗尽（`drop_ptl_gap` 逐条丢头）
+  当 partial 流程收束
+  那么 rollout 无新增事件、消息存储不变、错误上抛呈现
+
+场景: 方向 prompt 资产单源装配
+  测试:
+    过滤: test_partial_prompt_assets_single_source
+    层级: 守卫
+  假设 `partial-compact-from.md` 与 `partial-compact-up-to.md` 两资产文件
+  当 构造两方向摘要请求
+  那么 经 include_str! 单源装配、方向模板结构完整且零内联模型可见字面量
+
+场景: 完成后关闭选择器且不折叠时间线
+  测试:
+    过滤: test_partial_completion_closes_picker_with_notice
+    层级: 单元
+  假设 partial 压缩成功
+  当 呈现收束
+  那么 选择器关闭、timeline 不折叠且在枢轴对应位置插入摘要 notice 块
+
+场景: 边界消费者枚举完备且 mode 感知
+  测试:
+    过滤: test_boundary_consumers_enumerated_mode_aware
+    层级: 单元
+  假设 mode=from 的 Compaction 事件存在
+  当 枚举边界消费者（resume 重建、TUI 呈现、066 fork 投影、194 facts sidecar、
+    audit 投影）
+  那么 每一消费者存在 mode 感知处理路径且守卫测试钉枚举完备
+  <!-- lint-ack: verification-metadata-suggestion — 守卫为结构化枚举断言（消费者清单与 mode 分支存在性），内存级断言无真实外部 I/O 写入 -->
+
+<!-- 来源: shadow-200-context-collapse -->
+### Rule: shadow-200-context-collapse — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: span 资格要求回合组完整且老化
+  测试:
+    过滤: test_span_eligibility_requires_completed_rounds_and_age
+    层级: 单元
+  假设 存在含未收束 tool_result 的段、以及尾后不足 2 个回合组的新段
+  当 评估 staging 资格
+  那么 两者均不入资格集，仅完整且老化的回合组段构成 span
+
+场景: span 永不跨越最近保留区
+  测试:
+    过滤: test_spans_never_cross_recent_keep_region
+    层级: 单元
+  假设 keep_region 边界内存在老化回合组
+  当 评估 staging 资格
+  那么 边界内消息不进入任何 span
+
+场景: staging 在回合边界同步生成摘要
+  测试:
+    过滤: test_staged_summary_computed_at_turn_boundary
+    层级: 单元
+  假设 回合收束时存在资格 span 且估算过 collapse_stage_tokens
+  当 回合边界处理
+  那么 collapse store 新增该 span 的 summary 且无后台任务创建
+
+场景: 重复边界不重复 stage 同一区间
+  测试:
+    过滤: test_repeated_boundaries_stage_span_once
+    层级: 单元
+  假设 同一资格 span 连续经历 3 个回合边界
+  当 每个边界执行 staging 评估
+  那么 store 中该区间仅 1 份 span、摘要请求仅发起 1 次且 savings 按区间计 1 次
+    （[2026-09-25 AG-4] 原实现 3 边界产出 3 份重复 span）
+
+场景: 手动压缩重置 collapse store
+  测试:
+    过滤: test_manual_compact_resets_collapse_store
+    层级: 单元
+  假设 store 存在 staged span 且执行手动 `/compact`（`compact_session`）
+  当 会话以压缩结果重建
+  那么 collapse store 清空、派生计量（usage_anchor/request_cache/rebuild_head_len）
+    经单一收尾 helper 丢弃，下一请求视图无陈旧 span（与 `clear_session` 同型；
+    [2026-09-25 AG-3] 原路径漏 clear 致静默丢内容或投影越界 panic）
+
+场景: 收缩 drain 失效头边界与锚（2026-09-26 修订）
+  测试:
+    过滤: test_collapse_drain_invalidates_rebuild_head_bound
+    层级: 单元
+  假设 `rebuild_head_len` 已记录且 store 存在 staged span
+  当 `collapse_drain` 以 marker 整体替换收缩 store
+  那么 头边界失效为 None、`usage_anchor` 丢弃、store 无陈旧 span（微压缩不再接受
+    陈旧边界错分 drain 后形状；None 清场臂与 `clear_session`/`restore_messages`
+    同型）
+
+场景: 原地增删平移 span 坐标
+  测试:
+    过滤: test_in_place_mutation_shifts_span_coordinates
+    层级: 单元
+  假设 store 存在 staged span 且回合开头发生角色交替 filler 插入（右移 k）
+    或孤儿 tool_call 删除（左移 k）
+  当 位移经单点上报
+  那么 全部 span 坐标随动平移、跨变更点 span 裁边，投影替换区间与原内容对齐
+    （[2026-09-25 AG-5] 原实现不维护坐标致 marker 错位静默换错内容）
+
+场景: 投影跳过越界 span 并留诊断
+  测试:
+    过滤: test_projection_skips_out_of_range_span_with_diagnostic
+    层级: 单元
+  假设 store 存在坐标越过当前消息数的失效 span
+  当 构建请求视图
+  那么 该 span 被跳过且留诊断，请求构建不 panic（[2026-09-25 AG-3 防御臂]）
+
+场景: 投影不改写存储与时间线
+  测试:
+    过滤: test_collapse_projection_leaves_storage_untouched
+    层级: 单元
+  假设 collapse store 存在已就绪 span
+  当 构建请求视图
+  那么 请求中 span 被摘要消息替换而消息存储与事件序列逐条不变
+
+场景: 投影计入预算估算
+  测试:
+    过滤: test_projection_counts_into_token_budget
+    层级: 单元
+  假设 span 已被投影为摘要
+  当 计算 head_len 与双帽预算
+  那么 估算基于投影后数组且摘要计入阈值
+
+场景: 真实溢出触发一次性 drain
+  测试:
+    过滤: test_real_ptl_drains_staged_spans_once
+    层级: 单元
+  假设 主请求返回类型化 PromptTooLong 且 store 存在 staged span
+  当 错误臂前置触发点处理
+  那么 全部 staged span 在存储内替换为摘要并重发，同回合第二次溢出不再 drain
+
+场景: drain 不新增 rollout 事件
+  测试:
+    过滤: test_drain_adds_no_rollout_events
+    层级: 单元
+  假设 drain 已执行
+  当 检查事件流
+  那么 drain 步骤本身零新增事件（后续回合事件照常）
+
+场景: drain 不足落恢复臂
+  测试:
+    过滤: test_drain_insufficient_falls_through_to_recovery
+    层级: 单元
+  假设 drain 后重发仍返回溢出
+  当 错误臂继续处理
+  那么 进入 198 整会话压缩恢复且不重复 drain
+
+场景: 投影断裂经既有机器可观测
+  测试:
+    过滤: test_projection_break_emits_cache_break_alert
+    层级: 单元
+  假设 某 span 首次被投影替换
+  当 请求前缀变化被既有探测面观察到
+  那么 产出 020 cache_break alert 且后续回合不再重复该 span 的断裂
+
+场景: collapse_model 单源配置
+  测试:
+    过滤: test_collapse_model_config_single_source
+    层级: 守卫
+  假设 配置含 compaction.collapse_model 与缺省两形态
+  当 构造 span 摘要请求
+  那么 模型分别取配置值与主模型单源注入，且全库无硬编码模型名字面量
+
+场景: span 摘要连败局部熔断
+  测试:
+    过滤: test_span_summary_failure_local_breaker
+    层级: 单元
+  假设 同一资格评估点连续 3 次 span 摘要失败
+  当 第四次评估到达
+  那么 停止 staging 且 span 保留原文；一次成功即清零计数
+
+场景: 重启丢失塌缩回退自动压缩
+  测试:
+    过滤: test_collapse_store_ephemeral_on_restart
+    层级: 单元
+  假设 会话重启重建 loop
+  当 检查 collapse store
+  那么 store 为空且后续压力由 027 auto-compact 兜底
+
+场景: subagent 不启用塌缩
+  测试:
+    过滤: test_collapse_disabled_in_subagent
+    层级: 单元
+  假设 子代理 loop（truncating compactor 装配）
+  当 回合边界处理
+  那么 无 staging 执行且 store 不存在
+
+场景: 塌缩不改时间线渲染
+  测试:
+    过滤: test_tui_timeline_unchanged_with_staged_collapse
+    层级: 单元
+  假设 collapse store 存在已就绪 span
+  当 渲染时间线
+  那么 TUI 零改动：渲染输出与无 staged 基线一致（塌缩指示器等呈现面不变，
+    塌缩仅作用于模型可见面）
+
+场景: anchor 计入 stage savings（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_projected_tokens_counts_stage_savings_with_anchor
+    层级: 单元
+  当 stage 落账后带 usage_anchor 的下一回合计算 projected_used_tokens
+  那么 估算减去该 stage 的 savings（与无 anchor 路径同式，触发点不前移）
+
+<!-- 来源: shadow-201-post-compact-isolation-audit -->
+### Rule: shadow-201-post-compact-isolation-audit — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 子代理压缩器实例独立
+  测试:
+    过滤: test_subagent_compact_uses_own_compactor
+    层级: 单元
+  假设 子代理 loop 经既有装配点创建
+  当 触发子代理压缩
+  那么 使用的是子代理自有 Compactor 实例且主线程 compactor 状态零变更
+
+场景: 审计清单完备且逐面有结论
+  测试:
+    过滤: test_audited_surfaces_inventory_complete
+    层级: 单元
+  假设 AUDITED_SHARED_SURFACES 常量与审计报告并存
+  当 交叉核对
+  那么 清单非空且每个面在报告中恰有一条三态结论映射
+
+场景: 主线程重置面恰为枚举集
+  测试:
+    过滤: test_main_compact_resets_only_enumerated_state
+    层级: 单元
+  假设 主线程 compact 执行且 `MAIN_COMPACT_RESET_SURFACES` 清单已定义
+  当 对比重置前后状态面
+  那么 发生重置的状态面集合与 `MAIN_COMPACT_RESET_SURFACES` 相等（不多不少）
+
+场景: 检测函数可检出共享态污染
+  测试:
+    过滤: test_guard_detects_shared_state_touch
+    层级: 守卫
+  假设 人为构造一个会被子代理压缩改写的共享观察面
+  当 运行审计辅助断言
+  那么 检测函数报告该面污染（非恒过）
+
+场景: 审计报告逐面给出结论与证据
+  测试:
+    过滤: test_audit_report_lists_verdict_per_surface
+    层级: 单元
+  假设 审计报告文件 `doc/reference/post-compact-isolation-audit.md` 已生成
+  当 解析报告
+  那么 每个清单面结论为 `immune`/`shared-safe`/`shared-risk` 之一且至少一条
+    file:line 证据行
+
+场景: 清单缺面使交叉核对失败
+  测试:
+    过滤: test_inventory_gap_fails_crosscheck
+    层级: 单元
+  假设 审计报告缺少某个清单面的结论条目
+  当 执行清单与报告的交叉核对
+  那么 核对失败并指名缺失面（非通过）
+
+场景: 共享压缩器误装配被守卫检出
+  测试:
+    过滤: test_guard_fails_on_shared_compactor_wiring
+    层级: 守卫
+  假设 人为将主线程 compactor 实例装配给子代理 loop
+  当 运行子代理压缩器独立性守卫
+  那么 守卫失败并报告装配点
+
+场景: shared-risk 面附带处置
+  测试:
+    过滤: test_shared_risk_findings_have_remediation
+    层级: 单元
+  假设 报告中存在结论为 `shared-risk` 的面
+  当 解析报告
+  那么 每个该面存在处置小节且不引用全局锁方案
+
+<!-- 来源: shadow-206-minimal-prompt-and-tools -->
+### Rule: shadow-206-minimal-prompt-and-tools — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: Minimal 组合点输出三件套
+  测试:
+    过滤: test_minimal_prompt_composition_three_parts
+    层级: 单元
+  假设 Minimal 剖面下调用 apply_project_instructions_with_globals
+  当 系统提示词组合完成
+  那么 输出含 baseline-minimal 身份句、含 CWD 行与 Date 行、不含项目上下文/记忆/技能/代理四层文本
+
+场景: Minimal 下发现器零调用
+  测试:
+    过滤: test_minimal_skips_all_discoverers
+    层级: 单元
+  假设 Minimal 剖面且项目夹具含 .shadow 指令/技能/代理/记忆文件
+  当 会话装配完成
+  那么 InstructionLoader、SkillLoader、AgentLoader、memory resolver 零调用且提示词零发现层文本
+
+场景: Minimal 环境收集零调用（2026-09-26 新增，同日复审诚实化）
+  测试:
+    过滤: test_minimal_compose_skips_environment_collection
+    层级: 单元
+  假设 Minimal 剖面下组合会话系统提示词
+  当 组合执行完成
+  那么 组合函数结构钉定为：剖面判定最先、Minimal 臂只取工具上下文 cwd 与
+  冻结日期槽两件廉价事实、`frozen_prompt_context` 快照调用仅在 Full 臂——
+  零调用承诺由该形状承载（源码结构守卫不数运行期调用次数，形状即零调用
+  的成立方式）；CWD/Date 尾行照常在场（Full 剖面收集时序不变）
+
+场景: Minimal 下 LazyTracker 不创建
+  测试:
+    过滤: test_minimal_does_not_enable_lazy_instructions
+    层级: 单元
+  假设 Minimal 剖面且项目为 trusted
+  当 会话装配完成
+  那么 enable_lazy_instructions 零调用
+
+场景: baseline-minimal 资产单源
+  测试:
+    过滤: test_baseline_minimal_asset_is_included_str_single_source
+    层级: 守卫
+  假设 crates/shadow-core/src/prompt/assets/baseline-minimal.md 存在
+  当 编译期 include_str! 引用检查执行
+  那么 资产经 include_str! 单源引用且内容含身份句与安全策略段、不含 emoji
+
+场景: 全部内建工具 search_hint 非空单行
+  测试:
+    过滤: test_all_builtin_tools_have_single_line_search_hint
+    层级: 单元
+  假设 工具注册表全集
+  当 穷举每个内建工具调用 search_hint
+  那么 返回非空且不含换行的单行文本
+
+场景: Minimal 工具 schema 用单行描述
+  测试:
+    过滤: test_minimal_tool_schema_uses_search_hint
+    层级: 单元
+  假设 Minimal 剖面下构建 provider 请求工具定义
+  当 读取 bash 工具的 schema description
+  那么 值等于该工具 search_hint 且短于完整 prompt
+
+场景: Minimal 工具清单收窄为六核心件
+  测试:
+    过滤: test_minimal_tool_registry_narrows_to_six_core
+    层级: 单元
+  假设 Minimal 剖面下装配工具注册表
+  当 列出全部已注册工具
+  那么 集合恰为 bash/read/edit/write/glob/grep 六件且不含 task/ls/apply_patch/ssh/TaskCreate/TaskUpdate/TaskGet/TaskList/web_search/web_fetch
+
+场景: Minimal 下三许可模式 ask/allow/never 语义不变
+  测试:
+    过滤: test_minimal_permissions_pipeline_intact
+    层级: 单元
+  假设 Minimal 剖面会话分别在 ask/allow/never 三模式下提交同一条需审批的 bash 命令
+  当 execpolicy 三层判定执行
+  那么 ask 弹审批对话框、allow 自动放行、never 直接拒绝且判定结果与 Full 剖面一致、状态栏 label 照常显示
+
+场景: Minimal 注入器旁路零产出
+  测试:
+    过滤: test_minimal_injectors_bypassed
+    层级: 单元
+  假设 Minimal 剖面会话装配完成且模型连续多回合成功调用任务工具族以外的工具
+  当 全部回合边界事件流收集完成
+  那么 任务状态提醒（174 提醒边界）零产出且提醒边界未安装
+
+场景: Minimal 下不可派生子代理
+  测试:
+    过滤: test_minimal_no_subagent_derivation
+    层级: 单元
+  假设 Minimal 会话模型发起 task 工具调用
+  当 dispatch 执行
+  那么 报未知工具错误且零子代理进程 spawn
+
+场景: Minimal 下调用被排除的工具报未知工具错误
+  测试:
+    过滤: test_minimal_excluded_tool_errors_as_unknown
+    层级: 单元
+  假设 Minimal 会话工具清单已收窄为六核心件
+  当 模型发起 web_fetch 工具调用
+  那么 返回未知工具错误且不产生任何执行副作用
+
+场景: Full 剖面三面输出逐字节不变
+  测试:
+    过滤: test_full_profile_prompt_and_tools_byte_identical
+    层级: 单元
+  假设 同一项目夹具以 Full 剖面装配
+  当 对比组合点输出、工具清单、工具 schema description 与现状基线快照
+  那么 三面均逐字节相同
+  <!-- lint-ack: verification-metadata-suggestion — 纯内存装配 golden 对比，替身不适用 -->
+<!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，装配面行为无需 Rule 提升面 -->
+
+场景: run resume 装配折叠会话头剖面单源
+  测试:
+    过滤: test_run_resume_effective_profile_follows_header
+    层级: 单元
+  假设 run 模式以与头部相反的 launch 剖面恢复既有会话
+  当 装配剖面折叠执行
+  那么 resume 双向折叠头剖面、fresh 折叠 launch 剖面、header 不可读延后 launch 剖面
+
+场景: 扩展同名任务工具不安装提醒边界
+  测试:
+    过滤: test_minimal_task_boundary_ignores_extension_namesake
+    层级: 单元
+  假设 Minimal 注册表经扩展通道注册名为 TaskCreate 的非内建工具且磁盘残留含未完成项的任务库
+  当 连续多回合空闲边界事件流收集完成
+  那么 任务提醒零产出且 Full 控制组同状态照常触发
+
+<!-- 来源: shadow-208-subagent-budget-harvest-result-fix -->
+### Rule: shadow-208-subagent-budget-harvest-result-fix — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: task 工具免受 orchestrator 外层超时截杀
+  测试:
+    过滤: test_self_bounded_tool_skips_outer_timeout
+    替身: stub_subagent_runner
+    层级: 单元
+  假设 TaskTool 定义 self_bounded=true 且 ctx.timeout 为 50ms
+  当 task 调用的子代理 stub 运行 200ms 完成
+  那么 结果 ok 且不产出 "tool timed out"
+
+场景: 普通工具外层超时原样
+  测试:
+    过滤: test_ask_gated_call_is_exempt_from_per_call_timeout
+    替身: stub_tool
+    层级: 单元
+  假设 非 self_bounded 工具在 ctx.timeout 内未完成
+  当 orchestrator 外层超时触发
+  那么 仍产出 "tool timed out"（既有行为回归，豁免不外溢）
+
+场景: 子代理整轮预算默认无界
+  测试:
+    过滤: test_subagent_run_unbounded_by_default
+    替身: scripted_provider
+    层级: 单元
+  假设 ChildBoundary 默认构造且 ctx.timeout 为 50ms
+  当 子代理 scripted 运行约 200ms 正常完成
+  那么 返回 ok 且不被 admission 派生预算在 50ms 附近切断
+
+场景: 父键与子代理预算解绑
+  测试:
+    过滤: test_parent_turn_timeout_no_longer_bounds_children
+    层级: unit
+  假设 SessionLimits turn_timeout=Some 而新键缺省
+  当 child_boundary_from 构造边界
+  那么 ChildBoundary turn_timeout 为 None 且父循环仍持父键值
+
+场景: 子代理上限新键接线
+  测试:
+    过滤: test_child_boundary_uses_subagent_timeout_key
+    层级: unit
+  假设 配置 [agent] subagent_turn_timeout_secs = 300
+  当 四入口装配解析 SessionLimits 并构造边界
+  那么 ChildBoundary turn_timeout 为 300s 且 SDK harness 同源
+
+场景: 新键 0 值显式无界
+  测试:
+    过滤: test_subagent_turn_timeout_zero_is_unbounded
+    层级: unit
+  假设 配置 [agent] subagent_turn_timeout_secs = 0 或缺省
+  当 resolver 解析
+  那么 SessionLimits subagent_turn_timeout 为 None
+
+场景: 排队限时独立快失败
+  测试:
+    过滤: test_queue_time_counts_toward_timeout
+    层级: 单元
+  假设 并发闸被占满且排队超过 admission 派生限时
+  当 新 spawn 入队
+  那么 快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（修订：原「排队计时入运行预算」语义废止）
+
+场景: 首轮内部超时收割
+  测试:
+    过滤: test_internal_timeout_harvests_partial_events
+    替身: scripted_provider
+    层级: 单元
+  假设 子代理边界 turn_timeout=200ms 且 scripted 子循环先产出工具事件与 TurnUsage 再超时
+  当 run_child 返回 Err
+  那么 events 含已产出的工作事件与 TurnUsage、usage 聚合 rounds 大于 0、Error 与 TurnCompleted{failure} 留存、stop(ok:false) 存在
+
+场景: 后续轮 deadline 内部重装收割
+  测试:
+    过滤: test_later_turn_deadline_harvests
+    替身: scripted_provider
+    层级: 单元
+  假设 max_turns=2 且绝对 deadline 在第二轮中途耗尽
+  当 第二轮经子循环内部 turn_timeout 超时
+  那么 超时走子循环终局化段（TurnCompleted{failure:interrupted} 落事件流）、第一轮事件保留、收割集 rounds 大于 0、无外部 future drop
+
+场景: 通用错误臂收割
+  测试:
+    过滤: test_generic_error_harvests_partial_events
+    层级: 单元
+  假设 scripted provider 在产出工具事件后返回错误
+  当 run_child 落入通用 Err 臂
+  那么 已产出事件收割进 events 且 usage 聚合 rounds 大于 0、仍返回 Failed
+
+场景: 187 中断收割回归
+  测试:
+    过滤: test_interrupt_harvests_partial_subagent_events
+    层级: 单元
+  假设 子代理运行中被父回合中断
+  当 父循环收割
+  那么 已产出子事件落盘且 SubagentStop{ok:false} 存在（原语义原样）
+
+场景: 中断收割归因回归
+  测试:
+    过滤: test_interrupt_harvest_attribution_complete
+    层级: 单元
+  假设 收割尾部事件
+  当 归因字段核对
+  那么 每事件携带 origin 记录（原语义原样）
+
+场景: 文本优先——载荷击穿后报告存活
+  测试:
+    过滤: test_text_survives_payload_exhaustion
+    层级: 单元
+  假设 事件流含超载荷面预算的大 ToolResult::Inline 与其后的报告 TextDelta
+  当 文本投影计费执行（`cap_events` 两遍形态经 105/215 二次修订演进为零拷贝投影）
+  那么 报告文本完整存活于最终文本、记录面保存全量载荷、二者互不挤占
+
+场景: 放大后的报告预算容纳长报告
+  测试:
+    过滤: test_report_budget_enlarged_survives_long_report
+    层级: 单元
+  假设 子代理产出约 7000 token 的最终报告文本
+  当 文本预算计费
+  那么 报告全量存活且不含截断标记
+
+场景: 截断标记注入面同源
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
+  假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
+  当 注入投影计费与标记追加执行
+  那么 注入报告以截断标记结尾且记录面事件流保存全量文本
+
+场景: 载荷面 1000 token 上限不放大
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
+  假设 无文本事件、仅大 ToolResult::Inline 载荷
+  当 独立回落预算计费
+  那么 记录面保存全量载荷文本且回落产物仍在 RESULT_TOKEN_CAP 预算内
+
+场景: 纯 tool 轮回落回归
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
+  假设 子代理仅产出工具载荷无文本
+  当 聚合回落执行
+  那么 最终文本来自已计费事件聚合且独立预算（原语义原样）
+
+场景: 字节单次计费回归
+  测试:
+    过滤: test_result_budget_charges_bytes_once
+    层级: 单元
+  假设 同一文本经报告投影计费
+  当 预算核对
+  那么 单次计费恰扣一次且报告完整保留原文本（原语义原样）
+
+场景: 最终文本派生回归
+  测试:
+    过滤: test_final_text_derived_from_capped_events_not_double_charged
+    层级: 单元
+  假设 文本轮完成
+  当 最终文本从文本投影派生
+  那么 不重读 child.messages 且不二次计费（原语义原样）
+
+场景: CJK 加权回归
+  测试:
+    过滤: test_cjk_result_budget_weighted
+    层级: 单元
+  假设 纯 CJK 文本结果
+  当 fit_tokens 计费
+  那么 按一字一 token 加权（原语义原样）
+
+场景: 拉丁文本预算回归
+  测试:
+    过滤: test_latin_result_budget_unchanged
+    层级: 单元
+  假设 纯拉丁文本结果
+  当 预算计费
+  那么 计费权重与既有基线一致（原语义原样，文本面上限按 208 修订为准）
+
+场景: 预算在文本投影单点计费
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
+  假设 run_child 持有共享 TailBudgets（215 二次修订：零拷贝文本投影逐轮计费）
+  当 扫描生产代码的计费调用面
+  那么 投影计费点恰一处、零拷贝擦除原语定义恰一处且发射锚无计费（二次计费面结构性排除）
+<!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景与 105/187/206 既有修复合约结构一致，无 Rule 提升面 -->
+
+<!-- 来源: shadow-209-subagent-review-fixes -->
+### Rule: shadow-209-subagent-review-fixes — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 队列预算在下溢时仍有界
+  测试:
+    过滤: test_queue_budget_bounded_under_admission_grace
+    替身: scripted_provider
+    层级: 单元
+  假设 ctx timeout 为 500ms（低于 1s 准入宽限）且并发闸被前两名占满
+  当 第三名 spawn 入队
+  那么 在有界时间内快失败带 stop(ok:false) 记录且无 start 记录（不悬挂、不无界等待）
+
+场景: 排队限时独立快失败
+  测试:
+    过滤: test_queue_time_counts_toward_timeout
+    层级: 单元
+  假设 并发闸被占满且排队超过 admission 派生限时
+  当 新 spawn 入队
+  那么 快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（208 语义回归）
+
+场景: 子代理整轮预算默认无界
+  测试:
+    过滤: test_subagent_run_unbounded_by_default
+    替身: scripted_provider
+    层级: 单元
+  假设 ChildBoundary 默认构造且 ctx.timeout 高于宽限
+  当 子代理运行超过 admission 派生预算完成
+  那么 返回 ok（208 语义回归，F1 不改运行预算面）
+
+场景: 截断标记每次委派至多一次
+  测试:
+    过滤: test_text_truncation_marker_placed_once_per_delegation
+    层级: 单元
+  假设 首轮文本超文本预算耗尽、后续轮再产文本
+  当 两轮文本投影计费执行
+  那么 标记恰出现一次且落首个截断轮的报告尾部、后续轮文本被清空且不含第二个标记
+
+场景: 标记注入面同源
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
+  假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
+  当 文本投影计费与标记追加执行
+  那么 注入报告携带同一标记字节且恰一次且记录面保存全量文本（208 语义回归 + 215 记录面全量 + F3 唯一性）
+
+场景: 报告面文本预算截断
+  测试:
+    过滤: test_event_text_capped_to_result_budget
+    层级: 单元
+  假设 文本超预算耗尽后再入后续轮文本
+  当 文本投影计费执行
+  那么 报告截断至预算加唯一标记、后续轮清空且无第二标记（按 F3 修订；215 二次修订后裁剪仅在注入投影、记录面全量）
+
+场景: 文本优先——载荷击穿后报告存活
+  测试:
+    过滤: test_text_survives_payload_exhaustion
+    层级: 单元
+  假设 事件流含超载荷预算的大 ToolResult 与其后的报告 TextDelta
+  当 文本投影计费执行
+  那么 报告完整存活、记录面保存全量载荷、互不挤占（208 语义回归 + 215 二次修订）
+
+场景: 载荷面 1000 token 上限不放大
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
+  假设 纯 tool 轮大载荷
+  当 独立回落预算计费
+  那么 记录面保存全量载荷文本且回落产物在 RESULT_TOKEN_CAP 预算内（208 语义回归 + 215 记录面全量）
+
+场景: 放大后的报告预算容纳长报告
+  测试:
+    过滤: test_report_budget_enlarged_survives_long_report
+    层级: 单元
+  假设 约 7000 token 的最终报告
+  当 文本预算计费
+  那么 报告全量存活且不含标记（208 语义回归）
+
+场景: 首轮内部超时收割
+  测试:
+    过滤: test_internal_timeout_harvests_partial_events
+    替身: scripted_provider
+    层级: 单元
+  假设 子代理边界 turn_timeout 武装且子循环先产出事件再超时
+  当 run_child 返回 Err
+  那么 已产出事件收割、usage rounds 大于 0（208 语义回归，失败原因由记录面全量承载）
+
+场景: 后续轮 deadline 内部重装收割
+  测试:
+    过滤: test_later_turn_deadline_harvests
+    替身: scripted_provider
+    层级: 单元
+  假设 max_turns=2 且绝对 deadline 在第二轮中途耗尽
+  当 第二轮经子循环内部超时
+  那么 终局化段完整、第一轮事件保留、rounds 大于 0（208 语义回归）
+
+场景: 通用错误臂收割
+  测试:
+    过滤: test_generic_error_harvests_partial_events
+    层级: 单元
+  假设 子代理产出事件后返回错误
+  当 run_child 落入通用 Err 臂
+  那么 事件收割进 events 且 rounds 大于 0、仍返回 Failed（208 语义回归）
+<!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景，与 105/187/206/208 既有修复合约结构一致，无 Rule 提升面 -->
+<!-- lint-ack: decision-coverage — F4/F5 的载荷保底与 reasoning 计费面经 215 二次修订废止（记录面全量承接其保护对象），废止决策按历史保留、其场景随机制一并退役 -->
+
+<!-- 来源: shadow-215-subagent-record-full-injection-bounded -->
+### Rule: shadow-215-subagent-record-full-injection-bounded — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 记录面参数全量
+  测试:
+    过滤: test_payload_exhaustion_keeps_arguments_full
+    层级: 单元
+  假设 子代理首轮产出超载荷预算的大结果、其后轮请求 bash 工具调用
+  当 载荷钱包耗尽后的轮次产出事件
+  那么 记录面事件流中其后每条 ToolCall `arguments` 与发射逐字节一致且不为 null
+
+场景: 记录面结果文本全量
+  测试:
+    过滤: test_payload_exhaustion_keeps_arguments_full
+    层级: 单元
+  假设 同一超载荷预算运行
+  当 载荷钱包耗尽后产出 ToolResult
+  那么 记录面事件流中 Inline 文本全量保留且不为空串
+
+场景: 注入报告有界且带标记
+  测试:
+    过滤: test_truncation_marker_report_sourced_records_full
+    层级: 单元
+  假设 文本超出 SUBAGENT_TEXT_TOKEN_CAP
+  当 文本投影计费与标记追加执行
+  那么 注入报告以截断标记结尾且 `capped_final_text` 与标记逐字节同源且记录面保存全量文本
+
+场景: 预算内双面一致回归
+  测试:
+    过滤: test_final_text_derived_from_capped_events_not_double_charged
+    层级: 单元
+  假设 子代理文本在文本预算内
+  当 文本投影计费执行
+  那么 记录面文本与注入报告逐字节一致且无截断标记
+
+场景: 预算在文本投影单点计费
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
+  假设 run_child 持有共享 TailBudgets（二次修订：零拷贝文本投影）
+  当 扫描生产代码的计费调用面
+  那么 投影计费点恰一处、零拷贝擦除原语定义恰一处且 `charge_tail_budgets` 不复存在
+
+场景: 发射锚计费面结构性移除
+  测试:
+    过滤: test_tail_budget_charge_is_single_sited
+    层级: 单元
+  假设 `emit_event` 发射锚生产源码
+  当 扫描发射锚路径
+  那么 `with_tail_budgets` 与 `tail_budgets` 字段在生产源码零匹配且父循环无裁剪分支
+
+场景: 工具载荷回落面上限不放大
+  测试:
+    过滤: test_payload_budget_still_caps_1000
+    层级: 单元
+  假设 无文本事件、仅大 ToolResult::Inline 载荷
+  当 回落聚合执行
+  那么 记录面保存全量载荷文本且回落产物仍在 RESULT_TOKEN_CAP 预算内
+
+场景: 纯 tool 轮回落回归
+  测试:
+    过滤: test_tool_only_turn_final_survives_independent_budget
+    层级: 单元
+  假设 子代理仅产出工具载荷无文本
+  当 聚合回落执行
+  那么 最终文本来自独立预算聚合（原语义原样）
+
+<!-- lint-ack: error-path — 修复合约场景面即预算耗尽/超限异常路径与结构性守卫，无新增运行时错误分支面 -->
+<!-- lint-ack: verification-metadata-suggestion — 结构性场景以源码扫描为命中面（include_str 零匹配断言），非外部 I/O 行为 -->
+<!-- lint-ack: bdd-rule-grouping — 修复合约平铺场景与 105/187/206/208 既有修复合约结构一致，无 Rule 提升面 -->

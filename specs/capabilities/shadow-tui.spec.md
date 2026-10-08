@@ -1895,3 +1895,520 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
     finish 最后到达作为被断言的不变量，防 Vec::pop 倒放回归）
   并且 测试使用的临时项目目录随测试结束清理（RAII guard，
     不以裸 PID 键残留会话数据）
+
+<!-- 来源: shadow-212-tui-footer-narrow-multiline -->
+### Rule: shadow-212-tui-footer-narrow-multiline — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 宽屏单行逐字节不变
+  测试:
+    过滤: test_footer_wide_single_line_unchanged
+    层级: 单元
+  假设 120 列终端与满配状态（mode/effort/hint/model/ctx/turn/hit/tokens/branch 全有）
+  当 footer 渲染完成
+  那么 footer 恰 1 行且内容与现单行格式逐字节一致（含 3 空格 face gap 与 · 分隔）
+
+场景: 窄屏折行后全分段可见
+  测试:
+    过滤: test_footer_narrow_wraps_all_segments_visible
+    层级: 单元
+  假设 30 列终端与满配状态
+  当 footer 渲染完成
+  那么 mode、effort、hint、model·provider、ctx、turn、hit、tokens、branch 每段都出现在 footer 区域拼接文本中且 footer 多于 1 行
+
+场景: 折行不切碎分段
+  测试:
+    过滤: test_footer_wrap_keeps_segments_atomic
+    层级: 单元
+  假设 30 列终端与满配状态
+  当 footer 折行完成
+  那么 每个分段完整出现在恰好一行内（无分段跨行断裂）
+
+场景: 行首行尾无分隔符
+  测试:
+    过滤: test_footer_wrap_no_dangling_separator
+    层级: 单元
+  假设 15 列与 30 列终端
+  当 footer 折行完成
+  那么 每行 trim 后不以 "·" 开头也不以 "·" 结尾
+
+场景: 折行行宽不超终端宽
+  测试:
+    过滤: test_footer_lines_never_exceed_width
+    层级: 单元
+  假设 15/30/45/80/120 列采样终端
+  当 footer 折行完成
+  那么 每行显示宽度不大于终端宽
+
+场景: 折行保持分段顺序
+  测试:
+    过滤: test_footer_wrap_preserves_segment_order
+    层级: 单元
+  假设 30 列终端与满配状态
+  当 对比 120 列单行的分段顺序
+  那么 各分段首次出现顺序与单行序一致
+
+场景: 25 列以下 mode 不再消失
+  测试:
+    过滤: test_footer_mode_visible_below_old_floor
+    层级: 单元
+  假设 20 列终端与 ask 模式
+  当 footer 渲染完成
+  那么 mode 段可见（旧 MODE_FLOOR_WIDTH 25 之下仍显示）
+
+场景: 40 列以下全格式不再降档
+  测试:
+    过滤: test_footer_full_format_below_narrow_breakpoint
+    层级: 单元
+  假设 30 列终端且有 turn 事件
+  当 footer 渲染完成
+  那么 provider 后缀在 model 段内且 ctx 为一位小数形态（旧 NARROW_BREAKPOINT 40 之下不降档）
+
+场景: 80 列以下统计段不再消失
+  测试:
+    过滤: test_footer_stats_visible_below_standard_breakpoint
+    层级: 单元
+  假设 60 列终端与满配状态
+  当 footer 渲染完成
+  那么 turn、hit、tokens 三段可见（旧 STANDARD_BREAKPOINT 80 之下仍显示）
+
+场景: hint 全文不再降级
+  测试:
+    过滤: test_footer_hint_full_text_at_narrow
+    层级: 单元
+  假设 30 列终端且回合运行中
+  当 footer 渲染完成
+  那么 "esc to interrupt" 全文可见且无 "!" 单字降级形态
+
+场景: minimal 标记常驻不再让位
+  测试:
+    过滤: test_footer_minimal_marker_always_visible
+    层级: 单元
+  假设 20 列终端与 Minimal 剖面
+  当 footer 渲染完成
+  那么 minimal 标记可见（旧定价让位语义废除）
+
+场景: footer 增行时 content 面相应收缩
+  测试:
+    过滤: test_footer_extra_rows_shrink_content_pane
+    层级: 单元
+  假设 同一满配模型分别在 120 列与 30 列渲染
+  当 draw 完成
+  那么 两帧 content 面高度差等于两帧 footer 行数差
+
+场景: 极矮终端低位行裁剪不 panic
+  测试:
+    过滤: test_footer_extreme_short_frame_no_panic
+    层级: 单元
+  假设 20 列 × 5 行终端（退化面）
+  当 draw 完成
+  那么 渲染不 panic 且无残留警告
+
+场景: 空分段不产生空行
+  测试:
+    过滤: test_footer_no_empty_rows_when_segments_absent
+    层级: 单元
+  假设 idle 默认状态（无 hint、无 dreaming、无 branch）
+  当 30 列 footer 折行完成
+  那么 footer 行数等于实际折行数且无空白行
+
+场景: never 模式警示色跨折行保持
+  测试:
+    过滤: test_footer_never_mode_color_preserved
+    层级: 单元
+  假设 30 列终端与 never 模式
+  当 footer 折行完成
+  那么 mode 段 span 保持警示红色且其他段颜色映射不变
+
+场景: dreaming 段参与折行
+  测试:
+    过滤: test_footer_dreaming_segment_wraps
+    层级: 单元
+  假设 30 列终端且 dreaming 活跃与满配状态
+  当 footer 折行完成
+  那么 "dreaming..." 段完整可见且颜色为黄色
+<!-- lint-ack: error-path — 折行正确性场景（原子性/无悬挂分隔/行宽上限/空分段/退化面）即本合约的异常路径主体，2 个 happy path 对 14 个边界场景已失衡于异常侧 -->
+<!-- lint-ack: decision-coverage — 贪心折行/降档废除/布局动态高度/退化面/禁字符级折行五条决策的可观测场景实际存在（原子=test_footer_wrap_keeps_segments_atomic、降档=mode/full_format/stats/hint/minimal 五条 below-floor 场景、布局=test_footer_extra_rows_shrink_content_pane、退化=test_footer_extreme_short_frame_no_panic、单源=折行正确性硬规则场景组），匹配器只扫决策首行 backtick 与场景步骤文本，这五条决策头为中文陈述句无反引号锚词故未命中 -->
+
+<!-- 来源: shadow-213-tui-subagent-live-view -->
+### Rule: shadow-213-tui-subagent-live-view — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 平铺结构与 212 等 TUI 家族合约一致，单一行为面无需 capability 提升 -->
+
+场景: Ctrl-R 打开视图显示缓冲全量（critical）
+  标签: critical
+  测试:
+    过滤: test_subagent_view_opens_with_buffered_events
+    层级: 单元
+  假设 最新 task 卡的子代理已缓冲文本、tool_call、tool_result 三类事件
+  当 按下 Ctrl-R
+  那么 视图打开且三类事件行全部可见、视图标题含 agent 名
+
+场景: 异 format id 头读为不存在（2026-09-22 评审修订，critical）
+  标签: critical
+  测试:
+    过滤: test_read_run_log_rejects_foreign_format_id
+    层级: 单元
+  假设 头行携带全部必填字段但 format 为 shadow-session
+  当 read_run_log 读取
+  那么 返回 None（异家族头不是子代理运行日志，format id 由读侧强制）
+
+场景: 视图打开时新事件实时到达并自动跟随
+  测试:
+    过滤: test_subagent_view_live_arrival_follows_bottom
+    层级: 单元
+  假设 视图已打开且滚动位置在底部
+  当 该子代理新事件到达
+  那么 视图行数增长且自动滚动至最新行
+
+场景: 无 task 卡时 Ctrl-R 为无操作
+  测试:
+    过滤: test_subagent_view_no_task_card_inert
+    层级: 单元
+  假设 时间线无任何 task 卡
+  当 按下 Ctrl-R
+  那么 视图不打开且时间线与提示词区渲染逐字节不变、不 panic
+
+场景: task 卡无子代理行时 Ctrl-R 为无操作
+  测试:
+    过滤: test_subagent_view_card_without_rows_inert
+    层级: 单元
+  假设 最新 task 卡存在但其 subagent_rows 为空
+  当 按下 Ctrl-R
+  那么 视图不打开且不 panic
+
+场景: Esc 关闭视图并恢复编辑器
+  测试:
+    过滤: test_subagent_view_esc_closes_and_restores_editor
+    层级: 单元
+  假设 视图已打开且提示词含文本
+  当 按下 Esc
+  那么 视图关闭、编辑器恢复绘制且提示词文本逐字节不变
+
+场景: 视图打开时字符键不落入提示词缓冲
+  测试:
+    过滤: test_subagent_view_modal_focus_exclusive
+    层级: 单元
+  假设 视图已打开且提示词缓冲为空
+  当 视图打开期间到达一个可打印字符键
+  那么 提示词缓冲保持为空且视图状态不变
+
+场景: Tab 在多子代理行间切换
+  测试:
+    过滤: test_subagent_view_tab_switches_rows
+    层级: 单元
+  假设 最新 task 卡有 2 个子代理行且各自缓冲非空
+  当 在视图中按下 Tab
+  那么 视图切换为另一子代理的事件流且标题随之变化
+
+场景: 日志源装载补全 lag 丢失的工作内容
+  测试:
+    过滤: test_subagent_view_hydrates_from_run_log
+    层级: 单元
+  假设 进程内缓冲因消费端 lag 仅剩 1 条
+  当 打开视图并从 211 运行日志装载
+  那么 事件流完整重建且空日志不清空既有缓冲
+
+场景: 并行扇出多卡子代理全部可达
+  测试:
+    过滤: test_subagent_view_flattens_all_task_cards
+    层级: 单元
+  假设 两张 task 卡各有 1 个子代理行
+  当 Ctrl-R 打开视图
+  那么 行数为 2 且选中最新行、Tab 可达另一卡的行
+
+场景: 运行中关闭键绝不漏到中断分支
+  测试:
+    过滤: test_subagent_view_close_key_never_reaches_router_interrupt
+    层级: 单元
+  假设 回合运行中且视图已打开
+  当 按下 Esc
+  那么 键分类为关闭视图而非中断（运行中中断会取消全部子代理）
+
+场景: 手动上滚暂停自动跟随
+  测试:
+    过滤: test_subagent_view_scroll_up_pauses_follow
+    层级: 单元
+  假设 视图已打开且用户向上滚动离开底部
+  当 该子代理新事件到达
+  那么 滚动位置保持不变（不强制拉底）
+
+场景: 回到底部恢复自动跟随
+  测试:
+    过滤: test_subagent_view_bottom_resumes_follow
+    层级: 单元
+  假设 跟随已因上滚暂停
+  当 滚动回到底部后新事件到达
+  那么 自动滚动至最新行恢复
+
+场景: 缓冲超限丢弃最旧
+  测试:
+    过滤: test_subagent_view_buffer_bounded
+    层级: 单元
+  假设 单子代理缓冲上限为 4096 事件
+  当 灌入 5000 个事件后打开视图
+  那么 视图仅呈现最近 4096 个事件且渲染不 panic
+
+场景: Error 事件红字可见
+  测试:
+    过滤: test_subagent_view_error_event_rendered_red
+    层级: 单元
+  假设 缓冲含一条 Error 事件
+  当 视图渲染
+  那么 该事件行可见且前景色为红色
+
+场景: 工具结果错误行可见
+  测试:
+    过滤: test_subagent_view_tool_result_error_visible
+    层级: 单元
+  假设 缓冲含一条 is_error 的 tool_result
+  当 视图渲染
+  那么 该行带错误标记且区别于 ok 行
+
+场景: 关闭重开缓冲保留
+  测试:
+    过滤: test_subagent_view_reopen_keeps_buffer
+    层级: 单元
+  假设 视图曾显示 10 条事件后关闭
+  当 再次 Ctrl-R 打开
+  那么 10 条事件行全部仍在
+
+场景: 无缓冲行打开视图显示空态
+  测试:
+    过滤: test_subagent_view_empty_buffer_degraded_face
+    层级: 单元
+  假设 子代理行存在但本进程内无其缓冲（resume 后旧行）
+  当 Ctrl-R 打开该行视图
+  那么 显示空态提示行且不 panic、不读文件
+
+场景: 视图开合不改变主时间线
+  测试:
+    过滤: test_subagent_view_timeline_unchanged
+    层级: 单元
+  假设 固定事件流已渲染主时间线
+  当 打开再关闭视图
+  那么 主时间线拼接文本与开视图前逐字节一致
+
+场景: 审批弹窗盖在实时视图之上
+  测试:
+    过滤: test_approval_dialog_paints_over_the_live_view
+    层级: 单元
+  假设 视图打开中、子代理触发父 gate 权限询问
+  当 询问弹窗与视图同帧堆叠渲染
+  那么 弹窗与选项文本可见（视图沉底），与键分发序（dialog 先）一致
+
+场景: 日志装载合并不吞未持久化尾部
+  测试:
+    过滤: test_hydrate_merge_keeps_the_unpersisted_tail
+    层级: 单元
+  假设 缓冲含已落地闭合 run 与尚未持久化的开放文本尾部
+  当 用运行日志装载该子代理流
+  那么 日志块去重落地、开放尾部保留且无任何行双写
+
+场景: 长行折行渲染且跟随抵达真实底部
+  测试:
+    过滤: test_long_lines_wrap_and_follow_reaches_the_true_bottom
+    层级: 单元
+  假设 视图含超宽文本行、跟随模式开启
+  当 视图渲染
+  那么 长行按时间线同一 WordWrapper 折行、折行尾部在跟随态可见
+
+场景: 合并文本块字节有界
+  测试:
+    过滤: test_merged_text_block_is_byte_bounded
+    层级: 单元
+  假设 纯文本流持续灌入单块合并
+  当 单块达到 64 KiB 合并上限
+  那么 合并断开新起一块，任何块都不超上限
+
+场景: resync 丢弃已落地前缀并重锚 next_seq
+  测试:
+    过滤: test_flusher_resync_drops_landed_prefix_and_reanchors_next_seq
+    层级: 单元
+  假设 mid-turn 已落地 seq 1..=4 后广播 Lagged，生产端镜像含全回合
+  当 flusher 以镜像重基线
+  那么 pending 只含 seq>cursor、后续活事件被连续接受且不重写已落地行
+
+场景: 视图键分发单源消费
+  测试:
+    过滤: test_dispatch_subagent_view_key_consumes_exclusively
+    层级: 单元
+  假设 同一分发帮助函数被 idle/bang/turn 三个循环共享
+  当 视图开/合两态下分发各类按键
+  那么 开态全消费（分类键驱动、其余吞掉）、合态零消费模型不动
+<!-- lint-ack: error-path — 无操作面（3/4）、模态焦点（6）、暂停跟随（8）、缓冲有界（10）、错误面（11/12）、空态退化（14）、主时间线不变（15）、堆叠/装载/折行/合并/resync/单源（16-21）即本合约异常路径主体，对 2 个 happy path 已失衡于异常侧 -->
+
+<!-- 来源: shadow-214-tui-narrow-table-adaptive -->
+### Rule: shadow-214-tui-narrow-table-adaptive — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 宽屏表格网格逐字节不变
+  标签: critical
+  测试:
+    过滤: test_markdown_table_wide_width_byte_identical
+    层级: 单元
+  假设 表格固有显示宽不大于可用宽
+  当 以可用宽 200 调用 render_markdown_with 渲染与 render_markdown 相同的表格源
+  那么 两者输出行与既有 draw_table 网格逐字节相同
+
+场景: 既有网格几何测试原样通过
+  测试:
+    过滤: test_markdown_table_renders_as_ruled_grid
+    层级: 单元
+  假设 合约 167 既有网格单测不改断言
+  当 跑 cargo test -p shadow-tui test_markdown_table_renders_as_ruled_grid
+  那么 测试通过
+
+场景: 窄屏每条物理行都是完整边框行
+  测试:
+    过滤: test_markdown_table_narrow_rows_all_bordered
+    层级: 单元
+  假设 固有显示宽约 60 的三列表格源
+  当 以可用宽 40 渲染
+  那么 每条输出行显示宽不大于 40
+  并且 每条数据物理行以 │ 开始以 │ 结束
+
+场景: 跨物理行边框列对齐
+  测试:
+    过滤: test_markdown_table_narrow_borders_align
+    层级: 单元
+  假设 单元格折行为多段的三列表格
+  当 以可用宽 40 渲染
+  那么 同一逻辑行的各物理行内部边框列显示位置一致
+  并且 顶规则 ┬ 连接列落在数据行内部边框列上
+
+场景: 折行后单元格内容零丢失
+  测试:
+    过滤: test_markdown_table_narrow_cell_content_preserved
+    层级: 单元
+  假设 单元格含中文长句与英文长词
+  当 以可用宽 30 渲染
+  那么 折行后内容零丢失，各格折行段去空白拼接与源单元格文本一致
+
+场景: 行高取最大折行数且空缺补白
+  测试:
+    过滤: test_markdown_table_narrow_row_height_max_fills_blanks
+    层级: 单元
+  假设 同一逻辑行中一格折 3 段另一格折 1 段
+  当 以可用宽 30 渲染
+  那么 该逻辑行占 3 条物理行
+  并且 短格的第 2、3 物理行为等宽空白
+
+场景: 收缩赤字按列宽比例分摊
+  测试:
+    过滤: test_markdown_table_shrink_proportional
+    层级: 单元
+  假设 两列最大内容显示宽为 40 与 6 的表格源
+  当 以可用宽 30 渲染触发列收缩
+  那么 第一列收缩量大于第二列收缩量
+  并且 两列内容区显示宽均不小于 1
+
+场景: 每列收缩下限 1 显示格
+  测试:
+    过滤: test_markdown_table_shrink_floor_one_cell
+    层级: 单元
+  假设 四列表格与可用宽 20
+  当 渲染触发列收缩
+  那么 每列内容区显示宽至少 1
+  并且 每条输出行显示宽不大于 20
+
+场景: CJK 按显示宽测量与断行
+  测试:
+    过滤: test_markdown_table_shrink_cjk_display_width
+    层级: 单元
+  假设 全中文单元格表格
+  当 以可用宽 16 渲染触发 CJK 折行
+  那么 折行边界不劈开双宽字符
+  并且 每条输出行显示宽不大于 16
+
+场景: 英文在词边界折行
+  测试:
+    过滤: test_markdown_table_cell_wrap_word_boundary
+    层级: 单元
+  假设 单元格含多个空格分隔的英文单词且列收缩触发折行
+  当 渲染
+  那么 完整单词不被拆分到两个折行段
+  并且 折行段去空白拼接等于源文本
+
+场景: 超长词按显示宽硬断
+  测试:
+    过滤: test_markdown_table_cell_wrap_long_word_hard_break
+    层级: 单元
+  假设 单元格为无空格的 40 显示格长串且列收缩至 8
+  当 渲染
+  那么 该格折为 5 段
+  并且 每段显示宽不大于 8
+
+场景: 渲染缓存按宽度键控
+  测试:
+    过滤: test_markdown_assistant_rendered_cache_width_keyed
+    层级: 单元
+  假设 含表格的 Assistant 块渲染缓存已按宽 100 建立缓存
+  当 视口宽度变为 40 后再渲染
+  那么 表格行按宽 40 重排
+  并且 无任何行显示宽大于 40
+
+场景: 窄屏测高与实绘逐行一致
+  测试:
+    过滤: test_markdown_block_rows_matches_draw_rows_narrow
+    层级: 单元
+  假设 含表格的 Assistant 块
+  当 以宽 40 分别取 block_rows 测高与 TestBackend 实绘时间线物理行数
+  那么 两者相等
+
+场景: 流式截断表格仍被扣留
+  测试:
+    过滤: test_markdown_table_holdback_unclosed_off_screen
+    层级: 单元
+  假设 表格源以未闭合行结尾
+  当 渲染
+  那么 table_open 为真且半表不出屏
+
+场景: 流式期间窄屏表格闭合即成形
+  测试:
+    过滤: test_markdown_table_streaming_narrow_reflow
+    层级: 单元
+  假设 视口宽 40 且表格源逐增量到达
+  当 表格闭合前
+  那么 表格行被 holdback 不出屏
+  当 表格闭合后
+  那么 网格一次成形且每条行显示宽不大于 40
+
+场景: 参差行缺失列补空白格
+  测试:
+    过滤: test_markdown_table_ragged_row_blank_cells
+    层级: 单元
+  假设 两列表格中某数据行仅有一格
+  当 渲染
+  那么 该行第二列位渲染为等宽空白格
+  并且 该行显示宽与规则行一致
+
+场景: 极限窄屏保持每列 1 格底线
+  测试:
+    过滤: test_markdown_table_floor_grid_beyond_limit
+    层级: 单元
+  假设 六列表格与可用宽 16（小于 3 乘列数）
+  当 渲染触发底线
+  那么 每列内容区显示宽为 1
+  并且 网格边框行完整成画
+
+场景: 空行集表格不产出网格行
+  测试:
+    过滤: test_markdown_table_empty_rows_no_output
+    层级: 单元
+  假设 空表格（行集为空）
+  当 渲染
+  那么 渲染失败不发生，输出为空行集
+  并且 不产出任何网格边框行
+
+场景: 零宽与组合字符异常单元格不失败
+  测试:
+    过滤: test_markdown_table_zero_width_no_panic
+    层级: 单元
+  假设 单元格含零宽字符与组合字符
+  当 渲染并触发列收缩
+  那么 显示宽按 unicode_width 语义计量
+  并且 渲染不失败不 panic
+
+<!-- lint-ack: bdd-rule-grouping — 17 场景按约束面平面铺开（宽屏/窄屏/分配/缓存/流式/退化），Rule 分组不增益，沿 213 先例 -->

@@ -1,7 +1,7 @@
 spec: task
 name: "极简模式启动剖面：--minimal 旗标 / StartupProfile 穿层 / 会话头标记 / 四模式与派生继承"
 inherits: project
-tags: [minimal-mode, startup-profile, cli, session, wiring]
+tags: [minimal-mode, startup-profile, cli, session, wiring, done]
 depends: []
 estimate: 1d
 ---

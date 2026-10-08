@@ -1,7 +1,7 @@
 spec: task
 name: "状态栏窄屏多行折行：footer 丢弃式降档废除，任何宽度全分段可见"
 inherits: project
-tags: [tui, footer, render, layout, fix]
+tags: [tui, footer, render, layout, fix, done]
 depends: []
 estimate: 0.5d
 ---

@@ -1,7 +1,7 @@
 spec: task
 name: "上下文塌缩（自研设计）"
 inherits: project
-tags: [core, config, compaction, collapse]
+tags: [core, config, compaction, collapse, done]
 estimate: 2d
 ---
 

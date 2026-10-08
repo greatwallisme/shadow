@@ -1,7 +1,7 @@
 spec: task
 name: "中断及时性与 Esc 中断"
 inherits: project
-tags: [core, tui, interrupt, cancel]
+tags: [core, tui, interrupt, cancel, done]
 depends: [shadow-052-m1r5-permission-security, shadow-153-m4-permission-ask-approval-gate, shadow-131-m4-tui-visual-overhaul]
 estimate: 1d
 ---

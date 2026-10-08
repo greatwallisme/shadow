@@ -1,7 +1,7 @@
 spec: task
 name: "LSP 诊断注入/Edit-Write 挂钩/全系统装配"
 inherits: project
-tags: [lsp, shadow-lsp, protocol, wiring, diagnostics]
+tags: [lsp, shadow-lsp, protocol, wiring, diagnostics, done]
 depends: [shadow-203-lsp-manager-tool-config]
 estimate: 2d
 ---

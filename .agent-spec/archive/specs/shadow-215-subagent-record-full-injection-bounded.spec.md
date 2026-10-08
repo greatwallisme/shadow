@@ -1,7 +1,7 @@
 spec: task
 name: "子代理记录面全量与注入面有界解耦（arguments null 可追溯性修复）"
 inherits: project
-tags: [subagent, budget, traceability, observability]
+tags: [subagent, budget, traceability, observability, done]
 depends: [shadow-208-subagent-budget-harvest-result-fix, shadow-213-tui-subagent-live-view]
 estimate: 0.5d
 ---

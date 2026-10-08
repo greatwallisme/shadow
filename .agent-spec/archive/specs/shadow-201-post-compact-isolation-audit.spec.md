@@ -1,7 +1,7 @@
 spec: task
 name: "压缩后清理主/子门控与缓存面审计"
 inherits: project
-tags: [core, audit, subagent, compaction]
+tags: [core, audit, subagent, compaction, done]
 estimate: 1d
 ---
 

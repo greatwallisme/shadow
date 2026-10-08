@@ -1,7 +1,7 @@
 spec: task
 name: "partial compact 枢轴选消息交互"
 inherits: project
-tags: [core, tui, cli, compaction, wire]
+tags: [core, tui, cli, compaction, wire, done]
 estimate: 2d
 ---
 

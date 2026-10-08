@@ -1,7 +1,7 @@
 spec: task
 name: "LSP 管理器/lsp 工具/shadow.toml [lsp] 配置"
 inherits: project
-tags: [lsp, shadow-lsp, tools, config]
+tags: [lsp, shadow-lsp, tools, config, done]
 depends: [shadow-202-lsp-client-base]
 estimate: 2d
 ---

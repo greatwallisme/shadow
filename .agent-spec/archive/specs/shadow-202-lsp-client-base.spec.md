@@ -1,7 +1,7 @@
 spec: task
 name: "LSP 客户端底座：帧层/传输/握手/协议面"
 inherits: project
-tags: [lsp, shadow-lsp, protocol]
+tags: [lsp, shadow-lsp, protocol, done]
 depends: []
 estimate: 2d
 ---

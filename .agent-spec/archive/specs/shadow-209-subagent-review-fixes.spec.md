@@ -1,7 +1,7 @@
 spec: task
 name: "子代理评审修复轮：队列预算下溢有界、注释单源、截断标记唯一、错误消息保底、reasoning 面封顶"
 inherits: project
-tags: [subagent, timeout, result-budget, observability]
+tags: [subagent, timeout, result-budget, observability, done]
 depends: [shadow-208-subagent-budget-harvest-result-fix, shadow-187-subagent-attribution-observability, shadow-105-m3-subagent-result-budget-fallback-discriminator]
 estimate: 0.5d
 ---

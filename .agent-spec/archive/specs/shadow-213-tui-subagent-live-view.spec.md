@@ -1,7 +1,7 @@
 spec: task
 name: "subagent 运行详情实时查看面：Ctrl-R 聚焦视图，进程内事件流全量可见"
 inherits: project
-tags: [tui, subagent, overlay, view, feature]
+tags: [tui, subagent, overlay, view, feature, done]
 depends: []
 estimate: 1d
 ---

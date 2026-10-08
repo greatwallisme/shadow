@@ -4462,3 +4462,643 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 session_end hook 配 3s per-hook 帽且脚本 sleep 更久
   当 `fire_host_event` fire
   那么 返回 Err 携超时语义（trail 全记、调用方出警告行）
+
+<!-- 来源: shadow-195-tui-input-multiline-editing -->
+### Rule: shadow-195-tui-input-multiline-editing — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: Ctrl+Enter 插入新行
+  测试:
+    过滤: test_key_router_ctrl_enter_inserts_newline
+    层级: 单元
+  假设 输入为 "第一行" 且光标在末尾
+  当 按 Ctrl+Enter（Enter+CONTROL 修饰）
+  那么 缓冲变为 "第一行\n" 且产出 Newline 动作、光标在新行行首
+
+场景: Alt+Enter 插入新行
+  测试:
+    过滤: test_key_router_alt_enter_inserts_newline
+    层级: 单元
+  假设 输入非空
+  当 按 Alt+Enter（Enter+ALT 修饰）
+  那么 产出 Newline 动作且缓冲插入换行
+
+场景: 反斜杠兜底换行
+  测试:
+    过滤: test_enter_after_backslash_eats_backslash_inserts_newline
+    层级: 单元
+  假设 输入为 "第一行\\" 且光标在末尾
+  当 按 Enter（无修饰）
+  那么 反斜杠被移除、缓冲变为 "第一行\n" 且不产生 Submit
+
+场景: 多行文本照常提交
+  测试:
+    过滤: test_key_router_enter_submits_multiline
+    层级: 单元
+  假设 输入为 "a\nb" 且无尾随反斜杠
+  当 按 Enter
+  那么 产出 Submit("a\nb")
+
+场景: Ctrl+A 与 Ctrl+E 跳当前行行首行尾
+  测试:
+    过滤: test_line_edit_ctrl_a_ctrl_e_move_caret
+    层级: 单元
+  假设 输入为 "ab\ncd" 且光标在第二行 b 与 c 之间
+  当 按 Ctrl+A
+  那么 光标到第二行行首（字节偏移 3）
+  当 再按 Ctrl+E
+  那么 光标到缓冲末尾
+
+场景: Ctrl+U 从光标删到当前行行首
+  测试:
+    过滤: test_line_edit_ctrl_u_kills_to_line_start
+    层级: 单元
+  假设 输入为 "ab\ncd" 且光标在第二行 d 之后
+  当 按 Ctrl+U
+  那么 第二行内容被删除、第一行 "ab" 与换行保留
+
+场景: 行首按 Ctrl+U 为 no-op
+  测试:
+    过滤: test_line_edit_ctrl_u_noop_at_line_start
+    层级: 单元
+  假设 光标在任一硬行行首
+  当 按 Ctrl+U
+  那么 缓冲与光标不变
+
+场景: 多行光标上下移动
+  测试:
+    过滤: test_line_edit_caret_up_down_between_lines
+    层级: 单元
+  假设 输入为 "ab\ncdef" 且光标在第二行 e 之后
+  当 按 Up
+  那么 光标到第一行（列夹紧到第一行行宽内）
+  当 再按 Down
+  那么 光标回到第二行
+
+场景: 顶行按 Up 产出历史动作
+  测试:
+    过滤: test_key_router_top_line_up_yields_history_previous
+    层级: 单元
+  假设 光标在第一硬行
+  当 按 Up
+  那么 产出 HistoryPrevious 且缓冲不变
+
+场景: 底行按 Down 产出历史动作
+  测试:
+    过滤: test_key_router_bottom_line_down_yields_history_next
+    层级: 单元
+  假设 光标在最后硬行
+  当 按 Down
+  那么 产出 HistoryNext 且缓冲不变
+
+场景: 补全菜单开着时箭头仍归菜单
+  测试:
+    过滤: test_arrow_keys_owned_by_completion_menu
+    层级: 单元
+  假设 补全菜单处于打开状态
+  当 按 Up / Down
+  那么 产出菜单导航动作且不产出 CaretUp/CaretDown/HistoryPrevious/HistoryNext
+
+场景: 滚轮滚动时间线
+  测试:
+    过滤: test_wheel_scroll_scrolls_timeline
+    层级: 单元
+  假设 会话时间线可滚动
+  当 到达 ScrollUp 鼠标事件
+  那么 时间线上滚一行且输入栏与历史导航态不变
+
+场景: mouse capture 启停对称恢复
+  测试:
+    过滤: test_terminal_guard_restores_mouse_capture
+    层级: 守卫
+  假设 TerminalGuard 进入
+  当 guard drop 或显式 restore
+  那么 EnableMouseCapture 与 DisableMouseCapture 恰好各执行一次且先于 raw mode 退出序中的既有恢复面
+
+场景: PageUp/PageDown 保持滚动
+  测试:
+    过滤: test_key_router_page_keys_still_scroll
+    层级: 单元
+  假设 任意输入态
+  当 按 PageUp / PageDown
+  那么 产出 Scroll(-5) / Scroll(5)
+
+场景: Ctrl+J 别名换行
+  测试:
+    过滤: test_key_router_ctrl_j_inserts_newline
+    层级: 单元
+  假设 任意输入态
+  当 按 Ctrl+J（legacy 终端的 Ctrl+Enter 退化形态）
+  那么 产出 Newline 动作且纯 j 仍产出 Char(j)
+
+场景: 松键事件不产生动作
+  测试:
+    过滤: test_key_router_release_event_inert
+    层级: 单元
+  假设 kitty 协议终端报告 Release 半事件
+  当 到达 Enter 或字符键的 Release
+  那么 产出 None（不提交、不插入）而 Repeat 仍产出编辑动作
+  <!-- lint-ack: verification-metadata-suggestion — 绑定测试为纯 reducer 内存断言（单元），无真实外部 I/O；「终端报告」字样触发启发式误报（004/021/027 同例） -->
+
+<!-- 来源: shadow-196-tui-prompt-history -->
+### Rule: shadow-196-tui-prompt-history — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 提交落盘历史条目
+  测试:
+    过滤: test_submit_appends_history_entry
+    层级: 单元
+  假设 项目 .shadow 目录可写
+  当 提交 prompt "修复登录页"
+  那么 history.jsonl 追加一行且 display 为 "修复登录页"、session 为当前会话 id
+
+场景: slash 命令原文入史
+  测试:
+    过滤: test_slash_line_recorded_verbatim
+    层级: 单元
+  当 提交 "/init 补测试"
+  那么 落盘 display 为 "/init 补测试"（skill 展开前的原文）
+
+场景: bang 命令原文入史
+  测试:
+    过滤: test_bang_line_recorded_verbatim
+    层级: 单元
+  当 提交 "!cargo test -p shadow-core"
+  那么 落盘 display 为该 bang 原文
+
+场景: 超过 100 条修剪最旧
+  测试:
+    过滤: test_history_trimmed_to_100
+    层级: 单元
+  假设 history.jsonl 已有 100 条
+  当 再提交一条
+  那么 文件恰为 100 条且最旧一条被移除、最新一条在尾部
+
+场景: 满员并发提交不丢条（2026-09-28 RO-4 修订新增；仅 unix——非 unix 无
+  flock，该保证不存在，与 crate 单源 `FlockGuard` 的记档先例一致）
+  测试:
+    过滤: test_concurrent_full_history_appends_never_lose_entries
+    层级: 单元
+  假设 history.jsonl 已满 100 条且两个句柄并发提交
+  当 双方完成写入
+  那么 全部提交均在史、无一条被重写窗口吞掉
+
+场景: 帽下与帽上混合并发提交不丢条（2026-09-28 bff91a2 复审 F-1 修订新增；
+  仅 unix——锁降级面同上记档）
+  测试:
+    过滤: test_concurrent_mixed_history_appends_no_loss
+    层级: 单元
+  假设 history.jsonl 有 99 条且两个句柄并发提交（一方跨帽触发重写）
+  当 双方完成写入
+  那么 全部后继提交均在史（trim 只吃最旧的 seed——丢条窗回归必有缺席）
+
+场景: Up 回填最近一条
+  测试:
+    过滤: test_up_recalls_most_recent_prompt
+    层级: 单元
+  假设 历史含条目且当前输入为空
+  当 按 Up（空输入在唯一硬行，产出 HistoryPrevious）
+  那么 输入缓冲回填为最近一条且光标在文本末尾
+
+场景: 历史召回不打开补全菜单（2026-09-29 修订新增）
+  测试:
+    过滤: test_pty_up_recall_does_not_open_completion_menu
+    层级: 集成
+  假设 history.jsonl 最新条目为 `/` 开头命令、更早有一条普通文本（预置夹具）
+  当 真机 pty 中按 Up 两次
+  那么 第一次回填命令文本且补全菜单不出现（无 (n/total) 计数行）
+  并且 第二次越过命令条目回填更早文本（导航不被菜单劫持）
+
+场景: 编辑后召回不重开补全菜单（2026-09-29c 修订新增）
+  测试:
+    过滤: test_pty_recall_after_edit_does_not_reopen_completion_menu
+    层级: 集成
+  假设 history.jsonl 最新条目为 / 开头命令、召回前 120ms 防抖窗内恰有一次真实编辑（预置夹具）
+  当 真机 pty 中键入 / 后立即按 Up、越过防抖窗后再按 Up
+  那么 补全菜单全程不出现（无 (n/total) 计数行）
+  并且 第二次 Up 越过命令条目回填更早文本（导航不被防抖唤醒重开的菜单劫持）
+
+场景: 首按 Up 保存非空草稿
+  测试:
+    过滤: test_first_up_preserves_nonempty_draft
+    层级: 单元
+  假设 当前输入为 "草稿内容"
+  当 按 Up
+  那么 草稿被保存且输入回填为最近历史条目
+
+场景: Down 越过最新条目恢复草稿
+  测试:
+    过滤: test_down_returns_to_preserved_draft
+    层级: 单元
+  假设 已从草稿翻入历史
+  当 连按 Down 到索引 0 以下
+  那么 输入恢复为保存的草稿
+
+场景: 手动清空复位历史导航
+  测试:
+    过滤: test_history_nav_sync_input_resets_on_clear
+    层级: 单元
+  假设 已翻入历史且草稿已保存
+  当 输入被手动清空（Backspace / Ctrl+U 后缓冲为空）
+  那么 索引复位为草稿位（Up 重新从最新开始）且草稿丢弃（Down 不再恢复旧草稿）
+
+场景: 空输入进入的历史无草稿位
+  测试:
+    过滤: test_down_past_newest_restores_empty_input
+    层级: 单元
+  假设 空输入起翻且未保存草稿
+  当 连按 Down 越过最新条目
+  那么 输入恢复为空且缓冲为空串
+
+场景: 当前会话条目优先
+  测试:
+    过滤: test_current_session_entries_first
+    层级: 单元
+  假设 历史含本会话条目 A 与更早的其他会话条目 B
+  当 首按 Up
+  那么 回填 A（本会话条目先于更早的他会话条目）
+
+场景: 损坏行跳过
+  测试:
+    过滤: test_history_reader_skips_corrupt_line
+    层级: 单元
+  假设 history.jsonl 中间夹一行非法 JSON
+  当 读取历史列表
+  那么 非法行被跳过、其余条目按序可用且读取不报错
+
+场景: 文件缺失导航 no-op
+  测试:
+    过滤: test_history_missing_file_noop
+    层级: 单元
+  假设 .shadow/history.jsonl 不存在
+  当 按 Up / Down
+  那么 输入缓冲不变且无 panic
+
+场景: 回填文本可编辑再提交
+  测试:
+    过滤: test_recalled_prompt_edits_and_resubmits
+    层级: 单元
+  假设 已回填一条历史
+  当 编辑其文本后按 Enter
+  那么 提交的是编辑后文本且新条目按原文落盘
+
+场景: 连续相同提交不去重
+  测试:
+    过滤: test_consecutive_duplicate_submits_both_recorded
+    层级: 单元
+  当 连续两次提交同一文本
+  那么 history.jsonl 出现两条该文本条目
+
+场景: 回合尾收束臂使注入行可召回
+  测试:
+    过滤: test_injected_line_recallable_after_turn
+    层级: 集成
+  假设 回合中排队行已在工具边界注入并入史
+  当 回合完成收束后按 Up
+  那么 输入栏召回该注入行
+
+<!-- 来源: shadow-205-minimal-startup-profile -->
+### Rule: shadow-205-minimal-startup-profile — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: --minimal 旗标折叠为 Minimal 剖面
+  测试:
+    过滤: test_minimal_flag_folds_to_startup_profile
+    层级: 单元
+  假设 `Cli` 解析到 --minimal 旗标
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Minimal 且共享装配函数收到 Minimal
+
+场景: SHADOW_MINIMAL 环境变量等价
+  测试:
+    过滤: test_shadow_minimal_env_folds_to_startup_profile
+    层级: 单元
+  假设 进程环境含 SHADOW_MINIMAL=1 且命令行无 --minimal
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Minimal
+
+场景: 旗标与环境变量 OR 语义
+  测试:
+    过滤: test_minimal_flag_and_env_are_or_semantics
+    层级: 单元
+  假设 四组启动形态分别仅旗标、仅环境变量、两者皆有、两者皆无
+  当 dispatch 逐组折叠
+  那么 前三组产出 Minimal 且最后一组产出 Full
+
+场景: prompt 文本中的 --minimal 字样不触发
+  测试:
+    过滤: test_minimal_literal_in_prompt_does_not_trigger
+    层级: 单元
+  假设 run 子命令 prompt 文本含 "--minimal" 字样且命令行无该旗标、环境无该变量
+  当 dispatch 折叠启动剖面
+  那么 产出 StartupProfile::Full
+
+场景: 会话头标记落盘
+  测试:
+    过滤: test_minimal_session_header_records_profile
+    层级: 单元
+  假设 以 Minimal 剖面（startup_profile="minimal"）新建会话
+  当 会话 JSONL meta 落盘
+  那么 startup_profile 字段值为 "minimal"
+
+场景: 旧版本会话 resume 读回 Full 不破
+  测试:
+    过滤: test_resume_legacy_session_without_profile_field_is_full
+    层级: 单元
+  假设 一份缺 startup_profile 字段的旧版本会话 JSONL
+  当 resume 还原
+  那么 剖面为 Full 且会话可继续回放
+
+场景: resume 按会话头标记还原
+  测试:
+    过滤: test_resume_profile_follows_session_header_not_flag
+    层级: 单元
+  假设 一份 startup_profile 为 "full" 的会话且本次启动携带 --minimal
+  当 resume 还原
+  那么 剖面为 Full 且进程零错误退出码零警告
+
+场景: resume 种子落在组装装载去重集之后
+  测试:
+    过滤: test_resume_seed_lands_after_assembly_arms_lazy_dedup
+    层级: 单元
+  假设 受信项目会话含 LazyInstructionInjected 事件
+  当 组装（apply_memory_instructions 装载 lazy 去重集）先于 resolve_session 种子
+  那么 lazy_injected_count 为 1（种子进入已装载去重集，wire 前缀不因重复注入漂移）
+
+场景: 分类启动失败零会话文件残留
+  测试:
+    过滤: test_run_classified_startup_failure_leaves_no_session_file
+    层级: 集成
+  假设 全局层配置含 memory.extract_every_n_turns = 0 的误配
+  当 shadow run 以 fixture 启动
+  那么 exit 2 且 .shadow/sessions 无任何会话文件（装配校验先于会话解析落盘，`store.create` 在校验通过后执行）
+
+场景: fork-at-zero 继承剖面
+  测试:
+    过滤: test_fork_at_zero_inherits_profile
+    层级: 单元
+  假设 Minimal 剖面（startup_profile="minimal"）会话内执行 /clear
+  当 新会话文件创建
+  那么 新会话头 startup_profile 仍为 "minimal"
+
+场景: fork 头解析单源坏词响报
+  测试:
+    过滤: test_fork_refuses_corrupt_parent_profile_loudly
+    层级: 单元
+  假设 父会话头 startup_profile 词 serde 不可分类
+  当 fork 继承剖面
+  那么 响报 Corrupt 且不静默落 Full（resume 同文件同拒，fork 与 resume 走同一严格头解析器；缺键旧头按 serde default 读 Full）
+
+场景: bash 子进程环境剥除 SHADOW_MINIMAL
+  测试:
+    过滤: test_bash_child_env_strips_shadow_minimal
+    层级: 单元
+  假设 Minimal 会话进程环境含 SHADOW_MINIMAL=1
+  当 bash 工具构造子进程 env
+  那么 子进程 env 不含 SHADOW_MINIMAL 且其余继承项不变
+
+场景: interactive 模式作用面以 Minimal 剖面装配
+  测试:
+    过滤: test_minimal_interactive_assembles_with_profile
+    层级: 集成
+  假设 shadow --minimal 以 startup_profile="minimal" 剖面启动 interactive TUI
+  当 会话装配完成
+  那么 共享装配函数收到 Minimal 且会话头 startup_profile 为 "minimal"
+
+场景: run 以 Minimal 剖面装配
+  测试:
+    过滤: test_minimal_run_assembles_with_profile
+    层级: 集成
+  假设 shadow run --minimal "任务" 以 startup_profile="minimal" 剖面启动
+  当 headless 会话装配完成
+  那么 共享工厂收到 Minimal 且会话头 startup_profile 为 "minimal"
+
+场景: rpc 以 Minimal 剖面折叠
+  测试:
+    过滤: test_minimal_rpc_folds_with_zero_persistence
+    层级: 单元
+  假设 shadow rpc --minimal 以 startup_profile="minimal" 剖面启动
+  当 dispatch 折叠启动剖面
+  那么 Minimal 折叠到达 rpc 调用且 rpc 不持久化任何会话文件（193 既有不变量；2026-09-17 实现期修订二：rpc 无会话文件故无头面，亦无空置穿层参数，组装层消费随 206/207 落地）
+
+场景: 非会话子命令拒绝 --minimal
+  测试:
+    过滤: test_minimal_flag_rejected_on_non_session_modes
+    层级: 集成
+  假设 shadow doctor --minimal 启动
+  当 dispatch 校验全局旗标
+  那么 exit 2 且诊断点名 --minimal 与 doctor 模式（--debug 拒绝先例；config/doctor/reload/audit/mcp 同清单，serve 清单不含 --minimal 照常接受）
+
+场景: serve 以 Minimal 剖面装配
+  测试:
+    过滤: test_serve_assembles_with_minimal_profile
+    层级: 集成
+  假设 shadow serve 以 Minimal 剖面（startup_profile="minimal"）启动
+  当 驱动装配完成
+  那么 assemble_driver 收到 Minimal 且该实例派生的会话头 startup_profile 为 "minimal"
+  并且 `debug` 旗标在 serve 下仍被拒绝的既有先例不变
+
+场景: TUI 状态栏显示极简标记
+  测试:
+    过滤: test_minimal_tui_status_bar_shows_marker
+    层级: 单元
+  假设 Minimal 剖面 interactive 会话启动
+  当 状态栏渲染完成
+  那么 minimal 标记紧邻 permission mode 段显示且 Full 剖面同位置零标记
+
+场景: 状态栏 minimal 标记让位阶梯已退役（212 接管）
+  测试:
+    过滤: test_footer_minimal_marker_always_visible
+    层级: 单元
+  假设 30 列终端与满窗 ctx 的 Minimal 会话（contract-131 最宽紧凑地板 17 列之下由 212
+    原子换行接管）
+  当 状态栏渲染完成
+  那么 minimal 标记恒显不让位（整段换行、model+ctx 保持完整）
+    （[205 修订 2026-09-25 复审] 原场景「先于硬地板让位」钉的是合约 212 已退役的
+    205 让位阶梯，其选择器 `test_minimal_marker_yields_to_hard_floor_at_narrow_width`
+    从未落地全仓零匹配——归真为 212 的反行为钉定测试；重引入让位即违 212）
+
+场景: 会话中 resume 切换重注入剖面标记
+  测试:
+    过滤: test_resume_switch_repoints_profile_marker
+    层级: 单元
+  假设 Full 启动的 TUI 中切换到 minimal 头会话
+  当 resume_into_session 完成种子
+  那么 model.startup_profile 重指向目标会话头剖面（标记与会话实况一致）
+
+场景: WebUI 会话界面显示极简标记
+  测试:
+    过滤: test_minimal_webui_shows_marker
+    层级: 集成
+  假设 shadow serve --minimal 且客户端打开 WebUI 会话
+  当 会话界面渲染完成
+  那么 会话头显示 minimal 标记且 Full 剖面 serve 同位置零标记
+
+场景: Full 剖面装配输出逐字节不变
+  测试:
+    过滤: test_full_profile_assembly_is_byte_identical
+    层级: 单元
+  假设 同一项目夹具以 Full 剖面装配
+  当 对比系统提示词组合输出、工具清单、hooks 注册三面与现状基线快照
+  那么 三面均逐字节相同
+  <!-- lint-ack: verification-metadata-suggestion — 纯内存装配函数 golden 对比，替身不适用 -->
+<!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，剖面行为无需 Rule 提升面 -->
+
+<!-- 来源: shadow-207-minimal-discovery-gates -->
+### Rule: shadow-207-minimal-discovery-gates — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: Minimal 指令发现短路
+  测试:
+    过滤: test_minimal_short_circuits_instruction_discovery
+    层级: 单元
+  假设 Minimal 剖面且项目夹具含 .shadow 指令文件与 AGENTS.md
+  当 `shadow-cli/src/run.rs` 装配层的会话装配完成
+  那么 discover_project_context 返回空层且 InstructionLoader 零构造
+
+场景: Minimal 记忆全链禁用
+  测试:
+    过滤: test_minimal_disables_memory_pipeline
+    层级: 单元
+  假设 Minimal 剖面且 .shadow/memory 存在已有记忆文件
+  当 会话运行多回合后收集事件流
+  那么 memory resolver 返回禁用语义、MemoryRecallInjected 与 DreamStarted/DreamFinished 零产出、记忆文件零改动
+
+场景: Minimal skills 层空且补全菜单技能区空
+  测试:
+    过滤: test_minimal_empty_skills_layer_completion_empty
+    层级: 单元
+  假设 Minimal 剖面且项目含 .shadow/skills 技能
+  当 会话装配完成并展开补全菜单
+  那么 `skills_layer_with_diagnostics` 层文本为空、SkillLoader 零调用且补全菜单技能区零条目
+
+场景: Minimal 命令面按剖面过滤被禁功能域
+  测试:
+    过滤: test_minimal_command_surface_filtered
+    层级: 单元
+  假设 Minimal 剖面会话展开补全菜单
+  当 列出全部斜杠条目
+  那么 不含 /dream、/remember、/mcp 且命令面按剖面过滤经 HOST_SLASH_TABLE 与 Builtin 注册面的 StartupProfile 单点过滤生效
+  并且 含保留集 /status /help /compact /effort /rewind /clear /resume /exit
+
+场景: Minimal 硬敲被禁命令报未知命令
+  测试:
+    过滤: test_minimal_disabled_commands_dispatch_unknown
+    层级: 单元
+  假设 Minimal 会话分别提交 /dream、/remember、/mcp
+  当 dispatch 逐条执行
+  那么 三条均报与未注册命令一致的未知命令错误、记忆零读写、零 MCP 进程
+
+场景: Full 命令面全量不变
+  测试:
+    过滤: test_full_profile_command_surface_intact
+    层级: 单元
+  假设 Full 剖面会话展开补全菜单并提交 /dream /remember /mcp
+  当 对比命令条目集与命令执行路径
+  那么 与现状基线快照逐字节相同且三条命令照常可达
+
+场景: 会话内 resume 不改命令面裁决
+  测试:
+    过滤: test_resume_swap_keeps_command_face_on_boot_profile
+    层级: 单元
+  假设 命令面剖面与状态栏 marker 刻意相左（双向）
+  当 提交 /remember
+  那么 Minimal 面报未知命令、Full 面跑真实臂（None recaller 报禁用文本），两向均不出现成功形假回执
+
+场景: Minimal agents 目录跳过且子代理不可派生
+  测试:
+    过滤: test_minimal_skips_agent_dirs_no_subagent
+    层级: 单元
+  假设 Minimal 剖面且项目含 .shadow/agents 自定义代理
+  当 会话装配完成且模型发起 task 工具调用
+  那么 `AgentLoader` 目录源零加载、task 零注册且派生请求报未知工具错误
+
+场景: Minimal hooks 零注册
+  测试:
+    过滤: test_minimal_hooks_disabled_all
+    层级: 单元
+  假设 Minimal 剖面且 shadow.toml 配置了 hooks
+  当 hooks_from_config 组装完成
+  那么 disable_all(true) 生效且任一 HookEvent 派发零执行
+
+场景: Minimal MCP 零装配
+  测试:
+    过滤: test_minimal_skips_mcp_wiring
+    层级: 单元
+  假设 Minimal 剖面且 shadow.toml 配置了 [mcp.servers]
+  当 会话装配完成
+  那么 start_mcp_background_wiring 零调用、MCP 进程零 spawn、工具清单无 MCP 工具且无提示词重组合
+
+场景: Minimal LSP 零装配
+  测试:
+    过滤: test_minimal_skips_lsp_faces
+    层级: 单元
+  假设 Minimal 剖面且 shadow.toml 配置了 [lsp.servers]
+  当 会话装配完成
+  那么 attach_lsp_faces 零调用、LSP server 进程零 spawn 且 LspDiagnosticsInjected 零产出
+
+场景: Minimal Lua 视同关闭
+  测试:
+    过滤: test_minimal_treats_experimental_lua_off
+    层级: 单元
+  假设 Minimal 剖面且 experimental_lua flag 为开
+  当 工具注册表装配完成
+  那么 无 Lua 工具注册
+
+场景: Minimal 凭据 env 链存活（keyring 已退役）
+  测试:
+    过滤: test_minimal_skips_keyring_env_chain_works
+    层级: 单元
+  假设 Minimal 剖面且 provider 凭据经环境变量提供
+  当 会话装配并发起一轮 provider 请求
+  那么 请求按 env 凭据正常发出（keyring 来源已退役，无槽位可读取）
+
+场景: Minimal 缺凭据时启动期显式报错
+  测试:
+    过滤: test_minimal_missing_credentials_error_explicit
+    层级: 单元
+  假设 Minimal 剖面且环境变量与配置键均无凭据
+  当 会话装配请求 provider 凭据
+  那么 报凭据缺失显式错误（启动期，措辞不含 keyring）且 Full 剖面保持延迟到请求时
+
+场景: Minimal 后台预取不启动
+  测试:
+    过滤: test_minimal_skips_background_prefetch
+    层级: 单元
+  假设 Minimal 剖面会话启动
+  当 启动期后台任务清点完成
+  那么 title 生成与配置热重载 watcher 两任务零启动
+
+场景: Minimal 下 /compact 照常工作
+  测试:
+    过滤: test_minimal_compact_works
+    层级: 单元
+  假设 Minimal 会话已有可压缩历史
+  当 执行 /compact
+  那么 压缩完成且 summary 按现有 027 语义落盘；auto-compact 与 partial-compact（198-201）走同一保留路径
+
+场景: 压缩后重组沿用 Minimal 剖面
+  测试:
+    过滤: test_post_compact_reassembly_keeps_minimal
+    层级: 单元
+  假设 Minimal 会话完成一次压缩
+  当 压缩后重组系统提示词
+  那么 重组输出仍为 baseline-minimal + CWD/Date 形态且发现器零调用
+
+场景: Minimal 与 untrusted Full 的发现差异面
+  测试:
+    过滤: test_minimal_trusted_equals_untrusted_layers
+    层级: 单元
+  假设 同一 trusted 项目夹具分别以 Minimal 与 untrusted Full 装配
+  当 对比两者发现层文本
+  那么 Minimal trusted 与 untrusted Full 的发现层均为空文本
+  <!-- lint-ack: verification-metadata-suggestion — 双夹具内存装配对比，替身不适用 -->
+
+场景: Full 剖面四装配路径行为不变
+  测试:
+    过滤: test_full_profile_four_assembly_paths_intact
+    层级: 单元
+  假设 同一项目夹具以 Full 剖面装配且配置了 hooks/mcp/lsp/memory
+  当 装配完成
+  那么 hooks 注册、MCP 连接、LSP 装配、记忆装配四路径与现状基线快照逐字节相同
+<!-- lint-ack: bdd-rule-grouping — 平铺场景结构与 202-204 既有合约一致，闸门面行为无需 Rule 提升面 -->

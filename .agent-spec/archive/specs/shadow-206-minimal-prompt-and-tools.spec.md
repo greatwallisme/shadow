@@ -1,7 +1,7 @@
 spec: task
 name: "极简 prompt 与工具面：baseline-minimal 资产 / 组合点分支 / search_hint 单行 / 工具收窄 / 注入器旁路"
 inherits: project
-tags: [minimal-mode, prompt, tools, token-economy]
+tags: [minimal-mode, prompt, tools, token-economy, done]
 depends: [shadow-205-minimal-startup-profile]
 estimate: 2d
 ---

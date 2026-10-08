@@ -1,7 +1,7 @@
 spec: task
 name: "极简发现面闸门：指令/记忆/skills/agents/hooks/MCP/LSP/Lua/预取全关 + 压缩保留（keyring 来源已退役，见正文修订）"
 inherits: project
-tags: [minimal-mode, discovery, gates, hooks, mcp, lsp, memory]
+tags: [minimal-mode, discovery, gates, hooks, mcp, lsp, memory, done]
 depends: [shadow-205-minimal-startup-profile]
 estimate: 2d
 ---

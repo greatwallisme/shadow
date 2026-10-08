@@ -1,7 +1,7 @@
 spec: task
 name: "子代理运行日志持久化：append_batch 单点分流 + 会话子目录自包含日志族"
 inherits: project
-tags: [subagent, observability, rollout, persistence]
+tags: [subagent, observability, rollout, persistence, done]
 depends: [shadow-187-subagent-attribution-observability, shadow-188-subagent-parallel-fanout, shadow-209-subagent-review-fixes]
 estimate: 1d
 ---

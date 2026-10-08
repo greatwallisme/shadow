@@ -1,7 +1,7 @@
 spec: task
 name: "TUI 窄屏表格自适应重排"
 inherits: project
-tags: [tui, markdown, table, width]
+tags: [tui, markdown, table, width, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-167-m4-tui-markdown-table-rendering

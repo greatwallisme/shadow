@@ -1,7 +1,7 @@
 spec: task
 name: "子代理预算/收割/结果三缺陷修复：整轮预算与 exec 超时解耦、全失败面收割、结果预算文本优先分账"
 inherits: project
-tags: [subagent, timeout, result-budget, observability]
+tags: [subagent, timeout, result-budget, observability, done]
 depends: [shadow-105-m3-subagent-result-budget-fallback-discriminator, shadow-187-subagent-attribution-observability, shadow-188-subagent-parallel-fanout]
 estimate: 1d
 ---

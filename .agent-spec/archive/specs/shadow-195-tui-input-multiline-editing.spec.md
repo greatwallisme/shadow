@@ -1,7 +1,7 @@
 spec: task
 name: "TUI 输入编辑与多行输入"
 inherits: project
-tags: [tui, cli, input, editing, keyboard]
+tags: [tui, cli, input, editing, keyboard, done]
 depends: [shadow-131-m4-tui-visual-overhaul, shadow-152-m4-input-editing-cursor-ime, shadow-142-m4-tui-input-completion, shadow-130-m4-tui-keyboard-protocol]
 estimate: 1d
 ---

@@ -2,5 +2,983 @@
 
 ## Archived Specs
 
-_No specs selected for archive._
+### TUI 输入编辑与多行输入
+
+- Source: `specs/shadow-195-tui-input-multiline-editing.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-195-tui-input-multiline-editing.spec.md`
+- Satisfies: ``
+- Depends: `shadow-131-m4-tui-visual-overhaul`, `shadow-152-m4-input-editing-cursor-ime`, `shadow-142-m4-tui-input-completion`, `shadow-130-m4-tui-keyboard-protocol`
+- Tags: `tui`, `cli`, `input`, `editing`, `keyboard`, `done`
+- Last verification: pass at 1791451144 (16/16 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Alt+Enter 插入新行
+  - Ctrl+A 与 Ctrl+E 跳当前行行首行尾
+  - Ctrl+Enter 插入新行
+  - Ctrl+J 别名换行
+  - Ctrl+U 从光标删到当前行行首
+  - PageUp/PageDown 保持滚动
+  - mouse capture 启停对称恢复
+  - 反斜杠兜底换行
+  - 多行光标上下移动
+  - 多行文本照常提交
+  - 底行按 Down 产出历史动作
+  - 松键事件不产生动作
+  - 滚轮滚动时间线
+  - 行首按 Ctrl+U 为 no-op
+  - 补全菜单开着时箭头仍归菜单
+  - 顶行按 Up 产出历史动作
+- Test selectors:
+  - test_arrow_keys_owned_by_completion_menu
+  - test_enter_after_backslash_eats_backslash_inserts_newline
+  - test_key_router_alt_enter_inserts_newline
+  - test_key_router_bottom_line_down_yields_history_next
+  - test_key_router_ctrl_enter_inserts_newline
+  - test_key_router_ctrl_j_inserts_newline
+  - test_key_router_enter_submits_multiline
+  - test_key_router_page_keys_still_scroll
+  - test_key_router_release_event_inert
+  - test_key_router_top_line_up_yields_history_previous
+  - test_line_edit_caret_up_down_between_lines
+  - test_line_edit_ctrl_a_ctrl_e_move_caret
+  - test_line_edit_ctrl_u_kills_to_line_start
+  - test_line_edit_ctrl_u_noop_at_line_start
+  - test_terminal_guard_restores_mouse_capture
+  - test_wheel_scroll_scrolls_timeline
+
+### TUI prompt 历史导航（项目最近 100 条）
+
+- Source: `specs/shadow-196-tui-prompt-history.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-196-tui-prompt-history.spec.md`
+- Satisfies: ``
+- Depends: `shadow-195-tui-input-multiline-editing`, `shadow-003-session-persistence`
+- Tags: `tui`, `cli`, `history`, `input`, `rollout`, `done`
+- Last verification: pass at 1791451155 (19/19 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Down 越过最新条目恢复草稿
+  - Up 回填最近一条
+  - bang 命令原文入史
+  - slash 命令原文入史
+  - 历史召回不打开补全菜单（2026-09-29 修订新增）
+  - 回合尾收束臂使注入行可召回
+  - 回填文本可编辑再提交
+  - 帽下与帽上混合并发提交不丢条（2026-09-28 bff91a2 复审 F-1 修订新增；
+  - 当前会话条目优先
+  - 手动清空复位历史导航
+  - 损坏行跳过
+  - 提交落盘历史条目
+  - 文件缺失导航 no-op
+  - 满员并发提交不丢条（2026-09-28 RO-4 修订新增；仅 unix——非 unix 无
+  - 空输入进入的历史无草稿位
+  - 编辑后召回不重开补全菜单（2026-09-29c 修订新增）
+  - 超过 100 条修剪最旧
+  - 连续相同提交不去重
+  - 首按 Up 保存非空草稿
+- Test selectors:
+  - test_bang_line_recorded_verbatim
+  - test_concurrent_full_history_appends_never_lose_entries
+  - test_concurrent_mixed_history_appends_no_loss
+  - test_consecutive_duplicate_submits_both_recorded
+  - test_current_session_entries_first
+  - test_down_past_newest_restores_empty_input
+  - test_down_returns_to_preserved_draft
+  - test_first_up_preserves_nonempty_draft
+  - test_history_missing_file_noop
+  - test_history_nav_sync_input_resets_on_clear
+  - test_history_reader_skips_corrupt_line
+  - test_history_trimmed_to_100
+  - test_injected_line_recallable_after_turn
+  - test_pty_recall_after_edit_does_not_reopen_completion_menu
+  - test_pty_up_recall_does_not_open_completion_menu
+  - test_recalled_prompt_edits_and_resubmits
+  - test_slash_line_recorded_verbatim
+  - test_submit_appends_history_entry
+  - test_up_recalls_most_recent_prompt
+
+### 中断及时性与 Esc 中断
+
+- Source: `specs/shadow-197-interrupt-responsiveness.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-197-interrupt-responsiveness.spec.md`
+- Satisfies: ``
+- Depends: `shadow-052-m1r5-permission-security`, `shadow-153-m4-permission-ask-approval-gate`, `shadow-131-m4-tui-visual-overhaul`
+- Tags: `core`, `tui`, `interrupt`, `cancel`, `done`
+- Last verification: pass at 1791451187 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Esc 空闲为 no-op
+  - Esc 运行中产出中断
+  - bash 子进程随取消终止
+  - footer 运行中提示点名 Esc
+  - panic 回填与拒绝同样入 witness（2026-09-27 复审新增 V-4）
+  - 中断保留已完成调用的真实结果
+  - 中断回合的完成标记照常落盘
+  - 回填保持调用结果配对
+  - 审批框 Esc 仍为拒绝
+  - 宽限窗内完成的调用不被误标
+  - 工具执行期取消即时生效
+  - 救援回填不越过聚合预算
+  - 流停顿期取消即时生效
+  - 窄宽度下提示让位 floor
+  - 被丢弃调用回填失败结果
+- Test selectors:
+  - test_approval_esc_still_denies
+  - test_cancel_aborts_running_tool
+  - test_cancel_interrupts_pending_stream
+  - test_cancel_kills_bash_child_process
+  - test_cancel_salvages_completed_tool_outcomes
+  - test_cancel_within_grace_keeps_real_outcome
+  - test_cancelled_round_keeps_call_result_paired
+  - test_cancelled_tool_backfills_failed_result
+  - test_footer_interrupt_hint_names_esc
+  - test_footer_lines_never_exceed_width
+  - test_interrupt_salvage_respects_aggregate_budget
+  - test_interrupted_turn_emits_completed_failure_marker
+  - test_key_router_esc_idle_noop
+  - test_key_router_esc_interrupts_running
+  - test_parallel_panic_witnessed
+
+### 主循环 PTL/媒体恢复臂与熔断联动
+
+- Source: `specs/shadow-198-compaction-reactive-recovery.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-198-compaction-reactive-recovery.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `core`, `provider`, `compaction`, `recovery`, `done`
+- Last verification: pass at 1791451167 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - RequestTooLarge 三家文案类型化
+  - context_overflow 完成标记
+  - 剥离后仍溢出升级整会话压缩
+  - 媒体超限先剥离图片重试
+  - 恢复压缩保持角色结构
+  - 恢复后重试成功回合正常完成
+  - 恢复失败计入 auto 熔断
+  - 恢复失败跳过 Stop hooks
+  - 恢复成功清零熔断计数
+  - 恢复每类动作每回合至多一次
+  - 恢复臂不安装于 subagent
+  - 恢复链臂发反应式诊断事件
+  - 新变体枚举进永久性错误谓词
+  - 熔断开启后跳过恢复臂
+  - 真实 PTL 触发整会话压缩恢复
+- Test selectors:
+  - test_breaker_open_skips_recovery_arm
+  - test_context_overflow_failure_marker
+  - test_media_overflow_strips_images_then_retries
+  - test_media_stripped_retry_still_overflow_compacts
+  - test_new_error_variants_in_permanent_predicate
+  - test_reactive_recovery_attempt_once_per_turn
+  - test_reactive_recovery_retry_succeeds_completes_turn
+  - test_reactive_recovery_runs_on_real_ptl
+  - test_recovery_arm_absent_in_subagent
+  - test_recovery_arms_emit_reactive_diagnostics
+  - test_recovery_failure_counts_into_auto_breaker
+  - test_recovery_failure_skips_stop_hooks
+  - test_recovery_preserves_role_structure
+  - test_recovery_success_resets_breaker_counter
+  - test_request_too_large_typed_reduction
+
+### partial compact 枢轴选消息交互
+
+- Source: `specs/shadow-199-partial-compact-pivot.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-199-partial-compact-pivot.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `core`, `tui`, `cli`, `compaction`, `wire`, `done`
+- Last verification: pass at 1791451200 (16/16 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Esc 取消无状态变更
+  - from 方向压缩枢轴之后
+  - from 的 kept 前缀请求字节不变
+  - partial 应用压缩后文件恢复
+  - resume 重建 from 形
+  - resume 重建 up_to 形
+  - select 子命令打开枢轴选择器
+  - up_to 剥除保留段旧边界
+  - up_to 方向压缩枢轴之前
+  - wire v16 持久化与旧文件迁移
+  - 压缩失败原子回退
+  - 完成后关闭选择器且不折叠时间线
+  - 方向 prompt 资产单源装配
+  - 枢轴位于端点被拒绝
+  - 边界消费者枚举完备且 mode 感知
+  - 选择器行携带 seq 与预览
+- Test selectors:
+  - test_boundary_consumers_enumerated_mode_aware
+  - test_compact_select_opens_pivot_picker
+  - test_from_request_prefix_bytes_unchanged
+  - test_partial_completion_closes_picker_with_notice
+  - test_partial_failure_atomic_no_events
+  - test_partial_from_compacts_after_pivot
+  - test_partial_prompt_assets_single_source
+  - test_partial_runs_post_compact_restore
+  - test_partial_up_to_compacts_before_pivot
+  - test_partial_wire_v16_persists_and_migrates
+  - test_picker_esc_cancels_without_state_change
+  - test_picker_rows_carry_seq_and_preview
+  - test_pivot_at_end_rejected
+  - test_resume_reconstruct_from_mode
+  - test_resume_reconstruct_up_to_mode_user_first
+  - test_up_to_strips_stale_boundaries_from_kept
+
+### 上下文塌缩（自研设计）
+
+- Source: `specs/shadow-200-context-collapse.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-200-context-collapse.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `core`, `config`, `compaction`, `collapse`, `done`
+- Last verification: pass at 1791451183 (20/20 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - anchor 计入 stage savings（2026-10-05 批3b修订新增）
+  - collapse_model 单源配置
+  - drain 不新增 rollout 事件
+  - drain 不足落恢复臂
+  - span 摘要连败局部熔断
+  - span 永不跨越最近保留区
+  - span 资格要求回合组完整且老化
+  - staging 在回合边界同步生成摘要
+  - subagent 不启用塌缩
+  - 原地增删平移 span 坐标
+  - 塌缩不改时间线渲染
+  - 手动压缩重置 collapse store
+  - 投影不改写存储与时间线
+  - 投影断裂经既有机器可观测
+  - 投影计入预算估算
+  - 投影跳过越界 span 并留诊断
+  - 收缩 drain 失效头边界与锚（2026-09-26 修订）
+  - 真实溢出触发一次性 drain
+  - 重启丢失塌缩回退自动压缩
+  - 重复边界不重复 stage 同一区间
+- Test selectors:
+  - test_collapse_disabled_in_subagent
+  - test_collapse_drain_invalidates_rebuild_head_bound
+  - test_collapse_model_config_single_source
+  - test_collapse_projection_leaves_storage_untouched
+  - test_collapse_store_ephemeral_on_restart
+  - test_drain_adds_no_rollout_events
+  - test_drain_insufficient_falls_through_to_recovery
+  - test_in_place_mutation_shifts_span_coordinates
+  - test_manual_compact_resets_collapse_store
+  - test_projected_tokens_counts_stage_savings_with_anchor
+  - test_projection_break_emits_cache_break_alert
+  - test_projection_counts_into_token_budget
+  - test_projection_skips_out_of_range_span_with_diagnostic
+  - test_real_ptl_drains_staged_spans_once
+  - test_repeated_boundaries_stage_span_once
+  - test_span_eligibility_requires_completed_rounds_and_age
+  - test_span_summary_failure_local_breaker
+  - test_spans_never_cross_recent_keep_region
+  - test_staged_summary_computed_at_turn_boundary
+  - test_tui_timeline_unchanged_with_staged_collapse
+
+### 压缩后清理主/子门控与缓存面审计
+
+- Source: `specs/shadow-201-post-compact-isolation-audit.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-201-post-compact-isolation-audit.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `core`, `audit`, `subagent`, `compaction`, `done`
+- Last verification: pass at 1791451206 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - shared-risk 面附带处置
+  - 主线程重置面恰为枚举集
+  - 共享压缩器误装配被守卫检出
+  - 子代理压缩器实例独立
+  - 审计报告逐面给出结论与证据
+  - 审计清单完备且逐面有结论
+  - 检测函数可检出共享态污染
+  - 清单缺面使交叉核对失败
+- Test selectors:
+  - test_audit_report_lists_verdict_per_surface
+  - test_audited_surfaces_inventory_complete
+  - test_guard_detects_shared_state_touch
+  - test_guard_fails_on_shared_compactor_wiring
+  - test_inventory_gap_fails_crosscheck
+  - test_main_compact_resets_only_enumerated_state
+  - test_shared_risk_findings_have_remediation
+  - test_subagent_compact_uses_own_compactor
+
+### LSP 客户端底座：帧层/传输/握手/协议面
+
+- Source: `specs/shadow-202-lsp-client-base.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-202-lsp-client-base.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `lsp`, `shadow-lsp`, `protocol`, `done`
+- Last verification: pass at 1791451204 (26/26 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - ContentModified 重试后成功
+  - ContentModified 重试耗尽报 Protocol
+  - callHierarchy 二段式取首个 item
+  - initialize 握手成功并携带精确 capabilities
+  - spawn 失败报 Transport 错误
+  - stdio EOF 连接死亡在途请求收束
+  - 九操作请求映射正确
+  - 优雅停止按 shutdown-exit-kill 顺序
+  - 半帧流终止报错不产出
+  - 协议面之外无请求发出
+  - 多帧粘包一次解析
+  - 子进程非零退出转 error 态
+  - 帧编码与解码往返
+  - 并发请求按 id 乱序应答正确路由
+  - 握手超时报 Handshake 错误
+  - 文档同步通知与版本自增
+  - 无 version 的诊断视为最新不丢弃
+  - 服务器推送诊断被读循环接收
+  - 未知通知与客户端请求被忽略不炸
+  - 版本陈旧诊断被丢弃
+  - 畸形帧被拒绝
+  - 请求级超时归 Transport 且读循环存活
+  - 调用行列坐标 1-based 双向转换
+  - 超大帧拒绝不按声明长度缓冲
+  - 错误三分类映射会话错误事件
+  - 非 ContentModified 错误码不重试
+- Test selectors:
+  - test_lsp_call_hierarchy_two_phase_first_item
+  - test_lsp_child_crash_sets_error_state
+  - test_lsp_concurrent_responses_routed_by_id
+  - test_lsp_content_modified_retry_exhausted_is_protocol_error
+  - test_lsp_content_modified_retry_succeeds
+  - test_lsp_diagnostics_without_version_kept
+  - test_lsp_document_sync_versions_increment
+  - test_lsp_error_kinds_map_to_session_events
+  - test_lsp_frame_encode_decode_round_trip
+  - test_lsp_frame_parses_batched_frames
+  - test_lsp_frame_rejects_malformed_input
+  - test_lsp_handshake_timeout_is_handshake_error
+  - test_lsp_initialize_handshake_declares_capabilities
+  - test_lsp_jsonrpc_error_not_retried
+  - test_lsp_nine_operations_map_to_methods
+  - test_lsp_no_requests_beyond_surface
+  - test_lsp_oversized_frame_rejected
+  - test_lsp_partial_frame_at_eof_errors
+  - test_lsp_position_one_based_conversion
+  - test_lsp_request_timeout_is_transport_error
+  - test_lsp_server_pushed_diagnostics_are_received
+  - test_lsp_spawn_failure_is_transport_error
+  - test_lsp_stale_diagnostics_are_dropped
+  - test_lsp_stdin_eof_fails_pending_requests
+  - test_lsp_stop_follows_shutdown_exit_kill_order
+  - test_lsp_unknown_notifications_ignored
+
+### LSP 管理器/lsp 工具/shadow.toml [lsp] 配置
+
+- Source: `specs/shadow-203-lsp-manager-tool-config.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-203-lsp-manager-tool-config.spec.md`
+- Satisfies: ``
+- Depends: `shadow-202-lsp-client-base`
+- Tags: `lsp`, `shadow-lsp`, `tools`, `config`, `done`
+- Last verification: pass at 1791451229 (27/27 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - example 字节镜像守卫
+  - git ignore 结果过滤
+  - git ignore 过滤经符号链接别名仍生效
+  - lsp 工具 hover 全链路
+  - restart_on_crash 关闭时不重启
+  - settings 下发与 configuration 应答
+  - workspaceSymbol 幻觉路径返回 usage 错误
+  - workspace_symbol 无需 file_path
+  - 主动 restart 独立于崩溃计数
+  - 优雅停止超时强杀
+  - 单 server 启动失败不拖垮其他 server
+  - 同扩展名两 server 首注册者胜出
+  - 大写声明扩展名经归一化路由
+  - 崩溃重启达上限转永久错误
+  - 工具入参非法被拒绝
+  - 已打开文档越过尺寸限不再拒绝
+  - 惰性 spawn 建表不启动首访问才启动
+  - 文档 LRU 驱逐补发 didClose
+  - 无 server 时错误走 is_error 面
+  - 未命中扩展名返回无 server 错误
+  - 空结果返回解释性文案
+  - 缺 extension_to_language 报分类错误
+  - 误声明降级会话继续
+  - 超大文件拒绝
+  - 超长结果截断
+  - 配置全字段解析与默认值
+  - 零配置不注册工具
+- Test selectors:
+  - test_lsp_config_full_fields_and_defaults
+  - test_lsp_config_missing_extension_map_is_classified_error
+  - test_lsp_git_ignore_filter_survives_symlinked_aliases
+  - test_lsp_lazy_spawn_on_first_file_access
+  - test_lsp_lru_eviction_sends_did_close
+  - test_lsp_manual_restart_independent_counter
+  - test_lsp_misdeclaration_degrades_session_build
+  - test_lsp_one_server_start_failure_isolated
+  - test_lsp_references_filtered_by_git_ignore
+  - test_lsp_restart_disabled_fails_immediately
+  - test_lsp_restart_exhaustion_permanent_error
+  - test_lsp_route_first_registration_wins
+  - test_lsp_route_miss_returns_no_server_error
+  - test_lsp_settings_push_and_configuration_reply
+  - test_lsp_shutdown_timeout_force_kill
+  - test_lsp_size_gate_spares_already_open_documents
+  - test_lsp_tool_empty_result_explanatory_text
+  - test_lsp_tool_hover_round_trip
+  - test_lsp_tool_invalid_args_rejected
+  - test_lsp_tool_output_truncated_at_limit
+  - test_lsp_tool_rejects_oversized_file
+  - test_lsp_tool_unconfigured_returns_is_error
+  - test_lsp_tool_workspace_symbol_nonexistent_path_is_usage_error
+  - test_lsp_tool_workspace_symbol_without_file_path
+  - test_lsp_uppercase_extension_config_routes
+  - test_lsp_zero_config_registers_no_tool
+  - test_shadow_toml_example_is_byte_mirror_of_sample
+
+### LSP 诊断注入/Edit-Write 挂钩/全系统装配
+
+- Source: `specs/shadow-204-lsp-diagnostics-wiring.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-204-lsp-diagnostics-wiring.spec.md`
+- Satisfies: ``
+- Depends: `shadow-203-lsp-manager-tool-config`
+- Tags: `lsp`, `shadow-lsp`, `protocol`, `wiring`, `diagnostics`, `done`
+- Last verification: pass at 1791451236 (39/39 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - TUI notice 展示摘要与预览
+  - TUI 对旧事件回退折叠单行
+  - TUI 明细行测量与渲染逐格同源
+  - per-server 关闭不注入
+  - retract 后重推照常注入
+  - severity 缺省条目计入兜底计数
+  - v17 旧事件反序列化回退
+  - wire v17 迁移后旧会话可 resume
+  - wire v18 迁移后旧会话可 resume
+  - 上限丢弃精确计数并标注进注入块
+  - 上限丢弃计数覆盖触发后未访问文件
+  - 会话清空重置诊断状态
+  - 会话退出回收全部 server 进程
+  - 单条超长消息钳制不吞整轮
+  - 子代理回合不注入诊断
+  - 子代理工具面不含 lsp 工具
+  - 导出边摘要与预览同样 redaction
+  - 工具轮间新诊断在下一请求即时注入
+  - 已投递诊断去重不重复注入
+  - 摘要与预览由 drain 同源剪裁
+  - 摘要携带 caps 丢弃尾注
+  - 摘要携带截断尾注
+  - 新注入变体进单一访问器
+  - 新注入变体进审计投影
+  - 条目行注入前受信清洗且包络完整（2026-09-26 修订）
+  - 每文件诊断限量十条
+  - 每轮诊断总量限量三十条
+  - 注入不改动既有消息序列
+  - 注入事件携带摘要与预览（v18 additive）
+  - 编辑清已投递记录使修复后诊断可再注入
+  - 编辑落盘后新诊断在下一请求组装注入
+  - 装配失败降级会话继续
+  - 诊断丢弃计数可查询
+  - 诊断内容不经 033 改写
+  - 超四千字符截断
+  - 零交付时仍交付最小注入块
+  - 非路由文件编辑零开销跳过挂钩
+  - 预览行单行化
+  - 预览限量六条
+- Test selectors:
+  - test_diagnostics_empty_push_clears_delivered
+  - test_lsp_clear_resets_diagnostics_state
+  - test_lsp_diagnostics_absent_in_subagent_turns
+  - test_lsp_diagnostics_block_truncated_at_4000
+  - test_lsp_diagnostics_bypass_data_boundary
+  - test_lsp_diagnostics_capped_per_file
+  - test_lsp_diagnostics_capped_per_round
+  - test_lsp_diagnostics_deduplicated_across_rounds
+  - test_lsp_diagnostics_disabled_per_server
+  - test_lsp_diagnostics_entry_lines_sanitized_before_injection
+  - test_lsp_diagnostics_export_redacts_summary_and_preview
+  - test_lsp_diagnostics_injected_after_edit
+  - test_lsp_diagnostics_injected_event_carries_summary_preview
+  - test_lsp_diagnostics_injected_in_reminder_accessor
+  - test_lsp_diagnostics_injected_is_audit_event
+  - test_lsp_diagnostics_injected_midturn_before_next_request
+  - test_lsp_diagnostics_injection_preserves_prefix
+  - test_lsp_diagnostics_notice_details_measured_with_indent
+  - test_lsp_diagnostics_notice_folds_for_legacy_event
+  - test_lsp_diagnostics_notice_shows_details
+  - test_lsp_diagnostics_oversized_message_does_not_swallow_the_round
+  - test_lsp_diagnostics_preview_capped_at_six
+  - test_lsp_diagnostics_preview_flattens_newlines
+  - test_lsp_diagnostics_round_cap_counts_drops_in_unvisited_files
+  - test_lsp_diagnostics_round_cap_counts_every_drop
+  - test_lsp_diagnostics_round_summary_and_preview
+  - test_lsp_diagnostics_stale_drops_counted
+  - test_lsp_diagnostics_summary_carries_caps_tail
+  - test_lsp_diagnostics_summary_carries_truncation_tail
+  - test_lsp_diagnostics_summary_counts_severityless
+  - test_lsp_diagnostics_zero_delivery_still_delivers_the_wrapper
+  - test_lsp_edit_clears_delivered_for_reinjection
+  - test_lsp_edit_unrouted_file_skips_hook
+  - test_lsp_session_exit_reaps_all_servers
+  - test_lsp_tool_absent_in_subagent_registry
+  - test_lsp_wire_v17_resume_of_v16_session
+  - test_lsp_wire_v18_deserializes_v17_diagnostics_event
+  - test_lsp_wire_v18_resume_of_v17_session
+  - test_lsp_wiring_failure_degrades_session_build
+
+### 极简模式启动剖面：--minimal 旗标 / StartupProfile 穿层 / 会话头标记 / 四模式与派生继承
+
+- Source: `specs/shadow-205-minimal-startup-profile.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-205-minimal-startup-profile.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `minimal-mode`, `startup-profile`, `cli`, `session`, `wiring`, `done`
+- Last verification: pass at 1791451248 (22/22 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - --minimal 旗标折叠为 Minimal 剖面
+  - Full 剖面装配输出逐字节不变
+  - SHADOW_MINIMAL 环境变量等价
+  - TUI 状态栏显示极简标记
+  - WebUI 会话界面显示极简标记
+  - bash 子进程环境剥除 SHADOW_MINIMAL
+  - fork 头解析单源坏词响报
+  - fork-at-zero 继承剖面
+  - interactive 模式作用面以 Minimal 剖面装配
+  - prompt 文本中的 --minimal 字样不触发
+  - resume 按会话头标记还原
+  - resume 种子落在组装装载去重集之后
+  - rpc 以 Minimal 剖面折叠
+  - run 以 Minimal 剖面装配
+  - serve 以 Minimal 剖面装配
+  - 会话中 resume 切换重注入剖面标记
+  - 会话头标记落盘
+  - 分类启动失败零会话文件残留
+  - 旗标与环境变量 OR 语义
+  - 旧版本会话 resume 读回 Full 不破
+  - 状态栏 minimal 标记让位阶梯已退役（212 接管）
+  - 非会话子命令拒绝 --minimal
+- Test selectors:
+  - test_bash_child_env_strips_shadow_minimal
+  - test_footer_minimal_marker_always_visible
+  - test_fork_at_zero_inherits_profile
+  - test_fork_refuses_corrupt_parent_profile_loudly
+  - test_full_profile_assembly_is_byte_identical
+  - test_minimal_flag_and_env_are_or_semantics
+  - test_minimal_flag_folds_to_startup_profile
+  - test_minimal_flag_rejected_on_non_session_modes
+  - test_minimal_interactive_assembles_with_profile
+  - test_minimal_literal_in_prompt_does_not_trigger
+  - test_minimal_rpc_folds_with_zero_persistence
+  - test_minimal_run_assembles_with_profile
+  - test_minimal_session_header_records_profile
+  - test_minimal_tui_status_bar_shows_marker
+  - test_minimal_webui_shows_marker
+  - test_resume_legacy_session_without_profile_field_is_full
+  - test_resume_profile_follows_session_header_not_flag
+  - test_resume_seed_lands_after_assembly_arms_lazy_dedup
+  - test_resume_switch_repoints_profile_marker
+  - test_run_classified_startup_failure_leaves_no_session_file
+  - test_serve_assembles_with_minimal_profile
+  - test_shadow_minimal_env_folds_to_startup_profile
+
+### 极简 prompt 与工具面：baseline-minimal 资产 / 组合点分支 / search_hint 单行 / 工具收窄 / 注入器旁路
+
+- Source: `specs/shadow-206-minimal-prompt-and-tools.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-206-minimal-prompt-and-tools.spec.md`
+- Satisfies: ``
+- Depends: `shadow-205-minimal-startup-profile`
+- Tags: `minimal-mode`, `prompt`, `tools`, `token-economy`, `done`
+- Last verification: pass at 1791451250 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Full 剖面三面输出逐字节不变
+  - Minimal 下 LazyTracker 不创建
+  - Minimal 下三许可模式 ask/allow/never 语义不变
+  - Minimal 下不可派生子代理
+  - Minimal 下发现器零调用
+  - Minimal 下调用被排除的工具报未知工具错误
+  - Minimal 工具 schema 用单行描述
+  - Minimal 工具清单收窄为六核心件
+  - Minimal 注入器旁路零产出
+  - Minimal 环境收集零调用（2026-09-26 新增，同日复审诚实化）
+  - Minimal 组合点输出三件套
+  - baseline-minimal 资产单源
+  - run resume 装配折叠会话头剖面单源
+  - 全部内建工具 search_hint 非空单行
+  - 扩展同名任务工具不安装提醒边界
+- Test selectors:
+  - test_all_builtin_tools_have_single_line_search_hint
+  - test_baseline_minimal_asset_is_included_str_single_source
+  - test_full_profile_prompt_and_tools_byte_identical
+  - test_minimal_compose_skips_environment_collection
+  - test_minimal_does_not_enable_lazy_instructions
+  - test_minimal_excluded_tool_errors_as_unknown
+  - test_minimal_injectors_bypassed
+  - test_minimal_no_subagent_derivation
+  - test_minimal_permissions_pipeline_intact
+  - test_minimal_prompt_composition_three_parts
+  - test_minimal_skips_all_discoverers
+  - test_minimal_task_boundary_ignores_extension_namesake
+  - test_minimal_tool_registry_narrows_to_six_core
+  - test_minimal_tool_schema_uses_search_hint
+  - test_run_resume_effective_profile_follows_header
+
+### 极简发现面闸门：指令/记忆/skills/agents/hooks/MCP/LSP/Lua/预取全关 + 压缩保留（keyring 来源已退役，见正文修订）
+
+- Source: `specs/shadow-207-minimal-discovery-gates.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-207-minimal-discovery-gates.spec.md`
+- Satisfies: ``
+- Depends: `shadow-205-minimal-startup-profile`
+- Tags: `minimal-mode`, `discovery`, `gates`, `hooks`, `mcp`, `lsp`, `memory`, `done`
+- Last verification: pass at 1791451267 (19/19 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Full 剖面四装配路径行为不变
+  - Full 命令面全量不变
+  - Minimal LSP 零装配
+  - Minimal Lua 视同关闭
+  - Minimal MCP 零装配
+  - Minimal agents 目录跳过且子代理不可派生
+  - Minimal hooks 零注册
+  - Minimal skills 层空且补全菜单技能区空
+  - Minimal 下 /compact 照常工作
+  - Minimal 与 untrusted Full 的发现差异面
+  - Minimal 凭据 env 链存活（keyring 已退役）
+  - Minimal 后台预取不启动
+  - Minimal 命令面按剖面过滤被禁功能域
+  - Minimal 指令发现短路
+  - Minimal 硬敲被禁命令报未知命令
+  - Minimal 缺凭据时启动期显式报错
+  - Minimal 记忆全链禁用
+  - 会话内 resume 不改命令面裁决
+  - 压缩后重组沿用 Minimal 剖面
+- Test selectors:
+  - test_full_profile_command_surface_intact
+  - test_full_profile_four_assembly_paths_intact
+  - test_minimal_command_surface_filtered
+  - test_minimal_compact_works
+  - test_minimal_disabled_commands_dispatch_unknown
+  - test_minimal_disables_memory_pipeline
+  - test_minimal_empty_skills_layer_completion_empty
+  - test_minimal_hooks_disabled_all
+  - test_minimal_missing_credentials_error_explicit
+  - test_minimal_short_circuits_instruction_discovery
+  - test_minimal_skips_agent_dirs_no_subagent
+  - test_minimal_skips_background_prefetch
+  - test_minimal_skips_keyring_env_chain_works
+  - test_minimal_skips_lsp_faces
+  - test_minimal_skips_mcp_wiring
+  - test_minimal_treats_experimental_lua_off
+  - test_minimal_trusted_equals_untrusted_layers
+  - test_post_compact_reassembly_keeps_minimal
+  - test_resume_swap_keeps_command_face_on_boot_profile
+
+### 子代理预算/收割/结果三缺陷修复：整轮预算与 exec 超时解耦、全失败面收割、结果预算文本优先分账
+
+- Source: `specs/shadow-208-subagent-budget-harvest-result-fix.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-208-subagent-budget-harvest-result-fix.spec.md`
+- Satisfies: ``
+- Depends: `shadow-105-m3-subagent-result-budget-fallback-discriminator`, `shadow-187-subagent-attribution-observability`, `shadow-188-subagent-parallel-fanout`
+- Tags: `subagent`, `timeout`, `result-budget`, `observability`, `done`
+- Last verification: pass at 1791451273 (22/22 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 187 中断收割回归
+  - CJK 加权回归
+  - task 工具免受 orchestrator 外层超时截杀
+  - 中断收割归因回归
+  - 后续轮 deadline 内部重装收割
+  - 子代理上限新键接线
+  - 子代理整轮预算默认无界
+  - 字节单次计费回归
+  - 截断标记注入面同源
+  - 拉丁文本预算回归
+  - 排队限时独立快失败
+  - 放大后的报告预算容纳长报告
+  - 文本优先——载荷击穿后报告存活
+  - 新键 0 值显式无界
+  - 普通工具外层超时原样
+  - 最终文本派生回归
+  - 父键与子代理预算解绑
+  - 纯 tool 轮回落回归
+  - 载荷面 1000 token 上限不放大
+  - 通用错误臂收割
+  - 预算在文本投影单点计费
+  - 首轮内部超时收割
+- Test selectors:
+  - test_ask_gated_call_is_exempt_from_per_call_timeout
+  - test_child_boundary_uses_subagent_timeout_key
+  - test_cjk_result_budget_weighted
+  - test_final_text_derived_from_capped_events_not_double_charged
+  - test_generic_error_harvests_partial_events
+  - test_internal_timeout_harvests_partial_events
+  - test_interrupt_harvest_attribution_complete
+  - test_interrupt_harvests_partial_subagent_events
+  - test_later_turn_deadline_harvests
+  - test_latin_result_budget_unchanged
+  - test_parent_turn_timeout_no_longer_bounds_children
+  - test_payload_budget_still_caps_1000
+  - test_queue_time_counts_toward_timeout
+  - test_report_budget_enlarged_survives_long_report
+  - test_result_budget_charges_bytes_once
+  - test_self_bounded_tool_skips_outer_timeout
+  - test_subagent_run_unbounded_by_default
+  - test_subagent_turn_timeout_zero_is_unbounded
+  - test_tail_budget_charge_is_single_sited
+  - test_text_survives_payload_exhaustion
+  - test_tool_only_turn_final_survives_independent_budget
+  - test_truncation_marker_report_sourced_records_full
+
+### 子代理评审修复轮：队列预算下溢有界、注释单源、截断标记唯一、错误消息保底、reasoning 面封顶
+
+- Source: `specs/shadow-209-subagent-review-fixes.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-209-subagent-review-fixes.spec.md`
+- Satisfies: ``
+- Depends: `shadow-208-subagent-budget-harvest-result-fix`, `shadow-187-subagent-attribution-observability`, `shadow-105-m3-subagent-result-budget-fallback-discriminator`
+- Tags: `subagent`, `timeout`, `result-budget`, `observability`, `done`
+- Last verification: pass at 1791451282 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 后续轮 deadline 内部重装收割
+  - 子代理整轮预算默认无界
+  - 截断标记每次委派至多一次
+  - 报告面文本预算截断
+  - 排队限时独立快失败
+  - 放大后的报告预算容纳长报告
+  - 文本优先——载荷击穿后报告存活
+  - 标记注入面同源
+  - 载荷面 1000 token 上限不放大
+  - 通用错误臂收割
+  - 队列预算在下溢时仍有界
+  - 首轮内部超时收割
+- Test selectors:
+  - test_event_text_capped_to_result_budget
+  - test_generic_error_harvests_partial_events
+  - test_internal_timeout_harvests_partial_events
+  - test_later_turn_deadline_harvests
+  - test_payload_budget_still_caps_1000
+  - test_queue_budget_bounded_under_admission_grace
+  - test_queue_time_counts_toward_timeout
+  - test_report_budget_enlarged_survives_long_report
+  - test_subagent_run_unbounded_by_default
+  - test_text_survives_payload_exhaustion
+  - test_text_truncation_marker_placed_once_per_delegation
+  - test_truncation_marker_report_sourced_records_full
+
+### 子代理运行日志持久化：append_batch 单点分流 + 会话子目录自包含日志族
+
+- Source: `specs/shadow-211-subagent-run-logs.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-211-subagent-run-logs.spec.md`
+- Satisfies: ``
+- Depends: `shadow-187-subagent-attribution-observability`, `shadow-188-subagent-parallel-fanout`, `shadow-209-subagent-review-fixes`
+- Tags: `subagent`, `observability`, `rollout`, `persistence`, `done`
+- Last verification: pass at 1791451290 (22/22 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Windows 保留设备名 id 不安全
+  - debug 事件不落子日志
+  - header 自描述关联
+  - resume 读回父会话不受子日志影响
+  - v19 无 parent_call_id 行仍落盘
+  - 会话列表不受子日志污染
+  - 全 live-only 批并发分流子日志仍稠密（2026-09-28 rollout 审核 RO-6
+  - 单子日志失败兄弟照常落盘
+  - 合并 run 重报价不重写尾部
+  - 同 ts 新 seq 事件不被游标吞掉
+  - 同批内孙代事件归属自身文件
+  - 子代理逐轮明细落盘自包含（critical）
+  - 子日志写失败不阻断父落盘
+  - 并行 fan-out 各归各文件
+  - 无子代理不产生子目录
+  - 父写失败零分流重试不重复
+  - 父文件不承载子代理明细（critical）
+  - 白名单摘要行子日志内同样落一份
+  - 续批追加编号稠密
+  - 跨实例续批编号仍稠密
+  - 非法会话 id 零文件系统副作用
+  - 默认开启无需配置
+- Test selectors:
+  - test_child_id_path_safety
+  - test_child_log_dense_across_store_instances
+  - test_child_log_divert_dedup_survives_consolidated_runs
+  - test_child_log_divert_keeps_same_ts_newer_seq_event
+  - test_concurrent_live_only_batches_child_log_dense
+  - test_debug_trace_excluded_from_subagent_log
+  - test_grandchild_events_log_to_own_file
+  - test_invalid_session_id_no_filesystem_side_effect
+  - test_no_subagent_no_subagents_dir
+  - test_parallel_subagents_log_to_distinct_files
+  - test_parent_session_free_of_child_transcript
+  - test_resume_unaffected_by_subagent_logs
+  - test_session_list_ignores_subagent_dir
+  - test_sibling_child_log_survives_one_child_failure
+  - test_subagent_log_appends_dense_across_batches
+  - test_subagent_log_divert_after_parent_lands_no_retry_duplicates
+  - test_subagent_log_failure_does_not_block_parent
+  - test_subagent_log_header_carries_parent_binding
+  - test_subagent_log_self_contained_transcript
+  - test_subagent_logging_default_on_without_config
+  - test_v19_origin_without_parent_call_id_logs
+  - test_whitelist_rows_also_land_in_child_log
+
+### 状态栏窄屏多行折行：footer 丢弃式降档废除，任何宽度全分段可见
+
+- Source: `specs/shadow-212-tui-footer-narrow-multiline.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-212-tui-footer-narrow-multiline.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `tui`, `footer`, `render`, `layout`, `fix`, `done`
+- Last verification: pass at 1791451296 (16/16 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 25 列以下 mode 不再消失
+  - 40 列以下全格式不再降档
+  - 80 列以下统计段不再消失
+  - dreaming 段参与折行
+  - footer 增行时 content 面相应收缩
+  - hint 全文不再降级
+  - minimal 标记常驻不再让位
+  - never 模式警示色跨折行保持
+  - 宽屏单行逐字节不变
+  - 折行不切碎分段
+  - 折行保持分段顺序
+  - 折行行宽不超终端宽
+  - 极矮终端低位行裁剪不 panic
+  - 空分段不产生空行
+  - 窄屏折行后全分段可见
+  - 行首行尾无分隔符
+- Test selectors:
+  - test_footer_dreaming_segment_wraps
+  - test_footer_extra_rows_shrink_content_pane
+  - test_footer_extreme_short_frame_no_panic
+  - test_footer_full_format_below_narrow_breakpoint
+  - test_footer_hint_full_text_at_narrow
+  - test_footer_lines_never_exceed_width
+  - test_footer_minimal_marker_always_visible
+  - test_footer_mode_visible_below_old_floor
+  - test_footer_narrow_wraps_all_segments_visible
+  - test_footer_never_mode_color_preserved
+  - test_footer_no_empty_rows_when_segments_absent
+  - test_footer_stats_visible_below_standard_breakpoint
+  - test_footer_wide_single_line_unchanged
+  - test_footer_wrap_keeps_segments_atomic
+  - test_footer_wrap_no_dangling_separator
+  - test_footer_wrap_preserves_segment_order
+
+### subagent 运行详情实时查看面：Ctrl-R 聚焦视图，进程内事件流全量可见
+
+- Source: `specs/shadow-213-tui-subagent-live-view.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-213-tui-subagent-live-view.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `tui`, `subagent`, `overlay`, `view`, `feature`, `done`
+- Last verification: pass at 1791451312 (25/25 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - Ctrl-R 打开视图显示缓冲全量（critical）
+  - Error 事件红字可见
+  - Esc 关闭视图并恢复编辑器
+  - Tab 在多子代理行间切换
+  - resync 丢弃已落地前缀并重锚 next_seq
+  - task 卡无子代理行时 Ctrl-R 为无操作
+  - 关闭重开缓冲保留
+  - 合并文本块字节有界
+  - 回到底部恢复自动跟随
+  - 审批弹窗盖在实时视图之上
+  - 工具结果错误行可见
+  - 并行扇出多卡子代理全部可达
+  - 异 format id 头读为不存在（2026-09-22 评审修订，critical）
+  - 手动上滚暂停自动跟随
+  - 无 task 卡时 Ctrl-R 为无操作
+  - 无缓冲行打开视图显示空态
+  - 日志源装载补全 lag 丢失的工作内容
+  - 日志装载合并不吞未持久化尾部
+  - 缓冲超限丢弃最旧
+  - 视图开合不改变主时间线
+  - 视图打开时字符键不落入提示词缓冲
+  - 视图打开时新事件实时到达并自动跟随
+  - 视图键分发单源消费
+  - 运行中关闭键绝不漏到中断分支
+  - 长行折行渲染且跟随抵达真实底部
+- Test selectors:
+  - test_approval_dialog_paints_over_the_live_view
+  - test_dispatch_subagent_view_key_consumes_exclusively
+  - test_flusher_resync_drops_landed_prefix_and_reanchors_next_seq
+  - test_hydrate_merge_keeps_the_unpersisted_tail
+  - test_long_lines_wrap_and_follow_reaches_the_true_bottom
+  - test_merged_text_block_is_byte_bounded
+  - test_read_run_log_rejects_foreign_format_id
+  - test_subagent_view_bottom_resumes_follow
+  - test_subagent_view_buffer_bounded
+  - test_subagent_view_card_without_rows_inert
+  - test_subagent_view_close_key_never_reaches_router_interrupt
+  - test_subagent_view_empty_buffer_degraded_face
+  - test_subagent_view_error_event_rendered_red
+  - test_subagent_view_esc_closes_and_restores_editor
+  - test_subagent_view_flattens_all_task_cards
+  - test_subagent_view_hydrates_from_run_log
+  - test_subagent_view_live_arrival_follows_bottom
+  - test_subagent_view_modal_focus_exclusive
+  - test_subagent_view_no_task_card_inert
+  - test_subagent_view_opens_with_buffered_events
+  - test_subagent_view_reopen_keeps_buffer
+  - test_subagent_view_scroll_up_pauses_follow
+  - test_subagent_view_tab_switches_rows
+  - test_subagent_view_timeline_unchanged
+  - test_subagent_view_tool_result_error_visible
+
+### TUI 窄屏表格自适应重排
+
+- Source: `specs/shadow-214-tui-narrow-table-adaptive.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-214-tui-narrow-table-adaptive.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `tui`, `markdown`, `table`, `width`, `done`
+- Last verification: pass at 1791451312 (19/19 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - CJK 按显示宽测量与断行
+  - 参差行缺失列补空白格
+  - 宽屏表格网格逐字节不变
+  - 折行后单元格内容零丢失
+  - 收缩赤字按列宽比例分摊
+  - 既有网格几何测试原样通过
+  - 极限窄屏保持每列 1 格底线
+  - 每列收缩下限 1 显示格
+  - 流式截断表格仍被扣留
+  - 流式期间窄屏表格闭合即成形
+  - 渲染缓存按宽度键控
+  - 空行集表格不产出网格行
+  - 窄屏每条物理行都是完整边框行
+  - 窄屏测高与实绘逐行一致
+  - 英文在词边界折行
+  - 行高取最大折行数且空缺补白
+  - 超长词按显示宽硬断
+  - 跨物理行边框列对齐
+  - 零宽与组合字符异常单元格不失败
+- Test selectors:
+  - test_markdown_assistant_rendered_cache_width_keyed
+  - test_markdown_block_rows_matches_draw_rows_narrow
+  - test_markdown_table_cell_wrap_long_word_hard_break
+  - test_markdown_table_cell_wrap_word_boundary
+  - test_markdown_table_empty_rows_no_output
+  - test_markdown_table_floor_grid_beyond_limit
+  - test_markdown_table_holdback_unclosed_off_screen
+  - test_markdown_table_narrow_borders_align
+  - test_markdown_table_narrow_cell_content_preserved
+  - test_markdown_table_narrow_row_height_max_fills_blanks
+  - test_markdown_table_narrow_rows_all_bordered
+  - test_markdown_table_ragged_row_blank_cells
+  - test_markdown_table_renders_as_ruled_grid
+  - test_markdown_table_shrink_cjk_display_width
+  - test_markdown_table_shrink_floor_one_cell
+  - test_markdown_table_shrink_proportional
+  - test_markdown_table_streaming_narrow_reflow
+  - test_markdown_table_wide_width_byte_identical
+  - test_markdown_table_zero_width_no_panic
+
+### 子代理记录面全量与注入面有界解耦（arguments null 可追溯性修复）
+
+- Source: `specs/shadow-215-subagent-record-full-injection-bounded.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-215-subagent-record-full-injection-bounded.spec.md`
+- Satisfies: ``
+- Depends: `shadow-208-subagent-budget-harvest-result-fix`, `shadow-213-tui-subagent-live-view`
+- Tags: `subagent`, `budget`, `traceability`, `observability`, `done`
+- Last verification: pass at 1791451318 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - 发射锚计费面结构性移除
+  - 工具载荷回落面上限不放大
+  - 注入报告有界且带标记
+  - 纯 tool 轮回落回归
+  - 记录面参数全量
+  - 记录面结果文本全量
+  - 预算内双面一致回归
+  - 预算在文本投影单点计费
+- Test selectors:
+  - test_final_text_derived_from_capped_events_not_double_charged
+  - test_payload_budget_still_caps_1000
+  - test_payload_exhaustion_keeps_arguments_full
+  - test_tail_budget_charge_is_single_sited
+  - test_tool_only_turn_final_survives_independent_budget
+  - test_truncation_marker_report_sourced_records_full
 

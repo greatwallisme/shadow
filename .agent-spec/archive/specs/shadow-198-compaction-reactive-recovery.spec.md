@@ -1,7 +1,7 @@
 spec: task
 name: "主循环 PTL/媒体恢复臂与熔断联动"
 inherits: project
-tags: [core, provider, compaction, recovery]
+tags: [core, provider, compaction, recovery, done]
 estimate: 2d
 ---
 

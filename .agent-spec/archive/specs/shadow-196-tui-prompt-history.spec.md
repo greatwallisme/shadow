@@ -1,7 +1,7 @@
 spec: task
 name: "TUI prompt 历史导航（项目最近 100 条）"
 inherits: project
-tags: [tui, cli, history, input, rollout]
+tags: [tui, cli, history, input, rollout, done]
 depends: [shadow-195-tui-input-multiline-editing, shadow-003-session-persistence]
 estimate: 1d
 ---
