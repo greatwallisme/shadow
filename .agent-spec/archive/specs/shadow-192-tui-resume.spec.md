@@ -1,7 +1,7 @@
 spec: task
 name: "TUI /resume 会话恢复完全体"
 inherits: project
-tags: [tui, resume, session, cli, crash-recovery]
+tags: [tui, resume, session, cli, crash-recovery, done]
 depends: [shadow-003-session-persistence, shadow-009-cli-modes]
 estimate: 2d
 ---

@@ -1679,3 +1679,219 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 稳态窗口尚未形成（cache_hit 为 None）
   当 footer 渲染
   那么 无 `hit` 段输出（不呈现误导性 0%）且 model+ctx 硬底不受影响
+
+<!-- 来源: shadow-177-m4-tui-command-text-rendering -->
+### Rule: command-digest — 命令摘要单行化
+
+场景: 多行命令卡头摘要首行加省略
+  测试:
+    过滤: test_tool_card_head_multiline_command_first_line_with_elision
+    层级: 单元
+  假设 bash 工具卡携带含 10 个源行的 command
+  当 渲染折叠卡头行
+  那么 卡头含命令首行与「… (+9 行)」且不含第二行内容
+
+场景: 裁决留痕摘要化（approved）
+  测试:
+    包: shadow-cli
+    过滤: test_approval_verdict_notice_first_line_digest
+    层级: 单元
+  假设 审批对话框 text 含 10 个源行
+  当 y 批准后落裁决 notice
+  那么 notice 含「✔ approved: bash」与首行及「… (+9 行)」且不含第二行内容
+
+场景: 裁决留痕摘要化（denied）
+  测试:
+    过滤: test_denied_notice_first_line_digest
+    层级: 单元
+  假设 审批对话框 text 含 3 个源行
+  当 n 拒绝后落裁决 notice
+  那么 notice 含「✘ denied: bash」与首行及「… (+2 行)」
+
+场景: 单行命令原样保留
+  测试:
+    过滤: test_tool_card_head_single_line_command_untouched
+    层级: 单元
+  假设 bash 工具卡 command 仅一行
+  当 渲染卡头
+  那么 摘要为完整命令且无省略标记
+
+场景: 尾随换行不产生幻影省略（失败路径）
+  测试:
+    过滤: test_command_digest_trailing_newline_no_phantom_elision
+    层级: 单元
+  假设 command 为「ls\n」（尾随换行）
+  当 生成摘要
+  那么 摘要为「ls」且无省略标记
+
+场景: 空命令不 panic（失败路径）
+  测试:
+    过滤: test_command_digest_empty_command
+    层级: 单元
+  假设 command 为空串
+  当 生成摘要并渲染卡头
+  那么 摘要为空串且渲染不 panic
+
+<!-- 来源: shadow-177-m4-tui-command-text-rendering -->
+### Rule: expanded-cap — 展开卡行数帽
+
+场景: 展开卡命令行帽头尾保留
+  测试:
+    过滤: test_tool_card_expanded_command_rows_cap_head_tail
+    层级: 单元
+  假设 bash 工具卡展开且 command 含 60 个源行
+  当 渲染展开卡
+  那么 命令行族为头 10 行 + 省略行「… (+40 行)」+ 尾 10 行且逐行独立（无单行拼接）
+
+场景: 展开卡结果行帽 200
+  测试:
+    过滤: test_tool_card_expanded_result_rows_cap_200
+    层级: 单元
+  假设 工具卡展开且结果 full_text 含 500 行
+  当 渲染展开卡
+  那么 结果行族为头 100 行 + 省略行 + 尾 100 行
+
+场景: 展开卡短结果全文渲染
+  测试:
+    过滤: test_tool_card_expanded_short_result_whole
+    层级: 单元
+  假设 工具卡展开且结果 full_text 含 30 行
+  当 渲染展开卡
+  那么 30 行全部逐行渲染且无省略行
+
+场景: diff 结果不受文本帽约束
+  测试:
+    过滤: test_tool_card_expanded_diff_rows_not_capped
+    层级: 单元
+  假设 工具卡展开且结果含 250 行 unified diff
+  当 渲染展开卡
+  那么 diff 行族全部渲染且无「… (+」省略行
+
+<!-- 来源: shadow-177-m4-tui-command-text-rendering -->
+### Rule: bash-exec-cap — 直跑块命令行族
+
+场景: 直跑块多行命令逐行加帽
+  测试:
+    过滤: test_bash_exec_multiline_command_rows_capped
+    层级: 单元
+  假设 `!` 直跑块 command 含 40 个源行
+  当 渲染该块
+  那么 命令行族为「$ 首行」+ 续行头尾保留（帽 20）且逐行独立
+
+场景: 直跑块单行命令形态不变
+  测试:
+    过滤: test_bash_exec_single_line_command_unchanged
+    层级: 单元
+  假设 `!` 直跑块 command 仅一行
+  当 渲染该块
+  那么 首行为「$ command」且无续行与省略
+
+<!-- 来源: shadow-177-m4-tui-command-text-rendering -->
+### Rule: estimator-parity — 估算与渲染同源
+
+场景: 卡片行估算与渲染行数一致（critical）
+  标签: critical
+  测试:
+    过滤: test_estimator_matches_rendered_card_rows
+    层级: 单元
+  假设 时间线含折叠与展开的多行命令 bash 卡（含 CJK 宽字符行）
+  当 wrapped_height 估算与 TestBackend 实际渲染逐块对比
+  那么 估算行数与渲染行数一致（无平行实现分歧）
+
+场景: 展开卡命令行无粘行（critical）
+  标签: critical
+  测试:
+    过滤: test_expanded_command_rows_rendered_line_per_source_line
+    层级: 单元
+  假设 bash 工具卡展开且 command 含 3 个源行
+  当 TestBackend 渲染
+  那么 每个源行占独立渲染行（heredoc 行结构可见，非通栏文本墙）
+
+<!-- 来源: shadow-185-m5-tui-viewport-rendering -->
+### Rule: block-height-cache — 逐块行数缓存与失效
+场景: 缓存命中时求和零重算
+  测试:
+    过滤: test_block_height_cache_hit_no_rewrap
+    层级: 单元
+  假设 一个含 user/assistant/reasoning/tool/notice/bash_exec 各至少一块的 Model 已在某宽度下完成一次高度求值
+  当 再次以同宽度求 `wrapped_height` 且无任何块 mutation
+  那么 两次求值之间零次 wrap 计算（用与 071 同型的探针：`TimelineBlock` 行数缓存的 debug 句柄断言命中）
+
+场景: 流式尾块增长只失效尾块
+  测试:
+    过滤: test_streaming_growth_invalidates_tail_block_only
+    层级: 单元
+  假设 200 块历史 + 尾部 assistant 块流式中（多次 text_delta flush）
+  当 新增 delta 触发 flush_text
+  那么 历史块（非尾部）的行数缓存全部保持命中
+  并且 全局 wrapped_height 仅因尾块行数变化而变化
+
+场景: mutation 站点清单完备（结构守卫）
+  测试:
+    过滤: test_block_cache_invalidated_on_all_mutation_sites
+    层级: 单元
+    替身: 无（表驱动断言直接驱动真实 Model）
+  假设 渲染层存在既有的 mutation 失效站点清单（071 全局失效的同源清单）
+  当 任何改变块内容的路径执行
+  那么 对应块的行数缓存被失效（表驱动：tool result 落地/卡片展开/通知附加/
+  bash exec 追加/reasoning 追加/assistant 流式追加，逐站点断言）
+
+场景: 宽度变化使全部块缓存失效（失败路径）
+  测试:
+    过滤: test_resize_invalidates_block_cache
+    层级: 单元
+    替身: 无（直接驱动 Model 断言缓存状态）
+  假设 某 Model 的全部块在宽度 100 下缓存了行数
+  当 宽度变为 80（resize）
+  那么 每个块的行数缓存失效并按新宽度重算
+  并且 重算后的高度与一个全新的、从未缓存过的 Model 在宽度 80 下
+    全量求值的结果相等（逐块行数逐一相等，非仅总和不小于）
+
+<!-- 来源: shadow-185-m5-tui-viewport-rendering -->
+### Rule: viewport-slice — 视口切片构建
+场景: 视口切片只构建相交块
+  测试:
+    过滤: test_viewport_slice_builds_only_visible_blocks
+    层级: 单元
+  假设 200 块历史、视口高度 40 行、follow 钉底
+  当 渲染一帧
+  那么 构建的行总数不超过视口行数与一个跨界块的行数之和
+  并且 视口上方块零行构建（探针计数断言）
+
+场景: 渲染输出与全量构建逐字节一致
+  测试:
+    过滤: test_viewport_slice_matches_full_build_bytes
+    层级: 单元
+    替身: ratatui TestBackend golden 对照
+  假设 同一 Model（多块、多类型、含展开卡片与 CJK wrap）在同宽度下
+  当 分别用视口切片路径与旧式全量构建 + scroll 路径渲染
+  那么 两者视口内输出行逐字节相同（golden 对照）
+
+场景: measure 与 render 单帧单次构建
+  测试:
+    过滤: test_measure_uses_block_cache_not_full_build
+    层级: 单元
+  假设 任意 Model
+  当 一帧渲染完成
+  那么 measured_content_height 的求值只读块级缓存求和
+  并且 全帧行构建调用次数为 1（结构守卫：measured_content_height 不再调用 content_lines）
+
+<!-- 来源: shadow-185-m5-tui-viewport-rendering -->
+### Rule: streaming-cpu-bound — 长会话流式 CPU 上界
+场景: 长会话流式 CPU 显著下降（集成，pty_e2e）
+  测试:
+    过滤: test_long_session_streaming_cpu_bounded
+    层级: 集成
+    替身: mock SSE 网关（burst_gateway 同型）
+  假设 200 块历史的会话在 mock 网关以 ~300 deltas/s 流式
+  当 采样一段流式窗口的 /proc/<pid>/stat utime+stime 时钟节拍
+    （字段序按 proc(5)：消费 state/ppid 后第 9/10 个字段为 utime/stime；
+    度量必须是 CPU 节拍，不得混入缺页计数）
+  那么 单核占用低于基线数字的一半（基线与修复后数字写入测试注释：
+  修复前 ~9.5%（12s 窗口），修复后目标 <5%）
+  并且 阈值按构建 profile 分档（release 基线标定；dev 构建放宽档位或
+    标注 release-only，避免 dev 假失败）
+  并且 网关帧序为发送序（head → deltas → tail → usage → finish，
+    finish 最后到达作为被断言的不变量，防 Vec::pop 倒放回归）
+  并且 测试使用的临时项目目录随测试结束清理（RAII guard，
+    不以裸 PID 键残留会话数据）

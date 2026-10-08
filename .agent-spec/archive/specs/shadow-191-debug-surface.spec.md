@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-191-debug-surface"
 inherits: project
-tags: [cli, observability, provider, redaction, prd-6-x]
+tags: [cli, observability, provider, redaction, prd-6-x, done]
 depends: [shadow-190-cache-observability-wiring, shadow-009-cli-modes]
 estimate: 2d
 ---

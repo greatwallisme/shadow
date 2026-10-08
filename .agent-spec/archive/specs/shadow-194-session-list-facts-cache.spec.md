@@ -1,7 +1,7 @@
 spec: task
 name: "会话列表 facts 缓存与降级呈现"
 inherits: project
-tags: [rollout, resume, performance, picker]
+tags: [rollout, resume, performance, picker, done]
 depends: [shadow-003-session-persistence, shadow-192-tui-resume]
 estimate: 1d
 ---

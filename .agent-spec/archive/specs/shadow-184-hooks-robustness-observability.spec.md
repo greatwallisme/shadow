@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-184-hooks-robustness-observability"
 inherits: project
-tags: [hooks, robustness, observability]
+tags: [hooks, robustness, observability, done]
 depends:
   - shadow-163-m4-hooks-production-firing
 estimate: 1d

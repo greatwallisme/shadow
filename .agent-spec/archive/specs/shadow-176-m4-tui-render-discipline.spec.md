@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-176-m4-tui-render-discipline"
 inherits: project
-tags: [m4, review-fix, cli, tui, performance]
+tags: [m4, review-fix, cli, tui, performance, done]
 depends:
   - shadow-149-m4-tui-live-event-bus
   - shadow-155-m4-session-log-delta-consolidation

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-188-subagent-parallel-fanout"
 inherits: project
-tags: [m5, subagent, parallel, performance, concurrency]
+tags: [m5, subagent, parallel, performance, concurrency, done]
 depends: [shadow-187-subagent-attribution-observability, shadow-143-m4-turn-boundary-no-hard-ceiling]
 estimate: 2d
 satisfies: [REQ-SHADOW-015]

@@ -3385,3 +3385,1080 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 装配会话
   那么 清单仅含合法技能、装配不失败、损坏项以警告诊断返回且警告
   文本点名损坏文件（corrupt 不中断整体装配也不静默）
+
+<!-- 来源: shadow-175-m4-live-bus-lagged-visibility -->
+### Rule: lagged-visible — Lagged 不静默
+
+场景: Lagged 记 notice（critical）
+  标签: critical
+  测试:
+    过滤: test_lagged_records_notice
+    层级: 单元
+  假设 broadcast 接收端已 Lagged(n)
+  当 mid-turn 消费臂收到 Err(RecvError::Lagged(n))
+  那么 时间线出现含 n 的 lag notice
+  并且 循环继续消费（不退出不 panic）
+
+场景: 游标重同步无重复重放（critical）
+  标签: critical
+  测试:
+    过滤: test_lagged_resyncs_cursor_no_duplicate_replay
+    层级: 单元
+  假设 Lagged 发生后 live_seq 停在旧值且后续事件已实收
+  当 回合完成走 completion 臂 tail replay
+  那么 重放集合与已消费集合无交集（无 TextDelta 重复渲染）
+  并且 重放起点为最后实收事件的 seq
+
+场景: 正常路径不受影响
+  测试:
+    过滤: test_normal_recv_path_unchanged
+    层级: 单元
+  假设 无 Lagged 的常规回合
+  当 消费与 completion 重放照常运行
+  那么 行为与修复前一致（无多余 notice、重放完整）
+
+<!-- 来源: shadow-176-m4-tui-render-discipline -->
+### Rule: render-scheduling — 唤醒类别决定重绘时机
+
+场景: 唤醒类别映射表（critical）
+  标签: critical
+  测试:
+    过滤: test_render_policy_wake_kind_table
+    层级: 单元
+  假设 RenderPolicy 纯函数与全部唤醒类别（含 175 的 Lagged 分支归属 TurnEvent 类）
+  当 表驱动逐类别求值
+  那么 Ticker→DrawIfDirty、TurnEvent→MarkDirty、Input/ApprovalNotify/RunDone/Transient→DrawNow
+
+场景: 流式突发只标脏
+  测试:
+    过滤: test_streaming_burst_marks_dirty_without_immediate_draw
+    层级: 单元
+  假设 mid-turn 循环处于流式突发
+  当 单次唤醒排空一批 delta
+  那么 该唤醒不产生 terminal.draw（仅置脏）且脏标记为真
+
+场景: ticker 脏时才画（critical）
+  标签: critical
+  测试:
+    过滤: test_tick_draws_only_when_dirty
+    层级: 单元
+  假设 连续两个 tick 到达
+  当 第一个 tick 时脏、第二个 tick 时无新事件
+  那么 仅第一个 tick 重绘
+
+场景: 挂起期间零重绘
+  测试:
+    过滤: test_no_redraw_while_ask_parked_idle
+    层级: 单元
+  假设 ask 挂起（回合停、无流式事件、无键入）且弹窗已呈现
+  当 多个 tick 连续到达
+  那么 零次 terminal.draw
+
+场景: 键入即时回显不退化（critical）
+  标签: critical
+  测试:
+    过滤: test_keypress_draws_immediately
+    层级: 单元
+  假设 mid-turn 循环运行中
+  当 键入事件到达
+  那么 该唤醒立即重绘（不经 tick 等待）
+
+场景: 审批通知即时呈现
+  测试:
+    过滤: test_approval_notify_draws_immediately
+    层级: 单元
+  假设 mid-turn 循环运行中
+  当 169 的 Opened/Closed 通知到达
+  那么 该唤醒立即重绘（弹窗开/关当帧可见）
+
+<!-- 来源: shadow-176-m4-tui-render-discipline -->
+### Rule: batch-drain — 批量排空与输入不饿死
+
+场景: 批量排空单次唤醒（critical）
+  标签: critical
+  测试:
+    过滤: test_batch_drain_applies_pending_events_single_wake
+    层级: 单元
+  假设 turn_rx 积压 200 个事件
+  当 该臂唤醒一次
+  那么 至多 DRAIN_BOUND(64) 个事件被 apply 且控制权回到 select（可被键入臂抢占）
+
+场景: 超长排空不饿死键入
+  测试:
+    过滤: test_drain_bound_keeps_input_arm_responsive
+    层级: 单元
+  假设 流式事件持续到达且期间用户键入
+  当 排空循环执行
+  那么 每批至多 DRAIN_BOUND 个后让出、键入在下一唤醒被服务（无跨批独占）
+
+场景: 排空与持久化语义不变
+  测试:
+    过滤: test_drain_keeps_flusher_push_per_event
+    层级: 单元
+  假设 一批事件经排空路径
+  当 逐个 apply
+  那么 每事件恰好一次 flusher.push（155 节律不变）
+
+<!-- 来源: shadow-176-m4-tui-render-discipline -->
+### Rule: ctx-snapshot — ctx 占用中途时效（用户 findings 转入）
+
+场景: 消息增长发布快照
+  测试:
+    过滤: test_message_growth_publishes_snapshot
+    层级: 单元
+  假设 一个 AgentLoop 快照句柄已被外部克隆
+  当 回合内 assistant 消息落盘（或 compaction/注入等任一存储变更点）后
+  那么 句柄可免借用读到新的 used/window（estimate_tokens_messages 现值），
+       且 mid-turn 持有 &mut agent 期间该读取不产生借用冲突
+
+场景: 中途 tick 刷新 stats
+  测试:
+    过滤: test_midturn_tick_refreshes_ctx_stats
+    层级: 单元
+  假设 mid-turn 循环持有快照句柄且快照 used 已增长
+  当 ticker 唤醒
+  那么 model.stats.ctx_used/window 从快照更新（估算值与 refresh_stats 同源）
+       且本次唤醒产生一次 draw（stats 变化即脏）
+
+场景: 快照估算与 refresh_stats 同源
+  测试:
+    过滤: test_snapshot_matches_refresh_stats_estimate
+    层级: 单元
+  假设 任一时刻
+  当 对比快照 used 与 estimate_tokens_messages(agent.messages())（回合外读）
+  那么 两者相等（快照不引入第二套估算）
+
+场景: usage 记录发布命中率快照（2026-09-10 修订）
+  测试:
+    过滤: test_usage_record_publishes_hit_rate
+    层级: 单元
+  假设 一个 AgentLoop 命中率快照句柄已被外部克隆且尚无稳态数据
+  当 回合产出 provider usage 帧并经 cache_diagnostics.record 记账后
+  那么 句柄免借用读到 tenths-of-a-percent 稳态率（与
+       steady_state_hit_rate 同源舍入），无稳态数据时读 None
+
+场景: ticker 中途刷新命中率（2026-09-10 修订）
+  测试:
+    过滤: test_ticker_midturn_refreshes_hit_rate
+    层级: 单元
+  假设 mid-turn 循环持有命中率快照句柄且回合已发布新的稳态率
+  当 ticker 唤醒
+  那么 model.stats.cache_hit 从句柄更新（tenths 单位，与
+       refresh_stats 同源）且 stats 变化使本帧置脏
+
+<!-- 来源: shadow-176-m4-tui-render-discipline -->
+### Rule: burst-rate — 突发期间重绘频率受控
+
+场景: 突发期间重绘不超 tick 频率（critical）
+  标签: critical
+  测试:
+    过滤: test_burst_renders_at_most_tick_rate
+    层级: 集成
+  假设 单回合灌入 ≥1000 个流式 delta 且计时窗口 ≥1s
+  当 mid-turn 循环消费全程
+  那么 重绘次数 ≤ 11（tick 频率 10/s + 完成即绘 1 次）
+  并且 全部内容最终可见（无丢帧类缺失）
+
+场景: 首帧呈现延迟边界
+  测试:
+    过滤: test_first_delta_visible_within_one_tick
+    层级: 集成
+  假设 流式首事件在 t0 到达
+  当 调度运行
+  那么 首帧重绘不晚于 t0+100ms（一个 tick 内）
+
+<!-- 来源: shadow-176-m4-tui-render-discipline -->
+### Rule: failure-paths — 调度异常路径
+
+场景: 排空中通道关闭（失败路径）
+  测试:
+    过滤: test_drain_survives_channel_close
+    层级: 单元
+  假设 批量排空进行中 turn_rx 所有 sender 已 drop
+  当 try_recv 返回 Closed
+  那么 排空立即结束（不 panic 不死循环）且已收事件全部 apply
+
+场景: 排空遇 Lagged 让位于 175 处理（失败路径）
+  测试:
+    过滤: test_drain_defers_lagged_to_175_semantics
+    层级: 单元
+  假设 排空中 try_recv 返回 Lagged(n)
+  当 该批排空结束
+  那么 本合约调度层不吞 n（notice 与游标语义移交 175 场景断言）且循环继续
+
+场景: 绘制失败不破坏循环（失败路径）
+  测试:
+    过滤: test_draw_error_keeps_loop_alive
+    层级: 单元
+  假设 terminal.draw 返回 Err
+  当 调度执行 DrawNow
+  那么 错误按既有 `?` 语义传播退出（不 panic）且脏标记清位（下轮不重复补画）
+
+<!-- 来源: shadow-180-m5-memory-quality-overhaul -->
+### Rule: dream-reflect — LLM 反思 dream
+场景: settle 拒绝保留式——非法名文件留盘不索引（critical，2026-09-23 修订改钉）
+  标签: critical
+  测试:
+    过滤: test_dream_settle_refused_file_kept_and_diagnosed
+    层级: 单元
+  假设 store 含一合法主题与一植名的非法 frontmatter 名文件
+  当 settle 执行
+  那么 合法文件逐字节不变、非法文件保留在磁盘、恰好一条指名诊断、
+  索引重建只含合法主题、零越界路径
+
+场景: settle 解析失败文件保留+诊断（2026-09-23 修订新增，MEM-3/4）
+  测试:
+    过滤: test_dream_settle_unparsable_file_kept_and_diagnosed
+    层级: 单元
+  假设 一主题文件 description 折行使文件不可被自家解析器解析
+  当 settle 执行
+  那么 文件保留在磁盘、获得一条 unparsable 诊断、索引重建不含它
+  （不合法与该删除从此分离：删除权交还用户）
+
+场景: settle 诊断报告尾单源渲染（2026-09-23 修订新增，MEM-5）
+  测试:
+    过滤: test_dream_outcome_diagnostics_suffix_renders
+    层级: 单元
+  当 `DreamOutcome::diagnostics_suffix` 渲染
+  那么 裁剪计数与每条拒绝各占一行、干净 settle 渲染空串
+  （interactive 与 run 退出臂同面追加同一文本）
+
+场景: 反思摘要过注入卫生（2026-09-23 二次修订新增，MEM-2 操作员面）
+  测试:
+    过滤: test_dream_summary_sanitized
+    层级: 集成
+  假设 反思 LLM 回报含标签形与不可见字符的收口摘要
+  当 `run_dream` 在唯一捕获点装配 `DreamOutcome.summary`
+  那么 摘要经与 settle 诊断标签同款的清洗（角度括号中性化、不可见剔除）
+  并且 纯文本内容原样存活（timeline/stderr/session 三面继承干净形）
+
+场景: dream 反思 prompt 两副本一致
+  测试:
+    过滤: test_dream_prompt_asset_matches_compiled_structural
+    层级: 守卫
+  当 对比 specs/assets/shadow-180-dream-prompt.md 与编译副本字节
+  那么 完全一致且含四阶段标题、索引帽引用、Reconcile 段（防资产漂移）
+
+场景: dream 子代理工具面受限
+  测试:
+    过滤: test_dream_agent_registry_bash_readonly_surface
+    层级: 单元
+  当 构造 dream 子代理注册表并评估 bash 请求
+  那么 read/grep/glob/bash 在表、write/edit 经门限 store.dir、只读管线
+  与 store 内 .md 的 rm 放行、越界写与写形 bash 被拒并留诊断
+  （2026-09-23 二次修订：bash 入表，原 excludes_bash 守卫随工具面改钉）
+
+<!-- 来源: shadow-180-m5-memory-quality-overhaul -->
+### Rule: turn-end-dream — 回合末尝试臂（2026-09-23 二次修订新增）
+场景: 回合末臂默认开且门通过即触发（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_end_dream_default_enabled_and_fires
+    层级: 集成
+  当 主会话回合完成且时长门/会话数门/节流门全部通过（auto_dream_on_turn_end
+  缺省=true）
+  那么 回合末 spawn dream 反思、DreamStarted{trigger:"turn_end"} 事件在流、
+  回合返回路径零阻塞
+
+场景: 时长门——距上次整并不足 dream_min_hours 零触发
+  测试:
+    过滤: test_turn_end_dream_respects_min_hours
+    层级: 单元
+  假设 整并戳 .consolidation-stamp 存在且 mtime 距今小于 dream_min_hours
+  当 回合完成到达尝试点
+  那么 零 dream 零事件；戳不存在（从未整并）时门放行；pass 完成后戳
+  在而锁已释放（回归钉：锚不随 RAII drop 消失）
+
+场景: 会话数门——新会话不足 dream_min_sessions 零触发
+  测试:
+    过滤: test_turn_end_dream_respects_min_sessions
+    层级: 单元
+  假设 sessions 目录 mtime 晚于锁 mtime 的顶层会话文件数（剔除当前会话）
+  小于 dream_min_sessions
+  当 回合完成到达尝试点
+  那么 零 dream 零事件；计数不含 subagents 日志与 .facts.json 旁录
+
+场景: 扫描节流门——窗口内零重复尝试
+  测试:
+    过滤: test_turn_end_dream_scan_throttle
+    层级: 单元
+  当 dream_scan_throttle_secs 窗口内连续两个回合到达尝试点
+  那么 仅第一次真正扫描会话清单、第二次零尝试（时长门复用同一次读锁面）
+
+场景: 锁忙静默跳过
+  测试:
+    过滤: test_turn_end_dream_skip_under_lock
+    层级: 单元
+  当 回合末尝试时 consolidate-lock 被占用
+  那么 静默 skip（零 DreamStarted/DreamFinished 事件、零存储损伤、
+  零孤儿任务）、后续门计时不受损
+
+场景: drain 终止后生命周期对完整（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_drain_close_out_pairs_an_abandoned_started
+    层级: 单元
+  当 退出 drain 的 dream 段时限到而 pass 仍在飞
+  那么 任务被终止且经 sink 补写 DreamFinished{ok:false}（abandoned 定性）
+  收尾——会话文件零悬挂 DreamStarted（resume 投影不卡 dreaming）
+
+场景: 在飞 dream 槽位不被覆盖（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_dream_arm_in_flight_slot_not_overwritten
+    层级: 单元
+  当 上一 dream 仍在跑而回合末再次通过全部门
+  那么 新尝试静默跳过（probe 可见）、在飞任务保持被 drain 跟踪
+  （与 extract 臂 is_finished 守卫同纪律）
+
+场景: 失败/被弃 attempt 不动整并锚（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_consolidation_stamp_untouched_on_abandon
+    层级: 单元
+  当 外层兜底 Elapsed（pass 被丢弃、settle 未跑）或 pass 返回 Err
+  那么 整并戳 mtime 不变——下次尝试不被本次失败推迟 dream_min_hours
+
+场景: 事件时序拆分——Started 先于 pass 落流（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_turn_end_dream_started_precedes_finish
+    层级: 集成
+  当 回合末臂触发一次真实 dream（sink 捕获事件序）
+  那么 DreamStarted 在 DreamFinished 之前到达（真实时序，非结束同批）、
+  DreamFinished 携带类型化报告文本
+
+场景: stale 提醒下回合头注入（2026-09-23 三次修订新增，缓存纪律）
+  测试:
+    过滤: test_stale_notice_injected_at_next_turn_head
+    层级: 集成
+  假设 回合末 dream 写了主题文件（stale 文本已 park）
+  当 下一回合开始
+  那么 回合头注入 system-reminder 包裹的 user 尾消息（目录更新/Files
+  changed/已加载副本过期三段式）且 MemoryStaleReminder 事件随该回合流
+  落盘——注入只发生在回合头尾追加、前缀字节不动（KV-cache 命中不受损）
+
+场景: 门链 2C 探针（2026-09-23 三次修订新增，用户定夺带依据）
+  测试:
+    过滤: test_dream_arm_gate_probes_emit_debug_traces
+    层级: 集成
+  当 捕获 debug trace 并驱动各门出口（off/节流/时长/会话数/fire）
+  那么 每个出口都有一条 category=memory 的 trace 且文本携带判定依据
+  （如 `hours gate blocks (age …s < …s)`）——`--debug` 面可见、TUI 零噪声
+
+<!-- 来源: shadow-180-m5-memory-quality-overhaul -->
+### Rule: dream-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
+场景: settle 统计真实（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_settle_added_updated_reflect_pre_pass_snapshot
+    层级: 单元
+  假设 反思 pass 前基线快照含 1 个主题文件、反思后落盘 3 个（2 新 1 更新）
+  当 settle 执行
+  那么 topics_added=2、topics_updated=1（自摄快照恒真形态退役）
+
+场景: 反思 prompt 指令面与工具面一致（2026-09-23 二次修订改钉）
+  测试:
+    过滤: test_dream_prompt_shell_surface_matches_child_structural
+    层级: 守卫
+  当 扫描 prompt 资产与编译副本
+  那么 转录检索为可执行管道模板形（`grep -rn ... | tail`，CC 同构）且含
+  工具约束句（只读 + rm 限记忆目录）；不含输出重定向、越界 rm、写旗标、
+  状态变更指令形态（原「零管道」守卫随 bash 入表退役，两副本守卫同步）
+
+场景: 记忆层装配单次读取同源
+  测试:
+    过滤: test_memory_layer_single_read_with_truncation
+    层级: 单元
+  当 装配记忆层
+  那么 注入内容与截断警告出自同一次 read_index + truncate（双读 TOCTOU
+  退役），两次查询间索引变化不产生警告与内容不一致
+
+<!-- 来源: shadow-180-m5-memory-quality-overhaul -->
+### Rule: dream-shutdown-fixes — 37f1737 轮复审修复（2026-09-03 二次修订新增）
+场景: stop 标记协作收口——settle 与锁释放
+  测试:
+    过滤: test_dream_stop_marker_settles_and_releases_lock
+    层级: 单元
+  假设 反思回合期间 stop 标记被置位（Ctrl-C / hangup）
+  当 反思循环下一子回合检查协作截止
+  那么 停止子回合、跑 settle 收口、锁随 RAII guard 释放（零残留）、
+  以 TimedOut 成因返回且 ok 反映 settle 真值（硬编码 false 退役）
+
+场景: 记忆层头与子代理提示词路径过注入卫生（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_memory_prompt_dir_paths_sanitized
+    层级: 单元
+  当 store 目录路径含 `<`/`>` 与不可见字符时装配记忆层与抽取/dream 提示词
+  那么 三处产物均不含裸 `<`/`>`（路径经同一卫生单源，标签形序列不可注入）
+
+<!-- 来源: shadow-182-m5-tui-status-mode-effort -->
+### Rule: shadow-182-m5-tui-status-mode-effort — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 状态栏常驻显示 mode 与 effort
+  测试:
+    包: shadow-tui
+    过滤: test_footer_renders_mode_and_effort_segments
+    层级: 单元
+  假设 Model 的 mode 为 ask、effort 为 medium
+  当 渲染 footer 行
+  那么 行首两段为 "ask" 与 "medium" 且以 " · " 分隔
+  并且 行内不出现 "shortcuts"
+
+场景: never 档警示色渲染
+  测试:
+    包: shadow-tui
+    过滤: test_footer_never_mode_color_preserved
+    层级: 单元
+  假设 Model 的 mode 为 never
+  当 渲染 footer 行
+  那么 "never" 段的样式为警示色（Color::Red；ratatui 0.29 无 DarkRed 变体，ANSI 31 即暗红）
+
+场景: 帮助打开时不再显示 to close help
+  测试:
+    包: shadow-tui
+    过滤: test_footer_help_open_has_no_hint_text
+    层级: 单元
+  假设 Model.help 为 true 且 mode 为 allow、effort 为 high
+  当 渲染 footer 行
+  那么 行首两段为 "allow" 与 "high"
+  并且 行内不出现 "close help"
+  并且 行内不出现 "shortcuts"
+
+场景: 窄终端不塌缩出孤立问号
+  测试:
+    包: shadow-tui
+    过滤: test_footer_narrow_no_bare_question_hint
+    层级: 单元
+  假设 终端宽度小于窄断点且 mode 为 ask
+  当 渲染 footer 行
+  那么 行首段为 "ask"
+  并且 行内不存在内容恰为 "?" 的提示段
+
+场景: shift+tab 在 ask 与 allow 间往复
+  测试:
+    包: shadow-cli
+    过滤: test_shift_tab_cycles_ask_allow
+    层级: 单元
+  假设 运行时 mode 为 ask
+  当 输入臂收到 shift+tab 键
+  那么 运行时 mode 变为 allow
+  当 再次收到 shift+tab 键
+  那么 运行时 mode 变回 ask
+
+场景: never 起点首次 shift+tab 进入 ask
+  测试:
+    包: shadow-cli
+    过滤: test_shift_tab_leaves_never_to_ask
+    层级: 单元
+  假设 配置文件 permissions.mode="never" 且运行时 mode 为 never
+  当 输入臂收到 shift+tab 键
+  那么 运行时 mode 变为 ask
+
+场景: allow 态下未知命令自动批准
+  测试:
+    包: shadow-cli
+    过滤: test_host_command_with_args_gets_notice_not_unknown_command
+    层级: 单元
+  假设 运行时 mode 已由 ask 切到 allow
+  当 权限闸门评估一条无规则覆盖的安全未知命令
+  那么 判定为 Allow 而非 Ask
+
+场景: never 态下未知命令直接拒绝
+  测试:
+    包: shadow-commands
+    过滤: test_unknown_command_rejected
+    层级: 单元
+  假设 运行时 mode 为 never
+  当 权限闸门评估一条无规则覆盖的安全未知命令
+  那么 判定为 Deny
+
+场景: 回合运行中 shift+tab 不切换
+  测试:
+    包: shadow-cli
+    过滤: test_shift_tab_ignored_while_turn_running
+    层级: 单元
+  假设 活动状态为 running
+  当 输入臂收到 shift+tab 键
+  那么 运行时 mode 保持不变
+
+场景: mode 切换不落盘
+  测试:
+    包: shadow-cli
+    过滤: test_mode_cycle_never_writes_config
+    层级: 单元
+  假设 项目配置文件存在于临时目录
+  当 运行时 mode 经 shift+tab 切换两次
+  那么 配置文件字节内容与切换前一致
+  并且 新会话读到的 mode 与配置文件一致
+
+场景: /effort 带参数直接设置
+  测试:
+    包: shadow-cli
+    过滤: test_effort_command_sets_level
+    层级: 单元
+  假设 运行时 effort 为 medium
+  当 提交 "/effort high"
+  那么 运行时 effort 变为 high
+  并且 通知文本以 "Set effort level to high" 开头
+
+场景: /effort 无参数显示当前档位
+  测试:
+    包: shadow-cli
+    过滤: test_effort_command_no_arg_shows_current
+    层级: 单元
+  假设 运行时 effort 为 medium
+  当 提交 "/effort"
+  那么 通知文本包含 "medium" 与 "low / medium / high / max"
+
+场景: /effort 非法档位列出合法值
+  测试:
+    包: shadow-cli
+    过滤: test_effort_command_invalid_arg_lists_valid
+    层级: 单元
+  当 提交 "/effort turbo"
+  那么 返回错误通知
+  并且 文本包含 "low / medium / high / max"
+
+场景: effort 切换不落盘
+  测试:
+    包: shadow-cli
+    过滤: test_effort_command_never_writes_config
+    层级: 单元
+  假设 项目配置文件存在于临时目录且 effort.default="low"
+  当 运行时 effort 经 /effort max 切换
+  那么 配置文件字节内容与切换前一致
+
+场景: effort 运行时切换对后续请求生效（openai 适配器）
+  测试:
+    包: shadow-provider
+    过滤: test_openai_runtime_effort_override_reaches_wire
+    层级: 单元
+  假设 适配器以 medium 构造
+  当 运行时设置 effort 为 high 后发起请求
+  那么 wire 体 reasoning_effort 为 "high"
+
+场景: anthropic effort 切换重置配置闩后新档位生效
+  测试:
+    包: shadow-provider
+    过滤: test_anthropic_runtime_effort_resets_latch
+    层级: 单元
+  假设 适配器以 medium 构造且已完成一次 warm-up（闩已落 medium）
+  当 运行时设置 effort 为 low 后发起请求
+  那么 请求成功而非 InvalidRequest
+  并且 wire 体 thinking budget 对应 low 档
+
+场景: 显示状态由循环注入而非渲染层决策
+  测试:
+    包: shadow-tui
+    过滤: test_footer_mode_effort_read_from_model_fields
+    层级: 单元
+  假设 Model 字段 mode=allow、effort=max
+  当 渲染 footer 行
+  那么 行首两段为 "allow" 与 "max"
+  并且 渲染函数输入仅依赖 Model 字段（无全局读取）
+
+场景: /effort 注册进命令表与补全
+  测试:
+    包: shadow-cli
+    过滤: test_effort_registered_in_dispatcher_and_completion
+    层级: 单元
+  当 查询命令分发器注册名与补全候选
+  那么 两处均含 "effort"
+
+场景: /remember 语义不受命令扩展影响
+  测试:
+    包: shadow-cli
+    过滤: test_remember_command_writes_and_next_session_injects
+    层级: 单元
+  当 对 Builtin 全变体做穷尽 match 编译检查
+  那么 新变体加入后既有四命令行为回归不变
+
+场景: no-approve 启动折叠为 never 显示与闸门
+  测试:
+    包: shadow-cli
+    过滤: test_no_approve_folds_to_never_display_and_gate
+    层级: 单元
+  假设 配置 mode 为 ask 且命令行携带 --no-approve
+  当 启动装配运行时 mode 与闸门
+  那么 状态栏显示 never
+  并且 未知命令评估为 Deny
+  当 按 shift+tab 一次
+  那么 运行时 mode 变为 ask（用户显式动作解除 deny）
+
+场景: 配置 allow 时 no-approve 不改变显示档
+  测试:
+    包: shadow-cli
+    过滤: test_no_approve_keeps_allow_display
+    层级: 单元
+  假设 配置 mode 为 allow 且命令行携带 --no-approve
+  当 启动装配运行时 mode
+  那么 状态栏显示 allow
+  并且 未知命令评估为 Allow
+
+场景: no-approve 旗标经两圈循环不复活审批
+  测试:
+    包: shadow-cli
+    过滤: test_no_approve_survives_two_cycles
+    层级: 单元
+  假设 no-approve 折叠后的 never 起点
+  当 shift+tab 切换两次（never→ask→allow）
+  当 闸门评估未知命令
+  那么 判定为 Allow（allow 策略支配，非 ask 弹窗）
+  当 再按 shift+tab 回到 ask
+  那么 未知命令评估为 Ask（用户显式离开 deny 后的语义）
+
+场景: effort 未配置时状态栏显示 default 档
+  测试:
+    包: shadow-cli
+    过滤: test_effort_unset_displays_default
+    层级: 单元
+  假设 配置未设置 effort.default
+  当 装配运行时 effort 并渲染 footer
+  那么 effort 段显示 "default"
+
+场景: effort 未配置时 /effort 无参回显 default
+  测试:
+    包: shadow-cli
+    过滤: test_effort_no_arg_reports_default
+    层级: 单元
+  假设 运行时 effort 为 default 档
+  当 提交 "/effort"
+  那么 通知文本包含 "default"
+
+场景: 瞬时提示不挤出硬地板（窄终端 running）
+  测试:
+    包: shadow-tui
+    过滤: test_footer_hint_full_text_at_narrow
+    层级: 单元
+  假设 终端宽度 39、活动 running、stats 地板 "deepseek ctx 100%"
+  当 渲染 footer 行
+  那么 行内完整包含 "ctx 100%"（尾部 % 不裁）
+  并且 running 提示塌缩或让位而非占据硬地板
+
+场景: 瞬时提示让位后硬地板仍在（窄终端 exit）
+  测试:
+    包: shadow-tui
+    过滤: test_footer_exit_hint_full_at_narrow
+    层级: 单元
+  假设 终端宽度 30、exit_pending、stats 地板 "deepseek ctx 100%"
+  当 渲染 footer 行
+  那么 行内完整包含 "ctx 100%"
+  并且 exit 提示塌缩为单字符或整段让位
+
+场景: anthropic 请求体与闩同快照
+  测试:
+    包: shadow-provider
+    过滤: test_anthropic_body_matches_latched_effort_snapshot
+    层级: 单元
+  假设 适配器已按 effort=None 落闩
+  当 stream_chat 构建 body 期间运行时 set_effort(Low)
+  那么 该请求 body 的 thinking budget 仍为闩定档（None 档）
+  并且 下一请求按新档落闩与 body（无 flip InvalidRequest）
+
+<!-- 来源: shadow-183-tui-mcp-completion -->
+### Rule: shadow-183-tui-mcp-completion — 无归组场景收编（M3 全量搬定夺）
+
+
+场景: 补全菜单不含 MCP 条目（2026-09-14 修订反转 v1）
+  测试:
+    过滤: test_completion_sources_exclude_mcp_servers
+    层级: 单元
+  假设 wiring 报告含 server "docs-rs"（stdio 8 工具）
+  当 组装补全来源并以查询 "d" 与 "mcp" 过滤菜单
+  那么 菜单不含任何 "/mcp:" 前缀条目（`build_sources` 已不收 MCP 报告参数）
+
+场景: 仅精确 /mcp 路由为 host 臂（2026-09-14 修订：参数形退役）
+  测试:
+    过滤: test_route_prompt_mcp_prefix
+    层级: 单元
+  当 classify_submit 输入 "/mcp"
+  那么 返回 `SubmitRoute::Mcp`（无参数单元变体）
+  当 classify_submit 输入 "/mcp docs-rs"、"/mcp:docs-rs"、"/mcpdocs"
+  那么 均返回 `SubmitRoute::Command`（词边界保护：带参数形不再劫持）
+
+场景: 无 server 时面板渲染空态
+  测试:
+    过滤: test_mcp_overview_when_no_servers
+    层级: 单元
+  假设 wiring 报告为空
+  当 事件循环处理 `SubmitRoute::Mcp`
+  那么 模态面板打开且空态渲染 "no MCP servers connected"（不落盘、不调模型）
+
+场景: 面板快照字段完整（2026-09-14 修订：工具摘要含描述）
+  测试:
+    过滤: test_mcp_panel_lists_transport_trust_tools
+    层级: 单元
+  假设 wiring 报告含 stdio untrusted server "docs-rs" 工具 [a, b] 且各携描述
+  当 `mcp_panel_from` 构建面板快照
+  那么 快照含 name "docs-rs"、transport "stdio"、trusted false、
+    工具按注册顺序且每个摘要都携 name 与 description
+
+场景: 077 冲突跳过的工具不出现在面板
+  测试:
+    过滤: test_mcp_panel_excludes_skipped_tools
+    层级: 单元
+  假设 server "x" 广告 [read, y]，"read" 被冲突守卫跳过
+  当 构建面板快照
+  那么 快照工具清单只含 "y"
+
+场景: wire 报告为空但配置声明了 server 时面板渲染失败行
+  测试:
+    过滤: test_mcp_panel_reports_failed_server
+    层级: 单元
+  假设 配置声明 server "boom" 且其握手失败（报告空、warning 在先）
+  当 事件循环处理 `SubmitRoute::Mcp`
+  那么 面板 failed 行含 "boom"（声明的 server 不静默消失）
+
+场景: /mcp 连接中计数随快照
+  测试:
+    过滤: test_mcp_panel_shows_connecting_before_landing
+    层级: 单元
+  假设 首帧解耦下 2 个握手在途（报告未落）
+  当 构建面板
+  那么 快照 connecting=2；已落 1 报告 + 1 在途时两者并存
+
+场景: 面板导航与展开行模型（critical）
+  （展平行模型 rows() 单源驱动导航与渲染；2026-09-14 修订：工具单元渲染名字+描述两行）
+  标签: critical
+  测试:
+    过滤: test_mcp_panel_navigation_and_expansion
+    层级: 单元
+  假设 面板含 2 server（前者 2 工具、后者 1 工具）
+  当 Enter 展开、Up/Down 移动、再 Enter 换展开
+  那么展开后工具单元随 server 行插入（每单元名字行+描述行）、光标行至行末回绕、
+    工具行上 Enter 不改展开、换展开另一 server 时光标钉回所操作行
+
+场景: 无工具 server 的展开即收起
+  测试:
+    过滤: test_mcp_panel_toolless_server_toggle_is_noop
+    层级: 单元
+  假设 面板含 0 工具 server
+  当 在其行上按 Enter
+  那么 展开态保持 None、行数不变（Enter 不读作死键）
+
+场景: 面板键位词汇复用不发明
+  测试:
+    过滤: test_mcp_panel_key_vocabulary
+    层级: 单元
+  当 以 Up/Down/Enter/Tab/Esc/Ctrl-C/普通字符/Release 分别分类
+  那么前五者映射 Up/Down/Toggle/Toggle/Close、Ctrl-C=Close（模态不困死）、
+    普通字符与 Release 非 panel 键
+
+场景: 面板渲染 server 行/工具行/描述行/提示行
+  测试:
+    过滤: test_mcp_panel_renders_servers_tools_and_failures
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 面板含 2 server（其一展开，工具携描述）
+  <!-- lint-ack: verification-metadata-suggestion — 场景即 TestBackend 单元渲染面（层级/替身已声明），MCP 连接状态为面板数据注入而非场景内真实外部 I/O -->
+  当 TestBackend 渲染
+  那么含 server 名与 "stdio · trusted · 2 tool(s)" 行、展开工具名行与缩进描述行、
+    "esc close" 提示行与 "MCP servers" 标题；面板关闭后均不再渲染
+
+场景: 工具描述独立行渲染（2026-09-14 修订新增）
+  测试:
+    过滤: test_mcp_panel_renders_tool_description_lines
+    层级: 单元
+    替身: TestBackend 渲染缓冲
+  假设 面板展开含工具 "a"（描述 "does A"）的 server
+  当 TestBackend 渲染
+  那么 工具名行渲染 "a"、其后独立一行渲染缩进的 "does A"（描述行 dim、不占导航位）
+
+场景: 面板滚动跟随光标（2026-09-14 评审修订：描述行使展开可超屏高）
+  测试:
+    过滤: test_mcp_panel_follows_cursor_past_pane_height
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 12 行终端展开 8 工具（各携描述行，渲染 18 行超 pane 内高）
+  当 光标钉在末位工具（导航行 8）后 TestBackend 渲染
+  那么 光标工具的名字行与描述行均可见、领先行（server 行与首工具行）滚出窗口、
+    pane 定高钳到卡片带区（2026-09-29 修订：运行状态行上方，010 纪律；
+    `draw_floating_card`（2026-09-29b 更名自 draw_bottom_pane）以光标渲染行窗计算
+    滚动偏移、导航行模型 `rows()` 不变）
+
+场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
+  测试:
+    过滤: test_mcp_panel_closed_box_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 /mcp 面板打开
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
+    输入编辑器（挂起）与 footer 状态栏完整可见
+
+场景: 宿主命令带参数形得到不收参数提示（2026-09-14 评审修订）
+  测试:
+    过滤: test_host_command_with_args_gets_notice_not_unknown_command
+    层级: 单元
+  假设 dispatcher 不承载 host 专属命令名（`host_args_notice` 纯函数单源判定）
+  当 以空格形 "/mcp docs-rs"（token "mcp"）查询宿主参数提示
+  那么 提示为 "`/mcp` takes no arguments — submit `/mcp` alone"（不落 dispatcher 的
+    "unknown command `/mcp`" 误述）、隐藏别名 "/quit x" 同样提示、
+    冒号形 "/mcp:docs-rs" 与词边界外 "/mcpdocs" 仍走 dispatcher 未知命令、
+    dispatcher 承载的 "/compact x" 不受影响
+
+场景: 面板空态与连接中态渲染
+  测试:
+    过滤: test_mcp_panel_empty_state
+    层级: 单元
+  假设 面板零 server（或 connecting=2）
+  当 TestBackend 渲染
+  那么 渲染 "no MCP servers connected"（或 "connecting to 2 MCP server(s)..."）
+
+场景: 真机面板开合与模态吞键（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_mcp_panel_opens_navigates_and_closes
+    层级: 集成
+  当 真机 pty 中提交 "/mcp"、面板开时键入 "x"、Esc 后提交 "/exit"
+  那么面板开（空态与提示行渲染）、"x" 不进输入行（模态吞键）、
+    Esc 归还键盘后 /exit 真实退出
+
+场景: rpc 面暴露 mcp servers（2026-09-14 修订：工具摘要形状）
+  测试:
+    过滤: test_rpc_mcp_servers_increment
+    层级: 单元
+  假设 wiring 报告含 docs-rs（stdio untrusted，工具携描述）
+  当 rpc 返回 `mcp.servers` 增量
+  那么 JSON 含 name "docs-rs"、transport "stdio"、trusted false、
+    tools 为 [{name, description}] 形状且描述非空
+
+场景: 帮助文本提及 mcp
+  测试:
+    过滤: test_help_lists_mcp
+    层级: 单元
+  当 渲染 host 帮助/提示文案
+  那么 含 "/mcp" 条目及其一句话说明（不再提及参数形）
+---
+<!-- lint-ack: decision-coverage — completion_entry/panel/overview 三个退役方法无存续行为可钉（「补全菜单不含 MCP 条目」「工具描述独立行渲染」等场景反向约束其移除后果），单源性由代码归属（shadow-mcp）保证，无可行行为级验证 -->
+
+<!-- 来源: shadow-184-hooks-robustness-observability -->
+### Rule: shadow-184-hooks-robustness-observability — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: decision-coverage — F8 的报错消息行为由 test_array_syntax_error_names_single_section_rule 验证，backtick 启发词未连接属误报 -->
+<!-- lint-ack: precedence-fallback-coverage — 「配置错误先于 provider 错误」的顺序行为由 test_config_error_precedes_provider_error 直接验证 -->
+
+场景: stop 钩子在回合完成前被等待
+  测试:
+    过滤: test_stop_hook_awaited_before_turn_returns
+    层级: 单元
+  假设 配置 stop 钩子写文件
+  当 一次回合完成
+  那么 钩子文件在该回合返回前已存在
+
+场景: 无生产者事件配置被拒绝（229 修订后为空集虚位）
+  测试:
+    过滤: test_unreachable_hook_event_rejected
+    层级: 单元
+  当 配置 hooks.session_end
+  那么 不再拒绝（session_end 自 229 起有宿主生产者），不可达集单源派生为空，
+    拒绝面仍由单一来源驱动以待未来之需
+
+场景: 全部 21 个合法事件配置仍被接受
+  测试:
+    过滤: test_reachable_hook_events_still_accepted
+    层级: 单元
+  当 逐个配置 21 个词汇事件
+  那么 全部解析成功
+
+场景: 数组形态优先于可达性检查
+  测试:
+    过滤: test_array_shape_check_precedes_unreachable_check
+    层级: 单元
+  当 配置 [[hooks.session_end]] 数组形态
+  那么 错误消息是数组指引而非可达性指引
+
+场景: 手动压缩触发 post_compact
+  测试:
+    过滤: test_manual_compact_fires_post_compact_hook
+    层级: 单元
+  假设 配置 post_compact 钩子写文件
+  当 调用 compact_session
+  那么 钩子文件存在
+
+场景: 钩子非零退出产出 HookFailed 事件
+  测试:
+    过滤: test_hook_failure_emits_hook_failed_event
+    层级: 单元
+  假设 user_prompt_submit 钩子为 exit 7
+  当 回合运行
+  那么 事件流出现 HookFailed 且 reason 含 "7"
+
+场景: 钩子超时产出 HookFailed 事件
+  测试:
+    过滤: test_hook_timeout_emits_hook_failed_event
+    层级: 单元（替身: 真 shell 进程）
+  假设 pre_tool_use 钩子为 sleep 30 且 timeout_ms=100
+  当 工具调用
+  那么 事件流出现 HookFailed 且 reason 含 "timed out"
+
+场景: HookFailed 落盘需要 wire v9
+  测试:
+    过滤: test_hook_failed_min_session_version
+    层级: 单元
+  当 构造 HookFailed 事件
+  那么 min_session_version 为 9 且 is_audit_event 为真
+
+场景: TUI 收到 HookFailed 插入警告通知
+  测试:
+    过滤: test_tui_hook_failed_notice
+    层级: 单元
+  当 TUI 应用 HookFailed 事件
+  那么 notice 级别为 warn 且文本含钩子标签
+
+场景: 后台失败只经边界排水单点对外
+  测试:
+    过滤: test_background_hook_failure_single_bus_face
+    层级: 单元
+  假设 post_tool_use 钩子失败
+  当 回合运行至边界排水
+  那么 总线上该失败只出现一次且携带真实 seq 与非空 turn_id
+
+场景: awaited 面失败事件携带触发锚 turn_id
+  测试:
+    过滤: test_hook_failed_carries_trigger_turn_id
+    层级: 单元
+  假设 pre_tool_use 钩子退出 7
+  当 回合运行
+  那么 HookFailed 事件的 turn_id 与同回合其余事件一致
+
+场景: 配置错误先于 provider 错误出现
+  测试:
+    过滤: test_config_error_precedes_provider_error
+    层级: 单元
+  假设 配置含未知钩子事件且未配置 api_key
+  当 shadow run --json 启动
+  那么 错误消息是钩子配置错误而非 no API key
+
+场景: interactive 入口预检先于 provider 构造
+  测试:
+    过滤: test_interactive_precheck_precedes_provider
+    层级: 集成
+  假设 配置含不可达钩子事件且未配置 api_key
+  当 interactive 入口装配
+  那么 报告钩子配置错误而非 no API key
+
+场景: 坏 TOML 报解析错误而非 no API key
+  测试:
+    过滤: test_broken_toml_surfaces_parse_error
+    层级: 集成
+  假设 本地层 shadow.toml 含语法错误
+  当 shadow run --json 启动
+  那么 错误消息指名配置文件解析错误
+
+场景: 附加上下文注入且原文不变
+  测试:
+    过滤: test_prompt_form_injects_context_after_prompt
+    层级: 单元
+  假设 user_prompt_submit 配 prompt 形式输出固定文本
+  当 提交任意用户消息
+  那么 进入回合的 prompt 保持提交原文且其后紧跟钩子上下文消息
+
+场景: hook stdout 注入前受信清洗（2026-09-25 修订）
+  测试:
+    过滤: test_hook_stdout_sanitized_before_injection
+    层级: 单元
+  假设 user_prompt_submit 钩子 stdout 含伪造 `</system-reminder>` 与不可见字符
+  当 附加上下文注入构造
+  那么 包裹体内不可见字符被剥离、伪造闭合标签被中和为不可闭合拼写，且包裹
+    结构本身完整（不叠加数据边界标记，分类见 033 2026-09-25 修订）
+
+场景: 附加上下文落盘 wire v10 且 resume 重放
+  测试:
+    过滤: test_hook_context_injected_persisted_and_replayed
+    层级: 单元
+  当 构造 HookContextInjected 事件
+  那么 min_session_version 为 10 且 is_audit_event 为真且 resume 重放含该上下文
+
+场景: 图片提交路径同语义注入
+  测试:
+    过滤: test_prompt_form_with_images_injects_context
+    层级: 单元（替身: 内存消息存储）
+  假设 带图提交且 user_prompt_submit 配 prompt 形式输出固定文本
+  当 回合运行
+  那么 图片消息保持原样且其后紧跟钩子上下文消息
+
+场景: prompt 形式挂到其他事件被拒绝
+  测试:
+    过滤: test_hook_prompt_form_restricted_to_user_prompt_submit
+    层级: 单元
+  当 配置 pre_tool_use 的 prompt 形式
+  那么 启动失败且错误消息含 "user_prompt_submit"
+
+场景: prompt 形式限制在跨层合并优先级路径同样生效
+  测试:
+    过滤: test_prompt_form_restricted_in_multi_form_merge
+    层级: 单元（替身: 合成双层 toml）
+  当 两层分别配置 pre_tool_use 的 prompt 与 http 形式使合并后 prompt 优先
+  那么 启动失败且错误消息含 "user_prompt_submit"
+
+场景: agent 钩子的子代理事件进入会话事件流
+  测试:
+    过滤: test_agent_hook_subagent_events_drained
+    层级: 单元
+  假设 post_tool_use 配 agent 形式
+  当 工具完成且钩子 spawn 子代理
+  那么 事件流出现 SubagentStart
+
+场景: 退出收割已完成与飞行中后台钩子
+  测试:
+    过滤: test_exit_reaps_background_hook_failures
+    层级: 单元（替身: 真 shell 进程）
+  假设 一个后台钩子已失败完成、另一个仍在飞行
+  当 进程退出路径执行收割
+  那么 前者落 hook_failed、后者落 cancelled 记录
+
+场景: 审计投影产出完整 HookFailed 摘要
+  测试:
+    过滤: test_audit_projects_hook_failed_summary
+    层级: 集成
+  当 审计投影一条 HookFailed 事件
+  那么 摘要含钩子标签、事件名与原因
+
+场景: 信号死亡不因 continue 公告洗白
+  测试:
+    过滤: test_signal_death_with_continue_announcement_is_failure
+    层级: 单元
+  假设 钩子输出 continue 公告后死于信号
+  当 钩子执行分类
+  那么 状态为 Failed 且产出 HookFailed
+
+场景: 数组语法错误消息含指引
+  测试:
+    过滤: test_array_syntax_error_names_single_section_rule
+    层级: 单元
+  当 配置 [[hooks.pre_tool_use]] 数组形态
+  那么 错误消息含 "one hooks.<event> section" 指引（每个事件只允许一个段）
+
+场景: 16 事件守卫测试同步新 unreachable 集
+  测试:
+    过滤: test_hook_event_unreachable_set_matches_rejection
+    层级: 单元
+  当 跑词表守卫测试
+  那么 12 个可触发事件逐一有 dispatch face、4 个不可达事件逐一被拒配，
+       两集不相交且并集等于全 16 事件
+
+场景: feedback 面杂音 stdout 出公告诊断
+  测试:
+    过滤: test_post_tool_use_unparseable_stdout_diagnosed
+    层级: 单元
+  假设 post_tool_use hook 的 stdout 前置人类可读文本、决策 JSON 不可解析
+  当 诊断谓词评估
+  那么 诊断告警触发（can_feedback 面与 veto 面同享「stdout 不是决策公告」族，
+    tracing 面与既有杂音 stdout 诊断同族）
+
+场景: 词表外 decision 值出诊断
+  测试:
+    过滤: test_unknown_decision_value_diagnosed
+    层级: 单元
+  假设 veto 面 hook 输出 `{"decision":"deny"}`（词表外）
+  当 interpret 按退出码分类为 Ran
+  那么 诊断告警触发（tracing 面，静默丢弃退役；shadow 拼法/CC 别名不触发、
+    零杠杆面不触发）
+
+场景: 宿主 fire 上浮 TimedOut
+  测试:
+    过滤: test_host_event_surfaces_timed_out_hook
+    层级: 单元
+  假设 session_end hook 配 3s per-hook 帽且脚本 sleep 更久
+  当 `fire_host_event` fire
+  那么 返回 Err 携超时语义（trail 全记、调用方出警告行）

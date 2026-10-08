@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-177-m4-tui-command-text-rendering"
 inherits: project
-tags: [m4, review-fix, cli, tui]
+tags: [m4, review-fix, cli, tui, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-151-m4-tui-tool-card-row-single-source

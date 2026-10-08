@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-186-m5-mcp-concurrent-startup"
 inherits: project
-tags: [performance, mcp, startup]
+tags: [performance, mcp, startup, done]
 depends:
   - shadow-161-m4-mcp-production-wiring
   - shadow-183-tui-mcp-completion

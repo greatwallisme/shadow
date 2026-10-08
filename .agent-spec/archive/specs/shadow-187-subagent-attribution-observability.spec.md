@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-187-subagent-attribution-observability"
 inherits: project
-tags:
+tags: [m5, subagent, observability, wire-v11, wire-v12, attribution, tui, stability, done]
   [m5, subagent, observability, wire-v11, wire-v12, attribution, tui, stability]
 depends: [shadow-148-m4-subagent-boundary-inheritance, shadow-113-m3-subagent-tool-only-result-reachability]
 estimate: 2d

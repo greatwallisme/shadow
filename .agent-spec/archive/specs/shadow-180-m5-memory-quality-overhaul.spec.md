@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-180-m5-memory-quality-overhaul"
 inherits: project
-tags: [m5, feature, memory, dream, tui, protocol]
+tags: [m5, feature, memory, dream, tui, protocol, done]
 depends:
   - shadow-160-m4-memory-recall-wiring
   - shadow-025-auto-memory

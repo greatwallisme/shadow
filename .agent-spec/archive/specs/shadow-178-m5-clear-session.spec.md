@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-178-m5-clear-session"
 inherits: project
-tags: [m4, tui, session, slash-command]
+tags: [m4, tui, session, slash-command, done]
 depends: [shadow-003-session-persistence, shadow-005-cache-discipline, shadow-062-m1r6-cache-flags-wiring, shadow-066-m1r7-compaction-fork-wiring]
 estimate: 1d
 satisfies: [REQ-SHADOW-008]

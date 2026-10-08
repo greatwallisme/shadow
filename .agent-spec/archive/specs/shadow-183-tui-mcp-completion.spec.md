@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-183-tui-mcp-completion"
 inherits: project
-tags: [tui, mcp, completion]
+tags: [tui, mcp, completion, done]
 depends:
   - shadow-142-m4-tui-input-completion
   - shadow-161-m4-mcp-production-wiring

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-189-askuserquestion-tool"
 inherits: project
-tags: [tool, tui, rpc, server, webui, cc-parity]
+tags: [tool, tui, rpc, server, webui, cc-parity, done]
 estimate: 4d
 ---
 ## 意图

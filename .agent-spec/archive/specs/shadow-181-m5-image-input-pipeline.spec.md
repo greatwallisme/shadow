@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-181-m5-image-input-pipeline"
 inherits: project
-tags: [m5, feature, multimodal, provider, protocol, server, webui]
+tags: [m5, feature, multimodal, provider, protocol, server, webui, done]
 depends:
   - shadow-002-core-loop
   - shadow-003-session-persistence

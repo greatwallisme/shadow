@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-182-m5-tui-status-mode-effort"
 inherits: project
-tags: [m5, user-feedback, cli, tui, permission, effort]
+tags: [m5, user-feedback, cli, tui, permission, effort, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-135-m4-effort-default-wiring

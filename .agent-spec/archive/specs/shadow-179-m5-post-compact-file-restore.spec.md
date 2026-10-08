@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-179-m5-post-compact-file-restore"
 inherits: project
-tags: [m5, compaction, file-restore]
+tags: [m5, compaction, file-restore, done]
 depends: [shadow-027-compaction]
 estimate: 2d
 satisfies: [REQ-SHADOW-008]

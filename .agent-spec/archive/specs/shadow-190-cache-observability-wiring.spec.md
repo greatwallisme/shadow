@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-190-cache-observability-wiring"
 inherits: project
-tags: [cache, observability, compaction, resume, review-fix]
+tags: [cache, observability, compaction, resume, review-fix, done]
 depends: [shadow-020-cache-diagnostics, shadow-027-compaction, shadow-028-provider-anthropic, shadow-005-cache-discipline]
 estimate: 3d
 ---

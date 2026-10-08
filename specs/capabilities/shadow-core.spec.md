@@ -5027,3 +5027,1376 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
   当 扫描提醒回合阈值数值来源
   那么 TODO_REMINDER_AFTER_TURNS 经命名常量单点定义、无生产字面量（间隔
   下限由同窗口蕴含，第二计数器已退役——见常量单源决策行修订）
+
+<!-- 来源: shadow-178-m5-clear-session -->
+### Rule: clear-command — /clear 全套语义
+
+场景: /clear 后新提交落全新会话文件且 seq 从 1 起（critical）
+  标签: critical
+  测试:
+    过滤: test_clear_command_resets_agent_and_forks_fresh_session
+    层级: 单元
+  假设 一个含历史事件的活跃会话
+  当 执行 /clear（有 store）
+  那么 活跃指针切到新 child 会话、活会话消息清空、父文件原样可 resume、
+  child 文件零事件（首个提交后 seq=1）
+
+场景: /clear 后旧会话仍可独立 resume（critical）
+  标签: critical
+  测试:
+    过滤: test_fork_at_zero_empty_prefix_and_seq_from_one
+    层级: 单元
+  假设 fork_at=0 的 child 已建立并 append own 事件
+  当 resume(child) 与 resume(parent)
+  那么 child 事件流零父前缀、seq 从 1 起；parent 事件流完整未动
+
+场景: /clear 路由含别名与词边界
+  测试:
+    过滤: test_clear_routes_with_aliases
+    层级: 单元
+  假设 命令族 /clear + /reset + /new
+  当 提交三者或前缀形似串（/clearnow、/newest）
+  那么 三者路由 Clear，形似串落泛型 slash 臂
+
+场景: core 清空后上下文归零且后续回合正常
+  测试:
+    过滤: test_clear_session_then_turn_runs_fresh
+    层级: 单元
+  假设 AgentLoop 有在途对话
+  当 clear_session 后 inject 并 run_turn
+  那么 provider 请求不含任何清空前内容，ctx 快照归零
+
+场景: TUI 折叠与计数分治
+  测试:
+    过滤: test_clear_timeline_and_reset_counters
+    层级: 单元
+
+场景: /clear fork 失败指针保持且会话不清空
+  测试:
+    过滤: test_clear_fork_failure_keeps_pointer_and_reports
+    层级: 单元
+    替身: store seam（fork 未知会话 id）
+  假设 活动指针指向 store 未知的会话（在 fork seam 注入失败）
+  当 执行 /clear 路径
+  那么 返回命名 fork 失败的 Err 且指针保持旧会话不变
+  并且 活动会话不被清空（调用方将错误渲染为 Error clearing context notice）
+<!-- lint-ack: external-io-error-strength — fork 失败经 store seam 注入（未知会话 id 即磁盘失败触发的同一 Err 臂），073 纪律钉的是指针与清空次序而非 I/O 本身，无真实磁盘注入必要 -->
+<!-- lint-ack: verification-metadata-suggestion — 层级/替身已声明（store seam 单元面），matcher 未识别中文元数据键 -->
+    层级: 单元
+  假设 Model 有块流、归档与累计计数
+  当 /compact 路径调 clear_timeline、/clear 路径再调 reset_session_counters
+  那么 折叠清块流与归档且高度缓存失效；turn 计数与 usage 流量仅被 /clear 归零
+
+场景: /compact 后 usage 流量归零而 ctx 保持真实水位（178 修订 2026-09-23）
+  测试:
+    过滤: test_reset_usage_flow_zeroes_accumulator
+    层级: 单元
+  假设 Model 带有累计 usage 流量
+  当 /compact 臂调 reset_usage_flow
+  那么 流量累计器归零且 turn 计数保留（ctx% 由压缩路径的重锚与快照重发保持真实水位）
+
+场景: 清空后 ctx 快照不锚在清空前的用量上（178 修订 2026-09-23）
+  测试:
+    过滤: test_clear_session_resets_conversation_state
+    层级: 单元
+  假设 AgentLoop 带有上一回合遗留的 usage 锚点与在途对话
+  当 clear_session 复位
+  那么 usage 锚点一并清除、ctx 快照归零、turn 计数重启
+
+场景: 换脸装入新会话替换旧对话且清锚（178 修订 2026-09-23 评审）
+  测试:
+    过滤: test_restore_messages_replaces_conversation_and_drops_anchor
+    层级: 单元
+  假设 活跃 loop 带有旧会话消息与遗留 usage 锚点
+  当 restore_messages 装入另一会话的历史
+  那么 装入的历史替换旧对话而非追加、usage 锚点随被置换的对话清除、
+  ctx 快照按新会话自行计量
+
+场景: resume 切换重放重建计数器（178 修订 2026-09-23 评审）
+  测试:
+    过滤: test_resume_switch_replays_usage_into_counters
+    层级: 单元
+  假设 目标会话文件带有持久化 TurnUsage 行、模型带有上一会话流量
+  当 resume_into_session 切换会话
+  那么 计数复位先于重放执行、重放后 ↑↓ 流量为目标会话重放总量而非零或旧值
+
+<!-- 来源: shadow-179-m5-post-compact-file-restore -->
+### Rule: post-compact-restore — 压缩后文件恢复
+<!-- lint-ack: decision-coverage — 恢复形态由 critical 场景的 `Contents of <path> (restored after compaction):` 头部断言覆盖；预算帽由「文件数帽与预算帽」场景逐常量断言覆盖；轮内去重由同场景至多 5 文件的并集去重语义覆盖；三平台同源（std::fs、无平台分支）为交付范围声明非行为契约（002/022 同例）；读取失败跳过由「读取失败跳过不阻断」场景覆盖 -->
+
+场景: 压缩后自动恢复最近读过的文件（critical）
+  标签: critical
+  测试:
+    过滤: test_post_compact_restores_recent_files
+    层级: 单元
+  假设 `FileState.read` 集合有 3 个现存文件
+  当 全量压缩轮完成
+  那么 重建消息尾部出现 3 条恢复消息且路径与顺序符合最近使用序
+  并且 每条恢复消息头部为 `Contents of <path> (restored after compaction):` 形态
+
+场景: 文件数帽与预算帽
+  测试:
+    过滤: test_post_compact_restore_budget_caps
+    层级: 单元
+  假设 `FileState.read` 集合有 6 个文件且其中一个内容超过
+    `POST_COMPACT_RESTORE_TOKENS_PER_FILE`
+  当 恢复执行
+  那么 至多 `POST_COMPACT_RESTORE_MAX_FILES` 个文件注入、超帽文件截断、
+    `POST_COMPACT_RESTORE_TOKEN_BUDGET` 预算外文件跳过
+
+场景: 读取失败跳过不阻断
+  测试:
+    过滤: test_post_compact_restore_skips_missing_files
+    层级: 单元
+  假设 `FileState.read` 集合中一个文件已不存在（读取失败）
+  当 恢复执行
+  那么 该文件跳过、其余文件照常注入、压缩轮正常完成
+
+场景: micro 轮不触发恢复
+  测试:
+    过滤: test_post_compact_restore_not_on_micro_round
+    层级: 单元
+  假设 时间基微压缩轮完成
+  当 处理
+  那么 无恢复消息注入
+
+场景: 恢复内容过 sanitize 包裹
+  测试:
+    过滤: test_post_compact_restore_sanitized
+    层级: 单元
+  假设 恢复文件内容含注入模式文本
+  当 注入重建上下文
+  那么 内容经 shadow-sanitize 数据边界包裹后进入消息
+
+场景: `file://` 溢出路径解码后读取（179 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_post_compact_restore_resolves_file_urls
+    层级: 单元
+  假设 `FileState.read` 集合为生产形状的 `file://` 百分号编码 URL（含空格路径）
+  当 恢复读取执行
+  那么 URL 解码回真实文件并成功读回正文（解码与 `file_url` 编码互逆）
+
+场景: manual /compact 同权恢复（179 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_manual_compact_restores_recent_files
+    层级: 单元
+  假设 `FileState.read` 集合有一个现存文件
+  当 手动 `/compact` 轮完成
+  那么 重建消息尾部出现恢复消息（与 auto 轮同一 `restore_messages` 应用）
+
+场景: 恢复消息计入 auto 阈值判定
+  测试:
+    过滤: test_post_compact_restore_counts_toward_threshold
+    层级: 单元
+  假设 恢复注入了若干文件（不占 `SUMMARY_CAP_TOKENS`、独立计费）
+  当 下回合 auto 阈值判定
+  那么 used_tokens 含恢复消息估算值
+
+<!-- 来源: shadow-181-m5-image-input-pipeline -->
+### Rule: read-image-branch — read 图片分支与门控
+
+场景: 多模态模型下 read 图片返回图片块与 meta 行（critical）
+  标签: critical
+  测试:
+    过滤: test_read_image_returns_image_part
+    层级: 单元
+  假设 多模态模型（能力位含 Image）会话中存在 png 文件
+  当 read 该 png
+  那么 工具输出含 image content part（base64 与 media_type）与 meta 文本行
+  并且 provider 请求中该 tool 结果消息携带 image content part 与 meta 文本
+  并且 图片 tool 消息经完整回合后消息面 meta 行非空（模型可见来源与尺寸）
+  并且 meta 行为受信清洗后文本（2026-09-27 TL-10 修订：不可见字符/尖括号
+    已在构造点中和，无 `<external-data>` 包裹）
+
+场景: read 图片尺寸超帽等比缩放并附 meta 行
+  测试:
+    过滤: test_read_image_oversize_resizes_with_meta
+    层级: 单元
+  假设 存在 3000x2000 的 png（原始字节不超 3.75MB）
+  当 read 该 png
+  那么 输出图片 part 尺寸不超 2000x2000
+  并且 meta 行携带 original 与 displayed 两组尺寸
+  并且 工具调用不报错
+
+场景: read 图片字节超帽 JPEG 逐级降质
+  测试:
+    过滤: test_read_image_over_byte_cap_downgrades
+    层级: 单元
+  假设 存在字节超 3.75MB 的 1500x1500 png
+  当 read 该 png
+  那么 输出 part 为 JPEG 重编码且输出字节不超 3.75MB
+  并且 降质后仍不超帽时不报错
+
+场景: JPEG 源未降质时 media_type 与字节格式一致
+  测试:
+    过滤: test_read_image_jpeg_source_reports_jpeg_media_type
+    层级: 单元
+  假设 存在小于 3.75MB 的 jpg 文件（走源格式重编码路径）
+  当 read 该 jpg
+  那么 输出 part 的 media_type 为 image/jpeg（quality_note 空 ≠ png）
+  并且 wire 声明与 base64 解码后的实际字节格式一致
+
+场景: 图片读取入口前置读取帽
+  测试:
+    过滤: test_read_image_preflight_byte_cap
+    层级: 单元
+  假设 存在原始字节超 64MiB 读取帽的图片扩展名文件
+  当 read 该文件
+  那么 元数据层先拒（错误面显式），零整读进内存
+  并且 超线帽但未超读取帽的文件仍走降质阶梯（阶梯不失活）
+
+场景: 非多模态模型读图显式报错（critical）
+  标签: critical
+  测试:
+    过滤: test_read_image_rejected_on_text_only_model
+    层级: 单元
+  假设 deepseek 线会话（能力位仅 Text）
+  当 read 一个 png
+  那么 工具输出 is_error 为 true 且消息含「不支持图片输入」字样
+  并且 消息历史零图片 part 进入
+
+场景: 非图片二进制文件 read 应答字节计数事实（2026-10-05 批3b修订重锚：
+  225 的 2026-09-30b 修订把 InvalidData 裸错误改为字节计数事实——裸错误
+  让既有二进制文件永远进不了已读台账、write 前必读门无路可走；事实面
+  零原始字节泄漏。原场景仍钉 181 之前的裸错误形，随迁重锚）
+  测试:
+    过滤: test_read_binary_non_image_answers_byte_count_fact
+    层级: 单元
+  假设 存在非图片二进制文件（如 .so）
+  当 read 该文件
+  那么 应答为字节计数事实（含 "not valid UTF-8 text"）且零原始字节进入回复
+
+场景: 扩展名与 magic bytes 不一致被拒
+  测试:
+    过滤: test_read_image_extension_mime_mismatch_rejected
+    层级: 单元
+  假设 存在扩展名为 .png 但内容为纯文本的文件
+  当 read 该文件
+  那么 工具输出 is_error 为 true 且消息含「不是有效图片」字样
+
+<!-- 来源: shadow-181-m5-image-input-pipeline -->
+### Rule: wire-and-capability — 协议 wire、迁移与审计
+
+场景: 图片 tool result 落会话 JSONL 且 resume 后图片仍可见（critical）
+  标签: critical
+  测试:
+    过滤: test_image_result_roundtrip_resume_visible
+    层级: 单元
+  假设 图片 tool result 已写入会话 JSONL（version 8，ToolResultRef 的 Image 形态）
+  当 resume 该会话并推进回合
+  那么 provider 请求重建的 tool 结果消息仍携带同一 media_type 的 image part
+  并且 resume 语义为图片消息原样重放（wire v8 形态直读）
+
+场景: v7 会话文件迁移到 v8 零扰动
+  测试:
+    过滤: test_v7_session_migrates_to_v8_untouched
+    层级: 单元
+  假设 存在 version 7 的会话文件（无任何图片字段）
+  当 经 shadow-contract 注册的 v7→v8 迁移读到 v8
+  那么 迁移成功且原事件零丢失
+  并且 协议词汇表扩展引入的图片字段缺省反序列化零错误
+
+场景: capability 单源门控不读厂商名
+  测试:
+    过滤: test_gate_reads_modalities_not_vendor
+    层级: 单元
+  当 适配器声明含 Image 时 read 图片分支放行、声明仅 Text 时报错
+  那么 门控判定路径只读 input_modalities 字段，无厂商名分支
+
+场景: 审计面图片脱敏三面 base64 零出现
+  测试:
+    过滤: test_audit_and_event_frames_image_bytes_absent
+    层级: 单元
+  假设 一轮含图片 tool result 的会话
+  当 产出审计记录、事件帧、TUI 时间线文本三面
+  那么 三面输出均不含任何 base64 图片字节片段（审计红线）
+  并且 审计记录图片仅以 {media_type, byte_len} 表达
+  并且 断言遍历含图片回合的全部事件（非空集合，防 last_events 空真）
+
+场景: WS 事件帧对图片 reference 投影摘要零 base64
+  测试:
+    过滤: test_audit_and_event_frames_image_bytes_absent
+    层级: 单元
+  假设 ToolResult 事件的 reference 为 Image 形态
+  当 ServerFrame 序列化该事件
+  那么 帧内 reference.data 为摘要行（display_text 单源）而非 base64
+  并且 帧序列化产物零 base64 图片字节
+
+场景: 上传图片持久化且 resume 后原样重放
+  测试:
+    过滤: test_uploaded_images_persist_and_resume_replays_parts
+    层级: 单元
+  假设 vision 会话经 submit_prompt_with_images 提交文本加一张 png
+  当 回合落盘后 resume 该会话并推进回合
+  那么 UserPrompt 事件携带 additive images 字段（media_type 与 base64 原样）
+  并且 resume 重建的 user 消息为 parts 面且图片字节与提交时一致
+
+场景: 旧头文件续写图片事件按头版本降级
+  测试:
+    过滤: test_image_events_downgrade_to_old_header
+    层级: 单元
+  假设 会话文件头版本 <8 且本批事件含图片 reference 或上传 images
+  当 append_batch 写入该文件
+  那么 图片 reference 降级为 Inline 摘要行、上传 images 字段丢弃
+  并且 写入行均为该头版本词汇（旧读者零 Corrupt）
+
+<!-- 来源: shadow-181-m5-image-input-pipeline -->
+### Rule: provider-mapping — 适配器 wire 映射
+
+场景: anthropic 适配器 tool_result 携带 image source block
+  测试:
+    过滤: test_anthropic_tool_result_image_block
+    层级: 单元
+  当 含图片 tool 结果消息 build_body
+  那么 该消息 content 数组含 image source base64 块且 media_type 原样
+
+场景: 纯文本会话请求字节零扰动（anthropic）
+  测试:
+    过滤: test_anthropic_plain_text_session_bytes_unchanged
+    层级: 单元
+  当 纯文本会话（无任何图片消息）build_body
+  那么 请求体与 181 之前形态逐字节一致
+
+场景: WS 事件帧投影与 TUI 摘要同源
+  测试:
+    过滤: test_app_js_mime_check_is_regex_test_call_form
+    层级: 单元
+  当 app.js 渲染附件条或转录文本
+  那么 文件名等外部字符串只经 textContent/createTextNode 进 DOM（零 innerHTML 拼接）
+  并且 MIME 检查为 regex.test 调用形态（零正则对象直接调用语法）
+
+场景: openai 兼容线 tool 文本加紧随 user image_url 拆段映射
+  测试:
+    过滤: test_openai_tool_image_splits_to_user_message
+    层级: 单元
+  当 含图片 tool 结果消息 build_body
+  那么 wire 为 tool 消息（仅 text part）加紧随 user 消息（image_url data URL part）
+  并且 tool 消息自身零 image 词汇
+  并且 parts 消息的请求 JSON 零内部表示字段（content_parts 不残留）
+
+场景: openai 兼容线相邻 user 不因 parts 面产生
+  测试:
+    过滤: test_anthropic_parts_user_joins_pending_run
+    层级: 单元
+  假设 含图片 tool 结果的 anthropic build_body
+  当 parts 面 tool 消息携带文本与图片
+  那么 该 tool_result content 数组为 [text(非空 meta), image]（零空 text 块）
+  并且 紧随的 plain user 尾随注入与 parts user 并入同一条 user 消息（零相邻 user）
+
+场景: deepseek 线请求体与 181 前一致
+  测试:
+    过滤: test_deepseek_request_body_image_free
+    层级: 单元
+  当 deepseek 线任意会话 build_body
+  那么 请求体不含 content_parts 或 image 词汇（与 181 之前逐字节同型）
+
+<!-- 来源: shadow-181-m5-image-input-pipeline -->
+### Rule: server-upload — server/WebUI 上传入口
+
+场景: WS UserInputImage 帧全链路（critical）
+  标签: critical
+  测试:
+    过滤: test_ws_user_input_image_full_chain
+    层级: 单元
+  假设 serve 模式多模态会话（夹具 with_accepts_images(true) 装配）
+  当 WS 客户端发 UserInputImage（文本加一张 png base64）
+  那么 当前回合 user 消息携带 image part 进入 provider 请求
+  并且 事件帧序列含摘要行且 base64 零出现
+  并且 被接受上传的真实回合被断言（非门控拒绝路径）
+
+场景: server 侧尺寸与张数帽拒绝
+  测试:
+    过滤: test_ws_user_input_image_caps_reject
+    层级: 单元
+  当 单图解码后超 3.75MB 或单回合超 4 张的 UserInputImage 帧
+  那么 返回既有 Error 词汇表的错误帧、被拒图片零进入消息历史
+  并且 无新增 Error kind 词汇
+
+场景: server 侧 media_type 白名单拒绝
+  测试:
+    过滤: test_ws_user_input_image_media_type_whitelist
+    层级: 单元
+  当 media_type 不属 {image/png, image/jpeg, image/gif, image/webp} 的上传帧
+  那么 返回错误帧、该帧零进入消息历史与 JSONL
+
+场景: 上传面解码前线长预拒
+  测试:
+    过滤: test_ws_user_input_image_preflight_length_reject
+    层级: 单元
+  当 data_base64 线长超过解码后帽对应线长上界的上传帧
+  那么 解码前即拒绝（零整量解码分配）、返回错误帧
+
+场景: UserInputImage 空图片数组退化为纯文本
+  测试:
+    过滤: test_ws_user_input_image_empty_degrades
+    层级: 单元
+  当 images 为空数组的 UserInputImage 帧
+  那么 与 UserInput{text} 同型处理，请求体零图片词汇
+
+<!-- 来源: shadow-181-m5-image-input-pipeline -->
+### Rule: regression — 估算面与全局回归
+
+场景: ctx 快照按 usage 锚定加尾部估算（critical）
+  标签: critical
+  测试:
+    过滤: test_ctx_snapshot_anchored_on_provider_usage
+    层级: 单元
+  假设 一个已发送多回合的会话（provider 已回报 usage）与新注入的未发送消息
+  当 发布 ctx 快照
+  那么 锚 = 最近 provider 回报的 hit+miss+completion（图片含在实报内）
+  并且 尾部 = 锚后未发送增量的文本粗估加图片公式计价
+  并且 读图回合的 ctx% 与 provider 实报同量级（base64 字符计费零出现）
+  并且 compaction 重建后锚已废（快照回落全量粗估直至下次 usage 回报）
+
+场景: 图片按分辨率公式计价
+  测试:
+    过滤: test_ctx_estimate_counts_image_bytes
+    层级: 单元
+  假设 一条消息携带携带尺寸的图片 part（w×h 已知）
+  当 估算该消息 token
+  那么 图片计 (w×h)/750（CC vision 官方公式）
+  并且 无尺寸图片回落保守常数 2000
+  并且 keep_region 与触发估算同口径（同一公式）
+
+场景: 图片尺寸经协议走全程（critical）
+  标签: critical
+  测试:
+    过滤: test_read_image_dimensions_survive_protocol_roundtrip
+    层级: 单元
+  假设 多模态会话 read 一张已知尺寸的 png
+  当 工具结果经 finish_outcome 进协议 reference 并回填消息历史
+  那么 协议 ToolResultRef::Image 携带与解码产物一致的 width/height
+  并且 历史回填的消息图片 part 尺寸与协议一致（分辨率公式真实生效）
+  并且 provider 请求 JSON 零该二字段（adapter 面），JSONL 落盘含已知尺寸、
+  未知尺寸零新增字节（skip-None，旧形态逐字节不变）
+
+场景: resume 后图片尺寸原样重放
+  测试:
+    过滤: test_image_dimensions_roundtrip_resume
+    层级: 单元
+  假设 含尺寸的图片 tool result 已落会话 JSONL（version 8）
+  当 resume 该会话并重建消息
+  那么 重建的图片 part 尺寸与落盘时一致（缺字段旧会话反序列化为 None）
+
+场景: 锚界前移零双计 completion
+  测试:
+    过滤: test_usage_anchor_covers_assistant_reply
+    层级: 单元
+  假设 一个 usage 回报后 assistant 回复恰好入史
+  当 发布 ctx 快照
+  那么 锚界把该 assistant 消息含入覆盖面（尾部零重复估算同一份回复）
+  并且 失败与空响应路径不前移锚界
+
+场景: 压缩触发与 ctx 快照同源锚定总量
+  测试:
+    过滤: test_auto_compact_trigger_uses_anchored_total
+    层级: 单元
+  假设 会话锚定 provider 实报（远低于全量文本重估值）
+  当 锚定总量越过 auto-compact 阈值
+  那么 压缩触发读锚定总量（与 ctx 快照同一数字）
+  并且 全量本地重估不再参与触发判定（旧双轨禁绝）
+
+场景: gap-filler 插入重置锚界
+  测试:
+    过滤: test_alternation_repair_drops_usage_anchor
+    层级: 单元
+  假设 锚活跃时 ensure_role_alternation 在边界下插入 gap-filler
+  当 修复重建 store
+  那么 锚已重置（快照回落全量粗估，不再按旧锚界切片）
+
+场景: 图片结果不计入回合聚合文本预算
+  测试:
+    过滤: test_image_result_excluded_from_aggregate_budget
+    层级: 单元
+  假设 单回合一个图片 tool 结果（base64 超过聚合文本上限）
+  当 apply_aggregate_budget 结账该回合
+  那么 图片结果零计费、零 degrade（照常 ok=true 携带完整 base64）
+  并且 其后同回合的文本结果不受该图挤占（图片与文本经济隔离）
+  并且 纯文本结果仍受同一聚合上限约束（文本预算语义不变）
+
+场景: 历史内图片消息不可变
+  测试:
+    过滤: test_image_message_immutable_in_history
+    层级: 单元
+  当 图片消息已入历史后再触发缩放类操作
+  那么 历史内字节零变化（005/044 不可变边界延续）
+
+场景: workspace 全量测试 1898 基线全绿只增不减
+  <!-- lint-ack: testability — workspace 全量与 clippy 由 CI 命令验证（cargo test --workspace / cargo clippy --workspace --all-targets），非单测选择器可绑定；实现验证记录 1915 tests 全绿零失败 -->
+  测试:
+    过滤: test_session_file_matches_record_sample_asset
+    层级: 集成
+  当 跑 workspace 全量测试
+  那么 全绿且总数不少于 1898（当前基线），clippy 零警告
+  并且 会话样本资产头版本与 CURRENT_SESSION_VERSION 单源一致
+
+
+场景: 文本击穿聚合帽后图片存活（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_image_after_text_overflow_survives
+    层级: 单元
+  当 同批先读若干大文本合计击穿 200K 聚合帽、再读一张图片
+  那么 图片 outcome 不被降级（像素保留、ok=true），其后的文本结果仍按
+    degrade 语义降级
+
+场景: DeepSeek 请求体零 parts 可达（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_deepseek_request_strips_content_parts
+    层级: 单元
+  当 图片会话消息（含 content_parts）经 DeepSeek build_body 序列化
+  那么 请求体不含 content_parts 字段、图片以文本占位呈现、纯文本会话
+    逐字节不变
+
+<!-- 来源: shadow-188-subagent-parallel-fanout -->
+### Rule: bounded-fanout — 有界扇出
+
+场景: 默认并发 4 内全并行（critical）
+  标签: critical
+  测试:
+    过滤: test_fanout_four_concurrent
+    层级: 单元
+  假设 父单批发出 4 个 task 调用且子任务各耗时 ~200ms
+  当 编排器执行该批
+  那么 总耗时接近单子耗时（并行成立）而非四倍串行
+
+场景: 第 5 路排队等待
+  测试:
+    过滤: test_fanout_fifth_queues
+    层级: 单元
+  假设 5 个 task 调用且 SUBAGENT_LIMIT=4
+  当 执行
+  那么 第 5 个等待至有空位后启动且最终全部完成
+
+场景: 排队限时独立运行预算不扣减（[2026-09-27 评审修订 S-8] 原「排队时间计入超时预算」废止，语义由 208 接替）
+  测试:
+    过滤: test_queue_time_counts_toward_timeout
+    层级: 集成
+  假设 并发闸被占满且排队超过 admission 派生限时
+  当 新 spawn 入队等待
+  那么 委托快失败带 stop(ok:false) 记录且运行预算不被排队耗时扣减（208 语义回归）
+
+场景: 排队后入场的子代理按完整运行预算完成（[2026-09-27 复审 F-10 新增] 有限 turn_timeout 臂——上一场景 turn_timeout=None 下「不扣减」一腿不可判，本臂钉运行钟面锚定在 admission 而非委托起点）
+  测试:
+    过滤: test_queued_child_keeps_full_run_budget
+    层级: 集成
+  假设 SUBAGENT_LIMIT=1 且前序子代理占用许可 800ms，排队子代理 turn_timeout=900ms、运行 500ms（排队+运行>预算>运行）
+  当 排队子代理获得许可后运行
+  那么 它按完整 900ms 运行预算完成而非被扣减后中途超时（若钟面自委托起点起算则 100ms 即超时，测试转红）
+
+场景: 并发值可配置
+  测试:
+    过滤: test_concurrency_from_config
+    层级: 单元
+  假设 shadow.toml 设 `subagent_concurrency = 2`
+  当 3 个 task 调用
+  那么 第 3 个排队（信号量许可数=2 生效）
+
+<!-- 来源: shadow-188-subagent-parallel-fanout -->
+### Rule: order-backfill — 结果回填序
+
+场景: 完成先后不扰动回填序（critical）
+  标签: critical
+  测试:
+    过滤: test_backfill_follows_original_order
+    层级: 集成
+  假设 批内 task_A（慢，后完成）在 task_B（快，先完成）之前声明
+  当 全部完成后父对话组装
+  那么 A 的结果位于 B 之前（调用序=original_order）且工具结果 call_id 对应正确
+
+场景: 快慢完成次序反转仍按声明序落盘
+  测试:
+    过滤: test_event_log_follows_declaration_order
+    层级: 集成
+  假设 批内 4 个 task 完成次序与声明次序相反
+  当 检查父会话 JSONL 的 SubagentStop 顺序
+  那么 各子事件流（按 origin 分组）内部时间线完整，父流 stop 顺序反映完成序且不影响回填序
+
+场景: 父上下文零子噪声
+  测试:
+    过滤: test_parent_context_free_of_subagent_noise
+    层级: 单元
+  假设 扇出期间子代理产生大量事件
+  当 父回合构建下一次 LLM 请求
+  那么 请求上下文仅含各子 1000-token 帽内最终结果，无任何子 delta/进度文本
+
+场景: 父侧缓存命中率不受扇出扰动
+  测试:
+    过滤: test_parent_cache_stable_under_fanout
+    层级: 单元
+  假设 稳态会话开启扇出回合
+  当 扇出回合前后对比 prompt cache 命中
+  那么 命中率维持 ≥99% 既有硬指标（前缀稳定第一法则）
+
+<!-- 来源: shadow-188-subagent-parallel-fanout -->
+### Rule: sibling-isolation — 兄弟隔离
+
+场景: 单子失败兄弟继续
+  测试:
+    过滤: test_sibling_failure_isolated
+    层级: 单元
+  假设 3 个并行子代理中第 2 个 provider 报错
+  当 该子失败
+  那么 第 1/3 个正常完成且父收到各自的成败结果
+
+场景: 单子 panic 不炸批
+  测试:
+    过滤: test_sibling_panic_isolated
+    层级: 集成
+  假设 3 个并行子代理中 1 个 panic
+  当 父回收
+  那么 其余完成且 panic 子结果为 Failed 文本（187 隔离语义在并行下成立）
+
+场景: 单子失败文本进该子 Done 行且不污染兄弟
+  测试:
+    过滤: test_failed_child_error_text_scoped
+    层级: 集成
+  假设 3 个并行子代理中 1 个失败且错误文本含独特标记
+  当 父对话组装完成
+  那么 该标记只出现在失败子自己的 1000-token 结果里，兄弟结果与父其余上下文不含该标记
+
+<!-- 来源: shadow-188-subagent-parallel-fanout -->
+### Rule: cancel-propagation — 取消传播
+
+场景: 父中断 abort 全部子任务
+  测试:
+    过滤: test_parent_interrupt_aborts_all_children
+    层级: 单元
+  假设 4 个子代理运行中父回合被中断
+  当 取消传播
+  那么 4 个子任务全部终止且各产生 SubagentStop{ok:false}
+
+场景: 中断收割交错流归因完整
+  测试:
+    过滤: test_interrupt_harvest_attribution_complete
+    层级: 单元
+  假设 4 路扇出运行中被中断
+  当 兜底收割已产出事件
+  那么 每路已产出事件 origin 归因完整且互不串线（187 归因在并行下验收）
+
+<!-- 来源: shadow-188-subagent-parallel-fanout -->
+### Rule: two-layer-gates — 两层闸协调
+
+场景: 工具层闸仍独立生效
+  测试:
+    过滤: test_orchestrator_parallel_limit_unchanged
+    层级: 单元
+  假设 批内混有 8 个并发安全工具调用（含 2 个 task）
+  当 编排器分段
+  那么 工具层 PARALLEL_LIMIT=8 语义不变且 task 不再构成 barrier
+
+场景: task 不再阻塞同批后续调用
+  测试:
+    过滤: test_task_no_longer_barriers_batch
+    层级: 集成
+  假设 TaskTool 的 is_concurrency_safe 为 true 且批内 task 后跟一个并发安全工具调用
+  当 编排器分段执行
+  那么 后者在 task 仍 park 期间已完成（同段并行成立的直接观测；043 序对读工具仍成立：后置读不跨 barrier 见既有测试）
+
+场景: fanout 并行路径取代 026 串行断言
+  测试:
+    过滤: test_fanout_four_concurrent
+    层级: 集成
+  假设 合约 026 的 fanout 排除已被本合约推翻
+  当 跑 test_fanout_four_concurrent 与 026 原 test_no_parallel_fanout 对照
+  那么 本合约 fanout 并行路径成立且 026 断言由本合约场景族取代
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: question-schema — 载荷校验单源
+场景: 边界内载荷通过（1 问 2 项、4 问 4 项、header 恰 12 字符）
+  测试:
+    过滤: test_question_payload_bounds_valid
+    层级: 单元
+    替身: 纯内存载荷
+  假设 shadow-protocol 提供 QuestionSpec 校验单源
+  当 构造 1 问 2 项与 4 问 4 项、header 恰 12 字符的载荷
+  那么 校验通过并且载荷重建值相等
+
+场景: 越界载荷被拒绝（0 问、5 问、1 项、5 项、header 13 字符、未知字段）
+  层级: 单元
+  测试:
+    过滤: test_question_payload_bounds_rejected
+    层级: 单元
+  当 构造上述六种非法载荷逐一校验
+  那么 每种载荷均返回携带具体字段的校验错误
+
+场景: 唯一性约束拒绝（问题文本重复、同题 label 重复）
+  层级: 单元
+  测试:
+    过滤: test_question_payload_uniqueness_rejected
+    层级: 单元
+  当 两问同文本、或同题两选项同 label
+  那么 校验返回唯一性错误信息
+
+场景: 工具收到非法入参返回 InvalidArguments
+  层级: 单元
+  测试:
+    过滤: test_askuserquestion_invalid_arguments
+    层级: 单元
+  假设 注册表含 AskUserQuestion 工具
+  当 以 5 问载荷调用工具 run
+  那么 返回 ToolError::InvalidArguments 且 detail 指明越界字段
+
+场景: 作答上行结构拒绝未知字段
+  层级: 单元
+  测试:
+    过滤: test_answer_wire_unknown_fields_rejected
+    层级: 单元
+  当 构造携带多余键的原始作答/答案条目/注释条目结构，与 kind 拼错及必填变体键缺失的 outcome 结构分别反序列化
+  那么 结构体层均拒绝未知字段；outcome 报未知变体或缺失字段错误（变体内可选键遵循 serde 内标签限制，模块头如实记档）
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: result-format — 结果回填逐字对齐
+场景: 单选作答回填文本逐字对齐 CC
+  层级: 单元
+  测试:
+    过滤: test_result_text_answered_verbatim
+    层级: 单元
+  假设 CC 首句常数为 "User has answered your questions: "、尾句常数为 "You can now continue with the user's answers in mind."
+  当 gate 以单选答案解析
+  那么 结果文本以首句常数开头、以尾句常数收尾、逐问呈现问与答的等值对
+
+场景: 多选答案逗号联结
+  层级: 单元
+  测试:
+    过滤: test_result_text_multiselect_join
+    层级: 单元
+  当 一问勾选三项后作答
+  那么 该问答案为三个 label 按导航顺序以逗号加空格联结
+
+场景: annotations 追加进结果文本
+  层级: 单元
+  测试:
+    过滤: test_result_text_annotations
+    层级: 单元
+  假设 注释段前缀常数为 " selected preview:" 与 " user notes: "
+  当 作答携带选中项 preview，且该问答案为常规选项而 Other 框内留有残留文本
+  那么 对应问后追加 preview 注释段，残留文本以 notes 注释段附带
+
+场景: 拒绝文案逐字对齐 CC 通用拒绝常数
+  层级: 单元
+  测试:
+    过滤: test_result_text_declined_verbatim
+    层级: 单元
+  当 gate 返回 Declined
+  那么 结果为 is_error=true 且文本逐字等于 CC messagesConstants.ts:7 的通用拒绝常数
+
+场景: 澄清文案为拒绝前缀加逐字反馈模板
+  层级: 单元
+  测试:
+    过滤: test_result_text_clarify_verbatim
+    层级: 单元
+  假设 未答题占位常数为 "(No answer provided)"
+  当 gate 返回 Clarify 且已答一问未答一问
+  那么 文本为 CC 拒绝加反馈前缀常数接逐字反馈模板，未答题呈现该占位常数
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: gate-park — park 机制与默认行为
+场景: 未装配 gate 返回无交互面错误
+  层级: 单元
+  测试:
+    过滤: test_gate_absent_errors
+    层级: 单元
+  假设 ToolContext 未调用 with_question
+  当 运行 AskUserQuestion
+  那么 返回 is_error=true 的无交互面错误文本
+
+场景: park 等待后作答解析并继续
+  层级: 单元
+  测试:
+    过滤: test_gate_answer_resolves_park
+    层级: 单元
+  假设 gate 的 ask future 已 park
+  当 以 Answered 解析 park
+  那么 工具返回该答案的作答回填文本
+
+场景: park 被丢弃视为 Declined
+  层级: 单元
+  测试:
+    过滤: test_gate_dropped_park_declines
+    层级: 单元
+  假设 gate 的 ask future 已 park
+  当 回合取消丢弃 park 的 sender
+  那么 工具结果为 Declined 的拒绝常数文本
+
+场景: 权限模式不抑制提问
+  层级: 单元
+  测试:
+    过滤: test_question_gate_ignores_permission_modes
+    层级: 单元
+  假设 permission mode 处于 never 档
+  当 模型调用 AskUserQuestion
+  那么 问题照常 park 弹出（never 的 would-ask deny 只作用于审批面）
+
+场景: park 豁免 per-call exec timeout
+  测试:
+    过滤: test_question_park_exempt_from_exec_timeout
+    层级: 单元
+  假设 exec timeout 配置为 50ms 且问题已 park
+  当 等待远超该时限后作答
+  那么 工具不报 TimedOut 且返回作答回填文本
+
+场景: 并发两问不并行弹窗
+  层级: 单元
+  测试:
+    过滤: test_gate_serializes_concurrent_asks
+    层级: 单元
+  假设 同回合出现两个 AskUserQuestion 调用
+  当 编排器调度执行
+  那么 第二个调用在第一个解析完成后才开始（is_concurrency_safe=false 串行屏障）
+
+场景: park 关联 call_id 为分发点直传的真实调用 id
+  层级: 单元
+  测试:
+    过滤: test_park_call_id_matches_tool_call_dispatch
+    层级: 单元
+  假设 同一模型消息携带两个 AskUserQuestion 调用
+  当 编排器依序执行两调用
+  那么 每次 park 的关联 id 恰为该次 ToolCall 的 call_id（不出现 fallback token、与事件总线状态无关）
+
+场景: 工具定义承载 park 编排属性
+  测试:
+    过滤: test_ask_definition_carries_park_attributes
+    层级: 单元
+  当 读取注册表内 AskUserQuestion 的定义
+  那么 park 豁免超时与仅主代理可用的属性位存在且为真值
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: tui-dialog — 全屏对话框 reducer
+场景: 对话框打开期间编辑器挂起且关闭后 prompt 字节还原
+  层级: 单元
+  测试:
+    过滤: test_question_view_suspends_editor_restores_prompt
+    层级: 单元
+  假设 操作者已键入半截 prompt 且对话框打开
+  当 按下普通字符键、随后提交关闭对话框
+  那么 打开期间 prompt 不变、关闭后 prompt 与打开前逐字节相等
+
+场景: 数字键直选即选即交
+  层级: 单元
+  测试:
+    过滤: test_question_number_key_selects_and_submits
+    层级: 单元
+  假设 单问单选对话框打开且含 4 个选项
+  当 按下数字键 3
+  那么 第三项被选中、对话框解析提交、park 以该 label 作答
+
+场景: Other 行捕获空格与数字键入
+  层级: 单元
+  测试:
+    过滤: test_other_row_captures_space_and_digits
+    层级: 单元
+  假设 光标停在 Other 行
+  当 逐字键入含空格与数字的文本（如 pg 版本号）
+  那么 全部字符落入 Other 文本框且不触发选项直选或空格切换
+
+场景: Other 行捕获粘贴与 IME 整段提交（2026-09-23 修订）
+  层级: 单元
+  测试:
+    过滤: test_route_question_paste_captured_by_other_row
+    层级: 单元
+  假设 问题对话框打开且 bracketed paste 生效
+  当 光标停在 Other 行时到达单个 Paste 事件（剪贴板或 IME 整段提交），
+      以及光标不在 Other 行时到达同一事件
+  那么 光标在 Other 行时整段文本入框（换行折叠空格）；不在时事件被吞掉，
+      不进入被挂起的输入编辑器；对话框关闭时不捕获
+
+场景: Other 自由文本成为答案
+  层级: 单元
+  测试:
+    过滤: test_question_other_text_answer
+    层级: 单元
+  当 选中 Other 并提交自由文本
+  那么 该问答案为该文本而非 Other 字面量
+
+场景: multiSelect 空格切换多选项
+  层级: 单元
+  测试:
+    过滤: test_question_multiselect_space_toggle
+    层级: 单元
+  假设 multiSelect 对话框打开且光标不在 Other 行
+  当 空格切换两项后按 Enter 提交
+  那么 两项按导航顺序逗号联结作答
+
+场景: 多问导航与复核屏提交
+  层级: 单元
+  测试:
+    过滤: test_question_multi_question_review_flow
+    层级: 单元
+  假设 三问对话框停在第 1 问
+  当 Tab 前进至末问按 Submit 进入复核屏、再确认提交
+  那么 三问答案一次解析、末问按钮文案为 Submit 且非末问为 Next、导航栏呈现各问 header 与已答勾选状态
+
+场景: 复核屏部分提交（未答完仅警示）
+  层级: 单元
+  测试:
+    过滤: test_review_allows_partial_submission
+    层级: 单元
+  假设 两问仅答一问进入复核屏
+  当 确认提交
+  那么 复核屏部分提交成立、警示行呈现、未答题不出现在作答回填文本
+
+场景: CJK 题头按显示宽度截断
+  层级: 单元
+  测试:
+    过滤: test_nav_chips_cjk_display_width
+    层级: 单元
+  当 分别以宽裕与受限宽度渲染中文题头导航栏
+  那么 宽裕时全部 chip 完整呈现不塌缩；受限时按显示宽度截断且当前页签优先保留
+
+场景: Esc 拒绝关闭对话框
+  层级: 单元
+  测试:
+    过滤: test_question_escape_declines
+    层级: 单元
+  当 对话框打开时按下 Esc
+  那么 对话框关闭、park 以 Declined 解析
+
+场景: preview 布局仅单选启用
+  层级: 单元
+  测试:
+    过滤: test_question_preview_gating
+    层级: 单元
+  当 分别构造带 preview 的单问与 multiSelect 问
+  那么 单问渲染 side-by-side 预览列；multiSelect 问忽略 preview 仅渲染选项列表
+
+场景: 澄清项触发 Clarify
+  层级: 单元
+  测试:
+    过滤: test_question_chat_about_this_clarify
+    层级: 单元
+  假设 footer 停在澄清项（CC 原文标签见已定决策）且已答一问
+  当 按下 Enter
+  那么 park 以 Clarify 解析且 feedback 含已问清单与已答内容
+
+场景: 帮助行文案随问数切换
+  层级: 单元
+  测试:
+    过滤: test_question_help_line_variants
+    层级: 单元
+  当 分别渲染单问与多问对话框
+  那么 单问帮助行含上下导航提示、多问含 Tab/Arrow keys to navigate
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: rpc-face — rpc 混合分发作答
+场景: 问题通知与 agent.answer 作答续跑
+  层级: 集成
+  测试:
+    过滤: test_rpc_question_notification_and_answer
+    层级: 单元
+  假设 rpc 会话回合内模型调用 AskUserQuestion
+  当 park 发生再收到 agent.answer 的 answered 结果
+  那么 stdout 先写含 call_id 与 questions 的 agent.question 通知行、后写 agent.run 响应且事件含作答 ToolResult
+
+场景: agent.answer declined 入结果
+  层级: 集成
+  测试:
+    过滤: test_rpc_answer_declined
+    层级: 单元
+  当 agent.answer 携带 declined
+  那么 回合 ToolResult 为拒绝常数文本
+
+场景: 回合运行中并发应答不被阻塞
+  层级: 集成
+  测试:
+    过滤: test_rpc_concurrent_answer_during_run
+    层级: 单元
+  假设 agent.run 已发出且回合 park 中
+  当 agent.answer 行到达
+  那么 该行经即时臂处理并在回合完成前解析 park（无逐行死锁）
+
+场景: 回合运行中 agent.cancel 即时生效
+  层级: 集成
+  测试:
+    过滤: test_rpc_cancel_during_parked_turn
+    层级: 单元
+  假设 agent.run park 中
+  当 agent.cancel 经共享取消句柄到达
+  那么 回合以 interrupted 语义结束、park 丢弃解析为 Declined
+
+场景: cancel 后 reset 清位新回合正常
+  层级: 集成
+  测试:
+    过滤: test_rpc_cancel_then_reset_recovers
+    层级: 单元
+  假设 无回合在飞
+  当 客户端流水写入 agent.cancel、agent.reset、agent.run 三行
+  那么 reset 在 run 开跑前可靠清位、新回合正常执行完毕且无中断（滞后 cancel 不再错落后续回合）
+
+场景: pipelining 状态方法按到达序生效
+  层级: 集成
+  测试:
+    过滤: test_rpc_pipeline_order_preserved
+    层级: 单元
+  假设 rpc 会话空闲
+  当 客户端一次写入 agent.inject 与 agent.run 两行
+  那么 inject 先于 run 生效（run 回合可见注入消息）且响应按到达序写出
+
+场景: 未知 call_id 的 agent.answer 报错
+  测试:
+    过滤: test_rpc_answer_unknown_call_id_errors
+    层级: 集成
+    替身: 内存 rpc 管道
+  当 agent.answer 携带不存在的 call_id
+  那么 返回 JSON-RPC 错误响应且不影响在场 park
+
+场景: agent.answer 缺字段被拒绝
+  层级: 单元
+  测试:
+    过滤: test_rpc_answer_invalid_params_rejected
+    层级: 单元
+  当 agent.answer 缺 call_id 或 outcome
+  那么 返回参数错误响应
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: serve-face — serve/WebUI 问答
+场景: ToolCall 帧呈现问题且原始作答帧作答续跑
+  层级: 集成
+  测试:
+    过滤: test_serve_question_answer_roundtrip
+    层级: 集成
+  假设 serve 会话回合内模型调用 AskUserQuestion 且 ToolCall 帧已推送
+  当 客户端回发原始作答帧
+  那么 回合继续且事件流含作答 ToolResult，问题呈现由既有 ToolCall 帧承载
+
+场景: 原始作答经 core 单源组装含注释
+  层级: 集成
+  测试:
+    过滤: test_serve_raw_answer_assembled_with_annotations
+    层级: 集成
+  当 客户端发来原始作答（含勾选带 preview 的项与 Other 框残留文本）
+  那么 组装出的回填文本与 TUI 提交同型（含 preview 注释段与 notes 注释段）
+
+场景: 图片回合作答帧可达
+  测试:
+    过滤: test_serve_image_turn_question_answer
+    层级: 集成
+  假设 user_input_image 开启的回合 park 在问题上
+  当 客户端回发作答帧
+  那么 回合继续且含作答 ToolResult（与文本路径同一前向循环）
+
+场景: 回合期间追问入队回合后执行
+  层级: 集成
+  测试:
+    过滤: test_serve_inturn_input_queued_after_turn
+    层级: 集成
+  假设 回合 park 在问题上
+  当 客户端发来 user_input 追问、随后作答帧结束当回合
+  那么 追问不收 busy 错误帧、回合结束后按序开新回合、消息不丢失
+
+场景: 断连解析在场问题
+  层级: 集成
+  测试:
+    过滤: test_serve_disconnect_resolves_parked_question
+    层级: 集成
+  假设 回合 park 在问题上
+  当 客户端断开连接
+  那么 在场 park 以 Declined 解析、回合收敛落盘、单飞租约释放（后续连接可正常提交）
+
+场景: 未知 call_id 的作答帧被拒
+  层级: 集成
+  测试:
+    过滤: test_serve_question_answer_unknown_callid
+    层级: 集成
+  当 客户端发携带未知 call_id 的作答帧
+  那么 serve 返回错误指示且在场 park 不受影响
+
+场景: WebUI 资源含问题对话框逻辑
+  层级: 守卫
+  测试:
+    过滤: test_webui_question_dialog_assets
+    层级: 集成
+  当 检查 shadow-webui 内嵌资源
+  那么 存在 AskUserQuestion 工具名识别、选项渲染与原始作答帧组装的实现
+
+<!-- 来源: shadow-189-askuserquestion-tool -->
+### Rule: wiring-persistence — 装配与留痕
+场景: 工具描述逐字对齐 CC 裁剪版
+  层级: 守卫
+  测试:
+    过滤: test_tool_description_verbatim_cc
+    层级: 单元
+  当 读取注册表内 AskUserQuestion 的 description
+  那么 逐字等于 CC DESCRIPTION 与 ASK_USER_QUESTION_TOOL_PROMPT 裁剪版（去掉 plan mode 与 channels 条款）的拼接常数
+
+场景: 协议文档标注作答方法传输面
+  测试:
+    过滤: test_protocol_doc_marks_question_methods_rpc_only
+    层级: 守卫
+  当 读取 docs/protocol/protocol.md 方法表
+  那么 agent.question 与 agent.answer 条目标注仅 shadow rpc 传输面实现（SDK 进程内面为后续合约）
+
+场景: 注册表按序注册 AskUserQuestion
+  层级: 单元
+  测试:
+    过滤: test_registry_registers_askuserquestion
+    层级: 单元
+  当 展开 builtin_registry 的工具名序列
+  那么 AskUserQuestion 出现且位于任务工具族（TaskList）之后
+
+场景: 子代理受限面不含 AskUserQuestion
+  层级: 单元
+  测试:
+    过滤: test_subagent_restricted_excludes_askuserquestion
+    层级: 单元
+  当 构造子代理受限工具面
+  那么 其工具名列表不含 AskUserQuestion
+
+场景: 作答经 ToolResult 落会话 JSONL
+  层级: 集成
+  测试:
+    过滤: test_answer_persists_in_session_jsonl
+    层级: 单元
+  假设 交互会话装配 question gate 且模型已发起提问
+  当 用户提交作答且回合完成
+  那么 会话 JSONL 文件输出含该 ToolResult 行且 ok=true、内容含答案文本
+
+场景: interactive 模式装配 question gate
+  层级: 单元
+  测试:
+    过滤: test_interactive_wires_question_gate
+    层级: 单元
+  当 interactive 模式组装 ToolContext
+  那么 question 注入点为 park 型对话 gate
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: alert-reaches-user — 破缓存告警到达用户
+场景: 破缓存告警进事件流
+  测试:
+    过滤: test_cache_break_alert_emitted
+    层级: 单元
+  假设 诊断窗口已有稳态回合且命中率高于阈值
+  当 一回合命中跌幅超过 5 个百分点且绝对跌超过 2000 token
+  那么 事件流出现 CacheBreakAlert 且 cause 为归因 label 字符串
+  并且 该事件作为父事件持久化进会话 JSONL
+
+场景: 持续破缓存逐回合再告警
+  测试:
+    过滤: test_sustained_break_emits_per_turn
+    层级: 单元
+  假设 连续多个回合命中持续低于基线
+  当 每回合 usage 记录完成
+  那么 每回合各发射一条 CacheBreakAlert 而非只发一次
+
+场景: 正常波动不告警
+  测试:
+    过滤: test_no_alert_on_small_drop
+    层级: 单元
+  假设 两回合命中跌幅小于 5 个百分点或绝对跌小于 2000 token
+  当 第二回合 usage 记录完成
+  那么 事件流不出现 CacheBreakAlert
+
+场景: 后压缩排除回合不重发陈旧告警
+  测试:
+    过滤: test_post_compact_turn_no_stale_alert
+    层级: 单元
+  假设 上一回合已发射破缓存告警且本会话已标记 post-compact
+  当 后压缩重warm 回合 usage 记录完成
+  那么 该回合不发射 CacheBreakAlert
+  并且 落窗记录仍置 is_post_compact
+
+场景: TUI 渲染告警行
+  测试:
+    过滤: test_tui_renders_cache_break_alert
+    层级: 单元
+  假设 事件流含一条 CacheBreakAlert
+  当 TUI 消费该事件
+  那么 时间线出现含归因文案的告警行
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: status-diagnostic-pane — /status 真实诊断面板
+场景: /status 打开诊断面板（2026-09-29 修订：运行状态行上方，不再称「底部」）
+  测试:
+    过滤: test_status_pane_shows_hit_rate
+    层级: 单元
+  假设 会话已有稳态缓存数据
+  当 用户提交 /status
+  那么 模态面板（运行状态行上方闭合盒，010 纪律）显示 status_text 的命中率与告警归因行
+  并且 该行不进入任何提供者请求
+
+场景: 无稳态数据显示占位
+  测试:
+    过滤: test_status_pane_empty_shows_na
+    层级: 单元
+  假设 会话尚无稳态回合
+  当 用户提交 /status
+  那么 面板显示 n/a 占位行而非空白
+
+场景: Esc 关闭面板
+  测试:
+    过滤: test_status_pane_esc_dismiss
+    层级: 单元
+  <!-- lint-ack: bdd-implementation-detail-step — TUI 合约中键位即行为（169/189 键位场景同型），Esc 关闭是可观测行为断言 -->
+  假设 /status 面板已打开
+  当 用户按 Esc
+  那么 面板关闭且输入编辑器恢复
+
+场景: 面板闭合盒锚定运行状态行上方（2026-09-29 修订）
+  测试:
+    过滤: test_status_panel_closed_box_above_activity_row
+    层级: 单元
+    替身: TestBackend 渲染缓冲
+  假设 /status 面板打开
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
+    footer 状态栏完整可见（挂起的编辑器带仅剩上下分隔线为预期形态）
+
+场景: 矮终端键位提示尾锚可见（2026-09-29b 评审修订）
+  测试:
+    过滤: test_status_pane_small_terminal_keeps_close_hint
+    层级: 单元
+    替身: TestBackend 渲染缓冲
+  假设 内容行数超过卡片内高的 /status 面板（矮终端）
+  当 TestBackend 渲染
+  那么 尾锚滚动窗口保住 `esc close` 键位行与最新状态行、
+    被裁的只有头部内容行（关闭线索绝不静默消失）
+
+场景: /status 不泄漏为提示词
+  测试:
+    过滤: test_status_routed_not_prompted
+    层级: 单元
+  当 用户提交 /status
+  那么 路由为 host 拦截，提供者不收到任何用户消息
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: no-marker-on-skip — 压缩 one-shot 零缓存写
+场景: skip 请求无 message 级 marker
+  测试:
+    过滤: test_skip_cache_write_no_message_marker
+    层级: 单元
+  当 构造 skip_cache_write=true 的请求经 anthropic 适配器出 body
+  那么 messages 数组所有块均不携带 cache_control
+  并且 布局至多声明 StaticCoreSystem 与 Tools 两断点
+
+场景: 正常请求 marker 保持末位
+  测试:
+    过滤: test_normal_request_marker_last
+    层级: 单元
+  当 构造 skip_cache_write=false 的多消息请求
+  那么 message 级 marker 仍在最后一条消息的最后一个内容块
+
+场景: 少于两条消息无 marker 语义保留
+  测试:
+    过滤: test_plan_breakpoints_few_messages_no_marker
+    层级: 单元
+  当 非 skip 请求非 system 消息少于两条
+  那么 布局不声明 message 级断点
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: effort-latch-attribution — 门闩生产接线
+场景: effort 翻转归因 LatchFlipped
+  测试:
+    过滤: test_effort_flip_attributes_latch
+    层级: 单元
+  假设 会话已记录稳态回合且门闩节为空
+  当 set_effort 切换档位后下一回合 usage 记录
+  那么 指纹 latches 节变化且破缓存归因为 latch flipped
+
+场景: 再次翻转指纹再变
+  测试:
+    过滤: test_effort_reflip_changes_fingerprint
+    层级: 单元
+  假设 effort 门闩已写入一值
+  当 set_effort 切换到第三档位
+  那么 指纹 latches 节再次变化（覆盖写而非首次锁定）
+
+场景: /clear 清空 effort 门闩
+  测试:
+    过滤: test_clear_resets_effort_latch
+    层级: 单元
+  假设 effort 门闩已写入
+  当 /clear 触发 reset_latches
+  那么 门闩表为空且指纹回到空集哈希
+
+场景: 门闩重置范围文档守卫
+  测试:
+    过滤: test_latch_reset_docs_match_contract
+    层级: 单元
+  当 扫描 `crates/shadow-core/src/context/mod.rs` 全文
+  那么 不存在 `/compact` 与 latch 重置同句的注释或文档（重置范围措辞与 190 决策一致：
+    仅 /clear 重置、/compact 保留）
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: resume-window-restore — resume 诊断精确重建
+场景: resume 后命中率一致
+  测试:
+    过滤: test_resume_restores_hit_rate
+    层级: 单元
+  假设 会话落盘含带新字段的 TurnUsage 事件
+  当 resume 装配重放事件
+  那么 重建窗口的 steady_state_hit_rate 与关机前逐位一致
+
+场景: resume 重建后底栏快照同步发布
+  测试:
+    过滤: test_restore_cache_diagnostics_publishes_hit_rate_snapshot
+    层级: 单元
+  假设 重放事件含带诊断字段的 TurnUsage 行
+  当 resume 装配重建诊断窗口
+  那么 hit_rate_snapshot 原子快照立即载稳态命中率（底栏与 /status 面板同源，不等首个新回合）
+
+场景: 尾部未消费压缩重建 pending 排除
+  测试:
+    过滤: test_restore_cache_diagnostics_reinstates_post_compact_pending
+    层级: 单元
+  假设 落盘事件尾部为 Compaction 事件且其后无 TurnUsage 行
+  当 resume 装配重建诊断窗口
+  那么 首个新回合落窗置 is_post_compact
+  并且 稳态命中率与关机前一致且无伪告警发射
+
+场景: 换模型不消费重建的 pending
+  测试:
+    过滤: test_restore_cache_diagnostics_pending_respects_model_switch
+    层级: 单元
+  假设 重建的 pending 以压缩前最近 usage 行的 model 派生
+  当 下一回合以另一 model 落窗
+  那么 该回合不置 is_post_compact 且 pending 保留至原 model 回合消费
+
+场景: resume 后归因可用
+  测试:
+    过滤: test_resume_preserves_attribution
+    层级: 单元
+  假设 落盘事件的 prefix 指纹五节完整
+  当 resume 重建后发生 model 变更型破缓存
+  那么 归因为 model changed 而非 server-side
+
+场景: 旧版本会话文件容忍
+  测试:
+    过滤: test_resume_pre_v13_session_tolerated
+    层级: 单元
+  假设 v12 会话文件的 TurnUsage 行缺新字段
+  当 resume 重放
+  那么 反序列化走 default 不报错且诊断窗口按空重建
+
+场景: wire 版本步进
+  测试:
+    过滤: test_session_version_v13
+    层级: 集成
+  当 新会话落盘
+  那么 HEADER 版本为 13 且 migration 链含 v12 到 v13 步进
+
+<!-- 来源: shadow-190-cache-observability-wiring -->
+### Rule: live-verification — 实机行为
+场景: [2026-09-29 修订] pty 实机 /status 面板开合与键盘归还
+  审核: human
+  测试:
+    过滤: test_pty_status_pane_opens_and_dismisses
+    层级: 集成
+  假设 真机 pty 运行 shadow 交互会话（修订注：旧选择器
+    test_tmux_status_pane_and_alert 零匹配恒 skip 退役；告警行渲染由
+    单元场景 test_tui_renders_cache_break_alert 承载）
+  当 提交 /status 观察面板、Esc 后提交 /exit
+  那么 面板实机可见（status 行与 "esc close" 键位提示）、
+    Esc 归还键盘且 /exit 真实退出
+
+场景: 服务端驱逐形态归因 ServerSide（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_cache_break_server_side_attribution_reachable
+    层级: 单元
+  当 连续回合纯追加消息且命中率大幅跌落（system/tool/latch/model 均不变）
+  那么 归因为 ServerSide（不再被 conversation 节遮蔽）
+
+场景: 回合内追加不改 conversation 指纹（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_conversation_fingerprint_stable_under_append
+    层级: 单元
+  当 同一回合内 user 消息与工具结果相继入栈、逐 phase 记录指纹
+  那么 各 phase 的 conversation 节相等且等于上一回合末的稳定尾

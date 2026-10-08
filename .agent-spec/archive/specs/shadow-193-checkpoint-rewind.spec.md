@@ -1,7 +1,7 @@
 spec: task
 name: "checkpoint 双回退：文件快照与会话回退"
 inherits: project
-tags: [checkpoint, rewind, file-history, tui, session]
+tags: [checkpoint, rewind, file-history, tui, session, done]
 depends: [shadow-003-session-persistence, shadow-006-tool-system, shadow-008-config-layer]
 estimate: 2d
 ---

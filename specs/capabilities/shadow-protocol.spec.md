@@ -894,3 +894,574 @@ tags: [capability]
   当 resume 后 reconstruct_messages 重建消息
   那么 重建为 [user, assistant(流式部分文本)] 两消息（角色交替合法）、
   未解析 ToolCall 被 064 过滤清除、部分文本作为 assistant 自身内容重放
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: origin-attribution — 字段级归因
+
+场景: 交错流中按 origin 重建单子代理时间线（critical）
+  标签: critical
+  测试:
+    过滤: test_origin_attribution_parallel_interleave
+    层级: 单元
+  假设 两个子代理并发运行且事件交错进入父流（[2026-09-27 复审 F-4] 并发前提
+    由双到齐 rendezvous 门实测：两子都进 provider 才放行，串行扇出转红；
+    两 origin 索引区间在父向量中交叉亦被断言）
+  当 按 `origin.subagent_id` 过滤落盘 JSONL（[2026-09-27 复审 F-8] 归真：
+    测试现真实经 `SessionStore.append_batch` 落盘并 resume 回读，此前仅内存
+    向量断言，写路 origin 序列化回归不可测）
+  那么 每个子代理可独立重建 start ts / 落盘事件序列 / stop ts / 时长，且互不串线
+    （落盘面=每 origin 恰 start/usage/stop 三行摘要且 origin 归因完整）
+
+场景: 子事件 turn_id 保留 subagent_id
+  测试:
+    过滤: test_subagent_events_keep_own_turn_id
+    层级: 单元
+  假设 子代理运行产出 TextDelta 与 ToolCall 事件
+  当 父循环转发这些事件
+  那么 事件 `turn_id` 等于该子代理 `subagent_id` 且 `origin.subagent_id` 同值
+
+场景: 旧会话文件零迁移可读
+  测试:
+    过滤: test_v10_session_reads_unchanged
+    层级: 集成
+  假设 存在 v10 头会话 JSONL（无 origin 键）
+  当 以 v11 读取器加载
+  那么 全部事件 `origin` 为 None 且内容逐字节不变
+
+场景: v11 写入旧头文件降级
+  测试:
+    过滤: test_v11_events_downgrade_to_v10_header
+    层级: 单元
+  假设 目标会话头版本为 v10
+  当 写入携带 origin / SubagentUsage 的事件
+  那么 `consolidate_deltas_for_version` 按 `min_session_version` 单源 omit，旧读取器不 Corrupt
+
+场景: v12 写入 v11 头 omit usage 行
+  测试:
+    过滤: test_v12_usage_omitted_into_v11_header
+    层级: 单元
+  假设 目标会话头版本为 v11
+  当 写入 v12 形态的 SubagentUsage 与 SubagentCacheGuard
+  那么 usage 行被 omit（v11 读取器会对新形态 Corrupt）而 cache_guard 行保留
+
+场景: v11 存量 usage 行 v12 读取器零损失可读
+  测试:
+    过滤: test_v11_usage_line_with_legacy_keys_reads_on_v12_reader
+    层级: 单元
+  假设 存在携带 kind 内 subagent_id/agent_name 的 v11 usage 行
+  当 以 v12 读取器反序列化
+  那么 未知键被忽略、计量字段完整、归因回退 origin 单源
+
+场景: 归因覆写废除守卫
+  测试:
+    过滤: test_drain_no_longer_overwrites_turn_id
+    层级: 单元
+  假设 父循环在 task 完成后走兜底 drain
+  当 drain 返回的事件被发射
+  那么 任何事件的 turn_id 不被改写为父回合 id（守卫断言覆盖）
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: live-forward — live 转发与中断收割
+
+场景: 子事件逐条实时转发
+  测试:
+    过滤: test_subagent_events_forwarded_live
+    层级: 单元
+  假设 子代理流式产出 3 个 TextDelta
+  当 子循环尚未结束时父事件流已可观测
+  那么 3 个事件在 SubagentStop 之前逐条到达（非批后一次性）
+
+场景: 父中断收割子已产出事件
+  测试:
+    过滤: test_interrupt_harvests_partial_subagent_events
+    层级: 单元
+  假设 子代理运行中被父回合中断
+  当 父循环收割
+  那么 已产出子事件落盘且 SubagentStop{ok:false} 存在
+
+场景: seq 全局序不因 live 通道破坏
+  测试:
+    过滤: test_drained_subagent_events_seq_contiguous
+    层级: 集成
+  假设 live 转发与父自身事件并发产生
+  当 全回合事件落盘
+  那么 seq 连续无重复（沿用 6169 既有断言形态）
+
+场景: 子崩溃不阻断父回合
+  测试:
+    过滤: test_subagent_panic_isolated
+    层级: 单元
+  假设 子循环任务 panic
+  当 父循环回收
+  那么 父回合继续且该子结果为 Failed 文本
+
+场景: relay 保真孙代身份（override 嵌套下）
+  测试:
+    过滤: test_relay_preserves_grandchild_origin
+    层级: 单元
+  假设 显式 override max_depth=2 且孙代理记录流经子代理 live relay
+  当 父循环接收转发
+  那么 孙代理记录保留自身 origin 与 turn_id，子身份不覆写（[2026-09-25 AG-2a]
+    原无条件覆写把孙代 usage/stop 贴成子身份，父流出现假生命周期）
+
+场景: 子记录跨三投递面恰一次
+  测试:
+    过滤: test_child_records_delivered_exactly_once
+    层级: 单元
+  假设 live relay、回合末 harvest re-offer 与兜底 drain 三面同持一份子记录
+    （含 relay 窗口内外的记录混合）
+  当 父 run_turn 事件向量收敛
+  那么 每条子记录按 `subagent_record_key` 记录身份指纹恰投递一次，无重复行
+    （[2026-09-25 AG-2b/AG-7] 原账本 remove-on-match 使 drain 重发已投递记录，
+    且 ts 键同 ts 互吞；改插入即判+按 spawn 清理+身份指纹键；
+    [2026-09-26 评审归真] 键表述原误写 `(subagent_id, seq)`，与 protocol 实现
+    互斥，随指纹键归真）
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: usage — per-subagent 用量
+
+场景: stop 时发射 SubagentUsage
+  测试:
+    过滤: test_subagent_usage_event_emitted
+    层级: 单元
+  假设 子代理运行 2 回合消耗 tokens
+  当 SubagentStop 发射
+  那么 同 turn_id 跟随 SubagentUsage 且四类 token 计数与 turns=2 一致
+
+场景: usage 计入审计投影
+  测试:
+    过滤: test_subagent_usage_in_audit_projection
+    层级: 集成
+  假设 会话含 SubagentUsage 事件
+  当 跑审计投影
+  那么 usage 记录出现在审计面且 subagent_id 归因保留
+
+场景: 摘要落盘与 delta 排除（file-output）
+  测试:
+    过滤: test_session_log_summary_only
+    层级: 单元
+  假设 一个产出 100 个子 TextDelta 的子代理完成
+  当 检查落盘会话 JSONL
+  那么 文件含该子的 SubagentStart/SubagentStop/SubagentUsage 各一行且不含任何子 TextDelta 行
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: tui-live-row — TUI live 进度行
+
+场景: 运行中显示耗时与当前动作
+  测试:
+    过滤: test_tui_subagent_live_row
+    层级: 单元
+  假设 子代理运行 12 秒且最近动作为 grep
+  当 TUI 渲染 task 工具块
+  那么 行内容含 `grep` 与 elapsed 计时且随 live 事件刷新
+
+场景: 完成折叠为 Done 行
+  测试:
+    过滤: test_tui_subagent_done_fold
+    层级: 单元
+  假设 子代理完成
+  当 渲染收尾帧
+  那么 行折叠为 Done 形态且含 duration 与 tokens
+
+场景: live 刷新不回退 185 CPU 红线
+  测试:
+    过滤: test_long_session_streaming_cpu_bounded
+    层级: 集成
+  假设 400-turn 历史下子代理 live 事件高频到达（task 卡即普通 Tool 块，同一 185 视口路径）
+  当 TUI 渲染 12 秒窗口
+  那么 单核 CPU 口径不高于 5%（185 同口径复测）
+
+场景: golden 逐字节不回退
+  测试:
+    过滤: test_tool_cards_render_inside_timeline
+    层级: 单元
+  假设 会话无 subagent 活动（subagent_rows 为空 -> 行族零变化）
+  当 渲染全流程
+  那么 现有 golden 基线逐字节不变
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: depth-guard — 深度守卫
+
+场景: 默认上限 1 子代理 task 结构性过滤
+  测试:
+    过滤: test_depth_one_filters_task
+    层级: 单元
+  假设 默认配置 max_depth=1
+  当 子代理（depth=1）注册表构建
+  那么 `task` 工具不可见且子代理不可 spawn 孙代（[2026-09-25] 孙代理默认不可达）
+
+场景: 显式 override 2 允许一层孙代（机制钉定）
+  测试:
+    过滤: test_depth_two_allows_grandchild
+    层级: 单元
+  假设 显式 override max_depth=2（[2026-09-25] 默认改 1，机制与 config 键保留）
+  当 子代理（depth=1）spawn 孙代理
+  那么 孙代理（depth=2）成功启动且 spawn 记录 depth=2
+
+场景: 曾孙代被结构性过滤
+  测试:
+    过滤: test_depth_three_filtered
+    层级: 单元
+  假设 显式 override max_depth=2 下孙代理（depth=2）尝试 spawn
+  当 子注册表构建
+  那么 `task` 工具不可见且 spawn 返回 unknown agent 类错误
+
+场景: depth 进审计链
+  测试:
+    过滤: test_spawn_records_depth_in_audit
+    层级: 集成
+  假设 显式 override max_depth=2 下三层 spawn 链（0→1→2）
+  当 查审计投影
+  那么 每层 SubagentStart 携带递增 depth 可完整重建树
+
+<!-- 来源: shadow-187-subagent-attribution-observability -->
+### Rule: fingerprint — 子代理前缀指纹
+
+场景: 同名 agent 同会话指纹稳定
+  测试:
+    过滤: test_fingerprint_stable_same_session
+    层级: 单元
+  假设 同会话两次 spawn 同名 agent（spec 与工具表不变）
+  当 比较两次 SubagentStart.fingerprint
+  那么 两值相等（首回合前缀字节稳定的可验证形态）
+
+场景: 组合前缀变化触发漂移告警
+  测试:
+    过滤: test_fingerprint_drift_warns
+    层级: 单元
+  假设 同名 agent 的组合前缀在两次 spawn 之间变化（spec.system_prompt 变体 / 会话中途注册 MCP 工具进同一 registry）
+  当 第二次 spawn
+  那么 发射 `subagent_cache_guard` kind 警告事件且 spawn 不阻断
+
+场景: 指纹材料为子实际组合前缀
+  测试:
+    过滤: test_fingerprint_material_is_child_composed_prefix
+    层级: 单元
+  假设 spec 带 system_prompt 定义（baseline + 定义正文经 compose_system_prompt 单源组装）与 allow/deny 工具交集
+  当 spawn 并核对指纹材料
+  那么 指纹 = fnv1a(子实际组合前缀)——材料与子首回合前缀同源，覆盖 spec.allow 交集与定义正文，非父注册表全量
+
+场景: 不同 agent 指纹不同
+  测试:
+    过滤: test_fingerprint_differs_across_agents
+    层级: 单元
+  假设 两个不同定义的 agent
+  当 各 spawn 一次
+  那么 fingerprint 互异
+
+<!-- 来源: shadow-191-debug-surface -->
+### Rule: debug-emission — 开关控制的轨迹发射
+场景: --debug 下 provider 请求事件脱敏可见
+  测试:
+    过滤: test_debug_provider_request_emitted
+    层级: 单元
+  假设 适配器注入了 debug sink 且 --debug 已开
+  当 一次 provider 请求发出
+  那么 出现 provider_request 类 DebugTrace 且 message 含模型与消息计数
+
+场景: 脱敏红线零泄漏
+  测试:
+    过滤: test_debug_provider_request_redacted
+    层级: 单元
+  假设 请求 body 含 API key 形字段
+  当 DebugTrace 生成
+  那么 message 中不出现任何敏感键清单中的键名与值
+
+场景: 无 --debug 零发射
+  测试:
+    过滤: test_debug_disabled_zero_emission
+    层级: 单元
+  假设 --debug 未开启
+  当 会话完整跑一回合含一次可重试错误
+  那么 事件流 DebugTrace 计数为零
+
+场景: 重试轨迹逐次可见
+  测试:
+    过滤: test_debug_retry_backoff_trace
+    层级: 单元
+  假设 --debug 已开且上游返回一次可重试错误
+  当 退避重试决策发生
+  那么 retry_backoff 类 DebugTrace 含 attempt 序号与延迟毫秒数
+
+场景: 热加载 diff 摘要可见
+  测试:
+    过滤: test_debug_config_reload_summary
+    层级: 单元
+  假设 --debug 已开且 shadow.toml 发生键级变更
+  当 热重载完成
+  那么 config_reload 类 DebugTrace 含变更键列表且值已脱敏
+
+<!-- 来源: shadow-191-debug-surface -->
+### Rule: debug-rendering — 三模式呈现
+场景: run 模式 stderr 直印
+  测试:
+    过滤: test_run_debug_stderr_output
+    层级: 集成
+  假设 shadow run --debug 执行一次性回合
+  当 DebugTrace 产生
+  那么 stderr 出现对应轨迹行而 stdout 输出不受污染
+
+场景: TUI dim 渲染
+  测试:
+    过滤: test_tui_debug_dim_render
+    层级: 单元
+  假设 TUI 会话 --debug 已开
+  当 DebugTrace 到达
+  那么 时间线以 dim 样式渲染该行
+
+场景: rpc 模式通知转发
+  测试:
+    过滤: test_rpc_debug_notification_forwarded
+    层级: 单元
+  假设 rpc 会话 --debug 已开
+  当 DebugTrace 产生
+  那么 stdout 出现 agent.debug 形通知帧
+
+<!-- 来源: shadow-191-debug-surface -->
+### Rule: debug-hygiene — 不落盘与单源
+场景: DebugTrace 不落会话文件
+  测试:
+    过滤: test_debug_trace_not_persisted
+    层级: 单元
+  假设 --debug 会话产生多条 DebugTrace
+  当 会话落盘
+  那么 JSONL 中该 kind 计数为零
+
+场景: 类别词表单源
+  测试:
+    过滤: test_debug_categories_single_source
+    层级: 守卫
+  当 遍历五类 category 常量
+  那么 适配器、backoff、config、桥接层引用同一常量集而非字面量
+
+场景: 旗标三模式解析
+  测试:
+    过滤: test_debug_flag_parses_all_modes
+    层级: 单元
+  当 interactive、run、rpc 三模式分别带 --debug 启动
+  那么 三模式装配点均收到同一开关值且互不串扰
+
+<!-- 来源: shadow-192-tui-resume -->
+### Rule: shadow-192-tui-resume — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 场景按入口面（picker/词法/标题/fork/预览/崩溃恢复/迁移健壮性）平铺，维度即规则，无需二次分组 -->
+
+场景: 无参 /resume 打开 picker 列出会话
+  测试:
+    过滤: test_resume_picker_lists_sessions_mtime_desc
+    层级: 单元
+  假设 store 内存在两个不同 mtime 的会话文件
+  当 交互循环提交无参 resume 命令
+  那么 picker 打开且条目由 `SessionStore::session_summaries()` 单源装载并按 mtime 降序排列
+  并且 每条目含标题回退首提示词与元数据行
+
+场景: picker Enter 原地恢复选中会话
+  测试:
+    过滤: test_resume_picker_enter_resumes_same_id
+    层级: 单元
+  假设 store 内存在含 user prompt 与 assistant text 事件的会话
+  当 picker 选中该会话并按 Enter
+  那么 活动会话 id 不变且消息序列完整重建
+  并且 timeline 折叠回放历史
+
+场景: /resume UUID 精确命中直接恢复
+  测试:
+    过滤: test_resume_arg_uuid_resumes_directly
+    层级: 单元
+  假设 store 内存在会话 "01980b1a-0000-7000-8000-000000000001"
+  当 交互循环提交带该 UUID 参数的 resume 命令
+  那么 直接恢复该会话且不打开 picker
+
+场景: /rename 写入 user 标题且列表显示
+  测试:
+    过滤: test_rename_writes_user_title_event
+    层级: 单元
+  假设 活动会话存在且无标题
+  当 交互循环提交带新标题参数的 rename 命令
+  那么 store 追加 SessionTitleSet 且 source 为 user
+  并且 session_summaries 返回该标题
+
+场景: auto 标题不覆盖 user 标题
+  测试:
+    过滤: test_user_title_beats_auto_title
+    层级: 单元
+    替身: 临时 store 真事件流
+  假设 会话已有 source 为 user 的 SessionTitleSet
+  当 auto-title 路径评估该会话
+  那么 不追加 auto 标题事件
+
+场景: 首回合后自动生成标题
+  测试:
+    过滤: test_auto_title_after_first_turn
+    层级: 单元
+  假设 新会话无任何标题事件且 provider 可用
+  当 首个 TurnCompleted 到达
+  那么 store 追加恰好一条 source 为 auto 的 SessionTitleSet
+  并且 标题词数在 3 到 7 之间
+
+场景: -c 恢复最近会话
+  测试:
+    过滤: test_continue_flag_resumes_most_recent
+    层级: 单元
+  假设 store 内存在多个会话且其中一个 mtime 最新
+  当 以 continue 标志启动
+  那么 恢复 mtime 最新的会话且 session id 与文件一致
+
+场景: --resume 无值打开 picker
+  测试:
+    过滤: test_resume_flag_without_value_opens_picker
+    层级: 单元
+  假设 store 内存在至少一个会话
+  当 以无值 resume 标志启动交互模式
+  那么 启动期进入 picker 而非新会话
+
+场景: --resume 标题唯一命中恢复
+  测试:
+    过滤: test_run_resume_title_unique_resumes
+    层级: 集成
+  假设 store 内存在带 user 标题 "my-title" 的会话
+  当 以 `--resume my-title` 启动
+  那么 恢复该会话且 session id 与标题所属文件一致
+
+场景: --resume 标题多命中 run 列候选
+  测试:
+    过滤: test_run_resume_title_ambiguous_lists_candidates
+    层级: 集成
+  假设 store 内两个会话带同名标题 "shared"
+  当 以 `--resume shared` 启动 run 模式
+  那么 退出码为 2 且报错列出全部命中会话 id（不静默选一）
+
+场景: --resume 标题多命中 interactive 预填 picker
+  测试:
+    过滤: test_interactive_resume_title_ambiguous_prefills_picker
+    层级: 单元
+  假设 store 内两个会话带同名标题
+  当 以该标题解析启动面 resume 参数
+  那么 解析为歧义命中且 picker 以该标题为过滤词预填打开
+
+场景: --resume 未知标题分类报错
+  测试:
+    过滤: test_run_resume_title_unknown_reports
+    层级: 集成
+  假设 store 内无标题 "no-such" 的会话
+  当 以 `--resume no-such` 启动 run `--json`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码非零
+
+场景: --resume 不可读精确引用带 store 词汇拒绝
+  测试:
+    过滤: test_run_resume_unreadable_session_reports_store_refusal
+    层级: 集成
+  假设 store 内存在一个损坏会话文件
+  当 以 `--resume <其uuid>` 启动 run `--json`
+  那么 stdout 输出 `{"ok":false,...}` 携带 store 损坏词汇且不含 `no session matches`
+
+场景: Ctrl+F 键 fork 式恢复派生新 id
+  测试:
+    过滤: test_picker_fork_keys_new_session_id
+    层级: 单元
+  假设 picker 选中存在事件的父会话
+  当 按 Ctrl+F 键
+  那么 store 出现 parent_id 指向父会话的新会话文件
+  并且 父文件内容与事件数不变且新会话成为活动会话
+
+场景: Ctrl+V 键预览尾部 transcript
+  测试:
+    过滤: test_picker_preview_renders_tail
+    层级: 单元
+  假设 picker 选中含多轮事件的会话
+  当 按 Ctrl+V 键
+  那么 渲染该会话尾部事件投影且不超过 400 行
+
+场景: 中断轮恢复输出提示
+  测试:
+    过滤: test_resume_interrupted_turn_notice
+    层级: 单元
+  假设 会话文件末尾为 TurnStarted 事件且无 TurnCompleted
+  当 恢复该会话
+  那么 timeline 输出「上一轮在响应前中断」notice
+
+场景: /resume 未知 id 输出错误 notice
+  测试:
+    过滤: test_resume_unknown_id_error_notice
+    层级: 单元
+  假设 store 内不存在目标 id
+  当 交互循环提交带不存在 UUID 的 resume 命令
+  那么 输出错误 notice 且活动会话不变
+
+场景: /resume 标题多命中打开 picker 并预填
+  测试:
+    过滤: test_resume_ambiguous_title_prefills_picker
+    层级: 单元
+  假设 两个会话存在同名 user 标题
+  当 交互循环提交带同名标题参数的 resume 命令
+  那么 picker 打开且过滤词为该标题
+
+场景: 回合运行中 /resume 被拒
+  测试:
+    过滤: test_resume_during_turn_is_refused
+    层级: 单元
+  假设 当前回合处于运行中
+  当 回合运行中提交无参 resume 命令
+  那么 输出 notice 且 picker 不打开
+
+场景: 空 store 打开 picker 显示空态
+  测试:
+    过滤: test_resume_picker_empty_store
+    层级: 单元
+  假设 sessions 目录不存在或为空
+  当 打开 picker
+  那么 显示空态提示且不崩溃
+
+场景: 启动检测未干净退出并提示
+  测试:
+    过滤: test_startup_detects_unclean_exit
+    层级: 单元
+  假设 最近会话文件不含 SessionClosed 事件
+  当 以无 resume 类 flag 启动交互模式
+  那么 输出一次性 notice 提示可用 /resume 恢复
+  并且 正常退出后该会话被追加 SessionClosed
+
+场景: 正常退出打印恢复命令
+  测试:
+    过滤: test_exit_prints_resume_hint
+    层级: 集成
+    替身: TestBackend 渲染缓冲
+  假设 交互会话存在已落盘会话
+  当 正常退出（quit 路径）
+  那么 主缓冲出现 shadow --resume 恢复命令行
+
+场景: 超大文件跳过不拖死 picker
+  测试:
+    过滤: test_picker_skips_oversized_files
+    层级: 单元
+  假设 store 内存在超过 SESSION_SIZE_LIMIT 的会话文件
+  当 打开 picker
+  那么 加载不读取该文件全量内容且该文件以降级行呈现（contract 194 修订：
+  降级行语义取代本合约原「不出现于条目」语义）
+
+场景: auto-title 失败静默回退
+  测试:
+    过滤: test_auto_title_failure_falls_back
+    层级: 单元
+    替身: 注入失败的假 provider
+  假设 provider 生成标题失败
+  当 auto-title 路径执行
+  那么 不追加标题事件且 picker 显示首提示词回退
+
+场景: 旧版本会话经迁移可恢复
+  测试:
+    过滤: test_resume_v13_session_migrates
+    层级: 集成
+    替身: 临时 store 内 v13 固件文件
+  假设 会话文件 header version 为 13
+  当 恢复该会话
+  那么 迁移路径执行且恢复成功且 migrated 记录含 14
+
+场景: 残行会话可恢复
+  测试:
+    过滤: test_resume_torn_tail_line_skipped
+    层级: 单元
+  假设 会话文件末行为无换行符的截断 JSON
+  当 恢复该会话
+  那么 残行被剔除且恢复成功且下次 append seq 续接完整事件

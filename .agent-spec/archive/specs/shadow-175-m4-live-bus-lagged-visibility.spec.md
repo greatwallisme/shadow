@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-175-m4-live-bus-lagged-visibility"
 inherits: project
-tags: [m4, review-fix, cli, live-bus]
+tags: [m4, review-fix, cli, live-bus, done]
 depends:
   - shadow-149-m4-tui-live-event-bus
   - shadow-155-m4-session-log-delta-consolidation

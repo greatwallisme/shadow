@@ -380,3 +380,647 @@ tags: [capability]
   假设 ToolCall arguments 命令串为 `ls -la`
   当 export(session, Jsonl)
   那么 导出结果保留 `ls -la` 原文（不误伤）
+
+<!-- 来源: shadow-193-checkpoint-rewind -->
+### Rule: shadow-193-checkpoint-rewind — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 场景按行为面（备份/快照/恢复三选/安全规则/开关与迁移/交互门禁）平铺，维度即规则，无需二次分组 -->
+
+场景: 写工具执行前备份新触碰文件
+  测试:
+    过滤: test_checkpoint_tracks_edit_before_write
+    层级: 集成
+    替身: 临时目录真实文件
+  假设 会话此前未跟踪路径 "src/lib.rs" 且 file-history 目录为空
+  当 edit 工具对该路径执行写入
+  那么 blob 先于写入落盘且文件名为该写前内容的内容哈希
+  并且 会话 JSONL 中该路径首现于写工具事件之前的备份记录
+
+场景: 每回合开始追加一条回合快照
+  测试:
+    过滤: test_checkpoint_snapshot_at_turn_start
+    层级: 集成
+    替身: 临时 store 真事件流
+  假设 上一回合跟踪了两个文件
+  当 提交第二回合 prompt
+  那么 UserPrompt 事件之前追加恰一条 source 为 turn 的 FileCheckpoint
+  并且 其 files 含这两个路径的哈希与权限位
+
+场景: 同内容只存一份 blob
+  测试:
+    过滤: test_checkpoint_content_addressed_dedup
+    层级: 单元
+    替身: 临时目录真实文件
+  假设 两个不同路径的写前内容完全相同
+  当 两个写工具先后执行
+  那么 file-history 目录内只存在一个该内容的 sha2 blob
+
+场景: 保旧 mtime 改写按内容记录
+  测试:
+    过滤: test_checkpoint_preserved_mtime_change_is_recorded
+    层级: 单元
+    替身: 临时目录真实文件（可回拨 mtime）
+  假设 路径 "src/lib.rs" 已按内容备份记录
+  当 路径被同尺寸改写为不同内容且观测 mtime 回拨早于上一观测（cp -p/rsync -a 保旧时间戳同型）
+  那么 写前备份按内容比较记录新 blob 且快照记录新内容哈希（绝不复用旧哈希）
+
+场景: 同尺寸同时间戳改写走内容比较
+  测试:
+    过滤: test_checkpoint_same_tick_rewrite_is_recorded
+    层级: 单元
+    替身: 临时目录真实文件
+  假设 路径已按内容备份记录
+  当 路径被同尺寸改写为不同内容且 mtime 未前移（同刻改写）
+  那么 写前备份按内容比较记录新哈希并落新 blob
+
+场景: /rewind 打开 picker 列出检查点
+  测试:
+    过滤: test_rewind_picker_lists_checkpoints
+    层级: 单元
+  假设 会话含三个 turn 快照与一条 restore 快照
+  当 交互循环提交无参 rewind 命令
+  那么 picker 列出四条且 restore 条目带恢复前快照标注
+  并且 含文件改动的条目带改动标记
+
+场景: 只回代码恢复文件且对话不动
+  测试:
+    过滤: test_rewind_files_only_restores
+    层级: 集成
+    替身: 临时目录真实文件
+  假设 目标快照记录路径 "src/lib.rs" 的历史内容且当前内容已变
+  当 选中该快照并执行只回代码
+  那么 该文件恢复为快照内容且活动会话与消息序列不变
+
+场景: 只回对话派生新分支并回填原 prompt
+  测试:
+    过滤: test_rewind_conversation_only_forks
+    层级: 集成
+    替身: 临时 store 真事件流
+  假设 目标快照之后存在一个完整回合
+  当 选中该快照并执行只回对话
+  那么 store.fork 产出 parent_id 指向当前会话且 fork_point 等于该快照 seq 的新会话
+  并且 磁盘文件内容不变且该回合原 prompt 文本回填可再编辑
+
+场景: 回代码并回话双回退
+  测试:
+    过滤: test_rewind_code_and_conversation
+    层级: 集成
+    替身: 临时目录加临时 store
+  假设 目标快照记录一个已修改路径且之后存在完整回合
+  当 选中该快照并执行回代码+对话
+  那么 新分支会话成为活动会话且该文件恢复为快照内容
+
+场景: subagent 编辑经同一备份单点
+  测试:
+    过滤: test_subagent_edits_are_tracked
+    层级: 集成
+    替身: 真实 ToolRegistry 加临时目录
+  假设 task 工具扇出的 subagent 对未跟踪路径执行 write
+  当 该写入执行
+  那么 blob 先于写入落盘且该路径进入跟踪集合
+
+场景: 写工具落盘路径经 filehistory 单点（结构守卫）
+  测试:
+    过滤: test_filehistory_backup_entry_structural
+    层级: 单元
+    命中: crates/shadow-core/src/tooling
+  假设 源码树处于实现完成状态
+  当 扫描 edit/write/apply_patch 三个写工具的落盘调用点
+  那么 三者均经 filehistory 写前备份接口且备份接口外无对这三工具目标路径的直写旁路
+
+场景: 恢复保权限
+  测试:
+    过滤: test_rewind_preserves_file_mode
+    层级: 单元
+    替身: 临时目录真实文件（unix 权限位）
+  假设 目标快照记录的 mode 与当前文件 mode 不同
+  当 执行文件恢复
+  那么 文件内容与权限位均恢复为快照记录
+
+场景: 写前备份 IO 失败不阻断写工具（fail-open）
+  测试:
+    过滤: test_checkpoint_backup_failure_does_not_block_write
+    层级: 单元
+    替身: 注入 IO 失败的备份替身
+  假设 写前备份 IO 失败（blob 目录不可写）
+  当 edit 工具对该路径执行写入
+  那么 `fail-open` 生效：写工具照常执行且该路径保持未跟踪且无 panic
+
+场景: 恢复前先快照当前态
+  测试:
+    过滤: test_restore_checkpoints_current_state_first
+    层级: 集成
+    替身: 临时目录加临时 store
+  假设 会话处于含改动的状态
+  当 执行任意文件恢复
+  那么 恢复动作前先追加一条 source 为 restore 的 FileCheckpoint 且其出现在 picker 中
+
+场景: 见证出生的缺席路径被删除
+  测试:
+    过滤: test_rewind_deletes_witnessed_birth_file
+    层级: 集成
+    替身: 临时目录真实文件
+  假设 目标快照标记 "src/new.rs" 缺席且后续快照记录过它
+  当 执行文件恢复
+  那么 该文件被删除且计数计入 deleted
+
+场景: 非见证出生的文件不删
+  测试:
+    过滤: test_rewind_skips_unwitnessed_file_deletion
+    层级: 集成
+    替身: 临时目录真实文件
+  假设 目标快照标记某路径缺席且本会话任何快照均未记录过它存在
+  当 执行文件恢复
+  那么 该文件保留且计数计入 skipped
+
+场景: symlink 路径跳过并计数
+  测试:
+    过滤: test_rewind_skips_symlinked_paths
+    层级: 单元
+    替身: 临时目录真实 symlink（unix）
+  假设 快照内某路径当前为 symlink
+  当 执行文件恢复
+  那么 该路径内容不变且计数计入 skipped
+
+场景: blob 缺失跳过并计数
+  测试:
+    过滤: test_rewind_skips_missing_blob
+    层级: 单元
+    替身: 临时目录删除 blob 制造缺失
+  假设 目标快照引用的 blob 已被外部删除
+  当 执行文件恢复
+  那么 对应路径不变且计数计入 skipped 且恢复整体不中断
+
+场景: 恢复结束输出三类计数
+  测试:
+    过滤: test_rewind_reports_restored_deleted_skipped
+    层级: 集成
+    替身: 临时目录真实文件
+  假设 一次恢复命中 restored、deleted、skipped 各至少一路径
+  当 恢复完成
+  那么 notice 同时含三类计数值
+
+场景: 非 edit 工具写不跟踪
+  测试:
+    过滤: test_checkpoint_ignores_non_edit_tool_writes
+    层级: 集成
+    替身: 真实 bash 工具加临时目录
+  假设 回合内仅 bash 工具修改了一个从未跟踪的文件
+  当 下一回合快照执行
+  那么 该路径不出现在 FileCheckpoint 的 files 内
+
+场景: 开关关闭零副作用且命令被拒
+  测试:
+    过滤: test_checkpointing_disabled_by_config
+    层级: 集成
+    替身: 临时目录加 false 配置
+  假设 配置 features.checkpointing 为 false
+  当 执行写工具与提交回合
+  那么 file-history 目录无新文件且会话无 FileCheckpoint 事件
+  并且 /rewind 输出不可用 notice 且不开 picker
+
+场景: v14 旧会话迁移合法
+  测试:
+    过滤: test_v14_session_migrates_to_v15
+    层级: 集成
+    替身: 临时 store 内 v14 固件文件
+  假设 会话文件 header version 为 14 且不含 FileCheckpoint 臂
+  当 恢复该会话
+  那么 迁移路径执行且恢复成功且 migrated 记录含 15
+
+场景: 无检查点时 picker 空态
+  测试:
+    过滤: test_rewind_picker_empty_state
+    层级: 单元
+  假设 活动会话不含任何 FileCheckpoint
+  当 提交无参 rewind 命令
+  那么 显示空态提示且不崩溃
+
+场景: 回合运行中 /rewind 被拒
+  测试:
+    过滤: test_rewind_during_turn_refused
+    层级: 单元
+  假设 当前回合处于运行中
+  当 回合运行中提交 rewind 命令
+  那么 输出 notice 且 picker 不打开
+
+场景: 写前备份落项目级 blob 池
+  测试:
+    过滤: test_backup_lands_in_project_scoped_pool
+    层级: 集成
+    替身: 临时项目目录真实文件
+  假设 旧全局池 `~/.shadow/file-history` 在场且项目池为空
+  当 edit 工具对未跟踪路径执行写入
+  那么 blob 落在 `<项目>/.shadow/file-history/{content_hash}` 且旧全局池无新增文件
+
+场景: 项目池未命中回退旧池只读
+  测试:
+    过滤: test_restore_falls_back_to_legacy_pool
+    层级: 集成
+    替身: 临时项目目录加预置旧池
+  假设 目标快照引用的 blob 只存在于旧全局池 `~/.shadow/file-history`
+  当 执行文件恢复
+  那么 恢复成功且旧池该 blob 保持原样（未删除未改写）
+
+场景: shadow gc 实删并报告
+  测试:
+    过滤: test_gc_command_reports_cleanup
+    层级: 集成
+    替身: 临时项目目录加过期会话与孤儿 blob
+  假设 项目内存在超过保留期的会话文件与超过宽限期的孤儿 blob
+  当 执行 `shadow gc`
+  那么 两类文件被删除且报告分别含删除数与字节数
+
+场景: dry-run 只报告零删除
+  测试:
+    过滤: test_gc_dry_run_reports_without_deleting
+    层级: 集成
+    替身: 临时项目目录加过期会话与孤儿 blob
+  假设 项目内存在可清理对象
+  当 执行 `shadow gc --dry-run`
+  那么 报告同样计数且磁盘无任何删除
+
+场景: 快照引用的 blob 豁免清扫
+  测试:
+    过滤: test_blob_sweep_spares_referenced_blobs
+    层级: 单元
+    替身: 临时 store 真事件流加临时项目池
+  假设 存活会话 FileCheckpoint 引用某 blob 且其 mtime 早于孤儿宽限期
+  当 执行 blob 清扫
+  那么 该 blob 保留
+
+场景: 容量超帽最老先删
+  测试:
+    过滤: test_blob_sweep_cap_evicts_oldest_first
+    层级: 单元
+    替身: 注入 mtime 序的临时项目池
+  假设 项目池总量超过软帽且引用集内外并存多枚 blob
+  当 执行 blob 清扫
+  那么 自最老 mtime 起删除至帽下且删除序列按 mtime 最老在前
+
+场景: 启动自动清扫三面接线（结构守卫）
+  测试:
+    过滤: test_startup_sweep_wired_at_assembly
+    层级: 单元
+    命中: crates/shadow-cli/src
+  假设 源码树处于实现完成状态
+  当 扫描 run、interactive、serve 三装配面与 rpc 装配面
+  那么 三会话承载面均在会话打开前调用清扫且 rpc 装配面无清扫调用
+
+场景: 活动会话豁免老化清理
+  测试:
+    过滤: test_session_sweep_deletes_expired_and_spares_active
+    层级: 单元
+    替身: 回拨 mtime 的临时 store
+  假设 活动会话文件 mtime 早于 30 天保留期
+  当 执行 sessions 清扫
+  那么 活动会话文件保留
+
+场景: 新鲜孤儿受宽限保护
+  测试:
+    过滤: test_blob_sweep_spares_fresh_orphans
+    层级: 单元
+    替身: 时钟远超宽限期的可推进临时项目池
+  假设 某 blob 落盘不足 24 小时且尚无任何 FileCheckpoint 引用，时钟已远离纪元使 cutoff 在场
+    （2026-10-03 评审修订注 F-7：豁免必须经 mtime<cutoff 真比较臂——下溢臂恒真不可作判别）
+  当 执行 blob 清扫后再推进 2 小时重扫
+  那么 窗口内 1 小时处的 blob 保留且越窗后的同一 blob 被删（比较反置即红）
+
+场景: 会话清理收缩 blob 引用集
+  测试:
+    过滤: test_gc_mark_shrinks_after_session_sweep
+    层级: 集成
+    替身: 临时项目目录加仅过期会话引用的 blob
+  假设 某 blob 仅被一个超过保留期且无存活 fork 后代的会话 FileCheckpoint 引用
+  当 执行 `shadow gc`
+  那么 该会话先被删除且其引用的 blob 随后按孤儿规则删除
+
+场景: 存活 fork 后代保护过期祖先
+  测试:
+    过滤: test_session_sweep_spares_fork_ancestors
+    层级: 集成
+    替身: 临时 store 内 fork 父子夹具（父回拨超保留期）
+  假设 会话 B 由超过保留期的会话 A fork 派生且 B 为存活会话
+  当 执行 sessions 清扫（活动会话为 B）
+  那么 A 保留且 B 可正常 resume 与 checkpoint_facts
+
+场景: 无可清理对象时空跑不失败
+  测试:
+    过滤: test_gc_noop_when_nothing_to_clean
+    层级: 集成
+    替身: 无 .shadow 目录的临时项目
+  假设 项目目录不含 `.shadow`
+  当 执行 `shadow gc`
+  那么 退出码为 0 且报告计数为 0 且不创建目录
+
+场景: 非 blob 形态条目不碰
+  测试:
+    过滤: test_blob_sweep_ignores_non_hash_entries
+    层级: 单元
+    替身: 临时项目池预置子目录与杂名文件
+  假设 项目池内存在子目录与非 64-hex 文件名的条目
+  当 执行 blob 清扫
+  那么 二者原样保留
+
+场景: 单文件删除失败不中断清扫
+  测试:
+    过滤: test_session_sweep_counts_per_file_failures
+    层级: 单元
+    替身: 只读夹具制造单文件删除失败
+  假设 两个过期会话中其一删除失败
+  当 执行 sessions 清扫
+  那么 其余照删且失败计入跳过计数
+
+场景: 过期活动会话的祖先豁免清扫
+  测试:
+    过滤: test_session_sweep_spares_stale_active_ancestors
+    层级: 单元
+    替身: 父子皆回拨超保留期的临时 store
+  假设 活动会话自身 mtime 超保留期且由同为过期的会话 fork 派生
+  当 执行 sessions 清扫（活动会话为该子代）
+  那么 父链全保留且子代可正常 resume 拼接父前缀
+
+场景: resume 刷新存活线跨进程生效
+  测试:
+    过滤: test_resume_touch_keeps_resumed_chain_out_of_sweep
+    层级: 单元
+    替身: 回拨后经真实 resume 的临时 store
+  假设 过期链经 resume 装载且无任何活动豁免参数
+  当 执行 sessions 清扫
+  那么 链上文件因 mtime 被刷新全部豁免（并发进程同视野）
+
+场景: 会话清扫连带回收工件
+  测试:
+    过滤: test_session_sweep_removes_sidecar_and_subagent_tree
+    层级: 单元
+    替身: 预置 facts sidecar 与 subagents 树的临时 store
+  假设 过期会话伴存 facts sidecar 与子代理日志树
+  当 执行 sessions 清扫
+  那么 工件随会话删除且字节计入报告（dry-run 同账不落盘）
+
+场景: mark 容忍断裂祖先链
+  测试:
+    过滤: test_checkpoint_referenced_hashes_reads_own_lines_past_broken_chain
+    层级: 单元
+    替身: 手工删除父文件的 fork 夹具
+  假设 后代会话的祖先文件已被删除且其自有 FileCheckpoint 在场
+  当 构建 blob 引用集
+  那么 后代自有引用照常入 mark（祖先缺失不使后代失明）
+
+场景: mark 排除将删会话使 dry-run 对账
+  测试:
+    过滤: test_checkpoint_referenced_hashes_skips_excluded_sessions
+    层级: 单元
+    替身: 双会话双检查点夹具
+  假设 skip 集含其一会话 id
+  当 构建 blob 引用集
+  那么 被排除会话的哈希不入 mark 而其余照入
+
+场景: dry-run 与湿跑计数一致
+  测试:
+    过滤: test_gc_dry_run_counts_match_wet
+    层级: 集成
+    替身: 过期会话引用 blob 的临时项目
+  假设 仅过期会话引用某 blob 且无人引用它
+  当 先后执行 dry-run 与湿跑 gc pass
+  那么 两面报告同一 blob 删除集且湿跑实删
+
+场景: 失败删除计入容量账
+  测试:
+    过滤: test_blob_sweep_counts_failed_removal_toward_cap
+    层级: 单元
+    替身: 注入删除失败的临时项目池
+  假设 卡死 blob 字节使幸存者总额被顶过软帽
+  当 执行 blob 清扫
+  那么 帽相按盘上现状继续逐出最老幸存者（无修复时提前停手即红）
+
+场景: unclean 提示与清扫对账
+  测试:
+    过滤: test_unclean_notice_reconciled_after_sweep
+    层级: 单元
+    替身: 临时 store 加回拨会话
+  假设 unclean 提示所指候选被启动清扫删除
+  当 清扫落地后执行对账
+  那么 指向已删候选的提示撤销而幸存候选的提示保留
+
+
+场景: unix 反斜杠文件名存储形保真
+  测试:
+    过滤: test_storage_path_preserves_unix_backslash_filename
+    层级: 集成
+  假设 workspace 内存在名字含反斜杠的合法 unix 文件
+  当 storage_path 与 resolve_path 往返（FH-2 存储形分隔符归一收窄后）
+  那么 unix 面名字逐字节保真（windows 面分隔符归一语义不变）
+
+场景: 同内容臂校验 blob 在盘
+  测试:
+    过滤: test_unchanged_backup_verifies_blob_present
+    层级: 集成
+  假设 路径内容 hash 与台账一致但其 blob 已被软帽淘汰
+  当 写前备份「内容相同」臂触发
+  那么 blob 在盘校验失败即就地补写（不走 Unchanged 短路）且 restore 可用
+
+场景: 快照 blob 写失败回退旧条目
+  测试:
+    过滤: test_snapshot_blob_write_failure_keeps_previous
+    层级: 集成
+  假设 文件已改但 snapshot_existing 的 blob 写失败（只读池）
+  当 snapshot_files 返回
+  那么 该路径条目回退 previous_entry（不携带无盘 blob 的新 hash）
+
+场景: mark 扫描跳过早于最老 blob 的会话
+  测试:
+    过滤: test_referenced_mark_skips_sessions_older_than_oldest_blob
+    层级: 单元
+  假设 池内最老 blob mtime 为 T，存在 mtime 早于 T 的会话文件
+  当 构建 referenced mark
+  那么 早于 T 的会话文件不被读取（计数可见）且 mark 等价集不变（含新会话引用全保）
+
+场景: 禁用引擎 /rewind 出不可用提示
+  测试:
+    过滤: test_rewind_picker_disabled_engine_notice
+    层级: 单元
+  假设 引擎存在但 set_enabled(false)
+  当 打开 /rewind picker
+  那么 出 checkpointing 不可用提示且不打开 picker（与 apply 面对称）
+
+场景: 缺席删除臂跳过非 regular 路径
+  测试:
+    过滤: test_restore_absent_skips_non_regular
+    层级: 集成
+  假设 见证出生的路径现为 symlink
+  当 缺席恢复臂执行 non-regular 探测
+  那么 跳过并计 NON_REGULAR（不直删链接，与 present 臂纪律对齐）
+
+<!-- 来源: shadow-194-session-list-facts-cache -->
+### Rule: shadow-194-session-list-facts-cache — 无归组场景收编（M3 全量搬定夺）
+
+
+<!-- lint-ack: bdd-rule-grouping — 场景按命中/增量/降级/容错四个维度平铺，维度即规则，无需二次分组 -->
+
+场景: 戳一致时列表直接采信 facts 不扫描事件行
+  测试:
+    过滤: test_session_summaries_adopt_facts_on_stamp_match
+    层级: 单元
+  假设 会话已有与 jsonl 对账戳一致的 `facts.json` 且其中 `event_count` 为人为标记值
+  当 调用 session_summaries
+  那么 返回的 `event_count` 为该标记值（证明读取自 `facts.json` 而非事件行扫描）
+  并且 列表按 mtime 降序 + id 降序与现行排序一致
+
+场景: append 后 facts 计数与戳同步更新
+  测试:
+    过滤: test_append_updates_facts_count_and_stamp
+    层级: 单元
+  假设 会话存在且 facts 已建立
+  当 向该会话 append 一条事件
+  那么 `facts.json` 的 `event_count` 增加 1 且 `stamp` 与 jsonl 现值一致
+
+场景: 标题事件落盘同步更新 facts
+  测试:
+    过滤: test_title_set_updates_facts
+    层级: 单元
+  假设 会话存在且无标题
+  当 追加 source 为 user 的 `SessionTitleSet` 事件
+  那么 `facts.json` 携带该标题且来源为 user
+
+场景: 干净退出标记同步更新 facts
+  测试:
+    过滤: test_session_closed_updates_facts
+    层级: 单元
+  假设 会话存在且 `closed` 为 false
+  当 追加 `SessionClosed` 事件
+  那么 `facts.json` 的 `closed` 变为 true
+
+场景: fork 创建写入继承计数
+  测试:
+    过滤: test_fork_writes_facts_with_inherited_count
+    层级: 单元
+  假设 父会话存在且事件数大于 0
+  当 对父会话执行 fork
+  那么 子会话 `facts.json` 的 `inherited_count` 等于 fork 点 seq 且文件即时存在
+
+场景: 零事件 fork 子会话列表不经全链重建
+  测试:
+    过滤: test_fork_child_listed_without_full_chain_rebuild
+    层级: 单元
+    替身: 临时 store 真事件流
+  假设 祖先链为千事件祖会话经两级 fork 派生出零事件孙会话
+  当 调用 session_summaries
+  那么 孙会话出现在列表且 `event_count` 等于其 `inherited_count`
+  并且 `resume()` 全链读回不被列表路径触发
+
+场景: facts 缺失降级全扫描并写回
+  测试:
+    过滤: test_missing_facts_triggers_rebuild_and_writeback
+    层级: 单元
+  假设 会话 jsonl 存在而 `facts.json` 被删除
+  当 调用 session_summaries
+  那么 列表字段与现行全扫描语义一致且 `facts.json` 被重建写回
+
+场景: 截过期降级全扫描且值正确
+  测试:
+    过滤: test_stale_stamp_falls_back_to_full_scan
+    层级: 单元
+  假设 会话追加过事件而 `facts.json` 的 `stamp` 停留在旧值
+  当 调用 session_summaries
+  那么 该会话字段按事件流实际值返回且 `facts.json` 被重建
+
+场景: facts 损坏降级重建不崩溃
+  测试:
+    过滤: test_corrupt_facts_falls_back_to_full_scan
+    层级: 单元
+  假设 `facts.json` 内容为非法 JSON
+  当 调用 session_summaries
+  那么 列表正常返回且 `facts.json` 被重建为合法内容
+
+场景: 超限会话呈现降级行并注记原因
+  测试:
+    过滤: test_oversized_session_degraded_row
+    层级: 单元
+  假设 store 内存在超过 `SESSION_SIZE_LIMIT` 的会话文件
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 oversized 的条目出现且文件内容不被读取
+
+场景: 损坏会话呈现降级行并注记原因
+  测试:
+    过滤: test_corrupt_session_degraded_row
+    层级: 单元
+  假设 会话文件中部存在无法解析的事件行
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 corrupt 的条目出现且不中断其余会话列举
+
+场景: header 行不可解析的会话呈现 corrupt 降级行（2026-10-06 批4c1 N-5 修订新增）
+  测试:
+    过滤: test_unparseable_header_degrades_its_row
+    层级: 单元
+  假设 会话文件首行（header）为无法解析的 JSON
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 corrupt 的降级行出现（身份=文件 stem，其余字段取 stamp 兜底），
+    不再静默消失；文件 IO 失败（读取窗口内被删/无权限）仍走跳过语义——打不开的文件
+    不是损坏会话（[194 修订 2026-10-06 批4c1，第三方复审 rollout N-5 用户定夺 a + 评审
+    C4] 本合约意图「从静默剔除改为降级行显式呈现」随伸到 header 面；Io 与 Corrupt
+    分流系评审 C4，防 readdir-读窗口竞态出幽灵行）
+
+场景: 版本过新会话呈现 too-new 降级行并注记原因（2026-09-28 RO-9 修订新增）
+  测试:
+    过滤: test_list_face_too_new_degraded_row_reason
+    层级: 单元
+  假设 磁盘上存在版本号超出当前支持的会话文件
+  当 调用 session_summaries
+  那么 该会话以携带 `degraded` 原因 too-new 的条目出现且不中断其余会话列举
+
+场景: 版本超出 u32 宽度的会话仍呈现 too-new 降级行而非消失（2026-09-28
+  bff91a2 复审 F-5 修订新增）
+  测试:
+    过滤: test_list_face_u32_overflow_version_still_lists_too_new
+    层级: 单元
+  假设 会话 header 的 version 字段超出 `SessionVersion` 的 u32 宽度
+  （typed 解析必然失败）
+  当 调用 session_summaries
+  那么 该行以 too-new 降级出现且行字段从原始 header 宽容提取
+  （不再被 typed 解析失败静默剔除）
+
+场景: picker 灰行渲染与恢复拒绝
+  测试:
+    过滤: test_picker_renders_degraded_row_and_refuses_enter
+    层级: 单元
+  假设 列表存在一条 `degraded` 条目
+  当 picker 渲染该条目并对其按 Enter
+  那么 灰行显示原因注记且恢复被拒并输出 notice 且活动会话不变
+
+场景: facts 不可写不阻塞追加主路径
+  测试:
+    过滤: test_append_succeeds_when_facts_unwritable
+    层级: 单元
+    替身: facts 路径目录占位
+  假设 会话的 `facts.json` 路径被同名目录占据
+  当 向该会话 append 一条事件
+  那么 jsonl 追加成功且事件完整且不产生错误外泄
+
+场景: facts 原子替换无临时文件残留
+  测试:
+    过滤: test_facts_write_leaves_no_temp_file
+    层级: 单元
+  假设 会话存在且触发一次 facts 重建
+  当 重建写回完成
+  那么 sessions 目录内无 `.tmp` 后缀残留文件且 `facts.json` 为完整合法 JSON
+
+场景: 单会话查询面走 facts 命中
+  测试:
+    过滤: test_single_session_queries_read_facts
+    层级: 单元
+  假设 会话已有与 jsonl 戳一致的 `facts.json` 且 `event_count` 为人为标记值
+  当 调用 session_event_count 与 session_title
+  那么 返回值来自 `facts.json` 标记值而非事件扫描
+
+场景: continue 目标经 facts 路径保持不变
+  测试:
+    过滤: test_continue_target_uses_facts_path
+    层级: 集成
+    替身: 临时 store 真事件流
+  假设 store 内多个会话中其一 mtime 最新且全部 facts 有效
+  当 以 continue 面解析恢复目标
+  那么 选中会话与 mtime 最新会话一致
+  并且 启动检查对 closed 为 true 的最近会话不输出恢复提示
+  并且 启动检查对 closed 为 false 的最近会话输出恢复提示
