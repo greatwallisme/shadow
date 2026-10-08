@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-148-m4-subagent-boundary-inheritance"
 inherits: project
-tags: [m4, review-fix, subagent, core-loop]
+tags: [m4, review-fix, subagent, core-loop, done]
 depends: [shadow-143-m4-turn-boundary-no-hard-ceiling, shadow-147-m4-session-limits-resolution-chain-assembly]
 estimate: 1d
 ---

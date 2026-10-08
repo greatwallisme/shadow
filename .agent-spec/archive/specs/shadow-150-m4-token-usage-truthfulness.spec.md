@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-150-m4-token-usage-truthfulness"
 inherits: project
-tags: [m4, review-fix, provider, core-loop, tui, cli]
+tags: [m4, review-fix, provider, core-loop, tui, cli, done]
 depends:
   - shadow-149-m4-tui-live-event-bus
 estimate: 1d

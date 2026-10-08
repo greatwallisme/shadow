@@ -1614,3 +1614,206 @@ Core", system "[compacted session summary]
     层级: 集成
   当 064 strict-endpoint 场景执行
   那么 warm-up 通过 body 校验端点 200 且真实请求正常流式
+
+<!-- 来源: shadow-135-m4-effort-default-wiring -->
+### Rule: deepseek-effort-wire — DeepSeek 原样分档
+场景: 显式 max 原样上线
+  测试:
+    过滤: test_deepseek_effort_wire_levels
+    层级: 单元
+  假设 DeepSeekConfig effort 为 Some(Max)
+  当 构建 /chat/completions 请求体
+  那么 reasoning_effort 为 "max"（不钳制）
+
+场景: 未配置不上线
+  测试:
+    过滤: test_deepseek_effort_absent_by_default
+    层级: 单元
+  假设 DeepSeekConfig effort 为 None
+  当 构建请求体
+  那么 请求体不含 reasoning_effort 键
+
+<!-- 来源: shadow-135-m4-effort-default-wiring -->
+### Rule: anthropic-budget-ladder — budget 分档表驱动
+场景: 四档加 None 全表断言
+  测试:
+    过滤: test_anthropic_thinking_budget_effort_ladder
+    层级: 单元
+  假设 AnthropicConfig.effort 分别为 None/Low/Medium/High/Max 且 thinking enabled
+  当 构建请求体（默认 max_tokens=20000）
+  那么 budget_tokens 分别为 10000/4096/10000/16384/19999（Max 按 138 钳到 max_tokens-1）
+
+场景: effort 不单独触发 thinking
+  测试:
+    过滤: test_anthropic_effort_alone_does_not_enable_thinking
+    层级: 单元
+  假设 AnthropicConfig thinking false 且 effort Some(High)
+  当 构建请求体
+  那么 请求体不含 thinking 键
+
+场景: effort 翻转仍被 latch 拒绝
+  测试:
+    过滤: test_effort_latch_flip_rejected
+    层级: 单元
+  假设 首请求已 latch 某 effort 配置
+  当 后续请求携带不同 effort
+  那么 返回 InvalidRequest 拒绝
+
+<!-- 来源: shadow-135-m4-effort-default-wiring -->
+### Rule: openai-clamp-regression — OpenAI 既有钳制纪律不回归
+场景: max 仍钳为 high
+  测试:
+    过滤: test_effort_level_mapping
+    层级: 单元
+  假设 OpenAIProviderConfig effort 分别为 High 与 Max
+  当 构建请求体
+  那么 High wire 为 "high" 且 Max 亦钳为 "high"
+
+<!-- 来源: shadow-135-m4-effort-default-wiring -->
+### Rule: resolve-single-source — 解析单源与硬失败
+场景: 合法档位解析
+  测试:
+    过滤: test_resolve_effort_levels
+    层级: 单元
+  假设 effort.default 分别为 low/high/max
+  当 resolve_effort 解析
+  那么 分别得 Some(Low)/Some(High)/Some(Max)
+  并且 显式 medium 亦解析为 None（与未配置等价）
+
+场景: 未配置得 None
+  测试:
+    过滤: test_resolve_effort_unset_is_none
+    层级: 单元
+  假设 配置不含 effort.default
+  当 resolve_effort 解析
+  那么 得 None
+
+场景: 非法值启动失败
+  测试:
+    过滤: test_build_provider_rejects_invalid_effort
+    层级: 单元
+  假设 effort.default 为 "ultra"
+  当 build_provider 构建 deepseek
+  那么 返回 Err 且信息含 "effort"
+
+<!-- 来源: shadow-136-m4-deepseek-reasoning-replay -->
+### Rule: sse-capture — 思维链 delta 捕获
+场景: reasoning delta 发射 Reasoning chunk
+  测试:
+    过滤: test_reasoning_delta_emits_reasoning_chunk
+    层级: 单元
+  假设 SseDelta 收到含 reasoning_content 的 delta 帧
+  当 共享解析器消费该流
+  那么 发射 Reasoning chunk 且文本逐帧对应
+
+场景: 分片按序拼接
+  测试:
+    过滤: test_reasoning_fragments_concatenate_in_order
+    层级: 单元
+  假设 连续多个 reasoning_content 分片帧
+  当 消费方按序累积
+  那么 得到按到达顺序拼接的完整思维链文本
+
+场景: 混合帧三要素保全
+  测试:
+    过滤: test_delta_reasoning_mixed_with_content_and_tool_calls
+    层级: 单元
+  假设 单个 delta 同时携带 content 与 tool_calls 与 reasoning_content
+  当 解析该帧
+  那么 三类信息各自发射互不吞并
+
+场景: 既有混合帧语义不回归
+  测试:
+    过滤: test_delta_content_with_tool_calls_preserved
+    层级: 单元
+  假设 既有 content+tool_calls 混合帧测试
+  当 运行
+  那么 断言原样通过
+
+<!-- 来源: shadow-136-m4-deepseek-reasoning-replay -->
+### Rule: replay-wire — 回传 wire 形状
+场景: assistant 消息携带 reasoning 上线
+  测试:
+    过滤: test_chat_message_reasoning_content_wire_shape
+    层级: 单元
+  假设 ChatMessage 为带 reasoning_content 的 assistant 消息
+  当 序列化
+  那么 JSON 含该字段且值逐字对应
+
+场景: 缺省省略键字节稳定
+  测试:
+    过滤: test_chat_message_without_reasoning_omits_key
+    层级: 单元
+  假设 ChatMessage 的 reasoning_content 为 None
+  当 序列化
+  那么 JSON 不含该键且其余字段与现状一致
+
+场景: deepseek 请求体回传
+  测试:
+    过滤: test_deepseek_replays_reasoning_on_assistant_message
+    层级: 单元
+  假设 请求历史含带 reasoning_content 的 assistant 工具调用消息
+  当 构建 /chat/completions 请求体
+  那么 该消息的 reasoning_content 原样上线
+
+<!-- 来源: shadow-136-m4-deepseek-reasoning-replay -->
+### Rule: capability-gated-attach — 能力位门控附加
+场景: 能力位取值正确
+  测试:
+    过滤: test_capability_reasoning_replay_flags
+    层级: 单元
+  假设 ProviderCapability::deepseek() 与 openai()
+  当 读 reasoning_replay
+  那么 deepseek 为 true 且 openai 为 false
+
+场景: 工具轮附加累积 reasoning
+  测试:
+    过滤: test_core_tool_loop_attaches_reasoning_on_tool_rounds
+    层级: 单元
+  假设 reasoning_replay 为 true 的 provider 且本轮产生思维链与工具调用
+  当 core push assistant_tool_calls 消息
+  那么 该消息附带完整累积 reasoning_content
+
+场景: 纯文本轮不附加
+  测试:
+    过滤: test_core_plain_round_omits_reasoning
+    层级: 单元
+  假设 本轮为纯文本回复无工具调用
+  当 core push assistant 消息
+  那么 消息不带 reasoning_content 键
+
+场景: 能力位为假不附加
+  测试:
+    过滤: test_core_never_attaches_when_capability_denies
+    层级: 单元
+  假设 reasoning_replay 为 false 的 provider 且本轮有思维链与工具调用
+  当 core push assistant_tool_calls 消息
+  那么 消息不带 reasoning_content 键
+
+<!-- 来源: shadow-138-m4-anthropic-budget-clamp -->
+### Rule: budget-clamp — 钳制表驱动
+场景: 阶梯乘预算全表断言
+  测试:
+    过滤: test_thinking_budget_clamped_below_max_tokens
+    层级: 单元
+  假设 thinking enabled 且 effort/max_tokens 组合为 (None,20000)/(Low,20000)/(Medium,20000)/(High,20000)/(Max,20000)/(Max,4096)/(Max,2000)
+  当 构建请求体
+  那么 budget_tokens 分别为 10000/4096/10000/16384/19999/4095/1999（全部严格小于 max_tokens）
+
+场景: 预算放不下时省略 thinking 块
+  测试:
+    过滤: test_thinking_dropped_when_budget_cannot_fit
+    层级: 单元
+  假设 thinking enabled 且 max_tokens 为 1024
+  当 构建请求体
+  那么 请求体不含 thinking 键且其余字段原样
+
+<!-- 来源: shadow-138-m4-anthropic-budget-clamp -->
+### Rule: default-budget-regression — 默认预算回归锚
+场景: 默认预算下非 Max 档位字节不变
+  测试:
+    过滤: test_anthropic_thinking_budget_effort_ladder
+    层级: 单元
+  假设 135 既有阶梯测试 `test_anthropic_thinking_budget_effort_ladder`（Max 期望值修订为 19999）
+  当 运行
+  那么 全表断言原样通过

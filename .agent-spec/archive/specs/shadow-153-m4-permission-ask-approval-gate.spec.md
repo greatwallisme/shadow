@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-153-m4-permission-ask-approval-gate"
 inherits: project
-tags: [m4, review-fix, execpolicy, core-loop, tui, cli, sdk]
+tags: [m4, review-fix, execpolicy, core-loop, tui, cli, sdk, done]
 depends:
   - shadow-149-m4-tui-live-event-bus
 estimate: 1d

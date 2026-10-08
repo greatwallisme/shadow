@@ -422,3 +422,109 @@ tags: [capability]
     与 `test_minimal_http_body_bounded` 与 `test_minimal_http_request_round_trip`
     与 `test_single_http_client_source` 与 `test_http_consumers_no_new_dependencies` 运行
   那么 全部通过（Host 变更不破坏既有往返）
+
+<!-- 来源: shadow-137-m4-reasoning-persistence -->
+### Rule: reasoning-persistence — 事件持久化与重建还原
+场景: 工具轮思维链跨 resume 还原
+  测试:
+    过滤: test_reasoning_delta_round_trips_to_reconstructed_message
+    层级: 单元
+  假设 事件序列含 UserPrompt 后两条 ReasoningDelta 与 ToolCall/ToolResult
+  当 reconstruct_messages 重建
+  那么 assistant 工具消息的 reasoning_content 为按序拼接文本
+
+场景: 纯文本轮重建不附加
+  测试:
+    过滤: test_reconstructed_plain_round_omits_reasoning
+    层级: 单元
+  假设 事件序列为 ReasoningDelta 后仅 TextDelta 无工具调用
+  当 reconstruct_messages 重建
+  那么 assistant 消息不带 reasoning_content 键
+
+场景: core 同步发射事件
+  测试:
+    过滤: test_core_emits_reasoning_delta_events
+    层级: 单元
+  假设 provider 流含两个 Reasoning chunk 与工具调用
+  当 core 跑完该 phase
+  那么 事件流含两条 ReasoningDelta 且文本逐帧对应、先于 ToolCall 事件
+
+<!-- 来源: shadow-137-m4-reasoning-persistence -->
+### Rule: session-version-2 — 会话版本化
+场景: v2 登记且 v1 会话照常加载
+  测试:
+    过滤: test_session_version_two_registered_and_v1_loads
+    层级: 集成
+  假设 CURRENT_SESSION_VERSION 为 2 且 versioning 登记 Session v2
+  当 加载 v1 header 的会话文件
+  那么 迁移归一为 v2 且事件保全
+
+<!-- 来源: shadow-137-m4-reasoning-persistence -->
+### Rule: tui-reasoning-render — 思考内容上屏（2026-08-21 决策变更）
+场景: 思考内容以 Gray 斜体弱化块上屏（2026-09-21 修订，critical）
+  标签: critical
+  测试:
+    过滤: test_tui_renders_reasoning_muted_block
+    层级: 单元
+  假设 渲染模型依次 apply TurnStarted 与一条 ReasoningDelta
+  当 渲染一帧
+  那么 时间线新增 `TimelineBlock::Reasoning` 块：首行 `✻ ` 前缀、`Color::Gray` 前景加斜体修饰且文本逐字对应，`ColorMode::None` 下前景与修饰齐落
+
+场景: reasoning 先于正文且顺序保持
+  测试:
+    过滤: test_tui_reasoning_precedes_assistant_text
+    层级: 单元
+  假设 ReasoningDelta 先于 TextDelta 到达
+  当 渲染一帧
+  那么 reasoning 行位于 assistant 正文行之前且两者分属独立块
+
+场景: wire 回放重建渲染
+  测试:
+    过滤: test_tui_reasoning_wire_roundtrip_renders
+    层级: 单元
+  假设 从 reasoning_delta 事件 JSON 反序列化出 Event
+  当 apply 并渲染一帧
+  那么 与直接构造同一事件的渲染结果逐字节一致
+
+场景: 段间空行恰渲染一空行
+  测试:
+    过滤: test_reasoning_blank_line_renders_one_row
+    层级: 单元
+  假设 一条 ReasoningDelta 文本两段之间含 `\n\n` 空行
+  当 渲染一帧
+  那么 两段之间缓冲区中恰有一条全空白物理行（`reasoning_row_texts` 把空白续行产出为
+      空行，whitespace-only 行不再进入 wrapped Paragraph——WordWrapper 对其双画）
+
+<!-- 来源: shadow-137-m4-reasoning-persistence -->
+### Rule: tui-reasoning-integrity — 分块防护与不变量
+场景: 跨 ToolCall 的 reasoning 分块不合并
+  测试:
+    过滤: test_tui_reasoning_split_per_tool_round
+    层级: 单元
+  假设 事件序为 ReasoningDelta、ToolCall、ReasoningDelta
+  当 全部 apply 后检查时间线
+  那么 存在两个独立 Reasoning 块且互不拼接
+
+场景: 空 delta 不产生空块
+  测试:
+    过滤: test_tui_empty_reasoning_delta_no_block
+    层级: 单元
+  假设 仅 apply 一条空文本 ReasoningDelta
+  当 渲染一帧
+  那么 时间线为空且输出与不含该事件的基线逐字节一致
+
+场景: 长 reasoning 计入滚动界
+  测试:
+    过滤: test_tui_reasoning_counts_in_wrapped_height
+    层级: 单元
+  假设 apply 一条超出一屏宽度的长 reasoning 行
+  当 读取 wrapped_height 与 max_scroll
+  那么 高度按换行后行数增长且 max_scroll 大于 0
+
+场景: 思维链不污染文本归档
+  测试:
+    过滤: test_tui_reasoning_never_enters_text_archive
+    层级: 单元
+  假设 apply 一条 ReasoningDelta 后再 apply TextDelta
+  当 读取 `model.text` 归档与 `Assistant.source`
+  那么 两者均不含 reasoning 文本（存活不变量保持）

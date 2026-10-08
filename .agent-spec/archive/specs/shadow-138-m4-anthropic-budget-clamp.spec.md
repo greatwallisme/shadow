@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-138-m4-anthropic-budget-clamp"
 inherits: project
-tags: [m4, fix, provider, anthropic, thinking, correctness]
+tags: [m4, fix, provider, anthropic, thinking, correctness, done]
 depends:
   - shadow-135-m4-effort-default-wiring
 estimate: 0.5d

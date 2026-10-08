@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-139-m4-cli-config-review-fixes"
 inherits: project
-tags: [m4, fix, cli, config, correctness]
+tags: [m4, fix, cli, config, correctness, done]
 depends:
   - shadow-134-m4-config-init-sample
   - shadow-135-m4-effort-default-wiring

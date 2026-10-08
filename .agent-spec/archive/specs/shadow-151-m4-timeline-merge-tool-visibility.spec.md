@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-151-m4-timeline-merge-tool-visibility"
 inherits: project
-tags: [m4, review-fix, tui, rendering]
+tags: [m4, review-fix, tui, rendering, done]
 depends:
   - shadow-149-m4-tui-live-event-bus
 estimate: 1d

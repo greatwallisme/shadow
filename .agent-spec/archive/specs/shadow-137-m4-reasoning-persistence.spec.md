@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-137-m4-reasoning-persistence"
 inherits: project
-tags: [m4, fix, protocol, core, cli, tui, reasoning, correctness]
+tags: [m4, fix, protocol, core, cli, tui, reasoning, correctness, done]
 depends:
   - shadow-136-m4-deepseek-reasoning-replay
 estimate: 1d

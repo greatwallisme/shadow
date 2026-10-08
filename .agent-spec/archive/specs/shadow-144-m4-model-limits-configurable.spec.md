@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-144-m4-model-limits-configurable"
 inherits: project
-tags: [m4, review-fix, provider, config]
+tags: [m4, review-fix, provider, config, done]
 depends: [shadow-002-core-loop, shadow-093-m3-constant-semantics-dead-surface]
 estimate: 2d
 ---

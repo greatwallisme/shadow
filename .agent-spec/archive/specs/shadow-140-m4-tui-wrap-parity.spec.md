@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-140-m4-tui-wrap-parity"
 inherits: project
-tags: [m4, fix, tui, correctness]
+tags: [m4, fix, tui, correctness, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-137-m4-reasoning-persistence

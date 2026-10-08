@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-135-m4-effort-default-wiring"
 inherits: project
-tags: [m4, fix, provider, cli, effort, wiring]
+tags: [m4, fix, provider, cli, effort, wiring, done]
 estimate: 0.5d
 ---
 

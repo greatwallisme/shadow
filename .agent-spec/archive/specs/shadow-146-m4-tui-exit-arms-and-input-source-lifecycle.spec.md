@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-146-m4-tui-exit-arms-and-input-source-lifecycle"
 inherits: project
-tags: [m4, review-fix, tui, lifecycle]
+tags: [m4, review-fix, tui, lifecycle, done]
 depends: [shadow-131-m4-tui-visual-overhaul, shadow-145-m4-terminal-hangup-lifecycle]
 estimate: 2d
 ---

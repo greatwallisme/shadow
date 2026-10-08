@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-152-m4-input-editing-cursor-ime"
 inherits: project
-tags: [m4, review-fix, tui, cli, input]
+tags: [m4, review-fix, tui, cli, input, done]
 depends:
   - shadow-146-m4-tui-exit-arms-and-input-source-lifecycle
 estimate: 1d

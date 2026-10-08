@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-142-m4-tui-input-completion"
 inherits: project
-tags: [m4, feature, tui, cli, completion]
+tags: [m4, feature, tui, cli, completion, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
 estimate: 2d

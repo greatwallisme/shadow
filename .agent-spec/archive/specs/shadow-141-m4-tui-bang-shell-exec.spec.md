@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-141-m4-tui-bang-shell-exec"
 inherits: project
-tags: [m4, feature, tui, cli, protocol, core]
+tags: [m4, feature, tui, cli, protocol, core, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
 estimate: 1d

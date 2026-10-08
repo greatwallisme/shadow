@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-143-m4-turn-boundary-no-hard-ceiling"
 inherits: project
-tags: [m4, review-fix, core-loop, config]
+tags: [m4, review-fix, core-loop, config, done]
 depends: [shadow-002-core-loop, shadow-044-m1r4-core-loop]
 estimate: 1d
 ---

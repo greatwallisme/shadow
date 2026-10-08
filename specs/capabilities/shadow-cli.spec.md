@@ -1318,3 +1318,393 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 cli_surface() 与 live_surface() 均同步为 snapshot_version 2
   当 contract_regression 比对
   那么 compatible 为真且 drift 为空
+
+<!-- 来源: shadow-139-m4-cli-config-review-fixes -->
+### Rule: rules-files-wired — 配置键兑现
+场景: 配置键指向的规则文件被加载
+  测试:
+    过滤: test_rules_files_config_key_wired
+    层级: 单元
+  假设 permissions.rules_files = ["custom.rules"] 且该文件含一条 deny 规则
+  当 load_rules 以该配置解析
+  那么 返回的 RuleFile 含该 deny 条目
+
+场景: 缺省等价于 shadow.rules
+  测试:
+    过滤: test_rules_files_default_unchanged
+    层级: 单元
+  假设 配置不含 rules_files 且 cwd 有 shadow.rules
+  当 load_rules 解析
+  那么 加载该文件（现状行为不变）
+
+<!-- 来源: shadow-139-m4-cli-config-review-fixes -->
+### Rule: effort-strict — 类型严格与顺序
+<!-- lint-ack: verification-metadata-suggestion — 场景绑定 build_provider 纯函数单测，无外部 I/O 替身可标注 -->
+场景: fixture 路径同样校验
+  测试:
+    过滤: test_resolve_effort_rejects_non_string
+    层级: 单元
+  假设 effort.default 为 TOML 整数 3
+  当 resolve_effort 解析
+  那么 返回 Err 且信息含 "effort"
+
+场景: fixture 路径同样校验
+  测试:
+    过滤: test_fixture_still_validates_effort
+    层级: 单元
+  假设 effort.default 非法且调用带 fixture 路径
+  当 build_provider 构建
+  那么 返回 Err（与无 fixture 行为一致）
+
+<!-- 来源: shadow-139-m4-cli-config-review-fixes -->
+### Rule: init-symlink-guard — 悬空链接拒绝
+场景: 悬空符号链接被拒绝且目标不落盘
+  测试:
+    过滤: test_config_init_refuses_dangling_symlink
+    层级: 集成
+  假设 shadow.toml 是指向不存在目标的符号链接
+  当 执行 shadow config --init
+  那么 退出码 2 且链接目标未被创建
+
+<!-- 来源: shadow-139-m4-cli-config-review-fixes -->
+### Rule: accessor-removed — 死访问器删除
+场景: 样例 round-trip 改用 get_str 断言默认档
+  测试:
+    过滤: test_config_init_sample_round_trips_through_loader
+    层级: 集成
+  假设 `Config::effort_default()` 访问器已删除
+  当 round-trip 测试运行
+  那么 以 get_str("effort.default") 断言 "medium" 原样通过
+
+<!-- 来源: shadow-145-m4-terminal-hangup-lifecycle -->
+### Rule: hangup-exits-idle-tui — 挂断即退
+
+<!-- lint-ack: error-path — 本合约的挂断/收割场景本身即失败路径（终端死亡、组杀），matcher 未识别 -->
+场景: PTY master 死亡后空闲 TUI 自行退出（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_hangup_exits_idle_tui
+    层级: 集成
+  假设 经 `script` 在伪终端中启动真实 `shadow` 二进制并完成启动
+  当 仅对 `script` 发 SIGKILL（不触碰 `shadow` 进程本身）
+  那么 `shadow` 进程在 15 秒内自行消失（内核 SIGHUP → shutdown watch → 空闲循环退出）
+
+<!-- 来源: shadow-145-m4-terminal-hangup-lifecycle -->
+### Rule: group-reap-harness — 进程组收割
+
+场景: harness 收割覆盖孙进程（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_harness_kills_whole_group
+    层级: 集成
+  当 对 pty_e2e 源做结构检查
+  那么 spawn 带 `.process_group(0)` 且 Drop 路径先 `killpg(SIGKILL)` 后 `child.wait()`
+
+场景: 既有 PTY 交互端到端零回归
+  测试:
+    过滤: test_pty_e2e_session_scripted_keys
+    层级: 集成
+  假设 131 固有的脚本化按键端到端场景
+  当 全量执行
+  那么 原样通过（进程组改造不破坏渲染与交互断言）
+
+<!-- 来源: shadow-146-m4-tui-exit-arms-and-input-source-lifecycle -->
+### Rule: exit-arm-completeness — 全出口臂收敛单一 shutdown watch
+
+<!-- lint-ack: error-path — 本规则的挂断复现场景本身即失败路径（终端死亡、强杀） -->
+
+场景: 正常退出后无后续输入进程仍自行退出（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_quit_exits_without_stray_input
+    层级: 集成
+  假设 经 script 在伪终端启动真实 shadow 并确认其进入空闲态
+  当 发送一次退出输入并从此不再发送任何字节
+<!-- lint-ack: bdd-implementation-detail-step — 「此后零输入」正是正常退出臂漏翻转 watch 缺陷的触发形态，属被测机制本身 -->
+  那么 shadow 进程在 10 秒内自行消失且系统无该二进制的残留进程
+
+场景: 既有挂断行为零回归
+  测试:
+    过滤: test_pty_hangup_exits_idle_tui
+    层级: 集成
+  假设 145 固有的仅杀 script 复现路径
+  当 全量执行
+  那么 原样通过（出口改造不破坏挂断即退）
+
+场景: 出口翻转单点形态守卫
+  测试:
+    过滤: test_exit_arm_flip_single_site_guard
+    层级: 单元
+  当 对 interactive 生产代码段做结构检查
+  那么 正常退出翻转收敛于单一收尾点且各 Exit 返回点汇入它（不存在多点散落翻转的同形改写）
+
+<!-- 来源: shadow-146-m4-tui-exit-arms-and-input-source-lifecycle -->
+### Rule: input-source-single-source — 按键就绪以 crossterm 事件源为唯一真源
+
+场景: 空闲时终端 resize 即时重绘（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_resize_redraws_idle_tui
+    层级: 集成
+  假设 经 script 启动 shadow 并进入空闲渲染态
+  当 以 TIOCSWINSZ 改变窗口尺寸且不发送任何按键
+  那么 2 秒内出现基于新尺寸的重绘输出字节
+
+场景: 单次写入的批量按键全部送达
+  测试:
+    过滤: test_pty_burst_keys_all_delivered
+    层级: 集成
+  假设 shadow 处于空闲输入态
+  当 向 pty 一次性写入包含多个按键的字节串
+<!-- lint-ack: bdd-implementation-detail-step — 单次写入多事件正是 crossterm 内部队列搁置缺陷的触发形态，属被测机制本身 -->
+  那么 全部字符按序出现在命令行（无事件被搁置或丢失）
+
+场景: 生产段无裸 fd 就绪门控（结构守卫）
+  测试:
+    过滤: test_reader_no_raw_fd_readiness_gate
+    层级: 单元
+  当 对 interactive 生产代码段做结构检查
+  那么 按键读取路径的就绪判定引用 crossterm::event::poll 且不存在 libc::poll 结果前置门 read() 的形态
+
+场景: 挂断探测 fd 与 crossterm tty_fd 同规则
+  测试:
+    过滤: test_tty_fd_resolution_matches_crossterm_rule
+    层级: 单元
+  假设 stdin 分别为 tty 与非 tty 两种环境
+  当 解析挂断探测目标 fd
+  那么 取值规则与 crossterm tty_fd() 一致（isatty(0) 用 0，否则 /dev/tty）
+
+<!-- 来源: shadow-146-m4-tui-exit-arms-and-input-source-lifecycle -->
+### Rule: harness-probe-precision — harness 探测限定 spawn 子树且平台门控
+
+场景: 存活探测不命中无关同名路径进程
+  测试:
+    过滤: test_pty_harness_probe_scoped_to_spawned_tree
+    层级: 集成
+  假设 系统中存在另一 cmdline 含二进制路径的非目标进程
+  当 执行 harness 的存活探测
+  那么 判定结果仅由 spawn 子树内进程决定（无关进程不影响 true/false）
+
+场景: unix-only API 平台门控守卫
+  测试:
+    过滤: test_pty_e2e_platform_gated
+    层级: 单元
+  当 对 pty_e2e 源做结构检查
+  那么 unix-only import 与使用整体处于 cfg(unix) 门控之下（Windows 编译面不受影响）
+
+<!-- 来源: shadow-149-m4-tui-live-event-bus -->
+### Rule: live-broadcast — core 边产边发
+
+场景: run_turn 期间事件实时广播（critical）
+  标签: critical
+  测试:
+    过滤: test_run_turn_broadcasts_events_while_running
+    层级: 单元
+  假设 AgentLoop 装配 ScriptedProvider 其流在发出 2 个 text delta 后挂起
+  当 订阅 receiver 后驱动 run_turn 并等待挂起窗口
+  那么 挂起窗口内 receiver 已收到 2 个 TextDelta 事件且 run_turn 未返回
+
+场景: 无订阅者时 run_turn 正常完成
+  测试:
+    过滤: test_run_turn_without_subscriber_completes
+    层级: 单元
+  当 不订阅任何 receiver 直接驱动 run_turn 至完成
+  那么 run_turn 返回完整事件列表且与广播通道存在前的基线形状一致
+
+场景: 广播与 last_events 单源一致
+  测试:
+    过滤: test_broadcast_stream_equals_last_events
+    层级: 单元
+  当 驱动 run_turn 至完成并收集全部广播事件
+  那么 广播收集的序列与 run_turn 返回列表逐事件相等（seq 顺序一致）
+
+场景: 发射点单源结构守卫
+  测试:
+    过滤: test_single_emission_site_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描 agent 模块中事件压入 Vec 与广播 send 的位置
+  那么 两者仅出现在同一 helper 内且生产段无第二处 events.push 形态
+
+<!-- 来源: shadow-149-m4-tui-live-event-bus -->
+### Rule: interactive-live-consume — 回合内实时渲染
+
+场景: 回合中 delta 实时上屏（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_events_render_during_turn
+    层级: 集成
+  假设 交互循环装配了 mock turn 且 mock 事件按节奏到达
+  当 回合仍在进行时读取渲染模型
+  那么 model 已含进行中事件（TextDelta/ReasoningDelta/ToolCall 均已折叠进
+  Model）且 activity.running 仍为 true
+
+场景: 完成臂增量去重不重绘
+  测试:
+    过滤: test_completion_replay_skips_rendered
+    层级: 集成
+  当 回合结束后完成臂处理返回事件列表
+  那么 已消费于回合内的事件不再次进入 model（游标去重）且终局事件不丢失
+
+场景: 持久化单源不变
+  测试:
+    过滤: test_persistence_uses_returned_events_exactly
+    层级: 集成
+  当 回合完成并持久化
+  那么 append_batch 收到的列表与 run_turn 返回列表相等（不因实时渲染改变
+  持久化输入；155 修订注：调用方仍逐字传入，落盘内容自 store 内的
+  consolidate 投影起算——断言为「落盘结果 == 返回列表的投影」；
+  155 增量刷盘修订注（2026-08-30）：回合内 live 前缀可先经 append_batch
+  增量落盘，完成臂只补 seq>游标 的尾部——两部分合起来仍与返回列表的
+  投影等价，单源语义不变，见 spec 155 midturn-flush 规则；
+  155 评审修复修订注（2026-08-30）：完成臂经 persist_turn_tail 单一尾部
+  谓词落盘且返回推进后的游标——对全落盘列表再次落盘为无操作（幂等））
+
+<!-- 来源: shadow-149-m4-tui-live-event-bus -->
+### Rule: bus-liveness — 通道边界行为
+
+场景: 订阅端 lag 后恢复
+  测试:
+    过滤: test_subscriber_lagged_skips_to_latest
+    层级: 单元
+  假设 广播容量 256 且订阅端落后超过容量
+  当 生产端继续发送
+  那么 recv 返回 Lagged 后订阅端从最新位置继续消费不崩溃
+
+场景: 通道关闭即异常终止
+  测试:
+    过滤: test_channel_closed_ends_turn
+    层级: 单元
+  当 回合进行中关闭广播通道发送端
+  那么 交互循环按既有失败路径呈现该终局而不是永久挂起
+
+<!-- 来源: shadow-149-m4-tui-live-event-bus -->
+### Rule: pty-live-streaming — 集成级真流式
+
+场景: PTY 挂起窗口内屏幕已含流式文本（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_screen_shows_delta_during_suspended_turn
+    层级: e2e
+  假设 PTY harness 经本地 mock SSE 网关驱动（delta 帧已发出、收尾帧被网关
+  扣住）
+  当 挂起窗口内读取 PTY 屏幕内容
+  那么 屏幕包含 delta 文本且回合未收尾（无终局标记）
+
+场景: 无订阅完成回放完备
+  测试:
+    过滤: test_completion_replay_covers_unconsumed_tail
+    层级: 集成
+  假设 回合事件部分经实时臂消费、部分仅存在于返回列表
+  当 完成臂回放
+  那么 游标后的事件全部补齐渲染且游标前的事件不重复应用
+
+<!-- 来源: shadow-152-m4-input-editing-cursor-ime -->
+### Rule: edit-cursor — 编辑位置与移动
+
+场景: 光标在串中移动（critical）
+  标签: critical
+  测试:
+    过滤: test_cursor_moves_within_buffer
+    层级: 单元
+  假设 编辑缓冲为 "abc def" 且光标在串尾
+  当 依序 Left 三次与 Home 与 Right 两次
+  那么 光标字节偏移为 3（首词之后）且编辑缓冲内容不变
+
+场景: 串中插入与删除
+  测试:
+    过滤: test_insert_and_delete_at_cursor
+    层级: 单元
+  假设 编辑缓冲 "ac" 且光标在偏移 1
+  当 插入 'b' 后以 Backspace 删除
+  那么 缓冲回到 "ac" 且光标仍为 1（Backspace 删的是新插入字符）
+
+场景: 尾部 Backspace 等价旧行为
+  测试:
+    过滤: test_backspace_at_end_matches_legacy
+    层级: 单元
+  假设 编辑缓冲 "你好" 且光标在串尾
+  当 Backspace
+  那么 编辑缓冲余首字符且光标在其串尾（旧尾删语义保持）
+
+场景: 字节偏移恒在字符边界
+  测试:
+    过滤: test_cursor_stays_on_char_boundary
+    层级: 单元
+  假设 编辑缓冲含 CJK 与 emoji 混合文本
+  当 执行全部编辑操作全集（Left/Right/Home/End/Insert/Backspace/Delete）
+  那么 任何断点读取光标偏移都在 char 边界（slice 不 panic）
+
+<!-- 来源: shadow-152-m4-input-editing-cursor-ime -->
+### Rule: caret-renders-at-edit-position — 渲染光标随编辑位
+
+场景: 串中光标渲染位置
+  测试:
+    过滤: test_caret_renders_at_cursor_offset
+    层级: 单元
+  假设 编辑缓冲为四字中文且编辑光标位于后两字之前
+  当 渲染提示区并读取光标单元格
+  那么 光标列在后两字首字形左侧（按 wrap rows 投影，非串尾）
+
+场景: 多行 wrap 下光标行位
+  测试:
+    过滤: test_caret_row_on_wrapped_multiline
+    层级: 单元
+  假设 编辑缓冲超过一行宽且光标在第二行中部
+  当 渲染
+  那么 光标位于第二行对应列（132 的行位公式对编辑位成立）
+
+<!-- 来源: shadow-152-m4-input-editing-cursor-ime -->
+### Rule: key-ownership — 键位归属
+
+场景: 补全菜单开启时方向键归补全
+  测试:
+    过滤: test_arrow_keys_owned_by_completion_menu
+    层级: 单元
+  假设 补全菜单开启
+  当 Up/Down 到达
+  那么 移动的是菜单高亮项而非编辑光标/历史/滚动（142 优先级对 195 的新箭头语义保持）
+
+场景: 菜单关闭时方向键移动光标
+  测试:
+    过滤: test_arrows_move_cursor_when_menu_closed
+    层级: 单元
+  假设 补全菜单关闭
+  当 Left/Right 到达
+  那么 编辑光标移动（Up/Down 自合约 195 起为光标行移动/历史翻页，不再滚动）
+
+<!-- 来源: shadow-152-m4-input-editing-cursor-ime -->
+### Rule: ime-instant-render — IME 整词同帧上屏
+
+场景: 整词提交同帧全显（critical）
+  标签: critical
+  测试:
+    过滤: test_ime_commit_renders_whole_word_same_frame
+    层级: 单元
+  假设 按键路径以真实延时调度补全（防抖任务存在）且待提交整词为四字中文词
+  当 IME 以一次 Paste 提交该整词
+  那么 提交后首个渲染帧包含全部四字形且不存在只含部分字形的帧
+
+场景: 按键路径无同步文件扫描
+  测试:
+    过滤: test_key_path_free_of_sync_completion_scan
+    层级: 守卫
+  假设 interactive.rs 按键处理路径源码
+  当 扫描 Char/Insert/Backspace 处理臂
+  那么 不存在 completion::refresh 的同步调用（仅脏标记；守卫钉死禁止回移）
+
+场景: 防抖窗口内连续击键只刷一次
+  测试:
+    过滤: test_debounce_coalesces_rapid_keys
+    层级: 单元
+  假设 防抖窗口 120ms
+  当 60ms 内连续 5 次按键触发脏标记
+  那么 窗口收尾时补全刷新仅执行一次
+
+场景: PTY 中文提交端到端
+  测试:
+    过滤: test_pty_ime_commit_full_word_visible
+    层级: e2e
+  假设 PTY harness 注入 bracketed paste 中文整词
+  当 读取下一稳定帧
+  那么 屏幕提示行含整词全部字形且回车提交路径正常

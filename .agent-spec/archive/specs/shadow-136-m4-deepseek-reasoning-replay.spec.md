@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-136-m4-deepseek-reasoning-replay"
 inherits: project
-tags: [m4, fix, provider, core, deepseek, thinking, correctness]
+tags: [m4, fix, provider, core, deepseek, thinking, correctness, done]
 depends:
   - shadow-135-m4-effort-default-wiring
 estimate: 0.5d

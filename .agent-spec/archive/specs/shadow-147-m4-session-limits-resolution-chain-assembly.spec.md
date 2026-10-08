@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-147-m4-session-limits-resolution-chain-assembly"
 inherits: project
-tags: [m4, review-fix, config, sdk]
+tags: [m4, review-fix, config, sdk, done]
 depends: [shadow-144-m4-model-limits-configurable]
 estimate: 1d
 ---

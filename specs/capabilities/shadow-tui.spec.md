@@ -1045,3 +1045,584 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   当 真实 `shadow` 子进程收到 bracketed paste（中文）
   那么 ANSI 输出逐列出现 8 个中文字形（列 3..=17）且光标停在前缀后列 19（
       132 修复后既有断言原样通过，布局不漂移）
+
+<!-- 来源: shadow-140-m4-tui-wrap-parity -->
+### Rule: wrap-parity — 估算与渲染同源
+场景: 四族块混合语料奇偶一致（critical）
+  标签: critical
+  测试:
+    过滤: test_wrapped_height_matches_rendered_rows_all_blocks
+    层级: 单元
+  假设 模型含英文散文/CJK/超长 token 的 Reasoning、多行英文散文的 Assistant markdown、
+  多行 User 输入与 info/warn Notice
+  当 以 TestBackend 高窗渲染一帧（滚动为 0）
+  那么 内容区最后非空行位置 == header+sep+wrapped_height-1
+
+场景: 多行用户输入逐行计数
+  测试:
+    过滤: test_user_multiline_wrapped_height_per_line
+    层级: 单元
+  假设 User 块含 100 条短行（每行远窄于窗宽）
+  当 读取 wrapped_height
+  那么 高度恰为 100（旧行为按字符数 ceil 远小于此）
+
+<!-- 来源: shadow-140-m4-tui-wrap-parity -->
+### Rule: reasoning-cache — 流式增量成本
+场景: 多 delta 流式高度与一次性等效
+  测试:
+    过滤: test_reasoning_streaming_height_matches_single_shot
+    层级: 单元
+  假设 模型 A 逐条 apply 三段 reasoning delta（行文本缓存随每次追加 take 后由
+  wrapped_height 与渲染共享重建），模型 B 一次性 apply 等价拼接文本
+  当 比较两者 wrapped_height
+  那么 逐字节相等（缓存 take/重建不产生陈旧或重复计数）
+
+场景: 守卫覆盖 reasoning 变异站点
+  测试:
+    过滤: test_render_cache_invalidated_on_all_mutation_sites
+    层级: 单元
+  假设 结构守卫扫描非测试源码的变异站点清单
+  当 清单含 `fn apply_reasoning_delta`
+  那么 该函数体必须调用 invalidate_wrapped_height（既有守卫语义扩展到新站点）
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: at-file-completion — @ 文件补全
+场景: @ token 触发并列出候选（critical）
+  标签: critical
+  测试:
+    过滤: test_at_token_triggers_file_completion
+    层级: 单元
+  假设 cwd 下存在 README.md 与 src/lib.rs
+  当 输入 "@Re"
+  那么 候选列表含 README.md 且排序在 src/lib.rs 之前
+
+场景: 打分次序精确名优先于前缀优先于子串
+  测试:
+    过滤: test_file_candidate_scoring_order
+    层级: 单元
+  假设 cwd 下存在 "main.rs"、"main.rs.bak"、"my_main_helper.rs"
+  当 以 "@main" 取候选
+  那么 排序为 main.rs、main.rs.bak、my_main_helper.rs 且至多 20 条
+
+场景: Tab 应用文件候选插入路径与尾随空格
+  测试:
+    过滤: test_tab_applies_file_candidate_with_trailing_space
+    层级: 单元
+  当 候选选中 README.md 时按 Tab
+  那么 输入文本中的 "@Re" 被 "README.md " 替换
+
+场景: 目录候选补尾斜杠不下钻空格
+  测试:
+    过滤: test_directory_candidate_appends_slash
+    层级: 单元
+  当 候选选中目录 src 时按 Tab
+  那么 插入文本为 "@src/" 且无尾随空格
+
+场景: 含空格路径自动加引号
+  测试:
+    过滤: test_space_path_quoted_on_apply
+    层级: 单元
+  假设 存在文件 "my notes.txt"
+  当 应用该候选
+  那么 插入文本为带双引号的 "\"my notes.txt\" "
+
+场景: 无匹配得空候选且不 panic
+  测试:
+    过滤: test_no_match_yields_empty_menu
+    层级: 单元
+  当 输入 "@zzzz_no_such_file"
+  那么 候选列表为空且界面正常渲染
+
+场景: 隐藏与构建目录不入候选
+  测试:
+    过滤: test_hidden_and_build_dirs_excluded
+    层级: 集成
+  假设 cwd 下存在 .git/HEAD、target/debug/shadow、node_modules/pkg/index.js
+  当 以 "@i" 取候选
+  那么 候选不含 .git、target、node_modules 下的任何路径
+
+场景: 路径前缀查询按基目录下钻扫描
+  测试:
+    过滤: test_at_scoped_query_scans_base_directory
+    层级: 集成
+  假设 cwd 的 src/agent/ 下存在 loop.rs 且仓库根另有 100 个字典序更早的条目
+  当 输入 "@src/agent/lo" 取候选
+  那么 候选含 src/agent/loop.rs（基目录下钻不受根 cap 截断影响）
+
+场景: 多字节空白后触发不 panic
+  测试:
+    过滤: test_at_query_multibyte_boundary_safe
+    层级: 单元
+  当 对含全角空格后接 @token 的输入取触发查询
+  那么 返回 @ 后的查询串且无字符边界 panic
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: slash-menu — / 命令与 skill 菜单
+场景: 斜杠开头弹出菜单列命令与 skill（critical）
+  标签: critical
+  测试:
+    过滤: test_slash_opens_menu_listing_commands_and_skills
+    层级: 单元
+  假设 项目 skills 目录存在一个 user_invocable 的 SKILL.md 与一个
+    user_invocable 为 false 的 SKILL.md
+  当 输入 "/"
+  那么 菜单含内置命令名与可调用 skill 名且不含 user_invocable 为 false 的 skill
+
+场景: 子序列模糊命中命令名
+  测试:
+    过滤: test_fuzzy_subsequence_matches_command_names
+    层级: 单元
+  当 输入 "/cmp"
+  那么 菜单含 compact 且 description 仅作展示列
+
+场景: Enter 应用 slash 命令并触发分发执行
+  测试:
+    过滤: test_enter_applies_slash_and_dispatches
+    层级: 单元
+  当 输入 "/status" 后按 Enter
+  那么 dispatch_line 收到 "/status" 且其 Output 文本渲染到界面
+
+场景: skill 提交展开为 XML 块
+  （2026-09-10 修订：apply 不再展开——只插 `/name ` label，正文绝不进输入框；
+    展开移到提交期，按同一份补全源解析，展开体作为用户消息驱动回合）
+  测试:
+    过滤: test_skill_submission_expands_xml_block
+    层级: 单元
+  测试:
+    过滤: test_skill_apply_inserts_label_only
+    层级: 单元
+  假设 某 skill 的 SKILL.md 正文为固定文本
+  当 应用该 skill 候选（label 入框）后附加参数 "extra" 提交 `/name extra`
+  那么 输入框只见过 label、进入 prompt 的文本为 skill 块包裹正文且尾部附
+    "extra"，不含 frontmatter，命令行原文绝不作为 prompt 落盘
+
+场景: 展开后光标锚定行尾（2026-09-05 修订：实机测试揭出补全应用经可变字符串
+  旁路改写缓冲、光标留在旧缓冲尾，附加参数插进 skill 块中间且输入栏只渲染尾部
+  完全不可见；修复=补全应用一律走编辑器整体替换原语，光标同操作内锚定）
+  测试:
+    过滤: test_skill_apply_inserts_label_only
+    层级: 单元
+  测试:
+    过滤: test_replace_text_anchors_caret_at_new_tail
+    层级: 单元
+  当 应用 skill 候选插入 label 后继续键入参数
+  那么 插入点在行尾（光标等于缓冲长度），参数落在 label 之后而非框内其他位置
+
+场景: Esc 关菜单不改文本
+  测试:
+    过滤: test_escape_closes_menu_without_text_change
+    层级: 单元
+  当 菜单打开时按 Esc
+  那么 菜单关闭且输入缓冲内容与打开前一致
+
+场景: 未知命令报错可见
+  测试:
+    过滤: test_unknown_slash_command_reports_error
+    层级: 单元
+  当 提交 "/no_such_cmd"
+  那么 界面出现 UnknownCommand 错误提示且该行未作为 prompt 发送
+
+场景: quit exit compact 既有语义不变
+  测试:
+    过滤: test_quit_exit_compact_semantics_unchanged
+    层级: 单元
+  当 分别提交 "/quit"、"/exit"、"/compact"
+  那么 前两者退出交互循环、第三者走宿主压缩路径（066）
+
+场景: 宿主直处理命令入补全源（critical）
+  标签: critical
+  测试:
+    过滤: test_completion_sources_include_host_slash_commands
+    层级: 单元
+  当 以仅含 status/compact 的 dispatcher 注册表装配补全源（2026-08-25 复审修订：
+    /quit、/exit 由宿主路由直处理、从不经过 dispatcher，注册表单源装配使
+    其对一切模糊前缀不可见；2026-09-10 修订：宿主命令改表驱动 + 别名纪律）
+  那么 源内含 /exit、/clear、/mcp 可见条目且各带非空描述、与注册表项去重并存
+  并且 /quit、/reset、/new 隐藏别名不入源
+
+场景: 隐藏别名可路由但不进菜单
+  测试:
+    过滤: test_hidden_slash_aliases_route_but_stay_invisible
+    层级: 单元
+  当 分别提交 "/quit"、"/reset"、"/new"
+  那么 三者照常路由（Quit/Clear/Clear），仅是菜单不广告
+  并且 HOST_SLASH_TABLE 满足可见⟺有描述的表卫生断言
+
+场景: 命令描述单源随注册表
+  测试:
+    过滤: test_command_description_rides_the_menu_entry
+    层级: 单元
+  测试:
+    过滤: test_builtin_entries_carry_descriptions
+    层级: 单元
+  当 以带描述的 dispatcher 条目装配补全源
+  那么 描述进入菜单条目描述列；每个内建都配有非空描述（穷尽 match 编译纪律）
+
+场景: 停手后菜单真实渲染于真机终端
+  测试:
+    过滤: test_pty_completion_menu_renders_live
+    层级: 集成
+  当 真机 pty 中键入 "/cl" 后不再有任何按键（2026-08-25 复审修订：
+    152 防抖曾无唤醒源致停手后菜单永不出现，单元级过滤测试全数漏检；
+    2026-09-10 修订：探针改 /cl→/clear，兼证宿主表条目与描述列渲染，
+    /quit 已为隐藏别名不再可探）
+  那么 屏幕流中出现含 "/clear" 的菜单行与 "fresh conversation" 描述片段
+  并且 不出现 "/quit"
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: control-plane-boundary — 控制面命令不驱动回合
+场景: 宿主命令零回合零上下文（critical）
+  （2026-09-10 修订：实机取证揭出 submit 臂拆解后 Handled 落穿 drive_turn，
+    /effort max、/mcp、/clear 的原文各自落成 user_prompt 并跑满整个
+    provider 回合；修复=outcome 消费分臂，仅 Prompt 路由驱动回合）
+  标签: critical
+  测试:
+    过滤: test_pty_handled_command_never_runs_turn
+    层级: 集成
+  当 真机 pty 中依次提交 "/effort max" 与 "/mcp"
+  那么 两条 host 臂 notice 均渲染、footer 计数停在 turn 0
+  并且 无任何 provider 回合被发起（键缺失环境无 turn failed 面）
+
+场景: Handled 臂不与 Turn 合臂（源码守卫）
+  测试:
+    过滤: test_handled_route_never_reaches_drive_turn
+    层级: 单元
+  当 扫描事件循环 outcome 消费的非测试源码
+  那么 `RouteOutcome::Handled` 与 `RouteOutcome::Turn` 分居两臂
+  并且 `drive_turn` 调用嵌于 Turn 臂之内
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: skill-prompt-expansion — skill 提交期展开（prompt 型语义）
+场景: 展开解析单源注册表（critical）
+  标签: critical
+  测试:
+    过滤: test_skill_expansion_resolve_rules
+    层级: 单元
+  当 对 "/name args" 行按补全源做提交期解析
+  那么 仅 user_invocable 的 skill 命中（opt-out 与未知名与非斜杠行均不命中），
+    命令条目永不走 skill 解析路径
+
+场景: 同名优先级 内建高于 dispatcher 高于 skill
+  测试:
+    过滤: test_skill_line_override_priority_order
+    层级: 单元
+  当 某 skill 与 dispatcher 注册名同名（如 status）且提交 "/status"
+  那么 dispatcher 胜出不展开；未占用的 skill 名才展开（含参数传递）
+
+场景: 提交期展开端到端于真机（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_skill_submission_expands_at_submit
+    层级: 集成
+  当 真机 pty 的受信 fixture 项目中手输 "/pty-probe" 回车（键缺失环境）
+  那么 编辑期屏幕绝无 skill 正文、一个真实回合被发起（turn failed 面）
+  并且 会话 JSONL 的 user_prompt 为 `<skill name="pty-probe">` 展开体，
+    命令行原文绝不作为 prompt 落盘
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: menu-responsive-width — 菜单宽度响应式
+场景: 宽度随帧宽增长且不越界（critical）
+  标签: critical
+  测试:
+    过滤: test_completion_popup_width_responsive
+    层级: 单元
+  当 以 20/40/48/60/100/133/200 列帧宽求弹窗宽度
+  那么 48 列下限与帧宽 3/5 取大、再以帧宽封顶（60→48、100→60、133→79、
+    200→120、窄于 48→帧宽全宽）
+
+场景: 宽终端描述列完整渲染
+  测试:
+    过滤: test_completion_overlay_wide_terminal_shows_description
+    层级: 单元
+  当 120 列终端渲染含长描述的菜单条目
+  那么 "aliases /reset /new" 完整可见（旧 48 列硬编码会截断）
+
+<!-- 来源: shadow-142-m4-tui-input-completion -->
+### Rule: notice-multiline — 通知面多行硬换行
+场景: 多行通知按硬换行分行渲染（2026-09-29 修订新增）
+  测试:
+    过滤: test_notice_multiline_message_renders_one_row_per_line
+    层级: 单元
+  假设 一条 notice 携带含换行的多行文本（如 /experimental 的旗标表）
+  当 渲染该 notice 块
+  那么 每个换行段各占独立行、级别前缀每行同置（2026-09-29c 用户定夺：全有或全无）
+  并且 高度测量行数与绘制行数一致（同拆同源，滚动边界不漂）
+
+<!-- 来源: shadow-151-m4-timeline-merge-tool-visibility -->
+### Rule: single-timeline — 单时间线交织
+
+场景: 工具卡并入时间线（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_cards_render_inside_timeline
+    层级: 单元
+  假设 Model 应用「文本 delta → 工具调用 → 工具结果 → 文本 delta」事件序列
+  当 渲染全屏
+  那么 四类内容按事件顺序出现在同一 content 流且不存在独立工具面板区
+
+场景: 时序交织保序
+  测试:
+    过滤: test_timeline_interleaves_reasoning_and_tools
+    层级: 单元
+  假设 Model 应用「思考 delta → 工具调用 → 工具结果 → 思考 delta → 文本」
+  当 渲染并按行序提取内容标记
+  那么 行序为 思考行 → 工具卡行 → 结果行 → 思考行 → 文本行（与事件序一致）
+
+场景: 独立工具面板删除结构守卫
+  测试:
+    过滤: test_no_separate_tools_pane_structural
+    层级: 守卫
+  假设 render/mod.rs 生产段源码
+  当 扫描 draw() 布局装配
+  那么 不存在 tools 独立高度预算与 tool_lines 固定条渲染形态且布局为六区
+      （2026-09-21 修订注：131 活动行入列后为九区，守卫计数 8→9）
+
+场景: 既有滚动与自动跟随不回归
+  测试:
+    过滤: test_timeline_scroll_and_follow_preserved
+    层级: 单元
+  假设 时间线含超过一屏的混合块（思考/工具/文本）
+  当 滚动到底部再上滚
+  那么 包含工具卡行的整条时间线可达（140 换行估算含工具卡行，尾部可达）
+
+<!-- 来源: shadow-151-m4-timeline-merge-tool-visibility -->
+### Rule: result-tier — 结果按量分级显示
+
+场景: 短输出全显
+  测试:
+    过滤: test_tool_result_short_shows_all_lines
+    层级: 单元
+  假设 工具结果为 3 行文本
+  当 折叠卡渲染
+  那么 3 行全部呈现且无折叠指示
+
+场景: 中等输出首尾折叠
+  测试:
+    过滤: test_tool_result_mid_folds_head_tail
+    层级: 单元
+  假设 工具结果为 20 行文本
+  当 折叠卡渲染
+  那么 呈现首 4 行与尾 4 行且含 `… (+12 行)` 折叠指示
+
+场景: 长输出与 Spilled 摘要
+  测试:
+    过滤: test_tool_result_long_and_spilled_summary
+    层级: 单元
+  假设 工具结果分别为 100 行文本与 Spilled 引用
+  当 折叠卡渲染
+  那么 两者均呈现摘要行 + 溢出/spill 标记，不渲染全量
+
+场景: diff 优先于文本分级
+  测试:
+    过滤: test_diff_preview_takes_precedence
+    层级: 单元
+  假设 结果文本含 unified diff
+  当 折叠卡渲染
+  那么 渲染 diff 预览且不叠加文本分级形态
+
+场景: edit 计数行与 Update 头行（2026-09-01 修订）
+  测试:
+    过滤: test_edit_card_head_and_result_count_row
+    层级: 单元
+  假设 edit 工具调用其结果文本含 `(+1 -0)` 行差计数
+  当 折叠卡渲染
+  那么 头行为 `✓ Update(<path>)` 且结果行为 `Added 1 line`，
+  原始 `edited ...` 模型文本不出现在操作者面
+
+场景: 运行中卡头随活动时钟闪烁（2026-09-14 修订，critical）
+  测试:
+    过滤: test_running_card_marker_blinks_with_activity_clock
+    层级: 单元
+  假设 回合进行中且时间线含回合活跃 pending 卡（live 标记为真、result 尚
+  为 None）
+  当 活动时钟跨过 blink 相位边界（tick 0 → ACTIVITY_BLINK_TICKS）
+  那么 `running_card_marker` 返回的字形在 `●`/`◌` 间翻转且与
+  `activity_glyph` 单源同值；无回合在跑时返回 `None`（卡片保持静态状态符）
+
+场景: 运行中卡头绘制期替换与 wrap 单源不破（2026-09-14 修订）
+  测试:
+    过滤: test_running_card_head_substitutes_blink_glyph_at_draw_time
+    层级: 单元
+  假设 回合活跃 pending 卡 head 行纯文本恒以宽度 1 的 `●` 开头
+  当 styled 绘制期以运行中 marker 渲染两个相位、随后完成该卡
+  那么 head marker 分别呈现 `●`(Cyan)/`◌`(DarkGray) 且与纯文本宽度一致
+  （140/177 wrap 单源不破）；完成卡恒显 `✓` 静态状态符
+
+场景: 运行 marker 随活动行 30s 超限升级同色（2026-09-14 评审修复；2026-09-21
+      比对对象随 131 迁移改读活动行）
+  测试:
+    过滤: test_running_card_marker_matches_activity_row_warn_override
+    层级: 单元
+  假设 回合进行中且活动时钟越过 ACTIVITY_WARN_SECS（30s）
+  当 活动行与卡头各自取色
+  那么 两者同取告警色（wedged turn 信号显在注视点）；阈值内两者同取
+  blink 色——单源同相位含升级臂
+
+场景: 中断遗留 pending 卡不随新回合闪烁（2026-09-14 评审修复）
+  测试:
+    过滤: test_stale_pending_card_stays_static_after_turn_end
+    层级: 单元
+  假设 回合被中断（tool_call 永无 ToolResult）后发起新回合
+  当 回合结束清扫 live 标记后以运行中 marker 渲染该卡
+  那么 卡头保持静态 dim `●` 不参与闪烁；在飞期间该卡头随 blink 时钟取色
+
+场景: 模块指令加载挂 read 卡（2026-09-01 修订）
+  测试:
+    过滤: test_lazy_load_attaches_to_read_card
+    层级: 单元
+  假设 时间线含 read 卡随后到达 LazyInstructionInjected 事件
+  当 事件折入
+  那么 read 卡追加 `⎿ Loaded <path>` 行且无独立 notice；无 read 卡时
+  降级为独立 `Loaded module instructions:` notice（事实不丢）
+
+<!-- 来源: shadow-151-m4-timeline-merge-tool-visibility -->
+### Rule: expand-keybinding — Ctrl-O 展开
+
+场景: Ctrl-O 展开最近卡全量
+  测试:
+    过滤: test_ctrl_o_expands_latest_card
+    层级: 集成
+  假设 时间线含三张折叠卡
+  当 用户以 Ctrl-O 请求展开
+  那么 最近一张卡展开为完整参数与完整结果文本
+
+场景: Ctrl-O 再按折叠
+  测试:
+    过滤: test_ctrl_o_toggles_back
+    层级: 集成
+  当 已展开状态下用户再次以 Ctrl-O 请求
+  那么 该卡折叠回复分级形态
+
+场景: 运行中键位可用
+  测试:
+    过滤: test_ctrl_o_available_during_turn
+    层级: 集成
+  假设 回合进行中（149 实时流已接入）
+  当 用户以 Ctrl-O 请求展开
+  那么 键位生效（中断/退出语义不被抢占，135 键位事件形态）
+
+<!-- 来源: shadow-151-m4-timeline-merge-tool-visibility -->
+### Rule: header-dedup — 模型名单点呈现
+
+场景: header 不再显示模型名（critical）
+  标签: critical
+  测试:
+    过滤: test_header_drops_model_footer_keeps
+    层级: 单元
+  假设 Model 处于一回合后状态（turn 含 deepseek/deepseek-chat）
+  当 渲染 header 行与 footer 行
+  那么 header 不含模型名与 provider 名且 footer 含 deepseek 模型段
+
+场景: 窄宽降级不回归
+  测试:
+    过滤: test_narrow_footer_model_floor_preserved
+    层级: 单元
+  当 以 30 列宽渲染 footer
+  那么 模型裸名与 ctx% 仍呈现（131 硬底保持）
+
+<!-- 来源: shadow-154-m4-footer-ctx-percent-precision -->
+### Rule: percent-precision — 亚 1% 可见与舍入显示
+
+场景: 真实形状亚 1% 使用率不再为零（critical）
+  标签: critical
+  测试:
+    过滤: test_ctx_percent_sub_one_percent_visible
+    层级: 单元
+  当 format_ctx_percent(9_536, 967_000) 计算（用户实测会话形状）
+  那么 返回 1.0% 而非显示为零
+
+场景: 一位小数区中值
+  测试:
+    过滤: test_ctx_percent_decimal_band
+    层级: 单元
+  当 format_ctx_percent(50_000, 967_000) 计算
+  那么 返回 5.2%（5.17% 四舍五入一位小数）
+
+场景: 整数区一位小数（2026-09-10 全带 tenths 修订）
+  测试:
+    过滤: test_ctx_percent_integer_band
+    层级: 单元
+  当 format_ctx_percent(500_000, 967_000) 计算
+  那么 返回 51.7%（51.708% 四舍五入一位小数）
+
+场景: 精确百分之一边界
+  测试:
+    过滤: test_ctx_percent_exact_one_percent_boundary
+    层级: 单元
+  当 format_ctx_percent(9_670, 967_000) 计算
+  那么 返回 1.0%（恰在一位小数带的上边界仍稳定显示）
+
+场景: 零使用率为真零
+  测试:
+    过滤: test_ctx_percent_zero_usage_is_zero
+    层级: 单元
+  当 format_ctx_percent(0, 967_000) 计算
+  那么 返回 0%
+
+场景: 正使用率下限保护
+  测试:
+    过滤: test_ctx_percent_tiny_usage_floor
+    层级: 单元
+  当 format_ctx_percent(500, 967_000) 计算（0.05%，不足一个千分之一档）
+  那么 返回 0.1%（下限封底，正使用率绝不显示为零）
+
+场景: 带边 10.0% 钉死
+  测试:
+    过滤: test_ctx_percent_band_edge_ten_point_zero
+    层级: 单元
+  当 format_ctx_percent(9_999, 100_000) 计算（9.999%）
+  那么 返回 10.0%（连续 tenths 公式的舍入正确性在原分段带边处钉死）
+
+<!-- 来源: shadow-154-m4-footer-ctx-percent-precision -->
+### Rule: percent-edge — 除零/越界与守卫
+
+场景: 零窗口无 panic 且段落不渲染（critical）
+  标签: critical
+  测试:
+    过滤: test_ctx_percent_zero_window_no_panic
+    层级: 单元
+  当 以 window=0 构造 UiStats 并在 120/60/30 列三宽度渲染
+  那么 ctx 段落缺席、返回 None、全程无 panic
+
+场景: 超窗口封顶百分之百
+  测试:
+    过滤: test_ctx_percent_over_window_caps_at_100
+    层级: 单元
+  当 format_ctx_percent(1_100_000, 967_000) 计算（压缩前瞬态越窗）
+  那么 返回 100.0%（全带 tenths 制式下的封顶形态）
+
+场景: footer 渲染集成真实形状
+  测试:
+    过滤: test_footer_renders_decimal_ctx_real_shape
+    层级: 单元
+  假设 UiStats { ctx_used: 9_536, ctx_window: 967_000 } 注入 Model
+  当 render_lines 渲染 footer
+  那么 footer 含 ctx 1.0% 读数（防公式回归的渲染面断言）
+
+场景: 极窄终端标签降级不裁百分号（critical）
+  标签: critical
+  测试:
+    过滤: test_ctx_percent_sub_one_percent_visible
+    层级: 单元
+  当 以宽 20 列与 30 列分别渲染 sub-1%、sub-10% 与越窗三档 usage
+  那么 窄带标签退化为整数百分比或小于 1% 的下限标记、行尾百分号完整可见
+  且无裁剪，亚 1% 正使用率不显示为 0%
+
+场景: 百分比单源结构守卫
+  测试:
+    过滤: test_no_second_ctx_division_structural
+    层级: 守卫
+  假设 crates/shadow-tui/src/render/mod.rs 生产段源码
+  当 扫描百分比计算形态
+  那么 不存在对 ctx_window 的第二处除法形态——checked_div 字面量、裸除法
+  `/ model.stats.ctx_window`、乘百截断 `* 100` 组合均在禁用清单内
+  （stats_spans 经 format_ctx_percent 取值，色阶经 ceil 千分比比较）
+
+场景: 色阶千分比阈值边界
+  测试:
+    过滤: test_ctx_color_thresholds_permille
+    层级: 单元
+  当 分别以 usage 69_900/70_000/70_100/89_900/90_000/90_100 六档构造
+  stats 于 window=100_000 下渲染
+  那么 无色/无色/warn/warn/warn/error——恰 70.0% 无色、恰 90.0% 落 warn、
+  (90.0%,90.1%) 区间即 error 且不受显示舍入影响

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-149-m4-tui-live-event-bus"
 inherits: project
-tags: [m4, review-fix, tui, cli, core-loop, protocol]
+tags: [m4, review-fix, tui, cli, core-loop, protocol, done]
 depends:
   - shadow-146-m4-tui-exit-arms-and-input-source-lifecycle
 estimate: 1d

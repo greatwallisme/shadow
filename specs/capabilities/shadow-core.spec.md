@@ -2865,3 +2865,567 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
     层级: 单元
   当 以 spawn 前锚定的 deadline（10s）收集有限超量命令
   那么 退出码保留（Ok(0)）、截断 marker 盖章、drained 字节不重入 buffer（127 断言原样）
+
+<!-- 来源: shadow-143-m4-turn-boundary-no-hard-ceiling -->
+### Rule: unbounded-loop — 主循环无轮次上限
+
+场景: 超过旧帽值的工具迭代持续执行（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_iterations_unbounded_beyond_legacy_cap
+    层级: 单元
+  假设 脚本化 provider 连续返回超过旧帽值（10）次数的工具调用后返回纯文本
+  当 `run_turn` 运行至终局
+  那么 全部工具调用被执行、无 `tool_iterations_exhausted` 错误事件且以正常文本结束
+
+场景: 生产段无迭代硬帽残留
+  测试:
+    过滤: test_no_tool_iteration_ceiling_artifacts
+    层级: 单元
+  当 对 agent 模块生产代码段做结构检查
+  那么 不存在 `MAX_TOOL_ITERATIONS` 常量、`ToolIterationsExhausted` 变体与
+    `"tool_iterations_exhausted"` 字面量
+
+<!-- 来源: shadow-143-m4-turn-boundary-no-hard-ceiling -->
+### Rule: turn-timeout-opt-in — 整轮超时默认关闭
+
+场景: 默认构造无整轮超时（critical）
+  标签: critical
+  测试:
+    过滤: test_default_agent_loop_has_no_turn_timeout
+    层级: 单元
+  假设 `AgentLoop::new` 默认构造且 provider phase 持续缓慢流式
+  当 检查 `turn_timeout` 并运行超过旧默认时长（2 分钟语义等价物）的 turn
+  那么 `turn_timeout` 为 `None` 且 turn 不被整轮墙钟终止
+
+场景: 显式 opt-in 超时仍生效
+  测试:
+    过滤: test_turn_timeout_covers_tool_execution
+    层级: 单元
+  假设 `with_turn_timeout(100ms)` 且脚本化 provider 每 phase 返回耗时 200ms 的慢工具调用
+  当 运行一个 turn
+  那么 turn 以 `TimedOut` 结束且事件流含错误事件
+
+场景: config 键启用整轮超时
+  测试:
+    过滤: test_agent_turn_timeout_secs_wiring
+    层级: 单元
+  假设 配置 `[agent] turn_timeout_secs = 1`
+  当 CLI 装配点构建 AgentLoop
+  那么 `turn_timeout` 为 `Some(1s)`；未设置该键时为 `None`
+
+场景: config 键非法值启动报错
+  测试:
+    过滤: test_invalid_model_limit_values_rejected
+    层级: 单元
+  假设 配置 `[agent] turn_timeout_secs = "abc"` 或负数
+  当 启动加载配置
+  那么 报错退出且消息含键名，不静默忽略
+
+<!-- 来源: shadow-144-m4-model-limits-configurable -->
+### Rule: capability-defaults — 三家编译期默认表
+
+场景: deepseek 默认窗口与输出
+  测试:
+    过滤: test_deepseek_capability_default_limits
+    层级: 单元
+  当 构造 `ProviderCapability::deepseek()`
+  那么 `context_window` 为 1_000_000 且 `max_output_tokens` 为 384_000
+
+场景: anthropic 默认窗口与输出
+  测试:
+    过滤: test_anthropic_capability_default_limits
+    层级: 单元
+  当 构造 `ProviderCapability::anthropic()`
+  那么 `context_window` 为 1_000_000 且 `max_output_tokens` 为 128_000
+
+场景: openai 默认窗口与输出
+  测试:
+    过滤: test_openai_capability_default_limits
+    层级: 单元
+  当 构造 `ProviderCapability::openai()`
+  那么 `context_window` 为 128_000 且 `max_output_tokens` 为 16_384
+
+<!-- 来源: shadow-144-m4-model-limits-configurable -->
+### Rule: config-override — config 覆盖生效
+
+场景: config 覆盖窗口进入压缩预算（critical）
+  标签: critical
+  测试:
+    过滤: test_config_context_window_overrides_compaction_budget
+    层级: 单元
+  假设 配置 `[provider.deepseek] context_window = 500_000`
+  当 CLI 装配点构建 AgentLoop 并检查 ContextBudget
+  那么 effective_window 与 autocompact_threshold 按 500_000 解析值计算而非 capability 默认
+
+场景: config 设置后 deepseek 下发 max_tokens
+  测试:
+    过滤: test_config_max_output_tokens_reaches_deepseek_wire
+    层级: 单元
+  假设 配置 `[provider.deepseek] max_output_tokens = 65536`
+  当 构建 DeepSeek 请求体
+  那么 请求体 JSON 含 `"max_tokens": 65536`
+
+场景: 未设置时 deepseek/openai 不下发 max_tokens
+  测试:
+    过滤: test_default_omits_max_tokens_wire
+    层级: 单元
+  假设 无 `[provider.*] max_output_tokens` 配置
+  当 分别构建 DeepSeek 与 OpenAI 请求体
+  那么 两请求体均不含 `max_tokens` 键
+
+场景: anthropic 默认用 capability 值
+  测试:
+    过滤: test_anthropic_default_max_tokens_uses_capability
+    层级: 单元
+  假设 无 config 覆盖
+  当 构建 Anthropic 请求体
+  那么 `body["max_tokens"]` 为 128_000（capability 默认），config 覆盖时为覆盖值
+
+场景: 窗口/输出非法值启动报错
+  测试:
+    过滤: test_invalid_model_limit_values_rejected
+    层级: 单元
+  假设 配置 `context_window = 0` 或 `max_output_tokens = -5` 或非整数值
+  当 启动加载配置
+  那么 报错退出且消息含对应键名，不静默忽略
+
+场景: 预算预留随输出上限缩放
+  测试:
+    过滤: test_budget_reserve_follows_max_output
+    层级: 单元
+  假设 分别以 deepseek（384k 输出）与 openai（16_384 输出）的 resolved 值构建
+    ContextBudget
+  当 检查 reservedForSummary 与 autocompact_threshold
+  那么 deepseek 触发 20k 帽（1M 窗 threshold 967_000 不变），openai 128k 窗 threshold
+    为 98_616（reserved = 16_384）
+
+<!-- 来源: shadow-144-m4-model-limits-configurable -->
+### Rule: min-window-floor — 最低窗口硬下限
+
+场景: 低于动态下限的窗口启动报错（critical）
+  标签: critical
+  测试:
+    过滤: test_below_minimum_context_window_rejected
+    层级: 单元
+  假设 配置 `[provider.deepseek] context_window = 10_000`（deepseek 输出 384k，
+    下限 min(20k, 384k) + 13k = 33_000）
+  当 启动加载配置
+  那么 报错退出且消息含实际配置值 10000 与所需下界 33000（floor 算术本体由 core
+    test_minimum_window_floor_rejects_degenerate_budget 钉定）
+
+场景: 共同漏斗单点接门
+  测试:
+    过滤: test_apply_session_limits_enforces_window_floor
+    层级: 单元
+  假设 四 CLI 模式共用的 `apply_session_limits` 漏斗收到 degenerate resolved 对
+    （window 10_000，输出取 capability 默认 384k，下限 33_000）
+  当 应用会话 limits
+  那么 返回 `UnsupportedWindowError` 且 floor 为 33_000；healthy 对（128_000）正常
+    应用并落窗
+
+场景: 窗口/输出 builder 顺序无关
+  测试:
+    过滤: test_budget_builders_commute_on_resolved_pair
+    层级: 单元
+  假设 同一 loop 分别以 output-first 与 window-first 两种顺序应用覆盖
+  当 检查 manager 预算与已装 compactor
+  那么 两序终态同为 resolved 对（reserve 随输出覆盖缩、window 一致）；仅设 output
+    不设 window 时 manager 预算仍随覆盖缩（capability 半边残留禁绝）
+
+<!-- 来源: shadow-144-m4-model-limits-configurable -->
+### Rule: single-source — 解析链单源
+
+场景: AgentLoop 与 Compactor 同源同窗
+  测试:
+    过滤: test_loop_and_compactor_share_resolved_window
+    层级: 单元
+  假设 同一 resolved 窗口值分别构建 AgentLoop 与 Compactor
+  当 检查两者内部 budget
+  那么 effective_window 一致且等于 resolved 值
+
+场景: 结构守卫禁窗口常量直引
+  测试:
+    过滤: test_resolved_window_single_source_guard
+    层级: 单元
+  当 对 context/compaction/agent 生产代码段做结构检查
+  那么 不存在 `DEFAULT_CONTEXT_WINDOW` 常量与独立窗口字面量（字面量仅存于
+    shadow-provider capability 表）
+
+<!-- 来源: shadow-144-m4-model-limits-configurable -->
+### Rule: sample-doc — 样例同步
+
+场景: 样例字节镜像守卫保持绿
+  测试:
+    过滤: test_shadow_toml_example_is_byte_mirror_of_sample
+    层级: 单元
+  当 修改 SAMPLE_CONFIG 后再生成 shadow.toml.example
+  那么 include_str! 字节镜像断言通过且样例含两新键的使用者视角注释
+
+<!-- 来源: shadow-147-m4-session-limits-resolution-chain-assembly -->
+### Rule: assembly-window-plumbing — resolved 窗口贯通压缩驱动
+
+场景: 装配后 manager 与 auto-compactor 同窗（critical）
+  标签: critical
+  测试:
+    过滤: test_wire_runtime_shares_resolved_window
+    层级: 单元
+  假设 以 resolved 窗口 500000 走 wire_runtime_capabilities 生产装配
+  当 检查返回 loop 的 manager 预算与其内置 auto-compactor 预算
+  那么 两者 context_window 均为 500000 且 autocompact_threshold 按 500000 推导
+
+场景: config 覆盖经生产链到达自动压缩阈值
+  测试:
+    过滤: test_config_override_reaches_auto_compact_threshold
+    层级: 单元
+  假设 配置 `[provider.deepseek] context_window = 500000` 并走完整 CLI 装配链
+  当 构造完成后检查 auto-compactor 预算
+  那么 阈值为 467000（500000 - 20000 - 13000）而非 128000 基线的 95000
+
+场景: core 生产段零窗口字面量（守卫扩面）
+  测试:
+    过滤: test_no_window_literal_in_core_production
+    层级: 单元
+  当 扫描 shadow-core 全 crate 非测试源码
+  那么 不存在 DEFAULT_CONTEXT_WINDOW 名与 128_000/128000 窗口字面量
+
+<!-- 来源: shadow-147-m4-session-limits-resolution-chain-assembly -->
+### Rule: sdk-limits-parity — SDK 注入面与 CLI 同权
+
+场景: SDK harness 应用三键 limits（critical）
+  标签: critical
+  测试:
+    过滤: test_sdk_harness_applies_session_limits
+    层级: 单元
+  假设 以含 turn_timeout=1s、context_window=500000、max_output_tokens=4096 的
+    limits 构造 harness
+  当 检查内部 loop 的 turn_timeout/context_window 与外发请求 max_tokens
+  那么 三值与 limits 一致
+
+场景: 解析辅助单源下沉共享层
+  测试:
+    过滤: test_session_limits_resolver_lives_in_shared_layer
+    层级: 单元
+  当 对 cli 与 sdk 的装配调用链做结构检查
+  那么 两装配点引用同一解析函数（cli 内不再持有私有解析副本）
+
+场景: provider.default 经单方法解析（结构守卫）
+  测试:
+    过滤: test_provider_default_resolution_single_method
+    层级: 单元
+  假设 配置含键 "provider.default" 且值为 "deepseek"
+  当 对 cli 生产代码段做结构检查
+  那么 不存在 get_str("provider.default") 直调形态且经 Config::default_provider() 解析
+
+<!-- 来源: shadow-147-m4-session-limits-resolution-chain-assembly -->
+### Rule: guard-production-path — 守卫取证必经生产装配
+
+场景: share-window 守卫改走生产装配函数
+  测试:
+    过滤: test_share_window_guard_uses_production_assembly
+    层级: 单元
+  当 对 share-window 守卫测试源做结构检查
+  那么 其构造路径包含 wire_runtime_capabilities 调用而非裸 AgentLoop::new 绕行
+
+<!-- 来源: shadow-148-m4-subagent-boundary-inheritance -->
+### Rule: child-boundary-inheritance — child 边界参数继承族
+
+<!-- lint-ack: error-path — 超时场景本身即失败路径 -->
+
+场景: child 继承 resolved 窗口与压缩驱动（critical）
+  标签: critical
+  测试:
+    过滤: test_child_loop_inherits_resolved_window_and_compactor
+    层级: 单元
+  假设 父装配链以 resolved 窗口 500000 与同参 compactor 构造 SubagentRuntime
+  当 驱动一个 child 任务并检查其内部 loop
+  那么 child 的 context_window 为 500000 且装有同参 auto-compactor
+
+场景: child 继承 opt-in 整轮超时
+  测试:
+    过滤: test_child_loop_inherits_turn_timeout
+    层级: 单元
+  假设 父会话显式启用 turn_timeout=1s 且脚本化 provider 每 phase 耗时超限
+  当 child 运行
+  那么 child 以 TimedOut 结束而非无限执行
+
+场景: child 继承输出上限覆盖
+  测试:
+    过滤: test_child_loop_inherits_max_output_tokens
+    层级: 单元
+  假设 limits 的 max_output_tokens 为 Some(4096)
+  当 child 发起 provider 请求
+  那么 请求 max_tokens 为 4096
+
+场景: 裸构造无边界形态禁绝（结构守卫）
+  测试:
+    过滤: test_subagent_child_bare_construction_guard
+    层级: 单元
+  当 对 subagent 生产段做结构检查
+  那么 child loop 构造全部经过单一继承路径（不存在未经边界参数应用的裸 AgentLoop::new 形态）
+
+<!-- 来源: shadow-148-m4-subagent-boundary-inheritance -->
+### Rule: soft-completion-discrimination — 软完成判别与终止
+
+场景: 软完成后终止驱动不耗尽剩余轮次（critical）
+  标签: critical
+  测试:
+    过滤: test_soft_completion_stops_turn_driving
+    层级: 单元
+  假设 max_turns=3 且 tool-only child 在第 1 轮产出工具结果后安静收工
+  当 委派运行
+  那么 provider 恰被请求 2 次（1 工具轮 + 1 收工相）且父可见产物为聚合工具结果
+
+场景: 零产物空响应仍为失败
+  测试:
+    过滤: test_zero_product_empty_response_fails_delegation
+    层级: 单元
+  假设 child 首个 phase 即返回无文本无工具调用的空响应
+  当 委派运行
+  那么 返回 SubagentError::Failed 且事件流含错误事件
+
+场景: 聚合产物不含失败占位
+  测试:
+    过滤: test_aggregation_excludes_failure_placeholder
+    层级: 单元
+  假设 child 经历一次失败态（历史含 "[assistant error:" 占位）后以工具结果收工
+  当 软完成聚合
+  那么 父可见产物不含该占位文本
+
+<!-- 来源: shadow-148-m4-subagent-boundary-inheritance -->
+### Rule: spec-text-consistency — 合约文本与实现一致
+
+场景: spec 099 决策列表无耗尽残留（结构守卫）
+  测试:
+    过滤: test_spec_099_exhaustion_residue_removed
+    层级: 单元
+  当 对 spec 099 源做结构检查
+  那么 已定决策段不存在 ToolIterationsExhausted 注入断言
+
+<!-- 来源: shadow-150-m4-token-usage-truthfulness -->
+### Rule: provider-usage-chain — 真值全链接线
+
+场景: Usage chunk 携带输出 token（critical）
+  标签: critical
+  测试:
+    过滤: test_usage_chunk_carries_completion_tokens
+    层级: 单元
+  假设 deepseek/openai/anthropic 三适配器的 usage 帧样例
+  当 解析为 ProviderChunk::Usage
+  那么 三家的 completion_tokens 均为帧内真实输出计量而非 0
+
+场景: TurnUsage 事件发射与诊断记录同点
+  测试:
+    过滤: test_turn_usage_event_emitted_with_diagnostics_record
+    层级: 单元
+  当 驱动一回合收到 Usage chunk
+  那么 事件流含 TurnUsage 事件（三字段与 Usage chunk 相等）且 diagnostics
+  记录同回合各一次、数值一致
+
+场景: 事件 schema 版本登记
+  测试:
+    过滤: test_versioning_registers_turn_usage_event
+    层级: 单元
+  当 读取会话 schema 版本常量与 TurnUsage serde 序列化形态
+  那么 TurnUsage 以 snake_case 事件种类 roundtrip 且 core 侧版本断言与
+  live 常量一致（起草时 v4；此后 169 占 v5、155 占 v6，现断言
+  CURRENT_SESSION_VERSION=6——v6 头由新写入端产生，旧读取端以
+  VersionTooNew 拒绝）
+
+<!-- 来源: shadow-150-m4-token-usage-truthfulness -->
+### Rule: gateway-fallback — 输入侧零值根因修复
+
+场景: OpenAI 兼容网关形状 fallback（critical）
+  标签: critical
+  测试:
+    过滤: test_deepseek_usage_falls_back_to_prompt_tokens
+    层级: 单元
+  假设 usage 帧仅含 prompt_tokens=2000 与 completion_tokens=500（无 DeepSeek
+  专有双字段）
+  当 deepseek_usage 解析该帧
+  那么 hit=0、miss=2000、completion=500——tokens_in 不再恒 0
+
+场景: 网关 cached_tokens 命中真值（critical）
+  标签: critical
+  测试:
+    过滤: test_deepseek_usage_reads_gateway_cached_tokens
+    层级: 单元
+  假设 usage 帧含 prompt_tokens=4771 与
+    prompt_tokens_details.cached_tokens=4096（火山方舟网关真实形状，无 DeepSeek
+    专有双字段）
+  当 deepseek_usage 解析该帧
+  那么 hit=4096、miss=675、completion 为帧内真实输出计量——session 日志
+    prompt_cache_hit_tokens 与 footer hit N% 不再恒 0/缺席
+
+场景: DeepSeek 原生形状优先
+  测试:
+    过滤: test_deepseek_native_fields_take_precedence
+    层级: 单元
+  假设 usage 帧同时含专有双字段（7/3）与 prompt_tokens（及 OpenAI 形态
+    cached_tokens=999 干扰项）
+  当 deepseek_usage 解析该帧
+  那么 hit=7、miss=3（专有字段优先，prompt_tokens 与 cached_tokens 均不参与）
+
+场景: 双缺席边界维持零
+  测试:
+    过滤: test_usage_all_absent_stays_zero
+    层级: 单元
+  假设 usage 帧既无专有双字段也无 prompt_tokens
+  当 deepseek_usage 解析该帧
+  那么 三值均为 0 且不 panic
+
+<!-- 来源: shadow-150-m4-token-usage-truthfulness -->
+### Rule: footer-live-truth — footer 真值实时
+
+场景: footer 数值来自事件累计（critical）
+  标签: critical
+  测试:
+    过滤: test_footer_tokens_from_turn_usage_events
+    层级: 单元
+  假设 Model 依序应用两个回合的 TurnUsage 事件（in 12k/out 3.4k 与 in 2k/out 1k）
+  当 渲染 footer
+  那么 显示 ↑14.0k ↓4.4k（累计真值，k 制一位小数）
+
+场景: 流式期间实时更新
+  测试:
+    过滤: test_tokens_update_during_turn_stream
+    层级: 集成
+  当 149 事件总线上 TurnUsage 事件于回合中到达
+  那么 footer 的 tokens 数值随事件立即变化，不等待回合结束
+
+场景: 估算路径删除结构守卫
+  测试:
+    过滤: test_no_token_estimation_in_stats_path_structural
+    层级: 守卫
+  假设 interactive.rs 与 render/mod.rs 生产段源码
+  当 扫描 tokens 统计路径
+  那么 不存在 estimate_tokens 调用于统计装配处（估算仅容留压缩驱动）
+
+场景: footer 单位制式
+  测试:
+    过滤: test_fmt_tokens_threshold_format
+    层级: 单元
+  当 fmt_tokens 分别格式化 999 与 1000 与 12345 与 3400
+  那么 输出 999 / 1.0k / 12.3k / 3.4k
+
+<!-- 来源: shadow-153-m4-permission-ask-approval-gate -->
+### Rule: ask-suspension — Ask 挂起与裁决
+
+场景: Ask 判定挂起工具调用（critical）
+  标签: critical
+  测试:
+    过滤: test_ask_suspends_tool_until_decision
+    层级: 单元
+  假设 bash 调用被 execpolicy 判为 Ask 且审批回调未决
+  当 工具执行启动
+  那么 工具 future 未完成、PermissionRequest 事件已发出且目标命令未运行
+
+场景: allow 放行执行
+  测试:
+    过滤: test_allow_resumes_execution
+    层级: 单元
+  当 挂起中的审批回调返回 Allow
+  那么 命令执行继续且 PermissionGranted 事件发出
+
+场景: deny 以权限错误收场
+  测试:
+    过滤: test_deny_fails_with_permission_required
+    层级: 单元
+  当 挂起中的审批回调返回 Deny
+  那么 工具以 PermissionRequired 失败（错误形态与现 Ask 行为一致）且
+  PermissionDenied 事件发出
+
+场景: 取消以 deny 收场不泄漏
+  测试:
+    过滤: test_cancel_settles_gate_as_deny
+    层级: 单元
+  假设 审批门挂起中
+  当 回合取消信号到达
+  那么 门以 deny 收场、无挂起 future 泄漏且 PermissionDenied 事件照常发出
+
+<!-- 来源: shadow-153-m4-permission-ask-approval-gate -->
+### Rule: approval-dialog — TUI 审批框
+
+（169 二轮将弹窗真源改为 gate park 驱动：审批视图由 park 临界区发出的
+Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器随该重构对齐
+169 落地测试族，被测行为承诺不变。）
+
+场景: 审批框实时可见（critical）
+  标签: critical
+  测试:
+    过滤: test_approval_view_renders_from_park_signal_injection
+    层级: 集成
+  假设 回合进行中一个 Ask 判定触发（169 gate park 发出 Opened 信号）
+  当 读取渲染模型
+  那么 审批框呈现工具名与待审批命令文本且回合未终局
+
+场景: 裁决键位驱动门裁决
+  测试:
+    过滤: test_approval_view_selection_highlight
+    层级: 集成
+  假设 审批框呈现中
+  当 分别以 y 与 n 与 Esc 触发
+  那么 三者分别裁决 allow 与 deny 与 deny 且框消失
+
+场景: Ctrl-C 只取消此请求不裁决回合
+  测试:
+    过滤: test_ctrl_c_cancels_request_not_turn
+    层级: 集成
+  当 审批框呈现中用户以 Ctrl-C 中断
+  那么 该审批请求以 deny 收场且回合继续（非整体中断退出）
+
+<!-- 来源: shadow-153-m4-permission-ask-approval-gate -->
+### Rule: ask-headless-default — headless 缺省 Deny
+
+场景: SDK 缺省 Deny 立即失败
+  测试:
+    过滤: test_sdk_default_approval_denies_immediately
+    层级: 单元
+  假设 AgentHarness 未注入审批回调
+  当 Ask 判定的工具调用执行
+  那么 立即以 PermissionRequired 失败（无等待）且 PermissionDenied 事件发出
+
+场景: run 一次性模式缺省 Deny
+  测试:
+    过滤: test_run_mode_default_approval_denies
+    层级: 单元
+  假设 shadow run（非交互）装配
+  当 Ask 判定的工具调用执行
+  那么 行为与现状一致（立即失败，run 输出含权限拒绝错误）
+
+场景: 自定义审批回调生效
+  测试:
+    过滤: test_custom_approval_callback_drives_gate
+    层级: 单元
+  假设 SDK 注入程序化审批回调（首问 Allow）
+  当 Ask 判定的工具调用执行
+  那么 门以回调裁决收场（allow 路径走通）
+
+<!-- 来源: shadow-153-m4-permission-ask-approval-gate -->
+### Rule: decision-events — 裁决事件链
+
+场景: 事件顺序与字段
+  测试:
+    过滤: test_permission_event_chain_order
+    层级: 单元
+  当 一次 Ask→deny 全程
+  那么 事件序为 PermissionRequest 在前、PermissionDenied 在后且字段值
+  与判定/工具一致
+
+场景: PermissionGranted schema 登记
+  测试:
+    过滤: test_versioning_registers_permission_granted
+    层级: 单元
+  当 读取会话 schema versioning 登记
+  那么 PermissionGranted 以新增事件种类字面量登记且旧读取端跳过不报错
+
+场景: 审批框文本按数据呈现
+  测试:
+    过滤: test_approval_dialog_renders_text_as_data
+    层级: 单元
+  假设 待审批命令文本注入审批框
+  当 审批框渲染
+  那么 命令文本逐字呈现为数据且无重复运行行（033 数据边界语义保持）
+    （[153 修订 2026-10-06 批4c1，第三方复审 tui TU-9] 原场景「经 sanitize 投影」与
+    原测试名 test_dialog_text_sanitized 均名不副实：TUI 层从不清洗——单行/数据边界
+    保证在事件源（core 发射前展平控制字符）强制，测试钉的是逐字呈现+无重复）

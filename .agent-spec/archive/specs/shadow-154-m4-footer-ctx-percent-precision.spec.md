@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-154-m4-footer-ctx-percent-precision"
 inherits: project
-tags: [m4, review-fix, tui]
+tags: [m4, review-fix, tui, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-144-m4-model-limits-configurable
