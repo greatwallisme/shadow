@@ -816,3 +816,1084 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
   假设 session-memory 压缩失败
   当 处理
   那么 回退全量压缩且无异常中断
+
+<!-- 来源: shadow-035-m1r3-permission-security -->
+### Rule: git-pattern-anchoring — git 白名单锚定
+
+场景: 破坏性 git 子命令被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_git_destructive_subcommand_not_allowed
+    层级: 单元
+  假设 未显式配置任何规则
+  当 依次发起 `git stash clear`、`git branch -D main`、`git tag -d v1`、`git remote remove origin`
+  那么 四个命令的决策均为 `ask` 或 `deny`，绝不等于 `allow`
+
+场景: 只读 git 子命令仍放行
+  测试:
+    过滤: test_git_readonly_subcommands_allowed
+    层级: 单元
+  假设 未显式配置任何规则
+  当 发起 `git status`、`git log --oneline`、`git diff HEAD~1`、`git show HEAD`
+  那么 四个命令的决策均为 `allow`
+
+场景: 无参数 git 命令不被误伤
+  测试:
+    过滤: test_git_bare_command_not_misclassified
+    层级: 单元
+  当 发起 `git branch`、`git tag`
+  那么 决策不为 `deny` 且分类不为 `dangerous`
+
+<!-- 来源: shadow-035-m1r3-permission-security -->
+### Rule: permission-events — 权限决策事件
+
+场景: ask 决策产生 permission_request 事件（critical）
+  标签: critical
+  测试:
+    过滤: test_ask_decision_emits_permission_request_event
+    层级: 集成
+  假设 会话事件流为空
+  当 bash 工具对一条命令返回 `ask` 决策
+  那么 事件流出现一条 `PermissionRequest` 事件且携带工具名与决策值
+
+场景: deny 决策产生 permission_denied 事件
+  测试:
+    过滤: test_deny_decision_emits_permission_denied_event
+    层级: 集成
+  当 bash 工具对一条命令返回 `deny` 决策
+  那么 事件流出现一条 `PermissionDenied` 事件
+
+场景: 放行决策不产生权限事件
+  测试:
+    过滤: test_allowed_decision_emits_no_permission_event
+    层级: 集成
+  当 bash 工具对一条命令返回 `allow` 决策
+  那么 事件流不出现任何权限决策事件
+
+<!-- 来源: shadow-035-m1r3-permission-security -->
+### Rule: permission-mode-consumed — permissions.mode 消费
+
+场景: mode=never 自动拦截 would-ask（critical）
+  标签: critical
+  测试:
+    过滤: test_permission_mode_never_blocks_would_ask
+    层级: 集成
+  假设 配置 `[permissions] mode = "never"`
+  当 经 `permission_model` 装配后发起一条本应 `ask` 的命令
+  那么 该命令被拦截为 `deny` 且产生 `PermissionDenied` 事件
+
+场景: mode=allow 直接放行
+  测试:
+    过滤: test_permission_mode_allow_passes
+    层级: 集成
+  假设 配置 `[permissions] mode = "allow"`
+  当 经 `permission_model` 装配后发起一条本应 `ask` 的命令
+  那么 该命令被放行且工具执行
+
+场景: 默认 mode 为 ask
+  测试:
+    过滤: test_permission_mode_default_ask
+    层级: 集成
+  假设 无任何 permissions 配置
+  当 经 `permission_model` 装配后发起一条未分类命令
+  那么 决策为 `ask` 且产生 `PermissionRequest` 事件
+
+<!-- 来源: shadow-035-m1r3-permission-security -->
+### Rule: bash-platform-portability — bash 工具平台适配
+
+场景: 非 unix 平台明确报错
+  测试:
+    过滤: test_bash_tool_reports_unsupported_without_sh
+    层级: 单元
+  假设 运行平台非 unix（cfg 分支）
+  当 调用 bash 工具
+  那么 返回明确的不支持错误且不尝试执行 `sh`
+
+<!-- 来源: shadow-038-m1r3-core-loop-semantics -->
+### Rule: turn-timeout-covers-tools — 超时覆盖整轮
+
+场景: 工具执行计入 turn 超时（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_timeout_covers_tool_execution
+    层级: 单元
+  假设 turn_timeout 为 100ms 且脚本化 provider 每 phase 立即返回一个耗时 200ms 的慢工具调用
+  当 运行一个 turn
+  那么 turn 在 100ms 内以 `TimedOut` 结束且事件流含错误事件
+
+场景: 单次 phase 超时兜底保留
+  测试:
+    过滤: test_phase_timeout_still_applies
+    层级: 单元
+  假设 turn_timeout 为 1s 且 provider phase 挂起超过 stream_idle
+  当 运行一个 turn
+  那么 turn 以 `TimedOut` 结束
+
+<!-- 来源: shadow-038-m1r3-core-loop-semantics -->
+### Rule: unbounded-tool-iterations — 工具迭代无轮次上限
+
+场景: 超过旧帽值的工具迭代持续执行（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_iterations_unbounded_beyond_legacy_cap
+    层级: 单元
+  假设 脚本化 provider 连续返回超过旧帽值（10）次数的工具调用后返回纯文本
+  当 运行一个 turn
+  那么 全部工具调用被执行且 turn 以正常文本结束，不出现耗尽终止事件
+
+场景: 正常文本结束不受影响
+  测试:
+    过滤: test_text_turn_terminates_normally
+    层级: 单元
+  假设 脚本化 provider 首次 phase 即返回纯文本
+  当 运行一个 turn
+  那么 turn 正常结束且不出现耗尽错误事件
+
+<!-- 来源: shadow-038-m1r3-core-loop-semantics -->
+### Rule: event-seq-single-source — seq 单源分配
+
+场景: 全部事件经单源构造器分配 seq
+  测试:
+    过滤: test_event_seq_single_source
+    层级: 单元
+  假设 一个 turn 产生 TurnStarted、TextDelta、ToolResult 混合事件
+  当 检查事件流
+  那么 每个事件的 seq 严格等于前一个 seq 加一且无跳号
+
+场景: 子代理事件重标后 seq 连续
+  测试:
+    过滤: test_drained_subagent_events_seq_contiguous
+    层级: 单元
+  假设 子代理 drain 出的事件已带旧 seq 与旧 turn_id
+  当 汇入父 turn 事件流
+  那么 重标后所有事件的 turn_id 为父 turn 且 seq 与父流连续
+
+<!-- 来源: shadow-039-m1r3-cache-prefix-wiring -->
+### Rule: context-manager-wired — AgentLoop 经 ContextManager 构建前缀
+
+场景: 请求经 ContextManager 单源构建（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_loop_uses_context_manager_wire_prefix
+    层级: 集成
+  假设 AgentLoop 已装配 ContextManager
+  当 运行一个 turn 并检查请求构建路径
+  那么 schema 字节与消息前缀均来自 `ContextManager` 且 agent/mod.rs 无独立重建
+
+场景: schema 会话内缓存生效
+  测试:
+    过滤: test_schema_cache_hit_no_rebuild
+    层级: 单元
+  假设 同一 toolset 下连续两轮请求
+  当 比较两轮的 schema 序列化调用次数
+  那么 第二次调用命中缓存不重新序列化
+
+场景: 工具集变化使缓存失效
+  测试:
+    过滤: test_schema_cache_invalidates_on_toolset_change
+    层级: 单元
+  假设 注册新工具改变 toolset
+  当 请求 schema
+  那么 返回新的 schema 字节且前缀随之变化
+<!-- 2026-10-06 批4b CTX-10 随迁注：上两场景判别机制改绑 `tool_schema` 缓存字节面
+（「前缀随之变化」= 请求前缀面，由 prefix-stability 规则的请求捕获场景承载）；
+原经 `ContextManager::wire_prefix` 的对比随该死面退役（测试选择器名不变）。
+「wire prefix」措辞的三场景（跨轮稳定 / fingerprint 一致 / 单源构建）已于
+005 修订 CTX-3 改绑真实请求面，测试本体不再消费 wire_prefix。-->
+
+<!-- 来源: shadow-039-m1r3-cache-prefix-wiring -->
+### Rule: prefix-stable-across-turns — 前缀跨轮稳定
+
+场景: wire prefix 跨轮字节稳定
+  测试:
+    过滤: test_wire_prefix_stable_across_turns
+    层级: 集成
+  假设 同一会话连续两轮无任何变化
+  当 比较两轮的 wire prefix 与指纹
+  那么 字节完全相同
+
+场景: fingerprint 与 wire prefix 一致
+  测试:
+    过滤: test_fingerprint_matches_wire_prefix
+    层级: 集成
+  假设 一轮请求完成
+  当 比较 prefix_fingerprint 与 wire_prefix 的哈希
+  那么 指纹与 wire_prefix 内容一致且经同一实现计算
+
+<!-- 来源: shadow-039-m1r3-cache-prefix-wiring -->
+### Rule: message-immutability-enforced — 消息不可变生效
+
+场景: 发送后 assistant 消息不可变
+  测试:
+    过滤: test_sent_assistant_message_immutable_in_loop
+    层级: 集成
+  假设 一轮已把 assistant 消息标记为已发送
+  当 尝试修改该消息
+  那么 返回 `SentMessageImmutable` 错误且内容不变
+
+<!-- 来源: shadow-040-m1r3-test-hygiene -->
+### Rule: meaningful-assertions — 断言真实有效
+
+场景: 子代理事件重标断言有效（critical）
+  标签: critical
+  测试:
+    过滤: test_drained_event_turn_id_retagged
+    层级: 单元
+  假设 子代理 drain 事件原 turn_id 为 `child`
+  当 汇入父 turn（turn_id 为 `turn-1`）事件流
+  那么 每个事件被断言 turn_id 等于 `turn-1`，事件自身取值不再参与断言
+
+<!-- 来源: shadow-040-m1r3-test-hygiene -->
+### Rule: temp-cleanup — 测试临时目录自动清理
+
+场景: 测试目录经 guard 清理
+  测试:
+    过滤: test_temp_dir_guard_cleans_on_drop
+    层级: 单元
+  假设 经 guard 创建临时目录并写入文件
+  当 guard 被 drop（含 panic unwind）
+  那么 目录与文件被删除且不留残留
+
+场景: 全部测试 temp 目录经 guard 创建
+  测试:
+    过滤: test_no_unguarded_temp_dir_in_tests
+    层级: 单元
+  假设 shadow-core 测试模块存在若干 `temp_dir()` 调用
+  当 扫描这些调用的清理机制
+  那么 每处创建均伴随 Drop guard 或等价清理机制
+
+<!-- 来源: shadow-040-m1r3-test-hygiene -->
+### Rule: task-store-resilience — 会话任务库数据韧性（[2026-09-24 质询修订] 原 todo.json 韧性规则随 174 工具族修订迁移）
+
+场景: 损坏任务库边界读不覆盖（critical）
+  标签: critical
+  测试:
+    过滤: test_task_store_corrupt_read_never_writes
+    层级: 单元
+  假设 会话伴生库文件内容为非法 JSON
+  当 提醒边界纯读路径读取
+  那么 按空库处理且文件字节零改动
+
+场景: 合法任务库正常读写
+  测试:
+    过滤: test_task_store_valid_json_roundtrip
+    层级: 单元
+  假设 任务库含两条任务
+  当 读取后新增一条再写回
+  那么 文件含三条任务且原两条内容不变
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: sandbox-boundary-everywhere — 沙箱边界覆盖全部文件工具
+
+场景: 越界 grep 被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_grep_blocks_out_of_sandbox_path
+    层级: 集成
+  假设 配置了隔离沙箱（bwrap/container 模式）
+  当 通过 grep/glob/ls/edit/write/apply_patch 访问边界外路径 `../../etc/shadow` 且目标路径未经 `ctx.sandbox.check_path` 校验放行
+  那么 工具返回边界错误且不触达该路径
+
+场景: 边界内文件工具正常
+  测试:
+    过滤: test_file_tools_work_inside_sandbox
+    层级: 集成
+  当 通过 grep/edit/write 访问边界内路径，且 bash 命令经 `sandbox.exec` 在边界内执行
+  那么 工具正常执行
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: blocking-io-off-async — 阻塞 IO 不占异步线程
+
+场景: 阻塞读可被超时抢占（critical）
+  标签: critical
+  测试:
+    过滤: test_blocking_read_preempted_by_timeout
+    层级: 集成
+  假设 存在阻塞式读取目标（FIFO 或慢文件）
+  当 调用 read 工具且工具超时设置为短值
+  那么 超时生效返回 `tool timed out` 且 tokio worker 未被占用
+
+场景: 常规读延迟不劣化
+  测试:
+    过滤: test_normal_read_latency_unchanged
+    层级: 单元
+  当 读取小文件
+  那么 返回内容且无额外显著延迟
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: child-process-cleanup — 超时终止子进程
+
+场景: bash 超时后子进程被终止（critical）
+  标签: critical
+  测试:
+    过滤: test_bash_timeout_kills_child
+    层级: 集成
+  假设 调用 bash 执行 `sleep 3600` 且工具超时为 200ms
+  当 超时触发
+  那么 返回 `tool timed out` 且 `sh`/`sleep` 进程不再存活
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: spill-path-safe — spill 路径防穿越
+
+场景: 恶意 call_id 不逃逸 spill 目录（critical）
+  标签: critical
+  测试:
+    过滤: test_spill_path_blocks_traversal_call_id
+    层级: 单元
+  假设 provider 返回 tool_call id 为 `../../var/tmp/x`
+  当 结果超限触发 spill
+  那么 spill 文件位于 spill_dir 内且不写 `spill_dir/../../var/tmp/x.result.txt`
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: bounded-concurrency — 并行准入有界
+
+场景: 大量并行调用不无限扇出（critical）
+  标签: critical
+  测试:
+    过滤: test_parallel_gate_respects_semaphore_limit
+    层级: 集成
+  假设 provider 单批发出 200 个只读工具调用
+  当 执行该批
+  那么 并发任务数不超过上限（≤8）且全部完成
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: batch-order-preserved — 混合批次保序
+
+场景: 写读依赖同批可见（critical）
+  标签: critical
+  测试:
+    过滤: test_write_then_read_same_batch_consistent
+    层级: 集成
+  假设 单条 assistant 消息含 [write X, read X] 且 `original_order` 已声明
+  当 执行该批
+  那么 read 工具结果反映 write 之后的内容（非旧内容）
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: serialized-panic-guard — 串行工具 panic 不拖垮整轮
+
+场景: 状态变更工具 panic 回填错误
+  测试:
+    过滤: test_serialized_tool_panic_backfills_error
+    层级: 集成
+  假设 一个状态变更工具实现 panic
+  当 执行该批
+  那么 该工具结果回填 `tool panicked` 且整轮继续
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: aggregate-budget-counts-spilled — 聚合预算计入 spill
+
+场景: 全 spill 结果仍触发聚合降级（critical）
+  标签: critical
+  测试:
+    过滤: test_aggregate_budget_counts_spilled_results
+    层级: 集成
+  假设 5 个工具各返回 60K 结果（单结果限制 50K，全 spill）
+  当 执行该批并应用聚合预算
+  那么 聚合累计计入 spill 大小且超出 200K 时降级
+
+<!-- 来源: shadow-043-m1r4-tool-pipeline -->
+### Rule: task-store-atomic-write — 会话任务库原子写（[2026-09-24 质询修订] 原 TodoTool 原子写规则随 174 工具族修订迁移到 TaskStore）
+
+场景: 损坏任务库可被写侧重建
+  测试:
+    过滤: test_task_store_rebuilds_corrupt_file
+    层级: 单元
+  假设 会话伴生库文件内容为非法 JSON
+  当 调用 TaskCreate
+  那么 文件被原子重建为含新任务的合法 JSON（腐损内容按空库起步，不保留坏数据）
+
+场景: 崩溃不残留截断文件
+  测试:
+    过滤: test_task_store_write_is_atomic
+    层级: 单元
+  当 写入任务库
+  那么 目标路径要么是旧完整内容要么是新完整内容（无中间截断态）且无 .tmp 残留
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: freeze-after-tool-results — 工具结果回填后才冻结
+
+场景: 整轮超时后对话可恢复（critical）
+  标签: critical
+  测试:
+    过滤: test_timeout_mid_execute_leaves_recoverable_store
+    层级: 集成
+  假设 整轮超时在 `mark_sent()` 后的工具执行中途触发
+  当 检查 MessageStore 状态
+  那么 不存在"冻结 assistant_tool_calls 且零 tool 消息"状态，或存在重建路径使下轮请求合法
+
+场景: 已发送 assistant 消息不可变
+  测试:
+    过滤: test_sent_assistant_immutable_after_mark_sent
+    层级: 单元
+  当 对已 mark_sent 的 assistant 消息调用 try_mutate
+  那么 返回 `SentMessageImmutable`
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: resume-freeze-boundary — 恢复会话保持冻结边界
+
+场景: 恢复的已发送消息被冻结（critical）
+  标签: critical
+  测试:
+    过滤: test_restored_sent_assistant_immutable
+    层级: 集成
+  假设 `restore_messages` 载入含已发送 assistant 消息的历史
+  当 立即对恢复的 assistant 消息调用 try_mutate
+  那么 返回 `SentMessageImmutable`
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: no-iteration-ceiling — 主循环无工具轮次上限
+
+场景: 持续工具调用不受轮次上限终止（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_iterations_unbounded_beyond_legacy_cap
+    层级: 单元
+  假设 脚本化 provider 连续返回超过旧帽值（10）次数的工具调用后返回纯文本
+  当 `run_turn` 运行至终局
+  那么 全部工具调用被执行、无 `tool_iterations_exhausted` 错误事件且以正常文本结束
+
+场景: 生产段无迭代耗尽残留
+  测试:
+    过滤: test_no_tool_iteration_ceiling_artifacts
+    层级: 单元
+  当 检查 agent 模块生产代码段
+  那么 不存在 `MAX_TOOL_ITERATIONS` 常量、`ToolIterationsExhausted` 变体与
+    `tool_iterations_exhausted` 字面量
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: timeout-kind-consistent — 超时事件标签一致
+
+场景: 流空闲超时事件 kind 为 timeout
+  测试:
+    过滤: test_stream_idle_timeout_kind_is_timeout
+    层级: 集成
+  假设 provider 流空闲超过 stream_idle
+  当 记录终端事件
+  那么 事件 kind 为 `timeout`（或整轮统一的 `interrupted`），非 `provider`
+
+场景: 整轮超时事件 kind 为 interrupted
+  测试:
+    过滤: test_whole_turn_timeout_kind_is_interrupted
+    层级: 集成
+  当 整轮超时触发
+  那么 事件 kind 为 `interrupted`
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: provider-identity — TurnStarted 携带真实 provider 名
+
+场景: TurnStarted.provider 为真实适配器名（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_started_provider_is_real_adapter
+    层级: 集成
+  假设 分别用 deepseek/openai/anthropic provider 运行
+  当 检查每个 turn 的首事件
+  那么 `provider` 字段分别为对应适配器名，非占位符 `"provider"`
+
+<!-- 来源: shadow-044-m1r4-core-loop -->
+### Rule: steer-eventized — steer 注入可观测
+
+场景: steer 产生事件且可重建
+  测试:
+    过滤: test_steer_emits_event_and_reconstructs
+    层级: 集成
+  当 调用 steer 注入一条系统指令
+  那么 事件流出现 `Steer` 事件，且按事件重建的消息序列包含该指令
+
+<!-- 来源: shadow-051-m1r4-cache-diagnostics -->
+### Rule: post-compact-flagged — 压缩预热轮排除出稳态
+
+场景: 压缩后首轮标记 is_post_compact（critical）
+  标签: critical
+  测试:
+    过滤: test_post_compact_turn_flagged
+    层级: 集成
+  假设 compaction 已触发
+  当 记录压缩后下一轮 TurnUsage
+  那么 `is_post_compact` 为 true
+
+场景: 压缩预热轮不计入稳态命中率
+  测试:
+    过滤: test_post_compact_excluded_from_steady_state
+    层级: 单元
+  假设 稳态窗口内包含一个 is_post_compact 轮
+  当 计算稳态命中率
+  那么 该轮被排除
+
+<!-- 来源: shadow-051-m1r4-cache-diagnostics -->
+### Rule: fingerprint-cause-accuracy — 指纹归因准确
+
+场景: schema 变化归因为 ToolChanged（critical）
+  标签: critical
+  测试:
+    过滤: test_schema_change_attributed_tool_changed
+    层级: 单元
+  假设 两轮仅 tool schema 字节不同
+  当 attribute 归因
+  那么 原因为 `ToolChanged`（非 SystemPromptChanged）
+
+场景: 会话内容变化被归因
+  测试:
+    过滤: test_conversation_drift_attributed
+    层级: 单元
+  假设 会话消息被修改（如 resume 丢消息）
+  当 attribute 归因
+  那么 原因为会话相关原因，而非落入 IdleGap/ServerSide 兜底
+
+<!-- 来源: shadow-051-m1r4-cache-diagnostics -->
+### Rule: fingerprint-doc-sound — 指纹文档与强度一致
+
+场景: 文档不声称字节等价
+  测试:
+    过滤: test_fingerprint_doc_no_byte_equality_claim
+    层级: 单元
+  当 检查 PrefixFingerprint 文档
+  那么 措辞为变更检测用途，不声明"指纹相等 ⇒ 字节相同"
+
+场景: 指纹计算遇空前缀不崩溃
+  测试:
+    过滤: test_fingerprint_empty_prefix_no_panic
+    层级: 单元
+  假设 系统提示为空且 schema 为空字节
+  当 计算 prefix_fingerprint
+  那么 返回确定的指纹值且不 panic
+
+场景: compaction 通知在未接线时安全降级
+  测试:
+    过滤: test_compaction_notify_missing_is_safe
+    层级: 单元
+  假设 AgentLoop 未装配 Compactor
+  当 触发 compaction 通知路径
+  那么 不 panic，且后续轮次 is_post_compact 为 false（不破坏记录）
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: edit-input-validation — Edit 输入校验
+
+场景: 空 old_string 被拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_edit_rejects_empty_old_string
+    层级: 单元
+  假设 文件内容为 "abc"
+  当 调用 edit { old_string: "", new_string: "X" }
+  那么 返回错误且文件内容保持 "abc"
+
+场景: 非唯一 old_string 返回歧义错误
+  测试:
+    过滤: test_edit_rejects_ambiguous_old_string
+    层级: 单元
+  假设 文件内容为 "foo bar foo"
+  当 调用 edit { old_string: "foo", new_string: "baz" }
+  那么 返回歧义错误且文件内容保持 "foo bar foo"
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: state-tools-gated — 状态变更工具过权限
+
+场景: 全部状态变更工具在 Deny 下被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_all_state_tools_honor_deny
+    层级: 集成
+  假设 权限模型配置为对目标路径 Deny，且目标为各工具对应的合法参数
+  当 分别调用 `write`、`edit`、`apply_patch`、`TaskUpdate`（状态变更工具集）
+  那么 每个均返回权限拒绝结果且无文件/状态变更
+
+场景: 权限 Allow 时 write 正常执行
+  测试:
+    过滤: test_write_honors_permission_allow
+    层级: 集成
+  假设 权限模型配置为 Allow
+  当 调用 write { path, content }
+  那么 文件内容写入成功
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: blocking-read-cancellable — 阻塞读超时释放线程
+
+场景: FIFO 无写端读超时不泄漏线程（critical）
+  标签: critical
+  测试:
+    过滤: test_fifo_read_timeout_releases_thread
+    层级: 集成
+  假设 目标为无写端的 FIFO 且工具超时为短值
+  当 调用 read 触发超时
+  那么 返回 `tool timed out` 且阻塞池线程可复用（后续工具调用仍可调度）
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: shell-output-bounded — 命令输出捕获有界
+
+场景: 无限输出在 OOM 前被截断（critical）
+  标签: critical
+  测试:
+    过滤: test_shell_infinite_output_truncated
+    层级: 集成
+  当 经 `local_shell` 调用 bash 执行 `cat /dev/zero` 且工具超时为 1s
+  那么 返回截断结果（字节上限内）而非进程 OOM，且子进程被终止
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: spill-size-correct — spill 计量正确
+
+场景: 编码路径 spill 计入聚合预算（critical）
+  标签: critical
+  测试:
+    过滤: test_spill_encoded_path_counted_in_aggregate
+    层级: 集成
+  假设 spill 目录路径含空格（生成 `%20` 编码的 file:// URL）
+  当 单个结果超限 spill 且应用聚合预算
+  那么 spill 文件字节数计入聚合累计
+
+场景: 聚合预算内联 spill 同单位计量
+  测试:
+    过滤: test_aggregate_budget_unit_consistent
+    层级: 单元
+  假设 内联结果与 spill 结果内容等长
+  当 应用聚合预算
+  那么 两者按同一单位计量（不出现 chars/bytes 混用）
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: spill-name-collision-safe — spill 命名去重
+
+场景: 空 call_id 与重复 call_id 不互写同一文件（critical）
+  标签: critical
+  测试:
+    过滤: test_spill_name_unique_for_duplicate_call_ids
+    层级: 单元
+  假设 同批两个结果的 call_id 均为空或相同
+  当 两者都超限触发 spill
+  那么 生成两个不同文件且各结果引用各自文件
+
+<!-- 来源: shadow-053-m1r5-tool-pipeline -->
+### Rule: test-spill-dir-clean — 测试 spill 目录清理
+
+场景: spill 测试不残留临时文件（critical）
+  标签: critical
+  测试:
+    过滤: test_orchestrator_temp_ctx_cleans_spill_dir
+    层级: 单元
+  当 运行 spill/aggregate 相关测试后检查临时目录
+  那么 `shadow-orch-tests-<pid>` 目录被清理（无残留 .result.txt）
+
+<!-- 来源: shadow-062-m1r6-cache-flags-wiring -->
+### Rule: post-compact-flag-reachable — 压缩后重热旗标生产可达
+
+场景: 调用压缩钩子后下一轮标记为 post-compact（critical）
+  标签: critical
+  测试:
+    过滤: test_compact_hook_marks_next_turn_post_compact
+    层级: 单元
+  假设 一个已跑过至少一轮的 AgentLoop（mock provider + fixture）
+  当 调用 `end_session_compact(false)` 后再跑一轮 `run_turn`
+  那么 该轮的 `TurnUsage.is_post_compact` 为真，且该轮不进稳态命中率窗口
+
+场景: 压缩重热轮不影响稳态命中率
+  测试:
+    过滤: test_post_compact_turn_excluded_from_steady_rate
+    层级: 单元
+  假设 AgentLoop 已记录若干稳态轮后调用 `end_session_compact(false)`
+  当 压缩后第一轮缓存命中率显著低于稳态
+  那么 `steady_state_hit_rate` 排除该轮，不因其低命中而跌破稳态基线
+
+<!-- 来源: shadow-062-m1r6-cache-flags-wiring -->
+### Rule: latch-flip-attribution-reachable — 门闩翻转归因可达
+
+场景: 生产入口翻转门闩改变指纹（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_latch_flip_changes_fingerprint
+    层级: 单元
+  假设 一个 AgentLoop（mock provider）
+  当 经 `set_latch("effort", "high")` 写入门闩后记录两轮
+  那么 第二轮 `prefix_fingerprint.latches` 与首轮不同，且缓存破坏归因可归为 `LatchFlipped`
+
+场景: 清空门闩使指纹回到空哈希
+  测试:
+    过滤: test_clear_latches_resets_fingerprint
+    层级: 单元
+  假设 AgentLoop 已写入至少一个门闩
+  当 调用 `end_session_compact(true)` 重置门闩
+  那么 此后 `latches_hash` 回到空集哈希，`prefix_fingerprint.latches` 与写入前一致
+
+场景: 门闩首写锁定语义保持
+  测试:
+    过滤: test_latch_first_write_wins_via_agent
+    层级: 单元
+  当 经 `set_latch("mode", "a")` 后再 `set_latch("mode", "b")`
+  那么 `latched("mode")` 仍为 `a`（首写锁定），直至重置
+
+场景: 空键门闩写入被拒绝
+  测试:
+    过滤: test_set_latch_rejects_empty_key
+    层级: 单元
+  当 经 `set_latch("", "v")` 写入空键门闩
+  那么 返回错误或该写入被忽略且 `latched("")` 仍为空（不产生脏门闩状态）
+
+<!-- 来源: shadow-062-m1r6-cache-flags-wiring -->
+### Rule: system-prompt-rebuild-on-toolset-change — 工具集变化重建系统提示
+
+场景: 工具集变化后系统提示重建且指纹改变（critical）
+  标签: critical
+  测试:
+    过滤: test_toolset_change_rebuilds_system_prompt_via_loop
+    层级: 单元
+  假设 AgentLoop 已设系统提示且工具集随后变化
+  当 触发工具集变化路径并经 `rebuild_system_prompt` 重建系统提示
+  那么 下一轮请求的系统提示字节反映新工具集，且 `prefix_fingerprint.system_prompt` 相应改变
+
+场景: 工具集未变化时系统提示保持冻结
+  测试:
+    过滤: test_system_prompt_stable_when_toolset_unchanged
+    层级: 单元
+  假设 AgentLoop 已设系统提示且工具集未变化
+  当 跨多轮发起请求
+  那么 `system_prompt` 字节不变（冻结语义不被重建路径破坏）
+
+<!-- 来源: shadow-066-m1r7-compaction-fork-wiring -->
+### Rule: mechanism-reachability — 压缩/fork 机制生产可达（类级）
+
+本规则把「零生产调用者的 pub 机制」作为**一个类**约束：压缩与 fork 的全部入口（`compact_session` /
+`end_session_compact` / `SessionStore::fork` / 生产压缩构造）修复后必须各有生产调用者；
+任何新增 pub 机制不得再次零生产调用者（通用可达性守卫在合约 072 常驻）。
+[2026-09-29 修订] 类成员「生产压缩构造」由 `TruncatingGenerator` 更名为
+`Compactor::with_provider` / `AgentLoop::production_compactor`（027 修订换装后
+截断生成器退为测试替身与保留回退，不再是生产机制成员）。
+
+场景: 压缩与 fork 入口均有生产调用者（critical，结构守卫）
+  标签: critical
+  测试:
+    过滤: test_compaction_fork_have_production_callers
+    层级: 单元
+  当 扫描生产源码（非测试段）对 compact_session / end_session_compact / SessionStore::fork /
+  生产压缩构造（Compactor::with_provider 或 AgentLoop::production_compactor）的引用
+  那么 每个入口至少有一个非测试调用者（零生产调用者即失败）
+
+场景: 可达性守卫能抓回已知死机制（守卫有效）
+  测试:
+    过滤: test_reachability_guard_detects_dead_mechanism
+    层级: 单元
+  假设 守卫复用 072 的通用可达性检测（或等价实现）
+  当 对一个仅测试调用、无生产调用者的 pub 入口运行守卫
+  那么 该入口被标记为违反（证明守卫本身能抓死机制，非空转）
+
+<!-- 来源: shadow-066-m1r7-compaction-fork-wiring -->
+### Rule: compaction-reachable-via-command — 压缩经命令生产可达
+
+场景: /compact 斜杠命令可派发（critical）
+  标签: critical
+  测试:
+    过滤: test_compact_slash_command_dispatch
+    层级: 单元
+  假设 CommandDispatcher 注册了内置命令
+  当 dispatch_line("/compact")
+  那么 路由到压缩命令且返回成功结果（非 unknown command）
+
+场景: compact_session 替换会话消息并追加压缩事件（critical）
+  标签: critical
+  测试:
+    过滤: test_compact_session_replaces_messages_and_marks_post_compact
+    层级: 单元
+  假设 一个含长会话消息的 AgentLoop（mock provider + TruncatingGenerator 生产构造）
+  当 调用 compact_session
+  那么 循环内消息被替换为摘要 + file_state（tokens_after < tokens_before），
+  且产生 `Compaction` 事件，且下一次 run_turn 记录的 TurnUsage.is_post_compact 为真
+
+场景: 交互命令入口路由 /compact 到压缩路径
+  测试:
+    过滤: test_interactive_compact_command_wires_compact_session
+    层级: 集成
+  假设 交互命令派发入口 + 已构建 AgentLoop
+  当 提交 "/compact"
+  那么 触发压缩路径（产生 Compaction 事件或等价标记），而非当作普通提示注入
+
+<!-- 来源: shadow-066-m1r7-compaction-fork-wiring -->
+### Rule: production-generator-wired — 生产摘要生成器可用
+
+场景: 生产构造经 provider 完成压缩（2026-09-29 修订：生产生成器 = 027 修订的
+  `LlmSummaryGenerator`，构造经 `with_provider` 单源；原 default_truncating
+  构造场景废止——换装前五个生产点全接截断生成器，实现违约于 2026-09-29 清偿）
+  测试:
+    过滤: test_production_generator_default_compacts_via_provider
+    层级: 单元
+  假设 Compactor 经生产构造 with_provider（LlmSummaryGenerator + resolved 窗口对）
+    挂 scripting provider
+  当 compact(长会话消息, 空 file_state, None)
+  那么 返回 Ok(outcome)，strategy 为 Full，provider 恰收到一次摘要请求
+  并且 消息首条为摘要标记消息
+
+<!-- 来源: shadow-066-m1r7-compaction-fork-wiring -->
+### Rule: session-fork-chain-wired — 会话 fork 链生产可达
+
+场景: /compact 时 fork 零点且 child 续号正确（critical，027 修订）
+  标签: critical
+  测试:
+    过滤: test_compact_forks_session_and_child_continues
+    层级: 集成
+  假设 一个含若干事件的父会话 + compact_session 带 SessionStore
+  当 压缩触发 fork_at=0，向 child 会话文件写入 own 事件
+  那么 生成 child 会话（header 含 parent_id 与 fork_point=0）；resume child 不继承
+  任何父事件、首事件即 Compaction 边界；append 到 child 的事件 seq 从 1 续号无碰撞；
+  父文件原样保留且可独立 resume
+
+场景: fork 父链 resume 端到端（回归）
+  测试:
+    过滤: test_fork_resume_chain_end_to_end
+    层级: 集成
+  假设 父会话已写若干事件，child 在其 fork_point 处创建并追加 own 事件
+  当 resume(child)
+  那么 返回事件 = 父前缀（≤ fork_point）+ child own 事件，顺序正确，无缺失无重复
+
+场景: fork 未知父会话返回错误（错误路径）
+  测试:
+    过滤: test_compact_fork_unknown_parent_errors
+    层级: 单元
+  假设 一个不存在的 parent_id + compact_session 带 SessionStore
+  当 触发 fork
+  那么 返回 SessionError（UnknownParent），不生成残缺 child 会话、不吞错
+
+<!-- 来源: shadow-067-m1r7-interrupt-behavior -->
+### Rule: definition-fields-consumed — 每个 ToolDefinition 字段都被编排器消费（类级）
+
+本规则把「ToolDefinition 的每个字段必须被执行路径读取」作为**一个类**约束：字段存在但零消费 = 契约虚设，
+任何新增字段未接线即被守卫抓住，而非等评审发现下一个虚设字段（通用守卫在合约 072 常驻）。
+
+场景: ToolDefinition 全部字段在编排路径被读取（critical，结构守卫）
+  标签: critical
+  测试:
+    过滤: test_tool_definition_fields_all_consumed
+    层级: 单元
+  当 扫描编排器执行路径对 ToolDefinition 各字段（name / description / input_schema / is_concurrency_safe /
+  interrupt_behavior / external_output）的读取点
+  那么 每个字段至少有一个执行路径读取点（零读取即失败；interrupt_behavior 经本合约接入 run_one）
+
+场景: Block/Cancel 行为差异（行为回归）
+  测试:
+    过滤: test_block_vs_cancel_behavior_difference
+    层级: 单元
+  当 同一慢工具分别以 `interrupt_behavior=Block` 与 `interrupt_behavior=Cancel` 声明并执行
+  那么 Block 得真实结果、Cancel 得「tool timed out」（行为差异证明字段被实际消费，非仅结构存在）
+
+<!-- 来源: shadow-067-m1r7-interrupt-behavior -->
+### Rule: block-runs-to-completion — Block 工具运行到完成
+
+场景: 慢 Block 工具在每调用超时内未完成仍得到真实结果（critical）
+  标签: critical
+  测试:
+    过滤: test_block_tool_runs_to_completion_on_slow
+    层级: 单元
+  假设 注册一个 `interrupt_behavior=Block`、实际耗时 > ctx.timeout（如 60ms vs 10ms）的工具
+  当 orchestrator.execute 单个该调用
+  那么 返回该工具的真实输出（ok=true），而非「tool timed out」
+
+场景: 同参数 Cancel 工具仍超时（对照）
+  测试:
+    过滤: test_cancel_tool_times_out_on_slow
+    层级: 单元
+  假设 注册一个 `interrupt_behavior=Cancel`、实际耗时 > ctx.timeout 的工具
+  当 orchestrator.execute 单个该调用
+  那么 返回「tool timed out」错误结果（Cancel 语义不变）
+
+<!-- 来源: shadow-067-m1r7-interrupt-behavior -->
+### Rule: block-serializes-following-calls — Block 阻塞后续调用
+
+场景: Block 在途调用解决前后续调用不启动（critical）
+  标签: critical
+  测试:
+    过滤: test_block_tool_blocks_subsequent_calls
+    层级: 单元
+  假设 注册 [Block 慢工具, Cancel 快工具]，二者共享一个记录 start/end 时刻的原子结构
+  当 orchestrator.execute([block_call, cancel_call])
+  那么 第二个调用的 start 不早于第一个调用的 end（Block 在途解决后才进入下一调用）
+
+<!-- 来源: shadow-068-m1r7-core-efficiency -->
+### Rule: spill-meter-no-disk-roundtrip — 聚合预算计量不读盘（类级）
+
+本规则把「溢出结果的聚合预算计量不得整读 spill 文件」作为**一个类**约束：计数在 spill 时携带、计量时读取
+内存计数；任何把 spill 文件读回计数的实现（含新增计量点）即违反，结构守卫与行为测试双绑定。
+
+场景: 计量路径不调用整文件读取（critical，结构守卫）
+  标签: critical
+  测试:
+    过滤: test_aggregate_budget_no_disk_read
+    层级: 单元
+  当 扫描 apply_aggregate_budget 及 spilled 计数读取路径
+  那么 该路径不调用 `std::fs::read`（或等价整文件读取），计数来自 outcome 携带的内存值
+
+场景: spill 文件删除后聚合预算仍正确计量（行为回归）
+  标签: critical
+  测试:
+    过滤: test_spilled_bytes_counted_without_reading_file
+    层级: 单元
+  假设 工具产出超单结果上限的大文本并 spill；spill 后立即删除 spill 文件
+  当 orchestrator.execute 后 apply_aggregate_budget
+  那么 聚合预算仍按溢出文本字符数计量（后续结果按序降级），不因文件缺失而跳过计量
+
+<!-- 来源: shadow-068-m1r7-core-efficiency -->
+### Rule: spilled-count-carried — 溢出结果计数不再读盘
+
+场景: spill 文件删除后聚合预算仍正确计量（critical）
+  标签: critical
+  测试:
+    过滤: test_spilled_bytes_counted_without_reading_file
+    层级: 单元
+  假设 工具产出超单结果上限的大文本并 spill；spill 后立即删除 spill 文件
+  当 orchestrator.execute 后 apply_aggregate_budget
+  那么 聚合预算仍按溢出文本字符数计量（后续结果按序降级），不因文件缺失而跳过计量
+
+场景: 携带计数与字符数一致
+  测试:
+    过滤: test_spilled_count_matches_char_count
+    层级: 单元
+  假设 工具产出含多字节字符（如中文/emoji）的超限文本并 spill
+  当 execute 返回 outcome
+  那么 携带的计数等于 `text.chars().count()`（字符数而非字节数）
+
+<!-- 来源: shadow-068-m1r7-core-efficiency -->
+### Rule: request-body-incremental — 请求体增量与全量一致
+
+场景: 多阶段请求消息序列与全量重建逐字节一致（critical）
+  标签: critical
+  测试:
+    过滤: test_request_body_matches_full_rebuild_across_phases
+    层级: 单元
+  假设 一个多阶段 turn（阶段间工具结果回填、正文追加）的 AgentLoop
+  当 每阶段构建请求
+  那么 每阶段请求 messages 与「从 store 全量重建」逐字节一致（系统提示置顶、工具消息顺序、正文顺序均相同）
+
+场景: 请求体缓存跨 turn 不残留
+  测试:
+    过滤: test_request_body_cache_resets_per_turn
+    层级: 单元
+  假设 两个独立 turn 的 AgentLoop
+  当 第二个 turn 的首阶段构建请求
+  那么 请求含第二个 turn 的提示与历史，不含第一个 turn 遗留的尾部消息（增量缓存随 turn 重置）
+
+<!-- 来源: shadow-068-m1r7-core-efficiency -->
+### Rule: last-events-error-only — last_events 错误路径专用
+
+场景: 成功 turn 不克隆 last_events
+  测试:
+    过滤: test_successful_turn_does_not_grow_last_events
+    层级: 单元
+  假设 一个已记录的失败 turn 后运行成功 turn
+  当 成功 turn 完成
+  那么 last_events() 不再含成功轮的事件（保持失败轮内容或清空，不随成功轮增长）
+
+场景: 失败 turn 后 last_events 含错误事件（回归）
+  标签: critical
+  测试:
+    过滤: test_failed_turn_last_events_contains_error
+    层级: 单元
+  假设 failing provider
+  当 运行失败 turn
+  那么 last_events() 含该轮的 `Error` 事件（错误路径读者行为不变）
+
+<!-- 来源: shadow-068-m1r7-core-efficiency -->
+### Rule: diagnostics-bounded — 诊断记录有界
+
+场景: 记录数封顶
+  测试:
+    过滤: test_diagnostics_records_bounded
+    层级: 单元
+  假设 CacheDiagnostics 记录超过 CACHE_WINDOW_MAX 条
+  当 持续 record
+  那么 records().len() 不超过窗口上限，最旧记录被淘汰
+
+场景: 窗口内稳态命中率与破坏检测仍正确
+  测试:
+    过滤: test_diagnostics_window_rate_and_break_correct
+    层级: 单元
+  假设 窗口内含稳态轮与一次命中率下降
+  当 计算 steady_state_hit_rate 与 detect_cache_break
+  那么 稳态命中率按窗口内非首轮/非压缩后轮计算，破坏检测在窗口内仍能定位并归因
+
+<!-- 来源: shadow-072-m1r7-invariant-guards -->
+### Rule: guard-zero-production-caller — 零生产调用者守卫
+
+场景: 守卫测试集随工作区测试常驻
+  测试:
+    过滤: guard_suite_runs_with_workspace_tests
+    层级: 集成
+  当 运行 `cargo test --workspace`
+  那么 守卫测试集被执行（非 skip 非 ignore），任何守卫失败即报告具体违反面
+
+场景: 已知死机制被守卫抓住（critical）
+  标签: critical
+  测试:
+    过滤: guard_detects_known_dead_mechanism
+    层级: 集成
+  假设 守卫扫描一个仅测试调用、零生产调用者的 pub 入口（构造临时死函数或回放 R7 前的 compaction/fork 形态）
+  当 运行 guard-zero-production-caller
+  那么 该入口被标记为违反（守卫有效，能抓回 R7 #4/#5 类接线断层）
+
+场景: 白名单 API 显式豁免
+  测试:
+    过滤: guard_zero_production_caller_allowlist_explicit
+    层级: 集成
+  当 运行 guard-zero-production-caller 并检查白名单
+  那么 白名单项均有显式理由（刻意导出的库公开 API），无白名单项是「因守卫失败临时放行」
+
+<!-- 来源: shadow-072-m1r7-invariant-guards -->
+### Rule: guard-resume-wellformedness — resume 重建配对不变量守卫
+
+场景: 任意事件形状重建满足配对不变量（critical）
+  标签: critical
+  测试:
+    过滤: guard_resume_reconstruction_always_wellformed
+    层级: 集成
+  当 对一组事件形状（全解析/悬挂于流末/批量中途悬挂/有正文悬挂/空）逐条重建消息
+  那么 每条输出满足 tool 配对不变量（任何非空 tool_calls 的 assistant 消息，其后 tool 消息段覆盖全部 call_id）
+
+场景: 悬挂形状被断言拦截
+  测试:
+    过滤: guard_resume_reconstruction_rejects_dangling
+    层级: 集成
+  当 向共享重建辅助喂入含悬挂 ToolCall 的形状
+  那么 断言/校验拦截或净化的悬挂调用不进入任何 assistant 消息（不变量强制，非仅测试期望）
+
+<!-- 来源: shadow-072-m1r7-invariant-guards -->
+### Rule: guard-cli-prompt-symmetry — CLI 提示持久化对称性守卫
+
+场景: 持有会话存储的注入模式均对称持久化（critical）
+  标签: critical
+  测试:
+    过滤: guard_cli_prompt_persistence_symmetric
+    层级: 集成
+  当 扫描 CLI 生产源码的 agent.inject 调用点
+  那么 每个生产注入点要么同路径持 user_prompt_event 持久化、要么所在模式显式声明无会话存储
+  （run/interactive 对称，rpc 显式豁免并注明理由）
+
+场景: 新增注入模式未配持久化即失败
+  测试:
+    过滤: guard_cli_prompt_symmetry_rejects_unpaired_inject
+    层级: 集成
+  假设 临时在 CLI 源码加一个无配对持久化的 agent.inject 调用点（或回放 R7 前 interactive 形态）
+  当 运行 guard-cli-prompt-symmetry
+  那么 该注入点被标记为违反（新增模式必须配持久化，否则守卫失败）
+
+<!-- 来源: shadow-072-m1r7-invariant-guards -->
+### Rule: guard-definition-fields-consumed — ToolDefinition 字段消费守卫
+
+场景: 全部字段被执行路径读取（critical）
+  标签: critical
+  测试:
+    过滤: guard_tool_definition_fields_all_consumed
+    层级: 集成
+  当 扫描编排器执行路径对 ToolDefinition 各字段的读取点
+  那么 每个字段至少有一个执行路径读取点（name / description / input_schema / is_concurrency_safe /
+  interrupt_behavior / external_output 全消费）
+
+场景: 新增字段未消费即失败
+  测试:
+    过滤: guard_tool_definition_field_consumption_rejects_unread
+    层级: 集成
+  假设 临时在 ToolDefinition 加一个无读取点的字段（或回放 R7 前 interrupt_behavior 形态）
+  当 运行 guard-definition-fields-consumed
+  那么 该字段被标记为未消费（新增字段必须接线，否则守卫失败）
+
+<!-- 来源: shadow-072-m1r7-invariant-guards -->
+### Rule: guard-single-source-allowlist — 守卫白名单单源
+
+场景: 白名单变更须显式理由（守卫自守）
+  测试:
+    过滤: guard_allowlist_changes_require_explicit_reason
+    层级: 集成
+  当 检查守卫白名单 定义，每项必须显式并注明理由
+  那么 无理由的白名单项即违反（守卫自身不被静默放宽）

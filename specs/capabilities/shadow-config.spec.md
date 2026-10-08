@@ -257,3 +257,258 @@ shadow.toml 配置合并/安全/热重载的长寿命行为真相库（M2 手工
   假设 shadow.toml 以 `[Sandbox]` 大小写变体书写
   当 reload 计算变更分类
   那么 该键判为 restart 作用域（与装载层小写化语义一致，非热加载）
+
+<!-- 来源: shadow-041-m1r3-reuse-cleanup -->
+### Rule: fnv1a-single-source — 哈希实现单源
+
+场景: 四 crate 调用同一实现
+  测试:
+    过滤: test_fnv1a_single_source
+    层级: 单元
+  假设 检查 shadow-core / shadow-flags / shadow-instructions / shadow-lua 的源码
+  当 搜索 `fn fnv1a` 定义
+  那么 生产代码中仅存在一处定义，其余 crate 引用共享实现
+
+场景: 全仓常数针扫描封死任意命名的第二份副本（2026-09-22 评审修订）
+  测试:
+    过滤: test_fnv1a_single_source
+    层级: 守卫
+  假设 全 workspace 的 Rust 源码（测试段除外）
+  当 守卫以 FNV offset basis 与 prime 常数为针递归扫描
+  那么 仅 shadow-protocol/src/hashing.rs 生产段携带该常数（config 的
+    fingerprint 副本已委托 `shadow_protocol::fnv1a`，任意命名的新副本一律红灯）
+
+场景: 哈希输出不变
+  测试:
+    过滤: test_fnv1a_output_unchanged
+    层级: 单元
+  假设 输入字节序列 "shadow-prefix"
+  当 调用共享 `fnv1a`
+  那么 输出等于重构前的既定值（字节稳定契约）
+
+<!-- 来源: shadow-041-m1r3-reuse-cleanup -->
+### Rule: redaction-traversal-single-source — 脱敏遍历单源
+
+场景: config/audit 共用遍历
+  测试:
+    过滤: test_redaction_traversal_single_source
+    层级: 单元
+  假设 检查 shadow-config 与 shadow-audit 的脱敏实现
+  当 搜索递归键匹配遍历
+  那么 两处均调用 `shadow-protocol` 的共享遍历函数而非各自维护
+
+场景: 脱敏结果一致
+  测试:
+    过滤: test_redaction_output_consistent
+    层级: 单元
+  假设 同一敏感键集分别经 config 显示路径与 audit 导出路径
+  当 比较脱敏结果
+  那么 两处输出均为 `<redacted>` 且行为一致
+
+<!-- 来源: shadow-047-m1r4-config-layer -->
+### Rule: include-trust-gated — include 受信任门控
+
+场景: 不可信项目 include 被拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_untrusted_project_include_rejected
+    层级: 集成
+  假设 不可信项目 shadow.toml 含 `[include] files = ["/home/user/.aws/credentials"]`
+  当 加载配置
+  那么 不读取该绝对路径且返回明确错误或被忽略，配置不泄露其内容
+
+场景: include 拒绝 `..` 逃逸
+  测试:
+    过滤: test_include_traversal_rejected
+    层级: 集成
+  当 include 路径含 `../` 逃逸到配置根外
+  那么 被拒绝
+
+场景: 同目录 include 正常
+  测试:
+    过滤: test_include_same_dir_ok
+    层级: 集成
+  当 include 同目录下合法 TOML 文件
+  那么 正常合并
+
+<!-- 来源: shadow-047-m1r4-config-layer -->
+### Rule: env-merge-structure-safe — env 合并不破坏表结构
+
+场景: SHADOW_PROVIDER 不整表替换（critical）
+  标签: critical
+  测试:
+    过滤: test_env_single_segment_does_not_clobber_table
+    层级: 单元
+  假设 已配置 `provider.default` 与 `provider.deepseek.api_key`
+  当 设置 `SHADOW_PROVIDER=deepseek` 并加载
+  那么 `provider` 表结构保持，`provider.default` 与 api_key 不被清空
+
+场景: env 合并顺序确定
+  测试:
+    过滤: test_env_merge_deterministic_order
+    层级: 单元
+  当 设置 `SHADOW_PROVIDER` 与 `SHADOW_PROVIDER__DEFAULT` 两变量
+  那么 结果与设置顺序无关（确定性）
+
+<!-- 来源: shadow-047-m1r4-config-layer -->
+### Rule: empty-env-unset — 空 env 视为未设置
+
+场景: 空 API key env 不产生空 key（critical）
+  标签: critical
+  测试:
+    过滤: test_empty_env_api_key_ignored
+    层级: 单元
+  假设 设置 `SHADOW_PROVIDER__DEEPSEEK__API_KEY=`（空值）
+  当 查询 api_key
+  那么 返回未设置（回退下一层），不返回空字符串
+
+<!-- 来源: shadow-047-m1r4-config-layer -->
+### Rule: case-consistency — 大小写变体可诊断
+
+场景: 大小写变体配置不再静默失效
+  测试:
+    过滤: test_case_variant_config_visible_or_diagnosed
+    层级: 单元
+  假设 配置含 `[Provider.DeepSeek] api_key`
+  当 查询 `provider.deepseek.api_key`
+  那么 命中或产生明确诊断，不静默缺失
+
+<!-- 来源: shadow-047-m1r4-config-layer -->
+### Rule: env-allowlist — 配置树不注入无关键
+
+场景: SHADOW_POLICY_FILE 不成为配置键（critical）
+  标签: critical
+  测试:
+    过滤: test_operational_env_not_injected_as_config_key
+    层级: 单元
+  假设 设置 `SHADOW_POLICY_FILE=/etc/shadow/policy.toml`
+  当 加载配置
+  那么 配置树不含顶层 `policyfile` 键，且该变量仍被作为操作参数消费
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: local-layer-gated — 本地层受信任门控
+
+场景: 未受信项目本地层安全键被剥离（critical）
+  标签: critical
+  测试:
+    过滤: test_untrusted_local_layer_security_keys_stripped
+    层级: 单元
+  假设 项目目录含 `.shadow.local/shadow.toml` 且内容为 `[permissions] mode="allow"`
+  当 ConfigLoader::system().with_project_dir(dir).load()（未信任）
+  那么 `permission_mode()` 不为 "allow"（安全键被剥离）
+
+场景: 受信项目本地层普通键仍生效
+  测试:
+    过滤: test_trusted_local_layer_normal_keys_apply
+    层级: 单元
+  假设 受信项目 `.shadow.local/shadow.toml` 含非安全键（如 `provider.default`）
+  当 load()
+  那么 该键生效且无安全键泄漏
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: include-symlink-contained — include 防符号链接逃逸
+
+场景: 指向项目外的符号链接 include 被拒（critical）
+  标签: critical
+  测试:
+    过滤: test_include_symlink_escape_rejected
+    层级: 单元
+  假设 受信项目 `shadow.toml` include files=["link.toml"] 且 link.toml 为指向 `~/.aws/credentials` 的符号链接
+  当 load()
+  那么 返回 `IncludePath` 错误且外部文件内容未并入配置
+
+场景: 项目内真实 include 仍生效
+  测试:
+    过滤: test_include_inside_project_works
+    层级: 单元
+  假设 受信项目 include 指向项目内普通 toml 文件
+  当 load()
+  那么 该文件内容正常并入
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: type-error-explicit — 错类型值显式报错
+
+场景: 整数 enabled 报配置错误（critical）
+  标签: critical
+  测试:
+    过滤: test_bool_type_mismatch_errors
+    层级: 单元
+  假设 `shadow.toml` 含 `[sandbox] enabled = 1`
+  当 load() 并读取 sandbox_enabled
+  那么 返回可诊断的类型错误（非静默返 false）
+
+场景: 数组含非字符串项不静默丢弃
+  测试:
+    过滤: test_string_array_type_mismatch_errors
+    层级: 单元
+  假设 `sandbox.writable = ["/tmp", 5]`
+  当 load() 并读取 writable
+  那么 返回类型错误（不静默丢 5）
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: case-collision-explicit — 大小写冲突不丢数据
+
+场景: [Provider] 与 [provider] 并存报错或确定性合并（critical）
+  标签: critical
+  测试:
+    过滤: test_case_variant_section_collision_diagnosed
+    层级: 单元
+  假设 `shadow.toml` 同时含 `[Provider] model="x"` 与 `[provider] model="y"`
+  当 `lowercase_keys` 处理该表
+  那么 返回明确冲突错误（或按确定性合并顺序合并，不静默丢 y）
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: watcher-quiescence — 热加载读完整文件
+
+场景: 长写入过程中不触发 reload（critical）
+  标签: critical
+  测试:
+    过滤: test_watcher_flushes_on_quiescence
+    层级: 集成
+  假设 配置写入耗时超过防抖窗且持续写入
+  当 监控目录
+  那么 flush 发生在写静默后，reload 读到完整文件（不解析撕裂文件）
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: restart-list-complete — restart 清单覆盖全部凭据类
+
+场景: 全部真实凭据类变更均要求重启（critical）
+  标签: critical
+  测试:
+    过滤: test_all_credential_classes_require_restart
+    层级: 单元
+  假设 真实凭据机制集合为 `["api_key","api_key_env","auth_file","keyring"]`
+  当 classify_scope 处理 `provider.deepseek` 下每一类
+  那么 每类均归为 Restart（无任一归 HotReload）
+
+场景: api_key_env 变更要求重启
+  测试:
+    过滤: test_api_key_env_change_requires_restart
+    层级: 单元
+  当 classify_scope 处理 `provider.deepseek.api_key_env`
+  那么 归为 Restart（非 HotReload）；`auth_file`/`keyring` 同理
+
+场景: 幻影 api_key_file 分支移除
+  测试:
+    过滤: test_no_phantom_api_key_file_leaf
+    层级: 单元
+  当 检查 requires_restart 匹配叶集
+  那么 不含 `.api_key_file`（无真实凭据机制对应的幻影分支）
+
+<!-- 来源: shadow-058-m1r5-config-layer -->
+### Rule: security-key-single-source — 安全键清单单源
+
+场景: is_security_key 委托 SecurityKeyPolicy（critical）
+  标签: critical
+  测试:
+    过滤: test_is_security_key_delegates_single_source
+    层级: 单元
+  当 检查 `layers.rs:is_security_key` 实现
+  那么 委托 `shadow_execpolicy::security::SecurityKeyPolicy`（或共享源），不含自建 provider 叶清单
+
+场景: SecurityKeyPolicy 有生产消费者
+  测试:
+    过滤: test_security_key_policy_has_consumer
+    层级: 单元
+  当 grep 生产代码调用 SecurityKeyPolicy
+  那么 至少一处生产消费（config layers 或等价路径）

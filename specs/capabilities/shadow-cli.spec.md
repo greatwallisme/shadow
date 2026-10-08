@@ -423,3 +423,655 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   当 rpc（065 豁免）或无会话 run 以退出梦收尾
   那么 stderr 文案照旧、会话文件零新增（零落盘、零事件推送）、锁照常
   释放
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: permissions-mode-security-key — 自动放行开关安全键化
+
+场景: mode=allow 被不可信项目配置时拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_untrusted_project_cannot_set_mode_allow
+    层级: 集成
+  假设 项目处于不可信状态且其 shadow.toml 含 `permissions.mode` 值为 `"allow"`
+  当 加载项目配置
+  那么 该键被安全键剥离拒绝，`permission_mode()` 返回默认 `ask`
+
+场景: 可信全局层可设置 mode=allow
+  测试:
+    过滤: test_global_layer_can_set_mode_allow
+    层级: 集成
+  假设 全局配置层含 `[permissions] mode = "allow"`
+  当 加载全局配置
+  那么 `permission_mode()` 返回 `allow` 且映射为 `ApprovalPolicy::Never`
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: safe-pattern-shell-control-bypass — 安全模式防 shell 控制符逃逸
+
+场景: 安全前缀后接控制符被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_safe_prefix_followed_by_control_operator_blocked
+    层级: 单元
+  假设 未显式配置任何规则
+  当 依次发起 `echo hi; rm -rf /`、`git status; rm -rf .`、`git status\nrm -rf /`、`ls -la | sudo dd of=/dev/sda`、`cat /etc/passwd && sudo shutdown now`
+  那么 五个命令的决策均为 `ask` 或 `deny`，绝不等于 `allow`
+
+场景: 纯安全命令仍放行
+  测试:
+    过滤: test_pure_safe_commands_still_allowed
+    层级: 单元
+  当 发起 `ls -la`、`echo hi`、`git status`、`cat file.txt`
+  那么 决策均为 `allow`
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: find-safety — find 只读参数白名单
+
+场景: find -delete 被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_find_delete_not_allowed
+    层级: 单元
+  当 发起 `find . -delete`、`find / -name '*.log' -exec rm {} \;`
+  那么 决策均为 `ask` 或 `deny`
+
+场景: find 只读用法仍放行
+  测试:
+    过滤: test_find_readonly_usage_allowed
+    层级: 单元
+  当 发起 `find . -name '*.rs' -type f -print`
+  那么 决策为 `allow`
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: git-readonly-no-write — git 只读白名单禁止写参数
+
+场景: git diff --output 被拦截（critical）
+  标签: critical
+  测试:
+    过滤: test_git_diff_output_not_allowed
+    层级: 单元
+  当 发起 `git diff --output=~/.shadow/todo.json`、`git log -p --output=src/lib.rs`
+  那么 决策均为 `ask` 或 `deny`
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: rules-layer-wired — 显式规则层接线
+
+场景: deny 规则被加载并生效（critical）
+  标签: critical
+  测试:
+    过滤: test_rules_file_deny_enforced
+    层级: 集成
+  假设 存在含 `deny = ["rm"]` 的 shadow.rules 文件
+  当 经 `permission_model` 装配后发起 `rm -rf /`
+  那么 决策为 `deny`
+
+场景: 显式 allow 覆盖启发式
+  测试:
+    过滤: test_rules_file_allow_overrides_heuristic
+    层级: 集成
+  假设 存在含 `allow = ["npm install lodash"]` 的 shadow.rules 文件
+  当 经 `permission_model` 装配后发起 `npm install lodash`
+  那么 决策为 `allow`
+    （2026-10-05 批2修订：本场景限**受信**项目层——第三方复审 execpolicy N2
+    定夺=未受信项目层 shadow.rules 只允许收紧规则（deny/network 生效），
+    allow 类规则剥离并进 violation 账，与 EP-1 base_url 剥离同形状；
+    敌意仓库自授 allow 的面封死，配 trust 语义判别测试）
+
+场景: IPv6 端点命中网络 deny（critical）
+  标签: critical
+  测试:
+    过滤: test_network_rule_matches_ipv6_endpoint
+    层级: 单元
+  假设 网络 deny 规则含 IPv6 host "::1"
+  当 evaluate("curl 'http://[::1]:8080/health'")
+  那么 决策为 Deny（IPv6 端点被抽取、规则被咨询）
+
+场景: 省端口 URL 命中端口限定网络 deny（critical）
+  标签: critical
+  测试:
+    过滤: test_network_rule_matches_default_port_url
+    层级: 单元
+  假设 网络 deny 规则含 host "evil.example.com" 且限定端口 443
+  当 evaluate("curl https://evil.example.com/x")
+  那么 决策为 Deny（scheme 隐含端口参与匹配）
+
+[2026-10-05 批2修订]（第三方复审 execpolicy N1）`network_endpoint` 端点抽取
+只认 URL/主机形状候选：含 `://` 的 token、`@` 后段、或最后一个非选项 token；
+带点的选项值（`curl -o out.html http://evil.com` → `out.html`）不得抢占端点——
+显式网络 deny/allow 被选项值绕过的面根除，配报告三条复现命令的判别测试。
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: approval-path-functional — 审批路径可用
+
+场景: Ask 决策可经 approve 升级（critical）
+  标签: critical
+  测试:
+    过滤: test_ask_decision_upgradable_via_approve
+    层级: 集成
+  假设 会话内存在一条 Ask 决策
+  当 调用 approve 升级该命令
+  那么 后续同命令评估为 `allow` 且 allowlist 记录该命令
+
+<!-- 来源: shadow-042-m1r4-permission-security -->
+### Rule: trust-gating-active — 信任门控接线
+
+场景: 不可信项目指令被剥离（critical）
+  标签: critical
+  测试:
+    过滤: test_untrusted_project_instructions_stripped
+    层级: 集成
+  假设 项目含 `[project] instructions` 且处于不可信状态
+  当 加载配置并查询 project_instructions
+  那么 返回空列表且项目指令不进入对话
+
+场景: 可信项目指令可见
+  测试:
+    过滤: test_trusted_project_instructions_visible
+    层级: 集成
+  假设 项目含 `[project] instructions` 且 `with_project_trust(true)` 已调用
+  当 加载配置并查询 project_instructions
+  那么 返回项目指令内容
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: mode-config-consistent — 各模式配置装配一致
+
+场景: doctor 展示项目层配置（critical）
+  标签: critical
+  测试:
+    过滤: test_doctor_reads_project_layer
+    层级: 集成
+  假设 项目 shadow.toml 设 `permissions.mode="never"`
+  当 运行 `shadow doctor`
+  那么 输出反映 `mode="never"`（与 run 一致）
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: rpc-cancel-interrupts — rpc cancel 可打断
+
+场景: cancel 打断 in-flight run（critical）
+  标签: critical
+  测试:
+    过滤: test_rpc_cancel_during_parked_turn
+    层级: 集成
+  假设 客户端写入 `agent.run` 后立即写 `agent.cancel`
+  当 运行 rpc
+  那么 run 被打断并返回 `{"ok":false,"interrupted":true}`，且 run 立即返回（不等到超时或完成）
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: global-flags-not-dropped — 全局标志不静默丢弃
+
+场景: rpc --resume 报错而非忽略
+  测试:
+    过滤: test_rpc_resume_flag_not_silently_dropped
+    层级: 集成
+  当 运行 `shadow rpc --resume s1`
+  那么 返回明确错误（不支持 resume）而非静默忽略
+
+场景: serve --no-approve 生效或报错
+  测试:
+    过滤: test_serve_no_approve_not_silently_dropped
+    层级: 集成
+  当 运行 `shadow serve --no-approve`
+  那么 该模式接线到权限策略或返回明确错误
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: doctor-credential-truth — doctor 凭据诊断准确
+
+场景: env 凭据被 doctor 识别（critical）
+  标签: critical
+  测试:
+    过滤: test_doctor_detects_env_credential
+    层级: 集成
+  假设 仅设置 `DEEPSEEK_API_KEY` 环境变量
+  当 运行 `shadow doctor`
+  那么 报告凭据存在（不报 missing）
+
+场景: auth_file 凭据被 doctor 识别
+  测试:
+    过滤: test_doctor_detects_auth_file_credential
+    层级: 集成
+  当 存在含合法 api_key 的 auth_file 且无 env
+  那么 doctor 报告凭据存在
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: api-key-env-strict — api_key_env 配置错误显式化
+
+场景: 未设置的 api_key_env 报错（critical）
+  标签: critical
+  测试:
+    过滤: test_unset_api_key_env_errors_not_fallback
+    层级: 集成
+  假设 配置 `api_key_env="MY_CUSTOM_KEY"` 且该变量未设置，但 `DEEPSEEK_API_KEY` 已设置
+  当 解析凭据
+  那么 返回配置错误而非静默使用 `DEEPSEEK_API_KEY`
+
+<!-- 来源: shadow-048-m1r4-cli-modes -->
+### Rule: failed-turn-no-dangling-prompt — 失败不悬挂 prompt
+
+场景: 失败轮次不残留未应答 prompt（critical）
+  标签: critical
+  测试:
+    过滤: test_failed_turn_no_dangling_prompt_on_resume
+    层级: 集成
+  假设 一次 run 因 provider 401 失败
+  当 检查会话文件并以该会话 resume
+  那么 会话中该 prompt 有对应终止事件（或 prompt 未持久化），resume 不出现悬挂 `[user "p"]`
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: interactive-cancel-resets — 取消后可继续交互
+
+场景: Ctrl-C 后下一 prompt 正常执行（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_ctrl_c_then_next_prompt_works
+    层级: 集成
+  假设 交互模式一轮在跑
+  当 触发 Ctrl-C 取消该轮，然后提交新 prompt
+  那么 新 prompt 正常执行（非静默 no-op）
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: interactive-resume-wired — 交互 resume 接线完整
+
+场景: resume 会话 agent 有记忆且新轮持久化（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_resume_seeds_agent_and_persists
+    层级: 集成
+  假设 以 `--resume <id>` 启动交互模式且历史含事件
+  当 提交新 prompt
+  那么 provider 请求包含历史消息（agent 有记忆）且新轮被追加到会话存储
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: interactive-error-visible — 交互轮错误可见
+
+场景: provider 失败显示错误（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_turn_error_visible
+    层级: 集成
+  假设 provider 返回 401 或超时
+  当 交互模式执行一轮
+  那么 错误事件被渲染/写到 stderr（用户可见，非静默无输出）
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: json-all-failures-structured — --json 全失败路径结构化
+
+场景: 全部前置失败路径均输出 ok:false JSON（critical）
+  标签: critical
+  测试:
+    过滤: test_run_json_all_pre_turn_failures_emit_report
+    层级: 集成
+  假设 用临时目录下的真实配置分别触发 provider 构建失败、rules 加载失败、sandbox init 失败、
+  空输入（本命名测试恰 spawn 此四类，2026-09-29 复审修订注归真：此前一行写五类含 resume
+  失败，但该测试体从未 spawn 任何 resume 类——7 类改 5 类仍多算 1 类属同一超claim 病，
+  6f5c037 复审 F-2；resume 失败的 report 不变量由下方 resume 失败/--continue 无会话/
+  裸 --resume 三专场景与 192 的 resume 词法组各自的选择器钉定）
+  当 每种场景下执行 `shadow run --json`
+  那么 每种均 stdout 输出 `{"ok":false,...}` 且退出码非零（无零字节空 stdout）
+
+场景: resume 失败输出 ok:false JSON
+  测试:
+    过滤: test_run_json_resume_failure_emits_report
+    层级: 集成
+  假设 `shadow run --json --resume bogus` （resume 失败）
+  当 执行
+  那么 stdout 输出 `{"ok":false,...}` 且退出码非零（非零字节空 stdout）
+
+场景: --continue 无会话输出 ok:false JSON
+  测试:
+    过滤: test_run_json_continue_empty_store_reports
+    层级: 集成
+  假设 空 store（无可恢复会话）
+  当 执行 `shadow run "hi" --json --continue`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码为 2（零字节 stdout 形态退役）
+
+场景: run 裸 --resume 输出 ok:false JSON
+  测试:
+    过滤: test_run_json_bare_resume_reports
+    层级: 集成
+  假设 run 模式以无值 `--resume` 启动
+  当 执行 `shadow run "hi" --json --resume`
+  那么 stdout 输出 `{"ok":false,...}` 且退出码为 2
+
+场景: 成功路径 stdout 仅 JSON
+  测试:
+    过滤: test_run_json_success_stdout_only_json
+    层级: 集成
+  当 `shadow run --json` 成功
+  那么 stdout 为单一合法 JSON（无日志混入）
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: no-approve-effective — --no-approve 交互生效
+
+场景: --no-approve 下 bash 拒绝（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_no_approve_denies_bash
+    层级: 集成
+  假设 交互模式带 `--no-approve` 启动
+  当 触发本会 Ask 的 bash 命令
+  那么 被拦截为 Deny（PermissionRequired/denied 事件），非放行
+
+<!-- 来源: shadow-059-m1r5-cli-modes -->
+### Rule: rpc-20-semantics — RPC 2.0 通知与批
+
+场景: 通知不回响应（critical）
+  标签: critical
+  测试:
+    过滤: test_rpc_notification_no_response
+    层级: 集成
+  当 客户端发送 `{"jsonrpc":"2.0","method":"ping"}`（无 id）
+  那么 服务器不写任何响应行（不返回 id:null 的响应）
+
+场景: 批请求按元素处理
+  测试:
+    过滤: test_rpc_batch_processed_per_element
+    层级: 集成
+  当 客户端发送 `[{"jsonrpc":"2.0","id":1,"method":"ping"}]`
+  那么 返回元素级响应数组（非 -32700 解析错误）
+
+<!-- 来源: shadow-064-m1r7-resume-dangling-toolcall -->
+### Rule: reconstruction-wellformedness-invariant — 重建输出满足 tool 配对不变量（类级）
+
+本规则把「resume 重建的消息序列对任意事件尾都满足 tool 配对不变量」作为**一个类**约束：任何携带非空
+`tool_calls` 的 assistant 消息，其后紧邻的 `tool` 消息段必须覆盖其全部 call_id。该不变量在重建路径内建断言，
+任何未来事件形状违反即被捕获，而非等待下一轮评审发现新实例。
+
+场景: 全部失败形状的重建输出满足配对不变量（critical，表驱动）
+  标签: critical
+  测试:
+    过滤: test_reconstruct_output_always_wellformed
+    层级: 单元
+  当 对失败形状表逐条 reconstruct_messages：
+    [TurnStarted, ToolCall(c1), Error(interrupted)]（悬挂于流末）
+    [ToolCall(a), ToolCall(b), ToolResult(a), Error(interrupted)]（批量中途悬挂）
+    [ToolCall(c1), TextDelta("doing"), Error(interrupted)]（有正文悬挂）
+    [ToolCall(a), ToolResult(a), ToolCall(b), ToolResult(b)]（全解析）
+    []（空事件集）
+  那么 每条输出满足不变量：任何 `tool_calls` 非空的 assistant 消息，其后紧邻 `tool` 消息段覆盖其全部 call_id
+
+场景: 重建路径内建 well-formedness 断言（结构守卫）
+  测试:
+    过滤: test_reconstruct_wellformedness_guard_active
+    层级: 单元
+  当 检查 reconstruct_messages 的生产代码路径
+  那么 存在一个断言/显式校验（debug_assert 或等价）在产生消息时验证配对不变量——任何未来事件形状违反即被捕获，
+  而非仅依赖测试用例覆盖
+
+<!-- 来源: shadow-064-m1r7-resume-dangling-toolcall -->
+### Rule: dangling-tool-call-reconstruction-clean — 悬挂 ToolCall 重建净化
+
+场景: 纯悬挂 ToolCall（无正文）不进入重建消息（critical）
+  标签: critical
+  测试:
+    过滤: test_reconstruct_drops_dangling_tool_call
+    层级: 单元
+  当 reconstruct_messages([TurnStarted, ToolCall(call_id="c1", tool_name="bash"), Error(kind="interrupted")])
+  那么 返回消息中不存在任何 `tool_calls` 非空的 assistant 消息（悬挂调用被丢弃）
+
+场景: 有正文的悬挂段保留正文、清空调用（critical）
+  标签: critical
+  测试:
+    过滤: test_reconstruct_keeps_text_of_interrupted_segment
+    层级: 单元
+  当 reconstruct_messages([ToolCall(call_id="c1"), TextDelta("doing work"), Error(kind="interrupted")])
+  那么 恰有一条 assistant 消息，其正文含 "doing work" 且 `tool_calls` 为空
+
+场景: 部分解析批量只保留已解析调用
+  测试:
+    过滤: test_reconstruct_partial_batch_keeps_resolved_only
+    层级: 单元
+  当 reconstruct_messages([ToolCall(call_id="a"), ToolCall(call_id="b"), ToolResult(call_id="a"), Error(kind="interrupted")])
+  那么 存在 assistant_tool_calls[a] + tool(a)；不存在任何携带 b 的 assistant 消息
+
+<!-- 来源: shadow-064-m1r7-resume-dangling-toolcall -->
+### Rule: normal-resume-unchanged — 正常 resume 逐字节回归
+
+场景: 全解析会话重建结果与现状一致（回归）
+  测试:
+    过滤: test_reconstruct_normal_resume_unchanged
+    层级: 单元
+  当 reconstruct_messages([ToolCall(call_id="a"), ToolResult(call_id="a"), UserPrompt("继续"), TextDelta("好")])
+  那么 重建为 assistant_tool_calls[a] + tool(a) + user("继续") + assistant("好")，顺序与字段与修复前一致
+
+<!-- 来源: shadow-064-m1r7-resume-dangling-toolcall -->
+### Rule: interrupted-session-resumes-and-continues — 悬挂会话可续轮
+
+场景: 中断会话经 resume 后首个续轮请求无悬挂 tool_calls（集成）
+  标签: critical
+  测试:
+    过滤: test_interrupted_session_resume_continuation_wellformed
+    层级: 集成
+  假设 一个 JSONL 会话含 [UserPrompt, TurnStarted, ToolCall(c1, "bash"), Error(interrupted)]（persist_terminal_events 产物）
+  当 seed_from_store 重建消息并注入新提示后运行一个续轮（mock provider 捕获请求）
+  那么 捕获的续轮请求消息中不存在 `tool_calls` 无匹配 tool 消息的 assistant 消息（无 provider 400 输入）
+
+场景: 悬挂事件写入磁盘会话文件后 resume 净化（file-output 覆盖）
+  测试:
+    过滤: test_dangling_toolcall_persisted_to_file_then_resume_cleans
+    层级: 集成
+  假设 一个真实会话文件（.shadow/sessions 下），并向该文件写入 [TurnStarted, ToolCall(c1, "bash"), Error(interrupted)]
+  当 从磁盘读取该文件并经 seed_from_store 重建消息
+  那么 重建结果与「内存事件经 reconstruct_messages」一致（悬挂 c1 不进入任何 assistant 消息），
+  且磁盘文件内容不被改写（净化只在消息层）
+
+<!-- 来源: shadow-065-m1r7-interactive-persist -->
+### Rule: prompt-persistence-symmetry — 有会话存储的 CLI 模式对提示持久化对称（类级）
+
+本规则把「任何持有 SessionStore 的 CLI 注入模式，必须在 turn 前持久化用户提示、失败时持久化终态事件」作为
+**一个类**约束。全量注入点枚举：run（持久化，基线）、interactive（本合约修复）、rpc（无会话存储，显式豁免）。
+新增/扩展注入模式必须满足对称性，否则守卫失败。
+
+场景: 持有会话存储的注入模式均产生 UserPrompt 事件（critical，表驱动）
+  标签: critical
+  测试:
+    过滤: test_prompt_persistence_symmetric_across_modes
+    层级: 集成
+  当 逐一驱动 run 与 interactive 的持久化路径（各产生一轮）
+  那么 两个模式都会话中均含 `UserPrompt` 事件（run 基线 + interactive 修复后对称）；
+  rpc 模式无会话存储、显式豁免并在守卫注释说明（不伪造会话）
+
+场景: 结构性守卫：每个生产注入点有对称持久化（结构守卫）
+  测试:
+    过滤: test_inject_sites_have_symmetric_persist
+    层级: 单元
+  当 扫描 CLI 生产源码（run.rs / interactive.rs / rpc.rs 的非测试段）的 `agent.inject` 调用点
+  那么 每个生产注入点要么同路径持有 `user_prompt_event` 持久化，要么所在模式显式声明无会话存储
+  （对称性守卫；新增注入模式未配持久化即失败）
+
+<!-- 来源: shadow-065-m1r7-interactive-persist -->
+### Rule: interactive-prompt-persisted — 交互用户提示持久化
+
+场景: 交互 turn 后会话 JSONL 含用户提示（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_turn_persists_user_prompt
+    层级: 集成
+  假设 交互持久化入口 + 一个新建会话 + ScriptedProvider
+  当 注入提示 "帮我重构" 并持久化提示后记录该 turn
+  那么 会话 resume 的事件中含一条 `UserPrompt`，其 text 为 "帮我重构"，且 turn_id 与该 turn 一致
+
+场景: 交互会话 resume 重建 user-first 会话
+  测试:
+    过滤: test_interactive_resume_reconstructs_user_first
+    层级: 集成
+  假设 经交互路径产生连续两轮 [UserPrompt, TextDelta…] 的会话
+  当 resume 并 reconstruct_messages
+  那么 重建消息首条 role 为 "user"（不以 assistant 开头，续轮请求不被 provider 拒绝）
+
+<!-- 来源: shadow-065-m1r7-interactive-persist -->
+### Rule: interactive-failed-turn-persisted — 交互失败 turn 终态持久化
+
+场景: 失败 turn 的终态事件持久化到会话（critical）
+  标签: critical
+  测试:
+    过滤: test_interactive_failed_turn_persists_terminal_events
+    层级: 集成
+  假设 交互持久化入口 + failing provider + 新建会话
+  当 注入提示后运行失败 turn 并持久化 last_events 终态事件
+  那么 会话 resume 的事件含该失败的 `Error` 事件（prompt 有匹配 terminal event，resume 不重放悬空提示）
+
+场景: 持久化入口与 run.rs 事件构造语义一致
+  测试:
+    过滤: test_interactive_persist_helper_shared_with_run
+    层级: 单元
+  假设 交互持久化入口与 run.rs 的持久化路径各有一个待比较的 turn
+  当 分别构造用户提示事件并持久化
+  那么 两者产生的 `UserPrompt` 事件 kind/text 语义一致（同一事件构造，非两套实现）
+
+<!-- 来源: shadow-065-m1r7-interactive-persist -->
+### Rule: single-user-prompt-per-turn — 每 turn 恰一条提示不重复
+
+场景: 成功 turn 与提示各写一次、不重复
+  测试:
+    过滤: test_interactive_prompt_written_exactly_once
+    层级: 集成
+  假设 交互持久化入口 + 新建会话 + 两轮 ScriptedProvider
+  当 连跑两轮（每轮先持久化提示再记录 turn）
+  那么 会话 resume 的事件中 `UserPrompt` 恰两条，且与两轮提示一一对应
+
+<!-- 来源: shadow-070-m1r7-cli-efficiency -->
+### Rule: single-read-resume — resume 对同一会话至多一次读+解析（类级）
+
+本规则把「resume 启动对同一会话文件至多一次读 + 一次解析 + 一次重建」作为**一个类**约束：seed 返回已加载
+事件、渲染复用同一结果；任何 resume 路径新增第二次 `store.resume` 即违反，结构守卫与行为测试双绑定。
+
+场景: seed 返回的事件与 store.resume 逐项一致（critical）
+  标签: critical
+  测试:
+    过滤: test_seed_returns_events_matching_store_resume
+    层级: 单元
+  假设 一个含若干事件的会话
+  当 seed_from_store 返回该会话
+  那么 返回事件集与 `store.resume(id).events` 逐项一致（seq/kind/turn_id 相同）
+
+场景: 渲染侧使用 seed 事件且不再二次 resume（结构约束）
+  测试:
+    过滤: test_resume_restores_without_second_resume_call
+    层级: 集成
+  当 解析 interactive.rs 生产源码（非测试段）
+  那么 不包含对 `SessionStore::resume` 的调用（restore_events 已移除），
+  渲染事件来自 seed 返回值
+
+场景: 一次 resume 启动只读文件一次（行为证明）
+  测试:
+    过滤: test_resume_startup_reads_file_once
+    层级: 集成
+  假设 一个含 N 条事件的会话与可计数的读路径（文件读调用计数探针）
+  当 完整 resume 启动（seed + 渲染构建）
+  那么 读文件次数为 1（非 2），解析次数为 1
+
+<!-- 来源: shadow-070-m1r7-cli-efficiency -->
+### Rule: resume-render-equivalent — 渲染输出不回归
+
+场景: resume 渲染的历史与 store 一致
+  测试:
+    过滤: test_resume_renders_restored_history
+    层级: 集成
+  假设 一个含多事件会话（含 UserPrompt/TextDelta/ToolCall/ToolResult）
+  当 经 resume 路径构建 Model
+  那么 Model 消费的事件序列与 store.resume 事件序列一致（渲染历史完整，不丢不重）
+
+<!-- 来源: shadow-070-m1r7-cli-efficiency -->
+### Rule: resume-error-path-preserved — resume 失败路径保持
+
+场景: 未知/损坏会话的 seed 仍返回错误且不落空渲染
+  测试:
+    过滤: test_resume_seed_error_surfaces
+    层级: 单元
+  假设 一个不存在或损坏的会话 id
+  当 seed_from_store 加载该会话
+  那么 返回错误（非空成功、不吞错），调用方按既有失败路径给出诊断退出；不产生空渲染误以为成功
+
+<!-- 来源: shadow-073-m1r8-compact-fork-continuation -->
+### Rule: compact-switches-active-session — 压缩后活动会话指针切换到 child（类级）
+
+「创建子会话的命令必须切换活动指针」按类约束：任何产生新会话 id 的路径（当前仅 /compact fork，
+未来含 fork 类命令）修复后必须让后续持久化落到新会话；守卫按类扫描，不按命令名枚举。
+
+场景: /compact 后下一条 prompt 写入 child 会话（critical）
+  标签: critical
+  测试:
+    过滤: test_compact_switches_session_and_next_prompt_writes_child
+    层级: 集成
+  假设 交互路径含 store 与父会话（父会话已有若干事件）
+  当 先执行 /compact（fork 成功、Compaction 事件写入 child），再提交一条新 prompt
+  那么 UserPrompt 事件落在 child 会话文件（parent 不再增长），且 child 的 resume
+  返回 父前缀 + Compaction + UserPrompt，seq 全链无碰撞
+
+场景: 压缩后的后续 turn 事件批量写入 child
+  测试:
+    过滤: test_post_compact_turns_append_to_child
+    层级: 集成
+  假设 /compact 已完成切换（活动指针为 child）
+  当 运行一个完整 turn（成功路径 append_batch）与一个失败 turn（persist_failed_turn）
+  那么 两类事件的 seq 均从 child 的 fork_point + own_events + 1 续号，parent 文件字节不变
+
+场景: 连续两次 /compact 形成 fork 链
+  测试:
+    过滤: test_repeated_compact_forks_from_child
+    层级: 集成
+  假设 第一次 /compact 后活动指针为 child1
+  当 第二次 /compact 执行
+  那么 第二次 fork 以 child1 为父（不是最初 parent），fork 链 resume 端到端
+  （祖先后缀无过度包含），无孤儿文件残留（每个中间 child 都被自己的后续写活跃或为链节点）
+
+场景: fork 失败时指针不切换且错误可见（错误路径）
+  测试:
+    过滤: test_compact_fork_failure_keeps_parent_session
+    层级: 单元
+  假设 store.fork 将失败（如父会话文件损坏）
+  当 执行 /compact
+  那么 错误报给用户、活动指针保持 parent、后续 prompt 仍写 parent、无半切换状态
+
+场景: Compaction 事件持久化失败时指针不切换（错误路径）
+  测试:
+    过滤: test_compact_event_persist_failure_no_half_switch
+    层级: 单元
+  假设 fork 成功但 append_batch(child, compaction_events) 将失败
+  当 执行 /compact
+  那么 返回错误、活动指针保持 parent（child 文件已存在但不再被引用）、后续持久化仍写 parent
+
+场景: 无会话存储时行为不变（负例）
+  测试:
+    过滤: test_compact_without_store_compacts_in_memory
+    层级: 单元
+  假设 store 为 None（或 session_id 为 None）
+  当 执行 /compact
+  那么 仅内存压缩生效（消息被替换、Compaction 事件返回给渲染层），无文件操作、无指针语义
+
+场景: rpc agent.compact 豁免不回归（负例，066 豁免决策的覆盖）
+  测试:
+    过滤: test_rpc_compact_stores_no_session
+    层级: 单元
+  假设 rpc 模式（无会话存储）的 agent.compact 处理
+  当 触发压缩
+  那么 不做 fork、不写任何会话文件（rpc 豁免语义保持，本合约的指针切换不适用于 rpc）
+
+<!-- 来源: shadow-073-m1r8-compact-fork-continuation -->
+### Rule: no-orphaned-session-fork — 会话 fork 孤儿化不变量守卫（072 常驻类）
+
+本规则进 `invariant_guards.rs` 常驻：按**类**检测「创建子会话但调用方未消费返回的 id」，
+与命令名解耦（未来任何 fork 类命令自动被覆盖）。
+
+场景: 守卫抓回本断层（守卫有效，阳性证明）
+  标签: critical
+  测试:
+    过滤: test_guard_detects_dropped_fork_session_id
+    层级: 单元
+  假设 守卫对生产源码（非测试段）扫描 fork 调用点与其返回值消费
+  当 对修复前的形态（fork 返回值被丢弃、session_id 无重赋值）运行守卫
+  那么 该调用点被标记违反（证明守卫能抓本类断层，非空转）
+
+场景: 修复后守卫通过（阴性证明）
+  测试:
+    过滤: test_guard_fork_session_id_consumed_after_fix
+    层级: 单元
+  当 对修复后的 interactive.rs 生产源码运行同一守卫
+  那么 无违反报告
+
+场景: 切换语义被结构性约束（指针切换不可绕过）
+  测试:
+    过滤: test_compact_command_signature_requires_session_slot
+    层级: 单元
+  当 检查 run_compact_command（或等价入口）的签名与非测试调用点
+  那么 签名含可变会话指针（&mut Option<String> 或等价回写通道），且每个非测试调用点
+  在 fork 成功路径上回写 —— 源码级结构断言（沿 072 non_test.contains 手法）
