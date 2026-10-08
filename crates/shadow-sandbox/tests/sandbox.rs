@@ -640,13 +640,23 @@ async fn test_sandbox_extra_mount_rejects_relative_path() {
 
 // --- Contract 122/127: capped child-output collection ---
 
-#[test]
-fn test_sandbox_unbounded_output_capped_126() {
-    test_sandbox_unbounded_output_capped();
+#[tokio::test]
+async fn test_sandbox_unbounded_output_capped_126() {
+    test_sandbox_unbounded_output_capped_with_magic("9126-cap-tk").await;
 }
 
 #[tokio::test]
 async fn test_sandbox_unbounded_output_capped() {
+    test_sandbox_unbounded_output_capped_with_magic("122-cap-tk").await;
+}
+
+// Parameterized probe token (M1.4 discipline): the original test and its
+// alias previously shared one `yes` token, so under cargo's default parallel
+// run each instance's `pgrep -f` probe caught the OTHER instance's still-
+// streaming child (the 500ms deadline + 200ms settle windows overlap) and
+// the termination assertion flapped. Distinct tokens — non-prefix of any
+// existing magic string — make each probe see only its own process tree.
+async fn test_sandbox_unbounded_output_capped_with_magic(magic: &str) {
     // `yes` streams forever: `Sandbox::run` must collect through the shared
     // capped collector so the returned output is bounded DURING collection
     // (never buffering without bound), carries the truncation marker, and
@@ -659,7 +669,7 @@ async fn test_sandbox_unbounded_output_capped() {
         .expect("local direct init");
     let outcome = sandbox
         .run_with_timeout(
-            &["yes".to_owned(), "122-cap-tk".to_owned()],
+            &["yes".to_owned(), magic.to_owned()],
             std::time::Duration::from_millis(500),
             &std::env::temp_dir(),
         )
@@ -684,7 +694,7 @@ async fn test_sandbox_unbounded_output_capped() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg("122-cap-tk")
+        .arg(magic)
         .output()
         .expect("pgrep runs");
     assert!(

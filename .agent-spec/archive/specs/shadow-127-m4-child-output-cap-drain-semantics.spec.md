@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-127-m4-child-output-cap-drain-semantics"
 inherits: project
-tags: [m4, review-fix, class-level, core, sandbox, hooks, lua]
+tags: [m4, review-fix, class-level, core, sandbox, hooks, lua, done]
 depends: [shadow-122-m4-subprocess-output-cap-class, shadow-126-m4-sandbox-process-tree-kill]
 estimate: 1d
 ---

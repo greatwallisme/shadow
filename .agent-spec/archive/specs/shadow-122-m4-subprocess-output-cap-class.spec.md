@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-122-m4-subprocess-output-cap-class"
 inherits: project
-tags: [m4, review-fix, core, class-level, resource]
+tags: [m4, review-fix, core, class-level, resource, done]
 depends: [shadow-032-linux-sandbox]
 estimate: 0.5d
 ---

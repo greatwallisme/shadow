@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-126-m4-sandbox-process-tree-kill"
 inherits: project
-tags: [m4, review-fix, sandbox, class-level]
+tags: [m4, review-fix, sandbox, class-level, done]
 depends: [shadow-032-linux-sandbox, shadow-122-m4-subprocess-output-cap-class]
 estimate: 1d
 ---

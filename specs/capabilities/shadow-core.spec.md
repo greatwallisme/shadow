@@ -2461,3 +2461,407 @@ agent 主循环/工具编排/缓存/subagent/compaction的长寿命行为真相�
     层级: 单元
   当 027 既有压缩/微压缩场景执行
   那么 原语义原样通过（驱动为新层，不改变压缩算术语义）
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: validate-before-dial — 拨号前完成参数校验
+场景: 未知动作零拨号（critical）
+  测试:
+    过滤: test_ssh_tool_unknown_action_no_dial
+    层级: 单元
+  假设 测试缝计数拨号次数
+  当 调用 `SshTool::run` 传入未知动作 "foobar"
+  那么 返回参数错误（点名未知动作，`test_ssh_tool_unknown_action_no_dial` 断言）
+  并且 拨号计数为 0
+
+场景: 缺参零拨号
+  测试:
+    过滤: test_ssh_tool_missing_arg_no_dial
+    层级: 单元
+  假设 测试缝计数拨号次数
+  当 调用 ssh 工具传入动作 "read" 且无 path 字段
+  那么 返回参数错误（点名缺失键 "path"，`test_ssh_tool_missing_arg_no_dial` 断言）
+  并且 拨号计数为 0
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: full-action-gate — 三动作全过同一权限管线
+场景: read 被拒绝规则拦截
+  测试:
+    过滤: test_ssh_tool_read_permission_pipeline
+    层级: 单元
+  假设 权限门拒绝 "ssh read" 目标
+  当 调用 ssh 工具传入动作 "read" 与受限路径
+  那么 返回权限拒绝错误（`PermissionGate` 评估与 exec 同管道，`test_ssh_tool_read_permission_pipeline`
+      断言）
+
+场景: 三动作家族全表
+  测试:
+    过滤: test_ssh_tool_gate_family_table
+    层级: 单元
+  假设 权限门对 "ssh" 前缀命令全部拒绝
+  当 依次调用 exec/read/write 三动作
+  那么 三动作均返回权限拒绝错误（无一绕过，`test_ssh_tool_gate_family_table` 断言）
+
+场景: write 评估文本同构
+  测试:
+    过滤: test_ssh_tool_write_permission_text
+    层级: 单元
+  假设 权限门捕获评估文本
+  当 调用 ssh 工具传入动作 "write" 与路径 "/tmp/x"
+  那么 评估文本等于 "ssh write /tmp/x"（无伪造占位，`test_ssh_tool_write_permission_text` 断言）
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: sandbox-boundary-refusal — 沙箱激活即显式拒绝
+场景: 沙箱激活时拒绝执行
+  测试:
+    过滤: test_ssh_tool_rejects_when_sandbox_active
+    层级: 单元
+  假设 上下文挂载沙箱门
+  当 调用 ssh 工具任意动作
+  那么 返回明确错误（点名 sandbox 与 ssh 互斥并给出指导）
+  并且 拨号计数为 0
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: session-reuse — 上下文内会话复用
+场景: 同上下文多次调用复用会话
+  测试:
+    过滤: test_ssh_tool_session_reused
+    层级: 单元
+  假设 测试缝计数拨号次数
+  当 同上下文内连续调用 exec/read/write
+  那么 拨号计数为 1（`test_ssh_tool_session_reused` 断言会话槽缓存）
+
+场景: 拨号失败不缓存
+  测试:
+    过滤: test_ssh_tool_session_failure_not_cached
+    层级: 单元
+  假设 测试缝首次拨号失败、后续成功
+  当 第一次调用返回连接错误后再次调用
+  那么 第二次调用重新拨号并成功（`test_ssh_tool_session_failure_not_cached` 断言）
+
+场景: 连接中断丢弃缓存（critical）
+  测试:
+    过滤: test_ssh_tool_session_evicted_on_exec_error
+    层级: 单元
+  假设 测试缝首次拨号成功、exec 返回连接错误、后续拨号成功
+  当 第一次 exec 返回连接错误后再次调用
+  那么 第二次调用重新拨号并成功（`test_ssh_tool_session_evicted_on_exec_error` 断言缓存槽已清空）
+
+场景: with_ssh 注入点完整装配
+  测试:
+    过滤: test_ssh_context_with_ssh_wires_slot
+    层级: 单元
+  当 经 `with_ssh` 注入端点
+  那么 上下文同时携带端点与会话槽（`test_ssh_context_with_ssh_wires_slot` 断言槽存在）
+
+场景: subagent 子上下文复制 ssh
+  测试:
+    过滤: test_subagent_context_carries_ssh
+    层级: 单元
+  假设 父上下文携带 ssh 端点与会话槽
+  当 构造 subagent 子上下文
+  那么 子上下文 ssh 端点与父相同（`test_subagent_context_carries_ssh` 断言复制纪律）
+
+场景: 生产装配的子上下文携带全部继承面
+  测试:
+    过滤: test_wire_assembly_child_context_carries_inherited_faces
+    层级: 单元
+  假设 父上下文经生产装配点（interactive/run/rpc/serve/SDK 共用的
+    `wire_runtime_capabilities_tuned`）完整装配 ssh/ssh_session/web_search/
+    file_history/lsp_edit/approval
+  当 经该装配构造 runtime 并取 `child_context_for`
+  那么 子上下文逐面携带上述继承字段（[2026-09-25 评审修订 AG-1] 原装配把 base 裁成
+    6 字段，继承断言只有直连 `SubagentRuntime::new` 的测试覆盖、生产路径全绿假象；
+    base 改父上下文整体副本形态，本场景走生产装配钉住「字段映射」之外的「装配」层；
+    156 web 继承 / 193 子代理编辑进检查点 / 169 共享审批门 同受益于此守卫）
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: eval-text-shape — 评估文本形态与单行化
+场景: exec 评估文本带工具前缀
+  测试:
+    过滤: test_ssh_tool_exec_permission_text
+    层级: 单元
+  假设 权限门捕获评估文本
+  当 调用 ssh 工具传入动作 "exec" 与命令 "ls"
+  那么 评估文本等于 "ssh exec ls"（`test_ssh_tool_exec_permission_text` 断言前缀形态）
+
+场景: 换行 path 单行化
+  测试:
+    过滤: test_ssh_tool_path_singlelined_in_evaluation
+    层级: 单元
+  假设 权限门捕获评估文本
+  当 调用 ssh 工具传入动作 "read" 与含换行的 path
+  那么 评估文本为单行（控制字符替换为空格，`test_ssh_tool_path_singlelined_in_evaluation` 断言）
+
+<!-- 来源: shadow-124-m4-ssh-tool-gate-boundary-class -->
+### Rule: zero-regression — 121 行为不变
+场景: 121 既有场景原样通过
+  测试:
+    过滤: test_ssh_tool_permission_pipeline
+    层级: 单元
+  当 运行 121 的 `test_ssh_tool_registered_in_registry` / `test_ssh_tool_without_config_errors` /
+      `test_ssh_tool_permission_pipeline` / `test_ssh_tool_output_sanitized` / `test_ssh_wiring_guard` 场景
+  那么 全部原样通过（注册可达、无配置错误、exec 管道、清洗管道、接线守卫不变）
+
+<!-- lint-ack: verification-metadata-suggestion — 拨号计数/评估文本捕获由测试缝计算验证 -->
+<!-- lint-ack: bdd-rule-grouping — 场景按机制规则（校验/门禁/边界/复用/回归）分组 -->
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: finite-large-output-succeeds — 有限大输出自然结束成功
+场景: 输出超限的有限命令自然完成（critical）
+  测试:
+    过滤: test_local_shell_large_output_success
+    层级: 单元
+  假设 命令输出 200KiB 后自然结束（`awk 'BEGIN{for(i=0;i<100000;i++)print "line " i}'`）
+  当 经 local_shell 收集
+  那么 返回 success=true
+  并且 exit_code 为 0
+  并且 输出 ≤ cap + marker 长度且含截断 marker
+
+场景: 沙箱同构语义
+  测试:
+    过滤: test_sandbox_large_output_success
+    层级: 集成
+  假设 LocalDirect 沙箱运行输出 200KiB 后自然结束的命令
+  当 经 Sandbox::run 收集
+  那么 返回 exit_code=0 且输出含截断 marker（操作未被中止）
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: deadline-authority — 期限权威与收割有界
+场景: 生产路径内层期限先于外层 drop（critical）
+  测试:
+    过滤: test_bash_deadline_inner_returns_partial
+    层级: 单元
+  假设 orchestrator 以 ctx.timeout=500ms 执行 bash `yes`（带唯一 token）
+  当 工具执行完成
+  那么 结果为携带截断 marker 的有界错误输出（非 Inline "tool timed out"——`REAP_RESERVE`
+      使内层期限先于外层触发，部分输出得以返回）
+  并且 pgrep 断言流式进程已经组杀终止
+
+场景: daemonize 形状收割有界
+  测试:
+    过滤: test_collect_child_output_daemonize_reap_bounded
+    层级: 单元
+  假设 命令关闭自身 stdio 后继续运行（`exec >&- 2>&-; sleep 2`）且 run_timeout=300ms
+  当 经 collect_child_output 收集
+  那么 timed_out=true（EOF 后收割受 `timeout_at` 期限约束）
+  并且 总耗时 < 1s（收集总时长 ≤ run_timeout - REAP_RESERVE + 误差）
+
+场景: 沙箱收割期限触发组杀
+  测试:
+    过滤: test_sandbox_daemonize_reap_deadline
+    层级: 集成
+  假设 LocalDirect 沙箱以 run_timeout=300ms 运行 `sh -c "exec >&- 2>&-; sleep 1300"`
+  当 收集期限在收割阶段触发
+  那么 返回 deadline 错误（timed_out 路径，非固定 30s 等待）
+  并且 pgrep 断言 sleep 已被进程组守卫终止（126 收割触发点）
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: gate-timeout-wiring — 沙箱 gate 期限注入
+场景: gate exec 期限可注入
+  测试:
+    过滤: test_gate_exec_timeout_injectable
+    层级: 集成
+  假设 CoreSandboxGate 包装 LocalDirect 沙箱
+  当 以 timeout=300ms 调用 gate.exec("sleep 5", cwd, timeout)
+  那么 返回 deadline 错误且耗时 < 2s（`SandboxGate::exec` 经参数注入期限，
+      非固定 `SANDBOX_RUN_TIMEOUT` 30s）
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: streaming-bounded-by-run-timeout — 流式命令经运行超时终止
+场景: 流式命令有界返回且最终被杀灭
+  测试:
+    过滤: test_local_shell_streaming_run_timeout
+    层级: 单元
+  假设 命令无限输出（`yes`）且工具超时为 500ms
+  当 经 local_shell 收集
+  那么 返回 success=false
+  并且 输出 ≤ cap + marker 长度且含截断 marker
+  并且 pgrep 断言 yes 已终止（经超时路径组杀）
+
+场景: 截断后继续排空的输出量不回流
+  测试:
+    过滤: test_collect_child_output_drain_discards
+    层级: 单元
+  假设 命令先输出 200KiB 再输出 200KiB（有限，`awk 'BEGIN{for(i=0;i<200000;i++)print}'`）
+  当 经 collect_child_output 收集
+  那么 返回输出 ≤ cap + marker 长度（排空阶段数据被丢弃，不回流缓冲）
+  并且 success=true、exit_code=0
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: hooks-in-family — hooks 收集入 cap 家族（分离面形状）
+场景: hook 输出超限截断且 hook 正常完成
+  测试:
+    过滤: test_hook_run_output_capped
+    层级: 集成
+  假设 hook 命令输出 200KiB 后以退出码 0 结束
+  当 经 run_process 收集
+  那么 返回输出 ≤ 每流 cap + marker 长度且含截断 marker（分离面每流独立 cap）
+  并且 hook 退出码为 0（截断不改变退出码语义）
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: lua-in-family — lua 进程收集入 cap 家族
+场景: lua 进程输出有界截断且成功保留
+  测试:
+    包: shadow-lua
+    过滤: test_shadow_process_output_capped
+    层级: 单元
+  假设 lua 脚本执行 `shadow.process.run_with_timeout("yes | head -c 200000", 5)`
+      （有限 200KB 输出，超每流 cap）
+  当 经 spawn_reader 收集
+  那么 成功返回（截断不是失败）且输出 ≤ 64KiB + marker 长度
+  并且 输出含截断 marker
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: family-guard — 家族守卫四面扫描（常量单源）
+场景: 家族守卫扫描面与常量单源
+  测试:
+    过滤: test_child_output_collection_guard
+    层级: 集成
+  当 检查 core/sandbox/hooks/lua 四面生产源码
+  那么 无裸 `wait_with_output` / 无 cap 的收集面（四面同族必红规则）
+  并且 cap 常量与截断 marker 单源于 `shadow-protocol`（`CHILD_OUTPUT_CAP_BYTES` /
+  `TRUNCATION_MARKER`），core 与 hooks 与 lua 均消费同一常量、不再持有文本孪生
+
+<!-- 来源: shadow-127-m4-child-output-cap-drain-semantics -->
+### Rule: zero-regression-127 — 122/043 行为不变（目标行为更新除外）
+场景: 122 既有场景原样通过
+  测试:
+    过滤: test_local_shell_output_capped
+    层级: 单元
+  当 运行 122 的流式 cap 场景
+  那么 原样通过（`test_local_shell_output_capped`、`test_shell_infinite_output_truncated`、
+      `test_sandbox_unbounded_output_capped` 有界返回与死亡断言不变）
+
+场景: 043 超时组杀期望更新为目标行为
+  测试:
+    过滤: test_bash_timeout_kills_child
+    层级: 单元
+  当 orchestrator 以 200ms 超时执行 bash `sleep 3600`
+  那么 结果为优雅超时路径（错误输出而非 Inline "tool timed out"）
+  并且 pgrep 断言 sleep 孙进程已被组杀（043 孤儿纪律不回归）
+
+<!-- lint-ack: verification-metadata-suggestion — 输出长度/标记/退出码/耗时由命令夹具与 Instant 计算验证 -->
+<!-- lint-ack: bdd-rule-grouping — 场景按机制规则（有限成功/期限权威/gate 接线/流式超时/家族/回归）分组 -->
+<!-- lint-ack: decision-coverage — cap 两形状与家族守卫两决策的场景实际存在（hook capped 场景明示分离面每流 cap、family-guard 场景覆盖四面扫描面与常量单源），匹配器只扫决策首行 backtick 与场景步骤文本故未命中 -->
+<!-- lint-ack: observable-decision-coverage — 同上：family-guard 场景即该决策的可观测验证（守卫扫描面红绿+常量单源消费面核对） -->
+<!-- lint-ack: external-io-error-strength — gate 期限注入场景用真实 LocalDirect 沙箱执行 sleep 5 并以耗时断言验证，非 mock -->
+
+<!-- 来源: shadow-129-m4-bash-shell-command-prefix -->
+### Rule: prefix-prepended — 配置前缀后命令拼接执行
+场景: 前缀保留 shell 环境（真实执行实证）
+  测试:
+    过滤: test_bash_command_prefix_sources_env
+    层级: 单元
+  假设 `tools.bash.command_prefix` = `. /tmp/prefix_rc && export SHADOW_PREFIX=1`（prefix_rc 含 alias/env）
+  当 bash 工具执行 `echo "$SHADOW_PREFIX"` 且 sandbox 为 LocalDirect
+  那么 输出含 `1`（prefix 真实进入 shell 执行——非拼接字符串断言，是 shell 内环境实证）
+  并且 拼接形态为 `{prefix}\n{command}` 同一 `sh -c` 输入（无转义包裹）
+
+场景: 无配置零回归
+  测试:
+    过滤: test_bash_no_prefix_default
+    层级: 单元
+  假设 未配置 `tools.bash.command_prefix`
+  当 bash 工具执行命令
+  那么 命令原样执行（prefix 默认空；既有 bash 场景原样通过）
+
+<!-- 来源: shadow-129-m4-bash-shell-command-prefix -->
+### Rule: prefix-trusted-not-classified — 前缀不参与用户命令启发式分类
+场景: 启发式仅对模型命令
+  测试:
+    过滤: test_bash_command_prefix_permission_scope
+    层级: 单元
+  假设 模型 command 含危险关键词、prefix 为普通环境加载语句
+  当 权限门评估该次 bash 调用
+  那么 判定（allow/deny/ask）仅基于模型 command——prefix 不放大也不掩盖 command 的分类
+      （启发式输入 = 拼接前的 command）
+
+<!-- 来源: shadow-129-m4-bash-shell-command-prefix -->
+### Rule: security-key — 前缀键安全敏感（项目层不可覆盖）
+场景: 项目层覆盖被拒
+  测试:
+    过滤: test_bash_command_prefix_is_security_key
+    层级: 单元
+  假设 项目层 shadow.toml 设置 `tools.bash.command_prefix`
+  当 合并配置层
+  那么 该覆盖被拒（`SecurityKey::BashCommandPrefix` 分类生效；仓库内 shadow.toml 不得向
+      bash 工具注入 shell 代码，contract 033 注入面）
+
+<!-- 来源: shadow-129-m4-bash-shell-command-prefix -->
+### Rule: sandbox-consistent — 拼接后整体受沙箱约束
+场景: 沙箱内前缀受限
+  测试:
+    过滤: test_bash_command_prefix_sandbox_boundary
+    层级: 集成
+  假设 沙箱启用（Bubblewrap）且前缀尝试读取沙箱外路径（如 `/etc/shadow`）
+  当 bash 工具执行
+  那么 该读取失败（prefix 不绕过 contract 032 边界；沙箱执行拼接后整体命令）
+
+<!-- 来源: shadow-129-m4-bash-shell-command-prefix -->
+### Rule: output-surface-unchanged — 拼接不改输出管道
+场景: 拼接后输出面回归护栏
+  测试:
+    过滤: test_bash_command_prefix_output_surface
+    层级: 单元
+  假设 配置前缀使 bash 工具输出超 cap（或含未清洗的外部内容）
+  当 bash 工具执行
+  那么 截断 marker / sanitize / 退出码语义与无前缀完全一致（contract 122/126/127/033 输出
+      家族行为不变——本合约只改输入拼接，不改输出管道）
+
+<!-- 来源: shadow-133-m4-tool-deadline-spawn-race-fix -->
+### Rule: deadline-anchored — 排空 deadline 锚定于 spawn 之前
+场景: inner deadline 不随 spawn 后移（确定性回归测试）
+  测试:
+    过滤: test_collect_child_output_deadline_anchored_before_spawn
+    层级: 单元
+    替身: 真实 sh 子进程 + 注入式 80ms 延迟
+  假设 `collect_child_output` 的 `deadline: tokio::time::Instant` 锚定为 now + 100ms
+      （200ms run_timeout 减 100ms reserve，2026-09-15 再修订公式）
+  当 以真实 `sh -c "sleep 3719"` 子进程 spawn，随后 sleep 80ms（本机实测 spawn 延迟量级）再收集
+  假设 子进程命令为 `sh -c "sleep 3719"`（长时间存活、无输出）
+  那么 collect 在 ≈100ms（锚定时刻）返回 timed_out=true——deadline 不被 spawn 延迟后移，
+      返回时刻不受注入延迟影响（断言窗口宽松：< 600ms 且不早于锚定前）
+
+场景: 慢 spawn 下 graceful 路径仍胜（原失败回归）
+  测试:
+    过滤: test_bash_timeout_kills_child
+    层级: 集成
+  假设 ctx.timeout=500ms 且 spawn 延迟 ≥ 50ms（本机实测 62~196ms，任何 reserve 被吃光的机器；
+      预算须清过 spawn 延迟——spawn 阻塞 async worker，inner 在 spawn 完成前无法触发）
+  假设 工具命令为 `sh -c "sleep 3719"`（唯一性探针 token，pgrep 不误配环境）
+  当 orchestrator 执行该命令
+  那么 结果不含「tool timed out」（inner graceful 先于 outer drop），ok=false，组杀后
+      `pgrep sleep 3719` 无残留（断言原样保留）
+
+场景: 慢 spawn 下截断 marker 仍胜（原失败回归）
+  测试:
+    过滤: test_bash_deadline_inner_returns_partial
+    层级: 集成
+  假设 ctx.timeout=500ms 且 spawn 延迟 ≥ 50ms
+  假设 工具命令为 `sh -c "yes 127auth-tk"`（immortal 流式生产者）
+  当 orchestrator 执行该命令
+  那么 结果含截断 marker、不含「tool timed out」（graceful partial-output 路径可达），
+      组杀无残留（断言原样保留）
+
+场景: 既有 128 期限语义不回归
+  测试:
+    过滤: test_collect_child_output_daemonize_reap_bounded
+    层级: 单元
+  假设 守护化命令（stdio 立即 EOF 但进程存活）且 run_timeout=300ms
+  当 以 spawn 前锚定的 deadline 收集
+  那么 timed_out=true 且总耗时 < 1s（reap 仍受同一 deadline 约束，不悬挂）
+
+场景: 既有 128 grace 语义不回归
+  测试:
+    过滤: test_collect_child_output_post_cap_grace_kills_immortal
+    层级: 单元
+  假设 10s 期限下 immortal 生产者 `yes`
+  当 以 spawn 前锚定的 deadline 收集
+  那么 post-cap grace（2s 窗口）仍先于 run deadline 中止、truncated=true（grace 时序不变）
+
+场景: 既有 cap 排空语义不回归
+  测试:
+    过滤: test_collect_child_output_drain_discards
+    层级: 单元
+  当 以 spawn 前锚定的 deadline（10s）收集有限超量命令
+  那么 退出码保留（Ok(0)）、截断 marker 盖章、drained 字节不重入 buffer（127 断言原样）

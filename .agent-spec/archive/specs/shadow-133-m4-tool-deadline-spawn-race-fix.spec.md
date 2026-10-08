@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-133-m4-tool-deadline-spawn-race-fix"
 inherits: project
-tags: [m4, fix, core, tooling, deadline, race]
+tags: [m4, fix, core, tooling, deadline, race, done]
 depends:
   - shadow-127-m4-child-output-cap-drain-semantics
   - shadow-128-m4-ssh-sdk-wiring-test-shape

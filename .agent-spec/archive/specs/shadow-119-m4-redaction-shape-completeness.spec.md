@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-119-m4-redaction-shape-completeness"
 inherits: project
-tags: [m4, review-fix, audit, security, class-level, redaction]
+tags: [m4, review-fix, audit, security, class-level, redaction, done]
 depends: [shadow-049-m1r4-redaction-audit, shadow-031-auth-audit]
 estimate: 1d
 ---

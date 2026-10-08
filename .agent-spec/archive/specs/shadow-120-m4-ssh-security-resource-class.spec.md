@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-120-m4-ssh-security-resource-class"
 inherits: project
-tags: [m4, review-fix, ssh, security, class-level, resource]
+tags: [m4, review-fix, ssh, security, class-level, resource, done]
 depends: [shadow-030-ssh-remote]
 estimate: 1d
 ---

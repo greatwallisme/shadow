@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-131-m4-tui-visual-overhaul"
 inherits: project
-tags: [m4, feature, tui, render, visual, responsive, animation, markdown]
+tags: [m4, feature, tui, render, visual, responsive, animation, markdown, done]
 depends:
   - shadow-010-tui-framework
   - shadow-011-tui-env-adaptation

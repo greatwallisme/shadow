@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-134-m4-config-init-sample"
 inherits: project
-tags: [m4, fix, cli, config, contract]
+tags: [m4, fix, cli, config, contract, done]
 estimate: 0.5d
 ---
 

@@ -2596,16 +2596,23 @@ fn test_subagent_child_bare_construction_guard() {
 #[test]
 fn test_spec_099_exhaustion_residue_removed() {
     // shadow-148 text consistency: the 已定决策 list of spec 099 no longer
-    // asserts the deleted exhaustion injection arm.
+    // asserts the deleted exhaustion injection arm. Spec 099 was archived
+    // out of specs/ by the M3 capability migration, so read from either the
+    // active or the archive location.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("workspace root")
         .to_path_buf();
-    let spec = std::fs::read_to_string(
-        root.join("specs/shadow-099-m3-role-alternation-after-failure.spec.md"),
-    )
-    .expect("spec 099 readable");
+    let spec = ["specs", ".agent-spec/archive/specs"]
+        .iter()
+        .find_map(|dir| {
+            std::fs::read_to_string(
+                root.join(dir).join("shadow-099-m3-role-alternation-after-failure.spec.md"),
+            )
+            .ok()
+        })
+        .expect("spec 099 readable (active or archived)");
     assert!(
         !spec.contains("`ToolIterationsExhausted` → 注入"),
         "the deleted exhaustion-injection assertion stays deleted"

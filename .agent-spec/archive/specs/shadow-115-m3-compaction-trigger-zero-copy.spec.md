@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-115-m3-compaction-trigger-zero-copy"
 inherits: project
-tags: [m3, review-fix, core, compaction, class-level, efficiency]
+tags: [m3, review-fix, core, compaction, class-level, efficiency, done]
 depends: [shadow-104-m3-auto-compaction-preserves-unsent-user]
 estimate: 0.5d
 ---

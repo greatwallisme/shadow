@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-130-m4-tui-keyboard-protocol"
 inherits: project
-tags: [m4, feature, pending, tui, env, terminal, keyboard]
+tags: [m4, feature, pending, tui, env, terminal, keyboard, done]
 depends:
   - shadow-010-tui-framework
   - shadow-011-tui-env-adaptation

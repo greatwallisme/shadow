@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-116-m3-warmup-prefix-cost-alignment"
 inherits: project
-tags: [m3, review-fix, provider, anthropic, class-level, caching]
+tags: [m3, review-fix, provider, anthropic, class-level, caching, done]
 depends: [shadow-100-m3-anthropic-resilience]
 estimate: 0.5d
 ---

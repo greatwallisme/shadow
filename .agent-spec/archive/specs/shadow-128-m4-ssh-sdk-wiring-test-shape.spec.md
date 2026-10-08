@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-128-m4-ssh-sdk-wiring-test-shape"
 inherits: project
-tags: [m4, review-fix, wiring, sdk, test-shape, class-level, r9, collection-family, sandbox]
+tags: [m4, review-fix, wiring, sdk, test-shape, class-level, r9, collection-family, sandbox, done]
 depends:
   - shadow-121-m4-ssh-production-wiring
   - shadow-124-m4-ssh-tool-gate-boundary-class

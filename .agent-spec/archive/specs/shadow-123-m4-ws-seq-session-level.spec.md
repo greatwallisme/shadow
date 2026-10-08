@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-123-m4-ws-seq-session-level"
 inherits: project
-tags: [m4, review-fix, server, class-level, protocol]
+tags: [m4, review-fix, server, class-level, protocol, done]
 depends: [shadow-029-remote-server]
 estimate: 0.5d
 ---

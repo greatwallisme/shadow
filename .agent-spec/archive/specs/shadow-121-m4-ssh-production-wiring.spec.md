@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-121-m4-ssh-production-wiring"
 inherits: project
-tags: [m4, review-fix, wiring, class-level, cli, core]
+tags: [m4, review-fix, wiring, class-level, cli, core, done]
 depends: [shadow-120-m4-ssh-security-resource-class, shadow-032-linux-sandbox]
 estimate: 1d
 ---

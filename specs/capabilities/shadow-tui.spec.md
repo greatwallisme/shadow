@@ -466,3 +466,582 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   假设 一个已缓存 wrapped_height 与若干卡片参数的 Model
   当 对不存在的 call_id 调用 toggle_tool
   那么 操作安全无副作用（不 panic、不新增卡片、不篡改既有缓存），后续 wrapped_height 与 tool_lines 输出不变
+
+<!-- 来源: shadow-130-m4-tui-keyboard-protocol -->
+### Rule: probe-determines-support — 探测决定是否启用
+场景: 支持终端启用增强
+  测试:
+    过滤: test_keyboard_probe_parses_supported
+    层级: 单元
+  假设 探测发出 `\x1b[?u` query 后收到支持响应（fixture 字节 `\x1b[?1;2;3$u`，解析为支持）
+  当 解析探测结果（`csi_u_response_supported` 纯函数）
+  那么 支持性判定为真且 TUI 经 guard 启用 `PushKeyboardEnhancementFlags`
+      （启用序列由 `test_terminal_guard_keyboard_enhancement_pop_on_exit` 覆盖）
+
+场景: 超时/不支持回退
+  测试:
+    过滤: test_keyboard_probe_timeout_degrades
+    层级: 单元
+  假设 探测超时或响应非支持（空 buffer / 无 `$u` 终止帧）
+  当 解析探测结果
+  那么 不 Push、事件循环保持标准键事件（零行为差异）
+
+<!-- 来源: shadow-130-m4-tui-keyboard-protocol -->
+### Rule: guard-symmetric — 启用与恢复对称
+场景: 正常退出 Pop
+  测试:
+    过滤: test_terminal_guard_keyboard_enhancement_pop_on_exit
+    层级: 守卫
+  假设 `TerminalGuard::enter(control, alt=true, bp=true, kb_enhance=true)`
+  当 restore / Drop 正常退出
+  那么 `PopKeyboardEnhancementFlags` 与 `disable_bracketed_paste` / `leave_alternate_screen` /
+      `disable_raw_mode` 同序被调用且状态复位（mock 记录序列断言，幂等）
+
+场景: panic 也恢复（不留协议状态）
+  测试:
+    过滤: test_terminal_guard_keyboard_enhancement_pop_on_panic
+    层级: 单元
+  当 强制退出（panic unwind）
+  那么 Drop 恢复——`PopKeyboardEnhancementFlags` 被调用（仿 lifecycle.rs 既存 panic 测试形状，
+      catch_unwind + mock 序列断言）
+
+<!-- 来源: shadow-130-m4-tui-keyboard-protocol -->
+### Rule: precise-keys-consumed — 精确键被消费
+场景: Ctrl+字母与纯字母区分
+  测试:
+    过滤: test_interactive_precise_key_dispatch
+    层级: 单元
+  假设 增强已启用（经 mock/probe）
+  当 事件循环收到 Ctrl+C（`KeyEventKind::Press`）vs 纯 'c'（对比 `KeyEventKind::Repeat`）
+  那么 Press 中断、Repeat 不重复触发中断/提交（`KeyEventKind` 判定命中；crossterm `KeyEvent`
+      构造测试，`test_interactive_precise_key_dispatch`）
+
+<!-- 来源: shadow-130-m4-tui-keyboard-protocol -->
+### Rule: non-tty-degradation — 非 TTY 不启用
+场景: 管道/CI 不启用
+  测试:
+    过滤: test_keyboard_probe_applicable_non_tty
+    层级: 集成
+  当 任一 stdio 非终端（管道/CI，同 011 检测 → probe 不适用）
+  那么 无 Push（不进入增强协议路径；headless 语义不渲染 TUI）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: markdown-rendered — 助手消息 markdown 富文本渲染
+场景: 块级语法渲染
+  测试:
+    过滤: test_markdown_block_heading_bold_code_blockquote
+    层级: 单元
+  当 解析含标题/粗体/围栏代码块/引用的 md（纯函数 `render_markdown`）
+  那么 产出结构正确的 styled lines：标题保留 `#` 且 bold、粗体 bold、行内码 cyan、代码块整体 dim、
+      引用绿色前缀（fixture 直接执行，不依赖真实终端）
+
+场景: 行内语法渲染
+  测试:
+    过滤: test_markdown_inline_code_link_em
+    层级: 单元
+  当 解析含行内码/链接/斜体的 md
+  那么 行内码 cyan、链接 cyan+下划线、斜体 italic（克制 4 语义色 + 修饰）
+
+场景: 有序列表编号递增
+  测试:
+    过滤: test_markdown_ordered_list_increments_item_numbers
+    层级: 单元
+  当 解析 `1. / 2. / 3.` 顺序列表（话语料 bug.md 症状：全部序号渲染为 1）
+  那么 逐项编号从列表起始号发出并递增（`1. / 2. / 3.`），无序列表保持 `•`
+
+场景: 有序列表起始号与嵌套
+  测试:
+    过滤: test_markdown_ordered_list_start_number_and_nesting
+    层级: 单元
+  当 解析起始号非 1 的有序列表与嵌套子弹列表
+  那么 起始号被保留（`3. / 4.`）、无序子层为 `•`、子层结束后外层编号恢复递增
+
+场景: 流式表格 holdback
+  测试:
+    过滤: test_markdown_table_holdback_unclosed_off_screen
+    层级: 单元
+  假设 表格 block 尚未结束（流式中途截断）
+  当 渲染该帧
+  那么 表格行不上屏（避免半表）——表格换行后完整上屏（对齐 codex table_holdback）
+
+场景: 代码块内部空行渲染恰一空行
+  测试:
+    过滤: test_markdown_code_block_blank_line_renders_one_row
+    层级: 单元
+  假设 围栏代码块内两行代码之间含空行
+  当 渲染一帧
+  那么 两行代码之间缓冲区中恰有一条全空白物理行（`split_inclusive('\n')` 按终结符关行，
+      内部空行不再被当块尾随换行吞掉）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: activity-indicator — 思考/输出可见与动画可测
+场景: 三色级字形
+  （2026-09-10 修订：静默工作=全色彩模式含 None 的 ●/◌ 形状闪烁；streaming=●+
+    相位键控颜色脉冲；None streaming=静态 `•`）
+  测试:
+    过滤: test_activity_glyph_truecolor_ansi_static
+    层级: 单元
+  当 以 TrueColor/Ansi256/None 三种 color_mode 调 `activity_glyph`
+  那么 静默工作 blink-on 相返回 `●`、blink-off 相返回 `◌`；streaming 相返回 `●`
+    且 None streaming 返回静态 `•`（纯函数断言）
+
+场景: 动画帧序列（不等真实时间）
+  测试:
+    过滤: test_activity_glyph_frame_sequence_differs
+    层级: 单元
+  当 连续 tick 0..N
+  那么 blink 相位翻转处字形/样式不同、同相位内保持稳定（1Hz 推进非 5Hz 频闪；
+    以注入 tick 驱动，非 sleep）
+
+场景: 静默工作全模式可见闪烁（critical）
+  （2026-09-10 修订，bug.md 指示器条：工具运行期与卡死可区分——形状交替是
+    无色通道下唯一信号）
+  标签: critical
+  测试:
+    过滤: test_activity_glyph_blinks_in_every_color_mode
+    层级: 单元
+  当 以 None/16/256/TrueColor 四模式分别取 blink-on 与 blink-off 相位字形
+  那么 每一模式的形状都在 `●`/`◌` 间交替（运行中恒可见，不依赖颜色能力）
+
+场景: 闪烁节拍 1Hz 无频闪
+  测试:
+    过滤: test_activity_blink_cadence_holds_within_phase
+    层级: 单元
+  当 取一个相位内的全部 5 个 tick 与下一相位的全部 5 个 tick
+  那么 相位内字形恒定（无频闪）、相位边界精确翻转（500ms 半周期）
+
+场景: 超时可感知
+  测试:
+    过滤: test_activity_label_elapsed_over_threshold_warns
+    层级: 单元
+  当 elapsed 越过默认工具期限阈值(30s)
+  那么 指示进入告警色（网络中断/卡死可感知的视觉信号）
+
+场景: 时长分级格式
+  测试:
+    过滤: test_activity_label_tiered_duration_format
+    层级: 单元
+  当 activity_label 分别格式化 45 / 59 / 60 / 125 / 3600 / 3723 秒
+  那么 输出 45s / 59s / 1m 0s / 2m 5s / 1h 0m 0s / 1h 2m 3s
+    （<60s 纯秒；<1h 分秒两段；>=1h 时分秒三段；零值段不省略）
+
+场景: 活动指示驻输入栏上方行（2026-09-21 迁移, critical）
+  标签: critical
+  测试:
+    过滤: test_activity_indicator_renders_above_input
+    层级: 单元
+  假设 回合活动中的模型渲染一帧
+  当 读取完整帧行
+  那么 活动行恰为输入栏上缘线之上的一行，含闪烁 glyph 与分级时长，
+      且 header 行无指示器残留
+
+场景: header 纯品牌行且状态词驻活动行（2026-09-23 修订）
+  测试:
+    过滤: test_header_drops_model_footer_keeps
+    层级: 单元
+  假设 已有回合的模型渲染一帧
+  当 读取完整帧行
+  那么 header 行仅含品牌 `shadow`、无 run/idle 状态词与模型身份段，
+      footer 仍携带模型段
+
+场景: idle 帧活动行显 idle（2026-09-23 常驻化）
+  测试:
+    过滤: test_idle_frame_activity_row_shows_idle
+    层级: 单元
+  假设 idle 模型渲染一帧
+  当 读取完整帧行
+  那么 输入栏上缘线之上的常驻活动行显暗色 `idle` 字样，
+      且全程无指示器 glyph（闪烁专属运行态）
+
+场景: 极矮终端丢弃活动行
+  测试:
+    过滤: test_short_terminal_drops_activity_row
+    层级: 单元
+  假设 回合活动中的模型以高度小于 8 行渲染一帧
+  当 读取完整帧行
+  那么 无活动行（随输入带同弃，内容区保满行数）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: key-router — 键位路由为纯 reducer
+场景: 翻页键滚动
+  测试:
+    过滤: test_key_router_page_keys_still_scroll
+    层级: 单元
+  当 PageUp/PageDown 键入（reducer 输入）
+  那么 产生 Scroll(±N) Action（↑/↓ 自合约 195 起归光标/历史导航，滚轮经鼠标捕获滚动）
+
+场景: Ctrl+C 双按退出与中断
+  测试:
+    过滤: test_key_router_ctrl_c_double_exit
+    层级: 单元
+  假设 空闲态
+  当 首次 ⌃C
+  那么 进入 Exiting 状态（footer 显示 press ^C again），再按一次 → Exit
+  并且 超时后自动回 Idle（reducer 推进，不 sleep）
+
+场景: 运行中 ⌃C 中断
+  测试:
+    过滤: test_key_router_ctrl_c_interrupts_running
+    层级: 单元
+  假设 turn 进行中
+  当 ⌃C
+  那么 产生 Interrupt Action（取消信号，不退出）
+
+场景: 斜杠命令退出
+  测试:
+    过滤: test_key_router_slash_quit_exit
+    层级: 单元
+  当 输入 `/quit` 或 `/exit` 提交（slash 层）
+  那么 产生 Exit Action（`/compact` 等其它斜杠不受影响）
+
+场景: 帮助开关
+  测试:
+    过滤: test_key_router_question_help_toggle
+    层级: 单元
+  当 键入 `?`
+  那么 帮助总览开/关切换（reducer 状态翻转）
+
+场景: 帮助内容完整
+  测试:
+    过滤: test_render_help_overlay_lists_exit_scroll_slash
+    层级: 单元
+  当 打开帮助总览（ShortcutOverlay 形态：整行 dim、单列）
+  那么 包含完整键位清单：`↑/↓` 历史/光标、`PageUp/PageDown` 翻页、滚轮滚动、
+      `Ctrl+Enter`/`Alt+Enter`/`\+Enter` 换行、`Ctrl+A/E/U` 行编辑、`Ctrl+C` 中断运行/双按退出、
+      `/quit` `/exit` 退出、`/compact`、`?` 关闭帮助（用户可据此完成全部操作，无隐藏键位）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: tool-cards — 工具三态与单行摘要
+场景: 三态状态符
+  测试:
+    过滤: test_render_tool_status_ok_err_pending
+    层级: 单元
+  当 分别注入无 result / ok / !ok 的 ToolCard
+  那么 渲染为 `●`(dim) / `✓`(绿) / `✗`(红) 状态符（帧断言）
+
+场景: 单行可读摘要
+  测试:
+    过滤: test_tool_arg_summary_extraction
+    层级: 单元
+  当 对各工具参数构造卡
+  那么 bash→command 字段、read/grep/glob→path、edit/write→path、ssh→action；
+      未知/非法→单行 JSON fallback（纯函数断言）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: user-block — 用户消息暗色底块
+场景: 通栏底部与前缀
+  测试:
+    过滤: test_render_user_block_background
+    层级: 单元
+  当 UserPrompt 事件入 Model 后渲染
+  那么 首行 `› ` 前缀 + 行宽 pad 的暗色 bg（TextBackend buffer 断言该行存在 bg 样式、其余内容不受影响）
+
+场景: 空白提示行渲染恰一空行
+  测试:
+    过滤: test_user_blank_line_renders_one_row
+    层级: 单元
+  假设 多行提示文本两行之间含空行
+  当 渲染一帧
+  那么 两行之间缓冲区中恰有一条全空白物理行（空白行无 pad——pad 产生的 whitespace-only
+      行会被 wrapped Paragraph 双画，block_rows 估算臂与 push_block_lines 绘制臂同规则镜像）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: footer-stats — 实时 stats 与最低保真
+场景: model 与 ctx% 恒显
+  测试:
+    过滤: test_render_footer_stats_model_ctx_always_visible
+    层级: 单元
+  假设 注入 (ctx, cache, tokens, turn, branch) stats（ctx 经 `estimate_tokens_messages` /
+      `budget().effective_window`、cache 经 `steady_state_hit_rate`、↑tokens 为诊断 `hit+miss` 和 < W
+      、↓ 为 TextDelta 累计、turn 经 `next_turn_id`、branch 由 CLI 注入）
+  当 标准宽度渲染
+  那么 footer 显示 model·provider 与 ctx%＋cache/↑↓/turn/branch（右段 stats）；
+      permission mode 全行恰出现一次（合约 182 左段单源，右段 mode 退役）
+
+场景: 窄屏分段折行
+  测试:
+    过滤: test_footer_narrow_wraps_all_segments_visible
+    层级: 单元
+  当 宽度 120→80→60→30 逐个渲染
+  那么 丢弃阶梯已退役（合约 212），全部分段贪心折行整段可见、行首行尾零悬挂分隔，**model 与 ctx% 始终可见**；
+      每宽不 panic（响应式矩阵）
+
+场景: 极窄只剩必显
+  测试:
+    过滤: test_render_extreme_narrow_model_ctx_only
+    层级: 单元
+  当 极窄(<40)渲染
+  那么 footer 仅剩 model·ctx% 且输入区前缀压缩、不丢内容、不 panic
+
+场景: 全宽度矩阵不 panic
+  测试:
+    过滤: test_render_all_widths_no_panic
+    层级: 单元
+  当 120/80/60/30/极窄各渲染含消息+工具+通知的 Model
+  那么 全部不 panic 且每帧含 model 与 ctx%
+
+场景: 宽屏内容区全宽渲染
+  测试:
+    过滤: test_render_wide_screen_full_width_content
+    层级: 单元
+  当 在 ≥120 列（如 211 列）终端渲染含 markdown 消息的 Model
+  那么 内容行铺满整帧宽度（首列即内容起始列，无居中 inset 留白），折行按整帧宽计，
+      model.content_width == 帧宽（滚动界与渲染同一面积）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: resize-keep — SIGWINCH 重排不丢内容
+场景: 跨尺寸滚动保持
+  测试:
+    过滤: test_render_resize_keeps_scroll_position
+    层级: 单元
+  假设 长文本手工上滚到 p
+  当 宽度 100→50→100 变更
+  那么 scroll 在新宽度 wrapped-height 上重建 clamp、follow 姿态保持、可视文本不重置到顶（071 缓存按
+      (宽,高)失效复用）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: input-visible — 输入区可见
+场景: prompt 渲染
+  测试:
+    过滤: test_render_input_prompt_visible
+    层级: 单元
+  假设 model.prompt = "ls -la"
+  当 渲染
+  那么 出现 `❯ ls -la` 输入行（挂在 footer 上方；空 prompt 仍显示 `❯ `）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: ansi-smoke — 真实终端边界
+场景: PTY ANSI 输出含颜色
+  测试:
+    过滤: test_render_pty_ansi_smoke_colors
+    层级: 单元
+  当 经 CrosstermBackend 渲染含用户块/工具✓/警告通知的帧到字节缓冲
+  那么 字节含 ANSI 颜色序列（用户底块 bg、✓ 绿、⚠ 黄）与文本（`test_crossterm_backend_ansi_stream` 形态）
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: golden-visual — 观感全自动化（无人工验收）
+场景: 整帧 golden 快照
+  测试:
+    过滤: test_render_golden_frame_snapshot_scenes
+    层级: 单元
+  当 以多场景（用户+助手 md+工具三态+通知+stats+输入区）× 多尺寸（120/80/60/30/极窄）渲染
+  那么 每帧完整 cell 快照（字符+fg/bg/modifier 矩阵）与 golden 精确一致（非子串断言）
+
+场景: 样式契约逐元素
+  测试:
+    过滤: test_render_style_contract_elements
+    层级: 单元
+  当 渲染含全部 UI 元素的帧
+  那么 按观感规格逐 cell 断言：用户底块 bg=user_bg、✓ 绿、✗ 红、● 进行 dim、⚠ 黄、ⓘ 青、
+      ctx%>70 黄 >90 红、header brand、快捷键 dim、md code cyan/bold/italic/link 修饰
+      （样式契约=唯一真源，断言失败即测试失败）
+
+场景: 动画帧序列 golden
+  测试:
+    过滤: test_render_activity_frame_sequence_golden
+    层级: 单元
+  当 以注入 tick 0..N 渲染活动指示帧
+  那么 帧序列快照呈现推进（TrueColor 亮度波 / ANSI ●↔◦ 交替 / None 静态），与 golden 序列一致
+      （观感与节奏自动化断言，不 sleep 真实时间）
+
+场景: PTY 端到端会话（真实子进程）
+  测试:
+    过滤: test_pty_e2e_session_scripted_keys
+    层级: 集成
+  当 以伪终端 spawn 真实 `shadow` 子进程并脚本喂键（提交 prompt / ⌃C 双按 / ↑↓ 滚动 / `/quit`）
+  那么 抓取的 ANSI 输出断言：用户底块颜色序列、工具✓ 绿卡、状态栏 stats、动画帧推进、双按退出路径
+      ——全部在真实 crossterm 后端下出现；断言失败即测试失败（替代人工验收）
+
+场景: 单入口守卫（渲染/键路由无分叉）
+  测试:
+    过滤: test_render_single_entry_guard
+    层级: 守卫
+  当 扫描 interactive 与 render 生产源码
+  那么 渲染仅经 `Renderer::draw` 单入口、键路由仅经 `key_router` reducer（无内联键分支）、
+      渲染/路由区域无 `#[cfg(test)]` 生产分叉——守卫必红即回归（family guard 先例）
+
+场景: 会话级 golden 矩阵（穷举真实路径）
+  测试:
+    过滤: test_golden_session_scenario_matrix
+    层级: 集成
+  当 按脚本事件流推进 Model（prompt→流式→工具调用→结果成功/失败/落盘→通知五级→压缩→错误→子代理→
+      权限请求→退出确认→帮助→动画 tick 帧→resize→极窄屏）
+  那么 每个事件后每一帧均与 golden 逐 cell 相等（字符+fg/bg/modifier）——用户可见画面全集被锁定，
+      矩阵外画面=测试缺口
+
+场景: ANSI 回放等价（真实后端 == 测试 golden）
+  测试:
+    过滤: test_pty_ansi_replay_matches_testbackend_golden
+    层级: e2e
+  当 同一 Model 场景分别经 TestBackend（golden cell 矩阵）与 CrosstermBackend（ANSI 字节流，
+      再由 `vt100` 解析回 cell 矩阵）
+  那么 两 cell 矩阵逐 cell 相等（字符+fg/bg/modifier）——真实终端后端所见与测试 golden 数学化一致，
+      杜绝「测试通过但实际运行与设计不符」
+
+<!-- 来源: shadow-131-m4-tui-visual-overhaul -->
+### Rule: memory-render-faces — 记忆呈现面（2026-09-24 自 180 迁入）
+场景: 内容区 Saved/Improved 横幅（2026-09-23 三次修订新增）
+  测试:
+    过滤: test_memory_saved_banner_rendered
+    层级: 单元
+  当 TUI 收到 MemorySaved { verb: "saved"|"improved", topics } 事件
+  那么 时间线渲染「Saved N memories / Improved N memories — 文件清单」
+  通知（CC renderMemorySaved banner 同构）
+
+场景: 状态栏黄色 dreaming... 随起随灭（critical）
+  标签: critical
+  测试:
+    过滤: test_status_bar_yellow_dreaming_starts_and_clears
+    层级: 集成
+  当 DreamStarted 事件到达 TUI
+  那么 状态栏显示黄色 dreaming...；DreamFinished 事件到达即消失
+  并且 手动 /dream 与退出臂两面均覆盖（事件驱动，TUI 零自行推断）
+
+场景: 记忆注入渲染为 reminder 样式块
+  测试:
+    过滤: test_memory_recall_injected_renders_as_notice
+    层级: 单元
+  当 MemoryRecallInjected 事件到达 TUI
+  那么 渲染为 system-reminder 样式时间线块并列出注入主题名
+
+<!-- 来源: shadow-132-m4-tui-input-review-fix -->
+### Rule: probe-deadline — 探测窗口纪律（deadline 覆盖全部路径）
+场景: 响应首读即达
+  测试:
+    过滤: test_probe_read_loop_response_found
+    层级: 单元
+  当 probe_read_loop 的首读即含 CSI-u 帧（`\x1b[?1;1$u`）
+  那么 返回 true（不等待 deadline）
+
+场景: 响应分片累积
+  测试:
+    过滤: test_probe_read_loop_split_frame
+    层级: 单元
+  当 CSI-u 帧跨多次 read 分批到达（终端分片发送）
+  那么 累积后返回 true（帧检测对读边界不敏感）
+
+场景: 持续数据越过期限即止（C1 回归）
+  测试:
+    过滤: test_probe_read_loop_deadline_while_data_flows
+    层级: 单元
+  假设 每次 read 都返回无帧的持续数据（启动时粘贴/按住 Enter 的形状）
+  当 越过 deadline
+  那么 返回 false——数据路径同样受期限约束，循环不无限延伸、不忙碌自旋
+
+场景: WouldBlock 至期限返回假
+  测试:
+    过滤: test_probe_read_loop_would_block_until_deadline
+    层级: 单元
+  假设 无响应且 read 持续 WouldBlock（不支持 CSI-u 的终端）
+  当 100ms 期限到达
+  那么 返回 false（标准键降级路径）
+
+场景: EOF 与读错误立即返回假
+  测试:
+    过滤: test_probe_read_loop_eof_and_error
+    层级: 单元
+  当 read 返回 0（EOF）或 io 错误
+  那么 立即返回 false（不等 deadline）
+
+<!-- 来源: shadow-132-m4-tui-input-review-fix -->
+### Rule: probe-after-raw-mode — 探测后置于 raw mode
+场景: 协商后置接线（结构守卫）
+  测试:
+    过滤: test_probe_negotiation_after_guard_structural
+    层级: 守卫
+  当 扫描 interactive.rs 生产源码
+  那么 `TerminalGuard::enter` 调用位于 `probe_keyboard_enhancement().await` 之前、且
+      `guard.enable_keyboard_enhancement()` 位于探针之后、且协商失败分支含 stderr 提示
+      `err_out`——顺序回归即红（canonical 模式探针必然盲读，顺序是特性存亡的单一开关；
+      stderr 提示即 output-mode 覆盖）
+
+场景: 后置协商对称恢复
+  测试:
+    过滤: test_terminal_guard_post_enter_keyboard_enhancement
+    层级: 守卫
+  当 guard 以 enhancement=false 进入后调用 `enable_keyboard_enhancement()`
+  那么 keyboard_enhancement_active() 为 true，restore 后为 false，事件序含
+      enable_kb/disable_kb（对称弹栈，与 130 Pop 家族一致）
+
+场景: enable 失败降级不退场
+  测试:
+    过滤: test_terminal_guard_post_enter_enable_failure_degrades
+    层级: 守卫
+  当 control 的 enable_keyboard_enhancement 返回错误
+  那么 方法返回 Err、guard 保持 raw/alt/bracketed 等其余模式、restore 不弹 disable_kb
+      （降级=标准键，终端状态不残留）
+  并且 CLI 接线以 stderr 提示后继续（err_out 提示存在、不退出——结构守卫场景断言源码形状）
+
+<!-- 来源: shadow-132-m4-tui-input-review-fix -->
+### Rule: input-multiline — 输入栏多行自适应
+场景: 超宽文本按格断行
+  测试:
+    过滤: test_wrap_cells_cjk_and_ascii
+    层级: 单元
+  当 wrap_cells 处理 ASCII/CJK 混合文本（宽度真源 `unicode-width 0.2.0` 与 ratatui 同版）
+  那么 每行不超过 max_cells 显示格、CJK 占 2 格且不跨行拆分、单个字形宽于整行跳过显示、
+      空串产出单个空行（表驱动断言）
+
+场景: 换行输入多行渲染
+  测试:
+    过滤: test_render_input_multiline_rows
+    层级: 单元
+  假设 model.prompt 含 `\n`（IME 粘贴多行形状，`\r\n`/`\r` 归一为换行）
+  当 渲染
+  那么 渲染结果含多行：首行含 `❯ ` 前缀与首段文本，后续行无前缀（TestBackend 逐行断言
+      CJK 投影形状）
+
+场景: 动态高度封顶滚动
+  测试:
+    过滤: test_render_input_rows_capped_scrolled
+    层级: 单元
+  当 prompt 行数超过 MAX_INPUT_ROWS=5
+  那么 高度封顶 5 行且滚动显示尾部：首行前缀随滚动移出、末行可见、内容区不塌陷
+
+场景: 光标位于末行文本末尾（单源，C4 回归）
+  测试:
+    过滤: test_caret_position_multiline_last_row
+    层级: 单元
+  当 caret_position 以多行 wrapped rows 计算
+  那么 光标在最后可见行文本末尾（x=末行宽，无前缀列偏移；单行时 x=2+文本宽——公式统一为
+      x=末行宽，单行末行即含前缀）
+
+场景: 0 宽输入区无光标不 panic（C3 回归）
+  测试:
+    过滤: test_caret_position_clamped_and_zero_width
+    层级: 单元
+  假设 input.width==0 或 input.height==0
+  那么 caret_position 返回 None（无 u16 下溢，回退链第一级）
+  当 行宽超出 input.width
+  那么 x 钳制到 `input.x + input.width - 1`（回退链第二级，逐级覆盖）
+
+场景: 0 宽终端整帧渲染不 panic
+  测试:
+    过滤: test_render_zero_width_input_no_panic
+    层级: 单元
+  当 以 TestBackend(0, 10) 渲染含中文 prompt 的 Model
+  那么 整帧 draw 正常返回（渲染健壮性：异常降级为 notice 不 panic——shadow-tui CLAUDE.md）
+
+场景: 空 prompt 输入行仍可见
+  测试:
+    过滤: test_render_input_prompt_visible
+    层级: 单元
+  当 model.prompt 为空
+  那么 prompt 行仍渲染 `❯ `（131 既有契约保持）
+
+<!-- 来源: shadow-132-m4-tui-input-review-fix -->
+### Rule: submit-semantics — 提交语义不回归
+场景: 粘贴多行完整入 prompt
+  测试:
+    过滤: test_key_router_paste_inserts_whole_text
+    层级: 单元
+  当 Event::Paste 携带多行中文文本
+  那么 产生 Insert 且文本原样入 prompt（换行保留，Enter 提交全文——132 不改键路由语义）
+
+场景: PTY 端到端粘贴渲染
+  测试:
+    过滤: test_pty_e2e_bracketed_paste_chinese_input
+    层级: 集成
+  当 真实 `shadow` 子进程收到 bracketed paste（中文）
+  那么 ANSI 输出逐列出现 8 个中文字形（列 3..=17）且光标停在前缀后列 19（
+      132 修复后既有断言原样通过，布局不漂移）

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-118-m3-review-tail-cleanups"
 inherits: project
-tags: [m3, review-fix, core, cli, sdk, memory, class-level, cleanup]
+tags: [m3, review-fix, core, cli, sdk, memory, class-level, cleanup, done]
 depends: [shadow-110-m3-compaction-inputs-production-wiring, shadow-109-m3-memory-index-name-coordinates]
 estimate: 0.5d
 ---

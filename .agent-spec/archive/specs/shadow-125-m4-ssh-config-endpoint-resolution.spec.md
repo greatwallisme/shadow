@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-125-m4-ssh-config-endpoint-resolution"
 inherits: project
-tags: [m4, review-fix, core, cli, class-level]
+tags: [m4, review-fix, core, cli, class-level, done]
 depends: [shadow-121-m4-ssh-production-wiring]
 estimate: 0.5d
 ---

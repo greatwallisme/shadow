@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-117-m3-compaction-counter-seeding"
 inherits: project
-tags: [m3, review-fix, core, class-level, lifecycle]
+tags: [m3, review-fix, core, class-level, lifecycle, done]
 depends: [shadow-106-m3-compaction-event-identity]
 estimate: 0.5d
 ---

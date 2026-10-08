@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-124-m4-ssh-tool-gate-boundary-class"
 inherits: project
-tags: [m4, review-fix, class-level, core, security]
+tags: [m4, review-fix, class-level, core, security, done]
 depends: [shadow-121-m4-ssh-production-wiring, shadow-032-linux-sandbox]
 estimate: 1d
 ---

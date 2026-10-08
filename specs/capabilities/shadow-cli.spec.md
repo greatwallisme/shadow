@@ -1142,3 +1142,179 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
     层级: 单元
   当 026 既有 runner 场景执行
   那么 结果封顶与事件缓冲原样通过
+
+<!-- 来源: shadow-125-m4-ssh-config-endpoint-resolution -->
+### Rule: typed-config-errors — 配置错误分类可区分
+场景: 无 [ssh] 段 → Unconfigured
+  测试:
+    过滤: test_ssh_config_unconfigured_class
+    层级: 单元
+  假设 配置不含 [ssh] 段
+  当 经 `ssh_endpoint_from_config` 解析 ssh 端点
+  那么 返回 `Unconfigured` 分类错误（`test_ssh_config_unconfigured_class` 断言）
+  并且 错误文本含 "shadow.toml" 配置指引
+
+场景: 缺 user → Incomplete 点名缺失键
+  测试:
+    过滤: test_ssh_config_incomplete_missing_user
+    层级: 单元
+  假设 配置含 [ssh] 且仅 host 字段
+  当 解析 ssh 端点
+  那么 返回 Incomplete 分类错误
+  并且 错误文本点名缺失键 "user"
+
+场景: 缺 host → Incomplete 点名缺失键
+  测试:
+    过滤: test_ssh_config_incomplete_missing_host
+    层级: 单元
+  假设 配置含 [ssh] 且仅 user 字段
+  当 解析 ssh 端点
+  那么 返回 Incomplete 分类错误
+  并且 错误文本点名缺失键 "host"
+
+<!-- 来源: shadow-125-m4-ssh-config-endpoint-resolution -->
+### Rule: strict-port — port 严格校验无回落
+场景: 字符串 port 报 Invalid
+  测试:
+    过滤: test_ssh_config_invalid_port_string
+    层级: 单元
+  假设 配置 [ssh] port = "2222"（字符串）
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误
+  并且 错误文本点名键 "port" 与非法值
+
+场景: 越界 port 报 Invalid
+  测试:
+    过滤: test_ssh_config_invalid_port_out_of_range
+    层级: 单元
+  假设 配置 [ssh] port = 0 或 65536
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（不回落 22）
+
+场景: port 边界合法
+  测试:
+    过滤: test_ssh_config_port_bounds_valid
+    层级: 单元
+  假设 配置 [ssh] port = 1 与 port = 65535
+  当 解析 ssh 端点
+  那么 解析成功且端口分别为 1 与 65535
+
+<!-- 来源: shadow-125-m4-ssh-config-endpoint-resolution -->
+### Rule: key-path-base — key_path 路径基准与惯例同锚
+场景: 相对 key_path 按配置目录解析
+  测试:
+    过滤: test_ssh_config_key_path_relative_to_config_dir
+    层级: 单元
+  假设 主配置文件位于 /etc/shadow/shadow.toml 且 key_path = "keys/id_rsa"
+  当 解析 ssh 端点
+  那么 key_path 为 /etc/shadow/keys/id_rsa（`parent.join` 惯例同锚，
+      `test_ssh_config_key_path_relative_to_config_dir` 断言主配置文件目录锚定）
+
+场景: ~ 展开 key_path
+  测试:
+    过滤: test_ssh_config_key_path_tilde_expansion
+    层级: 单元
+  假设 配置 key_path = "~/.ssh/id_rsa"
+  当 解析 ssh 端点
+  那么 key_path 展开为 home 目录下 .ssh/id_rsa（`test_ssh_config_key_path_tilde_expansion` 断言）
+
+场景: agent 优先于 key_path
+  测试:
+    过滤: test_ssh_config_agent_flag_precedence
+    层级: 单元
+  假设 配置 agent = true 且同时存在 key_path
+  当 解析 ssh 端点
+  那么 key_path 为 None（走 SSH-agent 认证，`test_ssh_config_agent_flag_precedence` 断言）
+
+场景: 无主配置文件时相对 key_path 报 Invalid
+  测试:
+    过滤: test_ssh_config_key_path_no_main_dir_invalid
+    层级: 单元
+  假设 项目目录无 shadow.toml（[ssh] 段来自全局层）且 key_path 为相对路径
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（`test_ssh_config_key_path_no_main_dir_invalid` 断言锚不为 CWD）
+
+场景: 裸 ~ 展开为 home
+  测试:
+    过滤: test_ssh_config_key_path_bare_tilde
+    层级: 单元
+  假设 配置 key_path = "~"
+  当 解析 ssh 端点
+  那么 key_path 展开为 home 目录本身（`test_ssh_config_key_path_bare_tilde` 断言）
+
+场景: ~user/ 前缀报 Invalid
+  测试:
+    过滤: test_ssh_config_key_path_user_prefix_invalid
+    层级: 单元
+  假设 配置 key_path = "~alice/keys"
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（点名不支持 `~user/` 形态，`test_ssh_config_key_path_user_prefix_invalid` 断言）
+
+场景: host 类型错误报 Invalid
+  测试:
+    过滤: test_ssh_config_invalid_host_type
+    层级: 单元
+  假设 配置 [ssh] host = 123（整数）
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误并点名键 "host"（`test_ssh_config_invalid_host_type` 断言类型与缺失可区分）
+
+场景: key_path 类型错误报 Invalid
+  测试:
+    过滤: test_ssh_config_invalid_key_path_type
+    层级: 单元
+  假设 配置 [ssh] key_path = 123（整数）
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（`test_ssh_config_invalid_key_path_type` 断言不静默降级 agent 认证）
+
+<!-- 来源: shadow-125-m4-ssh-config-endpoint-resolution -->
+### Rule: zero-regression — 121 行为不变
+场景: 无配置明确错误语义不变
+  测试:
+    过滤: test_ssh_tool_without_config_errors
+    层级: 单元
+  当 运行 121 的 `test_ssh_tool_without_config_errors` 场景
+  那么 原样通过（工具仍报明确配置错误且不静默不可达）
+
+<!-- lint-ack: bdd-rule-grouping — 场景按机制规则（分类/端口/路径/回归）分组 -->
+<!-- lint-ack: verification-metadata-suggestion — 解析结果与错误分类由纯函数单元测试计算验证 -->
+
+<!-- 来源: shadow-134-m4-config-init-sample -->
+### Rule: init-writes-sample — 空目录生成可解析样例
+<!-- lint-ack: verification-metadata-suggestion — 场景绑定真实集成测试（临时目录真实文件 I/O，无替身可标注） -->
+场景: 空目录生成样例并输出路径
+  测试:
+    过滤: test_config_init_writes_sample_to_cwd
+    层级: integration
+  假设 cwd 无 shadow.toml
+  当 执行 shadow config --init
+  那么 cwd/shadow.toml 存在且 stdout 含该路径
+  并且 退出码为 0
+
+场景: 样例可被 ConfigLoader 解析（round-trip）
+  测试:
+    过滤: test_config_init_sample_round_trips_through_loader
+    层级: 集成
+  假设 以 --init 生成样例
+  当 ConfigLoader 以空环境加载该目录
+  那么 加载无错误且 effort_default 为 "medium"
+
+<!-- 来源: shadow-134-m4-config-init-sample -->
+### Rule: init-refuses-overwrite — 已存在即拒绝
+场景: 已存在 shadow.toml 时拒绝且字节不变
+  测试:
+    过滤: test_config_init_refuses_to_overwrite_existing
+    层级: 集成
+  假设 cwd 已有内容为 "anchor" 的 shadow.toml
+  当 执行 shadow config --init
+  那么 退出码为 2 且 stderr 含 "already exists"
+  并且 文件内容仍为 "anchor"
+
+<!-- 来源: shadow-134-m4-config-init-sample -->
+### Rule: frozen-surface-v2 — 冻结表面版本化同步
+场景: 冻结快照与活表面在 v2 一致
+  测试:
+    过滤: test_cli_contract_stable
+    层级: 集成
+  假设 cli_surface() 与 live_surface() 均同步为 snapshot_version 2
+  当 contract_regression 比对
+  那么 compatible 为真且 drift 为空

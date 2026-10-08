@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-132-m4-tui-input-review-fix"
 inherits: project
-tags: [m4, fix, tui, input, probe, render]
+tags: [m4, fix, tui, input, probe, render, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
   - shadow-130-m4-tui-keyboard-protocol

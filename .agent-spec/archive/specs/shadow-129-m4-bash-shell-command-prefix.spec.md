@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-129-m4-bash-shell-command-prefix"
 inherits: project
-tags: [m4, feature, pending, tools, bash, config, security-key]
+tags: [m4, feature, pending, tools, bash, config, security-key, done]
 depends:
   - shadow-006-tool-system
   - shadow-007-permission-model
