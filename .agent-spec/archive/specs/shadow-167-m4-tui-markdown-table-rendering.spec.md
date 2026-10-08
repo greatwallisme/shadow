@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-167-m4-tui-markdown-table-rendering"
 inherits: project
-tags: [m4, review-fix, tui, markdown]
+tags: [m4, review-fix, tui, markdown, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
 estimate: 0.5d

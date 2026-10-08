@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-158-m4-default-system-prompt-baseline"
 inherits: project
-tags: [m4, feature, core, prompt, cli]
+tags: [m4, feature, core, prompt, cli, done]
 depends:
   - shadow-005-m1-context-and-cache
 estimate: 1.5d

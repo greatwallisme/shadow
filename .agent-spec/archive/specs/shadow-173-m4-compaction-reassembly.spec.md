@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-173-m4-compaction-reassembly"
 inherits: project
-tags: [m4, fix, compaction, core, cache]
+tags: [m4, fix, compaction, core, cache, done]
 depends:
   - shadow-027-m3-compaction
   - shadow-158-m4-default-system-prompt-baseline

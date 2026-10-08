@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-169-m4-approval-dialog-reliability"
 inherits: project
-tags: [m4, review-fix, approval, cli, tui]
+tags: [m4, review-fix, approval, cli, tui, done]
 depends:
   - shadow-153-m4-permission-ask-approval-gate
   - shadow-168-m4-approval-ask-no-timeout

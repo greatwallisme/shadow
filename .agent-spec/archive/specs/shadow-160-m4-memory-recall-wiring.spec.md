@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-160-m4-memory-recall-wiring"
 inherits: project
-tags: [m4, feature, memory, commands, cli]
+tags: [m4, feature, memory, commands, cli, done]
 depends:
   - shadow-158-m4-default-system-prompt-baseline
   - shadow-025-auto-memory

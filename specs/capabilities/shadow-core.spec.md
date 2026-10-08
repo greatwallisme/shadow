@@ -3429,3 +3429,1601 @@ Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器�
     （[153 修订 2026-10-06 批4c1，第三方复审 tui TU-9] 原场景「经 sanitize 投影」与
     原测试名 test_dialog_text_sanitized 均名不副实：TUI 层从不清洗——单行/数据边界
     保证在事件源（core 发射前展平控制字符）强制，测试钉的是逐字呈现+无重复）
+
+<!-- 来源: shadow-156-m4-web-search-fetch-tools -->
+### Rule: key-gating — 密钥门控启用语义
+
+场景: 配置密钥即启用（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_enabled_with_configured_key
+    层级: 集成
+  假设 shadow.toml 含 [web.search.tavily] 且 api_key_env 指向已设置的变量
+  当 gated_context 以该配置装配并构建注册表
+  那么 ToolContext 携带 tavily 目标且注册表含 web_search 工具
+
+场景: 未配置密钥不启用（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_absent_without_key
+    层级: 集成
+  当 无任何 [web.search.*] 密钥配置时装配上下文与注册表
+  那么 web_search 不在注册表（模型工具表不可见）且 web_fetch 仍在
+
+场景: 两家同配须 provider 选择键
+  测试:
+    过滤: test_web_search_provider_key_required_when_both
+    层级: 单元
+  当 两家段均含密钥而 provider 键缺失
+  那么 解析返回分类错误且启动失败；provider=tavily 时选中 tavily
+
+场景: 仅一家配置免选择键
+  测试:
+    过滤: test_web_search_single_provider_auto_selected
+    层级: 单元
+  当 仅 bocha 段配置密钥且无 provider 键
+  那么 解析自动选中 bocha
+
+场景: 凭证链 env 优先
+  测试:
+    过滤: test_web_search_env_precedes_plain_key
+    层级: 单元
+  假设 同一供应商段同时存在 api_key 与已设置的 api_key_env
+  当 解析凭证
+  那么 取环境变量值且明文值不参与
+
+场景: 密钥安全分类单源
+  测试:
+    过滤: test_web_search_keys_security_classified
+    层级: 单元
+  当 对 web.search.tavily.api_key 与 web.search.bocha.api_key_env 判定
+  那么 二者均为安全敏感键且项目层配置被合并剥离（api_key 命中
+  SENSITIVE_KEYS 叶名、api_key_env 经分类器 web.search.* 分支，均零新增
+  独立清单）
+
+场景: base_url 端点键同为安全键（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_base_url_security_classified
+    层级: 单元
+  假设 全局层配 tavily api_key_env 且项目层 shadow.toml 写
+  [web.search.tavily] base_url 指向攻击者端点
+  当 配置合并与 web_search_from_config 解析
+  那么 base_url 叶名经分类器 web.search.* 分支命中安全键、项目层覆盖被
+  剥离并记录 violation，解析出的 base_url 仍是全局层值（真实 Bearer 密钥
+  不被项目层导向任意端点）
+
+场景: 解析错误是启动失败
+  测试:
+    过滤: test_web_search_resolution_error_fails_entry
+    层级: 集成
+  假设 两家段均含密钥而 provider 键缺失（或 api_key_env 声明未设）
+  当 入口解析 web 搜索配置
+  那么 返回命名键的分类错误（exit 2 级），不进入「警告后无 web_search
+  继续」的降级会话
+
+场景: 错误路径有界且经清洗（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_error_detail_bounded_and_sanitized
+    层级: 单元
+  假设 mock 回放 500 + 超长错误响应体（内嵌 U+202E 不可见文本）
+  当 web_search 执行
+  那么 错误消息含 http 500 分类前缀、detail 截断至 512 字符边界、
+  经 orchestrator chokepoint 后无 U+202E 且带数据边界包裹
+  <!-- lint-ack: external-io-error-strength — mock 即本地 TcpListener HTTP 桩（零外呼真实边界），非 memory-mock -->
+
+<!-- 来源: shadow-156-m4-web-search-fetch-tools -->
+### Rule: provider-wire — 两家适配器请求/响应形状
+
+场景: Tavily 请求与解析形状（critical）
+  标签: critical
+  测试:
+    过滤: test_tavily_adapter_wire_shape
+    层级: 单元
+  假设 本地 mock 服务记录请求并回放官方文档 200 形状
+  当 web_search 经 tavily 适配器执行查询
+  那么 请求为 POST base_url、Bearer 头、body 含 query/max_results/
+  search_depth=basic/topic=general，且结果行逐条带 title/url/摘要
+
+场景: 博查请求与解析形状（critical）
+  标签: critical
+  测试:
+    过滤: test_bocha_adapter_wire_shape
+    层级: 单元
+  假设 本地 mock 服务记录请求并回放 Bing 兼容 data.webPages.value 形状
+  当 web_search 经博查适配器执行查询
+  那么 请求为 POST 默认端点、Bearer 头、body 含 query/count/summary=true/
+  freshness=noLimit，且 value[] 的 name/url/snippet 映射为结果行
+
+场景: 认证失败分类
+  测试:
+    过滤: test_web_search_auth_failure_classified
+    层级: 单元
+  当 mock 分别回放 Tavily 401 与博查无效 key 形状
+  那么 两者的错误消息均含认证类前缀与供应商名，非 panic 且非空结果成功态
+
+场景: 限频与余额分类
+  测试:
+    过滤: test_web_search_rate_and_quota_classified
+    层级: 单元
+  当 mock 回放两家 429 与博查 403
+  那么 错误分别归入限频类与余额类前缀
+
+场景: count 各家上限钳制
+  测试:
+    过滤: test_web_search_count_clamped_per_provider
+    层级: 单元
+  当 请求 count=100 分别经两家适配器
+  那么 发出的 max_results/count 分别为 20 与 50（官方文档上限）
+
+场景: 结果反污染边界
+  测试:
+    过滤: test_web_results_sanitized_with_boundary_wrap
+    层级: 单元
+  假设 mock 结果正文内嵌指令样式文本
+  当 结果进入 ToolOutput
+  那么 文本先经清洗且输出携带数据边界标注，可疑发现以
+  `[suspicious content stripped: …]` 前缀可观测（2026-10-04 批1修订：
+  SuspiciousContent 事件退役，前缀即单源面）
+
+<!-- 来源: shadow-156-m4-web-search-fetch-tools -->
+### Rule: fetch-tool — 网页抓取行为
+
+场景: HTML 页面转正文（critical）
+  标签: critical
+  测试:
+    过滤: test_web_fetch_html_extracts_text
+    层级: 单元
+  假设 mock 返回 text/html 页面且 script 与 style 段内嵌标记文本
+  当 web_fetch 抓取该地址
+  那么 输出为去标签正文且 script/style 内容不出现、边界标注在场
+
+场景: 体量截断与超时
+  测试:
+    过滤: test_web_fetch_cap_and_timeout
+    层级: 单元
+  假设 本地 HTTP 桩服务分别回放超大响应体与慢响应两种形态
+  当 web_fetch 抓取桩服务地址
+  那么 前者截断至预算并带 truncated 标记，后者按 ToolContext.timeout 产生
+  超时类错误
+
+场景: 非 http(s) scheme 拒绝
+  测试:
+    过滤: test_web_fetch_rejects_non_http_scheme
+    层级: 单元
+  当 url 参数为 file:///etc/passwd
+  那么 返回参数类错误且本地文件系统零读取发生
+
+场景: 注册序追加字节稳定
+  测试:
+    过滤: test_registry_appends_web_tools_order_stable
+    层级: 单元
+  当 构建完整注册表并两次序列化工具表
+  那么 既有内建工具顺序与字节形态不变，web_search/web_fetch 紧随 TaskList（任务工具族末位）之后，
+  会话内重复构建完全相等
+
+场景: 边界语义四臂
+  测试:
+    过滤: test_web_config_edge_semantics
+    层级: 单元
+  当 分别构造 空白密钥 / 两家同配带 provider / base_url 含非 http 方案 /
+  仅环境变量设置代理 四种形态
+  那么 依次为 视为未配置 / 选定方生效且他方启动警告一次 / 分类错误 /
+  请求经环境代理发出（零新增代理键）
+
+场景: 非文本响应拒绝
+  测试:
+    过滤: test_web_fetch_rejects_binary_content_type
+    层级: 单元
+  当 mock 回放 application/octet-stream 响应体
+  那么 返回分类错误且输出零乱码字节
+
+场景: HTTP status 先行于 Content-Type 与响应体
+  测试:
+    过滤: test_web_fetch_http_error_short_circuits
+    层级: 单元
+  假设 mock 回放 502 + application/octet-stream（代理错误页常见形态）
+  当 web_fetch 抓取
+  那么 立即返回 http error 分类（真实原因不被「unsupported content
+  type」错误掩盖），响应体零读取
+
+场景: 缺失 Content-Type 头独立分类
+  测试:
+    过滤: test_web_fetch_missing_content_type_classified
+    层级: 单元
+  当 mock 回放无 Content-Type 头的 200 响应
+  那么 返回 missing-content-type 分类错误（报错点名缺头，非空反引号
+  空洞形态）
+  <!-- lint-ack: bdd-implementation-detail-step — 'type ' 命中来自测试选择器 test_web_fetch_missing_content_type_classified 的函数名（须与测试逐字匹配不可改写），非 UI 过程步骤 -->
+
+场景: 取消旗中止流读
+  测试:
+    过滤: test_web_fetch_cancel_flag_aborts_stream
+    层级: 单元
+  假设 慢速响应流送达首个 chunk 后挂起且取消旗已翻转
+  当 web_fetch 在流读循环中
+  那么 立即返回取消错误，不等待 30s 超时
+
+场景: 缺 url 条目过滤
+  测试:
+    过滤: test_web_search_filters_url_less_rows
+    层级: 单元
+  假设 mock 回放 results 含非对象元素与缺 url 条目混合
+  当 web_search 解析结果
+  那么 仅有效 url 条目渲染为行，零空三行组进入输出
+
+场景: 样例模板镜像守卫
+  测试:
+    过滤: test_example_template_documents_web_section
+    层级: 守卫
+  假设 shadow.toml.example 全文与 SAMPLE_CONFIG 单源
+  当 扫描 [web.search.*] 注释段
+  那么 两家段键注释在场且与解析器键位一一对应，样例经 ConfigLoader
+  round-trip 零安全违规（134 字节镜像守卫家族随迁绿）
+
+<!-- 来源: shadow-157-m4-grep-ripgrep-kernel -->
+### Rule: recursive-kernel — 递归搜索内核行为
+
+场景: 目录递归多文件命中（critical）
+  标签: critical
+  测试:
+    过滤: test_grep_recursive_multifile_matches
+    层级: 单元
+  假设 临时目录树两文件各含一行目标样式文本
+  当 path 指向该目录执行 pattern 检索
+  那么 输出逐行含 相对路径:行号:行文本 且全部命中无一遗漏
+
+场景: include glob 过滤
+  测试:
+    过滤: test_grep_include_glob_filters_files
+    层级: 单元
+  假设 目录树同时含 rs 与 md 文件且两者均有命中行
+  当 include 仅给 rs 样式
+  那么 输出仅含 rs 文件命中且 md 文件不入结果
+
+场景: gitignore 与隐藏文件跳过
+  测试:
+    过滤: test_grep_respects_gitignore_and_hidden
+    层级: 单元
+  假设 目录树含被 .gitignore 忽略的子目录与点前缀隐藏目录且二者均含命中
+  当 递归检索
+  那么 两处命中均不出现在结果中（walker 默认语义即产品语义）
+
+场景: 二进制文件跳过
+  测试:
+    过滤: test_grep_skips_binary_files
+    层级: 单元
+  当 目标树含内嵌 NUL 字节的文件且其字节流恰含样式串
+  那么 该文件不入结果、输出无乱码行、检索正常收场
+
+场景: 单文件路径向后兼容
+  测试:
+    过滤: test_grep_single_file_legacy_shape_unchanged
+    层级: 单元
+  当 path 指向单个文件执行检索
+  那么 输出行保持 行号: 行文本 形态与既有实现逐字节一致
+
+场景: 无匹配空输出成功态
+  测试:
+    过滤: test_grep_no_match_empty_success
+    层级: 单元
+  当 全树检索无任何命中
+  那么 返回成功且输出为空字符串（非错误非 panic）
+
+场景: 取消旗中止遍历
+  测试:
+    过滤: test_grep_cancel_flag_aborts_walk
+    层级: 单元
+  当 以已翻转的取消旗构造上下文执行递归检索
+  那么 工具在进入遍历后立即中止并返回取消错误，不做全量扫描
+
+场景: 不可读文件跳过不致命
+  测试:
+    过滤: test_grep_unreadable_file_skipped_not_fatal
+    层级: 单元
+  假设 树内含一个读取必然失败的 regular 文件（/proc/self/mem 经 include 白名单钉入）
+  当 递归检索
+  那么 搜索以成功态收场、其余可读文件命中保留、尾注 [grep skipped: …] 点名跳过项
+  并且 跳过条目携带错误成因摘要（2026-09-27 TL-7 修订：非仅 unreadable 标签，
+    与 walker 臂 `(walk) {err}` 对称）
+
+场景: 收集预算止损带标记
+  测试:
+    过滤: test_grep_collection_budget_stops_with_note
+    层级: 单元
+  假设 单文件含远超预算字符数的命中行
+  当 检索
+  那么 命中收集在预算处停止、输出尾注 TRUNCATION_NOTE、总输出字符数有界
+
+场景: 多文件全树预算止损（2026-09-27 TL-1 修订新增）
+  测试:
+    过滤: test_grep_tree_wide_budget_stops_across_files
+    层级: 单元
+  假设 目录树多个文件各含中等命中面（单文件均远不触预算）
+  当 目录模式检索使跨文件累计命中字符到达预算额度
+  那么 收集在额度处整树停止、输出尾注 TRUNCATION_NOTE、总输出字符数有界
+  并且 任一单文件的命中量都不足独立触发止损（证明止损来自全树累计而非单文件耗尽）
+
+场景: 跳过尾注截断字符边界安全（2026-09-27 F-7 修订新增）
+  测试:
+    过滤: test_skip_note_truncates_on_char_boundary
+    层级: 单元
+  假设 聚合尾注含多字节字符且体量超 cap/4 截断点
+  当 尾注收编进结果预算截断
+  那么 截断落在字符边界（不 panic、不切半字符），帽内尾注原样保留
+
+场景: 符号链接根解析与沙箱复检
+  测试:
+    过滤: test_grep_symlink_root_resolved_and_sandbox_rechecked
+    层级: 单元
+  假设 沙箱内符号链接指向沙箱外目录且外目录含命中文件
+  当 以该符号链接为 path 检索（沙箱 gate 仅批准沙箱内前缀）
+  那么 canonicalize 后的解析目标被 check_path 复检拒绝（边界错误）；
+  无沙箱时合法符号链接根检索行为不受影响（解析后正常报命中）
+
+场景: CRLF 锚点 parity
+  测试:
+    过滤: test_grep_crlf_dollar_anchor_parity
+    层级: 单元
+  假设 树内同时含 CRLF 与 LF 文件且首行均为样式串
+  当 以 needle$ 与 ^needle 分别检索
+  那么 两种行尾的 $ 锚命中一致（旧 str::lines 语义）；字符类内 [a$] 与
+  转义 \$ 的字面量 $ 不被改写
+
+场景: 锚点改写表
+  测试:
+    过滤: test_grep_anchor_adaptation_table
+    层级: 单元
+  当 对锚点改写纯函数施加表驱动断言（行尾锚/类内字面量/转义/多锚/类内转义右括号/
+    成对反斜杠后行尾锚 `\\$`——2026-09-27 TL-4 修订新增形态）
+  那么 每一输入形态的改写输出与表逐项一致
+<!-- lint-ack: bdd-implementation-detail-step — 纯函数表驱动断言，断言对象即改写算法本身，无 UI 层可折射 -->
+
+场景: include 形状错误明确报错
+  测试:
+    过滤: test_grep_include_malformed_is_invalid_arguments
+    层级: 单元
+  当 include 分别传字符串标量/数字/含非字符串元素数组/布尔元素数组
+  那么 一律 InvalidArguments 报错（非静默退化）；null 与合法数组仍通过
+
+场景: 换行 pattern 可读拒绝
+  测试:
+    过滤: test_grep_newline_pattern_rejected_readable
+    层级: 单元
+  当 pattern 含 \n
+  那么 InvalidArguments 报错且文案点名 newline 限制
+
+场景: 无效 UTF-8 双模式
+  测试:
+    过滤: test_grep_invalid_utf8_single_file_errors_dir_mode_skips
+    层级: 单元
+  假设 树内含无效 UTF-8 文件与正常文件
+  当 单文件模式检索该无效文件 / 目录模式检索整树
+  那么 单文件报含 UTF-8 的错误（旧语义）；目录模式正常文件命中保留、
+  无效文件进跳过尾注、输出无 U+FFFD 替换字符
+
+<!-- 来源: shadow-157-m4-grep-ripgrep-kernel -->
+### Rule: kernel-guard — 内核依赖与系统二进制禁令
+
+场景: ripgrep 库内核接线守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_grep_uses_ripgrep_library_kernel_structural
+    层级: 守卫
+  假设 crates/shadow-core/src/tooling/mod.rs 生产段源码
+  当 扫描 GrepTool 执行路径
+  那么 存在对 ignore 遍历与 grep-searcher/grep-regex 匹配内核的使用
+  （纯 regex 整文件读入的旧实现形态不存在于递归路径）
+
+场景: 系统二进制禁令结构守卫
+  测试:
+    过滤: test_no_system_grep_spawn_structural
+    层级: 守卫
+  假设 crates/shadow-core/src/tooling/mod.rs 生产段源码
+  当 扫描进程 spawn 形态
+  那么 不存在对系统 grep 或 rg 二进制的任何调用形态（sh -c 包裹同罪）
+
+场景: 结果预算走既有管线
+  测试:
+    过滤: test_grep_output_budget_via_existing_pipeline
+    层级: 单元
+  当 构造超预算的海量命中树并经编排层检索
+  那么 全树累计止损在源头把输出钉在 SINGLE_RESULT_LIMIT_CHARS 预算内并带
+    TRUNCATION_NOTE 标记，结果经编排层既有管线 inline 承载、零 spill 文件
+    （工具止损帽与编排层单结果限同族同值，不自建第二套 cap）
+
+<!-- 来源: shadow-163-m4-hooks-production-firing -->
+### Rule: dispatch — 事件派发与决策
+
+场景: pre_tool_use deny 阻止工具执行（critical）
+  标签: critical
+  测试:
+    过滤: test_pre_tool_use_hook_deny_blocks_tool
+    层级: 集成
+  假设 配置一个返回 deny 的 command hook 于 pre_tool_use
+  当 模型发起 bash 调用
+  那么 工具被拒绝且错误说明 hook 名、bash 进程零启动
+
+场景: pre_tool_use rewrite 以改写参数执行且 wire 可见
+  测试:
+    过滤: test_pre_tool_use_rewrite_is_wire_visible
+    层级: 集成
+  当 pre_tool_use hook 输出 {"decision":"rewrite","input":{...}}
+  那么 同 call_id 补发携带改写参数的 ToolCall 事件且工具以改写后参数执行
+
+场景: 观测类事件全量留痕
+  测试:
+    过滤: test_observability_hook_runs_and_records
+    层级: 集成
+  当 配置 user_prompt_submit 观测 hook 并经 submit_prompt 驱动一回合
+  那么 hook 真实执行且诊断记录含事件名/耗时/退出态
+
+场景: hook 失败与超时不阻塞回合
+  测试:
+    过滤: test_hook_failure_and_timeout_nonblocking
+    层级: 集成
+  当 分别配置挂起超 timeout_ms 与非零退出的 command hook
+  那么 回合照常完成、failure_policy=continue 时结果不影响流程、留痕可见
+
+场景: session_start 每会话一次
+  测试:
+    过滤: test_session_start_hook_fires_once_per_session
+    层级: 集成
+  当 同一会话两次派发 TurnStarted 面
+  那么 session_start hook 仅首次执行、第二次直通
+
+场景: permission 面 matcher 载荷可达
+  测试:
+    过滤: test_permission_denied_hook_receives_tool_matcher
+    层级: 集成
+  当 permission_denied 事件携带 tool 字段且钩子声明 matcher
+  那么 matcher 作用域钩子真实匹配执行
+
+场景: 十六事件映射全表
+  测试:
+    过滤: test_event_kind_to_hook_event_mapping_complete
+    层级: 单元
+  当 对 EventKind 全变体查派发表
+  那么 每个 HookEvent 至少一个来源且未知变体走默认臂不 panic
+
+场景: matcher 载荷五面覆盖结构守卫
+  测试:
+    过滤: test_hook_face_tool_covers_five_faces_structural
+    层级: 守卫
+  当 扫描 matcher 载荷函数体
+  那么 五个工具/许可面逐一在臂内（回归三面臂即失败）
+
+场景: ToolResult 携带工具名
+  测试:
+    过滤: test_tool_result_carries_tool_name
+    层级: 单元
+  当 ToolResult 变体携带 tool_name（含 None 的旧记录形态）
+  那么 protocol tool_name() 单源正确解析两形态
+
+<!-- 来源: shadow-163-m4-hooks-production-firing -->
+### Rule: config-security — 配置与安全分级
+
+场景: hook 命令属安全键
+  测试:
+    过滤: test_hooks_command_security_classified
+    层级: 单元
+  当 项目层配置 hooks.pre_tool_use.command
+  那么 合并期被剥离且 classify 判定为敏感（项目层不可注入 shell）
+
+场景: hook prompt 同为安全键
+  测试:
+    过滤: test_hook_prompt_form_is_security_key
+    层级: 单元
+  当 项目层配置 hooks.pre_tool_use.prompt（与 command 同执行面）
+  那么 合并期被剥离且 global 层值存活（类级：按执行面而非键名分级）
+
+场景: 跨层多形态按优先级取舍
+  测试:
+    过滤: test_hook_cross_layer_multi_form_priority
+    层级: 单元
+  当 global 层 command 与项目层 http 声明同一事件（合并后同表双形态）
+  那么 启动成功且可执行形态（受信层）胜出；零形态段仍报错
+
+<!-- 来源: shadow-163-m4-hooks-production-firing -->
+### Rule: closure-guards — 暗坑排除守卫
+
+场景: 派发锚结构守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_hooks_dispatched_at_emit_anchor_structural
+    层级: 守卫
+  假设 shadow-core agent 生产段源码
+  当 扫描 emit_event 函数体
+  那么 存在 hook 派发调用且 Vec+广播结构未被改动（P-03 排除机械化）
+
+场景: 零开销直通结构守卫
+  测试:
+    过滤: test_emit_event_zero_overhead_bypass_structural
+    层级: 守卫
+  当 扫描 emit_event 函数体
+  那么 EventKind 克隆位于 hooks.is_some() 守卫之后（禁止做 #4 机械化）
+
+场景: 孤儿复扫归零守卫
+  测试:
+    过滤: test_hook_runner_has_production_consumer_structural
+    层级: 守卫
+  当 扫描 HookRunner 的外部生产引用
+  那么 core/cli 生产段存在真实调用点
+
+<!-- 来源: shadow-168-m4-approval-ask-no-timeout -->
+### Rule: ask-timeout-exempt — ask 挂起豁免执行预算
+
+场景: ask 挂起撑过执行预算（critical）
+  标签: critical
+  测试:
+    过滤: test_ask_park_outlives_the_exec_timeout
+    层级: 单元
+  假设 一个永不裁决的审批门挂起中、ctx.timeout 压到 50ms
+  当 回合运行 400ms
+  那么 回合仍挂起（未失败）且事件流无 `tool timed out` 回填
+
+场景: 豁免按 ask 标记键控
+  测试:
+    过滤: test_ask_gated_call_is_exempt_from_per_call_timeout
+    层级: 单元
+  假设 同一慢 Cancel 工具、ctx.timeout=10ms
+  当 命中 ask 集的调用与未命中的调用分别执行
+  那么 前者返回真实结果（60ms 慢工具存活）、后者照旧超时回填
+
+场景: execute 原签名零改动委托空集
+  测试:
+    过滤: test_block_vs_cancel_behavior_difference
+    层级: 单元
+  假设 既有 `execute` 调用点（无 ask 集参数，原签名）
+  当 经 `execute` 执行 Block 与 Cancel 慢工具
+  那么 既有调用点零改动即行为与既往一致（Block 真实结果、Cancel 超时回填），
+  空 ask 集委托 `execute_asked` 不改变非 ask 路径
+
+<!-- 来源: shadow-172-m4-lazy-module-instructions -->
+### Rule: lazy-inject — 触发与注入
+
+场景: read 子目录文件触发下一回合注入（critical）
+  标签: critical
+  测试:
+    过滤: test_read_subdir_triggers_next_turn_injection
+    层级: 集成
+  假设 cwd 下 crates/demo/ 含 AGENTS.md 且项目受信
+  当 模型 read crates/demo/src/lib.rs 后驱动下一回合
+  那么 该回合请求的消息尾部含 `<system-reminder>` 包裹的
+  Contents of {crates/demo/AGENTS.md 绝对路径} 全文消息
+
+场景: 目录链逐级收集
+  测试:
+    过滤: test_directory_chain_collected_per_level
+    层级: 单元
+  假设 crates/demo/ 与 crates/demo/src/ 各含指令文件且被读文件在
+  crates/demo/src/
+  当 收集执行
+  那么 两个文件各产生一条注入消息且 crates/demo/ 的消息在
+  crates/demo/src/ 之前（近 cwd 者先）
+
+场景: 同目录 AGENTS.md 优先
+  测试:
+    过滤: test_lazy_same_dir_agents_md_preferred
+    层级: 单元
+  假设 某子目录同时含 AGENTS.md 与 CLAUDE.md
+  当 收集执行
+  那么 仅 AGENTS.md 被注入
+
+场景: cwd 与链上已 eager 文件零重复
+  测试:
+    过滤: test_lazy_never_duplicates_eager_layers
+    层级: 集成
+  假设 159 已将 git root→cwd 链文件注入 system 层
+  当 read 链上目录内文件（如 git root 直属文件）
+  那么 无任何 lazy 注入发生（链上内容已在 eager 层，cwd 本身不触发）
+
+<!-- 来源: shadow-172-m4-lazy-module-instructions -->
+### Rule: dedup-and-cache — 去重与缓存零破坏
+
+场景: 重复读取零重复注入（critical）
+  标签: critical
+  测试:
+    过滤: test_repeated_read_no_duplicate_injection
+    层级: 集成
+  假设 crates/demo/AGENTS.md 已被 lazy 注入过一次
+  当 再次 read crates/demo/ 另一文件并驱动下一回合
+  那么 无第二条该文件注入消息（非逐出去重集命中）
+
+场景: 尾部注入前缀零破坏
+  测试:
+    过滤: test_tail_injection_prefix_unchanged
+    层级: 集成
+  当 lazy 注入发生的回合与未发生的相邻回合对比 wire_prefix
+  那么 system 指纹与既有对话前缀字节完全一致（仅消息尾追加）
+
+场景: 指令正文注入前受信清洗（2026-09-25 修订）
+  测试:
+    过滤: test_lazy_doc_body_sanitized_before_injection
+    层级: 单元
+  假设 指令文件全文含伪造 `</system-reminder>` 与不可见字符（受信项目门内）
+  当 reminder 消息构造
+  那么 正文不可见字符被剥离、伪造闭合标签被中和，包裹结构完整且不打数据边界
+    标记（清洗不包裹，分类见 033 2026-09-25 修订；头部路径清洗照旧）
+
+场景: 去重集非逐出结构守卫
+  测试:
+    过滤: test_dedup_set_non_evicting_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描已注入集合定义
+  那么 无 LRU/容量上限/逐出逻辑存在于该集合（纯增长集）
+
+场景: 压缩清空去重集
+  测试:
+    过滤: test_compaction_clears_dedup_set
+    层级: 集成
+  假设 crates/demo/AGENTS.md 已注入且随后压缩发生
+  当 压缩后 re-read crates/demo/ 文件并驱动下一回合
+  那么 该文件重新注入一次（集合已清空）且压缩摘要不含此前注入内容
+
+<!-- 来源: shadow-172-m4-lazy-module-instructions -->
+### Rule: gates — 信任门控与错误路径
+
+场景: 不可信项目零触发（critical）
+  标签: critical
+  测试:
+    过滤: test_untrusted_project_zero_lazy_injection
+    层级: 集成
+  假设 项目不受信且子目录含指令文件
+  当 read 子目录文件并驱动多回合
+  那么 全程无任何 lazy 注入消息（零读取零注入）
+
+场景: 超帽文件跳过带诊断
+  测试:
+    过滤: test_oversized_file_skipped_with_warning
+    层级: 单元
+  假设 fixture 临时目录写入超 256KiB 的指令文件（真实大文件落盘）
+  当 收集执行
+  那么 该文件不注入、无失败上抛、诊断记录含该文件路径
+
+场景: 指令文件读取失败跳过
+  测试:
+    过滤: test_unreadable_file_skipped_not_fatal
+    层级: 单元
+  假设 fixture 临时目录树中某链上指令文件在触发后、收集前被删除
+  当 收集执行
+  那么 已消失文件跳过、其余文件照常注入、回合不失败
+  （真实文件系统边界：tempdir unlink 制造消失，非 mock 拦截）
+
+<!-- 来源: shadow-172-m4-lazy-module-instructions -->
+### Rule: revision-2026-09-23 — 断链、信任结构承载与头部显示面
+
+场景: 模型落盘目录断链（集成）
+  测试:
+    过滤: test_model_written_directory_never_injects
+    层级: 集成
+  假设 `write` 落盘 mod/other.rs 后 `read` 同目录另一文件
+  当 驱动多回合
+  那么 mod/AGENTS.md 永不注入且 `LazyInstructionSkipped` 事件上浮（denial 注明规则）
+
+场景: 写入目录跳过带诊断（单元）
+  测试:
+    过滤: test_model_written_directory_skips_injection
+    层级: 单元
+  假设 written 集含 mod 目录而触发链含其与未落盘的上级
+  当 收集执行
+  那么 仅未落盘层级注入且 denial 记录被跳文件
+
+场景: shadow 子目录断链
+  测试:
+    过滤: test_model_written_shadow_subdir_instruction_suppressed
+    层级: 单元
+  假设 模型写入 mod/.shadow/AGENTS.md 后读取 mod 内文件
+  当 收集执行
+  那么 该指令文件不注入且 denial 注明规则（判定目录是 mod/.shadow 而非链级 mod）
+
+场景: 断链 denial 会话一次
+  测试:
+    过滤: test_model_written_denial_surfaces_once_per_session
+    层级: 单元
+  假设 written 目录内两次读取分属两回合
+  当 各回合收集执行
+  那么 仅首次上发 denial，次回合不再重发同一条 skip
+
+场景: 默认构造结构性惰性
+  测试:
+    过滤: test_default_tracker_is_structurally_inert
+    层级: 单元
+  假设 `LazyTracker` 以 `Default` 构造且存在活跃 trigger
+  当 收集执行
+  那么 恒空（信任位未武装即零读取）
+
+场景: 头部路径显示面清洗
+  测试:
+    过滤: test_reminder_header_path_flattened
+    层级: 单元
+  假设 指令文件路径含控制字符与尖括号
+  当 渲染 reminder 头部
+  那么 显示面被扁平化中性化而 dedup 键保持原路径
+
+场景: cli 装配结构守卫
+  测试:
+    过滤: test_lazy_channel_armed_only_inside_trust_gate
+    层级: 集成
+  假设 审查 run.rs 生产段文本
+  当 结构守卫执行
+  那么 `enable_lazy_instructions` 只在 `if trusted` 块内且无 `Default` 装配
+
+<!-- 来源: shadow-172-m4-lazy-module-instructions -->
+### Rule: review-fixes — 评审修复定案（2026-08-27 七 findings 处置）
+
+场景: dotslash 与多形态路径单 dedup 键
+  测试:
+    过滤: test_dotslash_and_dots_trigger_paths_normalize_to_one_dedup_key
+    层级: 单元
+  假设 mod/ 目录含 AGENTS.md 且触发路径以 canonical 形态进入 trigger 集
+  当 同目录两个不同文件的触发被收集
+  那么 仅一条注入消息且 dedup 集恰一键（canonical 入 canonical 去重）
+
+场景: 逃逸路径端到端不触发（hermetic 形态）
+  <!-- lint-ack: external-io-error-strength — 该场景即 fixture 临时目录真实文件系统边界（tempdir 子目录 cwd + 真实 read 工具执行），非 mock 拦截；lint 对步骤文字的 IO 形态推断在此误判 -->
+  测试:
+    过滤: test_dotdot_read_path_never_arms_above_cwd
+    层级: 集成
+  假设 会话 cwd 为 tempdir 子目录、escape 目标与 AGENTS.md 位于 tempdir
+  根（cwd 之上）且 read 参数含 a/.././../outside.rs
+  当 read 成功执行并驱动下一回合
+  那么 零触发零注入（canonicalize 后 starts_with 门拒绝），cwd 之上文件
+  从未被读取
+
+场景: 链上级再锚定零贡献
+  测试:
+    过滤: test_chain_levels_above_cwd_contribute_nothing
+    层级: 单元
+  假设 非规范 trigger（词法链越出 cwd）进入收集
+  当 收集执行
+  那么 零注入（每链级 starts_with canonical cwd 再锚定，防御纵深）
+
+场景: 相邻 plain user 合法上 wire（critical）
+  标签: critical
+  测试:
+    包: shadow-provider
+    过滤: test_consecutive_plain_user_messages_merge_into_single_user_message
+    层级: 单元
+  假设 消息流为 [user prompt, user reminder]（尾部注入产生的相邻 plain
+  user）且 provider 为 anthropic
+  当 build_body 映射执行
+  那么 连续 user 合并为单 user 消息多 text 块（顺序与内容逐字保留），
+  wire 上无任何相邻 user 对（Messages API 400 根除）
+
+场景: user run 与 tool result 保序
+  测试:
+    包: shadow-provider
+    过滤: test_user_run_order_preserved_around_tool_result
+    层级: 单元
+  假设 消息流含 [user, assistant(tool_use), tool result]
+  当 build_body 映射执行
+  那么 合并 user 消息位于 tool_result 消息之前（顺序不因合并漂移）
+
+场景: 注入产事件且跳过上浮（critical）
+  标签: critical
+  测试:
+    过滤: test_lazy_injection_emits_events_and_survives_resume_shape
+    层级: 集成
+  假设 read 回合命中正常目录与超帽目录各一
+  当 下一回合注入执行
+  那么 恰一条 LazyInstructionInjected 事件（content 与 store 内 reminder
+  逐字节相同）+ 恰一条 LazyInstructionSkipped 事件（超帽文件），
+  read 回合自身零注入事件
+
+场景: resume 重建 dedup 集
+  测试:
+    过滤: test_seed_lazy_injected_from_events_resumes_dedup
+    层级: 集成
+  假设 会话曾注入 mod/AGENTS.md 且以其事件流 seed 新 loop
+  当 恢复会话再次 read mod/ 并驱动下一回合
+  那么 零新注入（seed 集命中，无重复 reminder）
+
+场景: 单回合收集聚合帽
+  测试:
+    过滤: test_chain_aggregate_cap_bounds_one_turn
+    层级: 单元
+  假设 八个目录各含 200KiB 指令文件（总计 1.6MiB > 1MiB 帽）
+  当 单回合收集执行
+  那么 恰六条注入（先查后读边界语义）且余下目录各记 aggregate denial
+
+场景: 非常规文件拒绝读取
+  测试:
+    过滤: test_non_regular_file_skipped
+    层级: 单元
+  假设 某目录的 CLAUDE.md 是目录非常规文件
+  当 收集执行
+  那么 仅常规文件注入，目录形态记 not a regular file denial（FIFO 挂死
+  在收集面根除）
+
+场景: denials 消费即清
+  测试:
+    过滤: test_take_denials_consumes_log
+    层级: 单元
+  假设 收集产生一条超帽 denial
+  当 take_denials 调用两次
+  那么 第一次返回该条、第二次为空（跳过恰上浮一次）
+
+场景: seed 集跨 tracker 恢复
+  测试:
+    过滤: test_seed_injected_restores_dedup_set
+    层级: 单元
+  假设 新 tracker 以已注入路径 seed
+  当 同目录另一文件触发收集
+  那么 零注入（seed 集即 dedup 集）
+
+<!-- 来源: shadow-173-m4-compaction-reassembly -->
+### Rule: summary-role — 摘要角色与引导语
+
+场景: 摘要落在 user 消息位（critical）
+  标签: critical
+  测试:
+    过滤: test_compact_summary_is_user_role
+    层级: 单元
+  当 驱动一次全量压缩
+  那么 重建消息含 user 角色摘要（无 system 位摘要消息），摘要 user 消息
+  早于保留区全部消息；当 file_state 非空时唯一 system 消息是 file state、
+  且位于该 user 摘要之前
+
+场景: 引导语形态
+  测试:
+    过滤: test_compact_summary_leading_sentence
+    层级: 单元
+  当 检查摘要消息正文
+  那么 标记行 `[compacted session summary]` 之后紧跟 CC 原文引导语「This
+  session is being continued from a previous conversation」、摘要正文随后
+
+场景: file state 维持 system 位
+  测试:
+    过滤: test_file_state_stays_system_role
+    层级: 单元
+  假设 送入压缩的会话含非空 file_state
+  当 重建完成
+  那么 `[file state]` 消息仍为 system 角色且位于重建输出首条（leading 区）、
+  内容形态不变——rebuild 输出形如 [system: [file state], user: 摘要,
+  verbatim 保留区…]；agent 请求组装在 index 0 前置 frozen prompt 后，
+  file state 与 frozen prompt 同属 leading system 连续段、全部进入 anthropic
+  system blocks。禁止落位到 user 摘要或保留区之后的中部位（Messages API
+  合法消息角色仅 user/assistant，中部 system 原样透传必 400）
+
+场景: 保留区排位为摘要之后旧到新
+  测试:
+    过滤: test_keep_region_after_summary_old_to_new
+    层级: 单元
+  当 检查重建输出顺序
+  那么 首个 user 角色消息为摘要（索引 = leading system 数），其后保留区按
+    旧→新排列直至存储末尾（装填方向新→旧仅是预算紧缩时丢弃远端，
+    不改变最终序）——D8 图画法以本排位为准
+
+场景: session-memory 路径同形态
+  测试:
+    过滤: test_session_memory_path_same_shape
+    层级: 单元
+  假设 磁盘摘要满足最低保真门
+  当 session-memory 策略产出
+  那么 摘要消息同样 role=user 含同一引导语（两策略形态一致）
+
+<!-- 来源: shadow-173-m4-compaction-reassembly -->
+### Rule: verbatim-keep — 近期消息逐字保留
+
+场景: 预算内近期消息逐字保留（critical）
+  标签: critical
+  测试:
+    过滤: test_recent_messages_kept_verbatim_within_budget
+    层级: 单元
+  假设 末尾三条 user/assistant 纯文本消息合计在保留预算内
+  当 压缩重建
+  那么 三条消息逐字节出现且顺序旧→新、全部位于摘要 user 消息之后
+
+场景: 预算耗尽从新到旧截断
+  测试:
+    过滤: test_keep_budget_fills_new_to_old
+    层级: 单元
+  假设 近期消息总量超保留预算
+  当 重建选取
+  那么 最新消息优先完整保留、次新按 truncate_tokens 截断、更旧的
+  不保留（从新到旧装填）
+
+场景: 工具消息不进保留区
+  测试:
+    过滤: test_tool_messages_excluded_from_keep
+    层级: 单元
+  假设 末尾存在 tool 调用与 tool 结果消息
+  当 重建选取
+  那么 保留区无任何 role=tool 消息与 assistant 工具调用载荷
+
+场景: 保留帽为命名常量
+  测试:
+    过滤: test_keep_tokens_named_constant_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描保留预算数值来源
+  那么 COMPACT_KEEP_TOKENS 经命名常量单点定义、无生产字面量
+
+<!-- 来源: shadow-173-m4-compaction-reassembly -->
+### Rule: prefix-survival — 前缀存活与预算
+
+场景: 压缩后 system 前缀原样存活（critical）
+  标签: critical
+  测试:
+    过滤: test_prefix_survives_compaction_unchanged
+    层级: 集成
+  假设 会话已装配 158 七层前缀并完成一次压缩
+  当 驱动压缩后下一请求
+  那么 请求 system 字段与压缩前逐字节相同（层内容零丢失、无双重注入）
+
+场景: 压缩后基座不超上限
+  测试:
+    过滤: test_compact_base_within_budget_cap
+    层级: 单元
+  当 摘要帽与保留帽同时打满的重建
+  那么 三者合计 token 不超 COMPACT_BASE_MAX_TOKENS 且断言在位
+  （叠加不逼近阈值窗口）
+
+场景: unsent 尾巴恢复语义不变
+  测试:
+    过滤: test_unsent_tail_restore_after_reassembly
+    层级: 集成
+  假设 压缩回合存在未发送的当前用户消息
+  当 重建完成
+  那么 unsent 尾巴仍为存储末尾且语义与 104 一致（live prompt 保留）
+
+场景: 磁盘摘要腐损拒绝采用并降级全量
+  测试:
+    过滤: test_corrupt_disk_summary_falls_back_to_full
+    层级: 单元
+  假设 session_summary_path 指向的文件内容为非法 UTF-8 腐损字节
+  当 压缩执行
+  那么 session-memory 策略拒绝采用、全量策略产出且重建成功（腐损磁盘
+  摘要不中断压缩、不进上下文）
+
+场景: lazy 注入消息不占保留预算
+  测试:
+    过滤: test_lazy_reminders_not_in_keep_region
+    层级: 单元
+  假设 压缩前尾部存在 172 的 system-reminder 注入消息
+  当 重建选取
+  那么 保留区不含该消息（预算全部留给真实对话）
+
+场景: 含标签字面的用户正文照常保留（[173 评审修订]）
+  测试:
+    过滤: test_user_text_mentioning_tag_kept
+    层级: 单元
+  假设 用户消息正文含有 `<system-reminder>` 字面子串但不匹配注入包装形态
+  当 重建选取
+  那么 该消息逐字进入保留区（字面子串不触发排除，防误杀）
+
+场景: 多轮压缩旧摘要不回流保留区（[173 评审修订]）
+  测试:
+    过滤: test_previous_summary_excluded_from_keep_region
+    层级: 单元
+  假设 store 内已含上一轮 `[compacted session summary]` user 消息且其落在
+    预算窗口内
+  当 二次压缩重建选取
+  那么 该消息不进保留区也不消耗预算（新摘要覆盖旧摘要，零自我复制）
+
+场景: 基座断言失败可观测（[173 评审修订]）
+  测试:
+    过滤: test_auto_compaction_base_over_budget_emits_error_event
+    层级: 集成
+  假设 file_state 文本足以把重建基座推过 COMPACT_BASE_MAX_TOKENS 且 auto
+    触发成立
+  当 compact_for_turn 收到 BaseOverBudget
+  那么 回合事件流出现 EventKind::Error kind="compaction_failed" 且存储保持
+    压缩前形态、回合本身不中断
+
+场景: file state 路径数上限（[173 评审修订]）
+  测试:
+    过滤: test_file_state_from_events_caps_read_paths
+    层级: 单元
+  假设 会话事件累计 spilled 读超过 FILE_STATE_MAX_PATHS 条不同路径
+  当 file_state_from_events 产出
+  那么 read 列表恰好截取前 FILE_STATE_MAX_PATHS 条（排序序）且文档标注该帽
+    （无上限的路径列表会把基座总帽断言推入永久失败）
+
+场景: head 边界以角色交替收束（[173 评审修订]）
+  测试:
+    过滤: test_head_end_stops_at_role_repeat_after_marker
+    层级: 单元
+  假设 重建形态 store 的摘要 user 消息之后跟保留区交替序列、再后是普通
+    对话段（user,user 连续或纯文本轮次）
+  当 drop_stale_tails 计算保护头
+  那么 head 保护恰在首个相邻重复角色处收束、其后陈旧对话段照常参与剔除
+    （idle 微压缩对重建后会话仍能清除中段、不再全店克隆 no-op）
+
+场景: partial 摘要请求过滤不合格消息（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_partial_summary_request_filters_ineligible
+    层级: 单元
+  当 片段压缩视图中含工具消息、系统记录与旧 marker 时发起摘要请求
+  那么 请求视图仅含过 keep_eligible 的合格消息（与 full 路径同一单源）
+
+场景: 保真门按 token 与消息分段计数（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_session_memory_gate_token_and_segments
+    层级: 单元
+  当 磁盘摘要仅 5 行标题（token 量低于门）时走 session-memory 策略
+  那么 保真门拒绝、回退全量策略（行数不再冒充消息数）
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: store — 会话任务库
+
+场景: 会话伴生文件落盘形状（critical）
+  标签: critical
+  测试:
+    过滤: test_task_store_session_file_shape
+    层级: 单元
+  假设 ToolContext 携带 session_id="s1" 且以临时目录为 cwd
+  当 TaskCreate 提交 subject="ship it"
+  那么 `.shadow/sessions/s1.todo.json` 落盘 `{"next_id":2,"tasks":[{"id":"1","subject":"ship it","status":"pending"}]}` 且无 .tmp 残留
+
+场景: 未接线会话身份分类错误零写盘
+  测试:
+    过滤: test_task_tools_require_session_identity
+    层级: 单元
+  假设 ToolContext 无 session_id
+  当 TaskCreate 执行
+  那么 返回分类错误且 `.shadow/sessions/` 零新增文件
+
+场景: resume 同会话恢复清单（critical）
+  标签: critical
+  测试:
+    过滤: test_task_store_resume_restores
+    层级: 单元
+  假设 s1 的库文件含三态任务各一
+  当 以同 session_id 新建 TaskStore 读取
+  那么 清单逐字段恢复（id/subject/status/active_form）
+
+场景: 延续型 fork 迁移任务库
+  测试:
+    过滤: test_task_store_carries_over_continuation_forks
+    层级: 单元
+  假设 旧会话库含未完成任务且发生延续型换代（/compact、pivot、/rewind、
+  /resume 四点共用 carry_over 单源）
+  当 换代完成
+  那么 新会话 id 下清单逐字段在场、旧 id 文件按清扫纪律处置
+
+场景: /clear 换代不迁移清单
+  测试:
+    过滤: test_task_store_not_carried_over_clear
+    层级: 单元
+  假设 旧会话库含未完成任务且用户执行 /clear（fork 换代）
+  当 换代完成
+  那么 新会话任务库为空（清屏语义，旧文件由 30 天清扫回收）
+
+场景: [2026-09-25 评审修订] 延续型 fork 后显示折算在搬库之后
+  测试:
+    过滤: test_fork_arms_reconcile_after_carry_structural
+    层级: 守卫
+  假设 interactive 生产段源码
+  当 枚举延续型 fork 臂与 resume 面的显示折算调用
+  那么 rewind/picker 两臂在 carry_over_and_repoint 之后各补一次
+    reconcile_task_display（&child），resume_into_session 与启动 resume
+    面各一次——显示与库同步离开换代臂，无清屏脱钩
+
+场景: [2026-09-25 评审修订] 启动 resume 以盘上真态对齐显示
+  测试:
+    过滤: test_startup_resume_reconciles_task_display_structural
+    层级: 守卫
+  假设 启动 --resume 路径重放 restored 事件后
+  当 会话 id 在场
+  那么 显示折算读盘上库（干净退出的关停清库不复活幽灵行；腐损库保留
+    回放行不清屏）
+
+场景: fork 换代点全分类结构守卫
+  测试:
+    过滤: test_fork_sites_classified_for_task_store
+    层级: 守卫
+  假设 interactive 非测试段源码
+  当 枚举全部 `store.fork(` 生产调用位
+  那么 每一位都落入延续迁移或 /clear 不迁移的分类处置（新增位点漏分类即红）
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: tools — 四工具语义
+
+场景: TaskCreate 恒 pending 并返回 id（critical）
+  标签: critical
+  测试:
+    过滤: test_task_create_pending_with_id
+    层级: 单元
+  当 TaskCreate 提交 subject 与 description
+  那么 返回分配 id、库内条目 status=pending、active_form 缺省不落字段
+
+场景: TaskUpdate 局部改字段与状态
+  测试:
+    过滤: test_task_update_fields_and_status
+    层级: 单元
+  假设 库含任务 #1（pending）
+  当 TaskUpdate 提交 task_id=1、active_form 与 status=in_progress
+  那么 仅 active_form 与 status 变化，subject/description 保持
+
+场景: TaskUpdate deleted 移除条目且 id 不复用
+  测试:
+    过滤: test_task_update_deleted_removes
+    层级: 单元
+  假设 库含任务 #1 与 #2
+  当 TaskUpdate 提交 task_id=1、status=deleted 后再 TaskCreate
+  那么 库内为 #2 与新任务、新任务 id 为 "3"（next_id 水位不回退）
+
+场景: TaskUpdate 未知 id 分类错误
+  测试:
+    过滤: test_task_update_unknown_id_error
+    层级: 单元
+  当 TaskUpdate 提交不存在的 task_id
+  那么 返回分类错误点名该 id 且盘上零写入
+
+场景: TaskList 汇总行渲染
+  测试:
+    过滤: test_task_list_renders_id_status_subject
+    层级: 单元
+  假设 库含三态任务各一
+  当 TaskList 执行
+  那么 输出三行 `#<id> [<status>] <subject>` 按 id 升序（completed 也在列）
+
+场景: TaskGet 返回含 description 全量
+  测试:
+    过滤: test_task_get_full_details
+    层级: 单元
+  假设 库含任务 #1 带 description
+  当 TaskGet 提交 task_id=1
+  那么 输出含 subject/description/status/active_form 全字段
+
+场景: 不强制单进行中互斥
+  测试:
+    过滤: test_task_update_allows_parallel_in_progress
+    层级: 单元
+  假设 库含 #1、#2 均 pending
+  当 先后置 #1、#2 为 in_progress
+  那么 两条均保持 in_progress（无自动降级，软纪律）
+
+场景: 子代理工具面不见任务工具
+  测试:
+    过滤: test_task_tools_main_agent_only
+    层级: 单元
+  假设 子代理按 allowed/disallowed 规则自父注册表派生工具面
+  当 枚举子代理可见工具与父会话可见工具
+  那么 四任务工具在子代理面全部缺席、在父会话面照常在场（main_agent_only=true）
+
+场景: [2026-09-25 评审修订] 身份 id 字符集校验零写盘
+  测试:
+    过滤: test_task_store_rejects_invalid_session_identity
+    层级: 单元
+  假设 ToolContext 携带含路径穿越字符的 session id
+  当 TaskCreate 执行
+  那么 返回分类错误且 sessions 根内外零新增文件
+
+场景: [2026-09-25 评审修订] 默认构造从 1 起步
+  测试:
+    过滤: test_task_store_default_starts_at_one
+    层级: 单元
+  当 TaskStoreFile::default() 构造
+  那么 next_id 为 1（手写 Default，禁派生零值起步）
+
+场景: [2026-09-25 评审修订] deleted 臂点名被忽略字段
+  测试:
+    过滤: test_task_update_deleted_reports_ignored_fields
+    层级: 单元
+  假设 库含任务 #1
+  当 TaskUpdate 同发 status=deleted 与 subject
+  那么 条目删除且回包含「ignored fields: subject」
+
+场景: [2026-09-25 评审修订] active_form 显式 null 清除
+  测试:
+    过滤: test_task_update_active_form_clears_on_null
+    层级: 单元
+  假设 库含任务 #1 带 active_form
+  当 TaskUpdate 提交 active_form=null（缺省不触）
+  那么 active_form 清空
+
+场景: [2026-09-25 评审修订] 零字段更新不重写库
+  测试:
+    过滤: test_task_update_noop_skips_write
+    层级: 单元
+  假设 库含任务 #1
+  当 TaskUpdate 仅提交 task_id
+  那么 回包 unchanged 且库文件字节不变（mtime 判据不被动）
+
+场景: [2026-09-25 第三战役清偿] 同值更新与清除已空值均为 no-op
+  测试:
+    过滤: test_task_update_same_values_is_noop
+    层级: 单元
+  假设 库含任务 #1（subject/description/status 为既有值、无 active_form）
+  当 TaskUpdate 重提交同值字段，再对无 active_form 的任务提交 null 清除
+  那么 两次均回包 unchanged、库文件字节与 mtime 不变（同值重提交不刷新保留清扫判据）
+
+场景: [2026-09-25 评审修订] 任务工具过审批编排不问路径门
+  测试:
+    过滤: test_task_create_rides_approval_orchestration
+    层级: 单元
+  假设 ApprovalPolicy=Ask 且规则文件为空、身份已接线
+  当 TaskCreate 执行
+  那么 照常创建零审批滞留（走 006 管道、不经路径字符串门）
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: autoclear — 自动清库
+
+场景: 全完成驻留满 5 秒清库、未满保留（critical）
+  标签: critical
+  测试:
+    过滤: test_all_completed_sweep_after_dwell
+    层级: 单元
+  假设 库内全部任务 completed
+  当 驻留不足 5 秒时执行回合末 sweep，随后驻留满 5 秒再执行
+  那么 第一次文件保持原内容、第二次清空为空库（tasks=[] 且 next_id 保持水位）
+
+场景: 未完成任务会话关闭保留
+  测试:
+    过滤: test_open_tasks_survive_session_close
+    层级: 单元
+  假设 库含 pending 任务
+  当 会话关闭臂执行
+  那么 文件保留（resume 可恢复）
+
+场景: 全完成会话关闭清库
+  测试:
+    过滤: test_completed_tasks_cleared_on_session_close
+    层级: 单元
+  假设 库内全部 completed 且驻留已满
+  当 会话关闭臂执行
+  那么 文件清空
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: events — TodoUpdated 事件
+
+场景: 成功任务调用发全量快照事件（critical）
+  标签: critical
+  测试:
+    过滤: test_task_call_emits_todo_updated
+    层级: 集成
+  当 TaskCreate 或 TaskUpdate 成功
+  那么 回合流含恰一条 TodoUpdated、tasks 为全量快照、turn_id 为当前回合、
+  仅含 id/subject/status/active_form 字段，且事件不入审计投影（is_audit_event
+  为假）
+
+场景: 失败任务调用零事件
+  测试:
+    过滤: test_failed_task_call_emits_nothing
+    层级: 集成
+  当 TaskUpdate 因未知 id 失败
+  那么 回合流不含 TodoUpdated
+
+场景: resume 事件流回放重建面板快照
+  测试:
+    过滤: test_todo_updated_replayed_on_resume_stream
+    层级: 单元
+  假设 会话 JSONL 含 TodoUpdated
+  当 resume 重放事件流
+  那么 该事件原样重现供 TUI 面板重建，且 reconstruct_messages 产生的模型
+  上下文中不存在任何由它派生的消息
+
+场景: wire v25 additive 往返
+  测试:
+    过滤: test_wire_v25_todo_updated_roundtrip
+    层级: 单元
+  当 含 TodoUpdated 的事件行序列化后反序列化
+  那么 字段逐字往返；v24 时代旧行（无该变体）反序列化不受影响
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: tui — 面板与活动行
+
+场景: Ctrl+T 开合面板与空快照自动收起
+  测试:
+    过滤: test_ctrl_t_toggles_task_panel
+    层级: 单元
+  假设 TUI 持有非空任务快照
+  当 按 Ctrl+T 展开、再按收起、随后重展开并收到空任务快照
+  那么 面板先展开后收起，空快照到达时自动收起（展开态位复位；Esc 亦可收起）
+
+场景: 面板行三态样式
+  测试:
+    过滤: test_task_panel_row_styles
+    层级: 单元
+  假设 快照含三态任务
+  当 渲染面板行
+  那么 completed 删除线+暗、in_progress 加粗、pending 常规，均无 emoji
+
+场景: 行预算与超预算折叠
+  测试:
+    过滤: test_task_panel_budget_and_overflow
+    层级: 单元
+  假设 六条任务、面板预算 3 行
+  当 渲染
+  那么 仅 3 行可见并以 `… +N pending, N in progress` 尾注折叠溢出计数
+
+场景: [2026-09-29 修订] 面板闭合盒锚定运行状态行上方
+  测试:
+    过滤: test_tasks_panel_closed_box_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 任务面板打开（非空快照）
+  当 TestBackend 渲染
+  那么 面板为四边闭合圆角盒、底边框行恰为运行状态行的上一行，
+    输入栏（面板不挂起编辑器）与 footer 状态栏完整可见；
+    行预算公式不变（2026-09-29b 评审修订：另向卡片内高让位，见下场景）
+
+场景: [2026-09-29b 评审修订] 预算向卡片内高让位
+  测试:
+    过滤: test_tasks_panel_budget_yields_to_card_capacity
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 12 行终端、四个 pending 任务、任务面板打开
+  当 TestBackend 渲染
+  那么 可见任务行数不超过卡片内高（尾注保一行）、
+    `… +N pending` 尾注完整可见、
+    标题计数与可见行+尾注恒一致（行不再被静默裁剪）
+
+场景: [2026-09-25 第三战役清偿] 可见集全逐出自动收起且标题计数一致
+  测试:
+    过滤: test_task_panel_closes_when_visible_set_drains
+    层级: 单元
+  假设 面板展开、库内全部任务 completed 且驻留锚已过 30 秒窗
+  当 渲染面板
+  那么 可见集为空、面板随最后一行收起（开启位复位，Esc/Ctrl+C 回归既有语义）
+  并且 标题计数=未逐出任务数（与行区一致，不含已逐出的完成行）
+
+场景: [2026-09-25 第三战役清偿] 会话切换折算清锚且不自动展开
+  测试:
+    过滤: test_resume_reconcile_resets_anchors_and_stays_closed
+    层级: 单元
+  假设 上一会话留下同号任务 id 的陈旧完成锚且面板展开
+  当 会话切换折算读入新会话盘上库（resume/启动/fork refold 单源）
+  那么 锚清空重锚定（新列表的逐出/排序以本会话时钟裁定）、面板保持收起
+  （自动展开仅 mutation 折算面，resume 族为 passive fold）
+
+场景: 活动行显示进行中任务
+  测试:
+    过滤: test_activity_row_shows_in_progress_task
+    层级: 单元
+  假设 快照含 in_progress 任务带 active_form
+  当 渲染活动行
+  那么 显示该 active_form（无 in_progress 时回落 subject，无任务时回落默认词）
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: retention — 归档与清扫
+
+场景: 项目级旧文件归档退役零迁移读
+  测试:
+    过滤: test_legacy_todo_json_archived_no_migration
+    层级: 单元
+  假设 cwd 存在旧 `.shadow/todo.json`（任意内容）
+  当 四工具任一执行
+  那么 旧文件不被读取不迁移（归档属部署步骤非运行时路径），任务库从会话文件独立起步
+
+场景: 30 天清扫只删过期伴生文件
+  测试:
+    过滤: test_retention_sweep_scopes_todo_files
+    层级: 单元
+  假设 `.shadow/sessions/` 含 31 天前的 `<id>.todo.json`、31 天前的 `<id>.jsonl`、1 天前的 `<id2>.todo.json`
+  当 清扫执行
+  那么 仅过期的 todo 伴生文件被删除，会话正文与新伴生文件零触碰
+
+场景: [2026-09-25 第三战役清偿] 清扫跳过指定会话自身伴生文件
+  测试:
+    过滤: test_retention_sweep_skips_session
+    层级: 单元
+  假设 `.shadow/sessions/` 含 31 天前的 `<live>.todo.json` 与 31 天前的 `<old>.todo.json`
+  当 清扫执行并携带 skip=<live>
+  那么 `<old>.todo.json` 被删除、`<live>.todo.json` 保留（常驻 serve 的每时 janitor 不删自身活库）
+
+<!-- 来源: shadow-174-m4-todo-status-and-reminder -->
+### Rule: reminder — 尾部提醒
+
+场景: 十回合未触达触发提醒（critical）
+  标签: critical
+  测试:
+    过滤: test_reminder_after_ten_idle_turns
+    层级: 集成
+  假设 会话任务库非空且最后触达后已过 10 个无任务工具动作的回合
+  当 驱动下一回合
+  那么 该回合消息尾部含 system-reminder 包裹的提醒消息且含当前列表渲染
+  （每条 `#<id> [<status>] <subject>`，与 TaskList 行同源）
+
+场景: 间隔下限抑制重复提醒
+  测试:
+    过滤: test_reminder_interval_floor_suppresses
+    层级: 集成
+  假设 提醒刚在 5 个回合前发生过
+  当 触达窗口再次越过阈值
+  那么 距上次提醒不足 10 回合内无新提醒（间隔下限独立生效）
+
+场景: 触达后计数归零抑制提醒
+  测试:
+    过滤: test_todo_touch_resets_counter
+    层级: 集成
+  假设 提醒已临近触发
+  当 模型执行成功的 TaskCreate/TaskUpdate 后驱动后续回合
+  那么 后续 10 回合内无提醒消息（触达归零）
+
+场景: 配置开关关闭零提醒
+  测试:
+    过滤: test_reminder_disabled_by_config
+    层级: 集成
+  假设 `todo.reminder_enabled=false` 且库非空多回合未触达
+  当 驱动多回合
+  那么 无任何提醒消息（其余工具面不受影响）
+
+场景: 全完成或空库零提醒
+  测试:
+    过滤: test_all_completed_no_reminder
+    层级: 集成
+  假设 库为空或全部 completed 且多回合未触达
+  当 驱动多回合
+  那么 无任何提醒消息（提醒只服务未完任务）
+
+场景: 提醒前缀零破坏
+  测试:
+    过滤: test_reminder_prefix_unchanged_and_single_per_turn
+    层级: 集成
+  当 提醒发生与未发生的相邻回合对比 wire_prefix
+  那么 system 指纹与既有对话前缀字节一致（仅尾部追加）
+
+场景: 每回合至多一条提醒
+  测试:
+    过滤: test_at_most_one_reminder_per_turn
+    层级: 单元
+  当 单回合内提醒条件多次满足
+  那么 恰追加一条提醒消息（不重复堆叠）
+
+场景: [174 评审修订] 失败的任务调用不重置触达窗口
+  测试:
+    过滤: test_failed_task_call_does_not_touch_counter
+    层级: 集成
+  假设 同一工具回合内任务调用失败而其他工具成功
+  当 驱动后续回合越过阈值
+  那么 提醒照常触发（逐对判定，任何他工具的成功不洗白失败的任务调用）
+
+场景: [174 评审修订] 提醒注入发出事件供 resume 回放
+  测试:
+    过滤: test_reminder_emits_event_for_resume_replay
+    层级: 集成
+  当 提醒触发
+  那么 回合流含恰一条 TodoReminderInjected 事件、携带被推送消息的逐字
+  字节、turn_id 为当前回合
+
+场景: [174 评审修订] resume 重建回放提醒事件
+  测试:
+    过滤: test_reconstruct_replays_todo_reminder_event
+    层级: 单元
+  假设 会话事件流含 TodoReminderInjected
+  当 reconstruct_messages 重建消息序列
+  那么 提醒以 user 角色逐字节回放（resume 前缀零分叉）
+
+场景: [2026-09-24 质询修订] 提醒边界纯读不写库
+  测试:
+    过滤: test_reminder_boundary_read_never_writes
+    层级: 单元
+  假设 会话伴生库文件为腐损 JSON
+  当 提醒边界读取
+  那么 库按空处理且文件字节零改动（未过权限门不落盘；驻留清改由
+  回合末与任务操作后驱动）
+
+场景: [2026-09-24 评审修订] 提醒边界纯读结构守卫
+  测试:
+    过滤: test_reminder_boundary_is_pure_read_structural
+    层级: 守卫
+  假设 turn 源码中提醒边界函数体
+  当 扫描其存储访问
+  那么 无 sweep 调用、仅纯读 load（驻留满亦不写，写臂全部位于
+  任务操作后/回合末/关停臂三位点）
+
+场景: [2026-09-24 评审修订] 驻留清库发空快照事件
+  测试:
+    过滤: test_dwell_clear_emits_empty_snapshot
+    层级: 集成
+  假设 库内全部任务 completed 且驻留已满 5 秒
+  当 回合末驱动执行清库
+  那么 回合流含恰一条空 tasks 的 TodoUpdated、文件清空（显示面随空快照收起）
+
+场景: [2026-09-24 评审修订] 压缩失败身份不切换
+  测试:
+    过滤: test_compact_failure_keeps_parent_identity
+    层级: 单元
+  假设 会话 P 的任务库非空且压缩回合的摘要请求失败
+  当 /compact 返回错误
+  那么 身份单元仍指 P、任务库仍归 P（无半切换态，任务写入不滞留被弃 child）
+
+场景: [2026-09-24 评审修订] 任务工具不经执行策略字符串门
+  测试:
+    过滤: test_task_create_subject_not_policy_gated
+    层级: 单元
+  假设 执行策略配置 deny 前缀 "rm" 且会话身份已接线
+  当 TaskCreate 提交 subject 含 "; rm" 切段敏感词
+  那么 任务照常创建（subject 是自由文本非命令面，不触发 PermissionRequired）
+
+场景: [2026-09-24 评审修订] 全部退出路径过关闭臂清库
+  测试:
+    过滤: test_exit_funnel_sweeps_task_store
+    层级: 单元
+  假设 库内全部 completed 且驻留已满，退出不经 /quit 斜杠臂（键盘 Ctrl+C 等）
+  当 统一收尾漏斗执行
+  那么 任务库清空（与斜杠退出同终态，不留滞留清单）
+
+场景: [2026-09-24 评审修订] /clear 清空任务显示态
+  测试:
+    过滤: test_clear_resets_task_display_state
+    层级: 单元
+  假设 面板持有上一会话任务快照且处于展开态
+  当 /clear 成功
+  那么 任务行/活动行/已见完成集全部复位、面板收起（新会话空起步）
+
+场景: [2026-09-24 评审修订] resume 后显示对齐盘上真态
+  测试:
+    过滤: test_resume_reconciles_task_display_with_store
+    层级: 单元
+  假设 目标会话的伴生库已被关闭臂清空（事件流尾仍是清库前快照）
+  当 resume 回放完成
+  那么 面板快照与盘上库一致为空（不重建幽灵清单）
+
+场景: [2026-09-24 评审修订] serve 装配接线任务身份
+  测试:
+    过滤: test_serve_wires_task_identity
+    层级: 单元
+  当 serve 装配完成
+  那么 ToolContext 身份单元为实建会话 id 且任务工具可建单落盘（提醒开关与
+  清扫在同一装配点接线）
+
+场景: [2026-09-24 评审修订] rpc 合成身份接线任务库
+  测试:
+    过滤: test_rpc_wires_task_identity
+    层级: 单元
+  当 rpc 装配完成
+  那么 身份单元为合成会话 id 且 TaskCreate 落盘伴生库文件（无会话 JSONL）
+
+场景: [2026-09-24 评审修订] 面板段内 id 数值升序
+  测试:
+    过滤: test_task_panel_orders_ids_numerically
+    层级: 单元
+  假设 快照含 id 1..12 且 #2 与 #10 均 in_progress
+  当 渲染面板与活动行
+  那么 段内序为数值升序（2 在 10 前）、活动行取 id 数值最小的进行中任务
+
+场景: [2026-09-24 评审修订] 运行态 Esc 关面板不中断回合
+  测试:
+    过滤: test_busy_esc_closes_panel_without_interrupt
+    层级: 单元
+  假设 回合进行中且任务面板展开
+  当 按 Esc
+  那么 面板收起且取消旗不动（运行态与空闲态同键同义）
+
+场景: [2026-09-25 评审修订] 非空快照自动展开面板
+  测试:
+    过滤: test_task_panel_auto_opens_on_nonempty_snapshot
+    层级: 单元
+  假设 面板收起
+  当 折入非空任务快照、随后折入空快照
+  那么 先自动展开后自动收起（下次折算重判，操作者关闭存活到下一 mutation）
+
+场景: [2026-09-25 评审修订] completed 行驻留 30 秒后离开面板
+  测试:
+    过滤: test_task_panel_completed_rows_leave_after_linger
+    层级: 单元
+  假设 completed 行的首次所见锚已过 30 秒
+  当 渲染面板
+  那么 该行不在可见集（库仍持有，纯显示逐出）；窗口内新近完成行在场
+
+场景: [2026-09-25 评审修订] 空闲态 Ctrl+C 关面板、busy 态不吞
+  测试:
+    过滤: test_idle_ctrl_c_closes_task_panel
+    层级: 单元
+  假设 面板展开
+  当 空闲面按 Ctrl+C（close_on_ctrl_c=true）与 busy 面按 Ctrl+C（false）
+  那么 空闲面收起面板；busy 面键穿透保持中断语义
+
+场景: [2026-09-25 评审修订] busy 循环 Ctrl+T 开面板结构守卫
+  测试:
+    过滤: test_busy_ctrl_t_toggles_panel_structural
+    层级: 守卫
+  假设 interactive 生产段源码
+  当 枚举 `UiAction::ToggleTaskPanel => model.toggle_tasks_panel()` 臂
+  那么 idle 与 busy 两 match 均在场（≥2，bang 走块形臂）——缺臂即键被吞
+
+场景: 提醒阈值命名常量结构守卫
+  测试:
+    过滤: test_reminder_threshold_named_constant_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描提醒回合阈值数值来源
+  那么 TODO_REMINDER_AFTER_TURNS 经命名常量单点定义、无生产字面量（间隔
+  下限由同窗口蕴含，第二计数器已退役——见常量单源决策行修订）

@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-161-m4-mcp-production-wiring"
 inherits: project
-tags: [m4, review-fix, mcp, tools, config]
+tags: [m4, review-fix, mcp, tools, config, done]
 depends:
   - shadow-006-tool-system
   - shadow-012-mcp-client

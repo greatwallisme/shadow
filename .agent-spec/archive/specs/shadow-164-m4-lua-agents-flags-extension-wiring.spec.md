@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-164-m4-lua-agents-flags-extension-wiring"
 inherits: project
-tags: [m4, review-fix, lua, agents, flags, tools]
+tags: [m4, review-fix, lua, agents, flags, tools, done]
 depends:
   - shadow-006-tool-system
   - shadow-015-m2-lua-sandbox

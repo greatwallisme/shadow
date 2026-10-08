@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-174-m4-todo-status-and-reminder"
 inherits: project
-tags: [m4, feature, todo, task, core, tui, prompt, config]
+tags: [m4, feature, todo, task, core, tui, prompt, config, done]
 depends:
   - shadow-158-m4-default-system-prompt-baseline
 estimate: 2d

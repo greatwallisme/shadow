@@ -2,660 +2,1130 @@
 
 ## Archived Specs
 
-### shadow-135-m4-effort-default-wiring
+### shadow-155-m4-session-log-delta-consolidation
 
-- Source: `specs/shadow-135-m4-effort-default-wiring.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-135-m4-effort-default-wiring.spec.md`
+- Source: `specs/shadow-155-m4-session-log-delta-consolidation.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-155-m4-session-log-delta-consolidation.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `provider`, `cli`, `effort`, `wiring`, `done`
-- Last verification: pass at 1791444837 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `protocol`, `rollout`, `cli`, `tui`, `done`
+- Last verification: pass at 1791445796 (39/39 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - effort 不单独触发 thinking
-  - effort 翻转仍被 latch 拒绝
-  - max 仍钳为 high
-  - 合法档位解析
-  - 四档加 None 全表断言
-  - 显式 max 原样上线
-  - 未配置不上线
-  - 未配置得 None
-  - 非法值启动失败
+  - Lagged 间隙驻留而非封死（critical）
+  - TUI 回放渲染等价
+  - append_batch 落盘合并形态（critical）
+  - flush lane 单飞派发（在途未回报不派新批）
+  - live 流保持 delta 形态守卫
+  - resync 重入副本在结算时清偿（critical）
+  - turn_usage 行保真
+  - 万级 delta 流规模收敛
+  - 写边界计数推进结构守卫
+  - 分支 index 变化切断
+  - 助手文本按分支合并为单行（critical）
+  - 半截回合尾部重建良构
+  - 单条 delta 退化为单行
+  - 取批落盘前缀过滤兜底
+  - 合并后 seq 连续
+  - 合并投影幂等
+  - 失败臂重入副本排序去重
+  - 失败降级与重试退避
+  - 完成优先结构守卫（critical）
+  - 尾部补齐跳过已落盘前缀
+  - 工具调用切断合并段
+  - 开放块跨任意窗口驻留到闭合
+  - 思考流合并为单行（critical）
+  - 挂断臂排空残留而非终局视图
+  - 挂起流窗口内磁盘已有闭合块（critical）
+  - 收尾臂等待在途写回报再过滤（critical）
+  - 新种类 roundtrip 与版本登记（critical）
+  - 旧 delta 文件恢复不回归（critical）
+  - 旧头文件续写不产生新种类行（critical）
+  - 混合形态文件重建不重复
+  - 生产形状递增 index 流合并为单行（critical）
+  - 空批取批重窗节流
+  - 纯工具回合透传不变
+  - 落盘单点结构守卫
+  - 落盘物理行形状
+  - 落盘结果与目标形态资产一致
+  - 词汇-版本门单源
+  - 词汇-版本门穷尽臂结构守卫（2026-09-22 评审修订）
+  - 跨窗口思考块落盘单行（critical）
 - Test selectors:
-  - test_anthropic_effort_alone_does_not_enable_thinking
-  - test_anthropic_thinking_budget_effort_ladder
-  - test_build_provider_rejects_invalid_effort
-  - test_deepseek_effort_absent_by_default
-  - test_deepseek_effort_wire_levels
-  - test_effort_latch_flip_rejected
-  - test_effort_level_mapping
-  - test_resolve_effort_levels
-  - test_resolve_effort_unset_is_none
+  - test_agent_live_stream_still_emits_deltas_structural
+  - test_append_batch_consolidates_production_shaped_indices
+  - test_append_batch_persists_consolidated_events
+  - test_append_batch_to_old_header_keeps_old_vocabulary
+  - test_consolidate_idempotent
+  - test_consolidate_index_change_breaks_run
+  - test_consolidate_non_delta_batch_untouched
+  - test_consolidate_preserves_turn_usage_line
+  - test_consolidate_reasoning_deltas_single_line
+  - test_consolidate_scales_thousand_deltas_to_single_line
+  - test_consolidate_single_delta_passthrough_shape
+  - test_consolidate_text_deltas_single_line
+  - test_consolidate_tool_call_breaks_run
+  - test_consolidated_events_seq_continuous
+  - test_consolidated_jsonl_physical_line_shape
+  - test_empty_take_rearms_throttle_window
+  - test_flush_lane_single_flight_skips_when_busy
+  - test_flusher_closed_batch_keeps_reasoning_block_whole_across_windows
+  - test_flusher_failed_attempt_degrades_with_backoff
+  - test_flusher_gap_parks_instead_of_sealing
+  - test_flusher_hangup_drains_residue_not_last_events
+  - test_flusher_open_run_holds_until_closing_event
+  - test_flusher_settle_purges_resync_overlapped_batch
+  - test_flusher_tail_skips_already_landed_prefix
+  - test_flusher_take_batch_drops_landed_prefix
+  - test_midturn_flush_lands_during_parked_stream
+  - test_min_session_version_exhaustive_arms
+  - test_min_session_version_pins_vocabulary_gates
+  - test_reconstruct_mixed_delta_and_consolidated
+  - test_reconstruct_unterminated_turn_tail_is_well_formed
+  - test_resume_old_header_delta_file_reconstructs_messages
+  - test_session_file_matches_record_sample_asset
+  - test_session_version6_registration_and_roundtrip
+  - test_settle_failure_dedups_resync_overlap_copies
+  - test_settle_waiting_waits_out_inflight_before_tail
+  - test_store_append_path_consolidates_structural
+  - test_store_write_boundary_advances_count_before_sync_structural
+  - test_tui_replay_consolidated_equals_delta_stream
+  - test_turn_loop_struct_prefers_completion_over_shutdown
 
-### shadow-136-m4-deepseek-reasoning-replay
+### shadow-156-m4-web-search-fetch-tools
 
-- Source: `specs/shadow-136-m4-deepseek-reasoning-replay.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-136-m4-deepseek-reasoning-replay.spec.md`
+- Source: `specs/shadow-156-m4-web-search-fetch-tools.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-156-m4-web-search-fetch-tools.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `provider`, `core`, `deepseek`, `thinking`, `correctness`, `done`
-- Last verification: pass at 1791444839 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `feature`, `tools`, `config`, `sanitize`, `done`
+- Last verification: pass at 1791445786 (26/26 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - assistant 消息携带 reasoning 上线
-  - deepseek 请求体回传
-  - reasoning delta 发射 Reasoning chunk
-  - 分片按序拼接
-  - 工具轮附加累积 reasoning
-  - 既有混合帧语义不回归
-  - 混合帧三要素保全
-  - 纯文本轮不附加
-  - 缺省省略键字节稳定
-  - 能力位为假不附加
-  - 能力位取值正确
+  - HTML 页面转正文（critical）
+  - HTTP status 先行于 Content-Type 与响应体
+  - Tavily 请求与解析形状（critical）
+  - base_url 端点键同为安全键（critical）
+  - count 各家上限钳制
+  - 两家同配须 provider 选择键
+  - 仅一家配置免选择键
+  - 体量截断与超时
+  - 凭证链 env 优先
+  - 博查请求与解析形状（critical）
+  - 取消旗中止流读
+  - 密钥安全分类单源
+  - 未配置密钥不启用（critical）
+  - 样例模板镜像守卫
+  - 注册序追加字节稳定
+  - 结果反污染边界
+  - 缺 url 条目过滤
+  - 缺失 Content-Type 头独立分类
+  - 解析错误是启动失败
+  - 认证失败分类
+  - 边界语义四臂
+  - 配置密钥即启用（critical）
+  - 错误路径有界且经清洗（critical）
+  - 限频与余额分类
+  - 非 http(s) scheme 拒绝
+  - 非文本响应拒绝
 - Test selectors:
-  - test_capability_reasoning_replay_flags
-  - test_chat_message_reasoning_content_wire_shape
-  - test_chat_message_without_reasoning_omits_key
-  - test_core_never_attaches_when_capability_denies
-  - test_core_plain_round_omits_reasoning
-  - test_core_tool_loop_attaches_reasoning_on_tool_rounds
-  - test_deepseek_replays_reasoning_on_assistant_message
-  - test_delta_content_with_tool_calls_preserved
-  - test_delta_reasoning_mixed_with_content_and_tool_calls
-  - test_reasoning_delta_emits_reasoning_chunk
-  - test_reasoning_fragments_concatenate_in_order
+  - test_bocha_adapter_wire_shape
+  - test_example_template_documents_web_section
+  - test_registry_appends_web_tools_order_stable
+  - test_tavily_adapter_wire_shape
+  - test_web_config_edge_semantics
+  - test_web_fetch_cancel_flag_aborts_stream
+  - test_web_fetch_cap_and_timeout
+  - test_web_fetch_html_extracts_text
+  - test_web_fetch_http_error_short_circuits
+  - test_web_fetch_missing_content_type_classified
+  - test_web_fetch_rejects_binary_content_type
+  - test_web_fetch_rejects_non_http_scheme
+  - test_web_results_sanitized_with_boundary_wrap
+  - test_web_search_absent_without_key
+  - test_web_search_auth_failure_classified
+  - test_web_search_base_url_security_classified
+  - test_web_search_count_clamped_per_provider
+  - test_web_search_enabled_with_configured_key
+  - test_web_search_env_precedes_plain_key
+  - test_web_search_error_detail_bounded_and_sanitized
+  - test_web_search_filters_url_less_rows
+  - test_web_search_keys_security_classified
+  - test_web_search_provider_key_required_when_both
+  - test_web_search_rate_and_quota_classified
+  - test_web_search_resolution_error_fails_entry
+  - test_web_search_single_provider_auto_selected
 
-### shadow-137-m4-reasoning-persistence
+### shadow-157-m4-grep-ripgrep-kernel
 
-- Source: `specs/shadow-137-m4-reasoning-persistence.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-137-m4-reasoning-persistence.spec.md`
+- Source: `specs/shadow-157-m4-grep-ripgrep-kernel.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-157-m4-grep-ripgrep-kernel.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `protocol`, `core`, `cli`, `tui`, `reasoning`, `correctness`, `done`
-- Last verification: pass at 1791444847 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `feature`, `tools`, `grep`, `done`
+- Last verification: pass at 1791445813 (20/20 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - core 同步发射事件
-  - reasoning 先于正文且顺序保持
-  - v2 登记且 v1 会话照常加载
-  - wire 回放重建渲染
-  - 工具轮思维链跨 resume 还原
-  - 思维链不污染文本归档
-  - 思考内容以 Gray 斜体弱化块上屏（2026-09-21 修订，critical）
-  - 段间空行恰渲染一空行
-  - 空 delta 不产生空块
-  - 纯文本轮重建不附加
-  - 跨 ToolCall 的 reasoning 分块不合并
-  - 长 reasoning 计入滚动界
+  - CRLF 锚点 parity
+  - gitignore 与隐藏文件跳过
+  - include glob 过滤
+  - include 形状错误明确报错
+  - ripgrep 库内核接线守卫（critical）
+  - 不可读文件跳过不致命
+  - 二进制文件跳过
+  - 单文件路径向后兼容
+  - 取消旗中止遍历
+  - 多文件全树预算止损（2026-09-27 TL-1 修订新增）
+  - 换行 pattern 可读拒绝
+  - 收集预算止损带标记
+  - 无匹配空输出成功态
+  - 无效 UTF-8 双模式
+  - 目录递归多文件命中（critical）
+  - 符号链接根解析与沙箱复检
+  - 系统二进制禁令结构守卫
+  - 结果预算走既有管线
+  - 跳过尾注截断字符边界安全（2026-09-27 F-7 修订新增）
+  - 锚点改写表
 - Test selectors:
-  - test_core_emits_reasoning_delta_events
-  - test_reasoning_blank_line_renders_one_row
-  - test_reasoning_delta_round_trips_to_reconstructed_message
-  - test_reconstructed_plain_round_omits_reasoning
-  - test_session_version_two_registered_and_v1_loads
-  - test_tui_empty_reasoning_delta_no_block
-  - test_tui_reasoning_counts_in_wrapped_height
-  - test_tui_reasoning_never_enters_text_archive
-  - test_tui_reasoning_precedes_assistant_text
-  - test_tui_reasoning_split_per_tool_round
-  - test_tui_reasoning_wire_roundtrip_renders
-  - test_tui_renders_reasoning_muted_block
+  - test_grep_anchor_adaptation_table
+  - test_grep_cancel_flag_aborts_walk
+  - test_grep_collection_budget_stops_with_note
+  - test_grep_crlf_dollar_anchor_parity
+  - test_grep_include_glob_filters_files
+  - test_grep_include_malformed_is_invalid_arguments
+  - test_grep_invalid_utf8_single_file_errors_dir_mode_skips
+  - test_grep_newline_pattern_rejected_readable
+  - test_grep_no_match_empty_success
+  - test_grep_output_budget_via_existing_pipeline
+  - test_grep_recursive_multifile_matches
+  - test_grep_respects_gitignore_and_hidden
+  - test_grep_single_file_legacy_shape_unchanged
+  - test_grep_skips_binary_files
+  - test_grep_symlink_root_resolved_and_sandbox_rechecked
+  - test_grep_tree_wide_budget_stops_across_files
+  - test_grep_unreadable_file_skipped_not_fatal
+  - test_grep_uses_ripgrep_library_kernel_structural
+  - test_no_system_grep_spawn_structural
+  - test_skip_note_truncates_on_char_boundary
 
-### shadow-138-m4-anthropic-budget-clamp
+### shadow-158-m4-default-system-prompt-baseline
 
-- Source: `specs/shadow-138-m4-anthropic-budget-clamp.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-138-m4-anthropic-budget-clamp.spec.md`
+- Source: `specs/shadow-158-m4-default-system-prompt-baseline.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-158-m4-default-system-prompt-baseline.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `provider`, `anthropic`, `thinking`, `correctness`, `done`
-- Last verification: pass at 1791444842 (3/3 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `feature`, `core`, `prompt`, `cli`, `done`
+- Last verification: pass at 1791445835 (58/58 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - 阶梯乘预算全表断言
-  - 预算放不下时省略 thinking 块
-  - 默认预算下非 Max 档位字节不变
+  - CJK 守卫对多行字面量有牙（2026-09-26 新增）
+  - CJK 守卫扫 raw string 体且前缀限于标识符边界（2026-09-26 复审新增）
+  - PromptLayers 无 Default 派生（2026-09-26 新增）
+  - SDK harness 基线过窗口重建存活
+  - SDK harness 携带基线
+  - SDK 空注册表 panic 错因指对失败面（2026-09-26 新增）
+  - SDK 覆盖优先与空覆盖拒绝
+  - git root 探测单源
+  - interactive 入口携带基线
+  - interactive/rpc 入口文件装配时序结构守卫
+  - rpc 入口携带基线
+  - run 入口携带基线（critical）
+  - 不可信项目的配置指令被剥离
+  - 仅别名命中按别名提示
+  - 优先级声明在基线内
+  - 会话内冻结不重检测
+  - 会话内冻结重建复用快照
+  - 全部提示资产卫生守卫（2026-09-26 新增）
+  - 分隔标记与占位符形状
+  - 动态工具表注入
+  - 可信指令代码片段不被全角化（2026-10-05 批3b修订新增）
+  - 基线反向指引修订双原则并存
+  - 基线搜索纪律条目（2026-09-21 修订）
+  - 基线能力句不枚举工具名（2026-09-26 新增）
+  - 基线资产与编译副本一致守卫
+  - 基线静态编译守卫
+  - 外部工具描述单行化与中和（2026-09-26 新增）
+  - 字节稳定
+  - 尾注日期随会话快照为本地日历日（2026-09-26 新增）
+  - 层内容卫生变换保真（2026-09-26 修订）
+  - 层标记不可伪造与层尾归一（2026-09-26 新增）
+  - 工具清单 50 行帽（2026-09-26 新增）
+  - 工具清单为名字加一行用法对
+  - 快照纪律不变量
+  - 探测子进程平台单源与缺席语义
+  - 族内别名 canonical 优先
+  - 无任何配置时基线在场（critical）
+  - 未检测族不提示
+  - 权威标签仍被逃逸（2026-10-05 批3b修订新增）
+  - 条目在环境块内
+  - 检测命中按实际程序名提示（critical）
+  - 注册表对收集器同序单源
+  - 清单剥离裸回车
+  - 环境块渲染于内容层与尾注之间
+  - 环境尾注双行含冻结日期
+  - 环境收集器事实正确
+  - 空层缺省不产生空段
+  - 空工具清单拒绝组合
+  - 空白折叠单源（2026-09-26 复审新增）
+  - 纯空白层连同标记缺席（2026-09-26 复审新增）
+  - 组合层序钉死（critical）
+  - 绕过组合的结构守卫
+  - 装配时序在播种之前
+  - 配置指令叠加于基线之后
+  - 零检测整行缺席
+  - 首个请求 wire 内基线在场（critical）
+  - 首句边界不切序号列表（2026-09-26 新增，同日复审收敛列表模式）
+  - 首句边界不切缩写与小数与前导点
 - Test selectors:
-  - test_anthropic_thinking_budget_effort_ladder
-  - test_thinking_budget_clamped_below_max_tokens
-  - test_thinking_dropped_when_budget_cannot_fit
+  - test_assets_cjk_emoji_free_structural
+  - test_baseline_asset_matches_compiled_copy_structural
+  - test_baseline_capabilities_no_tool_enumeration
+  - test_baseline_contains_instruction_precedence
+  - test_baseline_contains_search_discipline
+  - test_baseline_markdown_compiled_in_structural
+  - test_baseline_shell_search_guidance_reconciled
+  - test_cjk_guard_detects_multiline_literal_violations
+  - test_cjk_guard_scans_raw_string_bodies_and_prefix_boundary
+  - test_collapse_whitespace_single_line
+  - test_collect_reports_platform_and_git
+  - test_compose_assembly_before_prompt_seeding
+  - test_compose_baseline_present_without_config
+  - test_compose_deterministic_bytes
+  - test_compose_embeds_registry_tool_names
+  - test_compose_empty_layers_omit_sections
+  - test_compose_env_tail_cwd_and_date_lines
+  - test_compose_environment_block_between_layers_and_tail
+  - test_compose_layer_markers_cannot_be_forged
+  - test_compose_layer_order_fixed
+  - test_compose_layer_text_hygiene_fidelity
+  - test_compose_markers_and_tools_placeholder_shape
+  - test_compose_rejects_empty_tool_listing
+  - test_compose_search_tools_entry_inside_environment_block
+  - test_compose_search_tools_lists_detected_names
+  - test_compose_tool_listing_cap_at_fifty_lines
+  - test_compose_tools_listing_paired_with_usage
+  - test_compose_whitespace_only_layer_omitted
+  - test_config_instructions_appended_after_baseline
+  - test_environment_frozen_across_prompt_rebuild
+  - test_first_request_system_field_starts_with_baseline
+  - test_first_sentence_abbreviation_boundary
+  - test_first_sentence_numbered_list_boundary
+  - test_git_root_probe_single_source_structural
+  - test_interactive_entry_seeds_default_prompt
+  - test_listing_external_description_single_line_neutralized
+  - test_listing_strips_bare_cr_from_usage
+  - test_no_bare_set_system_prompt_assembly_structural
+  - test_prefix_layers_snapshot_no_mid_session_reload
+  - test_prompt_date_rides_session_snapshot
+  - test_prompt_layers_no_default_derive_structural
+  - test_registry_tool_pairs_matches_registry_order
+  - test_rpc_entry_seeds_default_prompt
+  - test_run_entry_seeds_default_prompt
+  - test_sdk_harness_empty_registry_panic_names_empty_listing
+  - test_sdk_harness_override_wins_and_empty_rejected
+  - test_sdk_harness_prompt_survives_window_rebuild
+  - test_sdk_harness_seeds_default_prompt
+  - test_search_tools_alias_canonical_first
+  - test_search_tools_alias_only_detected_name
+  - test_search_tools_entry_absent_when_none_detected
+  - test_search_tools_frozen_across_prompt_rebuild
+  - test_search_tools_system_probe_platform_binary
+  - test_search_tools_undetected_family_omitted
+  - test_trusted_sanitize_escapes_authoritative_tags
+  - test_trusted_sanitize_preserves_code_angle_brackets
+  - test_untrusted_config_instructions_stripped_in_compose
 
-### shadow-139-m4-cli-config-review-fixes
+### shadow-159-m4-agents-md-auto-load-wiring
 
-- Source: `specs/shadow-139-m4-cli-config-review-fixes.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-139-m4-cli-config-review-fixes.spec.md`
+- Source: `specs/shadow-159-m4-agents-md-auto-load-wiring.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-159-m4-agents-md-auto-load-wiring.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `cli`, `config`, `correctness`, `done`
-- Last verification: pass at 1791444853 (5/5 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `feature`, `instructions`, `cli`, `done`
+- Last verification: pass at 1791445828 (17/17 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - fixture 路径同样校验
-  - fixture 路径同样校验
-  - 悬空符号链接被拒绝且目标不落盘
-  - 样例 round-trip 改用 get_str 断言默认档
-  - 缺省等价于 shadow.rules
-  - 配置键指向的规则文件被加载
+  - @import 展开与越界拒绝随接线生效
+  - cwd 子目录模块级文件加载
+  - fingerprint 变化触发系统提示词重建
+  - 不可信项目零读取
+  - 同层两级文件注入序
+  - 同目录 AGENTS.md 优先于 CLAUDE.md
+  - 多层并存按层序全量在场
+  - 家目录不可判定时链照常加载零全局读取
+  - 小写同名文件不冒名不压制
+  - 巨型原始文件读取前拒绝
+  - 无全局目录装配保持基线加链
+  - 符号链接越界文档被拒且根内链接存活
+  - 装配单点结构守卫
+  - 超帽单文档拒绝
+  - 链聚合超预算拒绝
+  - 非 git 目录祖先链注入
+  - 项目根 AGENTS.md 自动进入系统提示词（critical）
 - Test selectors:
-  - test_config_init_refuses_dangling_symlink
-  - test_config_init_sample_round_trips_through_loader
-  - test_fixture_still_validates_effort
-  - test_resolve_effort_rejects_non_string
-  - test_rules_files_config_key_wired
-  - test_rules_files_default_unchanged
+  - test_agents_md_supersedes_sibling_claude_md
+  - test_chain_aggregate_cap_rejected
+  - test_fingerprint_change_triggers_rebuild
+  - test_import_expansion_and_escape_rejection_wired
+  - test_lowercase_sibling_never_matches_selector
+  - test_no_global_dir_assembly_keeps_chain
+  - test_non_git_ancestors_injected
+  - test_oversized_instruction_doc_rejected
+  - test_project_agents_md_loaded_into_system_prompt
+  - test_raw_oversize_rejected_before_read
+  - test_same_tier_docs_ordered_root_to_cwd
+  - test_single_discovery_assembly_structural
+  - test_symlinked_doc_escape_rejected
+  - test_three_tiers_all_present_in_order
+  - test_untrusted_project_zero_instruction_read
+  - test_without_global_discovery_skips_only_global
+  - test_workspace_subdir_agents_md_loaded
 
-### shadow-140-m4-tui-wrap-parity
+### shadow-160-m4-memory-recall-wiring
 
-- Source: `specs/shadow-140-m4-tui-wrap-parity.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-140-m4-tui-wrap-parity.spec.md`
+- Source: `specs/shadow-160-m4-memory-recall-wiring.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-160-m4-memory-recall-wiring.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `fix`, `tui`, `correctness`, `done`
-- Last verification: pass at 1791444845 (4/4 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `feature`, `memory`, `commands`, `cli`, `done`
+- Last verification: pass at 1791445886 (47/47 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - 四族块混合语料奇偶一致（critical）
-  - 多 delta 流式高度与一次性等效
-  - 多行用户输入逐行计数
-  - 守卫覆盖 reasoning 变异站点
+  - bash rm 限 store 内 .md 放行（2026-09-23 修订新增，CC isRmCommand 同构）
+  - bash 写形与写旗标拒绝（2026-09-23 修订新增）
+  - bash 只读管线放行（2026-09-23 修订新增，CC tool filter 同构）
+  - bash 白名单参数逃逸拒绝（2026-09-24 评审修订新增）
+  - drain 返回累积的拒绝诊断
+  - surfaced 扫描不被正文横线伪造（2026-10-05 批3b修订新增）
+  - 主代理记忆素养段注入
+  - 主对话已写记忆则跳过
+  - 会话切换重接记忆面（2026-09-24 评审修订新增）
+  - 会话帽 60KiB 且帽前查（critical）
+  - 单文件 200 行 / 4KiB 截断与分型标注（critical）
+  - 单词查询零预取
+  - 召回块头 stem 注入清洗（2026-09-23 二次修订新增）
+  - 召回正文注入清洗
+  - 同会话已注入主题去重与字节预算帽
+  - 含空格的 store 路径正常过门
+  - 周期键生效（critical）
+  - 回合完成自动产出记忆（critical；2026-09-23 修订改钉 CC 真形）
+  - 多词查询触发预取并注入命中主题
+  - 子代理不派生抽取
+  - 工具回合完成同样计入节奏（2026-09-23 修订新增，CC 3731.js:157-163 真形）
+  - 总开关关闭零派生
+  - 抽取代理越界写被拒绝
+  - 抽取子代理继承父沙箱且 store 豁免
+  - 抽取提示词四件套对齐 CC（critical）
+  - 提取 settle 不重写主题文件（2026-09-23 二次修订新增，IndexOnly）
+  - 提取 settle 诊断进 drain 面（2026-09-23 修订新增；同日二次修订重钉选择器）
+  - 提取产物横幅事件（2026-09-23 修订新增，CC memory_saved 同构）
+  - 提取完成即 settle（2026-09-23 修订新增，R-2）
+  - 提取提示词空手契约行（2026-09-23 修订新增，CC 3713.js 同句）
+  - 提取清单注入清洗
+  - 提示词资产与编译副本一致守卫
+  - 无 prose 回合跳过派生（2026-09-23 修订新增，CC prose 门）
+  - 空目录缺省零段落与会话内快照稳定
+  - 索引层注入清洗
+  - 索引行文件真实可达
+  - 计数源扫活上下文——resume 承接与 compact 重置
+  - 记忆索引进入系统提示词（critical）
+  - 超字节帽在换行边界截断
+  - 超行帽读时截断并注入 WARNING（critical）
+  - 进行中合并与退出 drain
+  - 选择器回贴精确匹配与格式归一化兜底
+  - 选择器子代理继承会话事实与超时分层
+  - 选择器子代理继承父沙箱（2026-10-05 批3b修订新增）
+  - 选择器空返零注入
+  - 零等待消费
+  - 非交互面自动臂默认关（2026-09-23 修订新增，用户定夺）
 - Test selectors:
-  - test_reasoning_streaming_height_matches_single_shot
-  - test_render_cache_invalidated_on_all_mutation_sites
-  - test_user_multiline_wrapped_height_per_line
-  - test_wrapped_height_matches_rendered_rows_all_blocks
+  - test_auto_extract_disabled_zero_writes
+  - test_child_bash_rm_store_md_allowed
+  - test_child_shell_readonly_pipeline_allowed
+  - test_child_shell_write_shapes_denied
+  - test_drain_surfaces_accumulated_denials
+  - test_extract_every_n_turns_respected
+  - test_extract_prompt_asset_matches_compiled_structural
+  - test_extract_prompt_nothing_to_save_line
+  - test_extract_prompt_types_have_four_guidance_parts
+  - test_extraction_child_inherits_parent_sandbox_with_store_exempt
+  - test_extraction_manifest_sanitized
+  - test_extraction_run_settles_fork_writes
+  - test_extraction_saved_banner_emitted
+  - test_extraction_settle_leaves_topic_files_untouched
+  - test_extractor_out_of_dir_write_denied
+  - test_gate_allows_store_path_containing_spaces
+  - test_index_lines_point_to_readable_files
+  - test_index_over_byte_cap_cut_at_newline
+  - test_index_over_line_cap_truncated_with_warning
+  - test_inflight_coalesce_and_exit_drain
+  - test_main_agent_memory_literacy_section_injected
+  - test_main_agent_memory_write_skips_extraction
+  - test_memory_index_injected_into_system_prompt
+  - test_memory_layer_absent_and_snapshot_stable
+  - test_memory_layer_sanitizes_index_injection
+  - test_multiword_query_prefetch_injects_relevant_topics
+  - test_no_prose_turn_skips_extraction
+  - test_noninteractive_auto_extract_off_by_default
+  - test_prefetch_dedup_and_byte_budget
+  - test_prefetch_never_blocks_turn
+  - test_quiet_turn_end_auto_extracts_memory
+  - test_recall_injection_body_sanitized
+  - test_recall_injection_stem_sanitized
+  - test_recall_selector_context_inherits_parent_sandbox
+  - test_recall_selector_exact_stem_match
+  - test_recall_selector_inherits_session_cwd_and_boundary
+  - test_recall_session_cap_60kib_checked_before_prefetch
+  - test_recall_surfaced_state_scanned_from_live_context
+  - test_recall_topic_body_truncated_at_4kib_with_note
+  - test_selector_empty_return_injects_nothing
+  - test_session_switch_rewire_retargets_sink_and_gate
+  - test_single_word_query_skips_prefetch
+  - test_subagent_turns_do_not_spawn_extraction
+  - test_surfaced_scan_ignores_body_hrule_forge
+  - test_tool_turn_counts_toward_extraction
 
-### shadow-141-m4-tui-bang-shell-exec
+### shadow-161-m4-mcp-production-wiring
 
-- Source: `specs/shadow-141-m4-tui-bang-shell-exec.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-141-m4-tui-bang-shell-exec.spec.md`
+- Source: `specs/shadow-161-m4-mcp-production-wiring.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-161-m4-mcp-production-wiring.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `feature`, `tui`, `cli`, `protocol`, `core`, `done`
-- Last verification: pass at 1791444869 (18/18 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `mcp`, `tools`, `config`, `done`
+- Last verification: pass at 1791446306 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - Esc 或 Ctrl-C 取消杀进程组
-  - v3 登记且 v2 会话照常加载
-  - wire 回放重建渲染逐字节一致
-  - 双感叹号变体打上排除标记
-  - 并发第二条直执行拒绝
-  - 执行超时被杀标注 timeout
-  - 排除变体不入重建产物
-  - 排除变体以 dim 样式区分
-  - 提交感叹号行执行并产出事件（critical）
-  - 普通行与含感叹号尾随的行不走直执行
-  - 活会话终态即注入重放文本
-  - 独立块渲染（critical）
-  - 直执行投影为审计记录
-  - 直执行预算取装配上下文超时
-  - 空命令体拒绝
-  - 超限输出按共享 cap 截断并标注
-  - 重建转为 user 文本
-  - 非零退出码保全
+  - connect_timeout 封顶 HTTP 单请求（2026-09-27 新增）
+  - env 抵达子进程（critical）
+  - stdio server 配置进注册表（critical）
+  - trusted 输出在编排器边界仍被包裹（2026-09-27 新增）
+  - 不可信 server 输出边界清洗（critical）
+  - 单 server 失败降级
+  - 双形态配置校验
+  - 名字冲突跳过留警告
+  - 孤儿复扫归零守卫（critical）
+  - 展示面凭证脱敏
+  - 形态诊断精确点名
+  - 未配置零开销
+  - 真机端到端
+  - 调用走既有审批管线
+  - 连接超时分类
 - Test selectors:
-  - test_audit_projects_bash_exec
-  - test_bang_bang_marks_excluded
-  - test_bang_command_rides_context_timeout
-  - test_bang_output_truncation_marks_and_bounds
-  - test_bang_replay_enters_live_context
-  - test_bang_submit_executes_and_emits_bash_exec
-  - test_bang_timeout_reports_timed_out
-  - test_bare_bang_rejected_without_spawn
-  - test_bash_exec_exit_code_preserved
-  - test_esc_kills_running_bang_process
-  - test_non_bang_lines_unaffected
-  - test_reconstruct_maps_bash_exec_to_user_text
-  - test_reconstruct_skips_excluded_bash_exec
-  - test_second_concurrent_bang_rejected
-  - test_session_version_three_registered_and_v2_loads
-  - test_tui_bash_exec_wire_roundtrip_byte_equal
-  - test_tui_excluded_bash_exec_dim_styled
-  - test_tui_renders_bash_exec_block
+  - test_mcp_absent_config_zero_surface
+  - test_mcp_connect_timeout_classified
+  - test_mcp_end_to_end_tool_invocation
+  - test_mcp_env_credentials_redacted_in_display
+  - test_mcp_name_collision_surfaces_warning
+  - test_mcp_register_has_production_caller_structural
+  - test_mcp_server_config_two_forms_validated
+  - test_mcp_servers_section_not_a_table_rejects
+  - test_mcp_single_server_failure_degrades
+  - test_mcp_stdio_env_reaches_child_process
+  - test_mcp_stdio_server_tools_registered
+  - test_mcp_tool_call_permission_gated
+  - test_mcp_untrusted_output_sanitized_boundary
+  - test_post_json_timeout_follows_connect_timeout
+  - test_trusted_mcp_output_still_boundary_wrapped
 
-### shadow-142-m4-tui-input-completion
+### shadow-162-m4-serve-real-execution-chain
 
-- Source: `specs/shadow-142-m4-tui-input-completion.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-142-m4-tui-input-completion.spec.md`
+- Source: `specs/shadow-162-m4-serve-real-execution-chain.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-162-m4-serve-real-execution-chain.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `feature`, `tui`, `cli`, `completion`, `done`
-- Last verification: pass at 1791444872 (29/29 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `server`, `sdk`, `done`
+- Last verification: pass at 1791445901 (16/16 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - @ token 触发并列出候选（critical）
-  - Enter 应用 slash 命令并触发分发执行
-  - Esc 关菜单不改文本
-  - Handled 臂不与 Turn 合臂（源码守卫）
-  - Tab 应用文件候选插入路径与尾随空格
-  - quit exit compact 既有语义不变
-  - skill 提交展开为 XML 块
-  - 停手后菜单真实渲染于真机终端
-  - 同名优先级 内建高于 dispatcher 高于 skill
-  - 含空格路径自动加引号
-  - 命令描述单源随注册表
-  - 多字节空白后触发不 panic
-  - 多行通知按硬换行分行渲染（2026-09-29 修订新增）
-  - 子序列模糊命中命令名
-  - 宽度随帧宽增长且不越界（critical）
-  - 宽终端描述列完整渲染
-  - 宿主命令零回合零上下文（critical）
-  - 宿主直处理命令入补全源（critical）
-  - 展开后光标锚定行尾（2026-09-05 修订：实机测试揭出补全应用经可变字符串
-  - 展开解析单源注册表（critical）
-  - 打分次序精确名优先于前缀优先于子串
-  - 提交期展开端到端于真机（critical）
-  - 斜杠开头弹出菜单列命令与 skill（critical）
-  - 无匹配得空候选且不 panic
-  - 未知命令报错可见
-  - 目录候选补尾斜杠不下钻空格
-  - 路径前缀查询按基目录下钻扫描
-  - 隐藏与构建目录不入候选
-  - 隐藏别名可路由但不进菜单
+  - WS 消息得到真实模型回复（critical）
+  - ask 调用被拒绝且说明原因
+  - echo 形态删除结构守卫（critical）
+  - serve 优雅停机 drain 在飞记忆臂（2026-09-24 修订新增）
+  - serve 装配含全层提示词（critical）
+  - 会话事件逐条落盘可加载
+  - 回合终局判定不依赖帧形
+  - 失败回合分类词汇一致
+  - 孤儿复扫归零守卫（critical）
+  - 工具调用经真实编排
+  - 并发请求返回忙帧
+  - 忙判定串行化语义
+  - 断线后会话可恢复
+  - 流式推送先于回合完成
+  - 空文本提交被协议类拒绝
+  - 鉴权门保持
 - Test selectors:
-  - test_at_query_multibyte_boundary_safe
-  - test_at_scoped_query_scans_base_directory
-  - test_at_token_triggers_file_completion
-  - test_builtin_entries_carry_descriptions
-  - test_completion_overlay_wide_terminal_shows_description
-  - test_completion_popup_width_responsive
-  - test_completion_sources_include_host_slash_commands
-  - test_directory_candidate_appends_slash
-  - test_enter_applies_slash_and_dispatches
-  - test_escape_closes_menu_without_text_change
-  - test_file_candidate_scoring_order
-  - test_fuzzy_subsequence_matches_command_names
-  - test_handled_route_never_reaches_drive_turn
-  - test_hidden_and_build_dirs_excluded
-  - test_hidden_slash_aliases_route_but_stay_invisible
-  - test_no_match_yields_empty_menu
-  - test_notice_multiline_message_renders_one_row_per_line
-  - test_pty_completion_menu_renders_live
-  - test_pty_handled_command_never_runs_turn
-  - test_pty_skill_submission_expands_at_submit
-  - test_quit_exit_compact_semantics_unchanged
-  - test_replace_text_anchors_caret_at_new_tail
-  - test_skill_apply_inserts_label_only
-  - test_skill_expansion_resolve_rules
-  - test_skill_line_override_priority_order
-  - test_slash_opens_menu_listing_commands_and_skills
-  - test_space_path_quoted_on_apply
-  - test_tab_applies_file_candidate_with_trailing_space
-  - test_unknown_slash_command_reports_error
+  - test_harness_has_server_consumer_structural
+  - test_serve_ask_tool_denied_with_reason_frame
+  - test_serve_assembly_applies_prompt_layers_structural
+  - test_serve_concurrent_request_busy_frame
+  - test_serve_empty_prompt_invalid_frame
+  - test_serve_failed_turn_classified_error_stream
+  - test_serve_frames_stream_during_turn
+  - test_serve_graceful_shutdown_drains_memory
+  - test_serve_session_events_persisted_to_rollout
+  - test_serve_session_persisted_across_reconnect
+  - test_serve_tool_call_executes_and_streams_result
+  - test_serve_try_submit_serializes
+  - test_serve_turn_completed_terminal_frame
+  - test_serve_ws_message_drives_real_turn
+  - test_transport_echo_removed_structural
+  - test_unauthenticated_handshake_rejected
 
-### shadow-143-m4-turn-boundary-no-hard-ceiling
+### shadow-163-m4-hooks-production-firing
 
-- Source: `specs/shadow-143-m4-turn-boundary-no-hard-ceiling.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-143-m4-turn-boundary-no-hard-ceiling.spec.md`
+- Source: `specs/shadow-163-m4-hooks-production-firing.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-163-m4-hooks-production-firing.spec.md`
 - Satisfies: ``
-- Depends: `shadow-002-core-loop`, `shadow-044-m1r4-core-loop`
-- Tags: `m4`, `review-fix`, `core-loop`, `config`, `done`
-- Last verification: pass at 1791444874 (6/6 passed, 0 failed, 0 skipped, 0 uncertain)
+- Depends: ``
+- Tags: `m4`, `review-fix`, `hooks`, `core`, `done`
+- Last verification: pass at 1791445866 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - config 键启用整轮超时
-  - config 键非法值启动报错
-  - 显式 opt-in 超时仍生效
-  - 生产段无迭代硬帽残留
-  - 超过旧帽值的工具迭代持续执行（critical）
-  - 默认构造无整轮超时（critical）
+  - ToolResult 携带工具名
+  - hook prompt 同为安全键
+  - hook 命令属安全键
+  - hook 失败与超时不阻塞回合
+  - matcher 载荷五面覆盖结构守卫
+  - permission 面 matcher 载荷可达
+  - pre_tool_use deny 阻止工具执行（critical）
+  - pre_tool_use rewrite 以改写参数执行且 wire 可见
+  - session_start 每会话一次
+  - 十六事件映射全表
+  - 孤儿复扫归零守卫
+  - 派发锚结构守卫（critical）
+  - 观测类事件全量留痕
+  - 跨层多形态按优先级取舍
+  - 零开销直通结构守卫
 - Test selectors:
-  - test_agent_turn_timeout_secs_wiring
-  - test_default_agent_loop_has_no_turn_timeout
-  - test_invalid_model_limit_values_rejected
-  - test_no_tool_iteration_ceiling_artifacts
-  - test_tool_iterations_unbounded_beyond_legacy_cap
-  - test_turn_timeout_covers_tool_execution
+  - test_emit_event_zero_overhead_bypass_structural
+  - test_event_kind_to_hook_event_mapping_complete
+  - test_hook_cross_layer_multi_form_priority
+  - test_hook_face_tool_covers_five_faces_structural
+  - test_hook_failure_and_timeout_nonblocking
+  - test_hook_prompt_form_is_security_key
+  - test_hook_runner_has_production_consumer_structural
+  - test_hooks_command_security_classified
+  - test_hooks_dispatched_at_emit_anchor_structural
+  - test_observability_hook_runs_and_records
+  - test_permission_denied_hook_receives_tool_matcher
+  - test_pre_tool_use_hook_deny_blocks_tool
+  - test_pre_tool_use_rewrite_is_wire_visible
+  - test_session_start_hook_fires_once_per_session
+  - test_tool_result_carries_tool_name
 
-### shadow-144-m4-model-limits-configurable
+### shadow-164-m4-lua-agents-flags-extension-wiring
 
-- Source: `specs/shadow-144-m4-model-limits-configurable.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-144-m4-model-limits-configurable.spec.md`
+- Source: `specs/shadow-164-m4-lua-agents-flags-extension-wiring.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-164-m4-lua-agents-flags-extension-wiring.spec.md`
 - Satisfies: ``
-- Depends: `shadow-002-core-loop`, `shadow-093-m3-constant-semantics-dead-surface`
-- Tags: `m4`, `review-fix`, `provider`, `config`, `done`
-- Last verification: pass at 1791444885 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Depends: ``
+- Tags: `m4`, `review-fix`, `lua`, `agents`, `flags`, `tools`, `done`
+- Last verification: pass at 1791445919 (22/22 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - AgentLoop 与 Compactor 同源同窗
-  - anthropic 默认用 capability 值
-  - anthropic 默认窗口与输出
-  - config 覆盖窗口进入压缩预算（critical）
-  - config 设置后 deepseek 下发 max_tokens
-  - deepseek 默认窗口与输出
-  - openai 默认窗口与输出
-  - 低于动态下限的窗口启动报错（critical）
-  - 共同漏斗单点接门
-  - 未设置时 deepseek/openai 不下发 max_tokens
-  - 样例字节镜像守卫保持绿
-  - 窗口/输出 builder 顺序无关
-  - 窗口/输出非法值启动报错
-  - 结构守卫禁窗口常量直引
-  - 预算预留随输出上限缩放
+  - FlagState 生产消费守卫
+  - agents 加载孤儿归零守卫
+  - agents 清单层渲染 spec 集含派发指引（critical）
+  - agents 清单截断文案点名 agents（2026-09-26 新增）
+  - flag 关闭时 lua 工具缺席（critical）
+  - flag 开启全链注册
+  - lua 注册孤儿归零守卫（critical）
+  - 不受信项目 agents 定义零加载
+  - 全局层装载不受项目信任门控
+  - 全局层零开销红线与项目层同构
+  - 全局脚本以 Global tier 注册且特权模块可达（critical）
+  - 同名冲突内建优先
+  - 清单读自 runtime 单一真源（critical）
+  - 空描述条目省略分隔符（2026-09-26 新增）
+  - 组合提示词携带 available_agents 层
+  - 脚本 hooks/commands 注册具名诊断与 terminal 收集，装载是阻塞工作经阻塞池
+  - 过期旗标覆写具名诊断（目录拒绝的种子不静默）
+  - 非法 lua 脚本被拒绝注册
+  - 非法定义单条降级
+  - 非法形态 lua 工具名拒绝注册并出诊断（2026-09-26 复审新增）
+  - 项目 agent 定义进 TaskTool 可用集（critical）
+  - 项目脚本覆盖全局同名工具并留痕
 - Test selectors:
-  - test_anthropic_capability_default_limits
-  - test_anthropic_default_max_tokens_uses_capability
-  - test_apply_session_limits_enforces_window_floor
-  - test_below_minimum_context_window_rejected
-  - test_budget_builders_commute_on_resolved_pair
-  - test_budget_reserve_follows_max_output
-  - test_config_context_window_overrides_compaction_budget
-  - test_config_max_output_tokens_reaches_deepseek_wire
-  - test_deepseek_capability_default_limits
-  - test_default_omits_max_tokens_wire
-  - test_invalid_model_limit_values_rejected
-  - test_loop_and_compactor_share_resolved_window
-  - test_openai_capability_default_limits
-  - test_resolved_window_single_source_guard
-  - test_shadow_toml_example_is_byte_mirror_of_sample
+  - test_agent_listing_layer_renders_runtime_specs
+  - test_agent_loader_has_production_caller_structural
+  - test_agents_listing_layer_lists_specs_with_guidance
+  - test_agents_listing_omits_separator_for_empty_description
+  - test_agents_listing_truncation_note_names_agents
+  - test_builtin_agent_spec_wins_conflict
+  - test_compose_includes_available_agents_layer
+  - test_flag_state_has_production_consumer_structural
+  - test_from_overrides_report_names_refused_seeds
+  - test_global_lua_gate_off_loads_nothing
+  - test_global_lua_loads_without_project_trust
+  - test_global_lua_script_registers_with_global_tier
+  - test_invalid_agent_definition_skipped_with_warning
+  - test_invalid_lua_script_rejected_at_load
+  - test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected
+  - test_lua_invalid_tool_name_rejected_with_diagnostic
+  - test_lua_tool_absent_when_flag_off
+  - test_lua_tool_registered_via_flags_and_config
+  - test_project_agent_definition_reaches_task_tool
+  - test_project_tool_overrides_global_same_name_with_warning
+  - test_register_lua_tools_has_production_caller_structural
+  - test_untrusted_project_agent_definitions_not_loaded
 
-### shadow-145-m4-terminal-hangup-lifecycle
+### shadow-165-m4-audit-production-entry
 
-- Source: `specs/shadow-145-m4-terminal-hangup-lifecycle.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-145-m4-terminal-hangup-lifecycle.spec.md`
+- Source: `specs/shadow-165-m4-audit-production-entry.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-165-m4-audit-production-entry.spec.md`
 - Satisfies: ``
-- Depends: `shadow-009-cli-modes`, `shadow-131-m4-tui-visual-overhaul`
-- Tags: `m4`, `review-fix`, `tui`, `lifecycle`, `done`
-- Last verification: pass at 1791444878 (3/3 passed, 0 failed, 0 skipped, 0 uncertain)
+- Depends: ``
+- Tags: `m4`, `review-fix`, `audit`, `server`, `cli`, `done`
+- Last verification: pass at 1791445877 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - PTY master 死亡后空闲 TUI 自行退出（critical）
-  - harness 收割覆盖孙进程（critical）
-  - 既有 PTY 交互端到端零回归
+  - serve 回合产生脱敏审计（critical）
+  - 双入口同源守卫
+  - 外部删除后头行自愈
+  - 头行归属日志自身
+  - 导出字节面换行终结
+  - 导出文件模式显式校验
+  - 导出既有会话（critical）
+  - 开关关闭零写入
+  - 投影消费孤儿归零守卫（critical）
+  - 结构守卫钉头行单源词汇
+  - 缺参会话分类报错
+  - 落盘失败不伤会话
 - Test selectors:
-  - test_pty_e2e_session_scripted_keys
+  - test_audit_disabled_zero_files
+  - test_audit_export_command_writes_file
+  - test_audit_export_file_output_shape
+  - test_audit_export_missing_session_classified
+  - test_audit_log_has_production_consumer_structural
+  - test_audit_write_failure_warns_only
+  - test_export_bytes_newline_terminated
+  - test_header_re_armed_after_external_removal
+  - test_serve_turn_appends_audit_records
+  - test_two_entries_share_single_projection_structural
+  - test_with_header_writes_header_before_first_record
+
+### shadow-166-m4-orphan-hangup-hardening
+
+- Source: `specs/shadow-166-m4-orphan-hangup-hardening.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-166-m4-orphan-hangup-hardening.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m4`, `review-fix`, `cli`, `tui`, `lifecycle`, `done`
+- Last verification: pass at 1791445928 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - ChildGuard 收割 setpgrp 孙进程
+  - headless 零开销守卫
+  - owner 被强杀后 shadow 自愈退出（critical）
+  - 优雅挂断旧路径保持
+  - 卡死形态不烧核
+  - 扫描器只认真实可执行名
+  - 扫描器按后代子树限定
+  - 活会话长跑无误伤
+- Test selectors:
+  - test_childguard_reaps_setpgrp_grandchild
+  - test_group_scanner_rejects_argv_spoof
+  - test_group_scanner_subtree_scope
+  - test_no_watchdog_outside_tui_structural
+  - test_orphan_owner_kill_no_cpu_burn_structural
   - test_pty_hangup_exits_idle_tui
-  - test_pty_harness_kills_whole_group
-
-### shadow-146-m4-tui-exit-arms-and-input-source-lifecycle
-
-- Source: `specs/shadow-146-m4-tui-exit-arms-and-input-source-lifecycle.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-146-m4-tui-exit-arms-and-input-source-lifecycle.spec.md`
-- Satisfies: ``
-- Depends: `shadow-131-m4-tui-visual-overhaul`, `shadow-145-m4-terminal-hangup-lifecycle`
-- Tags: `m4`, `review-fix`, `tui`, `lifecycle`, `done`
-- Last verification: pass at 1791444913 (9/9 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - unix-only API 平台门控守卫
-  - 出口翻转单点形态守卫
-  - 单次写入的批量按键全部送达
-  - 存活探测不命中无关同名路径进程
-  - 挂断探测 fd 与 crossterm tty_fd 同规则
-  - 既有挂断行为零回归
-  - 正常退出后无后续输入进程仍自行退出（critical）
-  - 生产段无裸 fd 就绪门控（结构守卫）
-  - 空闲时终端 resize 即时重绘（critical）
-- Test selectors:
-  - test_exit_arm_flip_single_site_guard
-  - test_pty_burst_keys_all_delivered
-  - test_pty_e2e_platform_gated
-  - test_pty_hangup_exits_idle_tui
-  - test_pty_harness_probe_scoped_to_spawned_tree
+  - test_pty_live_session_survives_watchdog_window
   - test_pty_quit_exits_without_stray_input
-  - test_pty_resize_redraws_idle_tui
-  - test_reader_no_raw_fd_readiness_gate
-  - test_tty_fd_resolution_matches_crossterm_rule
 
-### shadow-147-m4-session-limits-resolution-chain-assembly
+### shadow-167-m4-tui-markdown-table-rendering
 
-- Source: `specs/shadow-147-m4-session-limits-resolution-chain-assembly.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-147-m4-session-limits-resolution-chain-assembly.spec.md`
-- Satisfies: ``
-- Depends: `shadow-144-m4-model-limits-configurable`
-- Tags: `m4`, `review-fix`, `config`, `sdk`, `done`
-- Last verification: pass at 1791444884 (7/7 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - SDK harness 应用三键 limits（critical）
-  - config 覆盖经生产链到达自动压缩阈值
-  - core 生产段零窗口字面量（守卫扩面）
-  - provider.default 经单方法解析（结构守卫）
-  - share-window 守卫改走生产装配函数
-  - 装配后 manager 与 auto-compactor 同窗（critical）
-  - 解析辅助单源下沉共享层
-- Test selectors:
-  - test_config_override_reaches_auto_compact_threshold
-  - test_no_window_literal_in_core_production
-  - test_provider_default_resolution_single_method
-  - test_sdk_harness_applies_session_limits
-  - test_session_limits_resolver_lives_in_shared_layer
-  - test_share_window_guard_uses_production_assembly
-  - test_wire_runtime_shares_resolved_window
-
-### shadow-148-m4-subagent-boundary-inheritance
-
-- Source: `specs/shadow-148-m4-subagent-boundary-inheritance.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-148-m4-subagent-boundary-inheritance.spec.md`
-- Satisfies: ``
-- Depends: `shadow-143-m4-turn-boundary-no-hard-ceiling`, `shadow-147-m4-session-limits-resolution-chain-assembly`
-- Tags: `m4`, `review-fix`, `subagent`, `core-loop`, `done`
-- Last verification: pass at 1791444920 (8/8 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - child 继承 opt-in 整轮超时
-  - child 继承 resolved 窗口与压缩驱动（critical）
-  - child 继承输出上限覆盖
-  - spec 099 决策列表无耗尽残留（结构守卫）
-  - 聚合产物不含失败占位
-  - 裸构造无边界形态禁绝（结构守卫）
-  - 软完成后终止驱动不耗尽剩余轮次（critical）
-  - 零产物空响应仍为失败
-- Test selectors:
-  - test_aggregation_excludes_failure_placeholder
-  - test_child_loop_inherits_max_output_tokens
-  - test_child_loop_inherits_resolved_window_and_compactor
-  - test_child_loop_inherits_turn_timeout
-  - test_soft_completion_stops_turn_driving
-  - test_spec_099_exhaustion_residue_removed
-  - test_subagent_child_bare_construction_guard
-  - test_zero_product_empty_response_fails_delegation
-
-### shadow-149-m4-tui-live-event-bus
-
-- Source: `specs/shadow-149-m4-tui-live-event-bus.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-149-m4-tui-live-event-bus.spec.md`
+- Source: `specs/shadow-167-m4-tui-markdown-table-rendering.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-167-m4-tui-markdown-table-rendering.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `review-fix`, `tui`, `cli`, `core-loop`, `protocol`, `done`
-- Last verification: pass at 1791444894 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `tui`, `markdown`, `done`
+- Last verification: pass at 1791445880 (3/3 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - PTY 挂起窗口内屏幕已含流式文本（critical）
-  - run_turn 期间事件实时广播（critical）
-  - 发射点单源结构守卫
-  - 回合中 delta 实时上屏（critical）
-  - 完成臂增量去重不重绘
-  - 广播与 last_events 单源一致
-  - 持久化单源不变
-  - 无订阅完成回放完备
-  - 无订阅者时 run_turn 正常完成
-  - 订阅端 lag 后恢复
-  - 通道关闭即异常终止
+  - 单元格同行渲染（critical）
+  - 表头行经 End(TableHead) 渲染
+  - 部分表格源不 panic（截断失败路径）
 - Test selectors:
-  - test_broadcast_stream_equals_last_events
-  - test_channel_closed_ends_turn
-  - test_completion_replay_covers_unconsumed_tail
-  - test_completion_replay_skips_rendered
-  - test_persistence_uses_returned_events_exactly
-  - test_pty_screen_shows_delta_during_suspended_turn
-  - test_run_turn_broadcasts_events_while_running
-  - test_run_turn_without_subscriber_completes
-  - test_single_emission_site_structural
-  - test_subscriber_lagged_skips_to_latest
-  - test_turn_events_render_during_turn
+  - test_markdown_table_cells_share_a_row
+  - test_markdown_table_holdback_unclosed_off_screen
 
-### shadow-150-m4-token-usage-truthfulness
+### shadow-168-m4-approval-ask-no-timeout
 
-- Source: `specs/shadow-150-m4-token-usage-truthfulness.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-150-m4-token-usage-truthfulness.spec.md`
+- Source: `specs/shadow-168-m4-approval-ask-no-timeout.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-168-m4-approval-ask-no-timeout.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `review-fix`, `provider`, `core-loop`, `tui`, `cli`, `done`
-- Last verification: pass at 1791444928 (11/11 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `core`, `orchestrator`, `approval`, `done`
+- Last verification: pass at 1791445931 (3/3 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - DeepSeek 原生形状优先
-  - OpenAI 兼容网关形状 fallback（critical）
-  - TurnUsage 事件发射与诊断记录同点
-  - Usage chunk 携带输出 token（critical）
-  - footer 单位制式
-  - footer 数值来自事件累计（critical）
-  - 事件 schema 版本登记
-  - 估算路径删除结构守卫
-  - 双缺席边界维持零
-  - 流式期间实时更新
-  - 网关 cached_tokens 命中真值（critical）
+  - ask 挂起撑过执行预算（critical）
+  - execute 原签名零改动委托空集
+  - 豁免按 ask 标记键控
 - Test selectors:
-  - test_deepseek_native_fields_take_precedence
-  - test_deepseek_usage_falls_back_to_prompt_tokens
-  - test_deepseek_usage_reads_gateway_cached_tokens
-  - test_fmt_tokens_threshold_format
-  - test_footer_tokens_from_turn_usage_events
-  - test_no_token_estimation_in_stats_path_structural
-  - test_tokens_update_during_turn_stream
-  - test_turn_usage_event_emitted_with_diagnostics_record
-  - test_usage_all_absent_stays_zero
-  - test_usage_chunk_carries_completion_tokens
-  - test_versioning_registers_turn_usage_event
+  - test_ask_gated_call_is_exempt_from_per_call_timeout
+  - test_ask_park_outlives_the_exec_timeout
+  - test_block_vs_cancel_behavior_difference
 
-### shadow-151-m4-timeline-merge-tool-visibility
+### shadow-169-m4-approval-dialog-reliability
 
-- Source: `specs/shadow-151-m4-timeline-merge-tool-visibility.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-151-m4-timeline-merge-tool-visibility.spec.md`
+- Source: `specs/shadow-169-m4-approval-dialog-reliability.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-169-m4-approval-dialog-reliability.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `review-fix`, `tui`, `rendering`, `done`
-- Last verification: pass at 1791444909 (19/19 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `approval`, `cli`, `tui`, `done`
+- Last verification: pass at 1791445896 (19/19 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - Ctrl-O 再按折叠
-  - Ctrl-O 展开最近卡全量
-  - diff 优先于文本分级
-  - edit 计数行与 Update 头行（2026-09-01 修订）
-  - header 不再显示模型名（critical）
-  - 中断遗留 pending 卡不随新回合闪烁（2026-09-14 评审修复）
-  - 中等输出首尾折叠
-  - 工具卡并入时间线（critical）
-  - 既有滚动与自动跟随不回归
-  - 时序交织保序
-  - 模块指令加载挂 read 卡（2026-09-01 修订）
-  - 独立工具面板删除结构守卫
-  - 短输出全显
-  - 窄宽降级不回归
-  - 运行 marker 随活动行 30s 超限升级同色（2026-09-14 评审修复；2026-09-21
-  - 运行中卡头绘制期替换与 wrap 单源不破（2026-09-14 修订）
-  - 运行中卡头随活动时钟闪烁（2026-09-14 修订，critical）
-  - 运行中键位可用
-  - 长输出与 Spilled 摘要
+  - Ctrl-C 只取消此请求（critical）
+  - cancel 结算与弹窗清理
+  - park 即弹（critical）
+  - resume 不复活死弹窗（失败路径）
+  - subagent 的 ask 可见（critical）
+  - 一次按键必须生效（critical）
+  - 会话放行 a 键
+  - 决策即关（critical）
+  - 决策留痕
+  - 回合完成兜底清弹窗（失败路径）
+  - 审批卡片闭合盒锚定运行状态行上方（2026-09-29 修订）
+  - 审批视图替换输入区（critical）
+  - 方向键与 Enter 确认
+  - 无弹窗即无裁决路由
+  - 普通字符不进审批
+  - 未 park 的 ask 由 cancel flag 结算（失败路径）
+  - 跨 ask 无残留
+  - 迟到通知被 reset 清理（失败路径）
+  - 长命令截断时决策块恒可见（2026-09-29b 评审修订）
 - Test selectors:
-  - test_ctrl_o_available_during_turn
-  - test_ctrl_o_expands_latest_card
-  - test_ctrl_o_toggles_back
-  - test_diff_preview_takes_precedence
-  - test_edit_card_head_and_result_count_row
-  - test_header_drops_model_footer_keeps
-  - test_lazy_load_attaches_to_read_card
-  - test_narrow_footer_model_floor_preserved
-  - test_no_separate_tools_pane_structural
-  - test_running_card_head_substitutes_blink_glyph_at_draw_time
-  - test_running_card_marker_blinks_with_activity_clock
-  - test_running_card_marker_matches_activity_row_warn_override
-  - test_stale_pending_card_stays_static_after_turn_end
-  - test_timeline_interleaves_reasoning_and_tools
-  - test_timeline_scroll_and_follow_preserved
-  - test_tool_cards_render_inside_timeline
-  - test_tool_result_long_and_spilled_summary
-  - test_tool_result_mid_folds_head_tail
-  - test_tool_result_short_shows_all_lines
-
-### shadow-152-m4-input-editing-cursor-ime
-
-- Source: `specs/shadow-152-m4-input-editing-cursor-ime.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-152-m4-input-editing-cursor-ime.spec.md`
-- Satisfies: ``
-- Depends: ``
-- Tags: `m4`, `review-fix`, `tui`, `cli`, `input`, `done`
-- Last verification: pass at 1791444938 (12/12 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - PTY 中文提交端到端
-  - 串中光标渲染位置
-  - 串中插入与删除
-  - 光标在串中移动（critical）
-  - 多行 wrap 下光标行位
-  - 字节偏移恒在字符边界
-  - 尾部 Backspace 等价旧行为
-  - 按键路径无同步文件扫描
-  - 整词提交同帧全显（critical）
-  - 菜单关闭时方向键移动光标
-  - 补全菜单开启时方向键归补全
-  - 防抖窗口内连续击键只刷一次
-- Test selectors:
-  - test_arrow_keys_owned_by_completion_menu
-  - test_arrows_move_cursor_when_menu_closed
-  - test_backspace_at_end_matches_legacy
-  - test_caret_renders_at_cursor_offset
-  - test_caret_row_on_wrapped_multiline
-  - test_cursor_moves_within_buffer
-  - test_cursor_stays_on_char_boundary
-  - test_debounce_coalesces_rapid_keys
-  - test_ime_commit_renders_whole_word_same_frame
-  - test_insert_and_delete_at_cursor
-  - test_key_path_free_of_sync_completion_scan
-  - test_pty_ime_commit_full_word_visible
-
-### shadow-153-m4-permission-ask-approval-gate
-
-- Source: `specs/shadow-153-m4-permission-ask-approval-gate.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-153-m4-permission-ask-approval-gate.spec.md`
-- Satisfies: ``
-- Depends: ``
-- Tags: `m4`, `review-fix`, `execpolicy`, `core-loop`, `tui`, `cli`, `sdk`, `done`
-- Last verification: pass at 1791444920 (13/13 passed, 0 failed, 0 skipped, 0 uncertain)
-- Scenarios:
-  - Ask 判定挂起工具调用（critical）
-  - Ctrl-C 只取消此请求不裁决回合
-  - PermissionGranted schema 登记
-  - SDK 缺省 Deny 立即失败
-  - allow 放行执行
-  - deny 以权限错误收场
-  - run 一次性模式缺省 Deny
-  - 事件顺序与字段
-  - 取消以 deny 收场不泄漏
-  - 审批框实时可见（critical）
-  - 审批框文本按数据呈现
-  - 自定义审批回调生效
-  - 裁决键位驱动门裁决
-- Test selectors:
-  - test_allow_resumes_execution
-  - test_approval_dialog_renders_text_as_data
-  - test_approval_view_renders_from_park_signal_injection
-  - test_approval_view_selection_highlight
-  - test_ask_suspends_tool_until_decision
-  - test_cancel_settles_gate_as_deny
+  - test_approval_long_command_truncates_with_marker_options_visible
+  - test_approval_pane_closed_box_above_activity_row
+  - test_approval_view_replaces_input_mode_exclusive
+  - test_arrow_selection_and_enter_confirm
+  - test_cancel_flag_settles_unparked_ask
+  - test_cancel_settles_and_closes_without_pre_decision
   - test_ctrl_c_cancels_request_not_turn
-  - test_custom_approval_callback_drives_gate
-  - test_deny_fails_with_permission_required
-  - test_permission_event_chain_order
-  - test_run_mode_default_approval_denies
-  - test_sdk_default_approval_denies_immediately
-  - test_versioning_registers_permission_granted
+  - test_decision_closes_dialog_same_frame
+  - test_decision_notice_inserted_immediately
+  - test_first_keypress_decides_immediately
+  - test_no_dialog_no_decision_routing
+  - test_park_emits_opened_signal_with_dialog_data
+  - test_plain_chars_ignored_while_approval_open
+  - test_reset_drains_stale_signals
+  - test_resume_replay_does_not_open_dialog
+  - test_second_ask_gets_fresh_dialog
+  - test_session_allow_wires_policy_gate_approve
+  - test_shared_gate_park_emits_signal
+  - test_turn_completion_clears_stale_dialog
 
-### shadow-154-m4-footer-ctx-percent-precision
+### shadow-170-m4-footer-cache-stat-label
 
-- Source: `specs/shadow-154-m4-footer-ctx-percent-precision.spec.md`
-- Archive: `.agent-spec/archive/specs/shadow-154-m4-footer-ctx-percent-precision.spec.md`
+- Source: `specs/shadow-170-m4-footer-cache-stat-label.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-170-m4-footer-cache-stat-label.spec.md`
 - Satisfies: ``
 - Depends: ``
-- Tags: `m4`, `review-fix`, `tui`, `done`
-- Last verification: pass at 1791444948 (13/13 passed, 0 failed, 0 skipped, 0 uncertain)
+- Tags: `m4`, `review-fix`, `tui`, `footer`, `done`
+- Last verification: pass at 1791445932 (2/2 passed, 0 failed, 0 skipped, 0 uncertain)
 - Scenarios:
-  - footer 渲染集成真实形状
-  - 一位小数区中值
-  - 带边 10.0% 钉死
-  - 整数区一位小数（2026-09-10 全带 tenths 修订）
-  - 极窄终端标签降级不裁百分号（critical）
-  - 正使用率下限保护
-  - 百分比单源结构守卫
-  - 真实形状亚 1% 使用率不再为零（critical）
-  - 精确百分之一边界
-  - 色阶千分比阈值边界
-  - 超窗口封顶百分之百
-  - 零使用率为真零
-  - 零窗口无 panic 且段落不渲染（critical）
+  - 宽带呈现命中率（critical）
+  - 无命中率数据时不呈现段（空值失败路径）
 - Test selectors:
-  - test_ctx_color_thresholds_permille
-  - test_ctx_percent_band_edge_ten_point_zero
-  - test_ctx_percent_decimal_band
-  - test_ctx_percent_exact_one_percent_boundary
-  - test_ctx_percent_integer_band
-  - test_ctx_percent_over_window_caps_at_100
-  - test_ctx_percent_sub_one_percent_visible
-  - test_ctx_percent_tiny_usage_floor
-  - test_ctx_percent_zero_usage_is_zero
-  - test_ctx_percent_zero_window_no_panic
-  - test_footer_renders_decimal_ctx_real_shape
-  - test_no_second_ctx_division_structural
+  - test_render_footer_stats_model_ctx_always_visible
+  - test_status_pane_shows_hit_rate
+
+### shadow-171-m4-skills-model-visibility
+
+- Source: `specs/shadow-171-m4-skills-model-visibility.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-171-m4-skills-model-visibility.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m4`, `feature`, `skills`, `core`, `prompt`, `done`
+- Last verification: pass at 1791445908 (15/15 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - None 全局目录且未受信零收集（评审修订 2026-09-01）
+  - None 全局目录跳过全局 tier 恰好一次收集（评审修订 2026-09-01）
+  - None 全局目录项目技能照常
+  - disable-model-invocation 过滤
+  - 三入口同点装配
+  - 不可信项目树零注入全局层照常
+  - 会话中快照稳定
+  - 技能清单进入系统提示词（critical）
+  - 技能解析错误降级不致命
+  - 注入旁路结构守卫
+  - 消费指引随清单在场
+  - 清单帽为命名常量
+  - 清单文本尖括号中性化
+  - 空清单整体缺席
+  - 超帽截断带尾注
+- Test selectors:
+  - test_corrupt_skill_skipped_with_warning
+  - test_disable_model_invocation_excluded
+  - test_empty_skills_layer_omitted
+  - test_none_global_dir_skips_global_tier
+  - test_none_global_dir_still_loads_project_skills
+  - test_none_global_dir_untrusted_collects_nothing
+  - test_skill_listing_angle_brackets_neutralized
+  - test_skill_listing_cap_is_named_constant_structural
+  - test_skill_listing_truncated_at_cap
+  - test_skills_consumption_guidance_present
+  - test_skills_layer_wired_three_entries
+  - test_skills_listing_injected_into_system_prompt
+  - test_skills_only_via_compose_layer_structural
+  - test_skills_snapshot_stable_within_session
+  - test_untrusted_project_zero_skills_injected
+
+### shadow-172-m4-lazy-module-instructions
+
+- Source: `specs/shadow-172-m4-lazy-module-instructions.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-172-m4-lazy-module-instructions.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m4`, `feature`, `instructions`, `core`, `cache`, `done`
+- Last verification: pass at 1791445954 (30/30 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - cli 装配结构守卫
+  - cwd 与链上已 eager 文件零重复
+  - denials 消费即清
+  - dotslash 与多形态路径单 dedup 键
+  - read 子目录文件触发下一回合注入（critical）
+  - resume 重建 dedup 集
+  - seed 集跨 tracker 恢复
+  - shadow 子目录断链
+  - user run 与 tool result 保序
+  - 不可信项目零触发（critical）
+  - 写入目录跳过带诊断（单元）
+  - 单回合收集聚合帽
+  - 压缩清空去重集
+  - 去重集非逐出结构守卫
+  - 同目录 AGENTS.md 优先
+  - 头部路径显示面清洗
+  - 尾部注入前缀零破坏
+  - 指令文件读取失败跳过
+  - 指令正文注入前受信清洗（2026-09-25 修订）
+  - 断链 denial 会话一次
+  - 模型落盘目录断链（集成）
+  - 注入产事件且跳过上浮（critical）
+  - 目录链逐级收集
+  - 相邻 plain user 合法上 wire（critical）
+  - 超帽文件跳过带诊断
+  - 逃逸路径端到端不触发（hermetic 形态）
+  - 重复读取零重复注入（critical）
+  - 链上级再锚定零贡献
+  - 非常规文件拒绝读取
+  - 默认构造结构性惰性
+- Test selectors:
+  - test_chain_aggregate_cap_bounds_one_turn
+  - test_chain_levels_above_cwd_contribute_nothing
+  - test_compaction_clears_dedup_set
+  - test_consecutive_plain_user_messages_merge_into_single_user_message
+  - test_dedup_set_non_evicting_structural
+  - test_default_tracker_is_structurally_inert
+  - test_directory_chain_collected_per_level
+  - test_dotdot_read_path_never_arms_above_cwd
+  - test_dotslash_and_dots_trigger_paths_normalize_to_one_dedup_key
+  - test_lazy_channel_armed_only_inside_trust_gate
+  - test_lazy_doc_body_sanitized_before_injection
+  - test_lazy_injection_emits_events_and_survives_resume_shape
+  - test_lazy_never_duplicates_eager_layers
+  - test_lazy_same_dir_agents_md_preferred
+  - test_model_written_denial_surfaces_once_per_session
+  - test_model_written_directory_never_injects
+  - test_model_written_directory_skips_injection
+  - test_model_written_shadow_subdir_instruction_suppressed
+  - test_non_regular_file_skipped
+  - test_oversized_file_skipped_with_warning
+  - test_read_subdir_triggers_next_turn_injection
+  - test_reminder_header_path_flattened
+  - test_repeated_read_no_duplicate_injection
+  - test_seed_injected_restores_dedup_set
+  - test_seed_lazy_injected_from_events_resumes_dedup
+  - test_tail_injection_prefix_unchanged
+  - test_take_denials_consumes_log
+  - test_unreadable_file_skipped_not_fatal
+  - test_untrusted_project_zero_lazy_injection
+  - test_user_run_order_preserved_around_tool_result
+
+### shadow-173-m4-compaction-reassembly
+
+- Source: `specs/shadow-173-m4-compaction-reassembly.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-173-m4-compaction-reassembly.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m4`, `fix`, `compaction`, `core`, `cache`, `done`
+- Last verification: pass at 1791445928 (21/21 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - file state 维持 system 位
+  - file state 路径数上限（[173 评审修订]）
+  - head 边界以角色交替收束（[173 评审修订]）
+  - lazy 注入消息不占保留预算
+  - partial 摘要请求过滤不合格消息（2026-10-05 批3b修订新增）
+  - session-memory 路径同形态
+  - unsent 尾巴恢复语义不变
+  - 保留区排位为摘要之后旧到新
+  - 保留帽为命名常量
+  - 保真门按 token 与消息分段计数（2026-10-05 批3b修订新增）
+  - 压缩后 system 前缀原样存活（critical）
+  - 压缩后基座不超上限
+  - 含标签字面的用户正文照常保留（[173 评审修订]）
+  - 基座断言失败可观测（[173 评审修订]）
+  - 多轮压缩旧摘要不回流保留区（[173 评审修订]）
+  - 工具消息不进保留区
+  - 引导语形态
+  - 摘要落在 user 消息位（critical）
+  - 磁盘摘要腐损拒绝采用并降级全量
+  - 预算内近期消息逐字保留（critical）
+  - 预算耗尽从新到旧截断
+- Test selectors:
+  - test_auto_compaction_base_over_budget_emits_error_event
+  - test_compact_base_within_budget_cap
+  - test_compact_summary_is_user_role
+  - test_compact_summary_leading_sentence
+  - test_corrupt_disk_summary_falls_back_to_full
+  - test_file_state_from_events_caps_read_paths
+  - test_file_state_stays_system_role
+  - test_head_end_stops_at_role_repeat_after_marker
+  - test_keep_budget_fills_new_to_old
+  - test_keep_region_after_summary_old_to_new
+  - test_keep_tokens_named_constant_structural
+  - test_lazy_reminders_not_in_keep_region
+  - test_partial_summary_request_filters_ineligible
+  - test_prefix_survives_compaction_unchanged
+  - test_previous_summary_excluded_from_keep_region
+  - test_recent_messages_kept_verbatim_within_budget
+  - test_session_memory_gate_token_and_segments
+  - test_session_memory_path_same_shape
+  - test_tool_messages_excluded_from_keep
+  - test_unsent_tail_restore_after_reassembly
+  - test_user_text_mentioning_tag_kept
+
+### shadow-174-m4-todo-status-and-reminder
+
+- Source: `specs/shadow-174-m4-todo-status-and-reminder.spec.md`
+- Archive: `.agent-spec/archive/specs/shadow-174-m4-todo-status-and-reminder.spec.md`
+- Satisfies: ``
+- Depends: ``
+- Tags: `m4`, `feature`, `todo`, `task`, `core`, `tui`, `prompt`, `config`, `done`
+- Last verification: pass at 1791446006 (68/68 passed, 0 failed, 0 skipped, 0 uncertain)
+- Scenarios:
+  - /clear 换代不迁移清单
+  - 30 天清扫只删过期伴生文件
+  - Ctrl+T 开合面板与空快照自动收起
+  - TaskCreate 恒 pending 并返回 id（critical）
+  - TaskGet 返回含 description 全量
+  - TaskList 汇总行渲染
+  - TaskUpdate deleted 移除条目且 id 不复用
+  - TaskUpdate 局部改字段与状态
+  - TaskUpdate 未知 id 分类错误
+  - [174 评审修订] resume 重建回放提醒事件
+  - [174 评审修订] 失败的任务调用不重置触达窗口
+  - [174 评审修订] 提醒注入发出事件供 resume 回放
+  - [2026-09-24 评审修订] /clear 清空任务显示态
+  - [2026-09-24 评审修订] resume 后显示对齐盘上真态
+  - [2026-09-24 评审修订] rpc 合成身份接线任务库
+  - [2026-09-24 评审修订] serve 装配接线任务身份
+  - [2026-09-24 评审修订] 任务工具不经执行策略字符串门
+  - [2026-09-24 评审修订] 全部退出路径过关闭臂清库
+  - [2026-09-24 评审修订] 压缩失败身份不切换
+  - [2026-09-24 评审修订] 提醒边界纯读结构守卫
+  - [2026-09-24 评审修订] 运行态 Esc 关面板不中断回合
+  - [2026-09-24 评审修订] 面板段内 id 数值升序
+  - [2026-09-24 评审修订] 驻留清库发空快照事件
+  - [2026-09-24 质询修订] 提醒边界纯读不写库
+  - [2026-09-25 第三战役清偿] 会话切换折算清锚且不自动展开
+  - [2026-09-25 第三战役清偿] 可见集全逐出自动收起且标题计数一致
+  - [2026-09-25 第三战役清偿] 同值更新与清除已空值均为 no-op
+  - [2026-09-25 第三战役清偿] 清扫跳过指定会话自身伴生文件
+  - [2026-09-25 评审修订] active_form 显式 null 清除
+  - [2026-09-25 评审修订] busy 循环 Ctrl+T 开面板结构守卫
+  - [2026-09-25 评审修订] completed 行驻留 30 秒后离开面板
+  - [2026-09-25 评审修订] deleted 臂点名被忽略字段
+  - [2026-09-25 评审修订] 任务工具过审批编排不问路径门
+  - [2026-09-25 评审修订] 启动 resume 以盘上真态对齐显示
+  - [2026-09-25 评审修订] 延续型 fork 后显示折算在搬库之后
+  - [2026-09-25 评审修订] 空闲态 Ctrl+C 关面板、busy 态不吞
+  - [2026-09-25 评审修订] 身份 id 字符集校验零写盘
+  - [2026-09-25 评审修订] 零字段更新不重写库
+  - [2026-09-25 评审修订] 非空快照自动展开面板
+  - [2026-09-25 评审修订] 默认构造从 1 起步
+  - [2026-09-29 修订] 面板闭合盒锚定运行状态行上方
+  - [2026-09-29b 评审修订] 预算向卡片内高让位
+  - fork 换代点全分类结构守卫
+  - resume 事件流回放重建面板快照
+  - resume 同会话恢复清单（critical）
+  - wire v25 additive 往返
+  - 不强制单进行中互斥
+  - 会话伴生文件落盘形状（critical）
+  - 全完成会话关闭清库
+  - 全完成或空库零提醒
+  - 全完成驻留满 5 秒清库、未满保留（critical）
+  - 十回合未触达触发提醒（critical）
+  - 失败任务调用零事件
+  - 子代理工具面不见任务工具
+  - 延续型 fork 迁移任务库
+  - 成功任务调用发全量快照事件（critical）
+  - 提醒前缀零破坏
+  - 提醒阈值命名常量结构守卫
+  - 未完成任务会话关闭保留
+  - 未接线会话身份分类错误零写盘
+  - 每回合至多一条提醒
+  - 活动行显示进行中任务
+  - 行预算与超预算折叠
+  - 触达后计数归零抑制提醒
+  - 配置开关关闭零提醒
+  - 间隔下限抑制重复提醒
+  - 面板行三态样式
+  - 项目级旧文件归档退役零迁移读
+- Test selectors:
+  - test_activity_row_shows_in_progress_task
+  - test_all_completed_no_reminder
+  - test_all_completed_sweep_after_dwell
+  - test_at_most_one_reminder_per_turn
+  - test_busy_ctrl_t_toggles_panel_structural
+  - test_busy_esc_closes_panel_without_interrupt
+  - test_clear_resets_task_display_state
+  - test_compact_failure_keeps_parent_identity
+  - test_completed_tasks_cleared_on_session_close
+  - test_ctrl_t_toggles_task_panel
+  - test_dwell_clear_emits_empty_snapshot
+  - test_exit_funnel_sweeps_task_store
+  - test_failed_task_call_does_not_touch_counter
+  - test_failed_task_call_emits_nothing
+  - test_fork_arms_reconcile_after_carry_structural
+  - test_fork_sites_classified_for_task_store
+  - test_idle_ctrl_c_closes_task_panel
+  - test_legacy_todo_json_archived_no_migration
+  - test_open_tasks_survive_session_close
+  - test_reconstruct_replays_todo_reminder_event
+  - test_reminder_after_ten_idle_turns
+  - test_reminder_boundary_is_pure_read_structural
+  - test_reminder_boundary_read_never_writes
+  - test_reminder_disabled_by_config
+  - test_reminder_emits_event_for_resume_replay
+  - test_reminder_interval_floor_suppresses
+  - test_reminder_prefix_unchanged_and_single_per_turn
+  - test_reminder_threshold_named_constant_structural
+  - test_resume_reconcile_resets_anchors_and_stays_closed
+  - test_resume_reconciles_task_display_with_store
+  - test_retention_sweep_scopes_todo_files
+  - test_retention_sweep_skips_session
+  - test_rpc_wires_task_identity
+  - test_serve_wires_task_identity
+  - test_startup_resume_reconciles_task_display_structural
+  - test_task_call_emits_todo_updated
+  - test_task_create_pending_with_id
+  - test_task_create_rides_approval_orchestration
+  - test_task_create_subject_not_policy_gated
+  - test_task_get_full_details
+  - test_task_list_renders_id_status_subject
+  - test_task_panel_auto_opens_on_nonempty_snapshot
+  - test_task_panel_budget_and_overflow
+  - test_task_panel_closes_when_visible_set_drains
+  - test_task_panel_completed_rows_leave_after_linger
+  - test_task_panel_orders_ids_numerically
+  - test_task_panel_row_styles
+  - test_task_store_carries_over_continuation_forks
+  - test_task_store_default_starts_at_one
+  - test_task_store_not_carried_over_clear
+  - test_task_store_rejects_invalid_session_identity
+  - test_task_store_resume_restores
+  - test_task_store_session_file_shape
+  - test_task_tools_main_agent_only
+  - test_task_tools_require_session_identity
+  - test_task_update_active_form_clears_on_null
+  - test_task_update_allows_parallel_in_progress
+  - test_task_update_deleted_removes
+  - test_task_update_deleted_reports_ignored_fields
+  - test_task_update_fields_and_status
+  - test_task_update_noop_skips_write
+  - test_task_update_same_values_is_noop
+  - test_task_update_unknown_id_error
+  - test_tasks_panel_budget_yields_to_card_capacity
+  - test_tasks_panel_closed_box_above_activity_row
+  - test_todo_touch_resets_counter
+  - test_todo_updated_replayed_on_resume_stream
+  - test_wire_v25_todo_updated_roundtrip
 

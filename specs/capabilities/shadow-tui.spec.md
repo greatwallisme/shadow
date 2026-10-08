@@ -1626,3 +1626,56 @@ TUI 渲染与环境适配的长寿命行为真相库（M2 手工迁移，由 001
   stats 于 window=100_000 下渲染
   那么 无色/无色/warn/warn/warn/error——恰 70.0% 无色、恰 90.0% 落 warn、
   (90.0%,90.1%) 区间即 error 且不受显示舍入影响
+
+<!-- 来源: shadow-167-m4-tui-markdown-table-rendering -->
+### Rule: table-rows — 表格行渲染
+
+场景: 单元格同行渲染（critical）
+  标签: critical
+  测试:
+    过滤: test_markdown_table_cells_share_a_row
+    层级: 单元
+  假设 一个两列两数据行的 markdown 表格源
+  当 render_markdown 渲染
+  那么 表头行呈现为 `| 名称 | 值 |` 形态（单元格由 ` | ` 连接、整行以 `|` 包
+  边）、表头后紧跟 `| --- | --- |` 分隔行、每个数据行整行渲染，且单元格内的
+  code/加粗折叠进单元格纯文本
+
+场景: 表头行经 End(TableHead) 渲染
+  标签: critical
+  测试:
+    过滤: test_markdown_table_holdback_unclosed_off_screen
+    层级: 单元
+  假设 一个完整表格源
+  当 render_markdown 渲染
+  那么 首行为管道行 `| a | b |`（表头不包 TableRow 也不丢失）、分隔行存在、
+  完整表格 `table_open` 为假；截断源（行尾无闭合 `|`）holdback 为真
+
+场景: 部分表格源不 panic（截断失败路径）
+  标签: critical
+  测试:
+    过滤: test_markdown_table_cells_share_a_row
+    层级: 单元
+  假设 表格源在任意字节位置被截断（流式中途形态，含多字节字符截断点）
+  当 render_markdown 渲染每个前缀
+  那么 渲染不 panic 且已完成的行保持管道行形态（未完成行不产生输出）
+
+<!-- 来源: shadow-170-m4-footer-cache-stat-label -->
+### Rule: hit-rate-label — 命中率标签可读
+
+场景: 宽带呈现命中率（critical）
+  标签: critical
+  测试:
+    过滤: test_status_pane_shows_hit_rate
+    层级: 单元
+  假设 稳态命中率 99%
+  当 宽带 footer 渲染
+  那么 呈现 `hit 99%` 且 60 列窄带随统计档一起丢弃
+
+场景: 无命中率数据时不呈现段（空值失败路径）
+  测试:
+    过滤: test_render_footer_stats_model_ctx_always_visible
+    层级: 单元
+  假设 稳态窗口尚未形成（cache_hit 为 None）
+  当 footer 渲染
+  那么 无 `hit` 段输出（不呈现误导性 0%）且 model+ctx 硬底不受影响

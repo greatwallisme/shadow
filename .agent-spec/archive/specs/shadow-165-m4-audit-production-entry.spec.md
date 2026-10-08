@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-165-m4-audit-production-entry"
 inherits: project
-tags: [m4, review-fix, audit, server, cli]
+tags: [m4, review-fix, audit, server, cli, done]
 depends:
   - shadow-031-m2-audit-projection
   - shadow-162-m4-serve-real-execution-chain

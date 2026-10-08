@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-170-m4-footer-cache-stat-label"
 inherits: project
-tags: [m4, review-fix, tui, footer]
+tags: [m4, review-fix, tui, footer, done]
 depends:
   - shadow-131-m4-tui-visual-overhaul
 estimate: 0.25d

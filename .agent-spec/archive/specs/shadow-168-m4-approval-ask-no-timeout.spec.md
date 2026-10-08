@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-168-m4-approval-ask-no-timeout"
 inherits: project
-tags: [m4, review-fix, core, orchestrator, approval]
+tags: [m4, review-fix, core, orchestrator, approval, done]
 depends:
   - shadow-153-m4-permission-ask-approval-gate
 estimate: 0.5d

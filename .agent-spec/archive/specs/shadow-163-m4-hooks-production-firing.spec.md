@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-163-m4-hooks-production-firing"
 inherits: project
-tags: [m4, review-fix, hooks, core]
+tags: [m4, review-fix, hooks, core, done]
 depends:
   - shadow-013-m2-lifecycle-hooks
 estimate: 1.5d

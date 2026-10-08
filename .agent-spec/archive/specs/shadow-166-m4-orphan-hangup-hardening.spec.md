@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-166-m4-orphan-hangup-hardening"
 inherits: project
-tags: [m4, review-fix, cli, tui, lifecycle]
+tags: [m4, review-fix, cli, tui, lifecycle, done]
 depends:
   - shadow-145-m4-terminal-hangup-lifecycle
 estimate: 1d

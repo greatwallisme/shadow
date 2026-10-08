@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-157-m4-grep-ripgrep-kernel"
 inherits: project
-tags: [m4, feature, tools, grep]
+tags: [m4, feature, tools, grep, done]
 depends:
   - shadow-006-tool-system
 estimate: 1d

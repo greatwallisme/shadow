@@ -528,3 +528,369 @@ tags: [capability]
   假设 apply 一条 ReasoningDelta 后再 apply TextDelta
   当 读取 `model.text` 归档与 `Assistant.source`
   那么 两者均不含 reasoning 文本（存活不变量保持）
+
+<!-- 来源: shadow-155-m4-session-log-delta-consolidation -->
+### Rule: consolidation-projection — 合并投影规则
+
+场景: 思考流合并为单行（critical）
+  标签: critical
+  测试:
+    过滤: test_consolidate_reasoning_deltas_single_line
+    层级: 单元
+  假设 待合并的三条思考增量文本为 "The"、" user"、" asks"
+  当 consolidate_deltas 合并该批次
+  那么 输出恰一条 ReasoningText 且 text 为三条增量按序直拼（The user asks，拼接保序）
+
+场景: 助手文本按分支合并为单行（critical）
+  标签: critical
+  测试:
+    过滤: test_consolidate_text_deltas_single_line
+    层级: 单元
+  假设 同一分支的三条文本增量依次为 "你好"、"，"、"世界" 且 index 均为 0
+  当 consolidate_deltas 合并该批次
+  那么 输出恰一条 AssistantText 且 index=0、text 为三段按序直拼（你好，世界，无分隔符）
+
+场景: 工具调用切断合并段
+  测试:
+    过滤: test_consolidate_tool_call_breaks_run
+    层级: 单元
+  假设 批次按序含以下事件:
+    | 顺序 | 事件种类   | index | 文本 |
+    | 1    | TextDelta  | 0     | a    |
+    | 2    | ToolCall   |       |      |
+    | 3    | TextDelta  | 0     | b    |
+  当 consolidate_deltas 合并该批次
+  那么 输出三行且顺序为文本 a / 工具调用 / 文本 b，两段文本各自成行不跨工具拼接
+
+场景: 分支 index 变化切断
+  测试:
+    过滤: test_consolidate_index_change_breaks_run
+    层级: 单元
+  假设 批次按序含 TextDelta(index=2,text=a) 与 TextDelta(index=1,text=b)，
+  另批含 TextDelta(index=0,text=a) 与 TextDelta(index=5,text=b)
+  当 consolidate_deltas 分别合并两批
+  那么 回退批与跳跃批各输出两行且各自保留原 index 与原文本
+  （index 回退或跳变切断；递增 0→1 为生产形状不切断）
+
+场景: 生产形状递增 index 流合并为单行（critical）
+  标签: critical
+  测试:
+    过滤: test_append_batch_consolidates_production_shaped_indices
+    层级: 集成
+  假设 live 回合驱动发出的五条文本碎片 index 严格递增（0..=4）、文本为
+  「你」「好」「，」「世」「界」
+  当 append_batch 落盘该批次
+  那么 会话文件恰一条 assistant_text 数据行（index=0、text=你好，世界）——
+  生产形状回归钉（实测 1252 条单字符碎片回归的复现与修复断言）
+
+场景: 单条 delta 退化为单行
+  测试:
+    过滤: test_consolidate_single_delta_passthrough_shape
+    层级: 单元
+  假设 批次仅含一条文本为 x 的思考增量
+  当 consolidate_deltas 合并该批次
+  那么 输出恰一条等文思考行且无其它事件
+
+场景: 纯工具回合透传不变
+  测试:
+    过滤: test_consolidate_non_delta_batch_untouched
+    层级: 单元
+  当 consolidate_deltas 处理不含任何 delta 的批次（如 [ToolCall]）
+  那么 输出与原批次逐事件相等（不产生空合并行）
+
+场景: turn_usage 行保真
+  测试:
+    过滤: test_consolidate_preserves_turn_usage_line
+    层级: 单元
+  当 consolidate_deltas 处理含 TurnUsage{7,3,5} 的混合批次
+  那么 输出恰一条 turn_usage 行且三字段与原批次相等（150 真值不被合并吞掉）
+
+<!-- 来源: shadow-155-m4-session-log-delta-consolidation -->
+### Rule: persistence-single-point — 落盘单点与行数收敛
+
+场景: append_batch 落盘合并形态（critical）
+  标签: critical
+  测试:
+    过滤: test_append_batch_persists_consolidated_events
+    层级: 集成
+  当 向临时 store append_batch 六条 delta（三条 reasoning + 三条 text 同支）
+  那么 读回恰两条事件（一条 reasoning_text、一条 assistant_text）且会话
+  文件恰两数据行
+
+场景: 合并后 seq 连续
+  测试:
+    过滤: test_consolidated_events_seq_continuous
+    层级: 集成
+  当 上例落盘后读回
+  那么 两条事件 seq 按 append_batch 既有机制连续分配
+
+场景: 落盘单点结构守卫
+  测试:
+    过滤: test_store_append_path_consolidates_structural
+    层级: 守卫
+  假设 crates/shadow-rollout/src/store.rs 生产段源码
+  当 扫描 append_batch 函数体
+  那么 存在对 consolidate_deltas 的调用（绕过投影的直接落盘形态不存在）
+
+场景: 旧头文件续写不产生新种类行（critical）
+  标签: critical
+  测试:
+    过滤: test_append_batch_to_old_header_keeps_old_vocabulary
+    层级: 单元
+  假设 头 version:5 的既有会话文件与一批相邻 delta 事件
+  当 append_batch 追加该批
+  那么 落盘行只含旧词汇（无 reasoning_text/assistant_text）且每合并段恰一条
+  完整文本 delta 行（O(块) 收敛保持、read 侧重建载荷等价、头原样不重写）
+
+场景: 词汇-版本门单源
+  测试:
+    过滤: test_min_session_version_pins_vocabulary_gates
+    层级: 单元
+  当 读取各事件种类的 min_session_version
+  那么 whole-block 两种类为 6、delta 两种类为 1（投影降级判定的知识单源）
+
+场景: 词汇-版本门穷尽臂结构守卫（2026-09-22 评审修订）
+  测试:
+    过滤: test_min_session_version_exhaustive_arms
+    层级: 守卫
+  当 扫描 min_session_version 函数源码
+  那么 不含 `_ =>` 通配臂（新增变体缺臂即编译失败，词汇-版本门无法被静默降为 v1）
+
+场景: live 流保持 delta 形态守卫
+  测试:
+    过滤: test_agent_live_stream_still_emits_deltas_structural
+    层级: 守卫
+  假设 crates/shadow-core/src/agent/mod.rs 生产段源码
+  当 扫描回合驱动的事件构造
+  那么 ReasoningDelta 与 TextDelta 的构造点仍在（live 流未改合并形态，
+  禁止「删 live 发合并」的半完成实现）
+
+<!-- 来源: shadow-155-m4-session-log-delta-consolidation -->
+### Rule: dual-form-compat — 双形态读取兼容与回放
+
+场景: 旧 delta 文件恢复不回归（critical）
+  标签: critical
+  测试:
+    过滤: test_resume_old_header_delta_file_reconstructs_messages
+    层级: 集成
+  假设 手工构造 v4 头 + 逐 delta 事件的会话文件
+  当 resume 读取并重建消息
+  那么 助手文本与思考内容各恰一段、内容与 delta 拼接一致（旧形态直过）
+
+场景: 混合形态文件重建不重复
+  测试:
+    过滤: test_reconstruct_mixed_delta_and_consolidated
+    层级: 单元
+  当 reconstruct_messages 处理 delta 形态与合并形态交错的历史
+  那么 助手文本与思考各恰一次、无重复无丢失（双形态成对处理的回归钉）
+
+场景: TUI 回放渲染等价
+  测试:
+    过滤: test_tui_replay_consolidated_equals_delta_stream
+    层级: 单元
+  当 Model 分别应用三条 ReasoningDelta 与一条等文 ReasoningText（text 分支
+  同理对比 AssistantText）
+  那么 两组渲染行完全相等（dim 块与 markdown 形态不变，仅事件形态不同）
+
+场景: 落盘结果与目标形态资产一致
+  测试:
+    过滤: test_session_file_matches_record_sample_asset
+    层级: 集成
+  当 驱动含一轮完整交互的脚本化会话并读回文件
+  那么 各行 kind 序列与 specs/assets/shadow-155-session-record-sample.jsonl
+  的形态一一对应（思考单行、答复按支单行、工具对相邻、回合尾用量行）
+
+场景: 万级 delta 流规模收敛
+  测试:
+    过滤: test_consolidate_scales_thousand_deltas_to_single_line
+    层级: 单元
+  当 单层一千条同源思考增量经合并投影
+  那么 输出恰一条事件（行数从 O(delta) 收敛为 O(块)，复现用户万五行会话形态）
+
+场景: 合并投影幂等
+  测试:
+    过滤: test_consolidate_idempotent
+    层级: 单元
+  当 对合并输出再次执行 consolidate_deltas
+  那么 二次输出与一次输出逐事件相等（防双重合并回归）
+
+场景: 落盘物理行形状
+  测试:
+    过滤: test_consolidated_jsonl_physical_line_shape
+    层级: 单元
+  当 读回一条合并事件并检查其 JSONL 原文
+  那么 单行 JSON 依次含 seq、ts、turn_id 三字段与 kind 对象，种类名为
+  reasoning_text 且文本字段为合并全文（snake_case 命名、整行无裸换行）
+
+场景: 新种类 roundtrip 与版本登记（critical）
+  标签: critical
+  测试:
+    过滤: test_session_version6_registration_and_roundtrip
+    层级: 单元
+  当 读取版本常量、migration 注册表与新种类 serde 形态
+  那么 CURRENT_SESSION_VERSION 为 6、session_migrations 含 v6 additive 步、
+  versioning 注册表钉字面量 6、两类事件以 snake_case 种类名 roundtrip，
+  且合成 v7 头以 VersionTooNew 拒绝（保护语义非静默跳过）
+
+<!-- 来源: shadow-155-m4-session-log-delta-consolidation -->
+### Rule: midturn-flush — 回合内增量刷盘
+
+场景: 挂起流窗口内磁盘已有闭合块（critical）
+  标签: critical
+  测试:
+    过滤: test_midturn_flush_lands_during_parked_stream
+    层级: 集成
+  假设 provider 流在首个 delta 后挂起（with_hold_after_first）、live 总线
+  已交付该 delta 且节流窗已过
+  当 LiveTurnFlusher 执行回合中刷盘
+  那么 已闭合块（prompt、turn 头）回合结束前已在盘；开放的 text 块不
+  中途落盘为碎片行（155 修订：一次块一行，块内文件不增长）；
+  释放挂起完成回合后尾部补齐，全部数据行 seq 唯一无缺口、投影文本与
+  返回列表一致（streaming tail）
+
+场景: 尾部补齐跳过已落盘前缀
+  测试:
+    过滤: test_flusher_tail_skips_already_landed_prefix
+    层级: 单元
+  假设 中途窗口已落 seq 1..=2、返回列表覆盖 seq 1..=4
+  当 flush_tail 以游标过滤后落盘
+  那么 仅 seq 3..=4 落盘（四碎片终态两行、无重复行）；对全落盘列表
+  再次 flush_tail 为无操作（游标推进后幂等）
+
+场景: Lagged 间隙驻留而非封死（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_gap_parks_instead_of_sealing
+    层级: 单元
+  假设 seq 1..=5 已落盘（游标=5）、接收端 lag 跨过 6..=30 后 31..=35 到达
+  当 后续事件 push 进 flusher 且完成臂以返回列表补尾
+  那么 越隙事件驻留 skipped（pending 不并入、游标停在 5 不跳 35）；
+  尾部谓词自返回列表整批落盘 6..=35（间隙自愈、投影合并为单行、
+  全 30 碎片内容完整）
+
+场景: 挂断臂排空残留而非终局视图
+  测试:
+    过滤: test_flusher_hangup_drains_residue_not_last_events
+    层级: 单元
+  假设 回合进行中挂断（drop(run)）、flusher 持 pending=[2,3] 与
+  skipped=[31]（last_events 为空或陈旧）
+  当 挂断臂执行残留排空
+  那么 落盘源是 pending+skipped 按 seq 排序去重（[2,3,31]）且排空
+  一次性完成（二次排空为空）；生产代码挂断臂内无 last_events() 调用
+
+场景: 失败降级与重试退避
+  测试:
+    过滤: test_flusher_failed_attempt_degrades_with_backoff
+    层级: 单元
+  假设 一次中途刷盘尝试失败（如 ENOSPC 窗口）
+  当 settle 提交失败结果
+  那么 该回合中途刷盘整体降级（due() 恒假、无逐 tick 重试风暴）、
+  失败批前插回 pending（在途期间新 push 的事件按 seq 序排其后）、
+  完成臂尾部仍自返回列表全量补齐
+
+场景: 跨窗口思考块落盘单行（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_closed_batch_keeps_reasoning_block_whole_across_windows
+    层级: 单元
+  假设 一个 reasoning 块跨节流窗流式（窗口 1 内无闭合事件）
+  当 窗口 1 取批（块驻留）且窗口 2 前闭合事件到达
+  那么 窗口 1 取批为空（开放块驻留 pending）；闭合批携带整块与闭合事件、
+  投影为单行 reasoning_text（块不按窗口切片）
+
+场景: 开放块跨任意窗口驻留到闭合
+  测试:
+    过滤: test_flusher_open_run_holds_until_closing_event
+    层级: 单元
+  假设 一个 text 块持续流式
+  当 连续多个窗口检查（块未闭合）
+  那么 每次取批均为空（开放块无条件驻留、文件不增长）；闭合 usage 帧
+  到达后整块单行落盘（块 + closer 同批、投影恰一行 assistant_text）
+
+场景: 完成优先结构守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_loop_struct_prefers_completion_over_shutdown
+    层级: 守卫
+  假设 crates/shadow-cli/src/interactive.rs 生产段回合循环源码
+  当 扫描回合 select 与挂断臂
+  那么 select 声明 biased; 且 run future 为首位分支（同轮就绪完成臂
+  确定性胜出）；挂断臂经 drain_residue() 排空且无 last_events() 调用
+
+场景: flush lane 单飞派发（在途未回报不派新批）
+  测试:
+    过滤: test_flush_lane_single_flight_skips_when_busy
+    层级: 单元
+  假设 FlushLane 单槽（oneshot 完成口）已有一条在途刷盘
+  当 查询 busy 并在在途未回报时尝试派发
+  那么 busy 为真、本窗跳过且在途批不被 detach；完成口报告 (批,成败)
+  配对正确且观察后 busy 复假；发送端死亡（Closed）报告失败
+
+场景: resync 重入副本在结算时清偿（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_settle_purges_resync_overlapped_batch
+    层级: 单元
+  假设 批次 1..=5 已取走且写盘在途、接收端 Lagged 后 resync_from 以未
+  结算 cursor 把 1..=6 灌回 pending
+  当 settle 提交在途批成功且 cursor 推进至 5
+  那么 pending 仅剩 6（1..=5 重入副本被清偿）；下一窗取批仅含 6..=7、
+  不含任何不大于 cursor 的事件（已落盘行不二次追加）
+
+场景: 取批落盘前缀过滤兜底
+  测试:
+    过滤: test_flusher_take_batch_drops_landed_prefix
+    层级: 单元
+  假设 pending 中混有不大于游标的事件（如 3..=4 已落盘、5..=6 未落盘）
+  当 take_batch 取批
+  那么 已落盘的 3..=4 被丢弃、出批仅含 5..=6（兜底保证任何重入路径都
+  不能二次追加已落盘行）
+
+场景: 收尾臂等待在途写回报再过滤（critical）
+  标签: critical
+  测试:
+    过滤: test_settle_waiting_waits_out_inflight_before_tail
+    层级: 单元
+  假设 批次 1..=5 已取走并派发、完成口尚未回报（写盘在途）
+  当 try-observe settle 观察不到回报（cursor 仍为 0）、随后 settle_waiting
+  等待完成口回报成功
+  那么 cursor 推进至 5 且 pending 无不大于 5 的 seq（尾谓词按真实盘面
+  过滤，在途批不再被尾写二次追加）；lane 复归空闲
+
+场景: 失败臂重入副本排序去重
+  测试:
+    过滤: test_settle_failure_dedups_resync_overlap_copies
+    层级: 单元
+  假设 批次 1..=5 已取走且写盘失败、resync 把 1..=6 灌回 pending（副本
+  位于前插批之后、重复不相邻）
+  当 settle 提交走失败臂排序去重
+  那么 pending 恰含 1..=6 各一份且按 seq 升序、cursor 仍为 0、回合
+  degraded（裸 dedup_by_key 留双副本的形态不再出现）
+
+场景: 空批取批重窗节流
+  测试:
+    过滤: test_empty_take_rearms_throttle_window
+    层级: 单元
+  假设 pending 仅含一条未闭合 TextDelta（整块开放 run）、节流窗 500ms
+  当 窗到取批为空并 rearm_after_empty_take 重置节流锚
+  那么 同一时刻 due 为假、一个窗后 due 复真（开放块期 take_batch 全量
+  扫描维持每窗一次，不随 ticker 每 tick 重扫）
+
+场景: 写边界计数推进结构守卫
+  测试:
+    过滤: test_store_write_boundary_advances_count_before_sync_structural
+    层级: 守卫
+  假设 crates/shadow-rollout/src/store.rs 生产段 append_batch 函数体
+  当 扫描 write_all / counts.insert / sync_all 的相对位置
+  那么 计数插入位于 write_all 之后、sync_all 容忍检查之前（write 已落
+  字节即推进，重试永不重复已写行）
+
+场景: 半截回合尾部重建良构
+  测试:
+    过滤: test_reconstruct_unterminated_turn_tail_is_well_formed
+    层级: 单元
+  假设 会话文件以 UserPrompt + TurnStarted + ToolCall + 流式文本结尾、
+  无终态事件（崩溃/挂断留下的半截回合形态）
+  当 resume 后 reconstruct_messages 重建消息
+  那么 重建为 [user, assistant(流式部分文本)] 两消息（角色交替合法）、
+  未解析 ToolCall 被 064 过滤清除、部分文本作为 assistant 自身内容重放

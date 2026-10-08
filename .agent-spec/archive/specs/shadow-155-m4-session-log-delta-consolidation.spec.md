@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-155-m4-session-log-delta-consolidation"
 inherits: project
-tags: [m4, review-fix, protocol, rollout, cli, tui]
+tags: [m4, review-fix, protocol, rollout, cli, tui, done]
 depends:
   - shadow-137-m4-reasoning-persistence
   - shadow-149-m4-tui-live-event-bus

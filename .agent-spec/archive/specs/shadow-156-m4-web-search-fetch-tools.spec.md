@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-156-m4-web-search-fetch-tools"
 inherits: project
-tags: [m4, feature, tools, config, sanitize]
+tags: [m4, feature, tools, config, sanitize, done]
 depends:
   - shadow-006-tool-system
   - shadow-033-prompt-injection-defense

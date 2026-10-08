@@ -195,3 +195,134 @@ AGENTS.md/CLAUDE.md 指令体系的长寿命行为真相库（M2 手工迁移，
   假设 链上一文档不可读、其余可读
   当 装配 project-context 层
   那么 可读文档照常注入、失败文档携诊断跳过（层不再整体为空）
+
+<!-- 来源: shadow-159-m4-agents-md-auto-load-wiring -->
+### Rule: auto-load — 三层自动加载
+
+场景: 项目根 AGENTS.md 自动进入系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_project_agents_md_loaded_into_system_prompt
+    层级: 集成
+  假设 临时项目树根含含特征句的 AGENTS.md 且项目受信
+  当 run 入口装配会话
+  那么 系统提示词含该特征句且带 Project 层来源路径标记块
+
+场景: 多层并存按层序全量在场
+  测试:
+    过滤: test_three_tiers_all_present_in_order
+    层级: 集成
+  假设 全局、项目根、cwd 工作区三处各有内容可辨的指令文件
+  当 装配会话
+  那么 三段标记块按 Global → Project → Workspace 序全部出现在系统提示词
+
+场景: cwd 子目录模块级文件加载
+  测试:
+    过滤: test_workspace_subdir_agents_md_loaded
+    层级: 集成
+  当 在仓库子目录启动会话且该子目录含 .shadow/AGENTS.md
+  那么 该文档以 Workspace 层标记块在场（cwd 到 git root 逐级发现生效）
+
+场景: 不可信项目零读取
+  测试:
+    过滤: test_untrusted_project_zero_instruction_read
+    层级: 集成
+  假设 项目树含指令文件但信任门未放行
+  当 装配会话
+  那么 系统提示词无任何项目指令段落（零读取零注入）
+
+场景: 同目录 AGENTS.md 优先于 CLAUDE.md
+  测试:
+    过滤: test_agents_md_supersedes_sibling_claude_md
+    层级: 单元
+  当 同目录同时存在两文件且内容各异
+  那么 仅 AGENTS.md 内容被收集、CLAUDE.md 不产生第二份段落
+
+场景: @import 展开与越界拒绝随接线生效
+  测试:
+    过滤: test_import_expansion_and_escape_rejection_wired
+    层级: 单元
+  当 指令文件分别引用合法相对文档与越出根的文档
+  那么 前者展开内联、后者返回分类错误且装配失败信息可辨
+
+场景: 符号链接越界文档被拒且根内链接存活
+  测试:
+    过滤: test_symlinked_doc_escape_rejected
+    层级: 单元
+  当 落盘项目链上的指令文档是指向树外文件的符号链接而另一链接指向根内文件
+  那么 前者返回 DocEscape 点名解析路径、后者内容正常进入注入前缀
+
+场景: 家目录不可判定时链照常加载零全局读取
+  测试:
+    过滤: test_without_global_discovery_skips_only_global
+    层级: 单元
+  当 loader 以 without_global 构造且落盘存在形似全局目录的文件
+  那么 链上文档正常收集且全局段缺席
+
+场景: 小写同名文件不冒名不压制
+  测试:
+    过滤: test_lowercase_sibling_never_matches_selector
+    层级: 单元
+  当 落盘目录内存在小写 agents.md 与 CLAUDE.md
+  那么 小写文件不入集且 CLAUDE.md 正常收集（大小写不敏感文件系统同判）
+
+场景: 非 git 目录祖先链注入
+  测试:
+    过滤: test_non_git_ancestors_injected
+    层级: 集成
+  当 无 git 标记的祖先目录 AGENTS.md 落盘且 cwd 在其更深子目录
+  那么 祖先文档以 Project 层标记块在场（fs 根回退为明文行为）
+
+场景: 无全局目录装配保持基线加链
+  测试:
+    过滤: test_no_global_dir_assembly_keeps_chain
+    层级: 集成
+  当 共享装配助手收到 None 全局目录参数
+  那么 系统提示词含链上文档且无任何 global 标记块、基线完整在场
+
+<!-- 来源: shadow-159-m4-agents-md-auto-load-wiring -->
+### Rule: cache-linkage — fingerprint 与守卫
+
+场景: fingerprint 变化触发系统提示词重建
+  测试:
+    过滤: test_fingerprint_change_triggers_rebuild
+    层级: 单元
+  当 两次 discover 之间修改指令文件
+  那么 fingerprint 变化且重建路径以新内容重组系统提示词（诊断记录可见变更）
+
+场景: 超帽单文档拒绝
+  测试:
+    过滤: test_oversized_instruction_doc_rejected
+    层级: 单元
+  当 单个指令文件展开后超过 256KiB 帽
+  那么 discover 返回分类错误且错误信息点名该文件路径
+
+场景: 巨型原始文件读取前拒绝
+  测试:
+    过滤: test_raw_oversize_rejected_before_read
+    层级: 单元
+  当 落盘原始文件字节超帽但展开后远小于帽（重 frontmatter 形态）
+  那么 仍按 Oversized 拒绝且 size 为原始字节数（读取未发生语义）
+
+场景: 链聚合超预算拒绝
+  测试:
+    过滤: test_chain_aggregate_cap_rejected
+    层级: 单元
+  当 多份各自低于单文档帽的落盘文档合计超过 1MiB 链帽
+  那么 discover 返回 ChainOversized 点名总量与限额、闭边界合计可过
+
+场景: 同层两级文件注入序
+  测试:
+    过滤: test_same_tier_docs_ordered_root_to_cwd
+    层级: 集成
+  假设 项目根与其子目录各含一份 Project 层指令文件且内容可辨
+  当 装配会话
+  那么 根文件标记块出现在子目录文件之前（近者靠后显著）
+
+场景: 装配单点结构守卫
+  测试:
+    过滤: test_single_discovery_assembly_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码
+  当 扫描 InstructionLoader 使用形态
+  那么 生产 discover 调用仅存在于共享装配助手一处（三入口不得各自私接）

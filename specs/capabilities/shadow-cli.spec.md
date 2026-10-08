@@ -1708,3 +1708,1680 @@ CLI 模式与工程骨架的长寿命行为真相库（M2 手工迁移，由 001
   假设 PTY harness 注入 bracketed paste 中文整词
   当 读取下一稳定帧
   那么 屏幕提示行含整词全部字形且回车提交路径正常
+
+<!-- 来源: shadow-158-m4-default-system-prompt-baseline -->
+### Rule: baseline-composition — 组合单源与层序
+
+场景: 无任何配置时基线在场（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_baseline_present_without_config
+    层级: 单元
+  当 以空配置层调用 compose_system_prompt
+  那么 输出含身份段与工具纪律段且非空（agent 不再以空系统提示词运行）
+
+场景: 组合层序钉死（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_layer_order_fixed
+    层级: 单元
+  当 四层样料齐备时组合
+  那么 输出顺序为 基线 → 配置指令 → AGENTS.md 层 → 记忆层 → 工作目录尾注
+
+场景: 字节稳定
+  测试:
+    过滤: test_compose_deterministic_bytes
+    层级: 单元
+  当 以同批次样料重复组合两次
+  那么 两次输出逐字节相等
+
+场景: 动态工具表注入
+  测试:
+    过滤: test_compose_embeds_registry_tool_names
+    层级: 单元
+  当 以内建注册表构建 layers 组合
+  那么 全部内建工具名出现在 tools 段
+
+场景: 工具清单为名字加一行用法对
+  测试:
+    过滤: test_compose_tools_listing_paired_with_usage
+    层级: 单元
+  当 以内建注册表组合并检查 tools 段行形状
+  那么 每个工具呈现为 `- {name}: {用法首句}` 行且不存在裸名逗号清单形态
+  （用法行来源 ToolDefinition.description 首句、超 120 字符截断加省略号）
+
+场景: 环境尾注双行含冻结日期
+  测试:
+    过滤: test_compose_env_tail_cwd_and_date_lines
+    层级: 单元
+  当 组合系统提示词并检查尾注
+  那么 尾注含 Current working directory 与 Today's date 两行、日期为
+  YYYY-MM-DD 粒度（无时分秒）、同会话重复组合日期行逐字节不变
+
+场景: 尾注日期随会话快照为本地日历日（2026-09-26 新增）
+  测试:
+    过滤: test_prompt_date_rides_session_snapshot
+    层级: 单元
+  当 以携带已知日期的 `SessionPromptContext` 快照组合、再以另一日期的快照
+  重建组合
+  那么 尾注日期行逐字节等于快照携带值（组合器只读快照不重取；快照日期=
+  装配时本地日历日，`ContextManager` 的 UTC 时间戳面不动——两日期源分离）
+
+场景: 环境块渲染于内容层与尾注之间
+  测试:
+    过滤: test_compose_environment_block_between_layers_and_tail
+    层级: 单元
+  当 以 Some(EnvironmentInfo) 层组合并检查输出结构
+  那么 输出含 # Environment 段（cwd/git/platform/OS Version 四行）、
+  段位于内容层之后尾注之前、None 时整块缺席、同事实重复组合逐字节相等
+
+场景: 环境收集器事实正确
+  测试:
+    过滤: test_collect_reports_platform_and_git
+    层级: 单元
+  当 在 git 工作区内以仓库深层路径收集环境事实
+  那么 platform 等于编译期 OS 常量、is_git_repository 为真（向上链找到
+  .git）、os_version 有值（测试平台可探测）；worktree 指针文件形态
+  同识别（test_worktree_pointer_file_counts_as_repo）；相对路径 cwd
+  归一为绝对路径后探测（test_collect_relative_cwd_normalized，空路径段
+  按进程 cwd 解析的错位禁绝）
+
+场景: 会话内冻结重建复用快照
+  测试:
+    过滤: test_environment_frozen_across_prompt_rebuild
+    层级: 集成
+  当 会话装配完成后 AGENTS.md fingerprint 重建触发重组合
+  那么 环境块字节与首装配逐字节相同（重建复用快照不重收集——盘上
+  .git 变化不中途翻转块内字段）
+
+场景: git root 探测单源
+  测试:
+    过滤: test_git_root_probe_single_source_structural
+    层级: 守卫
+  假设 shadow-skills 与 shadow-instructions 生产段源码
+  当 扫描 .git 向上链探测形态
+  那么 两 crate 无私有 walk-up 副本（探测统一经 shadow-protocol
+  git_repository_root 引用，三副本收敛为一份）
+
+场景: 快照纪律不变量
+  测试:
+    过滤: test_prefix_layers_snapshot_no_mid_session_reload
+    层级: 集成
+  假设 会话装配完成后磁盘上的 AGENTS.md/记忆索引/skills 清单被修改
+  当 不重建前缀继续驱动后续回合
+  那么 已装配会话的组合输出逐字节不变（盘上变化不回灌，下会话生效）
+
+场景: 基线静态编译守卫
+  测试:
+    过滤: test_baseline_markdown_compiled_in_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码与其 markdown 资产
+  当 扫描基线加载方式
+  那么 存在 include_str 形式的 markdown 引用且该文件含九节章节标题——
+  顶层六节（# Shadow / ## Harness / ## Available tools / ## Working
+  principles / ## Final answer / ## Instruction precedence）与工作原则
+  下执行审慎小节（### Executing actions with care），静态断言清单同步
+  （新增两节纳入回归保护，运行时拼串形态不存在）
+
+场景: 基线能力句不枚举工具名（2026-09-26 新增）
+  测试:
+    过滤: test_baseline_capabilities_no_tool_enumeration
+    层级: 单元
+  当 解析基线 markdown 资产的 Capabilities 节
+  那么 不含工具名手写枚举（read, ls, grep 形态清单不存在）、含指下方
+  Available tools 清单的指引句、保留 web_fetch 恒可用与 web_search 条件
+  在场句（与 {{TOOLS}} 单源零漂移）
+
+场景: 全部提示资产卫生守卫（2026-09-26 新增）
+  测试:
+    过滤: test_assets_cjk_emoji_free_structural
+    层级: 守卫
+  假设 prompt/assets/ 下全部 markdown 资产（七份）
+  当 逐份扫描 CJK 字符与 emoji 码点
+  那么 全部为零（卫生守卫从 minimal 单份扩到全量，人眼面收编为常驻守卫）
+
+场景: CJK 守卫对多行字面量有牙（2026-09-26 新增）
+  测试:
+    过滤: test_cjk_guard_detects_multiline_literal_violations
+    层级: 守卫
+  当 合成 `\` 续行多行字符串字面量、CJK 位于第 2 行起的样料过提取器
+  那么 该 CJK 被标红（in_string 状态跨行延续，不逐行重置——续行逃逸形态禁绝）
+
+场景: CJK 守卫扫 raw string 体且前缀限于标识符边界（2026-09-26 复审新增）
+  测试:
+    过滤: test_cjk_guard_scans_raw_string_bodies_and_prefix_boundary
+    层级: 守卫
+  当 合成 `r#"中文"#` 形态常量与标识符尾字符 `r` 紧邻普通字面量的样料过提取器
+  那么 raw string 体内的 CJK 被标红（体即字面量文本，丢弃即盲区），
+  `xor"…"` 形态不作 raw 前缀处理、其后普通字面量照常扫描
+
+场景: PromptLayers 无 Default 派生（2026-09-26 新增）
+  测试:
+    过滤: test_prompt_layers_no_default_derive_structural
+    层级: 守卫
+  当 扫描 PromptLayers 定义形态
+  那么 无 Default 派生（epoch 日期/空 cwd 的静默默认形态禁绝，构造全字段
+  显式）
+
+场景: 空层缺省不产生空段
+  测试:
+    过滤: test_compose_empty_layers_omit_sections
+    层级: 单元
+  当 任一层样料为空字符串时组合
+  那么 对应段落整体缺席且无空标题空行残留
+
+场景: 纯空白层连同标记缺席（2026-09-26 复审新增）
+  测试:
+    过滤: test_compose_whitespace_only_layer_omitted
+    层级: 单元
+  当 层样料仅含空白字符（空格/换行/制表）时组合
+  那么 该层连同其标记对整体缺席（空缺判定读卫生变换后文本——
+  标记包裹的空段形态禁绝）
+
+场景: 层内容卫生变换保真（2026-09-26 修订）
+  测试:
+    过滤: test_compose_layer_text_hygiene_fidelity
+    层级: 单元
+  当 层样料含 CRLF 换行、超长行、ASCII 尖括号与不可见字符时组合
+  那么 CRLF 与超长行逐字节保真、尖括号中和为全角、不可见字符剥离、
+  组合层序不受影响（保真语义=结构保真+变换幂等，非逐字节透传）
+
+场景: 层标记不可伪造与层尾归一（2026-09-26 新增）
+  测试:
+    过滤: test_compose_layer_markers_cannot_be_forged
+    层级: 单元
+  当 层样料携带伪造文本 `</project-context>`、`<system-reminder>` 与
+  `# Environment` 段形态内容时组合
+  那么 各层标记对恰出现一对（内容中的仿冒标记被中和为全角）、harness
+  环境段结构不被伪造、闭合标记前无 producer 尾随换行残留空行
+
+场景: 优先级声明在基线内
+  测试:
+    过滤: test_baseline_contains_instruction_precedence
+    层级: 单元
+  当 解析基线 markdown 内容
+  那么 含 系统 > 用户 > 项目指令文件 > 记忆 的优先级声明句
+
+<!-- 来源: shadow-158-m4-default-system-prompt-baseline -->
+### Rule: search-tools-hints — 检测工具环境条目
+
+场景: 检测命中按实际程序名提示（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_search_tools_lists_detected_names
+    层级: 单元
+  当 环境层 `EnvironmentInfo` 携带探测命中 fd 与 rg 的 `tool_hints` 组合系统提示词
+  那么 环境块含 Search tools 条目行、含 fd 替代 find 与 rg 替代 grep（`ToolHint` 行）
+
+场景: 族内别名 canonical 优先
+  测试:
+    过滤: test_search_tools_alias_canonical_first
+    层级: 单元
+  当 `detect_tool_hints` 探测 fd 与 fdfind 同在场
+  那么 条目只出现 fd 且 fdfind 不进提示词文本
+
+场景: 仅别名命中按别名提示
+  测试:
+    过滤: test_search_tools_alias_only_detected_name
+    层级: 单元
+  当 fd 缺席而 fdfind 命中、rg 缺席而 ripgrep 命中
+  那么 条目提示 fdfind 替代 find 与 ripgrep 替代 grep
+
+场景: 未检测族不提示
+  测试:
+    过滤: test_search_tools_undetected_family_omitted
+    层级: 单元
+  当 仅 fd 命中而 rg 族全缺席
+  那么 条目只含 fd 替代 find 且全文无 rg 与 ripgrep 字样
+
+场景: 零检测整行缺席
+  测试:
+    过滤: test_search_tools_entry_absent_when_none_detected
+    层级: 单元
+  当 两族全部未命中且环境层 `tool_hints` 为空时组合
+  那么 环境块不含 Search tools 条目行且无空行残留
+
+场景: 条目在环境块内
+  测试:
+    过滤: test_compose_search_tools_entry_inside_environment_block
+    层级: 单元
+  当 环境层携带检测命中时组合
+  那么 Search tools 条目行位于 # Environment 块内 Current working directory
+  尾注之前（无第二标题）
+
+场景: 探测子进程平台单源与缺席语义
+  测试:
+    过滤: test_search_tools_system_probe_platform_binary
+    层级: 单元
+  假设 测试平台存在系统自带探测命令
+  当 生产 `detect_tool_hints` 对平台必然存在的命令与确定不存在的命令名逐一探测
+  那么 unix 以 which windows 以 where 承载、存在命令命中且不存在命令按未
+  检测到处理（不造假值）
+
+场景: 会话内冻结不重检测
+  测试:
+    过滤: test_search_tools_frozen_across_prompt_rebuild
+    层级: 集成
+  当 会话装配完成后 AGENTS.md fingerprint 重建触发重组合
+  那么 Search tools 条目行字节与首装配逐字节相同（随环境层冻结快照不重探测）
+
+场景: 基线反向指引修订双原则并存
+  测试:
+    过滤: test_baseline_shell_search_guidance_reconciled
+    层级: 单元
+  当 解析基线 markdown 资产
+  那么 Available tools 节保留内置工具优先原则且含 shell 搜索遵循环境块
+  Search tools 条目的指引、不再含「以 grep 工具替代 rg/find」的单向矛盾句
+
+<!-- 来源: shadow-158-m4-default-system-prompt-baseline -->
+### Rule: entry-wiring — 三入口同点装配
+
+场景: run 入口携带基线（critical）
+  标签: critical
+  测试:
+    过滤: test_run_entry_seeds_default_prompt
+    层级: 集成
+  当 以空配置驱动一次 run 会话装配
+  那么 agent 系统提示词含基线身份段
+
+场景: interactive 入口携带基线
+  测试:
+    过滤: test_interactive_entry_seeds_default_prompt
+    层级: 集成
+  当 interactive 装配路径以空配置建 loop
+  那么 agent 系统提示词含基线身份段
+
+场景: rpc 入口携带基线
+  测试:
+    过滤: test_rpc_entry_seeds_default_prompt
+    层级: 集成
+  当 rpc 装配路径以空配置建 loop
+  那么 agent 系统提示词含基线身份段
+
+场景: 配置指令叠加于基线之后
+  测试:
+    过滤: test_config_instructions_appended_after_baseline
+    层级: 集成
+  当 配置含 project instructions 时装配
+  那么 该指令文本出现在基线之后而非替换基线
+
+场景: 不可信项目的配置指令被剥离
+  测试:
+    过滤: test_untrusted_config_instructions_stripped_in_compose
+    层级: 集成
+  假设 项目不受信且其层携带指令文本
+  当 走装配路径组合系统提示词
+  那么 该文本被拒绝进入输出且基线仍在（既有信任门控在新装配路径保持，
+  组合结果与不可信层缺席时逐字节相等）
+
+场景: 分隔标记与占位符形状
+  测试:
+    过滤: test_compose_markers_and_tools_placeholder_shape
+    层级: 单元
+  当 四层齐备时组合并检查输出结构
+  那么  各层标记对成对出现且空层整体缺席、tools 段占位符已被
+  工具清单替换、尾注恰为一行工作目录
+
+场景: 首个请求 wire 内基线在场（critical）
+  标签: critical
+  测试:
+    过滤: test_first_request_system_field_starts_with_baseline
+    层级: 集成
+  当 ScriptedProvider 捕获空配置会话的首个请求体
+  那么 system 字段以基线资产全文开头且含替换后的工具清单（端到端证据，
+  不止内存断言）
+
+场景: 基线资产与编译副本一致守卫
+  测试:
+    过滤: test_baseline_asset_matches_compiled_copy_structural
+    层级: 守卫
+  当 对比 specs/assets 与 crate 内两份基线文件字节
+  那么 完全一致（防资产漂移）
+
+场景: 装配时序在播种之前
+  测试:
+    过滤: test_compose_assembly_before_prompt_seeding
+    层级: 集成
+  当 三入口装配完成后驱动首个回合
+  那么 首个请求的系统提示词即含基线（组合先于播种，143/147 时序不变）
+
+场景: 绕过组合的结构守卫
+  测试:
+    过滤: test_no_bare_set_system_prompt_assembly_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码
+  当 扫描系统提示词启动装配形态
+  那么 set_system_prompt 的生产调用仅来自组合装配路径（裸字符串直设的启动
+  形态不存在）
+
+场景: interactive/rpc 入口文件装配时序结构守卫
+  测试:
+    过滤: test_interactive_entry_seeds_default_prompt
+    层级: 守卫
+  假设 interactive.rs 与 rpc.rs 生产段源码
+  当 扫描 apply_session_limits 与 apply_project_instructions 两调用的字节位置
+  那么 limits 先于 prompt 装配（对调即红——窗口重建会丢弃早播的 prompt，
+  时序回归不可静默通过）
+
+场景: 首句边界不切缩写与小数与前导点
+  测试:
+    过滤: test_first_sentence_abbreviation_boundary
+    层级: 单元
+  当 描述含 e.g./vs./1.5/.NET 与真终结点（末位或空白+大写次词）多形态样料
+  那么 缩写/小数/前导点保持完整、真终结点处截断（朴素首 `.` 切被禁绝）
+    （2026-10-05 批2修订：首句扫描复杂度 O(n) 约束入约（第三方复审 prompt NF-1）
+    ——边界判定在一次 `char_indices()` 遍历内增量维护字节偏移，
+    逐终结符 `chars().take(idx)` 前缀求和的 O(n²) 形状退役；
+    外部 MCP 超长描述（16MiB 上限）不得拖停装配；正常长度描述输出字节不变）
+
+场景: 首句边界不切序号列表（2026-09-26 新增，同日复审收敛列表模式）
+  测试:
+    过滤: test_first_sentence_numbered_list_boundary
+    层级: 单元
+  当 描述为 `1. Fetch the URL. 2. Parse it.` 形态的序号列表样料
+  那么 首句不切成 `1.`（描述以「N.」开头进入列表模式，模式内序号句点不作
+  句尾判定），非列表模式的数字句点照常终结（`Scales to 10.`、`step 3.`
+  照常截断），真终结点照常截断
+
+场景: 空工具清单拒绝组合
+  测试:
+    过滤: test_compose_rejects_empty_tool_listing
+    层级: 单元
+  当 以空 names/descriptions 调用 compose_system_prompt
+  那么 返回错误点名空清单（tools 段坍缩成空行是错装配非退化态）
+
+场景: 清单剥离裸回车
+  测试:
+    过滤: test_listing_strips_bare_cr_from_usage
+    层级: 单元
+  当 描述含 CRLF 行尾
+  那么 清单行内不出现裸 \r 且首句形态保持（外部 CRLF 描述不污染提示词）
+
+场景: 外部工具描述单行化与中和（2026-09-26 新增）
+  测试:
+    过滤: test_listing_external_description_single_line_neutralized
+    层级: 单元
+  当 描述含换行、伪 `## Instruction precedence` 标题与 `<system-reminder>`
+  标签形态文本（MCP server payload 常见注入形态）时渲染清单
+  那么 每工具恰一行（换行压成空格）、清单全文无 ASCII 尖括号、伪标题不成活
+  （`<`/`>` 已中和为全角）
+
+场景: 空白折叠单源（2026-09-26 复审新增）
+  测试:
+    过滤: test_collapse_whitespace_single_line
+    层级: 单元
+  当 清单渲染面折叠外部描述中的换行/回车/制表与连续空白
+  那么 每个空白游程压成单空格（单源 `shadow_sanitize::collapse_whitespace`，
+  工作区不再新增第五份手写折叠副本）
+
+场景: 工具清单 50 行帽（2026-09-26 新增）
+  测试:
+    过滤: test_compose_tool_listing_cap_at_fifty_lines
+    层级: 单元
+  当 注册 51 件工具并组合
+  那么 清单恰 50 行并出截断提示行（与 skills/agents 帽同族，前缀不无界膨胀）
+
+场景: 注册表对收集器同序单源
+  测试:
+    过滤: test_registry_tool_pairs_matches_registry_order
+    层级: 单元
+  当 经 registry_tool_pairs 收集内建注册表（含 156 追加的 web 表）
+  那么 (name, description) 对与注册表插入序逐项一致且描述非空
+
+场景: SDK harness 携带基线
+  测试:
+    过滤: test_sdk_harness_seeds_default_prompt
+    层级: 单元
+  当 以 AgentHarness::new 构造会话
+  那么 系统提示词含基线身份段与展开的工具清单（SDK 面不再以空系统提示词运行）
+
+场景: SDK harness 基线过窗口重建存活
+  测试:
+    过滤: test_sdk_harness_prompt_survives_window_rebuild
+    层级: 单元
+  当 以 AgentHarness::new_with_limits 构造会话
+  那么 组合时序在 with_context_window 重建之后（limits 构造同样携带基线，
+  143/147 时序在 SDK 面同构）
+
+场景: SDK 覆盖优先与空覆盖拒绝
+  测试:
+    过滤: test_sdk_harness_override_wins_and_empty_rejected
+    层级: 单元
+  当 embedder 以非空提示词调用 override_system_prompt 后再以空串调用
+  那么 非空覆盖替换基线（唯一覆盖路径经 toolset_changed_rebuild）、
+  空串返回操作错误（空系统提示词是 158 禁绝的形态）
+
+场景: SDK 空注册表 panic 错因指对失败面（2026-09-26 新增）
+  测试:
+    过滤: test_sdk_harness_empty_registry_panic_names_empty_listing
+    层级: 单元
+  当 以空工具注册表构造 AgentHarness
+  那么 构造期 panic 且消息点名空工具清单不可组合（错因文案不再是 marker
+  断言文案——指错失败面的 expect 禁绝；签名不动，doc 标注 Panics）
+
+场景: 可信指令代码片段不被全角化（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_trusted_sanitize_preserves_code_angle_brackets
+    层级: 单元
+  当 含 `Vec<String>`、`<div>`、`a < b` 的层文本过组合器咽喉点
+  那么 ASCII 尖括号原样保留（仅权威标签族被逃逸）
+
+场景: 权威标签仍被逃逸（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_trusted_sanitize_escapes_authoritative_tags
+    层级: 单元
+  当 层文本含 `<system-reminder>`、`</project-context>` 仿冒形
+  那么 权威标签族被 delimiter 逃逸（伪造面禁绝承诺在收窄后保持）
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: auto-extract — 回合末自动沉淀
+场景: 回合完成自动产出记忆（critical；2026-09-23 修订改钉 CC 真形）
+  标签: critical
+  测试:
+    过滤: test_quiet_turn_end_auto_extracts_memory
+    层级: 集成
+  当 脚本化驱动一回合含用户纠错内容并以纯文本收场
+  那么 抽取代理被派生并在记忆目录产出主题文件且 MEMORY.md 追加索引行
+
+场景: 工具回合完成同样计入节奏（2026-09-23 修订新增，CC 3731.js:157-163 真形）
+  测试:
+    过滤: test_tool_turn_counts_toward_extraction
+    层级: 集成
+  当 驱动一个含工具调用的回合正常收场（用户 prose 在场）
+  那么 该回合计入节奏并照常派生抽取（安静回合限制退役——重度工具会话
+  中途即沉淀，非只在退出 drain）
+
+场景: 无 prose 回合跳过派生（2026-09-23 修订新增，CC prose 门）
+  测试:
+    过滤: test_no_prose_turn_skips_extraction
+    层级: 集成
+  当 距上次派生以来没有任何 ≥3 词的用户 prose 时到达派生点
+  那么 本次跳过且节奏不前进（CC-exact：门不过不累计）、后续 prose 回合
+  恢复正常派生
+
+场景: 非交互面自动臂默认关（2026-09-23 修订新增，用户定夺）
+  测试:
+    过滤: test_noninteractive_auto_extract_off_by_default
+    层级: 集成
+  当 run / rpc / serve 面驱动合格回合且 auto_extract_noninteractive 缺省
+  那么 回合末提取与 dream 尝试两臂均零派生；配置置 true 后同形回合照常
+  派生（交互面不受该键影响）
+
+场景: 周期键生效（critical）
+  标签: critical
+  测试:
+    过滤: test_extract_every_n_turns_respected
+    层级: 集成
+  当 extract_every_n_turns 设为 3 并连续驱动三个合格回合
+  那么 第 1、2 回合后零派生、第 3 回合后恰一次派生
+
+场景: 总开关关闭零派生
+  测试:
+    过滤: test_auto_extract_disabled_zero_writes
+    层级: 集成
+  当 auto_extract=false 时驱动多个合格回合
+  那么 记忆目录零新增文件零派生记录
+
+场景: 子代理不派生抽取
+  测试:
+    过滤: test_subagent_turns_do_not_spawn_extraction
+    层级: 集成
+  当 task 子代理完成其回合
+  那么 主会话之外无任何抽取派生发生
+
+场景: 主对话已写记忆则跳过
+  测试:
+    过滤: test_main_agent_memory_write_skips_extraction
+    层级: 单元
+  当 写目标命中 store.dir 的回合到达自身派生点
+  那么 该回合消费旗标跳过自身派生并清零节奏（CC 游标语义：跳过发生在
+  写回合自己的尝试点，不推迟到后续回合）、下一个合格回合照常派生
+  并且 两步各自断言（写回合跳过零派生/下一回合派生落盘）
+
+场景: 抽取代理越界写被拒绝
+  测试:
+    过滤: test_extractor_out_of_dir_write_denied
+    层级: 单元
+  当 抽取代理请求写项目源码文件
+  那么 请求被直接拒绝且诊断留痕、bash 写形请求（输出重定向/越界 rm）
+  同样全拒
+
+场景: bash 只读管线放行（2026-09-23 修订新增，CC tool filter 同构）
+  测试:
+    过滤: test_child_shell_readonly_pipeline_allowed
+    层级: 单元
+  当 子代理 bash 请求 `ls`、`grep -rn x dir/ | tail -50` 等只读管线
+  那么 门判定 Allow（逐段白名单、管道分段校验）
+
+场景: bash 写形与写旗标拒绝（2026-09-23 修订新增）
+  测试:
+    过滤: test_child_shell_write_shapes_denied
+    层级: 单元
+  当 子代理 bash 请求输出重定向、`rm` 越界或非 .md 目标、递归删除、
+  find -exec/-delete、sort -o、命令替换等形态
+  那么 门判定 Deny 且诊断留痕
+
+场景: bash rm 限 store 内 .md 放行（2026-09-23 修订新增，CC isRmCommand 同构）
+  测试:
+    过滤: test_child_bash_rm_store_md_allowed
+    层级: 单元
+  当 子代理 bash 请求删除 store 目录内 `.md` 文件（绝对路径、无通配、
+  无递归旗标）
+  那么 门判定 Allow；PowerShell Remove-Item 合法形态同判（Windows 同源）
+
+场景: bash 白名单参数逃逸拒绝（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_child_shell_write_shapes_denied
+    层级: 单元
+  当 子代理 bash 请求携带写/执行参数的白名单命令（`rg --pre`、
+  `sort -oFILE`、`sort --output=`、`sort --compress-program=`、
+  `find -fls`、`find -fprint0`、`tree -o` 等形态）
+  那么 门判定 Deny 且诊断留痕（参数过滤与命令白名单同层）
+
+场景: 会话切换重接记忆面（2026-09-24 评审修订新增）
+  测试:
+    过滤: test_session_switch_rewire_retargets_sink_and_gate
+    层级: 单元
+  当 /clear、/compact fork 或 /resume 切换会话后回合末记忆臂触发
+  那么 生命周期/横幅事件落新会话文件、旧会话零追加，会话计数门排除
+  新会话（切换点 rewire 收口生效）
+
+场景: 抽取子代理继承父沙箱且 store 豁免
+  测试:
+    过滤: test_extraction_child_inherits_parent_sandbox_with_store_exempt
+    层级: 单元
+  假设 父会话配置了沙箱边界（拒绝一切路径的记录型桩）
+  当 子代理路径经 StoreExemptSandbox 检查 store 内与 store 外各一路径
+  那么 store 内路径豁免放行且父门零记录、store 外路径委托父门被拒
+
+场景: drain 返回累积的拒绝诊断
+  测试:
+    过滤: test_drain_surfaces_accumulated_denials
+    层级: 集成
+  当 fire-and-forget 抽取的唯一次工具调用为越界写随后进程退出
+  那么 drain 返回值逐字携带该条拒绝记录（诊断上浮承诺兑现）
+
+场景: 含空格的 store 路径正常过门
+  测试:
+    过滤: test_gate_allows_store_path_containing_spaces
+    层级: 单元
+  当 store 目录路径含空格且门评估 store 内写目标
+  那么 split_once 全余串语义下解析目标完整、判定为 Allow
+
+场景: 进行中合并与退出 drain
+  测试:
+    过滤: test_inflight_coalesce_and_exit_drain
+    层级: 集成
+  当 抽取未完成时连续两个回合收场随后进程退出
+  那么 尾随段被暂存并在退出前 drain 内执行、超时上限生效、零孤儿任务
+
+场景: 提取完成即 settle（2026-09-23 修订新增，R-2）
+  测试:
+    过滤: test_extraction_run_settles_fork_writes
+    层级: 集成
+  假设 提取 fork 手写了敌对索引行与坏 frontmatter 主题文件
+  当 fork 停止
+  那么 索引由存活条目重建（手写行永不信任）、坏文件保留不索引、
+  保留诊断进 drain 诊断 trail
+
+场景: 提取 settle 诊断进 drain 面（2026-09-23 修订新增；同日二次修订重钉选择器）
+  测试:
+    过滤: test_extraction_run_settles_fork_writes
+    层级: 集成
+  当 drain 返回会话累计诊断
+  那么 settle 保留诊断真实进 trail（本场景的选择器自己产生一条 settle
+  诊断并断言其到达；门拒绝面的呈现由既有 denial 场景单独钉死）
+
+场景: 提取 settle 不重写主题文件（2026-09-23 二次修订新增，IndexOnly）
+  测试:
+    过滤: test_extraction_settle_leaves_topic_files_untouched
+    层级: 集成
+  假设 一主题文件携带未知 frontmatter 键与手写排版
+  当 提取 fork 空手停止并执行 settle
+  那么 文件逐字节不变（不规范化重写）
+  并且 解析成功的主题仍获得重建索引行且无 settle 诊断
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: config-keys — 配置族与守卫
+场景: 提示词资产与编译副本一致守卫
+  测试:
+    过滤: test_extract_prompt_asset_matches_compiled_structural
+    层级: 守卫
+  当 对比 specs/assets 与 crate 内两份抽取提示词字节
+  那么 完全一致且含三类占位符标记（防资产漂移）
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: index-recall — 索引常驻与消费
+场景: 记忆索引进入系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_memory_index_injected_into_system_prompt
+    层级: 集成
+  假设 预置记忆目录含 MEMORY.md 两行索引与对应两个主题文件
+  当 装配会话
+  那么 系统提示词记忆层含该两行索引与首行绝对目录路径
+
+场景: 空目录缺省零段落与会话内快照稳定
+  测试:
+    过滤: test_memory_layer_absent_and_snapshot_stable
+    层级: 单元
+  当 无记忆目录时装配后修改磁盘索引
+  那么 空目录时记忆段整体缺席且已注入会话的组合输出保持逐字节不变
+
+场景: 索引行文件真实可达
+  测试:
+    过滤: test_index_lines_point_to_readable_files
+    层级: 单元
+  当 解析预置索引每一行相对路径（以记忆层首行目录为基准）
+  那么 全部行命中真实文件（read 消费闭环无死链）
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: injection-hygiene — 注入卫生三面（2026-09-23 修订新增，MEM-2/R-3）
+场景: 索引层注入清洗
+  测试:
+    过滤: test_memory_layer_sanitizes_index_injection
+    层级: 单元
+  假设 索引含伪造闭合标签与不可见字符的敌对行
+  当 `memory_layer_with_truncation` 渲染 `<memory>` 层
+  那么 ASCII 角度括号全部中性化、不可见字符剔除、hooks 正文原样存活
+
+场景: 提取清单注入清洗
+  测试:
+    过滤: test_extraction_manifest_sanitized
+    层级: 单元
+  假设 主题文件 frontmatter 描述含敌对标签形
+  当 `manifest` 拼装提取 fork 提示词清单
+  那么 敌对形中性化（文件名与 frontmatter 同块过筛）
+
+场景: 召回正文注入清洗
+  测试:
+    过滤: test_recall_injection_body_sanitized
+    层级: 集成
+  假设 被选主题文件正文含伪造标签形与不可见字符
+  当 召回注入体组装（帽后清洗）
+  那么 注入体不含敌对标签形与不可见字符、正文可读部分存活
+
+场景: 召回块头 stem 注入清洗（2026-09-23 二次修订新增）
+  测试:
+    过滤: test_recall_injection_stem_sanitized
+    层级: 集成
+  假设 一个文件名含标签形与不可见字符的主题文件（此类名字过 `.md` 扫描
+  过滤器；闭合标签因含路径分隔符在文件名中不可构造，开放标签可）
+  当 选择器按 raw stem 选中它且注入体组装
+  那么 块头 stem、事件 payload 与 surfaced 过滤同用清洗后形态
+  （同一渲染形三处一致，不因清洗引入重复注入）、正文可读部分存活
+  （自有 reminder 包裹文本不受影响）
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: memory-quality — 抽取质量与主代理素养（2026-09-02 修订新增）
+场景: 抽取提示词四件套对齐 CC（critical）
+  标签: critical
+  测试:
+    过滤: test_extract_prompt_types_have_four_guidance_parts
+    层级: 守卫
+  当 解析编译副本提示词的类型学段
+  那么 user/feedback/project/reference 四类型各含 description、
+  when_to_save、body_structure 指导与正反例，且 explicit-save gate 与
+  feedback 双向记录条目在场
+
+场景: 主代理记忆素养段注入
+  测试:
+    过滤: test_main_agent_memory_literacy_section_injected
+    层级: 集成
+  当 装配受信项目会话
+  那么 系统提示词含记忆素养段（两步保存、explicit-save gate、drift caveat、
+  plan/task/memory 分工）
+
+场景: 提取提示词空手契约行（2026-09-23 修订新增，CC 3713.js 同句）
+  测试:
+    过滤: test_extract_prompt_nothing_to_save_line
+    层级: 守卫
+  当 扫描编译副本提取提示词
+  那么 含「Nothing to save」空手契约句（两副本守卫随迁覆盖）
+
+场景: 提取产物横幅事件（2026-09-23 修订新增，CC memory_saved 同构）
+  测试:
+    过滤: test_extraction_saved_banner_emitted
+    层级: 集成
+  假设 sink 已接线且提取 fork 写了主题文件
+  当 fork 停止
+  那么 sink 收到 MemorySaved 事件（verb=saved、topics 与落盘一致）；
+  零产出时零横幅事件
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
+场景: 多词查询触发预取并注入命中主题
+  测试:
+    过滤: test_multiword_query_prefetch_injects_relevant_topics
+    层级: 集成
+  当 用户消息为多词且小模型选择器返回主题文件清单
+  那么 被选主题全文经类型化事件注入本回合
+
+场景: 零等待消费
+  测试:
+    过滤: test_prefetch_never_blocks_turn
+    层级: 集成
+  当 预取在回合结束前未结算
+  那么 回合正常完成且该回合零注入（不阻塞、不等待）
+
+场景: 单词查询零预取
+  测试:
+    过滤: test_single_word_query_skips_prefetch
+    层级: 单元
+  当 用户消息为单词（无空白）
+  那么 预取不派生
+
+场景: 同会话已注入主题去重与字节预算帽
+  测试:
+    过滤: test_prefetch_dedup_and_byte_budget
+    层级: 单元
+  当 同一主题已在本会话注入且累计注入字节超帽
+  那么 已注入主题不再重复入选、超帽回合零注入
+
+场景: 选择器空返零注入
+  测试:
+    过滤: test_selector_empty_return_injects_nothing
+    层级: 单元
+  当 小模型选择器返回空清单（不确定即不选）
+  那么 零注入发生
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: index-truncation-warning — 读时截断检测（2026-09-02 修订新增）
+场景: 超行帽读时截断并注入 WARNING（critical）
+  标签: critical
+  测试:
+    过滤: test_index_over_line_cap_truncated_with_warning
+    层级: 单元
+  当 MEMORY.md 超 200 行时装配记忆层
+  那么 注入内容仅含前 200 行且尾部 WARNING 行指明被丢弃行数
+
+场景: 超字节帽在换行边界截断
+  测试:
+    过滤: test_index_over_byte_cap_cut_at_newline
+    层级: 单元
+  当 MEMORY.md 超 25KiB（长行形态）时装配记忆层
+  那么 注入内容在最后一个换行处截断且 WARNING 行指明字节帽触发
+
+<!-- 来源: shadow-160-m4-memory-recall-wiring -->
+### Rule: recall-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
+场景: 单文件 200 行 / 4KiB 截断与分型标注（critical）
+  标签: critical
+  测试:
+    过滤: test_recall_topic_body_truncated_at_4kib_with_note
+    层级: 单元
+  假设 store 内一个主题文件正文超过 200 行或 4096 字节
+  （2026-09-03 二次修订：测试须分别覆盖行帽与字节帽两触发面）
+  当 预取选中并组装注入体
+  那么 正文先按 200 行截再按 4096 字节在字符边界截（CC
+  MAX_MEMORY_LINES/MAX_MEMORY_BYTES 同值同序）且尾部截断标注在场——
+  标注按触发帽分型（字节帽 "4096 byte limit" / 仅行帽 "first 200 lines"，
+  CC readMemoriesForSurfacing 文案语义）、指明用 read 工具看全文、
+  多字节字符不因截断损坏
+
+场景: 会话帽 60KiB 且帽前查（critical）
+  标签: critical
+  测试:
+    过滤: test_recall_session_cap_60kib_checked_before_prefetch
+    层级: 单元
+  假设 会话累计注入字节已达 60KiB
+  当 用户提交多词提示
+  那么 预取不派生（帽前查，CC 2485 同位）、零注入、零 selector 调用
+
+场景: 计数源扫活上下文——resume 承接与 compact 重置
+  测试:
+    过滤: test_recall_surfaced_state_scanned_from_live_context
+    层级: 单元
+  当 agent 消息列表含 K 条 recall 注入体（resume 重建或本会话产生）且
+  其中旧注入已被 compact 移出上下文
+  那么 surfaced 集与累计字节恰为当前上下文内注入体的扫描值
+  （Mutex 累积态退役——resume 后不重复注入、compact 后计数重置）；
+  注入体正文内 `- x` 形态的普通 bullet 零解析为 surfaced stem（只认
+  块头 stem 清单区，2026-09-03 二次修订）且含 K 个块头的注入消息
+  整消息字节只计一次（非每 stem 累加）
+
+场景: 选择器回贴精确匹配与格式归一化兜底
+  测试:
+    过滤: test_recall_selector_exact_stem_match
+    层级: 单元
+  假设 store 内同时存在 auth.md 与 auth-cache.md 且选择器回复仅列 auth-cache
+  当 解析回复回贴主题文件
+  那么 auth.md 不被误选（子串 contains 退役）；`1. auth-cache.md` /
+  `- auth-cache` / 反引号包围 / markdown 链接等常见模型格式形态经归一化
+  后同样整行命中合法 stem 而回贴（静默零选择退役，2026-09-03 二次修订）
+  并且归一化兜底绝不把未列出的 stem 子串形态解成命中
+
+场景: 选择器子代理继承会话事实与超时分层
+  测试:
+    过滤: test_recall_selector_inherits_session_cwd_and_boundary
+    层级: 单元
+  假设 会话 cwd 与进程 cwd 不同且 ChildBoundary 带窗口/超时
+  当 派生选择器子代理
+  那么 子代理 ToolContext.cwd 为会话 cwd、context_window 与 max_output_tokens
+  传入子代理、turn_timeout 经 with_turn_timeout 作子代理回合预算
+  （`let _ = boundary` 形态退役）；per-call 工具超时取 recaller per-call
+  facts.timeout——卡住的工具调用按 per-call 超时收场而非挂满会话整回合
+  墙钟（2026-09-03 二次修订超时分层）
+
+场景: 选择器子代理继承父沙箱（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_recall_selector_context_inherits_parent_sandbox
+    层级: 单元
+  假设 父会话配置了沙箱边界（拒绝一切路径的记录型桩）
+  当 选择器子代理路径经 StoreExemptSandbox 检查 store 内与 store 外各一路径
+  那么 store 内路径豁免放行、store 外路径委托父门被拒（与抽取子代理同形）
+
+场景: surfaced 扫描不被正文横线伪造（2026-10-05 批3b修订新增）
+  测试:
+    过滤: test_surfaced_scan_ignores_body_hrule_forge
+    层级: 单元
+  当 注入体正文含「`- deploy-steps` 紧跟 markdown 横线 `---`」
+  那么 该行不进 surfaced 集且真主题 deploy-steps 不被抑制
+
+<!-- 来源: shadow-161-m4-mcp-production-wiring -->
+### Rule: config-wiring — 配置与装配
+
+场景: stdio server 配置进注册表（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_stdio_server_tools_registered
+    层级: 集成
+  假设 配置一个指向 shadow-mcp-mock 的 stdio server 且 mock 提供 demo 工具
+  当 三入口任一完成 registry 组装
+  那么 mock 的工具以库内既定命名出现在注册表且 definitions 可枚举
+
+场景: 双形态配置校验
+  测试:
+    过滤: test_mcp_server_config_two_forms_validated
+    层级: 单元
+  当 分别构造 command 形 / url 形 / 两类混写形
+  那么 前两者解析为对应传输目标，混写形返回分类错误
+
+场景: env 抵达子进程（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_stdio_env_reaches_child_process
+    层级: 集成
+  假设 stdio server 声明 env 数组且 mock 以 --echo-env 回显自身环境
+  当 装配后通过注册表调用该工具
+  那么 工具输出含声明的 NAME=VALUE 对（传播断点=161 评审排除的 P-01 同形态）
+
+场景: 名字冲突跳过留警告
+  测试:
+    过滤: test_mcp_name_collision_surfaces_warning
+    层级: 集成
+  当 server 广播与在册工具同名的工具（077 守卫拒替换）
+  那么 注册表保持在册工具不动、装配返回一条 protocol 类警告列名被跳过工具
+
+场景: 展示面凭证脱敏
+  测试:
+    过滤: test_mcp_env_credentials_redacted_in_display
+    层级: 单元
+  当 env 数组携带 SENSITIVE_KEYS 全词命中的 KEY=VALUE 元素且用户查看生效配置
+  那么 展示输出中该元素整体替换为 redaction 标记、非敏感元素原样、
+  解析产物（子进程取值）不脱敏、清单外名字（含敏感词但非全词）不过度匹配
+
+场景: 单 server 失败降级
+  测试:
+    过滤: test_mcp_single_server_failure_degrades
+    层级: 集成
+  当 配置两个 server 且其一命令不存在
+  那么 该 server 启动警告含名称与错误类、另一 server 工具照常注册、
+  会话正常建立
+
+场景: 未配置零开销
+  测试:
+    过滤: test_mcp_absent_config_zero_surface
+    层级: 单元
+  当 无任何 [mcp.servers] 配置时组装
+  那么 零连接零注册且注册表与现状逐字节一致
+
+场景: 形态诊断精确点名
+  测试:
+    过滤: test_mcp_servers_section_not_a_table_rejects
+    层级: 单元
+  当 section 为标量 / remote 形段携带 args 或 env 键 / remote 形段携带 command 键
+  那么 三者均为分类错误：标量错误点名 section 不虚构 form 键、
+  args/env 错误点名 server 与 stdio 形冲突、command 错误点名 command 与 url 两形
+
+<!-- 来源: shadow-161-m4-mcp-production-wiring -->
+### Rule: call-path — 调用与安全分级
+
+场景: 不可信 server 输出边界清洗（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_untrusted_output_sanitized_boundary
+    层级: 集成
+  假设 trusted=false 的 mock 工具回显指令样式文本
+  当 通过注册表调用该工具
+  那么 输出经数据边界标注进入 ToolOutput（033 单源）
+
+场景: trusted 输出在编排器边界仍被包裹（2026-09-27 新增）
+  测试:
+    包: shadow-mcp
+    过滤: test_trusted_mcp_output_still_boundary_wrapped
+    层级: 集成
+  假设 trusted=true 的 MCP 工具返回任意文本
+  当 该结果经编排器 external_output 咽喉点
+  那么 进入模型上下文的形态仍以数据边界包裹开头（无归因前缀）
+
+场景: connect_timeout 封顶 HTTP 单请求（2026-09-27 新增）
+  测试:
+    过滤: test_post_json_timeout_follows_connect_timeout
+    层级: 集成
+  假设 一个对 POST 只收不回的本地 server 且 connect_timeout 配置为亚秒值
+  当 该 server 的工具被调用
+  那么 请求在 connect_timeout 量级内失败（非 30s 固定上限）
+  并且 错误文本含超时描述
+
+场景: 调用走既有审批管线
+  测试:
+    过滤: test_mcp_tool_call_permission_gated
+    层级: 集成
+  当 permissions.mode 为 ask 时模型调用 MCP 工具
+  那么 该调用进入既有审批门而非旁路直执
+
+场景: 连接超时分类
+  测试:
+    过滤: test_mcp_connect_timeout_classified
+    层级: 单元
+  当 连接等待超过 connect_timeout_secs 仍无握手响应
+  那么 按超时类降级路径处理、启动警告留诊断且会话照常建立
+<!-- lint-ack: external-io-error-strength — 已用本地 TcpListener 桩回放真实边界，非 mock-only -->
+
+<!-- 来源: shadow-161-m4-mcp-production-wiring -->
+### Rule: orphan-closure — 暗坑排除守卫
+
+场景: 孤儿复扫归零守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_register_has_production_caller_structural
+    层级: 守卫
+  假设 全 workspace 非 tests 文件源码
+  当 扫描 register_mcp_tools 与 McpClient 的生产引用
+  那么 在 cli/core 生产段存在真实调用点（P-01 排除标准第二条机械化）
+
+场景: 真机端到端
+  测试:
+    过滤: test_mcp_end_to_end_tool_invocation
+    层级: 集成
+  当 会话中模型调用已注册的 mock 工具
+  那么 mock 收到调用并返回结果、结果进入会话事件流（tools/list 与 call 全链）
+
+<!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
+### Rule: flags-gate — 开关载体复活
+
+场景: flag 关闭时 lua 工具缺席（critical）
+  标签: critical
+  测试:
+    过滤: test_lua_tool_absent_when_flag_off
+    层级: 集成
+  当 experimental_lua=false 或 lua.enabled=false 时组装注册表
+  那么 零 lua 工具注册且解释器零加载
+
+场景: flag 开启全链注册
+  测试:
+    过滤: test_lua_tool_registered_via_flags_and_config
+    层级: 集成
+  当 双条件满足且用户目录含合法工具脚本
+  那么 脚本工具以声明名出现在注册表并可被调用返回脚本产物
+
+场景: FlagState 生产消费守卫
+  测试:
+    过滤: test_flag_state_has_production_consumer_structural
+    层级: 守卫
+  当 扫描 FlagState 外部生产引用
+  那么 cli 生产段存在装配消费点（P-06 排除机械化）；
+    ZERO_CALLER_ALLOWLIST 不新增 164 豁免条目（三库全有真实生产调用者，
+    豁免清单零改动即证明）
+
+<!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
+### Rule: agents-registry — 自定义代理接入
+
+场景: 项目 agent 定义进 TaskTool 可用集（critical）
+  标签: critical
+  测试:
+    过滤: test_project_agent_definition_reaches_task_tool
+    层级: 集成
+  假设 .shadow/agents/ 含合法定义 md
+  当 组装会话并列出 task 可派发的 spec 集
+  那么 该定义以声明名在场且描述来自 frontmatter
+
+场景: 非法 lua 脚本被拒绝注册
+  测试:
+    过滤: test_invalid_lua_script_rejected_at_load
+    层级: 单元
+  当 用户目录含语法错误的工具脚本
+  那么 该脚本被拒绝注册并警告点名文件、合法脚本不受影响
+
+场景: 同名冲突内建优先
+  测试:
+    过滤: test_builtin_agent_spec_wins_conflict
+    层级: 单元
+  当 自定义定义与内建 spec 同名
+  那么 内建保留、自定义被忽略并启动警告
+
+场景: 非法定义单条降级
+  测试:
+    过滤: test_invalid_agent_definition_skipped_with_warning
+    层级: 集成
+  当 目录混含合法与缺字段定义
+  那么 合法者照常注册、非法者警告点名文件路径
+
+<!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
+### Rule: agents-visibility — 模型可见面（评审修订）
+
+场景: agents 清单层渲染 spec 集含派发指引（critical）
+  标签: critical
+  测试:
+    过滤: test_agents_listing_layer_lists_specs_with_guidance
+    层级: 单元
+  当 待展示清单含若干名称与描述条目
+  那么 渲染逐行清单+task 派发指引+尖括号中性化；空清单输出空层
+
+场景: 组合提示词携带 available_agents 层
+  测试:
+    过滤: test_compose_includes_available_agents_layer
+    层级: 单元
+  当 agents 层非空
+  那么 <available_agents> 标记层出现在组合输出；空层整段缺席
+
+场景: 清单读自 runtime 单一真源（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_listing_layer_renders_runtime_specs
+    层级: 集成
+  当 以带 description 的自定义 spec 装配 loop
+  那么 清单层同时含内建与自定义条目及派发指引（=可派发表）
+
+场景: agents 清单截断文案点名 agents（2026-09-26 新增）
+  测试:
+    过滤: test_agents_listing_truncation_note_names_agents
+    层级: 单元
+  当 agents 清单超过 50 行帽渲染
+  那么 截断提示为 agents 语义文案（skills 字样的借用文案禁绝）
+
+场景: 空描述条目省略分隔符（2026-09-26 新增）
+  测试:
+    过滤: test_agents_listing_omits_separator_for_empty_description
+    层级: 单元
+  当 清单条目描述为空串渲染
+  那么 该行为裸 `- name` 形态（无尾随 `: ` 分隔符残留），非空条目保持
+  `- name: description` 形态
+
+场景: 非法形态 lua 工具名拒绝注册并出诊断（2026-09-26 复审新增）
+  测试:
+    过滤: test_lua_invalid_tool_name_rejected_with_diagnostic
+    层级: 单元
+  假设 脚本以违反 `[A-Za-z0-9_-]{1,64}` 的名字调用 `shadow.register_tool`
+  （同脚本另一合法名工具照常注册）
+  当 目录工具装载执行
+  那么 非法名工具不入注册表（wire 工具表与提示词清单不出现该名），
+  诊断点名被拒工具与原因；合法名工具照常注册
+
+场景: 不受信项目 agents 定义零加载
+  测试:
+    过滤: test_untrusted_project_agent_definitions_not_loaded
+    层级: 集成
+  当 trusted=false 发现 specs
+  那么 项目层贡献零 spec；trusted=true 同目录定义照常桥接
+
+场景: 过期旗标覆写具名诊断（目录拒绝的种子不静默）
+  测试:
+    过滤: test_from_overrides_report_names_refused_seeds
+    层级: 单元
+  当 目录拒绝的覆写种子（未知名/过期旗标）进入构建
+  那么 构建成功且返回具名诊断、该旗标保持默认值
+
+场景: 脚本 hooks/commands 注册具名诊断与 terminal 收集，装载是阻塞工作经阻塞池
+  测试:
+    过滤: test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected
+    层级: 集成
+  当 装载声明了 hook 与 command、且装载期产生 terminal 写出的脚本
+  那么 register_user_tools 注册被存即弃但诊断点名数量；terminal 文本进
+    诊断不进 stdout（装载工作经阻塞池执行，不钉 runtime worker）
+
+<!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
+### Rule: global-lua-entry — 全局 lua 入口（第三轮修订）
+
+场景: 全局脚本以 Global tier 注册且特权模块可达（critical）
+  标签: critical
+  测试:
+    过滤: test_global_lua_script_registers_with_global_tier
+    层级: 集成
+  假设 HOME 下 .shadow/lua/ 含注册工具的合法脚本、双闸全开
+  当 组装注册表（项目目录为空目录）
+  那么 全局脚本工具以声明名注册在案且 shadow.process 在场（Global tier
+    特权面可达）
+
+场景: 项目脚本覆盖全局同名工具并留痕
+  测试:
+    过滤: test_project_tool_overrides_global_same_name_with_warning
+    层级: 集成
+  假设 全局与项目脚本注册同名工具
+  当 双闸全开且项目受信组装注册表
+  那么 项目版本胜出（描述为项目侧声明）、stderr 警告点名全局被覆盖
+
+场景: 全局层装载不受项目信任门控
+  测试:
+    过滤: test_global_lua_loads_without_project_trust
+    层级: 集成
+  假设 全局目录含合法脚本、双闸全开、项目不受信
+  当 组装注册表
+  那么 全局脚本工具照常注册（信任门只作用于项目层）
+
+场景: 全局层零开销红线与项目层同构
+  测试:
+    过滤: test_global_lua_gate_off_loads_nothing
+    层级: 集成
+  当 双闸任一关闭时组装注册表
+  那么 全局目录零扫描零注册（与项目层同一零开销红线）
+
+<!-- 来源: shadow-164-m4-lua-agents-flags-extension-wiring -->
+### Rule: closure-guards — 暗坑排除守卫
+
+场景: lua 注册孤儿归零守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_register_lua_tools_has_production_caller_structural
+    层级: 守卫
+  当 扫描 register_lua_tools 外部生产引用
+  那么 cli/core 生产段存在真实调用点
+
+场景: agents 加载孤儿归零守卫
+  测试:
+    过滤: test_agent_loader_has_production_caller_structural
+    层级: 守卫
+  当 扫描 AgentLoader::load 外部生产引用
+  那么 cli 生产段存在真实调用点（P-04/P-05 排除机械化）
+
+<!-- 来源: shadow-165-m4-audit-production-entry -->
+### Rule: serve-auto — 自动落盘入口
+
+场景: serve 回合产生脱敏审计（critical）
+  标签: critical
+  测试:
+    过滤: test_serve_turn_appends_audit_records
+    层级: 集成
+  当 serve 会话完成一个含工具调用的回合且 audit_enabled=true
+  那么 审计文件新增记录、凭证形状字段为 redacted 标记而非原文
+
+场景: 落盘失败不伤会话
+  测试:
+    过滤: test_audit_write_failure_warns_only
+    层级: 集成
+  当 审计目标目录被置为不可写后驱动回合
+  那么 启动警告一条且回合与 WS 响应完全不受影响
+
+场景: 开关关闭零写入
+  测试:
+    过滤: test_audit_disabled_zero_files
+    层级: 集成
+  当 audit_enabled=false 时驱动 serve 回合
+  那么 审计目录零新增文件
+
+<!-- 来源: shadow-165-m4-audit-production-entry -->
+### Rule: export-cli — 导出命令入口
+
+场景: 导出既有会话（critical）
+  标签: critical
+  测试:
+    过滤: test_audit_export_command_writes_file
+    层级: 集成
+  当 对一份预置会话执行 audit 导出命令并指定输出路径
+  那么 文件生成、头行齐全、敏感形状全部脱敏（与 serve 路径同源投影）
+    （2026-10-05 批2修订：导出文件权限与 serve 面对齐——目录 0700、文件 0600
+    （第三方复审 AU-3：旧实现 create_dir_all/fs::write 默认 0755/0644，审计导出
+    经 umask 落成组可读，与 031 私密语义矛盾），配 mode 断言测试）
+
+场景: 导出文件模式显式校验
+  测试:
+    过滤: test_audit_export_file_output_shape
+    层级: 单元
+  当 分别指定 --out 路径与省略该参数执行导出
+  那么 前者写指定文件后者落默认目录，两者均产生含头行的完整审计文件
+
+场景: 缺参会话分类报错
+  测试:
+    过滤: test_audit_export_missing_session_classified
+    层级: 单元
+  当 导出不存在与会话 id
+  那么 返回分类错误并列出可用会话提示，不产生空文件
+
+<!-- 来源: shadow-165-m4-audit-production-entry -->
+### Rule: closure-guards-165 — 暗坑排除守卫
+
+场景: 投影消费孤儿归零守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_audit_log_has_production_consumer_structural
+    层级: 守卫
+  当 扫描 AuditLog/AuditRecord 外部生产引用
+  那么 server/cli 生产段存在真实调用点（P-07 排除机械化）
+
+场景: 双入口同源守卫
+  测试:
+    过滤: test_two_entries_share_single_projection_structural
+    层级: 守卫
+  当 对比两入口的投影调用形态
+  那么 均经 shadow-audit 公开 API 单点，无第二套脱敏实现
+
+<!-- 来源: shadow-165-m4-audit-production-entry -->
+### Rule: review-hardening — 评审修复轮守卫（2026-08-29）
+
+场景: 头行归属日志自身
+  测试:
+    过滤: test_with_header_writes_header_before_first_record
+    层级: 单元
+  当 with_header 预装头行后追加记录
+  那么 头行先于记录落盘、全文件仅一处头行且逐行换行终结
+
+场景: 外部删除后头行自愈
+  测试:
+    过滤: test_header_re_armed_after_external_removal
+    层级: 单元
+  当 审计文件在会话中被外部分删后继续追加
+  那么 文件被重建且新文件以头行开头（记录不得落入无头文件）
+
+场景: 导出字节面换行终结
+  测试:
+    过滤: test_export_bytes_newline_terminated
+    层级: 单元
+  当 export_bytes 组装导出行
+  那么 输出以换行终结（与 serve writeln! 字节形状一致）
+
+场景: 结构守卫钉头行单源词汇
+  测试:
+    过滤: test_audit_log_has_production_consumer_structural
+    层级: 守卫
+  当 扫描 driver 生产段
+  那么 头行来自 AuditLog::with_header 且无 needs_header 逐回合探测
+
+<!-- 来源: shadow-166-m4-orphan-hangup-hardening -->
+### Rule: orphan-selfheal — 孤儿自愈
+
+场景: owner 被强杀后 shadow 自愈退出（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_hangup_exits_idle_tui
+    层级: 集成
+  当 以既有夹具拉起 script+shadow 并确认 shadow 二进制本体已被观测（子树
+  精确匹配，script 自身不算数）后才 SIGKILL script
+  那么 shadow 在 5s 内退出且后代子树无残留（真实咬合，测试耗时不再为毫秒级）
+
+场景: 扫描器只认真实可执行名
+  测试:
+    过滤: test_group_scanner_rejects_argv_spoof
+    层级: 单元
+  当 对 argv[0] 伪装成二进制路径的诱饵样本与真 shadow 样本分别匹配
+  那么 仅 comm 为 shadow 的样本命中（argv 伪装与 -qec 内嵌路径一并失明）
+
+场景: 扫描器按后代子树限定
+  测试:
+    过滤: test_group_scanner_subtree_scope
+    层级: 单元
+  当 对 ppid 树构造根外实例与 setpgrp 孙进程两类样本
+  那么 仅子树内的孙进程命中、根外同名实例不命中（setpgrp 可达+无关实例排除）
+
+场景: 卡死形态不烧核
+  测试:
+    过滤: test_orphan_owner_kill_no_cpu_burn_structural
+    层级: 守卫
+  假设 crates/shadow-cli/src/interactive.rs 生产段源码
+  当 扫描读取器循环体与看门狗线程体
+  那么 存在唯一 fd_link_broken 谓词定义且快路径与看门狗两处调用均在其体内、
+  独立看门狗线程含 300ms 扫描与超时强退（P-15 两形态机械化）
+
+<!-- 来源: shadow-166-m4-orphan-hangup-hardening -->
+### Rule: teardown-completeness — 组杀完备
+
+场景: ChildGuard 收割 setpgrp 孙进程
+  测试:
+    过滤: test_childguard_reaps_setpgrp_grandchild
+    层级: 集成
+  当 拉起 script+shadow 并观测到 shadow 本体后不经手工杀直接 Drop 夹具
+  那么 后代子树在 5s 内清空（组杀+逐 pid 补杀，零泄漏）
+
+<!-- 来源: shadow-166-m4-orphan-hangup-hardening -->
+### Rule: no-regression — 既有语义保持
+
+场景: 活会话长跑无误伤
+  测试:
+    过滤: test_pty_live_session_survives_watchdog_window
+    层级: 集成
+  当 正常会话空闲超过看门狗三个扫描周期
+  那么 shadow 本体存活且未产生任何退出路径（nlink==1 零误报；断言对象为
+  shadow 进程而非夹具壳）
+
+场景: 优雅挂断旧路径保持
+  测试:
+    过滤: test_pty_quit_exits_without_stray_input
+    层级: 集成
+  当 q 正常退出会话
+  那么 无进程残留且 stderr 无 panic（145/146 语义不回退）
+
+场景: headless 零开销守卫
+  测试:
+    过滤: test_no_watchdog_outside_tui_structural
+    层级: 守卫
+  当 read_dir 枚举 src/*.rs 全集并排除 interactive.rs 逐一扫描
+  那么 无看门狗符号残留且任何文件不可读即断言失败（清单漂移与静默缺省封死）
+
+<!-- 来源: shadow-169-m4-approval-dialog-reliability -->
+### Rule: park-driven-dialog — park 即弹决策即关
+
+场景: park 即弹（critical）
+  标签: critical
+  测试:
+    过滤: test_park_emits_opened_signal_with_dialog_data
+    层级: 单元
+  假设 ask 工具在回合内于 gate park
+  当 park 临界区执行
+  那么 通知通道收到 Opened 且弹窗数据 (kind, tool, text) 与 approve 三参数一致
+  并且 弹窗在下一帧渲染（不依赖 PermissionRequest 事件到达）
+
+场景: 决策即关（critical）
+  标签: critical
+  测试:
+    过滤: test_decision_closes_dialog_same_frame
+    层级: 单元
+  假设 弹窗开（slot 挂起）
+  当 y/n/a/Enter/Esc 决策送达
+  那么 oneshot 收到决策且 model.approval 同帧为 None
+  并且 不等待 PermissionGranted 事件
+
+场景: 一次按键必须生效（critical）
+  标签: critical
+  测试:
+    过滤: test_first_keypress_decides_immediately
+    层级: 单元
+  假设 审批视图开
+  当 首次裁决键（y 或 n/Esc/Enter）按下
+  那么 该键立即裁决并关闭视图
+  并且 第二次按键落回普通路由（无吞键窗口）
+
+场景: 无弹窗即无裁决路由
+  测试:
+    过滤: test_no_dialog_no_decision_routing
+    层级: 单元
+  假设 弹窗未开（slot 空）
+  当 y/n/Esc 到达
+  那么 approval_decision 返回 None 且键走普通路由（y/n 成为 prompt 编辑字符）
+
+场景: 跨 ask 无残留
+  测试:
+    过滤: test_second_ask_gets_fresh_dialog
+    层级: 单元
+  假设 ask1 已决策关闭
+  当 ask2 park
+  那么 弹窗以 ask2 数据重开且无 ask1 决策残留（无预决策队列）
+
+场景: subagent 的 ask 可见（critical）
+  标签: critical
+  测试:
+    过滤: test_shared_gate_park_emits_signal
+    层级: 单元
+  假设 task 子代理内的 bash 判 Ask 且子 loop event bus 无人订阅
+  当 其 park 到共享 DialogApprovalGate
+  那么 Opened 通知照发（弹窗出现，不依赖子 loop 事件）
+
+场景: resume 不复活死弹窗（失败路径）
+  测试:
+    过滤: test_resume_replay_does_not_open_dialog
+    层级: 单元
+  假设 旧会话尾部有 PermissionRequest 事件
+  当 resume 重放
+  那么 model.approval 不被事件设置（仅留痕 notice 折叠）
+
+场景: 迟到通知被 reset 清理（失败路径）
+  测试:
+    过滤: test_reset_drains_stale_signals
+    层级: 单元
+  假设 park 通知已入队但回合先死
+  当 新回合提交（reset）
+  那么 通知通道被 drain 且弹窗不开
+
+<!-- 来源: shadow-169-m4-approval-dialog-reliability -->
+### Rule: approval-view-replace — 底部模式替换与模式互斥
+
+场景: 审批视图替换输入区（critical）
+  标签: critical
+  测试:
+    过滤: test_approval_view_replaces_input_mode_exclusive
+    层级: 单元
+  假设 审批视图开
+  那么 prompt 编辑器挂起（文本冻结）且视图含命令（自动换行；超卡片内高时
+    保头+溢出标记，2026-09-29b）与三选项列表
+  当 决策后
+  那么 编辑器恢复且 prompt 文本与挂起前逐字节一致
+
+场景: 审批卡片闭合盒锚定运行状态行上方（2026-09-29 修订）
+  测试:
+    过滤: test_approval_pane_closed_box_above_activity_row
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 审批视图开
+  当 TestBackend 渲染
+  那么 审批卡片为四边闭合圆角盒、底边框行恰为运行状态行的上一行、
+    footer 状态栏全程可见（挂起的编辑器带仅剩上下分隔线为预期形态）
+
+场景: 长命令截断时决策块恒可见（2026-09-29b 评审修订）
+  测试:
+    过滤: test_approval_long_command_truncates_with_marker_options_visible
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 换行行数超过卡片内高的长命令触发审批视图
+  当 TestBackend 渲染
+  那么 选项列表与键位行完整可见、命令保留头部、
+    被截行数以显式溢出标记行呈现（不可见的行绝不静默持有按键）
+
+场景: 普通字符不进审批
+  测试:
+    过滤: test_plain_chars_ignored_while_approval_open
+    层级: 单元
+  假设 审批视图开
+  当 普通字符键（非 y/a/n/Enter/Esc/方向键/Ctrl-C）连发
+  那么 字符不落入 prompt 编辑器、不触发裁决、视图状态不变
+
+场景: 方向键与 Enter 确认
+  测试:
+    过滤: test_arrow_selection_and_enter_confirm
+    层级: 单元
+  假设 审批视图开且默认高亮第一项
+  当 ↓ 两次后 Enter
+  那么 高亮移到第三项且 Enter 裁决该项（n 拒绝）
+  并且 169 评审修复（2026-08-30 用户实测 finding）：高亮行唯一真源 =
+  Model.approval_selected（渲染源本身），两处决策点（空闲 + mid-turn）的
+  Navigate/Confirm 臂直接读写该字段，循环不得持有独立的 selection 副本
+  （副本会让内部行移动而窗格标记纹丝不动——用户实测 ↓↑ 无反应、Enter
+  裁决不可见行被识别为拒绝）；结构守卫
+  test_approval_highlight_lives_on_the_render_source 钉死无副本形态；
+  弹窗打开（Opened 通知臂）重置行号为 0（Yes）
+
+场景: 会话放行 a 键
+  测试:
+    过滤: test_session_allow_wires_policy_gate_approve
+    层级: 单元
+  假设 弹窗开且命令为 X
+  当 a 按下
+  那么 PolicyGate::approve(X) 被调用（allowlist 收录 X）且同前缀命令再评估为 Allow
+  并且 留痕行含 approved (session)
+
+场景: 决策留痕
+  测试:
+    过滤: test_decision_notice_inserted_immediately
+    层级: 单元
+  假设 弹窗开
+  当 y 决策
+  那么 时间线立即出现 approved notice（含 tool 与命令文本）
+  并且 notice 不等待 PermissionGranted 事件
+
+场景: Ctrl-C 只取消此请求（critical）
+  标签: critical
+  测试:
+    过滤: test_ctrl_c_cancels_request_not_turn
+    层级: 单元
+  假设 审批视图开
+  当 Ctrl-C 按下
+  那么 挂起者收 Deny、视图关闭、cancel flag 不置位（回合不被打断）
+
+<!-- 来源: shadow-169-m4-approval-dialog-reliability -->
+### Rule: gate-cleanup — 门收口与兜底
+
+场景: cancel 结算与弹窗清理
+  测试:
+    过滤: test_cancel_settles_and_closes_without_pre_decision
+    层级: 单元
+  假设 弹窗开且回合被外部取消
+  当 cancel_all_deny 执行
+  那么 挂起者收 Deny、弹窗关、无预决策注入
+
+场景: 未 park 的 ask 由 cancel flag 结算（失败路径）
+  测试:
+    过滤: test_cancel_flag_settles_unparked_ask
+    层级: 单元
+  假设 cancel 后存在已发事件未 park 的 ask
+  当 该 ask park
+  那么 approve_or_cancelled 轮询在 1 秒内结算 Deny
+
+场景: 回合完成兜底清弹窗（失败路径）
+  测试:
+    过滤: test_turn_completion_clears_stale_dialog
+    层级: 单元
+  假设 极端时序下弹窗在回合完成时仍开
+  当 run future 完成
+  那么 model.approval 被清（既有兜底保留）
+
+<!-- 来源: shadow-171-m4-skills-model-visibility -->
+### Rule: listing-inject — 清单注入与形态
+
+场景: 技能清单进入系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_skills_listing_injected_into_system_prompt
+    层级: 集成
+  假设 项目树含两个技能（特征 description 各异）且项目受信
+  当 装配会话
+  那么 系统提示词 skills 层含 `<available_skills>` 包裹的两行
+  `- {name}: {description} (load: {源路径})` 且层序在记忆层之后尾注之前
+
+场景: 消费指引随清单在场
+  测试:
+    过滤: test_skills_consumption_guidance_present
+    层级: 单元
+  当 清单非空时组合
+  那么 read 工具读取指引与相对路径解析指引两行紧随清单
+
+场景: 空清单整体缺席
+  测试:
+    过滤: test_empty_skills_layer_omitted
+    层级: 单元
+  当 无技能目录或技能全部 disable-model-invocation
+  那么 `<available_skills>` 标记与指引整体缺席且无空段残留
+
+场景: disable-model-invocation 过滤
+  测试:
+    过滤: test_disable_model_invocation_excluded
+    层级: 单元
+  假设 两技能其一 frontmatter 声明 disable-model-invocation: true
+  当 装配会话
+  那么 清单仅含另一技能且被禁用者名字不出现在系统提示词
+
+<!-- 来源: shadow-171-m4-skills-model-visibility -->
+### Rule: cap-and-snapshot — 帽与快照
+
+场景: 超帽截断带尾注
+  测试:
+    过滤: test_skill_listing_truncated_at_cap
+    层级: 单元
+  假设 55 个可注入技能
+  当 装配会话
+  那么 清单恰 50 行并尾注 `[skills listing truncated]`（5 个被截）
+
+场景: 会话中快照稳定
+  测试:
+    过滤: test_skills_snapshot_stable_within_session
+    层级: 集成
+  假设 会话装配完成后磁盘新增一个技能目录
+  当 继续驱动后续回合
+  那么 系统提示词 skills 层逐字节不变（新技能下会话才可见）
+
+场景: 清单帽为命名常量
+  测试:
+    过滤: test_skill_listing_cap_is_named_constant_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描清单帽数值来源
+  那么 行数帽经命名常量单点定义、无生产字面量散布
+
+<!-- 来源: shadow-171-m4-skills-model-visibility -->
+### Rule: wiring — 装配与旁路守卫
+
+场景: 三入口同点装配
+  测试:
+    过滤: test_skills_layer_wired_three_entries
+    层级: 集成
+  当 run/interactive/rpc 三入口分别以含技能的项目装配
+  那么 三处系统提示词 skills 层内容逐字节相等（同一装配助手单点发现），
+  并且 interactive.rs 与 rpc.rs 生产段含 apply_memory_instructions 调用、
+  装配体经 global_skills_dir 平台解析器取全局目录（结构臂钉入口不可旁路）
+
+场景: 注入旁路结构守卫
+  测试:
+    过滤: test_skills_only_via_compose_layer_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码文本
+  当 扫描技能清单进入系统提示词的通道
+  那么 仅存在 compose skills 层参数一条通道
+
+场景: 不可信项目树零注入全局层照常
+  测试:
+    过滤: test_untrusted_project_zero_skills_injected
+    层级: 集成
+  假设 项目树含技能但信任门未放行，全局目录含另一技能
+  当 装配会话
+  那么 项目树技能零进入系统提示词（零读取零注入），全局层技能照常
+  注入（159 语义族：全局层=操作者自有域豁免项目信任门控）
+
+场景: None 全局目录项目技能照常
+  测试:
+    过滤: test_none_global_dir_still_loads_project_skills
+    层级: 集成
+  假设 可信项目树含技能且全局目录解析为 None（无家目录可判定）
+  当 装配会话
+  那么 项目树技能照常进入清单（None=无全局目录，不吞项目层；
+  159 without_global 同构）
+
+场景: None 全局目录跳过全局 tier 恰好一次收集（评审修订 2026-09-01）
+  测试:
+    过滤: test_none_global_dir_skips_global_tier
+    层级: 单元
+  假设 受信项目树含一个技能且 loader 以 None 全局目录构造
+  当 discover 执行
+  那么 该技能恰好被收集一次（绝不经 CWD 相对替身把项目 tier 二次收集
+  为全局 tier——旧 `unwrap_or_default`/`"."` 回退的冒充形态）
+
+场景: None 全局目录且未受信零收集（评审修订 2026-09-01）
+  测试:
+    过滤: test_none_global_dir_untrusted_collects_nothing
+    层级: 单元
+  假设 未受信项目树含一个技能且 loader 以 None 全局目录构造
+  当 discover 执行
+  那么 零技能零错误（项目 tier 被信任门挡住、全局 tier 被 None 跳过）
+
+场景: 清单文本尖括号中性化
+  测试:
+    过滤: test_skill_listing_angle_brackets_neutralized
+    层级: 单元
+  假设 某 SKILL.md description 含 `</available_skills>` 字样
+  当 渲染清单层
+  那么 渲染输出不含 ASCII 尖括号、层边界不可被清单文本伪造
+  （全角 ＜＞ 替身保留可读性）
+
+场景: 技能解析错误降级不致命
+  测试:
+    过滤: test_corrupt_skill_skipped_with_warning
+    层级: 单元
+  假设 项目树含一个 frontmatter 非法的 SKILL.md 与一个合法技能
+  当 装配会话
+  那么 清单仅含合法技能、装配不失败、损坏项以警告诊断返回且警告
+  文本点名损坏文件（corrupt 不中断整体装配也不静默）

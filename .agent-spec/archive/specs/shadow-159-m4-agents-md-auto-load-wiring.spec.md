@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-159-m4-agents-md-auto-load-wiring"
 inherits: project
-tags: [m4, feature, instructions, cli]
+tags: [m4, feature, instructions, cli, done]
 depends:
   - shadow-158-m4-default-system-prompt-baseline
   - shadow-023-project-instruction-files

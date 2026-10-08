@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-162-m4-serve-real-execution-chain"
 inherits: project
-tags: [m4, review-fix, server, sdk]
+tags: [m4, review-fix, server, sdk, done]
 depends:
   - shadow-029-m4-remote-control
   - shadow-158-m4-default-system-prompt-baseline

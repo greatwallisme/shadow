@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-172-m4-lazy-module-instructions"
 inherits: project
-tags: [m4, feature, instructions, core, cache]
+tags: [m4, feature, instructions, core, cache, done]
 depends:
   - shadow-159-m4-agents-md-auto-load-wiring
 estimate: 2d

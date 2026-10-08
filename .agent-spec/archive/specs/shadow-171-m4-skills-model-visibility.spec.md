@@ -1,7 +1,7 @@
 spec: task
 name: "shadow-171-m4-skills-model-visibility"
 inherits: project
-tags: [m4, feature, skills, core, prompt]
+tags: [m4, feature, skills, core, prompt, done]
 depends:
   - shadow-158-m4-default-system-prompt-baseline
 estimate: 1d
